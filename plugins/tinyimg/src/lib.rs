@@ -12,7 +12,7 @@
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
-use tinyimg_core::{size_text, Effort, Error, Format, Mode, Options, Outcome, Unsupported};
+use tinyimg_core::{size_text, Error, Format, Mode, Options, Outcome, Unsupported};
 
 /// The host of the Tinify API, as the manifest lists it.
 pub const TINIFY_HOST: &str = "api.tinify.com";
@@ -32,7 +32,6 @@ pub struct TinyImg {
 pub struct Settings {
     pub mode: Mode,
     pub quality: u8,
-    pub effort: Effort,
     /// Send to Tinify instead of compressing here. Only effective with a key.
     pub cloud: bool,
     pub api_key: String,
@@ -40,13 +39,13 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { mode: Mode::Lossy, quality: tinyimg_core::DEFAULT_QUALITY, effort: Effort::Normal, cloud: false, api_key: String::new() }
+        Settings { mode: Mode::Lossy, quality: tinyimg_core::DEFAULT_QUALITY, cloud: false, api_key: String::new() }
     }
 }
 
 impl Settings {
     fn options(&self) -> Options {
-        Options { mode: self.mode, quality: self.quality, effort: self.effort }
+        Options { mode: self.mode, quality: self.quality }
     }
 
     /// Cloud mode is on and a usable key is in.
@@ -135,7 +134,6 @@ impl TinyImg {
             }
             Event::Clicked { id } => match id.as_str() {
                 "mode" => self.settings.mode = if self.settings.mode == Mode::Lossy { Mode::Lossless } else { Mode::Lossy },
-                "effort" => self.settings.effort = if self.settings.effort == Effort::Normal { Effort::Smallest } else { Effort::Normal },
                 "cloud" => self.settings.cloud = !self.settings.cloud,
                 "save_all" => {
                     for i in 0..self.files.len() {
@@ -325,7 +323,6 @@ impl TinyImg {
                 kind: Kind::Row {
                     children: vec![
                         button("mode", if s.mode == Mode::Lossy { "模式：有损" } else { "模式：无损" }, true),
-                        button("effort", if s.effort == Effort::Normal { "体积：标准" } else { "体积：最小（慢）" }, true),
                         Node { id: "quality".into(), kind: Kind::TextField { value: s.quality.to_string(), placeholder: "JPEG 质量 1–100".into() } },
                         button("cloud", if s.cloud { "云端：Tinify" } else { "云端：关" }, true),
                     ],
@@ -607,11 +604,9 @@ mod tests {
     fn settings_toggle_and_the_typed_number_is_the_quality() {
         let mut p = TinyImg::default();
         deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "mode".into() } }, &[]);
-        deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "effort".into() } }, &[]);
         deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "quality".into(), value: " 65 ".into() } }, &[]);
         deliver(&mut p, ToPlugin::Input { text: "abc".into() }, &[]);
         assert_eq!(p.settings().mode, Mode::Lossless);
-        assert_eq!(p.settings().effort, Effort::Smallest);
         assert_eq!(p.settings().quality, 65);
         deliver(&mut p, ToPlugin::Input { text: "90".into() }, &[]);
         assert_eq!(p.settings().quality, 90);

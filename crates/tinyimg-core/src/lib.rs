@@ -27,8 +27,8 @@ pub use quant::{quantize, Quantized};
 pub use png_codec::candidates as png_candidates;
 
 /// A quantized picture as a palette PNG, for callers that quantize themselves.
-pub fn encode_palette(q: &Quantized, effort: Effort) -> Vec<u8> {
-    png_codec::encode_indexed(q, effort)
+pub fn encode_palette(q: &Quantized) -> Vec<u8> {
+    png_codec::encode_indexed(q)
 }
 
 /// Pixels an image may have at most (about 8,000 by 5,000); above it [`Error::TooLarge`], before any pixel is
@@ -128,26 +128,16 @@ pub enum Mode {
     Lossy,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Effort {
-    /// Deflate at its highest level; a second or two for a large picture.
-    #[default]
-    Normal,
-    /// Zopfli on the PNG as well: several times slower, a few percent smaller.
-    Smallest,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub mode: Mode,
     /// JPEG quality, 1 to 100; clamped. Nothing else reads it.
     pub quality: u8,
-    pub effort: Effort,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mode: Mode::Lossy, quality: DEFAULT_QUALITY, effort: Effort::Normal }
+        Options { mode: Mode::Lossy, quality: DEFAULT_QUALITY }
     }
 }
 
@@ -231,9 +221,9 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
             let lossy = options.mode == Mode::Lossy && decoded.image.colours(256).is_none();
             if lossy {
                 let q = quantize(&decoded.image, quant::DEFAULT_DITHER);
-                (png_codec::encode_indexed(&q, options.effort), false)
+                (png_codec::encode_indexed(&q), false)
             } else {
-                (png_codec::encode_lossless(&decoded.image, options.effort), decoded.exact)
+                (png_codec::encode_lossless(&decoded.image), decoded.exact)
             }
         }
         Format::Jpeg => {
@@ -369,17 +359,6 @@ mod tests {
         let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
         assert!(lossless);
         assert_eq!(decode(&bytes).unwrap().image, img);
-    }
-
-    #[test]
-    fn the_smallest_effort_is_never_larger_than_normal() {
-        let img = gradient(100, 100, false);
-        let input = png_of(&img);
-        let normal = compress(&input, &Options { mode: Mode::Lossless, ..Options::default() }).unwrap();
-        let smallest = compress(&input, &Options { mode: Mode::Lossless, effort: Effort::Smallest, quality: 80 }).unwrap();
-        let (Outcome::Shrunk { bytes: a, .. }, Outcome::Shrunk { bytes: b, .. }) = (normal, smallest) else { panic!() };
-        assert!(b.len() <= a.len(), "{} <= {}", b.len(), a.len());
-        assert_eq!(decode(&b).unwrap().image, img);
     }
 
     #[test]

@@ -16,5 +16,3 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 image-webp = "0.2"
 # Palette quantization (NeuQuant) for lossy PNG.
 color_quant = "2"
-# The slow deflate behind the "smallest size" option for PNG.
-zopfli = { version = "0.8", default-features = false, features = ["std", "zlib"] }
