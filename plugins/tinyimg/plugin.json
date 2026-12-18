@@ -1,0 +1,11 @@
+{
+  "api": 1,
+  "id": "tinyimg",
+  "name": "TinyImg",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "把拖进来的 PNG、JPG、WebP 图片压小，存成同一文件夹里的 <名>.min.<扩展名>，不覆盖原文件。默认在本机压缩、不联网；填入自己的 API 密钥后可使用 Tinify 压缩服务。",
+  "keywords": ["tinyimg", "压缩图片", "图片压缩"],
+  "entry": "tinyimg.wasm",
+  "permissions": { "files": ["read", "write"], "net": ["api.tinify.com"] }
+}

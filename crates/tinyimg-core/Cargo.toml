@@ -1,0 +1,18 @@
+[package]
+name = "tinyimg-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "TinyImg's local image compression: PNG lossless reduction and lossy palette quantization, JPEG re-encoding, WebP lossless re-encoding. Pure Rust, no operating-system call, builds for wasm32-unknown-unknown."
+
+[dependencies]
+# PNG decoding and the ordinary encoder (filters, deflate levels).
+png = "0.18"
+# JPEG: decoding with the EXIF orientation applied, and the baseline encoder.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# WebP decoding and lossless encoding.
+image-webp = "0.2"
+# Palette quantization (NeuQuant) for lossy PNG.
+color_quant = "2"

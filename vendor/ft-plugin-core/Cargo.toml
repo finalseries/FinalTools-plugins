@@ -1,0 +1,12 @@
+[package]
+name = "ft-plugin-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The plug-in model with no operating-system call and no WebAssembly engine: plugin.json, the messages between the host and a plug-in, and the interface tree a plug-in describes."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
