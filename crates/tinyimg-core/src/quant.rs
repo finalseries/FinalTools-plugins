@@ -122,13 +122,19 @@ impl Nearest {
     }
 }
 
-/// Floyd-Steinberg with error scaled by `strength`, rows top to bottom, left to right.
+/// Floyd-Steinberg with error scaled by `strength`, rows top to bottom, left to right. A fully transparent pixel
+/// is given the transparent entry outright, never the nearest colour to it with the neighbours' error added: that
+/// search could land on a visible entry and make a hole in a cut-out show.
 fn remap(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]], strength: f32) -> Vec<u8> {
     let mut nearest = Nearest::new(palette);
+    let transparent = palette.iter().position(|c| c[3] == 0).map(|i| i as u8);
     let mut indices = vec![0u8; width * height];
     if strength <= 0.0 {
         for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
-            indices[i] = nearest.of([i32::from(p[0]), i32::from(p[1]), i32::from(p[2]), i32::from(p[3])]) as u8;
+            indices[i] = match transparent {
+                Some(t) if p[3] == 0 => t,
+                _ => nearest.of([i32::from(p[0]), i32::from(p[1]), i32::from(p[2]), i32::from(p[3])]) as u8,
+            };
         }
         return indices;
     }
@@ -142,6 +148,11 @@ fn remap(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]], strength
         for x in 0..width {
             let i = y * width + x;
             let src = &rgba[i * 4..i * 4 + 4];
+            if let (Some(t), 0) = (transparent, src[3]) {
+                // Transparent pixels neither take nor give error.
+                indices[i] = t;
+                continue;
+            }
             let mut p = [0i32; 4];
             for k in 0..4 {
                 p[k] = (i32::from(src[k]) + this_row[x + 1][k] / 256).clamp(0, 255);
@@ -149,8 +160,9 @@ fn remap(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]], strength
             let n = nearest.of(p);
             indices[i] = n as u8;
             let c = palette[n];
-            // Transparent pixels neither take nor give error: a fringe around a cut-out is the ugliest artefact.
-            if src[3] == 0 || c[3] == 0 {
+            // A pixel that came out transparent gives no error either: a fringe around a cut-out is the ugliest
+            // artefact.
+            if c[3] == 0 {
                 continue;
             }
             for k in 0..4 {
@@ -199,6 +211,30 @@ mod tests {
         assert!(q.palette.iter().skip(1).all(|c| c[3] != 0));
         assert!(q.indices[..64 * 10].iter().all(|&i| i == 0));
         assert!(q.indices[64 * 10..].iter().all(|&i| i != 0));
+    }
+
+    /// Regression: the nearest colour was chosen with the neighbours' error added before a transparent pixel was
+    /// recognised, so dithering next to a cut-out turned 33 of `icon.png`'s transparent pixels visible.
+    #[test]
+    fn every_transparent_pixel_gets_the_transparent_entry_whatever_the_dither() {
+        // Bright, varied colour right beside single transparent pixels, so the error pushed into them is large.
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let a = if (x * 7 + y * 3) % 5 == 0 { 0 } else { 255 };
+                rgba.extend_from_slice(&[(x * 4) as u8, (y * 4) as u8, ((x ^ y) * 4) as u8, a]);
+            }
+        }
+        let img = Image::new(w, h, rgba).unwrap();
+        for strength in [0.0, 0.5, 1.0] {
+            let q = quantize(&img, strength);
+            for (p, &i) in img.pixels().zip(&q.indices) {
+                if p[3] == 0 {
+                    assert_eq!(q.palette[i as usize], [0, 0, 0, 0], "strength {strength}");
+                }
+            }
+        }
     }
 
     #[test]

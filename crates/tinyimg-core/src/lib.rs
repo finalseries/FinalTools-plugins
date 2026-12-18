@@ -6,6 +6,8 @@
 //!   header only: format, width and height, without a pixel decoded.
 //! - [`decode`] turns any of the three into 8-bit RGBA pixels ([`Image`]) and keeps the metadata that changes how
 //!   the pixels are to be shown ([`Metadata`]: the ICC profile, a PNG's colour chunks, EXIF with its orientation).
+//! - [`check_complete`] says whether a file is whole by its own structure (a CRC, an end marker, a length), for a
+//!   file that came over the network, where the lenient decoders would fill in what a cut-off transfer lacks.
 //! - [`compress`] does the whole job under [`Options`]: for a PNG, a lossless rewrite (fewer channels, a palette
 //!   where 256 colours suffice, the best filter, deflate at its highest level) or, in lossy mode, a dithered
 //!   256-colour palette; for a JPEG, a re-encode at the chosen quality; for a WebP, a lossless re-encode. The
@@ -19,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+mod complete;
 mod decode;
 mod jpeg;
 mod png_codec;
@@ -27,6 +30,7 @@ mod webp;
 
 use std::fmt;
 
+pub use complete::check_complete;
 pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
 pub use quant::{quantize, Quantized};
 #[doc(hidden)]
@@ -552,6 +556,9 @@ mod tests {
                     assert_eq!(format, original.format);
                     let back = decode(&bytes).unwrap();
                     assert_eq!((back.image.width, back.image.height), (original.image.width, original.image.height), "{name}");
+                    // Transparent stays transparent, in either mode (icon.png lost 33 such pixels to dithering).
+                    let opened = back.image.pixels().zip(original.image.pixels()).filter(|(b, o)| o[3] == 0 && b[3] != 0).count();
+                    assert_eq!(opened, 0, "{name} {mode:?}: transparent pixels made visible");
                     if lossless {
                         assert_eq!(back.image, original.image, "{name} {mode:?}");
                     } else {

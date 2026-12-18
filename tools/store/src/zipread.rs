@@ -1,8 +1,10 @@
 //! The package reader FinalTools installs with, so that what `ft-store` accepts is exactly what FinalTools
 //! accepts. Ported from the FinalTools repository, `crates/ft-plugin-store/src/zip.rs` at commit
 //! `10f78c2cb36ede17e2f05ea6ed5562fd4cc686f2` (branch `yohaneowob/plugin-store`, 2026-12-19), with `flate2`
-//! inflating instead of `miniz_oxide` (the same algorithm; `flate2` is already this tool's dependency). When that
-//! file changes, port it again and update this note.
+//! inflating instead of `miniz_oxide` (the same algorithm; `flate2` is already this tool's dependency). One check
+//! is ahead of that commit: the local headers are refused for zip64 (the extra field `0x0001`, or a size of
+//! `0xFFFFFFFF`) as the directory is; the installer gets the same fix through FinalTools #60. When that file
+//! changes, port it again and update this note.
 //!
 //! A zip is read from its central directory with every limit the host wants and nothing the host does not need.
 //! Entries are plain file names at the root; the methods are stored (0) and deflate (8); encryption, zip64,
@@ -198,9 +200,19 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
         if local_at + LOCAL_LEN > dir_at || &bytes[local_at..local_at + 4] != LOCAL {
             return Err(Refusal::Header);
         }
+        let l_compressed = u32_at(bytes, local_at + 18).ok_or(Refusal::Header)?;
+        let l_uncompressed = u32_at(bytes, local_at + 22).ok_or(Refusal::Header)?;
         let l_name = usize::from(u16_at(bytes, local_at + 26).ok_or(Refusal::Header)?);
         let l_extra = usize::from(u16_at(bytes, local_at + 28).ok_or(Refusal::Header)?);
         let data_at = local_at + LOCAL_LEN + l_name + l_extra;
+        if data_at > dir_at {
+            return Err(Refusal::Header);
+        }
+        // The local header is checked for zip64 as the directory is: a writer may mark it in one place only.
+        let l_extra_at = local_at + LOCAL_LEN + l_name;
+        if l_compressed == 0xFFFF_FFFF || l_uncompressed == 0xFFFF_FFFF || has_zip64_extra(&bytes[l_extra_at..data_at]) {
+            return Err(Refusal::Zip64);
+        }
         let data_end = data_at.checked_add(compressed as usize).ok_or(Refusal::Header)?;
         if data_end > dir_at {
             return Err(Refusal::Header);
@@ -280,6 +292,13 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// and an extra field on every entry. Names are taken as given, so a test can write what the reader must refuse.
 #[cfg(test)]
 pub fn write_with(entries: &[(&str, &[u8])], method: impl Fn(&str) -> u16, flags: u16, extra: &[u8]) -> Vec<u8> {
+    write_split(entries, method, flags, extra, extra)
+}
+
+/// [`write_with`] with one extra field for the local headers and another for the central directory, as a writer
+/// that puts zip64 information in the local header alone (Python's `zipfile` with `force_zip64=True`) does.
+#[cfg(test)]
+pub fn write_split(entries: &[(&str, &[u8])], method: impl Fn(&str) -> u16, flags: u16, local_extra: &[u8], extra: &[u8]) -> Vec<u8> {
     use std::io::Write;
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -303,9 +322,9 @@ pub fn write_with(entries: &[(&str, &[u8])], method: impl Fn(&str) -> u16, flags
         out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(extra);
+        out.extend_from_slice(local_extra);
         out.extend_from_slice(&packed);
         central.extend_from_slice(CENTRAL);
         central.extend_from_slice(&[20, 0, 20, 0]);
@@ -414,6 +433,26 @@ mod tests {
         assert_eq!(read(&z, &WIDE), Err(Refusal::Repeated("a.txt".into())), "the very same name twice");
         for bad in ["dir/a.txt", "dir\\a.txt", "../a.txt", "..", ".hidden", "a b.txt", "回声.wasm", "", &"a".repeat(MAX_NAME + 1)] {
             assert_eq!(read(&write(&[(bad, b"x")], false), &WIDE), Err(Refusal::Name(bad.to_string())), "{bad:?}");
+        }
+    }
+
+    /// Regression: only the central directory was looked at, so a zip whose local headers alone carry the zip64
+    /// extra field (Python's `zipfile` with `force_zip64=True`) or the 0xFFFFFFFF size markers was read.
+    #[test]
+    fn zip64_in_the_local_header_alone_is_refused() {
+        let zip64 = [0x01, 0x00, 16, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let z = write_split(&[("LICENSE", b"MIT")], |_| STORED, 0, &zip64, &[]);
+        assert_eq!(read(&z, &WIDE), Err(Refusal::Zip64), "the zip64 extra field in the local header");
+        let other_then_zip64: Vec<u8> = [0x55, 0x54, 1, 0, 7].iter().chain(zip64.iter()).copied().collect();
+        let z = write_split(&[("LICENSE", b"MIT")], |_| STORED, 0, &other_then_zip64, &[]);
+        assert_eq!(read(&z, &WIDE), Err(Refusal::Zip64), "after another field");
+        let z = write_split(&[("LICENSE", b"MIT")], |_| STORED, 0, &[0x55, 0x54, 1, 0, 7], &[]);
+        assert!(read(&z, &WIDE).is_ok(), "another local extra field is fine");
+        // The size markers in the local header.
+        for at in [18, 22] {
+            let mut z = write(&[("LICENSE", b"MIT")], false);
+            z[at..at + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            assert_eq!(read(&z, &WIDE), Err(Refusal::Zip64), "marker at local offset {at}");
         }
     }
 

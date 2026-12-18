@@ -17,3 +17,5 @@ tinyimg-core = { path = "../../crates/tinyimg-core", version = "0.1.0" }
 [dev-dependencies]
 # Writes the test pictures the native tests drop on the plug-in.
 png = "0.18"
+# FinalTools' own engine and sandbox, for `tests/host.rs`: the release module run as the host runs it.
+ft-plugin-host = { path = "../../vendor/ft-plugin-host", version = "0.0.0" }

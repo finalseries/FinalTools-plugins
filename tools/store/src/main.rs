@@ -456,6 +456,15 @@ mod tests {
         assert!(zipread::inflates_too_much(1_005, 10, 100) && !zipread::inflates_too_much(1_000, 10, 100));
         let fine = by_hand(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), ("LICENSE", b"MIT")]);
         assert!(verify_bytes(&fine, Some("echo-0.2.0.zip")).is_ok());
+        // Regression: the zip64 extra field in the local headers alone (Python's `zipfile`, `force_zip64=True`)
+        // passed both verify and index.
+        let zip64_extra = [0x01, 0x00, 16, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+        let local_only = zipread::write_split(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), ("LICENSE", b"MIT")], |n| if n == "LICENSE" { zipread::STORED } else { zipread::DEFLATE }, 0, &zip64_extra, &[]);
+        let path = s.path("local-zip64/echo-0.2.0.zip");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &local_only).unwrap();
+        assert!(verify(&path).unwrap_err().contains("zip64"));
+        assert!(index(std::slice::from_ref(&path), 1).unwrap_err().contains("zip64"));
     }
 
     /// Regression: the size limit was measured on a compact rendering while the file was written indented.

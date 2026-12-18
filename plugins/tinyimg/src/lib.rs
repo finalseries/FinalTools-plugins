@@ -43,8 +43,10 @@ pub struct TinyImg {
     files: Vec<Entry>,
     next_request: u32,
     settings: Settings,
-    /// The Tinify `Compression-Count` header of the last answer: compressions this month on the key.
-    cloud_count: Option<u32>,
+    /// The Tinify `Compression-Count` header of the last answer, with the key it counts for: compressions this
+    /// month on that key. Shown only while that key is the one in the settings, and forgotten when it is replaced,
+    /// so one key's use is never shown as another's.
+    cloud_count: Option<(String, u32)>,
     /// Frames sent during the current call.
     frames: usize,
     /// [`HELD_BUDGET`], smaller in tests.
@@ -129,7 +131,11 @@ enum State {
     /// Queued: not yet read, for want of a request slot or of budget.
     Waiting,
     Reading,
+    /// The bytes are with the host; the answer's bytes are budgeted from here on, so the download that follows
+    /// never finds the budget spent by reads started meanwhile.
     Uploading,
+    /// Queued: a retried download waiting for a request slot or for budget.
+    WaitingDownload,
     Downloading,
     /// Compressed, waiting to be saved.
     Done { bytes: Vec<u8>, lossless: bool, cloud: bool },
@@ -183,12 +189,12 @@ impl TinyImg {
         self.files.iter_mut().find(|e| e.pending == Some(request))
     }
 
-    /// Bytes held or in flight.
+    /// Bytes held, in flight, or reserved for an answer on its way (an upload's result is at most the original).
     fn held(&self) -> u64 {
         self.files
             .iter()
             .map(|e| match &e.state {
-                State::Reading | State::Downloading => e.size,
+                State::Reading | State::Uploading | State::Downloading => e.size,
                 State::Done { bytes, .. } | State::Saving { bytes, .. } => bytes.len() as u64,
                 _ => 0,
             })
@@ -200,21 +206,33 @@ impl TinyImg {
         self.frames += 1;
     }
 
-    /// Queued reads and wanted writes, as many as the frame budget and the byte budget allow; the rest wait for
-    /// the next message, and every answer is one.
+    /// Queued reads, queued downloads and wanted writes, as many as the frame budget and the byte budget allow;
+    /// the rest wait for the next message, and every answer is one.
     fn pump(&mut self, host: &mut Host) {
         for i in 0..self.files.len() {
             if self.frames >= REQUESTS_PER_CALL {
                 return;
             }
-            if !matches!(self.files[i].state, State::Waiting) || self.held() + self.files[i].size > self.budget {
+            let queued = matches!(self.files[i].state, State::Waiting | State::WaitingDownload);
+            if !queued || self.files[i].pending.is_some() || self.held() + self.files[i].size > self.budget {
                 continue;
             }
             let request = self.request();
-            let file = self.files[i].file;
-            self.files[i].state = State::Reading;
             self.files[i].pending = Some(request);
-            self.send(host, &FromPlugin::Read { request, file }, &[]);
+            if matches!(self.files[i].state, State::Waiting) {
+                let file = self.files[i].file;
+                self.files[i].state = State::Reading;
+                self.send(host, &FromPlugin::Read { request, file }, &[]);
+            } else {
+                let Some(url) = self.files[i].location.clone() else {
+                    self.files[i].pending = None;
+                    self.files[i].state = State::Waiting;
+                    continue;
+                };
+                let key = self.files[i].job.key.clone();
+                self.files[i].state = State::Downloading;
+                self.send(host, &FromPlugin::Http { request, method: Method::Get, url, headers: vec![authorization(&key)] }, &[]);
+            }
         }
         for i in 0..self.files.len() {
             if self.frames >= REQUESTS_PER_CALL {
@@ -277,6 +295,7 @@ impl TinyImg {
                 "cloud" => self.settings.cloud = !self.settings.cloud,
                 "change_key" => {
                     self.settings.api_key.clear();
+                    self.cloud_count = None;
                     self.key_draft.clear();
                     self.key_editing = true;
                 }
@@ -304,7 +323,12 @@ impl TinyImg {
                         host.notify("Tinify 密钥只能是英文字母、数字和符号", Level::Warning);
                         self.frames += 1;
                     }
-                    self.settings.api_key = if key_ok(&key) { key } else { String::new() };
+                    let key = if key_ok(&key) { key } else { String::new() };
+                    if key != self.settings.api_key {
+                        // Another key's count is not this one's.
+                        self.cloud_count = None;
+                    }
+                    self.settings.api_key = key;
                     if submitted && key_ok(&self.settings.api_key) {
                         self.key_editing = false;
                         self.key_draft.clear();
@@ -319,7 +343,7 @@ impl TinyImg {
                 let Some(i) = self.files.iter().position(|e| e.file.0.to_string() == row) else { return };
                 match button.as_str() {
                     "save" if matches!(self.files[i].state, State::Done { .. }) => self.files[i].save_wanted = true,
-                    "retry" => self.retry(i, host),
+                    "retry" => self.retry(i),
                     "remove" if self.files[i].pending.is_none() => {
                         self.files.remove(i);
                     }
@@ -330,30 +354,51 @@ impl TinyImg {
         }
     }
 
-    /// A failed cloud file again: the download alone when Tinify's result address is still known (no second
-    /// compression is counted), the whole way from the read otherwise.
-    fn retry(&mut self, i: usize, host: &mut Host) {
+    /// A failed file again, under the settings in force now, as its row's button says ([`Entry::retry_label`]):
+    /// the download alone when Tinify's result address is known and the file would still go to Tinify with the same
+    /// key (no second compression is counted); otherwise the whole way from the read, uploaded only if the settings
+    /// now send files to Tinify, compressed here if they do not.
+    fn retry(&mut self, i: usize) {
         if !matches!(self.files[i].state, State::Failed { retry: true, .. }) || self.files[i].pending.is_some() {
             return;
         }
-        if let Some(location) = self.files[i].location.clone() {
-            if self.frames >= REQUESTS_PER_CALL {
-                return;
-            }
-            let request = self.request();
-            let key = self.files[i].job.key.clone();
-            self.files[i].state = State::Downloading;
-            self.files[i].pending = Some(request);
-            self.send(host, &FromPlugin::Http { request, method: Method::Get, url: location, headers: vec![authorization(&key)] }, &[]);
+        let job = self.settings.job();
+        let entry = &mut self.files[i];
+        if entry.location.is_some() && job == entry.job {
+            entry.state = State::WaitingDownload;
         } else {
-            self.files[i].state = State::Waiting;
+            entry.job = job;
+            entry.location = None;
+            entry.state = State::Waiting;
         }
     }
 
     fn on_file(&mut self, request: RequestId, outcome: FileOutcome, payload: &[u8], host: &mut Host) {
         let next = self.request();
-        let Some(entry) = self.entry_by_request(request) else { return };
-        entry.pending = None;
+        let Some(i) = self.files.iter().position(|e| e.pending == Some(request)) else { return };
+        self.files[i].pending = None;
+        if let FileOutcome::Data { size } = outcome {
+            if size == payload.len() as u64 {
+                // The size the drop reported is what the file was then; what was read is what counts, for the
+                // limit, the budget, and the comparison with the result.
+                let actual = payload.len() as u64;
+                self.files[i].size = actual;
+                let refusal = if actual > MAX_FILE_BYTES {
+                    Some((format!("文件太大（{}，上限 {}）", size_text(actual), size_text(MAX_FILE_BYTES)), false))
+                } else if actual == 0 {
+                    Some(("空文件".to_string(), false))
+                } else if self.held() > self.budget {
+                    Some(("文件比拖入时大，内存预算不够：先保存或移除一些再重试".to_string(), true))
+                } else {
+                    None
+                };
+                if let Some((why, retry)) = refusal {
+                    self.files[i].state = State::Failed { why, retry };
+                    return;
+                }
+            }
+        }
+        let entry = &mut self.files[i];
         match outcome {
             FileOutcome::Data { size } if size == payload.len() as u64 => {}
             FileOutcome::Data { .. } => {
@@ -453,9 +498,10 @@ impl TinyImg {
             }
             _ => return,
         };
+        let key = entry.job.key.clone();
         entry.state = state;
-        if count.is_some() {
-            self.cloud_count = count;
+        if let Some(n) = count {
+            self.cloud_count = Some((key, n));
         }
         if sent {
             self.frames += 1;
@@ -492,6 +538,11 @@ impl TinyImg {
         } else {
             "在本机压缩，不联网。".to_string()
         };
+        // Files dropped while files went to Tinify keep going there; the panel does not say "no network" over them.
+        let still_cloud = self.files.iter().filter(|e| e.job.cloud && matches!(e.state, State::Waiting | State::Reading | State::Uploading | State::WaitingDownload | State::Downloading)).count();
+        if still_cloud > 0 && !s.uses_cloud() {
+            status = format!("新拖入的图片在本机压缩、不联网；之前在云端模式拖入的 {still_cloud} 个文件仍在上传到 Tinify 或从 Tinify 下载。");
+        }
         let waiting = self.files.iter().filter(|e| matches!(e.state, State::Waiting)).count();
         let in_flight = self.files.iter().any(|e| e.pending.is_some());
         if waiting > 0 && !in_flight {
@@ -518,13 +569,15 @@ impl TinyImg {
             } else {
                 vec![text("key_masked", &masked(&s.api_key), TextStyle::Body), button("change_key", "更换密钥", true)]
             };
-            if let Some(n) = self.cloud_count {
-                row.push(text("count", &format!("本月已用 {n} 次"), TextStyle::Hint));
+            if let Some((key, n)) = &self.cloud_count {
+                if *key == s.api_key {
+                    row.push(text("count", &format!("本月已用 {n} 次"), TextStyle::Hint));
+                }
             }
             children.push(Node { id: "cloud_row".into(), kind: Kind::Row { children: row } });
         }
         if !self.files.is_empty() {
-            let rows = self.files.iter().map(|e| e.row()).collect();
+            let rows = self.files.iter().map(|e| e.row(s)).collect();
             children.push(Node { id: "files".into(), kind: Kind::List { rows } });
             let any_done = self.files.iter().any(|e| matches!(e.state, State::Done { .. }) && !e.save_wanted);
             children.push(Node { id: "actions".into(), kind: Kind::Row { children: vec![button("save_all", "全部保存", any_done), button("clear", "清空", true)] } });
@@ -539,6 +592,10 @@ impl TinyImg {
 fn checked_result(payload: &[u8], probe: Option<Probe>, original_size: u64) -> State {
     if payload.is_empty() {
         return State::Failed { why: "Tinify 回传了空内容".into(), retry: true };
+    }
+    // A lenient decoder fills in what a cut-off file lacks; the file's own structure says whether it is whole.
+    if tinyimg_core::check_complete(payload).is_err() {
+        return State::Failed { why: "Tinify 回传的文件不完整或无法解码".into(), retry: true };
     }
     let decoded = match tinyimg_core::decode(payload) {
         Ok(d) => d,
@@ -556,7 +613,19 @@ fn checked_result(payload: &[u8], probe: Option<Probe>, original_size: u64) -> S
 }
 
 impl Entry {
-    fn row(&self) -> ListRow {
+    /// What the retry button will do under `settings`, said on the button.
+    fn retry_label(&self, settings: &Settings) -> &'static str {
+        let job = settings.job();
+        if self.location.is_some() && job == self.job {
+            "重新从 Tinify 下载"
+        } else if job.cloud {
+            "重新上传到云端"
+        } else {
+            "在本机重做"
+        }
+    }
+
+    fn row(&self, settings: &Settings) -> ListRow {
         let original = size_text(self.size);
         let after = |n: usize| {
             let saved = 100.0 - n as f64 * 100.0 / (self.size.max(1)) as f64;
@@ -567,6 +636,7 @@ impl Entry {
             State::Waiting => ("排队中…".to_string(), original.clone(), false, false),
             State::Reading => ("正在读取…".to_string(), original.clone(), false, false),
             State::Uploading => ("正在上传到 Tinify…".to_string(), original.clone(), false, false),
+            State::WaitingDownload => ("排队等待从 Tinify 下载…".to_string(), original.clone(), false, false),
             State::Downloading => ("正在从 Tinify 下载…".to_string(), original.clone(), false, false),
             State::Done { bytes, lossless, cloud } => {
                 let how = match (cloud, lossless) {
@@ -587,7 +657,7 @@ impl Entry {
             buttons.push(RowButton { id: "save".into(), label: "保存".into() });
         }
         if retry {
-            buttons.push(RowButton { id: "retry".into(), label: "重试".into() });
+            buttons.push(RowButton { id: "retry".into(), label: self.retry_label(settings).into() });
         }
         if self.pending.is_none() {
             buttons.push(RowButton { id: "remove".into(), label: "移除".into() });
@@ -764,6 +834,32 @@ mod tests {
         e.set_compression(png::Compression::Fastest);
         e.write_header().unwrap().write_image_data(&rgba).unwrap();
         out
+    }
+
+    /// A plain RGBA PNG of `w` x `h`.
+    fn png_of_size(w: u32, h: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, w, h);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().unwrap().write_image_data(&vec![90u8; (w * h * 4) as usize]).unwrap();
+        out
+    }
+
+    /// CRC-32 as PNG uses it.
+    fn crc(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
+            }
+        }
+        !c
+    }
+
+    fn drop_bytes(bytes: Vec<u8>) {
+        std::mem::drop(bytes);
     }
 
     /// What a server would send back for `big_png`: the same picture, smaller.
@@ -1177,6 +1273,185 @@ mod tests {
         deliver(&mut p, ToPlugin::Written { request: writes(&out)[0], outcome: WriteOutcome::Failed }, &[]);
         let out = sent();
         assert_eq!(rows(ui(&out))[0].subtitle, "已压缩，未保存（写入失败）");
+    }
+
+    fn data(plugin: &mut TinyImg, request: RequestId, bytes: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
+        deliver(plugin, ToPlugin::File { request, outcome: FileOutcome::Data { size: bytes.len() as u64 } }, bytes);
+        sent()
+    }
+
+    fn answer(plugin: &mut TinyImg, request: RequestId, status: u16, headers: Vec<Header>, body: &[u8]) -> Vec<(FromPlugin, Vec<u8>)> {
+        deliver(plugin, ToPlugin::Http { request, outcome: HttpOutcome::Response { status, headers } }, body);
+        sent()
+    }
+
+    fn location(url: &str) -> Vec<Header> {
+        vec![Header { name: "Location".into(), value: url.into() }]
+    }
+
+    fn retry_label(out: &[(FromPlugin, Vec<u8>)], row: usize) -> String {
+        rows(ui(out))[row].buttons.iter().find(|b| b.id == "retry").map(|b| b.label.clone()).unwrap_or_default()
+    }
+
+    /// Regression: an upload reserved nothing for its answer, so the next file was read during the upload and the
+    /// download then came on top of it; a retried download did not look at the budget at all.
+    #[test]
+    fn an_upload_reserves_its_download_and_a_retried_download_waits_for_budget() {
+        let input = big_png();
+        let size = input.len() as u64;
+        // Room for one file and a half: the second may not start while the first's answer is on its way.
+        let mut p = TinyImg { budget: size * 3 / 2, ..TinyImg::default() };
+        cloud_on(&mut p, "k");
+        let out = drop(&mut p, vec![(1, "a.png", size), (2, "b.png", size)]);
+        let r = reads(&out);
+        assert_eq!(r.len(), 1);
+        let out = data(&mut p, r[0], &input);
+        assert_eq!(https(&out).len(), 1, "the upload");
+        assert!(reads(&out).is_empty(), "the upload's answer is budgeted: the second file waits");
+        let out = answer(&mut p, https(&out)[0].0, 201, location("https://api.tinify.com/output/a"), &[]);
+        assert!(reads(&out).is_empty(), "nor does it start beside the download");
+        let get = https(&out)[0].0;
+        // The download fails; its budget is free again and the second file is read.
+        let out = answer(&mut p, get, 503, vec![], &[]);
+        let r2 = reads(&out);
+        assert_eq!(r2.len(), 1);
+        assert_eq!(retry_label(&out, 0), "重新从 Tinify 下载");
+        // Retrying the download while the second file holds the budget queues it instead of sending it.
+        let out = row_button(&mut p, 1, "retry");
+        assert!(https(&out).is_empty());
+        assert_eq!(rows(ui(&out))[0].subtitle, "排队等待从 Tinify 下载…");
+        // The second file's read ends in an upload, which keeps its reservation: still no room.
+        let out = data(&mut p, r2[0], &input);
+        let up2 = https(&out);
+        assert_eq!(up2.len(), 1);
+        assert_eq!(up2[0].1, Method::Post);
+        let out = answer(&mut p, up2[0].0, 401, vec![], &[]);
+        // The second failed for good; now the queued download goes out, from the address Tinify gave, no upload.
+        let h = https(&out);
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].1, h[0].2.as_str()), (Method::Get, "https://api.tinify.com/output/a"));
+        assert!(p.held() <= p.budget);
+    }
+
+    /// Regression: the size the drop reported was trusted, for the limit, the budget and the comparison: a file
+    /// reported as 10,000 bytes and read as 137 had a 6,244-byte answer saved as "38% smaller".
+    #[test]
+    fn the_bytes_read_are_what_counts_not_the_size_reported_at_the_drop() {
+        let input = big_png();
+        let small = small_png();
+        let mut p = TinyImg::default();
+        cloud_on(&mut p, "k");
+        // Reported larger than the answer, read smaller than it.
+        let out = drop(&mut p, vec![(1, "a.png", small.len() as u64 * 4)]);
+        let tiny = png_of_size(4, 4);
+        assert!(tiny.len() < small.len());
+        let out = data(&mut p, reads(&out)[0], &tiny);
+        let out = answer(&mut p, https(&out)[0].0, 201, location("https://api.tinify.com/output/a"), &[]);
+        // Tinify answers with a picture of the same size and format, larger than what was read.
+        let mut bigger = png_of_size(4, 4);
+        // Pad it with an ancillary chunk so it is larger than the original that was read.
+        let pad = {
+            let mut c = 100u32.to_be_bytes().to_vec();
+            c.extend_from_slice(b"teXt");
+            c.extend(std::iter::repeat_n(b'x', 100));
+            let crc = crc(&c[4..]);
+            c.extend_from_slice(&crc.to_be_bytes());
+            c
+        };
+        bigger.splice(33..33, pad);
+        assert!(bigger.len() > tiny.len() && (bigger.len() as u64) < small.len() as u64 * 4);
+        let out = answer(&mut p, https(&out)[0].0, 200, vec![], &bigger);
+        let row = &rows(ui(&out))[0];
+        assert_eq!(row.subtitle, "已经够小，不用压缩", "compared with the bytes read, not the size reported");
+        assert_eq!(row.right, size_text(tiny.len() as u64));
+        assert!(writes(&click(&mut p, "save_all")).is_empty());
+        // Reported small, read over the limit: refused once read.
+        let mut p = TinyImg::default();
+        let out = drop(&mut p, vec![(1, "a.png", 10)]);
+        let huge = vec![0u8; MAX_FILE_BYTES as usize + 1];
+        let out = data(&mut p, reads(&out)[0], &huge);
+        assert_eq!(rows(ui(&out))[0].subtitle, format!("失败：文件太大（{}，上限 {}）", size_text(MAX_FILE_BYTES + 1), size_text(MAX_FILE_BYTES)));
+        drop_bytes(huge);
+        // Reported small, read larger than the budget leaves: refused, and may be tried again later.
+        let mut p = TinyImg { budget: input.len() as u64 / 2, ..TinyImg::default() };
+        let out = drop(&mut p, vec![(1, "a.png", 10)]);
+        let out = data(&mut p, reads(&out)[0], &input);
+        assert_eq!(rows(ui(&out))[0].subtitle, "失败：文件比拖入时大，内存预算不够：先保存或移除一些再重试");
+        assert!(p.held() <= p.budget);
+    }
+
+    /// Regression: the lenient JPEG decoder took the first 310,000 of photo.jpg's 647,603 bytes as a picture, and
+    /// the cut-off file was written as the result.
+    #[test]
+    fn a_cut_off_answer_from_tinify_is_a_failure_not_a_result() {
+        let photo = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/photo.jpg")).unwrap();
+        let mut p = TinyImg::default();
+        cloud_on(&mut p, "k");
+        let out = drop(&mut p, vec![(1, "photo.jpg", photo.len() as u64 + 1000)]);
+        // Read with a comment segment added, so the whole photo would be a smaller answer.
+        let mut input = photo.clone();
+        let mut com = vec![0xFF, 0xFE, 0x03, 0xEA];
+        com.extend(std::iter::repeat_n(b'x', 1000));
+        input.splice(2..2, com);
+        let out = data(&mut p, reads(&out)[0], &input);
+        let out = answer(&mut p, https(&out)[0].0, 201, location("https://api.tinify.com/output/p"), &[]);
+        let out = answer(&mut p, https(&out)[0].0, 200, vec![], &photo[..310_000]);
+        assert_eq!(rows(ui(&out))[0].subtitle, "失败：Tinify 回传的文件不完整或无法解码");
+        assert!(writes(&click(&mut p, "save_all")).is_empty(), "nothing to save");
+        let out = row_button(&mut p, 1, "retry");
+        let out = answer(&mut p, https(&out)[0].0, 200, vec![], &photo);
+        assert_eq!(rows(ui(&out))[0].subtitle, "Tinify 已压缩，未保存", "the whole file is taken");
+    }
+
+    /// Regression: after a failed upload with cloud mode then switched off, the panel said "no network" and the
+    /// plain 重试 read and uploaded the file again.
+    #[test]
+    fn a_retry_follows_the_settings_of_now_and_says_what_it_will_do() {
+        let input = big_png();
+        let mut p = TinyImg::default();
+        cloud_on(&mut p, "k");
+        let out = drop(&mut p, vec![(1, "a.png", input.len() as u64)]);
+        let out = data(&mut p, reads(&out)[0], &input);
+        let out = answer(&mut p, https(&out)[0].0, 503, vec![], &[]);
+        assert_eq!(retry_label(&out, 0), "重新上传到云端");
+        let out = click(&mut p, "cloud");
+        let Kind::Text { text, .. } = &ui(&out).find("status").unwrap().kind else { panic!() };
+        assert!(text.contains("不联网"), "{text}");
+        assert_eq!(retry_label(&out, 0), "在本机重做");
+        let out = row_button(&mut p, 1, "retry");
+        let out = data(&mut p, reads(&out)[0], &input);
+        assert!(https(&out).is_empty(), "nothing goes to Tinify while the panel says no network");
+        assert_eq!(rows(ui(&out))[0].subtitle, "已压缩，未保存");
+        // A file dropped for the cloud and still on its way when cloud mode is switched off is said to be.
+        cloud_on_key(&mut p, "k");
+        let mut p2 = TinyImg::default();
+        cloud_on(&mut p2, "k");
+        drop(&mut p2, vec![(1, "b.png", input.len() as u64)]);
+        let out = click(&mut p2, "cloud");
+        let Kind::Text { text, .. } = &ui(&out).find("status").unwrap().kind else { panic!() };
+        assert!(text.contains("仍在上传到 Tinify"), "{text}");
+    }
+
+    #[test]
+    fn a_new_key_does_not_show_the_old_key_s_count() {
+        let input = big_png();
+        let mut p = TinyImg::default();
+        cloud_on(&mut p, "key-one");
+        let out = drop(&mut p, vec![(1, "a.png", input.len() as u64), (2, "b.png", input.len() as u64)]);
+        let r = reads(&out);
+        let out = data(&mut p, r[0], &input);
+        let count = |n: &str| vec![Header { name: "Compression-Count".into(), value: n.into() }];
+        let out = answer(&mut p, https(&out)[0].0, 429, count("500"), &[]);
+        let Kind::Text { text, .. } = &ui(&out).find("count").unwrap().kind else { panic!() };
+        assert_eq!(text, "本月已用 500 次");
+        let out = click(&mut p, "change_key");
+        assert!(ui(&out).find("count").is_none(), "the old key's count goes with it");
+        cloud_on_key(&mut p, "key-two");
+        // The second file was dropped under the old key; its answer counts for the old key, not the new one.
+        let out = data(&mut p, r[1], &input);
+        assert_eq!(https(&out)[0].3[0], authorization("key-one"));
+        let out = answer(&mut p, https(&out)[0].0, 429, count("501"), &[]);
+        assert!(ui(&out).find("count").is_none());
     }
 
     #[test]

@@ -1,0 +1,15 @@
+[package]
+name = "ft-plugin-host"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Running a plug-in: the WebAssembly engine, the sandbox around it (the files it was handed, the domains it declared, memory and fuel limits), and the session that turns its messages into actions for the program and the program's answers into messages."
+
+[dependencies]
+ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
+# `auto-dispatch`: tail-call dispatch in optimised builds, a loop in debug builds, where LLVM does not make the
+# tail calls and the interpreter would recurse once per instruction.
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+
