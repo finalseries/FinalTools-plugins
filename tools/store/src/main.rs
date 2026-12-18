@@ -5,18 +5,21 @@
 //!     ft-store index --out <index.json> <zip>...
 //!
 //! `pack` writes `<id>-<version>.zip` into `--out` with every file at the zip's root (`plugin.json`, the `.wasm`
-//! under the manifest's `entry` name, the icon, the extras), stored or deflated, nothing else; `verify` checks a zip
-//! against the rules FinalTools installs by; `index` reads each zip's `plugin.json`, hashes the zip and writes
-//! `index.json` with the download address each package will have on this repository's Releases. Signing
-//! (`index.json.sig`) is the release script's with the release key, which this tool never touches.
+//! under the manifest's `entry` name, the icon, the extras), stored or deflated, nothing else; `verify` reads a zip
+//! with the very reader FinalTools installs with ([`zipread`], a port) and then checks what the installer checks;
+//! `index` reads each zip's `plugin.json`, hashes the zip and writes `index.json` with the download address each
+//! package will have on this repository's Releases, refusing an index whose written bytes are over the limit.
+//! Signing (`index.json.sig`) is the release script's with the release key, which this tool never touches.
 //!
 //! The formats are `docs/store.md`'s.
 
 #![forbid(unsafe_code)]
 
+mod zipread;
+
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -24,7 +27,7 @@ use ft_plugin_core::manifest::{self, Manifest, Plugin};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipArchive, ZipWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 /// The repository whose Releases hold the packages and the index.
 pub const RELEASES: &str = "https://github.com/finalseries/FinalTools-plugins/releases/download";
@@ -35,7 +38,10 @@ pub const MAX_TOTAL_BYTES: u64 = 96 << 20;
 pub const MAX_PACKAGE_BYTES: u64 = 64 << 20;
 pub const MAX_ICON_BYTES: u64 = 1 << 20;
 pub const MAX_PLUGINS: usize = 500;
+/// The index file as written, bytes, not a compact rendering of it.
 pub const MAX_INDEX_BYTES: usize = 1 << 20;
+/// The installer's limits on a package's archive (`ft-plugin-store`'s `package::LIMITS`).
+pub const LIMITS: zipread::Limits = zipread::Limits { entries: MAX_ENTRIES, entry: MAX_ENTRY_BYTES, total: MAX_TOTAL_BYTES, ratio: 100 };
 
 /// `index.json`.
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -138,8 +144,8 @@ fn run(args: &[String]) -> Result<(), String> {
             }
             let out = out.ok_or("--out is required")?;
             let index = index(&zips, now())?;
-            let text = serde_json::to_string_pretty(&index).map_err(|e| e.to_string())?;
-            std::fs::write(&out, format!("{text}\n")).map_err(|e| format!("{}: {e}", out.display()))?;
+            let text = render(&index)?;
+            std::fs::write(&out, text).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("{}: {} plug-in(s)", out.display(), index.plugins.len());
             Ok(())
         }
@@ -153,7 +159,7 @@ fn now() -> u64 {
 
 /// A zip entry's name: 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no folder.
 pub fn is_entry_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 128 && !s.starts_with('.') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    zipread::is_plain_name(s)
 }
 
 /// Pack a plug-in: `plugin.json` from `folder`, the module as the manifest's `entry`, the icon as the manifest's
@@ -212,90 +218,55 @@ pub fn package_tag(plugin: &Plugin) -> String {
     format!("{}-v{}", plugin.id, plugin.version)
 }
 
-/// The checks FinalTools makes before it installs a package, so a bad one is caught here first. Returns the
-/// checked manifest.
+/// The checks FinalTools makes before it installs a package, so a bad one is caught here first: the archive through
+/// the installer's own reader (zip64, repeated names in any case, methods, the ratio, sizes, CRC), then the
+/// manifest and the files it names. Returns the checked manifest.
 pub fn verify(path: &Path) -> Result<Plugin, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    if size == 0 || size > MAX_PACKAGE_BYTES {
-        return Err(format!("{}: {size} bytes; a package is 1 byte to 64 MiB", path.display()));
-    }
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("{}: {e}", path.display()))?;
-    if archive.is_empty() || archive.len() > MAX_ENTRIES {
-        return Err(format!("{}: {} entries; 1 to {MAX_ENTRIES} allowed", path.display(), archive.len()));
-    }
-    let mut names = BTreeSet::new();
-    let mut total = 0u64;
-    let mut manifest_text = None;
-    let mut heads: Vec<(String, Vec<u8>, u64)> = Vec::new();
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        // `name()` is an error for a name the zip stores in a form it cannot read as text; such a name is refused.
-        let Ok(name) = entry.name().map(|n| n.into_owned()) else {
-            return Err(format!("{}: entry {i} has no readable name", path.display()));
-        };
-        if entry.is_dir() || !is_entry_name(&name) {
-            return Err(format!("{}: entry {name:?} is not a plain file name at the root", path.display()));
-        }
-        if !names.insert(name.to_ascii_lowercase()) {
-            return Err(format!("{}: entry {name:?} appears twice (names are compared without case)", path.display()));
-        }
-        if entry.encrypted() {
-            return Err(format!("{}: entry {name:?} is encrypted", path.display()));
-        }
-        if !matches!(entry.compression(), CompressionMethod::Stored | CompressionMethod::Deflated) {
-            return Err(format!("{}: entry {name:?} uses {:?}; only stored and deflate are read", path.display(), entry.compression()));
-        }
-        if entry.size() > MAX_ENTRY_BYTES {
-            return Err(format!("{}: entry {name:?} is over 64 MiB", path.display()));
-        }
-        total += entry.size();
-        if entry.compressed_size() > 0 && entry.size() / entry.compressed_size().max(1) > 100 {
-            return Err(format!("{}: entry {name:?} expands more than 100 times", path.display()));
-        }
-        let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).map_err(|e| format!("{}: entry {name:?}: {e}", path.display()))?;
-        if bytes.len() as u64 != entry.size() {
-            return Err(format!("{}: entry {name:?} is not the size the directory says", path.display()));
-        }
-        if name == manifest::FILE {
-            manifest_text = Some(String::from_utf8(bytes.clone()).map_err(|_| format!("{}: plugin.json is not UTF-8", path.display()))?);
-        }
-        heads.push((name, bytes.iter().take(8).copied().collect(), bytes.len() as u64));
-    }
-    if total > MAX_TOTAL_BYTES {
-        return Err(format!("{}: expands to over 96 MiB", path.display()));
-    }
-    let text = manifest_text.ok_or_else(|| format!("{}: no plugin.json", path.display()))?;
-    let plugin = manifest::decode(&text).map_err(|e| format!("{}: plugin.json: {e}", path.display()))?;
-    let find = |n: &str| heads.iter().find(|(name, _, _)| name == n);
-    match find(&plugin.entry) {
-        Some((_, head, _)) if head.starts_with(b"\0asm") => {}
-        Some(_) => return Err(format!("{}: {} is not a WebAssembly module", path.display(), plugin.entry)),
-        None => return Err(format!("{}: the entry {} is not in the package", path.display(), plugin.entry)),
-    }
-    if let Some(icon) = &plugin.icon {
-        match find(icon) {
-            Some((_, head, len)) if head.starts_with(&[0x89, b'P', b'N', b'G']) && *len <= MAX_ICON_BYTES => {}
-            Some(_) => return Err(format!("{}: {icon} is not a PNG under 1 MiB", path.display())),
-            None => return Err(format!("{}: the icon {icon} is not in the package", path.display())),
-        }
-    }
-    let expected = package_file(&plugin);
-    if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
-        return Err(format!("{}: a package of {} {} is named {expected}", path.display(), plugin.id, plugin.version));
-    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (plugin, _) = verify_bytes(&bytes, path.file_name().and_then(|n| n.to_str())).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(plugin)
 }
 
-/// The manifest inside a package, as text.
-fn manifest_in(path: &Path) -> Result<Manifest, String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut archive = ZipArchive::new(file).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut entry = archive.by_name(manifest::FILE).map_err(|e| format!("{}: plugin.json: {e}", path.display()))?;
-    let mut text = String::new();
-    entry.read_to_string(&mut text).map_err(|e| format!("{}: plugin.json: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: plugin.json: {e}", path.display()))
+/// [`verify`] on bytes already read; `file_name` is checked against `<id>-<version>.zip` when given. Returns the
+/// checked manifest and the archive's entries.
+pub fn verify_bytes(bytes: &[u8], file_name: Option<&str>) -> Result<(Plugin, Vec<zipread::Entry>), String> {
+    if bytes.is_empty() || bytes.len() as u64 > MAX_PACKAGE_BYTES {
+        return Err(format!("{} bytes; a package is 1 byte to 64 MiB", bytes.len()));
+    }
+    let entries = zipread::read(bytes, &LIMITS).map_err(|r| r.to_string())?;
+    if entries.is_empty() {
+        return Err("no entries".into());
+    }
+    let find = |n: &str| entries.iter().find(|e| e.name == n);
+    let text = find(manifest::FILE).ok_or_else(|| format!("no {}", manifest::FILE))?;
+    let text = std::str::from_utf8(&text.data).map_err(|_| "plugin.json is not UTF-8".to_string())?;
+    let plugin = manifest::decode(text).map_err(|e| format!("plugin.json: {e}"))?;
+    match find(&plugin.entry) {
+        Some(e) if e.data.starts_with(b"\0asm") => {}
+        Some(_) => return Err(format!("{} is not a WebAssembly module", plugin.entry)),
+        None => return Err(format!("the entry {} is not in the package", plugin.entry)),
+    }
+    if let Some(icon) = &plugin.icon {
+        match find(icon) {
+            Some(e) if e.data.starts_with(&[0x89, b'P', b'N', b'G']) && e.data.len() as u64 <= MAX_ICON_BYTES => {}
+            Some(_) => return Err(format!("{icon} is not a PNG under 1 MiB")),
+            None => return Err(format!("the icon {icon} is not in the package")),
+        }
+    }
+    let expected = package_file(&plugin);
+    if let Some(name) = file_name {
+        if name != expected {
+            return Err(format!("a package of {} {} is named {expected}", plugin.id, plugin.version));
+        }
+    }
+    Ok((plugin, entries))
+}
+
+/// The manifest inside a package, as text, so the index copies its fields byte for byte.
+fn manifest_in(entries: &[zipread::Entry]) -> Result<Manifest, String> {
+    let text = entries.iter().find(|e| e.name == manifest::FILE).ok_or("no plugin.json")?;
+    let text = std::str::from_utf8(&text.data).map_err(|_| "plugin.json is not UTF-8".to_string())?;
+    serde_json::from_str(text).map_err(|e| format!("plugin.json: {e}"))
 }
 
 /// The index of `zips`, each verified, with the download address each will have once released under its tag.
@@ -306,13 +277,13 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
     let mut plugins = Vec::new();
     let mut ids = BTreeSet::new();
     for zip in zips {
-        let plugin = verify(zip)?;
+        let bytes = std::fs::read(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+        let (plugin, entries) = verify_bytes(&bytes, zip.file_name().and_then(|n| n.to_str())).map_err(|e| format!("{}: {e}", zip.display()))?;
         if !ids.insert(plugin.id.clone()) {
             return Err(format!("{}: a second package of {}", zip.display(), plugin.id));
         }
         // The index copies the manifest's own fields, not the checked form, so they match byte for byte.
-        let m = manifest_in(zip)?;
-        let bytes = std::fs::read(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+        let m = manifest_in(&entries).map_err(|e| format!("{}: {e}", zip.display()))?;
         let sha256 = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
         let tag = package_tag(&plugin);
         let file = package_file(&plugin);
@@ -331,16 +302,25 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
     }
     plugins.sort_by(|a, b| a.id.cmp(&b.id));
     let index = Index { v: INDEX_VERSION, generated, plugins };
-    let text = serde_json::to_string(&index).map_err(|e| e.to_string())?;
-    if text.len() > MAX_INDEX_BYTES {
-        return Err(format!("the index is {} bytes; FinalTools reads at most {MAX_INDEX_BYTES}", text.len()));
-    }
+    render(&index)?;
     Ok(index)
+}
+
+/// `index.json` as it is written: indented, a newline at the end. FinalTools reads at most [`MAX_INDEX_BYTES`] of
+/// the file, so the limit is measured on these bytes and not on a compact rendering.
+pub fn render(index: &Index) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
+    text.push('\n');
+    if text.len() > MAX_INDEX_BYTES {
+        return Err(format!("the index is {} bytes as written; FinalTools reads at most {MAX_INDEX_BYTES}", text.len()));
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zip::ZipArchive;
 
     /// A folder of this test's own under the system's temporary folder, removed when dropped.
     struct Scratch(PathBuf);
@@ -407,9 +387,10 @@ mod tests {
         assert_eq!(zip.file_name().unwrap(), "echo-0.2.0.zip");
         let plugin = verify(&zip).unwrap();
         assert_eq!(plugin.id, "echo");
-        let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
-        let names: Vec<String> = (0..archive.len()).map(|i| archive.by_index(i).unwrap().name().unwrap().into_owned()).collect();
+        let (_, entries) = verify_bytes(&std::fs::read(&zip).unwrap(), None).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["plugin.json", "echo.wasm", "icon.png", "LICENSE"]);
+        let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         assert_eq!(archive.by_name("icon.png").unwrap().compression(), CompressionMethod::Stored);
         assert_eq!(archive.by_name("echo.wasm").unwrap().compression(), CompressionMethod::Deflated);
         let index = index(std::slice::from_ref(&zip), 1_766_102_400).unwrap();
@@ -425,7 +406,8 @@ mod tests {
         assert_eq!(e.package.size, std::fs::metadata(&zip).unwrap().len());
         let expected = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(e.package.sha256, expected);
-        let text = serde_json::to_string_pretty(&index).unwrap();
+        let text = render(&index).unwrap();
+        assert!(text.ends_with("}\n"));
         let back: Index = serde_json::from_str(&text).unwrap();
         assert_eq!(back, index);
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -438,8 +420,77 @@ mod tests {
         let s = Scratch::new("verbatim");
         let folder = plugin_folder(&s);
         let zip = pack(&folder, &s.path("echo.wasm"), Some(&s.path("icon.png")), &[], &s.path("dist")).unwrap();
-        let m = manifest_in(&zip).unwrap();
+        let (_, entries) = verify_bytes(&std::fs::read(&zip).unwrap(), None).unwrap();
+        let m = manifest_in(&entries).unwrap();
         assert_eq!(manifest::encode(&m), manifest::encode(&serde_json::from_str::<Manifest>(MANIFEST).unwrap()));
+    }
+
+    /// Regression: the installer's reader is the one that decides. A zip64 entry (the writer's `large_file`), a
+    /// name repeated in another case, an entry that inflates 100.5 times, all pass the zip crate and are refused.
+    #[test]
+    fn verify_refuses_zip64_repeated_names_and_bombs_as_the_installer_does() {
+        let s = Scratch::new("installer-rules");
+        let good = MANIFEST.replace("  \"icon\": \"icon.png\"\n", "").replace("\"api.example.com\"] },\n", "\"api.example.com\"] }\n");
+        let wasm: &[u8] = b"\0asm\x01\0\0\0";
+        let zip64 = s.path("echo-0.2.0.zip");
+        let mut w = ZipWriter::new(File::create(&zip64).unwrap());
+        w.start_file("plugin.json", SimpleFileOptions::default().compression_method(CompressionMethod::Deflated)).unwrap();
+        w.write_all(good.as_bytes()).unwrap();
+        w.start_file("echo.wasm", SimpleFileOptions::default().compression_method(CompressionMethod::Stored).large_file(true)).unwrap();
+        w.write_all(wasm).unwrap();
+        w.finish().unwrap();
+        assert!(ZipArchive::new(File::open(&zip64).unwrap()).is_ok(), "the zip crate reads it");
+        let err = verify(&zip64).unwrap_err();
+        assert!(err.contains("zip64"), "{err}");
+        let by_hand = |entries: &[(&str, &[u8])]| zipread::write_with(entries, |n| if n.ends_with(".wasm") { zipread::STORED } else { zipread::DEFLATE }, 0, &[]);
+        let twice = by_hand(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), ("ECHO.WASM", wasm)]);
+        let err = verify_bytes(&twice, Some("echo-0.2.0.zip")).unwrap_err();
+        assert!(err.contains("repeats a name"), "{err}");
+        let same = by_hand(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), ("echo.wasm", wasm)]);
+        let err = verify_bytes(&same, Some("echo-0.2.0.zip")).unwrap_err();
+        assert!(err.contains("repeats a name"), "{err}");
+        let zeros = vec![0u8; 200_000];
+        let bomb = by_hand(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), ("zeros.bin", &zeros)]);
+        let err = verify_bytes(&bomb, Some("echo-0.2.0.zip")).unwrap_err();
+        assert!(err.contains("inflates too much"), "{err}");
+        assert!(zipread::inflates_too_much(1_005, 10, 100) && !zipread::inflates_too_much(1_000, 10, 100));
+        let fine = by_hand(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), ("LICENSE", b"MIT")]);
+        assert!(verify_bytes(&fine, Some("echo-0.2.0.zip")).is_ok());
+    }
+
+    /// Regression: the size limit was measured on a compact rendering while the file was written indented.
+    #[test]
+    fn the_index_limit_is_on_the_bytes_written() {
+        let entry = |i: usize, description: String| Entry {
+            id: format!("plugin-{i:03}"),
+            name: format!("Plugin {i}"),
+            version: "1.0.0".into(),
+            author: "FinalTools".into(),
+            description,
+            api: 1,
+            keywords: (0..8).map(|k| format!("keyword-number-{k}-of-plugin-{i:03}")).collect(),
+            permissions: manifest::Permissions { files: vec![manifest::FileAccess::Read, manifest::FileAccess::Write], net: vec!["a.example.com".into(), "b.example.com".into()] },
+            icon: Some(format!("{RELEASES}/plugin-{i:03}-v1.0.0/icon.png")),
+            package: Package { url: format!("{RELEASES}/plugin-{i:03}-v1.0.0/plugin-{i:03}-1.0.0.zip"), size: 1_234_567, sha256: "ab".repeat(32) },
+        };
+        let small = Index { v: 1, generated: 1, plugins: (0..3).map(|i| entry(i, "x".into())).collect() };
+        assert_eq!(render(&small).unwrap().len(), serde_json::to_string_pretty(&small).unwrap().len() + 1);
+        // Grow the descriptions until the written form is over the limit; the compact form is still under it.
+        let mut n = 100;
+        loop {
+            let index = Index { v: 1, generated: 1, plugins: (0..MAX_PLUGINS).map(|i| entry(i, "字".repeat(n))).collect() };
+            let pretty = serde_json::to_string_pretty(&index).unwrap().len() + 1;
+            let compact = serde_json::to_string(&index).unwrap().len();
+            if pretty > MAX_INDEX_BYTES {
+                assert!(compact <= MAX_INDEX_BYTES, "compact {compact} is under, written {pretty} is over");
+                let err = render(&index).unwrap_err();
+                assert!(err.contains(&pretty.to_string()), "{err}");
+                break;
+            }
+            assert!(render(&index).is_ok());
+            n += 20;
+            assert!(n <= 512, "the limit is reachable within a manifest's description");
+        }
     }
 
     #[test]
@@ -483,7 +534,7 @@ mod tests {
         let no_entry = write("echo-0.2.0-noentry.zip", &[("plugin.json", good.as_bytes(), CompressionMethod::Deflated)]);
         assert!(verify(&no_entry).unwrap_err().contains("echo.wasm"));
         let twice = write("echo-0.2.0-twice.zip", &[("plugin.json", good.as_bytes(), CompressionMethod::Deflated), ("echo.wasm", wasm, CompressionMethod::Stored), ("ECHO.WASM", wasm, CompressionMethod::Stored)]);
-        assert!(verify(&twice).unwrap_err().contains("twice"));
+        assert!(verify(&twice).unwrap_err().contains("repeats"));
         let not_wasm = write("echo-0.2.0-notwasm.zip", &[("plugin.json", good.as_bytes(), CompressionMethod::Deflated), ("echo.wasm", b"nope", CompressionMethod::Stored)]);
         assert!(verify(&not_wasm).unwrap_err().contains("WebAssembly"));
         assert!(is_entry_name("tinyimg.wasm") && is_entry_name("LICENSE-MIT") && is_entry_name("a.b_c-d"));

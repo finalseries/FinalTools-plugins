@@ -2,12 +2,18 @@
 //! network, no thread: the plug-in around it does the talking with FinalTools, and this crate is tested natively and
 //! built for `wasm32-unknown-unknown` unchanged.
 //!
-//! - [`sniff`] tells the format from the first bytes; the file's extension is never trusted.
-//! - [`decode`] turns any of the three into 8-bit RGBA pixels ([`Image`]).
+//! - [`sniff`] tells the format from the first bytes; the file's extension is never trusted. [`probe`] reads the
+//!   header only: format, width and height, without a pixel decoded.
+//! - [`decode`] turns any of the three into 8-bit RGBA pixels ([`Image`]) and keeps the metadata that changes how
+//!   the pixels are to be shown ([`Metadata`]: the ICC profile, a PNG's colour chunks, EXIF with its orientation).
 //! - [`compress`] does the whole job under [`Options`]: for a PNG, a lossless rewrite (fewer channels, a palette
-//!   where 256 colours suffice, the best filter, deflate at its highest level, every ancillary chunk dropped) or, in
-//!   lossy mode, a dithered 256-colour palette; for a JPEG, a re-encode at the chosen quality; for a WebP, a lossless
-//!   re-encode. The output is kept only when it is smaller than the input ([`Outcome::AlreadySmall`] otherwise).
+//!   where 256 colours suffice, the best filter, deflate at its highest level) or, in lossy mode, a dithered
+//!   256-colour palette; for a JPEG, a re-encode at the chosen quality; for a WebP, a lossless re-encode. The
+//!   metadata goes into the output as it was; the output is kept only when it is smaller than the input
+//!   ([`Outcome::AlreadySmall`] otherwise).
+//!
+//! Lossless means every pixel's four channels come back as they went in, the red, green and blue under a fully
+//! transparent pixel included. Only lossy mode is allowed to touch them.
 //!
 //! Every encoder here is pure Rust from crates.io under a licence in the repository's `deny.toml`.
 
@@ -21,19 +27,24 @@ mod webp;
 
 use std::fmt;
 
-pub use decode::{decode, sniff, Decoded};
+pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
 pub use quant::{quantize, Quantized};
 #[doc(hidden)]
 pub use png_codec::candidates as png_candidates;
 
-/// A quantized picture as a palette PNG, for callers that quantize themselves.
-pub fn encode_palette(q: &Quantized) -> Vec<u8> {
-    png_codec::encode_indexed(q)
+/// A quantized picture as a palette PNG, for callers that quantize themselves. `meta` goes in as it is.
+pub fn encode_palette(q: &Quantized, meta: &Metadata) -> Vec<u8> {
+    png_codec::encode_indexed(q, meta)
 }
 
-/// Pixels an image may have at most (about 8,000 by 5,000); above it [`Error::TooLarge`], before any pixel is
-/// allocated. Four bytes a pixel, this is 160 MiB of RGBA, which fits the sandbox's memory with room to work.
-pub const MAX_PIXELS: u64 = 40_000_000;
+/// Pixels an image may have at most (about 5,500 by 3,600); above it [`Error::TooLarge`], before any pixel is
+/// allocated. Four bytes a pixel is 80 MiB of RGBA; the encoders hold about three times that at their peak, and the
+/// input file is in memory too, which together stays under the sandbox's limit with room to work.
+pub const MAX_PIXELS: u64 = 20_000_000;
+
+/// The width and the height may each be at most this, whatever the pixel count: the quantizer's and the filters'
+/// row buffers are sized by the width.
+pub const MAX_SIDE: u32 = 16_384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
@@ -101,13 +112,12 @@ impl Image {
         self.rgba.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2])
     }
 
-    /// The distinct colours, in first-seen order, or `None` once there are more than `limit`.
+    /// The distinct colours, exactly as stored (two transparent pixels with different hidden colours are two
+    /// colours), in first-seen order, or `None` once there are more than `limit`.
     pub fn colours(&self, limit: usize) -> Option<Vec<[u8; 4]>> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         for p in self.pixels() {
-            // A fully transparent pixel is one colour whatever its hidden red, green and blue.
-            let p = if p[3] == 0 { [0, 0, 0, 0] } else { p };
             if seen.insert(p) {
                 out.push(p);
                 if out.len() > limit {
@@ -116,6 +126,19 @@ impl Image {
             }
         }
         Some(out)
+    }
+
+    /// Red, green and blue under every fully transparent pixel set to zero: invisible, and one colour instead of
+    /// many compresses better. Returns whether any pixel changed. A lossy step; never done in lossless mode.
+    pub fn clear_transparent(&mut self) -> bool {
+        let mut changed = false;
+        for p in self.rgba.as_chunks_mut::<4>().0 {
+            if p[3] == 0 && (p[0] | p[1] | p[2]) != 0 {
+                *p = [0, 0, 0, 0];
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -171,7 +194,7 @@ pub enum Error {
     Unrecognised,
     /// A kind of the format this crate does not handle.
     Unsupported(Unsupported),
-    /// More than [`MAX_PIXELS`].
+    /// More than [`MAX_PIXELS`], or a side over [`MAX_SIDE`].
     TooLarge { width: u32, height: u32 },
     /// The file is damaged or truncated.
     Decode(String),
@@ -184,6 +207,9 @@ pub enum Unsupported {
     Animated,
     /// A 16-bit PNG in lossless mode: the pixels are reduced to 8 bits on the way in.
     SixteenBitLossless,
+    /// An ICC profile for a colour space the output's pixels are not in (CMYK, Lab, or `GRAY` on colour pixels):
+    /// written back it would show the picture in other colours, and dropped too, so the file is refused instead.
+    ColourMetadata,
 }
 
 impl fmt::Display for Unsupported {
@@ -191,6 +217,7 @@ impl fmt::Display for Unsupported {
         f.write_str(match self {
             Unsupported::Animated => "an animated picture",
             Unsupported::SixteenBitLossless => "a 16-bit PNG in lossless mode",
+            Unsupported::ColourMetadata => "an ICC profile for other pixels than RGB or grey",
         })
     }
 }
@@ -200,7 +227,7 @@ impl fmt::Display for Error {
         match self {
             Error::Unrecognised => write!(f, "not a PNG, JPEG or WebP"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Error::TooLarge { width, height } => write!(f, "{width}x{height} is more than {MAX_PIXELS} pixels"),
+            Error::TooLarge { width, height } => write!(f, "{width}x{height} is more than {MAX_PIXELS} pixels or over {MAX_SIDE} on a side"),
             Error::Decode(why) => write!(f, "cannot decode: {why}"),
             Error::Encode(why) => write!(f, "cannot encode: {why}"),
         }
@@ -209,30 +236,38 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The whole job: sniff, decode, encode under `options`, keep the smaller of input and output.
+/// The whole job: sniff, decode, encode under `options` with the metadata carried over, keep the smaller of input
+/// and output.
 pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
-    let decoded = decode(input)?;
-    let format = decoded.format;
+    let Decoded { format, mut image, exact, meta } = decode(input)?;
     let (bytes, lossless) = match format {
         Format::Png => {
-            if options.mode == Mode::Lossless && !decoded.exact {
+            if options.mode == Mode::Lossless && !exact {
                 return Err(Error::Unsupported(Unsupported::SixteenBitLossless));
             }
-            let lossy = options.mode == Mode::Lossy && decoded.image.colours(256).is_none();
+            // A profile for pixels other than the ones written would show them in other colours.
+            let channels = meta.channels()?;
+            if channels == decode::Channels::Grey && !image.is_grey() {
+                return Err(Error::Unsupported(Unsupported::ColourMetadata));
+            }
+            // Clearing the colour under transparent pixels is a change to the pixels, so only lossy mode does it.
+            let cleared = options.mode == Mode::Lossy && image.clear_transparent();
+            // A palette is RGB, which a GRAY profile is not for: under one, the grey layouts are all there is.
+            let lossy = options.mode == Mode::Lossy && channels != decode::Channels::Grey && image.colours(256).is_none();
             if lossy {
-                let q = quantize(&decoded.image, quant::DEFAULT_DITHER);
-                (png_codec::encode_indexed(&q), false)
+                let q = quantize(&image, quant::DEFAULT_DITHER);
+                (png_codec::encode_indexed(&q, &meta), false)
             } else {
-                (png_codec::encode_lossless(&decoded.image), decoded.exact)
+                (png_codec::encode_lossless(&image, &meta), exact && !cleared)
             }
         }
         Format::Jpeg => {
             if options.mode == Mode::Lossless {
                 return Ok(Outcome::AlreadySmall { format });
             }
-            (jpeg::encode(&decoded.image, options.quality)?, false)
+            (jpeg::encode(&image, options.quality, &meta)?, false)
         }
-        Format::WebP => (webp::encode(&decoded.image)?, decoded.exact),
+        Format::WebP => (webp::encode(&image, &meta)?, exact),
     };
     if bytes.len() < input.len() {
         Ok(Outcome::Shrunk { format, bytes, lossless })
@@ -298,6 +333,27 @@ pub(crate) mod testing {
         Image::new(width, height, rgba).unwrap()
     }
 
+    /// A gradient whose top rows are fully transparent but keep a colour underneath: the test of "lossless means
+    /// the hidden colour too".
+    pub fn with_hidden_colour(width: u32, height: u32) -> Image {
+        let mut img = gradient(width, height, false);
+        for (i, p) in img.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate().take(width as usize * 3) {
+            *p = [(i % 251) as u8, 77, (i % 13) as u8, 0];
+        }
+        img
+    }
+
+    /// A PNG of `img` at the fastest level, so there is something to shrink.
+    pub fn png_of(img: &Image) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, img.width, img.height);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_compression(png::Compression::Fast);
+        e.write_header().unwrap().write_image_data(&img.rgba).unwrap();
+        out
+    }
+
     /// Peak signal-to-noise ratio over all four channels, in decibels; 99 for identical pictures.
     pub fn psnr(a: &Image, b: &Image) -> f64 {
         assert_eq!((a.width, a.height), (b.width, b.height));
@@ -315,16 +371,6 @@ mod tests {
     use super::testing::*;
     use super::*;
 
-    fn png_of(img: &Image) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut e = png::Encoder::new(&mut out, img.width, img.height);
-        e.set_color(png::ColorType::Rgba);
-        e.set_depth(png::BitDepth::Eight);
-        e.set_compression(png::Compression::Fast);
-        e.write_header().unwrap().write_image_data(&img.rgba).unwrap();
-        out
-    }
-
     #[test]
     fn a_lossless_png_rewrite_keeps_every_pixel_and_is_smaller() {
         for img in [gradient(120, 80, true), gradient(120, 80, false), flat(100, 60, &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 128]]), grey(90, 70)] {
@@ -337,6 +383,53 @@ mod tests {
             let back = decode(&bytes).unwrap();
             assert_eq!(back.image, img);
         }
+    }
+
+    /// Regression: a PNG's colour chunks and EXIF were dropped by `compress` in both modes; a CMYK profile is
+    /// refused instead of going out on RGB pixels.
+    #[test]
+    fn compress_keeps_a_png_s_colour_chunks_and_refuses_a_profile_for_other_pixels() {
+        use decode::fixtures::*;
+        for (img, space) in [(gradient(120, 80, true), None), (gradient(120, 80, false), Some(b"RGB ")), (grey(90, 70), Some(b"GRAY"))] {
+            let input = png_with_colour_chunks(&img, space);
+            let before = decode(&input).unwrap().meta;
+            for mode in [Mode::Lossless, Mode::Lossy] {
+                let out = compress(&input, &Options { mode, ..Options::default() }).unwrap();
+                let Outcome::Shrunk { bytes, .. } = out else { panic!("{space:?} {mode:?}: {out:?}") };
+                let after = decode(&bytes).unwrap();
+                assert_eq!(after.meta, before, "{space:?} {mode:?}");
+                if mode == Mode::Lossless {
+                    assert_eq!(after.image, img);
+                }
+            }
+        }
+        let cmyk = png_with_colour_chunks(&gradient(40, 30, false), Some(b"CMYK"));
+        for mode in [Mode::Lossless, Mode::Lossy] {
+            assert_eq!(compress(&cmyk, &Options { mode, ..Options::default() }), Err(Error::Unsupported(Unsupported::ColourMetadata)));
+        }
+    }
+
+    /// Regression: the colour under fully transparent pixels used to be zeroed on the lossless path too.
+    #[test]
+    fn lossless_keeps_the_colour_under_transparent_pixels() {
+        for img in [with_hidden_colour(64, 48), {
+            // Few colours, so the palette path: two transparent entries with different hidden colours.
+            flat(40, 30, &[[9, 9, 9, 0], [200, 1, 1, 0], [1, 2, 3, 255], [4, 5, 6, 255]])
+        }] {
+            let input = png_of(&img);
+            let out = compress(&input, &Options { mode: Mode::Lossless, ..Options::default() }).unwrap();
+            let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
+            assert!(lossless);
+            assert_eq!(decode(&bytes).unwrap().image.rgba, img.rgba, "every byte, hidden ones included");
+        }
+        // Lossy mode may clear them, and says so by not calling the result lossless.
+        let img = flat(40, 30, &[[9, 9, 9, 0], [200, 1, 1, 0], [1, 2, 3, 255], [4, 5, 6, 255]]);
+        let out = compress(&png_of(&img), &Options::default()).unwrap();
+        let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
+        assert!(!lossless);
+        let back = decode(&bytes).unwrap().image;
+        assert!(back.pixels().all(|p| p[3] != 0 || p == [0, 0, 0, 0]));
+        assert!(back.pixels().zip(img.pixels()).all(|(a, b)| a[3] == b[3] && (a[3] == 0 || a == b)), "visible pixels untouched");
     }
 
     #[test]
@@ -411,12 +504,19 @@ mod tests {
     fn errors_name_what_went_wrong() {
         assert_eq!(compress(b"hello", &Options::default()), Err(Error::Unrecognised));
         assert!(matches!(compress(&png_of(&grey(8, 8))[..40], &Options::default()), Err(Error::Decode(_))));
-        let mut big = Vec::new();
-        let mut e = png::Encoder::new(&mut big, 9_000, 5_000);
-        e.set_color(png::ColorType::Grayscale);
-        e.set_depth(png::BitDepth::One);
-        e.write_header().unwrap().write_image_data(&vec![0u8; 1125 * 5_000]).unwrap();
-        assert_eq!(compress(&big, &Options::default()), Err(Error::TooLarge { width: 9_000, height: 5_000 }));
+        let one_bit = |w: u32, h: u32| {
+            let mut big = Vec::new();
+            let mut e = png::Encoder::new(&mut big, w, h);
+            e.set_color(png::ColorType::Grayscale);
+            e.set_depth(png::BitDepth::One);
+            e.write_header().unwrap().write_image_data(&vec![0u8; (w as usize).div_ceil(8) * h as usize]).unwrap();
+            big
+        };
+        assert_eq!(compress(&one_bit(6_000, 4_000), &Options::default()), Err(Error::TooLarge { width: 6_000, height: 4_000 }), "too many pixels");
+        assert_eq!(compress(&one_bit(20_000, 1), &Options::default()), Err(Error::TooLarge { width: 20_000, height: 1 }), "too wide for the row buffers");
+        assert_eq!(compress(&one_bit(1, 20_000), &Options::default()), Err(Error::TooLarge { width: 1, height: 20_000 }), "too tall");
+        assert!(compress(&one_bit(MAX_SIDE, 1), &Options::default()).is_ok(), "exactly the side limit");
+        assert!(probe(&one_bit(1, 20_000)).is_err(), "the probe refuses the same");
     }
 
     #[test]
@@ -445,6 +545,7 @@ mod tests {
         for name in ["photo.jpg", "screenshot.png", "icon.png", "gradient.png", "photo.webp"] {
             let input = std::fs::read(dir.join(name)).unwrap();
             let original = decode(&input).unwrap();
+            assert_eq!(probe(&input).unwrap(), Probe { format: original.format, width: original.image.width, height: original.image.height }, "{name}");
             for mode in [Mode::Lossless, Mode::Lossy] {
                 let out = compress(&input, &Options { mode, ..Options::default() }).unwrap();
                 if let Outcome::Shrunk { bytes, lossless, format } = out {

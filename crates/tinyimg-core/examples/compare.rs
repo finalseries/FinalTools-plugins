@@ -53,7 +53,7 @@ fn main() {
                         let t = Instant::now();
                         let q = tinyimg_core::quantize(original, dither);
                         let expanded = Image::new(q.width, q.height, q.indices.iter().flat_map(|&i| q.palette[i as usize]).collect()).unwrap();
-                        let bytes = tinyimg_core::encode_palette(&q);
+                        let bytes = tinyimg_core::encode_palette(&q, &decoded.meta);
                         let ms = t.elapsed().as_secs_f64() * 1000.0;
                         if let Ok(out) = std::env::var("TINYIMG_OUT") {
                             std::fs::write(Path::new(&out).join(format!("{name}-dither{dither}.png")), &bytes).unwrap();

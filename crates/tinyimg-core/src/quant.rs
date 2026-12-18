@@ -23,19 +23,21 @@ pub struct Quantized {
     pub indices: Vec<u8>,
 }
 
-/// `image` reduced to at most 256 colours, dithered with `dither` of its error (0 to 1).
+/// `image` reduced to at most 256 colours, dithered with `dither` of its error (0 to 1). The colour under a fully
+/// transparent pixel is treated as black: invisible, and one value for all of them spends no palette entry and lets
+/// the index rows repeat. (Lossy by nature; the caller decides whether to clear them in the picture itself, which
+/// saves the copy made here otherwise.)
 pub fn quantize(image: &Image, dither: f32) -> Quantized {
     let n = (image.width as usize) * (image.height as usize);
-    // The colour under a fully transparent pixel is invisible; one value for all of them spends no palette entry
-    // on it and lets the index rows repeat.
-    let mut pixels = image.rgba.clone();
-    let mut any_transparent = false;
-    for p in pixels.as_chunks_mut::<4>().0 {
-        if p[3] == 0 {
-            *p = [0, 0, 0, 0];
-            any_transparent = true;
-        }
-    }
+    let any_transparent = image.pixels().any(|p| p[3] == 0);
+    let hidden_colour = image.pixels().any(|p| p[3] == 0 && (p[0] | p[1] | p[2]) != 0);
+    let pixels: std::borrow::Cow<[u8]> = if hidden_colour {
+        let mut copy = image.clone();
+        copy.clear_transparent();
+        std::borrow::Cow::Owned(copy.rgba)
+    } else {
+        std::borrow::Cow::Borrowed(&image.rgba)
+    };
     // NeuQuant's sampling factor: 1 looks at every pixel, 10 at a tenth. Small pictures can afford everything;
     // a camera's picture takes 10 in a fraction of a second with no visible difference.
     let sample = if n <= 256 * 1024 { 1 } else if n <= 1024 * 1024 { 3 } else { 10 };
@@ -51,6 +53,7 @@ pub fn quantize(image: &Image, dither: f32) -> Quantized {
     palette.sort_by_key(|c| c[3] != 0);
     palette.dedup();
     let indices = remap(&pixels, image.width as usize, image.height as usize, &palette, dither.clamp(0.0, 1.0));
+    drop(pixels);
     Quantized { width: image.width, height: image.height, palette, indices }
 }
 
@@ -129,7 +132,8 @@ fn remap(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]], strength
         }
         return indices;
     }
-    // Errors are kept in sixteenths, two rows at a time.
+    // Errors are kept in sixteenths, two rows at a time: 2 x (width + 2) x 16 bytes, which `MAX_SIDE` holds to
+    // about half a megabyte however the pixels are shaped (a 20,000,000 x 1 picture is refused at the decoder).
     let scale = (strength * 16.0).round() as i32;
     let mut this_row = vec![[0i32; 4]; width + 2];
     let mut next_row = vec![[0i32; 4]; width + 2];

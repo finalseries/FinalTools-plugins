@@ -6,26 +6,60 @@
 //!
 //! The plug-in never sees a path: files are the host's [`FileId`]s, and a write names a file the host places next
 //! to the original. The host never overwrites, so neither can this plug-in; a `.min.` name is the only output.
+//!
+//! What a file gets is decided when it is dropped ([`Job`]): the mode, the quality, and whether it goes to Tinify
+//! with which key. Changing a setting afterwards changes only what is dropped next, so a picture dropped for local
+//! compression is never uploaded because the switch was flipped before its bytes arrived.
+//!
+//! The host allows 64 frames in one call and 1,000 rows in one list, and the sandbox has a memory limit, so files are
+//! queued ([`State::Waiting`]) and requests go out a batch at a time ([`REQUESTS_PER_CALL`]) within a budget of
+//! bytes held or in flight ([`HELD_BUDGET`]); the list stops at [`MAX_FILES`] and a file over [`MAX_FILE_BYTES`] is
+//! refused before it is read.
 
 #![forbid(unsafe_code)]
 
 use ft_plugin_guest::core::protocol::{FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
-use tinyimg_core::{size_text, Error, Format, Mode, Options, Outcome, Unsupported};
+use tinyimg_core::{size_text, Error, Format, Mode, Options, Outcome, Probe, Unsupported};
 
 /// The host of the Tinify API, as the manifest lists it.
 pub const TINIFY_HOST: &str = "api.tinify.com";
 pub const TINIFY_SHRINK: &str = "https://api.tinify.com/shrink";
 pub const TINIFY_TERMS: &str = "https://tinypng.com/terms";
 
-#[derive(Default)]
+/// Rows the list holds at most; the host draws up to 1,000.
+pub const MAX_FILES: usize = 500;
+/// One file at most, refused at the drop; the host's own payload limit is higher, the sandbox's memory is not.
+pub const MAX_FILE_BYTES: u64 = 64 << 20;
+/// Bytes held (compressed results waiting to be saved) or in flight (a file being read, a result being downloaded)
+/// at the same time. With one file's compression at work on top of it, this stays under the sandbox's 512 MiB.
+pub const HELD_BUDGET: u64 = 96 << 20;
+/// Read and write requests sent in one call; the host stops a plug-in at 64 frames a call, and the interface tree
+/// and a notice take two.
+pub const REQUESTS_PER_CALL: usize = 60;
+
 pub struct TinyImg {
     files: Vec<Entry>,
     next_request: u32,
     settings: Settings,
     /// The Tinify `Compression-Count` header of the last answer: compressions this month on the key.
     cloud_count: Option<u32>,
+    /// Frames sent during the current call.
+    frames: usize,
+    /// [`HELD_BUDGET`], smaller in tests.
+    budget: u64,
+    /// The key field is open. It closes once a usable key is in and the person goes on (presses Enter, drops a
+    /// file, clicks elsewhere); then the panel shows the key masked, and 更换密钥 forgets it and opens the field.
+    key_editing: bool,
+    /// What the key field holds while it is open.
+    key_draft: String,
+}
+
+impl Default for TinyImg {
+    fn default() -> Self {
+        TinyImg { files: Vec::new(), next_request: 0, settings: Settings::default(), cloud_count: None, frames: 0, budget: HELD_BUDGET, key_editing: true, key_draft: String::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,14 +78,28 @@ impl Default for Settings {
 }
 
 impl Settings {
-    fn options(&self) -> Options {
-        Options { mode: self.mode, quality: self.quality }
-    }
-
     /// Cloud mode is on and a usable key is in.
     pub fn uses_cloud(&self) -> bool {
         self.cloud && key_ok(&self.api_key)
     }
+
+    /// What a file dropped now gets.
+    fn job(&self) -> Job {
+        if self.uses_cloud() {
+            Job { cloud: true, key: self.api_key.clone(), options: Options::default() }
+        } else {
+            Job { cloud: false, key: String::new(), options: Options { mode: self.mode, quality: self.quality } }
+        }
+    }
+}
+
+/// What one file gets, fixed when it is dropped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub cloud: bool,
+    /// The key the upload and the download both use; empty when local.
+    pub key: String,
+    pub options: Options,
 }
 
 /// A key goes into an HTTP header, so it is printable ASCII without spaces, or it is nothing.
@@ -63,25 +111,39 @@ struct Entry {
     file: FileId,
     name: String,
     size: u64,
+    job: Job,
     state: State,
     /// The request in flight for this entry, if any.
     pending: Option<RequestId>,
+    /// The original's format and size, from its header, once its bytes have been seen.
+    probe: Option<Probe>,
+    /// Tinify's result address, kept so a failed download is tried again without a second upload.
+    location: Option<String>,
+    /// A write is wanted as soon as a request slot is free.
+    save_wanted: bool,
+    /// Why the last save did not happen, shown until the next one.
+    note: Option<String>,
 }
 
 enum State {
+    /// Queued: not yet read, for want of a request slot or of budget.
+    Waiting,
     Reading,
     Uploading,
     Downloading,
     /// Compressed, waiting to be saved.
     Done { bytes: Vec<u8>, lossless: bool, cloud: bool },
     AlreadySmall,
-    Saving { size: usize },
+    /// The bytes stay here so a declined or failed write keeps the result.
+    Saving { bytes: Vec<u8>, lossless: bool, cloud: bool },
     Saved { name: String, size: usize },
-    Failed(String),
+    /// `retry` when trying again can help (a cloud failure); a bad file is not retried.
+    Failed { why: String, retry: bool },
 }
 
 impl Plugin for TinyImg {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
+        self.frames = 0;
         match message {
             ToPlugin::Open { .. } => {}
             ToPlugin::Input { text } => {
@@ -101,6 +163,7 @@ impl Plugin for TinyImg {
                 return;
             }
         }
+        self.pump(host);
         host.ui(self.tree());
     }
 }
@@ -120,27 +183,111 @@ impl TinyImg {
         self.files.iter_mut().find(|e| e.pending == Some(request))
     }
 
+    /// Bytes held or in flight.
+    fn held(&self) -> u64 {
+        self.files
+            .iter()
+            .map(|e| match &e.state {
+                State::Reading | State::Downloading => e.size,
+                State::Done { bytes, .. } | State::Saving { bytes, .. } => bytes.len() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
+    fn send(&mut self, host: &mut Host, message: &FromPlugin, payload: &[u8]) {
+        host.send(message, payload);
+        self.frames += 1;
+    }
+
+    /// Queued reads and wanted writes, as many as the frame budget and the byte budget allow; the rest wait for
+    /// the next message, and every answer is one.
+    fn pump(&mut self, host: &mut Host) {
+        for i in 0..self.files.len() {
+            if self.frames >= REQUESTS_PER_CALL {
+                return;
+            }
+            if !matches!(self.files[i].state, State::Waiting) || self.held() + self.files[i].size > self.budget {
+                continue;
+            }
+            let request = self.request();
+            let file = self.files[i].file;
+            self.files[i].state = State::Reading;
+            self.files[i].pending = Some(request);
+            self.send(host, &FromPlugin::Read { request, file }, &[]);
+        }
+        for i in 0..self.files.len() {
+            if self.frames >= REQUESTS_PER_CALL {
+                return;
+            }
+            let entry = &self.files[i];
+            if !entry.save_wanted || entry.pending.is_some() || !matches!(entry.state, State::Done { .. }) {
+                continue;
+            }
+            let request = self.request();
+            let entry = &mut self.files[i];
+            let State::Done { bytes, lossless, cloud } = std::mem::replace(&mut entry.state, State::AlreadySmall) else { continue };
+            let name = output_name(&entry.name, tinyimg_core::sniff(&bytes).unwrap_or(Format::Png));
+            let beside = Some(entry.file);
+            entry.save_wanted = false;
+            entry.note = None;
+            entry.pending = Some(request);
+            host.send(&FromPlugin::Write { request, name, beside }, &bytes);
+            self.frames += 1;
+            self.files[i].state = State::Saving { bytes, lossless, cloud };
+        }
+    }
+
     fn on_event(&mut self, event: Event, host: &mut Host) {
+        // Going on to anything else closes the key field over a usable key, so the key is no longer on the panel.
+        let stays_in_key_field = matches!(&event, Event::Changed { id, .. } if id == "key") || matches!(&event, Event::Clicked { id } if id == "change_key");
+        if !stays_in_key_field && key_ok(&self.settings.api_key) {
+            self.key_editing = false;
+            self.key_draft.clear();
+        }
+        let submitted = matches!(event, Event::Submitted { .. });
         match event {
             Event::Dropped { files, .. } => {
+                let mut skipped = 0usize;
                 for f in files {
                     if self.files.iter().any(|e| e.file == f.file) {
                         continue;
                     }
-                    let request = self.request();
-                    host.send(&FromPlugin::Read { request, file: f.file }, &[]);
-                    self.files.push(Entry { file: f.file, name: f.name, size: f.size, state: State::Reading, pending: Some(request) });
+                    if self.files.len() >= MAX_FILES {
+                        skipped += 1;
+                        continue;
+                    }
+                    let state = if f.size > MAX_FILE_BYTES {
+                        State::Failed { why: format!("文件太大（{}，上限 {}）", size_text(f.size), size_text(MAX_FILE_BYTES)), retry: false }
+                    } else if f.size == 0 {
+                        State::Failed { why: "空文件".into(), retry: false }
+                    } else {
+                        State::Waiting
+                    };
+                    self.files.push(Entry { file: f.file, name: f.name, size: f.size, job: self.settings.job(), state, pending: None, probe: None, location: None, save_wanted: false, note: None });
+                }
+                if skipped > 0 {
+                    host.notify(&format!("一次最多 {MAX_FILES} 个文件，有 {skipped} 个没有加入；保存或移除一些后再拖入"), Level::Warning);
+                    self.frames += 1;
                 }
             }
             Event::Clicked { id } => match id.as_str() {
-                "mode" => self.settings.mode = if self.settings.mode == Mode::Lossy { Mode::Lossless } else { Mode::Lossy },
+                // Tinify decides the mode itself, so the switch is off while files would go to Tinify.
+                "mode" if !self.settings.uses_cloud() => self.settings.mode = if self.settings.mode == Mode::Lossy { Mode::Lossless } else { Mode::Lossy },
                 "cloud" => self.settings.cloud = !self.settings.cloud,
+                "change_key" => {
+                    self.settings.api_key.clear();
+                    self.key_draft.clear();
+                    self.key_editing = true;
+                }
                 "save_all" => {
-                    for i in 0..self.files.len() {
-                        self.save(i, host);
+                    for e in &mut self.files {
+                        if matches!(e.state, State::Done { .. }) {
+                            e.save_wanted = true;
+                        }
                     }
                 }
-                "clear" => self.files.clear(),
+                "clear" => self.files.retain(|e| e.pending.is_some()),
                 _ => {}
             },
             Event::Changed { id, value } | Event::Submitted { id, value } => match id.as_str() {
@@ -155,16 +302,25 @@ impl TinyImg {
                     let key = value.trim().to_string();
                     if !key.is_empty() && !key_ok(&key) {
                         host.notify("Tinify 密钥只能是英文字母、数字和符号", Level::Warning);
+                        self.frames += 1;
                     }
-                    self.settings.api_key = key;
+                    self.settings.api_key = if key_ok(&key) { key } else { String::new() };
+                    if submitted && key_ok(&self.settings.api_key) {
+                        self.key_editing = false;
+                        self.key_draft.clear();
+                    } else {
+                        self.key_editing = true;
+                        self.key_draft = value;
+                    }
                 }
                 _ => {}
             },
             Event::RowButton { row, button, .. } => {
                 let Some(i) = self.files.iter().position(|e| e.file.0.to_string() == row) else { return };
                 match button.as_str() {
-                    "save" => self.save(i, host),
-                    "remove" => {
+                    "save" if matches!(self.files[i].state, State::Done { .. }) => self.files[i].save_wanted = true,
+                    "retry" => self.retry(i, host),
+                    "remove" if self.files[i].pending.is_none() => {
                         self.files.remove(i);
                     }
                     _ => {}
@@ -174,98 +330,125 @@ impl TinyImg {
         }
     }
 
+    /// A failed cloud file again: the download alone when Tinify's result address is still known (no second
+    /// compression is counted), the whole way from the read otherwise.
+    fn retry(&mut self, i: usize, host: &mut Host) {
+        if !matches!(self.files[i].state, State::Failed { retry: true, .. }) || self.files[i].pending.is_some() {
+            return;
+        }
+        if let Some(location) = self.files[i].location.clone() {
+            if self.frames >= REQUESTS_PER_CALL {
+                return;
+            }
+            let request = self.request();
+            let key = self.files[i].job.key.clone();
+            self.files[i].state = State::Downloading;
+            self.files[i].pending = Some(request);
+            self.send(host, &FromPlugin::Http { request, method: Method::Get, url: location, headers: vec![authorization(&key)] }, &[]);
+        } else {
+            self.files[i].state = State::Waiting;
+        }
+    }
+
     fn on_file(&mut self, request: RequestId, outcome: FileOutcome, payload: &[u8], host: &mut Host) {
-        let cloud = self.settings.uses_cloud();
-        let options = self.settings.options();
-        let key = self.settings.api_key.clone();
         let next = self.request();
         let Some(entry) = self.entry_by_request(request) else { return };
         entry.pending = None;
         match outcome {
             FileOutcome::Data { size } if size == payload.len() as u64 => {}
             FileOutcome::Data { .. } => {
-                entry.state = State::Failed("读到的字节数不对".into());
+                entry.state = State::Failed { why: "读到的字节数不对".into(), retry: false };
                 return;
             }
             FileOutcome::Refused => {
-                entry.state = State::Failed("插件没有读取文件的权限".into());
+                entry.state = State::Failed { why: "插件没有读取文件的权限".into(), retry: false };
                 return;
             }
             FileOutcome::Missing => {
-                entry.state = State::Failed("文件不见了".into());
+                entry.state = State::Failed { why: "文件不见了".into(), retry: false };
                 return;
             }
             FileOutcome::TooLarge { size } => {
-                entry.state = State::Failed(format!("文件太大（{}）", size_text(size)));
+                entry.state = State::Failed { why: format!("文件太大（{}）", size_text(size)), retry: false };
                 return;
             }
             FileOutcome::Failed => {
-                entry.state = State::Failed("读不了这个文件".into());
+                entry.state = State::Failed { why: "读不了这个文件".into(), retry: false };
                 return;
             }
         }
-        if tinyimg_core::sniff(payload).is_none() {
-            entry.state = State::Failed("不是 PNG、JPG 或 WebP".into());
-            return;
-        }
-        if cloud {
+        // The header first: the format and the size limits are checked before an upload spends a compression.
+        let probe = match tinyimg_core::probe(payload) {
+            Ok(p) => p,
+            Err(e) => {
+                entry.state = State::Failed { why: explain(&e), retry: false };
+                return;
+            }
+        };
+        entry.probe = Some(probe);
+        if entry.job.cloud {
+            let key = entry.job.key.clone();
             entry.pending = Some(next);
             entry.state = State::Uploading;
+            entry.location = None;
             host.send(&FromPlugin::Http { request: next, method: Method::Post, url: TINIFY_SHRINK.into(), headers: vec![authorization(&key)] }, payload);
+            self.frames += 1;
             return;
         }
-        entry.state = match tinyimg_core::compress(payload, &options) {
+        entry.state = match tinyimg_core::compress(payload, &entry.job.options) {
             Ok(Outcome::Shrunk { bytes, lossless, .. }) => State::Done { bytes, lossless, cloud: false },
             Ok(Outcome::AlreadySmall { .. }) => State::AlreadySmall,
-            Err(e) => State::Failed(explain(&e)),
+            Err(e) => State::Failed { why: explain(&e), retry: false },
         };
     }
 
     fn on_http(&mut self, request: RequestId, outcome: HttpOutcome, payload: &[u8], host: &mut Host) {
-        let key = self.settings.api_key.clone();
         let next = self.request();
         let Some(entry) = self.entry_by_request(request) else { return };
         entry.pending = None;
         let (status, headers) = match outcome {
             HttpOutcome::Response { status, headers } => (status, headers),
             HttpOutcome::Refused => {
-                entry.state = State::Failed("插件没有访问 api.tinify.com 的权限".into());
+                entry.state = State::Failed { why: "插件没有访问 api.tinify.com 的权限".into(), retry: false };
                 return;
             }
             HttpOutcome::Unreachable => {
-                entry.state = State::Failed("连不上 Tinify".into());
+                entry.state = State::Failed { why: "连不上 Tinify".into(), retry: true };
                 return;
             }
             HttpOutcome::TooLarge => {
-                entry.state = State::Failed("Tinify 的回应太大".into());
+                entry.state = State::Failed { why: "Tinify 的回应太大".into(), retry: true };
                 return;
             }
         };
         let count = header(&headers, "Compression-Count").and_then(|v| v.trim().parse::<u32>().ok());
+        let mut sent = false;
         let state = match &entry.state {
             State::Uploading => {
                 if status == 201 {
                     match header(&headers, "Location") {
                         Some(location) if location.starts_with("https://api.tinify.com/") => {
+                            entry.location = Some(location.to_string());
                             entry.pending = Some(next);
-                            host.send(&FromPlugin::Http { request: next, method: Method::Get, url: location.to_string(), headers: vec![authorization(&key)] }, &[]);
+                            host.send(&FromPlugin::Http { request: next, method: Method::Get, url: location.to_string(), headers: vec![authorization(&entry.job.key)] }, &[]);
+                            sent = true;
                             State::Downloading
                         }
-                        _ => State::Failed("Tinify 没有给出下载地址".into()),
+                        _ => State::Failed { why: "Tinify 没有给出下载地址".into(), retry: true },
                     }
                 } else {
-                    State::Failed(tinify_error(status, payload))
+                    State::Failed { why: tinify_error(status, payload), retry: status != 401 && status != 415 }
                 }
             }
             State::Downloading => {
-                if status == 200 && !payload.is_empty() {
-                    if (payload.len() as u64) < entry.size {
-                        State::Done { bytes: payload.to_vec(), lossless: false, cloud: true }
-                    } else {
-                        State::AlreadySmall
-                    }
+                if status == 200 {
+                    checked_result(payload, entry.probe, entry.size)
                 } else {
-                    State::Failed(tinify_error(status, payload))
+                    if status == 404 {
+                        // The address expired; the next try uploads again.
+                        entry.location = None;
+                    }
+                    State::Failed { why: tinify_error(status, payload), retry: true }
                 }
             }
             _ => return,
@@ -274,38 +457,33 @@ impl TinyImg {
         if count.is_some() {
             self.cloud_count = count;
         }
+        if sent {
+            self.frames += 1;
+        }
     }
 
     fn on_written(&mut self, request: RequestId, outcome: WriteOutcome) {
         let Some(entry) = self.entry_by_request(request) else { return };
         entry.pending = None;
-        let State::Saving { size } = entry.state else { return };
-        entry.state = match outcome {
-            WriteOutcome::Written { name } => State::Saved { name, size },
-            WriteOutcome::Refused => State::Failed("插件没有写入文件的权限".into()),
-            WriteOutcome::Declined => State::Failed("已取消保存".into()),
-            WriteOutcome::TooLarge => State::Failed("文件太大，无法保存".into()),
-            WriteOutcome::Failed => State::Failed("写入失败".into()),
+        let State::Saving { bytes, lossless, cloud } = std::mem::replace(&mut entry.state, State::AlreadySmall) else { return };
+        let note = match outcome {
+            WriteOutcome::Written { name } => {
+                entry.state = State::Saved { name, size: bytes.len() };
+                return;
+            }
+            WriteOutcome::Declined => "上次保存已取消",
+            WriteOutcome::Refused => "插件没有写入文件的权限",
+            WriteOutcome::TooLarge => "文件太大，无法保存",
+            WriteOutcome::Failed => "写入失败",
         };
-    }
-
-    /// Write entry `i`'s compressed bytes beside its original, if it has any waiting.
-    fn save(&mut self, i: usize, host: &mut Host) {
-        let request = self.request();
-        let entry = &mut self.files[i];
-        if !matches!(entry.state, State::Done { .. }) || entry.pending.is_some() {
-            return;
-        }
-        let State::Done { bytes, .. } = std::mem::replace(&mut entry.state, State::AlreadySmall) else { return };
-        let name = output_name(&entry.name, tinyimg_core::sniff(&bytes).unwrap_or(Format::Png));
-        entry.state = State::Saving { size: bytes.len() };
-        entry.pending = Some(request);
-        host.send(&FromPlugin::Write { request, name, beside: Some(entry.file) }, &bytes);
+        // The result stays, so saving again costs nothing: no second upload, no second compression.
+        entry.note = Some(note.into());
+        entry.state = State::Done { bytes, lossless, cloud };
     }
 
     fn tree(&self) -> Tree {
         let s = &self.settings;
-        let status = if s.cloud {
+        let mut status = if s.cloud {
             if key_ok(&s.api_key) {
                 format!("图片会上传到 Tinify 的服务器，最多保留 48 小时。条款：{TINIFY_TERMS}")
             } else {
@@ -314,23 +492,32 @@ impl TinyImg {
         } else {
             "在本机压缩，不联网。".to_string()
         };
+        let waiting = self.files.iter().filter(|e| matches!(e.state, State::Waiting)).count();
+        let in_flight = self.files.iter().any(|e| e.pending.is_some());
+        if waiting > 0 && !in_flight {
+            status.push_str(&format!(" 内存已满，{waiting} 个文件排队中：先保存或移除一些，剩下的才会继续。"));
+        }
+        // Mode and quality are Tinify's while files go there; without a usable key they are this computer's again.
+        let tinify = s.uses_cloud();
+        let mut options = vec![button("mode", if tinify { "模式：有损（Tinify）" } else if s.mode == Mode::Lossy { "模式：有损" } else { "模式：无损" }, !tinify)];
+        if tinify {
+            options.push(text("quality_note", "质量：由 Tinify 决定", TextStyle::Hint));
+        } else {
+            options.push(Node { id: "quality".into(), kind: Kind::TextField { value: s.quality.to_string(), placeholder: "JPEG 质量 1–100".into() } });
+        }
+        options.push(button("cloud", if s.cloud { "云端：Tinify" } else { "云端：关" }, true));
         let mut children = vec![
             text("title", "TinyImg", TextStyle::Title),
             text("status", &status, TextStyle::Hint),
             Node { id: "drop".into(), kind: Kind::DropZone { label: "把 PNG、JPG、WebP 图片拖到这里".into(), accept: vec!["png".into(), "jpg".into(), "jpeg".into(), "webp".into()], multiple: true } },
-            Node {
-                id: "options".into(),
-                kind: Kind::Row {
-                    children: vec![
-                        button("mode", if s.mode == Mode::Lossy { "模式：有损" } else { "模式：无损" }, true),
-                        Node { id: "quality".into(), kind: Kind::TextField { value: s.quality.to_string(), placeholder: "JPEG 质量 1–100".into() } },
-                        button("cloud", if s.cloud { "云端：Tinify" } else { "云端：关" }, true),
-                    ],
-                },
-            },
+            Node { id: "options".into(), kind: Kind::Row { children: options } },
         ];
         if s.cloud {
-            let mut row = vec![Node { id: "key".into(), kind: Kind::TextField { value: s.api_key.clone(), placeholder: "Tinify API 密钥（在 tinify.com 申请，免费额度每月 500 次）".into() } }];
+            let mut row = if self.key_editing || !key_ok(&s.api_key) {
+                vec![Node { id: "key".into(), kind: Kind::TextField { value: self.key_draft.clone(), placeholder: "Tinify API 密钥（在 tinify.com 申请，免费额度每月 500 次），填完按 Enter".into() } }]
+            } else {
+                vec![text("key_masked", &masked(&s.api_key), TextStyle::Body), button("change_key", "更换密钥", true)]
+            };
             if let Some(n) = self.cloud_count {
                 row.push(text("count", &format!("本月已用 {n} 次"), TextStyle::Hint));
             }
@@ -339,11 +526,32 @@ impl TinyImg {
         if !self.files.is_empty() {
             let rows = self.files.iter().map(|e| e.row()).collect();
             children.push(Node { id: "files".into(), kind: Kind::List { rows } });
-            let any_done = self.files.iter().any(|e| matches!(e.state, State::Done { .. }));
+            let any_done = self.files.iter().any(|e| matches!(e.state, State::Done { .. }) && !e.save_wanted);
             children.push(Node { id: "actions".into(), kind: Kind::Row { children: vec![button("save_all", "全部保存", any_done), button("clear", "清空", true)] } });
         }
-        children.push(text("hint", "保存为同一文件夹里的 <名>.min.<扩展名>，不覆盖原文件。", TextStyle::Hint));
+        children.push(text("hint", &format!("保存为同一文件夹里的 <名>.min.<扩展名>，不覆盖原文件。单个文件至多 {}，一次至多 {MAX_FILES} 个。", size_text(MAX_FILE_BYTES)), TextStyle::Hint));
         Tree { root: Node { id: "root".into(), kind: Kind::Column { children } } }
+    }
+}
+
+/// What Tinify sent back, admitted only when it is a whole picture of the original's format and size and smaller
+/// than the original; anything else is a failure worth trying again, never a file written as the result.
+fn checked_result(payload: &[u8], probe: Option<Probe>, original_size: u64) -> State {
+    if payload.is_empty() {
+        return State::Failed { why: "Tinify 回传了空内容".into(), retry: true };
+    }
+    let decoded = match tinyimg_core::decode(payload) {
+        Ok(d) => d,
+        Err(_) => return State::Failed { why: "Tinify 回传的文件不完整或无法解码".into(), retry: true },
+    };
+    let same = probe.is_some_and(|p| p.format == decoded.format && p.width == decoded.image.width && p.height == decoded.image.height);
+    if !same {
+        return State::Failed { why: "Tinify 回传的图片格式或尺寸与原图不符".into(), retry: true };
+    }
+    if (payload.len() as u64) < original_size {
+        State::Done { bytes: payload.to_vec(), lossless: false, cloud: true }
+    } else {
+        State::AlreadySmall
     }
 }
 
@@ -354,30 +562,44 @@ impl Entry {
             let saved = 100.0 - n as f64 * 100.0 / (self.size.max(1)) as f64;
             format!("{original} → {}（−{saved:.0}%）", size_text(n as u64))
         };
-        let (subtitle, right, save) = match &self.state {
-            State::Reading => ("正在读取…".to_string(), original.clone(), false),
-            State::Uploading => ("正在上传到 Tinify…".to_string(), original.clone(), false),
-            State::Downloading => ("正在从 Tinify 下载…".to_string(), original.clone(), false),
+        let note = self.note.as_ref().map(|n| format!("（{n}）")).unwrap_or_default();
+        let (subtitle, right, save, retry) = match &self.state {
+            State::Waiting => ("排队中…".to_string(), original.clone(), false, false),
+            State::Reading => ("正在读取…".to_string(), original.clone(), false, false),
+            State::Uploading => ("正在上传到 Tinify…".to_string(), original.clone(), false, false),
+            State::Downloading => ("正在从 Tinify 下载…".to_string(), original.clone(), false, false),
             State::Done { bytes, lossless, cloud } => {
                 let how = match (cloud, lossless) {
                     (true, _) => "Tinify 已压缩",
                     (false, true) => "已无损压缩",
                     (false, false) => "已压缩",
                 };
-                (format!("{how}，未保存"), after(bytes.len()), true)
+                let waiting = if self.save_wanted { "，等待保存" } else { "，未保存" };
+                (format!("{how}{waiting}{note}"), after(bytes.len()), !self.save_wanted, false)
             }
-            State::AlreadySmall => ("已经够小，不用压缩".to_string(), original.clone(), false),
-            State::Saving { size } => ("正在保存…".to_string(), after(*size), false),
-            State::Saved { name, size } => (format!("已保存为 {name}"), after(*size), false),
-            State::Failed(why) => (format!("失败：{why}"), original.clone(), false),
+            State::AlreadySmall => ("已经够小，不用压缩".to_string(), original.clone(), false, false),
+            State::Saving { bytes, .. } => ("正在保存…".to_string(), after(bytes.len()), false, false),
+            State::Saved { name, size } => (format!("已保存为 {name}"), after(*size), false, false),
+            State::Failed { why, retry } => (format!("失败：{why}"), original.clone(), false, *retry),
         };
         let mut buttons = Vec::new();
         if save {
             buttons.push(RowButton { id: "save".into(), label: "保存".into() });
         }
-        buttons.push(RowButton { id: "remove".into(), label: "移除".into() });
+        if retry {
+            buttons.push(RowButton { id: "retry".into(), label: "重试".into() });
+        }
+        if self.pending.is_none() {
+            buttons.push(RowButton { id: "remove".into(), label: "移除".into() });
+        }
         ListRow { id: self.file.0.to_string(), icon: None, title: self.name.clone(), subtitle, right, buttons }
     }
+}
+
+/// The key as the panel shows it once entered: the last four characters, the rest hidden.
+fn masked(key: &str) -> String {
+    let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("密钥：已填入（••••{tail}）")
 }
 
 fn text(id: &str, text: &str, style: TextStyle) -> Node {
@@ -394,7 +616,8 @@ fn explain(e: &Error) -> String {
         Error::Unrecognised => "不是 PNG、JPG 或 WebP".into(),
         Error::Unsupported(Unsupported::Animated) => "不支持动画图片".into(),
         Error::Unsupported(Unsupported::SixteenBitLossless) => "16 位 PNG 只能有损压缩".into(),
-        Error::TooLarge { width, height } => format!("图片太大（{width}×{height}，上限 {} 万像素）", tinyimg_core::MAX_PIXELS / 10_000),
+        Error::Unsupported(Unsupported::ColourMetadata) => "ICC 色彩描述档不是 RGB 或灰阶（如 CMYK），重新编码会变色，不处理".into(),
+        Error::TooLarge { width, height } => format!("图片太大（{width}×{height}，上限 {} 万像素、单边 {}）", tinyimg_core::MAX_PIXELS / 10_000, tinyimg_core::MAX_SIDE),
         Error::Decode(_) => "文件已损坏或不完整".into(),
         Error::Encode(_) => "编码失败".into(),
     }
@@ -513,6 +736,18 @@ mod tests {
         }
     }
 
+    fn reads(out: &[(FromPlugin, Vec<u8>)]) -> Vec<RequestId> {
+        out.iter().filter_map(|(m, _)| if let FromPlugin::Read { request, .. } = m { Some(*request) } else { None }).collect()
+    }
+
+    fn writes(out: &[(FromPlugin, Vec<u8>)]) -> Vec<RequestId> {
+        out.iter().filter_map(|(m, _)| if let FromPlugin::Write { request, .. } = m { Some(*request) } else { None }).collect()
+    }
+
+    fn https(out: &[(FromPlugin, Vec<u8>)]) -> Vec<(RequestId, Method, String, Vec<Header>)> {
+        out.iter().filter_map(|(m, _)| if let FromPlugin::Http { request, method, url, headers } = m { Some((*request, *method, url.clone(), headers.clone())) } else { None }).collect()
+    }
+
     /// A gradient PNG written at the fastest level, so the plug-in has something to shrink.
     fn big_png() -> Vec<u8> {
         let (w, h) = (96u32, 64u32);
@@ -531,10 +766,40 @@ mod tests {
         out
     }
 
+    /// What a server would send back for `big_png`: the same picture, smaller.
+    fn small_png() -> Vec<u8> {
+        match tinyimg_core::compress(&big_png(), &Options::default()).unwrap() {
+            Outcome::Shrunk { bytes, .. } => bytes,
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn drop(plugin: &mut TinyImg, files: Vec<(u32, &str, u64)>) -> Vec<(FromPlugin, Vec<u8>)> {
         let files = files.into_iter().map(|(id, name, size)| DroppedFile { file: FileId(id), name: name.into(), size }).collect();
         deliver(plugin, ToPlugin::Event { event: Event::Dropped { id: "drop".into(), files } }, &[]);
         sent()
+    }
+
+    fn click(plugin: &mut TinyImg, id: &str) -> Vec<(FromPlugin, Vec<u8>)> {
+        deliver(plugin, ToPlugin::Event { event: Event::Clicked { id: id.into() } }, &[]);
+        sent()
+    }
+
+    fn row_button(plugin: &mut TinyImg, row: u32, button: &str) -> Vec<(FromPlugin, Vec<u8>)> {
+        deliver(plugin, ToPlugin::Event { event: Event::RowButton { list: "files".into(), row: row.to_string(), button: button.into() } }, &[]);
+        sent()
+    }
+
+    /// The key typed into the open field.
+    fn cloud_on_key(plugin: &mut TinyImg, key: &str) {
+        deliver(plugin, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: key.into() } }, &[]);
+        sent();
+    }
+
+    fn cloud_on(plugin: &mut TinyImg, key: &str) {
+        deliver(plugin, ToPlugin::Event { event: Event::Clicked { id: "cloud".into() } }, &[]);
+        deliver(plugin, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: key.into() } }, &[]);
+        sent();
     }
 
     #[test]
@@ -566,14 +831,14 @@ mod tests {
         assert_eq!(row.buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), ["save", "remove"]);
         let Kind::Button { enabled, .. } = ui(&out).find("save_all").unwrap().kind else { panic!() };
         assert!(enabled);
-        deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "save_all".into() } }, &[]);
-        let out = sent();
+        let out = click(&mut p, "save_all");
         let FromPlugin::Write { request, name, beside } = &out[0].0 else { panic!("{:?}", out[0].0) };
         assert_eq!(name, "照片 (1).min.png");
         assert_eq!(*beside, Some(FileId(1)));
         assert!(out[0].1.len() < input.len(), "the payload is the compressed picture");
         assert_eq!(tinyimg_core::sniff(&out[0].1), Some(Format::Png));
         assert_eq!(rows(ui(&out))[0].subtitle, "正在保存…");
+        assert!(rows(ui(&out))[0].buttons.is_empty(), "nothing to press while the write is out");
         deliver(&mut p, ToPlugin::Written { request: *request, outcome: WriteOutcome::Written { name: "照片 (1).min.png".into() } }, &[]);
         let out = sent();
         assert_eq!(rows(ui(&out))[0].subtitle, "已保存为 照片 (1).min.png");
@@ -592,11 +857,10 @@ mod tests {
         assert_eq!(r[0].subtitle, "失败：插件没有读取文件的权限");
         assert_eq!(r[1].subtitle, "失败：不是 PNG、JPG 或 WebP");
         assert_eq!(r[2].subtitle, format!("失败：文件太大（{}）", size_text(3 << 30)));
-        deliver(&mut p, ToPlugin::Event { event: Event::RowButton { list: "files".into(), row: "2".into(), button: "remove".into() } }, &[]);
-        let out = sent();
+        assert!(r.iter().all(|r| !r.buttons.iter().any(|b| b.id == "retry")), "a bad file is not retried");
+        let out = row_button(&mut p, 2, "remove");
         assert_eq!(rows(ui(&out)).len(), 2);
-        deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "clear".into() } }, &[]);
-        let out = sent();
+        let out = click(&mut p, "clear");
         assert!(ui(&out).find("files").is_none());
     }
 
@@ -620,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_mode_uploads_with_the_persons_key_then_downloads_the_result() {
+    fn cloud_mode_uploads_with_the_persons_key_then_downloads_and_checks_the_result() {
         let mut p = TinyImg::default();
         deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "cloud".into() } }, &[]);
         let out = sent();
@@ -629,8 +893,8 @@ mod tests {
         assert!(text.contains("上传到 Tinify") && text.contains("48 小时") && text.contains(TINIFY_TERMS), "{text}");
         deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: "abc123XYZ".into() } }, &[]);
         sent();
-        drop(&mut p, vec![(7, "pic.jpg", 1000)]);
         let input = big_png();
+        drop(&mut p, vec![(7, "pic.png", input.len() as u64)]);
         deliver(&mut p, ToPlugin::File { request: RequestId(0), outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
         let out = sent();
         let FromPlugin::Http { request, method, url, headers } = &out[0].0 else { panic!("{:?}", out[0].0) };
@@ -643,47 +907,276 @@ mod tests {
         let answer = HttpOutcome::Response { status: 201, headers: vec![Header { name: "location".into(), value: "https://api.tinify.com/output/abc".into() }, Header { name: "Compression-Count".into(), value: "12".into() }] };
         deliver(&mut p, ToPlugin::Http { request: upload, outcome: answer }, br#"{"input":{"size":1000}}"#);
         let out = sent();
-        let FromPlugin::Http { request, method, url, .. } = &out[0].0 else { panic!("{:?}", out[0].0) };
+        let FromPlugin::Http { request, method, url, headers } = &out[0].0 else { panic!("{:?}", out[0].0) };
         assert_eq!((*method, url.as_str()), (Method::Get, "https://api.tinify.com/output/abc"));
+        assert_eq!(headers[0].value, "Basic YXBpOmFiYzEyM1hZWg==", "the download uses the same key as the upload");
         assert!(out[0].1.is_empty());
         let download = *request;
         assert_eq!(rows(ui(&out))[0].subtitle, "正在从 Tinify 下载…");
         let Kind::Text { text, .. } = &ui(&out).find("count").unwrap().kind else { panic!() };
         assert_eq!(text, "本月已用 12 次");
-        let small = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3];
-        deliver(&mut p, ToPlugin::Http { request: download, outcome: HttpOutcome::Response { status: 200, headers: vec![] } }, &small);
+        // Regression: a truncated body with a JPEG signature used to be taken as the result.
+        let truncated = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 1, 2, 3];
+        deliver(&mut p, ToPlugin::Http { request: download, outcome: HttpOutcome::Response { status: 200, headers: vec![] } }, &truncated);
+        let out = sent();
+        assert_eq!(rows(ui(&out))[0].subtitle, "失败：Tinify 回传的文件不完整或无法解码");
+        assert!(rows(ui(&out))[0].buttons.iter().any(|b| b.id == "retry"));
+        // Retrying downloads again from the address Tinify gave; nothing is uploaded a second time.
+        let out = row_button(&mut p, 7, "retry");
+        let h = https(&out);
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].1, h[0].2.as_str()), (Method::Get, "https://api.tinify.com/output/abc"));
+        // A whole picture of another size is refused too.
+        let mut other = Vec::new();
+        let mut e = png::Encoder::new(&mut other, 10, 10);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.write_header().unwrap().write_image_data(&[7u8; 400]).unwrap();
+        deliver(&mut p, ToPlugin::Http { request: h[0].0, outcome: HttpOutcome::Response { status: 200, headers: vec![] } }, &other);
+        let out = sent();
+        assert_eq!(rows(ui(&out))[0].subtitle, "失败：Tinify 回传的图片格式或尺寸与原图不符");
+        // The real thing: the same picture, smaller.
+        let out = row_button(&mut p, 7, "retry");
+        let small = small_png();
+        deliver(&mut p, ToPlugin::Http { request: https(&out)[0].0, outcome: HttpOutcome::Response { status: 200, headers: vec![] } }, &small);
         let out = sent();
         assert_eq!(rows(ui(&out))[0].subtitle, "Tinify 已压缩，未保存");
-        deliver(&mut p, ToPlugin::Event { event: Event::RowButton { list: "files".into(), row: "7".into(), button: "save".into() } }, &[]);
-        let out = sent();
+        let out = row_button(&mut p, 7, "save");
         let FromPlugin::Write { name, .. } = &out[0].0 else { panic!() };
-        assert_eq!(name, "pic.min.jpg");
+        assert_eq!(name, "pic.min.png");
         assert_eq!(out[0].1, small);
+        // A result as large as the original is not a result.
+        let r = reads(&drop(&mut p, vec![(8, "same.png", small.len() as u64)]));
+        deliver(&mut p, ToPlugin::File { request: r[0], outcome: FileOutcome::Data { size: small.len() as u64 } }, &small);
+        let up = https(&sent())[0].0;
+        deliver(&mut p, ToPlugin::Http { request: up, outcome: HttpOutcome::Response { status: 201, headers: vec![Header { name: "Location".into(), value: "https://api.tinify.com/output/x".into() }] } }, &[]);
+        let down = https(&sent())[0].0;
+        deliver(&mut p, ToPlugin::Http { request: down, outcome: HttpOutcome::Response { status: 200, headers: vec![] } }, &small);
+        let out = sent();
+        assert_eq!(rows(ui(&out))[1].subtitle, "已经够小，不用压缩");
     }
 
     #[test]
-    fn tinify_s_refusals_are_explained() {
+    fn tinify_s_refusals_are_explained_and_retried_where_it_helps() {
         let mut p = TinyImg::default();
-        deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "cloud".into() } }, &[]);
-        deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: "k".into() } }, &[]);
-        drop(&mut p, vec![(1, "a.png", 10), (2, "b.png", 10), (3, "c.png", 10)]);
+        cloud_on(&mut p, "k");
+        drop(&mut p, vec![(1, "a.png", 10), (2, "b.png", 10), (3, "c.png", 10), (4, "d.png", 10)]);
         let input = big_png();
-        for r in 0..3 {
+        for r in 0..4 {
             deliver(&mut p, ToPlugin::File { request: RequestId(r), outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
         }
         let out = sent();
-        let uploads: Vec<RequestId> = out.iter().filter_map(|(m, _)| if let FromPlugin::Http { request, .. } = m { Some(*request) } else { None }).collect();
-        assert_eq!(uploads.len(), 3);
+        let uploads: Vec<RequestId> = https(&out).iter().map(|h| h.0).collect();
+        assert_eq!(uploads.len(), 4);
         deliver(&mut p, ToPlugin::Http { request: uploads[0], outcome: HttpOutcome::Response { status: 401, headers: vec![] } }, br#"{"error":"Unauthorized","message":"Credentials are invalid."}"#);
         deliver(&mut p, ToPlugin::Http { request: uploads[1], outcome: HttpOutcome::Response { status: 429, headers: vec![] } }, &[]);
         deliver(&mut p, ToPlugin::Http { request: uploads[2], outcome: HttpOutcome::Unreachable }, &[]);
+        deliver(&mut p, ToPlugin::Http { request: uploads[3], outcome: HttpOutcome::Response { status: 201, headers: vec![Header { name: "Location".into(), value: "https://api.tinify.com/output/d".into() }] } }, &[]);
+        let down = https(&sent())[0].0;
+        deliver(&mut p, ToPlugin::Http { request: down, outcome: HttpOutcome::Response { status: 404, headers: vec![] } }, &[]);
         let out = sent();
         let r = rows(ui(&out));
         assert_eq!(r[0].subtitle, "失败：Tinify API 密钥无效");
+        assert!(!r[0].buttons.iter().any(|b| b.id == "retry"), "a bad key is not retried on its own");
         assert_eq!(r[1].subtitle, "失败：Tinify 本月额度已用完，或请求太快");
         assert_eq!(r[2].subtitle, "失败：连不上 Tinify");
+        assert_eq!(r[3].subtitle, "失败：Tinify 的下载地址已过期");
+        assert!(r[1..].iter().all(|r| r.buttons.iter().any(|b| b.id == "retry")));
+        // An expired address means the whole way again: a read, then an upload.
+        let out = row_button(&mut p, 4, "retry");
+        let r = reads(&out);
+        assert_eq!(r.len(), 1);
+        deliver(&mut p, ToPlugin::File { request: r[0], outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        assert_eq!(https(&sent())[0].1, Method::Post);
         assert_eq!(tinify_error(400, br#"{"error":"BadRequest","message":"Image is too \"big\"."}"#), "Tinify 不接受这个文件（Image is too \"big\".）");
         assert_eq!(tinify_error(503, b"oops"), "Tinify 暂时出错，请稍后再试");
+    }
+
+    /// Regression: the mode in force when the bytes arrived was used, so a switch flipped in between uploaded a
+    /// picture dropped for local compression.
+    #[test]
+    fn what_a_file_gets_is_fixed_when_it_is_dropped() {
+        let mut p = TinyImg::default();
+        drop(&mut p, vec![(1, "local.png", 10)]);
+        cloud_on(&mut p, "key-one");
+        drop(&mut p, vec![(2, "cloud.png", 10)]);
+        deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: "key-two".into() } }, &[]);
+        deliver(&mut p, ToPlugin::Event { event: Event::Clicked { id: "cloud".into() } }, &[]);
+        sent();
+        assert!(!p.settings().cloud);
+        let input = big_png();
+        deliver(&mut p, ToPlugin::File { request: RequestId(0), outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        let out = sent();
+        assert!(https(&out).is_empty(), "dropped for local compression, compressed locally");
+        assert_eq!(rows(ui(&out))[0].subtitle, "已压缩，未保存");
+        deliver(&mut p, ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        let out = sent();
+        let h = https(&out);
+        assert_eq!(h.len(), 1, "dropped for the cloud, uploaded although the switch is off now");
+        assert_eq!(h[0].3[0], authorization("key-one"), "with the key of that moment");
+        assert_eq!(rows(ui(&out))[1].subtitle, "正在上传到 Tinify…");
+    }
+
+    /// Regression: with 无损 shown, a file could still go to Tinify, which compresses lossily.
+    #[test]
+    fn cloud_mode_disables_the_options_tinify_does_not_take() {
+        let mut p = TinyImg::default();
+        click(&mut p, "mode");
+        assert_eq!(p.settings().mode, Mode::Lossless);
+        // Cloud on but no key yet: files are compressed here, so the options are this computer's and stay on.
+        let out = click(&mut p, "cloud");
+        let Kind::Button { enabled, label } = &ui(&out).find("mode").unwrap().kind else { panic!() };
+        assert!(enabled);
+        assert_eq!(label, "模式：无损");
+        cloud_on_key(&mut p, "k1");
+        let out = click(&mut p, "nothing");
+        let Kind::Button { enabled, label } = &ui(&out).find("mode").unwrap().kind else { panic!() };
+        assert!(!enabled);
+        assert_eq!(label, "模式：有损（Tinify）");
+        assert!(ui(&out).find("quality").is_none(), "no quality field: Tinify decides");
+        click(&mut p, "mode");
+        assert_eq!(p.settings().mode, Mode::Lossless, "the click does nothing");
+        // A file dropped now goes to Tinify with Tinify's defaults, not as lossless.
+        drop(&mut p, vec![(1, "a.png", 10)]);
+        assert!(p.files[0].job.cloud);
+        assert_eq!(p.files[0].job.options, Options::default());
+        let out = click(&mut p, "cloud");
+        let Kind::Button { enabled, .. } = &ui(&out).find("mode").unwrap().kind else { panic!() };
+        assert!(enabled);
+        assert!(ui(&out).find("quality").is_some());
+        assert_eq!(ui(&out).check(), Ok(()));
+    }
+
+    #[test]
+    fn the_key_is_masked_once_entered_and_can_be_replaced() {
+        let mut p = TinyImg::default();
+        let out = click(&mut p, "cloud");
+        assert!(ui(&out).find("key").is_some());
+        deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: "secret-key-1234".into() } }, &[]);
+        let out = sent();
+        let Kind::TextField { value, .. } = &ui(&out).find("key").unwrap().kind else { panic!() };
+        assert_eq!(value, "secret-key-1234", "the field echoes what is being typed");
+        deliver(&mut p, ToPlugin::Event { event: Event::Submitted { id: "key".into(), value: "secret-key-1234".into() } }, &[]);
+        let out = sent();
+        assert!(ui(&out).find("key").is_none(), "the field is closed");
+        let Kind::Text { text, .. } = &ui(&out).find("key_masked").unwrap().kind else { panic!() };
+        assert_eq!(text, "密钥：已填入（••••1234）");
+        assert!(!format!("{:?}", ui(&out)).contains("secret-key"), "the key is nowhere in the tree");
+        assert!(p.settings().uses_cloud());
+        // Without Enter, going on to anything else closes the field too.
+        let out = click(&mut p, "change_key");
+        assert!(!p.settings().uses_cloud(), "更换密钥 forgets the old key");
+        let Kind::TextField { value, .. } = &ui(&out).find("key").unwrap().kind else { panic!() };
+        assert!(value.is_empty());
+        deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: "other-5678".into() } }, &[]);
+        let out = drop(&mut p, vec![(1, "a.png", 10)]);
+        assert!(ui(&out).find("key").is_none());
+        assert!(!format!("{:?}", ui(&out)).contains("other-5678"));
+        assert_eq!(p.files[0].job.key, "other-5678");
+    }
+
+    /// Regression: 64 drops sent 64 reads plus the tree in one call, past the host's frame limit.
+    #[test]
+    fn requests_go_out_in_batches_under_the_hosts_frame_limit() {
+        let mut p = TinyImg::default();
+        let out = drop(&mut p, (1..=70).map(|i| (i, "a.png", 10)).collect());
+        assert_eq!(reads(&out).len(), REQUESTS_PER_CALL);
+        assert!(out.len() <= 64, "{} frames", out.len());
+        assert_eq!(rows(ui(&out)).iter().filter(|r| r.subtitle == "排队中…").count(), 10);
+        let input = big_png();
+        let mut ids = reads(&out);
+        deliver(&mut p, ToPlugin::File { request: ids[0], outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        let out = sent();
+        assert_eq!(reads(&out).len(), 10, "the rest go out on the next message");
+        ids.extend(reads(&out));
+        for id in &ids[1..] {
+            deliver(&mut p, ToPlugin::File { request: *id, outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        }
+        sent();
+        let out = click(&mut p, "save_all");
+        assert_eq!(writes(&out).len(), REQUESTS_PER_CALL);
+        assert!(out.len() <= 64, "{} frames", out.len());
+        assert_eq!(rows(ui(&out)).iter().filter(|r| r.subtitle == "已压缩，等待保存").count(), 10);
+        let w = writes(&out);
+        deliver(&mut p, ToPlugin::Written { request: w[0], outcome: WriteOutcome::Written { name: "a.min.png".into() } }, &[]);
+        let out = sent();
+        assert_eq!(writes(&out).len(), 10);
+        assert!(out.iter().all(|(m, p)| m.check(p.len()).is_ok()));
+    }
+
+    /// Regression: 1,001 rows was more than the host draws.
+    #[test]
+    fn the_list_stops_at_its_limit_and_says_so() {
+        let mut p = TinyImg::default();
+        let out = drop(&mut p, (1..=MAX_FILES as u32 + 3).map(|i| (i, "a.png", 10)).collect());
+        assert_eq!(rows(ui(&out)).len(), MAX_FILES);
+        assert!(out.iter().any(|(m, _)| matches!(m, FromPlugin::Notify { text, level: Level::Warning } if text.contains("3 个没有加入"))));
+        assert_eq!(ui(&out).check(), Ok(()));
+        assert!(out.len() <= 64);
+    }
+
+    /// Regression: no budget on the bytes held or in flight.
+    #[test]
+    fn files_over_the_size_limit_are_refused_and_the_rest_keep_to_the_budget() {
+        let mut p = TinyImg::default();
+        let out = drop(&mut p, vec![(1, "huge.png", MAX_FILE_BYTES + 1), (2, "a.png", 40 << 20), (3, "b.png", 40 << 20), (4, "c.png", 40 << 20), (5, "empty.png", 0)]);
+        let r = rows(ui(&out));
+        assert_eq!(r[0].subtitle, format!("失败：文件太大（{}，上限 {}）", size_text(MAX_FILE_BYTES + 1), size_text(MAX_FILE_BYTES)));
+        assert_eq!(r[4].subtitle, "失败：空文件");
+        assert_eq!(reads(&out).len(), 2, "two of 40 MB fit the budget, the third waits");
+        assert_eq!(r[3].subtitle, "排队中…");
+        let reads_out = reads(&out);
+        deliver(&mut p, ToPlugin::File { request: reads_out[0], outcome: FileOutcome::Failed }, &[]);
+        let out = sent();
+        assert_eq!(reads(&out).len(), 1, "room again, the third is read");
+        assert_eq!(rows(ui(&out))[3].subtitle, "正在读取…");
+    }
+
+    #[test]
+    fn results_held_count_against_the_budget_and_the_panel_says_when_it_is_full() {
+        let mut p = TinyImg { budget: 10 << 10, ..TinyImg::default() };
+        let input = big_png();
+        let out = drop(&mut p, vec![(1, "a.png", 8 << 10), (2, "b.png", 8 << 10)]);
+        let r = reads(&out);
+        assert_eq!(r.len(), 1, "8 + 8 KB is over a 10 KB budget: the second waits");
+        deliver(&mut p, ToPlugin::File { request: r[0], outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        let out = sent();
+        let State::Done { bytes, .. } = &p.files[0].state else { panic!() };
+        assert!(bytes.len() as u64 + (8 << 10) > 10 << 10, "the result held keeps the second out");
+        assert!(reads(&out).is_empty());
+        let Kind::Text { text, .. } = &ui(&out).find("status").unwrap().kind else { panic!() };
+        assert!(text.contains("内存已满，1 个文件排队中"), "{text}");
+        // Saving the first frees its bytes once the write is answered; then the second is read.
+        let out = row_button(&mut p, 1, "save");
+        deliver(&mut p, ToPlugin::Written { request: writes(&out)[0], outcome: WriteOutcome::Written { name: "a.min.png".into() } }, &[]);
+        let out = sent();
+        assert_eq!(reads(&out).len(), 1);
+        let Kind::Text { text, .. } = &ui(&out).find("status").unwrap().kind else { panic!() };
+        assert!(!text.contains("内存已满"), "{text}");
+    }
+
+    /// Regression: a declined or failed write lost the result, and in cloud mode cost another upload.
+    #[test]
+    fn a_declined_write_keeps_the_result_for_another_try() {
+        let mut p = TinyImg::default();
+        drop(&mut p, vec![(1, "a.png", 10)]);
+        let input = big_png();
+        deliver(&mut p, ToPlugin::File { request: RequestId(0), outcome: FileOutcome::Data { size: input.len() as u64 } }, &input);
+        sent();
+        let out = row_button(&mut p, 1, "save");
+        let w = writes(&out);
+        let first = out[0].1.clone();
+        deliver(&mut p, ToPlugin::Written { request: w[0], outcome: WriteOutcome::Declined }, &[]);
+        let out = sent();
+        let row = &rows(ui(&out))[0];
+        assert_eq!(row.subtitle, "已压缩，未保存（上次保存已取消）");
+        assert!(row.buttons.iter().any(|b| b.id == "save"));
+        let out = row_button(&mut p, 1, "save");
+        assert_eq!(out[0].1, first, "the same bytes, nothing recomputed or re-fetched");
+        assert!(https(&out).is_empty() && reads(&out).is_empty());
+        deliver(&mut p, ToPlugin::Written { request: writes(&out)[0], outcome: WriteOutcome::Failed }, &[]);
+        let out = sent();
+        assert_eq!(rows(ui(&out))[0].subtitle, "已压缩，未保存（写入失败）");
     }
 
     #[test]

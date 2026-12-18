@@ -78,7 +78,7 @@ cargo run -p ft-store -- index --out dist/index.json dist/*.zip
 # 6. 发布脚本签名，得到 dist/index.json.sig；把两个文件替换到 Release `store-index` 的资产
 ```
 
-`pack` 写出的名字就是 `<id>-<version>.zip`；`index` 由此推出 tag 与下载网址，所以第 4 步的 tag 和文件名要和它一致。`verify` 和 `index` 都会跑一遍安装器的检查，不合规的包在这里就被挡下。
+`pack` 写出的名字就是 `<id>-<version>.zip`；`index` 由此推出 tag 与下载网址，所以第 4 步的 tag 和文件名要和它一致。`verify` 和 `index` 用的是 FinalTools 安装器那份 zip 读取器的移植（`tools/store/src/zipread.rs`，来源提交写在文件头），所以这里过的包安装器就收、这里拒的安装器也拒：zip64 标记或额外字段、多卷、加密、其他压缩方法、只差大小写的重名、解压比超过 100 倍（用乘法判断，100.5 倍也拒）、大小或 CRC 对不上，都在这里挡下。索引的 1 MiB 上限量的是实际写出的字节（带缩进和结尾换行）。
 
 ## 工具的依赖
 
