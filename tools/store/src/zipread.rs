@@ -181,8 +181,9 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
         return Err(Refusal::NotZip);
     }
     // Ahead of the installer's commit: a zip64 locator right before the record, or a zip64 record right after the
-    // directory, is zip64 though the classic record's fields fit.
-    let locator = eocd.checked_sub(ZIP64_LOCATOR_LEN).and_then(|at| bytes.get(at..at + 4));
+    // directory, is zip64 though the classic record's fields fit. The locator counts only past the directory's end:
+    // the 20 bytes before the record may be the last entry's comment.
+    let locator = eocd.checked_sub(ZIP64_LOCATOR_LEN).filter(|&at| at >= dir_end).and_then(|at| bytes.get(at..at + 4));
     if locator == Some(&ZIP64_LOCATOR[..]) || bytes.get(dir_end..dir_end + 4) == Some(&ZIP64_EOCD[..]) {
         return Err(Refusal::Zip64);
     }
@@ -739,5 +740,26 @@ mod tests {
         only_record.extend_from_slice(&record);
         only_record.extend_from_slice(&z[eocd..]);
         assert_eq!(read(&only_record, &WIDE), Err(Refusal::Zip64), "the record alone");
+    }
+
+    /// Regression: a plain archive whose last entry's comment is a locator signature and 16 more bytes, so that the
+    /// 20 bytes before the end record looked like a zip64 locator, was refused. The locator counts only past the
+    /// directory's end.
+    #[test]
+    fn a_comment_that_looks_like_a_locator_is_not_one() {
+        let z = write(&[("a.txt", b"a")], false);
+        let eocd = z.len() - EOCD_LEN;
+        let dir_at = u32_at(&z, eocd + 16).unwrap() as usize;
+        let mut comment = ZIP64_LOCATOR.to_vec();
+        comment.extend_from_slice(&[b'a'; 16]);
+        let mut with = z[..eocd].to_vec();
+        with[dir_at + 32..dir_at + 34].copy_from_slice(&(comment.len() as u16).to_le_bytes());
+        with.extend_from_slice(&comment);
+        let mut record = z[eocd..].to_vec();
+        let dir_size = u32_at(&record, 12).unwrap() + comment.len() as u32;
+        record[12..16].copy_from_slice(&dir_size.to_le_bytes());
+        with.extend_from_slice(&record);
+        assert_eq!(&with[with.len() - EOCD_LEN - 20..with.len() - EOCD_LEN - 16], ZIP64_LOCATOR);
+        assert_eq!(names(&read(&with, &WIDE).unwrap()), ["a.txt"]);
     }
 }

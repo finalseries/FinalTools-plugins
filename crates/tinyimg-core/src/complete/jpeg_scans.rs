@@ -6,17 +6,26 @@
 //! - the segments from `SOI` lie inside the file, one frame (baseline, extended or progressive Huffman; the
 //!   lossless, hierarchical and arithmetic processes are refused) comes before the scans, and `EOI` ends the file;
 //! - each scan's data holds every block the scan covers: running out of data before the last block, a code that
-//!   is not in its table, a run past the end of a block, or a restart marker missing or out of order, is a failure;
+//!   is not in its table, a symbol of size 0 other than EOB and ZRL in a sequential scan, a DC category over 11 or
+//!   an AC size over 10, a run past the end of a block, or a restart marker missing or out of order, is a failure;
+//! - every restart interval, and every scan, ends with its last byte padded with 1-bits and then its marker, no
+//!   byte between, and no restart marker follows a scan's last interval;
+//! - in a progressive file a component's first DC scan comes before its AC scans, and an end-of-band run stays in
+//!   its restart interval and its scan;
 //! - by `EOI` every coefficient of every component has been sent and, in a progressive file, refined down to its
 //!   last bit (bit position 0), each scan in an order the progression allows.
+//!
+//! What a structure cannot show is not looked for: a file whose codes are all well formed but whose content is
+//! wrong (bytes changed, or taken out where the codes fall back into step) passes. The answers checked come from
+//! Tinify over HTTPS and never replace the original, and what a cut-off or short transfer leaves is refused.
 //!
 //! Written from ITU-T T.81 (the JPEG standard) alone; no other implementation's source code was consulted.
 //! The syntax of markers, segments and byte stuffing is Annex B; Huffman tables are Annex C, decoded with the
 //! tables of F.2.2.3 (MAXCODE, VALPTR); the order of blocks in a scan, interleaved or not, is A.2; the sequential
 //! process's coefficients are F.2.2.1 and F.2.2.2; the progressive process's spectral selection and successive
 //! approximation are G.1.1 for which scans may follow which, G.1.2.1 for DC, G.1.2.2 for first AC scans and
-//! G.1.2.3 for AC refinement. Bytes left in a scan after its last block are let by: they are not what a cut-off
-//! transfer leaves.
+//! G.1.2.3 for AC refinement; the end of a segment is F.1.2.3 (byte stuffing and the 1-bit padding before a marker)
+//! with B.1.1.2 (fill bytes before a marker).
 
 use crate::{MAX_PIXELS, MAX_SIDE};
 
@@ -27,6 +36,8 @@ const SHORT: &str = "JPEG scan data runs short of its blocks";
 const BAD_CODE: &str = "JPEG scan data holds a code its table lacks";
 const OVERRUN: &str = "JPEG scan data runs past the end of a block";
 const NO_TABLE: &str = "JPEG scan uses a Huffman table not defined";
+const EXTRA: &str = "JPEG scan data has bytes left before a marker";
+const EOB_RUN: &str = "JPEG end-of-band run past its restart interval or scan";
 
 pub(super) fn check(bytes: &[u8]) -> Check<()> {
     let n = bytes.len();
@@ -320,21 +331,49 @@ impl<'a> Bits<'a> {
         Ok(v)
     }
 
-    /// The restart marker `RST<m>` next (B.2.1: the markers count 0 to 7 and around again), after the bits left in
-    /// the current byte and any bytes before it; the reader starts afresh after it.
-    fn restart(&mut self, m: u8) -> Check<()> {
+    /// The end of an entropy-coded segment (a restart interval, or a scan's last one), right after its last block.
+    /// F.1.2.3: a segment is byte-aligned before the marker that ends it by padding its last byte with 1-bits; so
+    /// what is left of the data is fewer than 8 bits, all 1, and then a marker (B.1.1.2 lets fill bytes `FF` come
+    /// before it). Afterwards the reader is at that marker, or at the data's end.
+    fn end_of_segment(&mut self) -> Check<()> {
+        let left = self.count - self.made_up;
+        if left >= 8 {
+            return Err(EXTRA);
+        }
+        let mask = (1u64 << left) - 1;
+        if (self.buffer >> self.made_up) & mask != mask {
+            return Err("JPEG scan data padded with other than 1-bits");
+        }
         (self.buffer, self.count, self.made_up) = (0, 0, 0);
-        loop {
-            match (self.data.get(self.at), self.data.get(self.at + 1)) {
-                (Some(0xFF), Some(0x00)) => self.at += 2,
-                (Some(0xFF), Some(0xFF)) => self.at += 1,
-                (Some(0xFF), Some(&r)) if r == 0xD0 + m => {
-                    self.at += 2;
-                    return Ok(());
-                }
-                (Some(0xFF), _) | (None, _) => return Err("JPEG restart marker missing or out of order"),
-                (Some(_), _) => self.at += 1,
-            }
+        while self.data.get(self.at) == Some(&0xFF) && matches!(self.data.get(self.at + 1), Some(0xFF) | None) {
+            self.at += 1;
+        }
+        match (self.data.get(self.at), self.data.get(self.at + 1)) {
+            (None, _) => Ok(()),
+            (Some(0xFF), Some(&b)) if b != 0 => Ok(()),
+            _ => Err(EXTRA),
+        }
+    }
+
+    /// The end of a restart interval: its segment ends as [`Bits::end_of_segment`] says, and the marker there is
+    /// `RST<m>` (B.2.1, E.1.4: the markers count 0 to 7 and around again). The reader starts afresh after it.
+    fn restart(&mut self, m: u8) -> Check<()> {
+        self.end_of_segment()?;
+        if self.data.get(self.at..self.at + 2) != Some(&[0xFF, 0xD0 + m]) {
+            return Err("JPEG restart marker missing or out of order");
+        }
+        self.at += 2;
+        Ok(())
+    }
+
+    /// The end of the scan: its last segment ends as [`Bits::end_of_segment`] says, and nothing is left before the
+    /// marker after the scan, a restart marker least of all, since no interval follows.
+    fn finish(&mut self) -> Check<()> {
+        self.end_of_segment()?;
+        match self.data.get(self.at..) {
+            Some([]) | None => Ok(()),
+            Some([0xFF, 0xD0..=0xD7, ..]) => Err("a JPEG restart marker after the scan's last interval"),
+            Some(_) => Err(EXTRA),
         }
     }
 }
@@ -381,6 +420,10 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
             return Err(NO_TABLE);
         }
         let known = &mut frame.components[c].known;
+        // G.1.1.1: a component's DC coefficients come first, in a scan of their own, before any of its AC bands.
+        if ss > 0 && known[0].is_none() {
+            return Err("JPEG AC scan before the component's first DC scan");
+        }
         for k in &mut known[ss..=se] {
             *k = match (*k, ah) {
                 (None, 0) => Some(al),
@@ -400,8 +443,11 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
     let mcus = if count == 1 { frame.components[units[0].0].across * frame.components[units[0].0].down } else { mcus_across * frame.mcus_down };
     for m in 0..mcus {
         if restart > 0 && m > 0 && m % restart == 0 {
+            // G.1.2.2: an end-of-band run counts blocks of its own restart interval only.
+            if eob_run > 0 {
+                return Err(EOB_RUN);
+            }
             bits.restart(((m / restart - 1) % 8) as u8)?;
-            eob_run = 0;
         }
         if count == 1 {
             let (ci, d, a) = units[0];
@@ -423,7 +469,11 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
             }
         }
     }
-    Ok(())
+    // A run that says more blocks than the scan has left.
+    if eob_run > 0 {
+        return Err(EOB_RUN);
+    }
+    bits.finish()
 }
 
 /// One block's codes in a scan of `kind` over the zig-zag positions `ss..=se`.
@@ -442,20 +492,25 @@ fn block(kind: Kind, bits: &mut Bits, dc: Option<&Huffman>, ac: Option<&Huffman>
     }
 }
 
+/// The largest DC difference category and AC coefficient size with 8-bit samples (F.1.2.1, Table F.1: categories 0
+/// to 11; F.1.2.2, Table F.2: sizes 1 to 10). Frames of other precisions are refused before this.
+const MAX_DC_CATEGORY: u8 = 11;
+const MAX_AC_SIZE: u8 = 10;
+
 /// F.2.2.1: the DC difference is a category `SSSS` from the DC table, then `SSSS` more bits (RECEIVE). The same
-/// in a first DC scan of a progressive frame (G.1.2.1). Categories go to 11 for 8-bit samples; 15 is the most the
-/// four bits of a table entry say the standard ever uses.
+/// in a first DC scan of a progressive frame (G.1.2.1).
 fn dc_difference(bits: &mut Bits, table: &Huffman) -> Check<()> {
     let category = table.decode(bits)?;
-    if category > 15 {
+    if category > MAX_DC_CATEGORY {
         return Err(BAD_CODE);
     }
     bits.take(u32::from(category)).map(|_| ())
 }
 
 /// F.2.2.2 (Figure F.13): the 63 AC coefficients, each symbol `RS` a run `RRRR` of zero coefficients and a size
-/// `SSSS` of the next one, whose `SSSS` bits follow; `RS` = 0xF0 (ZRL) is sixteen zeros, `SSSS` = 0 with any other
-/// run ends the block (EOB). A symbol that would put a coefficient, or sixteen zeros, past position 63 is refused.
+/// `SSSS` (1 to 10) of the next one, whose `SSSS` bits follow. Of the symbols with `SSSS` = 0 only two are defined
+/// (F.1.2.2.1): `RS` = 0x00, EOB, ends the block, and 0xF0, ZRL, is sixteen zeros. A symbol that would put a
+/// coefficient, or sixteen zeros, past position 63 is refused.
 fn sequential_ac(bits: &mut Bits, table: &Huffman) -> Check<()> {
     let mut next = 1;
     while next <= 63 {
@@ -463,7 +518,9 @@ fn sequential_ac(bits: &mut Bits, table: &Huffman) -> Check<()> {
         let (zeros, size) = (usize::from(rs >> 4), rs & 15);
         match size {
             0 if zeros == 15 => next += 16,
-            0 => return Ok(()),
+            0 if zeros == 0 => return Ok(()),
+            0 => return Err(BAD_CODE),
+            _ if size > MAX_AC_SIZE => return Err(BAD_CODE),
             _ => {
                 next += zeros;
                 if next > 63 {
@@ -504,6 +561,9 @@ fn first_ac(bits: &mut Bits, table: &Huffman, nonzero: &mut u64, eob_run: &mut u
             // This block is the first of the run of 2^n + extra blocks.
             *eob_run = (1u32 << zeros) + bits.take(u32::from(zeros))? - 1;
             return Ok(());
+        }
+        if size > MAX_AC_SIZE {
+            return Err(BAD_CODE);
         }
         next += usize::from(zeros);
         if next > se {

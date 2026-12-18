@@ -184,6 +184,122 @@ mod tests {
         assert!(check_complete(&photo[..1000]).is_err(), "cut inside the headers");
     }
 
+    /// Regression: deleting the byte at offset 33,500 of progressive.jpg, or putting `FF D6` before photo.jpg's
+    /// `EOI`, still passed. F.1.2.3: a segment ends with its last byte padded with 1-bits, then its marker, nothing
+    /// between; and no restart marker follows a scan's last interval.
+    #[test]
+    fn a_segment_ends_on_its_padding_and_its_marker() {
+        let progressive = testdata("progressive.jpg");
+        let mut short = progressive.clone();
+        short.remove(33_500);
+        assert!(check_complete(&short).is_err());
+        let photo = testdata("photo.jpg");
+        let before_eoi = |insert: &[u8]| {
+            let mut v = photo[..photo.len() - 2].to_vec();
+            v.extend_from_slice(insert);
+            v.extend_from_slice(&[0xFF, 0xD9]);
+            v
+        };
+        assert_eq!(jpeg_scans::check(&before_eoi(&[0xFF, 0xD6])), Err("a JPEG restart marker after the scan's last interval"));
+        assert_eq!(jpeg_scans::check(&before_eoi(&[0x12])), Err("JPEG scan data has bytes left before a marker"));
+        assert_eq!(jpeg_scans::check(&before_eoi(&[0xFF, 0xFF])), Ok(()), "fill bytes before a marker are allowed (B.1.1.2)");
+        // Not every byte taken out is found: Huffman codes fall back into step, and when the interval then still
+        // decodes to its blocks and ends on its padding the file is well formed with wrong content (about half of the
+        // single bytes taken out of this file are like that). Such a file is not what a cut-off transfer leaves.
+        // Small files, each a rule: the padding, bytes before the marker, a restart marker past the last interval.
+        let dc = |data: &[u8]| progressive_grey(None, &[(&[0, 0, 0x00], data), (&[1, 63, 0x00], &[0x1F])]);
+        assert_eq!(jpeg_scans::check(&dc(&[0x0F])), Ok(()));
+        assert_eq!(jpeg_scans::check(&dc(&[0x00])), Err("JPEG scan data padded with other than 1-bits"));
+        assert_eq!(jpeg_scans::check(&dc(&[0x0F, 0x12])), Err("JPEG scan data has bytes left before a marker"));
+        assert_eq!(jpeg_scans::check(&dc(&[0x0F, 0xFF, 0xD0])), Err("a JPEG restart marker after the scan's last interval"));
+        assert_eq!(jpeg_scans::check(&dc(&[0x0F, 0xFF, 0xFF])), Ok(()));
+    }
+
+    /// A progressive JPEG of one 8-bit grey component two blocks wide, its DC table giving category 0 to the code
+    /// `00` and its AC table EOB1 to `00` and EOB0 to `01`, with a restart interval if `restart`, and `scans` as
+    /// (Ss, Se, Ah/Al) and their data.
+    fn progressive_grey(restart: Option<u16>, scans: &[(&[u8; 3], &[u8])]) -> Vec<u8> {
+        grey(0xC2, 2, restart, &[0x00], &[0x10, 0x00], scans)
+    }
+
+    /// A JPEG of one 8-bit grey component `blocks` blocks wide and one high, by frame marker `sof`, its tables
+    /// giving `dc` and `ac` the two-bit codes `00`, `01`, `10` in order.
+    fn grey(sof: u8, blocks: u16, restart: Option<u16>, dc: &[u8], ac: &[u8], scans: &[(&[u8; 3], &[u8])]) -> Vec<u8> {
+        let segment = |out: &mut Vec<u8>, marker: u8, body: &[u8]| {
+            out.extend_from_slice(&[0xFF, marker]);
+            out.extend_from_slice(&(body.len() as u16 + 2).to_be_bytes());
+            out.extend_from_slice(body);
+        };
+        let table = |class_id: u8, values: &[u8]| {
+            let mut t = vec![class_id, 0, values.len() as u8];
+            t.extend_from_slice(&[0; 14]);
+            t.extend_from_slice(values);
+            t
+        };
+        let mut out = vec![0xFF, 0xD8];
+        let w = (blocks * 8).to_be_bytes();
+        segment(&mut out, sof, &[8, 0, 8, w[0], w[1], 1, 1, 0x11, 0]);
+        segment(&mut out, 0xC4, &table(0x00, dc));
+        segment(&mut out, 0xC4, &table(0x10, ac));
+        if let Some(r) = restart {
+            segment(&mut out, 0xDD, &r.to_be_bytes());
+        }
+        for (spectral, data) in scans {
+            segment(&mut out, 0xDA, &[1, 1, 0x00, spectral[0], spectral[1], spectral[2]]);
+            out.extend_from_slice(data);
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
+    }
+
+    /// G.1.1.1: a component's first DC scan comes before its AC scans. G.1.2.2: an end-of-band run stays inside its
+    /// restart interval and its scan, and says no more blocks than are left.
+    #[test]
+    fn scans_keep_their_order_and_end_of_band_runs_their_bounds() {
+        let (dc, ac) = (&[0, 0, 0x00], &[1, 63, 0x00]);
+        assert_eq!(jpeg_scans::check(&progressive_grey(None, &[(dc, &[0x0F]), (ac, &[0x1F])])), Ok(()), "EOB1 + 0: a run of both blocks");
+        assert_eq!(jpeg_scans::check(&progressive_grey(None, &[(ac, &[0x1F]), (dc, &[0x0F])])), Err("JPEG AC scan before the component's first DC scan"));
+        assert_eq!(
+            jpeg_scans::check(&progressive_grey(None, &[(dc, &[0x0F]), (ac, &[0x3F])])),
+            Err("JPEG end-of-band run past its restart interval or scan"),
+            "EOB1 + 1: three blocks, two left"
+        );
+        // An interval of one block: each block's band ends on its own, EOB0, before the restart marker.
+        let rst = |first: u8, second: u8| [first, 0xFF, 0xD0, second];
+        assert_eq!(jpeg_scans::check(&progressive_grey(Some(1), &[(dc, &rst(0x3F, 0x3F)), (ac, &rst(0x7F, 0x7F))])), Ok(()));
+        assert_eq!(
+            jpeg_scans::check(&progressive_grey(Some(1), &[(dc, &rst(0x3F, 0x3F)), (ac, &rst(0x1F, 0x7F))])),
+            Err("JPEG end-of-band run past its restart interval or scan"),
+            "a run of two blocks across the restart marker"
+        );
+        assert_eq!(
+            jpeg_scans::check(&progressive_grey(Some(1), &[(dc, &[0x3F, 0xFF, 0xD1, 0x3F]), (ac, &rst(0x7F, 0x7F))])),
+            Err("JPEG restart marker missing or out of order")
+        );
+    }
+
+    /// F.1.2.1 and F.1.2.2 (Tables F.1 and F.2): with 8-bit samples a DC difference category is at most 11 and an
+    /// AC coefficient's size at most 10; F.1.2.2.1: in a sequential scan the only symbols of size 0 are EOB (0x00)
+    /// and ZRL (0xF0).
+    #[test]
+    fn categories_stay_within_8_bit_limits() {
+        const BAD: Result<(), &str> = Err("JPEG scan data holds a code its table lacks");
+        let all = &[0, 63, 0x00];
+        let baseline = |dc: &[u8], ac: &[u8], data: &[u8]| jpeg_scans::check(&grey(0xC0, 1, None, dc, ac, &[(all, data)]));
+        assert_eq!(baseline(&[0], &[0x00], &[0x0F]), Ok(()), "category 0, then EOB");
+        // DC `00`, AC `00` (size 10) and its ten bits, then EOB `01`: sixteen bits, no padding.
+        assert_eq!(baseline(&[0], &[0x0A, 0x00], &[0x00, 0x01]), Ok(()), "size 10 is the largest");
+        assert_eq!(baseline(&[12], &[0x00], &[0x0F]), BAD, "DC category 12");
+        assert_eq!(baseline(&[0], &[0x0B], &[0x0F]), BAD, "AC size 11");
+        for rs in [0x10, 0x20, 0xE0] {
+            assert_eq!(baseline(&[0], &[rs], &[0x0F]), BAD, "RS {rs:#04x} in a sequential scan");
+        }
+        let (dc, ac) = (&[0, 0, 0x00], &[1, 63, 0x00]);
+        assert_eq!(jpeg_scans::check(&grey(0xC2, 2, None, &[12], &[0x00], &[(dc, &[0x0F]), (ac, &[0x5F])])), BAD, "progressive DC category 12");
+        assert_eq!(jpeg_scans::check(&grey(0xC2, 2, None, &[0], &[0x0B], &[(dc, &[0x0F]), (ac, &[0x0F])])), BAD, "progressive AC size 11");
+        // EOBn with n above 0 is a progressive symbol (Table G.1): fine there, as in the tests above.
+    }
+
     #[test]
     fn a_cut_off_or_damaged_png_is_not_whole() {
         let png = testdata("screenshot.png");
