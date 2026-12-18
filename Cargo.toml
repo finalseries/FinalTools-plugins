@@ -1,0 +1,15 @@
+[workspace]
+members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "crates/tinyimg-core", "plugins/tinyimg", "tools/store"]
+resolver = "3"
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+
+# Plug-ins are shipped as release wasm modules; small and fast matters more than build time.
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true

@@ -1,0 +1,22 @@
+[package]
+name = "ft-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The store's build tool: packs a plug-in's folder into the zip FinalTools installs, and writes index.json from the packed plug-ins. Signing is the release script's, with the release key; this tool never sees it."
+
+[[bin]]
+name = "ft-store"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-core = { path = "../../vendor/ft-plugin-core", version = "0.0.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+# zip's deflate goes through flate2, which needs its backend chosen by the crate that builds it; the pure Rust
+# one, already in the tree under png.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

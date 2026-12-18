@@ -1,0 +1,11 @@
+[package]
+name = "ft-plugin-guest"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "The plug-in side of the FinalTools plug-in ABI: the exports a module must have and the one import it gets, around a Plugin trait that handles messages and sends messages back. Built for wasm32-unknown-unknown; on any other target the exports are stand-ins for tests."
+
+[dependencies]
+ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }

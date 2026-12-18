@@ -1,0 +1,19 @@
+[package]
+name = "tinyimg"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "TinyImg, the FinalTools plug-in: drop PNG, JPEG or WebP files on the panel and get smaller ones beside them, compressed on this computer or, with your own key, by the Tinify service."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+tinyimg-core = { path = "../../crates/tinyimg-core", version = "0.1.0" }
+
+[dev-dependencies]
+# Writes the test pictures the native tests drop on the plug-in.
+png = "0.18"
