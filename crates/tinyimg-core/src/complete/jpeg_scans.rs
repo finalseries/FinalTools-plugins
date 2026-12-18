@@ -9,7 +9,7 @@
 //!   is not in its table, a symbol of size 0 other than EOB and ZRL in a sequential scan, a DC category over 11 or
 //!   an AC size over 10, a run past the end of a block, or a restart marker missing or out of order, is a failure;
 //! - every restart interval, and every scan, ends with its last byte padded with 1-bits and then its marker, no
-//!   byte between, and no restart marker follows a scan's last interval;
+//!   byte between; no restart marker follows a scan's last interval or stands between segments, outside a scan;
 //! - in a progressive file a component's first DC scan comes before its AC scans, and an end-of-band run stays in
 //!   its restart interval and its scan;
 //! - by `EOI` every coefficient of every component has been sent and, in a progressive file, refined down to its
@@ -69,7 +69,11 @@ pub(super) fn check(bytes: &[u8]) -> Check<()> {
                 return Ok(());
             }
             0xD8 => return Err("a second SOI"),
-            0x01 | 0xD0..=0xD7 => continue,
+            // B.2.1: a restart marker stands only between the restart intervals of a scan's data, where the scan
+            // reads it; one between segments is not part of any scan.
+            0xD0..=0xD7 => return Err("a JPEG restart marker outside a scan"),
+            // TEM, a marker on its own with no segment (B.1.1.3).
+            0x01 => continue,
             _ => {}
         }
         let len = usize::from(u16::from_be_bytes([*bytes.get(at).ok_or(CUT)?, *bytes.get(at + 1).ok_or(CUT)?]));

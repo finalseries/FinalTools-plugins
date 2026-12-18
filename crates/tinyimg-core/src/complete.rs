@@ -203,6 +203,15 @@ mod tests {
         assert_eq!(jpeg_scans::check(&before_eoi(&[0xFF, 0xD6])), Err("a JPEG restart marker after the scan's last interval"));
         assert_eq!(jpeg_scans::check(&before_eoi(&[0x12])), Err("JPEG scan data has bytes left before a marker"));
         assert_eq!(jpeg_scans::check(&before_eoi(&[0xFF, 0xFF])), Ok(()), "fill bytes before a marker are allowed (B.1.1.2)");
+        // Regression: `FF D6` between two segments, after a DRI and before the second scan's SOS, was skipped.
+        let mut between = progressive.clone();
+        assert_eq!(&between[2120..2122], &[0xFF, 0xDA], "the second scan's SOS");
+        between.splice(2120..2120, [0xFF, 0xD6]);
+        assert_eq!(jpeg_scans::check(&between), Err("a JPEG restart marker outside a scan"));
+        assert!(check_complete(&between).is_err());
+        let mut after_soi = photo.clone();
+        after_soi.splice(2..2, [0xFF, 0xD0]);
+        assert_eq!(jpeg_scans::check(&after_soi), Err("a JPEG restart marker outside a scan"));
         // Not every byte taken out is found: Huffman codes fall back into step, and when the interval then still
         // decodes to its blocks and ends on its padding the file is well formed with wrong content (about half of the
         // single bytes taken out of this file are like that). Such a file is not what a cut-off transfer leaves.
