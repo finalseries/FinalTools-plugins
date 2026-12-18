@@ -1,7 +1,7 @@
 //! Whether a JPEG is whole, down to its entropy-coded data, without computing a pixel. The decoder this crate
 //! uses runs in its lenient mode (the `image` crate sets it so) and fills in whatever a scan lacks, so a file cut
 //! off in a scan and closed with an `EOI` decodes to a picture whose lower part is grey. Here every scan's Huffman
-//! codes are read through, block by block, as a decoder reads them:
+//! codes are read through, block by block, by the decoding procedures of T.81:
 //!
 //! - the segments from `SOI` lie inside the file, one frame (baseline, extended or progressive Huffman; the
 //!   lossless, hierarchical and arithmetic processes are refused) comes before the scans, and `EOI` ends the file;
@@ -10,9 +10,13 @@
 //! - by `EOI` every coefficient of every component has been sent and, in a progressive file, refined down to its
 //!   last bit (bit position 0), each scan in an order the progression allows.
 //!
-//! The rules are ITU-T T.81 (the JPEG standard), Annex F for the sequential process and Annex G for the
-//! progressive one; refinement follows libjpeg's `decode_mcu_AC_refine`. Bytes left in a scan after its last
-//! block, which a decoder skips, are let by: they are not what a cut-off transfer leaves.
+//! Written from ITU-T T.81 (the JPEG standard) alone; no other implementation's source code was consulted.
+//! The syntax of markers, segments and byte stuffing is Annex B; Huffman tables are Annex C, decoded with the
+//! tables of F.2.2.3 (MAXCODE, VALPTR); the order of blocks in a scan, interleaved or not, is A.2; the sequential
+//! process's coefficients are F.2.2.1 and F.2.2.2; the progressive process's spectral selection and successive
+//! approximation are G.1.1 for which scans may follow which, G.1.2.1 for DC, G.1.2.2 for first AC scans and
+//! G.1.2.3 for AC refinement. Bytes left in a scan after its last block are let by: they are not what a cut-off
+//! transfer leaves.
 
 use crate::{MAX_PIXELS, MAX_SIDE};
 
@@ -174,18 +178,21 @@ impl Frame {
     }
 }
 
-/// A Huffman table as a decoder holds it: the codes of up to 8 bits looked up at once, longer ones by length.
+/// A Huffman table as F.2.2.3 decodes with it (the largest code of each length, and where its values start),
+/// with the codes of up to 8 bits also looked up at once.
 struct Huffman {
     /// For each 8-bit prefix, `length << 8 | symbol` of the code it starts with, or 0 for a longer code.
     fast: Vec<u16>,
     /// The largest code of each length (index 1 to 16), -1 for none.
     max_code: [i32; 17],
-    /// What turns a code of each length into its index in `values`.
+    /// VALPTR less MINCODE for each length: what turns a code of that length into its index in `values`.
     offset: [i32; 17],
     values: Vec<u8>,
 }
 
 impl Huffman {
+    /// The codes assigned as Annex C assigns them (Figures C.1 and C.2): in order of length, each one more than the
+    /// last, doubled at each new length.
     fn new(counts: &[u8], values: &[u8]) -> Check<Huffman> {
         let mut fast = vec![0u16; 256];
         let mut max_code = [-1i32; 17];
@@ -250,8 +257,9 @@ fn define_tables(mut s: &[u8], dc: &mut [Option<Huffman>; 4], ac: &mut [Option<H
     Ok(())
 }
 
-/// The bits of a scan's data, stuffed zeros taken out. Past the data's end, or at a marker, the reader goes on with
-/// zero bits as a decoder does, and counts them: taking one is running short.
+/// The bits of a scan's data, stuffed zeros taken out (B.1.1.5). By F.2.2.5 (NEXTBIT) a marker met while a code
+/// still needs bits is an error; this reader looks ahead, so past the data's end or at a marker it goes on with
+/// zero bits and counts them, and taking one is that error: the data runs short.
 struct Bits<'a> {
     data: &'a [u8],
     at: usize,
@@ -312,8 +320,8 @@ impl<'a> Bits<'a> {
         Ok(v)
     }
 
-    /// The restart marker `RST<m>` next, after the bits left in the current byte and any bytes a decoder would
-    /// skip; the reader starts afresh after it.
+    /// The restart marker `RST<m>` next (B.2.1: the markers count 0 to 7 and around again), after the bits left in
+    /// the current byte and any bytes before it; the reader starts afresh after it.
     fn restart(&mut self, m: u8) -> Check<()> {
         (self.buffer, self.count, self.made_up) = (0, 0, 0);
         loop {
@@ -418,120 +426,159 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
     Ok(())
 }
 
-/// One block's codes in a scan of `kind` over coefficients `ss..=se`.
+/// One block's codes in a scan of `kind` over the zig-zag positions `ss..=se`.
 #[allow(clippy::too_many_arguments)]
 fn block(kind: Kind, bits: &mut Bits, dc: Option<&Huffman>, ac: Option<&Huffman>, nonzero: &mut u64, eob_run: &mut u32, ss: usize, se: usize) -> Check<()> {
     match kind {
-        Kind::Sequential | Kind::DcFirst => {
-            let size = dc.ok_or(NO_TABLE)?.decode(bits)?;
-            if size > 15 {
-                return Err(BAD_CODE);
-            }
-            bits.take(u32::from(size))?;
-            if kind == Kind::DcFirst {
-                return Ok(());
-            }
-            let ac = ac.ok_or(NO_TABLE)?;
-            let mut k = 1;
-            while k < 64 {
-                let rs = ac.decode(bits)?;
-                let (run, size) = (usize::from(rs >> 4), rs & 15);
-                if size == 0 {
-                    if run != 15 {
-                        break;
-                    }
-                    k += 16;
-                    if k > 64 {
-                        return Err(OVERRUN);
-                    }
-                    continue;
-                }
-                k += run;
-                if k > 63 {
+        Kind::Sequential => {
+            dc_difference(bits, dc.ok_or(NO_TABLE)?)?;
+            sequential_ac(bits, ac.ok_or(NO_TABLE)?)
+        }
+        Kind::DcFirst => dc_difference(bits, dc.ok_or(NO_TABLE)?),
+        // G.1.2.1: a DC refinement scan carries the next bit of each block's DC value, uncoded.
+        Kind::DcRefine => bits.take(1).map(|_| ()),
+        Kind::AcFirst => first_ac(bits, ac.ok_or(NO_TABLE)?, nonzero, eob_run, ss, se),
+        Kind::AcRefine => refine_ac(bits, ac.ok_or(NO_TABLE)?, nonzero, eob_run, ss, se),
+    }
+}
+
+/// F.2.2.1: the DC difference is a category `SSSS` from the DC table, then `SSSS` more bits (RECEIVE). The same
+/// in a first DC scan of a progressive frame (G.1.2.1). Categories go to 11 for 8-bit samples; 15 is the most the
+/// four bits of a table entry say the standard ever uses.
+fn dc_difference(bits: &mut Bits, table: &Huffman) -> Check<()> {
+    let category = table.decode(bits)?;
+    if category > 15 {
+        return Err(BAD_CODE);
+    }
+    bits.take(u32::from(category)).map(|_| ())
+}
+
+/// F.2.2.2 (Figure F.13): the 63 AC coefficients, each symbol `RS` a run `RRRR` of zero coefficients and a size
+/// `SSSS` of the next one, whose `SSSS` bits follow; `RS` = 0xF0 (ZRL) is sixteen zeros, `SSSS` = 0 with any other
+/// run ends the block (EOB). A symbol that would put a coefficient, or sixteen zeros, past position 63 is refused.
+fn sequential_ac(bits: &mut Bits, table: &Huffman) -> Check<()> {
+    let mut next = 1;
+    while next <= 63 {
+        let rs = table.decode(bits)?;
+        let (zeros, size) = (usize::from(rs >> 4), rs & 15);
+        match size {
+            0 if zeros == 15 => next += 16,
+            0 => return Ok(()),
+            _ => {
+                next += zeros;
+                if next > 63 {
                     return Err(OVERRUN);
                 }
                 bits.take(u32::from(size))?;
-                k += 1;
+                next += 1;
             }
         }
-        Kind::DcRefine => {
-            bits.take(1)?;
-        }
-        Kind::AcFirst => {
-            if *eob_run > 0 {
-                *eob_run -= 1;
-                return Ok(());
-            }
-            let ac = ac.ok_or(NO_TABLE)?;
-            let mut k = ss;
-            while k <= se {
-                let rs = ac.decode(bits)?;
-                let (run, size) = (usize::from(rs >> 4), rs & 15);
-                if size == 0 {
-                    if run < 15 {
-                        *eob_run = (1 << run) - 1 + bits.take(run as u32)?;
-                        break;
-                    }
-                    k += 16;
-                    if k > se + 1 {
-                        return Err(OVERRUN);
-                    }
-                    continue;
-                }
-                k += run;
-                if k > se {
+    }
+    if next > 64 {
+        return Err(OVERRUN);
+    }
+    Ok(())
+}
+
+/// G.1.2.2: a first AC scan of the band `ss..=se`. As in the sequential case each `RS` is a run of zeros and a
+/// size, with ZRL for sixteen zeros, but `SSSS` = 0 with `RRRR` = n below 15 is EOBn (Table G.1): this block's band
+/// ends and so do the bands of the next 2^n - 1 + (n appended bits) blocks, which carry no bits at all. Positions
+/// found non-zero are recorded for the refinement scans.
+fn first_ac(bits: &mut Bits, table: &Huffman, nonzero: &mut u64, eob_run: &mut u32, ss: usize, se: usize) -> Check<()> {
+    if *eob_run > 0 {
+        *eob_run -= 1;
+        return Ok(());
+    }
+    let mut next = ss;
+    while next <= se {
+        let rs = table.decode(bits)?;
+        let (zeros, size) = (rs >> 4, rs & 15);
+        if size == 0 {
+            if zeros == 15 {
+                next += 16;
+                if next > se + 1 {
                     return Err(OVERRUN);
                 }
-                bits.take(u32::from(size))?;
-                *nonzero |= 1 << k;
-                k += 1;
+                continue;
+            }
+            // This block is the first of the run of 2^n + extra blocks.
+            *eob_run = (1u32 << zeros) + bits.take(u32::from(zeros))? - 1;
+            return Ok(());
+        }
+        next += usize::from(zeros);
+        if next > se {
+            return Err(OVERRUN);
+        }
+        bits.take(u32::from(size))?;
+        *nonzero |= 1 << next;
+        next += 1;
+    }
+    Ok(())
+}
+
+/// G.1.2.3: a refinement AC scan of the band `ss..=se`. The band's coefficients are of two kinds: those with a
+/// history (non-zero after the earlier scans), each of which gets one correction bit whenever the coding passes
+/// it, and those without, which stay zero or become plus or minus one now. A symbol's `RRRR` counts only the
+/// second kind:
+///
+/// - `SSSS` = 1: pass `RRRR` coefficients without a history; the next one without a history becomes non-zero.
+///   The sign bit follows the code, then the correction bits of the coefficients with a history passed on the way.
+/// - ZRL (`RRRR` = 15, `SSSS` = 0): pass sixteen coefficients without a history, the correction bits of those with
+///   a history among them following.
+/// - EOBn (`RRRR` = n below 15, `SSSS` = 0): n appended bits give the run as in [`first_ac`]; the rest of this
+///   band, and the whole band of each further block in the run, carry only the correction bits of their
+///   coefficients with a history.
+///
+/// Any other `SSSS` is not a refinement symbol, and running past the band's end before a symbol is done is
+/// refused.
+fn refine_ac(bits: &mut Bits, table: &Huffman, nonzero: &mut u64, eob_run: &mut u32, ss: usize, se: usize) -> Check<()> {
+    let has_history = |nonzero: u64, k: usize| nonzero & (1 << k) != 0;
+    let mut next = ss;
+    if *eob_run == 0 {
+        while next <= se {
+            let rs = table.decode(bits)?;
+            let (zeros, size) = (rs >> 4, rs & 15);
+            let becomes_nonzero = match (zeros, size) {
+                (_, 1) => {
+                    bits.take(1)?; // the sign
+                    true
+                }
+                (15, 0) => false,
+                (n, 0) => {
+                    *eob_run = (1u32 << n) + bits.take(u32::from(n))?;
+                    break;
+                }
+                _ => return Err(BAD_CODE),
+            };
+            // How many coefficients without a history to pass before the one the symbol is about: the new
+            // non-zero one, or for ZRL the sixteenth zero itself.
+            let mut to_pass = if becomes_nonzero { zeros } else { 15 };
+            loop {
+                if next > se {
+                    return Err(OVERRUN);
+                }
+                if has_history(*nonzero, next) {
+                    bits.take(1)?; // its correction bit
+                } else if to_pass == 0 {
+                    break;
+                } else {
+                    to_pass -= 1;
+                }
+                next += 1;
+            }
+            if becomes_nonzero {
+                *nonzero |= 1 << next;
+            }
+            next += 1;
+        }
+    }
+    if *eob_run > 0 {
+        for k in next..=se {
+            if has_history(*nonzero, k) {
+                bits.take(1)?;
             }
         }
-        Kind::AcRefine => {
-            let mut k = ss;
-            if *eob_run == 0 {
-                let ac = ac.ok_or(NO_TABLE)?;
-                while k <= se {
-                    let rs = ac.decode(bits)?;
-                    let (mut run, size) = (rs >> 4, rs & 15);
-                    if size != 0 {
-                        if size != 1 {
-                            return Err(BAD_CODE);
-                        }
-                        bits.take(1)?;
-                    } else if run != 15 {
-                        *eob_run = (1 << run) + bits.take(u32::from(run))?;
-                        break;
-                    }
-                    // Pass `run` coefficients still zero, a correction bit for each non-zero one on the way.
-                    while k <= se {
-                        if *nonzero & (1 << k) != 0 {
-                            bits.take(1)?;
-                        } else if run == 0 {
-                            break;
-                        } else {
-                            run -= 1;
-                        }
-                        k += 1;
-                    }
-                    if size != 0 {
-                        if k > se {
-                            return Err(OVERRUN);
-                        }
-                        *nonzero |= 1 << k;
-                    }
-                    k += 1;
-                }
-            }
-            if *eob_run > 0 {
-                for k in k..=se {
-                    if *nonzero & (1 << k) != 0 {
-                        bits.take(1)?;
-                    }
-                }
-                *eob_run -= 1;
-            }
-        }
+        *eob_run -= 1;
     }
     Ok(())
 }
