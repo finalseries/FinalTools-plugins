@@ -64,11 +64,15 @@ pub enum Kind {
         enabled: bool,
     },
     /// A single line of text the person edits. Each change is [`Event::Changed`]; Enter is [`Event::Submitted`].
+    /// `masked` is for a secret such as a service key: the host draws a dot for each character instead of the text,
+    /// and the text cannot be copied or cut out of the field. Off when absent, and left out of the JSON when off.
     TextField {
         #[serde(default)]
         value: String,
         #[serde(default)]
         placeholder: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        masked: bool,
     },
     /// Where files are dropped (or chosen through the host's file dialog, when the host offers one). `accept` lists
     /// the extensions taken, lower case without the dot; empty takes any file. A drop is [`Event::Dropped`], with
@@ -100,6 +104,10 @@ pub enum Kind {
 
 fn yes() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,7 +251,7 @@ impl Node {
             }
             Kind::Text { text: t, .. } => text(t, MAX_TEXT)?,
             Kind::Button { label, .. } => text(label, MAX_TEXT)?,
-            Kind::TextField { value, placeholder } => {
+            Kind::TextField { value, placeholder, .. } => {
                 text(value, MAX_VALUE)?;
                 text(placeholder, MAX_TEXT)?;
                 if value.contains('\n') || placeholder.contains('\n') {
@@ -347,7 +355,7 @@ mod tests {
                     ),
                     node("progress", Kind::Progress { value: Some(0.5) }),
                     node("sep", Kind::Divider),
-                    node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into() }), node("go", Kind::Button { label: "开始".into(), enabled: true })] }),
+                    node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true })] }),
                     node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new() }),
                 ],
             ),
@@ -379,7 +387,7 @@ mod tests {
         assert_eq!(t.check(), Ok(()));
         assert_eq!(t.find("t").unwrap().kind, Kind::Text { text: "hi".into(), style: TextStyle::Body });
         assert_eq!(t.find("b").unwrap().kind, Kind::Button { label: "go".into(), enabled: true });
-        assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new() });
+        assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new() });
@@ -443,13 +451,25 @@ mod tests {
         assert_eq!(text(&"回".repeat(MAX_TEXT + 1)), Err(Fault::Text("t".into())));
         assert_eq!(text("a\tb"), Err(Fault::Text("t".into())));
         assert_eq!(text("a\u{7f}"), Err(Fault::Text("t".into())));
-        let field = |v: &str, p: &str| Tree { root: node("f", Kind::TextField { value: v.into(), placeholder: p.into() }) }.check();
+        let field = |v: &str, p: &str| Tree { root: node("f", Kind::TextField { value: v.into(), placeholder: p.into(), masked: false }) }.check();
         assert_eq!(field(&"v".repeat(MAX_VALUE), ""), Ok(()));
         assert_eq!(field(&"v".repeat(MAX_VALUE + 1), ""), Err(Fault::Text("f".into())));
         assert_eq!(field("a\nb", ""), Err(Fault::Text("f".into())), "a text field is one line");
         assert_eq!(field("", "a\nb"), Err(Fault::Text("f".into())));
         let caption = Tree { root: node("i", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "x\u{1}".into() }) };
         assert_eq!(caption.check(), Err(Fault::Text("i".into())));
+    }
+
+    #[test]
+    fn a_masked_text_field_says_so_and_an_unmasked_one_says_nothing() {
+        let field = |masked| Node { id: "key".into(), kind: Kind::TextField { value: "k".into(), placeholder: String::new(), masked } };
+        let on = serde_json::to_string(&field(true)).unwrap();
+        assert!(on.contains(r#""masked":true"#), "{on}");
+        let off = serde_json::to_string(&field(false)).unwrap();
+        assert!(!off.contains("masked"), "left out when off, as a host without it would write: {off}");
+        assert_eq!(serde_json::from_str::<Node>(&on).unwrap(), field(true));
+        assert_eq!(serde_json::from_str::<Node>(r#"{"id":"key","kind":"text_field","value":"k"}"#).unwrap(), field(false));
+        assert_eq!(Tree { root: field(true) }.check(), Ok(()));
     }
 
     #[test]

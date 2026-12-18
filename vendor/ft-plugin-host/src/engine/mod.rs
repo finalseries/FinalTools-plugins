@@ -3,20 +3,76 @@
 //! engine is `wasmi`; the plan's other candidate, `wasmtime`, was measured through the same [`Sandbox`] trait and
 //! set aside (`docs/08-plugins/design.md`, section 6).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
 use crate::Limits;
 
 mod wasmi_engine;
 
-/// The module's import: what `ft_send` collects and the limits it applies while the plug-in runs.
+/// The program's way to stop a plug-in that is running on another thread: the panel closed, the person cancelled.
+/// Clones share one flag. The running call sees it at the end of its current fuel slice ([`Limits::fuel_per_slice`])
+/// and ends with [`Trap::Cancelled`]; the plug-in does nothing for it.
+#[derive(Clone, Debug, Default)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn new() -> Stop {
+        Stop::default()
+    }
+
+    /// Asks the plug-in's running call, and every later one, to end.
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What a call into the module is watched by between two fuel slices: the program's [`Stop`] and the moment the
+/// message's time ([`Limits::time_per_message`]) is up, if it ends at all.
+#[derive(Clone, Copy, Debug)]
+pub struct Watch<'a> {
+    pub stop: &'a Stop,
+    pub deadline: Option<Instant>,
+}
+
+impl Watch<'_> {
+    /// A watch whose time runs from now for `limits.time_per_message`.
+    pub fn new<'a>(stop: &'a Stop, limits: &Limits) -> Watch<'a> {
+        Watch { stop, deadline: Instant::now().checked_add(limits.time_per_message) }
+    }
+
+    /// Whether the call may have one more slice of fuel, or the trap that ends it.
+    pub fn go_on(&self) -> Result<(), Trap> {
+        if self.stop.is_stopped() {
+            return Err(Trap::Cancelled);
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(Trap::Time);
+        }
+        Ok(())
+    }
+}
+
+/// The module's import: what `ft_send` collects and the limits it applies while the plug-in runs. Every check is
+/// made on the length alone, before a byte is copied out of the module.
 #[derive(Debug, Default)]
 pub(crate) struct Outbox {
     pub frames: Vec<Vec<u8>>,
+    /// Bytes of `frames` together.
+    pub bytes: usize,
     pub frames_per_message: usize,
     pub frame_bytes: usize,
+    pub bytes_per_message: usize,
 }
 
 impl Outbox {
-    /// `ft_send`'s check: one more frame of `len` bytes, or the reason the call must trap.
+    /// `ft_send`'s check: one more frame of `len` bytes, or the reason the call must trap. On `Ok` the frame is
+    /// counted; the caller copies it.
     pub fn accept(&mut self, len: usize) -> Result<(), &'static str> {
         if self.frames.len() >= self.frames_per_message {
             return Err("the plug-in sent more frames in one call than allowed");
@@ -24,16 +80,27 @@ impl Outbox {
         if len > self.frame_bytes {
             return Err("the plug-in sent a frame longer than allowed");
         }
+        if self.bytes.saturating_add(len) > self.bytes_per_message {
+            return Err("the plug-in sent more bytes in one call than allowed");
+        }
+        self.bytes += len;
         Ok(())
+    }
+
+    /// Everything sent so far, and the counters back to nothing.
+    pub fn take(&mut self) -> Vec<Vec<u8>> {
+        self.bytes = 0;
+        std::mem::take(&mut self.frames)
     }
 }
 
 /// Why a module could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    /// Not a valid WebAssembly module for this engine.
+    /// Not a valid WebAssembly module for this engine, or one with a start function (a plug-in has none: nothing of
+    /// it runs before `ft_api` is checked).
     Invalid(String),
-    /// An import other than `finaltools.ft_send`, or a start function that trapped.
+    /// An import other than `finaltools.ft_send`, or more of a memory or a table at the start than the limits allow.
     Link(String),
     /// An export missing or of the wrong type.
     Export(&'static str),
@@ -44,8 +111,10 @@ pub enum LoadError {
 /// Why the plug-in stopped while running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Trap {
-    /// The fuel of one message ran out.
-    Fuel,
+    /// The message ran longer than [`Limits::time_per_message`] (counted at the end of each fuel slice).
+    Time,
+    /// The program's [`Stop`] was used.
+    Cancelled,
     /// A growth past the memory limit, or an access outside memory.
     Memory,
     /// `ft_send` refused a frame (too many, too long, outside memory).
@@ -54,13 +123,15 @@ pub enum Trap {
     Other(String),
 }
 
-/// One running module.
-pub trait Sandbox {
+/// One running module. `Send`, so the program runs a plug-in on a thread of its own and keeps its interface free.
+/// Every call runs in slices of [`Limits::fuel_per_slice`]; between two slices the call asks its [`Watch`] whether to
+/// go on, and is given another slice where it stopped when it may.
+pub trait Sandbox: Send {
     /// `ft_api()`.
-    fn api(&mut self) -> Result<i32, Trap>;
+    fn api(&mut self, watch: &Watch) -> Result<i32, Trap>;
     /// Writes `frame` into the module through `ft_alloc`, calls `ft_handle`, and gives back the frames the module
     /// sent, in order.
-    fn handle(&mut self, frame: &[u8]) -> Result<Vec<Vec<u8>>, Trap>;
+    fn handle(&mut self, frame: &[u8], watch: &Watch) -> Result<Vec<Vec<u8>>, Trap>;
     /// The linear memory's current size in bytes.
     fn memory_bytes(&self) -> usize;
 }
@@ -75,10 +146,11 @@ impl Engine {
         Engine { inner: wasmi_engine::Runtime::new() }
     }
 
-    /// Compiles and instantiates `wasm` under `limits` and checks its exports and its `ft_api`.
-    pub fn load(&self, wasm: &[u8], limits: &Limits) -> Result<Box<dyn Sandbox>, LoadError> {
+    /// Compiles and instantiates `wasm` under `limits` and checks its exports and its `ft_api` (which `stop` and the
+    /// message time limit watch like any call).
+    pub fn load(&self, wasm: &[u8], limits: &Limits, stop: &Stop) -> Result<Box<dyn Sandbox>, LoadError> {
         let mut sandbox: Box<dyn Sandbox> = Box::new(self.inner.load(wasm, limits)?);
-        match sandbox.api() {
+        match sandbox.api(&Watch::new(stop, limits)) {
             Ok(api) if api == ft_plugin_core::API as i32 => Ok(sandbox),
             Ok(api) => Err(LoadError::Api(api)),
             Err(_) => Err(LoadError::Api(-1)),
@@ -116,13 +188,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_outbox_counts_frames_and_bounds_their_length() {
-        let mut o = Outbox { frames: Vec::new(), frames_per_message: 2, frame_bytes: 10 };
+    fn the_outbox_counts_frames_and_bounds_their_length_and_their_sum() {
+        let mut o = Outbox { frames: Vec::new(), bytes: 0, frames_per_message: 3, frame_bytes: 10, bytes_per_message: 15 };
         assert_eq!(o.accept(10), Ok(()));
-        assert!(o.accept(11).is_err());
         o.frames.push(vec![0; 10]);
-        o.frames.push(vec![0; 10]);
-        assert!(o.accept(1).is_err(), "the third frame");
+        assert!(o.accept(11).is_err(), "longer than a frame may be");
+        assert!(o.accept(6).is_err(), "the sum would pass fifteen");
+        assert_eq!(o.accept(5), Ok(()));
+        o.frames.push(vec![0; 5]);
+        assert!(o.accept(1).is_err(), "nothing left for one more byte");
+        assert_eq!(o.accept(0), Ok(()), "an empty frame still fits");
+        o.frames.push(Vec::new());
+        assert!(o.accept(0).is_err(), "the fourth frame");
+        assert_eq!(o.take().len(), 3);
+        assert_eq!(o.bytes, 0);
+        assert_eq!(o.accept(10), Ok(()), "a new call, a new budget");
     }
 
     #[test]

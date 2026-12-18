@@ -10,6 +10,7 @@
 
 use std::fmt;
 
+use crate::url::{self, Url};
 use serde::{Deserialize, Serialize};
 
 use crate::version::Version;
@@ -91,13 +92,10 @@ pub struct Files {
 }
 
 impl Plugin {
-    /// Whether the plug-in may send a request to `url`: `https` only, no user name in the authority, no port, and a
-    /// host that is one of the manifest's domains byte for byte (no sub-domains, no wildcards).
+    /// Whether the plug-in may send a request to `url`: an address by [`plugin_url`] whose host is one of the
+    /// manifest's domains byte for byte (no sub-domains, no wildcards).
     pub fn allows_url(&self, url: &str) -> bool {
-        match url_host(url) {
-            Some(host) => self.net.iter().any(|d| d == host),
-            None => false,
-        }
+        plugin_url(url).is_some_and(|u| self.net.contains(&u.host))
     }
 
     /// The manifest this plug-in decodes from again.
@@ -124,13 +122,35 @@ impl Plugin {
     }
 }
 
-/// The host of an `https` address: the text after `https://` up to the first `/`, `?` or `#`, lower-cased, if it
-/// holds no `@` and no `:`, and is a domain by [`is_domain`]'s rules.
-pub fn url_host(url: &str) -> Option<&str> {
-    let rest = url.strip_prefix("https://")?;
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = &rest[..end];
-    (is_domain(host) && !host.bytes().any(|b| b.is_ascii_uppercase())).then_some(host)
+/// An address a plug-in may ask for, read by the parser the update module sends with ([`crate::url`]): `https`
+/// only, no port written, no user name, no fragment, nothing outside printable ASCII, and a host by [`is_domain`]'s
+/// rules in lower case. The host is compared with the manifest's list; the path and query are checked for shape
+/// only.
+pub fn plugin_url(text: &str) -> Option<Url> {
+    let u = url::parse(text)?;
+    (u.secure && u.port.is_none() && is_domain(&u.host) && !u.host.bytes().any(|b| b.is_ascii_uppercase())).then_some(u)
+}
+
+/// Whether `name`'s stem (before the first dot, trailing spaces and dots dropped) is a name Windows gives a device
+/// whatever the folder and extension: `CON`, `PRN`, `AUX`, `NUL`, `COM0` to `COM9`, `LPT0` to `LPT9`, and the
+/// console's `CONIN$` and `CONOUT$`, in any letter case, with the superscript digits `¹`, `²`, `³` counting as digits.
+/// Such a name is never a plug-in's id, entry, icon or output file.
+pub fn is_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']);
+    let upper: String = stem
+        .chars()
+        .map(|c| match c {
+            '\u{b9}' => '1',
+            '\u{b2}' => '2',
+            '\u{b3}' => '3',
+            c => c.to_ascii_uppercase(),
+        })
+        .collect();
+    match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        s if s.len() == 4 && (s.starts_with("COM") || s.starts_with("LPT")) => s.as_bytes()[3].is_ascii_digit(),
+        _ => false,
+    }
 }
 
 /// A host name as the manifest writes it: ASCII letters, digits and hyphens in labels of 1 to 63 joined by dots,
@@ -151,8 +171,8 @@ pub fn is_domain(s: &str) -> bool {
     labels.iter().all(|l| label_ok(l)) && !labels[labels.len() - 1].bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A plug-in id: 1 to 64 of `a-z`, `0-9` and `-`, starting with a letter, not ending with `-`, no `--`. It names the
-/// plug-in's folder and keys every record about it.
+/// A plug-in id: 1 to 64 of `a-z`, `0-9` and `-`, starting with a letter, not ending with `-`, no `--`, not a
+/// device name. It names the plug-in's folder and keys every record about it.
 pub fn is_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_ID
@@ -160,10 +180,11 @@ pub fn is_id(s: &str) -> bool {
         && s.as_bytes()[0].is_ascii_lowercase()
         && !s.ends_with('-')
         && !s.contains("--")
+        && !is_device_name(s)
 }
 
 /// A file inside the plug-in's folder and nowhere else: 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`,
-/// not starting with `.`, ending with `.<ext>`.
+/// not starting with `.`, not a device name, ending with `.<ext>`.
 pub fn is_plain_file(s: &str, ext: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_FILE_NAME
@@ -172,6 +193,7 @@ pub fn is_plain_file(s: &str, ext: &str) -> bool {
         && s.len() > ext.len() + 1
         && s.ends_with(ext)
         && s.as_bytes()[s.len() - ext.len() - 1] == b'.'
+        && !is_device_name(s)
 }
 
 /// A keyword as typed in the input window: 1 to 32 characters, no white space, no control character. Any script.
@@ -192,6 +214,8 @@ pub enum Refusal {
     TooLong,
     /// Not the JSON object of a manifest.
     Json,
+    /// A required field is not there.
+    Missing(String),
     /// Built against a host API this build does not speak.
     Api(u32),
     Id,
@@ -215,6 +239,7 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::TooLong => write!(f, "plugin.json is longer than {MAX_MANIFEST} bytes"),
             Refusal::Json => write!(f, "plugin.json is not the JSON object of a manifest"),
+            Refusal::Missing(field) => write!(f, "plugin.json has no {field}"),
             Refusal::Api(n) => write!(f, "the plug-in needs host API {n}; this build speaks {API}"),
             Refusal::Id => write!(f, "id is not 1 to {MAX_ID} of a-z, 0-9 and single hyphens starting with a letter"),
             Refusal::Name => write!(f, "name is empty, longer than {MAX_NAME} characters, or has control characters or outer spaces"),
@@ -242,7 +267,14 @@ pub fn decode(text: &str) -> Result<Plugin, Refusal> {
     if text.len() > MAX_MANIFEST {
         return Err(Refusal::TooLong);
     }
-    let m: Manifest = serde_json::from_str(text).map_err(|_| Refusal::Json)?;
+    let m: Manifest = serde_json::from_str(text).map_err(|e| {
+        // serde's own words for a field that is not there: "missing field `name`".
+        let text = e.to_string();
+        match text.strip_prefix("missing field `").and_then(|r| r.split_once('`')) {
+            Some((field, _)) => Refusal::Missing(field.to_string()),
+            None => Refusal::Json,
+        }
+    })?;
     check(&m)
 }
 
@@ -354,7 +386,9 @@ mod tests {
     fn unknown_fields_are_ignored_and_missing_ones_refused() {
         let text = r#"{"api":1,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.wasm","later":true}"#;
         assert!(decode(text).is_ok());
-        assert_eq!(decode(r#"{"api":1,"id":"a"}"#), Err(Refusal::Json));
+        assert_eq!(decode(r#"{"api":1,"id":"a"}"#), Err(Refusal::Missing("name".into())));
+        assert_eq!(decode(r#"{"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"]}"#), Err(Refusal::Missing("api".into())));
+        assert_eq!(decode(r#"{"api":"1","id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.wasm"}"#), Err(Refusal::Json));
         assert_eq!(decode("[]"), Err(Refusal::Json));
         assert_eq!(decode(""), Err(Refusal::Json));
         assert_eq!(decode(&" ".repeat(MAX_MANIFEST + 1)), Err(Refusal::TooLong));
@@ -373,7 +407,7 @@ mod tests {
         for ok in ["a", "tinyimg", "unit-convert", "x1-2-3", &"a".repeat(MAX_ID)] {
             assert!(is_id(ok), "{ok:?}");
         }
-        for bad in ["", "Echo", "1abc", "-a", "a-", "a--b", "a_b", "a.b", "a b", "回声", &"a".repeat(MAX_ID + 1)] {
+        for bad in ["", "Echo", "1abc", "-a", "a-", "a--b", "a_b", "a.b", "a b", "回声", "con", "nul", "aux", "prn", "com1", "lpt9", "com0", &"a".repeat(MAX_ID + 1)] {
             assert!(!is_id(bad), "{bad:?}");
             assert_eq!(check(&Manifest { id: bad.into(), ..good() }), Err(Refusal::Id));
         }
@@ -415,16 +449,17 @@ mod tests {
 
     #[test]
     fn the_entry_and_the_icon_are_plain_file_names_in_the_plug_ins_folder() {
-        for ok in ["echo.wasm", "my-plugin_1.wasm", "a.b.wasm"] {
+        for ok in ["echo.wasm", "my-plugin_1.wasm", "a.b.wasm", "console.wasm", "com.wasm", "lpt.wasm", "nul2.wasm"] {
             assert!(is_plain_file(ok, "wasm"), "{ok:?}");
         }
-        for bad in ["", ".wasm", ".echo.wasm", "echo.WASM", "echo.wasm ", "sub/echo.wasm", "sub\\echo.wasm", "..\\echo.wasm", "C:echo.wasm", "回声.wasm", "echo.png"] {
+        for bad in ["", ".wasm", ".echo.wasm", "echo.WASM", "echo.wasm ", "sub/echo.wasm", "sub\\echo.wasm", "..\\echo.wasm", "C:echo.wasm", "回声.wasm", "echo.png", "con.wasm", "NUL.wasm", "Com1.wasm", "lpt9.x.wasm"] {
             assert!(!is_plain_file(bad, "wasm"), "{bad:?}");
             assert_eq!(check(&Manifest { entry: bad.into(), ..good() }), Err(Refusal::Entry), "{bad:?}");
         }
         assert_eq!(check(&Manifest { entry: format!("{}.wasm", "a".repeat(MAX_FILE_NAME - 4)), ..good() }), Err(Refusal::Entry));
         assert!(check(&Manifest { entry: format!("{}.wasm", "a".repeat(MAX_FILE_NAME - 5)), ..good() }).is_ok());
         assert_eq!(check(&Manifest { icon: Some("icon.jpg".into()), ..good() }), Err(Refusal::Icon));
+        assert_eq!(check(&Manifest { icon: Some("nul.png".into()), ..good() }), Err(Refusal::Icon));
         assert_eq!(check(&Manifest { icon: Some("../icon.png".into()), ..good() }), Err(Refusal::Icon));
     }
 
@@ -459,12 +494,22 @@ mod tests {
     }
 
     #[test]
+    fn device_names_are_known_in_every_spelling_windows_takes() {
+        for d in ["CON", "con", "Con", "PRN", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt0", "COM\u{b9}", "LPT\u{b2}", "con.png", "NUL.tar.gz", "com1 ", "nul.", "aux .", "CONIN$", "conout$.txt"] {
+            assert!(is_device_name(d), "{d:?}");
+        }
+        for ok in ["", "console", "con1", "com", "com10", "lpt", "lptx", "nul2", "a.con", "con-", "conin", "clock$"] {
+            assert!(!is_device_name(ok), "{ok:?}");
+        }
+    }
+
+    #[test]
     fn a_url_is_allowed_only_to_a_listed_host_over_https() {
         let p = check(&good()).unwrap();
         assert!(p.allows_url("https://api.example.com/shrink"));
         assert!(p.allows_url("https://api.example.com"));
         assert!(p.allows_url("https://api.example.com?x=1"));
-        assert!(p.allows_url("https://api.example.com#top"));
+        assert!(!p.allows_url("https://api.example.com#top"), "a fragment never goes on the wire");
         for bad in [
             "http://api.example.com/",
             "https://API.example.com/",
@@ -476,11 +521,19 @@ mod tests {
             "https:///api.example.com",
             "api.example.com",
             "",
+            "https://api.example.com/\r\nHost: evil.com",
+            "https://api.example.com#.evil.com:8443/",
+            "https://api.example.com/x#top",
+            "https://api.example.com/a b",
+            "https://api.example.com/\u{0}",
         ] {
             assert!(!p.allows_url(bad), "{bad:?}");
         }
-        assert_eq!(url_host("https://a.b/c"), Some("a.b"));
-        assert_eq!(url_host("https://a.b"), Some("a.b"));
-        assert_eq!(url_host("https://a.b@c.d/"), None);
+        assert!(p.allows_url("https://api.example.com?@evil.com"), "the query is not the host");
+        assert_eq!(plugin_url("https://a.b/c").map(|u| (u.host, u.path)), Some(("a.b".into(), "/c".into())));
+        assert_eq!(plugin_url("https://a.b").map(|u| u.path), Some("/".into()));
+        assert_eq!(plugin_url("https://a.b@c.d/"), None);
+        assert_eq!(plugin_url("https://a.b:443/"), None);
+        assert_eq!(plugin_url("http://a.b/"), None);
     }
 }

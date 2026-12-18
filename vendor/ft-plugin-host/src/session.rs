@@ -2,21 +2,23 @@
 //! last tree, the files the person dropped (numbered for the plug-in, with their paths kept here), the pictures the
 //! plug-in sent and its open requests. Every message to the plug-in goes through [`Session::send`]'s loop: the frame
 //! in, the frames out, each checked, each turned into an [`Action`] for the program or answered on the spot when the
-//! manifest does not allow it (`refused`) or the thing asked for is not there (`missing`). A fault stops the session
-//! for good; the program drops it and the panel.
+//! manifest does not allow it (`refused`) or the thing asked for is not there (`missing`). Each such answer is one
+//! more call into the plug-in inside the same loop, so the loop is bounded: so many answers per program call, so
+//! many bytes out of the plug-in per program call, so many bytes of pictures kept ([`crate::Limits`]); past any of
+//! these the plug-in is stopped. A fault stops the session for good; the program drops it and the panel.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use ft_plugin_core::manifest::Plugin;
+use ft_plugin_core::manifest::{self, Plugin};
 use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
-use crate::engine::{Engine, LoadError, Sandbox, Trap};
+use crate::engine::{Engine, LoadError, Sandbox, Stop, Trap, Watch};
 use crate::Limits;
 
-/// Pictures a plug-in may have sent at once.
+/// Pictures a plug-in may have sent at once (their bytes together are bounded by [`crate::Limits::picture_bytes`]).
 pub const MAX_PICTURES: usize = 64;
 
 /// What the program does for the plug-in, in order. The program answers `Read`, `Write` and `Http` through
@@ -29,10 +31,15 @@ pub enum Action {
     Read { request: RequestId, file: FileId, path: PathBuf },
     /// Write `bytes` as a file named `name` where the person agreed, next to `beside` when the setting says so.
     Write { request: RequestId, name: String, bytes: Vec<u8>, beside: Option<PathBuf> },
-    /// Send this request through the system HTTP and answer `request`. The address passed the manifest's `net`.
-    Http { request: RequestId, method: Method, url: String, headers: Vec<Header>, body: Vec<u8> },
+    /// Send this request through the system HTTP and answer `request`. `url` is the address as the plug-in wrote it
+    /// and `target` is the same read by [`ft_plugin_core::url::parse`], the parser the system HTTP uses: its host passed
+    /// the manifest's `net`, so the request goes to that host and no other. Redirects are not followed on their own
+    /// (design.md, section 3).
+    Http { request: RequestId, method: Method, url: String, target: ft_plugin_core::url::Url, headers: Vec<Header>, body: Vec<u8> },
     /// A picture arrived or changed ([`Session::picture`] has its bytes).
     Picture(PictureId),
+    /// 打开所在文件夹: show the file at `path`, one this plug-in wrote, in the file manager.
+    Reveal { path: PathBuf },
     Notify { text: String, level: Level },
     /// The plug-in is done: close the panel and drop the session.
     Close,
@@ -50,6 +57,8 @@ pub struct Dropped {
 /// Why the session stopped. After one of these every call answers [`Fault::Stopped`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
+    /// The manifest handed to `open` does not pass [`manifest::check`] (the program checks it again before each load).
+    Manifest(manifest::Refusal),
     Load(LoadError),
     Trap(Trap),
     /// A frame the host could not read.
@@ -58,8 +67,14 @@ pub enum Fault {
     Message(protocol::Fault),
     /// A request number still open, used again.
     Request(RequestId),
-    /// More than [`MAX_PICTURES`] pictures.
+    /// More than [`MAX_PICTURES`] pictures, or more bytes of them together than [`crate::Limits::picture_bytes`].
     Pictures,
+    /// A `Reveal` of a number that is not a file this plug-in wrote.
+    Reveal(FileId),
+    /// More answers of the session's own in one program call than [`crate::Limits::replies_per_message`].
+    Replies,
+    /// More bytes out of the plug-in in one program call than [`crate::Limits::bytes_per_message`].
+    Bytes,
     /// The session had already stopped or closed.
     Stopped,
 }
@@ -76,10 +91,16 @@ pub struct Session {
     limits: Limits,
     sandbox: Box<dyn Sandbox>,
     tree: Option<Tree>,
+    /// The files the person dropped, the only ones a `Read` or a `Write`'s `beside` may name.
     files: BTreeMap<FileId, Dropped>,
+    /// The files this plug-in wrote, the only ones a `Reveal` may name. Numbered in the same series as `files`.
+    written: BTreeMap<FileId, PathBuf>,
     next_file: u32,
     requests: HashMap<RequestId, Pending>,
     pictures: HashMap<PictureId, Vec<u8>>,
+    picture_bytes: usize,
+    /// The program's handle to end a running call from another thread ([`Session::stop_handle`]).
+    stop: Stop,
     state: State,
 }
 
@@ -91,22 +112,40 @@ enum State {
 }
 
 impl Session {
-    /// Loads `wasm` under `plugin`'s manifest and sends `Open`; the actions are the plug-in's first tree.
+    /// Checks `plugin`'s manifest again, loads `wasm` under it and sends `Open`; the actions are the plug-in's
+    /// first tree.
     pub fn open(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits) -> Result<(Session, Vec<Action>), Fault> {
-        let sandbox = engine.load(wasm, &limits).map_err(Fault::Load)?;
+        Session::open_with(engine, plugin, wasm, limits, Stop::new())
+    }
+
+    /// [`Session::open`] under a [`Stop`] the program already holds, so that the load and `Open` can be ended from
+    /// another thread too (the panel closed while the plug-in was still starting).
+    pub fn open_with(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits, stop: Stop) -> Result<(Session, Vec<Action>), Fault> {
+        let plugin = manifest::check(&plugin.to_manifest()).map_err(Fault::Manifest)?;
+        let sandbox = engine.load(wasm, &limits, &stop).map_err(Fault::Load)?;
         let mut session = Session {
             plugin,
             limits,
             sandbox,
             tree: None,
             files: BTreeMap::new(),
+            written: BTreeMap::new(),
             next_file: 1,
             requests: HashMap::new(),
             pictures: HashMap::new(),
+            picture_bytes: 0,
+            stop,
             state: State::Open,
         };
         let actions = session.send(ToPlugin::Open { api: API }, Vec::new())?;
         Ok((session, actions))
+    }
+
+    /// A handle the program keeps on its interface thread while this session runs on the plug-in's: using it ends the
+    /// call that is running at the end of its current fuel slice with [`Trap::Cancelled`] (and so stops the session),
+    /// and every later call. The way to close a panel whose plug-in is busy.
+    pub fn stop_handle(&self) -> Stop {
+        self.stop.clone()
     }
 
     pub fn plugin(&self) -> &Plugin {
@@ -126,6 +165,11 @@ impl Session {
     /// A dropped file, by the number the plug-in knows it by.
     pub fn file(&self, id: FileId) -> Option<&Dropped> {
         self.files.get(&id)
+    }
+
+    /// The bytes of every picture kept, together.
+    pub fn picture_bytes(&self) -> usize {
+        self.picture_bytes
     }
 
     /// The instance's linear memory right now, in bytes.
@@ -185,11 +229,24 @@ impl Session {
         self.send(ToPlugin::File { request, outcome }, bytes)
     }
 
-    /// The program's answer to a `Write`.
-    pub fn written(&mut self, request: RequestId, outcome: WriteOutcome) -> Result<Vec<Action>, Fault> {
+    /// The program's answer to a `Write`: `Ok(path)` with the file as written (its name is the path's last part;
+    /// the plug-in is told the name and a number it may `Reveal` the file by), or the outcome that says why not (an
+    /// `Err` of `Written` is told as `Failed`: only the session gives a written file its number).
+    pub fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
         if self.requests.remove(&request) != Some(Pending::Write) {
             return Ok(Vec::new());
         }
+        let outcome = match outcome {
+            Ok(path) => {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let file = FileId(self.next_file);
+                self.next_file += 1;
+                self.written.insert(file, path);
+                WriteOutcome::Written { file, name }
+            }
+            Err(WriteOutcome::Written { .. }) => WriteOutcome::Failed,
+            Err(other) => other,
+        };
         self.send(ToPlugin::Written { request, outcome }, Vec::new())
     }
 
@@ -236,59 +293,89 @@ impl Session {
     }
 
     fn run(&mut self, message: ToPlugin, payload: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        let closing = matches!(message, ToPlugin::Close);
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((message, payload));
         let mut actions = Vec::new();
+        let mut replies = 0usize;
+        let mut bytes = 0usize;
+        let (reply_limit, byte_limit) = (self.limits.replies_per_message, self.limits.bytes_per_message);
+        // One time limit for the whole program call, the session's own answers included.
+        let stop = self.stop.clone();
+        let watch = Watch::new(&stop, &self.limits);
         while let Some((message, payload)) = queue.pop_front() {
-            let closing = matches!(message, ToPlugin::Close);
             let frame = wire::to_plugin(&message, &payload);
-            let frames = self.sandbox.handle(&frame).map_err(Fault::Trap)?;
+            let frames = self.sandbox.handle(&frame, &watch).map_err(Fault::Trap)?;
+            bytes = bytes.saturating_add(frames.iter().map(Vec::len).sum());
+            if bytes > byte_limit {
+                return Err(Fault::Bytes);
+            }
             for frame in frames {
                 let (reply, payload) = wire::from_plugin(&frame).map_err(Fault::Wire)?;
                 reply.check(payload.len()).map_err(Fault::Message)?;
                 if self.state != State::Open {
                     break;
                 }
+                // While closing, only the plug-in's own `Close` counts; nothing else is drawn, asked or kept.
+                if closing {
+                    if let FromPlugin::Close = reply {
+                        self.state = State::Closed;
+                        actions.push(Action::Close);
+                    }
+                    continue;
+                }
+                let mut answer = |queue: &mut std::collections::VecDeque<(ToPlugin, Vec<u8>)>, m: ToPlugin| -> Result<(), Fault> {
+                    replies += 1;
+                    if replies > reply_limit {
+                        return Err(Fault::Replies);
+                    }
+                    queue.push_back((m, Vec::new()));
+                    Ok(())
+                };
                 match reply {
                     FromPlugin::Ui { tree } => {
-                        if !closing {
-                            self.tree = Some(tree.clone());
-                            actions.push(Action::Ui(tree));
-                        }
+                        self.tree = Some(tree.clone());
+                        actions.push(Action::Ui(tree));
                     }
                     FromPlugin::Read { request, file } => {
                         if !self.plugin.files.read {
-                            queue.push_back((ToPlugin::File { request, outcome: FileOutcome::Refused }, Vec::new()));
+                            answer(&mut queue, ToPlugin::File { request, outcome: FileOutcome::Refused })?;
                         } else if let Some(path) = self.files.get(&file).map(|d| d.path.clone()) {
                             self.begin(request, Pending::Read)?;
                             actions.push(Action::Read { request, file, path });
                         } else {
-                            queue.push_back((ToPlugin::File { request, outcome: FileOutcome::Missing }, Vec::new()));
+                            answer(&mut queue, ToPlugin::File { request, outcome: FileOutcome::Missing })?;
                         }
                     }
                     FromPlugin::Write { request, name, beside } => {
                         if !self.plugin.files.write {
-                            queue.push_back((ToPlugin::Written { request, outcome: WriteOutcome::Refused }, Vec::new()));
+                            answer(&mut queue, ToPlugin::Written { request, outcome: WriteOutcome::Refused })?;
                         } else {
                             self.begin(request, Pending::Write)?;
                             let beside = beside.and_then(|f| self.files.get(&f)).map(|d| d.path.clone());
                             actions.push(Action::Write { request, name, bytes: payload.to_vec(), beside });
                         }
                     }
-                    FromPlugin::Http { request, method, url, headers } => {
-                        if !self.plugin.allows_url(&url) {
-                            queue.push_back((ToPlugin::Http { request, outcome: HttpOutcome::Refused }, Vec::new()));
-                        } else {
+                    FromPlugin::Http { request, method, url, headers } => match manifest::plugin_url(&url).filter(|u| self.plugin.net.contains(&u.host)) {
+                        Some(target) => {
                             self.begin(request, Pending::Http)?;
-                            actions.push(Action::Http { request, method, url, headers, body: payload.to_vec() });
+                            actions.push(Action::Http { request, method, url, target, headers, body: payload.to_vec() });
                         }
-                    }
+                        None => answer(&mut queue, ToPlugin::Http { request, outcome: HttpOutcome::Refused })?,
+                    },
                     FromPlugin::Picture { picture } => {
-                        if !self.pictures.contains_key(&picture) && self.pictures.len() >= MAX_PICTURES {
+                        let before = self.pictures.get(&picture).map_or(0, Vec::len);
+                        let after = self.picture_bytes - before + payload.len();
+                        if (!self.pictures.contains_key(&picture) && self.pictures.len() >= MAX_PICTURES) || after > self.limits.picture_bytes {
                             return Err(Fault::Pictures);
                         }
+                        self.picture_bytes = after;
                         self.pictures.insert(picture, payload.to_vec());
                         actions.push(Action::Picture(picture));
+                    }
+                    FromPlugin::Reveal { file } => {
+                        let path = self.written.get(&file).ok_or(Fault::Reveal(file))?;
+                        actions.push(Action::Reveal { path: path.clone() });
                     }
                     FromPlugin::Notify { text, level } => actions.push(Action::Notify { text, level }),
                     FromPlugin::Close => {

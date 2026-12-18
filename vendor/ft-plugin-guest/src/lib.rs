@@ -21,7 +21,7 @@
 
 use std::cell::RefCell;
 
-use ft_plugin_core::protocol::{FromPlugin, Level, ToPlugin};
+use ft_plugin_core::protocol::{FileId, FromPlugin, Level, ToPlugin};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::wire;
 
@@ -51,6 +51,11 @@ impl Host {
 
     pub fn notify(&mut self, text: &str, level: Level) {
         self.send(&FromPlugin::Notify { text: text.to_string(), level }, &[]);
+    }
+
+    /// 打开所在文件夹 for a file this plug-in wrote, by the number `Written` gave.
+    pub fn reveal(&mut self, file: FileId) {
+        self.send(&FromPlugin::Reveal { file }, &[]);
     }
 
     pub fn close(&mut self) {

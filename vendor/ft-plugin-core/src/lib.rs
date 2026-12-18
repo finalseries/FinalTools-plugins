@@ -9,6 +9,8 @@
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
 //! - [`wire`]: how a message and the bytes that go with it are framed when they cross the sandbox boundary.
 //! - [`version`]: `MAJOR.MINOR.PATCH`, the plug-in's own version.
+//! - [`url`]: the one reading of an address in the program: a plug-in's requests are checked by it and the update
+//!   module sends by it.
 //!
 //! `docs/08-plugins/design.md` says why each is shaped as it is.
 
@@ -17,6 +19,7 @@
 pub mod manifest;
 pub mod protocol;
 pub mod ui;
+pub mod url;
 pub mod version;
 pub mod wire;
 

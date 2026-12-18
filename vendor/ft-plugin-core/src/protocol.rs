@@ -50,7 +50,7 @@ pub enum ToPlugin {
     Event { event: Event },
     /// The answer to a `Read`: with `Data`, the frame's payload is the file's bytes.
     File { request: RequestId, outcome: FileOutcome },
-    /// The answer to a `Write`.
+    /// The answer to a `Write`: with `Written`, the file's number, which a `Reveal` may name.
     Written { request: RequestId, outcome: WriteOutcome },
     /// The answer to an `Http` request: with `Response`, the frame's payload is the body.
     Http { request: RequestId, outcome: HttpOutcome },
@@ -76,8 +76,9 @@ pub enum FileOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WriteOutcome {
-    /// Written under this name (the one asked for, or the host's variant of it when that name was taken).
-    Written { name: String },
+    /// Written under this name (the one asked for, or the host's variant of it when that name was taken), and
+    /// numbered like a dropped file; the number names it to `Reveal`.
+    Written { file: FileId, name: String },
     /// The manifest does not grant `files: write`.
     Refused,
     /// The person did not agree to the place.
@@ -142,6 +143,9 @@ pub enum FromPlugin {
     /// The frame's payload is an encoded image (PNG, JPEG, GIF, BMP or WebP; the host decodes) to show as
     /// [`crate::ui::Picture::Sent`] with this id.
     Picture { picture: PictureId },
+    /// 打开所在文件夹: show a file this plug-in wrote (by the number `Written` gave; a dropped file's number is
+    /// refused) in the system's file manager. No answer; the session stops a plug-in that names any other number.
+    Reveal { file: FileId },
     /// A line the host shows the person outside the panel (the input window's notice).
     Notify {
         text: String,
@@ -176,12 +180,14 @@ pub const MAX_WRITE_NAME: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
     Tree(crate::ui::Fault),
-    /// Not a plain file name: empty, too long, starting with a dot, or with a character outside letters, digits,
-    /// spaces, `.`, `_`, `-` and `()`, or a path separator.
+    /// Not a name the host writes ([`is_write_name`]): empty, too long, starting with a dot, a character outside
+    /// letters, digits, spaces, `.`, `_`, `-` and `()`, a path separator, a device name, or an extension of
+    /// [`BLOCKED_EXTENSIONS`].
     WriteName,
-    /// Longer than [`MAX_URL`], or not `https://`.
+    /// Longer than [`MAX_URL`], or not an address by [`crate::manifest::plugin_url`].
     Url,
-    /// Too many, or a name or value outside printable ASCII or over [`MAX_HEADER`].
+    /// Too many, a name or value outside printable ASCII or over [`MAX_HEADER`], or a header of
+    /// [`BLOCKED_HEADERS`] (or `Proxy-*`).
     Header,
     /// Over [`MAX_NOTICE`] or with a control character.
     Notice,
@@ -189,20 +195,38 @@ pub enum Fault {
     Payload,
 }
 
+/// Extensions the host never writes, whatever the manifest grants: what Windows runs, what the shell follows, what
+/// configures a folder or a program, and the disk images that open as a drive. Compared without regard to letter
+/// case against the text after the last dot.
+pub const BLOCKED_EXTENSIONS: [&str; 52] = [
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "ps1xml", "vbs", "vbe", "js", "jse", "wsf", "wsh", "wsc", "hta", "cpl", "msi", "msp", "mst", "msc", "scr", "pif", "lnk", "url", "dll", "sys", "drv",
+    "ocx", "inf", "ini", "reg", "application", "appref-ms", "gadget", "jar", "vb", "settingcontent-ms", "appx", "msix", "diagcab", "chm", "hlp", "library-ms",
+    "website", "search-ms", "searchconnector-ms", "xll", "iso", "img", "vhd", "vhdx",
+];
+
+/// Headers a plug-in may not set: the host names the host, WinHTTP frames the request, the person's cookies are
+/// not the plug-in's. `Proxy-*` is refused as a prefix.
+pub const BLOCKED_HEADERS: [&str; 11] = ["host", "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect", "cookie", "cookie2"];
+
 /// A file name a plug-in may ask the host to write: any script's letters and digits, spaces inside, `.`, `_`, `-`,
-/// `(` and `)`, not starting with a dot or a space, not ending with a space or a dot, 1 to 128 characters.
+/// `(` and `)`, not starting with a dot or a space, not ending with a space or a dot, 1 to 128 characters, not a
+/// device name ([`crate::manifest::is_device_name`]), not an extension of [`BLOCKED_EXTENSIONS`].
 pub fn is_write_name(s: &str) -> bool {
     let n = s.chars().count();
     (1..=MAX_WRITE_NAME).contains(&n)
         && !s.starts_with(['.', ' '])
         && !s.ends_with([' ', '.'])
         && s.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '(' | ')'))
+        && !crate::manifest::is_device_name(s)
+        && !s.rsplit_once('.').is_some_and(|(_, ext)| BLOCKED_EXTENSIONS.iter().any(|b| ext.eq_ignore_ascii_case(b)))
 }
 
-fn header_ok(h: &Header) -> bool {
+/// A header a plug-in may set: a token name not in [`BLOCKED_HEADERS`] and not `Proxy-*`, a printable ASCII value.
+pub fn header_ok(h: &Header) -> bool {
     let token = |s: &str| !s.is_empty() && s.len() <= MAX_HEADER && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     let value = |s: &str| s.len() <= MAX_HEADER && s.bytes().all(|b| (0x20..0x7f).contains(&b));
-    token(&h.name) && value(&h.value)
+    let lower = h.name.to_ascii_lowercase();
+    token(&h.name) && value(&h.value) && !BLOCKED_HEADERS.contains(&lower.as_str()) && !lower.starts_with("proxy-")
 }
 
 impl FromPlugin {
@@ -217,7 +241,7 @@ impl FromPlugin {
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -225,7 +249,7 @@ impl FromPlugin {
                 (payload_len > 0).then_some(()).ok_or(Fault::Payload)
             }
             FromPlugin::Http { url, headers, method, .. } => {
-                if url.len() > MAX_URL || crate::manifest::url_host(url).is_none() {
+                if url.len() > MAX_URL || crate::manifest::plugin_url(url).is_none() {
                     return Err(Fault::Url);
                 }
                 if headers.len() > MAX_HEADERS || !headers.iter().all(header_ok) {
@@ -273,6 +297,7 @@ mod tests {
         let msgs = vec![
             FromPlugin::Ui { tree: tree() },
             FromPlugin::Read { request: RequestId(1), file: FileId(2) },
+            FromPlugin::Reveal { file: FileId(9) },
             FromPlugin::Write { request: RequestId(2), name: "a (compressed).png".into(), beside: Some(FileId(2)) },
             FromPlugin::Http { request: RequestId(3), method: Method::Post, url: "https://api.example.com/shrink".into(), headers: vec![Header { name: "Authorization".into(), value: "Basic x".into() }] },
             FromPlugin::Picture { picture: PictureId(1) },
@@ -297,6 +322,8 @@ mod tests {
         assert_eq!(FromPlugin::Ui { tree: tree() }.check(1), Err(Fault::Payload));
         assert_eq!(FromPlugin::Close.check(1), Err(Fault::Payload));
         assert_eq!(FromPlugin::Read { request: RequestId(1), file: FileId(1) }.check(1), Err(Fault::Payload));
+        assert_eq!(FromPlugin::Reveal { file: FileId(1) }.check(1), Err(Fault::Payload));
+        assert_eq!(FromPlugin::Reveal { file: FileId(1) }.check(0), Ok(()));
         let write = FromPlugin::Write { request: RequestId(1), name: "a.png".into(), beside: None };
         assert_eq!(write.check(0), Err(Fault::Payload));
         assert_eq!(write.check(1), Ok(()));
@@ -318,12 +345,40 @@ mod tests {
 
     #[test]
     fn write_names_are_plain_file_names_in_any_script() {
-        for ok in ["a.png", "图片 (已压缩).png", "report_2026-12-18.txt", "noext", &"a".repeat(MAX_WRITE_NAME)] {
+        for ok in ["a.png", "图片 (已压缩).png", "report_2026-12-18.txt", "noext", "console.txt", "com10.png", "setup.exe.png", "a.jpeg", "notes.md", &"a".repeat(MAX_WRITE_NAME)] {
             assert!(is_write_name(ok), "{ok:?}");
         }
         for bad in ["", ".hidden", " a.png", "a.png ", "a.png.", "a/b.png", "a\\b.png", "C:a.png", "a:b", "a*b", "a?b", "a\"b", "a<b", "a|b", "a\nb", "..", &"a".repeat(MAX_WRITE_NAME + 1)] {
             assert!(!is_write_name(bad), "{bad:?}");
             assert_eq!(FromPlugin::Write { request: RequestId(1), name: bad.into(), beside: None }.check(1), Err(Fault::WriteName), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn device_names_and_runnable_extensions_are_never_written() {
+        for bad in ["CON", "con", "NUL", "AUX", "PRN", "COM1", "com9.png", "LPT1.txt", "COM\u{b9}", "LPT\u{b2}.png", "nul.tar.gz", "Con.PNG"] {
+            assert!(!is_write_name(bad), "{bad:?}");
+        }
+        for bad in ["setup.exe", "run.bat", "run.BAT", "x.lnk", "a.url", "a.scr", "desktop.ini", "autorun.inf", "a.ps1", "a.cmd", "a.com", "a.msi", "a.dll", "a.js", "a.vbs", "a.hta", "a.reg", "a.jar", "a.settingcontent-ms", "a.appref-ms", "a.png.exe"] {
+            assert!(!is_write_name(bad), "{bad:?}");
+            assert_eq!(FromPlugin::Write { request: RequestId(1), name: bad.into(), beside: None }.check(1), Err(Fault::WriteName), "{bad:?}");
+        }
+        for ext in BLOCKED_EXTENSIONS {
+            assert!(!is_write_name(&format!("a.{ext}")), "{ext}");
+        }
+    }
+
+    #[test]
+    fn the_host_and_framing_headers_are_the_hosts_alone() {
+        let http = |name: &str| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![Header { name: name.into(), value: "x".into() }] }.check(0);
+        for bad in ["Host", "host", "HOST", "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Upgrade", "TE", "Trailer", "Expect", "Cookie", "Cookie2", "Proxy-Authorization", "proxy-connection", "Proxy-Anything"] {
+            assert_eq!(http(bad), Err(Fault::Header), "{bad:?}");
+        }
+        for ok in ["Authorization", "Accept", "Content-Type", "X-Api-Key", "Proxyless", "User-Agent"] {
+            assert_eq!(http(ok), Ok(()), "{ok:?}");
+        }
+        for name in BLOCKED_HEADERS {
+            assert_eq!(http(name), Err(Fault::Header), "{name}");
         }
     }
 
@@ -336,10 +391,15 @@ mod tests {
             headers: headers.into_iter().map(|(n, v)| Header { name: n.into(), value: v.into() }).collect(),
         }
         .check(0);
-        assert_eq!(http("https://api.example.com/v1?x=1", vec![("Accept", "image/png"), ("X-Empty", "")]), Ok(()));
+        assert_eq!(http("https://api.example.com/v1?x=1&y=%20", vec![("Accept", "image/png"), ("X-Empty", "")]), Ok(()));
         assert_eq!(http("http://api.example.com/", vec![]), Err(Fault::Url));
         assert_eq!(http("https://user@api.example.com/", vec![]), Err(Fault::Url));
         assert_eq!(http("", vec![]), Err(Fault::Url));
+        assert_eq!(http("https://api.example.com/\r\nHost: evil.com", vec![]), Err(Fault::Url));
+        assert_eq!(http("https://api.example.com/a b", vec![]), Err(Fault::Url));
+        assert_eq!(http("https://api.example.com/x#f", vec![]), Err(Fault::Url));
+        assert_eq!(http("https://api.example.com:443/", vec![]), Err(Fault::Url));
+        assert_eq!(http("https://api.example.com/\u{0}", vec![]), Err(Fault::Url));
         assert_eq!(http(&format!("https://a.b/{}", "x".repeat(MAX_URL)), vec![]), Err(Fault::Url));
         assert_eq!(http("https://a.b/", vec![("", "x")]), Err(Fault::Header));
         assert_eq!(http("https://a.b/", vec![("Content Type", "x")]), Err(Fault::Header));

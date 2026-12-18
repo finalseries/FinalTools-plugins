@@ -142,7 +142,8 @@ enum State {
     AlreadySmall,
     /// The bytes stay here so a declined or failed write keeps the result.
     Saving { bytes: Vec<u8>, lossless: bool, cloud: bool },
-    Saved { name: String, size: usize },
+    /// `written` is the number the host gave the file it wrote, the one 打开所在文件夹 names.
+    Saved { name: String, size: usize, written: FileId },
     /// `retry` when trying again can help (a cloud failure); a bad file is not retried.
     Failed { why: String, retry: bool },
 }
@@ -344,6 +345,13 @@ impl TinyImg {
                 match button.as_str() {
                     "save" if matches!(self.files[i].state, State::Done { .. }) => self.files[i].save_wanted = true,
                     "retry" => self.retry(i),
+                    "reveal" => {
+                        // The host shows the file it wrote, by the number it gave; never the original.
+                        if let State::Saved { written, .. } = self.files[i].state {
+                            host.reveal(written);
+                            self.frames += 1;
+                        }
+                    }
                     "remove" if self.files[i].pending.is_none() => {
                         self.files.remove(i);
                     }
@@ -513,8 +521,8 @@ impl TinyImg {
         entry.pending = None;
         let State::Saving { bytes, lossless, cloud } = std::mem::replace(&mut entry.state, State::AlreadySmall) else { return };
         let note = match outcome {
-            WriteOutcome::Written { name } => {
-                entry.state = State::Saved { name, size: bytes.len() };
+            WriteOutcome::Written { file, name } => {
+                entry.state = State::Saved { name, size: bytes.len(), written: file };
                 return;
             }
             WriteOutcome::Declined => "上次保存已取消",
@@ -554,7 +562,7 @@ impl TinyImg {
         if tinify {
             options.push(text("quality_note", "质量：由 Tinify 决定", TextStyle::Hint));
         } else {
-            options.push(Node { id: "quality".into(), kind: Kind::TextField { value: s.quality.to_string(), placeholder: "JPEG 质量 1–100".into() } });
+            options.push(Node { id: "quality".into(), kind: Kind::TextField { value: s.quality.to_string(), placeholder: "JPEG 质量 1–100".into(), masked: false } });
         }
         options.push(button("cloud", if s.cloud { "云端：Tinify" } else { "云端：关" }, true));
         let mut children = vec![
@@ -565,7 +573,7 @@ impl TinyImg {
         ];
         if s.cloud {
             let mut row = if self.key_editing || !key_ok(&s.api_key) {
-                vec![Node { id: "key".into(), kind: Kind::TextField { value: self.key_draft.clone(), placeholder: "Tinify API 密钥（在 tinify.com 申请，免费额度每月 500 次），填完按 Enter".into() } }]
+                vec![Node { id: "key".into(), kind: Kind::TextField { value: self.key_draft.clone(), placeholder: "Tinify API 密钥（在 tinify.com 申请，免费额度每月 500 次），填完按 Enter".into(), masked: true } }]
             } else {
                 vec![text("key_masked", &masked(&s.api_key), TextStyle::Body), button("change_key", "更换密钥", true)]
             };
@@ -649,7 +657,7 @@ impl Entry {
             }
             State::AlreadySmall => ("已经够小，不用压缩".to_string(), original.clone(), false, false),
             State::Saving { bytes, .. } => ("正在保存…".to_string(), after(bytes.len()), false, false),
-            State::Saved { name, size } => (format!("已保存为 {name}"), after(*size), false, false),
+            State::Saved { name, size, .. } => (format!("已保存为 {name}"), after(*size), false, false),
             State::Failed { why, retry } => (format!("失败：{why}"), original.clone(), false, *retry),
         };
         let mut buttons = Vec::new();
@@ -658,6 +666,9 @@ impl Entry {
         }
         if retry {
             buttons.push(RowButton { id: "retry".into(), label: self.retry_label(settings).into() });
+        }
+        if matches!(self.state, State::Saved { .. }) {
+            buttons.push(RowButton { id: "reveal".into(), label: "打开所在文件夹".into() });
         }
         if self.pending.is_none() {
             buttons.push(RowButton { id: "remove".into(), label: "移除".into() });
@@ -935,10 +946,16 @@ mod tests {
         assert_eq!(tinyimg_core::sniff(&out[0].1), Some(Format::Png));
         assert_eq!(rows(ui(&out))[0].subtitle, "正在保存…");
         assert!(rows(ui(&out))[0].buttons.is_empty(), "nothing to press while the write is out");
-        deliver(&mut p, ToPlugin::Written { request: *request, outcome: WriteOutcome::Written { name: "照片 (1).min.png".into() } }, &[]);
+        deliver(&mut p, ToPlugin::Written { request: *request, outcome: WriteOutcome::Written { file: FileId(1001), name: "照片 (1).min.png".into() } }, &[]);
         let out = sent();
         assert_eq!(rows(ui(&out))[0].subtitle, "已保存为 照片 (1).min.png");
-        assert_eq!(rows(ui(&out))[0].buttons.len(), 1, "nothing left to save");
+        let ids: Vec<&str> = rows(ui(&out))[0].buttons.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["reveal", "remove"], "nothing left to save; the folder can be opened");
+        assert_eq!(rows(ui(&out))[0].buttons[0].label, "打开所在文件夹");
+        // 打开所在文件夹 names the file the host wrote, by the number `Written` gave, not the original.
+        let out = row_button(&mut p, 1, "reveal");
+        assert_eq!(out[0].0, FromPlugin::Reveal { file: FileId(1001) });
+        assert!(out[0].0.check(0).is_ok());
     }
 
     #[test]
@@ -1148,10 +1165,13 @@ mod tests {
         let mut p = TinyImg::default();
         let out = click(&mut p, "cloud");
         assert!(ui(&out).find("key").is_some());
+        let Kind::TextField { masked, .. } = &ui(&out).find("quality").unwrap().kind else { panic!() };
+        assert!(!*masked, "the quality is not a secret");
         deliver(&mut p, ToPlugin::Event { event: Event::Changed { id: "key".into(), value: "secret-key-1234".into() } }, &[]);
         let out = sent();
-        let Kind::TextField { value, .. } = &ui(&out).find("key").unwrap().kind else { panic!() };
+        let Kind::TextField { value, masked, .. } = &ui(&out).find("key").unwrap().kind else { panic!() };
         assert_eq!(value, "secret-key-1234", "the field echoes what is being typed");
+        assert!(*masked, "the host draws the key field as a password field");
         deliver(&mut p, ToPlugin::Event { event: Event::Submitted { id: "key".into(), value: "secret-key-1234".into() } }, &[]);
         let out = sent();
         assert!(ui(&out).find("key").is_none(), "the field is closed");
@@ -1194,7 +1214,7 @@ mod tests {
         assert!(out.len() <= 64, "{} frames", out.len());
         assert_eq!(rows(ui(&out)).iter().filter(|r| r.subtitle == "已压缩，等待保存").count(), 10);
         let w = writes(&out);
-        deliver(&mut p, ToPlugin::Written { request: w[0], outcome: WriteOutcome::Written { name: "a.min.png".into() } }, &[]);
+        deliver(&mut p, ToPlugin::Written { request: w[0], outcome: WriteOutcome::Written { file: FileId(1001), name: "a.min.png".into() } }, &[]);
         let out = sent();
         assert_eq!(writes(&out).len(), 10);
         assert!(out.iter().all(|(m, p)| m.check(p.len()).is_ok()));
@@ -1244,7 +1264,7 @@ mod tests {
         assert!(text.contains("内存已满，1 个文件排队中"), "{text}");
         // Saving the first frees its bytes once the write is answered; then the second is read.
         let out = row_button(&mut p, 1, "save");
-        deliver(&mut p, ToPlugin::Written { request: writes(&out)[0], outcome: WriteOutcome::Written { name: "a.min.png".into() } }, &[]);
+        deliver(&mut p, ToPlugin::Written { request: writes(&out)[0], outcome: WriteOutcome::Written { file: FileId(1001), name: "a.min.png".into() } }, &[]);
         let out = sent();
         assert_eq!(reads(&out).len(), 1);
         let Kind::Text { text, .. } = &ui(&out).find("status").unwrap().kind else { panic!() };

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Running a plug-in: the WebAssembly engine, the sandbox around it (the files it was handed, the domains it declared, memory and fuel limits), and the session that turns its messages into actions for the program and the program's answers into messages."
+description = "Running a plug-in: the WebAssembly engine, the sandbox around it (the files it was handed, the domains it declared, memory, table and time limits), and the session that turns its messages into actions for the program and the program's answers into messages."
 
 [dependencies]
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
