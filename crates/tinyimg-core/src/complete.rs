@@ -3,11 +3,14 @@
 //! wrong for one that came over the network: there a short body is a failed transfer, not a picture. So:
 //!
 //! - PNG: every chunk lies inside the file with a correct CRC-32, and the file ends with `IEND`, nothing after it.
-//! - JPEG: the segments from `SOI` follow one another with their lengths inside the file, every scan's entropy data
-//!   is followed by a marker, and the file ends with `EOI`, nothing after it.
+//! - JPEG: the segments from `SOI` follow one another with their lengths inside the file, the file ends with `EOI`,
+//!   nothing after it, and every scan's Huffman codes are read through to its last block, every coefficient sent
+//!   (the [`jpeg_scans`] module): ending a cut-off file with `EOI` does not make it whole.
 //! - WebP: the RIFF length is the file's length less eight, and the chunks inside it fill it exactly.
 //!
 //! and then the whole file decodes.
+
+mod jpeg_scans;
 
 use crate::decode::sniff;
 use crate::{Error, Format};
@@ -16,7 +19,7 @@ use crate::{Error, Format};
 pub fn check_complete(bytes: &[u8]) -> Result<(), Error> {
     match sniff(bytes).ok_or(Error::Unrecognised)? {
         Format::Png => png(bytes),
-        Format::Jpeg => jpeg(bytes),
+        Format::Jpeg => jpeg_scans::check(bytes),
         Format::WebP => webp(bytes),
     }
     .map_err(|why| Error::Decode(why.into()))?;
@@ -59,46 +62,6 @@ fn png(bytes: &[u8]) -> Result<(), &'static str> {
     }
 }
 
-fn jpeg(bytes: &[u8]) -> Result<(), &'static str> {
-    const CUT: &str = "JPEG cut off";
-    let n = bytes.len();
-    let mut at = 2;
-    loop {
-        if *bytes.get(at).ok_or(CUT)? != 0xFF {
-            return Err("JPEG segment does not start with a marker");
-        }
-        // Fill bytes before a marker are allowed.
-        while bytes.get(at + 1) == Some(&0xFF) {
-            at += 1;
-        }
-        let marker = *bytes.get(at + 1).ok_or(CUT)?;
-        at += 2;
-        match marker {
-            0xD9 => return if at == n { Ok(()) } else { Err("bytes after EOI") },
-            0xD8 => return Err("a second SOI"),
-            0x01 | 0xD0..=0xD7 => continue,
-            _ => {}
-        }
-        let len = usize::from(u16::from_be_bytes([*bytes.get(at).ok_or(CUT)?, *bytes.get(at + 1).ok_or(CUT)?]));
-        if len < 2 {
-            return Err("JPEG segment length under 2");
-        }
-        at = at.checked_add(len).filter(|&e| e <= n).ok_or(CUT)?;
-        if marker == 0xDA {
-            // Entropy-coded data runs to the next marker that is not a stuffed zero or a restart.
-            loop {
-                match (bytes.get(at), bytes.get(at + 1)) {
-                    (Some(0xFF), Some(0x00 | 0xD0..=0xD7)) => at += 2,
-                    (Some(0xFF), Some(0xFF)) => at += 1,
-                    (Some(0xFF), Some(_)) => break,
-                    (Some(_), _) => at += 1,
-                    (None, _) => return Err(CUT),
-                }
-            }
-        }
-    }
-}
-
 fn webp(bytes: &[u8]) -> Result<(), &'static str> {
     let riff = u32_le(bytes, 4).ok_or("WebP cut off")? as usize;
     if riff.checked_add(8) != Some(bytes.len()) {
@@ -134,6 +97,76 @@ mod tests {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80).encode(&[9u8; 16 * 16 * 3], 16, 16, image::ExtendedColorType::Rgb8).unwrap();
         assert_eq!(check_complete(&jpeg), Ok(()));
+        // Sizes that leave partial MCUs, colour and grey, from this crate's own encoder.
+        for (w, h) in [(1, 1), (17, 9), (33, 47), (250, 3)] {
+            let img = gradient(w, h, false);
+            for grey in [false, true] {
+                let mut out = Vec::new();
+                let rgb: Vec<u8> = img.rgba.as_chunks::<4>().0.iter().flat_map(|p| if grey { vec![p[1]] } else { p[..3].to_vec() }).collect();
+                let colour = if grey { image::ExtendedColorType::L8 } else { image::ExtendedColorType::Rgb8 };
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 75).encode(&rgb, w, h, colour).unwrap();
+                assert_eq!(check_complete(&out), Ok(()), "{w}×{h} grey {grey}");
+            }
+        }
+    }
+
+    /// The first `n` bytes of a JPEG with an `EOI` put after them, as a server that lost the rest might send it.
+    fn closed(jpeg: &[u8], n: usize) -> Vec<u8> {
+        let mut cut = jpeg[..n].to_vec();
+        cut.extend_from_slice(&[0xFF, 0xD9]);
+        cut
+    }
+
+    /// Regression: the first 310,000 bytes of photo.jpg with `FF D9` after them passed, and decoded to a picture
+    /// whose lowest 400 rows were grey.
+    #[test]
+    fn a_cut_off_jpeg_closed_with_an_eoi_is_not_whole() {
+        let photo = testdata("photo.jpg");
+        let cut = closed(&photo, 310_000);
+        assert_eq!(cut.len(), 310_002);
+        assert!(crate::decode(&cut).is_ok(), "the lenient decoder takes it");
+        assert_eq!(check_complete(&cut), Err(Error::Decode("JPEG scan data runs short of its blocks".into())));
+        for n in [700, 2_000, 100_000, 500_000, photo.len() - 3, photo.len() - 4, photo.len() - 10] {
+            assert!(check_complete(&closed(&photo, n)).is_err(), "cut at {n}");
+        }
+    }
+
+    /// A progressive file (4:2:0, restart markers, DC and AC refinement scans; `testdata/generate.py`) is whole, and
+    /// cut anywhere, in a scan or between two, then closed with an `EOI`, it is not.
+    #[test]
+    fn a_progressive_jpeg_is_read_through_every_scan() {
+        let jpeg = testdata("progressive.jpg");
+        assert_eq!(check_complete(&jpeg), Ok(()));
+        let scans: Vec<usize> = jpeg.windows(2).enumerate().filter(|(_, w)| w == &[0xFF, 0xDA]).map(|(i, _)| i).collect();
+        assert_eq!(scans.len(), 10, "Pillow's progression");
+        for &at in &scans {
+            assert!(check_complete(&closed(&jpeg, at)).is_err(), "cut just before the scan at {at}");
+        }
+        for n in (300..jpeg.len() - 2).step_by(997) {
+            assert!(check_complete(&closed(&jpeg, n)).is_err(), "cut at {n}");
+        }
+        assert!(crate::decode(&closed(&jpeg, jpeg.len() / 2)).is_ok(), "the lenient decoder takes half of it");
+    }
+
+    /// Codes that are not in the scan's table, or that run past the end of a block, are an error in the data,
+    /// though the file's segments and its length are as they should be.
+    #[test]
+    fn damaged_jpeg_scan_data_is_not_whole() {
+        for name in ["photo.jpg", "progressive.jpg"] {
+            let jpeg = testdata(name);
+            let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+            let data = sos + 2 + usize::from(u16::from_be_bytes([jpeg[sos + 2], jpeg[sos + 3]]));
+            // Ones throughout a stretch: an all-ones code is never assigned (T.81 C), so a table runs out.
+            let mut ones = jpeg.clone();
+            for b in &mut ones[data + 40..data + 400] {
+                *b = if *b == 0xFF { 0xFF } else { 0xFE };
+            }
+            assert!(check_complete(&ones).is_err(), "{name}: ones");
+            // Bytes taken out of a scan's middle, the rest whole: the scan runs short or out of step.
+            let mut shorter = jpeg.clone();
+            shorter.drain(data + 100..data + 160);
+            assert!(check_complete(&shorter).is_err(), "{name}: bytes taken out");
+        }
     }
 
     /// Regression: the first 310,000 of photo.jpg's 647,603 bytes decoded, and were taken as Tinify's result.

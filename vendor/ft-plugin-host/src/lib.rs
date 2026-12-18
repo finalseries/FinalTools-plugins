@@ -26,6 +26,8 @@ pub use session::{Action, Dropped, Fault, Session};
 /// tables, the host's time per message, the host's memory for what it sends and what the host keeps for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
+    /// The largest module the engine compiles, in bytes; checked before compiling, which no fuel or time bounds.
+    pub wasm_bytes: usize,
     /// The most linear memory the instance may grow to, in bytes. A growth past it traps, which stops the plug-in.
     pub memory_bytes: usize,
     /// The most elements the instance's table may grow to (each costs the host a pointer; a table is not memory).
@@ -55,6 +57,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
+            wasm_bytes: 32 << 20,
             memory_bytes: 512 << 20,
             table_elements: 10_000,
             fuel_per_slice: 100_000_000,

@@ -38,7 +38,9 @@ pub enum Action {
     Http { request: RequestId, method: Method, url: String, target: ft_plugin_core::url::Url, headers: Vec<Header>, body: Vec<u8> },
     /// A picture arrived or changed ([`Session::picture`] has its bytes).
     Picture(PictureId),
-    /// 打开所在文件夹: show the file at `path`, one this plug-in wrote, in the file manager.
+    /// 打开所在文件夹: open the folder of the file at `path`, one this plug-in wrote, with the file selected
+    /// (`SHOpenFolderAndSelectItems`); never the file itself. At most one per program call, and only in answer to an
+    /// event.
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
     /// The plug-in is done: close the panel and drop the session.
@@ -59,6 +61,8 @@ pub struct Dropped {
 pub enum Fault {
     /// The manifest handed to `open` does not pass [`manifest::check`] (the program checks it again before each load).
     Manifest(manifest::Refusal),
+    /// The module could not be loaded. Never [`LoadError::Trap`]: a trap, the time limit or a stop while `ft_api`
+    /// runs is [`Fault::Trap`], as it is in every later call.
     Load(LoadError),
     Trap(Trap),
     /// A frame the host could not read.
@@ -69,7 +73,8 @@ pub enum Fault {
     Request(RequestId),
     /// More than [`MAX_PICTURES`] pictures, or more bytes of them together than [`crate::Limits::picture_bytes`].
     Pictures,
-    /// A `Reveal` of a number that is not a file this plug-in wrote.
+    /// A `Reveal` of a number that is not a file this plug-in wrote, or one not in answer to an event (a person's
+    /// action), or a second one in the same program call.
     Reveal(FileId),
     /// More answers of the session's own in one program call than [`crate::Limits::replies_per_message`].
     Replies,
@@ -119,10 +124,16 @@ impl Session {
     }
 
     /// [`Session::open`] under a [`Stop`] the program already holds, so that the load and `Open` can be ended from
-    /// another thread too (the panel closed while the plug-in was still starting).
+    /// another thread too (the panel closed while the plug-in was still starting). `ft_api` and `Open` share one
+    /// [`Limits::time_per_message`](crate::Limits::time_per_message); a stop or the time running out in either is
+    /// [`Fault::Trap`] with [`Trap::Cancelled`] or [`Trap::Time`], as in any later call.
     pub fn open_with(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits, stop: Stop) -> Result<(Session, Vec<Action>), Fault> {
         let plugin = manifest::check(&plugin.to_manifest()).map_err(Fault::Manifest)?;
-        let sandbox = engine.load(wasm, &limits, &stop).map_err(Fault::Load)?;
+        let watch = Watch::new(&stop, &limits);
+        let sandbox = engine.load(wasm, &limits, &watch).map_err(|e| match e {
+            LoadError::Trap(trap) => Fault::Trap(trap),
+            other => Fault::Load(other),
+        })?;
         let mut session = Session {
             plugin,
             limits,
@@ -137,7 +148,7 @@ impl Session {
             stop,
             state: State::Open,
         };
-        let actions = session.send(ToPlugin::Open { api: API }, Vec::new())?;
+        let actions = session.send_watched(ToPlugin::Open { api: API }, Vec::new(), &watch)?;
         Ok((session, actions))
     }
 
@@ -280,10 +291,16 @@ impl Session {
     /// The loop: `message` to the plug-in, its frames read, checked and acted on; the answers the session gives on
     /// its own (`refused`, `missing`) go to the plug-in in the same call, in order, until there is nothing left.
     fn send(&mut self, message: ToPlugin, payload: Vec<u8>) -> Result<Vec<Action>, Fault> {
+        // One time limit for the whole program call, the session's own answers included.
+        let watch = Watch::new(&self.stop, &self.limits);
+        self.send_watched(message, payload, &watch)
+    }
+
+    fn send_watched(&mut self, message: ToPlugin, payload: Vec<u8>, watch: &Watch) -> Result<Vec<Action>, Fault> {
         if self.state != State::Open {
             return Err(Fault::Stopped);
         }
-        match self.run(message, payload) {
+        match self.run(message, payload, watch) {
             Ok(actions) => Ok(actions),
             Err(fault) => {
                 self.state = State::Stopped(fault.clone());
@@ -292,20 +309,20 @@ impl Session {
         }
     }
 
-    fn run(&mut self, message: ToPlugin, payload: Vec<u8>) -> Result<Vec<Action>, Fault> {
+    fn run(&mut self, message: ToPlugin, payload: Vec<u8>, watch: &Watch) -> Result<Vec<Action>, Fault> {
         let closing = matches!(message, ToPlugin::Close);
+        // A `Reveal` opens a window on the person's screen: only in answer to something the person did (an event),
+        // and once per program call.
+        let mut reveals_left = usize::from(matches!(message, ToPlugin::Event { .. }));
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((message, payload));
         let mut actions = Vec::new();
         let mut replies = 0usize;
         let mut bytes = 0usize;
         let (reply_limit, byte_limit) = (self.limits.replies_per_message, self.limits.bytes_per_message);
-        // One time limit for the whole program call, the session's own answers included.
-        let stop = self.stop.clone();
-        let watch = Watch::new(&stop, &self.limits);
         while let Some((message, payload)) = queue.pop_front() {
             let frame = wire::to_plugin(&message, &payload);
-            let frames = self.sandbox.handle(&frame, &watch).map_err(Fault::Trap)?;
+            let frames = self.sandbox.handle(&frame, watch).map_err(Fault::Trap)?;
             bytes = bytes.saturating_add(frames.iter().map(Vec::len).sum());
             if bytes > byte_limit {
                 return Err(Fault::Bytes);
@@ -374,7 +391,8 @@ impl Session {
                         actions.push(Action::Picture(picture));
                     }
                     FromPlugin::Reveal { file } => {
-                        let path = self.written.get(&file).ok_or(Fault::Reveal(file))?;
+                        let path = self.written.get(&file).filter(|_| reveals_left > 0).ok_or(Fault::Reveal(file))?;
+                        reveals_left -= 1;
                         actions.push(Action::Reveal { path: path.clone() });
                     }
                     FromPlugin::Notify { text, level } => actions.push(Action::Notify { text, level }),

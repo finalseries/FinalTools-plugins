@@ -33,17 +33,18 @@ impl Stop {
 }
 
 /// What a call into the module is watched by between two fuel slices: the program's [`Stop`] and the moment the
-/// message's time ([`Limits::time_per_message`]) is up, if it ends at all.
-#[derive(Clone, Copy, Debug)]
-pub struct Watch<'a> {
-    pub stop: &'a Stop,
+/// message's time ([`Limits::time_per_message`]) is up, if it ends at all. One watch covers one program call, every
+/// call into the module it makes included (`open`: `ft_api` and `Open`; any other: the session's own answers).
+#[derive(Clone, Debug)]
+pub struct Watch {
+    pub stop: Stop,
     pub deadline: Option<Instant>,
 }
 
-impl Watch<'_> {
-    /// A watch whose time runs from now for `limits.time_per_message`.
-    pub fn new<'a>(stop: &'a Stop, limits: &Limits) -> Watch<'a> {
-        Watch { stop, deadline: Instant::now().checked_add(limits.time_per_message) }
+impl Watch {
+    /// A watch on `stop` whose time runs from now for `limits.time_per_message`.
+    pub fn new(stop: &Stop, limits: &Limits) -> Watch {
+        Watch { stop: stop.clone(), deadline: Instant::now().checked_add(limits.time_per_message) }
     }
 
     /// Whether the call may have one more slice of fuel, or the trap that ends it.
@@ -97,6 +98,8 @@ impl Outbox {
 /// Why a module could not be loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
+    /// Larger than [`Limits::wasm_bytes`]; not compiled.
+    TooLarge(usize),
     /// Not a valid WebAssembly module for this engine, or one with a start function (a plug-in has none: nothing of
     /// it runs before `ft_api` is checked).
     Invalid(String),
@@ -104,8 +107,11 @@ pub enum LoadError {
     Link(String),
     /// An export missing or of the wrong type.
     Export(&'static str),
-    /// `ft_api` answered another API number, or trapped.
+    /// `ft_api` answered another API number.
     Api(i32),
+    /// `ft_api` trapped, ran past the time limit or was cancelled ([`Session::open`](crate::Session::open) reports
+    /// this as the [`Trap`] itself, like any later call).
+    Trap(Trap),
 }
 
 /// Why the plug-in stopped while running.
@@ -146,14 +152,20 @@ impl Engine {
         Engine { inner: wasmi_engine::Runtime::new() }
     }
 
-    /// Compiles and instantiates `wasm` under `limits` and checks its exports and its `ft_api` (which `stop` and the
-    /// message time limit watch like any call).
-    pub fn load(&self, wasm: &[u8], limits: &Limits, stop: &Stop) -> Result<Box<dyn Sandbox>, LoadError> {
+    /// Compiles and instantiates `wasm` under `limits` and checks its exports and its `ft_api`, which runs under
+    /// `watch` like any call (the session passes the watch its `Open` runs under too).
+    pub fn load(&self, wasm: &[u8], limits: &Limits, watch: &Watch) -> Result<Box<dyn Sandbox>, LoadError> {
+        // Compiling is the host's own work, which no fuel slice or time limit reaches: bound it by the module's size,
+        // and do not start it for a plug-in already stopped.
+        if wasm.len() > limits.wasm_bytes {
+            return Err(LoadError::TooLarge(wasm.len()));
+        }
+        watch.go_on().map_err(LoadError::Trap)?;
         let mut sandbox: Box<dyn Sandbox> = Box::new(self.inner.load(wasm, limits)?);
-        match sandbox.api(&Watch::new(stop, limits)) {
+        match sandbox.api(watch) {
             Ok(api) if api == ft_plugin_core::API as i32 => Ok(sandbox),
             Ok(api) => Err(LoadError::Api(api)),
-            Err(_) => Err(LoadError::Api(-1)),
+            Err(trap) => Err(LoadError::Trap(trap)),
         }
     }
 }

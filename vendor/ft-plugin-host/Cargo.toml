@@ -12,4 +12,3 @@ ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 # `auto-dispatch`: tail-call dispatch in optimised builds, a loop in debug builds, where LLVM does not make the
 # tail calls and the interpreter would recurse once per instruction.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
-

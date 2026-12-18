@@ -480,7 +480,7 @@ impl TinyImg {
             State::Uploading => {
                 if status == 201 {
                     match header(&headers, "Location") {
-                        Some(location) if location.starts_with("https://api.tinify.com/") => {
+                        Some(location) if is_tinify_address(location) => {
                             entry.location = Some(location.to_string());
                             entry.pending = Some(next);
                             host.send(&FromPlugin::Http { request: next, method: Method::Get, url: location.to_string(), headers: vec![authorization(&entry.job.key)] }, &[]);
@@ -551,7 +551,7 @@ impl TinyImg {
         if still_cloud > 0 && !s.uses_cloud() {
             status = format!("新拖入的图片在本机压缩、不联网；之前在云端模式拖入的 {still_cloud} 个文件仍在上传到 Tinify 或从 Tinify 下载。");
         }
-        let waiting = self.files.iter().filter(|e| matches!(e.state, State::Waiting)).count();
+        let waiting = self.files.iter().filter(|e| matches!(e.state, State::Waiting | State::WaitingDownload)).count();
         let in_flight = self.files.iter().any(|e| e.pending.is_some());
         if waiting > 0 && !in_flight {
             status.push_str(&format!(" 内存已满，{waiting} 个文件排队中：先保存或移除一些，剩下的才会继续。"));
@@ -575,7 +575,7 @@ impl TinyImg {
             let mut row = if self.key_editing || !key_ok(&s.api_key) {
                 vec![Node { id: "key".into(), kind: Kind::TextField { value: self.key_draft.clone(), placeholder: "Tinify API 密钥（在 tinify.com 申请，免费额度每月 500 次），填完按 Enter".into(), masked: true } }]
             } else {
-                vec![text("key_masked", &masked(&s.api_key), TextStyle::Body), button("change_key", "更换密钥", true)]
+                vec![text("key_masked", masked(&s.api_key), TextStyle::Body), button("change_key", "更换密钥", true)]
             };
             if let Some((key, n)) = &self.cloud_count {
                 if *key == s.api_key {
@@ -677,10 +677,17 @@ impl Entry {
     }
 }
 
-/// The key as the panel shows it once entered: the last four characters, the rest hidden.
-fn masked(key: &str) -> String {
-    let tail: String = key.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("密钥：已填入（••••{tail}）")
+/// The key as the panel shows it once entered: that there is one, none of its characters (a short key's last four
+/// would be all of it).
+fn masked(_key: &str) -> &'static str {
+    "密钥：已填入（已隐藏）"
+}
+
+/// Whether Tinify's `Location` is an address the host lets this plug-in ask for, by the host's own rules
+/// (`https`, no port, no fragment, printable ASCII, a lower-case host), on `api.tinify.com`. An address the host
+/// would refuse is a failed upload here, not a request that makes the host stop the plug-in.
+fn is_tinify_address(location: &str) -> bool {
+    ft_plugin_guest::core::manifest::plugin_url(location).is_some_and(|u| u.host == "api.tinify.com")
 }
 
 fn text(id: &str, text: &str, style: TextStyle) -> Node {
@@ -695,7 +702,7 @@ fn button(id: &str, label: &str, enabled: bool) -> Node {
 fn explain(e: &Error) -> String {
     match e {
         Error::Unrecognised => "不是 PNG、JPG 或 WebP".into(),
-        Error::Unsupported(Unsupported::Animated) => "不支持动画图片".into(),
+        Error::Unsupported(Unsupported::Animated) => "暂不支持动图（动画 PNG、动画 WebP）".into(),
         Error::Unsupported(Unsupported::SixteenBitLossless) => "16 位 PNG 只能有损压缩".into(),
         Error::Unsupported(Unsupported::ColourMetadata) => "ICC 色彩描述档不是 RGB 或灰阶（如 CMYK），重新编码会变色，不处理".into(),
         Error::TooLarge { width, height } => format!("图片太大（{width}×{height}，上限 {} 万像素、单边 {}）", tinyimg_core::MAX_PIXELS / 10_000, tinyimg_core::MAX_SIDE),
@@ -1176,7 +1183,7 @@ mod tests {
         let out = sent();
         assert!(ui(&out).find("key").is_none(), "the field is closed");
         let Kind::Text { text, .. } = &ui(&out).find("key_masked").unwrap().kind else { panic!() };
-        assert_eq!(text, "密钥：已填入（••••1234）");
+        assert_eq!(text, "密钥：已填入（已隐藏）");
         assert!(!format!("{:?}", ui(&out)).contains("secret-key"), "the key is nowhere in the tree");
         assert!(p.settings().uses_cloud());
         // Without Enter, going on to anything else closes the field too.
@@ -1189,6 +1196,120 @@ mod tests {
         assert!(ui(&out).find("key").is_none());
         assert!(!format!("{:?}", ui(&out)).contains("other-5678"));
         assert_eq!(p.files[0].job.key, "other-5678");
+    }
+
+    /// Regression: a key of four characters or fewer was shown whole once entered, as its "last four".
+    #[test]
+    fn a_short_key_is_hidden_too() {
+        for key in ["Zq", "Zq7x", "Zq7xW"] {
+            let mut p = TinyImg::default();
+            click(&mut p, "cloud");
+            deliver(&mut p, ToPlugin::Event { event: Event::Submitted { id: "key".into(), value: key.into() } }, &[]);
+            let out = sent();
+            let Kind::Text { text, .. } = &ui(&out).find("key_masked").unwrap().kind else { panic!() };
+            assert!(!text.contains(key), "{text}");
+            assert!(!format!("{:?}", ui(&out)).contains(key), "{key} is nowhere in the tree");
+        }
+    }
+
+    /// Regression: `https://api.tinify.com/result#foo` passed the prefix check and went out as a GET the host
+    /// refuses, which stops the plug-in. Only an address by the host's rules on api.tinify.com is followed.
+    #[test]
+    fn a_location_the_host_would_refuse_is_a_failed_upload() {
+        let input = big_png();
+        for bad in [
+            "https://api.tinify.com/result#foo",
+            "http://api.tinify.com/output/a",
+            "https://api.tinify.com:443/output/a",
+            "https://API.tinify.com/output/a",
+            "https://api.tinify.com.example.com/output/a",
+            "https://user@api.tinify.com/output/a",
+            "https://api.tinify.com/out put",
+            "/output/a",
+        ] {
+            let mut p = TinyImg::default();
+            cloud_on(&mut p, "k");
+            let out = drop(&mut p, vec![(1, "a.png", input.len() as u64)]);
+            let out = data(&mut p, reads(&out)[0], &input);
+            let out = answer(&mut p, https(&out)[0].0, 201, location(bad), &[]);
+            assert!(https(&out).is_empty(), "{bad}: nothing sent");
+            assert_eq!(rows(ui(&out))[0].subtitle, "失败：Tinify 没有给出下载地址", "{bad}");
+        }
+        for good in ["https://api.tinify.com/output/a", "https://api.tinify.com/output/a?x=1"] {
+            let mut p = TinyImg::default();
+            cloud_on(&mut p, "k");
+            let out = drop(&mut p, vec![(1, "a.png", input.len() as u64)]);
+            let out = data(&mut p, reads(&out)[0], &input);
+            let out = answer(&mut p, https(&out)[0].0, 201, location(good), &[]);
+            assert_eq!(https(&out).iter().map(|h| (h.1, h.2.as_str())).collect::<Vec<_>>(), [(Method::Get, good)]);
+        }
+    }
+
+    /// A two-frame 64×32 APNG: the plain PNG with `acTL` after `IHDR` and an `fcTL` before each frame's data.
+    fn apng() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, 64, 32);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_animated(2, 0).unwrap();
+        let mut w = e.write_header().unwrap();
+        w.write_image_data(&[255u8; 64 * 32 * 4]).unwrap();
+        w.write_image_data(&[0u8; 64 * 32 * 4]).unwrap();
+        w.finish().unwrap();
+        out
+    }
+
+    /// Regression: a two-frame APNG was uploaded and the still PNG of the same size that came back was kept. An
+    /// animation is refused once read, before it is compressed here or uploaded, in either mode.
+    #[test]
+    fn an_animation_is_refused_once_read_in_either_mode() {
+        let apng = apng();
+        assert!(apng.windows(4).any(|w| w == b"acTL"));
+        for cloud in [false, true] {
+            let mut p = TinyImg::default();
+            if cloud {
+                cloud_on(&mut p, "k");
+            }
+            let out = drop(&mut p, vec![(1, "moving.png", apng.len() as u64)]);
+            let out = data(&mut p, reads(&out)[0], &apng);
+            assert!(https(&out).is_empty(), "cloud {cloud}: not uploaded");
+            assert_eq!(rows(ui(&out))[0].subtitle, "失败：暂不支持动图（动画 PNG、动画 WebP）", "cloud {cloud}");
+            assert!(rows(ui(&out))[0].buttons.iter().all(|b| b.id != "retry"), "nothing to try again");
+        }
+    }
+
+    /// Regression: a download queued for budget, with nothing in flight, was not counted in the panel's
+    /// "排队中".
+    #[test]
+    fn a_queued_download_counts_as_waiting() {
+        let input = big_png();
+        let size = input.len() as u64;
+        let mut p = TinyImg { budget: size * 3 / 2, ..TinyImg::default() };
+        cloud_on(&mut p, "k");
+        let out = drop(&mut p, vec![(1, "a.png", size)]);
+        let out = data(&mut p, reads(&out)[0], &input);
+        let out = answer(&mut p, https(&out)[0].0, 201, location("https://api.tinify.com/output/a"), &[]);
+        let out = answer(&mut p, https(&out)[0].0, 503, vec![], &[]);
+        assert_eq!(retry_label(&out, 0), "重新从 Tinify 下载");
+        // Something else holds the budget now, done and unsaved; the retried download has to wait for it.
+        let job = p.files[0].job.clone();
+        p.files.push(Entry {
+            file: FileId(2),
+            name: "b.png".into(),
+            size,
+            job,
+            state: State::Done { bytes: vec![0; size as usize], lossless: false, cloud: false },
+            pending: None,
+            probe: None,
+            location: None,
+            save_wanted: false,
+            note: None,
+        });
+        let out = row_button(&mut p, 1, "retry");
+        assert!(https(&out).is_empty());
+        assert_eq!(rows(ui(&out))[0].subtitle, "排队等待从 Tinify 下载…");
+        let Kind::Text { text, .. } = &ui(&out).find("status").unwrap().kind else { panic!() };
+        assert!(text.contains("1 个文件排队中"), "{text}");
     }
 
     /// Regression: 64 drops sent 64 reads plus the tree in one call, past the host's frame limit.
@@ -1416,6 +1537,14 @@ mod tests {
         let out = data(&mut p, reads(&out)[0], &input);
         let out = answer(&mut p, https(&out)[0].0, 201, location("https://api.tinify.com/output/p"), &[]);
         let out = answer(&mut p, https(&out)[0].0, 200, vec![], &photo[..310_000]);
+        assert_eq!(rows(ui(&out))[0].subtitle, "失败：Tinify 回传的文件不完整或无法解码");
+        assert!(writes(&click(&mut p, "save_all")).is_empty(), "nothing to save");
+        // Regression: the same bytes with `FF D9` put after them passed, and 310,002 bytes with 400 grey rows were
+        // written.
+        let out = row_button(&mut p, 1, "retry");
+        let mut closed = photo[..310_000].to_vec();
+        closed.extend_from_slice(&[0xFF, 0xD9]);
+        let out = answer(&mut p, https(&out)[0].0, 200, vec![], &closed);
         assert_eq!(rows(ui(&out))[0].subtitle, "失败：Tinify 回传的文件不完整或无法解码");
         assert!(writes(&click(&mut p, "save_all")).is_empty(), "nothing to save");
         let out = row_button(&mut p, 1, "retry");

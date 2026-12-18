@@ -143,8 +143,9 @@ pub enum FromPlugin {
     /// The frame's payload is an encoded image (PNG, JPEG, GIF, BMP or WebP; the host decodes) to show as
     /// [`crate::ui::Picture::Sent`] with this id.
     Picture { picture: PictureId },
-    /// 打开所在文件夹: show a file this plug-in wrote (by the number `Written` gave; a dropped file's number is
-    /// refused) in the system's file manager. No answer; the session stops a plug-in that names any other number.
+    /// 打开所在文件夹: open the folder of a file this plug-in wrote (by the number `Written` gave; a dropped file's
+    /// number is refused) with the file selected. Only while handling an `Event` (something the person did), at most
+    /// one per host message. No answer; the session stops a plug-in that sends one otherwise or names any other number.
     Reveal { file: FileId },
     /// A line the host shows the person outside the panel (the input window's notice).
     Notify {

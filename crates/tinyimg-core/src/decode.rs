@@ -117,9 +117,53 @@ fn limits() -> png::Limits {
     png::Limits { bytes: (MAX_PIXELS * 4 + (1 << 20)) as usize }
 }
 
+/// Whether the file is an animation by its own chunks: a PNG with an `acTL` chunk (APNG), or a WebP whose `VP8X`
+/// header sets the animation flag or that has an `ANIM` or `ANMF` chunk. Read from the bytes before any decoder,
+/// which might show the first frame and so make a still picture of an animation without a word.
+pub fn is_animated(bytes: &[u8]) -> bool {
+    let u32_at = |at: usize, big: bool| -> Option<usize> {
+        let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) } as usize)
+    };
+    match sniff(bytes) {
+        Some(Format::Png) => {
+            let mut at = 8;
+            while let (Some(len), Some(kind)) = (u32_at(at, true), bytes.get(at + 4..at + 8)) {
+                match kind {
+                    b"acTL" => return true,
+                    b"IEND" => break,
+                    _ => {}
+                }
+                let Some(next) = len.checked_add(12).and_then(|n| n.checked_add(at)) else { break };
+                at = next;
+            }
+            false
+        }
+        Some(Format::WebP) => {
+            if bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 0x02 != 0) {
+                return true;
+            }
+            let mut at = 12;
+            while let (Some(kind), Some(size)) = (bytes.get(at..at + 4), u32_at(at + 4, false)) {
+                if kind == b"ANIM" || kind == b"ANMF" {
+                    return true;
+                }
+                let Some(next) = size.checked_add(8 + (size & 1)).and_then(|n| n.checked_add(at)) else { break };
+                at = next;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
 /// The format and the size from the header alone, with the same size limits as [`decode`]; no pixel is decoded.
+/// An animation is refused here already, so it is neither compressed nor uploaded.
 pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
     let format = sniff(bytes).ok_or(Error::Unrecognised)?;
+    if is_animated(bytes) {
+        return Err(Error::Unsupported(Unsupported::Animated));
+    }
     let (width, height) = match format {
         Format::Png => {
             let reader = png::Decoder::new_with_limits(Cursor::new(bytes), limits()).read_info().map_err(|e| Error::Decode(e.to_string()))?;
@@ -133,7 +177,11 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
-    match sniff(bytes).ok_or(Error::Unrecognised)? {
+    let format = sniff(bytes).ok_or(Error::Unrecognised)?;
+    if is_animated(bytes) {
+        return Err(Error::Unsupported(Unsupported::Animated));
+    }
+    match format {
         Format::Png => decode_png(bytes),
         Format::Jpeg => decode_jpeg(bytes),
         Format::WebP => decode_webp(bytes),
@@ -328,6 +376,38 @@ pub(crate) mod fixtures {
         with_chunks_after_ihdr(&out, &chunks)
     }
 
+    /// Two frames of 64×32 as an APNG (`acTL`, then `fcTL` and data for each frame), as small as the one that was
+    /// uploaded and taken back as a still.
+    pub fn apng() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, 64, 32);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_animated(2, 0).unwrap();
+        let mut w = e.write_header().unwrap();
+        w.write_image_data(&[255u8; 64 * 32 * 4]).unwrap();
+        w.write_image_data(&[0u8; 64 * 32 * 4]).unwrap();
+        w.finish().unwrap();
+        out
+    }
+
+    /// A WebP of `chunks` after the RIFF header, the RIFF length right.
+    pub fn webp_of_chunks(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut body = b"WEBP".to_vec();
+        for (kind, data) in chunks {
+            body.extend_from_slice(*kind);
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+            if data.len() % 2 == 1 {
+                body.push(0);
+            }
+        }
+        let mut out = b"RIFF".to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
     /// `img` as a lossless WebP with ICCP, EXIF and XMP chunks.
     pub fn webp_with_metadata(img: &Image) -> Vec<u8> {
         let mut out = Vec::new();
@@ -412,6 +492,45 @@ mod tests {
         assert_eq!(d.meta.icc.as_deref(), Some(&fake_icc()[..]));
         assert_eq!(d.meta.exif.as_deref(), Some(&exif_with_orientation(8)[..]));
         assert_eq!(d.meta.xmp.as_deref(), Some(&b"<x:xmpmeta/>"[..]));
+    }
+
+    /// Regression: a two-frame APNG passed the probe, was uploaded, and a still PNG of its size came back and was
+    /// kept. Animations are refused by the probe and by the decoder, PNG and WebP, however they say it.
+    #[test]
+    fn animations_are_refused_before_anything_is_done_with_them() {
+        let animated = Err(Error::Unsupported(Unsupported::Animated));
+        let apng = apng();
+        assert!(apng.len() < 400, "{}", apng.len());
+        assert!(is_animated(&apng));
+        assert_eq!(probe(&apng).map(|_| ()), animated);
+        assert_eq!(decode(&apng).map(|_| ()), animated);
+        let still = png_of(&gradient(64, 32, true));
+        assert!(!is_animated(&still) && probe(&still).is_ok());
+        // `acTL` belongs before the image data; one anywhere is still a claim to be an animation.
+        let late = {
+            let iend = still.len() - 12;
+            let mut v = still[..iend].to_vec();
+            v.extend_from_slice(&png_chunk(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]));
+            v.extend_from_slice(&still[iend..]);
+            v
+        };
+        assert!(is_animated(&late));
+        // WebP: the VP8X animation flag (bit 1 of its first byte), or an ANIM or ANMF chunk without it.
+        let vp8x = |flags: u8| [flags, 0, 0, 0, 63, 0, 0, 31, 0, 0];
+        let flagged = webp_of_chunks(&[(b"VP8X", &vp8x(0x02)), (b"ANIM", &[0; 6])]);
+        assert!(is_animated(&flagged));
+        assert_eq!(probe(&flagged).map(|_| ()), animated);
+        assert_eq!(decode(&flagged).map(|_| ()), animated);
+        let unflagged = webp_of_chunks(&[(b"VP8X", &vp8x(0)), (b"ICCP", &[1, 2, 3]), (b"ANMF", &[0; 16])]);
+        assert!(is_animated(&unflagged), "an odd-sized chunk before it, padded");
+        assert_eq!(probe(&unflagged).map(|_| ()), animated);
+        let anim_only = webp_of_chunks(&[(b"ANIM", &[0; 6])]);
+        assert!(is_animated(&anim_only));
+        let img = gradient(20, 10, true);
+        assert!(!is_animated(&webp_with_metadata(&img)), "VP8X with metadata flags only");
+        assert!(probe(&webp_with_metadata(&img)).is_ok());
+        assert!(!is_animated(&jpeg_with_exif_and_icc(1)));
+        assert!(!is_animated(b"RIFF\xff\xff\xff\xffWEBPANI"), "cut off: not an animation by what is there");
     }
 
     #[test]

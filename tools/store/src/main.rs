@@ -467,6 +467,57 @@ mod tests {
         assert!(index(std::slice::from_ref(&path), 1).unwrap_err().contains("zip64"));
     }
 
+    /// Regression: a `LICENSE.` or `NUL.txt` entry, a first local header whose name is `Plugin.json` while the
+    /// directory says `plugin.json`, and a zip64 end record with its locator all passed verify and index, and the
+    /// installer refuses each of them.
+    #[test]
+    fn verify_and_index_refuse_what_the_installer_refuses_since_its_9d56250() {
+        let s = Scratch::new("installer-9d56250");
+        let good = MANIFEST.replace("  \"icon\": \"icon.png\"\n", "").replace("\"api.example.com\"] },\n", "\"api.example.com\"] }\n");
+        let wasm: &[u8] = b"\0asm\x01\0\0\0";
+        let by_hand = |extra: &str| {
+            zipread::write_with(&[("plugin.json", good.as_bytes()), ("echo.wasm", wasm), (extra, b"MIT")], |n| if n.ends_with(".wasm") { zipread::STORED } else { zipread::DEFLATE }, 0, &[])
+        };
+        let both = |label: &str, bytes: &[u8], says: &str| {
+            let path = s.path(&format!("{label}/echo-0.2.0.zip"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            let err = verify(&path).unwrap_err();
+            assert!(err.contains(says), "{label}: {err}");
+            let err = index(std::slice::from_ref(&path), 1).unwrap_err();
+            assert!(err.contains(says), "{label}: {err}");
+        };
+        let fine = by_hand("LICENSE");
+        assert!(verify_bytes(&fine, Some("echo-0.2.0.zip")).is_ok());
+        both("trailing-dot", &by_hand("LICENSE."), "not a plain file name");
+        both("device", &by_hand("NUL.txt"), "not a plain file name");
+        both("device-lower", &by_hand("com1"), "not a plain file name");
+        assert!(!is_entry_name("LICENSE.") && !is_entry_name("NUL.txt") && !is_entry_name("aux") && is_entry_name("LICENSE"));
+        let mut upper = fine.clone();
+        assert_eq!(&upper[..4], b"PK\x03\x04");
+        assert_eq!(&upper[30..41], b"plugin.json");
+        upper[30] = b'P';
+        both("local-name", &upper, "local header differs");
+        // The zip64 end record and its locator between the directory and the classic record, as Python's
+        // `zipfile` writes them past its file-count limit.
+        let eocd = fine.len() - 22;
+        let dir_size = u32::from_le_bytes(fine[eocd + 12..eocd + 16].try_into().unwrap());
+        let dir_at = u32::from_le_bytes(fine[eocd + 16..eocd + 20].try_into().unwrap());
+        let mut zip64 = fine[..eocd].to_vec();
+        zip64.extend_from_slice(b"PK\x06\x06");
+        zip64.extend_from_slice(&44u64.to_le_bytes());
+        zip64.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        zip64.extend_from_slice(&3u64.to_le_bytes());
+        zip64.extend_from_slice(&3u64.to_le_bytes());
+        zip64.extend_from_slice(&u64::from(dir_size).to_le_bytes());
+        zip64.extend_from_slice(&u64::from(dir_at).to_le_bytes());
+        zip64.extend_from_slice(b"PK\x06\x07\0\0\0\0");
+        zip64.extend_from_slice(&(eocd as u64).to_le_bytes());
+        zip64.extend_from_slice(&1u32.to_le_bytes());
+        zip64.extend_from_slice(&fine[eocd..]);
+        both("zip64-end", &zip64, "zip64");
+    }
+
     /// Regression: the size limit was measured on a compact rendering while the file was written indented.
     #[test]
     fn the_index_limit_is_on_the_bytes_written() {

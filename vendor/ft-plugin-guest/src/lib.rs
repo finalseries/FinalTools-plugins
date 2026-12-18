@@ -53,7 +53,8 @@ impl Host {
         self.send(&FromPlugin::Notify { text: text.to_string(), level }, &[]);
     }
 
-    /// 打开所在文件夹 for a file this plug-in wrote, by the number `Written` gave.
+    /// 打开所在文件夹 for a file this plug-in wrote, by the number `Written` gave. Only while handling an event, once
+    /// per message: the host stops a plug-in that sends it otherwise.
     pub fn reveal(&mut self, file: FileId) {
         self.send(&FromPlugin::Reveal { file }, &[]);
     }

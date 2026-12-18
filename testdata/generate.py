@@ -1,4 +1,5 @@
-"""Makes the five test images in this folder. They are generated here, so nobody's copyright is involved, and the
+"""Makes the test images in this folder: the five every tool runs over, and `progressive.jpg` for the check that a
+JPEG from the network is whole. They are generated here, so nobody's copyright is involved, and the
 seed is fixed, so running the script again writes the same files. Needs Pillow only.
 
     python testdata/generate.py
@@ -130,6 +131,10 @@ def main() -> None:
     icon(512).save(os.path.join(HERE, "icon.png"), "PNG")
     gradient(1024, 768).save(os.path.join(HERE, "gradient.png"), "PNG")
     photo(1024, 768).save(os.path.join(HERE, "photo.webp"), "WEBP", quality=90, method=4)
+    # Progressive, chroma halved both ways (so a component's own blocks and its MCU-padded blocks differ), restart
+    # markers every two MCU rows; Pillow's progression has DC and AC refinement scans. Last, so the others keep
+    # their bytes.
+    photo(480, 360).save(os.path.join(HERE, "progressive.jpg"), "JPEG", quality=85, progressive=True, subsampling=2, restart_marker_rows=2)
 
 
 if __name__ == "__main__":
