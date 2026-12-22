@@ -11,7 +11,7 @@ use ft_plugin_guest::core::protocol::{Header, MAX_HEADER};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::base64;
+use crate::{api, base64};
 
 const CLIENT: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const USER_CODE: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
@@ -43,6 +43,8 @@ pub struct Device {
     pub code: String,
     /// Seconds between two askings whether it was typed.
     pub interval: u32,
+    /// When it was given, by OpenAI's clock.
+    pub given: Option<u64>,
 }
 
 /// What asking after a code came to.
@@ -74,8 +76,37 @@ pub fn ask_code() -> Vec<u8> {
     json!({ "client_id": CLIENT }).to_string().into_bytes()
 }
 
-/// The code in a 200 answer to [`ask_code`].
-pub fn device(body: &[u8]) -> Option<Device> {
+/// When an answer was sent, in Unix seconds: its `Date` ("Tue, 22 Dec 2026 02:37:28 GMT"), the only clock there is in
+/// the sandbox.
+pub fn sent_at(headers: &[Header]) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = api::header(headers, "date")?
+        .split_ascii_whitespace()
+        .skip(1);
+    let day: u64 = parts.next()?.parse().ok()?;
+    let month = parts.next()?;
+    let month = MONTHS.iter().position(|m| *m == month)? as u64;
+    let year: u64 = parts.next()?.parse().ok()?;
+    let mut time = parts.next()?.split(':').map(|n| n.parse::<u64>().ok());
+    let (h, m, s) = (time.next()??, time.next()??, time.next()??);
+    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    // Days since March of the year 0, so the leap day is a year's last.
+    let (year, from_march) = if month < 2 {
+        (year - 1, month + 10)
+    } else {
+        (year, month - 2)
+    };
+    let days =
+        365 * year + year / 4 - year / 100 + year / 400 + (153 * from_march + 2) / 5 + day - 1;
+    Some((days - 719_468) * 86_400 + h * 3_600 + m * 60 + s)
+}
+
+/// The code in a 200 answer to [`ask_code`], which was sent at `given`.
+pub fn device(body: &[u8], given: Option<u64>) -> Option<Device> {
     let v: Value = serde_json::from_slice(body).ok()?;
     let code = some_text(&v["user_code"]).or_else(|| some_text(&v["usercode"]))?;
     // A number, or one in a string; anything else must not become asking without a pause.
@@ -88,6 +119,7 @@ pub fn device(body: &[u8]) -> Option<Device> {
         id: some_text(&v["device_auth_id"])?,
         code,
         interval,
+        given,
     })
 }
 
@@ -218,7 +250,7 @@ pub mod tests {
         let read = |interval: Value| {
             let body =
                 json!({"device_auth_id": "d", "user_code": "ABCD-1234", "interval": interval});
-            device(body.to_string().as_bytes()).unwrap().interval
+            device(body.to_string().as_bytes(), None).unwrap().interval
         };
         for (interval, seconds) in [
             (json!("5"), 5),
@@ -237,9 +269,38 @@ pub mod tests {
             json!({"device_auth_id": "d", "user_code": "two\nlines"}),
             json!({"device_auth_id": "d", "user_code": "A".repeat(33)}),
         ] {
-            assert_eq!(device(bad.to_string().as_bytes()), None, "{bad}");
+            assert_eq!(device(bad.to_string().as_bytes(), None), None, "{bad}");
         }
-        assert_eq!(device(b"<html>"), None);
+        assert_eq!(device(b"<html>", None), None);
+    }
+
+    #[test]
+    fn the_time_of_an_answer_is_read() {
+        let at = |date: &str| {
+            sent_at(&[Header {
+                name: "Date".into(),
+                value: date.into(),
+            }])
+        };
+        for (date, seconds) in [
+            ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
+            ("Tue, 29 Feb 2000 23:59:59 GMT", 951_868_799),
+            ("Wed, 01 Mar 2000 00:00:00 GMT", 951_868_800),
+            ("Tue, 22 Dec 2026 00:00:10 GMT", 1_797_897_610),
+        ] {
+            assert_eq!(at(date), Some(seconds), "{date}");
+        }
+        for bad in [
+            "",
+            "Tue, 22 Dec 2026",
+            "Tue, 22 anF 2026 00:00:00 GMT",
+            "Tue, 22 Dec 1 00:00:00 GMT",
+            "Tue, 0 Dec 2026 00:00:00 GMT",
+            "Tue, 22 Dec 2026 24:00:00 GMT",
+        ] {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+        assert_eq!(sent_at(&[]), None);
     }
 
     #[test]

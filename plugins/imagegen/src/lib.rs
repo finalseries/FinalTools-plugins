@@ -128,8 +128,7 @@ enum SignIn {
     Idle,
     /// A code is asked for.
     Asking(RequestId),
-    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far
-    /// (at least: the sandbox has no clock, so what the askings took is taken to be the most they can have).
+    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far.
     Waiting {
         request: RequestId,
         device: Device,
@@ -1029,13 +1028,13 @@ impl ImageGen {
     }
 
     fn on_sign_in(&mut self, outcome: HttpOutcome, payload: &[u8], host: &mut Host) {
-        let status = match outcome {
-            HttpOutcome::Response { status, .. } => Some(status),
-            HttpOutcome::Unreachable => None,
-            HttpOutcome::Refused | HttpOutcome::TooLarge => Some(0),
+        let (status, now) = match outcome {
+            HttpOutcome::Response { status, headers } => (Some(status), chatgpt::sent_at(&headers)),
+            HttpOutcome::Unreachable => (None, None),
+            HttpOutcome::Refused | HttpOutcome::TooLarge => (Some(0), None),
         };
         self.sign_in = match std::mem::replace(&mut self.sign_in, SignIn::Idle) {
-            SignIn::Asking(_) => match (status, chatgpt::device(payload)) {
+            SignIn::Asking(_) => match (status, chatgpt::device(payload, now)) {
                 (Some(200), Some(device)) => self.wait_for_code(device, 0, host),
                 (Some(404), _) => SignIn::Failed(
                     "OpenAI 没有给登录码：在 ChatGPT 的「设置 → 安全」里打开设备码登录，再试一次",
@@ -1046,8 +1045,16 @@ impl ImageGen {
             SignIn::Waiting { device, waited, .. } => {
                 match status.map_or(Poll::Pending, |s| chatgpt::poll(s, payload)) {
                     Poll::Pending => {
-                        let took = status.map_or(chatgpt::POLL_WAIT, |_| 1);
-                        self.wait_for_code(device, waited + took, host)
+                        // By OpenAI's clock when it answered; else the pauses, and the longest silence for each
+                        // answer that did not come.
+                        let waited = match (device.given, now) {
+                            (Some(given), Some(now)) => {
+                                now.saturating_sub(given).min(u64::from(chatgpt::CODE_LIFE)) as u32
+                            }
+                            _ if status.is_none() => waited + chatgpt::POLL_WAIT,
+                            _ => waited,
+                        };
+                        self.wait_for_code(device, waited, host)
                     }
                     Poll::Granted(form) => SignIn::Finishing(self.ask(
                         chatgpt::TOKEN,

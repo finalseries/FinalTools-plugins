@@ -1085,7 +1085,25 @@ fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
             )
         };
     }
-    assert!((800..=900).contains(&seconds), "{seconds}");
+    assert!((880..=900).contains(&seconds), "{seconds}");
+    // Where OpenAI says what time it is, that counts, however long or short the answers took.
+    for (took, times) in [(0, 180), (1, 150), (10, 60), (25, 30)] {
+        let date = |s: u32| {
+            vec![Header {
+                name: "date".into(),
+                value: format!("Tue, 22 Dec 2026 23:{:02}:{:02} GMT", 40 + s / 60, s % 60),
+            }]
+        };
+        let (ask, ..) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
+        let mut out = answer(&mut p, ask, 200, date(0), CODE);
+        let (mut asked, mut now) = (0, 0);
+        while let Some((ask, ..)) = sent_to(&out, chatgpt::DEVICE_TOKEN) {
+            asked += 1;
+            now += 5 + took;
+            out = answer(&mut p, ask, 403, date(now), b"{}");
+        }
+        assert_eq!(asked, times, "answers that take {took} s");
+    }
     assert!(format!("{:?}", p.tree().find("account")).contains("过期"));
     // Given up on, the answer still on its way has its place and changes nothing.
     let (ask, ..) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
