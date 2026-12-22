@@ -168,8 +168,9 @@ pub enum FromPlugin {
         beside: Option<FileId>,
     },
     /// Send an HTTPS request; the frame's payload is the body (empty for `GET`). Answered by `Http`. `wait` is how many
-    /// seconds the server may be silent before the host gives up ([`DEFAULT_WAIT`] when left out, 1 to [`MAX_WAIT`]):
-    /// for a service that works on a request before its first byte. `after` is how many seconds the host holds the
+    /// seconds the server has for its status and headers, whole, once the request is sent, and again for each further
+    /// part of the body, before the host gives up ([`DEFAULT_WAIT`] when left out, 1 to [`MAX_WAIT`]): for a service
+    /// that works on a request before it answers. `after` is how many seconds the host holds the
     /// request before it sends it (0 when left out, at most [`MAX_WAIT`]): for a service that said to come back later,
     /// since a plug-in has no timer. A host from before the two ignores them.
     Http {
@@ -225,7 +226,7 @@ pub const MAX_HEADER: usize = 4_096;
 /// Characters in a file name a plug-in asks to write.
 pub const MAX_WRITE_NAME: usize = 128;
 
-/// Seconds a server may be silent when an `Http` does not say.
+/// The `wait` of an `Http` that does not say, in seconds.
 pub const DEFAULT_WAIT: u32 = 15;
 /// The longest `wait` of an `Http` and the longest `after`, in seconds.
 pub const MAX_WAIT: u32 = 300;

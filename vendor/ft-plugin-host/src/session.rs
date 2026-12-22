@@ -44,7 +44,7 @@ pub enum Action {
     /// Send this request through the system HTTP and answer `request`. `url` is the address as the plug-in wrote it
     /// and `target` is the same read by [`ft_plugin_core::url::parse`], the parser the system HTTP uses: its host passed
     /// the manifest's `net`, so the request goes to that host and no other. Redirects are not followed on their own
-    /// (design.md, section 3). `wait` is how long the server may be silent, `after` how long the request is held before
+    /// (design.md, section 3). `wait` is how long the server has for its headers and for each part of the body, `after` how long the request is held before
     /// it is sent.
     Http { request: RequestId, method: Method, url: String, target: ft_plugin_core::url::Url, headers: Vec<Header>, body: Vec<u8>, wait: Duration, after: Duration },
     /// Keep `bytes` as the plug-in's record, or forget the record when there are none, and answer `request`.
