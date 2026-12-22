@@ -1422,7 +1422,10 @@ impl ImageGen {
         }
         if !self.jobs.is_empty() {
             let key = self.auth(Lane::Key).is_some();
-            children.push(list("jobs", self.jobs.iter().map(|j| j.row(key)).collect()));
+            children.push(list(
+                "jobs",
+                self.jobs.iter().map(|j| j.row(self.lane, key)).collect(),
+            ));
         }
         if let Some((picture, e)) = self
             .entries
@@ -1570,8 +1573,8 @@ impl Reference {
 }
 
 impl Job {
-    /// `key`: there is a key to pay with.
-    fn row(&self, key: bool) -> ListRow {
+    /// `lane` is what a retry is paid with now; `key`: there is a key to pay with.
+    fn row(&self, lane: Lane, key: bool) -> ListRow {
         let subtitle = match (&self.failed, self.held) {
             (Some((why, _)), _) => format!("失败：{why}"),
             (None, Some(s)) => format!(
@@ -1585,10 +1588,15 @@ impl Job {
         let mut buttons = Vec::new();
         if let Some((_, again)) = &self.failed {
             if *again {
-                buttons.push(row_button("retry", "重试"));
-                // Never by itself: the key is charged for each picture.
-                if key && self.auth.lane() == Lane::Account {
-                    buttons.push(row_button("retry_key", "用 API 密钥重试（按张收费）"));
+                // A picture the subscription was to pay for goes to the key only by a button that says it is charged.
+                const PAID: &str = "用 API 密钥重试（按张收费）";
+                match (self.auth.lane(), lane) {
+                    (Lane::Account, Lane::Key) => buttons.push(row_button("retry", PAID)),
+                    (Lane::Account, Lane::Account) if key => {
+                        buttons.push(row_button("retry", "重试"));
+                        buttons.push(row_button("retry_key", PAID));
+                    }
+                    _ => buttons.push(row_button("retry", "重试")),
                 }
             }
             buttons.push(row_button("remove", "移除"));

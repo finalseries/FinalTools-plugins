@@ -1327,7 +1327,15 @@ fn a_changed_interface_is_said_and_the_key_takes_over_when_asked() {
         );
         click(&mut p, "lane");
         change(&mut p, "key", KEY);
+        // Whatever goes to the key says that it is charged, and is there once.
+        let labels = |p: &ImageGen| -> Vec<String> {
+            let row = rows(p, "jobs").remove(0);
+            row.buttons.into_iter().map(|b| b.label).collect()
+        };
+        let paid = "用 API 密钥重试（按张收费）";
+        assert_eq!(labels(&p), [paid, "移除"]);
         click(&mut p, "lane");
+        assert_eq!(labels(&p), ["重试", paid, "移除"]);
         let again = asked(&press(&mut p, "jobs", 0, "retry_key"));
         assert_eq!(again.len(), 1);
         assert_eq!(bearer(&again[0]), KEY);
