@@ -247,6 +247,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "imagegen"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-host",
+ "image",
+ "png",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "indexmap"
 version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

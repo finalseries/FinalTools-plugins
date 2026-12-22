@@ -195,7 +195,7 @@ impl Plugin for TinyImg {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         self.frames = 0;
         match message {
-            ToPlugin::Open { .. } => {}
+            ToPlugin::Open { .. } | ToPlugin::Saved { .. } => {}
             ToPlugin::Input { text } => {
                 // A number typed after the keyword is the JPEG quality: `tinyimg 70`.
                 if let Ok(q) = text.trim().parse::<u8>() {
@@ -285,6 +285,8 @@ impl TinyImg {
                         method: Method::Get,
                         url,
                         headers: vec![authorization(&key)],
+                        wait: None,
+                        after: None,
                     },
                     &[],
                 );
@@ -599,6 +601,8 @@ impl TinyImg {
                     method: Method::Post,
                     url: TINIFY_SHRINK.into(),
                     headers: vec![authorization(&key)],
+                    wait: None,
+                    after: None,
                 },
                 payload,
             );
@@ -673,6 +677,8 @@ impl TinyImg {
                                     method: Method::Get,
                                     url: location.to_string(),
                                     headers: vec![authorization(&entry.job.key)],
+                                    wait: None,
+                                    after: None,
                                 },
                                 &[],
                             );
@@ -1303,6 +1309,7 @@ mod tests {
                     method,
                     url,
                     headers,
+                    ..
                 } = m
                 {
                     Some((*request, *method, url.clone(), headers.clone()))
@@ -1460,7 +1467,14 @@ mod tests {
     #[test]
     fn the_panel_opens_with_a_drop_zone_and_local_mode() {
         let mut p = TinyImg::default();
-        deliver(&mut p, ToPlugin::Open { api: 1 }, &[]);
+        deliver(
+            &mut p,
+            ToPlugin::Open {
+                api: 1,
+                record: None,
+            },
+            &[],
+        );
         let out = sent();
         let tree = ui(&out);
         assert_eq!(tree.check(), Ok(()));
@@ -1718,6 +1732,7 @@ mod tests {
             method,
             url,
             headers,
+            ..
         } = &out[0].0
         else {
             panic!("{:?}", out[0].0)
@@ -1761,6 +1776,7 @@ mod tests {
             method,
             url,
             headers,
+            ..
         } = &out[0].0
         else {
             panic!("{:?}", out[0].0)

@@ -1,0 +1,1295 @@
+//! AI pictures, the plug-in: type what to draw, and OpenAI's Image API draws up to [`MAX_AT_ONCE`] pictures of it at
+//! the same time, with the person's own key. Each picture is a request of its own, so one that fails leaves the others
+//! alone, and each is saved in the Downloads folder as it comes, with its prompt written into the file.
+//!
+//! The panel keeps a list of the last pictures (prompt, settings, time, file name and a small copy); the pictures
+//! themselves are files, and the plug-in cannot read back what it wrote. So one made since the panel opened can be
+//! gone on with from here, as long as its bytes are still held ([`HELD_BUDGET`]); an older one is dropped on the panel.
+//!
+//! The parts that speak to OpenAI, name the files and write the prompt into them are ported from ima2-gen; each of
+//! those modules says so.
+
+#![forbid(unsafe_code)]
+
+mod api;
+mod base64;
+mod name;
+mod picture;
+mod record;
+
+use std::rc::Rc;
+
+use ft_plugin_guest::core::protocol::{
+    FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome,
+    RequestId, SaveOutcome, ToPlugin, WriteOutcome, MAX_WAIT,
+};
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
+use ft_plugin_guest::{Host, Plugin};
+
+use api::{Format, Params, Refusal, MAX_PROMPT, MODELS, QUALITIES, SIZES};
+use picture::Origin;
+use record::{Record, MAX_ENTRIES};
+
+/// Pictures being made at once: as many requests as the host carries at the same time.
+pub const MAX_AT_ONCE: usize = 8;
+const COUNTS: [usize; 4] = [1, 2, 4, 8];
+const DEFAULT_COUNT: usize = 4;
+/// Reference pictures sent with a prompt.
+pub const MAX_REFERENCES: usize = 4;
+/// One reference picture; as a data URL it stays under OpenAI's 20 MiB.
+pub const MAX_REFERENCE_BYTES: u64 = 15_000_000;
+/// All of them together: eight requests with them stay under what the host sends at once.
+pub const MAX_REFERENCES_BYTES: usize = 20_000_000;
+/// The bytes of the pictures made that are held to be gone on with; the oldest ones saved are let go past it.
+pub const HELD_BUDGET: usize = 96 << 20;
+/// Pictures the panel may show at once, each with a number of its own: the list's and the references'.
+const PICTURES: u32 = (MAX_ENTRIES + MAX_REFERENCES) as u32;
+
+const OLD_HOST: &str = "这个插件需要更新版的 FinalTools：现在的版本等不了生图那么久，也不能替插件保存密钥。更新后再打开。";
+
+pub struct ImageGen {
+    /// The host keeps records, and so waits as long as a request asks.
+    host_ok: bool,
+    /// What is saved now will be there next time.
+    keeps: bool,
+    /// The record as last sent; another goes out when it changed and none is on its way.
+    saved: Vec<u8>,
+    saving: Option<RequestId>,
+    /// Something the record holds may have changed since it was last put together.
+    changed: bool,
+    /// A failed save was said already.
+    save_warned: bool,
+    next_request: u32,
+    next_id: u32,
+    key: String,
+    key_draft: String,
+    key_editing: bool,
+    prompt: String,
+    params: Params,
+    count: usize,
+    references: Vec<Reference>,
+    jobs: Vec<Job>,
+    /// Newest first.
+    entries: Vec<Entry>,
+    shown: Option<u32>,
+    /// 清空记录 was pressed once.
+    clearing: bool,
+}
+
+impl Default for ImageGen {
+    fn default() -> Self {
+        ImageGen {
+            host_ok: false,
+            keeps: false,
+            saved: Vec::new(),
+            saving: None,
+            changed: false,
+            save_warned: false,
+            next_request: 0,
+            next_id: 0,
+            key: String::new(),
+            key_draft: String::new(),
+            key_editing: true,
+            prompt: String::new(),
+            params: Params::default(),
+            count: DEFAULT_COUNT,
+            references: Vec::new(),
+            jobs: Vec::new(),
+            entries: Vec::new(),
+            shown: None,
+            clearing: false,
+        }
+    }
+}
+
+/// A picture sent along with the prompt.
+struct Reference {
+    id: u32,
+    name: String,
+    icon: Option<Picture>,
+    state: Loaded,
+    /// What made it, when it is a picture of this plug-in's.
+    origin: Option<Origin>,
+}
+
+enum Loaded {
+    Reading(RequestId),
+    Ready(Format, Rc<Vec<u8>>),
+    Failed(String),
+}
+
+/// One picture being made, or that could not be.
+struct Job {
+    id: u32,
+    prompt: String,
+    params: Params,
+    /// The key it was started with, which its retries keep.
+    key: String,
+    references: Rc<Vec<(Format, Rc<Vec<u8>>)>>,
+    /// Its place in its batch and the batch's size, which spread the retries.
+    place: (usize, usize),
+    /// The request on its way; none once it failed.
+    pending: Option<RequestId>,
+    /// Retries after a per-minute limit so far, and their waits together in seconds.
+    retries: u32,
+    waited: u32,
+    /// The wait before the retry on its way, in seconds.
+    held: Option<u32>,
+    failed: Option<(String, bool)>,
+}
+
+/// A picture made.
+struct Entry {
+    id: u32,
+    origin: Origin,
+    file: Option<String>,
+    thumb: Option<Vec<u8>>,
+    icon: Option<PictureId>,
+    /// The file's bytes, while they are held.
+    bytes: Option<Rc<Vec<u8>>>,
+    writing: Option<RequestId>,
+    /// The number the host gave the file, this time the panel is open.
+    written: Option<FileId>,
+    note: Option<&'static str>,
+}
+
+impl Entry {
+    /// Made and paid for, and in no file yet.
+    fn unsaved(&self) -> bool {
+        self.file.is_none() && self.bytes.is_some()
+    }
+}
+
+/// A key goes into an HTTP header, so it is printable ASCII without spaces, or it is nothing.
+fn key_ok(key: &str) -> bool {
+    (8..=512).contains(&key.len()) && key.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+impl Plugin for ImageGen {
+    fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
+        match message {
+            ToPlugin::Open { record, .. } => self.on_open(record, payload, host),
+            ToPlugin::Input { text } => {
+                let text = typed(text.trim());
+                if !text.is_empty() {
+                    self.prompt = text;
+                }
+            }
+            ToPlugin::Event { event } => self.on_event(event, host),
+            ToPlugin::File { request, outcome } => self.on_file(request, outcome, payload),
+            ToPlugin::Http { request, outcome } => self.on_http(request, outcome, payload, host),
+            ToPlugin::Written { request, outcome } => self.on_written(request, outcome),
+            ToPlugin::Saved { request, outcome } => self.on_saved(request, outcome, host),
+            ToPlugin::Close => {
+                host.close();
+                return;
+            }
+        }
+        self.save(host);
+        host.ui(self.tree());
+    }
+}
+
+impl ImageGen {
+    fn request(&mut self) -> RequestId {
+        let r = RequestId(self.next_request);
+        self.next_request = self.next_request.wrapping_add(1);
+        r
+    }
+
+    fn id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    /// A number for a picture that no picture on the panel has. The host keeps what was sent under a number until
+    /// another picture comes under it, and holds 64 of them, so numbers are used again.
+    fn picture_number(&self) -> Option<PictureId> {
+        let used = |n: u32| {
+            let sent = Some(Picture::Sent {
+                picture: PictureId(n),
+            });
+            self.entries.iter().any(|e| e.icon == Some(PictureId(n)))
+                || self.references.iter().any(|r| r.icon == sent)
+        };
+        (0..PICTURES).find(|n| !used(*n)).map(PictureId)
+    }
+
+    fn send_picture(&self, thumb: Option<&Vec<u8>>, host: &mut Host) -> Option<PictureId> {
+        let (thumb, picture) = (thumb?, self.picture_number()?);
+        host.send(&FromPlugin::Picture { picture }, thumb);
+        Some(picture)
+    }
+
+    // The record.
+
+    fn on_open(&mut self, record: Option<RecordOutcome>, payload: &[u8], host: &mut Host) {
+        let Some(record) = record else { return };
+        self.host_ok = true;
+        self.keeps = record != RecordOutcome::Failed;
+        match record {
+            RecordOutcome::Data { .. } => match Record::decode(payload) {
+                Some(r) => {
+                    self.saved = payload.to_vec();
+                    self.restore(r, host);
+                    self.changed = false;
+                }
+                None => host.notify(
+                    "上次留下的记录看不懂，重新开始；存好的图片不受影响",
+                    Level::Warning,
+                ),
+            },
+            RecordOutcome::Empty => {}
+            RecordOutcome::Unreadable => host.notify(
+                "上次留下的记录已损坏，重新开始；存好的图片不受影响",
+                Level::Warning,
+            ),
+            RecordOutcome::Failed => host.notify(
+                "这次读不到留下的记录，密钥和新的记录这次也不会保存；重新打开面板再试",
+                Level::Warning,
+            ),
+        }
+    }
+
+    fn restore(&mut self, r: Record, host: &mut Host) {
+        self.key_editing = !key_ok(&r.key);
+        self.key = r.key;
+        self.use_params(&r.model, &r.size, &r.quality);
+        if COUNTS.contains(&r.count) {
+            self.count = r.count;
+        }
+        for e in r.entries {
+            let icon = self.send_picture(e.thumb.as_ref(), host);
+            let id = self.id();
+            self.entries.push(Entry {
+                id,
+                origin: e.origin,
+                file: e.file,
+                thumb: e.thumb,
+                icon,
+                bytes: None,
+                writing: None,
+                written: None,
+                note: None,
+            });
+        }
+    }
+
+    fn record(&self) -> Vec<u8> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| record::Entry {
+                origin: e.origin.clone(),
+                file: e.file.clone(),
+                thumb: e.thumb.clone(),
+            })
+            .collect();
+        Record {
+            key: self.key.clone(),
+            model: self.params.model.clone(),
+            size: self.params.size.clone(),
+            quality: self.params.quality.clone(),
+            count: self.count,
+            entries,
+        }
+        .encode()
+    }
+
+    /// Saves when something changed: nothing is heard after `Close`, so it is not left for then.
+    fn save(&mut self, host: &mut Host) {
+        if !self.changed || !self.keeps || self.saving.is_some() {
+            return;
+        }
+        self.changed = false;
+        let record = self.record();
+        // A first opening with nothing entered leaves nothing behind.
+        if record == self.saved || self.saved.is_empty() && record == ImageGen::default().record() {
+            return;
+        }
+        let request = self.request();
+        host.save(request, &record);
+        self.saving = Some(request);
+        self.saved = record;
+    }
+
+    fn on_saved(&mut self, request: RequestId, outcome: SaveOutcome, host: &mut Host) {
+        if self.saving != Some(request) {
+            return;
+        }
+        self.saving = None;
+        if outcome == SaveOutcome::Saved {
+            self.save_warned = false;
+        } else if !self.save_warned {
+            self.save_warned = true;
+            host.notify(
+                "记录没有保存成功：下次打开时可能要重新填密钥，也看不到这次的记录",
+                Level::Warning,
+            );
+        }
+    }
+
+    // What the person does.
+
+    fn on_event(&mut self, event: Event, host: &mut Host) {
+        if !self.host_ok {
+            return;
+        }
+        // Going on to anything else closes the key field over a usable key, so the key is no longer on the panel.
+        let about_key = match &event {
+            Event::Changed { id, .. } | Event::Submitted { id, .. } => id == "key",
+            Event::Clicked { id } => id == "keep_key" || id == "forget_key",
+            _ => false,
+        };
+        if !about_key {
+            self.take_key();
+        }
+        if !matches!(&event, Event::Clicked { id } if id == "clear") {
+            self.clearing = false;
+        }
+        match event {
+            Event::Changed { id, value } if id == "key" => self.key_draft = typed(&value),
+            Event::Submitted { id, value } if id == "key" => {
+                self.key_draft = typed(&value);
+                if !self.take_key() && !self.key_draft.trim().is_empty() {
+                    host.notify(
+                        "这不像 OpenAI API 密钥：只能是英文字母、数字和符号，中间没有空格",
+                        Level::Warning,
+                    );
+                }
+            }
+            Event::Changed { id, value } if id == "prompt" => self.prompt = typed(&value),
+            Event::Submitted { id, value } if id == "prompt" => {
+                self.prompt = typed(&value);
+                self.generate(host);
+            }
+            Event::Clicked { id } => self.on_button(&id, host),
+            Event::Dropped { files, .. } => {
+                let mut left = 0;
+                for f in files {
+                    if self.references.len() >= MAX_REFERENCES {
+                        left += 1;
+                        continue;
+                    }
+                    let state = if f.size > MAX_REFERENCE_BYTES {
+                        Loaded::Failed(TOO_LARGE.into())
+                    } else {
+                        let request = self.request();
+                        host.send(
+                            &FromPlugin::Read {
+                                request,
+                                file: f.file,
+                            },
+                            &[],
+                        );
+                        Loaded::Reading(request)
+                    };
+                    let id = self.id();
+                    self.references.push(Reference {
+                        id,
+                        name: f.name,
+                        icon: Some(Picture::File { file: f.file }),
+                        state,
+                        origin: None,
+                    });
+                }
+                if left > 0 {
+                    host.notify(
+                        &format!("参考图最多 {MAX_REFERENCES} 张，有 {left} 张没有加入"),
+                        Level::Warning,
+                    );
+                }
+            }
+            Event::RowClicked { list, row } if list == "history" => {
+                self.shown = self.entry_of(&row).map(|i| self.entries[i].id)
+            }
+            Event::RowButton { list, row, button } => match list.as_str() {
+                "references" => self.on_reference_button(&row, &button),
+                "jobs" => self.on_job_button(&row, &button, host),
+                "history" => self.on_history_button(&row, &button, host),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Takes the key typed, if it can be one, and hides the field; true when it did.
+    fn take_key(&mut self) -> bool {
+        let key = self.key_draft.trim();
+        if !self.key_editing || !key_ok(key) {
+            return false;
+        }
+        self.key = key.to_string();
+        self.key_draft.clear();
+        self.key_editing = false;
+        self.changed = true;
+        true
+    }
+
+    fn on_button(&mut self, id: &str, host: &mut Host) {
+        match id {
+            "generate" => self.generate(host),
+            // The key there is stays, on the panel and in the record, until another is in.
+            "change_key" => {
+                self.key_draft.clear();
+                self.key_editing = true;
+            }
+            "keep_key" => {
+                self.key_draft.clear();
+                self.key_editing = !key_ok(&self.key);
+            }
+            "forget_key" => {
+                self.key.clear();
+                self.key_draft.clear();
+                self.key_editing = true;
+            }
+            "model" => self.params.model = following(&MODELS, &self.params.model),
+            "size" => self.params.size = following(&SIZES, &self.params.size),
+            "quality" => self.params.quality = following(&QUALITIES, &self.params.quality),
+            "count" => {
+                self.count = COUNTS
+                    .iter()
+                    .copied()
+                    .find(|c| *c > self.count)
+                    .unwrap_or(COUNTS[0])
+            }
+            "clear" if self.clearing => {
+                self.clearing = false;
+                self.entries.retain(|e| e.unsaved() || e.writing.is_some());
+            }
+            "clear" => self.clearing = true,
+            _ => {}
+        }
+        self.changed = true;
+    }
+
+    fn on_reference_button(&mut self, row: &str, button: &str) {
+        let Some(i) = self.references.iter().position(|r| r.id.to_string() == row) else {
+            return;
+        };
+        match button {
+            "remove" => {
+                self.references.remove(i);
+            }
+            "reuse" => {
+                if let Some(origin) = self.references[i].origin.clone() {
+                    self.reuse(&origin);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_job_button(&mut self, row: &str, button: &str, host: &mut Host) {
+        let Some(i) = self
+            .jobs
+            .iter()
+            .position(|j| j.id.to_string() == row && j.pending.is_none())
+        else {
+            return;
+        };
+        match button {
+            "remove" => {
+                self.jobs.remove(i);
+            }
+            "retry" => {
+                if let Some(why) = self.cannot_start(1) {
+                    host.notify(why, Level::Warning);
+                    return;
+                }
+                let job = &mut self.jobs[i];
+                (job.retries, job.waited, job.held, job.failed) = (0, 0, None, None);
+                job.key.clone_from(&self.key);
+                self.start(i, None, host);
+            }
+            _ => {}
+        }
+    }
+
+    fn entry_of(&self, row: &str) -> Option<usize> {
+        self.entries.iter().position(|e| e.id.to_string() == row)
+    }
+
+    fn on_history_button(&mut self, row: &str, button: &str, host: &mut Host) {
+        let Some(i) = self.entry_of(row) else { return };
+        match button {
+            "reuse" => {
+                let origin = self.entries[i].origin.clone();
+                self.reuse(&origin);
+            }
+            "go_on" => self.go_on(i, host),
+            "reveal" => {
+                if let Some(file) = self.entries[i].written {
+                    host.reveal(file);
+                }
+            }
+            "save" if self.entries[i].writing.is_none() => self.write(i, host),
+            "remove" if self.entries[i].writing.is_none() => {
+                self.entries.remove(i);
+                self.changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn reuse(&mut self, origin: &Origin) {
+        self.prompt = typed(origin.prompt.trim());
+        self.use_params(&origin.model, &origin.size, &origin.quality);
+    }
+
+    /// The settings named, each only when it is still one that is offered.
+    fn use_params(&mut self, model: &str, size: &str, quality: &str) {
+        self.changed = true;
+        for (now, wanted, offered) in [
+            (&mut self.params.model, model, &MODELS[..]),
+            (&mut self.params.size, size, &SIZES[..]),
+            (&mut self.params.quality, quality, &QUALITIES[..]),
+        ] {
+            if offered.iter().any(|(v, _)| *v == wanted) {
+                *now = wanted.to_string();
+            }
+        }
+    }
+
+    /// A picture made becomes the first reference of the next, which is the one OpenAI edits.
+    fn go_on(&mut self, i: usize, host: &mut Host) {
+        let entry = &self.entries[i];
+        let Some(bytes) = entry.bytes.clone() else {
+            return;
+        };
+        if let Some(at) = self
+            .references
+            .iter()
+            .position(|r| matches!(&r.state, Loaded::Ready(_, b) if Rc::ptr_eq(b, &bytes)))
+        {
+            let reference = self.references.remove(at);
+            self.references.insert(0, reference);
+            return;
+        }
+        if self.references.len() >= MAX_REFERENCES {
+            host.notify(
+                &format!("参考图最多 {MAX_REFERENCES} 张，先移除一张"),
+                Level::Warning,
+            );
+            return;
+        }
+        let (name, origin) = (
+            entry.file.clone().unwrap_or_else(|| "刚生成的图".into()),
+            entry.origin.clone(),
+        );
+        let icon = self
+            .send_picture(entry.thumb.as_ref(), host)
+            .map(|picture| Picture::Sent { picture });
+        let state = self.loaded(bytes);
+        let id = self.id();
+        self.references.insert(
+            0,
+            Reference {
+                id,
+                name,
+                icon,
+                state,
+                origin: Some(origin),
+            },
+        );
+    }
+
+    /// A reference's bytes, admitted when they are a picture OpenAI takes and there is room for them.
+    fn loaded(&self, bytes: Rc<Vec<u8>>) -> Loaded {
+        let others: usize = self
+            .references
+            .iter()
+            .map(|r| {
+                if let Loaded::Ready(_, b) = &r.state {
+                    b.len()
+                } else {
+                    0
+                }
+            })
+            .sum();
+        match Format::of(&bytes) {
+            None => Loaded::Failed("不是 PNG、JPG 或 WebP".into()),
+            Some(_) if bytes.len() as u64 > MAX_REFERENCE_BYTES => Loaded::Failed(TOO_LARGE.into()),
+            Some(_) if others + bytes.len() > MAX_REFERENCES_BYTES => Loaded::Failed(format!(
+                "参考图合计不能超过 {} MB，先移除别的",
+                MAX_REFERENCES_BYTES / 1_000_000
+            )),
+            Some(format) => Loaded::Ready(format, bytes),
+        }
+    }
+
+    fn on_file(&mut self, request: RequestId, outcome: FileOutcome, payload: &[u8]) {
+        let Some(i) = self
+            .references
+            .iter()
+            .position(|r| matches!(r.state, Loaded::Reading(q) if q == request))
+        else {
+            return;
+        };
+        let state = match outcome {
+            FileOutcome::Data { .. } => self.loaded(Rc::new(payload.to_vec())),
+            FileOutcome::Refused => Loaded::Failed("插件没有读取文件的权限".into()),
+            FileOutcome::Missing => Loaded::Failed("文件不见了".into()),
+            FileOutcome::TooLarge { .. } => Loaded::Failed(TOO_LARGE.into()),
+            FileOutcome::Failed => Loaded::Failed("读不了这个文件".into()),
+        };
+        let reference = &mut self.references[i];
+        reference.origin = if matches!(state, Loaded::Ready(Format::Png, _)) {
+            picture::origin(payload)
+        } else {
+            None
+        };
+        reference.state = state;
+    }
+
+    // Making pictures.
+
+    fn active(&self) -> usize {
+        self.jobs.iter().filter(|j| j.pending.is_some()).count()
+    }
+
+    /// Why `count` more pictures cannot be started now.
+    fn cannot_start(&self, count: usize) -> Option<&'static str> {
+        let unsaved: usize = self
+            .entries
+            .iter()
+            .filter(|e| e.unsaved() && e.writing.is_none())
+            .filter_map(|e| e.bytes.as_ref())
+            .map(|b| b.len())
+            .sum();
+        // Each picture on its way has a place in the list kept for it, that no picture still in no file has to leave.
+        let places = MAX_ENTRIES
+            - self
+                .entries
+                .iter()
+                .filter(|e| e.unsaved())
+                .count()
+                .min(MAX_ENTRIES);
+        if !key_ok(&self.key) {
+            Some("先填入你的 OpenAI API 密钥")
+        } else if self.key_editing {
+            Some("先填入新的密钥，或按「不换了」用原来的")
+        } else if self.active() + count > MAX_AT_ONCE {
+            Some("同时最多生成 8 张，等前面的完成再继续")
+        } else if unsaved > HELD_BUDGET / 2 || self.active() + count > places {
+            Some("有几张图还没存成文件，先保存或移除它们")
+        } else {
+            None
+        }
+    }
+
+    fn generate(&mut self, host: &mut Host) {
+        let prompt = one_line(&self.prompt);
+        let why = if prompt.is_empty() {
+            Some("先写下想画什么")
+        } else if prompt.chars().count() > MAX_PROMPT {
+            Some("提示词太长，最多 32000 个字符")
+        } else if self
+            .references
+            .iter()
+            .any(|r| matches!(r.state, Loaded::Reading(_)))
+        {
+            Some("参考图还在读取，稍等一下")
+        } else if self
+            .references
+            .iter()
+            .any(|r| matches!(r.state, Loaded::Failed(_)))
+        {
+            Some("有参考图用不了，先移除它")
+        } else {
+            self.cannot_start(self.count)
+        };
+        if let Some(why) = why {
+            host.notify(why, Level::Warning);
+            return;
+        }
+        // What failed before goes, and the reference pictures it held for a retry with it.
+        self.jobs.retain(|j| j.pending.is_some());
+        let references = Rc::new(
+            self.references
+                .iter()
+                .filter_map(|r| {
+                    if let Loaded::Ready(format, bytes) = &r.state {
+                        Some((*format, bytes.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        );
+        for place in 0..self.count {
+            let id = self.id();
+            self.jobs.push(Job {
+                id,
+                prompt: prompt.clone(),
+                params: self.params.clone(),
+                key: self.key.clone(),
+                references: Rc::clone(&references),
+                place: (place, self.count),
+                pending: None,
+                retries: 0,
+                waited: 0,
+                held: None,
+                failed: None,
+            });
+            self.start(self.jobs.len() - 1, None, host);
+        }
+    }
+
+    /// Sends the request of job `i`, after `held` seconds if any.
+    fn start(&mut self, i: usize, held: Option<u32>, host: &mut Host) {
+        let request = self.request();
+        let job = &mut self.jobs[i];
+        let references: Vec<(Format, &[u8])> = job
+            .references
+            .iter()
+            .map(|(f, b)| (*f, b.as_slice()))
+            .collect();
+        let (url, body) = api::request(&job.prompt, &job.params, &references);
+        host.send(
+            &FromPlugin::Http {
+                request,
+                method: Method::Post,
+                url: url.into(),
+                headers: api::headers(&job.key),
+                wait: Some(MAX_WAIT),
+                after: held,
+            },
+            &body,
+        );
+        job.pending = Some(request);
+        job.held = held;
+    }
+
+    fn on_http(
+        &mut self,
+        request: RequestId,
+        outcome: HttpOutcome,
+        payload: &[u8],
+        host: &mut Host,
+    ) {
+        let Some(i) = self.jobs.iter().position(|j| j.pending == Some(request)) else {
+            return;
+        };
+        let job = &mut self.jobs[i];
+        (job.pending, job.held) = (None, None);
+        let failed = match outcome {
+            HttpOutcome::Response { status: 200, .. } => {
+                match api::made(payload).and_then(|m| Some((Format::of(&m.bytes)?, m))) {
+                    Some((format, made)) => {
+                        let job = self.jobs.remove(i);
+                        self.keep(job, format, made, host);
+                        return;
+                    }
+                    None => ("OpenAI 的回应里没有图片".into(), true),
+                }
+            }
+            HttpOutcome::Response { status, headers } => match api::refusal(
+                status, &headers, payload,
+            ) {
+                Refusal::Failed { why, again } => (why, again),
+                // Only a per-minute limit is tried again without asking: nothing was made, so nothing is paid twice.
+                Refusal::Busy { hint } => match api::delay(
+                    job.retries + 1,
+                    job.waited,
+                    hint,
+                    job.place.0,
+                    job.place.1,
+                ) {
+                    Some(wait) => {
+                        job.retries += 1;
+                        job.waited += wait;
+                        self.start(i, Some(wait), host);
+                        return;
+                    }
+                    None => (
+                        "OpenAI 的每分钟上限满了，自动等也等不到；过几分钟再重试，或一次少生成几张"
+                            .into(),
+                        true,
+                    ),
+                },
+            },
+            HttpOutcome::Refused => ("插件没有访问 api.openai.com 的权限".into(), false),
+            HttpOutcome::Unreachable => (
+                "连不上 OpenAI，或等了 5 分钟没有回应；这一张可能已经计费".into(),
+                true,
+            ),
+            HttpOutcome::TooLarge => ("OpenAI 的回应太大".into(), true),
+        };
+        self.jobs[i].failed = Some(failed);
+    }
+
+    /// A picture made: into the list, on the panel, and into a file.
+    fn keep(&mut self, job: Job, format: Format, made: api::Made, host: &mut Host) {
+        let origin = Origin {
+            prompt: job.prompt,
+            model: job.params.model,
+            size: job.params.size,
+            quality: job.params.quality,
+            created: made.created,
+        };
+        let thumb = if format == Format::Png {
+            picture::thumbnail(&made.bytes)
+        } else {
+            None
+        };
+        let bytes = if format == Format::Png {
+            picture::with_origin(made.bytes, &origin)
+        } else {
+            made.bytes
+        };
+        while self.entries.len() >= MAX_ENTRIES {
+            // The oldest that is in a file: there is one, since no more are started than there are places.
+            let Some(oldest) = self.entries.iter().rposition(|e| !e.unsaved()) else {
+                break;
+            };
+            self.entries.remove(oldest);
+        }
+        let icon = self.send_picture(thumb.as_ref(), host);
+        let id = self.id();
+        self.entries.insert(
+            0,
+            Entry {
+                id,
+                origin,
+                file: None,
+                thumb,
+                icon,
+                bytes: Some(Rc::new(bytes)),
+                writing: None,
+                written: None,
+                note: None,
+            },
+        );
+        self.shown = Some(id);
+        self.changed = true;
+        self.write(0, host);
+        self.let_go();
+    }
+
+    /// Lets go of the bytes of the oldest pictures that are in a file, down to [`HELD_BUDGET`].
+    fn let_go(&mut self) {
+        let mut held: usize = self
+            .entries
+            .iter()
+            .filter_map(|e| e.bytes.as_ref())
+            .map(|b| b.len())
+            .sum();
+        for e in self.entries.iter_mut().rev() {
+            if held <= HELD_BUDGET {
+                return;
+            }
+            if e.file.is_some() {
+                held -= e.bytes.take().map_or(0, |b| b.len());
+            }
+        }
+    }
+
+    fn write(&mut self, i: usize, host: &mut Host) {
+        let request = self.request();
+        let e = &mut self.entries[i];
+        let Some(bytes) = &e.bytes else { return };
+        let extension = Format::of(bytes).unwrap_or(Format::Png).extension();
+        let name = name::file_name(
+            &e.origin.model,
+            picture::size(bytes),
+            e.origin.created,
+            &e.origin.prompt,
+            extension,
+        );
+        host.send(
+            &FromPlugin::Write {
+                request,
+                name,
+                beside: None,
+            },
+            bytes,
+        );
+        e.writing = Some(request);
+        e.note = None;
+    }
+
+    fn on_written(&mut self, request: RequestId, outcome: WriteOutcome) {
+        let Some(e) = self.entries.iter_mut().find(|e| e.writing == Some(request)) else {
+            return;
+        };
+        e.writing = None;
+        e.note = match outcome {
+            WriteOutcome::Written { file, name } => {
+                (e.written, e.file) = (Some(file), Some(name));
+                self.changed = true;
+                None
+            }
+            WriteOutcome::Refused => Some("插件没有写入文件的权限"),
+            WriteOutcome::Declined => Some("保存已取消"),
+            WriteOutcome::TooLarge => Some("文件太大，保存不了"),
+            WriteOutcome::Failed => Some("写入失败"),
+        };
+        self.let_go();
+    }
+
+    // The panel.
+
+    fn tree(&self) -> Tree {
+        let mut children = vec![text("title", "AI 生图", TextStyle::Title)];
+        if !self.host_ok {
+            children.push(text("status", OLD_HOST, TextStyle::Body));
+            return column(children);
+        }
+        let active = self.active();
+        let status = match active {
+            0 => "提示词和参考图会发给 OpenAI，每张按 OpenAI 的价格算在你的密钥上。".to_string(),
+            n => format!("正在生成 {n} 张，每张可能要一两分钟。先别关面板：关了就收不到图，已经发出的仍可能计费。"),
+        };
+        children.push(text("status", &status, TextStyle::Hint));
+        let key_field = |hint: &str| field("key", &self.key_draft, hint, true);
+        children.push(if self.key_editing && key_ok(&self.key) {
+            row(
+                "key_row",
+                vec![
+                    key_field("新的 OpenAI API 密钥，填完按 Enter；填好之前原来的还在"),
+                    button("keep_key", "不换了", true),
+                    button("forget_key", "删掉原来的", true),
+                ],
+            )
+        } else if self.key_editing {
+            key_field(
+                "OpenAI API 密钥（在 platform.openai.com 建立），填完按 Enter；加密存在这台电脑",
+            )
+        } else {
+            row(
+                "key_row",
+                vec![
+                    text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
+                    button("change_key", "更换密钥", true),
+                ],
+            )
+        });
+        children.push(field(
+            "prompt",
+            &self.prompt,
+            "想画什么？例如：窗边打盹的橘猫，水彩",
+            false,
+        ));
+        let p = &self.params;
+        children.push(row(
+            "options",
+            vec![
+                button(
+                    "model",
+                    &format!("模型：{}", label(&MODELS, &p.model)),
+                    true,
+                ),
+                button("size", &format!("尺寸：{}", label(&SIZES, &p.size)), true),
+                button(
+                    "quality",
+                    &format!("质量：{}", label(&QUALITIES, &p.quality)),
+                    true,
+                ),
+                button("count", &format!("张数：{}", self.count), true),
+                button(
+                    "generate",
+                    if self.references.is_empty() {
+                        "生成"
+                    } else {
+                        "照参考图生成"
+                    },
+                    true,
+                ),
+            ],
+        ));
+        let accept = ["png", "jpg", "jpeg", "webp"].map(String::from).to_vec();
+        children.push(Node {
+            id: "drop".into(),
+            kind: Kind::DropZone {
+                label: format!("要改图或照着画，把图片拖到这里（最多 {MAX_REFERENCES} 张）"),
+                accept,
+                multiple: true,
+            },
+        });
+        if !self.references.is_empty() {
+            children.push(list(
+                "references",
+                self.references
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| r.row(i == 0 && self.references.len() > 1))
+                    .collect(),
+            ));
+        }
+        if active > 0 {
+            children.push(Node {
+                id: "progress".into(),
+                kind: Kind::Progress { value: None },
+            });
+        }
+        if !self.jobs.is_empty() {
+            children.push(list("jobs", self.jobs.iter().map(Job::row).collect()));
+        }
+        if let Some((picture, e)) = self
+            .entries
+            .iter()
+            .find(|e| Some(e.id) == self.shown)
+            .and_then(|e| Some((e.icon?, e)))
+        {
+            children.push(Node {
+                id: "shown".into(),
+                kind: Kind::Picture {
+                    picture: Picture::Sent { picture },
+                    caption: short(&e.origin.prompt, 120),
+                },
+            });
+        }
+        if !self.entries.is_empty() {
+            children.push(list(
+                "history",
+                self.entries.iter().map(Entry::row).collect(),
+            ));
+            children.push(row(
+                "actions",
+                vec![button(
+                    "clear",
+                    if self.clearing {
+                        "再按一次，清空记录（不删图片文件）"
+                    } else {
+                        "清空记录"
+                    },
+                    true,
+                )],
+            ));
+        }
+        children.push(text("hint", &format!("图片自动存进「下载」文件夹，提示词写在图片文件里；最近 {MAX_ENTRIES} 张留有记录。更早的图想继续改，把文件拖进来就行。"), TextStyle::Hint));
+        column(children)
+    }
+}
+
+const TOO_LARGE: &str = "太大了，一张参考图最多 15 MB";
+
+impl Reference {
+    /// `edited`: the first of several, the one OpenAI changes; the others are looked at for it.
+    fn row(&self, edited: bool) -> ListRow {
+        let (subtitle, right) = match &self.state {
+            Loaded::Reading(_) => ("正在读取…".to_string(), String::new()),
+            Loaded::Ready(_, bytes) => {
+                let role = if edited {
+                    "以这张为底来改"
+                } else {
+                    "参考图"
+                };
+                (
+                    if self.origin.is_some() {
+                        format!("{role}，里面有当时的提示词")
+                    } else {
+                        role.to_string()
+                    },
+                    size_text(bytes.len()),
+                )
+            }
+            Loaded::Failed(why) => (format!("用不了：{why}"), String::new()),
+        };
+        let mut buttons = Vec::new();
+        if self.origin.is_some() {
+            buttons.push(row_button("reuse", "用它的提示词"));
+        }
+        buttons.push(row_button("remove", "移除"));
+        ListRow {
+            id: self.id.to_string(),
+            icon: self.icon,
+            title: short(&self.name, 120),
+            subtitle,
+            right,
+            buttons,
+        }
+    }
+}
+
+impl Job {
+    fn row(&self) -> ListRow {
+        let subtitle = match (&self.failed, self.held) {
+            (Some((why, _)), _) => format!("失败：{why}"),
+            (None, Some(s)) => format!(
+                "OpenAI 说请求太快，等 {s} 秒自动再试（第 {} 次，最多 {} 次）",
+                self.retries,
+                api::MAX_RETRIES
+            ),
+            (None, None) => "正在生成…".into(),
+        };
+        let mut buttons = Vec::new();
+        if let Some((_, again)) = &self.failed {
+            if *again {
+                buttons.push(row_button("retry", "重试"));
+            }
+            buttons.push(row_button("remove", "移除"));
+        }
+        let right = if self.place.1 > 1 {
+            format!("{}/{}", self.place.0 + 1, self.place.1)
+        } else {
+            String::new()
+        };
+        ListRow {
+            id: self.id.to_string(),
+            icon: None,
+            title: short(&self.prompt, 80),
+            subtitle,
+            right,
+            buttons,
+        }
+    }
+}
+
+impl Entry {
+    fn row(&self) -> ListRow {
+        let o = &self.origin;
+        let file = match (&self.file, self.note) {
+            (Some(name), _) => name.clone(),
+            (None, Some(note)) => format!("没有存成文件：{note}"),
+            (None, None) if self.writing.is_some() => "正在保存…".into(),
+            (None, None) => "没有存成文件".into(),
+        };
+        let made = [
+            label(&MODELS, &o.model),
+            label(&SIZES, &o.size),
+            file.as_str(),
+        ]
+        .join(" · ");
+        let mut buttons = vec![row_button("reuse", "用它的提示词")];
+        if self.bytes.is_some() {
+            buttons.push(row_button("go_on", "继续改这张"));
+        }
+        if self.writing.is_none() {
+            if self.unsaved() {
+                buttons.push(row_button("save", "保存"));
+            } else if self.written.is_some() {
+                buttons.push(row_button("reveal", "打开所在文件夹"));
+            }
+            buttons.push(row_button("remove", "移除记录"));
+        }
+        let icon = self.icon.map(|picture| Picture::Sent { picture });
+        // The sandbox knows no time zone, so the time is OpenAI's, in UTC, and says so.
+        let time = o.created.map(|t| {
+            let (_, m, d) = name::date(t);
+            format!("{m}/{d} {:02}:{:02} UTC", t / 3_600 % 24, t / 60 % 60)
+        });
+        ListRow {
+            id: self.id.to_string(),
+            icon,
+            title: short(&o.prompt, 80),
+            subtitle: short(&made, 400),
+            right: time.unwrap_or_default(),
+            buttons,
+        }
+    }
+}
+
+/// The value after `now` in what is offered, the first after the last.
+fn following(offered: &[(&str, &str)], now: &str) -> String {
+    let at = offered
+        .iter()
+        .position(|(v, _)| *v == now)
+        .map_or(0, |i| (i + 1) % offered.len());
+    offered[at].0.to_string()
+}
+
+/// What the panel calls a value; the value itself when it is no longer offered.
+fn label<'a>(offered: &[(&str, &'a str)], value: &'a str) -> &'a str {
+    offered
+        .iter()
+        .find(|(v, _)| *v == value)
+        .map_or(value, |(_, l)| l)
+}
+
+/// What a text field may hold: no line break or other control character, and no longer than the host allows. A prompt
+/// too long for OpenAI is still one here, and is refused when it is to be sent.
+fn typed(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(2 * MAX_PROMPT)
+        .collect()
+}
+
+/// Text for one line of the panel.
+fn one_line(s: &str) -> String {
+    typed(s).trim().to_string()
+}
+
+fn short(s: &str, chars: usize) -> String {
+    let line = one_line(s);
+    match line.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+fn size_text(bytes: usize) -> String {
+    if bytes < 1_000_000 {
+        format!("{} KB", bytes.div_ceil(1_000))
+    } else {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    }
+}
+
+fn column(children: Vec<Node>) -> Tree {
+    Tree {
+        root: Node {
+            id: "root".into(),
+            kind: Kind::Column { children },
+        },
+    }
+}
+
+fn row(id: &str, children: Vec<Node>) -> Node {
+    Node {
+        id: id.into(),
+        kind: Kind::Row { children },
+    }
+}
+
+fn list(id: &str, rows: Vec<ListRow>) -> Node {
+    Node {
+        id: id.into(),
+        kind: Kind::List { rows },
+    }
+}
+
+fn text(id: &str, text: &str, style: TextStyle) -> Node {
+    Node {
+        id: id.into(),
+        kind: Kind::Text {
+            text: text.into(),
+            style,
+        },
+    }
+}
+
+fn button(id: &str, label: &str, enabled: bool) -> Node {
+    Node {
+        id: id.into(),
+        kind: Kind::Button {
+            label: label.into(),
+            enabled,
+        },
+    }
+}
+
+fn field(id: &str, value: &str, placeholder: &str, masked: bool) -> Node {
+    Node {
+        id: id.into(),
+        kind: Kind::TextField {
+            value: value.into(),
+            placeholder: placeholder.into(),
+            masked,
+        },
+    }
+}
+
+fn row_button(id: &str, label: &str) -> RowButton {
+    RowButton {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+
+ft_plugin_guest::plugin!(ImageGen);
+
+#[cfg(test)]
+mod tests;

@@ -9,9 +9,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ft_plugin_core::manifest::{self, Plugin};
-use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, PictureId, RequestId, ToPlugin, WriteOutcome};
+use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
@@ -21,8 +22,17 @@ use crate::Limits;
 /// Pictures a plug-in may have sent at once (their bytes together are bounded by [`crate::Limits::picture_bytes`]).
 pub const MAX_PICTURES: usize = 64;
 
-/// What the program does for the plug-in, in order. The program answers `Read`, `Write` and `Http` through
-/// [`Session::file_read`], [`Session::written`] and [`Session::http`] with the request's number.
+/// What the program has of the plug-in's record when it opens one ([`RecordOutcome`], with the bytes in it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    Data(Vec<u8>),
+    Empty,
+    Unreadable,
+    Failed,
+}
+
+/// What the program does for the plug-in, in order. The program answers `Read`, `Write`, `Http` and `Save` through
+/// [`Session::file_read`], [`Session::written`], [`Session::http`] and [`Session::saved`] with the request's number.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// Draw this tree (also kept as [`Session::tree`]).
@@ -34,8 +44,11 @@ pub enum Action {
     /// Send this request through the system HTTP and answer `request`. `url` is the address as the plug-in wrote it
     /// and `target` is the same read by [`ft_plugin_core::url::parse`], the parser the system HTTP uses: its host passed
     /// the manifest's `net`, so the request goes to that host and no other. Redirects are not followed on their own
-    /// (design.md, section 3).
-    Http { request: RequestId, method: Method, url: String, target: ft_plugin_core::url::Url, headers: Vec<Header>, body: Vec<u8> },
+    /// (design.md, section 3). `wait` is how long the server may be silent, `after` how long the request is held before
+    /// it is sent.
+    Http { request: RequestId, method: Method, url: String, target: ft_plugin_core::url::Url, headers: Vec<Header>, body: Vec<u8>, wait: Duration, after: Duration },
+    /// Keep `bytes` as the plug-in's record, or forget the record when there are none, and answer `request`.
+    Save { request: RequestId, bytes: Vec<u8> },
     /// A picture arrived or changed ([`Session::picture`] has its bytes).
     Picture(PictureId),
     /// 打开所在文件夹: open the folder of the file at `path`, one this plug-in wrote, with the file selected
@@ -89,6 +102,7 @@ enum Pending {
     Read,
     Write,
     Http,
+    Save,
 }
 
 pub struct Session {
@@ -104,6 +118,8 @@ pub struct Session {
     requests: HashMap<RequestId, Pending>,
     pictures: HashMap<PictureId, Vec<u8>>,
     picture_bytes: usize,
+    /// Whether a `Save` goes to the program; otherwise the session answers it with `Failed`.
+    saves: bool,
     /// The program's handle to end a running call from another thread ([`Session::stop_handle`]).
     stop: Stop,
     state: State,
@@ -128,6 +144,16 @@ impl Session {
     /// [`Limits::time_per_message`](crate::Limits::time_per_message); a stop or the time running out in either is
     /// [`Fault::Trap`] with [`Trap::Cancelled`] or [`Trap::Time`], as in any later call.
     pub fn open_with(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits, stop: Stop) -> Result<(Session, Vec<Action>), Fault> {
+        Session::start(engine, plugin, wasm, limits, stop, None)
+    }
+
+    /// [`Session::open_with`] for a program that keeps records: `Open` hands the plug-in what is kept for it, and the
+    /// plug-in may answer with [`Action::Save`]. Without this a `Save` is answered with `Failed`.
+    pub fn open_with_record(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits, stop: Stop, record: Record) -> Result<(Session, Vec<Action>), Fault> {
+        Session::start(engine, plugin, wasm, limits, stop, Some(record))
+    }
+
+    fn start(engine: &Engine, plugin: Plugin, wasm: &[u8], limits: Limits, stop: Stop, record: Option<Record>) -> Result<(Session, Vec<Action>), Fault> {
         let plugin = manifest::check(&plugin.to_manifest()).map_err(Fault::Manifest)?;
         let watch = Watch::new(&stop, &limits);
         let sandbox = engine.load(wasm, &limits, &watch).map_err(|e| match e {
@@ -145,10 +171,20 @@ impl Session {
             requests: HashMap::new(),
             pictures: HashMap::new(),
             picture_bytes: 0,
+            // A record that could not be read just now is not written over: the plug-in never saw what is in it. One
+            // that can never be opened again (`Unreadable`) is: the next save replaces it, as `RecordOutcome` says.
+            saves: !matches!(record, None | Some(Record::Failed)),
             stop,
             state: State::Open,
         };
-        let actions = session.send_watched(ToPlugin::Open { api: API }, Vec::new(), &watch)?;
+        let (record, bytes) = match record {
+            Some(Record::Data(bytes)) => (Some(RecordOutcome::Data { size: bytes.len() as u64 }), bytes),
+            Some(Record::Empty) => (Some(RecordOutcome::Empty), Vec::new()),
+            Some(Record::Unreadable) => (Some(RecordOutcome::Unreadable), Vec::new()),
+            Some(Record::Failed) => (Some(RecordOutcome::Failed), Vec::new()),
+            None => (None, Vec::new()),
+        };
+        let actions = session.send_watched(ToPlugin::Open { api: API, record }, bytes, &watch)?;
         Ok((session, actions))
     }
 
@@ -226,10 +262,20 @@ impl Session {
         self.send(ToPlugin::Event { event: Event::Dropped { id: zone.to_string(), files: told } }, Vec::new())
     }
 
+    /// Closes request `request` if it is open and of this kind. An answer that comes twice, or late, leaves a request
+    /// of another kind that has its number by now as it is.
+    fn answered(&mut self, request: RequestId, kind: Pending) -> bool {
+        let open = self.requests.get(&request) == Some(&kind);
+        if open {
+            self.requests.remove(&request);
+        }
+        open
+    }
+
     /// The program's answer to a `Read`: `bytes` with `Data`, nothing otherwise. An answer to a request that is not
     /// open is ignored.
     pub fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Read) {
+        if !self.answered(request, Pending::Read) {
             return Ok(Vec::new());
         }
         let (outcome, bytes) = match outcome {
@@ -244,7 +290,7 @@ impl Session {
     /// the plug-in is told the name and a number it may `Reveal` the file by), or the outcome that says why not (an
     /// `Err` of `Written` is told as `Failed`: only the session gives a written file its number).
     pub fn written(&mut self, request: RequestId, outcome: Result<PathBuf, WriteOutcome>) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Write) {
+        if !self.answered(request, Pending::Write) {
             return Ok(Vec::new());
         }
         let outcome = match outcome {
@@ -263,7 +309,7 @@ impl Session {
 
     /// The program's answer to an `Http`: `body` with `Response`, nothing otherwise.
     pub fn http(&mut self, request: RequestId, outcome: HttpOutcome, body: Vec<u8>) -> Result<Vec<Action>, Fault> {
-        if self.requests.remove(&request) != Some(Pending::Http) {
+        if !self.answered(request, Pending::Http) {
             return Ok(Vec::new());
         }
         let (outcome, body) = match outcome {
@@ -272,6 +318,14 @@ impl Session {
             other => (other, Vec::new()),
         };
         self.send(ToPlugin::Http { request, outcome }, body)
+    }
+
+    /// The program's answer to a `Save`.
+    pub fn saved(&mut self, request: RequestId, outcome: SaveOutcome) -> Result<Vec<Action>, Fault> {
+        if !self.answered(request, Pending::Save) {
+            return Ok(Vec::new());
+        }
+        self.send(ToPlugin::Saved { request, outcome }, Vec::new())
     }
 
     /// The panel is closing: `Close` goes to the plug-in, and whatever it answers, the session is closed after. The
@@ -373,13 +427,25 @@ impl Session {
                             actions.push(Action::Write { request, name, bytes: payload.to_vec(), beside });
                         }
                     }
-                    FromPlugin::Http { request, method, url, headers } => match manifest::plugin_url(&url).filter(|u| self.plugin.net.contains(&u.host)) {
+                    FromPlugin::Http { request, method, url, headers, wait, after } => match manifest::plugin_url(&url).filter(|u| self.plugin.net.contains(&u.host)) {
                         Some(target) => {
                             self.begin(request, Pending::Http)?;
-                            actions.push(Action::Http { request, method, url, target, headers, body: payload.to_vec() });
+                            let wait = Duration::from_secs(u64::from(wait.unwrap_or(protocol::DEFAULT_WAIT)));
+                            let after = Duration::from_secs(u64::from(after.unwrap_or(0)));
+                            actions.push(Action::Http { request, method, url, target, headers, body: payload.to_vec(), wait, after });
                         }
                         None => answer(&mut queue, ToPlugin::Http { request, outcome: HttpOutcome::Refused })?,
                     },
+                    FromPlugin::Save { request } => {
+                        if !self.saves {
+                            answer(&mut queue, ToPlugin::Saved { request, outcome: SaveOutcome::Failed })?;
+                        } else if payload.len() > protocol::MAX_RECORD {
+                            answer(&mut queue, ToPlugin::Saved { request, outcome: SaveOutcome::TooLarge })?;
+                        } else {
+                            self.begin(request, Pending::Save)?;
+                            actions.push(Action::Save { request, bytes: payload.to_vec() });
+                        }
+                    }
                     FromPlugin::Picture { picture } => {
                         let before = self.pictures.get(&picture).map_or(0, Vec::len);
                         let after = self.picture_bytes - before + payload.len();

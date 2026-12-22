@@ -21,7 +21,7 @@
 
 use std::cell::RefCell;
 
-use ft_plugin_core::protocol::{FileId, FromPlugin, Level, ToPlugin};
+use ft_plugin_core::protocol::{FileId, FromPlugin, Level, RequestId, ToPlugin};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::wire;
 
@@ -29,7 +29,8 @@ pub use ft_plugin_core as core;
 
 /// What a plug-in does with each message. One instance lives from `Open` to `Close`.
 pub trait Plugin: Default {
-    /// `payload` is the frame's payload: a file's bytes after a `Read`, an HTTP body after an `Http`, empty otherwise.
+    /// `payload` is the frame's payload: the record with an `Open` that has one, a file's bytes after a `Read`, an HTTP
+    /// body after an `Http`, empty otherwise.
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
 }
 
@@ -57,6 +58,12 @@ impl Host {
     /// per message: the host stops a plug-in that sends it otherwise.
     pub fn reveal(&mut self, file: FileId) {
         self.send(&FromPlugin::Reveal { file }, &[]);
+    }
+
+    /// Keeps `record` for this plug-in's next `Open`, replacing the one before; empty forgets it. Only when `Open`
+    /// carried `record`: a host without it does not know the message and stops the plug-in.
+    pub fn save(&mut self, request: RequestId, record: &[u8]) {
+        self.send(&FromPlugin::Save { request }, record);
     }
 
     pub fn close(&mut self) {
@@ -187,7 +194,7 @@ mod tests {
     #[test]
     fn the_exports_take_a_frame_through_the_inbox_and_the_answers_come_out_of_the_outbox() {
         let mut plugin = Counter::default();
-        let frame = wire::to_plugin(&ToPlugin::Open { api: ft_plugin_core::API }, b"xyz");
+        let frame = wire::to_plugin(&ToPlugin::Open { api: ft_plugin_core::API, record: None }, b"xyz");
         let ptr = alloc(frame.len() as i32);
         INBOX.with(|b| b.borrow_mut().as_mut().unwrap().copy_from_slice(&frame));
         handle(&mut plugin, ptr, frame.len() as i32);

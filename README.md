@@ -13,7 +13,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、src/、README.md
 crates/              插件之间共用的库（tinyimg-core：纯 Rust 图片压缩）
-vendor/              从 FinalTools 原样复制的 ft-plugin-core 与 ft-plugin-guest（来源见各自 SOURCE.md）
+vendor/              从 FinalTools 复制的 ft-plugin-core、ft-plugin-guest 与测试用的 ft-plugin-host（来源见各自 SOURCE.md）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 testdata/            生成的测试图片与生成脚本
 ```
@@ -22,6 +22,7 @@ testdata/            生成的测试图片与生成脚本
 
 | 插件 | 说明 |
 | --- | --- |
+| [AI 生图](plugins/imagegen/) | 用你自己的 OpenAI API 密钥生图，一次最多 8 张；可以拖入参考图，也可以拿生成的图继续改 |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 
 ## 开发

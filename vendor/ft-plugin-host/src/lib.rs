@@ -19,7 +19,7 @@ pub mod session;
 use std::time::Duration;
 
 pub use engine::{Engine, LoadError, Stop, Trap};
-pub use session::{Action, Dropped, Fault, Session};
+pub use session::{Action, Dropped, Fault, Record, Session};
 
 /// What one plug-in instance may use. The defaults are the document's; the program may lower them from a setting.
 /// Each bound is on something a plug-in could otherwise make the host spend without limit: its own memory and

@@ -42,8 +42,15 @@ pub struct PictureId(pub u32);
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToPlugin {
     /// The first message: the person summoned the plug-in (typed its keyword and chose it). `api` is the host's
-    /// [`crate::API`]. The plug-in answers with its first tree.
-    Open { api: u32 },
+    /// [`crate::API`]. The plug-in answers with its first tree. `record` says what the host holds for this plug-in
+    /// from an earlier [`FromPlugin::Save`]; with `Data`, the frame's payload is that record. Absent from a host that
+    /// keeps no records: a plug-in sends such a host no `Save` (it does not know the message and would stop the
+    /// plug-in).
+    Open {
+        api: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<RecordOutcome>,
+    },
     /// What the person typed after the keyword in the input window, whole, after each change.
     Input { text: String },
     /// The person used a component.
@@ -54,6 +61,8 @@ pub enum ToPlugin {
     Written { request: RequestId, outcome: WriteOutcome },
     /// The answer to an `Http` request: with `Response`, the frame's payload is the body.
     Http { request: RequestId, outcome: HttpOutcome },
+    /// The answer to a `Save`.
+    Saved { request: RequestId, outcome: SaveOutcome },
     /// The last message: the panel is closing. The plug-in is unloaded after this whatever it answers.
     Close,
 }
@@ -101,6 +110,32 @@ pub enum HttpOutcome {
     TooLarge,
 }
 
+/// What the host holds of a plug-in's record when the plug-in opens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RecordOutcome {
+    /// The payload holds the whole record as it was last saved.
+    Data { size: u64 },
+    /// Nothing was saved, or the record was forgotten.
+    Empty,
+    /// There is a record, but it cannot be opened: it is damaged, or belongs to another Windows account. The next
+    /// `Save` replaces it.
+    Unreadable,
+    /// It could not be read just now. The host leaves it as it is and answers every `Save` with `Failed` until the
+    /// plug-in is opened again, so what is there is not written over by a plug-in that never saw it.
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SaveOutcome {
+    Saved,
+    /// Larger than [`MAX_RECORD`]; the record before is kept.
+    TooLarge,
+    /// It could not be written; the record before is kept.
+    Failed,
+}
+
 /// One HTTP header, as sent or as received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
@@ -132,14 +167,27 @@ pub enum FromPlugin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         beside: Option<FileId>,
     },
-    /// Send an HTTPS request; the frame's payload is the body (empty for `GET`). Answered by `Http`.
+    /// Send an HTTPS request; the frame's payload is the body (empty for `GET`). Answered by `Http`. `wait` is how many
+    /// seconds the server may be silent before the host gives up ([`DEFAULT_WAIT`] when left out, 1 to [`MAX_WAIT`]):
+    /// for a service that works on a request before its first byte. `after` is how many seconds the host holds the
+    /// request before it sends it (0 when left out, at most [`MAX_WAIT`]): for a service that said to come back later,
+    /// since a plug-in has no timer. A host from before the two ignores them.
     Http {
         request: RequestId,
         method: Method,
         url: String,
         #[serde(default)]
         headers: Vec<Header>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<u32>,
     },
+    /// Keep the frame's payload as this plug-in's record, replacing the one before; an empty payload forgets it.
+    /// Answered by `Saved`, and handed back with the next `Open`. The host encrypts it for the person's Windows
+    /// account and removes it with the plug-in. For settings, a key the person typed and a short list of what was
+    /// done, not for files. Only when `Open` carried `record`.
+    Save { request: RequestId },
     /// The frame's payload is an encoded image (PNG, JPEG, GIF, BMP or WebP; the host decodes) to show as
     /// [`crate::ui::Picture::Sent`] with this id.
     Picture { picture: PictureId },
@@ -177,6 +225,13 @@ pub const MAX_HEADER: usize = 4_096;
 /// Characters in a file name a plug-in asks to write.
 pub const MAX_WRITE_NAME: usize = 128;
 
+/// Seconds a server may be silent when an `Http` does not say.
+pub const DEFAULT_WAIT: u32 = 15;
+/// The longest `wait` of an `Http` and the longest `after`, in seconds.
+pub const MAX_WAIT: u32 = 300;
+/// Bytes of a plug-in's record. A larger one is answered with [`SaveOutcome::TooLarge`].
+pub const MAX_RECORD: usize = 8 * 1024 * 1024;
+
 /// Why a plug-in's message is refused; the plug-in is stopped for any of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -190,6 +245,8 @@ pub enum Fault {
     /// Too many, a name or value outside printable ASCII or over [`MAX_HEADER`], or a header of
     /// [`BLOCKED_HEADERS`] (or `Proxy-*`).
     Header,
+    /// A `wait` of no seconds, or a `wait` or an `after` over [`MAX_WAIT`].
+    Wait,
     /// Over [`MAX_NOTICE`] or with a control character.
     Notice,
     /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`).
@@ -236,25 +293,28 @@ impl FromPlugin {
     /// against the manifest; they are answered with `Refused`, not with a fault, so a plug-in can show the person
     /// why.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
                 }
                 (payload_len > 0).then_some(()).ok_or(Fault::Payload)
             }
-            FromPlugin::Http { url, headers, method, .. } => {
+            FromPlugin::Http { url, headers, method, wait, after, .. } => {
                 if url.len() > MAX_URL || crate::manifest::plugin_url(url).is_none() {
                     return Err(Fault::Url);
                 }
                 if headers.len() > MAX_HEADERS || !headers.iter().all(header_ok) {
                     return Err(Fault::Header);
+                }
+                if wait.is_some_and(|w| !(1..=MAX_WAIT).contains(&w)) || after.is_some_and(|a| a > MAX_WAIT) {
+                    return Err(Fault::Wait);
                 }
                 if *method == Method::Get && payload_len > 0 {
                     return Err(Fault::Payload);
@@ -281,7 +341,7 @@ mod tests {
 
     #[test]
     fn host_messages_are_tagged_json_objects() {
-        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API }).unwrap();
+        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None }).unwrap();
         assert_eq!(open, r#"{"type":"open","api":1}"#);
         assert_eq!(serde_json::to_string(&ToPlugin::Close).unwrap(), r#"{"type":"close"}"#);
         let file = ToPlugin::File { request: RequestId(3), outcome: FileOutcome::Data { size: 10 } };
@@ -300,7 +360,8 @@ mod tests {
             FromPlugin::Read { request: RequestId(1), file: FileId(2) },
             FromPlugin::Reveal { file: FileId(9) },
             FromPlugin::Write { request: RequestId(2), name: "a (compressed).png".into(), beside: Some(FileId(2)) },
-            FromPlugin::Http { request: RequestId(3), method: Method::Post, url: "https://api.example.com/shrink".into(), headers: vec![Header { name: "Authorization".into(), value: "Basic x".into() }] },
+            FromPlugin::Http { request: RequestId(3), method: Method::Post, url: "https://api.example.com/shrink".into(), headers: vec![Header { name: "Authorization".into(), value: "Basic x".into() }], wait: Some(180), after: Some(20) },
+            FromPlugin::Save { request: RequestId(4) },
             FromPlugin::Picture { picture: PictureId(1) },
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Close,
@@ -312,7 +373,7 @@ mod tests {
         let w: FromPlugin = serde_json::from_str(r#"{"type":"write","request":1,"name":"out.png"}"#).unwrap();
         assert_eq!(w, FromPlugin::Write { request: RequestId(1), name: "out.png".into(), beside: None });
         let h: FromPlugin = serde_json::from_str(r#"{"type":"http","request":1,"method":"GET","url":"https://a.b/"}"#).unwrap();
-        assert_eq!(h, FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![] });
+        assert_eq!(h, FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![], wait: None, after: None });
         let n: FromPlugin = serde_json::from_str(r#"{"type":"notify","text":"hi"}"#).unwrap();
         assert_eq!(n, FromPlugin::Notify { text: "hi".into(), level: Level::Info });
     }
@@ -330,12 +391,46 @@ mod tests {
         assert_eq!(write.check(1), Ok(()));
         assert_eq!(FromPlugin::Picture { picture: PictureId(1) }.check(0), Err(Fault::Payload));
         assert_eq!(FromPlugin::Picture { picture: PictureId(1) }.check(1), Ok(()));
-        let http = |m: Method| FromPlugin::Http { request: RequestId(1), method: m, url: "https://a.b/".into(), headers: vec![] };
+        let http = |m: Method| FromPlugin::Http { request: RequestId(1), method: m, url: "https://a.b/".into(), headers: vec![], wait: None, after: None };
         assert_eq!(http(Method::Get).check(0), Ok(()));
         assert_eq!(http(Method::Get).check(1), Err(Fault::Payload));
         assert_eq!(http(Method::Post).check(0), Ok(()));
         assert_eq!(http(Method::Post).check(1), Ok(()));
         assert_eq!(http(Method::Put).check(1), Ok(()));
+    }
+
+    #[test]
+    fn open_tells_of_the_record_only_when_the_host_keeps_one() {
+        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 1, record }).unwrap();
+        assert_eq!(open(None), r#"{"type":"open","api":1}"#, "what a host from before records sends");
+        assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":1,"record":{"kind":"data","size":3}}"#);
+        assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":1,"record":{"kind":"empty"}}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":1}"#).unwrap(), ToPlugin::Open { api: 1, record: None });
+        let saved = ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::TooLarge };
+        assert_eq!(serde_json::to_string(&saved).unwrap(), r#"{"type":"saved","request":2,"outcome":{"kind":"too_large"}}"#);
+    }
+
+    #[test]
+    fn a_record_is_saved_or_forgotten_by_its_payload() {
+        assert_eq!(FromPlugin::Save { request: RequestId(1) }.check(0), Ok(()), "forgets it");
+        assert_eq!(FromPlugin::Save { request: RequestId(1) }.check(MAX_RECORD + 1), Ok(()), "too large is answered, not a fault");
+    }
+
+    #[test]
+    fn a_wait_is_one_second_to_the_longest_and_a_request_may_be_held_as_long() {
+        let timed = |wait, after| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![], wait, after };
+        let http = |wait| timed(wait, None);
+        let plain = serde_json::to_string(&http(None)).unwrap();
+        assert!(!plain.contains("wait") && !plain.contains("after"));
+        assert_eq!(timed(None, Some(0)).check(0), Ok(()));
+        assert_eq!(timed(None, Some(MAX_WAIT)).check(0), Ok(()));
+        assert_eq!(timed(None, Some(MAX_WAIT + 1)).check(0), Err(Fault::Wait));
+        for ok in [None, Some(1), Some(DEFAULT_WAIT), Some(MAX_WAIT)] {
+            assert_eq!(http(ok).check(0), Ok(()), "{ok:?}");
+        }
+        for bad in [0, MAX_WAIT + 1, u32::MAX] {
+            assert_eq!(http(Some(bad)).check(0), Err(Fault::Wait), "{bad}");
+        }
     }
 
     #[test]
@@ -371,7 +466,7 @@ mod tests {
 
     #[test]
     fn the_host_and_framing_headers_are_the_hosts_alone() {
-        let http = |name: &str| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![Header { name: name.into(), value: "x".into() }] }.check(0);
+        let http = |name: &str| FromPlugin::Http { request: RequestId(1), method: Method::Get, url: "https://a.b/".into(), headers: vec![Header { name: name.into(), value: "x".into() }], wait: None, after: None }.check(0);
         for bad in ["Host", "host", "HOST", "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Upgrade", "TE", "Trailer", "Expect", "Cookie", "Cookie2", "Proxy-Authorization", "proxy-connection", "Proxy-Anything"] {
             assert_eq!(http(bad), Err(Fault::Header), "{bad:?}");
         }
@@ -390,6 +485,8 @@ mod tests {
             method: Method::Get,
             url: url.into(),
             headers: headers.into_iter().map(|(n, v)| Header { name: n.into(), value: v.into() }).collect(),
+            wait: None,
+            after: None,
         }
         .check(0);
         assert_eq!(http("https://api.example.com/v1?x=1&y=%20", vec![("Accept", "image/png"), ("X-Empty", "")]), Ok(()));

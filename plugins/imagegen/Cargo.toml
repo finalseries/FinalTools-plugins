@@ -1,0 +1,26 @@
+[package]
+name = "imagegen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+# Parts are ported from ima2-gen under the MIT licence alone (`LICENSE-ima2`; the files that hold them say so).
+license = "(MIT OR Apache-2.0) AND MIT"
+publish = false
+description = "AI pictures, the FinalTools plug-in: type what to draw, get up to eight pictures at once from OpenAI's Image API with your own key, saved in the Downloads folder."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# The request, the answer and the kept record are JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Reads the picture made, a row at a time, for its small copy.
+png = "0.18"
+# Writes the small copy as a JPEG.
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+
+[dev-dependencies]
+# FinalTools' own engine and sandbox, for `tests/host.rs`: the release module run as the host runs it.
+ft-plugin-host = { path = "../../vendor/ft-plugin-host", version = "0.0.0" }

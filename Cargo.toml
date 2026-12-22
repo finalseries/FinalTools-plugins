@@ -1,5 +1,5 @@
 [workspace]
-members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "crates/tinyimg-core", "plugins/tinyimg", "tools/store"]
+members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "crates/tinyimg-core", "plugins/imagegen", "plugins/tinyimg", "tools/store"]
 resolver = "3"
 
 [workspace.package]
