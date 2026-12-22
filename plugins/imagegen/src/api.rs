@@ -53,6 +53,9 @@ impl Auth {
     }
 }
 
+/// Said of what the subscription's undocumented side does when it no longer works as this plug-in knows it.
+pub const MOVED: &str = "OpenAI 改了订阅生图的接口。等插件更新，或改用 API 密钥";
+
 /// Characters in a prompt, by OpenAI's reference.
 pub const MAX_PROMPT: usize = 32_000;
 
@@ -344,7 +347,7 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
                 false,
             ),
             Lane::Account => failed(
-                "这个 ChatGPT 账号用不了生图：订阅方案可能不含，或 OpenAI 改了接口".into(),
+                format!("ChatGPT 不让这个账号生图：订阅方案可能不含，或 {MOVED}"),
                 true,
             ),
         };
@@ -371,13 +374,18 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
             let name = [&e.param, &e.code, &e.kind]
                 .into_iter()
                 .find(|s| plain_name(s));
-            failed(
-                format!(
-                    "OpenAI 不接受这个请求（{status}{}）",
-                    name.map(|n| format!("，{n}")).unwrap_or_default()
+            let what = format!(
+                "{status}{}",
+                name.map(|n| format!("，{n}")).unwrap_or_default()
+            );
+            match lane {
+                Lane::Key => failed(format!("OpenAI 不接受这个请求（{what}）"), false),
+                // With a key it goes another way, which this says nothing about.
+                Lane::Account => failed(
+                    format!("ChatGPT 不接受这个请求（{what}）：可能是 {MOVED}"),
+                    true,
                 ),
-                false,
-            )
+            }
         }
     }
 }

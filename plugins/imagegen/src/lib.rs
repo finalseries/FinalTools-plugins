@@ -565,13 +565,19 @@ impl ImageGen {
             "remove" => {
                 self.jobs.remove(i);
             }
-            "retry" => {
-                if let Some(why) = self.cannot_start(1) {
+            // With the key this once: what the next pictures are paid with stays as it is.
+            "retry" | "retry_key" => {
+                let lane = if button == "retry" {
+                    self.lane
+                } else {
+                    Lane::Key
+                };
+                if let Some(why) = self.cannot_start(lane, 1) {
                     host.notify(why, Level::Warning);
                     return;
                 }
-                let Some(auth) = self.auth() else { return };
-                let model = self.model();
+                let Some(auth) = self.auth(lane) else { return };
+                let model = self.model(lane);
                 let job = &mut self.jobs[i];
                 (job.retries, job.waited, job.held, job.failed) = (0, 0, None, None);
                 job.renewed = false;
@@ -734,9 +740,9 @@ impl ImageGen {
         self.active() + usize::from(self.sign_in.request().is_some()) + self.strays.len()
     }
 
-    /// What the next picture is sent with, or none when it is not there yet.
-    fn auth(&self) -> Option<Auth> {
-        match self.lane {
+    /// What a picture paid with `lane` is sent with, or none when it is not there yet.
+    fn auth(&self, lane: Lane) -> Option<Auth> {
+        match lane {
             Lane::Key => {
                 (key_ok(&self.key) && !self.key_editing).then(|| Auth::Key(self.key.clone()))
             }
@@ -747,15 +753,15 @@ impl ImageGen {
         }
     }
 
-    fn model(&self) -> String {
-        match self.lane {
+    fn model(&self, lane: Lane) -> String {
+        match lane {
             Lane::Key => self.params.model.clone(),
             Lane::Account => api::ACCOUNT_MODEL.into(),
         }
     }
 
-    /// Why `count` more pictures cannot be started now.
-    fn cannot_start(&self, count: usize) -> Option<&'static str> {
+    /// Why `count` more pictures paid with `lane` cannot be started now.
+    fn cannot_start(&self, lane: Lane, count: usize) -> Option<&'static str> {
         let unsaved: usize = self
             .entries
             .iter()
@@ -771,11 +777,11 @@ impl ImageGen {
                 .filter(|e| e.unsaved())
                 .count()
                 .min(MAX_ENTRIES);
-        if self.lane == Lane::Account && self.session.is_none() {
+        if lane == Lane::Account && self.session.is_none() {
             Some("先登录 ChatGPT，或改用 API 密钥")
-        } else if self.lane == Lane::Key && !key_ok(&self.key) {
+        } else if lane == Lane::Key && !key_ok(&self.key) {
             Some("先填入你的 OpenAI API 密钥")
-        } else if self.lane == Lane::Key && self.key_editing {
+        } else if lane == Lane::Key && self.key_editing {
             Some("先填入新的密钥，或按「不换了」用原来的")
         } else if self.places_taken() + count > MAX_AT_ONCE {
             Some("同时最多生成 8 张，等前面的完成再继续")
@@ -805,13 +811,15 @@ impl ImageGen {
         {
             Some("有参考图用不了，先移除它")
         } else {
-            self.cannot_start(self.count)
+            self.cannot_start(self.lane, self.count)
         };
         if let Some(why) = why {
             host.notify(why, Level::Warning);
             return;
         }
-        let Some(auth) = self.auth() else { return };
+        let Some(auth) = self.auth(self.lane) else {
+            return;
+        };
         // What failed before goes, and the reference pictures it held for a retry with it.
         self.jobs.retain(Job::busy);
         let references = Rc::new(
@@ -832,7 +840,7 @@ impl ImageGen {
                 id,
                 prompt: prompt.clone(),
                 params: Params {
-                    model: self.model(),
+                    model: self.model(self.lane),
                     ..self.params.clone()
                 },
                 auth: auth.clone(),
@@ -913,7 +921,16 @@ impl ImageGen {
                         self.keep(job, format, made, host);
                         return;
                     }
-                    None => ("OpenAI 的回应里没有图片".into(), true),
+                    None => match lane {
+                        Lane::Key => ("OpenAI 的回应里没有图片".into(), true),
+                        Lane::Account => (
+                            format!(
+                                "ChatGPT 的回应里没有图片，这一张可能已经算进用量：可能是 {}",
+                                api::MOVED
+                            ),
+                            true,
+                        ),
+                    },
                 }
             }
             // The sandbox has no clock, so that a token ran out is learnt this way.
@@ -1042,7 +1059,9 @@ impl ImageGen {
                     "OpenAI 没有给登录码：在 ChatGPT 的「设置 → 安全」里打开设备码登录，再试一次",
                 ),
                 (None, _) => SignIn::Failed("连不上 OpenAI，检查网络后再试"),
-                _ => SignIn::Failed("OpenAI 没有给登录码，过一会儿再试"),
+                _ => SignIn::Failed(
+                    "OpenAI 没有给登录码，过一会儿再试；一直这样，可能是登录方式改了：等插件更新，或改用 API 密钥",
+                ),
             },
             SignIn::Waiting {
                 device,
@@ -1085,7 +1104,9 @@ impl ImageGen {
                         host.notify("已登录 ChatGPT", Level::Info);
                         SignIn::Idle
                     }
-                    None => SignIn::Failed("登录没有完成，再试一次"),
+                    None => SignIn::Failed(
+                        "登录没有完成，再试一次；一直这样，可能是登录方式改了：等插件更新，或改用 API 密钥",
+                    ),
                 }
             }
             other => other,
@@ -1316,7 +1337,7 @@ impl ImageGen {
             (0, Lane::Account) => {
                 "提示词和参考图会发给 ChatGPT，用的是你的订阅用量，不用 API 密钥。".to_string()
             }
-            (n, _) => format!("正在生成 {n} 张，每张可能要一两分钟。先别关面板：关了就收不到图，已经发出的仍可能计费或算进用量。"),
+            (n, _) => format!("正在生成 {n} 张，每张可能要一两分钟。收起窗口也会继续；按 × 或 Esc 关掉面板才会中断，已经发出的仍可能计费或算进用量。"),
         };
         children.push(text("status", &status, TextStyle::Hint));
         let lane = match self.lane {
@@ -1353,7 +1374,7 @@ impl ImageGen {
             vec![
                 button(
                     "model",
-                    &format!("模型：{}", label(&MODELS, &self.model())),
+                    &format!("模型：{}", label(&MODELS, &self.model(self.lane))),
                     self.lane == Lane::Key,
                 ),
                 button("size", &format!("尺寸：{}", label(&SIZES, &p.size)), true),
@@ -1400,7 +1421,8 @@ impl ImageGen {
             });
         }
         if !self.jobs.is_empty() {
-            children.push(list("jobs", self.jobs.iter().map(Job::row).collect()));
+            let key = self.auth(Lane::Key).is_some();
+            children.push(list("jobs", self.jobs.iter().map(|j| j.row(key)).collect()));
         }
         if let Some((picture, e)) = self
             .entries
@@ -1548,7 +1570,8 @@ impl Reference {
 }
 
 impl Job {
-    fn row(&self) -> ListRow {
+    /// `key`: there is a key to pay with.
+    fn row(&self, key: bool) -> ListRow {
         let subtitle = match (&self.failed, self.held) {
             (Some((why, _)), _) => format!("失败：{why}"),
             (None, Some(s)) => format!(
@@ -1563,6 +1586,10 @@ impl Job {
         if let Some((_, again)) = &self.failed {
             if *again {
                 buttons.push(row_button("retry", "重试"));
+                // Never by itself: the key is charged for each picture.
+                if key && self.auth.lane() == Lane::Account {
+                    buttons.push(row_button("retry_key", "用 API 密钥重试（按张收费）"));
+                }
             }
             buttons.push(row_button("remove", "移除"));
         }

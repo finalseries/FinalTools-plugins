@@ -1301,6 +1301,70 @@ fn what_failed_is_tried_again_with_the_other_way_of_paying() {
     );
 }
 
+/// The subscription's side is not documented: when it no longer does what it did, the panel says that OpenAI may have
+/// changed it, and one press makes that picture with the key, if there is one. Nothing goes to the key by itself.
+#[test]
+fn a_changed_interface_is_said_and_the_key_takes_over_when_asked() {
+    let odd: [(u16, &[u8]); 5] = [
+        (404, b"{}"),
+        (405, b""),
+        (410, b"gone"),
+        (422, br#"{"detail":"no such field"}"#),
+        (200, br#"{"id":"task_1"}"#),
+    ];
+    for (status, body) in odd {
+        let mut p = signed_in("at-1", "rt-1");
+        let all = asked(&click(&mut p, "generate"));
+        assert!(asked(&answer(&mut p, all[0].request, status, vec![], body)).is_empty());
+        let row = &rows(&p, "jobs")[0];
+        assert!(
+            row.subtitle.contains("OpenAI 改了订阅生图的接口"),
+            "{status}: {row:?}"
+        );
+        assert!(
+            row.buttons.iter().all(|b| b.id != "retry_key"),
+            "no key to pay with"
+        );
+        click(&mut p, "lane");
+        change(&mut p, "key", KEY);
+        click(&mut p, "lane");
+        let again = asked(&press(&mut p, "jobs", 0, "retry_key"));
+        assert_eq!(again.len(), 1);
+        assert_eq!(bearer(&again[0]), KEY);
+        assert_eq!(
+            (again[0].url.as_str(), &again[0].body["model"]),
+            (
+                "https://api.openai.com/v1/images/generations",
+                &serde_json::json!(MODELS[0].0)
+            )
+        );
+        assert_eq!(p.lane, Lane::Account, "the next ones as before");
+    }
+}
+
+/// What the content check refused is refused with the key too, and a picture paid with the key has no second button.
+#[test]
+fn the_key_is_offered_only_where_it_may_help() {
+    let mut p = signed_in("at-1", "rt-1");
+    p.key = KEY.into();
+    p.key_editing = false;
+    let all = asked(&click(&mut p, "generate"));
+    let blocked = br#"{"error":{"code":"moderation_blocked","message":"no"}}"#;
+    answer(&mut p, all[0].request, 400, vec![], blocked);
+    let ids = |p: &ImageGen| -> Vec<String> {
+        rows(p, "jobs")[0]
+            .buttons
+            .iter()
+            .map(|b| b.id.clone())
+            .collect()
+    };
+    assert_eq!(ids(&p), ["remove"]);
+    let mut p = ready();
+    let all = asked(&click(&mut p, "generate"));
+    answer(&mut p, all[0].request, 500, vec![], b"");
+    assert_eq!(ids(&p), ["retry", "remove"]);
+}
+
 #[test]
 fn an_answer_nobody_waits_for_changes_nothing() {
     let mut p = ready();
