@@ -1,0 +1,345 @@
+//! What is done with a picture's own bytes: its size, a small JPEG of it for the panel, and the prompt written into a
+//! PNG and read back, so a picture dropped on the panel later can be gone on with.
+//!
+//! The prompt goes in as an XMP packet holding one JSON object. The packet's building and reading are ported from
+//! ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b),
+//! `lib/imageMetadata.ts`. Copyright (c) 2026 Jun. MIT licence, see `LICENSE-ima2` beside this crate's `Cargo.toml`.
+//! ima2-gen has its image library write the file anew; here the packet is one more `iTXt` chunk after `IHDR` and
+//! every other byte stays as OpenAI sent it.
+
+use std::io::Cursor;
+
+use serde::{Deserialize, Serialize};
+
+const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+const XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp";
+const SCHEMA: &str = "finaltools.imagegen.v1";
+const NAMESPACE: &str = "https://github.com/finalseries/FinalTools-plugins/ns/imagegen/1.0/";
+/// The packet's JSON at most, in bytes; more is not read either.
+const MAX_JSON: usize = 256 * 1024;
+
+/// The longer side of the panel's small picture.
+const THUMB_SIDE: u32 = 320;
+const THUMB_QUALITY: u8 = 70;
+
+/// What made a picture.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub prompt: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub size: String,
+    #[serde(default)]
+    pub quality: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    schema: String,
+    #[serde(flatten)]
+    origin: Origin,
+}
+
+/// The chunks of a PNG after its signature, as (type, data, offset of the chunk's end); ends at the first one that
+/// does not fit the file.
+fn chunks(png: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], usize)> {
+    let mut at = if png.starts_with(SIGNATURE) {
+        SIGNATURE.len()
+    } else {
+        png.len()
+    };
+    std::iter::from_fn(move || {
+        let head = png.get(at..at.checked_add(8)?)?;
+        let length = u32::from_be_bytes(head[..4].try_into().ok()?) as usize;
+        let start = at + 8;
+        let end = start.checked_add(length)?;
+        let data = png.get(start..end)?;
+        png.get(end..end.checked_add(4)?)?;
+        at = end + 4;
+        Some((&head[4..8], data, at))
+    })
+}
+
+/// A PNG's width and height, from its header.
+pub fn size(png: &[u8]) -> Option<(u32, u32)> {
+    let (kind, data, _) = chunks(png).next()?;
+    if kind != b"IHDR" || data.len() != 13 {
+        return None;
+    }
+    let number =
+        |at: usize| u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+    let (width, height) = (number(0), number(4));
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn crc(parts: [&[u8]; 2]) -> u32 {
+    let mut c = u32::MAX;
+    for b in parts.into_iter().flatten() {
+        c ^= u32::from(*b);
+        for _ in 0..8 {
+            c = if c & 1 == 1 {
+                c >> 1 ^ 0xedb8_8320
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn xmp(origin: &Origin) -> Option<String> {
+    let json = serde_json::to_string(&Packet {
+        schema: SCHEMA.into(),
+        origin: origin.clone(),
+    })
+    .ok()?;
+    if json.len() > MAX_JSON {
+        return None;
+    }
+    Some(format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:ftig=\"{NAMESPACE}\" ftig:Generation=\"{}\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>",
+        xml_escape(&json)
+    ))
+}
+
+/// The PNG with `origin` written into it; the bytes as they were when they are no PNG.
+pub fn with_origin(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
+    let Some((b"IHDR", _, after)) = chunks(&png).next() else {
+        return png;
+    };
+    let Some(xmp) = xmp(origin) else { return png };
+    // iTXt: the keyword, a null, not compressed (two zeros), no language and no translated keyword (a null each).
+    let mut data = XMP_KEYWORD.to_vec();
+    data.extend_from_slice(&[0; 5]);
+    data.extend_from_slice(xmp.as_bytes());
+    let mut out = Vec::with_capacity(png.len() + data.len() + 12);
+    out.extend_from_slice(&png[..after]);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"iTXt");
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&crc([b"iTXt", &data]).to_be_bytes());
+    out.extend_from_slice(&png[after..]);
+    out
+}
+
+/// What [`with_origin`] wrote into a PNG, if it is there.
+pub fn origin(png: &[u8]) -> Option<Origin> {
+    chunks(png)
+        .take_while(|(kind, _, _)| *kind != b"IEND")
+        .filter(|(kind, _, _)| *kind == b"iTXt")
+        .find_map(|(_, data, _)| {
+            let text = data.strip_prefix(XMP_KEYWORD)?.strip_prefix(&[0; 5])?;
+            let text = std::str::from_utf8(text).ok()?;
+            let value = text.split_once("ftig:Generation=\"")?.1.split_once('"')?.0;
+            if value.len() > 6 * MAX_JSON {
+                return None;
+            }
+            let packet: Packet = serde_json::from_str(&xml_unescape(value)).ok()?;
+            (packet.schema == SCHEMA && !packet.origin.prompt.trim().is_empty())
+                .then_some(packet.origin)
+        })
+}
+
+/// A small JPEG of a PNG, at most [`THUMB_SIDE`] on its longer side, on white where the picture is transparent. The
+/// picture is read a row at a time, so a large one takes no more memory than a small one. None for one that does not
+/// decode or is interlaced (OpenAI's are not).
+pub fn thumbnail(png: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = png::Decoder::new(Cursor::new(png));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height, interlaced) = {
+        let info = reader.info();
+        (info.width, info.height, info.interlaced)
+    };
+    if interlaced {
+        return None;
+    }
+    let channels = reader.output_color_type().0.samples();
+    let longer = width.max(height);
+    let fit = |side: u32| {
+        if longer <= THUMB_SIDE {
+            side
+        } else {
+            ((u64::from(side) * u64::from(THUMB_SIDE) / u64::from(longer)) as u32).max(1)
+        }
+    };
+    let (tw, th) = (fit(width), fit(height));
+    // Each small pixel is the mean of the pixels over it.
+    let columns: Vec<usize> = (0..width)
+        .map(|x| (u64::from(x) * u64::from(tw) / u64::from(width)) as usize * 3)
+        .collect();
+    let mut sums = vec![0u32; tw as usize * 3];
+    let mut counts = vec![0u32; tw as usize];
+    let mut out = Vec::with_capacity(tw as usize * th as usize * 3);
+    let mut finish = |sums: &mut Vec<u32>, counts: &mut Vec<u32>| {
+        for (sum, count) in sums.chunks_mut(3).zip(counts.iter_mut()) {
+            out.extend(sum.iter().map(|s| (s / (*count).max(1)) as u8));
+            sum.fill(0);
+            *count = 0;
+        }
+    };
+    let mut current = 0;
+    for y in 0..height {
+        let row = reader.next_row().ok()??;
+        let target = (u64::from(y) * u64::from(th) / u64::from(height)) as u32;
+        if target != current {
+            finish(&mut sums, &mut counts);
+            current = target;
+        }
+        for (pixel, at) in row.data().chunks_exact(channels).zip(&columns) {
+            let (r, g, b, a) = match *pixel {
+                [v] => (v, v, v, 255),
+                [v, a] => (v, v, v, a),
+                [r, g, b] => (r, g, b, 255),
+                [r, g, b, a] => (r, g, b, a),
+                _ => return None,
+            };
+            let on_white = |v: u8| {
+                if a == 255 {
+                    u32::from(v)
+                } else {
+                    (u32::from(v) * u32::from(a) + 255 * (255 - u32::from(a))) / 255
+                }
+            };
+            sums[*at] += on_white(r);
+            sums[*at + 1] += on_white(g);
+            sums[*at + 2] += on_white(b);
+            counts[*at / 3] += 1;
+        }
+    }
+    finish(&mut sums, &mut counts);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, THUMB_QUALITY)
+        .encode(&out, tw, th, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(jpeg)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A picture whose left half is red and whose right half is see-through black.
+    pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut e = png::Encoder::new(&mut out, width, height);
+        e.set_color(png::ColorType::Rgba);
+        e.set_depth(png::BitDepth::Eight);
+        let pixels: Vec<u8> = (0..height)
+            .flat_map(|_| {
+                (0..width).flat_map(|x| {
+                    if x < width / 2 {
+                        [200, 0, 0, 255]
+                    } else {
+                        [0, 0, 0, 0]
+                    }
+                })
+            })
+            .collect();
+        e.write_header().unwrap().write_image_data(&pixels).unwrap();
+        out
+    }
+
+    fn made() -> Origin {
+        Origin {
+            prompt: "<猫> & \"狗\" &quot;\n二行".into(),
+            model: "m".into(),
+            size: "auto".into(),
+            quality: "low".into(),
+            created: Some(9),
+        }
+    }
+
+    #[test]
+    fn the_prompt_written_into_a_png_is_read_back_and_the_picture_is_untouched() {
+        let plain = png(64, 48);
+        assert_eq!(origin(&plain), None);
+        let written = with_origin(plain.clone(), &made());
+        assert_eq!(origin(&written), Some(made()));
+        let added = written.len() - plain.len();
+        assert_eq!(
+            [&written[..33], &written[33 + added..]].concat(),
+            plain,
+            "one chunk after IHDR, nothing else"
+        );
+        // The decoder checks the new chunk's CRC and finds the packet under XMP's own keyword.
+        let reader = png::Decoder::new(Cursor::new(&written))
+            .read_info()
+            .unwrap();
+        let text = &reader.info().utf8_text[0];
+        assert_eq!(text.keyword, "XML:com.adobe.xmp");
+        assert!(text.get_text().unwrap().contains("ftig:Generation"));
+        assert!(thumbnail(&written).is_some());
+    }
+
+    #[test]
+    fn what_is_no_png_or_not_ours_is_left_alone() {
+        assert_eq!(with_origin(b"GIF89a".to_vec(), &made()), b"GIF89a");
+        assert_eq!(with_origin(SIGNATURE.to_vec(), &made()), SIGNATURE);
+        assert_eq!(
+            origin(b"\x89PNG\r\n\x1a\n\xff\xff\xff\xffiTXt"),
+            None,
+            "a length past the end"
+        );
+        let mut other = with_origin(png(8, 8), &made());
+        let at = other
+            .windows(SCHEMA.len())
+            .position(|w| w == SCHEMA.as_bytes())
+            .unwrap();
+        other[at] = b'x';
+        assert_eq!(origin(&other), None, "another program's packet");
+        for cut in 0..other.len() {
+            let _ = (
+                origin(&other[..cut]),
+                size(&other[..cut]),
+                thumbnail(&other[..cut]),
+            );
+        }
+        assert_eq!(size(&other), Some((8, 8)));
+        assert_eq!(size(b""), None);
+    }
+
+    #[test]
+    fn a_thumbnail_keeps_the_shape_and_shows_transparency_as_white() {
+        let jpeg = thumbnail(&png(1536, 1024)).unwrap();
+        assert!(jpeg.len() < 20_000, "{}", jpeg.len());
+        let small = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(small.dimensions(), (320, 213));
+        let near = |p: &image::Rgb<u8>, want: [u8; 3]| {
+            p.0.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 12)
+        };
+        assert!(
+            near(small.get_pixel(20, 100), [200, 0, 0])
+                && near(small.get_pixel(300, 100), [255, 255, 255])
+        );
+        let tiny = image::load_from_memory_with_format(
+            &thumbnail(&png(10, 4)).unwrap(),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        assert_eq!((tiny.width(), tiny.height()), (10, 4), "never enlarged");
+        assert!(
+            thumbnail(&png(4000, 2)).is_some(),
+            "a side that would shrink to nothing"
+        );
+    }
+}
