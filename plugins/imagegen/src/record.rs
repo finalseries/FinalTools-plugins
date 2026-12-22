@@ -38,6 +38,8 @@ pub struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Head {
     v: u32,
+    /// Left out by the versions that knew no other way than the key.
+    #[serde(default = "key_lane")]
     lane: Lane,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session: Option<Session>,
@@ -47,6 +49,10 @@ struct Head {
     quality: String,
     count: usize,
     entries: Vec<HeadEntry>,
+}
+
+fn key_lane() -> Lane {
+    Lane::Key
 }
 
 #[derive(Serialize, Deserialize)]
@@ -176,6 +182,17 @@ mod tests {
         ] {
             assert_eq!(Record::decode(&r.encode()), Some(r));
         }
+    }
+
+    #[test]
+    fn a_record_from_before_the_subscription_is_read() {
+        let json = br#"{"v":1,"key":"sk-x","model":"m","size":"auto","quality":"low","count":4,"entries":[]}"#;
+        let bytes = [&(json.len() as u32).to_le_bytes()[..], json].concat();
+        let expected = Record {
+            session: None,
+            ..record(vec![])
+        };
+        assert_eq!(Record::decode(&bytes), Some(expected));
     }
 
     #[test]

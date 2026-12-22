@@ -128,7 +128,8 @@ enum SignIn {
     Idle,
     /// A code is asked for.
     Asking(RequestId),
-    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far.
+    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far
+    /// (at least: the sandbox has no clock, so what the askings took is taken to be the most they can have).
     Waiting {
         request: RequestId,
         device: Device,
@@ -923,6 +924,13 @@ impl ImageGen {
                 lane, status, &headers, payload,
             ) {
                 Refusal::Failed { why, again } => (why, again),
+                // Signed out meanwhile, or in with another account: nothing more is sent for the one before.
+                Refusal::Busy { .. }
+                    if matches!(&job.auth, Auth::Account { account, .. }
+                        if self.session.as_ref().is_none_or(|s| s.account != *account)) =>
+                {
+                    ("ChatGPT 登录已经换过或退出，再重试一次".into(), true)
+                }
                 // Only a per-minute limit is tried again without asking: nothing was made, so nothing is paid twice.
                 Refusal::Busy { hint } => match api::delay(
                     job.retries + 1,
@@ -978,7 +986,11 @@ impl ImageGen {
                 method: Method::Post,
                 url: url.into(),
                 headers,
-                wait: Some(30),
+                wait: Some(if after.is_some() {
+                    chatgpt::POLL_WAIT
+                } else {
+                    30
+                }),
                 after,
             },
             body,
@@ -1033,7 +1045,10 @@ impl ImageGen {
             },
             SignIn::Waiting { device, waited, .. } => {
                 match status.map_or(Poll::Pending, |s| chatgpt::poll(s, payload)) {
-                    Poll::Pending => self.wait_for_code(device, waited, host),
+                    Poll::Pending => {
+                        let took = status.map_or(chatgpt::POLL_WAIT, |_| 1);
+                        self.wait_for_code(device, waited + took, host)
+                    }
                     Poll::Granted(form) => SignIn::Finishing(self.ask(
                         chatgpt::TOKEN,
                         chatgpt::form_headers(),
@@ -1090,13 +1105,12 @@ impl ImageGen {
             return;
         };
         match &self.session {
+            // Whatever token this one had, the one there is now is refused already.
+            Some(s) if s.account == *account && self.renewing.is_some() => {}
             Some(s) if s.account == *account && s.access == *access => {
-                if self.renewing.is_none() {
-                    let body = chatgpt::ask_renewal(s);
-                    let request =
-                        self.ask(chatgpt::TOKEN, chatgpt::json_headers(), &body, None, host);
-                    self.renewing = Some(request);
-                }
+                let body = chatgpt::ask_renewal(s);
+                let request = self.ask(chatgpt::TOKEN, chatgpt::json_headers(), &body, None, host);
+                self.renewing = Some(request);
             }
             _ => self.settle_one(i, "ChatGPT 登录已经换过或退出，再重试一次", host),
         }

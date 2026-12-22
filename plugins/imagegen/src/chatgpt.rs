@@ -22,6 +22,8 @@ const REDIRECT: &str = "https://auth.openai.com/deviceauth/callback";
 pub const PAGE: &str = "https://auth.openai.com/codex/device";
 /// Seconds a code is good for.
 pub const CODE_LIFE: u32 = 15 * 60;
+/// Seconds OpenAI may be silent when it is asked after a code.
+pub const POLL_WAIT: u32 = 10;
 
 /// A sign-in: what the requests carry, and what renews it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

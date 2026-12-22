@@ -1062,11 +1062,16 @@ fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
         panic!("the code is shown")
     };
     assert_eq!((value.as_str(), masked), ("ABCD-12345", false));
-    // Asked every five seconds and no longer than the code is good for.
-    let mut asked = 0;
+    // Asked every five seconds and no longer than the code is good for, were every silence as long as it may be.
+    let (mut asked, mut seconds) = (0, 0);
     while let Some((ask, after, _)) = sent_to(&out, chatgpt::DEVICE_TOKEN) {
         assert_eq!(after, Some(5));
         asked += 1;
+        seconds += if asked % 2 == 0 {
+            5
+        } else {
+            5 + chatgpt::POLL_WAIT
+        };
         out = if asked % 2 == 0 {
             answer(&mut p, ask, 403, vec![], b"{}")
         } else {
@@ -1080,7 +1085,7 @@ fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
             )
         };
     }
-    assert_eq!(asked, 180);
+    assert!((800..=900).contains(&seconds), "{seconds}");
     assert!(format!("{:?}", p.tree().find("account")).contains("过期"));
     // Given up on, the answer still on its way has its place and changes nothing.
     let (ask, ..) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
@@ -1186,9 +1191,9 @@ fn a_token_that_ran_out_is_renewed_once_for_all() {
     assert!(rows(&p, "jobs")[0].subtitle.contains("重新登录"));
 }
 
-/// One refused late, with a token older than the one being renewed, leaves those that wait for the renewal alone.
+/// One refused late, with a token older than the one being renewed, waits for the renewal with the others.
 #[test]
-fn a_late_refusal_does_not_disturb_a_renewal() {
+fn a_late_refusal_joins_a_renewal() {
     let mut p = signed_in("at-1", "rt-1");
     let first = asked(&click(&mut p, "generate"));
     let out = answer(&mut p, first[0].request, 401, vec![], b"{}");
@@ -1198,11 +1203,40 @@ fn a_late_refusal_does_not_disturb_a_renewal() {
     let second = asked(&click(&mut p, "generate"));
     let out = answer(&mut p, second[0].request, 401, vec![], b"{}");
     let (renewal, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
-    let late = asked(&answer(&mut p, first[1].request, 401, vec![], b"{}"));
-    assert_eq!(bearer(&late[0]), "at-2");
+    let late = answer(&mut p, first[1].request, 401, vec![], b"{}");
+    assert!(asked(&late).is_empty() && sent_to(&late, chatgpt::TOKEN).is_none());
     let tokens = chatgpt::tests::tokens("acc-1", "at-3", "rt-3");
     let again = asked(&answer(&mut p, renewal, 200, vec![], &tokens));
-    assert_eq!((again.len(), bearer(&again[0])), (1, "at-3"));
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().all(|a| bearer(a) == "at-3"));
+}
+
+#[test]
+fn nothing_more_is_sent_for_an_account_signed_out() {
+    let mut p = signed_in("at-1", "rt-1");
+    let all = asked(&click(&mut p, "generate"));
+    let busy = br#"{"error":{"message":"Rate limit reached. Please try again in 9s"}}"#;
+    assert_eq!(
+        asked(&answer(&mut p, all[0].request, 429, vec![], busy)).len(),
+        1
+    );
+    click(&mut p, "sign_out");
+    assert!(asked(&answer(&mut p, all[1].request, 429, vec![], busy)).is_empty());
+    if let Some(s) = signed_in("at-9", "rt-9").session {
+        p.session = Some(Session {
+            account: "acc-2".into(),
+            ..s
+        });
+    }
+    assert!(asked(&answer(&mut p, all[2].request, 429, vec![], busy)).is_empty());
+    let failed = rows(&p, "jobs");
+    assert_eq!(
+        failed
+            .iter()
+            .filter(|r| r.subtitle.contains("失败"))
+            .count(),
+        2
+    );
 }
 
 #[test]
