@@ -1,21 +1,57 @@
-//! OpenAI's Image API as this plug-in uses it: the request body, the answer, and what an error means.
+//! OpenAI's Image API as this plug-in uses it: the request body, the answer, and what an error means. There are two
+//! ways to it ([`Lane`]): the public one, paid with an API key, and the one ChatGPT's own programs use, which counts
+//! towards the person's subscription. The second takes nearly the same body and gives the same answer, but OpenAI does
+//! not document it, so it may change without notice.
 //!
 //! Ported from ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b):
 //! `lib/providers/adapters/openaiImagesApi.ts` (the body), `lib/imagesApiTransport.ts` (the answer, features OpenAI
-//! turns on per organization), `lib/oauthRateLimit.ts` (which limits a short wait clears, and how long to wait) and
-//! `lib/refs.ts` (the format from the first bytes).
+//! turns on per organization), `lib/oauthRateLimit.ts` (which limits a short wait clears, and how long to wait),
+//! `lib/refs.ts` (the format from the first bytes), `lib/codexBackend/` and `lib/oauthImages.ts` (the subscription's
+//! address, headers and body) and `lib/sizeNudge.ts` (the size said again in the prompt).
 //! Copyright (c) 2026 Jun. MIT licence, see `LICENSE-ima2` beside this crate's `Cargo.toml`.
 
 use std::borrow::Cow;
 
 use ft_plugin_guest::core::protocol::Header;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::base64;
 
 const GENERATIONS: &str = "https://api.openai.com/v1/images/generations";
 const EDITS: &str = "https://api.openai.com/v1/images/edits";
+const ACCOUNT_GENERATIONS: &str = "https://chatgpt.com/backend-api/codex/images/generations";
+const ACCOUNT_EDITS: &str = "https://chatgpt.com/backend-api/codex/images/edits";
+
+/// What the pictures are paid with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lane {
+    /// The person's ChatGPT subscription.
+    #[default]
+    Account,
+    /// An OpenAI API key.
+    Key,
+}
+
+/// The one model the subscription draws with, whatever is asked for.
+pub const ACCOUNT_MODEL: &str = "gpt-image-2";
+
+/// What a request is sent with.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Auth {
+    Key(String),
+    Account { access: String, account: String },
+}
+
+impl Auth {
+    pub fn lane(&self) -> Lane {
+        match self {
+            Auth::Key(_) => Lane::Key,
+            Auth::Account { .. } => Lane::Account,
+        }
+    }
+}
 
 /// Characters in a prompt, by OpenAI's reference.
 pub const MAX_PROMPT: usize = 32_000;
@@ -97,20 +133,40 @@ impl Format {
 /// The address and the JSON body for one picture: `generations` without reference pictures, `edits` with them (each
 /// as a data URL; the first is the one edited).
 pub fn request(
+    lane: Lane,
     prompt: &str,
     params: &Params,
     references: &[(Format, &[u8])],
 ) -> (&'static str, Vec<u8>) {
-    let fields = json!({
-        "model": params.model,
-        "prompt": prompt,
-        "size": params.size,
-        "quality": params.quality,
-        "output_format": "png",
-    });
+    let (fields, generations, edits) = match lane {
+        Lane::Key => (
+            json!({
+                "model": params.model,
+                "prompt": prompt,
+                "size": params.size,
+                "quality": params.quality,
+                "output_format": "png",
+            }),
+            GENERATIONS,
+            EDITS,
+        ),
+        // Only what is known to be taken there; what is "auto" is left out.
+        Lane::Account => {
+            let mut fields = json!({"model": ACCOUNT_MODEL, "prompt": sized(prompt, &params.size)});
+            for (name, value) in [("size", &params.size), ("quality", &params.quality)] {
+                if value != "auto" {
+                    fields[name] = json!(value);
+                }
+            }
+            if references.is_empty() {
+                fields["n"] = json!(1);
+            }
+            (fields, ACCOUNT_GENERATIONS, ACCOUNT_EDITS)
+        }
+    };
     let mut body = fields.to_string();
     if references.is_empty() {
-        return (GENERATIONS, body.into_bytes());
+        return (generations, body.into_bytes());
     }
     // The pictures are appended by hand, so each is encoded once, straight into the body.
     body.reserve(references.iter().map(|(_, b)| b.len() / 3 * 4 + 64).sum());
@@ -127,20 +183,41 @@ pub fn request(
         body.push_str("\"}");
     }
     body.push_str("]}");
-    (EDITS, body.into_bytes())
+    (edits, body.into_bytes())
 }
 
-pub fn headers(key: &str) -> Vec<Header> {
-    vec![
-        Header {
-            name: "Content-Type".into(),
-            value: "application/json".into(),
-        },
-        Header {
-            name: "Authorization".into(),
-            value: format!("Bearer {key}"),
-        },
-    ]
+/// The prompt with the size said again: the subscription's side takes the field as a hint, and turns a tall picture on
+/// its side often enough to matter.
+fn sized(prompt: &str, size: &str) -> String {
+    let number = |s: &str| s.parse::<u32>().ok();
+    let Some((w, h)) = size
+        .split_once('x')
+        .and_then(|(w, h)| Some((number(w)?, number(h)?)))
+    else {
+        return prompt.into();
+    };
+    let (shape, others) = match w.cmp(&h) {
+        std::cmp::Ordering::Equal => ("square", "portrait or landscape"),
+        std::cmp::Ordering::Less => ("a tall vertical portrait", "square or landscape"),
+        std::cmp::Ordering::Greater => ("a wide horizontal landscape", "square or portrait"),
+    };
+    format!("{prompt}\n\nIMPORTANT: the output image MUST be {shape}, {w}x{h} pixels. Do not produce a {others} image.")
+}
+
+pub fn headers(auth: &Auth) -> Vec<Header> {
+    let header = |name: &str, value: String| Header {
+        name: name.into(),
+        value,
+    };
+    let kind = header("Content-Type", "application/json".into());
+    match auth {
+        Auth::Key(key) => vec![kind, header("Authorization", format!("Bearer {key}"))],
+        Auth::Account { access, account } => vec![
+            kind,
+            header("Authorization", format!("Bearer {access}")),
+            header("chatgpt-account-id", account.clone()),
+        ],
+    }
 }
 
 /// One picture OpenAI sent.
@@ -191,27 +268,41 @@ struct Upstream {
     code: String,
     kind: String,
     param: String,
+    /// Seconds until a used up subscription is good again.
+    resets: Option<u64>,
 }
 
+/// The error in a body: under `error`, or on the subscription's side also under `detail`, there maybe as a text alone.
 fn upstream(body: &[u8]) -> Upstream {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let field = |name: &str| {
-        value["error"][name]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()
-    };
+    let error = [&value["error"], &value["detail"]]
+        .into_iter()
+        .find(|v| !v.is_null())
+        .unwrap_or(&Value::Null);
+    let field = |name: &str| error[name].as_str().unwrap_or_default().to_string();
     Upstream {
-        message: field("message"),
+        message: error
+            .as_str()
+            .map_or_else(|| field("message"), String::from),
         code: field("code"),
         kind: field("type"),
         param: field("param"),
+        resets: error["resets_in_seconds"].as_u64(),
+    }
+}
+
+/// "约 3 小时后恢复".
+fn resets(seconds: u64) -> String {
+    match seconds {
+        0..3_600 => format!("约 {} 分钟后恢复", seconds.div_ceil(60).max(1)),
+        3_600..172_800 => format!("约 {} 小时后恢复", seconds.div_ceil(3_600)),
+        _ => format!("约 {} 天后恢复", seconds.div_ceil(86_400)),
     }
 }
 
 /// What a status other than 200 means, in the person's words. OpenAI's own prose is read but never shown: it can hold
 /// part of the key.
-pub fn refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
+pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     let e = upstream(body);
     let failed = |why: String, again: bool| Refusal::Failed { why, again };
     if status == 429 {
@@ -225,7 +316,13 @@ pub fn refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
         return match limit(&e, headers, hint) {
             Limit::Passing if !unclear => Refusal::Busy { hint },
             Limit::Spent => failed(
-                "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看".into(),
+                match lane {
+                    Lane::Key => "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看".into(),
+                    Lane::Account => format!(
+                        "ChatGPT 订阅的用量到上限了，{}",
+                        e.resets.map_or("过几小时再重试".into(), resets)
+                    ),
+                },
                 true,
             ),
             _ => failed("OpenAI 说请求太多，过一会儿再重试".into(), true),
@@ -241,15 +338,32 @@ pub fn refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
         );
     }
     if status == 404 || e.code == "model_not_found" || gated(status, &e) {
-        return failed(
-            "这个密钥用不了选的模型：组织可能还没验证或没开通，可以换一个模型".into(),
-            false,
-        );
+        return match lane {
+            Lane::Key => failed(
+                "这个密钥用不了选的模型：组织可能还没验证或没开通，可以换一个模型".into(),
+                false,
+            ),
+            Lane::Account => failed(
+                "这个 ChatGPT 账号用不了生图：订阅方案可能不含，或 OpenAI 改了接口".into(),
+                true,
+            ),
+        };
     }
     match status {
-        401 => failed("OpenAI 说这个密钥无效，更换密钥后再重试".into(), true),
+        401 => failed(
+            match lane {
+                Lane::Key => "OpenAI 说这个密钥无效，更换密钥后再重试",
+                Lane::Account => "ChatGPT 不认这次登录，退出后重新登录再重试",
+            }
+            .into(),
+            true,
+        ),
         403 => failed(
-            "OpenAI 拒绝了这个密钥：权限不够，或所在地区不支持".into(),
+            match lane {
+                Lane::Key => "OpenAI 拒绝了这个密钥：权限不够，或所在地区不支持",
+                Lane::Account => "ChatGPT 拒绝了这个账号：订阅方案可能不含生图，或所在地区不支持",
+            }
+            .into(),
             true,
         ),
         500..=599 => failed("OpenAI 暂时出错，稍后再重试".into(), true),
@@ -300,7 +414,9 @@ enum Limit {
 }
 
 /// Wording of the caps no short wait clears. Looked for first, so mixed wording is never tried again.
-const SPENT: [&str; 21] = [
+const SPENT: [&str; 23] = [
+    "5 hour",
+    "5-hour",
     "usage limit",
     "usage cap",
     "quota",
@@ -453,6 +569,88 @@ pub fn delay(attempt: u32, waited: u32, hint: Option<u64>, place: usize, of: usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
+        super::refusal(Lane::Key, status, headers, body)
+    }
+
+    fn request(prompt: &str, p: &Params, r: &[(Format, &[u8])]) -> (&'static str, Vec<u8>) {
+        super::request(Lane::Key, prompt, p, r)
+    }
+
+    #[test]
+    fn a_subscription_is_asked_in_its_own_way() {
+        let p = |size: &str, quality: &str| Params {
+            model: MODELS[0].0.into(),
+            size: size.into(),
+            quality: quality.into(),
+        };
+        let ask = |p: &Params, r: &[(Format, &[u8])]| {
+            let (url, body) = super::request(Lane::Account, "一只猫", p, r);
+            (url, serde_json::from_slice::<Value>(&body).unwrap())
+        };
+        assert_eq!(
+            ask(&p("auto", "auto"), &[]),
+            (
+                ACCOUNT_GENERATIONS,
+                json!({"model": "gpt-image-2", "prompt": "一只猫", "n": 1})
+            )
+        );
+        let (url, body) = ask(&p("1024x1536", "high"), &[(Format::Png, b"abc")]);
+        assert_eq!(url, ACCOUNT_EDITS);
+        assert_eq!(
+            (&body["size"], &body["quality"], &body["images"]),
+            (
+                &json!("1024x1536"),
+                &json!("high"),
+                &json!([{"image_url": "data:image/png;base64,YWJj"}])
+            )
+        );
+        let prompt = body["prompt"].as_str().unwrap();
+        assert!(
+            prompt.starts_with("一只猫\n") && prompt.contains("portrait, 1024x1536"),
+            "{prompt}"
+        );
+        for (size, shape) in [("1024x1024", "square, "), ("1536x1024", "landscape, ")] {
+            assert!(sized("x", size).contains(shape));
+        }
+    }
+
+    #[test]
+    fn a_subscription_used_up_says_until_when() {
+        let why = |status: u16, body: &str| match super::refusal(
+            Lane::Account,
+            status,
+            &[],
+            body.as_bytes(),
+        ) {
+            Refusal::Failed { why, .. } => why,
+            busy => format!("{busy:?}"),
+        };
+        for (left, said) in [
+            (",\"resets_in_seconds\":90", "2 分钟"),
+            (",\"resets_in_seconds\":7201", "3 小时"),
+            (",\"resets_in_seconds\":400000", "5 天"),
+            ("", "过几小时"),
+        ] {
+            let body = format!(
+                "{{\"error\":{{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\"{left}}}}}"
+            );
+            let why = why(429, &body);
+            assert!(why.contains("订阅") && why.contains(said), "{why}");
+        }
+        assert!(why(403, "<html>").contains("ChatGPT"));
+        assert!(why(404, r#"{"detail":"Not Found"}"#).contains("ChatGPT"));
+        assert_eq!(
+            super::refusal(
+                Lane::Account,
+                429,
+                &[],
+                r#"{"detail":"Rate limit reached. Please try again in 7.5s"}"#.as_bytes()
+            ),
+            Refusal::Busy { hint: Some(7_500) }
+        );
+    }
 
     fn error(message: &str, code: &str, kind: &str, param: &str) -> Vec<u8> {
         json!({"error": {"message": message, "code": code, "type": kind, "param": param}})

@@ -1,4 +1,4 @@
-//! What the host keeps for this plug-in between two openings: the key, the settings, and the last pictures with a
+//! What the host keeps for this plug-in between two openings: the key, the sign-in, the settings, and the last pictures with a
 //! small JPEG of each (the pictures themselves are files in the Downloads folder). The host encrypts it for the
 //! person's Windows account.
 //!
@@ -8,12 +8,16 @@
 use ft_plugin_guest::core::protocol::MAX_RECORD;
 use serde::{Deserialize, Serialize};
 
+use crate::api::Lane;
+use crate::chatgpt::Session;
 use crate::picture::Origin;
 
 pub const MAX_ENTRIES: usize = 50;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
+    pub lane: Lane,
+    pub session: Option<Session>,
     pub key: String,
     pub model: String,
     pub size: String,
@@ -34,6 +38,9 @@ pub struct Entry {
 #[derive(Serialize, Deserialize)]
 struct Head {
     v: u32,
+    lane: Lane,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session: Option<Session>,
     key: String,
     model: String,
     size: String,
@@ -67,6 +74,8 @@ impl Record {
     fn encode_with(&self, entries: &[Entry]) -> Vec<u8> {
         let head = Head {
             v: 1,
+            lane: self.lane,
+            session: self.session.clone(),
             key: self.key.clone(),
             model: self.model.clone(),
             size: self.size.clone(),
@@ -109,6 +118,8 @@ impl Record {
             });
         }
         thumbs.is_empty().then_some(Record {
+            lane: head.lane,
+            session: head.session,
             key: head.key,
             model: head.model,
             size: head.size,
@@ -140,6 +151,13 @@ mod tests {
 
     fn record(entries: Vec<Entry>) -> Record {
         Record {
+            lane: Lane::Key,
+            session: Some(Session {
+                access: "a".into(),
+                refresh: "r".into(),
+                account: "acc".into(),
+                plan: None,
+            }),
             key: "sk-x".into(),
             model: "m".into(),
             size: "auto".into(),

@@ -4,8 +4,8 @@
   "name": "AI 生图",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "用你自己的 OpenAI API 密钥生图：打一句话，一次最多 8 张，存进「下载」文件夹；可以拖入参考图，也可以拿生成的图继续改。提示词和参考图会发给 OpenAI，每张按 OpenAI 的价格计费。",
+  "description": "用你的 ChatGPT 订阅或 OpenAI API 密钥生图：打一句话，一次最多 8 张，存进「下载」文件夹；可以拖入参考图，也可以拿生成的图继续改。提示词和参考图会发给 OpenAI；用订阅时算进订阅用量，用密钥时按 OpenAI 的价格计费。",
   "keywords": ["生图", "imagegen", "画图"],
   "entry": "imagegen.wasm",
-  "permissions": { "files": ["read", "write"], "net": ["api.openai.com"] }
+  "permissions": { "files": ["read", "write"], "net": ["api.openai.com", "auth.openai.com", "chatgpt.com"] }
 }

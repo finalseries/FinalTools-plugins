@@ -53,6 +53,15 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The bytes of base64 as tokens carry it: `-` and `_` in the alphabet, and no padding.
+pub fn decode_url(text: &str) -> Option<Vec<u8>> {
+    let mut text = text.replace('-', "+").replace('_', "/");
+    while !text.len().is_multiple_of(4) {
+        text.push('=');
+    }
+    decode(&text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +88,8 @@ mod tests {
         for bad in ["", "Z", "Zg=", "Zg==Zg==", "====", "Z===", "Zm 9", "Zm9-"] {
             assert_eq!(decode(bad), None, "{bad:?}");
         }
+        assert_eq!(decode_url("-_8").unwrap(), [0xfb, 0xff]);
+        assert_eq!(decode_url("Zm9v").unwrap(), b"foo");
+        assert_eq!(decode_url("Z"), None);
     }
 }

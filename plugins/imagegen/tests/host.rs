@@ -134,13 +134,32 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
     };
     let (mut s, _) = open(Record::Empty);
 
+    // The sign-in is within what the manifest allows.
+    let actions = s
+        .event(Event::Clicked {
+            id: "sign_in".into(),
+        })
+        .unwrap();
+    let request = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http {
+                request, target, ..
+            } if target.host == "auth.openai.com" => Some(*request),
+            _ => None,
+        })
+        .expect("a code is asked for");
+    s.http(request, HttpOutcome::Unreachable, vec![]).unwrap();
+    let mut record = Vec::new();
+    let actions = s.event(Event::Clicked { id: "lane".into() }).unwrap();
+    save(&mut s, actions, &mut record);
+
     s.event(Event::Changed {
         id: "key".into(),
         value: "sk-test-0123456789".into(),
     })
     .unwrap();
     s.input("一只猫").unwrap();
-    let mut record = Vec::new();
     // The largest reference pictures together, so each of the eight bodies is as large as they get.
     let reference = {
         let mut p = picture(16, 16);

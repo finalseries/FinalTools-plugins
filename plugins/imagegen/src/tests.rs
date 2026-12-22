@@ -75,10 +75,13 @@ fn open(record: RecordOutcome, payload: &[u8]) -> (ImageGen, Sent) {
         },
         payload,
     );
+    if Record::decode(payload).is_none() {
+        p.lane = Lane::Key;
+    }
     (p, out)
 }
 
-/// Opened for the first time, the key and a prompt typed.
+/// Opened for the first time and paying with a key, unless the record says otherwise; the key and a prompt typed.
 fn ready() -> ImageGen {
     let (mut p, _) = open(RecordOutcome::Empty, &[]);
     change(&mut p, "key", KEY);
@@ -105,7 +108,7 @@ fn asked(out: &Sent) -> Vec<Asked> {
                 wait,
                 after,
                 ..
-            } => Some(Asked {
+            } if url.contains("/images/") => Some(Asked {
                 request: *request,
                 url: url.clone(),
                 headers: headers.clone(),
@@ -979,6 +982,270 @@ fn typing_a_prompt_and_looking_at_pictures_save_nothing() {
     assert!(p.saving.is_some());
     click(&mut p, "model");
     assert!(p.changed, "remembered while a save is on its way");
+}
+
+/// The request to this address: its number, its delay and its body.
+fn sent_to(out: &Sent, address: &str) -> Option<(RequestId, Option<u32>, Vec<u8>)> {
+    out.iter().find_map(|(m, body)| match m {
+        FromPlugin::Http {
+            request,
+            url,
+            after,
+            ..
+        } if url == address => Some((*request, *after, body.clone())),
+        _ => None,
+    })
+}
+
+const CODE: &[u8] = br#"{"device_auth_id":"dev-1","user_code":"ABCD-12345","interval":"5"}"#;
+
+/// Signed in to ChatGPT with these tokens, a prompt typed; the record goes out with the tokens in it.
+fn signed_in(access: &str, refresh: &str) -> ImageGen {
+    let (mut p, _) = open(RecordOutcome::Empty, &[]);
+    p.lane = Lane::Account;
+    let (ask, ..) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
+    let out = answer(&mut p, ask, 200, vec![], CODE);
+    let (ask, ..) = sent_to(&out, chatgpt::DEVICE_TOKEN).unwrap();
+    let grant = br#"{"authorization_code":"c","code_verifier":"v"}"#;
+    let out = answer(&mut p, ask, 200, vec![], grant);
+    let (ask, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
+    let tokens = chatgpt::tests::tokens("acc-1", access, refresh);
+    let out = answer(&mut p, ask, 200, vec![], &tokens);
+    let (save, record) = record_in(&out).expect("saved at once");
+    assert_eq!(Record::decode(&record).unwrap().session, p.session);
+    tell(
+        &mut p,
+        ToPlugin::Saved {
+            request: save,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
+    change(&mut p, "prompt", "一只猫");
+    p
+}
+
+fn bearer(a: &Asked) -> &str {
+    let h = a.headers.iter().find(|h| h.name == "Authorization");
+    h.unwrap().value.strip_prefix("Bearer ").unwrap()
+}
+
+#[test]
+fn the_manifest_allows_every_address_asked() {
+    let manifest = ft_plugin_guest::core::manifest::decode(include_str!("../plugin.json")).unwrap();
+    for lane in [Lane::Key, Lane::Account] {
+        let (url, _) = api::request(lane, "x", &Params::default(), &[]);
+        assert!(manifest.allows_url(url), "{url}");
+    }
+    for url in [chatgpt::USER_CODE, chatgpt::DEVICE_TOKEN, chatgpt::TOKEN] {
+        assert!(manifest.allows_url(url), "{url}");
+    }
+}
+
+#[test]
+fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
+    let (mut p, _) = open(RecordOutcome::Empty, &[]);
+    p.lane = Lane::Account;
+    change(&mut p, "prompt", "x");
+    assert!(notices(&click(&mut p, "generate"))[0].contains("登录"));
+    let (ask, after, _) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
+    assert_eq!(after, None);
+    let out = click(&mut p, "sign_in");
+    assert!(
+        sent_to(&out, chatgpt::USER_CODE).is_none(),
+        "one code at a time"
+    );
+    let mut out = answer(&mut p, ask, 200, vec![], CODE);
+    let Some(Kind::TextField { value, masked, .. }) =
+        p.tree().find("sign_in_code").map(|n| n.kind.clone())
+    else {
+        panic!("the code is shown")
+    };
+    assert_eq!((value.as_str(), masked), ("ABCD-12345", false));
+    // Asked every five seconds and no longer than the code is good for.
+    let mut asked = 0;
+    while let Some((ask, after, _)) = sent_to(&out, chatgpt::DEVICE_TOKEN) {
+        assert_eq!(after, Some(5));
+        asked += 1;
+        out = if asked % 2 == 0 {
+            answer(&mut p, ask, 403, vec![], b"{}")
+        } else {
+            tell(
+                &mut p,
+                ToPlugin::Http {
+                    request: ask,
+                    outcome: HttpOutcome::Unreachable,
+                },
+                &[],
+            )
+        };
+    }
+    assert_eq!(asked, 180);
+    assert!(format!("{:?}", p.tree().find("account")).contains("过期"));
+    // Given up on, the answer still on its way has its place and changes nothing.
+    let (ask, ..) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
+    click(&mut p, "cancel_sign_in");
+    assert_eq!(p.places_taken(), 1);
+    assert!(sent_to(
+        &answer(&mut p, ask, 200, vec![], CODE),
+        chatgpt::DEVICE_TOKEN
+    )
+    .is_none());
+    assert_eq!(p.places_taken(), 0);
+    let (ask, ..) = sent_to(&click(&mut p, "sign_in"), chatgpt::USER_CODE).unwrap();
+    answer(&mut p, ask, 404, vec![], b"");
+    assert!(format!("{:?}", p.tree().find("account")).contains("设备码"));
+}
+
+#[test]
+fn a_subscription_makes_pictures_and_is_remembered() {
+    let mut p = signed_in("at-1", "rt-1");
+    let all = asked(&click(&mut p, "generate"));
+    assert_eq!(all.len(), DEFAULT_COUNT);
+    for a in &all {
+        assert_eq!(
+            a.url,
+            "https://chatgpt.com/backend-api/codex/images/generations"
+        );
+        assert_eq!(bearer(a), "at-1");
+        assert!(a
+            .headers
+            .iter()
+            .any(|h| h.name == "chatgpt-account-id" && h.value == "acc-1"));
+    }
+    let bytes = make(&mut p, all[0].request, &png(64, 64), 1);
+    let origin = picture::origin(&bytes).unwrap();
+    assert_eq!(
+        (origin.prompt.as_str(), origin.model.as_str()),
+        ("一只猫", "gpt-image-2")
+    );
+    let record = p.record();
+    let (mut again, _) = open(
+        RecordOutcome::Data {
+            size: record.len() as u64,
+        },
+        &record,
+    );
+    let tree = format!("{:?}", again.tree());
+    assert!(tree.contains("已登录（plus）") && again.tree().find("key").is_none());
+    for secret in ["at-1", "rt-1", "acc-1", "someone@"] {
+        assert!(!tree.contains(secret), "{secret}");
+    }
+    click(&mut again, "sign_out");
+    assert_eq!(Record::decode(&again.record()).unwrap().session, None);
+    assert!(again.tree().find("sign_in").is_some());
+}
+
+/// A refresh token is good for one use, so eight refusals bring one renewal.
+#[test]
+fn a_token_that_ran_out_is_renewed_once_for_all() {
+    let mut p = signed_in("at-1", "rt-1");
+    let (save, _) = record_in(&click(&mut p, "count")).unwrap();
+    tell(
+        &mut p,
+        ToPlugin::Saved {
+            request: save,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
+    let all = asked(&click(&mut p, "generate"));
+    assert_eq!(all.len(), 8);
+    let (renewal, _, body) = sent_to(
+        &answer(&mut p, all[0].request, 401, vec![], b"{}"),
+        chatgpt::TOKEN,
+    )
+    .unwrap();
+    assert!(String::from_utf8(body).unwrap().contains("rt-1"));
+    for a in &all[1..6] {
+        assert!(asked(&answer(&mut p, a.request, 401, vec![], b"{}")).is_empty());
+    }
+    assert_eq!(
+        (p.active(), p.places_taken()),
+        (8, 8),
+        "those that wait keep their places"
+    );
+    let tokens = chatgpt::tests::tokens("acc-1", "at-2", "rt-2");
+    let out = answer(&mut p, renewal, 200, vec![], &tokens);
+    let again = asked(&out);
+    assert_eq!(again.len(), 6);
+    assert!(again.iter().all(|a| bearer(a) == "at-2"));
+    let (_, record) = record_in(&out).expect("the new tokens are saved at once");
+    let kept = Record::decode(&record).unwrap().session.unwrap();
+    assert_eq!(
+        (kept.access.as_str(), kept.refresh.as_str()),
+        ("at-2", "rt-2")
+    );
+    // One refused late, with the old token: the new one is there already.
+    let late = answer(&mut p, all[6].request, 401, vec![], b"{}");
+    assert!(sent_to(&late, chatgpt::TOKEN).is_none());
+    assert_eq!(bearer(&asked(&late)[0]), "at-2");
+    // Refused with the new one too: the person's to look at.
+    let out = answer(&mut p, again[0].request, 401, vec![], b"{}");
+    assert!(sent_to(&out, chatgpt::TOKEN).is_none());
+    assert!(rows(&p, "jobs")[0].subtitle.contains("重新登录"));
+}
+
+/// One refused late, with a token older than the one being renewed, leaves those that wait for the renewal alone.
+#[test]
+fn a_late_refusal_does_not_disturb_a_renewal() {
+    let mut p = signed_in("at-1", "rt-1");
+    let first = asked(&click(&mut p, "generate"));
+    let out = answer(&mut p, first[0].request, 401, vec![], b"{}");
+    let (renewal, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
+    let tokens = chatgpt::tests::tokens("acc-1", "at-2", "rt-2");
+    answer(&mut p, renewal, 200, vec![], &tokens);
+    let second = asked(&click(&mut p, "generate"));
+    let out = answer(&mut p, second[0].request, 401, vec![], b"{}");
+    let (renewal, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
+    let late = asked(&answer(&mut p, first[1].request, 401, vec![], b"{}"));
+    assert_eq!(bearer(&late[0]), "at-2");
+    let tokens = chatgpt::tests::tokens("acc-1", "at-3", "rt-3");
+    let again = asked(&answer(&mut p, renewal, 200, vec![], &tokens));
+    assert_eq!((again.len(), bearer(&again[0])), (1, "at-3"));
+}
+
+#[test]
+fn a_renewal_refused_signs_out_and_one_that_did_not_arrive_does_not() {
+    for (status, signed_out) in [(400, true), (401, true), (503, false)] {
+        let mut p = signed_in("at-1", "rt-1");
+        let all = asked(&click(&mut p, "generate"));
+        let out = answer(&mut p, all[0].request, 401, vec![], b"{}");
+        let (renewal, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
+        answer(&mut p, renewal, status, vec![], b"{}");
+        assert_eq!(p.session.is_none(), signed_out, "{status}");
+        let row = &rows(&p, "jobs")[0];
+        assert!(row.subtitle.contains("失败") && row.buttons.iter().any(|b| b.id == "retry"));
+        assert_eq!(p.active(), 3);
+    }
+    let mut p = signed_in("at-1", "rt-1");
+    let all = asked(&click(&mut p, "generate"));
+    let out = answer(&mut p, all[0].request, 401, vec![], b"{}");
+    let (renewal, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
+    click(&mut p, "sign_out");
+    let tokens = chatgpt::tests::tokens("acc-1", "at-2", "rt-2");
+    assert!(asked(&answer(&mut p, renewal, 200, vec![], &tokens)).is_empty());
+    assert!(p.session.is_none(), "signed out stays signed out");
+}
+
+#[test]
+fn what_failed_is_tried_again_with_the_other_way_of_paying() {
+    let mut p = signed_in("at-1", "rt-1");
+    let all = asked(&click(&mut p, "generate"));
+    let used_up = br#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7000}}"#;
+    assert!(asked(&answer(&mut p, all[0].request, 429, vec![], used_up)).is_empty());
+    assert!(rows(&p, "jobs")[0].subtitle.contains("2 小时"));
+    click(&mut p, "lane");
+    change(&mut p, "key", KEY);
+    let again = asked(&press(&mut p, "jobs", 0, "retry"));
+    assert_eq!(bearer(&again[0]), KEY);
+    assert_eq!(
+        (again[0].url.as_str(), &again[0].body["model"]),
+        (
+            "https://api.openai.com/v1/images/generations",
+            &serde_json::json!(MODELS[0].0)
+        )
+    );
 }
 
 #[test]

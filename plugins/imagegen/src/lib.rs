@@ -1,6 +1,7 @@
 //! AI pictures, the plug-in: type what to draw, and OpenAI's Image API draws up to [`MAX_AT_ONCE`] pictures of it at
-//! the same time, with the person's own key. Each picture is a request of its own, so one that fails leaves the others
-//! alone, and each is saved in the Downloads folder as it comes, with its prompt written into the file.
+//! the same time, on the person's ChatGPT subscription or with their own API key. Each picture is a request of its own,
+//! so one that fails leaves the others alone, and each is saved in the Downloads folder as it comes, with its prompt
+//! written into the file.
 //!
 //! The panel keeps a list of the last pictures (prompt, settings, time, file name and a small copy); the pictures
 //! themselves are files, and the plug-in cannot read back what it wrote. So one made since the panel opened can be
@@ -13,6 +14,7 @@
 
 mod api;
 mod base64;
+mod chatgpt;
 mod name;
 mod picture;
 mod record;
@@ -20,13 +22,14 @@ mod record;
 use std::rc::Rc;
 
 use ft_plugin_guest::core::protocol::{
-    FileId, FileOutcome, FromPlugin, HttpOutcome, Level, Method, PictureId, RecordOutcome,
+    FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, PictureId, RecordOutcome,
     RequestId, SaveOutcome, ToPlugin, WriteOutcome, MAX_WAIT,
 };
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
 
-use api::{Format, Params, Refusal, MAX_PROMPT, MODELS, QUALITIES, SIZES};
+use api::{Auth, Format, Lane, Params, Refusal, MAX_PROMPT, MODELS, QUALITIES, SIZES};
+use chatgpt::{Device, Poll, Session};
 use picture::Origin;
 use record::{Record, MAX_ENTRIES};
 
@@ -65,6 +68,13 @@ pub struct ImageGen {
     save_warned: bool,
     next_request: u32,
     next_id: u32,
+    lane: Lane,
+    session: Option<Session>,
+    sign_in: SignIn,
+    /// The request for new tokens; the pictures that need them wait for it.
+    renewing: Option<RequestId>,
+    /// Requests whose answers no longer matter. The host carries them all the same, so each still has its place.
+    strays: Vec<RequestId>,
     key: String,
     key_draft: String,
     key_editing: bool,
@@ -93,6 +103,11 @@ impl Default for ImageGen {
             save_warned: false,
             next_request: 0,
             next_id: 0,
+            lane: Lane::default(),
+            session: None,
+            sign_in: SignIn::Idle,
+            renewing: None,
+            strays: Vec::new(),
             key: String::new(),
             key_draft: String::new(),
             key_editing: true,
@@ -104,6 +119,33 @@ impl Default for ImageGen {
             entries: Vec::new(),
             shown: None,
             clearing: false,
+        }
+    }
+}
+
+/// How far signing in to ChatGPT is.
+enum SignIn {
+    Idle,
+    /// A code is asked for.
+    Asking(RequestId),
+    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far.
+    Waiting {
+        request: RequestId,
+        device: Device,
+        waited: u32,
+    },
+    /// The tokens are asked for.
+    Finishing(RequestId),
+    Failed(&'static str),
+}
+
+impl SignIn {
+    fn request(&self) -> Option<RequestId> {
+        match self {
+            SignIn::Asking(r) | SignIn::Waiting { request: r, .. } | SignIn::Finishing(r) => {
+                Some(*r)
+            }
+            SignIn::Idle | SignIn::Failed(_) => None,
         }
     }
 }
@@ -129,8 +171,11 @@ struct Job {
     id: u32,
     prompt: String,
     params: Params,
-    /// The key it was started with, which its retries keep.
-    key: String,
+    /// What it was started with, which its retries keep; of an account, the newest token.
+    auth: Auth,
+    /// Its token ran out and it waits for the new one; and it was sent again with one.
+    renewal: bool,
+    renewed: bool,
     references: Rc<Vec<(Format, Rc<Vec<u8>>)>>,
     /// Its place in its batch and the batch's size, which spread the retries.
     place: (usize, usize),
@@ -142,6 +187,12 @@ struct Job {
     /// The wait before the retry on its way, in seconds.
     held: Option<u32>,
     failed: Option<(String, bool)>,
+}
+
+impl Job {
+    fn busy(&self) -> bool {
+        self.pending.is_some() || self.renewal
+    }
 }
 
 /// A picture made.
@@ -246,13 +297,15 @@ impl ImageGen {
                 Level::Warning,
             ),
             RecordOutcome::Failed => host.notify(
-                "这次读不到留下的记录，密钥和新的记录这次也不会保存；重新打开面板再试",
+                "这次读不到留下的记录，登录、密钥和新的记录这次也不会保存；重新打开面板再试",
                 Level::Warning,
             ),
         }
     }
 
     fn restore(&mut self, r: Record, host: &mut Host) {
+        self.lane = r.lane;
+        self.session = r.session;
         self.key_editing = !key_ok(&r.key);
         self.key = r.key;
         self.use_params(&r.model, &r.size, &r.quality);
@@ -287,6 +340,8 @@ impl ImageGen {
             })
             .collect();
         Record {
+            lane: self.lane,
+            session: self.session.clone(),
             key: self.key.clone(),
             model: self.params.model.clone(),
             size: self.params.size.clone(),
@@ -326,7 +381,7 @@ impl ImageGen {
         } else if !self.save_warned {
             self.save_warned = true;
             host.notify(
-                "记录没有保存成功：下次打开时可能要重新填密钥，也看不到这次的记录",
+                "记录没有保存成功：下次打开时可能要重新登录或填密钥，也看不到这次的记录",
                 Level::Warning,
             );
         }
@@ -432,6 +487,16 @@ impl ImageGen {
     fn on_button(&mut self, id: &str, host: &mut Host) {
         match id {
             "generate" => self.generate(host),
+            "lane" => {
+                self.stop_sign_in();
+                self.lane = match self.lane {
+                    Lane::Account => Lane::Key,
+                    Lane::Key => Lane::Account,
+                };
+            }
+            "sign_in" => self.start_sign_in(host),
+            "cancel_sign_in" => self.stop_sign_in(),
+            "sign_out" => self.sign_out(host),
             // The key there is stays, on the panel and in the record, until another is in.
             "change_key" => {
                 self.key_draft.clear();
@@ -446,7 +511,9 @@ impl ImageGen {
                 self.key_draft.clear();
                 self.key_editing = true;
             }
-            "model" => self.params.model = following(&MODELS, &self.params.model),
+            "model" if self.lane == Lane::Key => {
+                self.params.model = following(&MODELS, &self.params.model)
+            }
             "size" => self.params.size = following(&SIZES, &self.params.size),
             "quality" => self.params.quality = following(&QUALITIES, &self.params.quality),
             "count" => {
@@ -488,7 +555,7 @@ impl ImageGen {
         let Some(i) = self
             .jobs
             .iter()
-            .position(|j| j.id.to_string() == row && j.pending.is_none())
+            .position(|j| j.id.to_string() == row && !j.busy())
         else {
             return;
         };
@@ -501,9 +568,16 @@ impl ImageGen {
                     host.notify(why, Level::Warning);
                     return;
                 }
+                let Some(auth) = self.auth() else { return };
+                let model = self.model();
                 let job = &mut self.jobs[i];
                 (job.retries, job.waited, job.held, job.failed) = (0, 0, None, None);
-                job.key.clone_from(&self.key);
+                job.renewed = false;
+                // The other way of paying has other models.
+                if job.auth.lane() != auth.lane() {
+                    job.params.model = model;
+                }
+                job.auth = auth;
                 self.start(i, None, host);
             }
             _ => {}
@@ -649,7 +723,33 @@ impl ImageGen {
     // Making pictures.
 
     fn active(&self) -> usize {
-        self.jobs.iter().filter(|j| j.pending.is_some()).count()
+        self.jobs.iter().filter(|j| j.busy()).count()
+    }
+
+    /// The host's places taken: by the pictures, by signing in, and by what no longer matters. The request for new
+    /// tokens has the place of the pictures that wait for it.
+    fn places_taken(&self) -> usize {
+        self.active() + usize::from(self.sign_in.request().is_some()) + self.strays.len()
+    }
+
+    /// What the next picture is sent with, or none when it is not there yet.
+    fn auth(&self) -> Option<Auth> {
+        match self.lane {
+            Lane::Key => {
+                (key_ok(&self.key) && !self.key_editing).then(|| Auth::Key(self.key.clone()))
+            }
+            Lane::Account => self.session.as_ref().map(|s| Auth::Account {
+                access: s.access.clone(),
+                account: s.account.clone(),
+            }),
+        }
+    }
+
+    fn model(&self) -> String {
+        match self.lane {
+            Lane::Key => self.params.model.clone(),
+            Lane::Account => api::ACCOUNT_MODEL.into(),
+        }
     }
 
     /// Why `count` more pictures cannot be started now.
@@ -669,11 +769,13 @@ impl ImageGen {
                 .filter(|e| e.unsaved())
                 .count()
                 .min(MAX_ENTRIES);
-        if !key_ok(&self.key) {
+        if self.lane == Lane::Account && self.session.is_none() {
+            Some("先登录 ChatGPT，或改用 API 密钥")
+        } else if self.lane == Lane::Key && !key_ok(&self.key) {
             Some("先填入你的 OpenAI API 密钥")
-        } else if self.key_editing {
+        } else if self.lane == Lane::Key && self.key_editing {
             Some("先填入新的密钥，或按「不换了」用原来的")
-        } else if self.active() + count > MAX_AT_ONCE {
+        } else if self.places_taken() + count > MAX_AT_ONCE {
             Some("同时最多生成 8 张，等前面的完成再继续")
         } else if unsaved > HELD_BUDGET / 2 || self.active() + count > places {
             Some("有几张图还没存成文件，先保存或移除它们")
@@ -707,8 +809,9 @@ impl ImageGen {
             host.notify(why, Level::Warning);
             return;
         }
+        let Some(auth) = self.auth() else { return };
         // What failed before goes, and the reference pictures it held for a retry with it.
-        self.jobs.retain(|j| j.pending.is_some());
+        self.jobs.retain(Job::busy);
         let references = Rc::new(
             self.references
                 .iter()
@@ -726,8 +829,13 @@ impl ImageGen {
             self.jobs.push(Job {
                 id,
                 prompt: prompt.clone(),
-                params: self.params.clone(),
-                key: self.key.clone(),
+                params: Params {
+                    model: self.model(),
+                    ..self.params.clone()
+                },
+                auth: auth.clone(),
+                renewal: false,
+                renewed: false,
                 references: Rc::clone(&references),
                 place: (place, self.count),
                 pending: None,
@@ -744,18 +852,23 @@ impl ImageGen {
     fn start(&mut self, i: usize, held: Option<u32>, host: &mut Host) {
         let request = self.request();
         let job = &mut self.jobs[i];
+        if let (Auth::Account { access, account }, Some(s)) = (&mut job.auth, &self.session) {
+            if *account == s.account {
+                access.clone_from(&s.access);
+            }
+        }
         let references: Vec<(Format, &[u8])> = job
             .references
             .iter()
             .map(|(f, b)| (*f, b.as_slice()))
             .collect();
-        let (url, body) = api::request(&job.prompt, &job.params, &references);
+        let (url, body) = api::request(job.auth.lane(), &job.prompt, &job.params, &references);
         host.send(
             &FromPlugin::Http {
                 request,
                 method: Method::Post,
                 url: url.into(),
-                headers: api::headers(&job.key),
+                headers: api::headers(&job.auth),
                 wait: Some(MAX_WAIT),
                 after: held,
             },
@@ -772,11 +885,24 @@ impl ImageGen {
         payload: &[u8],
         host: &mut Host,
     ) {
+        if let Some(i) = self.strays.iter().position(|r| *r == request) {
+            self.strays.remove(i);
+            return;
+        }
+        if self.sign_in.request() == Some(request) {
+            self.on_sign_in(outcome, payload, host);
+            return;
+        }
+        if self.renewing == Some(request) {
+            self.on_renewed(outcome, payload, host);
+            return;
+        }
         let Some(i) = self.jobs.iter().position(|j| j.pending == Some(request)) else {
             return;
         };
         let job = &mut self.jobs[i];
         (job.pending, job.held) = (None, None);
+        let lane = job.auth.lane();
         let failed = match outcome {
             HttpOutcome::Response { status: 200, .. } => {
                 match api::made(payload).and_then(|m| Some((Format::of(&m.bytes)?, m))) {
@@ -788,8 +914,13 @@ impl ImageGen {
                     None => ("OpenAI 的回应里没有图片".into(), true),
                 }
             }
+            // The sandbox has no clock, so that a token ran out is learnt this way.
+            HttpOutcome::Response { status: 401, .. } if lane == Lane::Account && !job.renewed => {
+                self.renew(i, host);
+                return;
+            }
             HttpOutcome::Response { status, headers } => match api::refusal(
-                status, &headers, payload,
+                lane, status, &headers, payload,
             ) {
                 Refusal::Failed { why, again } => (why, again),
                 // Only a per-minute limit is tried again without asking: nothing was made, so nothing is paid twice.
@@ -813,14 +944,214 @@ impl ImageGen {
                     ),
                 },
             },
-            HttpOutcome::Refused => ("插件没有访问 api.openai.com 的权限".into(), false),
+            HttpOutcome::Refused => ("插件没有访问 OpenAI 的权限".into(), false),
             HttpOutcome::Unreachable => (
-                "连不上 OpenAI，或等了 5 分钟没有回应；这一张可能已经计费".into(),
+                match lane {
+                    Lane::Key => "连不上 OpenAI，或等了 5 分钟没有回应；这一张可能已经计费",
+                    Lane::Account => {
+                        "连不上 ChatGPT，或等了 5 分钟没有回应；这一张可能已经算进用量"
+                    }
+                }
+                .into(),
                 true,
             ),
             HttpOutcome::TooLarge => ("OpenAI 的回应太大".into(), true),
         };
         self.jobs[i].failed = Some(failed);
+    }
+
+    // The ChatGPT account.
+
+    /// Sends a request to OpenAI's sign-in, after `after` seconds if any.
+    fn ask(
+        &mut self,
+        url: &str,
+        headers: Vec<Header>,
+        body: &[u8],
+        after: Option<u32>,
+        host: &mut Host,
+    ) -> RequestId {
+        let request = self.request();
+        host.send(
+            &FromPlugin::Http {
+                request,
+                method: Method::Post,
+                url: url.into(),
+                headers,
+                wait: Some(30),
+                after,
+            },
+            body,
+        );
+        request
+    }
+
+    fn start_sign_in(&mut self, host: &mut Host) {
+        if self.session.is_some() || self.sign_in.request().is_some() {
+            return;
+        }
+        if self.places_taken() >= MAX_AT_ONCE {
+            host.notify("正在生成 8 张，等有一张完成再登录", Level::Warning);
+            return;
+        }
+        let request = self.ask(
+            chatgpt::USER_CODE,
+            chatgpt::json_headers(),
+            &chatgpt::ask_code(),
+            None,
+            host,
+        );
+        self.sign_in = SignIn::Asking(request);
+    }
+
+    fn stop_sign_in(&mut self) {
+        self.strays.extend(self.sign_in.request());
+        self.sign_in = SignIn::Idle;
+    }
+
+    fn sign_out(&mut self, host: &mut Host) {
+        self.session = None;
+        self.changed = true;
+        self.strays.extend(self.renewing.take());
+        self.settle("已退出 ChatGPT，重新登录后再重试", host);
+    }
+
+    fn on_sign_in(&mut self, outcome: HttpOutcome, payload: &[u8], host: &mut Host) {
+        let status = match outcome {
+            HttpOutcome::Response { status, .. } => Some(status),
+            HttpOutcome::Unreachable => None,
+            HttpOutcome::Refused | HttpOutcome::TooLarge => Some(0),
+        };
+        self.sign_in = match std::mem::replace(&mut self.sign_in, SignIn::Idle) {
+            SignIn::Asking(_) => match (status, chatgpt::device(payload)) {
+                (Some(200), Some(device)) => self.wait_for_code(device, 0, host),
+                (Some(404), _) => SignIn::Failed(
+                    "OpenAI 没有给登录码：在 ChatGPT 的「设置 → 安全」里打开设备码登录，再试一次",
+                ),
+                (None, _) => SignIn::Failed("连不上 OpenAI，检查网络后再试"),
+                _ => SignIn::Failed("OpenAI 没有给登录码，过一会儿再试"),
+            },
+            SignIn::Waiting { device, waited, .. } => {
+                match status.map_or(Poll::Pending, |s| chatgpt::poll(s, payload)) {
+                    Poll::Pending => self.wait_for_code(device, waited, host),
+                    Poll::Granted(form) => SignIn::Finishing(self.ask(
+                        chatgpt::TOKEN,
+                        chatgpt::form_headers(),
+                        &form,
+                        None,
+                        host,
+                    )),
+                    Poll::Refused => SignIn::Failed("OpenAI 没有接受这次登录，再试一次"),
+                }
+            }
+            SignIn::Finishing(_) => {
+                match status
+                    .filter(|s| *s == 200)
+                    .and_then(|_| chatgpt::session(payload, None))
+                {
+                    Some(session) => {
+                        self.session = Some(session);
+                        self.changed = true;
+                        host.notify("已登录 ChatGPT", Level::Info);
+                        SignIn::Idle
+                    }
+                    None => SignIn::Failed("登录没有完成，再试一次"),
+                }
+            }
+            other => other,
+        };
+    }
+
+    /// Asks after the code once more, `waited` seconds after it was given, for as long as it is good.
+    fn wait_for_code(&mut self, device: Device, waited: u32, host: &mut Host) -> SignIn {
+        let waited = waited + device.interval;
+        if waited > chatgpt::CODE_LIFE {
+            return SignIn::Failed("登录码过期了，再试一次");
+        }
+        let request = self.ask(
+            chatgpt::DEVICE_TOKEN,
+            chatgpt::json_headers(),
+            &chatgpt::ask_after(&device),
+            Some(device.interval),
+            host,
+        );
+        SignIn::Waiting {
+            request,
+            device,
+            waited,
+        }
+    }
+
+    /// The token of job `i` was refused: new ones are asked for once for all the pictures, since the old ones are good
+    /// for one renewal only; when another picture's refusal brought new ones already, those are used.
+    fn renew(&mut self, i: usize, host: &mut Host) {
+        self.jobs[i].renewal = true;
+        let Auth::Account { access, account } = &self.jobs[i].auth else {
+            return;
+        };
+        match &self.session {
+            Some(s) if s.account == *account && s.access == *access => {
+                if self.renewing.is_none() {
+                    let body = chatgpt::ask_renewal(s);
+                    let request =
+                        self.ask(chatgpt::TOKEN, chatgpt::json_headers(), &body, None, host);
+                    self.renewing = Some(request);
+                }
+            }
+            _ => self.settle_one(i, "ChatGPT 登录已经换过或退出，再重试一次", host),
+        }
+    }
+
+    fn on_renewed(&mut self, outcome: HttpOutcome, payload: &[u8], host: &mut Host) {
+        self.renewing = None;
+        let status = match outcome {
+            HttpOutcome::Response { status, .. } => status,
+            _ => 0,
+        };
+        let session = (status == 200)
+            .then(|| chatgpt::session(payload, self.session.as_ref()))
+            .flatten();
+        let why = if session.is_some() {
+            // Saved at once: the tokens before are used up.
+            self.session = session;
+            self.changed = true;
+            "ChatGPT 登录已经换过或退出，再重试一次"
+        } else if matches!(status, 400 | 401) {
+            self.session = None;
+            self.changed = true;
+            host.notify("ChatGPT 登录已失效，请重新登录", Level::Warning);
+            "ChatGPT 登录已失效，重新登录后再重试"
+        } else {
+            "ChatGPT 登录过期了，续期没有成功；检查网络后再重试"
+        };
+        self.settle(why, host);
+    }
+
+    /// Every picture that waits for a new token goes on ([`ImageGen::settle_one`]).
+    fn settle(&mut self, why: &str, host: &mut Host) {
+        for i in 0..self.jobs.len() {
+            if self.jobs[i].renewal {
+                self.settle_one(i, why, host);
+            }
+        }
+    }
+
+    /// Job `i` waits no more: sent again when there is a newer token of its account, or failed with `why`.
+    fn settle_one(&mut self, i: usize, why: &str, host: &mut Host) {
+        let job = &mut self.jobs[i];
+        job.renewal = false;
+        let newer = match (&job.auth, &self.session) {
+            (Auth::Account { access, account }, Some(s)) => {
+                *account == s.account && *access != s.access
+            }
+            _ => false,
+        };
+        if newer {
+            job.renewed = true;
+            self.start(i, None, host);
+        } else {
+            job.failed = Some((why.into(), true));
+        }
     }
 
     /// A picture made: into the list, on the panel, and into a file.
@@ -941,47 +1272,38 @@ impl ImageGen {
             return column(children);
         }
         let active = self.active();
-        let status = match active {
-            0 => "提示词和参考图会发给 OpenAI，每张按 OpenAI 的价格算在你的密钥上。".to_string(),
-            n => format!("正在生成 {n} 张，每张可能要一两分钟。先别关面板：关了就收不到图，已经发出的仍可能计费。"),
+        let status = match (active, self.lane) {
+            (0, Lane::Key) => {
+                "提示词和参考图会发给 OpenAI，每张按 OpenAI 的价格算在你的密钥上。".to_string()
+            }
+            (0, Lane::Account) => {
+                "提示词和参考图会发给 ChatGPT，用的是你的订阅用量，不用 API 密钥。".to_string()
+            }
+            (n, _) => format!("正在生成 {n} 张，每张可能要一两分钟。先别关面板：关了就收不到图，已经发出的仍可能计费或算进用量。"),
         };
         children.push(text("status", &status, TextStyle::Hint));
+        let lane = match self.lane {
+            Lane::Account => "用：ChatGPT 订阅",
+            Lane::Key => "用：API 密钥",
+        };
+        children.push(row("lane_row", vec![button("lane", lane, true)]));
         if self.foreign {
             children.push(row(
                 "foreign_row",
                 vec![
                     text(
                         "foreign",
-                        "读不懂已有的记录，可能是更新版的插件留下的。它原样留着，这次的密钥和记录不会保存。",
+                        "读不懂已有的记录，可能是更新版的插件留下的。它原样留着，这次的登录、密钥和记录不会保存。",
                         TextStyle::Body,
                     ),
                     button("replace_record", "丢掉旧记录，重新开始", true),
                 ],
             ));
         }
-        let key_field = |hint: &str| field("key", &self.key_draft, hint, true);
-        children.push(if self.key_editing && key_ok(&self.key) {
-            row(
-                "key_row",
-                vec![
-                    key_field("新的 OpenAI API 密钥，填完按 Enter；填好之前原来的还在"),
-                    button("keep_key", "不换了", true),
-                    button("forget_key", "删掉原来的", true),
-                ],
-            )
-        } else if self.key_editing {
-            key_field(
-                "OpenAI API 密钥（在 platform.openai.com 建立），填完按 Enter；加密存在这台电脑",
-            )
-        } else {
-            row(
-                "key_row",
-                vec![
-                    text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
-                    button("change_key", "更换密钥", true),
-                ],
-            )
-        });
+        match self.lane {
+            Lane::Account => self.account_part(&mut children),
+            Lane::Key => children.push(self.key_part()),
+        }
         children.push(field(
             "prompt",
             &self.prompt,
@@ -994,8 +1316,8 @@ impl ImageGen {
             vec![
                 button(
                     "model",
-                    &format!("模型：{}", label(&MODELS, &p.model)),
-                    true,
+                    &format!("模型：{}", label(&MODELS, &self.model())),
+                    self.lane == Lane::Key,
                 ),
                 button("size", &format!("尺寸：{}", label(&SIZES, &p.size)), true),
                 button(
@@ -1078,6 +1400,74 @@ impl ImageGen {
         children.push(text("hint", &format!("图片自动存进「下载」文件夹，提示词写在图片文件里；最近 {MAX_ENTRIES} 张留有记录。更早的图想继续改，把文件拖进来就行。"), TextStyle::Hint));
         column(children)
     }
+
+    fn key_part(&self) -> Node {
+        let key_field = |hint: &str| field("key", &self.key_draft, hint, true);
+        if self.key_editing && key_ok(&self.key) {
+            row(
+                "key_row",
+                vec![
+                    key_field("新的 OpenAI API 密钥，填完按 Enter；填好之前原来的还在"),
+                    button("keep_key", "不换了", true),
+                    button("forget_key", "删掉原来的", true),
+                ],
+            )
+        } else if self.key_editing {
+            key_field(
+                "OpenAI API 密钥（在 platform.openai.com 建立），填完按 Enter；加密存在这台电脑",
+            )
+        } else {
+            row(
+                "key_row",
+                vec![
+                    text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
+                    button("change_key", "更换密钥", true),
+                ],
+            )
+        }
+    }
+
+    fn account_part(&self, children: &mut Vec<Node>) {
+        let line = |words: &str, id: &str, label: &str| {
+            row(
+                "account_row",
+                vec![
+                    text("account", words, TextStyle::Body),
+                    button(id, label, true),
+                ],
+            )
+        };
+        if let Some(s) = &self.session {
+            let plan = s.plan.as_deref().map(|p| format!("（{}）", short(p, 24)));
+            children.push(line(
+                &format!("ChatGPT：已登录{}", plan.unwrap_or_default()),
+                "sign_out",
+                "退出登录",
+            ));
+            return;
+        }
+        children.push(match &self.sign_in {
+            SignIn::Idle => line("还没登录 ChatGPT", "sign_in", "登录 ChatGPT"),
+            SignIn::Failed(why) => line(why, "sign_in", "登录 ChatGPT"),
+            SignIn::Asking(_) => line("正在向 OpenAI 要登录码…", "cancel_sign_in", "取消"),
+            SignIn::Finishing(_) => line("正在完成登录…", "cancel_sign_in", "取消"),
+            SignIn::Waiting { .. } => line(
+                "在浏览器打开下面的网址，登录后输入登录码，这里会自动继续。登录码只给你自己用，15 分钟内有效。",
+                "cancel_sign_in",
+                "取消",
+            ),
+        });
+        // Text fields, since what is in one can be copied.
+        if let SignIn::Waiting { device, .. } = &self.sign_in {
+            children.push(row(
+                "code_row",
+                vec![
+                    field("sign_in_page", chatgpt::PAGE, "", false),
+                    field("sign_in_code", &device.code, "", false),
+                ],
+            ));
+        }
+    }
 }
 
 const TOO_LARGE: &str = "太大了，一张参考图最多 15 MB";
@@ -1129,6 +1519,7 @@ impl Job {
                 self.retries,
                 api::MAX_RETRIES
             ),
+            (None, None) if self.renewal => "ChatGPT 登录过期了，正在续期…".into(),
             (None, None) => "正在生成…".into(),
         };
         let mut buttons = Vec::new();
