@@ -128,11 +128,13 @@ enum SignIn {
     Idle,
     /// A code is asked for.
     Asking(RequestId),
-    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far.
+    /// The person is to type the code; OpenAI is asked again and again whether they did, for `waited` seconds so far,
+    /// of which `paused` were the pauses between.
     Waiting {
         request: RequestId,
         device: Device,
         waited: u32,
+        paused: u32,
     },
     /// The tokens are asked for.
     Finishing(RequestId),
@@ -1035,26 +1037,32 @@ impl ImageGen {
         };
         self.sign_in = match std::mem::replace(&mut self.sign_in, SignIn::Idle) {
             SignIn::Asking(_) => match (status, chatgpt::device(payload, now)) {
-                (Some(200), Some(device)) => self.wait_for_code(device, 0, host),
+                (Some(200), Some(device)) => self.wait_for_code(device, 0, 0, host),
                 (Some(404), _) => SignIn::Failed(
                     "OpenAI 没有给登录码：在 ChatGPT 的「设置 → 安全」里打开设备码登录，再试一次",
                 ),
                 (None, _) => SignIn::Failed("连不上 OpenAI，检查网络后再试"),
                 _ => SignIn::Failed("OpenAI 没有给登录码，过一会儿再试"),
             },
-            SignIn::Waiting { device, waited, .. } => {
+            SignIn::Waiting {
+                device,
+                waited,
+                paused,
+                ..
+            } => {
                 match status.map_or(Poll::Pending, |s| chatgpt::poll(s, payload)) {
                     Poll::Pending => {
-                        // By OpenAI's clock when it answered; else the pauses, and the longest silence for each
-                        // answer that did not come.
+                        // By OpenAI's clock when it answered, though no less than the pauses, should that clock
+                        // stand still; else the longest silence for each answer that did not come.
                         let waited = match (device.given, now) {
                             (Some(given), Some(now)) => {
-                                now.saturating_sub(given).min(u64::from(chatgpt::CODE_LIFE)) as u32
+                                let by_clock = now.saturating_sub(given);
+                                (by_clock.min(u64::from(chatgpt::CODE_LIFE)) as u32).max(paused)
                             }
                             _ if status.is_none() => waited + chatgpt::POLL_WAIT,
                             _ => waited,
                         };
-                        self.wait_for_code(device, waited, host)
+                        self.wait_for_code(device, waited, paused, host)
                     }
                     Poll::Granted(form) => SignIn::Finishing(self.ask(
                         chatgpt::TOKEN,
@@ -1084,9 +1092,16 @@ impl ImageGen {
         };
     }
 
-    /// Asks after the code once more, `waited` seconds after it was given, for as long as it is good.
-    fn wait_for_code(&mut self, device: Device, waited: u32, host: &mut Host) -> SignIn {
-        let waited = waited + device.interval;
+    /// Asks after the code once more, `waited` seconds after it was given (`paused` of them pauses), for as long as it
+    /// is good.
+    fn wait_for_code(
+        &mut self,
+        device: Device,
+        waited: u32,
+        paused: u32,
+        host: &mut Host,
+    ) -> SignIn {
+        let (waited, paused) = (waited + device.interval, paused + device.interval);
         if waited > chatgpt::CODE_LIFE {
             return SignIn::Failed("登录码过期了，再试一次");
         }
@@ -1101,6 +1116,7 @@ impl ImageGen {
             request,
             device,
             waited,
+            paused,
         }
     }
 

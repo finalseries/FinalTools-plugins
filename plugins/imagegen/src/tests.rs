@@ -1087,8 +1087,9 @@ fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
     }
     assert!((880..=900).contains(&seconds), "{seconds}");
     // Where OpenAI says what time it is, that counts, however long or short the answers took.
-    for (took, times) in [(0, 180), (1, 150), (10, 60), (25, 30)] {
-        let date = |s: u32| {
+    // One that stands still (-5: as much as the pause) does not make the code last.
+    for (took, times) in [(-5, 180), (0, 180), (1, 150), (10, 60), (25, 30)] {
+        let date = |s: i32| {
             vec![Header {
                 name: "date".into(),
                 value: format!("Tue, 22 Dec 2026 23:{:02}:{:02} GMT", 40 + s / 60, s % 60),
