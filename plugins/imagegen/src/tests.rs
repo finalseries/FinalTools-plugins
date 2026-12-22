@@ -369,10 +369,8 @@ fn what_is_missing_is_said_and_nothing_is_sent() {
     );
     assert_eq!(p.prompt, "画 猫");
     tell(&mut p, ToPlugin::Input { text: " ".into() }, &[]);
-    assert_eq!(
-        p.prompt, "画 猫",
-        "opening the panel again does not empty it"
-    );
+    assert_eq!(p.prompt, "", "deleted in the box, deleted here");
+    assert!(asked(&click(&mut p, "generate")).is_empty());
 }
 
 #[test]
@@ -752,15 +750,23 @@ fn a_record_that_cannot_be_read_is_left_alone_or_replaced() {
     assert!(notices(&out)[0].contains("不会保存"));
     change(&mut p, "key", KEY);
     assert!(record_in(&click(&mut p, "size")).is_none());
-    for (outcome, payload) in [
-        (RecordOutcome::Unreadable, &b""[..]),
-        (RecordOutcome::Data { size: 4 }, b"what"),
-    ] {
-        let (mut p, out) = open(outcome, payload);
-        assert!(notices(&out)[0].contains("重新开始") && record_in(&out).is_none());
-        change(&mut p, "key", KEY);
-        assert!(record_in(&click(&mut p, "size")).is_some());
-    }
+    let (mut p, out) = open(RecordOutcome::Unreadable, &[]);
+    assert!(notices(&out)[0].contains("重新开始") && record_in(&out).is_none());
+    assert!(record_in(&change(&mut p, "key", KEY)).is_none());
+    assert!(record_in(&click(&mut p, "size")).is_some());
+    // One this version does not know, a newer one's maybe, is not the plug-in's to replace.
+    let (mut p, out) = open(RecordOutcome::Data { size: 4 }, b"what");
+    assert!(record_in(&out).is_none() && p.tree().find("foreign").is_some());
+    change(&mut p, "key", KEY);
+    assert!(record_in(&click(&mut p, "size")).is_none());
+    let (_, record) = record_in(&click(&mut p, "replace_record")).expect("the person said so");
+    assert_eq!(Record::decode(&record).unwrap().key, KEY);
+    assert!(p.tree().find("foreign").is_none());
+    let (mut p, _) = open(RecordOutcome::Data { size: 4 }, b"what");
+    assert!(
+        record_in(&click(&mut p, "replace_record")).is_some(),
+        "also with nothing entered yet"
+    );
     let (mut p, out) = open(RecordOutcome::Empty, &[]);
     assert!(
         record_in(&out).is_none(),
@@ -792,6 +798,18 @@ fn a_record_that_cannot_be_read_is_left_alone_or_replaced() {
         .is_empty(),
         "said once"
     );
+    // The same record again: the host does not have it.
+    let (save, record) = record_in(&click(&mut p, "clear")).expect("not taken for saved");
+    tell(
+        &mut p,
+        ToPlugin::Saved {
+            request: save,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
+    assert_eq!(p.saved, record);
+    assert!(record_in(&click(&mut p, "clear")).is_none(), "nothing new");
 }
 
 /// Fifty kept, their pictures' numbers used again, the bytes held within their limit.
@@ -803,8 +821,10 @@ fn a_long_list_stays_within_its_limits() {
     large.resize(4 << 20, 0);
     let mut shown: HashMap<PictureId, usize> = HashMap::new();
     let mut file = 0;
-    while file < 64 {
-        for a in asked(&click(&mut p, "generate")) {
+    for _ in 0..8 {
+        let batch = asked(&click(&mut p, "generate"));
+        assert_eq!(batch.len(), 8);
+        for a in batch {
             file += 1;
             let out = answer(&mut p, a.request, 200, vec![], &picture_answer(&large));
             for (m, bytes) in &out {

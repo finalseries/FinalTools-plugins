@@ -215,14 +215,20 @@ pub fn refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     let e = upstream(body);
     let failed = |why: String, again: bool| Refusal::Failed { why, again };
     if status == 429 {
-        let hint = retry_hint(&e.message).or_else(|| retry_after(headers));
+        let (named, header) = (retry_hint(&e.message), retry_after(headers));
+        // Both are waited out. With no wait but one that is not understood, a guess of ours could be far too short.
+        let (hint, unclear) = match named {
+            Named::Wait(ms) => (header.max(Some(ms)), false),
+            Named::Nothing => (header, false),
+            Named::Unclear => (header, header.is_none()),
+        };
         return match limit(&e, headers, hint) {
-            Limit::Passing => Refusal::Busy { hint },
+            Limit::Passing if !unclear => Refusal::Busy { hint },
             Limit::Spent => failed(
                 "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看".into(),
                 true,
             ),
-            Limit::Unknown => failed("OpenAI 说请求太多，过一会儿再重试".into(), true),
+            _ => failed("OpenAI 说请求太多，过一会儿再重试".into(), true),
         };
     }
     if matches!(
@@ -362,25 +368,56 @@ fn milliseconds(number: &str, unit: f64) -> Option<u64> {
     (n.is_finite() && n >= 0.0).then(|| (n * unit).ceil().min(86_400_000.0) as u64)
 }
 
-/// "Please try again in 7.5s", "in 820ms", "in 2 seconds", in milliseconds.
-fn retry_hint(message: &str) -> Option<u64> {
+/// The wait a message names.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    Nothing,
+    /// In milliseconds.
+    Wait(u64),
+    /// One is named, in words not understood.
+    Unclear,
+}
+
+/// "Please try again in 7.5s", "in 820ms", "in 2 seconds", "in 1m30s", "in 1 minute and 30 seconds".
+fn retry_hint(message: &str) -> Named {
     let text = message.to_ascii_lowercase();
-    let rest = text.split_once("try again in")?.1.trim_start();
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(rest.len());
-    let (number, unit) = rest.split_at(end);
-    let unit: String = unit
-        .trim_start()
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect();
-    let unit = match unit.as_str() {
-        "ms" | "millisecond" | "milliseconds" => 1.0,
-        "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
-        _ => return None,
-    };
-    milliseconds(number, unit)
+    match text.split_once("try again in") {
+        None => Named::Nothing,
+        Some((_, rest)) => span(rest).map_or(Named::Unclear, Named::Wait),
+    }
+}
+
+/// The numbers with units `text` starts with, together in milliseconds; none when there is none or one is not known.
+fn span(text: &str) -> Option<u64> {
+    let mut rest = text.trim_start();
+    let mut total = None;
+    loop {
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let (number, after) = rest.split_at(end);
+        let after = after.trim_start();
+        let end = after
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(after.len());
+        let (unit, after) = after.split_at(end);
+        let unit = match unit {
+            "ms" | "millisecond" | "milliseconds" => 1.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+            "d" | "day" | "days" => 86_400_000.0,
+            _ => return None,
+        };
+        let sum = total.unwrap_or(0) + milliseconds(number, unit)?;
+        total = Some(sum);
+        let next = after.trim_start_matches([' ', ',']);
+        let next = next.strip_prefix("and ").unwrap_or(next).trim_start();
+        if !next.starts_with(|c: char| c.is_ascii_digit()) {
+            return total;
+        }
+        rest = next;
+    }
 }
 
 /// Retries of one picture after a per-minute limit.
@@ -512,6 +549,29 @@ mod tests {
             Refusal::Busy { hint: Some(820) },
             "no words, a short wait"
         );
+        // Two waits named: the longer one.
+        let nine = error("Rate limit reached. Please try again in 9s", "", "", "");
+        for (after, hint) in [("60", 60_000), ("2", 9_000)] {
+            assert_eq!(
+                refusal(429, &h("Retry-After", after), &nine),
+                Refusal::Busy { hint: Some(hint) }
+            );
+        }
+        // One not understood: the header's, or the person's to say.
+        let vague = error(
+            "Rate limit reached. Please try again in a while",
+            "",
+            "",
+            "",
+        );
+        assert_eq!(
+            refusal(429, &h("Retry-After", "7"), &vague),
+            Refusal::Busy { hint: Some(7_000) }
+        );
+        assert!(matches!(
+            refusal(429, &[], &vague),
+            Refusal::Failed { again: true, .. }
+        ));
         assert_eq!(
             refusal(
                 429,
@@ -652,11 +712,30 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_is_read_in_seconds_and_milliseconds() {
-        assert_eq!(retry_hint("Please try again in 820ms."), Some(820));
-        assert_eq!(retry_hint("try again in 2 seconds"), Some(2_000));
-        assert_eq!(retry_hint("try again in 1h2m"), None);
-        assert_eq!(retry_hint("try again in ..s"), None);
-        assert_eq!(retry_hint("later"), None);
+    fn a_hint_is_read_with_all_its_parts() {
+        for (hint, ms) in [
+            ("820ms.", 820),
+            ("2 seconds", 2_000),
+            ("7.5s. Visit the site", 7_500),
+            ("1m30s", 90_000),
+            ("6m0s.", 360_000),
+            ("1 minute and 30 seconds", 90_000),
+            ("1 minute, 5 seconds.", 65_000),
+            ("1h2m3.5s", 3_723_500),
+        ] {
+            assert_eq!(
+                retry_hint(&format!("Please try again in {hint}")),
+                Named::Wait(ms),
+                "{hint}"
+            );
+        }
+        for hint in ["..s", "", "a moment", "1m30", "2 fortnights", "1m 3 weeks"] {
+            assert_eq!(
+                retry_hint(&format!("try again in {hint}")),
+                Named::Unclear,
+                "{hint}"
+            );
+        }
+        assert_eq!(retry_hint("later"), Named::Nothing);
     }
 }

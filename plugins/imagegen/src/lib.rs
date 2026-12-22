@@ -52,9 +52,13 @@ pub struct ImageGen {
     host_ok: bool,
     /// What is saved now will be there next time.
     keeps: bool,
-    /// The record as last sent; another goes out when it changed and none is on its way.
+    /// There is a record this version cannot read, a newer one's maybe: it stays until the person has it replaced.
+    foreign: bool,
+    /// The record the host has; another goes out when it changed and none is on its way.
     saved: Vec<u8>,
     saving: Option<RequestId>,
+    /// The record on its way, which the host has only once it says so.
+    sent: Vec<u8>,
     /// Something the record holds may have changed since it was last put together.
     changed: bool,
     /// A failed save was said already.
@@ -81,8 +85,10 @@ impl Default for ImageGen {
         ImageGen {
             host_ok: false,
             keeps: false,
+            foreign: false,
             saved: Vec::new(),
             saving: None,
+            sent: Vec::new(),
             changed: false,
             save_warned: false,
             next_request: 0,
@@ -169,12 +175,8 @@ impl Plugin for ImageGen {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         match message {
             ToPlugin::Open { record, .. } => self.on_open(record, payload, host),
-            ToPlugin::Input { text } => {
-                let text = typed(text.trim());
-                if !text.is_empty() {
-                    self.prompt = text;
-                }
-            }
+            // Comes when a panel opens anew and when the box changes, so an empty one is the person's doing too.
+            ToPlugin::Input { text } => self.prompt = typed(text.trim()),
             ToPlugin::Event { event } => self.on_event(event, host),
             ToPlugin::File { request, outcome } => self.on_file(request, outcome, payload),
             ToPlugin::Http { request, outcome } => self.on_http(request, outcome, payload, host),
@@ -228,17 +230,16 @@ impl ImageGen {
         self.host_ok = true;
         self.keeps = record != RecordOutcome::Failed;
         match record {
-            RecordOutcome::Data { .. } => match Record::decode(payload) {
-                Some(r) => {
-                    self.saved = payload.to_vec();
-                    self.restore(r, host);
-                    self.changed = false;
+            RecordOutcome::Data { .. } => {
+                self.saved = payload.to_vec();
+                match Record::decode(payload) {
+                    Some(r) => {
+                        self.restore(r, host);
+                        self.changed = false;
+                    }
+                    None => (self.keeps, self.foreign) = (false, true),
                 }
-                None => host.notify(
-                    "上次留下的记录看不懂，重新开始；存好的图片不受影响",
-                    Level::Warning,
-                ),
-            },
+            }
             RecordOutcome::Empty => {}
             RecordOutcome::Unreadable => host.notify(
                 "上次留下的记录已损坏，重新开始；存好的图片不受影响",
@@ -310,7 +311,7 @@ impl ImageGen {
         let request = self.request();
         host.save(request, &record);
         self.saving = Some(request);
-        self.saved = record;
+        self.sent = record;
     }
 
     fn on_saved(&mut self, request: RequestId, outcome: SaveOutcome, host: &mut Host) {
@@ -318,7 +319,9 @@ impl ImageGen {
             return;
         }
         self.saving = None;
+        let sent = std::mem::take(&mut self.sent);
         if outcome == SaveOutcome::Saved {
+            self.saved = sent;
             self.save_warned = false;
         } else if !self.save_warned {
             self.save_warned = true;
@@ -458,6 +461,7 @@ impl ImageGen {
                 self.entries.retain(|e| e.unsaved() || e.writing.is_some());
             }
             "clear" => self.clearing = true,
+            "replace_record" if self.foreign => (self.keeps, self.foreign) = (true, false),
             _ => {}
         }
         self.changed = true;
@@ -942,6 +946,19 @@ impl ImageGen {
             n => format!("正在生成 {n} 张，每张可能要一两分钟。先别关面板：关了就收不到图，已经发出的仍可能计费。"),
         };
         children.push(text("status", &status, TextStyle::Hint));
+        if self.foreign {
+            children.push(row(
+                "foreign_row",
+                vec![
+                    text(
+                        "foreign",
+                        "读不懂已有的记录，可能是更新版的插件留下的。它原样留着，这次的密钥和记录不会保存。",
+                        TextStyle::Body,
+                    ),
+                    button("replace_record", "丢掉旧记录，重新开始", true),
+                ],
+            ));
+        }
         let key_field = |hint: &str| field("key", &self.key_draft, hint, true);
         children.push(if self.key_editing && key_ok(&self.key) {
             row(
