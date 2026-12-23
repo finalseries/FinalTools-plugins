@@ -1,11 +1,11 @@
 [package]
 name = "roon"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Roon 控制, the FinalTools plug-in: what a Roon Server on the local network is playing, its transport controls, zones and volumes."
+description = "Roon 控制, the FinalTools plug-in: what a Roon Server on the local network is playing, its transport controls, zones and volumes, and a search for more."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `roon.exe`.
 [[bin]]

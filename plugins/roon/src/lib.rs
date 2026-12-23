@@ -14,6 +14,7 @@ extern crate self as roon;
 #[path = "../tests/core/mod.rs"]
 mod core;
 
+pub mod browse;
 pub mod kept;
 pub mod link;
 pub mod moo;
@@ -164,6 +165,7 @@ impl Plugin for Roon {
                 }
             }
             (ToPlugin::Event { event }, Some(open)) => open.panel().event(event),
+            (ToPlugin::Input { text }, Some(open)) => open.panel().input(&text),
             _ => {}
         }
     }

@@ -43,14 +43,18 @@ impl Panel {
         }
     }
 
-    /// Waits until the panel is as `done` says. A key typed in the input window, which this plug-in passes over, has the
+    /// Waits until the panel is as `done` says. What is typed in the input window, the same again and again, has the
     /// host look at what the plug-in's own thread sent.
     fn until(&mut self, done: impl Fn(&Panel) -> bool) {
+        self.until_typed(done, "");
+    }
+
+    fn until_typed(&mut self, done: impl Fn(&Panel) -> bool, typed: &str) {
         let by = Instant::now() + Duration::from_secs(10);
         while !done(self) {
             assert!(Instant::now() < by, "{:?}", self.tree);
             std::thread::sleep(Duration::from_millis(10));
-            let actions = self.run.tell(|h| h.input(""));
+            let actions = self.run.tell(|h| h.input(typed));
             self.take(actions);
         }
     }
@@ -87,6 +91,15 @@ fn it_plays_and_ends() {
         guest.complete(&louder, "Success", None);
         let louder = json!({"zones_changed": [zone(1, "paused", "歌", 31)]});
         guest.go_on(&zones, "Changed", louder);
+        let search = guest.asked("com.roonlabs.browse:1/browse");
+        assert_eq!(search.json()["input"], "专辑");
+        let list = json!({"title": "Search", "level": 0, "count": 1});
+        let found = json!({"action": "list", "list": list});
+        guest.complete(&search, "Success", Some(found));
+        let load = guest.asked("com.roonlabs.browse:1/load");
+        let items = json!([{"title": "一张专辑", "item_key": "1:0", "hint": "list"}]);
+        let found = json!({"list": list, "items": items});
+        guest.complete(&load, "Success", Some(found));
         assert_eq!(guest.next(), None);
     });
     let began = Instant::now();
@@ -109,6 +122,20 @@ fn it_plays_and_ends() {
     panel.until(|p| p.tree.find("play.0").is_some());
     panel.click("up.1");
     panel.until(|p| text(&p.tree, "volume.1").unwrap() == "音箱1  31");
+    // As typed after the keyword, and then pressed.
+    let actions = panel.run.tell(|h| h.input("专辑"));
+    panel.take(actions);
+    panel.until_typed(
+        |p| {
+            matches!(
+                p.tree.find("search").map(|n| &n.kind),
+                Some(Kind::Button { enabled: true, .. })
+            )
+        },
+        "专辑",
+    );
+    panel.click("search");
+    panel.until_typed(|p| p.tree.find("found").is_some(), "专辑");
     println!("private memory: {} KB", panel.run.memory() >> 10);
     panel.run.tell(|h| h.close());
     panel.run.quit();
