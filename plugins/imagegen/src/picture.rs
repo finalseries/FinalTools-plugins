@@ -9,6 +9,7 @@
 //! stays as the service sent it.
 
 use std::io::Cursor;
+use std::ops::Range;
 
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::metadata::Orientation;
@@ -170,21 +171,41 @@ fn xmp(description: &str) -> String {
     )
 }
 
+/// Where in an XMP packet the values of this plug-in's attribute are: those whose own tag says what `ftig` is.
+fn values(packet: &str) -> Vec<Range<usize>> {
+    let own = format!("xmlns:ftig=\"{NAMESPACE}\"");
+    let value = |(at, _): (usize, &str)| {
+        let from = at + GENERATION.len();
+        let to = from + packet[from..].find('"')?;
+        // No `<` stands in a tag but the one it starts with, and it ends at the first `>` outside quotes.
+        let tag = &packet[packet[..at].rfind('<')?..];
+        let mut quote = None;
+        let end = tag.find(|c| match quote {
+            Some(q) => {
+                quote = (c != q).then_some(q);
+                false
+            }
+            None => {
+                quote = matches!(c, '"' | '\'').then_some(c);
+                c == '>'
+            }
+        })?;
+        tag[..end].contains(&own).then_some(from..to)
+    };
+    packet.match_indices(GENERATION).filter_map(value).collect()
+}
+
 /// The packet `there` with `attribute` in it: the one written before has it instead of its own, wherever another program put
-/// that, and all else stays as it is. None when there is no place for it, or the one before is not written as here.
+/// that, and all else stays as it is. None when there is no place for it, or one is there that is not surely ours.
 fn merged(there: &[u8], attribute: &str) -> Option<String> {
     let mut packet = std::str::from_utf8(there).ok()?.to_string();
-    if !packet.contains(NAMESPACE) {
-        packet.insert_str(packet.rfind("</rdf:RDF>")?, &description(attribute));
-        return Some(packet);
+    match &values(&packet)[..] {
+        [one] => packet.replace_range(one.clone(), attribute),
+        [] if !(packet.contains(NAMESPACE) && packet.contains("Generation")) => {
+            packet.insert_str(packet.rfind("</rdf:RDF>")?, &description(attribute))
+        }
+        _ => return None,
     }
-    let own = [&format!("xmlns:ftig=\"{NAMESPACE}\""), GENERATION];
-    if own.iter().any(|part| packet.matches(*part).count() != 1) {
-        return None;
-    }
-    let from = packet.find(GENERATION)? + GENERATION.len();
-    let to = from + packet[from..].find('"')?;
-    packet.replace_range(from..to, attribute);
     Some(packet)
 }
 
@@ -262,7 +283,7 @@ pub fn origin(picture: &[u8]) -> Option<Origin> {
         .filter_map(|(_, data, _)| data.strip_prefix(XMP_KEYWORD)?.strip_prefix(&[0; 5]));
     in_jpeg.chain(in_png).find_map(|xmp| {
         let text = std::str::from_utf8(xmp).ok()?;
-        let value = text.split_once(GENERATION)?.1.split_once('"')?.0;
+        let value = &text[values(text).first()?.clone()];
         if value.len() > 6 * MAX_JSON {
             return None;
         }
@@ -567,10 +588,16 @@ pub(crate) mod tests {
         let renamed = around("a")
             .replace("ftig:", "own:")
             .replace(":ftig", ":own");
-        for unclear in [twice, renamed] {
+        // Ours is declared around it, and the tag itself gives the name to another.
+        let rebound = format!("<rdf:RDF xmlns:rdf=\"r\" xmlns:ftig=\"{NAMESPACE}\"><rdf:Description xmlns:ftig=\"other\" {GENERATION}a\"/></rdf:RDF>");
+        for unclear in [twice, renamed, rebound] {
             let picture = jpg_with(&[&app1(&[XMP_SEGMENT, unclear.as_bytes()].concat())]);
             assert_eq!(with_origin(picture.clone(), &other), picture);
         }
+        // Declared and not used: there is room for it.
+        let declared = format!("<rdf:RDF xmlns:rdf=\"r\" xmlns:ftig=\"{NAMESPACE}\"><rdf:Description rdf:about=\"\"/></rdf:RDF>");
+        let picture = jpg_with(&[&app1(&[XMP_SEGMENT, declared.as_bytes()].concat())]);
+        assert_eq!(origin(&with_origin(picture, &other)), Some(other.clone()));
         // XMP of a form it cannot be put into: nothing is hidden behind a second packet.
         let odd = jpg_with(&[&app1(&[XMP_SEGMENT, b"<x/>"].concat())]);
         assert_eq!(with_origin(odd.clone(), &made()), odd);
