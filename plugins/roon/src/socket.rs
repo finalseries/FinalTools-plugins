@@ -73,15 +73,28 @@ fn upgraded(answers: &mut impl BufRead, key: &str) -> Result<()> {
     if line()?.split(' ').nth(1) != Some("101") {
         return Err(broken("not a WebSocket"));
     }
-    let mut agreed = false;
+    let (mut upgrade, mut connection, mut agreed) = (false, false, false);
     loop {
         let line = line()?;
         if line.is_empty() {
-            return agreed.then_some(()).ok_or(broken("not for this key"));
+            let all = upgrade && connection && agreed;
+            return all
+                .then_some(())
+                .ok_or(broken("not a WebSocket for this key"));
         }
-        if let Some((name, value)) = line.split_once(':') {
-            agreed |=
-                name.eq_ignore_ascii_case("sec-websocket-accept") && value.trim() == accept(key);
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let has = |word: &str| {
+            value
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case(word))
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "upgrade" => upgrade |= has("websocket"),
+            "connection" => connection |= has("upgrade"),
+            "sec-websocket-accept" => agreed |= value.trim() == accept(key),
+            _ => {}
         }
     }
 }
@@ -369,14 +382,22 @@ mod tests {
 
     #[test]
     fn another_kind_of_server_is_refused() {
-        for answer in [
-            "HTTP/1.1 404 Not Found\r\n\r\n",
-            "HTTP/1.1 101 Switching Protocols\r\n\r\n",
-            "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: x\r\n\r\n",
-            "HTTP/1.1 101 Switching Protocols\r\nSec-WebSocket-Accept: x",
-            "",
-        ] {
-            assert!(upgraded(&mut answer.as_bytes(), "key").is_err());
-        }
+        let accept = accept("key");
+        let accept = format!("Sec-WebSocket-Accept: {accept}\r\n");
+        let (upgrade, connection) = ("UPGRADE: WebSocket\r\n", "connection: x, upgrade\r\n");
+        let answer = |status: &str, headers: &[&str]| {
+            let answer = format!("HTTP/1.1 {status} X\r\n{}\r\n", headers.concat());
+            upgraded(&mut answer.as_bytes(), "key").is_ok()
+        };
+        assert!(answer("101", &[upgrade, connection, &accept]));
+        assert!(!answer("404", &[upgrade, connection, &accept]));
+        assert!(!answer("101", &[connection, &accept]));
+        assert!(!answer("101", &[upgrade, &accept]));
+        assert!(!answer("101", &[upgrade, connection]));
+        assert!(!answer("101", &["Upgrade: other\r\n", connection, &accept]));
+        let other = "Sec-WebSocket-Accept: x\r\n";
+        assert!(!answer("101", &[upgrade, connection, other]));
+        assert!(upgraded(&mut "HTTP/1.1 101 X\r\nUpgrade".as_bytes(), "key").is_err());
+        assert!(upgraded(&mut "".as_bytes(), "key").is_err());
     }
 }

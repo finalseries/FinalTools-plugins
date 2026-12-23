@@ -41,7 +41,7 @@ pub fn agree(listener: &TcpListener) -> Client {
     }
     let accept = roon::socket::accept(&key);
     let head =
-        format!("HTTP/1.1 101 Switching Protocols\r\nsec-websocket-accept: {accept}\r\n\r\n");
+        format!("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n");
     stream.get_mut().write_all(head.as_bytes()).unwrap();
     Client { stream }
 }

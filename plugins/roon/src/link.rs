@@ -35,11 +35,15 @@ pub enum Order {
         zone: String,
         what: &'static str,
     },
-    /// One step louder or quieter. `blind` for a volume that does not say where it is.
-    Step {
+    /// The volume to go to. Not a step from wherever it is: this one is inside the limits whatever happened meanwhile.
+    Volume {
+        output: String,
+        to: f64,
+    },
+    /// One step louder or quieter, for a volume that does not say where it is.
+    Nudge {
         output: String,
         up: bool,
-        blind: bool,
     },
     Mute {
         output: String,
@@ -76,8 +80,13 @@ pub enum News {
         key: String,
         picture: Option<Vec<u8>>,
     },
-    /// The server did not do what was asked last.
+    /// The server did not do something that was asked.
     Failed,
+    /// The answer to an [`Order::Volume`] for this output.
+    Volume {
+        output: String,
+        done: bool,
+    },
     Lost,
 }
 
@@ -130,6 +139,8 @@ pub struct Link<W> {
     kept: Kept,
     /// The address the person typed, while it is not known to be right.
     typed: Option<String>,
+    /// The person left a server: the next one is theirs to name, also when only one answers.
+    choosing: bool,
     /// Leave the token out of the next registration.
     without_token: bool,
     connections: u64,
@@ -149,6 +160,7 @@ enum Asked {
     Register,
     Zones,
     Action,
+    Volume(String),
     Cover(String),
     Life,
 }
@@ -164,7 +176,9 @@ struct Talk {
     /// The server's id and name, once it said them.
     server: Option<(String, String)>,
     token_sent: bool,
-    registered: bool,
+    /// Since when; and whether the zones came, which they do at once.
+    registered: Option<Instant>,
+    subscribed: bool,
     waiting_told: bool,
     zones: Zones,
 }
@@ -191,6 +205,7 @@ impl<W: Way> Link<W> {
             patience,
             kept,
             typed: None,
+            choosing: false,
             without_token: false,
             connections: 0,
         }
@@ -227,8 +242,9 @@ impl<W: Way> Link<W> {
         let mut servers = self.way.find(self.kept.server.as_deref());
         let wanted = |s: &Server| self.kept.server.as_ref().is_none_or(|id| *id == s.id);
         let mut fitting = servers.iter().filter(|s| wanted(s));
-        // An address that was typed is not exchanged for another in silence.
-        if let (Some(server), None, None) = (fitting.next(), fitting.next(), &self.typed) {
+        // Nor is an address that was typed exchanged for another in silence.
+        let free = !self.choosing && self.typed.is_none();
+        if let (Some(server), None, true) = (fitting.next(), fitting.next(), free) {
             if let Ok(connection) = socket::connect(server.at) {
                 return Ok((server.at, connection));
             }
@@ -271,15 +287,18 @@ impl<W: Way> Link<W> {
                 return None;
             }
             Order::Choose(server) => {
+                self.choosing = false;
                 self.typed = None;
                 self.kept.server = Some(server.id);
                 self.kept.at = Some(server.at);
             }
             Order::Address(address) => {
+                self.choosing = false;
                 self.typed = Some(address);
                 self.kept.server = None;
             }
             Order::Leave => {
+                self.choosing = true;
                 self.typed = None;
                 self.kept.server = None;
                 self.kept.at = None;
@@ -319,7 +338,8 @@ impl<W: Way> Link<W> {
             asked: BTreeMap::new(),
             server: None,
             token_sent: false,
-            registered: false,
+            registered: None,
+            subscribed: false,
             waiting_told: false,
             zones: Zones::default(),
         };
@@ -361,7 +381,12 @@ impl<W: Way> Link<W> {
             ..
         } = self.patience;
         let quiet = talk.heard.elapsed();
-        if quiet > silence * 2 || (talk.server.is_none() && talk.began.elapsed() > token) {
+        let late = match (&talk.server, talk.registered) {
+            (None, _) => talk.began.elapsed() > token,
+            (_, Some(since)) => !talk.subscribed && since.elapsed() > token,
+            _ => false,
+        };
+        if quiet > silence * 2 || late {
             self.way.tell(News::Lost);
             return Some(End::Later);
         }
@@ -369,7 +394,7 @@ impl<W: Way> Link<W> {
             talk.alive_asked = true;
             talk.ask(REGISTRY, "info", None, Asked::Life);
         }
-        let (Some((_, name)), false) = (&talk.server, talk.registered) else {
+        let (Some((_, name)), false) = (&talk.server, talk.registered.is_some()) else {
             return None;
         };
         if talk.token_sent {
@@ -417,6 +442,7 @@ impl<W: Way> Link<W> {
                 return Some(End::Later);
             }
             Asked::Zones if message.verb == Verb::Continue => {
+                talk.subscribed = true;
                 talk.zones.hear(&message.name, message.json());
                 self.way.tell(News::Zones(talk.zones.clone()));
             }
@@ -434,6 +460,15 @@ impl<W: Way> Link<W> {
                     key: key.clone(),
                     picture,
                 });
+            }
+            Asked::Volume(output) => {
+                self.way.tell(News::Volume {
+                    output: output.clone(),
+                    done: good,
+                });
+                if !good {
+                    self.way.tell(News::Failed);
+                }
             }
             Asked::Action if !good => self.way.tell(News::Failed),
             Asked::Action | Asked::Life => {}
@@ -482,7 +517,7 @@ impl<W: Way> Link<W> {
             self.typed = None;
             self.save();
         }
-        if !std::mem::replace(&mut talk.registered, true) {
+        if talk.registered.replace(Instant::now()).is_none() {
             talk.ask(
                 TRANSPORT,
                 "subscribe_zones",
@@ -530,10 +565,13 @@ impl Talk {
                 let body = json!({"zone_or_output_id": zone, "control": what});
                 (TRANSPORT, "control", body, Asked::Action)
             }
-            Order::Step { output, up, blind } => {
-                let how = if blind { "relative" } else { "relative_step" };
+            Order::Volume { output, to } => {
+                let body = json!({"output_id": output, "how": "absolute", "value": to});
+                (TRANSPORT, "change_volume", body, Asked::Volume(output))
+            }
+            Order::Nudge { output, up } => {
                 let value = if up { 1 } else { -1 };
-                let body = json!({"output_id": output, "how": how, "value": value});
+                let body = json!({"output_id": output, "how": "relative", "value": value});
                 (TRANSPORT, "change_volume", body, Asked::Action)
             }
             Order::Mute { output, on } => {
@@ -553,7 +591,7 @@ impl Talk {
             }
             other => return Some(other),
         };
-        if self.registered {
+        if self.registered.is_some() {
             self.ask(service, method, Some(body), about);
         }
         None
@@ -820,6 +858,54 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_was_left_is_not_taken_again_unasked() {
+        let core = Core::new();
+        let only = server(ID, &core);
+        let run = run(std::slice::from_ref(&only), Kept::default(), HASTY);
+        let (guest, _) = core.listener(json!([]));
+        run.zones();
+        run.order(Order::Leave);
+        drop(guest);
+        // Not the first time it looks, nor the second.
+        for _ in 0..2 {
+            run.news(News::Found {
+                servers: vec![only.clone()],
+                failed: None,
+            });
+        }
+        run.order(Order::Choose(only));
+        let (guest, _) = core.listener(json!([]));
+        run.zones();
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_server_that_pings_but_tells_no_zones_is_left() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, register) = core.guest();
+        guest.registered(&register);
+        guest.asked("com.roonlabs.transport:2/subscribe_zones");
+        let began = Instant::now();
+        for number in 0.. {
+            guest.send(Message::new(
+                Verb::Request,
+                "com.roonlabs.ping:1/ping",
+                number,
+                None,
+            ));
+            if guest.next().is_none() {
+                break;
+            }
+            assert!(began.elapsed() < SOON);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        run.news(News::Lost);
+        let (guest, _) = core.guest();
+        run.stop(guest);
+    }
+
+    #[test]
     fn a_typed_address_is_tried_and_told_when_it_fails() {
         let core = Core::new();
         let run = run(&[], Kept::default(), HASTY);
@@ -864,19 +950,9 @@ mod tests {
                 json!({"zone_or_output_id": "z1", "control": "pause"}),
             ),
             (
-                Order::Step {
-                    output: output(),
-                    up: true,
-                    blind: false,
-                },
-                "change_volume",
-                json!({"output_id": "o1", "how": "relative_step", "value": 1}),
-            ),
-            (
-                Order::Step {
+                Order::Nudge {
                     output: output(),
                     up: false,
-                    blind: true,
                 },
                 "change_volume",
                 json!({"output_id": "o1", "how": "relative", "value": -1}),
@@ -896,6 +972,17 @@ mod tests {
             assert_eq!(*request.json(), body);
             guest.complete(&request, "Success", None);
         }
+        for done in [true, false] {
+            let (output, to) = (output(), -23.5);
+            run.order(Order::Volume { output, to });
+            let request = guest.asked("com.roonlabs.transport:2/change_volume");
+            let body = json!({"output_id": "o1", "how": "absolute", "value": -23.5});
+            assert_eq!(*request.json(), body);
+            guest.complete(&request, if done { "Success" } else { "NotAllowed" }, None);
+            let output = "o1".into();
+            run.news(News::Volume { output, done });
+        }
+        run.news(News::Failed);
         run.order(Order::Control {
             zone: "z1".into(),
             what: "next",

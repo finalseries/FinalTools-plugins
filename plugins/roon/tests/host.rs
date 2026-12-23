@@ -83,8 +83,10 @@ fn it_plays_and_ends() {
         let paused = json!({"zones_changed": [zone(1, "paused", "歌", 30)]});
         guest.go_on(&zones, "Changed", paused);
         let louder = guest.asked("com.roonlabs.transport:2/change_volume");
-        assert_eq!(louder.json()["value"], 1);
+        assert_eq!(louder.json()["value"], 31.0);
         guest.complete(&louder, "Success", None);
+        let louder = json!({"zones_changed": [zone(1, "paused", "歌", 31)]});
+        guest.go_on(&zones, "Changed", louder);
         assert_eq!(guest.next(), None);
     });
     let began = Instant::now();
@@ -106,7 +108,7 @@ fn it_plays_and_ends() {
     panel.click("pause.0");
     panel.until(|p| p.tree.find("play.0").is_some());
     panel.click("up.1");
-    assert_eq!(text(&panel.tree, "volume.1").unwrap(), "音箱1  31");
+    panel.until(|p| text(&p.tree, "volume.1").unwrap() == "音箱1  31");
     println!("private memory: {} KB", panel.run.memory() >> 10);
     panel.run.tell(|h| h.close());
     panel.run.quit();

@@ -98,15 +98,12 @@ impl Volume {
         self.kind.as_deref() == Some("incremental")
     }
 
-    /// Where one step from here leads, `up` or down. None when that is over a limit, or not known.
-    pub fn stepped(&self, up: bool) -> Option<f64> {
+    /// Where one step from `value` leads, `up` or down. None when that is over a limit.
+    pub fn stepped(&self, value: f64, up: bool) -> Option<f64> {
         let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
-        let value = self.value?;
         let (to, limits) = if up {
-            (
-                value + step,
-                [self.max, self.soft_limit, self.hard_limit_max],
-            )
+            let limits = [self.max, self.soft_limit, self.hard_limit_max];
+            (value + step, limits)
         } else {
             (value - step, [self.min, self.hard_limit_min, None])
         };
@@ -121,7 +118,7 @@ impl Volume {
     }
 
     pub fn may(&self, up: bool) -> bool {
-        self.blind() || self.stepped(up).is_some()
+        self.blind() || self.value.is_some_and(|v| self.stepped(v, up).is_some())
     }
 
     /// The number as Roon writes it.
@@ -174,10 +171,10 @@ impl Zones {
         self.all.iter().find(has)
     }
 
-    pub fn output(&mut self, id: &str) -> Option<&mut Output> {
+    pub fn output(&self, id: &str) -> Option<&Output> {
         self.all
-            .iter_mut()
-            .flat_map(|z| &mut z.outputs)
+            .iter()
+            .flat_map(|z| &z.outputs)
             .find(|o| o.id == id)
     }
 }
@@ -284,7 +281,7 @@ mod tests {
     fn a_step_stays_inside_every_limit() {
         let db = volume("db", -80.0, 0.0, -0.5, 0.5);
         assert_eq!(
-            (db.stepped(true), db.stepped(false)),
+            (db.stepped(-0.5, true), db.stepped(-0.5, false)),
             (Some(0.0), Some(-1.0))
         );
         assert_eq!(db.shown().unwrap(), "-0.5 dB");
