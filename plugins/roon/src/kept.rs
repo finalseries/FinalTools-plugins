@@ -121,7 +121,7 @@ mod tests {
         let files = || std::fs::read_dir(&folder.0).unwrap().count();
         assert_eq!(files(), 1);
         let bytes = std::fs::read(&store.0).unwrap();
-        assert!(!bytes.windows(3).any(|w| w == b"the"));
+        assert!(serde_json::from_slice::<Kept>(&bytes).is_err());
         // A file that somebody holds stays, which is told.
         let none = Kept::default();
         let held = {

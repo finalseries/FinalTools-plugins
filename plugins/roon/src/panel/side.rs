@@ -53,11 +53,15 @@ impl Panel {
                 self.close_side();
                 self.side = match which {
                     // Also with no server: they are to be had back.
-                    "keys" => Some(Side::Keys {
-                        given: self.keys.0.clone(),
-                        typed: self.keys.0.clone(),
-                        wrong: Vec::new(),
-                    }),
+                    "keys" => {
+                        let now = self.keys.as_ref().map(|k| k.0.clone());
+                        let now = now.unwrap_or_default();
+                        Some(Side::Keys {
+                            given: now.clone(),
+                            typed: now,
+                            wrong: Vec::new(),
+                        })
+                    }
                     _ => self.shown().map(|_| Side::Devices),
                 };
             }
@@ -132,8 +136,11 @@ impl Panel {
         }
     }
 
-    /// All of them or none.
+    /// All of them or none; and none before those there are were told, which this would take away.
     pub(super) fn save_keys(&mut self) {
+        if self.keys.is_none() {
+            return;
+        }
         let Some(Side::Keys {
             given,
             typed,
@@ -165,9 +172,9 @@ impl Panel {
     }
 
     pub(super) fn play_from(&mut self, row: &str) {
-        if let Some(Side::Queue { zone, items, .. }) = &self.side {
+        if let Some(Side::Queue { ask, zone, items }) = &self.side {
             let mut items = items.iter().flatten();
-            if let Some(item) = items.find(|i| i.id.to_string() == row) {
+            if let Some(item) = items.find(|i| queue_row(*ask, i) == row) {
                 let (zone, item) = (zone.clone(), item.id);
                 self.order(Order::PlayFrom { zone, item });
             }
@@ -229,7 +236,7 @@ impl Side {
         number: &mut impl FnMut(&str) -> usize,
     ) {
         match self {
-            Side::Queue { items, .. } => queue(lines, zone, items.as_deref(), thumbs),
+            Side::Queue { ask, items, .. } => queue(lines, zone, *ask, items.as_deref(), thumbs),
             Side::Devices => devices(lines, zones, zone, number),
             Side::Keys { .. } => return,
         }
@@ -237,7 +244,7 @@ impl Side {
     }
 
     /// The page of the hotkeys, whatever there is of a server; none for the others.
-    pub(super) fn hotkeys(&self, keys: &(Keys, Vec<Press>)) -> Option<Vec<Node>> {
+    pub(super) fn hotkeys(&self, keys: Option<&(Keys, Vec<Press>)>) -> Option<Vec<Node>> {
         let Side::Keys {
             given,
             typed,
@@ -253,7 +260,12 @@ impl Side {
     }
 }
 
-fn queue(lines: &mut Vec<Node>, zone: &Zone, items: Option<&[Queued]>, thumbs: &Thumbs) {
+/// A row has the number of the queue's request too: another zone's queue has items of the same numbers.
+fn queue_row(ask: u64, item: &Queued) -> String {
+    format!("{ask}.{}", item.id)
+}
+
+fn queue(lines: &mut Vec<Node>, zone: &Zone, ask: u64, items: Option<&[Queued]>, thumbs: &Thumbs) {
     lines.push(title("播放队列"));
     let Some(items) = items else {
         return lines.push(hint("state", "正在读取…"));
@@ -271,7 +283,7 @@ fn queue(lines: &mut Vec<Node>, zone: &Zone, items: Option<&[Queued]>, thumbs: &
         return;
     }
     let row = |item: &Queued| ListRow {
-        id: item.id.to_string(),
+        id: queue_row(ask, item),
         icon: thumbs.of(item.image.as_ref()),
         title: short(item.lines.line1.as_deref().unwrap_or("未知曲目")),
         subtitle: by(&item.lines),
@@ -291,7 +303,7 @@ fn hotkeys(
     given: &Keys,
     typed: &Keys,
     wrong: &[(Press, &'static str)],
-    (now, taken): &(Keys, Vec<Press>),
+    known: Option<&(Keys, Vec<Press>)>,
 ) {
     lines.push(title("全局快捷键"));
     lines.push(hint(
@@ -299,12 +311,15 @@ fn hotkeys(
         "在别的程序里也能按，控制最后显示的播放区域。要有 Ctrl、Alt、Shift、Win 里的至少两个，留空就是不用。\n关掉「已安装」里的「在后台运行」后，只在面板开着时有效。",
     ));
     for (press, id, label) in FIELDS {
-        let set = now.of(press);
-        let state = match wrong.iter().find(|w| w.0 == press) {
-            Some((_, why)) => why,
-            None if set.is_empty() || set != typed.of(press) => "",
-            None if taken.contains(&press) => "被别的程序占用了，换一个",
-            None => "已生效",
+        let wrong = wrong.iter().find(|w| w.0 == press);
+        let state = match (wrong, known) {
+            (Some((_, why)), _) => why,
+            (None, Some((now, taken))) => match now.of(press) {
+                set if set.is_empty() || set != typed.of(press) => "",
+                _ if taken.contains(&press) => "被别的程序占用了，换一个",
+                _ => "已生效",
+            },
+            _ => "",
         };
         let field = Kind::TextField {
             value: given.of(press).into(),
@@ -320,7 +335,7 @@ fn hotkeys(
         }
         lines.push(node(&format!("{id}-row"), Kind::Row { children }));
     }
-    lines.push(press("save-keys", "保存快捷键", true));
+    lines.push(press("save-keys", "保存快捷键", known.is_some()));
 }
 
 fn devices(

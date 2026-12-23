@@ -3,6 +3,7 @@
 
 mod side;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -51,11 +52,12 @@ pub struct Panel {
     /// something else in the meantime.
     moving: Option<(u64, String)>,
     thumbs: Thumbs,
-    /// The hotkeys, and those of them that another program has.
-    keys: (Keys, Vec<Press>),
+    /// The hotkeys, and those of them that another program has. None until they are told.
+    keys: Option<(Keys, Vec<Press>)>,
     /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's.
     song: (Option<Song>, u64),
-    /// How many are to be played, and how far this one is. Fewer, and from the start again, is the same song after it.
+    /// How many are to be played, and how far this one is. With another number, and from the start again, it is the same
+    /// song after it or before it.
     place: (u64, f64),
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
@@ -112,12 +114,12 @@ enum View {
 }
 
 impl Panel {
-    pub fn new(remote: Remote, orders: Sender<Input>, chosen: Option<String>) -> Panel {
+    pub fn new(remote: Remote, orders: Sender<Input>) -> Panel {
         Panel {
             remote,
             orders,
             view: View::Looking,
-            chosen,
+            chosen: None,
             cover: None,
             has_cover: false,
             aims: BTreeMap::new(),
@@ -126,13 +128,18 @@ impl Panel {
             side: None,
             moving: None,
             thumbs: Thumbs::default(),
-            keys: Default::default(),
+            keys: None,
             song: (None, 0),
             place: (0, 0.0),
             names: Vec::new(),
             drawn: None,
             closed: false,
         }
+    }
+
+    /// The output that was chosen before. Told ahead of any zones.
+    pub fn choose(&mut self, output: Option<String>) {
+        self.chosen = output;
     }
 
     /// Nothing is sent from here on: the next tree would be the next panel's.
@@ -177,7 +184,7 @@ impl Panel {
             News::Browse { ask, heard } => return self.heard(ask, heard),
             News::Keys { keys, taken, kept } => {
                 self.know_keys(&keys);
-                self.keys = (keys, taken);
+                self.keys = Some((keys, taken));
                 match kept {
                     Some(true) => self.remote.notify("快捷键已保存", Level::Info),
                     Some(false) => self.remote.notify(
@@ -373,9 +380,10 @@ impl Panel {
         self.order(Order::Control { zone: of, what });
     }
 
-    /// A hotkey was pressed while this panel is open. False when it is not any more: then nothing is done.
+    /// A hotkey was pressed while this panel is open. False when it is not any more, or when there may be zones in a
+    /// moment: then nothing is done.
     pub fn hotkey(&self, press: Press) -> bool {
-        if self.closed {
+        if self.closed || matches!(self.view, View::Looking | View::Lost) {
             return false;
         }
         let done = match self.shown() {
@@ -588,8 +596,13 @@ impl Panel {
         let song = now.map(|(z, now)| (z.id.clone(), now.lines.clone(), now.length));
         let place = now.map(|(z, now)| (z.queue.unwrap_or(0), now.position.unwrap_or(0.0)));
         let place = place.unwrap_or_default();
-        let start = place.1 < self.place.1 || place.1 == 0.0;
-        let again = place.0 < self.place.0 && start;
+        let lower = place.1 < self.place.1;
+        let again = match place.0.cmp(&self.place.0) {
+            Ordering::Less => lower || place.1 == 0.0,
+            // Back to it, or more is queued, which nobody does while the song jumps back.
+            Ordering::Greater => lower,
+            Ordering::Equal => false,
+        };
         self.place = place;
         if song != self.song.0 || again {
             self.song = (song, self.song.1 + 1);
@@ -602,7 +615,10 @@ impl Panel {
     }
 
     fn tree(&mut self) -> Tree {
-        let keys = self.side.as_ref().and_then(|s| s.hotkeys(&self.keys));
+        let keys = self
+            .side
+            .as_ref()
+            .and_then(|s| s.hotkeys(self.keys.as_ref()));
         if let Some(children) = keys {
             let root = node("all", Kind::Column { children });
             return Tree { root };
@@ -1033,7 +1049,8 @@ mod tests {
 
     fn test(chosen: Option<&str>) -> Test {
         let (tx, orders) = channel();
-        let panel = Panel::new(Host::default().remote(), tx, chosen.map(Into::into));
+        let mut panel = Panel::new(Host::default().remote(), tx);
+        panel.choose(chosen.map(Into::into));
         Test {
             panel,
             orders,
@@ -1436,7 +1453,7 @@ mod tests {
             told["zones"][0]["now_playing"]["seek_position"] = json!(at);
             told
         };
-        for (queue, at) in [(2, 65), (3, 66), (3, 20), (2, 21)] {
+        for (queue, at) in [(2, 65), (3, 66), (3, 20), (2, 21), (3, 21)] {
             t.told("Subscribed", place(queue, at));
             assert_eq!(slide(&mut t, "seek.2", 90, true).len(), 1);
         }
@@ -1449,12 +1466,17 @@ mod tests {
         // And another, skipped to before that one had begun.
         t.told("Subscribed", place(0, 0));
         assert_eq!(slide(&mut t, "seek.3", 90, true), []);
+        // And back to the one before, once this one has begun.
+        t.told("Subscribed", place(0, 5));
         assert_eq!(slide(&mut t, "seek.4", 90, true).len(), 1);
+        t.told("Subscribed", place(1, 0));
+        assert_eq!(slide(&mut t, "seek.4", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.5", 90, true).len(), 1);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],
             "0.32 1:05 / 3:20"
         );
-        assert_eq!(slide(&mut t, "seek.4", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.5", 90, true), []);
     }
 
     #[test]
@@ -1494,17 +1516,17 @@ mod tests {
         });
         let shown = drawn();
         assert_eq!(shown[1], "300 首，列出前 2 首。按一首从它开始播放");
-        assert_eq!(shown[2], "7:A/歌手 · 专辑/正在播放; 9:未知曲目//1:01");
+        assert_eq!(shown[2], "1.7:A/歌手 · 专辑/正在播放; 1.9:未知曲目//1:01");
         assert_eq!(t.ordered(), [Order::Thumb("ka".into())]);
         let (key, picture) = ("ka".into(), Some(b"a".to_vec()));
         t.panel.news(News::Thumb { key, picture });
-        assert!(drawn()[2].starts_with("*7:A/"));
+        assert!(drawn()[2].starts_with("*1.7:A/"));
         let zone_of = |zone: &str, item| Order::PlayFrom {
             zone: zone.into(),
             item,
         };
-        assert_eq!(t.row("queued", "9"), [zone_of("z1", 9)]);
-        assert_eq!(t.row("queued", "8"), []);
+        assert_eq!(t.row("queued", "1.9"), [zone_of("z1", 9)]);
+        assert_eq!(t.row("queued", "1.8"), []);
         // Grouped anew, the zone is another one, and so is its queue.
         let mut other = zone(5, "playing", "A", 30);
         other["outputs"][0]["output_id"] = json!("o1");
@@ -1513,7 +1535,14 @@ mod tests {
             json!({"zones_removed": ["z1"], "zones_added": [other]}),
         );
         assert_eq!(t.ordered(), [queue("z5", 2)]);
-        assert_eq!(t.row("queued", "9"), []);
+        t.panel.news(News::Queue {
+            ask: 2,
+            items: items(),
+        });
+        t.ordered();
+        // Pressed on the queue before, which had an item of that number too.
+        assert_eq!(t.row("queued", "1.9"), []);
+        assert_eq!(t.row("queued", "2.9"), [zone_of("z5", 9)]);
         assert_eq!(t.click("close-side"), [Order::Unqueue]);
         assert_eq!(drawn()[0], whole[0]);
         // No telling: it is said, and the song is shown again.
@@ -1655,12 +1684,19 @@ mod tests {
             "Subscribed",
             json!({"zones": [zone(1, "playing", "A", 30)]}),
         );
+        t.ordered();
+        // What there is has to be known first, or saving one would take the others away.
+        t.click("keys");
+        assert_eq!(drawn()[5], "(保存快捷键)");
+        let (id, value) = ("key-play".into(), "ctrl+alt+x".into());
+        t.panel.event(Event::Submitted { id, value });
+        assert_eq!(t.click("save-keys"), []);
+        t.click("close-side");
         t.panel.news(News::Keys {
             keys: Keys::default(),
             taken: vec![],
             kept: None,
         });
-        t.ordered();
         t.click("keys");
         let row = |id: &str, label: &str| format!("{label} field{id}");
         let shown = drawn();
@@ -1789,6 +1825,12 @@ mod tests {
                 .any(|m| matches!(m.0, FromPlugin::Notify { .. }));
             (t.ordered(), said)
         };
+        // There may be zones in a moment.
+        assert!(!t.panel.hotkey(Press::Play));
+        t.panel.news(News::Lost);
+        assert!(!t.panel.hotkey(Press::Play));
+        let server = "书房".into();
+        t.panel.news(News::Waiting { server });
         assert_eq!(press(&t, Press::Play), (vec![], true));
         let mut told = zone(1, "playing", "A", 30);
         t.told("Subscribed", json!({"zones": [told]}));

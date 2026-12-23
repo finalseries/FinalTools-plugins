@@ -32,10 +32,13 @@ pub fn items(body: &Value) -> Vec<Queued> {
     let mut items: Vec<Queued> = Vec::new();
     let all = body["items"].as_array().into_iter().flatten();
     for (n, item) in all.enumerate() {
+        if items.len() == MOST {
+            break;
+        }
         let Ok(mut item) = Queued::deserialize(item) else {
             continue;
         };
-        if items.len() == MOST || items.iter().any(|i| i.id == item.id) {
+        if items.iter().any(|i| i.id == item.id) {
             continue;
         }
         item.lines = item.lines.cleaned();

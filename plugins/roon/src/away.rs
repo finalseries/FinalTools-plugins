@@ -23,6 +23,8 @@ pub enum Say {
     Press(Press, Instant),
     /// What the connection with this number says.
     News(u64, News),
+    /// The panel was told how things are with the server.
+    Told,
     /// A panel is there, which connects once the last is dropped: two connections of one extension would be in each
     /// other's way.
     Opened(Arc<Mutex<Panel>>, Remote, Sender<()>),
@@ -95,7 +97,7 @@ struct Away {
     panel: Option<Arc<Mutex<Panel>>>,
     /// Of the panel before, as long as it may have one.
     before: Option<Receiver<()>>,
-    /// Pressed when a panel was about to go.
+    /// Pressed when the panel was about to go or had no zones yet, and until when each may be done.
     held: Vec<(Press, Instant)>,
     /// None until the first panel. Until then nothing can be said.
     remote: Option<Remote>,
@@ -163,46 +165,57 @@ pub fn start(store: Store, times: Times) -> Sender<Say> {
 impl Away {
     fn work(mut self, said: &Receiver<Say>) {
         loop {
-            let next = match &self.link {
-                Some(link) => {
-                    said.recv_timeout(link.until.saturating_duration_since(Instant::now()))
-                }
+            let until = match &self.link {
+                Some(link) => Some(link.until),
+                None => self.held.iter().map(|h| h.1).min(),
+            };
+            let next = match until {
+                Some(until) => said.recv_timeout(until.saturating_duration_since(Instant::now())),
                 None => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match next {
-                Ok(Say::Press(press, at)) => self.press(press, at),
+                Ok(Say::Press(press, at)) => self.press(press, at + self.times.press),
+                Ok(Say::Told) => self.hand(),
                 Ok(Say::News(from, news)) => {
                     if self.link.as_ref().is_some_and(|l| l.number == from) {
                         self.news(news);
                     }
                 }
                 Ok(Say::Opened(panel, remote, _done)) => {
+                    if let Some(link) = &mut self.link {
+                        let waiting = std::mem::take(&mut link.waiting);
+                        self.held
+                            .extend(waiting.into_iter().map(|p| (p, link.until)));
+                    }
                     self.leave();
                     self.wait();
                     (self.panel, self.remote) = (Some(panel), Some(remote));
+                    self.hand();
                 }
                 Ok(Say::Closed(over)) => {
                     (self.panel, self.before) = (None, Some(over));
-                    for (press, at) in std::mem::take(&mut self.held) {
-                        self.press(press, at);
+                    for (press, by) in std::mem::take(&mut self.held) {
+                        self.press(press, by);
                     }
                 }
                 Ok(Say::End) => return self.leave(),
+                Err(RecvTimeoutError::Timeout) if self.link.is_none() => self.hand(),
                 Err(RecvTimeoutError::Timeout) => self.give_up(TOO_LATE),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
 
-    fn press(&mut self, press: Press, at: Instant) {
-        if let Some(panel) = &self.panel {
-            if !lock(panel).hotkey(press) {
-                self.held.push((press, at));
+    fn press(&mut self, press: Press, by: Instant) {
+        if self.panel.is_some() {
+            // Pressed again because nothing happened yet: that does not mean the opposite.
+            if press != Press::Play || !self.held.iter().any(|h| h.0 == press) {
+                self.held.push((press, by));
             }
-            return;
+            return self.hand();
         }
         self.wait();
-        if at.elapsed() > self.times.press {
+        if Instant::now() > by {
             return self.say(TOO_LATE);
         }
         if self.link.is_none() {
@@ -213,13 +226,27 @@ impl Away {
         }
         let Some(link) = &mut self.link else { return };
         if link.waiting.is_empty() {
-            link.until = at + self.times.press;
+            link.until = by;
         }
-        // Pressed again because nothing happened yet: that does not mean the opposite.
+        // As above.
         if press != Press::Play || !link.waiting.contains(&press) {
             link.waiting.push(press);
         }
         self.work_off();
+    }
+
+    /// Gives the panel what is held, unless it can do nothing with it yet. What is too late is dropped.
+    fn hand(&mut self) {
+        let Some(panel) = &self.panel else { return };
+        let (now, held) = (Instant::now(), self.held.len());
+        self.held.retain(|h| h.1 > now);
+        let late = self.held.len() < held;
+        let panel = lock(panel);
+        self.held.retain(|h| !panel.hotkey(h.0));
+        drop(panel);
+        if late {
+            self.say(TOO_LATE);
+        }
     }
 
     fn connect(&mut self, kept: Kept) -> Linked {

@@ -132,6 +132,7 @@ struct Out {
     saved: u32,
     store: Store,
     hotkeys: Arc<Mutex<Hotkeys>>,
+    away: Sender<Say>,
     /// Told when there is more to show than that it looks.
     first: Sender<()>,
 }
@@ -139,7 +140,15 @@ struct Out {
 impl Way for Out {
     fn tell(&mut self, news: News) {
         let first = !matches!(news, News::Looking | News::Keys { .. });
+        // The hotkeys may have waited for one of these.
+        let known = matches!(
+            news,
+            News::Zones(_) | News::Found { .. } | News::Waiting { .. } | News::Refused(_)
+        );
         lock(&self.panel).news(news);
+        if known {
+            let _ = self.away.send(Say::Told);
+        }
         if first {
             let _ = self.first.send(());
         }
@@ -186,12 +195,11 @@ impl Roon {
             Some(RecordOutcome::Data { .. }) => Kept::read(payload),
             _ => Kept::default(),
         };
-        let output = newest(&self.store, kept.clone()).output;
         let (first, shown) = channel();
         let ((alive, over), (alive_too, gone)) = (channel::<()>(), channel::<()>());
         let alive = (alive, alive_too);
         let (orders, inputs) = channel();
-        let panel = Panel::new(host.remote(), orders.clone(), output);
+        let panel = Panel::new(host.remote(), orders.clone());
         let panel = Arc::new(Mutex::new(panel));
         let out = Out {
             panel: panel.clone(),
@@ -200,6 +208,7 @@ impl Roon {
             saved: 0,
             store: self.store.clone(),
             hotkeys: self.hotkeys.clone(),
+            away: self.away.clone(),
             first,
         };
         let (free, freed) = channel();
@@ -211,6 +220,7 @@ impl Roon {
             // The connection before this one may have saved something on its way out.
             let _ = freed.recv();
             let kept = newest(&store, kept);
+            lock(&out.panel).choose(kept.output.clone());
             Link::new(out, Patience::default(), kept, back, inputs).work();
         });
         let _ = shown.recv_timeout(FIRST);
@@ -399,12 +409,83 @@ mod tests {
     }
 
     #[test]
+    fn a_press_that_waits_when_a_panel_opens_is_done_by_the_panel() {
+        let (folder, core) = (Folder::new(), Core::new());
+        let kept = Kept {
+            output: Some("o2".into()),
+            ..kept(&core, keys())
+        };
+        Store::new(folder.0.clone()).write(&kept);
+        let mut roon = Roon::new(folder.0.clone(), Times::default());
+        say(&roon, Press::Previous);
+        // The server says nothing more for now.
+        let (mut away, _) = core.guest();
+        let server = std::thread::spawn(move || {
+            assert_eq!(away.next(), None);
+            let (mut guest, register) = core.guest();
+            // More is pressed before the panel has any zones.
+            std::thread::sleep(Duration::from_millis(300));
+            guest.registered(&register);
+            let asked = guest.asked("com.roonlabs.transport:2/subscribe_zones");
+            guest.go_on(&asked, "Subscribed", json!({"zones": zones()}));
+            guest.asked("com.roonlabs.image:1/get_image");
+            let done = [controlled(&mut guest), controlled(&mut guest)];
+            assert_eq!(guest.next(), None);
+            done
+        });
+        let again = roon.away.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            for press in [Press::Play, Press::Play] {
+                again.send(Say::Press(press, Instant::now())).unwrap();
+            }
+        });
+        let (api, record) = (2, None);
+        deliver(&mut roon, ToPlugin::Open { api, record }, &[]);
+        until_shown();
+        std::thread::sleep(Duration::from_millis(300));
+        deliver(&mut roon, ToPlugin::Close, &[]);
+        let done = ["previous", "playpause"].map(|what| ("z2".into(), what.into()));
+        assert_eq!(server.join().unwrap(), done);
+    }
+
+    #[test]
+    fn a_panel_shows_what_was_chosen_in_the_one_just_before() {
+        let (folder, core) = (Folder::new(), Core::new());
+        let kept = Kept {
+            output: Some("o1".into()),
+            ..kept(&core, keys())
+        };
+        Store::new(folder.0.clone()).write(&kept);
+        let mut roon = Roon::new(folder.0.clone(), Times::default());
+        let server = std::thread::spawn(move || {
+            let (mut guest, _) = core.listener(zones());
+            while guest.next().is_some() {}
+            let (mut guest, _) = core.listener(zones());
+            guest.asked("com.roonlabs.image:1/get_image").json()["image_key"].clone()
+        });
+        let open = || ToPlugin::Open {
+            api: 2,
+            record: None,
+        };
+        deliver(&mut roon, open(), &[]);
+        until_shown();
+        let orders = &roon.open.as_ref().unwrap().orders;
+        for output in ["o1", "o2"].into_iter().cycle().take(20) {
+            let order = Order::Keep(output.into());
+            orders.send(Input::Order(order)).unwrap();
+        }
+        deliver(&mut roon, open(), &[]);
+        assert_eq!(server.join().unwrap(), "cover of B");
+    }
+
+    #[test]
     fn a_hotkey_while_the_panel_goes_waits_for_its_connection_to_end() {
         let (folder, core) = (Folder::new(), Core::new());
         Store::new(folder.0.clone()).write(&kept(&core, keys()));
         let roon = Roon::new(folder.0.clone(), Times::default());
         let (tx, _orders) = channel();
-        let mut panel = Panel::new(Host::default().remote(), tx, None);
+        let mut panel = Panel::new(Host::default().remote(), tx);
         panel.close();
         let panel = Arc::new(Mutex::new(panel));
         let (free, freed) = channel();

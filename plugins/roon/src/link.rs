@@ -300,6 +300,8 @@ struct Browsing {
     /// That step opens something.
     opens: bool,
     level: u64,
+    /// The one before the last step.
+    before: u64,
     /// The levels under this one that led to one thing only, and were passed through both ways.
     passed: Vec<u64>,
     /// The last of them while the step after it has no answer. If that leads nowhere, this is the place.
@@ -657,7 +659,14 @@ impl<W: Way> Link<W> {
             Asked::Step(ask) => {
                 let ask = *ask;
                 match browse::answer(good, message.json()) {
-                    Ok(level) => talk.load(level, 0, ask),
+                    // The server is there now, whether or not the list can be had.
+                    Ok(level) => {
+                        let place = &mut talk.browsing;
+                        (place.before, place.level) = (place.level, level);
+                        place.through = None;
+                        place.passed.retain(|l| *l < level);
+                        talk.load(level, 0, ask);
+                    }
                     Err(heard) => {
                         if let Some(page) = talk.browsing.through.take() {
                             talk.browsing.passed.pop();
@@ -673,12 +682,9 @@ impl<W: Way> Link<W> {
                 let page = browse::page(message.json(), from).filter(|_| good);
                 if let Some(page) = page.as_ref().filter(|_| from == 0) {
                     let place = &mut talk.browsing;
-                    let further = page.level > place.level;
-                    place.level = page.level;
-                    place.through = None;
-                    place.passed.retain(|l| *l < page.level);
+                    let further = place.level > place.before;
                     if let (Some(key), true, true) = (page.only(), place.opens, further) {
-                        place.passed.push(page.level);
+                        place.passed.push(place.level);
                         place.through = Some(page.clone());
                         talk.step(&Step::Open(key.clone()));
                         return None;
@@ -1598,6 +1604,19 @@ mod tests {
         let (text, error) = ("no".into(), true);
         news(6, Heard::Said { text, error });
         go(7, Step::Back);
+        let (asked, _) = told(&mut guest, 0, &["A"]);
+        assert_eq!(asked["pop_levels"], 2);
+        // A list that cannot be had: the way back is from there all the same.
+        go(8, Step::Open("0:A".into()));
+        told(&mut guest, 1, &["B"]);
+        let open = guest.asked("com.roonlabs.browse:1/browse");
+        let list = json!({"title": "L", "level": 2, "count": 1});
+        let body = json!({"action": "list", "list": list});
+        guest.complete(&open, "Success", Some(body));
+        let load = guest.asked("com.roonlabs.browse:1/load");
+        guest.complete(&load, "InvalidLevel", None);
+        news(8, Heard::Failed);
+        go(9, Step::Back);
         let (asked, _) = told(&mut guest, 0, &["A"]);
         assert_eq!(asked["pop_levels"], 2);
         run.stop(guest);
