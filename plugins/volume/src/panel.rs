@@ -27,8 +27,8 @@ pub struct Panel {
     filter: String,
     /// The device the person chose; the default one until then.
     chosen: Option<u32>,
-    /// The programs of device `.0` in their places.
-    places: (u32, Vec<u32>),
+    /// The programs of device `.0` in their places, as they were when last known.
+    places: (u32, Vec<Program>),
     /// The page of programs, from 0.
     page: usize,
     /// The volumes the person set, by id.
@@ -79,7 +79,7 @@ impl Panel {
     /// What a look at the volumes found, after what was `done`.
     pub fn found(&mut self, devices: Option<Vec<Device>>, done: &Done) {
         let percent = |d: &Device, id| {
-            let program = |p: &Program| (p.id == id).then_some(p.percent);
+            let program = |p: &Program| (p.id == id && p.known).then_some(p.percent);
             if d.id == id {
                 Some(d.percent)
             } else {
@@ -93,7 +93,9 @@ impl Panel {
             }
         }
         self.asked.retain(|id, asked| {
-            let Some(now) = now(*id) else { return false };
+            let Some(now) = now(*id) else {
+                return done.missing;
+            };
             // A program's volume is a number of Windows' own, with no steps.
             let is_device = devices.iter().flatten().any(|d| d.id == *id);
             let rough = if is_device { ROUGH } else { 0 };
@@ -194,13 +196,13 @@ impl Panel {
                             device.id,
                             &device.name,
                             device.percent,
-                            device.muted,
+                            Some(device.muted),
                         ));
                         lines.push(node("under-device", Kind::Divider));
                         programs(
                             &mut lines,
-                            device,
                             &self.places.1,
+                            self.missing,
                             &self.filter,
                             &mut self.page,
                             &self.asked,
@@ -230,41 +232,49 @@ impl Panel {
 }
 
 /// Gives the programs of `device` their places: the ones that have one keep it until they are gone, which is not known
-/// while something is `missing`.
-fn place(places: &mut (u32, Vec<u32>), device: &Device, missing: bool) {
+/// while something is `missing`. Until then what gives no answer stays as it was.
+fn place(places: &mut (u32, Vec<Program>), device: &Device, missing: bool) {
     if places.0 != device.id {
         *places = (device.id, Vec::new());
     }
-    if !missing {
-        let there = |id: &u32| device.programs.iter().any(|p| p.id == *id);
-        places.1.retain(there);
+    let there = |id: u32| device.programs.iter().find(|p| p.id == id);
+    places.1.retain(|p| missing || there(p.id).is_some());
+    for p in &mut places.1 {
+        match there(p.id).filter(|now| now.known) {
+            Some(now) => *p = now.clone(),
+            None => p.known = false,
+        }
     }
-    let mut new: Vec<&Program> = device
+    let has = |p: &Program| places.1.iter().any(|old| old.id == p.id);
+    let mut new: Vec<Program> = device
         .programs
         .iter()
-        .filter(|p| !places.1.contains(&p.id))
+        .filter(|p| !has(p))
+        .cloned()
         .collect();
     new.sort_by_cached_key(|p| (p.system, !p.playing, p.name.to_lowercase(), p.id));
-    places.1.extend(new.iter().map(|p| p.id));
+    places.1.extend(new);
 }
 
 fn programs(
     lines: &mut Vec<Node>,
-    device: &Device,
-    places: &[u32],
+    places: &[Program],
+    missing: bool,
     filter: &str,
     page: &mut usize,
     asked: &HashMap<u32, Asked>,
 ) {
-    let there = |id: &u32| device.programs.iter().find(|p| p.id == *id);
     let fits = |p: &&Program| p.name.to_lowercase().contains(filter);
-    let fitting: Vec<&Program> = places.iter().filter_map(there).filter(fits).collect();
+    let fitting: Vec<&Program> = places.iter().filter(fits).collect();
     let pages = fitting.len().div_ceil(MAX_PROGRAMS).max(1);
     *page = (*page).min(pages - 1);
     for p in fitting.iter().skip(*page * MAX_PROGRAMS).take(MAX_PROGRAMS) {
-        lines.push(line(asked, p.id, &p.name, p.percent, p.muted));
+        let muted = p.known.then_some(p.muted);
+        lines.push(line(asked, p.id, &p.name, p.percent, muted));
     }
-    if device.programs.is_empty() {
+    if places.is_empty() && missing {
+        lines.push(hint("none", "有应用读取不到，正在重试…"));
+    } else if places.is_empty() {
         lines.push(hint("none", "没有应用在这个设备上播放声音"));
     } else if fitting.is_empty() {
         lines.push(hint("none", "没有匹配的应用"));
@@ -308,7 +318,14 @@ fn hint(id: &str, text: &str) -> Node {
     )
 }
 
-fn line(asked: &HashMap<u32, Asked>, id: u32, name: &str, percent: i32, muted: bool) -> Node {
+/// `muted` is None for what gives no answer now: nothing can be done to it until it does.
+fn line(
+    asked: &HashMap<u32, Asked>,
+    id: u32,
+    name: &str,
+    percent: i32,
+    muted: Option<bool>,
+) -> Node {
     let style = TextStyle::Body;
     let slider = Kind::Slider {
         value: asked.get(&id).map_or(percent, |a| a.percent),
@@ -317,18 +334,18 @@ fn line(asked: &HashMap<u32, Asked>, id: u32, name: &str, percent: i32, muted: b
         step: 1,
         shown: true,
         unit: "%".into(),
-        enabled: true,
+        enabled: muted.is_some(),
     };
     // The button's id says what it does, so that a press made just as the sound was muted elsewhere is not turned into the
     // opposite: that button is gone, and the press with it.
-    let (does, label) = if muted {
-        ("unmute", "恢复")
-    } else {
-        ("mute", "静音")
+    let (does, label) = match muted {
+        Some(true) => ("unmute", "恢复"),
+        Some(false) => ("mute", "静音"),
+        None => ("wait", "重试中"),
     };
     let button = Kind::Button {
         label: label.into(),
-        enabled: true,
+        enabled: muted.is_some(),
     };
     let children = vec![
         node(
@@ -376,6 +393,7 @@ mod tests {
             muted: false,
             playing,
             system: name == "系统声音",
+            known: true,
         }
     }
 
@@ -434,7 +452,15 @@ mod tests {
         match &node.kind {
             Kind::Row { children } => children.iter().map(said).collect::<Vec<_>>().join(" "),
             Kind::Text { text, .. } => text.clone(),
-            Kind::Slider { value, unit, .. } => format!("{value}{unit}"),
+            Kind::Slider {
+                value,
+                unit,
+                enabled,
+                ..
+            } => {
+                let off = if *enabled { "" } else { " off" };
+                format!("{value}{unit}{off}")
+            }
             Kind::Button { label, enabled } => {
                 let off = if *enabled { "" } else { " off" };
                 format!("[{label} {}{off}]", node.id)
@@ -500,7 +526,7 @@ mod tests {
         two[0].programs = vec![program(3, "Notes", 50, true), program(6, "A", 10, true)];
         let mut three = two.clone();
         three[0].programs.push(program(5, "Music", 80, true));
-        let names = |p: &Panel| p.places.1.clone();
+        let names = |p: &Panel| p.places.1.iter().map(|p| p.id).collect::<Vec<_>>();
         p.found(Some(two.clone()), &done(0, vec![], true));
         found(&mut p, Some(three.clone()), 0);
         assert_eq!(names(&p), [5, 3, 6]);
@@ -723,5 +749,43 @@ mod tests {
         // None at all.
         missing(&mut p, vec![]);
         assert_eq!(drawn().unwrap(), [wait]);
+    }
+
+    #[test]
+    fn a_program_that_gives_no_answer_stays_where_and_as_it_was() {
+        let (mut p, _rx) = panel();
+        found(&mut p, Some(speakers(40)), 0);
+        p.event(slid(4, 55));
+        let before = drawn().unwrap();
+        assert_eq!(before[3], "web 55% [静音 mute.4]");
+        // The first one is left out, and of the second one only a silent session is there.
+        let mut part = speakers(0);
+        part[0].programs.pop();
+        (part[0].programs[2].known, part[0].programs[2].muted) = (false, true);
+        p.found(Some(part.clone()), &done(1, vec![(4, Some(55))], true));
+        let mut now = before.clone();
+        now[2] = "Music 80% off [重试中 wait.5 off]".into();
+        now[3] = "web 55% off [重试中 wait.4 off]".into();
+        assert_eq!(drawn().unwrap(), now);
+        p.filter("music");
+        assert_eq!(drawn().unwrap()[2..], [now[2].clone()]);
+        p.filter("");
+        drawn();
+        // Both are there again.
+        found(&mut p, Some(speakers(55)), 1);
+        assert_eq!(drawn().unwrap(), before);
+        // Or are gone.
+        p.found(Some(part), &done(1, vec![], true));
+        drawn();
+        let mut rest = speakers(0);
+        rest[0].programs.truncate(2);
+        found(&mut p, Some(rest), 1);
+        assert_eq!(drawn().unwrap()[2..], before[4..]);
+
+        // Nothing is known of any.
+        let (mut p, _rx) = panel();
+        let none = vec![device(1, "扬声器", true, vec![])];
+        p.found(Some(none), &done(0, vec![], true));
+        assert_eq!(drawn().unwrap()[2..], ["有应用读取不到，正在重试…"]);
     }
 }

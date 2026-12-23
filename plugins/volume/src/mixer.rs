@@ -35,6 +35,8 @@ pub struct Session {
     pub volume: f32,
     pub muted: bool,
     pub playing: bool,
+    /// False when it is there and gave no answer: the numbers here say nothing then.
+    pub known: bool,
 }
 
 /// A playback device as Windows has it.
@@ -83,6 +85,8 @@ pub struct Program {
     pub muted: bool,
     pub playing: bool,
     pub system: bool,
+    /// Each of its sessions gave an answer. Else the numbers here are not all of it.
+    pub known: bool,
 }
 
 /// The numbers the panel knows the volumes by, given at first sight and never to another.
@@ -122,6 +126,7 @@ impl Numbers {
                     p.percent = p.percent.max(percent);
                     p.muted &= s.muted;
                     p.playing |= s.playing;
+                    p.known &= s.known;
                 }
                 None => programs.push(Program {
                     id,
@@ -134,6 +139,7 @@ impl Numbers {
                     muted: s.muted,
                     playing: s.playing,
                     system,
+                    known: s.known,
                 }),
             }
         }
@@ -395,6 +401,7 @@ mod tests {
             volume,
             muted,
             playing,
+            known: true,
         }
     }
 
@@ -473,6 +480,25 @@ mod tests {
             [0.0, 0.333, 0.995, 1.0, 1.5, -1.0, f32::NAN].map(percent),
             [0, 33, 100, 100, 100, 0, 0]
         );
+    }
+
+    #[test]
+    fn a_program_is_known_when_all_of_its_sessions_are() {
+        let mut lost = session(program("web.exe"), "Web", 0.0, false, false);
+        lost.known = false;
+        let quiet = session(program("web.exe"), "Web", 0.2, true, false);
+        let other = session(program("b.exe"), "B", 0.2, true, false);
+        for sessions in [
+            vec![lost.clone(), quiet.clone(), other.clone()],
+            vec![quiet, other, lost],
+        ] {
+            let devices = Numbers::default().devices(vec![output("a", sessions)]);
+            let known = devices[0]
+                .programs
+                .iter()
+                .map(|p| (p.name.as_str(), p.known));
+            assert_eq!(known.collect::<Vec<_>>(), [("Web", false), ("B", true)]);
+        }
     }
 
     /// Does as it is told, and writes that down.

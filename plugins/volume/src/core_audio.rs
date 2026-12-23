@@ -233,7 +233,8 @@ struct Listened {
 
 struct Heard {
     control: IAudioSessionControl2,
-    volume: ISimpleAudioVolume,
+    /// None when Windows did not give it.
+    volume: Option<ISimpleAudioVolume>,
     owner: Owner,
     name: String,
     /// None when Windows did not take it: this session tells nothing, and is still read and set.
@@ -282,7 +283,7 @@ impl Listened {
             for i in 0..all.GetCount()? {
                 let heard = all.GetSession(i).and_then(|s| {
                     let control: IAudioSessionControl2 = s.cast()?;
-                    let volume = control.cast()?;
+                    let volume = control.cast().ok();
                     let ear = self.ears.session.clone();
                     let whose = owner(&control).ok_or(E_FAIL)?;
                     let hears = control.RegisterAudioSessionNotification(&ear).is_ok();
@@ -314,7 +315,7 @@ impl Listened {
         let read = |s: &Heard| {
             s.read().unwrap_or_else(|_| {
                 whole = false;
-                None
+                Some(s.lost())
             })
         };
         let sessions = self.sessions.iter().filter_map(read).collect();
@@ -352,13 +353,27 @@ impl Heard {
             if state == AudioSessionStateExpired {
                 return Ok(None);
             }
+            let volume = self.volume.as_ref().ok_or(E_FAIL)?;
             Ok(Some(Session {
                 owner: self.owner.clone(),
                 name: self.name.clone(),
-                volume: self.volume.GetMasterVolume()?,
-                muted: self.volume.GetMute()?.as_bool(),
+                volume: volume.GetMasterVolume()?,
+                muted: volume.GetMute()?.as_bool(),
                 playing: state == AudioSessionStateActive,
+                known: true,
             }))
+        }
+    }
+
+    /// In place of what could not be read.
+    fn lost(&self) -> Session {
+        Session {
+            owner: self.owner.clone(),
+            name: self.name.clone(),
+            volume: 0.0,
+            muted: false,
+            playing: false,
+            known: false,
         }
     }
 }
@@ -478,8 +493,9 @@ impl Mixer for CoreAudio {
         let mut all = true;
         for session in output.sessions.iter().filter(|s| s.owner == *owner) {
             // SAFETY: as above.
-            let set = unsafe { session.volume.SetMasterVolume(volume, std::ptr::null()) };
-            all &= set.is_ok();
+            let set =
+                |v: &ISimpleAudioVolume| unsafe { v.SetMasterVolume(volume, std::ptr::null()) };
+            all &= session.volume.as_ref().is_some_and(|v| set(v).is_ok());
         }
         all.then_some(volume)
     }
@@ -496,7 +512,9 @@ impl Mixer for CoreAudio {
                 return;
             };
             for session in output.sessions.iter().filter(|s| s.owner == *owner) {
-                let _ = session.volume.SetMute(muted, std::ptr::null());
+                if let Some(volume) = &session.volume {
+                    let _ = volume.SetMute(muted, std::ptr::null());
+                }
             }
         }
     }
