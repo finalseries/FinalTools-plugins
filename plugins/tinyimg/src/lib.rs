@@ -1,7 +1,7 @@
 //! TinyImg, the first official FinalTools plug-in. Drop pictures on the panel; each is read through the host,
 //! compressed, and on 全部保存 written back beside the original as `<name>.min.<ext>`. Compression is local by
 //! default (`tinyimg-core`, nothing leaves the computer); with 云端 on and the person's own key filled in, the
-//! bytes go to the Tinify service instead (`https://api.tinify.com`, the one host the manifest lists), and the
+//! bytes go to the Tinify service instead (`https://api.tinify.com`, the one host this plug-in asks), and the
 //! panel says so.
 //!
 //! The plug-in never sees a path: files are the host's [`FileId`]s, and a write names a file the host places next
@@ -11,9 +11,9 @@
 //! with which key. Changing a setting afterwards changes only what is dropped next, so a picture dropped for local
 //! compression is never uploaded because the switch was flipped before its bytes arrived.
 //!
-//! The host allows 64 frames in one call and 1,000 rows in one list, and the sandbox has a memory limit, so files are
-//! queued ([`State::Waiting`]) and requests go out a batch at a time ([`REQUESTS_PER_CALL`]) within a budget of
-//! bytes held or in flight ([`HELD_BUDGET`]); the list stops at [`MAX_FILES`] and a file over [`MAX_FILE_BYTES`] is
+//! The host takes 1,000 rows in one list and carries so many requests at a time, and what is held is the person's memory,
+//! so files are queued ([`State::Waiting`]) and only so many requests are open at once ([`MAX_OPEN`]), within a budget
+//! of bytes held or in flight ([`HELD_BUDGET`]); the list stops at [`MAX_FILES`] and a file over [`MAX_FILE_BYTES`] is
 //! refused before it is read.
 
 #![forbid(unsafe_code)]
@@ -26,21 +26,20 @@ use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, RowButton, TextStyle
 use ft_plugin_guest::{Host, Plugin};
 use tinyimg_core::{size_text, Error, Format, Mode, Options, Outcome, Probe, Unsupported};
 
-/// The host of the Tinify API, as the manifest lists it.
+/// The host of the Tinify API.
 pub const TINIFY_HOST: &str = "api.tinify.com";
 pub const TINIFY_SHRINK: &str = "https://api.tinify.com/shrink";
 pub const TINIFY_TERMS: &str = "https://tinypng.com/terms";
 
 /// Rows the list holds at most; the host draws up to 1,000.
 pub const MAX_FILES: usize = 500;
-/// One file at most, refused at the drop; the host's own payload limit is higher, the sandbox's memory is not.
+/// One file at most, refused at the drop; the host's own payload limit is higher.
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// Bytes held (compressed results waiting to be saved) or in flight (a file being read, a result being downloaded)
-/// at the same time. With one file's compression at work on top of it, this stays under the sandbox's 512 MiB.
+/// at the same time. One file's compression at work comes on top of it.
 pub const HELD_BUDGET: u64 = 96 << 20;
-/// Read and write requests sent in one call; the host stops a plug-in at 64 frames a call, and the interface tree
-/// and a notice take two.
-pub const REQUESTS_PER_CALL: usize = 60;
+/// Requests open at the same time: the host ends a plug-in with more than 256.
+pub const MAX_OPEN: usize = 60;
 
 pub struct TinyImg {
     files: Vec<Entry>,
@@ -50,8 +49,6 @@ pub struct TinyImg {
     /// month on that key. Shown only while that key is the one in the settings, and forgotten when it is replaced,
     /// so one key's use is never shown as another's.
     cloud_count: Option<(String, u32)>,
-    /// Frames sent during the current call.
-    frames: usize,
     /// [`HELD_BUDGET`], smaller in tests.
     budget: u64,
     /// The key field is open. It closes once a usable key is in and the person goes on (presses Enter, drops a
@@ -68,7 +65,6 @@ impl Default for TinyImg {
             next_request: 0,
             settings: Settings::default(),
             cloud_count: None,
-            frames: 0,
             budget: HELD_BUDGET,
             key_editing: true,
             key_draft: String::new(),
@@ -193,7 +189,6 @@ enum State {
 
 impl Plugin for TinyImg {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
-        self.frames = 0;
         match message {
             ToPlugin::Open { .. } | ToPlugin::Saved { .. } => {}
             ToPlugin::Input { text } => {
@@ -245,16 +240,12 @@ impl TinyImg {
             .sum()
     }
 
-    fn send(&mut self, host: &mut Host, message: &FromPlugin, payload: &[u8]) {
-        host.send(message, payload);
-        self.frames += 1;
-    }
-
-    /// Queued reads, queued downloads and wanted writes, as many as the frame budget and the byte budget allow;
-    /// the rest wait for the next message, and every answer is one.
+    /// Queued reads, queued downloads and wanted writes, as many as may be open and the byte budget allows; the rest
+    /// wait for the next message, and every answer is one.
     fn pump(&mut self, host: &mut Host) {
+        let mut open = self.files.iter().filter(|f| f.pending.is_some()).count();
         for i in 0..self.files.len() {
-            if self.frames >= REQUESTS_PER_CALL {
+            if open >= MAX_OPEN {
                 return;
             }
             let queued = matches!(self.files[i].state, State::Waiting | State::WaitingDownload);
@@ -269,7 +260,7 @@ impl TinyImg {
             if matches!(self.files[i].state, State::Waiting) {
                 let file = self.files[i].file;
                 self.files[i].state = State::Reading;
-                self.send(host, &FromPlugin::Read { request, file }, &[]);
+                host.send(&FromPlugin::Read { request, file }, &[]);
             } else {
                 let Some(url) = self.files[i].location.clone() else {
                     self.files[i].pending = None;
@@ -278,8 +269,7 @@ impl TinyImg {
                 };
                 let key = self.files[i].job.key.clone();
                 self.files[i].state = State::Downloading;
-                self.send(
-                    host,
+                host.send(
                     &FromPlugin::Http {
                         request,
                         method: Method::Get,
@@ -291,9 +281,10 @@ impl TinyImg {
                     &[],
                 );
             }
+            open += 1;
         }
         for i in 0..self.files.len() {
-            if self.frames >= REQUESTS_PER_CALL {
+            if open >= MAX_OPEN {
                 return;
             }
             let entry = &self.files[i];
@@ -329,7 +320,7 @@ impl TinyImg {
                 },
                 &bytes,
             );
-            self.frames += 1;
+            open += 1;
             self.files[i].state = State::Saving {
                 bytes,
                 lossless,
@@ -390,7 +381,6 @@ impl TinyImg {
                 }
                 if skipped > 0 {
                     host.notify(&format!("一次最多 {MAX_FILES} 个文件，有 {skipped} 个没有加入；保存或移除一些后再拖入"), Level::Warning);
-                    self.frames += 1;
                 }
             }
             Event::Clicked { id } => match id.as_str() {
@@ -431,7 +421,6 @@ impl TinyImg {
                     let key = value.trim().to_string();
                     if !key.is_empty() && !key_ok(&key) {
                         host.notify("Tinify 密钥只能是英文字母、数字和符号", Level::Warning);
-                        self.frames += 1;
                     }
                     let key = if key_ok(&key) { key } else { String::new() };
                     if key != self.settings.api_key {
@@ -462,7 +451,6 @@ impl TinyImg {
                         // The host shows the file it wrote, by the number it gave; never the original.
                         if let State::Saved { written, .. } = self.files[i].state {
                             host.reveal(written);
-                            self.frames += 1;
                         }
                     }
                     "remove" if self.files[i].pending.is_none() => {
@@ -606,7 +594,6 @@ impl TinyImg {
                 },
                 payload,
             );
-            self.frames += 1;
             return;
         }
         entry.state = match tinyimg_core::compress(payload, &entry.job.options) {
@@ -663,7 +650,6 @@ impl TinyImg {
         };
         let count =
             header(&headers, "Compression-Count").and_then(|v| v.trim().parse::<u32>().ok());
-        let mut sent = false;
         let state = match &entry.state {
             State::Uploading => {
                 if status == 201 {
@@ -682,7 +668,6 @@ impl TinyImg {
                                 },
                                 &[],
                             );
-                            sent = true;
                             State::Downloading
                         }
                         _ => State::Failed {
@@ -717,9 +702,6 @@ impl TinyImg {
         entry.state = state;
         if let Some(n) = count {
             self.cloud_count = Some((key, n));
-        }
-        if sent {
-            self.frames += 1;
         }
     }
 
@@ -1255,9 +1237,7 @@ pub fn output_name(original: &str, format: Format) -> String {
     }
 }
 
-ft_plugin_guest::plugin!(TinyImg);
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use ft_plugin_guest::core::ui::DroppedFile;
@@ -1387,6 +1367,7 @@ mod tests {
                 file: FileId(id),
                 name: name.into(),
                 size,
+                path: None,
             })
             .collect();
         deliver(
@@ -2379,13 +2360,12 @@ mod tests {
         assert!(text.contains("1 个文件排队中"), "{text}");
     }
 
-    /// Regression: 64 drops sent 64 reads plus the tree in one call, past the host's frame limit.
+    /// Regression: each answer brought on another batch, so that a long list had more requests open than the host allows.
     #[test]
-    fn requests_go_out_in_batches_under_the_hosts_frame_limit() {
+    fn only_so_many_requests_are_open() {
         let mut p = TinyImg::default();
         let out = drop(&mut p, (1..=70).map(|i| (i, "a.png", 10)).collect());
-        assert_eq!(reads(&out).len(), REQUESTS_PER_CALL);
-        assert!(out.len() <= 64, "{} frames", out.len());
+        assert_eq!(reads(&out).len(), MAX_OPEN);
         assert_eq!(
             rows(ui(&out))
                 .iter()
@@ -2394,36 +2374,29 @@ mod tests {
             10
         );
         let input = big_png();
-        let mut ids = reads(&out);
-        deliver(
-            &mut p,
-            ToPlugin::File {
-                request: ids[0],
-                outcome: FileOutcome::Data {
-                    size: input.len() as u64,
-                },
-            },
-            &input,
-        );
-        let out = sent();
-        assert_eq!(reads(&out).len(), 10, "the rest go out on the next message");
-        ids.extend(reads(&out));
-        for id in &ids[1..] {
+        let mut open = reads(&out);
+        let mut read = 0;
+        while let Some(request) = open.pop() {
             deliver(
                 &mut p,
                 ToPlugin::File {
-                    request: *id,
+                    request,
                     outcome: FileOutcome::Data {
                         size: input.len() as u64,
                     },
                 },
                 &input,
             );
+            read += 1;
+            open.extend(reads(&sent()));
+            assert_eq!(
+                open.len(),
+                (70 - read).min(MAX_OPEN),
+                "one for each answered"
+            );
         }
-        sent();
         let out = click(&mut p, "save_all");
-        assert_eq!(writes(&out).len(), REQUESTS_PER_CALL);
-        assert!(out.len() <= 64, "{} frames", out.len());
+        assert_eq!(writes(&out).len(), MAX_OPEN);
         assert_eq!(
             rows(ui(&out))
                 .iter()
@@ -2444,7 +2417,7 @@ mod tests {
             &[],
         );
         let out = sent();
-        assert_eq!(writes(&out).len(), 10);
+        assert_eq!(writes(&out).len(), 1);
         assert!(out.iter().all(|(m, p)| m.check(p.len()).is_ok()));
     }
 

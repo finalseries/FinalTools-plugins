@@ -1,12 +1,12 @@
 # 商店格式与发布步骤
 
-FinalTools 端安装器（FinalTools 仓库 PR 3）定下的索引与包格式，本仓库的 `ft-store` 工具照它产出。改格式先改安装器，再改这里。
+FinalTools 的安装器（FinalTools 仓库的 `ft-plugin-store`）定下的索引与包格式，本仓库的 `ft-store` 工具照它产出。改格式先改安装器，再改这里。
 
 ## 插件包（zip）
 
 - 文件名 `<id>-<version>.zip`，附在 tag 为 `<id>-v<version>` 的 Release 上。
 - 条目只在 zip 根目录：没有文件夹条目，名称里没有 `/` 或 `\`。名称 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头；不分大小写不重复。
-- 必含 `plugin.json`，以及它的 `entry` 所指的 `.wasm`（以 `\0asm` 开头）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等。
+- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等。
 - 压缩方法只有 stored（0）和 deflate（8）；不加密、不用 zip64、不分卷。CRC-32 会被验证；解压后的大小必须等于中央目录宣告的大小。
 - 上限：32 个条目，单个条目解压后 64 MiB，总共 96 MiB，解压比超过 100 倍拒收；整个包 1 字节到 64 MiB。
 
@@ -29,17 +29,16 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
     {
       "id": "tinyimg",
       "name": "TinyImg",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "author": "FinalTools",
       "description": "……",
-      "api": 1,
+      "api": 2,
       "keywords": ["tinyimg", "压缩图片"],
-      "permissions": { "files": ["read", "write"], "net": ["api.tinify.com"] },
-      "icon": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.1.0/icon.png",
+      "icon": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.2.0/icon.png",
       "package": {
-        "url": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.1.0/tinyimg-0.1.0.zip",
-        "size": 432929,
-        "sha256": "9b7fd828…"
+        "url": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.2.0/tinyimg-0.2.0.zip",
+        "size": 863117,
+        "sha256": "02c03cd5…"
       }
     }
   ]
@@ -47,39 +46,45 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 ```
 
 - `generated` 是 Unix 秒整数。
-- `id`、`name`、`version`、`author`、`description`（可省）、`keywords`、`permissions`（可省）的规则同 `plugin.json`（`ft_plugin_core::manifest`），而且**必须和包内 `plugin.json` 逐字相等**，否则 FinalTools 拒装。`api` 是该 `plugin.json` 的 `api`。`id` 不可重复。未知字段忽略。
+- `id`、`name`、`version`、`author`、`description`（可省）、`keywords`、`panel`（省略即 `true`）、`background`（省略即 `false`）的规则同 `plugin.json`（`ft_plugin_core::manifest`），而且**必须和包内 `plugin.json` 逐字相等**，否则 FinalTools 拒装。`api` 是该 `plugin.json` 的 `api`。`id` 不可重复。未知字段忽略。
 - `package.url` 与 `icon` 必须是 `https://github.com/finalseries/FinalTools-plugins/releases/download/<tag>/<file>`，恰好两段，每段 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头，没有查询串或片段。`size` 1 字节到 64 MiB；`sha256` 是 zip 的 SHA-256，64 位小写十六进制。
 
 ## index.json.sig
 
-base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名，签的是 `SHA-256(index.json 发布的原始字节)`，不做任何正规化；可带一个结尾换行，至多 1 KiB。密钥与 `FinalTools-update.json` 的同一把，由开发员的发布脚本签；本仓库的工具不碰密钥。
+base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名，签的是 `SHA-256(index.json 发布的原始字节)`，不做任何正规化；可带一个结尾换行，至多 1 KiB。密钥与 `FinalTools-update.json` 的同一把，由所有者用 `tools/publish.ps1` 签；`ft-store` 不碰密钥。
 
-## 发布一个插件
+## 发布
 
-在仓库根目录：
+插件以用户的身份运行，什么都能做，所以用户装到的程序必须就是审核过的那份源码编出来的：
 
-```sh
-# 1. 编 wasm 模块（release，LTO，strip 见根 Cargo.toml）
-cargo build -p tinyimg --release --target wasm32-unknown-unknown
+1. PR 合并后，CI 在 GitHub 托管的 `windows-latest` 上，从合并后的提交重新编译并打包每个插件（`tools/pack.sh`，`--locked`，不用缓存）。
+2. GitHub 为每个包的 SHA-256 与提交签一份来源证明（artifact attestation），包留在那次运行的 `packages` 里。
+3. 所有者执行 `tools/publish.ps1`。它只收有这份证明的包：由本仓库的 `ci.yml` 在 GitHub 的机器上从 `main` 编出来，一个字节都没变。
 
-# 2. 打包：plugin.json、模块（改名为 entry 所写的名字）、许可证
-cargo run -p ft-store -- pack --plugin plugins/tinyimg \
-    --wasm target/wasm32-unknown-unknown/release/tinyimg.wasm \
-    --extra LICENSE-MIT --extra LICENSE-APACHE --out dist
+开发者机器上编的包不发布。
 
-# 3. 照安装器的规则自检
-cargo run -p ft-store -- verify dist/tinyimg-0.1.0.zip
-
-# 4. 建 Release `tinyimg-v0.1.0`，把 dist/tinyimg-0.1.0.zip 作为资产上传（有 icon 就一并上传）
-
-# 5. 用商店里**所有**插件的包生成索引（索引是整个商店的，不是单个插件的）
-cargo run -p ft-store -- index --out dist/index.json dist/*.zip
-
-# 6. 发布脚本签名，得到 dist/index.json.sig；把两个文件替换到 Release `store-index` 的资产
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1            # 看 main 编出了什么，不改动任何东西
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Packages  # 新版本各建一个 Release：<id>-v<version>
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Index     # 生成索引、签名，替换 Release store-index 的两个资产
 ```
 
-`pack` 写出的名字就是 `<id>-<version>.zip`；`index` 由此推出 tag 与下载网址，所以第 4 步的 tag 和文件名要和它一致。`verify` 和 `index` 用的是 FinalTools 安装器那份 zip 读取器的移植（`tools/store/src/zipread.rs`，来源提交写在文件头），所以这里过的包安装器就收、这里拒的安装器也拒：zip64 标记或额外字段、多卷、加密、其他压缩方法、只差大小写的重名、解压比超过 100 倍（用乘法判断，100.5 倍也拒）、大小或 CRC 对不上，都在这里挡下。索引的 1 MiB 上限量的是实际写出的字节（带缩进和结尾换行）。
+- 插件有图标时（`icon.png` 放在插件文件夹里，`plugin.json` 的 `icon` 写它的名字），包里的那个图标也附在同一个 Release 上，索引的 `icon` 指的就是它。
+- 索引与签名必须成对：上传后会下载回来比对，任何一步失败就把原来那一对放回去。
+- 版本已有 Release 的插件不重发，索引用的是那个 Release 里的包。要发新版本，先改 `plugin.json` 和 `Cargo.toml` 的版本。
+- 索引是整个商店的，每次都包含所有插件。
+- `-Packages` 与 `-Index` 分开，因为改接口版本时顺序是：插件包、FinalTools、索引。索引先换的话，还没更新的用户会看到装不了的版本。
+- `-Index -SkipSign` 只生成索引，不签名也不上传。
+
+想在本机看打包结果：
+
+```sh
+tools/pack.sh                                            # dist/packages/<id>-<version>.zip
+cargo run -p ft-store -- verify dist/packages/*.zip      # 照安装器的规则检查
+```
+
+`ft-store` 读包用的就是 FinalTools 安装器那个文件（`vendor/ft-plugin-store/zip.rs`），所以这里过的包安装器就收，这里拒的安装器也拒。索引的 1 MiB 上限量的是实际写出的字节（带缩进和结尾换行）。
 
 ## 工具的依赖
 
-`ft-store` 是原生执行档，不进 wasm：`serde`、`serde_json`、`sha2`、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它；它本来就在 `png` 之下）。授权都在 `deny.toml` 的允许清单内。
+`ft-store` 不进任何插件：`serde`、`serde_json`、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。

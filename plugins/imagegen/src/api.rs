@@ -227,7 +227,7 @@ pub fn headers(auth: &Auth) -> Vec<Header> {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Made {
     pub bytes: Vec<u8>,
-    /// Unix seconds, OpenAI's clock: the sandbox has none.
+    /// Unix seconds, by OpenAI's clock.
     pub created: Option<u64>,
 }
 
@@ -554,8 +554,8 @@ const MAX_TOTAL_DELAY: u32 = 120;
 
 /// How long to wait before retry number `attempt` (from 1), in whole seconds as the host counts them, or none once
 /// the picture's retries or its waiting time (`waited`, in seconds) are used up. A real hint (a second or more) wins
-/// over the backoff of ours and is never cut short: one longer than the time left ends the retries. The sandbox has
-/// no randomness, so the pictures of one batch are spread by their place in it (`place` of `of`) instead: later only
+/// over the backoff of ours and is never cut short: one longer than the time left ends the retries. The pictures
+/// of one batch are spread by their place in it (`place` of `of`): later only
 /// than a hint, around our own backoff.
 pub fn delay(attempt: u32, waited: u32, hint: Option<u64>, place: usize, of: usize) -> Option<u32> {
     if attempt > MAX_RETRIES {

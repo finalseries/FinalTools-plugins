@@ -76,8 +76,8 @@ pub fn ask_code() -> Vec<u8> {
     json!({ "client_id": CLIENT }).to_string().into_bytes()
 }
 
-/// When an answer was sent, in Unix seconds: its `Date` ("Tue, 22 Dec 2026 02:37:28 GMT"), the only clock there is in
-/// the sandbox.
+/// When an answer was sent, in Unix seconds: its `Date` ("Tue, 22 Dec 2026 02:37:28 GMT"), the clock a sign-in
+/// goes by.
 pub fn sent_at(headers: &[Header]) -> Option<u64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",

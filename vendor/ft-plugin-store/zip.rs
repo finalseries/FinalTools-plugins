@@ -1,16 +1,3 @@
-//! The package reader FinalTools installs with, so that what `ft-store` accepts is what FinalTools accepts. Ported
-//! from the FinalTools repository, `crates/ft-plugin-store/src/zip.rs` at commit `9d56250` (the plug-in store's
-//! branch, 2026-12-19), with these differences only:
-//!
-//! - `flate2` inflates instead of `miniz_oxide` (`flate2` is already this tool's dependency), in [`inflate`], which
-//!   keeps `decompress_to_vec_with_limit`'s rules: the stream must reach its end and come to exactly the size.
-//! - One check is ahead of that commit: a zip64 end-of-central-directory record or locator (`PK\x06\x06`,
-//!   `PK\x06\x07`) in front of the classic record refuses the archive even when the classic record's own fields
-//!   carry no zip64 marker (Python's `zipfile` writes such an archive when its file-count limit is passed).
-//! - The writers are for the tests only, and [`inflates_too_much`] is a function of its own for them.
-//!
-//! When that file changes, port it again and update this note. What follows is the original's description.
-//!
 //! The archive a package comes in: a zip, read from its central directory with every limit the host wants and
 //! nothing the host does not need. Entries are plain file names at the root, none of them a name Windows keeps for a
 //! device; the methods are stored (0) and deflate (8); encryption, zip64, multi-volume archives and every other method
@@ -19,14 +6,18 @@
 //! is PKWARE's APPNOTE as read on 2026-12-19: the end-of-central-directory record (`PK\x05\x06`) closes the file with
 //! a comment of up to 65,535 bytes after it, each central-directory header (`PK\x01\x02`) names a local header
 //! (`PK\x03\x04`) whose own name and extra fields are skipped to reach the data. Zip64 is refused wherever it shows: the
-//! record's `0xFFFF` and `0xFFFFFFFF` markers, a directory entry's or a local header's `0xFFFFFFFF` sizes, or the
-//! zip64 extra field (`0x0001`) in either header. The local header must say what the
+//! record's `0xFFFF` and `0xFFFFFFFF` markers, a directory entry's or a local header's `0xFFFFFFFF` sizes, the zip64
+//! extra field (`0x0001`) in either header, and the zip64 end-of-central-directory record (`PK\x06\x06`) or its
+//! locator (`PK\x06\x07`, the 20 bytes just before the classic record) even when the classic record's own fields fit,
+//! since a reader that prefers them would see another directory. The local header must say what the
 //! directory says: the same name, method and flags, and, unless the flags announce a data descriptor (bit 3, where
 //! a writer may leave the local CRC and sizes at zero), the same CRC-32 and sizes.
 
 use std::fmt;
 
-/// What the reader refuses to go past; the package's limits are `LIMITS` in `main.rs`, the installer's own.
+use ft_plugin_core::manifest::is_device_name;
+
+/// What the reader refuses to go past; the package's limits are [`package::LIMITS`](crate::package::LIMITS).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub entries: usize,
@@ -94,14 +85,19 @@ impl fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 const EOCD: &[u8; 4] = b"PK\x05\x06";
+/// The zip64 end-of-central-directory record, after the directory.
+const EOCD64: &[u8; 4] = b"PK\x06\x06";
+/// The zip64 locator, just before the classic record.
+const LOCATOR64: &[u8; 4] = b"PK\x06\x07";
+const LOCATOR64_LEN: usize = 20;
 const CENTRAL: &[u8; 4] = b"PK\x01\x02";
 const LOCAL: &[u8; 4] = b"PK\x03\x04";
 const EOCD_LEN: usize = 22;
 const CENTRAL_LEN: usize = 46;
 const LOCAL_LEN: usize = 30;
 const MAX_COMMENT: usize = 65_535;
-pub const STORED: u16 = 0;
-pub const DEFLATE: u16 = 8;
+const STORED: u16 = 0;
+const DEFLATE: u16 = 8;
 const ENCRYPTED: u16 = 1 | (1 << 6);
 /// Bit 3: the CRC-32 and sizes follow the data in a descriptor; the local header may hold zeros for them.
 const DESCRIPTOR: u16 = 1 << 3;
@@ -117,8 +113,8 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// A plain file name at the root: 1 to 128 bytes of ASCII letters, digits, `.`, `_` and `-`, not starting or ending
-/// with `.`, and not a name Windows keeps for a device ([`is_device_name`]). Nothing with a separator, a drive, `..`
-/// or a space passes.
+/// with `.`, and not a name Windows keeps for a device (the manifest's [`is_device_name`], the rule a plug-in's id
+/// and file names are held to). Nothing with a separator, a drive, `..` or a space passes.
 pub fn is_plain_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_NAME
@@ -126,17 +122,6 @@ pub fn is_plain_name(s: &str) -> bool {
         && !s.ends_with('.')
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
         && !is_device_name(s)
-}
-
-/// The names Windows keeps for devices, in any letter case and with any extension after them (`con`, `NUL.txt`,
-/// `com1.tar.gz`): CON, PRN, AUX, NUL, COM0 to COM9 and LPT0 to LPT9. The part before the first `.` is what counts.
-pub fn is_device_name(s: &str) -> bool {
-    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
-    match stem.as_bytes() {
-        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
-        [b'C', b'O', b'M', d] | [b'L', b'P', b'T', d] => d.is_ascii_digit(),
-        _ => false,
-    }
 }
 
 /// The end-of-central-directory record: the last one in the trailing [`MAX_COMMENT`] + 22 bytes whose comment length
@@ -148,17 +133,6 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
     let lowest = bytes.len().saturating_sub(EOCD_LEN + MAX_COMMENT);
     (lowest..=bytes.len() - EOCD_LEN).rev().find(|&at| &bytes[at..at + 4] == EOCD && u16_at(bytes, at + 20).map(usize::from) == Some(bytes.len() - at - EOCD_LEN))
 }
-
-/// Whether a deflated entry of `uncompressed` bytes from `compressed` is past `ratio` to one. Multiplied, not
-/// divided: 1,005 bytes from 10 is 100.5 to one and is refused, where an integer quotient of 100 would let it by.
-pub fn inflates_too_much(uncompressed: u64, compressed: u64, ratio: u64) -> bool {
-    uncompressed > compressed.max(1).saturating_mul(ratio)
-}
-
-/// A zip64 end-of-central-directory record or its locator.
-const ZIP64_EOCD: &[u8; 4] = b"PK\x06\x06";
-const ZIP64_LOCATOR: &[u8; 4] = b"PK\x06\x07";
-const ZIP64_LOCATOR_LEN: usize = 20;
 
 /// Every entry of the archive, inflated and checked, in directory order.
 pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
@@ -175,16 +149,17 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
     if count == 0xFFFF || dir_size == 0xFFFF_FFFF || dir_at == 0xFFFF_FFFF {
         return Err(Refusal::Zip64);
     }
+    // A zip64 locator in its place, whatever the classic record says.
+    if eocd >= LOCATOR64_LEN && &bytes[eocd - LOCATOR64_LEN..eocd - LOCATOR64_LEN + 4] == LOCATOR64 {
+        return Err(Refusal::Zip64);
+    }
     let dir_at = dir_at as usize;
     let dir_end = dir_at.checked_add(dir_size as usize).ok_or(Refusal::NotZip)?;
     if dir_end > eocd {
         return Err(Refusal::NotZip);
     }
-    // Ahead of the installer's commit: a zip64 locator right before the record, or a zip64 record right after the
-    // directory, is zip64 though the classic record's fields fit. The locator counts only past the directory's end:
-    // the 20 bytes before the record may be the last entry's comment.
-    let locator = eocd.checked_sub(ZIP64_LOCATOR_LEN).filter(|&at| at >= dir_end).and_then(|at| bytes.get(at..at + 4));
-    if locator == Some(&ZIP64_LOCATOR[..]) || bytes.get(dir_end..dir_end + 4) == Some(&ZIP64_EOCD[..]) {
+    // Between the directory and the classic record: a zip64 record or locator anywhere there is zip64.
+    if bytes[dir_end..eocd].windows(4).any(|w| w == EOCD64 || w == LOCATOR64) {
         return Err(Refusal::Zip64);
     }
     if usize::from(count) > limits.entries {
@@ -235,7 +210,7 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
         if total > limits.total {
             return Err(Refusal::TotalTooLarge);
         }
-        if method == DEFLATE && inflates_too_much(u64::from(uncompressed), u64::from(compressed), limits.ratio) {
+        if method == DEFLATE && u64::from(uncompressed) > u64::from(compressed).max(1).saturating_mul(limits.ratio) {
             return Err(Refusal::Ratio(name));
         }
         // The local header, whose own name and extra lengths place the data.
@@ -278,9 +253,9 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
                 }
                 raw.to_vec()
             }
-            _ => match inflate(raw, uncompressed as usize) {
-                Some(d) => d,
-                None => return Err(Refusal::Data(name)),
+            _ => match miniz_oxide::inflate::decompress_to_vec_with_limit(raw, uncompressed as usize) {
+                Ok(d) if d.len() == uncompressed as usize => d,
+                _ => return Err(Refusal::Data(name)),
             },
         };
         if crc32(&data) != crc {
@@ -294,21 +269,6 @@ pub fn read(bytes: &[u8], limits: &Limits) -> Result<Vec<Entry>, Refusal> {
         return Err(Refusal::Header);
     }
     Ok(out)
-}
-
-/// A raw deflate stream inflated as the host's `miniz_oxide::inflate::decompress_to_vec_with_limit(raw, size)`
-/// followed by its length check does: the stream must reach its end, and come to exactly `size` bytes. One byte of
-/// room past `size` catches a stream that goes on; a stream cut short of its final block is refused even when the
-/// bytes so far are all there.
-fn inflate(raw: &[u8], size: usize) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; size + 1];
-    let mut d = flate2::Decompress::new(false);
-    let status = d.decompress(raw, &mut out, flate2::FlushDecompress::Finish).ok()?;
-    if status != flate2::Status::StreamEnd || d.total_out() != size as u64 {
-        return None;
-    }
-    out.truncate(size);
-    Some(out)
 }
 
 /// Whether an extra field carries the zip64 extended information (id `0x0001`).
@@ -339,33 +299,17 @@ pub fn crc32(data: &[u8]) -> u32 {
 
 /// Writes an archive of `entries` as a writer would, for tests and the local store tool: deflated when `deflate`,
 /// stored otherwise. Names are taken as given, so a test can write what the reader must refuse.
-#[cfg(test)]
 pub fn write(entries: &[(&str, &[u8])], deflate: bool) -> Vec<u8> {
     write_with(entries, |_| if deflate { DEFLATE } else { STORED }, 0, &[])
 }
 
 /// [`write`] with the method chosen per entry, flag bits set on every entry and an extra field on every entry.
-#[cfg(test)]
 pub fn write_with(entries: &[(&str, &[u8])], method: impl Fn(&str) -> u16, flags: u16, extra: &[u8]) -> Vec<u8> {
-    write_split(entries, method, flags, extra, extra)
-}
-
-/// [`write_with`] with one extra field for the local headers and another for the central directory, as a writer
-/// that puts zip64 information in the local header alone (Python's `zipfile` with `force_zip64=True`) does.
-#[cfg(test)]
-pub fn write_split(entries: &[(&str, &[u8])], method: impl Fn(&str) -> u16, flags: u16, local_extra: &[u8], extra: &[u8]) -> Vec<u8> {
-    use std::io::Write;
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
         let method = method(name);
-        let packed = if method == DEFLATE {
-            let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
-            e.write_all(data).unwrap();
-            e.finish().unwrap()
-        } else {
-            data.to_vec()
-        };
+        let packed = if method == DEFLATE { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
         let crc = crc32(data);
         let local_at = out.len() as u32;
         out.extend_from_slice(LOCAL);
@@ -377,9 +321,9 @@ pub fn write_split(entries: &[(&str, &[u8])], method: impl Fn(&str) -> u16, flag
         out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(local_extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(local_extra);
+        out.extend_from_slice(extra);
         out.extend_from_slice(&packed);
         central.extend_from_slice(CENTRAL);
         central.extend_from_slice(&[20, 0, 20, 0]);
@@ -651,6 +595,50 @@ mod tests {
         assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64));
     }
 
+    /// `z` with a zip64 end-of-central-directory record and/or locator put between its directory and its classic
+    /// record, as a writer that went to zip64 for its entry count leaves them; the classic record still fits.
+    fn with_zip64_end(z: &[u8], record: bool, locator: bool) -> Vec<u8> {
+        let eocd = z.len() - EOCD_LEN;
+        let count = u64::from(u16_at(z, eocd + 10).unwrap());
+        let dir_size = u64::from(u32_at(z, eocd + 12).unwrap());
+        let dir_at = u64::from(u32_at(z, eocd + 16).unwrap());
+        let mut out = z[..eocd].to_vec();
+        let record_at = out.len() as u64;
+        if record {
+            out.extend_from_slice(EOCD64);
+            out.extend_from_slice(&44u64.to_le_bytes());
+            out.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            for v in [count, count, dir_size, dir_at] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        if locator {
+            out.extend_from_slice(LOCATOR64);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&record_at.to_le_bytes());
+            out.extend_from_slice(&1u32.to_le_bytes());
+        }
+        out.extend_from_slice(&z[eocd..]);
+        out
+    }
+
+    #[test]
+    fn a_zip64_end_record_or_locator_is_refused_though_the_classic_record_fits() {
+        let z = write(&[("a.txt", b"a"), ("b.txt", b"bb"), ("c.txt", b"ccc")], true);
+        assert_eq!(read(&z, &WIDE).map(|e| e.len()), Ok(3), "the archive as written is good");
+        for (record, locator, case) in [(true, true, "record and locator"), (true, false, "the record alone"), (false, true, "the locator alone")] {
+            let bad = with_zip64_end(&z, record, locator);
+            assert_eq!(bad.len(), z.len() + if record { 56 } else { 0 } + if locator { LOCATOR64_LEN } else { 0 }, "{case}");
+            assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64), "{case}");
+        }
+        // The locator counts in its place even when the directory's size takes in its bytes.
+        let mut bad = with_zip64_end(&z, false, true);
+        let eocd = bad.len() - EOCD_LEN;
+        let size = u32_at(&bad, eocd + 12).unwrap() + LOCATOR64_LEN as u32;
+        bad[eocd + 12..eocd + 16].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(read(&bad, &WIDE), Err(Refusal::Zip64), "a locator inside the directory's size");
+    }
+
     #[test]
     fn a_directory_that_does_not_line_up_is_a_bad_header() {
         let z = write(&[("a.txt", b"a"), ("b.txt", b"b")], false);
@@ -673,93 +661,5 @@ mod tests {
         let mut bad = z.clone();
         bad[0] = b'Q';
         assert_eq!(read(&bad, &WIDE), Err(Refusal::Header));
-    }
-
-    // The tests below are this port's own, for what it does differently or ahead.
-
-    #[test]
-    fn the_ratio_is_judged_by_multiplication() {
-        assert!(inflates_too_much(1_005, 10, 100), "100.5 to one");
-        assert!(!inflates_too_much(1_000, 10, 100), "exactly 100 to one");
-        assert!(inflates_too_much(1_001, 10, 100));
-        assert!(!inflates_too_much(1, 0, 100) && inflates_too_much(101, 0, 100), "zero compressed bytes count as one");
-        assert!(!inflates_too_much(u64::MAX, u64::MAX, 100), "no overflow");
-    }
-
-    /// A stream flushed but never finished: every byte is there, the final block is not. The installer's
-    /// `miniz_oxide` refuses it, so `flate2` here must too.
-    #[test]
-    fn a_deflate_stream_without_its_end_is_refused_as_the_installer_does() {
-        let mut c = flate2::Compress::new(flate2::Compression::new(6), false);
-        let mut cut = vec![0u8; 256];
-        c.compress(b"hello world", &mut cut, flate2::FlushCompress::Sync).unwrap();
-        cut.truncate(c.total_out() as usize);
-        assert_eq!(inflate(&cut, 11), None, "no final block");
-        let mut whole = vec![0u8; 256];
-        let mut c = flate2::Compress::new(flate2::Compression::new(6), false);
-        c.compress(b"hello world", &mut whole, flate2::FlushCompress::Finish).unwrap();
-        whole.truncate(c.total_out() as usize);
-        assert_eq!(inflate(&whole, 11).as_deref(), Some(&b"hello world"[..]));
-        assert_eq!(inflate(&whole, 10), None, "more than announced");
-        assert_eq!(inflate(&whole, 12), None, "less than announced");
-    }
-
-    /// Regression: an archive whose classic record fits but which carries a zip64 end-of-central-directory record
-    /// and locator (Python's `zipfile` with `ZIP_FILECOUNT_LIMIT = 1` and three entries) was read.
-    #[test]
-    fn a_zip64_end_record_or_locator_is_refused_though_the_classic_record_fits() {
-        let entries: [(&str, &[u8]); 3] = [("a.txt", b"a"), ("b.txt", b"b"), ("c.txt", b"c")];
-        let z = write(&entries, false);
-        assert!(read(&z, &WIDE).is_ok());
-        // Python's layout: the directory, then the zip64 record (56 bytes), the locator (20), the classic record.
-        let eocd = z.len() - EOCD_LEN;
-        let dir_at = u32_at(&z, eocd + 16).unwrap() as usize;
-        let dir_size = u32_at(&z, eocd + 12).unwrap() as u64;
-        let dir_end = eocd;
-        let mut record = ZIP64_EOCD.to_vec();
-        record.extend_from_slice(&44u64.to_le_bytes());
-        record.extend_from_slice(&[45, 0, 45, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-        record.extend_from_slice(&3u64.to_le_bytes());
-        record.extend_from_slice(&3u64.to_le_bytes());
-        record.extend_from_slice(&dir_size.to_le_bytes());
-        record.extend_from_slice(&(dir_at as u64).to_le_bytes());
-        let mut locator = ZIP64_LOCATOR.to_vec();
-        locator.extend_from_slice(&[0, 0, 0, 0]);
-        locator.extend_from_slice(&(dir_end as u64).to_le_bytes());
-        locator.extend_from_slice(&1u32.to_le_bytes());
-        let mut both = z[..dir_end].to_vec();
-        both.extend_from_slice(&record);
-        both.extend_from_slice(&locator);
-        both.extend_from_slice(&z[eocd..]);
-        assert_eq!(read(&both, &WIDE), Err(Refusal::Zip64), "record and locator");
-        let mut only_locator = z[..dir_end].to_vec();
-        only_locator.extend_from_slice(&locator);
-        only_locator.extend_from_slice(&z[eocd..]);
-        assert_eq!(read(&only_locator, &WIDE), Err(Refusal::Zip64), "the locator alone");
-        let mut only_record = z[..dir_end].to_vec();
-        only_record.extend_from_slice(&record);
-        only_record.extend_from_slice(&z[eocd..]);
-        assert_eq!(read(&only_record, &WIDE), Err(Refusal::Zip64), "the record alone");
-    }
-
-    /// Regression: a plain archive whose last entry's comment is a locator signature and 16 more bytes, so that the
-    /// 20 bytes before the end record looked like a zip64 locator, was refused. The locator counts only past the
-    /// directory's end.
-    #[test]
-    fn a_comment_that_looks_like_a_locator_is_not_one() {
-        let z = write(&[("a.txt", b"a")], false);
-        let eocd = z.len() - EOCD_LEN;
-        let dir_at = u32_at(&z, eocd + 16).unwrap() as usize;
-        let mut comment = ZIP64_LOCATOR.to_vec();
-        comment.extend_from_slice(&[b'a'; 16]);
-        let mut with = z[..eocd].to_vec();
-        with[dir_at + 32..dir_at + 34].copy_from_slice(&(comment.len() as u16).to_le_bytes());
-        with.extend_from_slice(&comment);
-        let mut record = z[eocd..].to_vec();
-        let dir_size = u32_at(&record, 12).unwrap() + comment.len() as u32;
-        record[12..16].copy_from_slice(&dir_size.to_le_bytes());
-        with.extend_from_slice(&record);
-        assert_eq!(&with[with.len() - EOCD_LEN - 20..with.len() - EOCD_LEN - 16], ZIP64_LOCATOR);
-        assert_eq!(names(&read(&with, &WIDE).unwrap()), ["a.txt"]);
     }
 }

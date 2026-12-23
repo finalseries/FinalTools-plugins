@@ -933,7 +933,7 @@ impl ImageGen {
                     },
                 }
             }
-            // The sandbox has no clock, so that a token ran out is learnt this way.
+            // That a token ran out is learnt this way.
             HttpOutcome::Response { status: 401, .. } if lane == Lane::Account && !job.renewed => {
                 self.renew(i, host);
                 return;
@@ -1645,7 +1645,7 @@ impl Entry {
             buttons.push(row_button("remove", "移除记录"));
         }
         let icon = self.icon.map(|picture| Picture::Sent { picture });
-        // The sandbox knows no time zone, so the time is OpenAI's, in UTC, and says so.
+        // The time is OpenAI's, in UTC, and says so.
         let time = o.created.map(|t| {
             let (_, m, d) = name::date(t);
             format!("{m}/{d} {:02}:{:02} UTC", t / 3_600 % 24, t / 60 % 60)
@@ -1768,8 +1768,6 @@ fn row_button(id: &str, label: &str) -> RowButton {
         label: label.into(),
     }
 }
-
-ft_plugin_guest::plugin!(ImageGen);
 
 #[cfg(test)]
 mod tests;

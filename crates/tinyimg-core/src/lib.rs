@@ -1,6 +1,5 @@
 //! TinyImg's compression core: bytes of a PNG, JPEG or WebP in, smaller bytes of the same format out. No file, no
-//! network, no thread: the plug-in around it does the talking with FinalTools, and this crate is tested natively and
-//! built for `wasm32-unknown-unknown` unchanged.
+//! network, no thread: the plug-in around it does the talking with FinalTools.
 //!
 //! - [`sniff`] tells the format from the first bytes; the file's extension is never trusted. [`probe`] reads the
 //!   header only: format, width and height, without a pixel decoded.
@@ -32,9 +31,9 @@ use std::fmt;
 
 pub use complete::check_complete;
 pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
-pub use quant::{quantize, Quantized};
 #[doc(hidden)]
 pub use png_codec::candidates as png_candidates;
+pub use quant::{quantize, Quantized};
 
 /// A quantized picture as a palette PNG, for callers that quantize themselves. `meta` goes in as it is.
 pub fn encode_palette(q: &Quantized, meta: &Metadata) -> Vec<u8> {
@@ -43,7 +42,7 @@ pub fn encode_palette(q: &Quantized, meta: &Metadata) -> Vec<u8> {
 
 /// Pixels an image may have at most (about 5,500 by 3,600); above it [`Error::TooLarge`], before any pixel is
 /// allocated. Four bytes a pixel is 80 MiB of RGBA; the encoders hold about three times that at their peak, and the
-/// input file is in memory too, which together stays under the sandbox's limit with room to work.
+/// input file is in memory too.
 pub const MAX_PIXELS: u64 = 20_000_000;
 
 /// The width and the height may each be at most this, whatever the pixel count: the quantizer's and the filters'
@@ -99,7 +98,11 @@ impl Image {
     /// `rgba` must hold `width * height * 4` bytes.
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Option<Image> {
         let n = u64::from(width) * u64::from(height) * 4;
-        (n == rgba.len() as u64 && width > 0 && height > 0).then_some(Image { width, height, rgba })
+        (n == rgba.len() as u64 && width > 0 && height > 0).then_some(Image {
+            width,
+            height,
+            rgba,
+        })
     }
 
     pub fn pixels(&self) -> impl Iterator<Item = [u8; 4]> + '_ {
@@ -113,7 +116,11 @@ impl Image {
 
     /// Every pixel has red equal to green equal to blue.
     pub fn is_grey(&self) -> bool {
-        self.rgba.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2])
+        self.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[0] == p[1] && p[1] == p[2])
     }
 
     /// The distinct colours, exactly as stored (two transparent pixels with different hidden colours are two
@@ -164,7 +171,10 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { mode: Mode::Lossy, quality: DEFAULT_QUALITY }
+        Options {
+            mode: Mode::Lossy,
+            quality: DEFAULT_QUALITY,
+        }
     }
 }
 
@@ -199,7 +209,10 @@ pub enum Error {
     /// A kind of the format this crate does not handle.
     Unsupported(Unsupported),
     /// More than [`MAX_PIXELS`], or a side over [`MAX_SIDE`].
-    TooLarge { width: u32, height: u32 },
+    TooLarge {
+        width: u32,
+        height: u32,
+    },
     /// The file is damaged or truncated.
     Decode(String),
     Encode(String),
@@ -231,7 +244,10 @@ impl fmt::Display for Error {
         match self {
             Error::Unrecognised => write!(f, "not a PNG, JPEG or WebP"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
-            Error::TooLarge { width, height } => write!(f, "{width}x{height} is more than {MAX_PIXELS} pixels or over {MAX_SIDE} on a side"),
+            Error::TooLarge { width, height } => write!(
+                f,
+                "{width}x{height} is more than {MAX_PIXELS} pixels or over {MAX_SIDE} on a side"
+            ),
             Error::Decode(why) => write!(f, "cannot decode: {why}"),
             Error::Encode(why) => write!(f, "cannot encode: {why}"),
         }
@@ -243,7 +259,12 @@ impl std::error::Error for Error {}
 /// The whole job: sniff, decode, encode under `options` with the metadata carried over, keep the smaller of input
 /// and output.
 pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
-    let Decoded { format, mut image, exact, meta } = decode(input)?;
+    let Decoded {
+        format,
+        mut image,
+        exact,
+        meta,
+    } = decode(input)?;
     let (bytes, lossless) = match format {
         Format::Png => {
             if options.mode == Mode::Lossless && !exact {
@@ -257,7 +278,9 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
             // Clearing the colour under transparent pixels is a change to the pixels, so only lossy mode does it.
             let cleared = options.mode == Mode::Lossy && image.clear_transparent();
             // A palette is RGB, which a GRAY profile is not for: under one, the grey layouts are all there is.
-            let lossy = options.mode == Mode::Lossy && channels != decode::Channels::Grey && image.colours(256).is_none();
+            let lossy = options.mode == Mode::Lossy
+                && channels != decode::Channels::Grey
+                && image.colours(256).is_none();
             if lossy {
                 let q = quantize(&image, quant::DEFAULT_DITHER);
                 (png_codec::encode_indexed(&q, &meta), false)
@@ -274,7 +297,11 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
         Format::WebP => (webp::encode(&image, &meta)?, exact),
     };
     if bytes.len() < input.len() {
-        Ok(Outcome::Shrunk { format, bytes, lossless })
+        Ok(Outcome::Shrunk {
+            format,
+            bytes,
+            lossless,
+        })
     } else {
         Ok(Outcome::AlreadySmall { format })
     }
@@ -307,7 +334,11 @@ pub(crate) mod testing {
                 let r = (x * 255 / width.max(1)) as u8;
                 let g = (y * 255 / height.max(1)) as u8;
                 let b = ((x + y) * 255 / (width + height).max(1)) as u8;
-                let a = if alpha { (255 - (x + y) * 255 / (width + height).max(1)) as u8 } else { 255 };
+                let a = if alpha {
+                    (255 - (x + y) * 255 / (width + height).max(1)) as u8
+                } else {
+                    255
+                };
                 rgba.extend_from_slice(&[r, g, b, a]);
             }
         }
@@ -341,7 +372,14 @@ pub(crate) mod testing {
     /// the hidden colour too".
     pub fn with_hidden_colour(width: u32, height: u32) -> Image {
         let mut img = gradient(width, height, false);
-        for (i, p) in img.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate().take(width as usize * 3) {
+        for (i, p) in img
+            .rgba
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .take(width as usize * 3)
+        {
             *p = [(i % 251) as u8, 77, (i % 13) as u8, 0];
         }
         img
@@ -354,14 +392,23 @@ pub(crate) mod testing {
         e.set_color(png::ColorType::Rgba);
         e.set_depth(png::BitDepth::Eight);
         e.set_compression(png::Compression::Fast);
-        e.write_header().unwrap().write_image_data(&img.rgba).unwrap();
+        e.write_header()
+            .unwrap()
+            .write_image_data(&img.rgba)
+            .unwrap();
         out
     }
 
     /// Peak signal-to-noise ratio over all four channels, in decibels; 99 for identical pictures.
     pub fn psnr(a: &Image, b: &Image) -> f64 {
         assert_eq!((a.width, a.height), (b.width, b.height));
-        let mse: f64 = a.rgba.iter().zip(&b.rgba).map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2)).sum::<f64>() / a.rgba.len() as f64;
+        let mse: f64 = a
+            .rgba
+            .iter()
+            .zip(&b.rgba)
+            .map(|(&x, &y)| (f64::from(x) - f64::from(y)).powi(2))
+            .sum::<f64>()
+            / a.rgba.len() as f64;
         if mse == 0.0 {
             99.0
         } else {
@@ -377,13 +424,41 @@ mod tests {
 
     #[test]
     fn a_lossless_png_rewrite_keeps_every_pixel_and_is_smaller() {
-        for img in [gradient(120, 80, true), gradient(120, 80, false), flat(100, 60, &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 128]]), grey(90, 70)] {
+        for img in [
+            gradient(120, 80, true),
+            gradient(120, 80, false),
+            flat(
+                100,
+                60,
+                &[[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 128]],
+            ),
+            grey(90, 70),
+        ] {
             let input = png_of(&img);
-            let out = compress(&input, &Options { mode: Mode::Lossless, ..Options::default() }).unwrap();
-            let Outcome::Shrunk { format, bytes, lossless } = out else { panic!("{out:?}") };
+            let out = compress(
+                &input,
+                &Options {
+                    mode: Mode::Lossless,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let Outcome::Shrunk {
+                format,
+                bytes,
+                lossless,
+            } = out
+            else {
+                panic!("{out:?}")
+            };
             assert_eq!(format, Format::Png);
             assert!(lossless);
-            assert!(bytes.len() < input.len(), "{} < {}", bytes.len(), input.len());
+            assert!(
+                bytes.len() < input.len(),
+                "{} < {}",
+                bytes.len(),
+                input.len()
+            );
             let back = decode(&bytes).unwrap();
             assert_eq!(back.image, img);
         }
@@ -394,12 +469,25 @@ mod tests {
     #[test]
     fn compress_keeps_a_png_s_colour_chunks_and_refuses_a_profile_for_other_pixels() {
         use decode::fixtures::*;
-        for (img, space) in [(gradient(120, 80, true), None), (gradient(120, 80, false), Some(b"RGB ")), (grey(90, 70), Some(b"GRAY"))] {
+        for (img, space) in [
+            (gradient(120, 80, true), None),
+            (gradient(120, 80, false), Some(b"RGB ")),
+            (grey(90, 70), Some(b"GRAY")),
+        ] {
             let input = png_with_colour_chunks(&img, space);
             let before = decode(&input).unwrap().meta;
             for mode in [Mode::Lossless, Mode::Lossy] {
-                let out = compress(&input, &Options { mode, ..Options::default() }).unwrap();
-                let Outcome::Shrunk { bytes, .. } = out else { panic!("{space:?} {mode:?}: {out:?}") };
+                let out = compress(
+                    &input,
+                    &Options {
+                        mode,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+                let Outcome::Shrunk { bytes, .. } = out else {
+                    panic!("{space:?} {mode:?}: {out:?}")
+                };
                 let after = decode(&bytes).unwrap();
                 assert_eq!(after.meta, before, "{space:?} {mode:?}");
                 if mode == Mode::Lossless {
@@ -409,7 +497,16 @@ mod tests {
         }
         let cmyk = png_with_colour_chunks(&gradient(40, 30, false), Some(b"CMYK"));
         for mode in [Mode::Lossless, Mode::Lossy] {
-            assert_eq!(compress(&cmyk, &Options { mode, ..Options::default() }), Err(Error::Unsupported(Unsupported::ColourMetadata)));
+            assert_eq!(
+                compress(
+                    &cmyk,
+                    &Options {
+                        mode,
+                        ..Options::default()
+                    }
+                ),
+                Err(Error::Unsupported(Unsupported::ColourMetadata))
+            );
         }
     }
 
@@ -418,22 +515,56 @@ mod tests {
     fn lossless_keeps_the_colour_under_transparent_pixels() {
         for img in [with_hidden_colour(64, 48), {
             // Few colours, so the palette path: two transparent entries with different hidden colours.
-            flat(40, 30, &[[9, 9, 9, 0], [200, 1, 1, 0], [1, 2, 3, 255], [4, 5, 6, 255]])
+            flat(
+                40,
+                30,
+                &[[9, 9, 9, 0], [200, 1, 1, 0], [1, 2, 3, 255], [4, 5, 6, 255]],
+            )
         }] {
             let input = png_of(&img);
-            let out = compress(&input, &Options { mode: Mode::Lossless, ..Options::default() }).unwrap();
-            let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
+            let out = compress(
+                &input,
+                &Options {
+                    mode: Mode::Lossless,
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+            let Outcome::Shrunk {
+                bytes, lossless, ..
+            } = out
+            else {
+                panic!("{out:?}")
+            };
             assert!(lossless);
-            assert_eq!(decode(&bytes).unwrap().image.rgba, img.rgba, "every byte, hidden ones included");
+            assert_eq!(
+                decode(&bytes).unwrap().image.rgba,
+                img.rgba,
+                "every byte, hidden ones included"
+            );
         }
         // Lossy mode may clear them, and says so by not calling the result lossless.
-        let img = flat(40, 30, &[[9, 9, 9, 0], [200, 1, 1, 0], [1, 2, 3, 255], [4, 5, 6, 255]]);
+        let img = flat(
+            40,
+            30,
+            &[[9, 9, 9, 0], [200, 1, 1, 0], [1, 2, 3, 255], [4, 5, 6, 255]],
+        );
         let out = compress(&png_of(&img), &Options::default()).unwrap();
-        let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
+        let Outcome::Shrunk {
+            bytes, lossless, ..
+        } = out
+        else {
+            panic!("{out:?}")
+        };
         assert!(!lossless);
         let back = decode(&bytes).unwrap().image;
         assert!(back.pixels().all(|p| p[3] != 0 || p == [0, 0, 0, 0]));
-        assert!(back.pixels().zip(img.pixels()).all(|(a, b)| a[3] == b[3] && (a[3] == 0 || a == b)), "visible pixels untouched");
+        assert!(
+            back.pixels()
+                .zip(img.pixels())
+                .all(|(a, b)| a[3] == b[3] && (a[3] == 0 || a == b)),
+            "visible pixels untouched"
+        );
     }
 
     #[test]
@@ -441,11 +572,20 @@ mod tests {
         let img = gradient(160, 120, true);
         let input = png_of(&img);
         let out = compress(&input, &Options::default()).unwrap();
-        let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
+        let Outcome::Shrunk {
+            bytes, lossless, ..
+        } = out
+        else {
+            panic!("{out:?}")
+        };
         assert!(!lossless);
         let back = decode(&bytes).unwrap();
         assert_eq!((back.image.width, back.image.height), (160, 120));
-        assert!(psnr(&img, &back.image) > 30.0, "{}", psnr(&img, &back.image));
+        assert!(
+            psnr(&img, &back.image) > 30.0,
+            "{}",
+            psnr(&img, &back.image)
+        );
         assert!(back.image.colours(256).is_some(), "a palette image");
     }
 
@@ -453,7 +593,12 @@ mod tests {
     fn a_png_with_few_colours_is_rewritten_losslessly_even_in_lossy_mode() {
         let img = flat(64, 64, &[[10, 20, 30, 255], [200, 100, 0, 255]]);
         let out = compress(&png_of(&img), &Options::default()).unwrap();
-        let Outcome::Shrunk { bytes, lossless, .. } = out else { panic!("{out:?}") };
+        let Outcome::Shrunk {
+            bytes, lossless, ..
+        } = out
+        else {
+            panic!("{out:?}")
+        };
         assert!(lossless);
         assert_eq!(decode(&bytes).unwrap().image, img);
     }
@@ -462,29 +607,91 @@ mod tests {
     fn a_jpeg_is_re_encoded_at_the_quality_asked_and_left_alone_in_lossless_mode() {
         let img = gradient(160, 120, false);
         let mut input = Vec::new();
-        let rgb: Vec<u8> = img.rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut input, 97).encode(&rgb, 160, 120, image::ExtendedColorType::Rgb8).unwrap();
-        let out = compress(&input, &Options { quality: 70, ..Options::default() }).unwrap();
-        let Outcome::Shrunk { format, bytes, lossless } = out else { panic!("{out:?}") };
+        let rgb: Vec<u8> = img
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut input, 97)
+            .encode(&rgb, 160, 120, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let out = compress(
+            &input,
+            &Options {
+                quality: 70,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let Outcome::Shrunk {
+            format,
+            bytes,
+            lossless,
+        } = out
+        else {
+            panic!("{out:?}")
+        };
         assert_eq!(format, Format::Jpeg);
         assert!(!lossless);
         let back = decode(&bytes).unwrap();
         assert_eq!((back.image.width, back.image.height), (160, 120));
-        assert!(psnr(&img, &back.image) > 28.0, "{}", psnr(&img, &back.image));
-        assert_eq!(compress(&input, &Options { mode: Mode::Lossless, ..Options::default() }).unwrap(), Outcome::AlreadySmall { format: Format::Jpeg });
-        let better = compress(&input, &Options { quality: 90, ..Options::default() }).unwrap();
-        let Outcome::Shrunk { bytes: b90, .. } = better else { panic!() };
+        assert!(
+            psnr(&img, &back.image) > 28.0,
+            "{}",
+            psnr(&img, &back.image)
+        );
+        assert_eq!(
+            compress(
+                &input,
+                &Options {
+                    mode: Mode::Lossless,
+                    ..Options::default()
+                }
+            )
+            .unwrap(),
+            Outcome::AlreadySmall {
+                format: Format::Jpeg
+            }
+        );
+        let better = compress(
+            &input,
+            &Options {
+                quality: 90,
+                ..Options::default()
+            },
+        )
+        .unwrap();
+        let Outcome::Shrunk { bytes: b90, .. } = better else {
+            panic!()
+        };
         assert!(b90.len() > bytes.len(), "quality 90 is larger than 70");
     }
 
     #[test]
     fn a_webp_is_re_encoded_losslessly() {
-        let img = flat(80, 60, &[[1, 2, 3, 255], [4, 5, 6, 255], [7, 8, 9, 255], [250, 250, 250, 255]]);
+        let img = flat(
+            80,
+            60,
+            &[
+                [1, 2, 3, 255],
+                [4, 5, 6, 255],
+                [7, 8, 9, 255],
+                [250, 250, 250, 255],
+            ],
+        );
         let mut input = Vec::new();
-        image_webp::WebPEncoder::new(&mut input).encode(&img.rgba, 80, 60, image_webp::ColorType::Rgba8).unwrap();
+        image_webp::WebPEncoder::new(&mut input)
+            .encode(&img.rgba, 80, 60, image_webp::ColorType::Rgba8)
+            .unwrap();
         let out = compress(&input, &Options::default()).unwrap();
         match out {
-            Outcome::Shrunk { format, bytes, lossless } => {
+            Outcome::Shrunk {
+                format,
+                bytes,
+                lossless,
+            } => {
                 assert_eq!(format, Format::WebP);
                 assert!(lossless);
                 assert_eq!(decode(&bytes).unwrap().image, img);
@@ -501,26 +708,68 @@ mod tests {
             Outcome::Shrunk { bytes, .. } => bytes,
             Outcome::AlreadySmall { .. } => return,
         };
-        assert_eq!(compress(&once, &Options::default()).unwrap(), Outcome::AlreadySmall { format: Format::Png }, "the output of one pass is as small as the next pass gets");
+        assert_eq!(
+            compress(&once, &Options::default()).unwrap(),
+            Outcome::AlreadySmall {
+                format: Format::Png
+            },
+            "the output of one pass is as small as the next pass gets"
+        );
     }
 
     #[test]
     fn errors_name_what_went_wrong() {
-        assert_eq!(compress(b"hello", &Options::default()), Err(Error::Unrecognised));
-        assert!(matches!(compress(&png_of(&grey(8, 8))[..40], &Options::default()), Err(Error::Decode(_))));
+        assert_eq!(
+            compress(b"hello", &Options::default()),
+            Err(Error::Unrecognised)
+        );
+        assert!(matches!(
+            compress(&png_of(&grey(8, 8))[..40], &Options::default()),
+            Err(Error::Decode(_))
+        ));
         let one_bit = |w: u32, h: u32| {
             let mut big = Vec::new();
             let mut e = png::Encoder::new(&mut big, w, h);
             e.set_color(png::ColorType::Grayscale);
             e.set_depth(png::BitDepth::One);
-            e.write_header().unwrap().write_image_data(&vec![0u8; (w as usize).div_ceil(8) * h as usize]).unwrap();
+            e.write_header()
+                .unwrap()
+                .write_image_data(&vec![0u8; (w as usize).div_ceil(8) * h as usize])
+                .unwrap();
             big
         };
-        assert_eq!(compress(&one_bit(6_000, 4_000), &Options::default()), Err(Error::TooLarge { width: 6_000, height: 4_000 }), "too many pixels");
-        assert_eq!(compress(&one_bit(20_000, 1), &Options::default()), Err(Error::TooLarge { width: 20_000, height: 1 }), "too wide for the row buffers");
-        assert_eq!(compress(&one_bit(1, 20_000), &Options::default()), Err(Error::TooLarge { width: 1, height: 20_000 }), "too tall");
-        assert!(compress(&one_bit(MAX_SIDE, 1), &Options::default()).is_ok(), "exactly the side limit");
-        assert!(probe(&one_bit(1, 20_000)).is_err(), "the probe refuses the same");
+        assert_eq!(
+            compress(&one_bit(6_000, 4_000), &Options::default()),
+            Err(Error::TooLarge {
+                width: 6_000,
+                height: 4_000
+            }),
+            "too many pixels"
+        );
+        assert_eq!(
+            compress(&one_bit(20_000, 1), &Options::default()),
+            Err(Error::TooLarge {
+                width: 20_000,
+                height: 1
+            }),
+            "too wide for the row buffers"
+        );
+        assert_eq!(
+            compress(&one_bit(1, 20_000), &Options::default()),
+            Err(Error::TooLarge {
+                width: 1,
+                height: 20_000
+            }),
+            "too tall"
+        );
+        assert!(
+            compress(&one_bit(MAX_SIDE, 1), &Options::default()).is_ok(),
+            "exactly the side limit"
+        );
+        assert!(
+            probe(&one_bit(1, 20_000)).is_err(),
+            "the probe refuses the same"
+        );
     }
 
     #[test]
@@ -531,7 +780,16 @@ mod tests {
         e.set_depth(png::BitDepth::Sixteen);
         let data: Vec<u8> = (0..4 * 4 * 6).map(|i| (i * 37 % 256) as u8).collect();
         e.write_header().unwrap().write_image_data(&data).unwrap();
-        assert!(matches!(compress(&input, &Options { mode: Mode::Lossless, ..Options::default() }), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            compress(
+                &input,
+                &Options {
+                    mode: Mode::Lossless,
+                    ..Options::default()
+                }
+            ),
+            Err(Error::Unsupported(_))
+        ));
         assert!(compress(&input, &Options::default()).is_ok());
     }
 
@@ -546,23 +804,65 @@ mod tests {
     #[test]
     fn the_test_pictures_compress() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata");
-        for name in ["photo.jpg", "screenshot.png", "icon.png", "gradient.png", "photo.webp"] {
+        for name in [
+            "photo.jpg",
+            "screenshot.png",
+            "icon.png",
+            "gradient.png",
+            "photo.webp",
+        ] {
             let input = std::fs::read(dir.join(name)).unwrap();
             let original = decode(&input).unwrap();
-            assert_eq!(probe(&input).unwrap(), Probe { format: original.format, width: original.image.width, height: original.image.height }, "{name}");
+            assert_eq!(
+                probe(&input).unwrap(),
+                Probe {
+                    format: original.format,
+                    width: original.image.width,
+                    height: original.image.height
+                },
+                "{name}"
+            );
             for mode in [Mode::Lossless, Mode::Lossy] {
-                let out = compress(&input, &Options { mode, ..Options::default() }).unwrap();
-                if let Outcome::Shrunk { bytes, lossless, format } = out {
+                let out = compress(
+                    &input,
+                    &Options {
+                        mode,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+                if let Outcome::Shrunk {
+                    bytes,
+                    lossless,
+                    format,
+                } = out
+                {
                     assert_eq!(format, original.format);
                     let back = decode(&bytes).unwrap();
-                    assert_eq!((back.image.width, back.image.height), (original.image.width, original.image.height), "{name}");
+                    assert_eq!(
+                        (back.image.width, back.image.height),
+                        (original.image.width, original.image.height),
+                        "{name}"
+                    );
                     // Transparent stays transparent, in either mode (icon.png lost 33 such pixels to dithering).
-                    let opened = back.image.pixels().zip(original.image.pixels()).filter(|(b, o)| o[3] == 0 && b[3] != 0).count();
-                    assert_eq!(opened, 0, "{name} {mode:?}: transparent pixels made visible");
+                    let opened = back
+                        .image
+                        .pixels()
+                        .zip(original.image.pixels())
+                        .filter(|(b, o)| o[3] == 0 && b[3] != 0)
+                        .count();
+                    assert_eq!(
+                        opened, 0,
+                        "{name} {mode:?}: transparent pixels made visible"
+                    );
                     if lossless {
                         assert_eq!(back.image, original.image, "{name} {mode:?}");
                     } else {
-                        assert!(psnr(&original.image, &back.image) > 30.0, "{name} {mode:?}: {}", psnr(&original.image, &back.image));
+                        assert!(
+                            psnr(&original.image, &back.image) > 30.0,
+                            "{name} {mode:?}: {}",
+                            psnr(&original.image, &back.image)
+                        );
                     }
                 }
             }

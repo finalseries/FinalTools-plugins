@@ -147,7 +147,7 @@ pub struct RowButton {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum Picture {
-    /// A file the person handed the plug-in (the host has its path and reads it itself; nothing crosses the sandbox).
+    /// A file the person handed the plug-in (the host has its path and reads it itself).
     File { file: FileId },
     /// Encoded image bytes the plug-in sent with a `Picture` message.
     Sent { picture: PictureId },
@@ -175,6 +175,10 @@ pub struct DroppedFile {
     pub name: String,
     /// In bytes.
     pub size: u64,
+    /// Where it is, for a plug-in that opens it itself. Absent for the rare path that is not Unicode, whose file is
+    /// read through the host as every other can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Why a tree is refused.
@@ -501,6 +505,7 @@ mod tests {
         let e = Event::RowButton { list: "files".into(), row: "f1".into(), button: "remove".into() };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"kind":"row_button","list":"files","row":"f1","button":"remove"}"#);
         let d: Event = serde_json::from_str(r#"{"kind":"dropped","id":"drop","files":[{"file":4,"name":"a.png","size":1200}]}"#).unwrap();
-        assert_eq!(d, Event::Dropped { id: "drop".into(), files: vec![DroppedFile { file: FileId(4), name: "a.png".into(), size: 1200 }] });
+        assert_eq!(d, Event::Dropped { id: "drop".into(), files: vec![DroppedFile { file: FileId(4), name: "a.png".into(), size: 1200, path: None }] });
+        assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"kind":"dropped","id":"drop","files":[{"file":4,"name":"a.png","size":1200}]}"#);
     }
 }

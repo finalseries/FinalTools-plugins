@@ -1,11 +1,11 @@
 # FinalTools 插件開發
 
-`finalseries/FinalTools-plugins` 是公開的 Rust + WebAssembly 倉庫。CI 只用 GitHub 託管的 `ubuntu-latest`，禁止接入 MSI 或其他自架 Runner。
+`finalseries/FinalTools-plugins` 是公開倉庫，插件是用 Rust 寫的原生 Windows 程式。CI 只用 GitHub 託管的 `windows-latest`，禁止接入 MSI 或其他自架 Runner。只發布 CI 從 `main` 編出的插件包，不發布本機編的（`docs/store.md`）。
 
 ## 本機開發（MSI / yohan）
 
 - 使用穩定版 Rust 1.100 以上。超過 3 步的任務，在工作樹根目錄維護已忽略的 `TASKS.md`，記錄進度與下一步。不要把 `/target/` 加入 `.worktreeinclude`。
-- 開發中與開 PR 前只檢查改動的 Rust 檔與受影響的 crate。將下列佔位符換成實際路徑與套件名稱。保留 `vendor/` 的上游格式。
+- 開發中與開 PR 前只檢查改動的 Rust 檔與受影響的 crate。將下列佔位符換成實際路徑與套件名稱。不要改 `vendor/`；要更新時改 FinalTools，再跑 `tools/vendor.sh`。
 
 ```sh
 rustfmt --edition 2021 --check --config skip_children=true -- <改動的.rs檔>
@@ -13,8 +13,7 @@ cargo clippy -p <crate> --all-targets -- -D warnings
 cargo test -p <crate>
 ```
 
-- TinyImg 的 `tests/host.rs` 會觸發 release WASM 建置，本機改跑 `cargo test -p tinyimg --lib`。全 workspace 測試、`cargo deny check` 與啟用 LTO 的 release WASM 建置交給雲端 CI。排查 WASM 建置時才安裝 `wasm32-unknown-unknown` 並依 README 重現。
-- 重現宿主測試時沿用 `.github/workflows/ci.yml` 的 `cargo test --workspace` 與四個 `--config` 參數。CI 只最佳化第三方 `wasmi`、`wasmi_core`、`wasmi_ir`，只關閉 `wasmi` 的除錯斷言以啟用尾呼叫，保留專案與 `vendor/` 的斷言及宿主 120 秒時限。
+- 插件的 `tests/host.rs` 會編譯發行版程式（LTO，約一分鐘），再用 `vendor/` 裡 FinalTools 自己的宿主執行。改到訊息、請求或宿主時在本機跑，其餘用 `--lib` 即可。全部測試與 `cargo deny check` 交給雲端 CI。
 - 每次 commit、rebase、cherry-pick 均用 `git -c user.name=yohaneowo -c user.email=74855079+yohaneowo@users.noreply.github.com <子命令> ...`。推送前核對 `git log --format='%h %ae %ce %s' origin/main..HEAD` 的作者和提交者信箱。不得自行合併至 `main`。
 
 ## 公開庫審查（babysit-pr）

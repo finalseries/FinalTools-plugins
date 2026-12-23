@@ -1,8 +1,7 @@
-//! The frame a message crosses the sandbox boundary in, both ways: a 4-byte little-endian length, the message as
+//! The frame a message crosses between the host and a plug-in in, both ways: a 4-byte little-endian length, the message as
 //! UTF-8 JSON of that length, then the payload (the rest of the frame), which is empty for most messages and holds
 //! the bytes of a file, an HTTP body or a picture for the few that carry one ([`crate::protocol`]). One frame, one
-//! message. The engine crate hands a frame to the plug-in as a region of its linear memory and receives one the same
-//! way; nothing else is said about the ABI here.
+//! message. How frames follow each other on a pipe is [`crate::process`]'s.
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -13,8 +12,7 @@ use crate::protocol::{FromPlugin, ToPlugin};
 pub const HEADER: usize = 4;
 /// Longest JSON part of a frame. A panel's tree with a thousand rows fits several times over.
 pub const MAX_JSON: usize = 1 << 20;
-/// Longest payload the host accepts from a plug-in or hands to one by default. The engine crate may tighten it
-/// (its memory limit bounds it anyway); it does not loosen it.
+/// Longest payload either side takes. The host may tighten it; it does not loosen it.
 pub const MAX_PAYLOAD: usize = 256 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +35,12 @@ pub fn encode<T: Serialize>(message: &T, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&json);
     out.extend_from_slice(payload);
     out
+}
+
+/// Whether a frame made by [`encode`] is one the other side takes.
+pub fn fits(frame: &[u8]) -> bool {
+    let Some(json) = frame.first_chunk::<HEADER>().map(|head| u32::from_le_bytes(*head) as usize) else { return false };
+    json <= MAX_JSON && frame.len().checked_sub(HEADER + json).is_some_and(|payload| payload <= MAX_PAYLOAD)
 }
 
 /// The message and the payload of a frame. Limits first, so a hostile length is never trusted.
@@ -103,6 +107,10 @@ mod tests {
         let mut too_long = ((MAX_JSON + 1) as u32).to_le_bytes().to_vec();
         too_long.extend(std::iter::repeat_n(b' ', MAX_JSON + 1));
         assert_eq!(from_plugin(&too_long).err(), Some(Error::Oversize));
+        assert!(!fits(&too_long) && fits(&encode(&FromPlugin::Close, b"x")));
+        assert!(!fits(&[]) && !fits(&[5, 0, 0]) && !fits(&[5, 0, 0, 0, b'{', b'}']));
+        let most = encode(&FromPlugin::Close, &vec![0; MAX_PAYLOAD]);
+        assert!(fits(&most) && !fits(&[most, vec![0]].concat()));
     }
 
     #[test]

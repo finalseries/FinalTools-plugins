@@ -1,8 +1,8 @@
 //! The messages between the host and a plug-in. The host speaks first ([`ToPlugin::Open`]) and last
 //! ([`ToPlugin::Close`]); in between, every message the host sends is something that happened (text typed, a
 //! component used, a request answered), and every message the plug-in sends is a whole new interface tree or a
-//! request the host carries out or refuses. A plug-in never reaches a file, the network or the screen except by
-//! sending one of these; that is the whole of the sandbox's surface, and the engine crate enforces it.
+//! request the host carries out or says why not. The requests are services, not a fence: a plug-in is a program that may
+//! read a file or open a connection itself (`docs/08-plugins/native.md`).
 //!
 //! **Serialisation.** Each message is one JSON object (`serde_json`, already in the lockfile; no new dependency).
 //! The reasons: the manifest and every settings file of the program are JSON already, so plug-in authors learn one
@@ -15,7 +15,7 @@
 //!
 //! **Requests.** A plug-in numbers each request it makes ([`RequestId`], its own choice, distinct among the requests
 //! still open); the host's answer names the same number. Files are named by [`FileId`]s the host issues when files
-//! are dropped; the plug-in never sees a path. Pictures a plug-in sends are named by [`PictureId`]s of its own choice.
+//! are dropped, beside their paths. Pictures a plug-in sends are named by [`PictureId`]s of its own choice.
 
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +63,7 @@ pub enum ToPlugin {
     Http { request: RequestId, outcome: HttpOutcome },
     /// The answer to a `Save`.
     Saved { request: RequestId, outcome: SaveOutcome },
-    /// The last message: the panel is closing. The plug-in is unloaded after this whatever it answers.
+    /// The last message: the panel is closing. The plug-in's program is told to end after it.
     Close,
 }
 
@@ -72,7 +72,7 @@ pub enum ToPlugin {
 pub enum FileOutcome {
     /// The payload holds the whole file.
     Data { size: u64 },
-    /// The manifest does not grant `files: read`.
+    /// Never sent since host API 2, which has no permissions; it keeps a plug-in's `match` as it was.
     Refused,
     /// No file by that id, or the file is gone since it was dropped.
     Missing,
@@ -88,7 +88,7 @@ pub enum WriteOutcome {
     /// Written under this name (the one asked for, or the host's variant of it when that name was taken), and
     /// numbered like a dropped file; the number names it to `Reveal`.
     Written { file: FileId, name: String },
-    /// The manifest does not grant `files: write`.
+    /// Never sent since host API 2.
     Refused,
     /// The person did not agree to the place.
     Declined,
@@ -102,7 +102,7 @@ pub enum WriteOutcome {
 pub enum HttpOutcome {
     /// The server answered; the payload holds the body, whatever the status.
     Response { status: u16, headers: Vec<Header> },
-    /// The address is not `https` to a host the manifest lists.
+    /// Never sent since host API 2.
     Refused,
     /// No connection, no name, or the host's time limit passed.
     Unreachable,
@@ -194,7 +194,8 @@ pub enum FromPlugin {
     Picture { picture: PictureId },
     /// 打开所在文件夹: open the folder of a file this plug-in wrote (by the number `Written` gave; a dropped file's
     /// number is refused) with the file selected. Only while handling an `Event` (something the person did), at most
-    /// one per host message. No answer; the session stops a plug-in that sends one otherwise or names any other number.
+    /// one per host message; one at any other time is passed over. No answer; the host ends a plug-in that names any other
+    /// number.
     Reveal { file: FileId },
     /// A line the host shows the person outside the panel (the input window's notice).
     Notify {
@@ -202,7 +203,7 @@ pub enum FromPlugin {
         #[serde(default)]
         level: Level,
     },
-    /// The plug-in is done; the host closes the panel and unloads it.
+    /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
 
@@ -254,7 +255,7 @@ pub enum Fault {
     Payload,
 }
 
-/// Extensions the host never writes, whatever the manifest grants: what Windows runs, what the shell follows, what
+/// Extensions the host never writes for a plug-in: what Windows runs, what the shell follows, what
 /// configures a folder or a program, and the disk images that open as a drive. Compared without regard to letter
 /// case against the text after the last dot.
 pub const BLOCKED_EXTENSIONS: [&str; 52] = [
@@ -290,9 +291,7 @@ pub fn header_ok(h: &Header) -> bool {
 
 impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
-    /// whether the frame carried a payload where one belongs. Permissions (`files`, `net`) are the host's check
-    /// against the manifest; they are answered with `Refused`, not with a fault, so a plug-in can show the person
-    /// why.
+    /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
         let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. });
         if !payload_expected && payload_len > 0 {
@@ -343,7 +342,7 @@ mod tests {
     #[test]
     fn host_messages_are_tagged_json_objects() {
         let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None }).unwrap();
-        assert_eq!(open, r#"{"type":"open","api":1}"#);
+        assert_eq!(open, r#"{"type":"open","api":2}"#);
         assert_eq!(serde_json::to_string(&ToPlugin::Close).unwrap(), r#"{"type":"close"}"#);
         let file = ToPlugin::File { request: RequestId(3), outcome: FileOutcome::Data { size: 10 } };
         assert_eq!(serde_json::to_string(&file).unwrap(), r#"{"type":"file","request":3,"outcome":{"kind":"data","size":10}}"#);
@@ -402,11 +401,11 @@ mod tests {
 
     #[test]
     fn open_tells_of_the_record_only_when_the_host_keeps_one() {
-        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 1, record }).unwrap();
-        assert_eq!(open(None), r#"{"type":"open","api":1}"#, "what a host from before records sends");
-        assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":1,"record":{"kind":"data","size":3}}"#);
-        assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":1,"record":{"kind":"empty"}}"#);
-        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":1}"#).unwrap(), ToPlugin::Open { api: 1, record: None });
+        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record }).unwrap();
+        assert_eq!(open(None), r#"{"type":"open","api":2}"#, "what a host from before records sends");
+        assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":2,"record":{"kind":"data","size":3}}"#);
+        assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":2,"record":{"kind":"empty"}}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None });
         let saved = ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::TooLarge };
         assert_eq!(serde_json::to_string(&saved).unwrap(), r#"{"type":"saved","request":2,"outcome":{"kind":"too_large"}}"#);
     }

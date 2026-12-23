@@ -1,47 +1,15 @@
-//! The release module run by the host itself: FinalTools' engine and sandbox (`vendor/ft-plugin-host`) under its
-//! default limits. OpenAI is stood in for by an answer made here, no request leaves the computer. The time of each
-//! message that does real work is printed (`cargo test -p imagegen --release --test host -- --nocapture`).
+//! The release program run by FinalTools' own host (`ft-plugin-run`). OpenAI is stood in for by an answer made here, no
+//! request leaves the computer. The time of each message that does real work is printed
+//! (`cargo test -p imagegen --test host -- --nocapture`).
+#![cfg(windows)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
-use ft_plugin_guest::core::manifest;
 use ft_plugin_guest::core::protocol::{FileOutcome, HttpOutcome, RequestId, SaveOutcome};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
-use ft_plugin_host::{Action, Dropped, Engine, Limits, Record, Session, Stop};
-
-fn workspace() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap()
-}
-
-/// The release module, built for wasm32 as it is shipped, into a target folder of its own.
-fn module() -> Vec<u8> {
-    let ws = workspace();
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let status = std::process::Command::new(cargo)
-        .args([
-            "build",
-            "-p",
-            "imagegen",
-            "--release",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--target-dir",
-            "target/plugins",
-        ])
-        .current_dir(&ws)
-        .status()
-        .expect("cargo runs");
-    assert!(
-        status.success(),
-        "imagegen builds for wasm32-unknown-unknown"
-    );
-    std::fs::read(ws.join("target/plugins/wasm32-unknown-unknown/release/imagegen.wasm"))
-        .expect("the built module")
-}
+use ft_plugin_run::host::{Action, Dropped, Record};
+use ft_plugin_run::{build, Run};
 
 fn tree(actions: &[Action]) -> &Tree {
     let Some(Action::Ui(tree)) = actions.last() else {
@@ -93,13 +61,13 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// Answers the saves among `actions`, and those asked for in answer; the record as last saved is in `record`.
-fn save(s: &mut Session, actions: Vec<Action>, record: &mut Vec<u8>) {
+fn save(s: &mut Run, actions: Vec<Action>, record: &mut Vec<u8>) {
     let mut answers = vec![actions];
     while let Some(actions) = answers.pop() {
         for a in actions {
             if let Action::Save { request, bytes } = a {
                 *record = bytes;
-                answers.push(s.saved(request, SaveOutcome::Saved).unwrap());
+                answers.push(s.tell(|h| h.saved(request, SaveOutcome::Saved)));
             }
         }
     }
@@ -113,33 +81,16 @@ fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
 }
 
 #[test]
-fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
-    let wasm = module();
-    println!("module: {} KB", wasm.len() / 1024);
-    let plugin = manifest::decode(
-        &std::fs::read_to_string(workspace().join("plugins/imagegen/plugin.json")).unwrap(),
-    )
-    .unwrap();
-    let engine = Engine::new();
-    let open = |record| {
-        Session::open_with_record(
-            &engine,
-            plugin.clone(),
-            &wasm,
-            Limits::default(),
-            Stop::new(),
-            record,
-        )
-        .unwrap()
-    };
-    let (mut s, _) = open(Record::Empty);
+fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
+    let exe = build("imagegen");
+    println!("program: {} KB", exe.metadata().unwrap().len() / 1024);
+    let (mut s, _) = Run::open(&exe, Record::Empty);
 
-    // The sign-in is within what the manifest allows.
-    let actions = s
-        .event(Event::Clicked {
+    let actions = s.tell(|h| {
+        h.event(Event::Clicked {
             id: "sign_in".into(),
         })
-        .unwrap();
+    });
     let request = actions
         .iter()
         .find_map(|a| match a {
@@ -149,17 +100,18 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
             _ => None,
         })
         .expect("a code is asked for");
-    s.http(request, HttpOutcome::Unreachable, vec![]).unwrap();
+    s.tell(|h| h.http(request, HttpOutcome::Unreachable, vec![]));
     let mut record = Vec::new();
-    let actions = s.event(Event::Clicked { id: "lane".into() }).unwrap();
+    let actions = s.tell(|h| h.event(Event::Clicked { id: "lane".into() }));
     save(&mut s, actions, &mut record);
 
-    s.event(Event::Changed {
-        id: "key".into(),
-        value: "sk-test-0123456789".into(),
-    })
-    .unwrap();
-    s.input("一只猫").unwrap();
+    s.tell(|h| {
+        h.event(Event::Changed {
+            id: "key".into(),
+            value: "sk-test-0123456789".into(),
+        })
+    });
+    s.tell(|h| h.input("一只猫"));
     // The largest reference pictures together, so each of the eight bodies is as large as they get.
     let reference = {
         let mut p = picture(16, 16);
@@ -167,16 +119,12 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
         p
     };
     for name in ["a.png", "b.png"] {
-        let actions = s
-            .drop_files(
-                "drop",
-                vec![Dropped {
-                    path: PathBuf::from(name),
-                    name: name.into(),
-                    size: reference.len() as u64,
-                }],
-            )
-            .unwrap();
+        let dropped = Dropped {
+            path: PathBuf::from(name),
+            name: name.into(),
+            size: reference.len() as u64,
+        };
+        let actions = s.tell(|h| h.drop_files("drop", vec![dropped]));
         let request = actions
             .iter()
             .find_map(|a| {
@@ -188,23 +136,18 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
             })
             .expect("a read");
         save(&mut s, actions, &mut record);
-        s.file_read(
-            request,
-            FileOutcome::Data {
-                size: reference.len() as u64,
-            },
-            reference.clone(),
-        )
-        .unwrap();
+        let size = reference.len() as u64;
+        s.tell(|h| h.file_read(request, FileOutcome::Data { size }, reference.clone()));
     }
-    let actions = s.event(Event::Clicked { id: "count".into() }).unwrap();
+    let actions = s.tell(|h| h.event(Event::Clicked { id: "count".into() }));
     save(&mut s, actions, &mut record);
     let actions = timed("eight requests with 20 MB of reference pictures", || {
-        s.event(Event::Clicked {
-            id: "generate".into(),
+        s.tell(|h| {
+            h.event(Event::Clicked {
+                id: "generate".into(),
+            })
         })
-    })
-    .unwrap();
+    });
     let requests: Vec<RequestId> = actions
         .iter()
         .filter_map(|a| match a {
@@ -242,9 +185,8 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
         };
         let actions = timed(
             &format!("a {w}×{h} picture of {:.1} MB", png.len() as f64 / 1e6),
-            || s.http(request, outcome, body),
-        )
-        .unwrap();
+            || s.tell(|h| h.http(request, outcome, body)),
+        );
         let (write, name) = actions
             .iter()
             .find_map(|a| match a {
@@ -263,16 +205,17 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
         let row = &rows(&actions, "history")[0];
         assert!(row.icon.is_some(), "a small copy is shown");
         save(&mut s, actions, &mut record);
-        let actions = s.written(write, Ok(PathBuf::from(&name))).unwrap();
+        let actions = s.tell(|h| h.written(write, Ok(PathBuf::from(&name))));
         save(&mut s, actions, &mut record);
     }
     println!(
-        "record: {} KB; memory: {} MB",
+        "record: {} KB; private memory: {} MB",
         record.len() / 1024,
-        s.memory_bytes() >> 20
+        s.memory() >> 20
     );
+    s.quit();
 
-    let (mut s, actions) = timed("opened again", || open(Record::Data(record)));
+    let (s, actions) = timed("opened again", || Run::open(&exe, Record::Data(record)));
     let kept = rows(&actions, "history");
     assert_eq!(kept.len(), 8);
     assert!(kept
@@ -285,5 +228,5 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_inside_the_host() {
             .count(),
         8
     );
-    s.close().unwrap();
+    s.quit();
 }

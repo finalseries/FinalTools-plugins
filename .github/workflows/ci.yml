@@ -11,25 +11,30 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # Each commit on main gets its packages.
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   checks:
-    runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: 1.100.0
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust and WASM target
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
 
       - name: Check formatting of changed Rust files
-        shell: bash
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           BEFORE: ${{ github.event.before }}
@@ -54,19 +59,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-
-      # Reuse the release module in plugins/tinyimg/tests/host.rs.
-      - run: cargo build -p tinyimg --release --target wasm32-unknown-unknown --target-dir target/plugins
-      # Enable wasmi tail calls to stay within the host's 120 s limit.
-      # Only the third-party interpreter drops debug assertions.
-      - name: Test workspace
-        run: >-
-          cargo test --workspace
-          --config profile.test.package.wasmi.opt-level=3
-          --config profile.test.package.wasmi.debug-assertions=false
-          --config profile.test.package.wasmi_core.opt-level=3
-          --config profile.test.package.wasmi_ir.opt-level=3
+      # This repository's own crates (`default-members`). plugins/*/tests/host.rs builds the release programs into
+      # target/plugins, where the last step finds them.
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
 
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
@@ -77,3 +73,32 @@ jobs:
         run: |
           git show "$BASE:deny.toml" > "$RUNNER_TEMP/deny.toml"
           cargo deny --config "$RUNNER_TEMP/deny.toml" check
+
+      - name: Pack every plug-in
+        run: tools/pack.sh
+
+  # The packages people get: built here from what was merged, with no cache, and their hashes signed for by GitHub
+  # together with the commit. tools/publish.ps1 lists no others.
+  packages:
+    needs: checks
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: tools/pack.sh
+      - run: sha256sum dist/packages/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/packages/*.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages
+          path: dist/packages/*.zip
+          if-no-files-found: error
