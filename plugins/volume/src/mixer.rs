@@ -99,19 +99,53 @@ pub struct Program {
 #[derive(Default)]
 pub struct Numbers {
     ids: HashMap<Key, u32>,
-    keys: Vec<Key>,
+    keys: HashMap<u32, Key>,
+    /// The programs that were known once.
+    known: HashSet<u32>,
+    last: u32,
 }
 
 impl Numbers {
     fn of(&mut self, key: Key) -> u32 {
         *self.ids.entry(key).or_insert_with_key(|key| {
-            self.keys.push(key.clone());
-            self.keys.len() as u32
+            self.last += 1;
+            self.keys.insert(self.last, key.clone());
+            self.last
         })
     }
 
     pub fn key(&self, id: u32) -> Option<&Key> {
-        self.keys.get(usize::try_from(id).ok()?.checked_sub(1)?)
+        self.keys.get(&id)
+    }
+
+    /// Forgets the programs that are gone, which is not known of one that was known once while its device's are not all there,
+    /// or while its device may be `missing`. Those `wished` for stay. So do the devices: there are only as many as Windows
+    /// has, and one that is plugged in again is still the one the person chose.
+    fn forget(&mut self, devices: &[Device], missing: bool, wished: impl Fn(u32) -> bool) {
+        let programs = || devices.iter().flat_map(|d| &d.programs);
+        let known = programs().filter(|p| p.known).map(|p| p.id);
+        self.known.extend(known);
+        let there: HashSet<u32> = programs().map(|p| p.id).collect();
+        let whole = devices.iter().filter_map(|d| {
+            let key = self.keys.get(&d.id)?;
+            Some((key.output.as_str(), d.whole))
+        });
+        let whole: HashMap<&str, bool> = whole.collect();
+        let gone = |(id, key): (&u32, &Key)| {
+            let may_be_there = match whole.get(key.output.as_str()) {
+                Some(whole) => !whole && self.known.contains(id),
+                None => missing,
+            };
+            let kept = key.owner.is_none() || there.contains(id) || may_be_there || wished(*id);
+            (!kept).then_some(*id)
+        };
+        let gone: Vec<u32> = self.keys.iter().filter_map(gone).collect();
+        for id in gone {
+            self.known.remove(&id);
+            if let Some(key) = self.keys.remove(&id) {
+                self.ids.remove(&key);
+            }
+        }
     }
 
     pub fn devices(&mut self, outputs: Vec<Output>) -> Vec<Device> {
@@ -351,6 +385,10 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         }
         (self.next, self.free) = (None, Instant::now() + GAP);
         let devices = found.map(|f| self.numbers.devices(f.outputs));
+        if let Some(devices) = &devices {
+            let wished = |id| self.wishes.iter().any(|(of, _)| *of == id);
+            self.numbers.forget(devices, self.done.missing, wished);
+        }
         let programs = devices.iter().flatten().flat_map(|d| &d.programs);
         self.known = programs.filter(|p| p.known).map(|p| p.id).collect();
         (self.tell)(devices, &self.done);
@@ -542,6 +580,37 @@ mod tests {
         };
         assert_eq!(numbers.key(devices[1].programs[0].id), Some(&key));
         assert_eq!((numbers.key(0), numbers.key(99)), (None, None));
+    }
+
+    #[test]
+    fn what_is_gone_is_forgotten_and_its_number_is_not_given_again() {
+        let mut numbers = Numbers::default();
+        let one = |name: &str| session(program(name), name, 0.5, false, true);
+        let mut look = |sessions: Vec<Session>, whole: bool, wished: u32| {
+            let mut a = output("a", sessions);
+            a.whole = whole;
+            let devices = numbers.devices(vec![a]);
+            numbers.forget(&devices, false, |id| id == wished);
+            let mut left: Vec<u32> = numbers.keys.keys().copied().collect();
+            left.sort_unstable();
+            assert_eq!(numbers.ids.len(), left.len());
+            left
+        };
+        // The device is given the last number of a look.
+        assert_eq!(look(vec![one("x"), one("y")], true, 0), [1, 2, 3]);
+        assert_eq!(look(vec![one("y")], true, 0), [2, 3]);
+        assert_eq!(look(vec![one("x")], true, 2), [2, 3, 4]);
+        // Not all are there: one that was known may be, one that never was is not kept.
+        assert_eq!(look(vec![one("z")], false, 0), [2, 3, 4, 5]);
+        assert_eq!(look(vec![one("w")], false, 0), [2, 3, 4, 6]);
+        assert_eq!(look(vec![], true, 0), [3]);
+        // A device that is gone takes its programs with it, unless it only gave no answer.
+        assert_eq!(look(vec![one("x")], true, 0), [3, 7]);
+        numbers.forget(&[], true, |_| false);
+        assert_eq!(numbers.keys.len(), 2);
+        numbers.forget(&[], false, |_| false);
+        assert_eq!((numbers.keys.len(), numbers.known.len()), (1, 0));
+        assert!(numbers.key(3).is_some());
     }
 
     #[test]
