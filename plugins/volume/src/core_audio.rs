@@ -689,13 +689,14 @@ impl Mixer for CoreAudio {
         let output = self.outputs.iter().find(|o| o.id == key.output)?;
         let Some(owner) = &key.owner else {
             // SAFETY: calls on live objects of this thread. The context is not looked at by anyone and may be null.
-            return unsafe {
+            let set = |to| unsafe {
                 output
                     .volume
-                    .SetMasterVolumeLevelScalar(volume, std::ptr::null())
-                    .ok()?;
-                output.volume.GetMasterVolumeLevelScalar().ok()
+                    .SetMasterVolumeLevelScalar(to, std::ptr::null())
             };
+            // SAFETY: as above.
+            let get = || unsafe { output.volume.GetMasterVolumeLevelScalar() };
+            return settled(volume, set, get);
         };
         // SAFETY: as above.
         let get = |v: &ISimpleAudioVolume| unsafe { v.GetMasterVolume() };
@@ -716,6 +717,21 @@ impl Mixer for CoreAudio {
         let set = |v: &ISimpleAudioVolume, to| unsafe { v.SetMute(to, std::ptr::null()) };
         all_or_none(output.volumes(owner), muted, get, set)
     }
+}
+
+/// Sets a device to `to`, and tells where that puts it. That is `to`, or the step the device has near it: where it is found
+/// twice in a row. Found there once it may have been put there by another program in between. None when it stays nowhere.
+fn settled(to: f32, set: impl Fn(f32) -> Result<()>, get: impl Fn() -> Result<f32>) -> Option<f32> {
+    let mut before = None;
+    for _ in 0..4 {
+        set(to).ok()?;
+        let at = get().ok()?;
+        if (at - to).abs() < 0.005 || before == Some(at) {
+            return Some(at);
+        }
+        before = Some(at);
+    }
+    None
 }
 
 /// Sets each to `to`. When one does not take it, those before are set back, and it is false: a part of a program would
@@ -1021,6 +1037,35 @@ mod tests {
     }
 
     #[test]
+    fn a_device_is_where_it_was_put_and_not_where_another_put_it() {
+        use std::cell::Cell;
+        // The device has steps of `step`; before the reads in `others` another program sets it elsewhere.
+        let put = |step: f32, others: &[usize]| {
+            let (at, reads) = (Cell::new(0.5), Cell::new(0));
+            let set = |to: f32| {
+                at.set((to / step).round() * step);
+                Ok(())
+            };
+            let get = || {
+                reads.set(reads.get() + 1);
+                if others.contains(&reads.get()) {
+                    at.set(0.3 + reads.get() as f32 * 0.01);
+                }
+                Ok(at.get())
+            };
+            settled(0.72, set, get).map(|at| (at * 100.0).round())
+        };
+        assert_eq!(put(0.01, &[]), Some(72.0));
+        assert_eq!(put(0.1, &[]), Some(70.0));
+        assert_eq!(put(0.01, &[1]), Some(72.0));
+        assert_eq!(put(0.1, &[1]), Some(70.0));
+        assert_eq!(put(0.1, &[2]), Some(70.0));
+        assert_eq!(put(0.1, &[1, 2, 3, 4]), None);
+        assert_eq!(settled(0.5, |_| Err(E_FAIL.into()), || Ok(0.5)), None);
+        assert_eq!(settled(0.5, |_| Ok(()), || Err(E_FAIL.into())), None);
+    }
+
+    #[test]
     fn what_one_session_does_not_take_is_undone_for_the_others() {
         use std::cell::Cell;
         let get = |v: &(Cell<i32>, bool)| Ok(v.0.get());
@@ -1167,13 +1212,19 @@ mod tests {
         };
         marks.take();
         orders.try_iter().for_each(drop);
+        // Windows remembers both from the last time, and tells of no change where there is none.
+        let old = own(&audio.read().unwrap().outputs);
+        let mut last = old.volume;
         for volume in [0.37, 0.0, 0.73, 1.0] {
             assert_eq!(audio.set(&key, volume), Some(volume));
-            heard("a volume");
+            if (volume - last).abs() > 1e-3 {
+                heard("a volume");
+            }
+            last = volume;
             let now = own(&audio.read().unwrap().outputs);
             assert!((now.volume - volume).abs() < 1e-4);
         }
-        for muted in [true, false] {
+        for muted in [!old.muted, old.muted] {
             assert!(audio.mute(&key, muted));
             heard("a mute");
             assert_eq!(own(&audio.read().unwrap().outputs).muted, muted);

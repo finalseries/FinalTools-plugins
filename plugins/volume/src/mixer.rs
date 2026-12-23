@@ -258,7 +258,7 @@ pub trait Mixer {
     fn list(&mut self) -> Option<Listing>;
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Listing>;
-    /// Sets a volume, from 0 to 1. Where it is then, which for a device may be a step beside. None when Windows did not take
+    /// Sets a volume, from 0 to 1. Where that puts it, which for a device may be a step beside. None when Windows did not take
     /// it for each session it is for: they are as they were then.
     fn set(&mut self, key: &Key, volume: f32) -> Option<f32>;
     /// The same: whether Windows took it.
@@ -551,6 +551,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         did: Vec<String>,
+        /// When each `list` and `read` began.
+        at: Vec<Instant>,
         /// What the next `list` and `read` give; the usual once empty.
         lists: Vec<Option<Listing>>,
         reads: Vec<Option<Listing>>,
@@ -572,11 +574,13 @@ mod tests {
 
     impl Mixer for Fake {
         fn list(&mut self) -> Option<Listing> {
+            self.at.push(Instant::now());
             self.did.push("list".into());
             self.lists.pop().unwrap_or_else(|| Some(self.usual()))
         }
 
         fn read(&mut self) -> Option<Listing> {
+            self.at.push(Instant::now());
             self.did.push("read".into());
             self.reads.pop().unwrap_or_else(|| Some(self.usual()))
         }
@@ -668,17 +672,13 @@ mod tests {
     #[test]
     fn many_changes_are_one_look_a_moment_later() {
         let mut fake = Fake::default();
-        let mut at = Vec::new();
-        run(&mut fake, |look, _, _, marks, to| {
-            at.push(Instant::now());
-            match look {
-                1 | 2 => (0..500).for_each(|_| marks.read()),
-                3 => (0..500).for_each(|_| marks.list()),
-                _ => to.send(Order::Stop).unwrap(),
-            }
+        run(&mut fake, |look, _, _, marks, to| match look {
+            1 | 2 => (0..500).for_each(|_| marks.read()),
+            3 => (0..500).for_each(|_| marks.list()),
+            _ => to.send(Order::Stop).unwrap(),
         });
         assert_eq!(fake.did, ["list", "read", "read", "list"]);
-        assert!(at.windows(2).all(|w| w[1] - w[0] >= GAP), "{at:?}");
+        assert!(fake.at.windows(2).all(|w| w[1] - w[0] >= GAP));
     }
 
     #[test]
@@ -755,9 +755,7 @@ mod tests {
             reads: vec![part(), part()],
             ..Fake::default()
         };
-        let mut at = Vec::new();
         run(&mut fake, |look, _, done, marks, to| {
-            at.push(Instant::now());
             assert!(!done.missing);
             match look {
                 1 | 2 => marks.read(),
@@ -766,7 +764,7 @@ mod tests {
             }
         });
         assert_eq!(fake.did, ["list", "read", "read", "list"]);
-        assert!(at[3] - at[1] >= RETRY);
+        assert!(fake.at[3] - fake.at[1] >= RETRY);
     }
 
     #[test]
