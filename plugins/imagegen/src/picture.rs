@@ -199,13 +199,23 @@ fn tag(xml: &str, start: usize) -> Option<Tag<'_>> {
     }
 }
 
-/// Where in an XMP packet the values of this plug-in's attribute are, with their quotes: those whose name means it where they
-/// stand, whatever prefix another program gave it. None when the packet is not well formed, or has it in another form.
-fn values(xml: &str) -> Option<Vec<Range<usize>>> {
-    // The prefixes declared around the place read, each with whether it is ours; and how many there were before each element
-    // that is open.
-    let (mut prefixes, mut open): (Vec<(&str, bool)>, Vec<usize>) = (Vec::new(), Vec::new());
-    let mut found = Vec::new();
+/// What of an XMP packet matters here.
+#[derive(Default)]
+struct Found {
+    /// The values of this plug-in's attribute, with their quotes: those whose name means it where they stand, whatever prefix
+    /// another program gave it.
+    values: Vec<Range<usize>>,
+    /// Where the last `rdf:RDF` ends, before its end tag.
+    end: Option<usize>,
+}
+
+/// Reads an XMP packet. None when it is not well formed, or has what is this plug-in's in another form.
+fn read_xmp(xml: &str) -> Option<Found> {
+    // The prefixes declared around the place read, none (as "") for the elements without one, each with whether it is ours;
+    // and the elements that are open, each with how many of those there were before it.
+    let mut prefixes: Vec<(&str, bool)> = Vec::new();
+    let mut open: Vec<(&str, usize)> = Vec::new();
+    let mut found = Found::default();
     let mut at = 0;
     while let Some(next) = xml[at..].find('<') {
         let from = at + next + 1;
@@ -215,38 +225,51 @@ fn values(xml: &str) -> Option<Vec<Range<usize>>> {
             at = from + rest.find(end)? + end.len();
             continue;
         }
-        if rest.starts_with('/') {
-            prefixes.truncate(open.pop()?);
-            at = from + rest.find('>')? + 1;
+        if let Some(rest) = rest.strip_prefix('/') {
+            let name = rest.split_once('>')?.0;
+            let (opened, before) = open.pop()?;
+            if name.trim_end() != opened {
+                return None;
+            }
+            if opened == "rdf:RDF" {
+                found.end = Some(from - 1);
+            }
+            prefixes.truncate(before);
+            at = from + 1 + name.len() + 1;
             continue;
         }
         let (name, attributes, end) = tag(xml, from)?;
         let before = prefixes.len();
         for (name, value) in &attributes {
-            if let Some(prefix) = name.strip_prefix("xmlns:") {
+            let prefix = name.strip_prefix("xmlns:");
+            if let Some(prefix) = prefix.or((*name == "xmlns").then_some("")) {
                 prefixes.push((prefix, xml[value.start + 1..value.end - 1] == *NAMESPACE));
             }
         }
-        let ours = |name: &str| {
-            let prefix = name.strip_suffix(":Generation");
-            let declared = prefixes.iter().rev().find(|(p, _)| Some(*p) == prefix);
-            declared.is_some_and(|(_, ours)| *ours)
+        let ours = |prefix: &str, name: &str| {
+            let declared = prefixes.iter().rev().find(|(p, _)| *p == prefix);
+            name == "Generation" && declared.is_some_and(|(_, ours)| *ours)
         };
-        if ours(name) {
+        let (prefix, own) = name.split_once(':').unwrap_or(("", name));
+        if ours(prefix, own) {
             return None;
         }
-        found.extend(
-            attributes
-                .iter()
-                .filter(|(name, _)| ours(name))
-                .map(|(_, value)| value.clone()),
-        );
-        if xml[end..].starts_with('/') {
+        // An attribute without a prefix is in no namespace.
+        for (name, value) in attributes {
+            if name.split_once(':').is_some_and(|(p, n)| ours(p, n)) {
+                found.values.push(value);
+            }
+        }
+        let closed = xml[end..].starts_with('/');
+        if !xml[end + usize::from(closed)..].starts_with('>') {
+            return None;
+        }
+        if closed {
             prefixes.truncate(before);
         } else {
-            open.push(before);
+            open.push((name, before));
         }
-        at = end + xml[end..].find('>')? + 1;
+        at = end + usize::from(closed) + 1;
     }
     open.is_empty().then_some(found)
 }
@@ -255,9 +278,10 @@ fn values(xml: &str) -> Option<Vec<Range<usize>>> {
 /// None when there is no place for it, or when more than one is there.
 fn merged(there: &[u8], attribute: &str) -> Option<String> {
     let mut packet = std::str::from_utf8(there).ok()?.to_string();
-    match &values(&packet)?[..] {
+    let found = read_xmp(&packet)?;
+    match &found.values[..] {
         [one] => packet.replace_range(one.clone(), &format!("\"{attribute}\"")),
-        [] => packet.insert_str(packet.rfind("</rdf:RDF>")?, &description(attribute)),
+        [] => packet.insert_str(found.end?, &description(attribute)),
         _ => return None,
     }
     Some(packet)
@@ -337,7 +361,7 @@ pub fn origin(picture: &[u8]) -> Option<Origin> {
         .filter_map(|(_, data, _)| data.strip_prefix(XMP_KEYWORD)?.strip_prefix(&[0; 5]));
     in_jpeg.chain(in_png).find_map(|xmp| {
         let text = std::str::from_utf8(xmp).ok()?;
-        let value = values(text)?.first()?.clone();
+        let value = read_xmp(text)?.values.first()?.clone();
         let value = &text[value.start + 1..value.end - 1];
         if value.len() > 6 * MAX_JSON {
             return None;
@@ -660,6 +684,8 @@ pub(crate) mod tests {
             packet(&ours, ""),
             packet(&ours, "xftig:Generation=\"theirs\""),
             packet(&ours, "xmlns:ftig=\"other\" ftig:Generation=\"theirs\""),
+            packet("", "") + "<!-- </rdf:RDF> --><?xpacket end=\"w\"?>",
+            packet("", "").replace("<dc:x/>", "<Generation xmlns=\"other\">a</Generation>"),
         ] {
             let written = with_origin(rewritten(&theirs), &other);
             assert_eq!(origin(&written), Some(other.clone()));
@@ -675,6 +701,12 @@ pub(crate) mod tests {
             packet(&ours, "").replace("<dc:x/>", "<ftig:Generation>a</ftig:Generation>"),
             packet(&ours, "ftig:Generation=a"),
             packet("", "").replace("</rdf:Description>", ""),
+            packet("", "").replace("</rdf:Description>", "</rdf:Other>"),
+            packet("", "").replace("<dc:x/>", &format!("<Generation xmlns=\"{NAMESPACE}\"/>")),
+            packet("", "").replace(
+                "<dc:x/>",
+                &format!("<x xmlns=\"{NAMESPACE}\"><Generation>a</Generation></x>"),
+            ),
         ] {
             let picture = rewritten(&unclear);
             assert_eq!(with_origin(picture.clone(), &other), picture, "{unclear}");
