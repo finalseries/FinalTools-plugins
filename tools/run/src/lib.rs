@@ -39,7 +39,7 @@ pub fn build(package: &str) -> PathBuf {
         .expect("cargo names the program")
 }
 
-/// A plug-in's process, with its panel open.
+/// A plug-in's process.
 pub struct Run {
     host: Host,
     woken: Receiver<()>,
@@ -80,7 +80,16 @@ impl Drop for Folder {
 impl Run {
     /// Starts `exe` and opens its panel; what it did then.
     pub fn open(exe: &Path, record: Record) -> (Run, Vec<Action>) {
+        let mut run = Run::start(exe, |_| ());
+        let actions = run.tell(|h| h.open(Some(record)));
+        (run, actions)
+    }
+
+    /// Starts `exe` as FinalTools starts one that runs in the background, without a panel. `before` finds the plug-in's
+    /// folder as an earlier process would have left it.
+    pub fn start(exe: &Path, before: impl FnOnce(&Path)) -> Run {
         let folder = Folder::new();
+        before(&folder.0);
         let launch = Launch {
             exe: exe.into(),
             data_dir: folder.0.clone(),
@@ -89,13 +98,11 @@ impl Run {
         let (tx, woken) = channel();
         let wake = move || tx.send(()).unwrap_or(());
         let host = Host::start(&launch, Limits::default(), wake).expect("the program starts");
-        let mut run = Run {
+        Run {
             host,
             woken,
             _folder: folder,
-        };
-        let actions = run.tell(|h| h.open(Some(record)));
-        (run, actions)
+        }
     }
 
     /// Hands the plug-in one message, by the host's method for it; what it did until it was done with that.

@@ -50,7 +50,8 @@ pub fn read(all: &[u8]) -> Option<Spec> {
             let tall = if t[17] & 0x80 != 0 { tall * 2 } else { tall };
             Some((wide, tall)).filter(|(w, t)| *w > 0 && *t > 0)
         }),
-        year: (first[17] > 0).then_some(1990 + u32::from(first[17])),
+        // With no week but this one, it is the year of the model and not of this monitor.
+        year: (first[17] > 0 && first[16] != 0xFF).then_some(1990 + u32::from(first[17])),
         nits: all[BLOCK..].as_chunks().0.iter().find_map(nits),
     })
 }
@@ -128,6 +129,9 @@ mod tests {
         // The shape in the place of the size: the centimetres are taken.
         (all[66], all[67], all[68]) = (160, 90, 0);
         assert_eq!(read(&all).unwrap().size, Some((600, 340)));
+        // The year of the model in the place of the monitor's own.
+        all[16] = 0xFF;
+        assert_eq!(read(&all).unwrap().year, None);
         all[8..128].fill(0);
         let nothing = Spec {
             nits: Some(456),
