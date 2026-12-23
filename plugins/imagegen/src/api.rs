@@ -1,13 +1,15 @@
-//! OpenAI's Image API as this plug-in uses it: the request body, the answer, and what an error means. There are two
-//! ways to it ([`Lane`]): the public one, paid with an API key, and the one ChatGPT's own programs use, which counts
-//! towards the person's subscription. The second takes nearly the same body and gives the same answer, but OpenAI does
-//! not document it, so it may change without notice.
+//! The services that draw, as this plug-in uses them: what can be set, the request body, the answer, and what an error
+//! means. There are three ways to a picture ([`Lane`]). Two are OpenAI's Image API: the public one, paid with an API
+//! key, and the one ChatGPT's own programs use, which counts towards the person's subscription. The second takes nearly
+//! the same body and gives the same answer, but OpenAI does not document it, so it may change without notice. The third
+//! is Google's Interactions API with the Nano Banana models (<https://ai.google.dev/gemini-api/docs/image-generation>).
 //!
 //! Ported from ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b):
 //! `lib/providers/adapters/openaiImagesApi.ts` (the body), `lib/imagesApiTransport.ts` (the answer, features OpenAI
 //! turns on per organization), `lib/oauthRateLimit.ts` (which limits a short wait clears, and how long to wait),
 //! `lib/refs.ts` (the format from the first bytes), `lib/codexBackend/` and `lib/oauthImages.ts` (the subscription's
-//! address, headers and body) and `lib/sizeNudge.ts` (the size said again in the prompt).
+//! address, headers and body), `lib/sizeNudge.ts` (the size said again in the prompt) and
+//! `lib/providers/media/direct/google-image.ts` (Google's address, revision, body and answer).
 //! Copyright (c) 2026 Jun. MIT licence, see `LICENSE-ima2` beside this crate's `Cargo.toml`.
 
 use std::borrow::Cow;
@@ -22,6 +24,9 @@ const GENERATIONS: &str = "https://api.openai.com/v1/images/generations";
 const EDITS: &str = "https://api.openai.com/v1/images/edits";
 const ACCOUNT_GENERATIONS: &str = "https://chatgpt.com/backend-api/codex/images/generations";
 const ACCOUNT_EDITS: &str = "https://chatgpt.com/backend-api/codex/images/edits";
+const INTERACTIONS: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
+/// The shape of Google's request and answer this module knows.
+const GOOGLE_REVISION: &str = "2026-05-20";
 
 /// What the pictures are paid with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +37,19 @@ pub enum Lane {
     Account,
     /// An OpenAI API key.
     Key,
+    /// A Google Gemini API key.
+    Gemini,
+}
+
+impl Lane {
+    /// Who the pictures are asked of, as the panel says it.
+    pub fn service(self) -> &'static str {
+        match self {
+            Lane::Account => "ChatGPT",
+            Lane::Key => "OpenAI",
+            Lane::Gemini => "Gemini",
+        }
+    }
 }
 
 /// The one model the subscription draws with, whatever is asked for.
@@ -42,6 +60,7 @@ pub const ACCOUNT_MODEL: &str = "gpt-image-2";
 pub enum Auth {
     Key(String),
     Account { access: String, account: String },
+    Gemini(String),
 }
 
 impl Auth {
@@ -49,6 +68,7 @@ impl Auth {
         match self {
             Auth::Key(_) => Lane::Key,
             Auth::Account { .. } => Lane::Account,
+            Auth::Gemini(_) => Lane::Gemini,
         }
     }
 }
@@ -59,18 +79,14 @@ pub const MOVED: &str = "OpenAI 改了订阅生图的接口。等插件更新，
 /// Characters in a prompt, by OpenAI's reference.
 pub const MAX_PROMPT: usize = 32_000;
 
-/// The models offered, by OpenAI's name and by what the panel calls them. The first is the default.
+/// The models a key draws with, by the service's name and by what the panel calls them. The first is the default.
 pub const MODELS: [(&str, &str); 2] = [
     ("gpt-image-2.6-flare", "快速"),
     ("gpt-image-2.6-sunburst", "精细"),
 ];
-pub const SIZES: [(&str, &str); 6] = [
-    ("auto", "自动"),
-    ("1024x1024", "方形 1024×1024"),
-    ("1536x1024", "横 1536×1024"),
-    ("1024x1536", "竖 1024×1536"),
-    ("2048x1152", "宽屏 2048×1152"),
-    ("1152x2048", "手机 1152×2048"),
+pub const GEMINI_MODELS: [(&str, &str); 2] = [
+    ("gemini-nano-banana-3", "Nano Banana 3"),
+    ("gemini-3-pro-image", "Nano Banana Pro"),
 ];
 pub const QUALITIES: [(&str, &str); 4] = [
     ("auto", "自动"),
@@ -78,22 +94,160 @@ pub const QUALITIES: [(&str, &str); 4] = [
     ("medium", "中"),
     ("high", "高"),
 ];
+/// Gemini's quality is how many pixels it draws.
+pub const RESOLUTIONS: [(&str, &str); 3] = [("1K", "1K"), ("2K", "2K"), ("4K", "4K")];
 
+/// A picture's shape: Gemini's name for it, what the panel calls it, and the size OpenAI is asked for.
+pub struct Shape {
+    pub ratio: &'static str,
+    pub label: &'static str,
+    pub pixels: &'static str,
+}
+
+const fn shape(ratio: &'static str, label: &'static str, pixels: &'static str) -> Shape {
+    Shape {
+        ratio,
+        label,
+        pixels,
+    }
+}
+
+/// Every shape. The last three are Gemini's alone; OpenAI gets the nearest one it has in their place.
+const SHAPES: [Shape; 9] = [
+    shape("auto", "自动", "auto"),
+    shape("1:1", "方 1:1", "1024x1024"),
+    shape("3:2", "横 3:2", "1536x1024"),
+    shape("2:3", "竖 2:3", "1024x1536"),
+    shape("16:9", "宽 16:9", "2048x1152"),
+    shape("9:16", "长 9:16", "1152x2048"),
+    shape("4:3", "横 4:3", "1536x1024"),
+    shape("3:4", "竖 3:4", "1024x1536"),
+    shape("21:9", "超宽 21:9", "2048x1152"),
+];
+
+pub fn shapes(lane: Lane) -> &'static [Shape] {
+    match lane {
+        Lane::Gemini => &SHAPES,
+        Lane::Account | Lane::Key => &SHAPES[..6],
+    }
+}
+
+/// What the panel calls the model a picture was made with.
+pub fn model_name(model: &str) -> &str {
+    match model {
+        "gpt-image-2.6-flare" => "GPT 快速",
+        "gpt-image-2.6-sunburst" => "GPT 精细",
+        ACCOUNT_MODEL => "ChatGPT",
+        _ => GEMINI_MODELS
+            .iter()
+            .find(|(id, _)| *id == model)
+            .map_or(model, |(_, name)| name),
+    }
+}
+
+/// US dollars for one picture, by Google's price list of December 2026; none where none is known.
+pub fn price(params: &Params) -> Option<f64> {
+    match (params.model.as_str(), params.quality.as_str()) {
+        ("gemini-nano-banana-3", "1K") => Some(0.0336),
+        ("gemini-nano-banana-3", "2K") => Some(0.0504),
+        ("gemini-nano-banana-3", "4K") => Some(0.113),
+        ("gemini-3-pro-image", "1K" | "2K") => Some(0.134),
+        ("gemini-3-pro-image", "4K") => Some(0.24),
+        _ => None,
+    }
+}
+
+/// What the person set. Each service has its own model and quality, which stay when another is used for a while; the
+/// shape is for all of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    /// A [`Shape::ratio`].
+    pub shape: String,
+    pub model: String,
+    pub quality: String,
+    /// The subscription's quality; its model is fixed.
+    pub account_quality: String,
+    pub gemini_model: String,
+    pub resolution: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            shape: SHAPES[0].ratio.into(),
+            model: MODELS[0].0.into(),
+            quality: QUALITIES[0].0.into(),
+            account_quality: QUALITIES[0].0.into(),
+            gemini_model: GEMINI_MODELS[0].0.into(),
+            resolution: RESOLUTIONS[0].0.into(),
+        }
+    }
+}
+
+impl Settings {
+    /// The shape a picture made with `lane` gets.
+    pub fn shape(&self, lane: Lane) -> &'static Shape {
+        let wanted = SHAPES
+            .iter()
+            .find(|s| s.ratio == self.shape)
+            .unwrap_or(&SHAPES[0]);
+        let offered = shapes(lane);
+        offered
+            .iter()
+            .find(|s| s.ratio == wanted.ratio)
+            .or_else(|| offered.iter().find(|s| s.pixels == wanted.pixels))
+            .unwrap_or(&SHAPES[0])
+    }
+
+    /// What a picture made with `lane` is asked for with, in the service's own words.
+    pub fn params(&self, lane: Lane) -> Params {
+        let shape = self.shape(lane);
+        let (model, size, quality) = match lane {
+            Lane::Account => (ACCOUNT_MODEL, shape.pixels, self.account_quality.as_str()),
+            Lane::Key => (self.model.as_str(), shape.pixels, self.quality.as_str()),
+            Lane::Gemini => (
+                self.gemini_model.as_str(),
+                shape.ratio,
+                self.resolution.as_str(),
+            ),
+        };
+        Params {
+            model: model.into(),
+            size: size.into(),
+            quality: quality.into(),
+        }
+    }
+
+    /// Takes over what a picture was made with, each part only when it is still one that is offered.
+    pub fn take(&mut self, model: &str, size: &str, quality: &str) {
+        if let Some(shape) = SHAPES.iter().find(|s| s.ratio == size || s.pixels == size) {
+            self.shape = shape.ratio.into();
+        }
+        let openai = if model == ACCOUNT_MODEL {
+            &mut self.account_quality
+        } else {
+            &mut self.quality
+        };
+        for (now, wanted, offered) in [
+            (&mut self.model, model, &MODELS[..]),
+            (&mut self.gemini_model, model, &GEMINI_MODELS[..]),
+            (openai, quality, &QUALITIES[..]),
+            (&mut self.resolution, quality, &RESOLUTIONS[..]),
+        ] {
+            if offered.iter().any(|(v, _)| *v == wanted) {
+                *now = wanted.into();
+            }
+        }
+    }
+}
+
+/// What one picture is asked for with, as its service names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Params {
     pub model: String,
     pub size: String,
+    /// Of a Gemini picture, its resolution.
     pub quality: String,
-}
-
-impl Default for Params {
-    fn default() -> Self {
-        Params {
-            model: MODELS[0].0.into(),
-            size: SIZES[0].0.into(),
-            quality: QUALITIES[0].0.into(),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,8 +287,8 @@ impl Format {
     }
 }
 
-/// The address and the JSON body for one picture: `generations` without reference pictures, `edits` with them (each
-/// as a data URL; the first is the one edited).
+/// The address and the JSON body for one picture. OpenAI's is `generations` without reference pictures and `edits` with
+/// them, each as a data URL; the first is the one edited.
 pub fn request(
     lane: Lane,
     prompt: &str,
@@ -166,6 +320,7 @@ pub fn request(
             }
             (fields, ACCOUNT_GENERATIONS, ACCOUNT_EDITS)
         }
+        Lane::Gemini => return (INTERACTIONS, interaction(prompt, params, references)),
     };
     let mut body = fields.to_string();
     if references.is_empty() {
@@ -187,6 +342,38 @@ pub fn request(
     }
     body.push_str("]}");
     (edits, body.into_bytes())
+}
+
+/// Google's body: the reference pictures, the first of which is the one edited, then the prompt.
+fn interaction(prompt: &str, params: &Params, references: &[(Format, &[u8])]) -> Vec<u8> {
+    // A large picture as a PNG is some 30 MB. The others are PNGs, which lose nothing when they are gone on with.
+    let format = if params.quality == "4K" {
+        Format::Jpeg
+    } else {
+        Format::Png
+    };
+    let mut wanted =
+        json!({"type": "image", "mime_type": format.mime(), "image_size": params.quality});
+    // Left out, the shape is the first picture's, or a square.
+    if params.size != "auto" {
+        wanted["aspect_ratio"] = json!(params.size);
+    }
+    // Google keeps the exchange for weeks unless it is told not to.
+    let fields = json!({"model": params.model, "response_format": wanted, "store": false});
+    let mut body = fields.to_string();
+    body.reserve(references.iter().map(|(_, b)| b.len() / 3 * 4 + 80).sum());
+    body.pop();
+    body.push_str(",\"input\":[");
+    for (format, bytes) in references {
+        body.push_str("{\"type\":\"image\",\"mime_type\":\"");
+        body.push_str(format.mime());
+        body.push_str("\",\"data\":\"");
+        base64::encode_into(bytes, &mut body);
+        body.push_str("\"},");
+    }
+    body.push_str(&json!({"type": "text", "text": prompt}).to_string());
+    body.push_str("]}");
+    body.into_bytes()
 }
 
 /// The prompt with the size said again: the subscription's side takes the field as a hint, and turns a tall picture on
@@ -220,14 +407,19 @@ pub fn headers(auth: &Auth) -> Vec<Header> {
             header("Authorization", format!("Bearer {access}")),
             header("chatgpt-account-id", account.clone()),
         ],
+        Auth::Gemini(key) => vec![
+            kind,
+            header("x-goog-api-key", key.clone()),
+            header("Api-Revision", GOOGLE_REVISION.into()),
+        ],
     }
 }
 
-/// One picture OpenAI sent.
+/// One picture a service sent.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Made {
     pub bytes: Vec<u8>,
-    /// Unix seconds, by OpenAI's clock.
+    /// Unix seconds, by the service's clock.
     pub created: Option<u64>,
 }
 
@@ -245,8 +437,90 @@ struct Datum<'a> {
     b64_json: Cow<'a, str>,
 }
 
-/// The first picture of a 200 answer, or none: not the JSON it should be, no picture in it, or not base64.
-pub fn made(body: &[u8]) -> Option<Made> {
+/// The picture of a 200 answer, which was sent at `sent`; or why there is none, and whether to ask again.
+pub fn made(lane: Lane, body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
+    match lane {
+        Lane::Gemini => drawn(body, sent),
+        Lane::Key => {
+            first(body).ok_or_else(|| ("OpenAI 的回应里没有图片，这一张可能已经计费".into(), true))
+        }
+        Lane::Account => first(body).ok_or_else(|| {
+            (
+                format!("ChatGPT 的回应里没有图片，这一张可能已经算进用量：可能是 {MOVED}"),
+                true,
+            )
+        }),
+    }
+}
+
+/// The picture of Google's answer: the last one, since what comes before it are the model's drafts.
+fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
+    let answer: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let steps = answer["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let blocks = || {
+        steps
+            .iter()
+            .filter(|s| s["type"] == "model_output")
+            .filter_map(|s| s["content"].as_array())
+            .flatten()
+            .rev()
+    };
+    let errors = answer["errors"].as_array().into_iter().flatten();
+    let mut codes = errors
+        .chain([&answer["error"]])
+        .filter_map(|e| e["code"].as_str());
+    if codes.any(blocked) {
+        return Err((BLOCKED.into(), false));
+    }
+    // Never an earlier one when the last cannot be read, nor one of an answer that failed: a draft is not what was asked for.
+    let last = blocks().find(|b| b["type"] == "image");
+    if let Some(last) = last.filter(|_| answer["status"] != "failed") {
+        return match last["data"].as_str().and_then(base64::decode) {
+            Some(bytes) => Ok(Made {
+                bytes,
+                created: sent,
+            }),
+            None => Err(("Gemini 送来的图片读不出来，这一张可能已经计费".into(), true)),
+        };
+    }
+    let words = blocks()
+        .filter(|b| b["type"] == "text")
+        .find_map(|b| b["text"].as_str())
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty());
+    Err(match words {
+        // The model's own words, not the service's: why it did not draw.
+        Some(words) => {
+            let short: String = words.chars().take(120).collect();
+            (format!("Gemini 没有画，只回了一句：「{short}」"), true)
+        }
+        None => (
+            "Gemini 的回应里没有图片；把想画的说得更清楚，再试一次".into(),
+            true,
+        ),
+    })
+}
+
+const BLOCKED: &str = "被 Google 的内容审查拦下，改一改提示词或参考图";
+
+/// Google's codes for a prompt or a picture it does not draw.
+fn blocked(code: &str) -> bool {
+    [
+        "safety",
+        "image_safety",
+        "prohibited_content",
+        "image_prohibited_content",
+        "recitation",
+        "image_recitation",
+        "blocklist",
+        "spii",
+        "content_blocked",
+    ]
+    .contains(&code)
+}
+
+/// The first picture of OpenAI's answer, or none: not the JSON it should be, no picture in it, or not base64.
+fn first(body: &[u8]) -> Option<Made> {
     let answer: Answer = serde_json::from_slice(body).ok()?;
     let picture = answer.data.iter().find(|d| !d.b64_json.is_empty())?;
     Some(Made {
@@ -303,9 +577,80 @@ fn resets(seconds: u64) -> String {
     }
 }
 
-/// What a status other than 200 means, in the person's words. OpenAI's own prose is read but never shown: it can hold
-/// part of the key.
+/// What Google's status other than 200 means. Its `code` says it; before the request reaches the models, an older form
+/// may come, with a number there and the word in `status`.
+fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
+    let e = upstream(body);
+    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let word = value["error"]["status"].as_str().unwrap_or_default();
+    let code = if e.code.is_empty() { word } else { &e.code }.to_ascii_lowercase();
+    let text = e.message.to_ascii_lowercase();
+    let failed = |why: &str, again: bool| Refusal::Failed {
+        why: why.into(),
+        again,
+    };
+    const UNPAID: &str = "这个密钥的 Google 项目还没开通付费，而 Nano Banana 没有免费额度：到 aistudio.google.com 开通结算后再重试";
+    if blocked(&code) {
+        return failed(BLOCKED, false);
+    }
+    match (status, code.as_str()) {
+        (401, _) => failed(
+            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
+            true,
+        ),
+        (400, _) if text.contains("api key") => failed(
+            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
+            true,
+        ),
+        (400, "failed_precondition") => failed(UNPAID, true),
+        (402, _) => failed(
+            "Gemini 账户预付的余额用完了，到 aistudio.google.com 充值后再重试",
+            true,
+        ),
+        (403, _) => failed("Gemini 拒绝了这个密钥：权限不够，或所在地区不支持", true),
+        (404, _) => failed("这个密钥用不了选的模型，换一个模型再生成", false),
+        // Without billing the limit is nought, which no wait clears.
+        (429, _) if text.contains("limit: 0") => failed(UNPAID, true),
+        (429, "quota_exceeded") => failed(
+            "Gemini 今天的额度用完了，明天再试，或到 aistudio.google.com 提高额度",
+            true,
+        ),
+        (429, _) => {
+            let named = match retry_hint(&e.message) {
+                Named::Wait(ms) => Some(ms),
+                Named::Nothing | Named::Unclear => None,
+            };
+            let hint = named.max(retry_after(headers));
+            // Google writes of a quota for its per-minute limits too, so its code goes before the words.
+            let passing = matches!(code.as_str(), "rate_limit_exceeded" | "too_many_requests");
+            if passing || limit(&e, headers, hint) == Limit::Passing {
+                Refusal::Busy { hint }
+            } else {
+                failed("Gemini 说请求太多或额度用完了，过一会儿再重试", true)
+            }
+        }
+        (504, _) => failed(
+            "Gemini 画得太久，自己停了；换小一点的清晰度，或再试一次",
+            true,
+        ),
+        (500..=599, _) => failed("Gemini 暂时出错或太忙，稍后再重试", true),
+        _ => {
+            let name = if plain_name(&code) {
+                format!("，{code}")
+            } else {
+                String::new()
+            };
+            failed(&format!("Gemini 不接受这个请求（{status}{name}）"), false)
+        }
+    }
+}
+
+/// What a status other than 200 means, in the person's words. The service's own prose is read but never shown: it can
+/// hold part of the key.
 pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refusal {
+    if lane == Lane::Gemini {
+        return google_refusal(status, headers, body);
+    }
     let e = upstream(body);
     let failed = |why: String, again: bool| Refusal::Failed { why, again };
     if status == 429 {
@@ -320,7 +665,9 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
             Limit::Passing if !unclear => Refusal::Busy { hint },
             Limit::Spent => failed(
                 match lane {
-                    Lane::Key => "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看".into(),
+                    Lane::Key | Lane::Gemini => {
+                        "OpenAI 账户的额度或用量上限已用完，到 OpenAI 后台查看".into()
+                    }
                     Lane::Account => format!(
                         "ChatGPT 订阅的用量到上限了，{}",
                         e.resets.map_or("过几小时再重试".into(), resets)
@@ -342,7 +689,7 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
     }
     if status == 404 || e.code == "model_not_found" || gated(status, &e) {
         return match lane {
-            Lane::Key => failed(
+            Lane::Key | Lane::Gemini => failed(
                 "这个密钥用不了选的模型：组织可能还没验证或没开通，可以换一个模型".into(),
                 false,
             ),
@@ -355,7 +702,7 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
     match status {
         401 => failed(
             match lane {
-                Lane::Key => "OpenAI 说这个密钥无效，更换密钥后再重试",
+                Lane::Key | Lane::Gemini => "OpenAI 说这个密钥无效，更换密钥后再重试",
                 Lane::Account => "ChatGPT 不认这次登录，退出后重新登录再重试",
             }
             .into(),
@@ -363,7 +710,7 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
         ),
         403 => failed(
             match lane {
-                Lane::Key => "OpenAI 拒绝了这个密钥：权限不够，或所在地区不支持",
+                Lane::Key | Lane::Gemini => "OpenAI 拒绝了这个密钥：权限不够，或所在地区不支持",
                 Lane::Account => "ChatGPT 拒绝了这个账号：订阅方案可能不含生图，或所在地区不支持",
             }
             .into(),
@@ -379,7 +726,9 @@ pub fn refusal(lane: Lane, status: u16, headers: &[Header], body: &[u8]) -> Refu
                 name.map(|n| format!("，{n}")).unwrap_or_default()
             );
             match lane {
-                Lane::Key => failed(format!("OpenAI 不接受这个请求（{what}）"), false),
+                Lane::Key | Lane::Gemini => {
+                    failed(format!("OpenAI 不接受这个请求（{what}）"), false)
+                }
                 // With a key it goes another way, which this says nothing about.
                 Lane::Account => failed(
                     format!("ChatGPT 不接受这个请求（{what}）：可能是 {MOVED}"),
@@ -502,10 +851,12 @@ enum Named {
     Unclear,
 }
 
-/// "Please try again in 7.5s", "in 820ms", "in 2 seconds", "in 1m30s", "in 1 minute and 30 seconds".
+/// "Please try again in 7.5s", "in 820ms", "in 2 seconds", "in 1m30s", "in 1 minute and 30 seconds"; Google's "Please
+/// retry in 12.3s."
 fn retry_hint(message: &str) -> Named {
     let text = message.to_ascii_lowercase();
-    match text.split_once("try again in") {
+    let after = |words: &str| text.split_once(words);
+    match after("try again in").or_else(|| after("retry in")) {
         None => Named::Nothing,
         Some((_, rest)) => span(rest).map_or(Named::Unclear, Named::Wait),
     }
@@ -555,7 +906,7 @@ const MAX_TOTAL_DELAY: u32 = 120;
 /// How long to wait before retry number `attempt` (from 1), in whole seconds as the host counts them, or none once
 /// the picture's retries or its waiting time (`waited`, in seconds) are used up. A real hint (a second or more) wins
 /// over the backoff of ours and is never cut short: one longer than the time left ends the retries. The pictures
-/// of one batch are spread by their place in it (`place` of `of`): later only
+/// that wait at the same time are spread (`place` of `of`): later only
 /// than a hint, around our own backoff.
 pub fn delay(attempt: u32, waited: u32, hint: Option<u64>, place: usize, of: usize) -> Option<u32> {
     if attempt > MAX_RETRIES {
@@ -584,6 +935,215 @@ mod tests {
 
     fn request(prompt: &str, p: &Params, r: &[(Format, &[u8])]) -> (&'static str, Vec<u8>) {
         super::request(Lane::Key, prompt, p, r)
+    }
+
+    fn gemini(size: &str, quality: &str) -> Params {
+        Params {
+            model: GEMINI_MODELS[0].0.into(),
+            size: size.into(),
+            quality: quality.into(),
+        }
+    }
+
+    #[test]
+    fn gemini_is_asked_for_one_picture_and_keeps_nothing() {
+        let ask = |p: &Params, r: &[(Format, &[u8])]| {
+            let (url, body) = super::request(Lane::Gemini, "一只\"猫\"", p, r);
+            assert_eq!(url, INTERACTIONS);
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        assert_eq!(
+            ask(&gemini("auto", "1K"), &[]),
+            json!({
+                "model": "gemini-nano-banana-3",
+                "input": [{"type": "text", "text": "一只\"猫\""}],
+                "response_format": {"type": "image", "mime_type": "image/png", "image_size": "1K"},
+                "store": false,
+            })
+        );
+        let body = ask(
+            &gemini("16:9", "4K"),
+            &[(Format::Webp, b"abc"), (Format::Jpeg, b"de")],
+        );
+        assert_eq!(
+            body["response_format"],
+            json!({"type": "image", "mime_type": "image/jpeg", "image_size": "4K", "aspect_ratio": "16:9"})
+        );
+        assert_eq!(
+            body["input"],
+            json!([
+                {"type": "image", "mime_type": "image/webp", "data": "YWJj"},
+                {"type": "image", "mime_type": "image/jpeg", "data": "ZGU="},
+                {"type": "text", "text": "一只\"猫\""},
+            ])
+        );
+        let sent = headers(&Auth::Gemini("AIza-x".into()));
+        assert_eq!(header(&sent, "x-goog-api-key"), Some("AIza-x"));
+        assert_eq!(header(&sent, "authorization"), None);
+    }
+
+    #[test]
+    fn gemini_s_last_picture_is_taken_or_its_reason_said() {
+        let made = |body: Value| super::made(Lane::Gemini, body.to_string().as_bytes(), Some(9));
+        let image = |data: &str| json!({"type": "image", "mime_type": "image/png", "data": data});
+        let answer = json!({"status": "completed", "created": "2025-12-04T15:01:45Z", "steps": [
+            {"type": "thought", "signature": "x", "summary": [image("ZGU=")]},
+            {"type": "model_output", "content": [image("ZGU="), {"type": "text", "text": "猫"}, image("YWJj")]},
+            {"type": "model_output", "content": [{"type": "text", "text": "好了"}]},
+        ]});
+        assert_eq!(
+            made(answer),
+            Ok(Made {
+                bytes: b"abc".to_vec(),
+                created: Some(9)
+            })
+        );
+        let words = json!({"steps": [{"type": "model_output", "content": [{"type": "text", "text": "I can't\ndraw that."}]}]});
+        let (why, again) = made(words).unwrap_err();
+        assert!(why.contains("「I can't draw that.」") && again, "{why}");
+        let unsafe_one =
+            json!({"status": "failed", "errors": [{"code": "image_safety", "message": "x"}]});
+        assert_eq!(made(unsafe_one), Err((BLOCKED.into(), false)));
+        let said_second =
+            json!({"status": "failed", "errors": [{"code": "internal"}, {"code": "image_safety"}]});
+        assert_eq!(made(said_second), Err((BLOCKED.into(), false)));
+        let drafts = json!([{"type": "model_output", "content": [image("ZGU=")]}]);
+        let after_a_draft =
+            json!({"status": "failed", "errors": [{"code": "image_safety"}], "steps": drafts});
+        assert_eq!(made(after_a_draft), Err((BLOCKED.into(), false)));
+        let failed = made(json!({"status": "failed", "steps": drafts})).unwrap_err();
+        assert!(failed.0.contains("没有图片") && failed.1);
+        for empty in [json!({}), json!([])] {
+            assert!(made(empty).unwrap_err().0.contains("没有图片"));
+        }
+        for last in [image("?"), json!({"type": "image"})] {
+            let draft_first =
+                json!({"steps": [{"type": "model_output", "content": [image("ZGU="), last]}]});
+            let (why, again) = made(draft_first).unwrap_err();
+            assert!(
+                why.contains("读不出来") && again,
+                "never the draft before it: {why}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_s_refusals_say_what_to_do() {
+        let ask = |status: u16, code: &str, message: &str| {
+            let body = json!({"error": {"code": code, "message": message}}).to_string();
+            super::refusal(Lane::Gemini, status, &[], body.as_bytes())
+        };
+        for (status, code, message, said, again) in [
+            (400, "failed_precondition", "", "开通付费", true),
+            (
+                400,
+                "invalid_request",
+                "API key not valid. Please pass a valid API key.",
+                "密钥无效",
+                true,
+            ),
+            (
+                400,
+                "parameter_unknown",
+                "sk-1",
+                "400，parameter_unknown",
+                false,
+            ),
+            (400, "safety", "", "审查", false),
+            (401, "authentication", "AIza-1", "一分钟", true),
+            (402, "payment_required", "", "余额", true),
+            (403, "permission_denied", "", "地区", true),
+            (404, "model_not_found", "", "模型", false),
+            (
+                429,
+                "quota_exceeded",
+                "Please retry in 9s.",
+                "今天的额度",
+                true,
+            ),
+            (
+                429,
+                "rate_limit_exceeded",
+                "Quota exceeded, limit: 0",
+                "开通付费",
+                true,
+            ),
+            (500, "api_error", "", "稍后", true),
+            (504, "deadline_exceeded", "", "太久", true),
+        ] {
+            let Refusal::Failed { why, again: a } = ask(status, code, message) else {
+                panic!("{code}")
+            };
+            assert!(why.contains(said) && a == again, "{code}: {why}");
+            assert!(!why.contains("AIza") && !why.contains("sk-"), "{why}");
+        }
+        assert_eq!(
+            ask(
+                429,
+                "rate_limit_exceeded",
+                "You exceeded your current quota. Please retry in 12.3s."
+            ),
+            Refusal::Busy { hint: Some(12_300) }
+        );
+        assert_eq!(
+            ask(429, "too_many_requests", ""),
+            Refusal::Busy { hint: None }
+        );
+        // The older form, from before the request reaches the models.
+        let body = br#"{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded for requests per day"}}"#;
+        assert!(matches!(
+            super::refusal(Lane::Gemini, 429, &[], body),
+            Refusal::Failed { again: true, .. }
+        ));
+    }
+
+    #[test]
+    fn a_shape_is_one_the_service_has_and_comes_back_when_it_does() {
+        let mut s = Settings {
+            shape: "4:3".into(),
+            ..Settings::default()
+        };
+        assert_eq!(s.params(Lane::Gemini).size, "4:3");
+        assert_eq!(s.params(Lane::Key).size, "1536x1024");
+        assert_eq!(s.shape(Lane::Account).ratio, "3:2");
+        for lane in [Lane::Account, Lane::Key, Lane::Gemini] {
+            for shape in shapes(lane) {
+                s.shape = shape.ratio.into();
+                assert_eq!(s.shape(lane).ratio, shape.ratio);
+                let p = s.params(lane);
+                let mut back = Settings::default();
+                back.take(&p.model, &p.size, &p.quality);
+                assert_eq!(back.shape, shape.ratio, "read back from a picture");
+            }
+        }
+        // The subscription's quality and the key's are each their own.
+        let mut each = Settings::default();
+        each.take(ACCOUNT_MODEL, "", "high");
+        each.take(MODELS[0].0, "", "low");
+        assert_eq!(
+            [Lane::Account, Lane::Key].map(|lane| each.params(lane).quality),
+            ["high", "low"]
+        );
+        // A picture's settings go to its own service; the other's stay.
+        s.take(GEMINI_MODELS[1].0, "gone", "2K");
+        assert_eq!(
+            (s.gemini_model.as_str(), s.resolution.as_str()),
+            (GEMINI_MODELS[1].0, "2K")
+        );
+        assert_eq!(
+            (s.model.as_str(), s.quality.as_str()),
+            (MODELS[0].0, "auto")
+        );
+        for (model, _) in GEMINI_MODELS {
+            for (resolution, _) in RESOLUTIONS {
+                let p = Params {
+                    model: model.into(),
+                    size: "auto".into(),
+                    quality: resolution.into(),
+                };
+                assert!(price(&p).is_some(), "{p:?}");
+            }
+        }
     }
 
     #[test]
@@ -700,14 +1260,14 @@ mod tests {
     #[test]
     fn the_first_picture_of_an_answer_is_taken() {
         assert_eq!(
-            made(br#"{"created":7,"data":[{"b64_json":"YWJj"}],"usage":{}}"#),
+            first(br#"{"created":7,"data":[{"b64_json":"YWJj"}],"usage":{}}"#),
             Some(Made {
                 bytes: b"abc".to_vec(),
                 created: Some(7)
             })
         );
         assert_eq!(
-            made(br#"{"data":[{"b64_json":"YWJj\/w=="}]}"#)
+            first(br#"{"data":[{"b64_json":"YWJj\/w=="}]}"#)
                 .unwrap()
                 .created,
             None,
@@ -720,7 +1280,7 @@ mod tests {
             b"<html>",
             b"",
         ] {
-            assert_eq!(made(bad), None);
+            assert_eq!(first(bad), None);
         }
     }
 

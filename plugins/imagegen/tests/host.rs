@@ -1,5 +1,5 @@
-//! The release program run by FinalTools' own host (`ft-plugin-run`). OpenAI is stood in for by an answer made here, no
-//! request leaves the computer. The time of each message that does real work is printed
+//! The release program run by FinalTools' own host (`ft-plugin-run`). The services are stood in for by answers made here,
+//! no request leaves the computer. The time of each message that does real work is printed
 //! (`cargo test -p imagegen --test host -- --nocapture`).
 #![cfg(windows)]
 
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use ft_plugin_guest::core::protocol::{FileOutcome, HttpOutcome, RequestId, SaveOutcome};
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
+use ft_plugin_guest::core::ui::{Event, Kind, Tile, TileState, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, Run};
 
@@ -18,11 +18,20 @@ fn tree(actions: &[Action]) -> &Tree {
     tree
 }
 
-fn rows(actions: &[Action], list: &str) -> Vec<ListRow> {
-    match tree(actions).find(list).map(|n| n.kind.clone()) {
-        Some(Kind::List { rows }) => rows,
+fn tiles(actions: &[Action]) -> Vec<Tile> {
+    match tree(actions).find("gallery").map(|n| n.kind.clone()) {
+        Some(Kind::Gallery { tiles, .. }) => tiles,
         _ => vec![],
     }
+}
+
+fn choose(s: &mut Run, id: &str, option: &str) -> Vec<Action> {
+    s.tell(|h| {
+        h.event(Event::Chosen {
+            id: id.into(),
+            option: option.into(),
+        })
+    })
 }
 
 /// A picture as large as a detailed one from OpenAI: noise over a gradient, which does not compress.
@@ -39,6 +48,17 @@ fn picture(width: u32, height: u32) -> Vec<u8> {
         })
         .collect();
     e.write_header().unwrap().write_image_data(&pixels).unwrap();
+    out
+}
+
+fn jpeg(width: u32, height: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = (0..width * height * 3)
+        .map(|i| (i / width) as u8 ^ (i.wrapping_mul(1_664_525) >> 27) as u8)
+        .collect();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90)
+        .encode(&pixels, width, height, image::ExtendedColorType::Rgb8)
+        .unwrap();
     out
 }
 
@@ -102,7 +122,7 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
         .expect("a code is asked for");
     s.tell(|h| h.http(request, HttpOutcome::Unreachable, vec![]));
     let mut record = Vec::new();
-    let actions = s.tell(|h| h.event(Event::Clicked { id: "lane".into() }));
+    let actions = choose(&mut s, "lane", "openai");
     save(&mut s, actions, &mut record);
 
     s.tell(|h| {
@@ -139,14 +159,15 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
         let size = reference.len() as u64;
         s.tell(|h| h.file_read(request, FileOutcome::Data { size }, reference.clone()));
     }
-    let actions = s.tell(|h| h.event(Event::Clicked { id: "count".into() }));
-    save(&mut s, actions, &mut record);
-    let actions = timed("eight requests with 20 MB of reference pictures", || {
-        s.tell(|h| {
-            h.event(Event::Clicked {
-                id: "generate".into(),
+    let actions = timed("eight presses with 20 MB of reference pictures", || {
+        let press = |s: &mut Run| {
+            s.tell(|h| {
+                h.event(Event::Clicked {
+                    id: "generate".into(),
+                })
             })
-        })
+        };
+        (0..8).flat_map(|_| press(&mut s)).collect::<Vec<_>>()
     });
     let requests: Vec<RequestId> = actions
         .iter()
@@ -202,12 +223,82 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
                 _ => None,
             })
             .expect("saved at once");
-        let row = &rows(&actions, "history")[0];
-        assert!(row.icon.is_some(), "a small copy is shown");
+        let tile = &tiles(&actions)[7 - i];
+        assert!(
+            tile.picture.is_some() && tile.state == TileState::Ready,
+            "a small copy is shown in its place"
+        );
         save(&mut s, actions, &mut record);
         let actions = s.tell(|h| h.written(write, Ok(PathBuf::from(&name))));
         save(&mut s, actions, &mut record);
     }
+    // One by Gemini, as large as it draws them: a JPEG.
+    let actions = choose(&mut s, "lane", "gemini");
+    save(&mut s, actions, &mut record);
+    let actions = s.tell(|h| {
+        h.event(Event::Changed {
+            id: "gemini_key".into(),
+            value: "AIza-test-0123456789".into(),
+        })
+    });
+    save(&mut s, actions, &mut record);
+    let actions = choose(&mut s, "resolution", "4K");
+    save(&mut s, actions, &mut record);
+    for _ in 0..2 {
+        let first = match tree(&s.tell(|h| h.input("一只狗")))
+            .find("references")
+            .map(|n| n.kind.clone())
+        {
+            Some(Kind::List { rows }) => rows[0].id.clone(),
+            _ => panic!("reference pictures"),
+        };
+        s.tell(|h| {
+            h.event(Event::RowButton {
+                list: "references".into(),
+                row: first,
+                button: "remove".into(),
+            })
+        });
+    }
+    let actions = s.tell(|h| {
+        h.event(Event::Clicked {
+            id: "generate".into(),
+        })
+    });
+    let request = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http {
+                request,
+                target,
+                headers,
+                ..
+            } => {
+                assert_eq!(target.host, "generativelanguage.googleapis.com");
+                assert!(headers.iter().any(|h| h.name == "x-goog-api-key"));
+                Some(*request)
+            }
+            _ => None,
+        })
+        .expect("Gemini is asked");
+    let large = jpeg(5504, 3072);
+    let body = format!(
+        r#"{{"status":"completed","steps":[{{"type":"model_output","content":[{{"type":"image","mime_type":"image/jpeg","data":"{}"}}]}}]}}"#,
+        base64(&large)
+    );
+    let outcome = HttpOutcome::Response {
+        status: 200,
+        headers: vec![],
+    };
+    let actions = timed(
+        &format!("a 4K JPEG of {:.1} MB", large.len() as f64 / 1e6),
+        || s.tell(|h| h.http(request, outcome, body.into_bytes())),
+    );
+    assert!(actions.iter().any(
+        |a| matches!(a, Action::Write { name, bytes, .. } if name.ends_with(".jpg") && bytes.len() > large.len())
+    ));
+    assert!(tiles(&actions)[0].picture.is_some());
+    save(&mut s, actions, &mut record);
     println!(
         "record: {} KB; private memory: {} MB",
         record.len() / 1024,
@@ -216,17 +307,22 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
     s.quit();
 
     let (s, actions) = timed("opened again", || Run::open(&exe, Record::Data(record)));
-    let kept = rows(&actions, "history");
-    assert_eq!(kept.len(), 8);
-    assert!(kept
+    assert!(
+        tree(&actions).find("lane").is_none(),
+        "nothing is missing, so the settings are closed"
+    );
+    let kept = tiles(&actions);
+    assert_eq!(kept.len(), 4, "a row of them");
+    assert_eq!(kept[0].label, "一只狗");
+    assert!(kept[1..]
         .iter()
-        .all(|r| r.title == "一只猫" && r.subtitle.contains(".png")));
+        .all(|t| t.label == "一只猫" && t.picture.is_some()));
     assert_eq!(
         actions
             .iter()
             .filter(|a| matches!(a, Action::Picture(_)))
             .count(),
-        8
+        9
     );
     s.quit();
 }
