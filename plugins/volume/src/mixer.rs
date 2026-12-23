@@ -573,7 +573,9 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
                 Change::Muted(muted) => {
                     let took = !held && key.is_some_and(|key| self.mixer.mute(key, muted));
                     if muted {
-                        self.heard(id, true, took);
+                        // Not when a session came meanwhile, which may be heard.
+                        let quiet = took && self.whole(id).is_some();
+                        self.heard(id, true, quiet);
                     }
                     self.done.muted.retain(|(of, _)| *of != id);
                     self.done.muted.push((id, took));
@@ -885,6 +887,9 @@ mod tests {
 
         fn mute(&mut self, key: &Key, muted: bool) -> bool {
             self.does(key, format!("muted {muted}"));
+            if key.owner.is_some() {
+                self.comes.iter().for_each(|marks| marks.list());
+            }
             !self.refuses && !std::mem::take(&mut self.refuses_once)
         }
     }
@@ -1370,6 +1375,15 @@ mod tests {
         assert_eq!(
             done(&mut fake, &both, &[(1, soft), (2, unmute)]),
             ["web 0.1"]
+        );
+        let both = marks();
+        let mut fake = Fake {
+            comes: Some(both.clone()),
+            ..loud()
+        };
+        assert_eq!(
+            done(&mut fake, &both, &[(1, Change::Muted(true)), (2, unmute)]),
+            ["web muted true"]
         );
         // Almost silent is not silent.
         let mut fake = Fake {

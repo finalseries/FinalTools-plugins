@@ -16,9 +16,9 @@ use std::sync::Arc;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, E_FAIL, HANDLE, PROPERTYKEY,
-    RPC_E_DISCONNECTED, S_OK,
+    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, E_FAIL,
+    HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -965,7 +965,11 @@ fn program_of(process: u32) -> Result<Option<String>> {
             &mut length,
         );
         let _ = CloseHandle(handle);
-        named?;
+        match named {
+            // It is over, or it is the system's own.
+            Err(e) if e.code() == ERROR_GEN_FAILURE.to_hresult() => return Ok(None),
+            named => named?,
+        }
     }
     let path = path.get(..length as usize).unwrap_or_default();
     Ok(Some(String::from_utf16_lossy(path)))
@@ -1203,11 +1207,19 @@ mod tests {
     fn a_program_has_a_path_and_a_name() {
         let path = program_of(std::process::id()).unwrap().unwrap();
         assert!(path.ends_with(".exe"), "{path}");
-        // None, one that no user may ask, and one that is not: numbers are multiples of four.
+        // None, the system's own, and one that is not: numbers are multiples of four.
         for process in [0, 4, 7] {
             let told = program_of(process).unwrap();
             assert!(told.is_none_or(|p| process == 4 && !p.is_empty()));
         }
+        // One that is over and still known to Windows, for as long as someone holds it.
+        let mut over = std::process::Command::new(system(r"System32\where.exe"))
+            .arg("/?")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        over.wait().unwrap();
+        assert_eq!(program_of(over.id()).unwrap(), None);
         assert!(description(&system("explorer.exe")).is_some_and(|n| !n.is_empty()));
         // A test program has no version information.
         assert_eq!(
