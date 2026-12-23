@@ -971,12 +971,26 @@ fn hint(id: &str, text: &str) -> Node {
 
 fn button(does: &str, of: usize, label: &str, enabled: bool) -> Node {
     let label = label.into();
-    node(&format!("{does}.{of}"), Kind::Button { label, enabled })
+    node(
+        &format!("{does}.{of}"),
+        Kind::Button {
+            label,
+            enabled,
+            strong: false,
+        },
+    )
 }
 
 fn press(id: &str, label: &str, enabled: bool) -> Node {
     let label = label.into();
-    node(id, Kind::Button { label, enabled })
+    node(
+        id,
+        Kind::Button {
+            label,
+            enabled,
+            strong: false,
+        },
+    )
 }
 
 fn leave() -> Node {
@@ -1071,7 +1085,7 @@ mod tests {
         match &node.kind {
             Kind::Row { children } => children.iter().map(said).collect::<Vec<_>>().join(" "),
             Kind::Text { text, .. } => text.clone(),
-            Kind::Button { label, enabled } if *enabled => format!("[{label} {}]", node.id),
+            Kind::Button { label, enabled, .. } if *enabled => format!("[{label} {}]", node.id),
             Kind::Button { label, .. } => format!("({label})"),
             Kind::Progress { value } => format!("{:.2}", value.unwrap()),
             Kind::Picture { .. } => "picture".into(),

@@ -17,7 +17,11 @@ allow = [
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"
-exceptions = []                 # per-crate; each addition is a code-owner-reviewed PR
+# One crate at a time; each addition is a code-owner-reviewed PR.
+exceptions = [
+    # Its DCT is from libjpeg. IJG asks that programs say they are based in part on the work of the Independent JPEG Group.
+    { allow = ["IJG"], crate = "jpeg-encoder" },
+]
 
 [sources]
 unknown-registry = "deny"       # cargo-deny's default is "warn"

@@ -1106,7 +1106,7 @@ mod tests {
     #[test]
     fn a_field_whose_place_a_button_took_needs_no_mending() {
         let click = || Event::Clicked { id: "f".into() };
-        let button = || Tree { root: Node { id: "f".into(), kind: Kind::Button { label: "f".into(), enabled: true } } };
+        let button = || Tree { root: Node { id: "f".into(), kind: Kind::Button { label: "f".into(), enabled: true, strong: false } } };
         let mut s = opened();
         show(&mut s, &["f"]);
         s.event(Event::Changed { id: "f".into(), value: "long".into() });
