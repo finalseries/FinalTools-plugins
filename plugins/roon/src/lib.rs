@@ -420,30 +420,25 @@ mod tests {
         say(&roon, Press::Previous);
         // The server says nothing more for now.
         let (mut away, _) = core.guest();
+        let (again, (all, is_all)) = (roon.away.clone(), channel());
         let server = std::thread::spawn(move || {
             assert_eq!(away.next(), None);
             let (mut guest, register) = core.guest();
-            // More is pressed before the panel has any zones.
-            std::thread::sleep(Duration::from_millis(300));
+            // Another press comes after it, whether or not the panel has its zones by then.
+            let press = Say::Press(Press::Play, Instant::now());
+            again.send(press).unwrap();
             guest.registered(&register);
             let asked = guest.asked("com.roonlabs.transport:2/subscribe_zones");
             guest.go_on(&asked, "Subscribed", json!({"zones": zones()}));
             guest.asked("com.roonlabs.image:1/get_image");
             let done = [controlled(&mut guest), controlled(&mut guest)];
+            all.send(()).unwrap();
             assert_eq!(guest.next(), None);
             done
         });
-        let again = roon.away.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            for press in [Press::Play, Press::Play] {
-                again.send(Say::Press(press, Instant::now())).unwrap();
-            }
-        });
         let (api, record) = (2, None);
         deliver(&mut roon, ToPlugin::Open { api, record }, &[]);
-        until_shown();
-        std::thread::sleep(Duration::from_millis(300));
+        is_all.recv_timeout(Duration::from_secs(20)).unwrap();
         deliver(&mut roon, ToPlugin::Close, &[]);
         let done = ["previous", "playpause"].map(|what| ("z2".into(), what.into()));
         assert_eq!(server.join().unwrap(), done);

@@ -97,7 +97,7 @@ struct Away {
     panel: Option<Arc<Mutex<Panel>>>,
     /// Of the panel before, as long as it may have one.
     before: Option<Receiver<()>>,
-    /// Pressed when the panel was about to go or had no zones yet, and until when each may be done.
+    /// What was pressed and is not done yet, and until when each may be: with no zones yet, or a panel about to go.
     held: Vec<(Press, Instant)>,
     /// None until the first panel. Until then nothing can be said.
     remote: Option<Remote>,
@@ -113,9 +113,7 @@ struct Linked {
     /// The output that was shown last.
     output: Option<String>,
     zones: Option<Zones>,
-    /// What was pressed and is not done yet.
-    waiting: Vec<Press>,
-    /// When to give up what waits, or to leave when nothing does.
+    /// When to leave, with nothing held.
     until: Instant,
 }
 
@@ -147,28 +145,30 @@ impl Way for Out {
 /// Starts the thread, which goes on as long as the process.
 pub fn start(store: Store, times: Times) -> Sender<Say> {
     let (say, said) = channel();
-    let away = Away {
-        store,
-        times,
-        say: say.clone(),
-        panel: None,
-        before: None,
-        held: Vec::new(),
-        remote: None,
-        link: None,
-        links: 0,
-    };
+    let away = Away::new(store, times, say.clone());
     std::thread::spawn(move || away.work(&said));
     say
 }
 
 impl Away {
+    fn new(store: Store, times: Times, say: Sender<Say>) -> Away {
+        Away {
+            store,
+            times,
+            say,
+            panel: None,
+            before: None,
+            held: Vec::new(),
+            remote: None,
+            link: None,
+            links: 0,
+        }
+    }
+
     fn work(mut self, said: &Receiver<Say>) {
         loop {
-            let until = match &self.link {
-                Some(link) => Some(link.until),
-                None => self.held.iter().map(|h| h.1).min(),
-            };
+            let held = self.held.iter().map(|h| h.1).min();
+            let until = held.or_else(|| self.link.as_ref().map(|l| l.until));
             let next = match until {
                 Some(until) => said.recv_timeout(until.saturating_duration_since(Instant::now())),
                 None => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -182,11 +182,6 @@ impl Away {
                     }
                 }
                 Ok(Say::Opened(panel, remote, _done)) => {
-                    if let Some(link) = &mut self.link {
-                        let waiting = std::mem::take(&mut link.waiting);
-                        self.held
-                            .extend(waiting.into_iter().map(|p| (p, link.until)));
-                    }
                     self.leave();
                     self.wait();
                     (self.panel, self.remote) = (Some(panel), Some(remote));
@@ -199,8 +194,12 @@ impl Away {
                     }
                 }
                 Ok(Say::End) => return self.leave(),
-                Err(RecvTimeoutError::Timeout) if self.link.is_none() => self.hand(),
-                Err(RecvTimeoutError::Timeout) => self.give_up(TOO_LATE),
+                Err(RecvTimeoutError::Timeout) => {
+                    self.drop_late();
+                    if self.held.is_empty() {
+                        self.leave();
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -208,10 +207,7 @@ impl Away {
 
     fn press(&mut self, press: Press, by: Instant) {
         if self.panel.is_some() {
-            // Pressed again because nothing happened yet: that does not mean the opposite.
-            if press != Press::Play || !self.held.iter().any(|h| h.0 == press) {
-                self.held.push((press, by));
-            }
+            self.hold(press, by);
             return self.hand();
         }
         self.wait();
@@ -224,29 +220,35 @@ impl Away {
             };
             self.link = Some(self.connect(kept));
         }
-        let Some(link) = &mut self.link else { return };
-        if link.waiting.is_empty() {
-            link.until = by;
-        }
-        // As above.
-        if press != Press::Play || !link.waiting.contains(&press) {
-            link.waiting.push(press);
-        }
+        self.hold(press, by);
         self.work_off();
+    }
+
+    fn hold(&mut self, press: Press, by: Instant) {
+        self.drop_late();
+        // Pressed again because nothing happened yet: that does not mean the opposite.
+        if press != Press::Play || !self.held.iter().any(|h| h.0 == press) {
+            self.held.push((press, by));
+        }
+    }
+
+    fn drop_late(&mut self) {
+        let (now, held) = (Instant::now(), self.held.len());
+        self.held.retain(|h| h.1 > now);
+        if self.held.len() < held {
+            self.say(TOO_LATE);
+        }
     }
 
     /// Gives the panel what is held, unless it can do nothing with it yet. What is too late is dropped.
     fn hand(&mut self) {
-        let Some(panel) = &self.panel else { return };
-        let (now, held) = (Instant::now(), self.held.len());
-        self.held.retain(|h| h.1 > now);
-        let late = self.held.len() < held;
-        let panel = lock(panel);
+        let Some(panel) = self.panel.clone() else {
+            return;
+        };
+        // The panel may be busy for a while: what is late is seen after that.
+        let panel = lock(&panel);
+        self.drop_late();
         self.held.retain(|h| !panel.hotkey(h.0));
-        drop(panel);
-        if late {
-            self.say(TOO_LATE);
-        }
     }
 
     fn connect(&mut self, kept: Kept) -> Linked {
@@ -271,7 +273,6 @@ impl Away {
             over,
             output,
             zones: None,
-            waiting: Vec::new(),
             until: Instant::now(),
         }
     }
@@ -294,23 +295,21 @@ impl Away {
         }
     }
 
-    /// Does what waits, if the zones are known.
+    /// Does what is held, if the zones are known.
     fn work_off(&mut self) {
+        // What came late is read before the time that ran out is noticed.
+        self.drop_late();
         let Some(link) = &mut self.link else { return };
         let Some(zones) = &link.zones else { return };
-        if link.waiting.is_empty() {
+        if self.held.is_empty() {
             return;
-        }
-        // What came late is read before the time that ran out is noticed.
-        if Instant::now() > link.until {
-            return self.give_up(TOO_LATE);
         }
         let zone = match &link.output {
             Some(output) => zones.with(output),
             None => zones.only(),
         };
         let mut wrong = None;
-        for press in std::mem::take(&mut link.waiting) {
+        for (press, _) in std::mem::take(&mut self.held) {
             match zone.map(|z| (z.id.clone(), z.pressed(press))) {
                 Some((zone, Ok(what))) => {
                     let order = Order::Control { zone, what };
@@ -328,7 +327,7 @@ impl Away {
 
     /// Leaves, and says why when something was pressed for nothing.
     fn give_up(&mut self, why: &str) {
-        if self.link.as_ref().is_some_and(|l| !l.waiting.is_empty()) {
+        if !std::mem::take(&mut self.held).is_empty() {
             self.say(why);
         }
         self.leave();
@@ -354,5 +353,102 @@ impl Away {
             Some(remote) => remote.notify(text, Level::Warning),
             None => win::beep(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::zone;
+    use ft_plugin_guest::Host;
+    use serde_json::json;
+
+    fn zones() -> Zones {
+        let mut zones = Zones::default();
+        let told = json!({"zones": [zone(1, "playing", "A", 30)]});
+        zones.hear("Subscribed", &told);
+        zones
+    }
+
+    /// Nothing is saved, so that it connects to nothing; and what its panel orders.
+    fn away() -> (Away, Arc<Mutex<Panel>>, Receiver<Input>) {
+        let nowhere = Store::new(std::env::temp_dir().join("roon-test-none"));
+        let mut away = Away::new(nowhere, Times::default(), channel().0);
+        let (tx, orders) = channel();
+        let panel = Panel::new(Host::default().remote(), tx);
+        let panel = Arc::new(Mutex::new(panel));
+        away.panel = Some(panel.clone());
+        (away, panel, orders)
+    }
+
+    fn controls(orders: &Receiver<Input>) -> Vec<&'static str> {
+        let what = |input| match input {
+            Input::Order(Order::Control { what, .. }) => Some(what),
+            _ => None,
+        };
+        orders.try_iter().filter_map(what).collect()
+    }
+
+    const LONG: Duration = Duration::from_secs(600);
+
+    #[test]
+    fn each_press_has_its_own_time() {
+        let (mut away, panel, orders) = away();
+        let now = Instant::now();
+        let held = vec![(Press::Previous, now), (Press::Play, now + LONG)];
+        away.held = held.clone();
+        lock(&panel).news(News::Zones(zones()));
+        away.hand();
+        assert_eq!(controls(&orders), ["playpause"]);
+        assert_eq!(away.held, []);
+        // The same without a panel.
+        away.panel = None;
+        away.held = held;
+        let (tx, orders) = channel();
+        away.link = Some(Linked {
+            number: 1,
+            orders: tx,
+            over: channel().1,
+            output: None,
+            zones: Some(zones()),
+            until: now,
+        });
+        away.work_off();
+        assert_eq!(controls(&orders), ["playpause"]);
+        assert_eq!(away.held, []);
+    }
+
+    #[test]
+    fn pressed_twice_is_once_unless_the_first_is_too_late() {
+        let (mut away, panel, orders) = away();
+        let now = Instant::now();
+        away.held = vec![(Press::Play, now)];
+        away.press(Press::Play, now + LONG);
+        away.press(Press::Play, now + LONG);
+        assert_eq!(away.held, [(Press::Play, now + LONG)]);
+        lock(&panel).news(News::Zones(zones()));
+        away.hand();
+        assert_eq!(controls(&orders), ["playpause"]);
+    }
+
+    #[test]
+    fn what_gets_late_while_the_panel_is_busy_is_not_done() {
+        let (mut away, panel, orders) = away();
+        lock(&panel).news(News::Zones(zones()));
+        let by = Instant::now() + Duration::from_millis(100);
+        away.held = vec![(Press::Play, by)];
+        let (busy, is_busy) = channel();
+        let other = std::thread::spawn(move || {
+            let _panel = lock(&panel);
+            busy.send(()).unwrap();
+            while Instant::now() <= by {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        is_busy.recv().unwrap();
+        away.hand();
+        other.join().unwrap();
+        assert_eq!(controls(&orders), [""; 0]);
+        assert_eq!(away.held, []);
     }
 }
