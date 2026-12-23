@@ -120,6 +120,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
         input_prompt: Option<Value>,
     }
     let all = body["items"].as_array()?;
+    let loaded = from + all.len();
     let items = all.iter().filter_map(|item| {
         let told = Told::deserialize(item).ok()?;
         let hint = told.hint.as_deref();
@@ -129,9 +130,14 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             .filter(|_| hint != Some("header") && told.input_prompt.is_none());
         let title = clean(&told.title.unwrap_or_default());
         let subtitle = clean(&told.subtitle.unwrap_or_default());
-        let nothing = title == "No Results" && hint.is_none();
+        // How the server says that there is nothing. A song of that name comes with more.
+        let alone = loaded == 1 && subtitle.is_empty() && hint.is_none();
+        let nothing = alone && title == "No Results";
         Some(Item {
-            title: said(&title, &subtitle, hint).unwrap_or(title),
+            title: match nothing {
+                true => "没有找到".into(),
+                false => said(&title, &subtitle, hint).unwrap_or(title),
+            },
             subtitle: counted(&subtitle).unwrap_or(subtitle),
             key: key.filter(|_| !nothing),
             action: hint == Some("action"),
@@ -142,7 +148,6 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
     let title = clean(list["title"].as_str().unwrap_or_default());
     let subtitle = list["subtitle"].as_str().unwrap_or_default();
     let hint = list["hint"].as_str().or(Some("list"));
-    let loaded = from + all.len();
     Some(Page {
         title: said(&title, subtitle, hint).unwrap_or(title),
         level: list["level"].as_u64().unwrap_or(0),
@@ -164,7 +169,6 @@ fn said(title: &str, subtitle: &str, hint: Option<&str>) -> Option<String> {
         (Some("action_list"), "Play Album") => "播放专辑",
         (Some("action_list"), "Play Artist") => "播放艺术家",
         (Some("action_list"), "Play Composer") => "播放作曲家",
-        (None, "No Results") => "没有找到",
         (Some("list"), group)
             if counts(subtitle).is_some_and(|(_, of)| of.starts_with("Result")) =>
         {
@@ -295,6 +299,17 @@ mod tests {
             ("播放专辑/".into(), true)
         );
         assert_eq!(read("No Results", "", None), ("没有找到/".into(), false));
+        assert_eq!(
+            read("No Results", "Somebody", None),
+            ("No Results/Somebody".into(), true)
+        );
+        let two =
+            json!([{"title": "No Results", "item_key": "a"}, {"title": "B", "item_key": "b"}]);
+        let two = page(&json!({"items": two}), 0).unwrap();
+        assert_eq!(
+            (two.items[0].title.as_str(), two.items[0].key.is_some()),
+            ("No Results", true)
+        );
         assert_eq!(
             read("99 Luftballons", "10 Years", list),
             ("99 Luftballons/10 Years".into(), true)

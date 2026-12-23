@@ -63,9 +63,9 @@ struct Found {
     text: String,
     /// What is being done by the step that is on its way, when it is more than a way to another list.
     doing: Option<String>,
-    /// The last request, and what it was, while it has no answer.
+    /// The last request, and whether it is a step that has no answer yet.
     ask: u64,
-    open: Option<Step>,
+    open: bool,
     /// The list's among all.
     number: u64,
     page: Option<Page>,
@@ -159,6 +159,8 @@ impl Panel {
         }
         if self.shown().is_none() {
             self.search.found = None;
+            // The field goes, and comes back with what was in it.
+            self.search.given = clean(&self.search.typed);
         }
         self.want_cover();
         self.draw();
@@ -208,7 +210,9 @@ impl Panel {
             Event::Clicked { id } => match id.split_once('.') {
                 None if id == "leave" => self.order(Order::Leave),
                 None if id == "search" => self.search(),
-                None => self.browse(&id),
+                None if id == "close" => self.search.found = None,
+                None => {}
+                Some((what @ ("back" | "more"), list)) => self.browse(what, list),
                 Some((what, number)) => {
                     let name = number.parse().ok().and_then(|n: usize| self.names.get(n));
                     if let Some(name) = name.cloned() {
@@ -292,7 +296,7 @@ impl Panel {
             text: text.clone(),
             doing: None,
             ask: 0,
-            open: None,
+            open: false,
             number: 0,
             page: None,
             top: 0,
@@ -306,23 +310,24 @@ impl Panel {
         let (Some(output), Some(found)) = (output, &mut self.search.found) else {
             return;
         };
-        if found.open.is_some() {
+        if found.open {
             return;
         }
         self.asks += 1;
         let ask = self.asks;
-        (found.ask, found.open) = (ask, Some(step.clone()));
+        (found.ask, found.open) = (ask, true);
         self.order(Order::Browse { output, step, ask });
     }
 
-    fn browse(&mut self, button: &str) {
-        let Some(found) = &mut self.search.found else {
+    /// A button under a list, with the number of that list: pressed twice, the second is not one under the next.
+    fn browse(&mut self, button: &str, list: &str) {
+        let found = self.search.found.as_mut();
+        let Some(found) = found.filter(|f| list.parse() == Ok(f.number)) else {
             return;
         };
         match button {
-            "close" => self.search.found = None,
-            "back" => self.step(Step::Back),
-            "more" if found.open.is_none() => {
+            "back" if found.deeper() => self.step(Step::Back),
+            "more" if !found.open => {
                 let Some(page) = &found.page else { return };
                 self.asks += 1;
                 let (level, from, ask) = (page.level, page.loaded, self.asks);
@@ -334,7 +339,7 @@ impl Panel {
     }
 
     fn opened(&mut self, row: &str) {
-        let still = self.search.found.as_ref().filter(|f| f.open.is_none());
+        let still = self.search.found.as_ref().filter(|f| !f.open);
         let item = still.and_then(|found| {
             let (number, row) = row.split_once('.')?;
             let same = number.parse() == Ok(found.number);
@@ -354,7 +359,7 @@ impl Panel {
         let Some(found) = self.search.found.as_mut().filter(|f| f.ask == ask) else {
             return;
         };
-        found.open = None;
+        found.open = false;
         let done = found
             .doing
             .take()
@@ -378,10 +383,10 @@ impl Panel {
             }
             // Back from what can be done to the list it was chosen in.
             Heard::Done => {
-                match &found.page {
-                    Some(page) => back = done.is_some() && page.level > found.top,
+                back = done.is_some() && found.deeper();
+                if found.page.is_none() {
                     // A search that ended without a list.
-                    None => self.search.found = None,
+                    self.search.found = None;
                 }
                 self.said(done);
             }
@@ -551,6 +556,11 @@ impl Search {
 }
 
 impl Found {
+    /// Whether there is a way back to another list of this search.
+    fn deeper(&self) -> bool {
+        self.page.as_ref().is_some_and(|p| p.level > self.top)
+    }
+
     fn draw(&self, lines: &mut Vec<Node>) {
         let Some(page) = &self.page else {
             lines.push(hint("state", "正在搜索…"));
@@ -577,11 +587,11 @@ impl Found {
             lines.push(node("found", Kind::List { rows }));
         }
         let mut children = Vec::new();
-        if page.level > self.top {
-            children.push(press("back", "返回", true));
+        if self.deeper() {
+            children.push(press(&format!("back.{}", self.number), "返回", true));
         }
         if page.loaded < page.count && page.loaded < MOST_FOUND {
-            children.push(press("more", "更多", true));
+            children.push(press(&format!("more.{}", self.number), "更多", true));
         }
         children.push(press("close", "关闭搜索", true));
         lines.push(node("found-row", Kind::Row { children }));
@@ -1043,7 +1053,7 @@ mod tests {
             [
                 "「b」的搜索结果",
                 "1.0:组//; 1.1:B//",
-                "[更多 more] [关闭搜索 close]"
+                "[更多 more.1] [关闭搜索 close]"
             ]
         );
         // What plays goes on behind it.
@@ -1055,7 +1065,7 @@ mod tests {
             [""; 0]
         );
         let (level, from, ask) = (1, 2, 3);
-        assert_eq!(t.click("more"), [Order::More { level, from, ask }]);
+        assert_eq!(t.click("more.1"), [Order::More { level, from, ask }]);
         let mut more = page(1, 3, vec![item("C", Some("kc"))]);
         more.loaded = 3;
         let shown = heard(&mut t, 3, Heard::More(more));
@@ -1071,13 +1081,16 @@ mod tests {
         let shown = heard(&mut t, 4, Heard::Page(page(2, 0, vec![])));
         assert_eq!(
             shown[..3],
-            ["L2", "没有找到", "[返回 back] [关闭搜索 close]"]
+            ["L2", "没有找到", "[返回 back.2] [关闭搜索 close]"]
         );
         // A press on the list before.
         assert_eq!(t.row("found", "1.1"), []);
-        assert_eq!(t.click("back"), [go(5, Step::Back)]);
+        assert_eq!(t.click("back.2"), [go(5, Step::Back)]);
         let list = vec![item("B", Some("kb2"))];
         heard(&mut t, 5, Heard::Page(page(1, 1, list)));
+        // A second press on it comes when the list before is there, which is the first and has no way back.
+        assert_eq!(t.click("back.2"), []);
+        assert_eq!(t.click("back.3"), []);
         assert_eq!(t.row("found", "3.0"), [go(6, Step::Open("kb2".into()))]);
         let said = |text: &str, error| Heard::Said {
             text: text.into(),
@@ -1143,8 +1156,13 @@ mod tests {
         assert_eq!(heard(&mut t, 15, Heard::Done), [""; 0]);
         assert_eq!(t.ordered(), []);
         t.click("search");
+        // What was typed into the field is there again when the field is.
+        let (id, value) = ("text".into(), "typed".into());
+        t.panel.event(Event::Changed { id, value });
         t.told("Changed", json!({"zones_removed": ["z1"]}));
         assert_eq!(t.told("Subscribed", playing)[0], "A");
+        let field = t.panel.drawn.as_ref().unwrap().find("text").unwrap();
+        assert!(matches!(&field.kind, Kind::TextField { value, .. } if value == "typed"));
     }
 
     #[test]
