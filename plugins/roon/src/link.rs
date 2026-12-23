@@ -39,6 +39,8 @@ pub enum Order {
     Volume {
         output: String,
         to: f64,
+        /// Comes back with the answer.
+        ask: u64,
     },
     /// One step louder or quieter, for a volume that does not say where it is.
     Nudge {
@@ -82,9 +84,9 @@ pub enum News {
     },
     /// The server did not do something that was asked.
     Failed,
-    /// The answer to an [`Order::Volume`] for this output.
+    /// The answer to an [`Order::Volume`].
     Volume {
-        output: String,
+        ask: u64,
         done: bool,
     },
     Lost,
@@ -160,7 +162,7 @@ enum Asked {
     Register,
     Zones,
     Action,
-    Volume(String),
+    Volume(u64),
     Cover(String),
     Life,
 }
@@ -461,11 +463,9 @@ impl<W: Way> Link<W> {
                     picture,
                 });
             }
-            Asked::Volume(output) => {
-                self.way.tell(News::Volume {
-                    output: output.clone(),
-                    done: good,
-                });
+            Asked::Volume(ask) => {
+                let ask = *ask;
+                self.way.tell(News::Volume { ask, done: good });
                 if !good {
                     self.way.tell(News::Failed);
                 }
@@ -565,9 +565,9 @@ impl Talk {
                 let body = json!({"zone_or_output_id": zone, "control": what});
                 (TRANSPORT, "control", body, Asked::Action)
             }
-            Order::Volume { output, to } => {
+            Order::Volume { output, to, ask } => {
                 let body = json!({"output_id": output, "how": "absolute", "value": to});
-                (TRANSPORT, "change_volume", body, Asked::Volume(output))
+                (TRANSPORT, "change_volume", body, Asked::Volume(ask))
             }
             Order::Nudge { output, up } => {
                 let value = if up { 1 } else { -1 };
@@ -972,15 +972,14 @@ mod tests {
             assert_eq!(*request.json(), body);
             guest.complete(&request, "Success", None);
         }
-        for done in [true, false] {
+        for (ask, done) in [(1, true), (2, false)] {
             let (output, to) = (output(), -23.5);
-            run.order(Order::Volume { output, to });
+            run.order(Order::Volume { output, to, ask });
             let request = guest.asked("com.roonlabs.transport:2/change_volume");
             let body = json!({"output_id": "o1", "how": "absolute", "value": -23.5});
             assert_eq!(*request.json(), body);
             guest.complete(&request, if done { "Success" } else { "NotAllowed" }, None);
-            let output = "o1".into();
-            run.news(News::Volume { output, done });
+            run.news(News::Volume { ask, done });
         }
         run.news(News::Failed);
         run.order(Order::Control {

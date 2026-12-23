@@ -14,6 +14,7 @@ extern crate self as roon;
 #[path = "../tests/core/mod.rs"]
 mod core;
 
+mod aims;
 pub mod kept;
 pub mod link;
 pub mod moo;

@@ -46,6 +46,7 @@ cargo test -p roon --test host      # 编译发行版程序，用 FinalTools 自
 | `src/moo.rs` | 消息的格式 |
 | `src/link.rs` | 和 Roon Server 来往的那个线程：连接、注册、订阅、执行、重连 |
 | `src/zones.rs` | 播放区域、设备与音量 |
+| `src/aims.rs` | 还在路上的音量，连按时从哪里算起 |
 | `src/panel.rs` | 面板 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测。
