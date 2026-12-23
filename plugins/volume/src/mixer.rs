@@ -270,6 +270,8 @@ pub struct Done {
     pub through: u64,
     /// The volumes set since the look before, by id, and whether Windows took it the last time.
     pub set: Vec<(u32, bool)>,
+    /// The last percentage that Windows did take since then, by id, whatever became of a later one.
+    pub taken: Vec<(u32, i32)>,
     /// Those muted or unmuted since then, and whether Windows took it the last time.
     pub muted: Vec<(u32, bool)>,
     /// A device may be left out though it is there, or the default one is not known.
@@ -353,6 +355,7 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         self.known = programs.filter(|p| p.known).map(|p| p.id).collect();
         (self.tell)(devices, &self.done);
         self.done.set.clear();
+        self.done.taken.clear();
         self.done.muted.clear();
     }
 
@@ -440,6 +443,10 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
                     let took = key.is_some_and(|key| self.mixer.set(key, to));
                     self.done.set.retain(|(of, _)| *of != id);
                     self.done.set.push((id, took));
+                    if took {
+                        self.done.taken.retain(|(of, _)| *of != id);
+                        self.done.taken.push((id, p.clamp(0, 100)));
+                    }
                 }
                 Change::Muted(muted) => {
                     let took = key.is_some_and(|key| self.mixer.mute(key, muted));
@@ -686,6 +693,7 @@ mod tests {
         let done = Done {
             through: 7,
             set: vec![(2, true), (1, true), (77, false)],
+            taken: vec![(2, 5), (1, 40)],
             muted: vec![(1, true)],
             missing: false,
         };
@@ -903,6 +911,13 @@ mod tests {
             assert!(worker.turn(&rx));
         }
         assert_eq!(worker.done.set, [(1, true)]);
+        // What was taken stays so though a later one was not.
+        worker.mixer.refuses = true;
+        tx.send(set(1, Change::Percent(9), 3)).unwrap();
+        worker.next = None;
+        assert!(worker.turn(&rx));
+        assert_eq!(worker.done.set, [(1, false)]);
+        assert_eq!(worker.done.taken, [(1, 3)]);
         assert_eq!(worker.done.muted, [(1, true)]);
         // Something is to be listed again, but a volume was read only now.
         worker.look();
@@ -1029,6 +1044,7 @@ mod tests {
             through,
             muted: set.iter().map(|(id, _)| (*id, false)).collect(),
             set,
+            taken: Vec::new(),
             missing,
         };
         assert_eq!(

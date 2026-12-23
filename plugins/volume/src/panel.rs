@@ -12,8 +12,6 @@ use ft_plugin_guest::Remote;
 
 use crate::mixer::{Change, Device, Done, Order, Program};
 
-/// How far Page Up and Page Down go; an arrow goes one.
-const PAGE: i32 = 10;
 /// Programs shown at once; the rest is on the next pages.
 pub const MAX_PROGRAMS: usize = 100;
 
@@ -110,12 +108,11 @@ impl Panel {
 
     /// What a look at the volumes found, after what was `done`. From then on it is that what is shown.
     pub fn found(&mut self, devices: Option<Vec<Device>>, done: &Done) {
-        for (id, _) in done.set.iter().filter(|(_, took)| *took) {
-            let asked = self.asked.get(id).filter(|a| a.number <= done.through);
+        for (id, taken) in &done.taken {
             let mut programs = self.places.values_mut().flatten();
-            if let (Some(asked), Some(p)) = (asked, programs.find(|p| p.id == *id)) {
+            if let Some(p) = programs.find(|p| p.id == *id) {
                 // The last that is known of it, should it give no answer now.
-                p.percent = Some(asked.value);
+                p.percent = Some(*taken);
             }
         }
         self.asked.retain(|_, asked| asked.number > done.through);
@@ -202,8 +199,9 @@ impl Panel {
             return value;
         };
         let by = value - pending.unwrap_or(at);
-        // Dragged, it is where the pointer is.
-        if !done || dragged || !matches!(by.abs(), 1 | PAGE) {
+        // Dragged, it is where the pointer is. Else it is a key, or several that came as one while the plug-in was busy. A
+        // short drag that came as one looks the same, and ends less than a step of the device beside the pointer.
+        if !done || dragged || by == 0 {
             return value;
         }
         let keys = match before.filter(|keys| keys.by.signum() == by.signum()) {
@@ -371,7 +369,7 @@ fn programs(
         let muted = p.known.then_some(p.muted);
         lines.push(line(asked, p.id, &p.name, p.percent, muted));
     }
-    if places.is_empty() && !whole {
+    if fitting.is_empty() && !whole {
         lines.push(hint("none", "有应用读取不到，正在重试…"));
     } else if places.is_empty() {
         lines.push(hint("none", "没有应用在这个设备上播放声音"));
@@ -533,6 +531,7 @@ mod tests {
         Done {
             through,
             set,
+            taken: Vec::new(),
             muted: Vec::new(),
             missing,
         }
@@ -802,6 +801,18 @@ mod tests {
             let last = p.last;
             found(&mut p, at(50), last);
         }
+        // Two that came as one while the plug-in was busy, after one that moves it.
+        assert_eq!(press(&mut p, 51), Change::Percent(55));
+        assert_eq!(press(&mut p, 53), Change::Percent(57));
+        let last = p.last;
+        found(&mut p, at(50), last);
+        assert_eq!(press(&mut p, 0), Change::Percent(0));
+        found(&mut p, at(50), last + 1);
+        for goal in 51..=54 {
+            assert_eq!(press(&mut p, 51), Change::Percent(goal));
+            let last = p.last;
+            found(&mut p, at(50), last);
+        }
         // Two quick ones, of which the first moves it; then another.
         assert_eq!(press(&mut p, 51), Change::Percent(55));
         assert_eq!(press(&mut p, 52), Change::Percent(56));
@@ -1066,7 +1077,11 @@ mod tests {
         part[0].programs.pop();
         part[0].whole = false;
         (part[0].programs[2].known, part[0].programs[2].muted) = (false, true);
-        p.found(Some(part.clone()), &done(1, vec![(4, true)], false));
+        let taken = Done {
+            taken: vec![(4, 55)],
+            ..done(1, vec![(4, true)], false)
+        };
+        p.found(Some(part.clone()), &taken);
         let mut now = before.clone();
         now[2] = "Music 80% off [重试中 wait.5 off]".into();
         now[3] = "web 55% off [重试中 wait.4 off]".into();
@@ -1080,16 +1095,26 @@ mod tests {
         assert_eq!(drawn().unwrap()[3], "web 90% off [重试中 wait.4 off]");
         found(&mut p, Some(part.clone()), 2);
         assert_eq!(drawn().unwrap()[3], now[3]);
+        // What one try did stays known though the next, on its way by then, fails.
+        p.event(slid(4, 60));
+        p.event(slid(4, 95));
+        let taken = Done {
+            taken: vec![(4, 60)],
+            ..done(3, vec![(4, true)], false)
+        };
+        p.found(Some(part.clone()), &taken);
+        found(&mut p, Some(part.clone()), 4);
+        assert_eq!(drawn().unwrap()[3], "web 60% off [重试中 wait.4 off]");
         // Both are there again.
-        found(&mut p, Some(speakers(55)), 2);
+        found(&mut p, Some(speakers(55)), 4);
         assert_eq!(drawn().unwrap(), before);
         // Or are gone.
-        found(&mut p, Some(part), 2);
+        found(&mut p, Some(part), 4);
         drawn();
         let mut rest = speakers(0);
         rest[0].programs.truncate(2);
         // Of this device all is known, whatever another one does.
-        p.found(Some(rest), &done(2, vec![], true));
+        p.found(Some(rest), &done(4, vec![], true));
         assert_eq!(drawn().unwrap()[2..], before[4..]);
 
         // One that never gave an answer has no number, until it does.
@@ -1111,5 +1136,14 @@ mod tests {
         none[0].whole = false;
         found(&mut p, Some(none), 0);
         assert_eq!(drawn().unwrap()[2..], ["有应用读取不到，正在重试…"]);
+        // Nor whether there is one of that name.
+        let mut some = speakers(40);
+        some[0].whole = false;
+        found(&mut p, Some(some.clone()), 0);
+        p.filter("browser");
+        assert_eq!(drawn().unwrap()[2..], ["有应用读取不到，正在重试…"]);
+        some[0].whole = true;
+        found(&mut p, Some(some), 0);
+        assert_eq!(drawn().unwrap()[2..], ["没有匹配的应用"]);
     }
 }

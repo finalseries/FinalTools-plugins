@@ -210,7 +210,7 @@ struct CoreAudio {
     marks: Arc<Marks>,
     /// Whose each session is, by Windows' identifier of it. Looked up when it is first seen: later its process number may
     /// be another program's.
-    owners: HashMap<String, Whose>,
+    owners: HashMap<String, Owned>,
 }
 
 /// One [`Ear`], by each of its interfaces.
@@ -563,22 +563,28 @@ impl CoreAudio {
         }
     }
 
+    /// Takes in the sessions that Windows told of.
+    fn gather(&mut self) {
+        for kept in self.rung.try_iter().map(Kept::new) {
+            // The old watch and the new one may both tell of it.
+            let same = |k: &Kept| k.instance.is_some() && k.instance == kept.instance;
+            if !self.came.iter().any(same) {
+                self.came.push(kept);
+            }
+        }
+    }
+
     fn listen(&mut self) -> Result<Listing> {
         self.outputs.clear();
+        // First, for it is to be done however the rest goes: else those of a device that gives no answer add up.
+        self.gather();
+        self.came.retain_mut(|k| {
+            k.ask();
+            !k.is_over()
+        });
         let devices = match &mut self.devices {
             Some(devices) => devices,
             none => none.insert(Devices::new(&self.ear)?),
-        };
-        let owners = &mut self.owners;
-        let mut seen = HashSet::new();
-        let mut owner = |session: &IAudioSessionControl2, id: Option<String>| {
-            // Without it none can say whether it was seen before, when its process number was still its own.
-            let id = id?;
-            let known = owners.get(&id).cloned();
-            let whose = known.or_else(|| Whose::of(session, &id))?;
-            seen.insert(id.clone());
-            owners.insert(id, whose.clone());
-            Some(whose)
         };
         // SAFETY: calls on live objects of this thread; `text` frees what it is given.
         let (default, all) = unsafe {
@@ -615,21 +621,29 @@ impl CoreAudio {
                     .as_ref()
                     .map_err(Clone::clone)
                     .and_then(Watch::sessions);
-                for kept in self.rung.try_iter().map(Kept::new) {
-                    // The old watch and the new one may both tell of it.
-                    let same = |k: &Kept| k.instance.is_some() && k.instance == kept.instance;
-                    if !self.came.iter().any(same) {
-                        self.came.push(kept);
-                    }
-                }
-                self.came.retain_mut(|k| {
-                    let here = k.device == listened.id;
-                    if here {
-                        k.ask();
-                    }
-                    !here || !k.is_over()
+                self.gather();
+                let mut seen = HashSet::new();
+                let device = listened.id.clone();
+                let owners = &mut self.owners;
+                listened.hear(listed, &self.came, |session, id| {
+                    // Without it none can say whether it was seen before, when its process number was still its own.
+                    let id = id?;
+                    let whose = match owners.get(&id) {
+                        Some(owned) => owned.whose.clone(),
+                        None => Whose::of(session, &id)?,
+                    };
+                    let owned = Owned {
+                        device: device.clone(),
+                        whose: whose.clone(),
+                    };
+                    owners.insert(id.clone(), owned);
+                    seen.insert(id);
+                    Some(whose)
                 });
-                listened.hear(listed, &self.came, &mut owner);
+                // Only then the others are gone. One that is not would be looked up anew, when its number may be another's.
+                if listened.whole {
+                    owners.retain(|id, owned| owned.device != listened.id || seen.contains(id));
+                }
                 match watch {
                     Ok(watch) if watch.bell.is_some() => {
                         self.watches.retain(|w| w.device != watch.device);
@@ -653,12 +667,9 @@ impl CoreAudio {
         if let Some(ids) = ids.into_iter().collect::<Option<Vec<_>>>() {
             self.watches.retain(|w| ids.contains(&w.device));
             self.came.retain(|k| ids.contains(&k.device));
+            self.owners.retain(|_, o| ids.contains(&o.device));
         }
         found.whole &= default.is_none() || found.outputs.iter().any(|o| o.default);
-        // Only then the others are gone. One that is not would be looked up anew, when its number may be another's.
-        if found.whole && found.outputs.iter().all(|o| o.whole) {
-            self.owners.retain(|id, _| seen.contains(id));
-        }
         Ok(found)
     }
 }
@@ -748,6 +759,12 @@ fn all_or_none<V, T: Copy>(
         }
     }
     true
+}
+
+/// Whose a session on `device` is.
+struct Owned {
+    device: String,
+    whose: Whose,
 }
 
 /// Whose a session is, and what its file says of the program's name. Neither changes while the session lives.
@@ -1254,7 +1271,7 @@ mod tests {
         assert_eq!(mine(&output.sessions), 1);
         let looked_up = |audio: &CoreAudio| {
             let owners = audio.owners.values();
-            owners.filter(|w| w.owner == me).count()
+            owners.filter(|o| o.whose.owner == me).count()
         };
         assert_eq!(looked_up(&audio), 2);
         let others = audio.came.iter().position(is_own).unwrap();
