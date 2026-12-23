@@ -5,7 +5,7 @@
 //! wait and nothing may be let go, so all it does there is leave a mark. A new session is handed over by [`Bell`]: Windows
 //! may leave it out of the list it gives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -447,10 +447,17 @@ impl Listened {
         }
     }
 
-    /// Of the sessions of one program. None when one has none.
+    /// Of the sessions of one program that are not over. None when one gives no answer or has none, and when there is none.
     fn volumes(&self, owner: &Owner) -> Option<Vec<ISimpleAudioVolume>> {
         let own = self.sessions.iter().filter(|s| s.owner == *owner);
-        own.map(|s| s.volume.clone()).collect()
+        // SAFETY: a call on a live object of this thread.
+        let states = own.map(|s| (s, unsafe { s.control.GetState() }));
+        let volumes = states
+            .filter(|(_, state)| !matches!(state, Ok(state) if *state == AudioSessionStateExpired))
+            .map(|(s, state)| state.ok().and(s.volume.clone()));
+        volumes
+            .collect::<Option<Vec<_>>>()
+            .filter(|volumes| !volumes.is_empty())
     }
 
     /// And whether every session gave an answer.
@@ -556,14 +563,15 @@ impl CoreAudio {
             Some(devices) => devices,
             none => none.insert(Devices::new(&self.ear)?),
         };
-        let known = std::mem::take(&mut self.owners);
         let owners = &mut self.owners;
+        let mut seen = HashSet::new();
         let mut owner = |session: &IAudioSessionControl2, id: Option<String>| {
-            let known = id.as_ref().and_then(|id| known.get(id)).cloned();
+            let known = id.as_ref().and_then(|id| owners.get(id)).cloned();
             let whose = known.or_else(|| Whose::of(session, id.as_deref()))?;
             // Whose program was not told may be told the next time.
             let told = !matches!(whose.owner, Owner::Unknown(_));
             if let Some(id) = id.filter(|_| told) {
+                seen.insert(id.clone());
                 owners.insert(id, whose.clone());
             }
             Some(whose)
@@ -643,6 +651,10 @@ impl CoreAudio {
             self.came.retain(|k| ids.contains(&k.device));
         }
         found.whole &= default.is_none() || found.outputs.iter().any(|o| o.default);
+        // Only then the others are gone. One that is not would be looked up anew, when its number may be another's.
+        if found.whole && found.outputs.iter().all(|o| o.whole) {
+            self.owners.retain(|id, _| seen.contains(id));
+        }
         Ok(found)
     }
 }
@@ -1149,9 +1161,32 @@ mod tests {
         output.sessions.clear();
         output.hear(Ok(Vec::new()), came, |s, id| Whose::of(s, id.as_deref()));
         assert_eq!(mine(&output.sessions), 1);
+        let looked_up = |audio: &CoreAudio| {
+            let owners = audio.owners.values();
+            owners.filter(|w| w.owner == me).count()
+        };
+        assert_eq!(looked_up(&audio), 2);
+        let is_own = |k: &Kept| {
+            let whose = k.control.as_ref().and_then(|c| Whose::of(c, None));
+            whose.is_some_and(|w| w.owner == me)
+        };
+        let others = audio.came.iter().position(is_own).unwrap();
         drop(other.stdin.take());
         assert!(other.wait().unwrap().success());
-        until(&mut audio, "it is over", &|a| own_came(a) == 0);
+        // Only that one is left among those listed. Once it is over there is nothing to set.
+        let over = (0..30).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            audio.came[others].is_over()
+        });
+        assert!(over);
+        assert_eq!(audio.set(&key, 0.5), None);
+        until(&mut audio, "it is over", &|a| {
+            own_came(a) == 0 && looked_up(a) == 1
+        });
+        let output = audio.outputs.iter().find(|o| o.id == key.output);
+        let output = output.unwrap();
+        assert_eq!(output.volumes(&me).map(|v| v.len()), Some(1));
+        assert!(output.volumes(&Owner::Unknown("?".into())).is_none());
         drop(playing);
         // Then nothing happens, but for what other programs do.
         std::thread::sleep(Duration::from_millis(300));
