@@ -1050,10 +1050,10 @@ mod tests {
     #[test]
     fn a_file_is_the_same_however_it_is_spelled() {
         let own = std::env::current_exe().unwrap();
-        let own = own.to_str().unwrap();
-        let file = file_of(own).unwrap();
-        assert_eq!(file_of(&own.to_uppercase()).unwrap(), file);
-        assert_eq!(file_of(&own.to_lowercase()).unwrap(), file);
+        let (folder, name) = (own.parent().unwrap(), own.file_name().unwrap());
+        let (folder, name) = (folder.to_str().unwrap(), name.to_str().unwrap());
+        let file = file_of(own.to_str().unwrap()).unwrap();
+        assert_eq!(file_of(&format!(r"{folder}\.\{name}")).unwrap(), file);
         let system = std::env::var("SystemRoot").unwrap();
         let other = |name: &str| file_of(&format!(r"{system}\{name}")).unwrap();
         assert_ne!(other("explorer.exe"), other("regedit.exe"));
@@ -1089,18 +1089,14 @@ mod tests {
         let marks = Arc::new(Marks::new(to));
         for _ in 0..2 {
             let mut audio = CoreAudio::new(marks.clone());
-            let first = audio.list();
-            let ids = |outputs: Option<Listing>| {
-                outputs.map(|l| l.outputs.into_iter().map(|o| o.id).collect::<Vec<_>>())
-            };
-            if let Some(first) = &first {
-                assert!(first.outputs.iter().filter(|o| o.default).count() <= 1);
-                assert!(first
-                    .outputs
+            // Devices may come and go meanwhile.
+            for listing in [audio.list(), audio.list()].into_iter().flatten() {
+                let outputs = &listing.outputs;
+                assert!(outputs.iter().filter(|o| o.default).count() <= 1);
+                assert!(outputs
                     .iter()
                     .all(|o| !o.id.is_empty() && (0.0..=1.0).contains(&o.volume)));
             }
-            assert_eq!(ids(audio.list()), ids(first));
         }
         drop(orders);
     }

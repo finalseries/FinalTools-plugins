@@ -422,7 +422,7 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             }
         }
         self.done.through = through;
-        self.next = Some(self.next.map_or(self.free, |at| at.min(self.free)));
+        self.next = Some(self.free);
         !stop
     }
 }
