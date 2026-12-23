@@ -60,8 +60,12 @@ impl Store {
         let new = self.0.with_extension("new");
         let wanted = kept.keys != Keys::default();
         if !wanted {
-            let removed = std::fs::remove_file(&self.0);
-            return removed.map_or_else(|e| e.kind() == ErrorKind::NotFound, |()| true);
+            // Of the second one there is something only when a write was cut off.
+            let gone = [&self.0, &new].map(|file| match std::fs::remove_file(file) {
+                Ok(()) => true,
+                Err(e) => e.kind() == ErrorKind::NotFound,
+            });
+            return gone == [true, true];
         }
         let written = win::seal(&kept.write()).is_some_and(|sealed| {
             std::fs::write(&new, sealed).is_ok() && std::fs::rename(&new, &self.0).is_ok()
@@ -132,6 +136,7 @@ mod tests {
         assert_eq!(files(), 1);
         assert_eq!(store.read(), Some(kept));
         drop(held);
+        std::fs::write(store.0.with_extension("new"), "cut off").unwrap();
         assert!(store.write(&none));
         assert_eq!(files(), 0);
         assert!(store.write(&none));

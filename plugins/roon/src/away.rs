@@ -112,7 +112,7 @@ struct Linked {
     output: Option<String>,
     zones: Option<Zones>,
     /// What was pressed and is not done yet.
-    waiting: Vec<(Press, Instant)>,
+    waiting: Vec<Press>,
     /// When to give up what waits, or to leave when nothing does.
     until: Instant,
 }
@@ -216,8 +216,8 @@ impl Away {
             link.until = at + self.times.press;
         }
         // Pressed again because nothing happened yet: that does not mean the opposite.
-        if press != Press::Play || !link.waiting.iter().any(|w| w.0 == press) {
-            link.waiting.push((press, at));
+        if press != Press::Play || !link.waiting.contains(&press) {
+            link.waiting.push(press);
         }
         self.work_off();
     }
@@ -283,7 +283,7 @@ impl Away {
             None => zones.only(),
         };
         let mut wrong = None;
-        for (press, _) in std::mem::take(&mut link.waiting) {
+        for press in std::mem::take(&mut link.waiting) {
             match zone.map(|z| (z.id.clone(), z.pressed(press))) {
                 Some((zone, Ok(what))) => {
                     let order = Order::Control { zone, what };
