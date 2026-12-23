@@ -733,10 +733,18 @@ impl Mixer for CoreAudio {
         all_or_none(output.volumes(owner), volume, get, set, same)
     }
 
-    fn at(&self, output: &str) -> Option<f32> {
-        let output = self.outputs.iter().find(|o| o.id == output)?;
-        // SAFETY: a call on a live object of this thread.
-        unsafe { output.volume.GetMasterVolumeLevelScalar() }.ok()
+    fn at(&self, key: &Key) -> Option<f32> {
+        let output = self.outputs.iter().find(|o| o.id == key.output)?;
+        let Some(owner) = &key.owner else {
+            // SAFETY: a call on a live object of this thread.
+            return unsafe { output.volume.GetMasterVolumeLevelScalar() }.ok();
+        };
+        // SAFETY: as above.
+        let all = output.volumes(owner)?;
+        let all = all.iter().map(|v| unsafe { v.GetMasterVolume() }.ok());
+        all.collect::<Option<Vec<f32>>>()?
+            .into_iter()
+            .reduce(f32::min)
     }
 
     fn mute(&mut self, key: &Key, muted: bool) -> bool {
@@ -1305,6 +1313,7 @@ mod tests {
             last = volume;
             let now = own(&audio.read().unwrap().outputs);
             assert!((now.volume - volume).abs() < 1e-4);
+            assert!((audio.at(&key).unwrap() - volume).abs() < 1e-4);
         }
         for muted in [!old.muted, old.muted] {
             assert!(audio.mute(&key, muted));
@@ -1318,9 +1327,12 @@ mod tests {
             owner: None,
         };
         assert!(!audio.set(&nowhere, 0.01));
-        assert!(audio.at(&nowhere.output).is_none());
+        assert!(audio.at(&nowhere).is_none());
         assert!(audio
-            .at(&key.output)
+            .at(&Key {
+                output: key.output.clone(),
+                owner: None
+            })
             .is_some_and(|v| (0.0..=1.0).contains(&v)));
         // The same program is started again: another session comes. It is kept, and is there once, or alone when Windows
         // does not list it.
