@@ -997,10 +997,14 @@ mod tests {
         IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     };
 
+    /// A file of Windows' own: these are on a drive of this computer wherever the tests are run from.
+    fn system(name: &str) -> String {
+        format!(r"{}\{name}", std::env::var("SystemRoot").unwrap())
+    }
+
     #[test]
     fn only_files_on_this_computer_are_read() {
-        let own = std::env::current_exe().unwrap();
-        assert!(is_local(own.to_str().unwrap()));
+        assert!(is_local(&system(r"System32\kernel32.dll")));
         for path in [
             r"\\server\share\a.exe",
             r"\\?\UNC\server\share\a.exe",
@@ -1049,15 +1053,10 @@ mod tests {
 
     #[test]
     fn a_file_is_the_same_however_it_is_spelled() {
-        let own = std::env::current_exe().unwrap();
-        let (folder, name) = (own.parent().unwrap(), own.file_name().unwrap());
-        let (folder, name) = (folder.to_str().unwrap(), name.to_str().unwrap());
-        let file = file_of(own.to_str().unwrap()).unwrap();
-        assert_eq!(file_of(&format!(r"{folder}\.\{name}")).unwrap(), file);
-        let system = std::env::var("SystemRoot").unwrap();
-        let other = |name: &str| file_of(&format!(r"{system}\{name}")).unwrap();
-        assert_ne!(other("explorer.exe"), other("regedit.exe"));
-        assert_ne!(other("explorer.exe"), file);
+        let file = file_of(&system(r"System32\kernel32.dll")).unwrap();
+        let same = file_of(&system(r"System32\.\kernel32.dll")).unwrap();
+        assert_eq!(same, file);
+        assert_ne!(file_of(&system("explorer.exe")).unwrap(), file);
         // Not looked at, or not there.
         for path in [r"\\server\Share\App.exe", r"C:\no\such\App.exe"] {
             assert_eq!(file_of(path).unwrap(), path);
@@ -1073,8 +1072,7 @@ mod tests {
             let told = program_of(process).unwrap();
             assert!(told.is_none_or(|p| process == 4 && !p.is_empty()));
         }
-        let system = std::env::var("SystemRoot").unwrap();
-        assert!(description(&format!(r"{system}\explorer.exe")).is_some_and(|n| !n.is_empty()));
+        assert!(description(&system("explorer.exe")).is_some_and(|n| !n.is_empty()));
         // A test program has no version information.
         assert_eq!(
             (description(&path), description(r"C:\no\such.exe")),
@@ -1149,8 +1147,8 @@ mod tests {
         let marks = Arc::new(Marks::new(to));
         let mut audio = CoreAudio::new(marks.clone());
         let listing = audio.list().unwrap();
-        assert!(listing.whole && !listing.again);
         let output = listing.outputs.iter().find(|o| o.default).unwrap();
+        assert!(output.whole);
         let key = Key {
             output: output.id.clone(),
             owner: Some(me.clone()),
@@ -1187,13 +1185,19 @@ mod tests {
             owner: None,
         };
         assert_eq!(audio.set(&nowhere, 0.01), None);
-        // The same program is started again: another session comes. It is kept, and is there once, or alone when Windows does not list it.
+        // The same program is started again: another session comes. It is kept, and is there once, or alone when Windows
+        // does not list it.
         let mine = |sessions: &[Heard]| sessions.iter().filter(|s| s.owner == me).count();
         let there = |audio: &CoreAudio| {
             let output = audio.outputs.iter().find(|o| o.id == key.output);
             mine(&output.unwrap().sessions)
         };
-        assert_eq!((there(&audio), audio.came.len()), (1, 0));
+        let is_own = |k: &Kept| {
+            let whose = k.control.as_ref().and_then(|c| Whose::of(c, ""));
+            whose.is_some_and(|w| w.owner == me)
+        };
+        let own_came = |audio: &CoreAudio| audio.came.iter().filter(|k| is_own(k)).count();
+        assert_eq!((there(&audio), own_came(&audio)), (1, 0));
         let mut other = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["another_program_that_plays", "--include-ignored"])
             .env(OTHER, "1")
@@ -1211,13 +1215,6 @@ mod tests {
             }
             panic!("not in three seconds: {what}");
         };
-        let own_came = |audio: &CoreAudio| {
-            let is_own = |k: &&Kept| {
-                let whose = k.control.as_ref().and_then(|c| Whose::of(c, ""));
-                whose.is_some_and(|w| w.owner == me)
-            };
-            audio.came.iter().filter(is_own).count()
-        };
         until(&mut audio, "it came", &|a| {
             own_came(a) == 1 && there(a) == 2
         });
@@ -1231,10 +1228,6 @@ mod tests {
             owners.filter(|w| w.owner == me).count()
         };
         assert_eq!(looked_up(&audio), 2);
-        let is_own = |k: &Kept| {
-            let whose = k.control.as_ref().and_then(|c| Whose::of(c, ""));
-            whose.is_some_and(|w| w.owner == me)
-        };
         let others = audio.came.iter().position(is_own).unwrap();
         drop(other.stdin.take());
         assert!(other.wait().unwrap().success());

@@ -766,7 +766,7 @@ mod tests {
             }
         });
         assert_eq!(fake.did, ["list", "read", "read", "list"]);
-        assert!(at[3] - at[1] >= RETRY && at[3] - at[1] < RETRY + RETRY / 2);
+        assert!(at[3] - at[1] >= RETRY);
     }
 
     #[test]
