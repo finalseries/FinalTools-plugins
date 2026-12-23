@@ -59,11 +59,18 @@ pub struct Target {
     pub hdr: Option<bool>,
 }
 
-/// The monitors that are on. What is long to ask and does not change is taken from `old`. None when Windows does not say:
-/// they are then called by their place, and nothing of this can be changed.
-pub fn targets(old: &[Target]) -> Vec<Target> {
-    let paths = (0..TRIES).find_map(|_| paths()).unwrap_or_default();
-    paths.iter().filter_map(|p| target(p, old)).collect()
+/// The monitors that are on. What is long to ask and does not change is taken from `known`, unless `anew`. None when
+/// Windows does not say, or not of one that is known: that may pass, and does not mean that a monitor is gone.
+pub fn targets(known: &[Target], anew: bool) -> Option<Vec<Target>> {
+    let old = if anew { &[] } else { known };
+    let one = |p: &DISPLAYCONFIG_PATH_INFO| {
+        let (adapter, id) = (p.targetInfo.adapterId, p.targetInfo.id);
+        let known = || known.iter().any(|t| (t.adapter, t.id) == (adapter, id));
+        let target = target(p, old);
+        (target.is_some() || !known()).then_some(target)
+    };
+    let all: Option<Vec<_>> = (0..TRIES).find_map(|_| paths())?.iter().map(one).collect();
+    Some(all?.into_iter().flatten().collect())
 }
 
 fn paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
@@ -416,7 +423,8 @@ mod tests {
     /// Looks at the monitors there are, if any, and changes nothing: the rate they have is only tried on paper.
     #[test]
     fn the_monitors_here_say_what_they_are() {
-        let first = targets(&[]);
+        // GitHub's machines may not say.
+        let first = targets(&[], true).unwrap_or_default();
         for t in &first {
             println!(
                 "{:?} {:?} {:?} {:?} {:?} hdr {:?}",
@@ -425,7 +433,7 @@ mod tests {
             // The one that is on may be none to choose, as where every other line is left out.
             assert!(t.rates.is_sorted() && t.rates.iter().all(|r| *r > 1));
         }
-        assert!(targets(&first) == first);
+        assert!(targets(&first, false).unwrap_or_default() == first);
         assert!(!set_rate(&wide(r"\\.\NONE"), 60, false));
     }
 
@@ -434,7 +442,7 @@ mod tests {
     #[ignore = "the screen goes dark for some seconds, four times"]
     fn the_first_monitor_here_takes_a_rate_and_hdr() {
         let wait = || std::thread::sleep(Duration::from_secs(4));
-        let first = || targets(&[]).swap_remove(0);
+        let first = || targets(&[], true).unwrap().swap_remove(0);
         let was = first();
         let before = was.now.2;
         if let Some(other) = was.rates.iter().rev().find(|r| **r != before) {

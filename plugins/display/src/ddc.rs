@@ -30,6 +30,10 @@ use crate::place::{self, Area};
 /// A word is lost now and then.
 const TRIES: usize = 3;
 const PAUSE: Duration = Duration::from_millis(40);
+/// How often Windows is asked which monitor is which before an order for one is given up, and the pause in between: for a
+/// moment it may not say, and a refresh rate that must go back has no other time.
+const LOOKS: usize = 10;
+const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
 pub struct Monitors {
     /// FinalTools, which started this program.
@@ -43,7 +47,7 @@ pub struct Monitors {
     here: isize,
     open: Vec<Open>,
     told: Option<Vec<Screen>>,
-    /// Some did not say what is behind them: they are looked at again the next time.
+    /// Windows did not say all: it is asked anew the next time.
     missed: bool,
     /// The numbers the panel knows the monitors by: a monitor's is one more than its place here.
     keys: Vec<Key>,
@@ -68,15 +72,18 @@ struct Place {
 
 struct Open {
     id: u32,
-    handle: HANDLE,
+    handle: Handle,
     /// The monitor's own numbers for the darkest and the brightest.
     range: OnceLock<(u32, u32)>,
 }
 
-impl Drop for Open {
+/// A monitor's, let go with this.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: the handle is this one's alone and is not used after.
-        let _ = unsafe { DestroyPhysicalMonitor(self.handle) };
+        let _ = unsafe { DestroyPhysicalMonitor(self.0) };
     }
 }
 
@@ -85,7 +92,7 @@ impl Open {
         let (mut min, mut now, mut max) = (0, 0, 0);
         // SAFETY: the handle is open, and the three numbers are there for the call.
         let answered = tried(tries, || unsafe {
-            GetMonitorBrightness(self.handle, &mut min, &mut now, &mut max) != 0
+            GetMonitorBrightness(self.handle.0, &mut min, &mut now, &mut max) != 0
         });
         if !answered || min >= max {
             return None;
@@ -103,7 +110,7 @@ impl Open {
         };
         // SAFETY: the handle is open.
         tried(TRIES, || unsafe {
-            SetMonitorBrightness(self.handle, raw(*min, to, *max)) != 0
+            SetMonitorBrightness(self.handle.0, raw(*min, to, *max)) != 0
         })
     }
 }
@@ -114,6 +121,16 @@ fn tried(tries: usize, mut word: impl FnMut() -> bool) -> bool {
             std::thread::sleep(PAUSE);
         }
         word()
+    })
+}
+
+/// The first answer, if one comes in a while.
+fn said<T>(mut ask: impl FnMut() -> Option<T>) -> Option<T> {
+    (0..LOOKS).find_map(|n| {
+        if n > 0 {
+            std::thread::sleep(LOOK_PAUSE);
+        }
+        ask()
     })
 }
 
@@ -151,10 +168,16 @@ impl Monitors {
         at as u32 + 1
     }
 
+    /// Whether a monitor behind this part of the desktop is open.
+    fn has(&self, place: &Place) -> bool {
+        let key = |o: &Open| &self.keys[o.id as usize - 1];
+        self.open.iter().any(|o| key(o).device == place.device)
+    }
+
     /// What Windows says now of monitor `id`. None when it is gone, though another may be in its place.
     fn target(&self, id: u32) -> Option<Target> {
         let key = self.keys.get((id as usize).checked_sub(1)?)?;
-        let mut now = config::targets(&self.targets).into_iter();
+        let mut now = said(|| config::targets(&self.targets, false))?.into_iter();
         now.find(|t| t.device == key.device && t.path == key.path)
     }
 
@@ -186,25 +209,33 @@ impl Monitors {
 impl Desk for Monitors {
     fn screens(&mut self, anew: bool) -> Option<Vec<Screen>> {
         let (places, here) = (places(), self.here());
-        let known: &[Target] = if anew { &[] } else { &self.targets };
-        let targets = config::targets(known);
+        let anew = anew || std::mem::take(&mut self.missed);
+        let targets = config::targets(&self.targets, anew);
+        self.missed = targets.is_none();
+        if self.missed && !self.targets.is_empty() {
+            // What is known stays: without their paths they would be taken for others.
+            return None;
+        }
+        let targets = targets.unwrap_or_default();
         let same = places == self.places && here == self.here && targets == self.targets;
-        if self.told.is_some() && !anew && same && !self.missed {
+        if self.told.is_some() && !anew && same {
+            return None;
+        }
+        let behind: Vec<_> = places.iter().map(|p| physical(p.monitor)).collect();
+        self.missed |= behind.iter().any(Option::is_none);
+        let lost = |(place, behind): (&Place, &Option<_>)| behind.is_none() && self.has(place);
+        if places.iter().zip(&behind).any(lost) {
             return None;
         }
         self.open.clear();
         let mut about = Vec::new();
         let mut areas = Vec::new();
         let mut first = 0;
-        self.missed = false;
-        for place in &places {
+        for (place, physical) in places.iter().zip(behind) {
             if place.monitor == here {
                 first = areas.len();
             }
-            let physical = physical(place.monitor).unwrap_or_else(|| {
-                self.missed = true;
-                Vec::new()
-            });
+            let physical = physical.unwrap_or_default();
             // Of several that show the same, nothing says which is which.
             let mut its = targets.iter().filter(|t| t.device == place.device);
             let target = its
@@ -324,7 +355,7 @@ fn place(monitor: HMONITOR) -> Option<Place> {
 }
 
 /// The monitors behind a part of the desktop, each to be let go. None when Windows does not say.
-fn physical(monitor: isize) -> Option<Vec<HANDLE>> {
+fn physical(monitor: isize) -> Option<Vec<Handle>> {
     let monitor = HMONITOR(monitor as *mut _);
     let mut count = 0;
     // SAFETY: a monitor that is gone is an error, and `count` is there for the call.
@@ -336,7 +367,7 @@ fn physical(monitor: isize) -> Option<Vec<HANDLE>> {
     if !all.is_empty() && unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, &mut all) }.is_err() {
         return None;
     }
-    Some(all.iter().map(|p| p.hPhysicalMonitor).collect())
+    Some(all.iter().map(|p| Handle(p.hPhysicalMonitor)).collect())
 }
 
 /// The process that started this one.
@@ -372,6 +403,16 @@ mod tests {
             assert_eq!(percent(0, raw(0, p, 255), 255), p);
         }
         assert_eq!(raw(0, 50, u32::MAX), u32::MAX / 2 + 1);
+    }
+
+    #[test]
+    fn an_answer_may_take_a_while() {
+        let mut left = 3;
+        let answer = said(|| {
+            left -= 1;
+            (left == 0).then_some("yes")
+        });
+        assert_eq!((answer, left), (Some("yes"), 0));
     }
 
     /// Reads the monitors there are, if any, and changes nothing.
