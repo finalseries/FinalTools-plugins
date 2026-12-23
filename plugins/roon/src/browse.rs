@@ -51,6 +51,7 @@ pub struct Item {
     pub subtitle: String,
     /// None for one that is only there to be read.
     pub key: Option<String>,
+    pub image: Option<String>,
     /// It does something, and leads to no list.
     pub action: bool,
     /// It leads to a list and does nothing else. The server may leave open which of the two it is.
@@ -116,6 +117,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
         title: Option<String>,
         subtitle: Option<String>,
         item_key: Option<String>,
+        image_key: Option<String>,
         hint: Option<String>,
         input_prompt: Option<Value>,
     }
@@ -140,6 +142,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             },
             subtitle: counted(&subtitle).unwrap_or(subtitle),
             key: key.filter(|_| !nothing),
+            image: told.image_key,
             action: hint == Some("action"),
             list: matches!(hint, Some("list" | "action_list")),
         })

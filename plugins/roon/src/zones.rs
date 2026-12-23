@@ -28,6 +28,11 @@ pub struct Zone {
     pub pause: bool,
     #[serde(rename = "is_play_allowed", default)]
     pub play: bool,
+    #[serde(rename = "is_seek_allowed", default)]
+    pub seek: bool,
+    /// How many items are to be played, this one counted.
+    #[serde(rename = "queue_items_remaining", default)]
+    pub queue: Option<u64>,
     #[serde(rename = "now_playing", default)]
     pub playing: Option<Playing>,
     /// None when the server tells none.
@@ -77,6 +82,32 @@ pub struct Output {
     /// None when it cannot be set from here.
     #[serde(default)]
     pub volume: Option<Volume>,
+    /// The outputs that can play the same together with this one.
+    #[serde(rename = "can_group_with_output_ids", default)]
+    pub fitting: Vec<String>,
+    #[serde(rename = "source_controls", default)]
+    pub sources: Vec<Source>,
+}
+
+/// What an output's device is switched with.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Source {
+    pub supports_standby: bool,
+    pub status: String,
+}
+
+impl Output {
+    /// Whether it sleeps; None for one that cannot be put to sleep from here.
+    pub fn sleeps(&self) -> Option<bool> {
+        let mut able = self
+            .sources
+            .iter()
+            .filter(|s| s.supports_standby)
+            .peekable();
+        able.peek()?;
+        Some(able.all(|s| s.status == "standby"))
+    }
 }
 
 /// All numbers may have fractions and be under zero.
@@ -119,6 +150,17 @@ pub struct Lines {
 
 pub fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < NEAR
+}
+
+impl Lines {
+    pub fn cleaned(self) -> Lines {
+        let line = |l: Option<String>| l.map(|l| clean(&l)).filter(|l| !l.is_empty());
+        Lines {
+            line1: line(self.line1),
+            line2: line(self.line2),
+            line3: line(self.line3),
+        }
+    }
 }
 
 impl Volume {
@@ -214,10 +256,8 @@ fn zone(value: &Value) -> Option<Zone> {
     for output in &mut zone.outputs {
         output.name = clean(&output.name);
     }
-    if let Some(Playing { lines, .. }) = &mut zone.playing {
-        for line in [&mut lines.line1, &mut lines.line2, &mut lines.line3] {
-            *line = line.take().map(|l| clean(&l)).filter(|l| !l.is_empty());
-        }
+    if let Some(playing) = &mut zone.playing {
+        playing.lines = std::mem::take(&mut playing.lines).cleaned();
     }
     Some(zone)
 }
@@ -345,6 +385,28 @@ mod tests {
         let number = volume("number", 0.0, 100.0, 45.0, 1.0);
         assert_eq!(number.shown().unwrap(), "45");
         assert_eq!(volume("number", 0.0, 9.0, -0.01, 1.0).shown().unwrap(), "0");
+    }
+
+    #[test]
+    fn an_output_sleeps_when_all_that_can_sleep_do() {
+        let output = |sources: Value| -> Output {
+            serde_json::from_value(json!({"output_id": "o", "source_controls": sources})).unwrap()
+        };
+        let source = |able: bool, status: &str| json!({"supports_standby": able, "status": status});
+        assert_eq!(output(json!([])).sleeps(), None);
+        assert_eq!(output(json!([source(false, "standby")])).sleeps(), None);
+        assert_eq!(
+            output(json!([source(true, "indeterminate"), source(false, "x")])).sleeps(),
+            Some(false)
+        );
+        assert_eq!(
+            output(json!([source(true, "standby"), source(false, "x")])).sleeps(),
+            Some(true)
+        );
+        assert_eq!(
+            output(json!([source(true, "standby"), source(true, "selected")])).sleeps(),
+            Some(false)
+        );
     }
 
     #[test]

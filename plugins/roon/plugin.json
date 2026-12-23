@@ -2,9 +2,9 @@
   "api": 2,
   "id": "roon",
   "name": "Roon 控制",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "FinalTools",
-  "description": "不打开 Roon 也能看正在播放的歌曲和封面，搜索并播放专辑和歌曲，暂停、切歌、随机、循环，切换播放区域，调每个设备的音量。需要局域网里有 Roon Server，第一次使用要在 Roon 的扩展设置里启用。不是 Roon Labs 的产品。",
+  "description": "不打开 Roon 也能看正在播放的歌曲和封面，搜索并播放专辑和歌曲，暂停、切歌、随机、循环，看播放队列，切换和分组播放区域，调每个设备的音量。需要局域网里有 Roon Server，第一次使用要在 Roon 的扩展设置里启用。不是 Roon Labs 的产品。",
   "keywords": ["roon", "音乐"],
   "entry": "roon.exe"
 }

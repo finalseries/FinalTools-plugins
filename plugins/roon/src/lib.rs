@@ -19,8 +19,10 @@ pub mod kept;
 pub mod link;
 pub mod moo;
 pub mod panel;
+pub mod queue;
 pub mod socket;
 pub mod sood;
+mod thumbs;
 pub mod zones;
 
 use std::hash::{BuildHasher, Hasher, RandomState};

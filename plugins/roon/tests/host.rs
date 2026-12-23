@@ -78,9 +78,14 @@ fn it_plays_and_ends() {
         output: None,
     };
     let server = std::thread::spawn(move || {
-        let (mut guest, zones) = core.listener(json!([zone(1, "playing", "歌", 30)]));
+        let mut song = zone(1, "playing", "歌", 30);
+        song["is_seek_allowed"] = json!(true);
+        let (mut guest, zones) = core.listener(json!([song]));
         let cover = guest.asked("com.roonlabs.image:1/get_image");
         guest.picture(&cover, include_bytes!("../../../testdata/photo.jpg"));
+        let seek = guest.asked("com.roonlabs.transport:2/seek");
+        assert_eq!(seek.json()["seconds"], 90);
+        guest.complete(&seek, "Success", None);
         let pause = guest.asked("com.roonlabs.transport:2/control");
         assert_eq!(pause.json()["control"], "pause");
         guest.complete(&pause, "Success", None);
@@ -118,6 +123,10 @@ fn it_plays_and_ends() {
     panel.until(|p| p.pictures == 1 && p.tree.find("cover").is_some());
     println!("all of it after {} ms", began.elapsed().as_millis());
     assert_eq!(text(&panel.tree, "title").unwrap(), "歌");
+    let (id, value, done) = ("seek.1".into(), 90, true);
+    let slid = Event::Slid { id, value, done };
+    let actions = panel.run.tell(|h| h.event(slid));
+    panel.take(actions);
     panel.click("pause.0");
     panel.until(|p| p.tree.find("play.0").is_some());
     panel.click("up.1");

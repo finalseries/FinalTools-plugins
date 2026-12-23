@@ -1,19 +1,24 @@
 //! The panel: the song and its cover, the transport, the volume of each output, and the zones to choose from. Before
 //! that, what is needed to reach a Roon Server.
 
+mod side;
+
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, TextStyle, Tree};
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::Remote;
 use serde_json::Value;
 
 use crate::browse::{Heard, Item, Page, Step};
 use crate::link::{Input, News, Order};
 use crate::sood::Server;
-use crate::zones::{clean, near, Again, Output, Playing, Settings, State, Zone, Zones};
+use crate::thumbs::Thumbs;
+use crate::zones::{clean, near, Again, Lines, Output, Playing, Settings, State, Zone, Zones};
+
+use side::Side;
 
 const COVER: PictureId = PictureId(1);
 /// Rows of zones and of servers, and outputs of one zone: far more than a house has, and few enough for the host.
@@ -40,6 +45,10 @@ pub struct Panel {
     aims: BTreeMap<String, Aim>,
     asks: u64,
     search: Search,
+    side: Option<Side>,
+    thumbs: Thumbs,
+    /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's.
+    song: (Option<(String, Lines, Option<f64>)>, u64),
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
     names: Vec<String>,
@@ -104,6 +113,9 @@ impl Panel {
             aims: BTreeMap::new(),
             asks: 0,
             search: Search::default(),
+            side: None,
+            thumbs: Thumbs::default(),
+            song: (None, 0),
             names: Vec::new(),
             drawn: None,
             closed: false,
@@ -137,6 +149,15 @@ impl Panel {
             }
             News::Volume { done: true, .. } => return,
             News::Volume { ask, .. } => return self.aims.retain(|_, a| a.ask != ask),
+            News::Queue { ask, items } => return self.queued(ask, items),
+            News::Thumb { key, picture } => return self.thumb(&key, picture),
+            News::Moved(output) => {
+                self.order(Order::Keep(output.clone()));
+                self.chosen = Some(output);
+                self.close_side();
+                self.want_cover();
+                return self.draw();
+            }
             News::Browse { ask, heard } => return self.heard(ask, heard),
             News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
             News::Cover { key, picture } => {
@@ -156,7 +177,9 @@ impl Panel {
             // Asked for again when there is a server again.
             self.cover = None;
             self.aims.clear();
+            self.thumbs.lost();
         }
+        self.keep_side();
         if self.shown().is_none() {
             self.search.found = None;
             // The field goes, and comes back with what was in it.
@@ -201,6 +224,23 @@ impl Panel {
         }
     }
 
+    fn want_thumbs<'a>(&mut self, keys: impl Iterator<Item = &'a str>) {
+        for key in self.thumbs.want(keys) {
+            self.order(Order::Thumb(key));
+        }
+    }
+
+    fn thumb(&mut self, key: &str, picture: Option<Vec<u8>>) {
+        let (place, show) = self.thumbs.came(key, picture.is_some());
+        if let (Some(place), Some(bytes)) = (place, picture) {
+            self.remote
+                .send(&FromPlugin::Picture { picture: place }, &bytes);
+        }
+        if show {
+            self.draw();
+        }
+    }
+
     fn order(&self, order: Order) {
         let _ = self.orders.send(Input::Order(order));
     }
@@ -211,6 +251,8 @@ impl Panel {
                 None if id == "leave" => self.order(Order::Leave),
                 None if id == "search" => self.search(),
                 None if id == "close" => self.search.found = None,
+                None if id == "queue" || id == "devices" => self.open_side(&id),
+                None if id == "close-side" => self.close_side(),
                 None => {}
                 Some((what @ ("back" | "more"), list)) => self.browse(what, list),
                 Some((what, number)) => {
@@ -231,7 +273,13 @@ impl Panel {
                     self.order(Order::Address(address));
                 }
             }
+            Event::Slid { id, value, done } if done => self.seek(&id, value),
             Event::RowClicked { list, row } if list == "found" => self.opened(&row),
+            Event::RowClicked { list, row } if list == "queued" => self.play_from(&row),
+            Event::RowClicked { list, row } if list == "joinable" || list == "targets" => {
+                self.device(&list, &row, "");
+            }
+            Event::RowButton { list, row, button } => self.device(&list, &row, &button),
             Event::RowClicked { list, row } => {
                 let Some(number) = row.parse::<usize>().ok() else {
                     return;
@@ -280,6 +328,14 @@ impl Panel {
         self.order(Order::Control { zone: of, what });
     }
 
+    fn seek(&mut self, id: &str, to: i32) {
+        let same = id.strip_prefix("seek.") == Some(self.song.1.to_string().as_str());
+        if let Some(zone) = self.shown().filter(|z| same && z.seek) {
+            let zone = zone.id.clone();
+            self.order(Order::Seek { zone, to });
+        }
+    }
+
     /// What was typed after the keyword in the input window.
     pub fn input(&mut self, text: &str) {
         self.search.given = clean(text);
@@ -292,6 +348,7 @@ impl Panel {
         if text.is_empty() || self.shown().is_none() {
             return;
         }
+        self.close_side();
         self.search.found = Some(Found {
             text: text.clone(),
             doing: None,
@@ -356,6 +413,7 @@ impl Panel {
     }
 
     fn heard(&mut self, ask: u64, heard: Heard) {
+        let mut covers: Vec<String> = Vec::new();
         let Some(found) = self.search.found.as_mut().filter(|f| f.ask == ask) else {
             return;
         };
@@ -372,6 +430,7 @@ impl Panel {
                 }
                 self.search.lists += 1;
                 found.number = self.search.lists;
+                covers.extend(page.items.iter().filter_map(|i| i.image.clone()));
                 found.page = Some(page);
                 self.said(done);
             }
@@ -379,6 +438,7 @@ impl Panel {
                 if let Some(page) = &mut found.page {
                     page.loaded = more.loaded;
                     page.items.extend(more.items);
+                    covers.extend(page.items.iter().filter_map(|i| i.image.clone()));
                 }
             }
             // Back from what can be done to the list it was chosen in.
@@ -402,6 +462,9 @@ impl Panel {
                 // Where the server is now is not known, and the keys of the list may be old.
                 self.search.found = None;
             }
+        }
+        if !covers.is_empty() {
+            self.want_thumbs(covers.iter().map(String::as_str));
         }
         if back {
             self.step(Step::Back);
@@ -453,6 +516,13 @@ impl Panel {
         if self.closed {
             return;
         }
+        let song = self.shown().and_then(|z| {
+            let now = z.playing.as_ref()?;
+            Some((z.id.clone(), now.lines.clone(), now.length))
+        });
+        if song != self.song.0 {
+            self.song = (song, self.song.1 + 1);
+        }
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
             self.remote.ui(tree.clone());
@@ -495,10 +565,18 @@ impl Panel {
                     lines.push(self.search.field());
                 }
                 let found = self.search.found.as_ref().filter(|_| shown.is_some());
+                let side = self.side.as_ref();
                 if let Some(found) = found {
-                    found.draw(&mut lines);
+                    found.draw(&mut lines, &self.thumbs);
+                } else if let (Some(side), Some(zone)) = (side, shown) {
+                    side.draw(&mut lines, zones, zone, &self.thumbs, &mut number);
                 } else if let Some(zone) = shown {
-                    playing(&mut lines, zone, self.has_cover, &mut number);
+                    playing(&mut lines, zone, self.has_cover, self.song.1, &mut number);
+                    let children = vec![
+                        press("queue", "播放队列", true),
+                        press("devices", "设备与分组", true),
+                    ];
+                    lines.push(node("sides", Kind::Row { children }));
                 }
                 let others = shown.is_none() || zones.all.len() > 1;
                 if zones.all.is_empty() {
@@ -506,7 +584,7 @@ impl Panel {
                         "state",
                         "没有可用的播放区域。请在 Roon 的「设置 → 音频」里启用一个设备。",
                     ));
-                } else if others && found.is_none() {
+                } else if others && found.is_none() && side.is_none() {
                     if shown.is_some() {
                         lines.push(node("over-zones", Kind::Divider));
                     }
@@ -561,7 +639,7 @@ impl Found {
         self.page.as_ref().is_some_and(|p| p.level > self.top)
     }
 
-    fn draw(&self, lines: &mut Vec<Node>) {
+    fn draw(&self, lines: &mut Vec<Node>, thumbs: &Thumbs) {
         let Some(page) = &self.page else {
             lines.push(hint("state", "正在搜索…"));
             lines.push(press("close", "关闭搜索", true));
@@ -576,7 +654,7 @@ impl Found {
         } else {
             let row = |(n, item): (usize, &Item)| ListRow {
                 id: format!("{}.{n}", self.number),
-                icon: None,
+                icon: thumbs.of(item.image.as_ref()),
                 title: short(&item.title),
                 subtitle: short(&item.subtitle),
                 right: String::new(),
@@ -633,6 +711,7 @@ fn playing(
     lines: &mut Vec<Node>,
     zone: &Zone,
     has_cover: bool,
+    count: u64,
     number: &mut impl FnMut(&str) -> usize,
 ) {
     if let Some(now) = &zone.playing {
@@ -648,13 +727,11 @@ fn playing(
         }
         let name = now.lines.line1.as_deref().unwrap_or("未知曲目");
         lines.push(title(&short(name)));
-        let by = [&now.lines.line2, &now.lines.line3];
-        let by = by.into_iter().filter_map(|l| l.as_deref()).map(short);
-        let by: Vec<String> = by.collect();
+        let by = by(&now.lines);
         if !by.is_empty() {
-            lines.push(hint("by", &by.join(" · ")));
+            lines.push(hint("by", &by));
         }
-        lines.extend(progress(now));
+        lines.extend(progress(now, zone.seek.then_some(count)));
     } else {
         lines.push(title("没有在播放"));
     }
@@ -720,14 +797,42 @@ fn short(text: &str) -> String {
     }
 }
 
-/// How far the song is. Nothing for one without an end.
-fn progress(now: &Playing) -> Option<Node> {
+/// Whose a song is, and what it is from.
+fn by(lines: &Lines) -> String {
+    let lines = [&lines.line2, &lines.line3];
+    let lines = lines.into_iter().filter_map(|l| l.as_deref()).map(short);
+    lines.collect::<Vec<_>>().join(" · ")
+}
+
+fn time(seconds: f64) -> String {
+    format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
+}
+
+/// How far the song is, and with `slider` the number of the one to set it with. Nothing for one without an end.
+fn progress(now: &Playing, slider: Option<u64>) -> Option<Node> {
     let length = now.length.filter(|l| *l > 0.0)?;
     let position = now.position.unwrap_or(0.0).clamp(0.0, length);
-    let value = Some((position / length) as f32);
-    let time = |s: f64| format!("{}:{:02}", s as u64 / 60, s as u64 % 60);
     let times = format!("{} / {}", time(position), time(length));
-    let children = vec![node("bar", Kind::Progress { value }), hint("time", &times)];
+    let bar = match slider {
+        // Whole seconds, and at least one.
+        Some(slider) if length >= 1.0 => {
+            let kind = Kind::Slider {
+                value: position as i32,
+                min: 0,
+                max: length as i32,
+                step: 1,
+                shown: false,
+                unit: String::new(),
+                enabled: true,
+            };
+            node(&format!("seek.{slider}"), kind)
+        }
+        _ => {
+            let value = Some((position / length) as f32);
+            node("bar", Kind::Progress { value })
+        }
+    };
+    let children = vec![bar, hint("time", &times)];
     Some(node("progress", Kind::Row { children }))
 }
 
@@ -881,8 +986,8 @@ mod tests {
         let Kind::Column { children } = tree.root.kind else {
             panic!()
         };
-        // The field to search with is over all that is told of a zone.
-        let field = |n: &&Node| n.id != "search-row";
+        // The field to search with and the ways to the queue and the outputs are there with every zone.
+        let field = |n: &&Node| n.id != "search-row" && n.id != "sides";
         children.iter().filter(field).map(said).collect()
     }
 
@@ -896,8 +1001,17 @@ mod tests {
             Kind::Picture { .. } => "picture".into(),
             Kind::TextField { .. } => "field".into(),
             Kind::Divider => "---".into(),
+            Kind::Slider { value, max, .. } => format!("<{value}/{max} {}>", node.id),
             Kind::List { rows } => {
-                let row = |r: &ListRow| format!("{}:{}/{}/{}", r.id, r.title, r.subtitle, r.right);
+                let row = |r: &ListRow| {
+                    let buttons = r.buttons.iter().map(|b| format!(" [{} {}]", b.label, b.id));
+                    let icon = if r.icon.is_some() { "*" } else { "" };
+                    let buttons: String = buttons.collect();
+                    format!(
+                        "{icon}{}:{}/{}/{}{buttons}",
+                        r.id, r.title, r.subtitle, r.right
+                    )
+                };
                 rows.iter().map(row).collect::<Vec<_>>().join("; ")
             }
             other => panic!("{other:?}"),
@@ -1001,6 +1115,7 @@ mod tests {
             title: title.into(),
             subtitle: String::new(),
             key: key.map(Into::into),
+            image: None,
             action: false,
             list: true,
         }
@@ -1163,6 +1278,208 @@ mod tests {
         assert_eq!(t.told("Subscribed", playing)[0], "A");
         let field = t.panel.drawn.as_ref().unwrap().find("text").unwrap();
         assert!(matches!(&field.kind, Kind::TextField { value, .. } if value == "typed"));
+    }
+
+    #[test]
+    fn the_slider_sets_the_song_it_was_drawn_for() {
+        let mut t = test(None);
+        let song = |song: &str, seek: bool| {
+            let mut told = zone(1, "playing", song, 30);
+            told["is_seek_allowed"] = json!(seek);
+            json!({"zones": [told]})
+        };
+        assert_eq!(
+            t.told("Subscribed", song("A", true))[2],
+            "<65/200 seek.1> 1:05 / 3:20"
+        );
+        t.ordered();
+        let slide = |t: &mut Test, id: &str, value, done| {
+            let id = id.into();
+            t.panel.event(Event::Slid { id, value, done });
+            t.ordered()
+        };
+        let to = Order::Seek {
+            zone: "z1".into(),
+            to: 90,
+        };
+        assert_eq!(slide(&mut t, "seek.1", 80, false), []);
+        assert_eq!(slide(&mut t, "seek.1", 90, true), [to]);
+        assert_eq!(
+            t.told("Subscribed", song("B", true))[2],
+            "<65/200 seek.2> 1:05 / 3:20"
+        );
+        t.ordered();
+        assert_eq!(slide(&mut t, "seek.1", 90, true), []);
+        assert_eq!(
+            t.told("Subscribed", song("B", false))[2],
+            "0.32 1:05 / 3:20"
+        );
+        assert_eq!(slide(&mut t, "seek.2", 90, true), []);
+    }
+
+    #[test]
+    fn the_queue_is_shown_and_played_from() {
+        let mut t = test(None);
+        let mut told = zone(1, "playing", "A", 30);
+        told["queue_items_remaining"] = json!(300);
+        let whole = t.told("Subscribed", json!({"zones": [told]}));
+        t.ordered();
+        let queue = |zone: &str, ask| Order::Queue {
+            zone: zone.into(),
+            ask,
+        };
+        assert_eq!(t.click("queue"), [queue("z1", 1)]);
+        assert_eq!(
+            drawn(),
+            [
+                "播放队列",
+                "正在读取…",
+                "[返回 close-side]",
+                "[更换 Roon Server leave]"
+            ]
+        );
+        let items = json!({"items": [
+            {"queue_item_id": 7, "length": 200, "image_key": "ka", "three_line": {"line1": "A", "line2": "歌手", "line3": "专辑"}},
+            {"queue_item_id": 9, "length": 61},
+        ]});
+        let items = || Some(crate::queue::items(&items));
+        t.panel.news(News::Queue {
+            ask: 9,
+            items: items(),
+        });
+        assert_eq!(drawn(), [""; 0]);
+        t.panel.news(News::Queue {
+            ask: 1,
+            items: items(),
+        });
+        let shown = drawn();
+        assert_eq!(shown[1], "300 首，列出前 2 首。按一首从它开始播放");
+        assert_eq!(shown[2], "7:A/歌手 · 专辑/正在播放; 9:未知曲目//1:01");
+        assert_eq!(t.ordered(), [Order::Thumb("ka".into())]);
+        let (key, picture) = ("ka".into(), Some(b"a".to_vec()));
+        t.panel.news(News::Thumb { key, picture });
+        assert!(drawn()[2].starts_with("*7:A/"));
+        let zone_of = |zone: &str, item| Order::PlayFrom {
+            zone: zone.into(),
+            item,
+        };
+        assert_eq!(t.row("queued", "9"), [zone_of("z1", 9)]);
+        assert_eq!(t.row("queued", "8"), []);
+        // Grouped anew, the zone is another one, and so is its queue.
+        let mut other = zone(5, "playing", "A", 30);
+        other["outputs"][0]["output_id"] = json!("o1");
+        t.told(
+            "Changed",
+            json!({"zones_removed": ["z1"], "zones_added": [other]}),
+        );
+        assert_eq!(t.ordered(), [queue("z5", 2)]);
+        assert_eq!(t.row("queued", "9"), []);
+        assert_eq!(t.click("close-side"), [Order::Unqueue]);
+        assert_eq!(drawn()[0], whole[0]);
+        // No telling: it is said, and the song is shown again.
+        t.click("queue");
+        sent();
+        t.panel.news(News::Queue {
+            ask: 3,
+            items: None,
+        });
+        assert!(matches!(sent()[0].0, FromPlugin::Notify { .. }));
+        assert_eq!(t.click("close-side"), []);
+        // A search takes its place.
+        t.click("queue");
+        t.panel.input("a");
+        let step = Step::Search("a".into());
+        let output = "o1".into();
+        assert_eq!(
+            t.click("search"),
+            [
+                Order::Unqueue,
+                Order::Browse {
+                    output,
+                    step,
+                    ask: 5
+                }
+            ]
+        );
+        assert_eq!(t.click("queue"), [queue("z5", 6)]);
+        assert_eq!(drawn()[0], "播放队列");
+        // Nothing is left of it with the zone or the server gone.
+        t.told("Changed", json!({"zones_removed": ["z5"]}));
+        assert_eq!(t.ordered(), [Order::Unqueue]);
+    }
+
+    #[test]
+    fn outputs_are_grouped_moved_to_and_put_to_sleep() {
+        let mut t = test(None);
+        let with = |number, state: &str, fits: &[&str]| {
+            let mut told = zone(number, state, "A", 30);
+            told["outputs"][0]["can_group_with_output_ids"] = json!(fits);
+            told
+        };
+        let mut first = with(1, "playing", &["o1", "o2"]);
+        let sources = |status: &str| json!([{"supports_standby": true, "status": status}]);
+        first["outputs"][0]["source_controls"] = sources("selected");
+        let zones = json!([
+            first,
+            with(2, "paused", &["o1", "o2"]),
+            with(3, "stopped", &[])
+        ]);
+        t.told("Subscribed", json!({"zones": zones}));
+        t.click("devices");
+        let shown = drawn();
+        let expected = [
+            "「区域1」的设备",
+            "1:音箱1// [待机 sleep]",
+            "加入分组，一起播放同样的音乐",
+            "4:音箱2/A/已暂停",
+            "把音乐转到别的区域",
+            "2:区域2/A/已暂停; 3:区域3/A/已停止",
+            "[返回 close-side]",
+            "[更换 Roon Server leave]",
+        ];
+        assert_eq!(shown, expected);
+        t.ordered();
+        let press = |t: &mut Test, row: &str, button: &str| {
+            let (list, row, button) = ("members".into(), row.into(), button.into());
+            t.panel.event(Event::RowButton { list, row, button });
+            t.ordered()
+        };
+        let sleep = |on| Order::Sleep {
+            output: "o1".into(),
+            on,
+        };
+        assert_eq!(press(&mut t, "1", "sleep"), [sleep(true)]);
+        // Not one of this zone's.
+        assert_eq!(press(&mut t, "4", "sleep"), []);
+        assert_eq!(
+            t.row("joinable", "4"),
+            [Order::Group(vec!["o1".into(), "o2".into()])]
+        );
+        assert_eq!(t.row("joinable", "3"), []);
+        let (from, to) = ("o1".into(), "o3".into());
+        assert_eq!(t.row("targets", "3"), [Order::Transfer { from, to }]);
+        assert_eq!(t.row("targets", "0"), []);
+        // Both in one zone, and the first asleep.
+        let mut group = with(4, "playing", &["o1", "o2"]);
+        let member = with(2, "paused", &["o1", "o2"])["outputs"][0].clone();
+        group["outputs"][0]["output_id"] = json!("o1");
+        group["outputs"][0]["source_controls"] = sources("standby");
+        group["outputs"].as_array_mut().unwrap().push(member);
+        let shown = t.told(
+            "Changed",
+            json!({"zones_removed": ["z1", "z2"], "zones_added": [group]}),
+        );
+        assert_eq!(
+            shown[1],
+            "1:音箱4//待机中 [移出分组 ungroup] [唤醒 wake]; 4:音箱2// [移出分组 ungroup]"
+        );
+        assert_eq!(press(&mut t, "4", "ungroup"), [Order::Ungroup("o2".into())]);
+        assert_eq!(press(&mut t, "1", "wake"), [sleep(false)]);
+        assert_eq!(t.row("joinable", "4"), []);
+        // Moved: that zone is shown, now and the next time.
+        t.panel.news(News::Moved("o3".into()));
+        assert_eq!(t.ordered(), [Order::Keep("o3".into())]);
+        assert_eq!(drawn()[3], "区域3 · 已停止");
     }
 
     #[test]

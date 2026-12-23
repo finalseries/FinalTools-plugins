@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::browse::{self, Heard, Page, Step};
 use crate::kept::Kept;
 use crate::moo::{Body, Message, Verb};
+use crate::queue::{self, Queued};
 use crate::socket;
 use crate::sood::Server;
 use crate::zones::{clean, Zones};
@@ -27,6 +28,8 @@ const PING: &str = "com.roonlabs.ping:1";
 const USUAL_PORT: u16 = 9330;
 /// A cover's sides in pixels: twice the height the panel draws it with, for a screen at 200 %.
 const COVER: u32 = 320;
+/// And those of one in a list.
+const THUMB: u32 = 96;
 
 /// What the person, or the panel for them, wants.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +44,37 @@ pub enum Order {
         zone: String,
         name: &'static str,
         to: Value,
+    },
+    /// Seconds from the start of what plays.
+    Seek {
+        zone: String,
+        to: i32,
+    },
+    /// Go on from this item of the queue.
+    PlayFrom {
+        zone: String,
+        item: u64,
+    },
+    /// Tell the zone's queue from now on, and no other's.
+    Queue {
+        zone: String,
+        ask: u64,
+    },
+    /// Tell no queue any more.
+    Unqueue,
+    /// These outputs play the same, which is what the first one's zone has.
+    Group(Vec<String>),
+    /// This output plays by itself.
+    Ungroup(String),
+    /// What the zone of one output has goes to the zone of the other.
+    Transfer {
+        from: String,
+        to: String,
+    },
+    /// Put an output's device to sleep, or wake it.
+    Sleep {
+        output: String,
+        on: bool,
     },
     /// The volume to go to. Not a step from wherever it is: this one is inside the limits whatever happened meanwhile.
     Volume {
@@ -71,6 +105,8 @@ pub enum Order {
         ask: u64,
     },
     Cover(String),
+    /// A small one.
+    Thumb(String),
     /// Remember the zone of this output.
     Keep(String),
     Choose(Server),
@@ -101,6 +137,17 @@ pub enum News {
         key: String,
         picture: Option<Vec<u8>>,
     },
+    Thumb {
+        key: String,
+        picture: Option<Vec<u8>>,
+    },
+    /// What an [`Order::Queue`] is about, each time it is another. None when there is no telling.
+    Queue {
+        ask: u64,
+        items: Option<Vec<Queued>>,
+    },
+    /// What was played plays in the zone of this output now.
+    Moved(String),
     /// The server did not do something that was asked.
     Failed,
     /// The answer to an [`Order::Volume`].
@@ -188,8 +235,15 @@ enum Asked {
     Action,
     Volume(u64),
     Step(u64),
-    Load { ask: u64, from: usize },
+    Load {
+        ask: u64,
+        from: usize,
+    },
     Cover(String),
+    Thumb(String),
+    /// The subscription with this key.
+    Queue(u64),
+    Moved(String),
     Life,
 }
 
@@ -210,6 +264,9 @@ struct Talk {
     waiting_told: bool,
     zones: Zones,
     browsing: Browsing,
+    /// The queue that is told: which order it was, its zone and the key of the subscription.
+    queue: Option<(u64, String, u64)>,
+    queues: u64,
 }
 
 /// The place in what was found, as the server has it.
@@ -387,6 +444,8 @@ impl<W: Way> Link<W> {
             waiting_told: false,
             zones: Zones::default(),
             browsing: Browsing::default(),
+            queue: None,
+            queues: 0,
         };
         talk.ask(REGISTRY, "info", None, Asked::Info);
         loop {
@@ -463,7 +522,9 @@ impl<W: Way> Link<W> {
         }
         let about = talk.asked.remove(&message.request)?;
         let end = self.answered(talk, &about, &message);
-        if message.verb == Verb::Continue {
+        let over =
+            matches!(about, Asked::Queue(key) if talk.queue.as_ref().is_none_or(|q| q.2 != key));
+        if message.verb == Verb::Continue && !over {
             talk.asked.insert(message.request, about);
         }
         end
@@ -506,6 +567,29 @@ impl<W: Way> Link<W> {
                     picture,
                 });
             }
+            Asked::Thumb(key) => {
+                let picture = match &message.body {
+                    Body::Bytes(picture) if good => Some(picture.clone()),
+                    _ => None,
+                };
+                let key = key.clone();
+                self.way.tell(News::Thumb { key, picture });
+            }
+            Asked::Queue(key) => {
+                let (ask, zone, _) = talk.queue.clone().filter(|q| q.2 == *key)?;
+                if message.name == "Subscribed" {
+                    let items = Some(queue::items(message.json()));
+                    self.way.tell(News::Queue { ask, items });
+                } else if message.verb == Verb::Continue {
+                    // What a change looks like is nowhere written. The whole is told to whoever asks anew.
+                    talk.tell_queue(ask, zone);
+                } else {
+                    talk.queue = None;
+                    self.way.tell(News::Queue { ask, items: None });
+                }
+            }
+            Asked::Moved(output) if good => self.way.tell(News::Moved(output.clone())),
+            Asked::Moved(_) => self.way.tell(News::Failed),
             Asked::Volume(ask) => {
                 let ask = *ask;
                 self.way.tell(News::Volume { ask, done: good });
@@ -622,6 +706,23 @@ impl Talk {
         self.requests += 1;
     }
 
+    /// Ends the subscription there is.
+    fn leave_queue(&mut self) {
+        if let Some((.., key)) = self.queue.take() {
+            let body = json!({"subscription_key": key});
+            self.ask(TRANSPORT, "unsubscribe_queue", Some(body), Asked::Life);
+        }
+    }
+
+    fn tell_queue(&mut self, ask: u64, zone: String) {
+        self.leave_queue();
+        // Not the key of the zones.
+        self.queues += 1;
+        let (key, body) = (self.queues, queue::subscribe(&zone, self.queues));
+        self.queue = Some((ask, zone, key));
+        self.ask(TRANSPORT, "subscribe_queue", Some(body), Asked::Queue(key));
+    }
+
     fn step(&mut self, step: &Step) {
         let place = &self.browsing;
         let kept = (0..place.level).rev().find(|l| !place.passed.contains(l));
@@ -663,6 +764,45 @@ impl Talk {
                 let body = json!({"zone_or_output_id": zone, name: to});
                 (TRANSPORT, "change_settings", body, Asked::Action)
             }
+            Order::Seek { zone, to } => {
+                let body = json!({"zone_or_output_id": zone, "how": "absolute", "seconds": to});
+                (TRANSPORT, "seek", body, Asked::Action)
+            }
+            Order::PlayFrom { zone, item } => {
+                let body = json!({"zone_or_output_id": zone, "queue_item_id": item});
+                (TRANSPORT, "play_from_here", body, Asked::Action)
+            }
+            Order::Queue { zone, ask } => {
+                if self.registered.is_some() {
+                    self.tell_queue(ask, zone);
+                }
+                return None;
+            }
+            Order::Unqueue => {
+                self.leave_queue();
+                return None;
+            }
+            Order::Group(outputs) => {
+                let body = json!({"output_ids": outputs});
+                (TRANSPORT, "group_outputs", body, Asked::Action)
+            }
+            Order::Ungroup(output) => {
+                let body = json!({"output_ids": [output]});
+                (TRANSPORT, "ungroup_outputs", body, Asked::Action)
+            }
+            Order::Transfer { from, to } => {
+                let body = json!({"from_zone_or_output_id": from, "to_zone_or_output_id": to});
+                (TRANSPORT, "transfer_zone", body, Asked::Moved(to))
+            }
+            Order::Sleep { output, on } => {
+                let method = if on { "standby" } else { "convenience_switch" };
+                (
+                    TRANSPORT,
+                    method,
+                    json!({"output_id": output}),
+                    Asked::Action,
+                )
+            }
             Order::Volume { output, to, ask } => {
                 let body = json!({"output_id": output, "how": "absolute", "value": to});
                 (TRANSPORT, "change_volume", body, Asked::Volume(ask))
@@ -696,12 +836,8 @@ impl Talk {
                 let body = browse::load(level, from);
                 (browse::SERVICE, "load", body, Asked::Load { ask, from })
             }
-            Order::Cover(key) => {
-                let body = json!({
-                    "image_key": key, "scale": "fit", "width": COVER, "height": COVER, "format": "image/jpeg",
-                });
-                (IMAGE, "get_image", body, Asked::Cover(key))
-            }
+            Order::Cover(key) => (IMAGE, "get_image", image(&key, COVER), Asked::Cover(key)),
+            Order::Thumb(key) => (IMAGE, "get_image", image(&key, THUMB), Asked::Thumb(key)),
             other => return Some(other),
         };
         if self.registered.is_some() {
@@ -709,6 +845,13 @@ impl Talk {
         }
         None
     }
+}
+
+/// Without the measures it would be the whole picture.
+fn image(key: &str, side: u32) -> Value {
+    json!({
+        "image_key": key, "scale": "fit", "width": side, "height": side, "format": "image/jpeg",
+    })
 }
 
 /// The address as typed, with or without a port.
@@ -1072,6 +1215,48 @@ mod tests {
                 json!({"zone_or_output_id": "z1", "loop": "loop_one"}),
             ),
             (
+                Order::Seek {
+                    zone: "z1".into(),
+                    to: 90,
+                },
+                "seek",
+                json!({"zone_or_output_id": "z1", "how": "absolute", "seconds": 90}),
+            ),
+            (
+                Order::PlayFrom {
+                    zone: "z1".into(),
+                    item: 7,
+                },
+                "play_from_here",
+                json!({"zone_or_output_id": "z1", "queue_item_id": 7}),
+            ),
+            (
+                Order::Group(vec![output(), "o2".into()]),
+                "group_outputs",
+                json!({"output_ids": ["o1", "o2"]}),
+            ),
+            (
+                Order::Ungroup(output()),
+                "ungroup_outputs",
+                json!({"output_ids": ["o1"]}),
+            ),
+            (
+                Order::Sleep {
+                    output: output(),
+                    on: true,
+                },
+                "standby",
+                json!({"output_id": "o1"}),
+            ),
+            (
+                Order::Sleep {
+                    output: output(),
+                    on: false,
+                },
+                "convenience_switch",
+                json!({"output_id": "o1"}),
+            ),
+            (
                 Order::Nudge {
                     output: output(),
                     up: false,
@@ -1124,6 +1309,80 @@ mod tests {
                 picture,
             });
         }
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_queue_is_told_whole_each_time_until_another_is() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, _) = core.listener(json!([]));
+        run.zones();
+        let items = |id: u64| json!({"items": [{"queue_item_id": id}]});
+        let told = |ask, body: Option<Value>| {
+            let items = body.map(|b| queue::items(&b));
+            run.news(News::Queue { ask, items });
+        };
+        let subscribed = |guest: &mut Guest, zone: &str| {
+            let request = guest.asked("com.roonlabs.transport:2/subscribe_queue");
+            assert_eq!(request.json()["zone_or_output_id"], zone);
+            request
+        };
+        let left = |guest: &mut Guest, of: &Message| {
+            let request = guest.asked("com.roonlabs.transport:2/unsubscribe_queue");
+            assert_eq!(
+                request.json()["subscription_key"],
+                of.json()["subscription_key"]
+            );
+            guest.complete(&request, "Success", None);
+        };
+        let queue = |zone: &str, ask| {
+            let zone = zone.into();
+            run.order(Order::Queue { zone, ask });
+        };
+        queue("z1", 1);
+        let first = subscribed(&mut guest, "z1");
+        guest.go_on(&first, "Subscribed", items(1));
+        told(1, Some(items(1)));
+        guest.go_on(&first, "Changed", json!({"whatever": 1}));
+        left(&mut guest, &first);
+        let second = subscribed(&mut guest, "z1");
+        assert_ne!(
+            first.json()["subscription_key"],
+            second.json()["subscription_key"]
+        );
+        // Late news of the one that was left are none.
+        guest.go_on(&first, "Changed", json!({}));
+        guest.go_on(&second, "Subscribed", items(2));
+        told(1, Some(items(2)));
+        queue("z2", 2);
+        left(&mut guest, &second);
+        let third = subscribed(&mut guest, "z2");
+        guest.complete(&third, "ZoneNotFound", None);
+        told(2, None);
+        queue("z3", 3);
+        let fourth = subscribed(&mut guest, "z3");
+        run.order(Order::Unqueue);
+        left(&mut guest, &fourth);
+        run.order(Order::Unqueue);
+        for (ends, news) in [
+            ("Success", News::Moved("o2".into())),
+            ("ZoneNotFound", News::Failed),
+        ] {
+            let (from, to) = ("o1".into(), "o2".into());
+            run.order(Order::Transfer { from, to });
+            let request = guest.asked("com.roonlabs.transport:2/transfer_zone");
+            let body = json!({"from_zone_or_output_id": "o1", "to_zone_or_output_id": "o2"});
+            assert_eq!(*request.json(), body);
+            guest.complete(&request, ends, None);
+            run.news(news);
+        }
+        run.order(Order::Thumb("k".into()));
+        let request = guest.asked("com.roonlabs.image:1/get_image");
+        assert_eq!(request.json()["width"], THUMB);
+        guest.picture(&request, b"jpeg");
+        let (key, picture) = ("k".into(), Some(b"jpeg".to_vec()));
+        run.news(News::Thumb { key, picture });
         run.stop(guest);
     }
 
