@@ -1,0 +1,333 @@
+//! The playback zones as the server tells them: all of them once, then what changed. A zone is one output or a group of
+//! them; the transport belongs to the zone, the volume to each output.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Numbers this near to each other are one step of a volume.
+const NEAR: f64 = 1e-6;
+/// Characters of a name or a title that are kept: the host refuses a panel with a text that is very long.
+const LONGEST: usize = 300;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Zone {
+    /// Another one after the outputs were grouped anew.
+    #[serde(rename = "zone_id")]
+    pub id: String,
+    #[serde(rename = "display_name", default)]
+    pub name: String,
+    #[serde(default)]
+    pub state: State,
+    #[serde(default)]
+    pub outputs: Vec<Output>,
+    #[serde(rename = "is_previous_allowed", default)]
+    pub previous: bool,
+    #[serde(rename = "is_next_allowed", default)]
+    pub next: bool,
+    #[serde(rename = "is_pause_allowed", default)]
+    pub pause: bool,
+    #[serde(rename = "is_play_allowed", default)]
+    pub play: bool,
+    #[serde(rename = "now_playing", default)]
+    pub playing: Option<Playing>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Playing,
+    Paused,
+    Loading,
+    #[default]
+    #[serde(other)]
+    Stopped,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Output {
+    #[serde(rename = "output_id")]
+    pub id: String,
+    #[serde(rename = "display_name", default)]
+    pub name: String,
+    /// None when it cannot be set from here.
+    #[serde(default)]
+    pub volume: Option<Volume>,
+}
+
+/// All numbers may have fractions and be under zero.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Volume {
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    pub max: Option<f64>,
+    pub min: Option<f64>,
+    pub value: Option<f64>,
+    pub step: Option<f64>,
+    #[serde(rename = "is_muted")]
+    pub muted: Option<bool>,
+    /// What the person set as comfortable, and as safe, in Roon.
+    pub soft_limit: Option<f64>,
+    pub hard_limit_min: Option<f64>,
+    pub hard_limit_max: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Playing {
+    #[serde(rename = "three_line")]
+    pub lines: Lines,
+    pub length: Option<f64>,
+    #[serde(rename = "seek_position")]
+    pub position: Option<f64>,
+    #[serde(rename = "image_key")]
+    pub image: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Lines {
+    pub line1: Option<String>,
+    pub line2: Option<String>,
+    pub line3: Option<String>,
+}
+
+impl Volume {
+    /// Only louder and quieter, with nothing told of where it is.
+    pub fn blind(&self) -> bool {
+        self.kind.as_deref() == Some("incremental")
+    }
+
+    /// Where one step from here leads, `up` or down. None when that is over a limit, or not known.
+    pub fn stepped(&self, up: bool) -> Option<f64> {
+        let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
+        let value = self.value?;
+        let (to, limits) = if up {
+            (
+                value + step,
+                [self.max, self.soft_limit, self.hard_limit_max],
+            )
+        } else {
+            (value - step, [self.min, self.hard_limit_min, None])
+        };
+        let over = |limit: f64| {
+            if up {
+                to > limit + NEAR
+            } else {
+                to < limit - NEAR
+            }
+        };
+        (!limits.into_iter().flatten().any(over)).then_some(to)
+    }
+
+    pub fn may(&self, up: bool) -> bool {
+        self.blind() || self.stepped(up).is_some()
+    }
+
+    /// The number as Roon writes it.
+    pub fn shown(&self) -> Option<String> {
+        let value = (self.value? * 10.0).round() / 10.0;
+        let unit = if self.kind.as_deref() == Some("db") {
+            " dB"
+        } else {
+            ""
+        };
+        // Not "-0".
+        Some(format!("{}{unit}", value + 0.0))
+    }
+}
+
+/// Every zone there is, in the order the server told them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Zones {
+    pub all: Vec<Zone>,
+}
+
+impl Zones {
+    /// Takes in what an answer to the subscription says. A zone that does not read as one is passed over.
+    pub fn hear(&mut self, outcome: &str, body: &Value) {
+        let list = |key: &str| body[key].as_array().into_iter().flatten();
+        if outcome == "Subscribed" {
+            self.all = list("zones").filter_map(zone).collect();
+        }
+        for gone in list("zones_removed").filter_map(Value::as_str) {
+            self.all.retain(|z| z.id != gone);
+        }
+        for new in ["zones_added", "zones_changed"].into_iter().flat_map(list) {
+            let Some(new) = zone(new) else { continue };
+            match self.all.iter_mut().find(|z| z.id == new.id) {
+                Some(old) => *old = new,
+                None => self.all.push(new),
+            }
+        }
+        for moved in list("zones_seek_changed") {
+            let zone = self.all.iter_mut().find(|z| moved["zone_id"] == *z.id);
+            if let Some(playing) = zone.and_then(|z| z.playing.as_mut()) {
+                playing.position = moved["seek_position"].as_f64();
+            }
+        }
+    }
+
+    /// The zone an output is in now.
+    pub fn with(&self, output: &str) -> Option<&Zone> {
+        let has = |z: &&Zone| z.outputs.iter().any(|o| o.id == output);
+        self.all.iter().find(has)
+    }
+
+    pub fn output(&mut self, id: &str) -> Option<&mut Output> {
+        self.all
+            .iter_mut()
+            .flat_map(|z| &mut z.outputs)
+            .find(|o| o.id == id)
+    }
+}
+
+fn zone(value: &Value) -> Option<Zone> {
+    let mut zone = Zone::deserialize(value).ok()?;
+    zone.name = clean(&zone.name);
+    for output in &mut zone.outputs {
+        output.name = clean(&output.name);
+    }
+    if let Some(Playing { lines, .. }) = &mut zone.playing {
+        for line in [&mut lines.line1, &mut lines.line2, &mut lines.line3] {
+            *line = line.take().map(|l| clean(&l)).filter(|l| !l.is_empty());
+        }
+    }
+    Some(zone)
+}
+
+/// A text from elsewhere as one the host draws: one line, no control characters, not endless.
+pub fn clean(text: &str) -> String {
+    let one_line = text.chars().map(|c| if c.is_control() { ' ' } else { c });
+    let short: String = one_line.take(LONGEST).collect();
+    short.trim().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn told(id: &str, state: &str) -> Value {
+        json!({"zone_id": id, "display_name": format!("Zone {id}"), "state": state, "outputs": [{"output_id": format!("o{id}")}]})
+    }
+
+    fn states(zones: &Zones) -> Vec<(&str, State)> {
+        zones.all.iter().map(|z| (z.id.as_str(), z.state)).collect()
+    }
+
+    #[test]
+    fn what_changed_is_taken_in() {
+        let mut zones = Zones::default();
+        let all = [
+            told("1", "playing"),
+            told("2", "paused"),
+            json!({"no": "id"}),
+        ];
+        zones.hear("Subscribed", &json!({"zones": all}));
+        assert_eq!(
+            states(&zones),
+            [("1", State::Playing), ("2", State::Paused)]
+        );
+        let change = json!({
+            "zones_removed": ["1"],
+            "zones_added": [told("3", "loading")],
+            "zones_changed": [told("2", "something new")],
+        });
+        zones.hear("Changed", &change);
+        assert_eq!(
+            states(&zones),
+            [("2", State::Stopped), ("3", State::Loading)]
+        );
+        assert_eq!(zones.with("o3").unwrap().id, "3");
+        assert_eq!(zones.with("o1"), None);
+        zones.hear("Subscribed", &json!({"zones": []}));
+        assert_eq!(zones, Zones::default());
+    }
+
+    #[test]
+    fn what_plays_and_where_it_is() {
+        let mut zones = Zones::default();
+        let mut zone = told("1", "playing");
+        zone["is_pause_allowed"] = json!(true);
+        zone["now_playing"] = json!({
+            "seek_position": 3, "length": 200, "image_key": "k",
+            "three_line": {"line1": " A\u{0}\nB ", "line2": "", "line3": "x".repeat(5000)},
+        });
+        zones.hear("Subscribed", &json!({"zones": [zone]}));
+        let playing = |zones: &Zones| zones.all[0].playing.clone().unwrap();
+        let now = playing(&zones);
+        assert_eq!((now.position, now.length), (Some(3.0), Some(200.0)));
+        assert_eq!(now.lines.line1.unwrap(), "A  B");
+        assert_eq!(now.lines.line2, None);
+        assert_eq!(now.lines.line3.unwrap().len(), LONGEST);
+        assert!(zones.all[0].pause && !zones.all[0].next);
+        let moved = |to: Value| json!({"zones_seek_changed": [{"zone_id": "1", "seek_position": to}, {"zone_id": "9"}]});
+        zones.hear("Changed", &moved(json!(4)));
+        assert_eq!(playing(&zones).position, Some(4.0));
+        zones.hear("Changed", &moved(Value::Null));
+        assert_eq!(playing(&zones).position, None);
+    }
+
+    fn volume(kind: &str, min: f64, max: f64, value: f64, step: f64) -> Volume {
+        Volume {
+            kind: Some(kind.into()),
+            min: Some(min),
+            max: Some(max),
+            value: Some(value),
+            step: Some(step),
+            ..Volume::default()
+        }
+    }
+
+    #[test]
+    fn a_step_stays_inside_every_limit() {
+        let db = volume("db", -80.0, 0.0, -0.5, 0.5);
+        assert_eq!(
+            (db.stepped(true), db.stepped(false)),
+            (Some(0.0), Some(-1.0))
+        );
+        assert_eq!(db.shown().unwrap(), "-0.5 dB");
+        let top = Volume {
+            value: Some(0.0),
+            ..db.clone()
+        };
+        assert!(!top.may(true) && top.may(false));
+        for limit in [
+            Volume {
+                soft_limit: Some(-0.4),
+                ..db.clone()
+            },
+            Volume {
+                hard_limit_max: Some(-0.4),
+                ..db.clone()
+            },
+        ] {
+            assert!(!limit.may(true) && limit.may(false));
+        }
+        // Louder than is comfortable already: only down.
+        let loud = Volume {
+            soft_limit: Some(-20.0),
+            ..db.clone()
+        };
+        assert!(!loud.may(true) && loud.may(false));
+        let low = Volume {
+            hard_limit_min: Some(-0.9),
+            ..db
+        };
+        assert!(!low.may(false));
+        let number = volume("number", 0.0, 100.0, 45.0, 1.0);
+        assert_eq!(number.shown().unwrap(), "45");
+        assert_eq!(volume("number", 0.0, 9.0, -0.01, 1.0).shown().unwrap(), "0");
+    }
+
+    #[test]
+    fn a_volume_without_numbers_goes_both_ways() {
+        let blind: Volume = serde_json::from_value(json!({"type": "incremental"})).unwrap();
+        assert!(blind.may(true) && blind.may(false));
+        assert_eq!(blind.shown(), None);
+        // Any other that does not say where it is stays as it is.
+        let unknown: Volume = serde_json::from_value(json!({"type": "number"})).unwrap();
+        assert!(!unknown.may(true) && !unknown.may(false));
+    }
+}
