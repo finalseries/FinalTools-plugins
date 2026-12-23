@@ -154,11 +154,40 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// A value with what its references stand for: XML's five names and the numbers of characters. Any other stays as it is.
 fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        // None is longer: the rest is not looked through for its end at each `&`.
+        let ends = rest.bytes().take(16).position(|b| b == b';');
+        let named = ends.and_then(|end| {
+            let (name, after) = (&rest[1..end], &rest[end + 1..]);
+            let number = |digits: &str, base| {
+                let plain = digits.bytes().all(|b| b.is_ascii_hexdigit());
+                let code = plain.then(|| u32::from_str_radix(digits, base).ok())??;
+                char::from_u32(code)
+            };
+            let c = match name {
+                "quot" => '"',
+                "apos" => '\'',
+                "lt" => '<',
+                "gt" => '>',
+                "amp" => '&',
+                _ => match name.strip_prefix("#x") {
+                    Some(digits) => number(digits, 16)?,
+                    None => number(name.strip_prefix('#')?, 10)?,
+                },
+            };
+            Some((c, after))
+        });
+        let (c, after) = named.unwrap_or(('&', &rest[1..]));
+        out.push(c);
+        rest = after;
+    }
+    out + rest
 }
 
 /// The origin as it stands between the quotes of an XMP attribute.
@@ -174,8 +203,10 @@ fn attribute(origin: &Origin) -> Option<String> {
 /// What of an XMP packet is this plug-in's, where `prefix` is RDF's (as "" when it needs none).
 fn description(prefix: &str, attribute: &str) -> String {
     let colon = if prefix.is_empty() { "" } else { ":" };
+    // Not RDF's: declared anew on the element, it would name the element too.
+    let own = if prefix == "ftig" { "ftimg" } else { "ftig" };
     format!(
-        "<{prefix}{colon}Description xmlns:ftig=\"{NAMESPACE}\" ftig:Generation=\"{attribute}\"/>"
+        "<{prefix}{colon}Description xmlns:{own}=\"{NAMESPACE}\" {own}:Generation=\"{attribute}\"/>"
     )
 }
 
@@ -260,7 +291,7 @@ struct Found<'a> {
 fn read_xmp(xml: &str) -> Option<Found<'_>> {
     // The prefixes declared around the place read, none (as "") for the elements without one, each with what it stands for;
     // and the elements that are open, each with how many of those there were before it, and the prefix of an `RDF`.
-    let mut prefixes: Vec<(&str, &str)> = Vec::new();
+    let mut prefixes: Vec<(&str, String)> = Vec::new();
     let mut open: Vec<(&str, usize, Option<&str>)> = Vec::new();
     let mut found = Found::default();
     let mut at = 0;
@@ -290,12 +321,13 @@ fn read_xmp(xml: &str) -> Option<Found<'_>> {
         for (name, value) in &attributes {
             let prefix = name.strip_prefix("xmlns:");
             if let Some(prefix) = prefix.or((*name == "xmlns").then_some("")) {
-                prefixes.push((prefix, &xml[value.start + 1..value.end - 1]));
+                let namespace = xml_unescape(&xml[value.start + 1..value.end - 1]);
+                prefixes.push((prefix, namespace));
             }
         }
         let stands_for = |prefix: &str, namespace: &str| {
             let declared = prefixes.iter().rev().find(|(p, _)| *p == prefix);
-            declared.is_some_and(|(_, n)| *n == namespace)
+            declared.is_some_and(|(_, n)| n == namespace)
         };
         let ours = |prefix: &str, name: &str| name == "Generation" && stands_for(prefix, NAMESPACE);
         let (prefix, own) = name.split_once(':').unwrap_or(("", name));
@@ -748,21 +780,26 @@ pub(crate) mod tests {
             );
         }
         // RDF under another prefix, or under none: ours goes in under the same.
-        for prefix in ["r", ""] {
+        for prefix in ["r", "", "ftig"] {
+            let (colon, before) = if prefix.is_empty() {
+                ("", "")
+            } else {
+                (":", prefix)
+            };
             let theirs = packet("", "")
-                .replace("rdf:", if prefix.is_empty() { "" } else { "r:" })
-                .replace(
-                    "xmlns:rdf",
-                    if prefix.is_empty() {
-                        "xmlns"
-                    } else {
-                        "xmlns:r"
-                    },
-                );
+                .replace("xmlns:rdf", &format!("xmlns{colon}{before}"))
+                .replace("rdf:", &format!("{before}{colon}"));
             let written = with_origin(rewritten(&theirs), &other);
             assert_eq!(origin(&written), Some(other.clone()), "{theirs}");
             let own = description(prefix, &attribute(&other).unwrap());
+            assert!(!own.contains(&format!("xmlns:{prefix}=")));
             assert_eq!(packets(&written)[0].replace(&own, ""), theirs);
+        }
+        // A namespace may have characters of it written as numbers.
+        for hash in ["&#35;", "&#x23;"] {
+            let theirs = packet("", "").replace("-ns#", &format!("-ns{hash}"));
+            let written = with_origin(rewritten(&theirs), &other);
+            assert_eq!(origin(&written), Some(other.clone()), "{theirs}");
         }
         // Two of them, ours as an element, or no XML at all: which is meant is not known, so the picture stays as it is.
         for unclear in [
@@ -793,6 +830,26 @@ pub(crate) mod tests {
         // XMP of a form it cannot be put into: nothing is hidden behind a second packet.
         let odd = jpg_with(&[&app1(&[XMP_SEGMENT, b"<x/>"].concat())]);
         assert_eq!(with_origin(odd.clone(), &made()), odd);
+    }
+
+    #[test]
+    fn references_are_read_once() {
+        for (written, read) in [
+            ("&lt;a b=&quot;1&quot;&gt; &apos;", "<a b=\"1\"> '"),
+            ("&amp;lt; &#38;gt; &#x4F60;&#22909;", "&lt; &gt; 你好"),
+            (
+                "a & b &c; &#; &#x; &#xD800; &#+5; &",
+                "a & b &c; &#; &#x; &#xD800; &#+5; &",
+            ),
+        ] {
+            assert_eq!(xml_unescape(written), read);
+        }
+        let odd = "a&\"<>'&amp;#35;";
+        assert_eq!(xml_unescape(&xml_escape(odd)), odd);
+        let started = std::time::Instant::now();
+        let many = "&".repeat(4_000_000);
+        assert_eq!(xml_unescape(&many), many);
+        assert!(started.elapsed().as_secs() < 5);
     }
 
     #[test]
