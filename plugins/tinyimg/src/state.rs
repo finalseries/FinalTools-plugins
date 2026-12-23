@@ -38,13 +38,12 @@ pub struct State {
     /// The key field is open. It closes once a usable key is in and the person goes on to anything else.
     pub key_editing: bool,
     pub key_draft: String,
-    /// What Tinify counted this month, with the key it counted for.
-    pub cloud_count: Option<(String, u32)>,
+    pub cloud_count: Option<Count>,
     pub look: Option<Look>,
-    /// The pictures are sent under two numbers in turn, so that the one before is never shown for the new one.
+    /// How many there were.
     looks: u32,
-    /// The file dialog is open.
-    pub choosing: bool,
+    /// The file dialog is open, and what the pictures were to get when it opened.
+    pub choosing: Option<Order>,
     /// Pixels being worked on.
     pub pixels: u64,
     /// Files being written.
@@ -95,6 +94,8 @@ pub enum Phase {
     QueuedDownload,
     Downloading(RequestId),
     Checking,
+    /// The result is taking its place. Nothing stops that any more.
+    Writing,
     /// Written, as large as this.
     Done {
         size: u64,
@@ -112,12 +113,28 @@ impl Phase {
     }
 }
 
+/// What Tinify counted this month.
+pub struct Count {
+    pub key: String,
+    pub times: u32,
+    /// The requests from this one on were sent after this count was heard.
+    after: RequestId,
+}
+
 /// The picture shown before and after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Look {
     pub file: u32,
-    pub picture: PictureId,
+    /// No other has it.
+    number: u32,
     pub stage: Stage,
+}
+
+impl Look {
+    /// The pictures are sent under two numbers in turn, so that the one before is never shown for the new one.
+    pub fn picture(&self) -> PictureId {
+        PictureId(self.number % 2)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +172,17 @@ pub struct Order {
     pub replace: bool,
 }
 
+impl Order {
+    /// The pictures go to the same place under both, and so do the results.
+    fn leads_where(&self, other: &Order) -> bool {
+        let key = |order: &Order| match &order.job {
+            Job::Cloud(key) => Some(key.clone()),
+            Job::Local(_) => None,
+        };
+        key(self) == key(other) && self.replace == other.replace
+    }
+}
+
 /// A picture as it is handed in.
 pub struct Found {
     /// None for a path that is not Unicode.
@@ -178,7 +206,7 @@ impl State {
             cloud_count: None,
             look: None,
             looks: 0,
-            choosing: false,
+            choosing: None,
             pixels: 0,
             writing: 0,
             asked: Vec::new(),
@@ -322,6 +350,20 @@ impl State {
         }
     }
 
+    /// The file dialog is closed: what the pictures get, or `None` when none are to be added. The panel may have been told
+    /// since to put them elsewhere, and then neither its word nor the one before is what the person surely wants.
+    pub fn dialog_closed(&mut self, nothing: bool) -> Option<Order> {
+        let asked = self.choosing.take()?;
+        if nothing {
+            return None;
+        }
+        if !asked.leads_where(&self.order()) {
+            self.warn("没有添加：选择图片时改了上传或存放的设置，请再选一次");
+            return None;
+        }
+        Some(asked)
+    }
+
     /// Adds pictures. One that is in the list already is done again, unless it is under way.
     pub fn add(&mut self, found: Vec<Found>, order: Order) {
         let Order { job, replace } = order;
@@ -377,14 +419,16 @@ impl State {
     }
 
     pub fn remove(&mut self, id: u32) {
-        self.files.retain(|e| e.id != id);
+        self.files
+            .retain(|e| e.id != id || e.phase == Phase::Writing);
         if self.look.is_some_and(|l| l.file == id) {
             self.look = None;
         }
     }
 
+    /// A result that is being written stays in the list, where the person sees what became of it.
     pub fn clear(&mut self) {
-        self.files.clear();
+        self.files.retain(|e| e.phase == Phase::Writing);
         self.answers.clear();
         self.look = None;
     }
@@ -433,7 +477,7 @@ impl State {
         self.looks += 1;
         self.look = Some(Look {
             file: id,
-            picture: PictureId(self.looks % 2),
+            number: self.looks,
             stage: Stage::Wanted,
         });
     }
@@ -521,11 +565,24 @@ impl State {
         })
     }
 
-    /// What reading the picture showed.
-    pub fn seen(&mut self, id: u32, read: Known, size: u64, probe: Probe) {
-        if let Some(entry) = self.entry(id) {
-            (entry.read, entry.size, entry.probe) = (Some(read), size, Some(probe));
+    /// What reading the picture showed, and whether to go on with it. A result there is was made from what was read then:
+    /// one of another picture does not take its place, unless the person hands that one in.
+    pub fn seen(&mut self, id: u32, read: Known, size: u64, probe: Probe) -> bool {
+        let Some(entry) = self.entry(id) else {
+            return false;
+        };
+        let other = entry
+            .read
+            .as_ref()
+            .is_some_and(|before| !before.same(&read));
+        if other && entry.written.is_some() {
+            entry.location = None;
+            let why = "原图已经改过，保留了之前的结果；要压缩现在的，请重新添加";
+            entry.fail(Fail::for_good(why));
+            return false;
         }
+        (entry.read, entry.size, entry.probe) = (Some(read), size, Some(probe));
+        true
     }
 
     /// Sends the picture up, unless it was taken out of the list meanwhile.
@@ -582,14 +639,17 @@ impl State {
                 });
             }
         }
-        if let Some(n) = tinify::count(&headers) {
-            self.cloud_count = Some((key, n));
+        if let Some(times) = tinify::count(&headers) {
+            self.counted(key, times, request, next);
         }
     }
 
-    pub fn changed(&mut self, id: u32, why: &str) {
-        if let Some(entry) = self.entry(id) {
-            entry.changed(why);
+    /// Answers overtake each other: a lower count is news only when it was asked for after the one there is, as in a new
+    /// month.
+    fn counted(&mut self, key: String, times: u32, request: RequestId, after: RequestId) {
+        let old = |c: &Count| c.key == key && request.0 < c.after.0 && times <= c.times;
+        if key == self.settings.key && !self.cloud_count.as_ref().is_some_and(old) {
+            self.cloud_count = Some(Count { key, times, after });
         }
     }
 
@@ -607,7 +667,7 @@ impl State {
         };
         now.stage = match png {
             Some(png) => {
-                let picture = look.picture;
+                let picture = look.picture();
                 let message = ft_plugin_guest::core::protocol::FromPlugin::Picture { picture };
                 self.remote.send(&message, &png);
                 Stage::Shown

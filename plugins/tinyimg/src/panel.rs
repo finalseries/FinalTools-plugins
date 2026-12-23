@@ -34,13 +34,14 @@ impl State {
         if !self.files.is_empty() {
             self.pictures(&mut lines);
         }
-        let choose = if self.choosing {
+        let choosing = self.choosing.is_some();
+        let choose = if choosing {
             "正在选择…"
         } else {
             "选择图片…"
         };
         let mut sources = vec![
-            button("choose", choose, !self.choosing),
+            button("choose", choose, !choosing),
             button("paste", "添加已复制的图片", true),
         ];
         let results = self.results().len();
@@ -112,7 +113,7 @@ impl State {
                     "look",
                     Kind::Picture {
                         picture: Picture::Sent {
-                            picture: look.picture,
+                            picture: look.picture(),
                         },
                         caption: "左：原图　右：压缩后（同一处细节，按原始像素显示）".into(),
                     },
@@ -164,6 +165,7 @@ impl State {
             Phase::Uploading(_) => "正在上传到 Tinify…".into(),
             Phase::Downloading(_) => "正在从 Tinify 下载…".into(),
             Phase::Checking => "正在检查 Tinify 的结果…".into(),
+            Phase::Writing => "正在保存…".into(),
             Phase::Done {
                 size,
                 width,
@@ -208,7 +210,9 @@ impl State {
         };
         if !entry.phase.finished() {
             right = size_text(entry.size);
-            add("remove", "取消");
+            if entry.phase != Phase::Writing {
+                add("remove", "取消");
+            }
         }
         ListRow {
             id: entry.id.to_string(),
@@ -317,8 +321,8 @@ impl State {
             } else {
                 "密钥只用到面板关闭为止"
             };
-            let count = self.cloud_count.as_ref().filter(|(key, _)| *key == s.key);
-            let count = count.map(|(_, n)| format!(" · 本月已用 {n} 次"));
+            let count = self.cloud_count.as_ref().filter(|c| c.key == s.key);
+            let count = count.map(|c| format!(" · 本月已用 {} 次", c.times));
             let said = format!("{kept}{}", count.unwrap_or_default());
             vec![
                 button("change_key", "更换密钥", true),

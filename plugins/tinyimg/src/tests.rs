@@ -13,7 +13,7 @@ use ft_plugin_guest::core::ui::{DroppedFile, Event, Kind, ListRow, Tree};
 use ft_plugin_guest::{deliver, sent};
 
 use crate::desktop::Desktop;
-use crate::state::{MAX_FILES, MAX_FILE_BYTES, MAX_ON_WAY};
+use crate::state::{State, MAX_FILES, MAX_FILE_BYTES, MAX_ON_WAY};
 use crate::{tinify, TinyImg};
 
 /// A folder that goes with the test.
@@ -60,22 +60,45 @@ impl Drop for Folder {
 struct Desk {
     files: Mutex<Vec<PathBuf>>,
     copied: Mutex<Vec<PathBuf>>,
+    /// The clipboard's number.
+    clipboard: AtomicU32,
     revealed: Mutex<Vec<PathBuf>>,
+    /// What happens while the file dialog is open or an original goes to the recycle bin.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Its recycle bin; without one nothing goes there.
     bin: Mutex<Option<PathBuf>>,
 }
 
+impl Desk {
+    fn meanwhile(&self) {
+        let what = self.meanwhile.lock().unwrap().take();
+        if let Some(what) = what {
+            what();
+        }
+    }
+}
+
 impl Desktop for Desk {
     fn choose(&self) -> Vec<PathBuf> {
+        self.meanwhile();
         self.files.lock().unwrap().clone()
     }
 
-    fn copied(&self) -> Vec<PathBuf> {
-        self.files.lock().unwrap().clone()
+    fn clipboard(&self) -> u32 {
+        self.clipboard.load(Ordering::SeqCst)
     }
 
-    fn copy(&self, files: &[&Path]) -> bool {
+    fn copied(&self, at: u32) -> Option<Vec<PathBuf>> {
+        (at == self.clipboard()).then(|| self.files.lock().unwrap().clone())
+    }
+
+    fn copy(&self, files: &[&Path], at: u32) -> bool {
+        if at != self.clipboard() {
+            return false;
+        }
         *self.copied.lock().unwrap() = files.iter().map(|f| f.to_path_buf()).collect();
+        // Emptied, and filled.
+        self.clipboard.fetch_add(2, Ordering::SeqCst);
         true
     }
 
@@ -84,6 +107,7 @@ impl Desktop for Desk {
     }
 
     fn recycle(&self, file: &Path) -> Option<PathBuf> {
+        self.meanwhile();
         let bin = self.bin.lock().unwrap().clone()?;
         let to = bin.join(format!("$R{}", file.file_name()?.to_string_lossy()));
         std::fs::rename(file, &to).ok()?;
@@ -210,6 +234,13 @@ impl Panel {
             row: self.rows()[row].id.clone(),
             button: button.into(),
         });
+    }
+
+    /// Has something happen to the state while Windows is asked for something.
+    fn meanwhile(&self, what: impl FnOnce(&mut State) + Send + 'static) {
+        let shared = self.plugin.shared.clone();
+        let what = Box::new(move || what(&mut shared.lock()));
+        *self.desk.meanwhile.lock().unwrap() = Some(what);
     }
 
     fn text(&self, id: &str) -> &str {
@@ -609,10 +640,173 @@ fn the_last_copy_asked_for_is_the_one_on_the_clipboard() {
     let (a, b) = (dir.file("a.png", b"a"), dir.file("b.png", b"b"));
     let desk = Desk::default();
     let copies = crate::Copies::default();
-    let (first, second) = (copies.ask(), copies.ask());
+    let (first, second) = (copies.ask(&desk), copies.ask(&desk));
     assert_eq!(copies.copy(second, &desk, &[&b]), Some(true));
     assert_eq!(copies.copy(first, &desk, &[&a]), None);
+    assert_eq!(desk.copied.lock().unwrap()[0], b);
+
+    // Asked for before the one before was written, and in the middle of that.
+    let first = copies.ask(&desk);
+    let second = crate::Asked {
+        copy: first.copy + 1,
+        at: first.at + 1,
+    };
+    assert_eq!(copies.copy(first, &desk, &[&a]), Some(true));
+    copies.ask(&desk);
+    assert_eq!(copies.copy(second, &desk, &[&b]), Some(true));
     assert_eq!(*desk.copied.lock().unwrap(), [b]);
+}
+
+/// Regression: what another program had put on the clipboard meanwhile was written over, or taken for what was there.
+#[test]
+fn what_comes_on_the_clipboard_later_is_left_alone() {
+    let dir = Folder::new();
+    let a = dir.file("a.png", b"a");
+    let desk = Desk::default();
+    let copies = crate::Copies::default();
+    for _ in 0..2 {
+        let asked = copies.ask(&desk);
+        desk.clipboard.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(copies.copy(asked, &desk, &[&a]), Some(false));
+        assert_eq!(desk.copied(asked.at), None);
+        assert!(desk.copied.lock().unwrap().is_empty());
+        // Nor is it taken for one of these copies.
+        let asked = copies.ask(&desk);
+        assert_eq!(copies.copy(asked, &desk, &[&a]), Some(true));
+        desk.copied.lock().unwrap().clear();
+    }
+}
+
+/// Regression: the pictures went where the settings had said when the dialog opened, whatever the panel said by then.
+#[test]
+fn nothing_is_added_when_the_dialog_outlives_where_pictures_go() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::cloud("k");
+    *panel.desk.files.lock().unwrap() = vec![path];
+    let changes: [fn(&mut State); 3] = [
+        |s| s.settings.key = "another".into(),
+        |s| s.settings.replace = true,
+        |s| s.settings.cloud = false,
+    ];
+    for change in changes {
+        panel.meanwhile(change);
+        panel.click("choose");
+        assert!(panel.rows().is_empty());
+        assert!(panel.notices()[0].0.contains("请再选一次"));
+    }
+    // Where it goes is the same: the level is as it was asked for.
+    panel.click("local");
+    panel.meanwhile(|s| s.set_level(crate::settings::Level::Smaller));
+    panel.click("choose");
+    assert_eq!(panel.rows().len(), 1);
+    assert!(panel.notices().is_empty());
+    // The panel was closed meanwhile.
+    panel.click("clear");
+    panel.meanwhile(State::closed);
+    panel.click("choose");
+    assert!(panel.plugin.shared.lock().files.is_empty());
+}
+
+/// Regression: one could be taken out of the list while its original went to the recycle bin.
+#[test]
+fn a_result_being_written_cannot_be_called_off() {
+    let (dir, bin) = (Folder::new(), Folder::new());
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    *panel.desk.bin.lock().unwrap() = Some(bin.0.clone());
+    panel.click("replace");
+    panel.drop(&[&path]);
+    let id = panel.rows()[0].id.parse().unwrap();
+    panel.meanwhile(move |s| {
+        s.draw();
+        s.remove(id);
+        s.clear();
+        assert_eq!(s.writing, 1);
+    });
+    let task = panel.plugin.shared.lock().next().unwrap();
+    panel.plugin.shared.run(task);
+    panel.look();
+    assert_eq!(panel.said(0), "正在保存…");
+    assert!(panel.buttons(0).is_empty());
+    panel.work();
+    let said = panel.said(0);
+    assert!(said.ends_with(" · 已替换原图"), "{said}");
+    assert_eq!((dir.names().len(), bin.names().len()), (1, 1));
+    panel.click("clear");
+    assert!(panel.rows().is_empty());
+}
+
+/// Regression: the result of the picture there was before was written over with one of another.
+#[test]
+fn a_redo_does_not_take_another_picture_for_the_original() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    panel.drop(&[&path]);
+    panel.work();
+    let first = dir.read("a.min.png");
+    dir.file("a.png", &testdata("gradient.png"));
+    panel.click("smaller");
+    panel.click("redo");
+    panel.work();
+    assert!(panel.said(0).contains("请重新添加"), "{}", panel.said(0));
+    assert!(panel.buttons(0).is_empty());
+    assert_eq!(dir.names(), ["a.min.png", "a.png"]);
+    assert_eq!(dir.read("a.min.png"), first);
+    panel.drop(&[&path]);
+    panel.work();
+    assert_eq!(dir.names(), ["a.min (1).png", "a.min.png", "a.png"]);
+    assert_eq!(dir.read("a.min.png"), first);
+}
+
+/// Regression: only two numbers told one comparison from another, so a late one was taken for the third.
+#[test]
+fn a_late_comparison_is_not_taken_for_a_new_one() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    panel.drop(&[&path]);
+    panel.work();
+    panel.press(0, "look");
+    let late = panel.plugin.shared.lock().next().unwrap();
+    for _ in 0..4 {
+        panel.press(0, "look");
+    }
+    let new = panel.plugin.shared.lock().next().unwrap();
+    panel.out.clear();
+    panel.plugin.shared.run(late);
+    panel.work();
+    assert_eq!(panel.text("look-state"), "正在准备对比…");
+    assert!(panel.out.is_empty());
+    panel.plugin.shared.run(new);
+    panel.work();
+    assert!(panel.tree.find("look").is_some());
+}
+
+/// Regression: the count went back when an answer came late.
+#[test]
+fn tinify_s_count_goes_back_only_with_a_new_month() {
+    let dir = Folder::new();
+    let paths: Vec<PathBuf> = (0..3)
+        .map(|i| dir.file(&format!("{i}.png"), &picture()))
+        .collect();
+    let mut panel = Panel::cloud("k");
+    panel.drop(&[&paths[0], &paths[1]]);
+    panel.work();
+    let sent = panel.requests();
+    panel.answer(sent[1].0, 429, &[("Compression-Count", "13")], &[]);
+    panel.answer(sent[0].0, 429, &[("Compression-Count", "12")], &[]);
+    let said = |panel: &Panel, n: u32| {
+        let state = panel.text("key-state");
+        assert!(state.ends_with(&format!("本月已用 {n} 次")), "{state}");
+    };
+    said(&panel, 13);
+    panel.drop(&[&paths[2]]);
+    panel.work();
+    let next = panel.requests().remove(0).0;
+    panel.answer(next, 429, &[("Compression-Count", "1")], &[]);
+    said(&panel, 1);
 }
 
 /// Regression: requests of pictures taken out of the list were not counted.

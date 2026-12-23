@@ -89,21 +89,26 @@ impl TinyImg {
                 state.add(found.collect(), order);
             }
             Event::Clicked { id } => match id.as_str() {
-                "choose" if !state.choosing => {
-                    state.choosing = true;
-                    let order = state.order();
+                "choose" if state.choosing.is_none() => {
+                    state.choosing = Some(state.order());
                     drop(state);
                     self.aside(move |shared, desktop| {
                         let chosen = desktop.choose();
-                        shared.change(|s| s.choosing = false);
-                        take_in(shared, chosen, order);
+                        if let Some(order) = shared.change(|s| s.dialog_closed(chosen.is_empty())) {
+                            take_in(shared, chosen, order);
+                        }
                     });
                 }
                 "paste" => {
                     let order = state.order();
                     drop(state);
+                    // What is there now is meant, and not what another program puts there meanwhile.
+                    let at = self.desktop.clipboard();
                     self.aside(move |shared, desktop| {
-                        let copied = desktop.copied();
+                        let Some(copied) = desktop.copied(at) else {
+                            let why = "没有添加：剪贴板正被占用，或内容刚变了，请再试一次";
+                            return shared.lock().warn(why);
+                        };
                         if copied.is_empty() {
                             let how = "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C";
                             shared.lock().warn(how);
@@ -115,7 +120,7 @@ impl TinyImg {
                     let files: Vec<PathBuf> = state.results().iter().map(|f| (*f).into()).collect();
                     drop(state);
                     let copies = self.copies.clone();
-                    let asked = copies.ask();
+                    let asked = copies.ask(&*self.desktop);
                     // A drive that is gone takes its time to say so.
                     self.aside(move |shared, desktop| {
                         let there = files.iter().map(PathBuf::as_path).filter(|f| f.exists());
@@ -128,7 +133,8 @@ impl TinyImg {
                             let said = format!("已复制 {} 个文件，可以直接粘贴", there.len());
                             state.remote.notify(&said, Loud::Info);
                         } else {
-                            state.warn("没有复制：剪贴板正被占用，或文件已不在原处");
+                            state
+                                .warn("没有复制：剪贴板正被占用或刚有了别的内容，或文件已不在原处");
                         }
                     });
                 }
@@ -177,20 +183,44 @@ impl TinyImg {
 #[derive(Default)]
 struct Copies {
     last: AtomicU32,
-    writing: Mutex<()>,
+    /// The clipboard's numbers from before the last of these copies, or several in a row, until after it.
+    ours: Mutex<(u32, u32)>,
+}
+
+/// A copy that was asked for.
+#[derive(Clone, Copy)]
+struct Asked {
+    copy: u32,
+    /// The clipboard's number then. What is put there later is newer than this copy, and stays.
+    at: u32,
 }
 
 impl Copies {
-    fn ask(&self) -> u32 {
-        self.last.fetch_add(1, Ordering::SeqCst) + 1
+    fn ask(&self, desktop: &dyn Desktop) -> Asked {
+        Asked {
+            copy: self.last.fetch_add(1, Ordering::SeqCst) + 1,
+            at: desktop.clipboard(),
+        }
     }
 
     /// Whether the files are on the clipboard now; `None` when another copy was asked for since.
-    fn copy(&self, asked: u32, desktop: &dyn Desktop, files: &[&Path]) -> Option<bool> {
+    fn copy(&self, asked: Asked, desktop: &dyn Desktop, files: &[&Path]) -> Option<bool> {
         // One that is asked for from here on writes after this one.
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        let last = self.last.load(Ordering::SeqCst) == asked;
-        last.then(|| !files.is_empty() && desktop.copy(files))
+        let mut ours = self.ours.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.last.load(Ordering::SeqCst) != asked.copy {
+            return None;
+        }
+        // The copy before this one may have been written only after this one was asked for.
+        let (from, at) = if (ours.0..=ours.1).contains(&asked.at) {
+            *ours
+        } else {
+            (asked.at, asked.at)
+        };
+        let copied = !files.is_empty() && desktop.copy(files, at);
+        if copied {
+            *ours = (from, desktop.clipboard());
+        }
+        Some(copied)
     }
 }
 

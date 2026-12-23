@@ -400,13 +400,17 @@ fn squeeze(
     // become many, so the smallest file is kept and not the last.
     let (mut size, mut last) = (whole, best.len());
     let mut smallest = (best, whole);
-    for _ in 0..12 {
+    for left in (0..=12).rev() {
         let side = size.0.max(size.1);
         if fits(&smallest.0) || side <= 1 {
             break;
         }
         let by = (limit as f64 / last as f64).sqrt().clamp(0.1, 0.99) * 0.97;
-        let side = ((f64::from(side) * by) as u32).clamp(1, side - 1);
+        // The last one shows whether anything fits at all.
+        let side = match left {
+            0 => 1,
+            _ => ((f64::from(side) * by) as u32).clamp(1, side - 1),
+        };
         let Some(smaller) = resize::within(image, side) else {
             break;
         };
@@ -1089,6 +1093,32 @@ mod tests {
         let input = png_codec::encode_lossless(&two, &meta);
         let plain = limited(&input, u64::MAX);
         assert!(limited(&input, plain - 1) <= plain);
+    }
+
+    /// Regression: beside a large profile each try was hardly smaller than the one before, and they ran out.
+    #[test]
+    fn what_fits_only_as_a_pixel_is_found() {
+        let mut icc = decode::fixtures::icc_for(b"RGB ");
+        let mut v = 7u32;
+        icc.extend((0..200_000).map(|_| {
+            v = v.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (v >> 16) as u8
+        }));
+        let meta = Metadata {
+            icc: Some(icc),
+            ..Metadata::default()
+        };
+        let input = png_codec::encode_lossless(&testing::gradient(600, 400, false), &meta);
+        let pixel = Options {
+            max_side: Some(1),
+            ..Options::default()
+        };
+        let least = shrunk(&input, &pixel).0.len() as u64;
+        let options = Options {
+            max_bytes: Some(least),
+            ..Options::default()
+        };
+        assert!(shrunk(&input, &options).0.len() as u64 <= least);
     }
 
     #[test]

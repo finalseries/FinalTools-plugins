@@ -145,8 +145,8 @@ impl Shared {
                 original,
                 size,
             } => {
-                let _room = self.room(original);
-                self.finish(file, crate::tinify::check(body, original, size));
+                let made = crate::tinify::check(body, original, size, || self.room(original));
+                self.finish(file, made);
             }
             Task::Make { file, job } => self.make(file, &job),
         }));
@@ -197,7 +197,9 @@ impl Shared {
             Ok(read) => read,
             Err(fail) => return self.finish(file, Err(fail)),
         };
-        self.change(|s| s.seen(file, known, bytes.len() as u64, probe));
+        if !self.change(|s| s.seen(file, known, bytes.len() as u64, probe)) {
+            return;
+        }
         let options = match job {
             Job::Cloud(key) => return self.change(|s| s.upload(file, key, &bytes)),
             Job::Local(options) => options,
@@ -223,40 +225,21 @@ impl Shared {
         self.finish(file, made);
     }
 
-    /// Writes what was made. A picture taken out of the list meanwhile leaves nothing behind.
+    /// Writes what was made. A picture taken out of the list until now leaves nothing behind; from here on it stays there
+    /// until the files are as the list says.
     fn finish(&self, file: u32, made: Result<Option<Made>, Fail>) {
         let mut state = self.lock();
         let Some(entry) = state.entry(file) else {
             return;
         };
         let made = match made {
-            Ok(Some(made)) => made,
             // The result in the original's place stays: without it nothing would be there.
             Ok(None) if entry.replaced() => {
                 drop(state);
                 let why = "这样压不小，保留了之前的结果";
                 return self.change(|s| s.fail(file, Fail::for_good(why)));
             }
-            Ok(None) => {
-                let (before, original) = (entry.written.clone(), entry.read.clone());
-                drop(state);
-                if let Some(before) = before {
-                    // The one written under other settings goes: it is not what these give. Not when it is all that is left.
-                    if !original.is_some_and(|o| o.untouched()) {
-                        let why = "原图刚被改过或不见了，保留了之前的结果";
-                        return self.change(|s| s.changed(file, why));
-                    }
-                    if let Err(e) = before.remove() {
-                        return self.change(|s| s.changed(file, &e.to_string()));
-                    }
-                }
-                return self.change(|s| {
-                    if let Some(entry) = s.entry(file) {
-                        entry.written = None;
-                        entry.phase = Phase::Small;
-                    }
-                });
-            }
+            Ok(made) => made,
             // What was written before stays: the original may be gone.
             Err(fail) => {
                 let bin = entry.replaced().then(|| entry.original.clone());
@@ -270,18 +253,28 @@ impl Shared {
             }
         };
         let place = Place::of(entry);
+        entry.phase = Phase::Writing;
         state.writing += 1;
+        state.dirty = true;
         drop(state);
+        self.paint.notify_one();
+        let Some(made) = made else {
+            let gone = catch_unwind(AssertUnwindSafe(|| place.leave_nothing()));
+            return self.change(|s| {
+                s.writing -= 1;
+                let Some(entry) = s.entry(file) else { return };
+                match gone.unwrap_or_else(|_| Err(ErrorKind::Other.into())) {
+                    Ok(()) => (entry.written, entry.phase) = (None, Phase::Small),
+                    Err(e) => entry.changed(&e.to_string()),
+                }
+            });
+        };
         // Whatever happens, the file is no longer being written.
         let written = catch_unwind(AssertUnwindSafe(|| self.put(&place, &made)));
         self.change(|s| {
             s.writing -= 1;
             let Some(entry) = s.entry(file) else { return };
-            let written = match written {
-                Ok(Ok(written)) => Ok(written),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Err(ErrorKind::Other.into()),
-            };
+            let written = written.unwrap_or_else(|_| Err(ErrorKind::Other.into()));
             if matches!(&written, Err(e) if e.kind() == ErrorKind::ResourceBusy) {
                 return entry.changed("原图刚被改过，没有替换");
             }
@@ -365,6 +358,8 @@ impl Shared {
 /// Where a result goes.
 struct Place {
     path: PathBuf,
+    /// The original as it was when it was read.
+    original: Option<Known>,
     /// The original whose place it is to take.
     replace: Option<Known>,
     before: Option<Known>,
@@ -374,12 +369,25 @@ impl Place {
     fn of(entry: &Entry) -> Place {
         Place {
             path: entry.path.clone(),
+            original: entry.read.clone(),
             replace: entry
                 .read
                 .clone()
                 .filter(|_| entry.replace && !entry.replaced()),
             before: entry.written.clone(),
         }
+    }
+
+    /// The one written under other settings goes: it is not what these give. Not when it is all that is left.
+    fn leave_nothing(&self) -> std::io::Result<()> {
+        let Some(before) = &self.before else {
+            return Ok(());
+        };
+        if !self.original.as_ref().is_some_and(Known::untouched) {
+            let why = "原图刚被改过或不见了，保留了之前的结果";
+            return Err(std::io::Error::other(why));
+        }
+        before.remove()
     }
 }
 

@@ -14,23 +14,16 @@ const BETWEEN: u32 = 4;
 /// shows them, each by its own EXIF.
 pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     let (old, new) = (shown(before)?, shown(after)?);
+    // The whole of it, as the result was made: a part cut out first would start and end between two pixels.
+    let old = if (old.width, old.height) == (new.width, new.height) {
+        old
+    } else {
+        resize::to(&old, new.width, new.height)
+    };
     let (w, h) = (width.clamp(1, new.width), height.clamp(1, new.height));
     let (x, y) = busiest(&new, w, h);
-    let scale =
-        |v: u32, from: u32, to: u32| (u64::from(v) * u64::from(to) / u64::from(from.max(1))) as u32;
-    let (ow, oh) = (
-        scale(w, new.width, old.width).clamp(1, old.width),
-        scale(h, new.height, old.height).clamp(1, old.height),
-    );
-    let (ox, oy) = (
-        scale(x, new.width, old.width).min(old.width - ow),
-        scale(y, new.height, old.height).min(old.height - oh),
-    );
-    let mut part = crop(&old, ox, oy, ow, oh);
-    if (ow, oh) != (w, h) {
-        part = resize::to(&part, w, h);
-    }
-    let (left, right) = (pixels(part)?, pixels(crop(&new, x, y, w, h))?);
+    let part = |image: &Image| pixels(crop(image, x, y, w, h));
+    let (left, right) = (part(&old)?, part(&new)?);
     let mut both = RgbaImage::new(2 * w + BETWEEN, h);
     image::imageops::replace(&mut both, &left, 0, 0);
     image::imageops::replace(&mut both, &right, i64::from(w + BETWEEN), 0);
@@ -92,10 +85,17 @@ fn busiest(image: &Image, width: u32, height: u32) -> (u32, u32) {
             let p = &image.rgba[i..i + 4];
             i64::from(p[0]) + 2 * i64::from(p[1]) + i64::from(p[2])
         };
+        let (right, bottom) = (x + width, y + height);
         let mut sum = 0;
-        for y in (y..y + height).step_by(3) {
-            for x in (x..x + width - 1).step_by(3) {
-                sum += at(x, y).abs_diff(at(x + 1, y));
+        for y in (y..bottom).step_by(3) {
+            for x in (x..right).step_by(3) {
+                let here = at(x, y);
+                if x + 1 < right {
+                    sum += here.abs_diff(at(x + 1, y));
+                }
+                if y + 1 < bottom {
+                    sum += here.abs_diff(at(x, y + 1));
+                }
             }
         }
         sum
@@ -154,6 +154,37 @@ mod tests {
         let (a, b) = halves(&compare(&png(&big), &png(&small), 300, 160).unwrap());
         assert_eq!((a.width, a.height), (300, 160));
         assert!(psnr(&a, &b) > 25.0, "{}", psnr(&a, &b));
+    }
+
+    /// Regression: the part of the original was cut out at whole pixels and then stretched.
+    #[test]
+    fn a_result_a_pixel_smaller_is_beside_the_very_same_part() {
+        let big = gradient(601, 401, false);
+        let small = resize::within(&big, 600).unwrap();
+        let (a, b) = halves(&compare(&png(&big), &png(&small), 300, 160).unwrap());
+        assert_eq!(a, b);
+    }
+
+    /// Regression: only neighbours in a row were compared, so lines across the picture were nothing to see.
+    #[test]
+    fn lines_across_the_picture_are_something_to_see() {
+        let lines = |width: u32, height: u32| {
+            let mut image = flat(width, height, &[[128, 128, 128, 255]]);
+            for y in height * 3 / 4..height {
+                let v = if y % 2 == 0 { 0 } else { 255 };
+                let at = (y * width * 4) as usize;
+                for pixel in image.rgba[at..at + width as usize * 4]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
+                    pixel[..3].fill(v);
+                }
+            }
+            image
+        };
+        assert_eq!(busiest(&lines(400, 400), 100, 100).1, 300);
+        assert_eq!(busiest(&lines(1, 400), 1, 100), (0, 300));
+        assert_eq!(busiest(&flat(400, 1, &[[9; 4]]), 100, 1), (150, 0));
     }
 
     #[test]

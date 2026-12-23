@@ -30,14 +30,6 @@ fn take(typed: &mut Typed, word: &str) -> bool {
         .find(|c: char| !c.is_ascii_digit() && c != '.')
         .unwrap_or(word.len());
     let (number, unit) = word.split_at(at);
-    let Ok(value) = number.parse::<f64>() else {
-        return false;
-    };
-    // A thousand and not 1,024: a form that takes 200 KB may count either way, and this fits both.
-    let bytes = |unit: f64| {
-        let bytes = (value * unit) as u64;
-        (bytes >= LEAST_BYTES).then_some(bytes)
-    };
     // What is no limit leaves the one typed before it as it is.
     match unit {
         "" => {
@@ -46,7 +38,9 @@ fn take(typed: &mut Typed, word: &str) -> bool {
             quality.is_some()
         }
         "k" | "kb" | "m" | "mb" => {
-            let most = bytes(if unit.starts_with('k') { 1e3 } else { 1e6 });
+            // A thousand and not 1,024: a form that takes 200 KB may count either way, and this fits both.
+            let most = scaled(number, if unit.starts_with('k') { 3 } else { 6 });
+            let most = most.filter(|bytes| *bytes >= LEAST_BYTES);
             typed.max_bytes = most.or(typed.max_bytes);
             most.is_some()
         }
@@ -59,6 +53,17 @@ fn take(typed: &mut Typed, word: &str) -> bool {
     }
 }
 
+/// `number` with the point moved `places` to the right, and what is still behind it left out. In whole numbers: as a
+/// fraction 1.001 is a little less than it says.
+fn scaled(number: &str, places: usize) -> Option<u64> {
+    let (whole, part) = number.split_once('.').unwrap_or((number, ""));
+    if (whole.is_empty() && part.is_empty()) || part.contains('.') {
+        return None;
+    }
+    let part = part.chars().chain(std::iter::repeat('0')).take(places);
+    whole.chars().chain(part).collect::<String>().parse().ok()
+}
+
 impl Typed {
     /// Something is asked for that only this computer's own compression does.
     pub fn limits(&self) -> bool {
@@ -68,12 +73,12 @@ impl Typed {
 
 /// A limit as it was typed.
 pub fn bytes_text(bytes: u64) -> String {
-    let (value, unit) = if bytes >= 1_000_000 {
-        (bytes as f64 / 1e6, "MB")
+    let (one, places, unit) = if bytes >= 1_000_000 {
+        (1_000_000, 6, "MB")
     } else {
-        (bytes as f64 / 1e3, "KB")
+        (1_000, 3, "KB")
     };
-    let text = format!("{value:.2}");
+    let text = format!("{}.{:0places$}", bytes / one, bytes % one);
     let text = text.trim_end_matches('0').trim_end_matches('.');
     format!("{text} {unit}")
 }
@@ -93,6 +98,10 @@ mod tests {
         };
         assert_eq!(all, expected);
         assert_eq!(parse("1.5MB").max_bytes, Some(1_500_000));
+        // Regression: 1000, by way of a fraction.
+        assert_eq!(parse("1.001k").max_bytes, Some(1_001));
+        assert_eq!(parse("2.0099999m").max_bytes, Some(2_009_999));
+        assert_eq!(parse(".5m").max_bytes, Some(500_000));
         assert_eq!(parse("1080像素").max_side, Some(1080));
         assert_eq!(parse(""), Typed::default());
     }
@@ -108,7 +117,7 @@ mod tests {
     #[test]
     fn what_is_no_limit_is_named() {
         for text in [
-            "200", "0", "0k", "5px", "abc", "1.2.3k", "-5", "70%", "1e3", "70.5",
+            "200", "0", "0k", "5px", "abc", "1.2.3k", ".k", "-5", "70%", "1e3", "70.5",
         ] {
             let typed = parse(text);
             assert_eq!(typed.unknown.as_deref(), Some(text));
@@ -132,6 +141,7 @@ mod tests {
             ("1.5m", "1.5 MB"),
             ("2mb", "2 MB"),
             ("1500k", "1.5 MB"),
+            ("1.001k", "1.001 KB"),
         ] {
             assert_eq!(bytes_text(parse(typed).max_bytes.unwrap()), said);
         }

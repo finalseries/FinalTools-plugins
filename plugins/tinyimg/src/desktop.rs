@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 pub trait Desktop: Send + Sync {
     /// The files the person chooses; none when they think better of it.
     fn choose(&self) -> Vec<PathBuf>;
-    /// The files on the clipboard.
-    fn copied(&self) -> Vec<PathBuf>;
-    /// Puts files on the clipboard, as Explorer's 复制 does.
-    fn copy(&self, files: &[&Path]) -> bool;
+    /// A number that is another one whenever something else is on the clipboard.
+    fn clipboard(&self) -> u32;
+    /// The files on the clipboard. `None`: its number is not `at` any more, or another program has it.
+    fn copied(&self, at: u32) -> Option<Vec<PathBuf>>;
+    /// Puts files on the clipboard, as Explorer's 复制 does, unless its number is not `at` any more.
+    fn copy(&self, files: &[&Path], at: u32) -> bool;
     /// Opens the file's folder with the file selected.
     fn reveal(&self, file: &Path);
     /// Puts the file in the recycle bin, and says where it is now. `None`: it is not known to be there. Mostly it is where
@@ -18,7 +20,7 @@ pub trait Desktop: Send + Sync {
 }
 
 #[cfg(windows)]
-pub use windows_desktop::{move_new, Windows};
+pub use windows_desktop::{move_new, Windows, READ_AND_MOVE};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -32,13 +34,16 @@ mod windows_desktop {
 
     use windows::core::{implement, w, Ref, Result, HRESULT, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{GlobalFree, E_ABORT, HANDLE, HGLOBAL, HWND, POINT};
-    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS,
+    };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
     };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::CF_HDROP;
@@ -58,6 +63,9 @@ mod windows_desktop {
 
     use crate::desktop::Desktop;
 
+    /// What others may do to a file that is open: read it, and give it another name.
+    pub const READ_AND_MOVE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0;
+
     pub struct Windows;
 
     impl Desktop for Windows {
@@ -65,19 +73,22 @@ mod windows_desktop {
             on_a_thread(|| choose().unwrap_or_default()).unwrap_or_default()
         }
 
-        fn copied(&self) -> Vec<PathBuf> {
-            let Some(_open) = Clipboard::open(None) else {
-                return Vec::new();
-            };
-            // SAFETY: the clipboard is open, and what it gives stays valid until it is closed.
-            unsafe {
-                GetClipboardData(u32::from(CF_HDROP.0))
-                    .map_or_else(|_| Vec::new(), |h| paths(HDROP(h.0)))
-            }
+        fn clipboard(&self) -> u32 {
+            // SAFETY: it takes nothing and has no conditions.
+            unsafe { GetClipboardSequenceNumber() }
         }
 
-        fn copy(&self, files: &[&Path]) -> bool {
-            copy(files).is_some()
+        fn copied(&self, at: u32) -> Option<Vec<PathBuf>> {
+            let _open = Clipboard::open(None, at)?;
+            // SAFETY: the clipboard is open, and what it gives stays valid until it is closed.
+            Some(unsafe {
+                GetClipboardData(u32::from(CF_HDROP.0))
+                    .map_or_else(|_| Vec::new(), |h| paths(HDROP(h.0)))
+            })
+        }
+
+        fn copy(&self, files: &[&Path], at: u32) -> bool {
+            copy(files, at).is_some()
         }
 
         fn reveal(&self, file: &Path) {
@@ -356,12 +367,14 @@ mod windows_desktop {
     struct Clipboard;
 
     impl Clipboard {
-        /// Another program may have it open for a moment.
-        fn open(owner: Option<HWND>) -> Option<Clipboard> {
+        /// With what it had at the number `at`, or not at all. Another program may have it open for a moment.
+        fn open(owner: Option<HWND>, at: u32) -> Option<Clipboard> {
             for _ in 0..10 {
                 // SAFETY: closed by `drop`.
                 if unsafe { OpenClipboard(owner) }.is_ok() {
-                    return Some(Clipboard);
+                    let open = Clipboard;
+                    // Nobody else changes it from here on.
+                    return (Windows.clipboard() == at).then_some(open);
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -432,11 +445,11 @@ mod windows_desktop {
         }
     }
 
-    fn copy(files: &[&Path]) -> Option<()> {
+    fn copy(files: &[&Path], at: u32) -> Option<()> {
         let block = Block::of(files)?;
         // Without a window to own it the clipboard takes nothing after it was emptied.
         let owner = Owner::new().ok()?;
-        let open = Clipboard::open(Some(owner.0))?;
+        let open = Clipboard::open(Some(owner.0), at)?;
         // SAFETY: the clipboard is open and this thread's; it takes the block over when the call succeeds.
         unsafe {
             EmptyClipboard().ok()?;

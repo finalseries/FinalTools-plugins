@@ -106,24 +106,32 @@ fn message(body: &[u8]) -> Option<String> {
 }
 
 /// What came back, admitted only when it is a whole picture of the original's format and size. `None`: one no smaller
-/// than the original.
-pub fn check(body: Vec<u8>, original: Probe, size: u64) -> Result<Option<Made>, Fail> {
+/// than the original. `room` gives the room for the original's pixels, which is asked for once the header says that these
+/// are as many.
+pub fn check<R>(
+    body: Vec<u8>,
+    original: Probe,
+    size: u64,
+    room: impl FnOnce() -> R,
+) -> Result<Option<Made>, Fail> {
     if body.is_empty() {
         return Err(Fail::again("Tinify 回传了空内容"));
     }
+    let broken = |_| Fail::again("Tinify 回传的文件不完整或无法解码");
+    let same = |back: Probe| {
+        let other = || Fail::again("Tinify 回传的图片格式或尺寸与原图不符");
+        (back == original).then_some(back).ok_or_else(other)
+    };
+    same(tinyimg_core::probe(&body).map_err(broken)?)?;
+    let _room = room();
     // A lenient decoder fills in what a cut-off file lacks; the file's own structure says whether it is whole.
     let decoded = tinyimg_core::check_complete(&body).and_then(|_| tinyimg_core::decode(&body));
-    let Ok(decoded) = decoded else {
-        return Err(Fail::again("Tinify 回传的文件不完整或无法解码"));
-    };
-    let back = Probe {
+    let decoded = decoded.map_err(broken)?;
+    let back = same(Probe {
         format: decoded.format,
         width: decoded.image.width,
         height: decoded.image.height,
-    };
-    if back != original {
-        return Err(Fail::again("Tinify 回传的图片格式或尺寸与原图不符"));
-    }
+    })?;
     let made = Made {
         bytes: body,
         format: back.format,
@@ -176,6 +184,20 @@ mod tests {
             assert!(!at(bad), "{bad}");
         }
         assert!(at("https://api.tinify.com/output/a") && at("https://api.tinify.com/output/a?x=1"));
+    }
+
+    /// Regression: a picture of any size was decoded in the room of the original's.
+    #[test]
+    fn a_picture_of_another_size_is_not_decoded() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
+        let photo = std::fs::read(format!("{dir}photo.jpg")).unwrap();
+        let mut original = tinyimg_core::probe(&photo).unwrap();
+        let size = photo.len() as u64 + 1;
+        let made = check(photo.clone(), original, size, || ()).unwrap();
+        assert_eq!(made.unwrap().bytes, photo);
+        original.width -= 1;
+        let refused = check(photo, original, size, || panic!("no room is taken"));
+        assert!(refused.unwrap_err().why.contains("尺寸与原图不符"));
     }
 
     #[test]
