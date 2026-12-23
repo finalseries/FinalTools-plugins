@@ -422,7 +422,6 @@ impl Listened {
                 self.whole = false;
                 continue;
             };
-            // One that cannot be told apart may be there twice, which changes nothing: both are the same program's.
             let is_kept = |id: &Option<String>| id.is_some() && *id == kept.instance;
             if !all.iter().any(|(_, id)| is_kept(id)) {
                 all.push((control.clone(), kept.instance.clone()));
@@ -566,14 +565,12 @@ impl CoreAudio {
         let owners = &mut self.owners;
         let mut seen = HashSet::new();
         let mut owner = |session: &IAudioSessionControl2, id: Option<String>| {
-            let known = id.as_ref().and_then(|id| owners.get(id)).cloned();
-            let whose = known.or_else(|| Whose::of(session, id.as_deref()))?;
-            // Whose program was not told may be told the next time.
-            let told = !matches!(whose.owner, Owner::Unknown(_));
-            if let Some(id) = id.filter(|_| told) {
-                seen.insert(id.clone());
-                owners.insert(id, whose.clone());
-            }
+            // Without it none can say whether it was seen before, when its process number was still its own.
+            let id = id?;
+            let known = owners.get(&id).cloned();
+            let whose = known.or_else(|| Whose::of(session, &id))?;
+            seen.insert(id.clone());
+            owners.insert(id, whose.clone());
             Some(whose)
         };
         // SAFETY: calls on live objects of this thread; `text` frees what it is given.
@@ -750,9 +747,8 @@ struct Whose {
 }
 
 impl Whose {
-    /// `instance` is Windows' identifier of this very session. None when nothing tells it from another, or when the program
-    /// may be told if it is asked again.
-    fn of(session: &IAudioSessionControl2, instance: Option<&str>) -> Option<Whose> {
+    /// `instance` is Windows' identifier of this very session. None when Windows may tell it if it is asked again.
+    fn of(session: &IAudioSessionControl2, instance: &str) -> Option<Whose> {
         let nameless = |owner| {
             Some(Whose {
                 owner,
@@ -766,9 +762,9 @@ impl Whose {
                 return nameless(Owner::System);
             }
             let Some(path) = session.GetProcessId().and_then(program_of).ok()? else {
-                let id = session.GetSessionIdentifier().map(|id| text(id));
-                let id = id.ok().filter(|id| !id.is_empty());
-                return nameless(Owner::Unknown(id.or(instance.map(Into::into))?));
+                let id = text(session.GetSessionIdentifier().ok()?);
+                let id = if id.is_empty() { instance.into() } else { id };
+                return nameless(Owner::Unknown(id));
             };
             let file = Path::new(&path).file_stem();
             Some(Whose {
@@ -1148,7 +1144,7 @@ mod tests {
         };
         let own_came = |audio: &CoreAudio| {
             let is_own = |k: &&Kept| {
-                let whose = k.control.as_ref().and_then(|c| Whose::of(c, None));
+                let whose = k.control.as_ref().and_then(|c| Whose::of(c, ""));
                 whose.is_some_and(|w| w.owner == me)
             };
             audio.came.iter().filter(is_own).count()
@@ -1159,7 +1155,7 @@ mod tests {
         let CoreAudio { outputs, came, .. } = &mut audio;
         let output = outputs.iter_mut().find(|o| o.id == key.output).unwrap();
         output.sessions.clear();
-        output.hear(Ok(Vec::new()), came, |s, id| Whose::of(s, id.as_deref()));
+        output.hear(Ok(Vec::new()), came, |s, id| Whose::of(s, &id?));
         assert_eq!(mine(&output.sessions), 1);
         let looked_up = |audio: &CoreAudio| {
             let owners = audio.owners.values();
@@ -1167,7 +1163,7 @@ mod tests {
         };
         assert_eq!(looked_up(&audio), 2);
         let is_own = |k: &Kept| {
-            let whose = k.control.as_ref().and_then(|c| Whose::of(c, None));
+            let whose = k.control.as_ref().and_then(|c| Whose::of(c, ""));
             whose.is_some_and(|w| w.owner == me)
         };
         let others = audio.came.iter().position(is_own).unwrap();
