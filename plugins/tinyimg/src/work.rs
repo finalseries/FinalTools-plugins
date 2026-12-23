@@ -263,7 +263,7 @@ impl Shared {
                 drop(state);
                 let gone = "原图已经不在回收站里，保留了之前的结果";
                 let fail = match bin {
-                    Some(bin) if !bin.exists() => Fail::for_good(gone),
+                    Some(bin) if files::gone(&bin) => Fail::for_good(gone),
                     _ => fail,
                 };
                 return self.change(|s| s.fail(file, fail));

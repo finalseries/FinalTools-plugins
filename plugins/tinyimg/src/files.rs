@@ -114,13 +114,18 @@ fn passing(path: &Path) -> PathBuf {
     path.with_file_name(format!(".tinyimg-{}-{n}.tmp", std::process::id()))
 }
 
+/// The file is known not to be there, which is more than that it cannot be looked at.
+pub fn gone(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
 /// Gives a file its name back. Where another has taken that name meanwhile it gets the next free one. The error says, for
 /// the person, where the file is.
 fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
     let part = |p: Option<&OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
     let (stem, ext) = (part(path.file_stem()), part(path.extension()));
     let mut to = path.to_path_buf();
-    for n in 1..1_000 {
+    for n in 1..=1_000 {
         match move_new(aside, &to) {
             Ok(()) if n == 1 => return Ok(()),
             Ok(()) => {
@@ -134,23 +139,24 @@ fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
             Err(_) => break,
         }
     }
-    Err(io::Error::other(if aside.exists() {
-        let now = part(aside.file_name());
-        format!("之前的文件没能改回原名，现在叫 {now}")
-    } else {
-        "之前的文件不见了".into()
+    let now = part(aside.file_name());
+    Err(io::Error::other(match aside.try_exists() {
+        Ok(true) => format!("之前的文件没能改回原名，现在叫 {now}"),
+        Ok(false) => "之前的文件不见了".into(),
+        Err(e) => format!("之前的文件没能改回原名，可能还叫 {now}，但无法确认：{e}"),
     }))
 }
 
 /// Brings an original back from the recycle bin. The error says, for the person, where it is.
 fn bring_back(bin: &Path, path: &Path) -> io::Result<()> {
     move_new(bin, path).map_err(|e| {
-        io::Error::other(if !bin.exists() {
-            "没能替换，原图也已经不在回收站里"
-        } else if e.kind() == ErrorKind::AlreadyExists {
-            "原处刚有了别的文件；原图在回收站里"
-        } else {
-            "没能把原图放回原处；原图在回收站里"
+        io::Error::other(match bin.try_exists() {
+            Ok(false) => "没能替换，原图也已经不在回收站里".into(),
+            Ok(true) if e.kind() == ErrorKind::AlreadyExists => {
+                "原处刚有了别的文件；原图在回收站里".into()
+            }
+            Ok(true) => format!("没能把原图放回原处；原图在回收站里：{e}"),
+            Err(e) => format!("没能把原图放回原处；原图应该在回收站里，但无法确认：{e}"),
         })
     })
 }
@@ -213,10 +219,10 @@ pub fn replace_original(
             return Err(ErrorKind::ResourceBusy.into());
         }
         let Some(bin) = recycle(path) else {
-            return Ok(Placed::Kept(if path.exists() {
-                "原图不能移到回收站，没有替换"
-            } else {
+            return Ok(Placed::Kept(if gone(path) {
                 "原图不见了，没有替换"
+            } else {
+                "原图不能移到回收站，没有替换"
             }));
         };
         let moved = if original.same_at(&bin) {
@@ -401,6 +407,21 @@ mod tests {
         let names = ["a.min (1).png", "a.min (2).png", "a.min.png"];
         assert_eq!(dir.names(), names);
         assert_eq!(fs::read(dir.0.join(names[1])).unwrap(), b"ours");
+    }
+
+    #[test]
+    fn every_name_is_tried() {
+        let dir = Folder::new();
+        let place = dir.file("a.png", b"");
+        for n in 1..999 {
+            dir.file(&format!("a ({n}).png"), b"");
+        }
+        let aside = dir.file("aside.tmp", b"ours");
+        let said = put_back(&aside, &place).unwrap_err().to_string();
+        assert!(said.ends_with("现在叫 a (999).png"), "{said}");
+        let aside = dir.file("aside.tmp", b"ours");
+        let said = put_back(&aside, &place).unwrap_err().to_string();
+        assert!(said.ends_with("现在叫 aside.tmp"), "{said}");
     }
 
     /// Regression: whatever went wrong was told as a name that was taken, also of a file that was gone.
