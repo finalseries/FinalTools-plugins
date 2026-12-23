@@ -10,8 +10,10 @@ description = "TinyImg's local image compression: PNG lossless reduction and los
 [dependencies]
 # PNG decoding and the ordinary encoder (filters, deflate levels).
 png = "0.18"
-# JPEG: decoding with the EXIF orientation applied, and the baseline encoder.
+# JPEG decoding, with the EXIF and the ICC profile.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+# JPEG encoding, with Huffman tables made for each picture. In part from the Independent JPEG Group's software.
+jpeg-encoder = "0.7"
 # WebP decoding and lossless encoding.
 image-webp = "0.2"
 # Palette quantization (NeuQuant) for lossy PNG.

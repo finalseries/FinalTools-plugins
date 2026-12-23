@@ -170,6 +170,8 @@ pub struct Options {
     pub mode: Mode,
     /// JPEG quality, 1 to 100; clamped. Nothing else reads it.
     pub quality: u8,
+    /// Store a lossy JPEG's colour at half the size each way, also when the original has it whole.
+    pub half_colour: bool,
     /// Colours of a lossy PNG's palette, 2 to 256; clamped.
     pub colours: u16,
     /// The output's longer side is at most this many pixels; a smaller picture stays as it is.
@@ -184,6 +186,7 @@ impl Default for Options {
         Options {
             mode: Mode::Lossy,
             quality: DEFAULT_QUALITY,
+            half_colour: false,
             colours: MAX_COLOURS,
             max_side: None,
             max_bytes: None,
@@ -351,12 +354,12 @@ fn encode(
         }
         Format::Jpeg => {
             // A JPEG made smaller in lossless mode has no exact form; it gets the quality that shows no loss.
-            let quality = if options.mode == Mode::Lossless {
-                95
+            let (quality, half_colour) = if options.mode == Mode::Lossless {
+                (95, false)
             } else {
-                options.quality
+                (options.quality, options.half_colour)
             };
-            (jpeg::encode(image, quality, meta)?, false)
+            (jpeg::encode(image, quality, half_colour, meta)?, false)
         }
         Format::WebP => (webp::encode(image, meta)?, true),
     })
@@ -378,6 +381,8 @@ fn squeeze(
     let mut best = first;
     let fits = |bytes: &[u8]| bytes.len() as u64 <= limit;
     if format == Format::Jpeg && options.quality > LEAST_QUALITY {
+        // Colour goes first: in as many bytes the picture looks better with it at half the size.
+        options.half_colour = true;
         // `low` is not known to fit until one did, `high` is known not to.
         let (mut low, mut high) = (LEAST_QUALITY, options.quality);
         options.quality = LEAST_QUALITY;
