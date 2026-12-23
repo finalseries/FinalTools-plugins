@@ -1,0 +1,558 @@
+//! The panel: a line for the device, one for each program on it, and the devices to choose from when there are several.
+//!
+//! What the person set shows at once and stays until Windows has done it, so that a look at the volumes from a moment
+//! before does not throw the slider back. The programs keep their places while the panel is open, so that nothing moves
+//! under the pointer: those playing when it opened first, by name; later ones below.
+
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree};
+use ft_plugin_guest::Remote;
+
+use crate::mixer::{Change, Device, Order, Program};
+
+/// How far from what was set a device may stay, since some have fewer steps than a hundred.
+const ROUGH: i32 = 2;
+/// Programs shown at once; the rest is found by its name.
+pub const MAX_PROGRAMS: usize = 100;
+/// The host's list takes a thousand.
+const MAX_DEVICES: usize = 100;
+
+pub struct Panel {
+    remote: Remote,
+    orders: Sender<Order>,
+    found: Found,
+    /// What is typed after the keyword, in lower case.
+    filter: String,
+    /// The device the person chose; the default one until then.
+    chosen: Option<u32>,
+    /// The programs of device `.0` in their places.
+    places: (u32, Vec<u32>),
+    /// The volumes the person set, by id.
+    asked: HashMap<u32, Asked>,
+    /// The number of the last wish.
+    last: u64,
+    drawn: Option<Tree>,
+    closed: bool,
+}
+
+enum Found {
+    NotYet,
+    /// Windows does not answer.
+    Nothing,
+    Devices(Vec<Device>),
+}
+
+struct Asked {
+    number: u64,
+    percent: i32,
+    /// Where Windows left the volume when it had done this. While it is there, what the person set is shown.
+    left: Option<i32>,
+}
+
+impl Panel {
+    pub fn new(remote: Remote, orders: Sender<Order>) -> Panel {
+        Panel {
+            remote,
+            orders,
+            found: Found::NotYet,
+            filter: String::new(),
+            chosen: None,
+            places: (0, Vec::new()),
+            asked: HashMap::new(),
+            last: 0,
+            drawn: None,
+            closed: false,
+        }
+    }
+
+    /// Nothing is drawn from here on: the next tree would be the next panel's.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    /// What a look at the volumes found, when the wishes up to number `through` were done.
+    pub fn found(&mut self, devices: Option<Vec<Device>>, through: u64) {
+        let percent = |d: &Device, id| {
+            let program = |p: &Program| (p.id == id).then_some(p.percent);
+            if d.id == id {
+                Some(d.percent)
+            } else {
+                d.programs.iter().find_map(program)
+            }
+        };
+        let now = |id| devices.iter().flatten().find_map(|d| percent(d, id));
+        self.asked.retain(|id, asked| {
+            let Some(now) = now(*id) else { return false };
+            if asked.number > through {
+                return true;
+            }
+            let left = *asked.left.get_or_insert(now);
+            now == left && (now - asked.percent).abs() <= ROUGH
+        });
+        self.found = devices.map_or(Found::Nothing, Found::Devices);
+        self.draw();
+    }
+
+    pub fn filter(&mut self, text: &str) {
+        self.filter = text.trim().to_lowercase();
+        self.draw();
+    }
+
+    pub fn event(&mut self, event: Event) {
+        match event {
+            Event::Slid { id, value, .. } => {
+                if let Some(id) = number(&id, "volume.") {
+                    let number = self.ask(id, Change::Percent(value));
+                    let asked = Asked {
+                        number,
+                        percent: value,
+                        left: None,
+                    };
+                    self.asked.insert(id, asked);
+                }
+            }
+            Event::Clicked { id } => {
+                if let Some(id) = number(&id, "mute.") {
+                    self.ask(id, Change::Muted(true));
+                } else if let Some(id) = number(&id, "unmute.") {
+                    self.ask(id, Change::Muted(false));
+                }
+            }
+            Event::RowClicked { row, .. } => self.chosen = number(&row, "device."),
+            _ => {}
+        }
+        self.draw();
+    }
+
+    fn ask(&mut self, id: u32, change: Change) -> u64 {
+        self.last += 1;
+        let number = self.last;
+        let _ = self.orders.send(Order::Set { id, change, number });
+        number
+    }
+
+    pub fn draw(&mut self) {
+        if self.closed {
+            return;
+        }
+        let tree = self.tree();
+        if self.drawn.as_ref() != Some(&tree) {
+            self.remote.ui(tree.clone());
+            self.drawn = Some(tree);
+        }
+    }
+
+    fn tree(&mut self) -> Tree {
+        let mut lines = Vec::new();
+        match &self.found {
+            Found::NotYet => lines.push(hint("state", "正在读取音量…")),
+            Found::Nothing => lines.push(hint("state", "读取不到 Windows 的音量，正在重试…")),
+            Found::Devices(devices) => {
+                let is = |id| devices.iter().find(|d| Some(d.id) == id);
+                let shown = is(self.chosen)
+                    .or_else(|| devices.iter().find(|d| d.default))
+                    .or(devices.first());
+                match shown {
+                    None => lines.push(hint("state", "没有可用的播放设备")),
+                    Some(device) => {
+                        place(&mut self.places, device);
+                        lines.push(line(
+                            &self.asked,
+                            device.id,
+                            &device.name,
+                            device.percent,
+                            device.muted,
+                        ));
+                        lines.push(node("under-device", Kind::Divider));
+                        programs(
+                            &mut lines,
+                            device,
+                            &self.places.1,
+                            &self.filter,
+                            &self.asked,
+                        );
+                    }
+                }
+                if let (Some(shown), 2..) = (shown, devices.len()) {
+                    lines.push(node("over-devices", Kind::Divider));
+                    lines.push(hint("choose", "播放设备"));
+                    let rows = devices
+                        .iter()
+                        .take(MAX_DEVICES)
+                        .map(|d| row(d, d.id == shown.id));
+                    lines.push(node(
+                        "devices",
+                        Kind::List {
+                            rows: rows.collect(),
+                        },
+                    ));
+                }
+            }
+        }
+        Tree {
+            root: node("all", Kind::Column { children: lines }),
+        }
+    }
+}
+
+/// Gives the programs of `device` their places: the ones that have one keep it.
+fn place(places: &mut (u32, Vec<u32>), device: &Device) {
+    if places.0 != device.id {
+        *places = (device.id, Vec::new());
+    }
+    let mut new: Vec<&Program> = device
+        .programs
+        .iter()
+        .filter(|p| !places.1.contains(&p.id))
+        .collect();
+    new.sort_by_cached_key(|p| (p.system, !p.playing, p.name.to_lowercase(), p.id));
+    places.1.extend(new.iter().map(|p| p.id));
+}
+
+fn programs(
+    lines: &mut Vec<Node>,
+    device: &Device,
+    places: &[u32],
+    filter: &str,
+    asked: &HashMap<u32, Asked>,
+) {
+    let there = |id: &u32| device.programs.iter().find(|p| p.id == *id);
+    let fits = |p: &&Program| p.name.to_lowercase().contains(filter);
+    let fitting: Vec<&Program> = places.iter().filter_map(there).filter(fits).collect();
+    for p in fitting.iter().take(MAX_PROGRAMS) {
+        lines.push(line(asked, p.id, &p.name, p.percent, p.muted));
+    }
+    if device.programs.is_empty() {
+        lines.push(hint("none", "没有应用在这个设备上播放声音"));
+    } else if fitting.is_empty() {
+        lines.push(hint("none", "没有匹配的应用"));
+    } else if fitting.len() > MAX_PROGRAMS {
+        let more = format!(
+            "还有 {} 个应用，在关键字后面打名称可以找到",
+            fitting.len() - MAX_PROGRAMS
+        );
+        lines.push(hint("more", &more));
+    }
+}
+
+/// The number in a component's id.
+fn number(id: &str, of: &str) -> Option<u32> {
+    id.strip_prefix(of)?.parse().ok()
+}
+
+fn node(id: &str, kind: Kind) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+    }
+}
+
+fn hint(id: &str, text: &str) -> Node {
+    let style = TextStyle::Hint;
+    node(
+        id,
+        Kind::Text {
+            text: text.into(),
+            style,
+        },
+    )
+}
+
+fn line(asked: &HashMap<u32, Asked>, id: u32, name: &str, percent: i32, muted: bool) -> Node {
+    let style = TextStyle::Body;
+    let slider = Kind::Slider {
+        value: asked.get(&id).map_or(percent, |a| a.percent),
+        min: 0,
+        max: 100,
+        step: 1,
+        shown: true,
+        unit: "%".into(),
+        enabled: true,
+    };
+    // The button's id says what it does, so that a press made just as the sound was muted elsewhere is not turned into the
+    // opposite: that button is gone, and the press with it.
+    let (does, label) = if muted {
+        ("unmute", "恢复")
+    } else {
+        ("mute", "静音")
+    };
+    let button = Kind::Button {
+        label: label.into(),
+        enabled: true,
+    };
+    let children = vec![
+        node(
+            &format!("name.{id}"),
+            Kind::Text {
+                text: name.into(),
+                style,
+            },
+        ),
+        node(&format!("volume.{id}"), slider),
+        node(&format!("{does}.{id}"), button),
+    ];
+    node(&format!("line.{id}"), Kind::Row { children })
+}
+
+fn row(device: &Device, shown: bool) -> ListRow {
+    let right = match (shown, device.default) {
+        (true, true) => "正在显示 · 默认",
+        (true, false) => "正在显示",
+        (false, true) => "默认",
+        (false, false) => "",
+    };
+    ListRow {
+        id: format!("device.{}", device.id),
+        icon: None,
+        title: device.name.clone(),
+        subtitle: String::new(),
+        right: right.into(),
+        buttons: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_plugin_guest::core::protocol::FromPlugin;
+    use ft_plugin_guest::{sent, Host};
+    use std::sync::mpsc::{channel, Receiver};
+
+    fn program(id: u32, name: &str, percent: i32, playing: bool) -> Program {
+        Program {
+            id,
+            name: name.into(),
+            percent,
+            muted: false,
+            playing,
+            system: name == "系统声音",
+        }
+    }
+
+    fn device(id: u32, name: &str, default: bool, programs: Vec<Program>) -> Device {
+        Device {
+            id,
+            name: name.into(),
+            default,
+            percent: 60,
+            muted: false,
+            programs,
+        }
+    }
+
+    fn speakers(web: i32) -> Vec<Device> {
+        let programs = vec![
+            program(2, "系统声音", 100, true),
+            program(3, "Notes", 50, false),
+            program(4, "web", web, true),
+            program(5, "Music", 80, true),
+        ];
+        vec![device(1, "扬声器", true, programs)]
+    }
+
+    fn panel() -> (Panel, Receiver<Order>) {
+        let (tx, rx) = channel();
+        (Panel::new(Host::default().remote(), tx), rx)
+    }
+
+    /// The last tree sent since the call before, as lines of text.
+    fn drawn() -> Option<Vec<String>> {
+        let last = sent().pop()?.0;
+        let FromPlugin::Ui { tree } = last else {
+            panic!("{last:?}")
+        };
+        assert_eq!(tree.check(), Ok(()));
+        let Kind::Column { children } = tree.root.kind else {
+            panic!()
+        };
+        Some(children.iter().map(said).collect())
+    }
+
+    fn said(node: &Node) -> String {
+        match &node.kind {
+            Kind::Row { children } => children.iter().map(said).collect::<Vec<_>>().join(" "),
+            Kind::Text { text, .. } => text.clone(),
+            Kind::Slider { value, unit, .. } => format!("{value}{unit}"),
+            Kind::Button { label, .. } => format!("[{label} {}]", node.id),
+            Kind::Divider => "---".into(),
+            Kind::List { rows } => rows
+                .iter()
+                .map(|r| format!("{}<{}>", r.title, r.right))
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn slid(id: u32, value: i32) -> Event {
+        Event::Slid {
+            id: format!("volume.{id}"),
+            value,
+            done: false,
+        }
+    }
+
+    fn clicked(id: &str) -> Event {
+        Event::Clicked { id: id.into() }
+    }
+
+    #[test]
+    fn the_programs_that_play_come_first_and_keep_their_places() {
+        let (mut p, _rx) = panel();
+        p.draw();
+        assert_eq!(drawn().unwrap(), ["正在读取音量…"]);
+        p.found(Some(speakers(40)), 0);
+        assert_eq!(
+            drawn().unwrap(),
+            [
+                "扬声器 60% [静音 mute.1]",
+                "---",
+                "Music 80% [静音 mute.5]",
+                "web 40% [静音 mute.4]",
+                "Notes 50% [静音 mute.3]",
+                "系统声音 100% [静音 mute.2]",
+            ]
+        );
+        // Nothing new is nothing sent.
+        p.found(Some(speakers(40)), 0);
+        assert_eq!(drawn(), None);
+        // One stops, one goes, one comes and one is muted.
+        let mut now = speakers(40);
+        now[0].programs = vec![
+            program(3, "Notes", 50, true),
+            program(5, "Music", 80, false),
+            program(6, "A", 10, true),
+        ];
+        now[0].programs[0].muted = true;
+        p.found(Some(now), 0);
+        let names = [
+            "Music 80% [静音 mute.5]",
+            "Notes 50% [恢复 unmute.3]",
+            "A 10% [静音 mute.6]",
+        ];
+        assert_eq!(drawn().unwrap()[2..], names);
+    }
+
+    #[test]
+    fn a_number_that_was_set_stays_until_it_is_done() {
+        let (mut p, rx) = panel();
+        p.found(Some(speakers(40)), 0);
+        let web = |shown: &[String]| shown[3].clone();
+        p.event(slid(4, 55));
+        assert_eq!(web(&drawn().unwrap()), "web 55% [静音 mute.4]");
+        p.event(slid(4, 70));
+        p.event(clicked("mute.4"));
+        let set = |change, number| Order::Set {
+            id: 4,
+            change,
+            number,
+        };
+        let wishes = [
+            set(Change::Percent(55), 1),
+            set(Change::Percent(70), 2),
+            set(Change::Muted(true), 3),
+        ];
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), wishes);
+        assert_eq!(web(&drawn().unwrap()), "web 70% [静音 mute.4]");
+        // Seen before it was done, or when only the first of them was.
+        p.found(Some(speakers(40)), 0);
+        p.found(Some(speakers(55)), 1);
+        assert_eq!(drawn(), None);
+        // A device with fewer steps ends beside it; from there on it is another's change that shows.
+        p.found(Some(speakers(69)), 3);
+        p.found(Some(speakers(69)), 3);
+        assert_eq!(drawn(), None);
+        p.found(Some(speakers(68)), 3);
+        assert_eq!(web(&drawn().unwrap()), "web 68% [静音 mute.4]");
+    }
+
+    #[test]
+    fn a_number_windows_did_not_take_goes_back() {
+        let (mut p, _rx) = panel();
+        p.found(Some(speakers(40)), 0);
+        p.event(slid(4, 90));
+        p.found(Some(speakers(40)), 1);
+        assert_eq!(drawn().unwrap()[3], "web 40% [静音 mute.4]");
+        // Nor is it remembered for a program that comes back.
+        p.event(slid(4, 90));
+        p.found(Some(vec![device(1, "扬声器", true, vec![])]), 1);
+        assert_eq!(drawn().unwrap()[2..], ["没有应用在这个设备上播放声音"]);
+        p.found(Some(speakers(40)), 1);
+        assert!(drawn()
+            .unwrap()
+            .contains(&"web 40% [静音 mute.4]".to_string()));
+    }
+
+    #[test]
+    fn what_is_typed_picks_the_programs() {
+        let (mut p, _rx) = panel();
+        p.filter(" WEB ");
+        p.found(Some(speakers(40)), 0);
+        assert_eq!(drawn().unwrap()[2..], ["web 40% [静音 mute.4]"]);
+        p.filter("nothing");
+        assert_eq!(drawn().unwrap()[2..], ["没有匹配的应用"]);
+        p.filter("");
+        assert_eq!(drawn().unwrap().len(), 6);
+        let many =
+            (10..10 + 2 * MAX_PROGRAMS as u32).map(|id| program(id, &format!("p{id}"), 1, true));
+        p.found(Some(vec![device(1, "扬声器", true, many.collect())]), 0);
+        let shown = drawn().unwrap();
+        assert_eq!(shown.len(), 2 + MAX_PROGRAMS + 1);
+        assert_eq!(
+            shown.last().unwrap(),
+            "还有 100 个应用，在关键字后面打名称可以找到"
+        );
+    }
+
+    #[test]
+    fn with_several_devices_the_person_chooses() {
+        let (mut p, _rx) = panel();
+        let two = |default: u32| {
+            let mut two = speakers(40);
+            two[0].default = default == 1;
+            two.push(device(7, "耳机", default == 7, vec![]));
+            two
+        };
+        p.found(Some(two(1)), 0);
+        assert_eq!(
+            drawn().unwrap()[6..],
+            ["---", "播放设备", "扬声器<正在显示 · 默认>耳机<>"]
+        );
+        // The default one is followed until the person chooses.
+        p.found(Some(two(7)), 0);
+        assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
+        p.event(Event::RowClicked {
+            list: "devices".into(),
+            row: "device.1".into(),
+        });
+        let shown = drawn().unwrap();
+        assert_eq!(shown[0], "扬声器 60% [静音 mute.1]");
+        assert_eq!(shown.last().unwrap(), "扬声器<正在显示>耳机<默认>");
+        p.found(Some(two(7)), 0);
+        assert_eq!(drawn(), None);
+        // Gone, and the default one is there.
+        p.found(Some(two(7).split_off(1)), 0);
+        assert_eq!(
+            drawn().unwrap(),
+            [
+                "耳机 60% [静音 mute.7]",
+                "---",
+                "没有应用在这个设备上播放声音"
+            ]
+        );
+    }
+
+    #[test]
+    fn it_says_so_when_there_is_nothing_and_is_silent_once_closed() {
+        let (mut p, _rx) = panel();
+        p.found(None, 0);
+        assert_eq!(drawn().unwrap(), ["读取不到 Windows 的音量，正在重试…"]);
+        p.found(Some(vec![]), 0);
+        assert_eq!(drawn().unwrap(), ["没有可用的播放设备"]);
+        p.close();
+        p.found(Some(speakers(40)), 0);
+        p.filter("a");
+        assert_eq!(drawn(), None);
+    }
+}

@@ -27,6 +27,7 @@ testdata/            生成的测试图片与生成脚本
 | --- | --- |
 | [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅或 OpenAI API 密钥生图，一次最多 8 张；可以拖入参考图，也可以拿生成的图继续改 |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
+| [音量](plugins/volume/) | 分别调整播放设备和每个应用的音量，一键静音 |
 
 ## 上架要求
 
