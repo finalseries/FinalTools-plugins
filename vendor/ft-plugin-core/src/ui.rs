@@ -31,6 +31,8 @@ pub const MAX_ROWS: usize = 1_000;
 pub const MAX_ROW_BUTTONS: usize = 4;
 /// Extensions one drop zone accepts.
 pub const MAX_ACCEPT: usize = 32;
+/// The longest unit a slider writes after its number, in characters.
+pub const MAX_UNIT: usize = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -92,6 +94,24 @@ pub enum Kind {
         #[serde(default)]
         value: Option<f32>,
     },
+    /// A whole number the person sets by dragging, or with the arrow keys, Page Up and Down, Home and End: from `min` to
+    /// `max`, by `step`. Each change is [`Event::Slid`]. `shown` draws the number at the right with `unit` after it, and it
+    /// follows the pointer without waiting for the plug-in.
+    Slider {
+        value: i32,
+        #[serde(default)]
+        min: i32,
+        #[serde(default = "hundred")]
+        max: i32,
+        #[serde(default = "one")]
+        step: i32,
+        #[serde(default)]
+        shown: bool,
+        #[serde(default)]
+        unit: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+    },
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
     /// fit; `caption` under it, if any.
     Picture {
@@ -104,6 +124,14 @@ pub enum Kind {
 
 fn yes() -> bool {
     true
+}
+
+fn hundred() -> i32 {
+    100
+}
+
+fn one() -> i32 {
+    1
 }
 
 fn is_false(b: &bool) -> bool {
@@ -162,6 +190,9 @@ pub enum Event {
     Changed { id: String, value: String },
     /// Enter in a text field, with its value.
     Submitted { id: String, value: String },
+    /// A slider's value. `done` is false while the person drags, and true once they let go and for each key. One that waits
+    /// for a busy plug-in gives way to a newer one, so not every value on the way is told; the last always is.
+    Slid { id: String, value: i32, done: bool },
     /// Files dropped on a drop zone. Each gets a [`FileId`] the plug-in reads it through; the host keeps the paths.
     Dropped { id: String, files: Vec<DroppedFile> },
     RowClicked { list: String, row: String },
@@ -196,6 +227,9 @@ pub enum Fault {
     Text(String),
     /// A progress value outside 0 to 1 or not a number.
     Progress(String),
+    /// A slider whose `min` is not under its `max`, whose `value` is outside them, whose `step` is under 1 or whose `unit`
+    /// is longer than [`MAX_UNIT`] or more than one line.
+    Slider(String),
     /// An extension that is not 1 to 16 of lower-case ASCII letters and digits, or too many of them.
     Accept(String),
     /// More rows than [`MAX_ROWS`], or more buttons on a row than [`MAX_ROW_BUTTONS`].
@@ -217,6 +251,12 @@ fn text_ok(s: &str, max: usize) -> bool {
 }
 
 impl Tree {
+    /// Whether slider `id` is there, enabled, and reaches `value`. What the person set on an older tree counts no more
+    /// otherwise.
+    pub fn slides_to(&self, id: &str, value: i32) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (min..=max).contains(&&value))
+    }
+
     /// The shape check: counts, depth, ids and texts within their limits. Nothing about meaning.
     pub fn check(&self) -> Result<(), Fault> {
         let mut seen = Vec::new();
@@ -308,6 +348,11 @@ impl Node {
                     }
                 }
             }
+            Kind::Slider { value, min, max, step, unit, .. } => {
+                if min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains(['\n', '\u{2028}', '\u{2029}']) {
+                    return Err(Fault::Slider(self.id.clone()));
+                }
+            }
             Kind::Picture { caption, .. } => text(caption, MAX_TEXT)?,
             Kind::Divider => {}
         }
@@ -385,6 +430,7 @@ mod tests {
             {"id":"d","kind":"drop_zone","label":"drop"},
             {"id":"l","kind":"list","rows":[{"id":"x","title":"X"}]},
             {"id":"p","kind":"progress"},
+            {"id":"n","kind":"slider","value":40},
             {"id":"i","kind":"picture","picture":{"source":"file","file":3}},
             {"id":"s","kind":"divider"}]}}"#;
         let t: Tree = serde_json::from_str(text).unwrap();
@@ -394,8 +440,28 @@ mod tests {
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
+        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new() });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r","kind":"window"}}"#).is_err());
+    }
+
+    #[test]
+    fn a_sliders_numbers_fit_each_other() {
+        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true }) }.check();
+        for (value, min, max, step, unit) in [(0, 0, 100, 1, "%"), (100, 0, 100, 1, ""), (-5, i32::MIN, i32::MAX, i32::MAX, "毫秒"), (3, 0, 7, 50, "12345678")] {
+            assert_eq!(slider(value, min, max, step, unit), Ok(()));
+        }
+        for (value, min, max, step, unit) in [(0, 0, 0, 1, ""), (1, 2, 1, 1, ""), (101, 0, 100, 1, ""), (-1, 0, 100, 1, ""), (0, 0, 100, 0, ""), (0, 0, 100, 1, "123456789"), (0, 0, 100, 1, "a\nb"), (0, 0, 100, 1, "a\u{2028}b"), (0, 0, 100, 1, "\u{2029}")] {
+            assert_eq!(slider(value, min, max, step, unit), Err(Fault::Slider("n".into())), "{value} {min} {max} {step} {unit}");
+        }
+    }
+
+    #[test]
+    fn a_slider_that_is_there_and_enabled_goes_from_its_min_to_its_max() {
+        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled }) };
+        assert_eq!([-6, -5, 5, 6].map(|v| tree(true).slides_to("n", v)), [false, true, true, false]);
+        assert!(!tree(false).slides_to("n", 0) && !tree(true).slides_to("m", 0));
+        assert!(!Tree { root: node("n", Kind::Divider) }.slides_to("n", 0));
     }
 
     #[test]
