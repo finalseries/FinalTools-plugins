@@ -7,28 +7,30 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree};
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree, MAX_ROWS};
 use ft_plugin_guest::Remote;
 
 use crate::mixer::{Change, Device, Done, Order, Program};
 
 /// How far from what was set a device may stay, since some have fewer steps than a hundred.
 const ROUGH: i32 = 2;
-/// Programs shown at once; the rest is found by its name.
+/// Programs shown at once; the rest is on the next pages.
 pub const MAX_PROGRAMS: usize = 100;
-/// The host's list takes a thousand.
-const MAX_DEVICES: usize = 100;
 
 pub struct Panel {
     remote: Remote,
     orders: Sender<Order>,
     found: Found,
+    /// Something may be there that was not found.
+    missing: bool,
     /// What is typed after the keyword, in lower case.
     filter: String,
     /// The device the person chose; the default one until then.
     chosen: Option<u32>,
     /// The programs of device `.0` in their places.
     places: (u32, Vec<u32>),
+    /// The page of programs, from 0.
+    page: usize,
     /// The volumes the person set, by id.
     asked: HashMap<u32, Asked>,
     /// The number of the last wish.
@@ -57,9 +59,11 @@ impl Panel {
             remote,
             orders,
             found: Found::NotYet,
+            missing: false,
             filter: String::new(),
             chosen: None,
             places: (0, Vec::new()),
+            page: 0,
             asked: HashMap::new(),
             last: 0,
             drawn: None,
@@ -96,12 +100,16 @@ impl Panel {
             asked.number > done.through
                 || asked.left == Some(now) && (now - asked.percent).abs() <= rough
         });
+        self.missing = done.missing;
         self.found = devices.map_or(Found::Nothing, Found::Devices);
         self.draw();
     }
 
     pub fn filter(&mut self, text: &str) {
-        self.filter = text.trim().to_lowercase();
+        let filter = text.trim().to_lowercase();
+        if filter != self.filter {
+            (self.filter, self.page) = (filter, 0);
+        }
         self.draw();
     }
 
@@ -117,6 +125,10 @@ impl Panel {
                     };
                     self.asked.insert(id, asked);
                 }
+            }
+            Event::Clicked { id } if id == "page.next" => self.page += 1,
+            Event::Clicked { id } if id == "page.back" => {
+                self.page = self.page.saturating_sub(1);
             }
             Event::Clicked { id } => {
                 if let Some(id) = number(&id, "mute.") {
@@ -156,15 +168,27 @@ impl Panel {
             Found::Nothing => lines.push(hint("state", "读取不到 Windows 的音量，正在重试…")),
             Found::Devices(devices) => {
                 let is = |id| devices.iter().find(|d| Some(d.id) == id);
-                let only = || devices.first().filter(|_| devices.len() == 1);
-                let shown = is(self.chosen)
-                    .or_else(|| devices.iter().find(|d| d.default))
-                    .or_else(only);
+                let chosen = is(self.chosen);
+                // No other takes the place of one that may be there still: its slider would be under the person's hand.
+                let may_be_gone = self.chosen.is_none() || !self.missing;
+                let default = || devices.iter().find(|d| d.default && may_be_gone);
+                let only = || {
+                    devices
+                        .first()
+                        .filter(|_| devices.len() == 1 && !self.missing)
+                };
+                let shown = chosen.or_else(default).or_else(only);
                 match shown {
+                    None if self.missing => {
+                        lines.push(hint("state", "读取不到要显示的播放设备，正在重试…"));
+                    }
                     None if devices.is_empty() => lines.push(hint("state", "没有可用的播放设备")),
                     None => lines.push(hint("state", "请选一个播放设备")),
                     Some(device) => {
-                        place(&mut self.places, device);
+                        if self.places.0 != device.id {
+                            self.page = 0;
+                        }
+                        place(&mut self.places, device, self.missing);
                         lines.push(line(
                             &self.asked,
                             device.id,
@@ -178,16 +202,17 @@ impl Panel {
                             device,
                             &self.places.1,
                             &self.filter,
+                            &mut self.page,
                             &self.asked,
                         );
                     }
                 }
-                if devices.len() > 1 {
+                if devices.len() > 1 || (shown.is_none() && !devices.is_empty()) {
                     lines.push(node("over-devices", Kind::Divider));
                     lines.push(hint("choose", "播放设备"));
                     let rows = devices
                         .iter()
-                        .take(MAX_DEVICES)
+                        .take(MAX_ROWS)
                         .map(|d| row(d, shown.is_some_and(|s| s.id == d.id)));
                     lines.push(node(
                         "devices",
@@ -204,10 +229,15 @@ impl Panel {
     }
 }
 
-/// Gives the programs of `device` their places: the ones that have one keep it.
-fn place(places: &mut (u32, Vec<u32>), device: &Device) {
+/// Gives the programs of `device` their places: the ones that have one keep it until they are gone, which is not known
+/// while something is `missing`.
+fn place(places: &mut (u32, Vec<u32>), device: &Device, missing: bool) {
     if places.0 != device.id {
         *places = (device.id, Vec::new());
+    }
+    if !missing {
+        let there = |id: &u32| device.programs.iter().any(|p| p.id == *id);
+        places.1.retain(there);
     }
     let mut new: Vec<&Program> = device
         .programs
@@ -223,24 +253,35 @@ fn programs(
     device: &Device,
     places: &[u32],
     filter: &str,
+    page: &mut usize,
     asked: &HashMap<u32, Asked>,
 ) {
     let there = |id: &u32| device.programs.iter().find(|p| p.id == *id);
     let fits = |p: &&Program| p.name.to_lowercase().contains(filter);
     let fitting: Vec<&Program> = places.iter().filter_map(there).filter(fits).collect();
-    for p in fitting.iter().take(MAX_PROGRAMS) {
+    let pages = fitting.len().div_ceil(MAX_PROGRAMS).max(1);
+    *page = (*page).min(pages - 1);
+    for p in fitting.iter().skip(*page * MAX_PROGRAMS).take(MAX_PROGRAMS) {
         lines.push(line(asked, p.id, &p.name, p.percent, p.muted));
     }
     if device.programs.is_empty() {
         lines.push(hint("none", "没有应用在这个设备上播放声音"));
     } else if fitting.is_empty() {
         lines.push(hint("none", "没有匹配的应用"));
-    } else if fitting.len() > MAX_PROGRAMS {
-        let more = format!(
-            "还有 {} 个应用，在关键字后面打名称可以找到",
-            fitting.len() - MAX_PROGRAMS
-        );
-        lines.push(hint("more", &more));
+    } else if pages > 1 {
+        let button = |id: &str, label: &str, enabled| {
+            let label = label.into();
+            node(id, Kind::Button { label, enabled })
+        };
+        let children = vec![
+            hint(
+                "page",
+                &format!("第 {} / {pages} 页，共 {} 个应用", *page + 1, fitting.len()),
+            ),
+            button("page.back", "上一页", *page > 0),
+            button("page.next", "下一页", *page + 1 < pages),
+        ];
+        lines.push(node("pages", Kind::Row { children }));
     }
 }
 
@@ -365,8 +406,15 @@ mod tests {
     }
 
     fn found(p: &mut Panel, devices: Option<Vec<Device>>, through: u64) {
-        let set = Vec::new();
-        p.found(devices, &Done { through, set });
+        p.found(devices, &done(through, vec![], false));
+    }
+
+    fn done(through: u64, set: Vec<(u32, Option<i32>)>, missing: bool) -> Done {
+        Done {
+            through,
+            set,
+            missing,
+        }
     }
 
     /// The last tree sent since the call before, as lines of text.
@@ -387,7 +435,10 @@ mod tests {
             Kind::Row { children } => children.iter().map(said).collect::<Vec<_>>().join(" "),
             Kind::Text { text, .. } => text.clone(),
             Kind::Slider { value, unit, .. } => format!("{value}{unit}"),
-            Kind::Button { label, .. } => format!("[{label} {}]", node.id),
+            Kind::Button { label, enabled } => {
+                let off = if *enabled { "" } else { " off" };
+                format!("[{label} {}{off}]", node.id)
+            }
             Kind::Divider => "---".into(),
             Kind::List { rows } => rows
                 .iter()
@@ -444,6 +495,18 @@ mod tests {
             "A 10% [静音 mute.6]",
         ];
         assert_eq!(drawn().unwrap()[2..], names);
+        // One that only gave no answer comes back to its place, one that was gone comes last.
+        let mut two = speakers(40);
+        two[0].programs = vec![program(3, "Notes", 50, true), program(6, "A", 10, true)];
+        let mut three = two.clone();
+        three[0].programs.push(program(5, "Music", 80, true));
+        let names = |p: &Panel| p.places.1.clone();
+        p.found(Some(two.clone()), &done(0, vec![], true));
+        found(&mut p, Some(three.clone()), 0);
+        assert_eq!(names(&p), [5, 3, 6]);
+        found(&mut p, Some(two), 0);
+        found(&mut p, Some(three), 0);
+        assert_eq!(names(&p), [3, 6, 5]);
     }
 
     #[test]
@@ -489,10 +552,7 @@ mod tests {
         found(&mut p, at(60), 0);
         p.event(slid(1, 61));
         assert_eq!(drawn().unwrap()[0], "扬声器 61% [静音 mute.1]");
-        let set = |through, at| Done {
-            through,
-            set: vec![(1, at)],
-        };
+        let set = |through, at| done(through, vec![(1, at)], false);
         p.found(at(60), &set(1, Some(60)));
         found(&mut p, at(60), 1);
         assert_eq!(drawn(), None);
@@ -539,19 +599,38 @@ mod tests {
         assert_eq!(drawn().unwrap()[2..], ["没有匹配的应用"]);
         p.filter("");
         assert_eq!(drawn().unwrap().len(), 6);
-        let many =
-            (10..10 + 2 * MAX_PROGRAMS as u32).map(|id| program(id, &format!("p{id}"), 1, true));
-        found(
-            &mut p,
-            Some(vec![device(1, "扬声器", true, many.collect())]),
-            0,
-        );
+        // All of the same name, which no word tells apart.
+        let many = |n: usize| {
+            let programs = (10..10 + n as u32).map(|id| program(id, "未知应用", 1, true));
+            Some(vec![device(1, "扬声器", true, programs.collect())])
+        };
+        found(&mut p, many(2 * MAX_PROGRAMS + 1), 0);
         let shown = drawn().unwrap();
         assert_eq!(shown.len(), 2 + MAX_PROGRAMS + 1);
+        assert_eq!(shown[2], "未知应用 1% [静音 mute.10]");
         assert_eq!(
             shown.last().unwrap(),
-            "还有 100 个应用，在关键字后面打名称可以找到"
+            "第 1 / 3 页，共 201 个应用 [上一页 page.back off] [下一页 page.next]"
         );
+        p.event(clicked("page.next"));
+        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.110]");
+        p.event(clicked("page.next"));
+        let last = [
+            "未知应用 1% [静音 mute.210]",
+            "第 3 / 3 页，共 201 个应用 [上一页 page.back] [下一页 page.next off]",
+        ];
+        assert_eq!(drawn().unwrap()[2..], last);
+        p.event(clicked("page.next"));
+        assert_eq!(drawn(), None);
+        p.event(clicked("page.back"));
+        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.110]");
+        // Fewer, and other words, are begun where there is something.
+        found(&mut p, many(3), 0);
+        assert_eq!(drawn().unwrap().len(), 5);
+        found(&mut p, many(2 * MAX_PROGRAMS), 0);
+        p.event(clicked("page.next"));
+        p.filter("应用");
+        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.10]");
     }
 
     #[test]
@@ -615,5 +694,34 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         p.filter("a");
         assert_eq!(drawn(), None);
+    }
+
+    #[test]
+    fn no_other_device_takes_the_place_of_one_that_gives_no_answer() {
+        let missing = |p: &mut Panel, devices| p.found(Some(devices), &done(0, vec![], true));
+        let other = || vec![device(7, "耳机", false, vec![])];
+        let wait = "读取不到要显示的播放设备，正在重试…";
+        // The default one.
+        let (mut p, _rx) = panel();
+        missing(&mut p, other());
+        assert_eq!(drawn().unwrap(), [wait, "---", "播放设备", "耳机<>"]);
+        // There is none.
+        found(&mut p, Some(other()), 0);
+        assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
+        // The chosen one.
+        let mut two = speakers(40);
+        two.extend(other());
+        found(&mut p, Some(two), 0);
+        p.event(Event::RowClicked {
+            list: "devices".into(),
+            row: "device.7".into(),
+        });
+        missing(&mut p, speakers(40));
+        assert_eq!(drawn().unwrap(), [wait, "---", "播放设备", "扬声器<默认>"]);
+        found(&mut p, Some(speakers(40)), 0);
+        assert_eq!(drawn().unwrap()[0], "扬声器 60% [静音 mute.1]");
+        // None at all.
+        missing(&mut p, vec![]);
+        assert_eq!(drawn().unwrap(), [wait]);
     }
 }

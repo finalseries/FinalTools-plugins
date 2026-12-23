@@ -442,6 +442,7 @@ impl CoreAudio {
                 Err(_) => found.whole = false,
             }
         }
+        found.whole &= default.is_none() || found.outputs.iter().any(|o| o.default);
         Ok(found)
     }
 }

@@ -248,7 +248,7 @@ pub trait Mixer {
     fn mute(&mut self, key: &Key, muted: bool);
 }
 
-/// What became of the person's wishes, up to a look at the volumes.
+/// What became of the person's wishes, up to a look at the volumes, and what that look is worth.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Done {
     /// The number of the last one that was tried.
@@ -256,6 +256,8 @@ pub struct Done {
     /// The volumes set since the look before, by id, and the percentage each had right then. None when Windows did not
     /// take it.
     pub set: Vec<(u32, Option<i32>)>,
+    /// A device or a program may be left out though it is there: something gave no answer.
+    pub missing: bool,
 }
 
 /// The thread, until a `Stop`: `tell` gets what each look found and what was done before it.
@@ -307,8 +309,10 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         let anew = read.is_none();
         let found = read.or_else(|| self.mixer.list());
         self.listed = found.is_some();
-        let whole = |l: &Listing| l.whole && !l.outputs.is_empty();
-        if !found.as_ref().is_some_and(whole) {
+        // What a list left out is not in what is read after it either.
+        let was = !anew && self.done.missing;
+        self.done.missing = was || !found.as_ref().is_some_and(|l| l.whole);
+        if self.done.missing || found.as_ref().is_some_and(|l| l.outputs.is_empty()) {
             let at = Instant::now() + RETRY;
             self.again = self.again.filter(|_| !anew).or(Some(at));
         } else if anew {
@@ -570,6 +574,7 @@ mod tests {
         let done = Done {
             through: 7,
             set: vec![(2, Some(5)), (1, Some(40)), (77, None)],
+            missing: false,
         };
         assert_eq!(last, Some((40, done)));
         assert_eq!(
@@ -626,13 +631,13 @@ mod tests {
         };
         let mut seen = Vec::new();
         let began = Instant::now();
-        run(&mut fake, |_, found, _, _, to| {
-            seen.push(found.map(|f| f.len()));
+        run(&mut fake, |_, found, done, _, to| {
+            seen.push((found.map(|f| f.len()), done.missing));
             if seen.len() == 3 {
                 to.send(Order::Stop).unwrap();
             }
         });
-        assert_eq!(seen, [None, Some(0), Some(1)]);
+        assert_eq!(seen, [(None, true), (Some(0), false), (Some(1), false)]);
         assert_eq!(fake.did, ["list"; 3]);
         assert!(began.elapsed() >= 2 * RETRY);
     }
@@ -650,8 +655,10 @@ mod tests {
             ..Fake::default()
         };
         let began = Instant::now();
-        run(&mut fake, |look, found, _, marks, to| {
+        let mut missing = Vec::new();
+        run(&mut fake, |look, found, done, marks, to| {
             assert_eq!(found.unwrap().len(), 1);
+            missing.push(done.missing);
             match look {
                 1 | 2 => marks.read(),
                 3 => {}
@@ -660,6 +667,7 @@ mod tests {
         });
         assert_eq!(fake.did, ["list", "read", "read", "list"]);
         assert!(began.elapsed() >= RETRY);
+        assert_eq!(missing, [true, true, true, false]);
 
         // What is missing only later is looked for too, and once is enough.
         let mut fake = Fake {
@@ -716,7 +724,12 @@ mod tests {
                 _ => to.send(Order::Stop).unwrap(),
             }
         });
-        let done = |through, set| Done { through, set };
+        let missing = false;
+        let done = |through, set| Done {
+            through,
+            set,
+            missing,
+        };
         assert_eq!(
             seen,
             [done(0, vec![]), done(2, vec![(1, None)]), done(2, vec![])]
