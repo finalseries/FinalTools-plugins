@@ -7,13 +7,15 @@
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree, MAX_ROWS};
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree};
 use ft_plugin_guest::Remote;
 
 use crate::mixer::{Change, Device, Done, Order, Program};
 
 /// Programs shown at once; the rest is on the next pages.
 pub const MAX_PROGRAMS: usize = 100;
+/// Devices listed at once, as above.
+const MAX_DEVICES: usize = 100;
 
 pub struct Panel {
     remote: Remote,
@@ -31,6 +33,8 @@ pub struct Panel {
     shown: Option<u32>,
     /// The page of programs, from 0.
     page: usize,
+    /// The page of devices, from 0.
+    devices: usize,
     /// The volumes the person set, by id, until Windows has done it.
     asked: HashMap<u32, Asked>,
     /// The devices set with keys, by id.
@@ -90,6 +94,7 @@ impl Panel {
             places: HashMap::new(),
             shown: None,
             page: 0,
+            devices: 0,
             asked: HashMap::new(),
             keys: HashMap::new(),
             dragged: None,
@@ -175,6 +180,10 @@ impl Panel {
             Event::Clicked { id } if id == "page.next" => self.page += 1,
             Event::Clicked { id } if id == "page.back" => {
                 self.page = self.page.saturating_sub(1);
+            }
+            Event::Clicked { id } if id == "devices.next" => self.devices += 1,
+            Event::Clicked { id } if id == "devices.back" => {
+                self.devices = self.devices.saturating_sub(1);
             }
             Event::Clicked { id } => {
                 if let Some(id) = number(&id, "mute.") {
@@ -309,9 +318,12 @@ impl Panel {
                 if devices.len() > 1 || (shown.is_none() && !devices.is_empty()) {
                     lines.push(node("over-devices", Kind::Divider));
                     lines.push(hint("choose", "播放设备"));
+                    let pages = devices.len().div_ceil(MAX_DEVICES);
+                    self.devices = self.devices.min(pages - 1);
                     let rows = devices
                         .iter()
-                        .take(MAX_ROWS)
+                        .skip(self.devices * MAX_DEVICES)
+                        .take(MAX_DEVICES)
                         .map(|d| row(d, shown.is_some_and(|s| s.id == d.id)));
                     lines.push(node(
                         "devices",
@@ -319,6 +331,10 @@ impl Panel {
                             rows: rows.collect(),
                         },
                     ));
+                    if pages > 1 {
+                        let of = format!("共 {} 个播放设备", devices.len());
+                        lines.push(turner("devices", self.devices, pages, &of));
+                    }
                 }
             }
         }
@@ -376,20 +392,24 @@ fn programs(
     } else if fitting.is_empty() {
         lines.push(hint("none", "没有匹配的应用"));
     } else if pages > 1 {
-        let button = |id: &str, label: &str, enabled| {
-            let label = label.into();
-            node(id, Kind::Button { label, enabled })
-        };
-        let children = vec![
-            hint(
-                "page",
-                &format!("第 {} / {pages} 页，共 {} 个应用", *page + 1, fitting.len()),
-            ),
-            button("page.back", "上一页", *page > 0),
-            button("page.next", "下一页", *page + 1 < pages),
-        ];
-        lines.push(node("pages", Kind::Row { children }));
+        let of = format!("共 {} 个应用", fitting.len());
+        lines.push(turner("page", *page, pages, &of));
     }
+}
+
+/// Says which page is shown, and turns it with `<name>.back` and `<name>.next`.
+fn turner(name: &str, page: usize, pages: usize, of: &str) -> Node {
+    let button = |to: &str, label: &str, enabled| {
+        let label = label.into();
+        node(&format!("{name}.{to}"), Kind::Button { label, enabled })
+    };
+    let at = format!("第 {} / {pages} 页，{of}", page + 1);
+    let children = vec![
+        hint(&format!("{name}.at"), &at),
+        button("back", "上一页", page > 0),
+        button("next", "下一页", page + 1 < pages),
+    ];
+    node(&format!("{name}.turn"), Kind::Row { children })
 }
 
 /// The number in a component's id.
@@ -1020,6 +1040,45 @@ mod tests {
                 "---",
                 "没有应用在这个设备上播放声音"
             ]
+        );
+    }
+
+    #[test]
+    fn every_one_of_many_devices_can_be_chosen() {
+        let (mut p, _rx) = panel();
+        let many = |n: u32| {
+            let devices = (1..=n).map(|id| device(id, &format!("设备{id}。"), id == 1, vec![]));
+            Some(devices.collect::<Vec<_>>())
+        };
+        let count = 10 * MAX_DEVICES as u32 + 1;
+        found(&mut p, many(count), 0);
+        assert_eq!(
+            drawn().unwrap().last().unwrap(),
+            "第 1 / 11 页，共 1001 个播放设备 [上一页 devices.back off] [下一页 devices.next]"
+        );
+        for _ in 0..11 {
+            p.event(clicked("devices.next"));
+        }
+        let last = [
+            "设备1001。<>",
+            "第 11 / 11 页，共 1001 个播放设备 [上一页 devices.back] [下一页 devices.next off]",
+        ];
+        assert!(drawn().unwrap().ends_with(&last.map(String::from)));
+        p.event(Event::RowClicked {
+            list: "devices".into(),
+            row: format!("device.{count}"),
+        });
+        assert_eq!(
+            drawn().unwrap()[0],
+            format!("设备1001。 60% [静音 mute.{count}]")
+        );
+        p.event(clicked("devices.back"));
+        assert!(drawn().unwrap()[5].starts_with("设备901。<>"));
+        // Fewer: it is on a page that is there.
+        found(&mut p, many(2), 0);
+        assert_eq!(
+            drawn().unwrap().last().unwrap(),
+            "设备1。<正在显示 · 默认>设备2。<>"
         );
     }
 
