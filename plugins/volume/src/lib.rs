@@ -53,8 +53,12 @@ mod plugin {
         }
     }
 
-    /// Starts a thread for `work`, which begins when the one started `last` has ended.
-    fn in_turn(last: &mut Option<Receiver<()>>, work: impl FnOnce() + Send + 'static) {
+    /// Starts a thread for `work`, which begins when the one started `last` has ended, if it is `wanted` then.
+    fn in_turn(
+        last: &mut Option<Receiver<()>>,
+        wanted: impl FnOnce() -> bool + Send + 'static,
+        work: impl FnOnce() + Send + 'static,
+    ) {
         let (alive, ended) = channel::<()>();
         let before = last.replace(ended);
         std::thread::spawn(move || {
@@ -62,7 +66,9 @@ mod plugin {
             if let Some(before) = before {
                 let _ = before.recv();
             }
-            work();
+            if wanted() {
+                work();
+            }
         });
     }
 
@@ -77,8 +83,14 @@ mod plugin {
             };
             let (looked, first) = channel();
             let panel = open.panel.clone();
+            let shown = panel.clone();
+            // A panel that is closed before its first look showed nothing that could be set.
+            let wanted = move || {
+                let panel = shown.lock().unwrap_or_else(PoisonError::into_inner);
+                !panel.is_closed()
+            };
             // What was asked in the panel before comes first.
-            in_turn(&mut self.last, move || {
+            in_turn(&mut self.last, wanted, move || {
                 core_audio::work(&taken, orders, |found, done| {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                     panel.found(found, done);
@@ -121,6 +133,7 @@ mod plugin {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::mpsc::RecvTimeoutError;
 
         /// Or a volume set in a closed panel would overwrite the one set in the next.
@@ -130,18 +143,28 @@ mod plugin {
             let (go, wait) = channel::<()>();
             let mut last = None;
             let first = did.clone();
-            in_turn(&mut last, move || {
-                wait.recv().unwrap();
-                first.send(1).unwrap();
-            });
+            in_turn(
+                &mut last,
+                || true,
+                move || {
+                    wait.recv().unwrap();
+                    first.send(1).unwrap();
+                },
+            );
             let second = did.clone();
-            in_turn(&mut last, move || second.send(2).unwrap());
-            in_turn(&mut last, move || did.send(3).unwrap());
+            in_turn(&mut last, || true, move || second.send(2).unwrap());
+            // One whose panel was closed while it waited does nothing, and the next still comes after those before.
+            let (open, unwanted) = (Arc::new(AtomicBool::new(true)), did.clone());
+            let wanted = open.clone();
+            let wanted = move || wanted.load(Ordering::SeqCst);
+            in_turn(&mut last, wanted, move || unwanted.send(0).unwrap());
+            in_turn(&mut last, || true, move || did.send(3).unwrap());
             let soon = Duration::from_millis(50);
             assert!(order.recv_timeout(soon).is_err());
             assert!(
                 last.as_ref().unwrap().recv_timeout(soon) != Err(RecvTimeoutError::Disconnected)
             );
+            open.store(false, Ordering::SeqCst);
             go.send(()).unwrap();
             assert_eq!(order.iter().collect::<Vec<i32>>(), [1, 2, 3]);
             let ended = last.unwrap().recv_timeout(Duration::from_secs(5));

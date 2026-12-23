@@ -390,7 +390,7 @@ struct Listened {
     sessions: Vec<Heard>,
     /// No session is left out because it gave no answer.
     whole: bool,
-    /// All of this is listened to.
+    /// All of this is listened to, and the device told its name.
     heard: bool,
     ears: Ears,
 }
@@ -409,8 +409,10 @@ impl Listened {
     fn new(device: &IMMDevice, id: String, default: Option<&str>, ears: &Ears) -> Result<Listened> {
         // SAFETY: calls on live objects of this thread.
         unsafe {
+            let name = friendly_name(device);
+            let named = name.is_ok();
             let mut listened = Listened {
-                name: friendly_name(device).unwrap_or_default(),
+                name: name.unwrap_or_default(),
                 default: default == Some(id.as_str()),
                 id,
                 volume: device.Activate(CLSCTX_ALL, None)?,
@@ -421,7 +423,7 @@ impl Listened {
             };
             // From here on the drop takes it back. What is not listened to is still read and set, and listed again soon.
             let told = listened.volume.RegisterControlChangeNotify(&ears.volume);
-            listened.heard = told.is_ok();
+            listened.heard = named && told.is_ok();
             Ok(listened)
         }
     }

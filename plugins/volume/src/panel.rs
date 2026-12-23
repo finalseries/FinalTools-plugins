@@ -20,7 +20,8 @@ use crate::mixer::{Change, Device, Done, Order, Program};
 pub const MAX_PROGRAMS: usize = 100;
 /// Devices listed at once, as above.
 const MAX_DEVICES: usize = 100;
-/// A device that did not move is this many percent at most from where it was put. Farther, another put it back.
+/// The farthest a slider is put at once, in percent, without its device moving at all. Farther, another put it back. Bit by
+/// bit it may go on until there is a step, wherever that is.
 const MAX_SHORT: u32 = 25;
 
 pub struct Panel {
@@ -44,7 +45,7 @@ pub struct Panel {
     /// The sliders that are where the person put them, by id.
     puts: HashMap<u32, Put>,
     /// What could not be changed, until the person does the next thing.
-    failed: Option<What>,
+    failed: Vec<What>,
     /// The number of the last wish for each, until Windows has done it.
     wished: HashMap<What, u64>,
     /// The number of the last wish.
@@ -71,6 +72,8 @@ struct Put {
     value: i32,
     /// Where the device was then. None for a program.
     from: Option<i32>,
+    /// Where the slider was when nothing was waited for.
+    base: i32,
     /// This one, or the one before it, was done and did not move the device.
     done: bool,
     /// The number of the wish, until Windows has done it.
@@ -91,7 +94,7 @@ impl Panel {
             page: 0,
             devices: 0,
             puts: HashMap::new(),
-            failed: None,
+            failed: Vec::new(),
             wished: HashMap::new(),
             last: 0,
             drawn: None,
@@ -102,6 +105,10 @@ impl Panel {
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) {
         self.closed = true;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
     }
 
     /// What a look at the volumes found, after what was `done`. From then on it is that what is shown.
@@ -121,13 +128,14 @@ impl Panel {
         for (what, took) in set.chain(muted) {
             // The person tried again meanwhile, and that is still to come.
             let old = self.wished.get(&what).is_some_and(|n| *n > done.through);
+            if took || !old {
+                self.failed.retain(|f| *f != what);
+            }
             if !took && !old {
-                self.failed = Some(what);
+                self.failed.push(what);
                 if let What::Percent(id) = what {
                     self.puts.remove(&id);
                 }
-            } else if took && self.failed == Some(what) {
-                self.failed = None;
             }
         }
         self.missing = done.missing;
@@ -150,7 +158,9 @@ impl Panel {
             let device = self.device(*id).map(|d| d.percent);
             // To the ends goes every device.
             let short = |is: i32| {
-                (1..100).contains(&put.value) && (1..=MAX_SHORT).contains(&is.abs_diff(put.value))
+                is != put.value
+                    && (1..100).contains(&put.value)
+                    && put.base.abs_diff(put.value) <= MAX_SHORT
             };
             device.is_some_and(|is| Some(is) == put.from && short(is))
         });
@@ -168,16 +178,18 @@ impl Panel {
     }
 
     pub fn event(&mut self, event: Event) {
-        self.failed = None;
+        self.failed.clear();
         match event {
             Event::Slid { id, value, .. } => {
                 if let Some(id) = number(&id, "volume.") {
                     let from = self.device(id).map(|d| d.percent);
-                    let before = self.puts.get(&id);
+                    let before = self.puts.get(&id).filter(|b| b.from == from);
+                    let base = before.map(|b| if b.number.is_some() { b.base } else { b.value });
                     let put = Put {
                         value,
                         from,
-                        done: before.is_some_and(|b| b.done && b.from == from),
+                        base: base.or(from).unwrap_or(value),
+                        done: before.is_some_and(|b| b.done),
                         number: Some(self.ask(id, Change::Percent(value))),
                     };
                     self.puts.insert(id, put);
@@ -239,13 +251,14 @@ impl Panel {
         }
     }
 
-    /// Of what is shown.
-    fn name(&self, what: What) -> Option<&str> {
+    /// Of what is shown, with its id.
+    fn name(&self, what: What) -> Option<(u32, &str)> {
         let (What::Percent(id) | What::Mute(id)) = what;
         let programs = self.places.values().flatten().find(|p| p.id == id);
         programs
             .map(|p| p.name.as_str())
             .or_else(|| self.device(id).map(|d| d.name.as_str()))
+            .map(|name| (id, name))
     }
 
     fn tree(&mut self) -> Tree {
@@ -316,8 +329,21 @@ impl Panel {
                 }
             }
         }
-        if let Some(name) = self.failed.and_then(|what| self.name(what)) {
-            lines.push(hint("failed", &format!("没能更改「{name}」，请再试一次")));
+        let mut failed: Vec<(u32, &str)> = Vec::new();
+        for (id, name) in self.failed.iter().filter_map(|what| self.name(*what)) {
+            if failed.iter().all(|(of, _)| *of != id) {
+                failed.push((id, name));
+            }
+        }
+        if let Some((_, name)) = failed.first() {
+            let more = match failed.len() {
+                1 => String::new(),
+                several => format!("等 {several} 项"),
+            };
+            lines.push(hint(
+                "failed",
+                &format!("没能更改「{name}」{more}，请再试一次"),
+            ));
         }
         Tree {
             root: node("all", Kind::Column { children: lines }),
@@ -711,7 +737,7 @@ mod tests {
     fn a_device_with_few_steps_is_moved_by_the_keys() {
         let line = |value: i32| format!("扬声器 {value}% [静音 mute.1]");
         let apart = |value: i32, is: i32| format!("扬声器（实际 {is}%） {value}% [静音 mute.1]");
-        for step in [10, 25, 40] {
+        for step in [10, 25, 40, 100] {
             let (mut p, rx) = panel();
             let mut is = 0;
             let mut now = speakers(40);
@@ -723,7 +749,8 @@ mod tests {
             look(&mut p, 0, 0);
             // Up by single presses, each done before the next, as far as there is a step.
             let (mut at, mut presses) = (0, 0);
-            while is < 2 * step {
+            let steps = (100 / step).min(2);
+            while is < steps * step {
                 let before = is;
                 let (n, shown) = put(&mut p, &rx, 1, at + 1);
                 presses += 1;
@@ -746,7 +773,7 @@ mod tests {
                 };
                 assert_eq!(then, changed.then_some(there));
             }
-            assert_eq!(presses, 2 * (step - step / 2), "steps of {step}");
+            assert_eq!(presses, steps * (step - step / 2), "steps of {step}");
         }
     }
 
@@ -787,6 +814,12 @@ mod tests {
             let (n, _) = put(&mut p, &rx, 1, value);
             assert_eq!(look(&mut p, 60, n, true), line(60));
         }
+        // Nor by several, of which only the last was done.
+        for value in [70, 80, 90] {
+            put(&mut p, &rx, 1, value);
+        }
+        let last = p.last;
+        assert_eq!(look(&mut p, 60, last, true), line(60));
         let (n, _) = put(&mut p, &rx, 1, 62);
         assert_eq!(look(&mut p, 60, n, true), apart(62));
         // Gone, and back.
@@ -900,9 +933,22 @@ mod tests {
         assert_eq!(drawn(), None);
         p.found(Some(speakers(40)), &muted(4, true, last + 1));
         assert_eq!(drawn().unwrap(), before);
-        // Of one that is gone there is nothing to say.
+        // Of one that is gone there is nothing to say, and it does not hide the others.
         p.found(Some(speakers(40)), &failed(77));
         assert_eq!(drawn(), None);
+        let several = |through| Done {
+            muted: vec![(4, false), (3, false), (77, false)],
+            ..done(through, vec![(4, false)], false)
+        };
+        let last = last + 1;
+        p.found(Some(speakers(40)), &several(last));
+        let said = |lines: Option<Vec<String>>| lines.unwrap().last().unwrap().clone();
+        assert_eq!(said(drawn()), "没能更改「web」等 2 项，请再试一次");
+        // One of them done is no longer said, the other is.
+        p.found(Some(speakers(40)), &muted(3, true, last));
+        assert_eq!(said(drawn()), "没能更改「web」，请再试一次");
+        p.event(clicked("mute.4"));
+        assert_eq!(drawn().unwrap(), before);
     }
 
     #[test]
