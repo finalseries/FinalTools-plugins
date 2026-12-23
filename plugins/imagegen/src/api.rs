@@ -465,8 +465,13 @@ fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
             .flatten()
             .rev()
     };
-    // Never an earlier one when the last cannot be read: a draft is not what was asked for.
-    if let Some(last) = blocks().find(|b| b["type"] == "image") {
+    let codes = [&answer["errors"][0], &answer["error"]].map(|e| e["code"].as_str());
+    if codes.into_iter().flatten().any(blocked) {
+        return Err((BLOCKED.into(), false));
+    }
+    // Never an earlier one when the last cannot be read, nor one of an answer that failed: a draft is not what was asked for.
+    let last = blocks().find(|b| b["type"] == "image");
+    if let Some(last) = last.filter(|_| answer["status"] != "failed") {
         return match last["data"].as_str().and_then(base64::decode) {
             Some(bytes) => Ok(Made {
                 bytes,
@@ -474,11 +479,6 @@ fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
             }),
             None => Err(("Gemini 送来的图片读不出来，这一张可能已经计费".into(), true)),
         };
-    }
-    let codes = [&answer["errors"][0], &answer["error"]].map(|e| e["code"].as_str());
-    let code = codes.into_iter().flatten().next().unwrap_or_default();
-    if blocked(code) {
-        return Err((BLOCKED.into(), false));
     }
     let words = blocks()
         .filter(|b| b["type"] == "text")
@@ -1001,6 +1001,12 @@ mod tests {
         let unsafe_one =
             json!({"status": "failed", "errors": [{"code": "image_safety", "message": "x"}]});
         assert_eq!(made(unsafe_one), Err((BLOCKED.into(), false)));
+        let drafts = json!([{"type": "model_output", "content": [image("ZGU=")]}]);
+        let after_a_draft =
+            json!({"status": "failed", "errors": [{"code": "image_safety"}], "steps": drafts});
+        assert_eq!(made(after_a_draft), Err((BLOCKED.into(), false)));
+        let failed = made(json!({"status": "failed", "steps": drafts})).unwrap_err();
+        assert!(failed.0.contains("没有图片") && failed.1);
         for empty in [json!({}), json!([])] {
             assert!(made(empty).unwrap_err().0.contains("没有图片"));
         }

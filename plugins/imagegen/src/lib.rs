@@ -249,6 +249,8 @@ struct Job {
     started: Instant,
     prompt: String,
     params: Params,
+    /// The [`api::Shape::ratio`] it was asked for in, which `params` has only as near as its service comes to it.
+    shape: String,
     /// What it was started with, which its retries keep; of an account, the newest token.
     auth: Auth,
     /// Its token ran out and it waits for the new one; and it was sent again with one.
@@ -767,10 +769,13 @@ impl ImageGen {
             .filter(|j| matches!(j.failed, Some((_, true))))
     }
 
-    /// Those of them there is room for now, the first started first. One at least, so that why it cannot be is said.
+    /// Those of them there is room for now, the one last tried longest ago first, so that each has its turn. One at least, so
+    /// that why it cannot be is said.
     fn next_again(&self) -> Vec<u32> {
         let room = MAX_AT_ONCE.saturating_sub(self.places_taken()).max(1);
-        self.again().map(|j| j.id).take(room).collect()
+        let mut again: Vec<&Job> = self.again().collect();
+        again.sort_by_key(|j| j.started);
+        again.iter().map(|j| j.id).take(room).collect()
     }
 
     /// So many failed, or with so much in reference pictures, that no more are taken beside them.
@@ -809,7 +814,7 @@ impl ImageGen {
             // The other way of paying has other models, and its own words for the shape.
             if job.auth.lane() != lane {
                 let mut settings = self.settings.clone();
-                settings.take("", &job.params.size, "");
+                settings.shape.clone_from(&job.shape);
                 job.params = settings.params(lane);
             }
             job.auth = auth.clone();
@@ -1083,6 +1088,7 @@ impl ImageGen {
             started: Instant::now(),
             prompt,
             params,
+            shape: self.settings.shape.clone(),
             auth,
             renewal: false,
             renewed: false,
@@ -1908,6 +1914,8 @@ impl ImageGen {
         let Some(id) = self.shown else { return };
         if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
             children.push(text("about", &j.about(), TextStyle::Body));
+            let asked = format!("提示词：{}", short(&j.prompt, 160));
+            children.push(text("asked", &asked, TextStyle::Hint));
             let buttons = j.buttons(self.lane, |lane| self.auth(lane).is_some());
             if !buttons.is_empty() {
                 children.push(row("shown_actions", buttons));

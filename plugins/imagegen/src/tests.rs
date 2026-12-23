@@ -639,6 +639,47 @@ fn what_failed_does_not_pile_up_and_is_tried_again_in_parts() {
     assert_eq!(asked(&click(&mut p, "retry_all")).len(), 7);
 }
 
+/// Those that fail again go behind the ones not tried again yet.
+#[test]
+fn each_that_failed_has_its_turn_again() {
+    let mut p = ready();
+    let slow = presses(&mut p, 1);
+    for _ in 0..2 {
+        for a in presses(&mut p, 7) {
+            fail(&mut p, &a);
+        }
+    }
+    fail(&mut p, &slow[0]);
+    let first = p.next_again();
+    for a in asked(&click(&mut p, "retry_all")) {
+        fail(&mut p, &a);
+    }
+    let second = p.next_again();
+    let not_yet = p.jobs.iter().filter(|j| !first.contains(&j.id));
+    assert!(first.len() == 8 && not_yet.clone().count() == 7);
+    assert!(not_yet.map(|j| j.id).all(|id| second.contains(&id)));
+}
+
+/// A failed one says which prompt it was, and keeps its shape through a service that has none like it.
+#[test]
+fn a_failed_one_keeps_its_prompt_and_its_shape() {
+    let mut p = gemini();
+    pick(&mut p, "shape", "4x3");
+    let all = presses(&mut p, 1);
+    fail(&mut p, &all[0]);
+    look(&mut p, 0);
+    let prompt = p.jobs[0].prompt.clone();
+    assert_eq!(words(&p, "asked"), format!("提示词：{prompt}"));
+    pick(&mut p, "lane", "openai");
+    change(&mut p, "key", KEY);
+    let again = asked(&act(&mut p, "retry"));
+    assert_eq!(again[0].body["size"], "1536x1024");
+    fail(&mut p, &again[0]);
+    pick(&mut p, "lane", "gemini");
+    let again = asked(&act(&mut p, "retry"));
+    assert_eq!(again[0].body["response_format"]["aspect_ratio"], "4:3");
+}
+
 /// Different reference pictures with each: what failed holds only so many bytes of them.
 #[test]
 fn what_failed_holds_only_so_much() {
