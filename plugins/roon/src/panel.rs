@@ -130,7 +130,7 @@ impl Panel {
         for output in now.all.iter().flat_map(|z| &z.outputs) {
             let (before, now) = (before.output(&output.id).and_then(value), value(output));
             if before != now {
-                self.aims.told(&output.id, before, now);
+                self.aims.told(&output.id, now);
             }
         }
     }
