@@ -35,6 +35,12 @@ pub enum Order {
         zone: String,
         what: &'static str,
     },
+    /// One of the zone's settings and what it is to be, as the server calls them.
+    Setting {
+        zone: String,
+        name: &'static str,
+        to: Value,
+    },
     /// The volume to go to. Not a step from wherever it is: this one is inside the limits whatever happened meanwhile.
     Volume {
         output: String,
@@ -565,6 +571,10 @@ impl Talk {
                 let body = json!({"zone_or_output_id": zone, "control": what});
                 (TRANSPORT, "control", body, Asked::Action)
             }
+            Order::Setting { zone, name, to } => {
+                let body = json!({"zone_or_output_id": zone, name: to});
+                (TRANSPORT, "change_settings", body, Asked::Action)
+            }
             Order::Volume { output, to, ask } => {
                 let body = json!({"output_id": output, "how": "absolute", "value": to});
                 (TRANSPORT, "change_volume", body, Asked::Volume(ask))
@@ -948,6 +958,15 @@ mod tests {
                 },
                 "control",
                 json!({"zone_or_output_id": "z1", "control": "pause"}),
+            ),
+            (
+                Order::Setting {
+                    zone: "z1".into(),
+                    name: "loop",
+                    to: json!("loop_one"),
+                },
+                "change_settings",
+                json!({"zone_or_output_id": "z1", "loop": "loop_one"}),
             ),
             (
                 Order::Nudge {

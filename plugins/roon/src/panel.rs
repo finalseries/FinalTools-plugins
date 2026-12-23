@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, TextStyle, Tree};
 use ft_plugin_guest::Remote;
+use serde_json::Value;
 
 use crate::link::{Input, News, Order};
 use crate::sood::Server;
-use crate::zones::{clean, near, Output, Playing, State, Zone, Zones};
+use crate::zones::{clean, near, Again, Output, Playing, Settings, State, Zone, Zones};
 
 const COVER: PictureId = PictureId(1);
 /// Rows of zones and of servers, and outputs of one zone: far more than a house has, and few enough for the host.
@@ -222,7 +223,12 @@ impl Panel {
             "stop" => "stop",
             "previous" => "previous",
             "next" => "next",
-            _ => return self.sound(button, of),
+            _ => {
+                return match setting(button) {
+                    Some((name, to)) => self.order(Order::Setting { zone: of, name, to }),
+                    None => self.sound(button, of),
+                };
+            }
         };
         self.order(Order::Control { zone: of, what });
     }
@@ -420,9 +426,44 @@ fn playing(
         button("next", of, "下一首", zone.next),
     ];
     lines.push(node("transport", Kind::Row { children }));
+    lines.extend(zone.settings.map(|s| settings(s, of)));
     for output in zone.outputs.iter().take(MOST) {
         lines.extend(sound(output, number(&output.id)));
     }
+}
+
+/// Each says what is, and is called after what a press makes of it.
+fn settings(now: Settings, of: usize) -> Node {
+    let shuffle = match now.shuffle {
+        true => ("shuffle-off", "随机：开"),
+        false => ("shuffle-on", "随机：关"),
+    };
+    let again = match now.again {
+        Again::Disabled => ("loop-all", "循环：关"),
+        Again::Loop => ("loop-one", "循环：全部"),
+        Again::LoopOne => ("loop-off", "循环：单曲"),
+    };
+    let radio = match now.radio {
+        true => ("radio-off", "Roon Radio：开"),
+        false => ("radio-on", "Roon Radio：关"),
+    };
+    let children = [shuffle, again, radio].map(|(does, label)| button(does, of, label, true));
+    let children = children.into();
+    node("settings", Kind::Row { children })
+}
+
+/// What a button of [`settings`] is for the server.
+fn setting(button: &str) -> Option<(&'static str, Value)> {
+    Some(match button {
+        "shuffle-on" => ("shuffle", true.into()),
+        "shuffle-off" => ("shuffle", false.into()),
+        "loop-all" => ("loop", "loop".into()),
+        "loop-one" => ("loop", "loop_one".into()),
+        "loop-off" => ("loop", "disabled".into()),
+        "radio-on" => ("auto_radio", true.into()),
+        "radio-off" => ("auto_radio", false.into()),
+        _ => return None,
+    })
 }
 
 /// Classical music and musicals name everybody who sings.
@@ -535,7 +576,7 @@ mod tests {
     use super::*;
     use crate::core::zone;
     use ft_plugin_guest::{sent, Host};
-    use serde_json::{json, Value};
+    use serde_json::json;
     use std::sync::mpsc::{channel, Receiver};
 
     struct Test {
@@ -657,6 +698,56 @@ mod tests {
             "[更换 Roon Server leave]",
         ];
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn the_queues_settings_are_shown_and_changed() {
+        let mut t = test(None);
+        let mut told = zone(1, "playing", "A", 30);
+        let steps = [
+            (
+                json!({"shuffle": false, "loop": "disabled", "auto_radio": true}),
+                "[随机：关 shuffle-on.0] [循环：关 loop-all.0] [Roon Radio：开 radio-off.0]",
+                [
+                    ("shuffle", json!(true)),
+                    ("loop", json!("loop")),
+                    ("auto_radio", json!(false)),
+                ],
+            ),
+            (
+                json!({"shuffle": true, "loop": "loop", "auto_radio": false}),
+                "[随机：开 shuffle-off.0] [循环：全部 loop-one.0] [Roon Radio：关 radio-on.0]",
+                [
+                    ("shuffle", json!(false)),
+                    ("loop", json!("loop_one")),
+                    ("auto_radio", json!(true)),
+                ],
+            ),
+            (
+                json!({"loop": "loop_one"}),
+                "[随机：关 shuffle-on.0] [循环：单曲 loop-off.0] [Roon Radio：关 radio-on.0]",
+                [
+                    ("shuffle", json!(true)),
+                    ("loop", json!("disabled")),
+                    ("auto_radio", json!(true)),
+                ],
+            ),
+        ];
+        for (settings, line, orders) in steps {
+            told["settings"] = settings;
+            let shown = t.told("Subscribed", json!({"zones": [told]}));
+            assert_eq!(shown[5], line);
+            t.ordered();
+            for (button, (name, to)) in line
+                .split(['[', ']'])
+                .filter(|b| b.contains('.'))
+                .zip(orders)
+            {
+                let zone = "z1".into();
+                let id = button.rsplit(' ').next().unwrap();
+                assert_eq!(t.click(id), [Order::Setting { zone, name, to }]);
+            }
+        }
     }
 
     #[test]

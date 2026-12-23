@@ -30,6 +30,31 @@ pub struct Zone {
     pub play: bool,
     #[serde(rename = "now_playing", default)]
     pub playing: Option<Playing>,
+    /// None when the server tells none.
+    #[serde(default)]
+    pub settings: Option<Settings>,
+}
+
+/// How the queue goes on.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub shuffle: bool,
+    #[serde(rename = "loop")]
+    pub again: Again,
+    /// Music like it when the queue is over.
+    #[serde(rename = "auto_radio")]
+    pub radio: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Again {
+    Loop,
+    LoopOne,
+    #[default]
+    #[serde(other)]
+    Disabled,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
