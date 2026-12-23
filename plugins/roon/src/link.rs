@@ -70,6 +70,8 @@ pub enum Order {
     Transfer {
         from: String,
         to: String,
+        /// Comes back when it is done.
+        ask: u64,
     },
     /// Put an output's device to sleep, or wake it.
     Sleep {
@@ -146,8 +148,10 @@ pub enum News {
         ask: u64,
         items: Option<Vec<Queued>>,
     },
-    /// What was played plays in the zone of this output now.
-    Moved(String),
+    /// An [`Order::Transfer`] was done.
+    Moved {
+        ask: u64,
+    },
     /// The server did not do something that was asked.
     Failed,
     /// The answer to an [`Order::Volume`].
@@ -243,7 +247,7 @@ enum Asked {
     Thumb(String),
     /// The subscription with this key.
     Queue(u64),
-    Moved(String),
+    Moved(u64),
     Life,
 }
 
@@ -588,7 +592,7 @@ impl<W: Way> Link<W> {
                     self.way.tell(News::Queue { ask, items: None });
                 }
             }
-            Asked::Moved(output) if good => self.way.tell(News::Moved(output.clone())),
+            Asked::Moved(ask) if good => self.way.tell(News::Moved { ask: *ask }),
             Asked::Moved(_) => self.way.tell(News::Failed),
             Asked::Volume(ask) => {
                 let ask = *ask;
@@ -790,9 +794,9 @@ impl Talk {
                 let body = json!({"output_ids": [output]});
                 (TRANSPORT, "ungroup_outputs", body, Asked::Action)
             }
-            Order::Transfer { from, to } => {
+            Order::Transfer { from, to, ask } => {
                 let body = json!({"from_zone_or_output_id": from, "to_zone_or_output_id": to});
-                (TRANSPORT, "transfer_zone", body, Asked::Moved(to))
+                (TRANSPORT, "transfer_zone", body, Asked::Moved(ask))
             }
             Order::Sleep { output, on } => {
                 let method = if on { "standby" } else { "convenience_switch" };
@@ -1366,11 +1370,12 @@ mod tests {
         left(&mut guest, &fourth);
         run.order(Order::Unqueue);
         for (ends, news) in [
-            ("Success", News::Moved("o2".into())),
+            ("Success", News::Moved { ask: 7 }),
             ("ZoneNotFound", News::Failed),
         ] {
             let (from, to) = ("o1".into(), "o2".into());
-            run.order(Order::Transfer { from, to });
+            let ask = 7;
+            run.order(Order::Transfer { from, to, ask });
             let request = guest.asked("com.roonlabs.transport:2/transfer_zone");
             let body = json!({"from_zone_or_output_id": "o1", "to_zone_or_output_id": "o2"});
             assert_eq!(*request.json(), body);

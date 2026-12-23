@@ -46,15 +46,21 @@ pub struct Panel {
     asks: u64,
     search: Search,
     side: Option<Side>,
+    /// The transfer that is on its way, and the output to show once it is done. None when the person went on to
+    /// something else in the meantime.
+    moving: Option<(u64, String)>,
     thumbs: Thumbs,
-    /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's.
-    song: (Option<(String, Lines, Option<f64>)>, u64),
+    /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's. How
+    /// many are to be played tells one from the same song after it.
+    song: (Option<Song>, u64),
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
     names: Vec<String>,
     drawn: Option<Tree>,
     closed: bool,
 }
+
+type Song = (String, Lines, Option<f64>, Option<u64>);
 
 #[derive(Default)]
 struct Search {
@@ -114,6 +120,7 @@ impl Panel {
             asks: 0,
             search: Search::default(),
             side: None,
+            moving: None,
             thumbs: Thumbs::default(),
             song: (None, 0),
             names: Vec::new(),
@@ -151,7 +158,10 @@ impl Panel {
             News::Volume { ask, .. } => return self.aims.retain(|_, a| a.ask != ask),
             News::Queue { ask, items } => return self.queued(ask, items),
             News::Thumb { key, picture } => return self.thumb(&key, picture),
-            News::Moved(output) => {
+            News::Moved { ask } => {
+                let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) else {
+                    return;
+                };
                 self.order(Order::Keep(output.clone()));
                 self.chosen = Some(output);
                 self.close_side();
@@ -298,6 +308,7 @@ impl Panel {
                             let output = output.id.clone();
                             self.order(Order::Keep(output.clone()));
                             self.chosen = Some(output);
+                            self.moving = None;
                         }
                     }
                     _ => {}
@@ -349,6 +360,7 @@ impl Panel {
             return;
         }
         self.close_side();
+        self.moving = None;
         self.search.found = Some(Found {
             text: text.clone(),
             doing: None,
@@ -436,7 +448,12 @@ impl Panel {
             }
             Heard::More(more) => {
                 if let Some(page) = &mut found.page {
-                    page.loaded = more.loaded;
+                    // The list may be another length by now. One that gives nothing more is at its end.
+                    page.count = match more.loaded > page.loaded {
+                        true => more.count,
+                        false => page.loaded,
+                    };
+                    page.loaded = page.loaded.max(more.loaded);
                     page.items.extend(more.items);
                     covers.extend(page.items.iter().filter_map(|i| i.image.clone()));
                 }
@@ -518,7 +535,7 @@ impl Panel {
         }
         let song = self.shown().and_then(|z| {
             let now = z.playing.as_ref()?;
-            Some((z.id.clone(), now.lines.clone(), now.length))
+            Some((z.id.clone(), now.lines.clone(), now.length, z.queue))
         });
         if song != self.song.0 {
             self.song = (song, self.song.1 + 1);
@@ -815,6 +832,8 @@ fn progress(now: &Playing, slider: Option<u64>) -> Option<Node> {
     let times = format!("{} / {}", time(position), time(length));
     let bar = match slider {
         // Whole seconds, and at least one.
+        // Every FinalTools that takes this plug-in has sliders: 0.7.0, the last one without, speaks API 1 and refuses
+        // a plug-in of API 2.
         Some(slider) if length >= 1.0 => {
             let kind = Kind::Slider {
                 value: position as i32,
@@ -1281,6 +1300,25 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_became_shorter_is_at_its_end() {
+        for (loaded, count, items) in [(1, 1, 0), (1, 3, 0), (2, 2, 1)] {
+            let mut t = test(None);
+            t.told("Subscribed", json!({"zones": [zone(1, "paused", "A", 30)]}));
+            t.panel.input("a");
+            t.click("search");
+            let heard = Heard::Page(page(1, 3, vec![item("A", None)]));
+            t.panel.news(News::Browse { ask: 1, heard });
+            assert_eq!(drawn()[2], "[更多 more.1] [关闭搜索 close]");
+            t.click("more.1");
+            let mut more = page(1, count, vec![item("B", None); items]);
+            more.loaded = loaded;
+            let heard = Heard::More(more);
+            t.panel.news(News::Browse { ask: 2, heard });
+            assert_eq!(drawn()[2], "[关闭搜索 close]");
+        }
+    }
+
+    #[test]
     fn the_slider_sets_the_song_it_was_drawn_for() {
         let mut t = test(None);
         let song = |song: &str, seek: bool| {
@@ -1310,11 +1348,19 @@ mod tests {
         );
         t.ordered();
         assert_eq!(slide(&mut t, "seek.1", 90, true), []);
+        // The same song once more in the queue.
+        let mut again = song("B", true);
+        again["zones"][0]["queue_items_remaining"] = json!(1);
+        assert_eq!(
+            t.told("Subscribed", again)[2],
+            "<65/200 seek.3> 1:05 / 3:20"
+        );
+        assert_eq!(slide(&mut t, "seek.2", 90, true), []);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],
             "0.32 1:05 / 3:20"
         );
-        assert_eq!(slide(&mut t, "seek.2", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.4", 90, true), []);
     }
 
     #[test]
@@ -1403,9 +1449,14 @@ mod tests {
         );
         assert_eq!(t.click("queue"), [queue("z5", 6)]);
         assert_eq!(drawn()[0], "播放队列");
+        // The outputs in its place, pressed before the panel showed the queue.
+        assert_eq!(t.click("devices"), [Order::Unqueue]);
+        assert_eq!(t.click("queue"), [queue("z5", 7)]);
         // Nothing is left of it with the zone or the server gone.
         t.told("Changed", json!({"zones_removed": ["z5"]}));
         assert_eq!(t.ordered(), [Order::Unqueue]);
+        assert_eq!(t.click("devices"), []);
+        assert!(t.panel.side.is_none());
     }
 
     #[test]
@@ -1456,8 +1507,12 @@ mod tests {
             [Order::Group(vec!["o1".into(), "o2".into()])]
         );
         assert_eq!(t.row("joinable", "3"), []);
-        let (from, to) = ("o1".into(), "o3".into());
-        assert_eq!(t.row("targets", "3"), [Order::Transfer { from, to }]);
+        let transfer = |ask| Order::Transfer {
+            from: "o1".into(),
+            to: "o3".into(),
+            ask,
+        };
+        assert_eq!(t.row("targets", "3"), [transfer(1)]);
         assert_eq!(t.row("targets", "0"), []);
         // Both in one zone, and the first asleep.
         let mut group = with(4, "playing", &["o1", "o2"]);
@@ -1477,9 +1532,26 @@ mod tests {
         assert_eq!(press(&mut t, "1", "wake"), [sleep(false)]);
         assert_eq!(t.row("joinable", "4"), []);
         // Moved: that zone is shown, now and the next time.
-        t.panel.news(News::Moved("o3".into()));
+        t.panel.news(News::Moved { ask: 1 });
         assert_eq!(t.ordered(), [Order::Keep("o3".into())]);
         assert_eq!(drawn()[3], "区域3 · 已停止");
+        // Not when the person searches in the zone that was shown, or chose another one, before it is done.
+        t.panel.chosen = Some("o1".into());
+        t.click("devices");
+        assert_eq!(t.row("targets", "3"), [transfer(2)]);
+        t.panel.input("a");
+        t.click("search");
+        t.panel.news(News::Moved { ask: 2 });
+        assert_eq!(t.ordered(), []);
+        assert_eq!(t.panel.chosen.as_deref(), Some("o1"));
+        t.click("devices");
+        assert_eq!(t.row("targets", "3"), [transfer(4)]);
+        t.click("close-side");
+        t.row("zones", "3");
+        t.row("zones", "6");
+        t.panel.news(News::Moved { ask: 4 });
+        assert_eq!(t.ordered(), []);
+        assert_eq!(t.panel.chosen.as_deref(), Some("o1"));
     }
 
     #[test]

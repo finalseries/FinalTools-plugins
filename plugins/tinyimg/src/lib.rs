@@ -459,7 +459,7 @@ impl TinyImg {
                     _ => {}
                 }
             }
-            Event::RowClicked { .. } => {}
+            Event::RowClicked { .. } | Event::Slid { .. } => {}
         }
     }
 

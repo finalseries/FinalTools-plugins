@@ -59,10 +59,15 @@ impl Thumbs {
     pub fn came(&mut self, key: &str, there: bool) -> (Option<PictureId>, bool) {
         self.waiting = self.waiting.saturating_sub(1);
         let place = self.places.iter().position(|p| p.key == key && !p.sent);
-        let place = place.filter(|_| there);
-        if let Some(place) = place {
-            self.places[place].sent = true;
-        }
+        let place = place.filter(|place| {
+            let place = &mut self.places[*place];
+            place.sent = there;
+            if !there {
+                // The next list with it asks again.
+                (place.key, place.list) = (String::new(), 0);
+            }
+            there
+        });
         // Not a new tree for each of them.
         let show = self.waiting.is_multiple_of(10);
         (place.map(|p| PictureId(FIRST + p as u32)), show)
@@ -104,7 +109,8 @@ mod tests {
         let picture = PictureId(2);
         assert_eq!(thumbs.of(Some(&a)), Some(Picture::Sent { picture }));
         assert_eq!(thumbs.of(None), None);
-        // Those that were on their way are asked for again by the next list.
+        // One that did not come is asked for again by the next list, and so are those that were on their way.
+        assert_eq!(thumbs.want(["a", "b"].into_iter()), ["b"]);
         thumbs.lost();
         assert_eq!(thumbs.want(["a", "b"].into_iter()), ["b"]);
     }

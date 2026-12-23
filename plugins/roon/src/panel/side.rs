@@ -30,7 +30,10 @@ impl Panel {
         self.search.found = None;
         match which {
             "queue" => self.open_queue(),
-            _ => self.side = Some(Side::Devices),
+            _ => {
+                self.close_side();
+                self.side = self.shown().map(|_| Side::Devices);
+            }
         }
     }
 
@@ -125,7 +128,10 @@ impl Panel {
                     return;
                 };
                 let (from, to) = (from.clone(), to.id.clone());
-                Order::Transfer { from, to }
+                self.asks += 1;
+                let ask = self.asks;
+                self.moving = Some((ask, to.clone()));
+                Order::Transfer { from, to, ask }
             }
             _ => return,
         };
