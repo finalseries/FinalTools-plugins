@@ -34,7 +34,9 @@ pub struct Panel {
     /// The volumes the person set, by id.
     asked: HashMap<u32, Asked>,
     /// What could not be changed, until the person does the next thing.
-    failed: Option<u32>,
+    failed: Option<What>,
+    /// The number of the last wish for each.
+    wished: HashMap<What, u64>,
     /// The number of the last wish.
     last: u64,
     drawn: Option<Tree>,
@@ -46,6 +48,13 @@ enum Found {
     /// Windows does not answer.
     Nothing,
     Devices(Vec<Device>),
+}
+
+/// What may be changed, with its id.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum What {
+    Percent(u32),
+    Mute(u32),
 }
 
 struct Asked {
@@ -68,6 +77,7 @@ impl Panel {
             page: 0,
             asked: HashMap::new(),
             failed: None,
+            wished: HashMap::new(),
             last: 0,
             drawn: None,
             closed: false,
@@ -108,7 +118,18 @@ impl Panel {
             asked.number > done.through
                 || asked.left == Some(now) && (now - asked.percent).abs() <= rough
         });
-        self.failed = done.failed.last().copied().or(self.failed);
+        let set = done.set.iter();
+        let set = set.map(|(id, at)| (What::Percent(*id), at.is_some()));
+        let muted = done.muted.iter().map(|(id, took)| (What::Mute(*id), *took));
+        for (what, took) in set.chain(muted) {
+            // The person tried again meanwhile, and that is still to come.
+            let old = self.wished.get(&what).is_some_and(|n| *n > done.through);
+            if !took && !old {
+                self.failed = Some(what);
+            } else if took && self.failed == Some(what) {
+                self.failed = None;
+            }
+        }
         self.missing = done.missing;
         self.found = devices.map_or(Found::Nothing, Found::Devices);
         self.draw();
@@ -156,6 +177,11 @@ impl Panel {
     fn ask(&mut self, id: u32, change: Change) -> u64 {
         self.last += 1;
         let number = self.last;
+        let what = match change {
+            Change::Percent(_) => What::Percent(id),
+            Change::Muted(_) => What::Mute(id),
+        };
+        self.wished.insert(what, number);
         let _ = self.orders.send(Order::Set { id, change, number });
         number
     }
@@ -172,7 +198,8 @@ impl Panel {
     }
 
     /// Of what is shown.
-    fn name(&self, id: u32) -> Option<&str> {
+    fn name(&self, what: What) -> Option<&str> {
+        let (What::Percent(id) | What::Mute(id)) = what;
         let programs = self.places.1.iter().find(|p| p.id == id);
         let device = || match &self.found {
             Found::Devices(devices) => devices.iter().find(|d| d.id == id),
@@ -245,7 +272,7 @@ impl Panel {
                 }
             }
         }
-        if let Some(name) = self.failed.and_then(|id| self.name(id)) {
+        if let Some(name) = self.failed.and_then(|what| self.name(what)) {
             lines.push(hint("failed", &format!("没能更改「{name}」，请再试一次")));
         }
         Tree {
@@ -455,7 +482,7 @@ mod tests {
         Done {
             through,
             set,
-            failed: Vec::new(),
+            muted: Vec::new(),
             missing,
         }
     }
@@ -647,10 +674,11 @@ mod tests {
         let (mut p, _rx) = panel();
         found(&mut p, Some(speakers(40)), 0);
         let before = drawn().unwrap();
-        let failed = |id| Done {
-            failed: vec![id],
-            ..done(1, vec![], false)
+        let muted = |id, took, through| Done {
+            muted: vec![(id, took)],
+            ..done(through, vec![], false)
         };
+        let failed = |id| muted(id, false, 9);
         for (id, name) in [(4, "web"), (1, "扬声器")] {
             p.event(clicked(&format!("mute.{id}")));
             p.found(Some(speakers(40)), &failed(id));
@@ -659,11 +687,27 @@ mod tests {
             assert_eq!(shown[..6], before);
             assert_eq!(shown[6..], [format!("没能更改「{name}」，请再试一次")]);
             // Until the next try.
-            found(&mut p, Some(speakers(40)), 1);
+            found(&mut p, Some(speakers(40)), 9);
             assert_eq!(drawn(), None);
             p.event(clicked(&format!("mute.{id}")));
             assert_eq!(drawn().unwrap(), before);
         }
+        // The person tried again before it was told, and that is what counts.
+        p.event(clicked("mute.4"));
+        let last = p.last;
+        p.event(clicked("mute.4"));
+        p.found(Some(speakers(40)), &muted(4, false, last));
+        assert_eq!(drawn(), None);
+        p.found(Some(speakers(40)), &muted(4, false, last + 1));
+        assert_eq!(drawn().unwrap().len(), 7);
+        // Another kind of change says nothing of it.
+        p.found(
+            Some(speakers(40)),
+            &done(last + 1, vec![(4, Some(40))], false),
+        );
+        assert_eq!(drawn(), None);
+        p.found(Some(speakers(40)), &muted(4, true, last + 1));
+        assert_eq!(drawn().unwrap(), before);
         // Of one that is gone there is nothing to say.
         p.found(Some(speakers(40)), &failed(77));
         assert_eq!(drawn(), None);

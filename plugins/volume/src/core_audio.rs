@@ -718,7 +718,8 @@ fn all_or_none<V, T: Copy>(
         match get(volume).and_then(|was| set(volume, to).map(|()| was)) {
             Ok(was) => before.push((volume, was)),
             Err(_) => {
-                for (volume, was) in before {
+                // The last first: one that is there twice gets what it had at first.
+                for (volume, was) in before.into_iter().rev() {
                     let _ = set(volume, was);
                 }
                 return false;
@@ -969,6 +970,11 @@ mod tests {
             assert_eq!(all_or_none(Some(all), 9, get, set), done);
             assert_eq!(volumes.map(|v| v.0.get()), then);
         }
+        // One is there twice, before the one that does not take it.
+        let [one, two, _] = volumes([true, false, true]);
+        let all = vec![&one, &one, &two];
+        assert!(!all_or_none(Some(all), 9, |v| get(v), |v, to| set(v, to)));
+        assert_eq!((one.0.get(), two.0.get()), (1, 2));
         let (get, set) = (|_: &()| Ok(1), |_: &(), _| Ok(()));
         assert!(!all_or_none(None, 9, get, set));
     }

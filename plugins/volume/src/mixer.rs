@@ -270,11 +270,11 @@ pub trait Mixer {
 pub struct Done {
     /// The number of the last one that was tried.
     pub through: u64,
-    /// The volumes set since the look before, by id, and the percentage each had right then. None when Windows did not
-    /// take it.
+    /// The volumes set since the look before, by id, and the percentage each had right after the last time. None when
+    /// Windows did not take that.
     pub set: Vec<(u32, Option<i32>)>,
-    /// Those of which something, the percentage or the mute, was not changed since the look before.
-    pub failed: Vec<u32>,
+    /// Those muted or unmuted since then, and whether Windows took it the last time.
+    pub muted: Vec<(u32, bool)>,
     /// A device may be left out though it is there, or the default one is not known.
     pub missing: bool,
 }
@@ -347,7 +347,7 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         self.known = programs.filter(|p| p.known).map(|p| p.id).collect();
         (self.tell)(devices, &self.done);
         self.done.set.clear();
-        self.done.failed.clear();
+        self.done.muted.clear();
     }
 
     /// Waits for what comes first and does it. False when it was a `Stop`.
@@ -386,6 +386,15 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             }
         }
         // A session that came meanwhile is its program's too.
+        let key = |id| self.numbers.key(id);
+        let of_program = wishes
+            .iter()
+            .any(|(id, _)| key(*id).is_some_and(|k| k.owner.is_some()));
+        if of_program && self.again.is_some() {
+            // Perhaps not all is listened to, and one came that was not told of.
+            self.again = Some(now);
+            self.look();
+        }
         if !wishes.is_empty() {
             for _ in 0..LISTS {
                 if self.marks.to_list() || !self.listed {
@@ -398,17 +407,18 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             let known = self.known.contains(&id) && !self.marks.to_list();
             let all = |k: &&Key| k.owner.is_none() || known;
             let key = self.numbers.key(id).filter(all);
-            let done = match change {
+            match change {
                 Change::Percent(p) => {
                     let to = p.clamp(0, 100) as f32 / 100.0;
                     let at = key.and_then(|key| self.mixer.set(key, to));
+                    self.done.set.retain(|(of, _)| *of != id);
                     self.done.set.push((id, at.map(percent)));
-                    at.is_some()
                 }
-                Change::Muted(muted) => key.is_some_and(|key| self.mixer.mute(key, muted)),
-            };
-            if !done && !self.done.failed.contains(&id) {
-                self.done.failed.push(id);
+                Change::Muted(muted) => {
+                    let took = key.is_some_and(|key| self.mixer.mute(key, muted));
+                    self.done.muted.retain(|(of, _)| *of != id);
+                    self.done.muted.push((id, took));
+                }
             }
         }
         self.done.through = through;
@@ -638,7 +648,7 @@ mod tests {
         let done = Done {
             through: 7,
             set: vec![(2, Some(5)), (1, Some(40)), (77, None)],
-            failed: vec![77],
+            muted: vec![(1, true)],
             missing: false,
         };
         assert_eq!(last, Some((40, done)));
@@ -795,7 +805,7 @@ mod tests {
                     marks.list();
                 }
                 if done.through == 1 && told.is_none() {
-                    told = Some(!done.failed.is_empty());
+                    told = Some(done.muted == [(1, false)]);
                     to.send(Order::Stop).unwrap();
                 }
             });
@@ -804,6 +814,60 @@ mod tests {
             let muted = fake.did.iter().any(|d| d == "web muted true");
             assert_eq!(muted, !failed);
         }
+    }
+
+    #[test]
+    fn a_program_is_listed_again_before_a_change_when_not_all_is_listened_to() {
+        for (wish, did) in [
+            (set(1, Change::Percent(3), 1), ["list", "list", "web 0.03"]),
+            // A device has no sessions to miss.
+            (set(2, Change::Percent(3), 1), ["list", "a 0.03", "read"]),
+        ] {
+            let mut deaf = Fake::default().usual();
+            deaf.again = true;
+            let mut fake = Fake {
+                lists: vec![Some(deaf)],
+                ..Fake::default()
+            };
+            run(&mut fake, |look, _, done, _, to| {
+                if look == 1 {
+                    to.send(wish.clone()).unwrap();
+                } else if done.through == 1 {
+                    to.send(Order::Stop).unwrap();
+                }
+            });
+            assert_eq!(fake.did[..3], did);
+        }
+    }
+
+    #[test]
+    fn of_two_tries_between_two_looks_the_last_is_told() {
+        let mut fake = Fake::default();
+        let (tx, rx) = channel();
+        let marks = Marks::new(tx.clone());
+        let mut worker = Worker {
+            mixer: &mut fake,
+            marks: &marks,
+            tell: |_, _: &Done| {},
+            numbers: Numbers::default(),
+            known: HashSet::new(),
+            done: Done::default(),
+            listed: false,
+            next: None,
+            again: None,
+            free: Instant::now(),
+        };
+        worker.look();
+        for refuses in [true, false] {
+            worker.mixer.refuses = refuses;
+            tx.send(set(1, Change::Percent(3), 1)).unwrap();
+            tx.send(set(1, Change::Muted(true), 2)).unwrap();
+            // Before the next look is due.
+            worker.next = None;
+            assert!(worker.turn(&rx));
+        }
+        assert_eq!(worker.done.set, [(1, Some(3))]);
+        assert_eq!(worker.done.muted, [(1, true)]);
     }
 
     #[test]
@@ -829,7 +893,7 @@ mod tests {
                 2 => {}
                 _ => {
                     told = done.set.clone();
-                    assert_eq!(done.failed, [1]);
+                    assert_eq!(done.muted, [(1, false)]);
                     to.send(Order::Stop).unwrap();
                 }
             });
@@ -859,7 +923,7 @@ mod tests {
         let missing = false;
         let done = |through, set: Vec<_>| Done {
             through,
-            failed: set.iter().map(|(id, _)| *id).collect(),
+            muted: set.iter().map(|(id, _)| (*id, false)).collect(),
             set,
             missing,
         };
