@@ -168,16 +168,19 @@ fn xmp(description: &str) -> String {
     )
 }
 
+/// The only blanks inside a tag of XML.
+const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
+
 /// A tag's name, its attributes as (name, where the value is with its quotes), and what follows the tag. None for one that
 /// is not well formed.
 type Tag<'a> = (&'a str, Vec<(&'a str, Range<usize>)>, usize);
 
 fn tag(xml: &str, start: usize) -> Option<Tag<'_>> {
     let word = |from: usize| {
-        let ends = |c: char| c.is_whitespace() || matches!(c, '=' | '>' | '/');
+        let ends = |c: char| BLANKS.contains(&c) || matches!(c, '=' | '>' | '/');
         from + xml[from..].find(ends).unwrap_or(0)
     };
-    let past_blanks = |from: usize| xml.len() - xml[from..].trim_start().len();
+    let past_blanks = |from: usize| xml.len() - xml[from..].trim_start_matches(BLANKS).len();
     let mut at = word(start);
     let name = &xml[start..at];
     let mut attributes = Vec::new();
@@ -228,7 +231,7 @@ fn read_xmp(xml: &str) -> Option<Found> {
         if let Some(rest) = rest.strip_prefix('/') {
             let name = rest.split_once('>')?.0;
             let (opened, before) = open.pop()?;
-            if name.trim_end() != opened {
+            if name.trim_end_matches(BLANKS) != opened {
                 return None;
             }
             if opened == "rdf:RDF" {
@@ -702,6 +705,7 @@ pub(crate) mod tests {
             packet(&ours, "ftig:Generation=a"),
             packet("", "").replace("</rdf:Description>", ""),
             packet("", "").replace("</rdf:Description>", "</rdf:Other>"),
+            packet("", "").replace("</rdf:RDF>", "</rdf:RDF\u{a0}>"),
             packet("", "").replace("<dc:x/>", &format!("<Generation xmlns=\"{NAMESPACE}\"/>")),
             packet("", "").replace(
                 "<dc:x/>",
