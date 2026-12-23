@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 pub const GAP: Duration = Duration::from_millis(50);
 /// When to look again though nothing was heard, while there is no device or Windows does not answer.
 pub const RETRY: Duration = Duration::from_secs(2);
+/// How often the sessions are listed before a wish is done, when others come each time.
+const LISTS: usize = 3;
 /// Characters of a name that are shown. Names come from other programs.
 pub const MAX_NAME: usize = 40;
 
@@ -257,9 +259,10 @@ pub trait Mixer {
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Listing>;
     /// Sets a volume, from 0 to 1. Where it is then, which for a device may be a step beside. None when Windows did not take
-    /// it, for each session it is for.
+    /// it for each session it is for: they are as they were then.
     fn set(&mut self, key: &Key, volume: f32) -> Option<f32>;
-    fn mute(&mut self, key: &Key, muted: bool);
+    /// The same: whether Windows took it.
+    fn mute(&mut self, key: &Key, muted: bool) -> bool;
 }
 
 /// What became of the person's wishes, up to a look at the volumes, and what that look is worth.
@@ -270,6 +273,8 @@ pub struct Done {
     /// The volumes set since the look before, by id, and the percentage each had right then. None when Windows did not
     /// take it.
     pub set: Vec<(u32, Option<i32>)>,
+    /// Those of which something, the percentage or the mute, was not changed since the look before.
+    pub failed: Vec<u32>,
     /// A device may be left out though it is there, or the default one is not known.
     pub missing: bool,
 }
@@ -342,6 +347,7 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         self.known = programs.filter(|p| p.known).map(|p| p.id).collect();
         (self.tell)(devices, &self.done);
         self.done.set.clear();
+        self.done.failed.clear();
     }
 
     /// Waits for what comes first and does it. False when it was a `Stop`.
@@ -380,24 +386,29 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             }
         }
         // A session that came meanwhile is its program's too.
-        if !wishes.is_empty() && (self.marks.to_list() || !self.listed) {
-            self.look();
+        if !wishes.is_empty() {
+            for _ in 0..LISTS {
+                if self.marks.to_list() || !self.listed {
+                    self.look();
+                }
+            }
         }
         for (id, change) in wishes {
             // Of a program all is changed or nothing: a part would be heard as before.
-            let all = |k: &&Key| k.owner.is_none() || self.known.contains(&id);
+            let known = self.known.contains(&id) && !self.marks.to_list();
+            let all = |k: &&Key| k.owner.is_none() || known;
             let key = self.numbers.key(id).filter(all);
-            match change {
+            let done = match change {
                 Change::Percent(p) => {
                     let to = p.clamp(0, 100) as f32 / 100.0;
                     let at = key.and_then(|key| self.mixer.set(key, to));
                     self.done.set.push((id, at.map(percent)));
+                    at.is_some()
                 }
-                Change::Muted(muted) => {
-                    if let Some(key) = key {
-                        self.mixer.mute(key, muted);
-                    }
-                }
+                Change::Muted(muted) => key.is_some_and(|key| self.mixer.mute(key, muted)),
+            };
+            if !done && !self.done.failed.contains(&id) {
+                self.done.failed.push(id);
             }
         }
         self.done.through = through;
@@ -569,8 +580,9 @@ mod tests {
             Some(volume)
         }
 
-        fn mute(&mut self, key: &Key, muted: bool) {
+        fn mute(&mut self, key: &Key, muted: bool) -> bool {
             self.does(key, format!("muted {muted}"));
+            !self.refuses
         }
     }
 
@@ -626,6 +638,7 @@ mod tests {
         let done = Done {
             through: 7,
             set: vec![(2, Some(5)), (1, Some(40)), (77, None)],
+            failed: vec![77],
             missing: false,
         };
         assert_eq!(last, Some((40, done)));
@@ -766,6 +779,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wish_waits_while_sessions_come_but_not_for_ever() {
+        for (coming, did, failed) in [
+            (2, ["list"; 3].as_slice(), false),
+            (100, ["list"; 1 + LISTS].as_slice(), true),
+        ] {
+            let mut fake = Fake::default();
+            let mut told = None;
+            run(&mut fake, |look, _, done, marks, to| {
+                if look == 1 {
+                    to.send(set(1, Change::Muted(true), 1)).unwrap();
+                }
+                if look <= coming && told.is_none() {
+                    // While that was listed.
+                    marks.list();
+                }
+                if done.through == 1 && told.is_none() {
+                    told = Some(!done.failed.is_empty());
+                    to.send(Order::Stop).unwrap();
+                }
+            });
+            assert_eq!(told, Some(failed));
+            assert_eq!(fake.did[..did.len()], *did);
+            let muted = fake.did.iter().any(|d| d == "web muted true");
+            assert_eq!(muted, !failed);
+        }
+    }
+
+    #[test]
     fn a_wish_for_a_program_that_is_not_all_there_is_refused() {
         let usual = || Fake::default().usual();
         let mut part = usual();
@@ -788,6 +829,7 @@ mod tests {
                 2 => {}
                 _ => {
                     told = done.set.clone();
+                    assert_eq!(done.failed, [1]);
                     to.send(Order::Stop).unwrap();
                 }
             });
@@ -815,8 +857,9 @@ mod tests {
             }
         });
         let missing = false;
-        let done = |through, set| Done {
+        let done = |through, set: Vec<_>| Done {
             through,
+            failed: set.iter().map(|(id, _)| *id).collect(),
             set,
             missing,
         };

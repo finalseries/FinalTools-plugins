@@ -33,6 +33,8 @@ pub struct Panel {
     page: usize,
     /// The volumes the person set, by id.
     asked: HashMap<u32, Asked>,
+    /// What could not be changed, until the person does the next thing.
+    failed: Option<u32>,
     /// The number of the last wish.
     last: u64,
     drawn: Option<Tree>,
@@ -65,6 +67,7 @@ impl Panel {
             places: (0, Vec::new()),
             page: 0,
             asked: HashMap::new(),
+            failed: None,
             last: 0,
             drawn: None,
             closed: false,
@@ -105,6 +108,7 @@ impl Panel {
             asked.number > done.through
                 || asked.left == Some(now) && (now - asked.percent).abs() <= rough
         });
+        self.failed = done.failed.last().copied().or(self.failed);
         self.missing = done.missing;
         self.found = devices.map_or(Found::Nothing, Found::Devices);
         self.draw();
@@ -119,6 +123,7 @@ impl Panel {
     }
 
     pub fn event(&mut self, event: Event) {
+        self.failed = None;
         match event {
             Event::Slid { id, value, .. } => {
                 if let Some(id) = number(&id, "volume.") {
@@ -164,6 +169,18 @@ impl Panel {
             self.remote.ui(tree.clone());
             self.drawn = Some(tree);
         }
+    }
+
+    /// Of what is shown.
+    fn name(&self, id: u32) -> Option<&str> {
+        let programs = self.places.1.iter().find(|p| p.id == id);
+        let device = || match &self.found {
+            Found::Devices(devices) => devices.iter().find(|d| d.id == id),
+            _ => None,
+        };
+        programs
+            .map(|p| p.name.as_str())
+            .or_else(|| device().map(|d| d.name.as_str()))
     }
 
     fn tree(&mut self) -> Tree {
@@ -227,6 +244,9 @@ impl Panel {
                     ));
                 }
             }
+        }
+        if let Some(name) = self.failed.and_then(|id| self.name(id)) {
+            lines.push(hint("failed", &format!("没能更改「{name}」，请再试一次")));
         }
         Tree {
             root: node("all", Kind::Column { children: lines }),
@@ -435,6 +455,7 @@ mod tests {
         Done {
             through,
             set,
+            failed: Vec::new(),
             missing,
         }
     }
@@ -619,6 +640,33 @@ mod tests {
         assert!(drawn()
             .unwrap()
             .contains(&"web 40% [静音 mute.4]".to_string()));
+    }
+
+    #[test]
+    fn it_says_what_could_not_be_changed() {
+        let (mut p, _rx) = panel();
+        found(&mut p, Some(speakers(40)), 0);
+        let before = drawn().unwrap();
+        let failed = |id| Done {
+            failed: vec![id],
+            ..done(1, vec![], false)
+        };
+        for (id, name) in [(4, "web"), (1, "扬声器")] {
+            p.event(clicked(&format!("mute.{id}")));
+            p.found(Some(speakers(40)), &failed(id));
+            // Below the rest, so that nothing moves.
+            let shown = drawn().unwrap();
+            assert_eq!(shown[..6], before);
+            assert_eq!(shown[6..], [format!("没能更改「{name}」，请再试一次")]);
+            // Until the next try.
+            found(&mut p, Some(speakers(40)), 1);
+            assert_eq!(drawn(), None);
+            p.event(clicked(&format!("mute.{id}")));
+            assert_eq!(drawn().unwrap(), before);
+        }
+        // Of one that is gone there is nothing to say.
+        p.found(Some(speakers(40)), &failed(77));
+        assert_eq!(drawn(), None);
     }
 
     #[test]

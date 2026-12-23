@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_NOT_FOUND, E_FAIL, PROPERTYKEY, RPC_E_DISCONNECTED,
-    S_OK,
+    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+    ERROR_NOT_FOUND, E_FAIL, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -447,6 +447,12 @@ impl Listened {
         }
     }
 
+    /// Of the sessions of one program. None when one has none.
+    fn volumes(&self, owner: &Owner) -> Option<Vec<ISimpleAudioVolume>> {
+        let own = self.sessions.iter().filter(|s| s.owner == *owner);
+        own.map(|s| s.volume.clone()).collect()
+    }
+
     /// And whether every session gave an answer.
     fn read(&self) -> Result<(Output, bool)> {
         // SAFETY: calls on live objects of this thread.
@@ -555,7 +561,9 @@ impl CoreAudio {
         let mut owner = |session: &IAudioSessionControl2, id: Option<String>| {
             let known = id.as_ref().and_then(|id| known.get(id)).cloned();
             let whose = known.or_else(|| Whose::of(session, id.as_deref()))?;
-            if let Some(id) = id {
+            // Whose program was not told may be told the next time.
+            let told = !matches!(whose.owner, Owner::Unknown(_));
+            if let Some(id) = id.filter(|_| told) {
                 owners.insert(id, whose.clone());
             }
             Some(whose)
@@ -673,34 +681,51 @@ impl Mixer for CoreAudio {
                 output.volume.GetMasterVolumeLevelScalar().ok()
             };
         };
-        let mut all = true;
-        for session in output.sessions.iter().filter(|s| s.owner == *owner) {
-            // SAFETY: as above.
-            let set =
-                |v: &ISimpleAudioVolume| unsafe { v.SetMasterVolume(volume, std::ptr::null()) };
-            all &= session.volume.as_ref().is_some_and(|v| set(v).is_ok());
-        }
-        all.then_some(volume)
+        // SAFETY: as above.
+        let get = |v: &ISimpleAudioVolume| unsafe { v.GetMasterVolume() };
+        let set = |v: &ISimpleAudioVolume, to| unsafe { v.SetMasterVolume(to, std::ptr::null()) };
+        all_or_none(output.volumes(owner), volume, get, set).then_some(volume)
     }
 
-    /// What does not work is seen at the next look.
-    fn mute(&mut self, key: &Key, muted: bool) {
+    fn mute(&mut self, key: &Key, muted: bool) -> bool {
         let Some(output) = self.outputs.iter().find(|o| o.id == key.output) else {
-            return;
+            return false;
+        };
+        let Some(owner) = &key.owner else {
+            // SAFETY: as in `set`.
+            return unsafe { output.volume.SetMute(muted, std::ptr::null()) }.is_ok();
         };
         // SAFETY: as in `set`.
-        unsafe {
-            let Some(owner) = &key.owner else {
-                let _ = output.volume.SetMute(muted, std::ptr::null());
-                return;
-            };
-            for session in output.sessions.iter().filter(|s| s.owner == *owner) {
-                if let Some(volume) = &session.volume {
-                    let _ = volume.SetMute(muted, std::ptr::null());
+        let get = |v: &ISimpleAudioVolume| unsafe { v.GetMute() }.map(|m| m.as_bool());
+        let set = |v: &ISimpleAudioVolume, to| unsafe { v.SetMute(to, std::ptr::null()) };
+        all_or_none(output.volumes(owner), muted, get, set)
+    }
+}
+
+/// Sets each to `to`. When one does not take it, those before are set back, and it is false: a part of a program would
+/// look as if it were done.
+fn all_or_none<V, T: Copy>(
+    volumes: Option<Vec<V>>,
+    to: T,
+    get: impl Fn(&V) -> Result<T>,
+    set: impl Fn(&V, T) -> Result<()>,
+) -> bool {
+    let Some(volumes) = volumes else {
+        return false;
+    };
+    let mut before = Vec::new();
+    for volume in &volumes {
+        match get(volume).and_then(|was| set(volume, to).map(|()| was)) {
+            Ok(was) => before.push((volume, was)),
+            Err(_) => {
+                for (volume, was) in before {
+                    let _ = set(volume, was);
                 }
+                return false;
             }
         }
     }
+    true
 }
 
 /// Whose a session is, and what its file says of the program's name. Neither changes while the session lives.
@@ -712,7 +737,8 @@ struct Whose {
 }
 
 impl Whose {
-    /// `instance` is Windows' identifier of this very session. None when nothing tells it from another.
+    /// `instance` is Windows' identifier of this very session. None when nothing tells it from another, or when the program
+    /// may be told if it is asked again.
     fn of(session: &IAudioSessionControl2, instance: Option<&str>) -> Option<Whose> {
         let nameless = |owner| {
             Some(Whose {
@@ -726,7 +752,7 @@ impl Whose {
             if session.IsSystemSoundsSession() == S_OK {
                 return nameless(Owner::System);
             }
-            let Some(path) = session.GetProcessId().ok().and_then(program_of) else {
+            let Some(path) = session.GetProcessId().and_then(program_of).ok()? else {
                 let id = session.GetSessionIdentifier().map(|id| text(id));
                 let id = id.ok().filter(|id| !id.is_empty());
                 return nameless(Owner::Unknown(id.or(instance.map(Into::into))?));
@@ -754,16 +780,23 @@ impl Whose {
     }
 }
 
-/// The path of a running program. None for one with more rights than this.
-fn program_of(process: u32) -> Option<String> {
+/// The path of a running program. None for one that this may not ask, and for one that is no more.
+fn program_of(process: u32) -> Result<Option<String>> {
     if process == 0 {
-        return None;
+        return Ok(None);
     }
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
     // SAFETY: the buffer is as long as said and lives through the call; the handle is closed here, once.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) {
+            Ok(handle) => handle,
+            Err(e) => {
+                let never = [ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER];
+                let never = never.iter().any(|n| n.to_hresult() == e.code());
+                return if never { Ok(None) } else { Err(e) };
+            }
+        };
         let named = QueryFullProcessImageNameW(
             handle,
             PROCESS_NAME_WIN32,
@@ -771,9 +804,10 @@ fn program_of(process: u32) -> Option<String> {
             &mut length,
         );
         let _ = CloseHandle(handle);
-        named.ok()?;
+        named?;
     }
-    String::from_utf16(path.get(..length as usize)?).ok()
+    let path = path.get(..length as usize).unwrap_or_default();
+    Ok(Some(String::from_utf16_lossy(path)))
 }
 
 /// Whether the file is on a drive of this computer. Reading another would go over the network, which the plug-in does not do,
@@ -914,10 +948,40 @@ mod tests {
     }
 
     #[test]
+    fn what_one_session_does_not_take_is_undone_for_the_others() {
+        use std::cell::Cell;
+        let get = |v: &(Cell<i32>, bool)| Ok(v.0.get());
+        let set = |v: &(Cell<i32>, bool), to| {
+            if v.1 {
+                v.0.set(to);
+            }
+            v.1.then_some(()).ok_or(E_FAIL.into())
+        };
+        let volumes = |takes: [bool; 3]| [1, 2, 3].map(|n| (Cell::new(n), takes[n as usize - 1]));
+        for (takes, done, then) in [
+            ([true, true, true], true, [9, 9, 9]),
+            ([true, true, false], false, [1, 2, 3]),
+            ([false, true, true], false, [1, 2, 3]),
+        ] {
+            let volumes = volumes(takes);
+            let all = volumes.iter().collect();
+            let (get, set) = (|v: &&_| get(v), |v: &&_, to| set(v, to));
+            assert_eq!(all_or_none(Some(all), 9, get, set), done);
+            assert_eq!(volumes.map(|v| v.0.get()), then);
+        }
+        let (get, set) = (|_: &()| Ok(1), |_: &(), _| Ok(()));
+        assert!(!all_or_none(None, 9, get, set));
+    }
+
+    #[test]
     fn a_program_has_a_path_and_a_name() {
-        let path = program_of(std::process::id()).unwrap();
+        let path = program_of(std::process::id()).unwrap().unwrap();
         assert!(path.ends_with(".exe"), "{path}");
-        assert_eq!(program_of(0), None);
+        // None, one that no user may ask, and one that is not: numbers are multiples of four.
+        for process in [0, 4, 7] {
+            let told = program_of(process).unwrap();
+            assert!(told.is_none_or(|p| process == 4 && !p.is_empty()));
+        }
         let system = std::env::var("SystemRoot").unwrap();
         assert!(description(&format!(r"{system}\explorer.exe")).is_some_and(|n| !n.is_empty()));
         // A test program has no version information.
@@ -992,7 +1056,12 @@ mod tests {
     fn what_is_set_is_heard_and_read_back() {
         let _com = Com::enter();
         let playing = play();
-        let me = Owner::Program(program_of(std::process::id()).unwrap().to_lowercase());
+        let me = Owner::Program(
+            program_of(std::process::id())
+                .unwrap()
+                .unwrap()
+                .to_lowercase(),
+        );
         let (to, orders) = channel();
         let marks = Arc::new(Marks::new(to));
         let mut audio = CoreAudio::new(marks.clone());
@@ -1024,7 +1093,7 @@ mod tests {
             assert!((now.volume - volume).abs() < 1e-4);
         }
         for muted in [true, false] {
-            audio.mute(&key, muted);
+            assert!(audio.mute(&key, muted));
             heard("a mute");
             assert_eq!(own(&audio.read().unwrap().outputs).muted, muted);
         }
