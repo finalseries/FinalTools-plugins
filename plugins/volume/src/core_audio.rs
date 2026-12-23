@@ -390,7 +390,7 @@ struct Listened {
     sessions: Vec<Heard>,
     /// No session is left out because it gave no answer.
     whole: bool,
-    /// All of this is listened to, and the device told its name.
+    /// All of this is listened to, and told its name.
     heard: bool,
     ears: Ears,
 }
@@ -467,9 +467,10 @@ impl Listened {
             let ear = self.ears.session.clone();
             // SAFETY: a call on a live object of this thread; `ear` is kept until the drop takes this back.
             let hears = unsafe { control.RegisterAudioSessionNotification(&ear) }.is_ok();
-            self.heard &= hears;
+            let (name, told) = whose.name(&control);
+            self.heard &= hears && told;
             self.sessions.push(Heard {
-                name: whose.name(&control),
+                name,
                 owner: whose.owner,
                 volume: control.cast().ok(),
                 control,
@@ -811,9 +812,12 @@ impl Whose {
         };
         // SAFETY: calls on a live object of this thread; `text` frees what it is given.
         unsafe {
-            if session.IsSystemSoundsSession() == S_OK {
+            // An error tells neither.
+            let system = session.IsSystemSoundsSession();
+            if system == S_OK {
                 return nameless(Owner::System);
             }
+            system.ok().ok()?;
             let Some(path) = maker(session).and_then(program_of).ok()? else {
                 let id = text(session.GetSessionIdentifier().ok()?);
                 let id = if id.is_empty() { instance.into() } else { id };
@@ -828,17 +832,24 @@ impl Whose {
         }
     }
 
-    /// The session's own name may change at any time.
-    fn name(&self, session: &IAudioSessionControl2) -> String {
-        if let Some(described) = &self.described {
-            return described.clone();
-        }
+    /// And whether it is that for sure. The session's own name may change at any time.
+    fn name(&self, session: &IAudioSessionControl2) -> (String, bool) {
         // SAFETY: as in `of`.
-        let called = unsafe { session.GetDisplayName().map(|n| text(n)) };
+        self.name_or(|| unsafe { session.GetDisplayName().map(|n| text(n)) })
+    }
+
+    /// The same, with what the session is `called`.
+    fn name_or(&self, called: impl FnOnce() -> Result<String>) -> (String, bool) {
+        if let Some(described) = &self.described {
+            return (described.clone(), true);
+        }
+        let called = called();
+        let told = called.is_ok();
         // A resource's address, not a name, when it begins with `@`.
         let named = |n: &String| !n.trim().is_empty() && !n.starts_with('@');
         let called = called.ok().filter(named);
-        called.or_else(|| self.file.clone()).unwrap_or_default()
+        let name = called.or_else(|| self.file.clone()).unwrap_or_default();
+        (name, told)
     }
 }
 
@@ -1113,6 +1124,24 @@ mod tests {
         assert_eq!((one.0.get(), two.0.get()), (1, 2));
         let (get, set) = (|_: &()| Ok(1), |_: &(), _| Ok(()));
         assert!(!all_or_none(None, 9, get, set, same));
+    }
+
+    #[test]
+    fn a_name_that_was_not_told_is_asked_for_again() {
+        let whose = |described: Option<&str>| Whose {
+            owner: Owner::System,
+            described: described.map(String::from),
+            file: Some("app".into()),
+        };
+        let name = |told: Result<&str>| whose(None).name_or(|| told.map(String::from));
+        assert_eq!(name(Ok("App")), ("App".into(), true));
+        for none in ["", " ", "@%SystemRoot%,-1"] {
+            assert_eq!(name(Ok(none)), ("app".into(), true));
+        }
+        assert_eq!(name(Err(E_FAIL.into())), ("app".into(), false));
+        // Not even asked for when its file says it.
+        let described = whose(Some("The App")).name_or(|| panic!());
+        assert_eq!(described, ("The App".into(), true));
     }
 
     #[test]
