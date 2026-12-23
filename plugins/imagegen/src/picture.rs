@@ -171,6 +171,25 @@ fn xmp(description: &str) -> String {
 /// The only blanks inside a tag of XML.
 const BLANKS: [char; 4] = [' ', '\t', '\r', '\n'];
 
+/// Whether `name` is one of XML with namespaces: a word, or two with a colon between them.
+fn is_name(name: &str) -> bool {
+    let first = |c: char| {
+        matches!(c, 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}' | '\u{f8}'..='\u{2ff}'
+            | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}' | '\u{200c}' | '\u{200d}' | '\u{2070}'..='\u{218f}'
+            | '\u{2c00}'..='\u{2fef}' | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}'
+            | '\u{10000}'..='\u{effff}')
+    };
+    let later = |c: char| {
+        first(c)
+            || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}' | '\u{2040}')
+    };
+    let word = |w: &str| w.starts_with(first) && w.chars().all(later);
+    match name.split_once(':') {
+        Some((prefix, own)) => word(prefix) && word(own),
+        None => word(name),
+    }
+}
+
 /// A tag's name, its attributes as (name, where the value is with its quotes), and what follows the tag. None for one that
 /// is not well formed.
 type Tag<'a> = (&'a str, Vec<(&'a str, Range<usize>)>, usize);
@@ -183,13 +202,18 @@ fn tag(xml: &str, start: usize) -> Option<Tag<'_>> {
     let past_blanks = |from: usize| xml.len() - xml[from..].trim_start_matches(BLANKS).len();
     let mut at = word(start);
     let name = &xml[start..at];
-    let mut attributes = Vec::new();
+    let mut attributes: Vec<(&str, Range<usize>)> = Vec::new();
     loop {
+        let before = at;
         at = past_blanks(at);
         if xml[at..].starts_with(['/', '>']) {
-            return (!name.is_empty()).then_some((name, attributes, at));
+            return is_name(name).then_some((name, attributes, at));
         }
         let end = word(at);
+        let own = &xml[at..end];
+        if at == before || !is_name(own) || attributes.iter().any(|(n, _)| *n == own) {
+            return None;
+        }
         let equals = past_blanks(end);
         let from = past_blanks(equals + xml[equals..].strip_prefix('=').map(|_| 1)?);
         let quote = xml[from..]
@@ -197,7 +221,10 @@ fn tag(xml: &str, start: usize) -> Option<Tag<'_>> {
             .next()
             .filter(|c| matches!(c, '"' | '\''))?;
         let to = from + 2 + xml[from + 1..].find(quote)?;
-        attributes.push((&xml[at..end], from..to));
+        if xml[from..to].contains('<') {
+            return None;
+        }
+        attributes.push((own, from..to));
         at = to;
     }
 }
@@ -706,6 +733,13 @@ pub(crate) mod tests {
             packet("", "").replace("</rdf:Description>", ""),
             packet("", "").replace("</rdf:Description>", "</rdf:Other>"),
             packet("", "").replace("</rdf:RDF>", "</rdf:RDF\u{a0}>"),
+            packet("", "").replace("<dc:x/>", "<dc:x\u{a0}y></dc:x\u{a0}y>"),
+            packet("", "").replace("<dc:x/>", "<dc:x:y/>"),
+            packet("", "").replace("<dc:x/>", "<1/>"),
+            packet("", "\u{a0}dc:b=\"1\""),
+            packet("", "dc:b=\"1\" dc:b=\"2\""),
+            packet("", "dc:b=\"1\"dc:c=\"2\""),
+            packet("", "dc:b=\"<\""),
             packet("", "").replace("<dc:x/>", &format!("<Generation xmlns=\"{NAMESPACE}\"/>")),
             packet("", "").replace(
                 "<dc:x/>",
