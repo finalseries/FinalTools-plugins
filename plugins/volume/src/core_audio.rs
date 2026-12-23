@@ -24,7 +24,7 @@ use windows::Win32::Media::Audio::{
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -170,8 +170,6 @@ struct CoreAudio {
     /// Whose each session is, by Windows' identifier of it. Looked up when it is first seen: later its process number may
     /// be another program's.
     owners: HashMap<String, Whose>,
-    /// The default device the last time that Windows told.
-    default: Option<String>,
 }
 
 /// One [`Ear`], by each of its interfaces.
@@ -228,7 +226,7 @@ struct Listened {
     volume: IAudioEndpointVolume,
     manager: IAudioSessionManager2,
     sessions: Vec<Heard>,
-    /// No session is left out because it gave no answer.
+    /// No session is left out because it gave no answer, and all of this is listened to.
     whole: bool,
     ears: Ears,
 }
@@ -238,7 +236,8 @@ struct Heard {
     volume: ISimpleAudioVolume,
     owner: Owner,
     name: String,
-    ear: IAudioSessionEvents,
+    /// None when Windows did not take it: this session tells nothing, and is still read and set.
+    ear: Option<IAudioSessionEvents>,
 }
 
 impl Listened {
@@ -262,11 +261,11 @@ impl Listened {
                 ears: ears.clone(),
             };
             // From here on the drop takes back whatever of this was done.
-            listened.volume.RegisterControlChangeNotify(&ears.volume)?;
-            listened
-                .manager
-                .RegisterSessionNotification(&ears.created)?;
-            listened.hear_sessions(owner)?;
+            let volume = listened.volume.RegisterControlChangeNotify(&ears.volume);
+            let created = listened.manager.RegisterSessionNotification(&ears.created);
+            let sessions = listened.hear_sessions(owner);
+            // What is not listened to is still read and set. It is listed again soon.
+            listened.whole &= volume.is_ok() && created.is_ok() && sessions.is_ok();
             Ok(listened)
         }
     }
@@ -286,16 +285,16 @@ impl Listened {
                     let volume = control.cast()?;
                     let ear = self.ears.session.clone();
                     let whose = owner(&control).ok_or(E_FAIL)?;
-                    control.RegisterAudioSessionNotification(&ear)?;
+                    let hears = control.RegisterAudioSessionNotification(&ear).is_ok();
                     Ok(Heard {
                         name: whose.name(&control),
                         owner: whose.owner,
                         control,
                         volume,
-                        ear,
+                        ear: hears.then_some(ear),
                     })
                 });
-                self.whole &= heard.is_ok();
+                self.whole &= heard.as_ref().is_ok_and(|h| h.ear.is_some());
                 self.sessions.extend(heard.ok());
             }
         }
@@ -366,8 +365,10 @@ impl Heard {
 
 impl Drop for Heard {
     fn drop(&mut self) {
-        // SAFETY: registered before this was made.
-        let _ = unsafe { self.control.UnregisterAudioSessionNotification(&self.ear) };
+        if let Some(ear) = &self.ear {
+            // SAFETY: registered before this was made.
+            let _ = unsafe { self.control.UnregisterAudioSessionNotification(ear) };
+        }
     }
 }
 
@@ -378,7 +379,6 @@ impl CoreAudio {
             outputs: Vec::new(),
             devices: None,
             owners: HashMap::new(),
-            default: None,
         }
     }
 
@@ -411,19 +411,14 @@ impl CoreAudio {
                     .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?,
             )
         };
-        let told = match default {
-            Ok(id) => {
-                self.default = Some(id);
-                true
-            }
+        let (default, told) = match default {
+            Ok(id) => (Some(id), true),
             // There is none.
-            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => {
-                self.default = None;
-                true
-            }
-            Err(_) => false,
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => (None, true),
+            // The one from before may be the default no more, so none is said to be.
+            Err(_) => (None, false),
         };
-        let default = self.default.as_deref();
+        let default = default.as_deref();
         let mut found = Listing {
             outputs: Vec::new(),
             whole: told,
@@ -580,8 +575,25 @@ fn program_of(process: u32) -> Option<String> {
     String::from_utf16(path.get(..length as usize)?).ok()
 }
 
-/// The `FileDescription` in a program's version information: what Windows' own mixer and task manager call it.
+/// Whether the file is on a drive of this computer. Reading another would go over the network, which the plug-in does not do,
+/// and might wait for long.
+fn is_local(path: &str) -> bool {
+    let [letter, b':', b'\\', ..] = path.as_bytes() else {
+        return false;
+    };
+    let root = HSTRING::from(format!("{}:\\", char::from(*letter)));
+    // SAFETY: the text ends in a zero and lives through the call.
+    let drive = unsafe { GetDriveTypeW(&root) };
+    // Removable, fixed, optical and in memory; 4 is a network drive, 0 and 1 are not known.
+    letter.is_ascii_alphabetic() && matches!(drive, 2 | 3 | 5 | 6)
+}
+
+/// The `FileDescription` in a program's version information: what Windows' own mixer and task manager call it. None for a
+/// file that is not on this computer.
 fn description(path: &str) -> Option<String> {
+    if !is_local(path) {
+        return None;
+    }
     let path = HSTRING::from(path);
     // SAFETY: the buffer is as long as Windows asked for, and aligned for what it holds.
     let block = unsafe {
@@ -680,6 +692,25 @@ mod tests {
     use windows::Win32::Media::Audio::{
         IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     };
+
+    #[test]
+    fn only_files_on_this_computer_are_read() {
+        let own = std::env::current_exe().unwrap();
+        assert!(is_local(own.to_str().unwrap()));
+        for path in [
+            r"\\server\share\a.exe",
+            r"\\?\UNC\server\share\a.exe",
+            r"\\?\C:\a.exe",
+            r"\Device\Mup\server\share\a.exe",
+            r"C:a.exe",
+            r"1:\a.exe",
+            "a.exe",
+            "",
+        ] {
+            assert!(!is_local(path), "{path}");
+            assert_eq!(description(path), None);
+        }
+    }
 
     #[test]
     fn a_program_has_a_path_and_a_name() {
