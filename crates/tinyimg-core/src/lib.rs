@@ -373,7 +373,7 @@ fn squeeze(
     limit: u64,
     first: Vec<u8>,
 ) -> Result<(Vec<u8>, (u32, u32)), Error> {
-    let mut size = (image.width, image.height);
+    let whole = (image.width, image.height);
     let mut options = *options;
     let mut best = first;
     let fits = |bytes: &[u8]| bytes.len() as u64 <= limit;
@@ -392,25 +392,32 @@ fn squeeze(
                     high = options.quality;
                 }
             }
-            return Ok((best, size));
+            return Ok((best, whole));
         }
     }
     // Bytes go about with the pixels, so each try is close to the one that fits; the profile and the EXIF do not shrink,
-    // which the bound on the tries is for.
+    // which the bound on the tries is for. A smaller picture may take more bytes than a larger one, where two colours
+    // become many, so the smallest file is kept and not the last.
+    let (mut size, mut last) = (whole, best.len());
+    let mut smallest = (best, whole);
     for _ in 0..12 {
-        if fits(&best) || size.0.max(size.1) <= 16 {
+        let side = size.0.max(size.1);
+        if fits(&smallest.0) || side <= 1 {
             break;
         }
-        let by = (limit as f64 / best.len() as f64).sqrt().clamp(0.1, 0.99) * 0.97;
-        let side = ((f64::from(size.0.max(size.1)) * by) as u32).max(16);
+        let by = (limit as f64 / last as f64).sqrt().clamp(0.1, 0.99) * 0.97;
+        let side = ((f64::from(side) * by) as u32).clamp(1, side - 1);
         let Some(smaller) = resize::within(image, side) else {
             break;
         };
         size = (smaller.width, smaller.height);
         let bytes = encode(&smaller, format, meta, &options)?.0;
-        best = bytes;
+        last = bytes.len();
+        if last < smallest.0.len() {
+            smallest = (bytes, size);
+        }
     }
-    Ok((best, size))
+    Ok(smallest)
 }
 
 /// `1.2 MB`, `340 KB`, `12 B`.
@@ -1044,6 +1051,44 @@ mod tests {
                 last = len;
             }
         }
+    }
+
+    /// Regression: the last try was given back though an earlier one was smaller, and nothing went under 16 pixels.
+    #[test]
+    fn the_smallest_try_counts_and_an_icon_shrinks_too() {
+        let mut v = 7u32;
+        let mut noise = || {
+            v = v.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (v >> 16) as u8
+        };
+        let rgba: Vec<u8> = (0..16 * 16 * 4).map(|_| noise()).collect();
+        let meta = Metadata::default();
+        let icon = png_codec::encode_lossless(&Image::new(16, 16, rgba).unwrap(), &meta);
+        let limited = |input: &[u8], max_bytes| {
+            let options = Options {
+                max_bytes: Some(max_bytes),
+                ..Options::default()
+            };
+            match compress(input, &options).unwrap() {
+                Outcome::Shrunk { bytes, .. } => bytes.len() as u64,
+                Outcome::AlreadySmall { .. } => input.len() as u64,
+            }
+        };
+        assert!(icon.len() > 1_000);
+        assert!(limited(&icon, 400) <= 400);
+        // Two colours in a fine pattern: next to nothing as they are, thousands of greys once made smaller.
+        let pattern = |i: u32| {
+            if (i % 401 + i / 401).is_multiple_of(2) {
+                0
+            } else {
+                255
+            }
+        };
+        let rgba = (0..401 * 401).flat_map(|i| [pattern(i), pattern(i), pattern(i), 255]);
+        let two = Image::new(401, 401, rgba.collect()).unwrap();
+        let input = png_codec::encode_lossless(&two, &meta);
+        let plain = limited(&input, u64::MAX);
+        assert!(limited(&input, plain - 1) <= plain);
     }
 
     #[test]

@@ -38,20 +38,31 @@ fn take(typed: &mut Typed, word: &str) -> bool {
         let bytes = (value * unit) as u64;
         (bytes >= LEAST_BYTES).then_some(bytes)
     };
+    // What is no limit leaves the one typed before it as it is.
     match unit {
-        "" => typed.quality = number.parse().ok().filter(|q| (1..=100).contains(q)),
-        "k" | "kb" => typed.max_bytes = bytes(1e3),
-        "m" | "mb" => typed.max_bytes = bytes(1e6),
-        "px" | "像素" => {
-            typed.max_side = number.parse().ok().filter(|s| *s >= LEAST_SIDE);
-            return typed.max_side.is_some();
+        "" => {
+            let quality = number.parse().ok().filter(|q| (1..=100).contains(q));
+            typed.quality = quality.or(typed.quality);
+            quality.is_some()
         }
-        _ => return false,
+        "k" | "kb" | "m" | "mb" => {
+            let most = bytes(if unit.starts_with('k') { 1e3 } else { 1e6 });
+            typed.max_bytes = most.or(typed.max_bytes);
+            most.is_some()
+        }
+        "px" | "像素" => {
+            let side = number.parse().ok().filter(|s| *s >= LEAST_SIDE);
+            typed.max_side = side.or(typed.max_side);
+            side.is_some()
+        }
+        _ => false,
     }
-    if unit.is_empty() {
-        typed.quality.is_some()
-    } else {
-        typed.max_bytes.is_some()
+}
+
+impl Typed {
+    /// Something is asked for that only this computer's own compression does.
+    pub fn limits(&self) -> bool {
+        self.quality.is_some() || self.max_bytes.is_some() || self.max_side.is_some()
     }
 }
 
@@ -84,6 +95,14 @@ mod tests {
         assert_eq!(parse("1.5MB").max_bytes, Some(1_500_000));
         assert_eq!(parse("1080像素").max_side, Some(1080));
         assert_eq!(parse(""), Typed::default());
+    }
+
+    #[test]
+    fn a_word_that_is_no_limit_takes_none_away() {
+        let typed = parse("200k 0k 1920px 3px 70 700");
+        assert_eq!(typed.max_bytes, Some(200_000));
+        assert_eq!((typed.max_side, typed.quality), (Some(1920), Some(70)));
+        assert_eq!(typed.unknown.as_deref(), Some("0k"));
     }
 
     #[test]

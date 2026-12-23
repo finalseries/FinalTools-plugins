@@ -554,6 +554,125 @@ fn an_original_that_cannot_be_recycled_or_just_changed_stays() {
     assert_eq!(bin.names(), [""; 0]);
 }
 
+/// Regression: the settings were those of the moment the files had been looked at, so that a picture pasted for this
+/// computer went to Tinify.
+#[test]
+fn what_is_handed_in_gets_the_settings_of_that_moment() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    let order = panel.plugin.shared.lock().order();
+    panel.plugin.shared.lock().settings.cloud = true;
+    panel.plugin.shared.lock().settings.key = "k".into();
+    crate::take_in(&panel.plugin.shared, vec![path], order);
+    panel.work();
+    assert!(panel.requests().is_empty());
+    assert_eq!(dir.names(), ["a.min.png", "a.png"]);
+}
+
+/// Tinify keeps no limits: a picture that was to have one went up without it.
+#[test]
+fn a_picture_with_a_limit_is_not_uploaded() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &testdata("gradient.png"));
+    let mut panel = Panel::cloud("k");
+    panel.input("oops");
+    assert!(panel.text("limits").starts_with("看不懂「oops」"));
+    panel.input("30k");
+    assert!(panel.text("place-meaning").contains("不会上传"));
+    assert!(panel.tree.find("levels").is_some());
+    panel.drop(&[&path]);
+    panel.work();
+    assert!(panel.requests().is_empty());
+    assert!(dir.read("a.min.png").len() <= 30_000);
+    panel.input("");
+    assert!(panel.tree.find("levels").is_none());
+    assert_eq!(panel.text("redo"), "上传到 Tinify 重做 1 张");
+}
+
+/// Regression: requests of pictures taken out of the list were not counted.
+#[test]
+fn no_more_are_on_their_way_after_the_list_was_cleared() {
+    let dir = Folder::new();
+    let paths: Vec<PathBuf> = (0..2 * MAX_ON_WAY)
+        .map(|i| dir.file(&format!("{i}.png"), &picture()))
+        .collect();
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut panel = Panel::cloud("k");
+    panel.drop(&paths[..MAX_ON_WAY]);
+    panel.work();
+    let first = panel.requests();
+    assert_eq!(first.len(), MAX_ON_WAY);
+    panel.click("clear");
+    panel.drop(&paths[MAX_ON_WAY..]);
+    panel.work();
+    assert!(panel.requests().is_empty());
+    panel.answer(first[0].0, 500, &[], &[]);
+    assert_eq!(panel.requests().len(), 1, "one answered, one more goes");
+}
+
+/// Regression: the file under the old name was taken for the same picture.
+#[test]
+fn another_picture_under_the_old_name_leaves_the_first_one_s_result() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    panel.drop(&[&path]);
+    panel.work();
+    let first = dir.read("a.min.png");
+    panel.press(0, "look");
+    panel.work();
+    dir.file("a.png", &testdata("gradient.png"));
+    panel.drop(&[&path]);
+    assert!(panel.tree.find("look").is_none(), "it is of the one before");
+    panel.work();
+    assert_eq!(dir.names(), ["a.min (1).png", "a.min.png", "a.png"]);
+    assert_eq!(dir.read("a.min.png"), first);
+}
+
+/// Regression: a result no smaller took the one before with it though the original was gone.
+#[test]
+fn the_last_copy_is_not_deleted() {
+    let dir = Folder::new();
+    let input = small_picture();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    panel.drop(&[&path]);
+    panel.work();
+    panel.click("cloud");
+    let (id, value) = ("key".into(), "k".into());
+    panel.event(Event::Submitted { id, value });
+    panel.out.clear();
+    panel.click("redo");
+    panel.work();
+    let up = panel.requests().remove(0).0;
+    panel.answer(up, 201, &[("Location", OUTPUT)], &[]);
+    let down = panel.requests().remove(0).0;
+    let kept = dir.read("a.min.png");
+    std::fs::remove_file(&path).unwrap();
+    // Whole, of the same size, and larger than the original was.
+    let large = png(120, 80, |x, y| [x as u8, y as u8, (x * y) as u8, 254]);
+    assert!(large.len() as u64 >= picture().len() as u64 && input.len() < large.len());
+    panel.answer(down, 200, &[], &large);
+    assert!(
+        panel.said(0).contains("保留了之前的结果"),
+        "{}",
+        panel.said(0)
+    );
+    assert_eq!(dir.read("a.min.png"), kept);
+}
+
+#[test]
+fn copied_pictures_that_are_gone_are_told_from_other_files() {
+    let dir = Folder::new();
+    let mut panel = Panel::open();
+    *panel.desk.files.lock().unwrap() = vec![dir.0.join("gone.png"), dir.file("a.txt", b"")];
+    panel.click("paste");
+    let notices = panel.notices();
+    assert!(notices[0].0.starts_with("1 个不是"));
+    assert!(notices[1].0.starts_with("1 张图片不见了"));
+}
+
 /// The result may be all the person has left of the picture.
 #[test]
 fn a_failed_redo_keeps_the_result_there_is() {

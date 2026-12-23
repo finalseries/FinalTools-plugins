@@ -12,17 +12,19 @@ pub trait Desktop: Send + Sync {
     fn copy(&self, files: &[&Path]) -> bool;
     /// Opens the file's folder with the file selected.
     fn reveal(&self, file: &Path);
-    /// Puts the file in the recycle bin, and says where it is now. `None`: it could not go there, and is where it was.
+    /// Puts the file in the recycle bin, and says where it is now. `None`: it is not known to be there. Mostly it is where
+    /// it was then.
     fn recycle(&self, file: &Path) -> Option<PathBuf>;
 }
 
 #[cfg(windows)]
-pub use windows_desktop::Windows;
+pub use windows_desktop::{move_new, Windows};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_desktop {
     use std::ffi::OsString;
+    use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{channel, Sender};
@@ -30,6 +32,7 @@ mod windows_desktop {
 
     use windows::core::{implement, w, Ref, Result, HRESULT, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{GlobalFree, E_ABORT, HANDLE, HGLOBAL, HWND, POINT};
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -92,10 +95,35 @@ mod windows_desktop {
         }
 
         fn recycle(&self, file: &Path) -> Option<PathBuf> {
-            let bin = on_a_thread(|| recycle(file).ok().flatten()).flatten();
-            // Gone without a word of where to: the result still belongs in its place.
-            bin.or_else(|| (!file.exists()).then(PathBuf::new))
+            on_a_thread(|| recycle(file).ok().flatten()).flatten()
         }
+    }
+
+    /// Moves a file within its folder or drive in one step, and only to where nothing is: `std`'s own `rename` writes over
+    /// what is there.
+    pub fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+        let (from, to) = (long(from)?, long(to)?);
+        // SAFETY: both strings live through the call.
+        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
+            // The code in a HRESULT made from one.
+            .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    }
+
+    /// The path in the form that may be longer than 260 characters, as `std` gives it to Windows.
+    fn long(path: &Path) -> io::Result<HSTRING> {
+        let path = std::path::absolute(path)?;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let starts = |with: &str| wide.starts_with(&with.encode_utf16().collect::<Vec<_>>());
+        let (prefix, from) = match () {
+            () if starts(r"\\?\") || starts(r"\\.\") => ("", 0),
+            () if starts(r"\\") => (r"\\?\UNC\", 2),
+            () => (r"\\?\", 0),
+        };
+        let whole: Vec<u16> = prefix
+            .encode_utf16()
+            .chain(wide[from..].iter().copied())
+            .collect();
+        Ok(HSTRING::from_wide(&whole))
     }
 
     fn recycle(file: &Path) -> Result<Option<PathBuf>> {
@@ -441,8 +469,23 @@ mod windows_desktop {
             }
             assert_eq!(
                 Windows.recycle(&dir.file("a", b"").with_file_name("none")),
-                Some(PathBuf::new())
+                None
             );
+        }
+
+        #[test]
+        fn a_move_writes_over_nothing_and_takes_long_paths() {
+            let dir = Folder::new();
+            let (a, b) = (dir.file("a", b"a"), dir.file("b", b"b"));
+            let taken = move_new(&a, &b).unwrap_err();
+            assert_eq!(taken.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&b).unwrap(), b"b");
+            let gone = move_new(&a.with_file_name("none"), &b).unwrap_err();
+            assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+            let deep = a.with_file_name("d".repeat(200)).join("e".repeat(200));
+            std::fs::create_dir_all(&deep).unwrap();
+            move_new(&a, &deep.join("a")).unwrap();
+            assert_eq!(std::fs::read(deep.join("a")).unwrap(), b"a");
         }
 
         /// The clipboard itself is the person's: what would go there is read back without it.

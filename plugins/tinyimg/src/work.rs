@@ -10,7 +10,7 @@ use std::time::Duration;
 use tinyimg_core::{size_text, Error, Format, Outcome, Probe, Unsupported};
 
 use crate::desktop::Desktop;
-use crate::files::{self, Placed, Written};
+use crate::files::{self, Known, Placed};
 use crate::settings::Job;
 use crate::state::{Entry, Look, Phase, State, Task, MAX_FILE_BYTES};
 
@@ -128,9 +128,9 @@ impl Shared {
     }
 
     pub fn run(&self, task: Task) {
-        let file = match &task {
-            Task::Look { .. } => None,
-            Task::Check { file, .. } | Task::Make { file, .. } => Some(*file),
+        let of = match &task {
+            Task::Look { look, .. } => Err(*look),
+            Task::Check { file, .. } | Task::Make { file, .. } => Ok(*file),
         };
         // A decoder that gives up on a strange file takes one picture with it, not the panel.
         let done = catch_unwind(AssertUnwindSafe(|| match task {
@@ -148,30 +148,56 @@ impl Shared {
                 let _room = self.room(original);
                 self.finish(file, crate::tinify::check(body, original, size));
             }
-            Task::Make { file, path, job } => self.make(file, &path, &job),
+            Task::Make { file, job } => self.make(file, &job),
         }));
         if done.is_err() {
-            self.change(|s| match (file, s.look) {
-                (Some(file), _) => s.fail(file, Fail::again("处理这张图片时出错")),
-                (None, Some(look)) => s.looked(look, None),
-                (None, None) => {}
+            self.change(|s| match of {
+                Ok(file) => s.fail(file, Fail::again("处理这张图片时出错")),
+                // This one, and not another the person went on to.
+                Err(look) => s.looked(look, None),
             });
         }
     }
 
-    fn make(&self, file: u32, path: &Path, job: &Job) {
-        // Before it is read: a change while it is read counts as one.
-        let as_it_is = Written::of(path.into()).ok();
-        let read = read(path).and_then(|bytes| {
+    /// Where the original of a picture is. One handed in again may be another picture under the old name: that is an
+    /// original of its own then, and what was written for the one before is no longer this plug-in's to replace.
+    fn original(&self, file: u32) -> Option<PathBuf> {
+        let mut state = self.lock();
+        let entry = state.entry(file)?;
+        let original = entry.original.clone();
+        if !std::mem::take(&mut entry.handed_in_again) {
+            return Some(original);
+        }
+        let there = if entry.replaced() {
+            entry.written.clone()
+        } else {
+            entry.read.clone()
+        };
+        drop(state);
+        if there.is_none_or(|known| known.untouched()) {
+            return Some(original);
+        }
+        let mut state = self.lock();
+        let entry = state.entry(file)?;
+        entry.written = None;
+        entry.original.clone_from(&entry.path);
+        Some(entry.original.clone())
+    }
+
+    fn make(&self, file: u32, job: &Job) {
+        let Some(path) = self.original(file) else {
+            return;
+        };
+        let read = read(&path).and_then(|(known, bytes)| {
             // The header first: what cannot be done is known before an upload spends a compression.
             let probe = tinyimg_core::probe(&bytes).map_err(explain)?;
-            Ok((bytes, probe))
+            Ok((known, bytes, probe))
         });
-        let (bytes, probe) = match read {
+        let (known, bytes, probe) = match read {
             Ok(read) => read,
             Err(fail) => return self.finish(file, Err(fail)),
         };
-        self.change(|s| s.seen(file, as_it_is, bytes.len() as u64, probe));
+        self.change(|s| s.seen(file, known, bytes.len() as u64, probe));
         let options = match job {
             Job::Cloud(key) => return self.change(|s| s.upload(file, key, &bytes)),
             Job::Local(options) => options,
@@ -212,24 +238,32 @@ impl Shared {
                 return self.change(|s| s.fail(file, Fail::for_good(why)));
             }
             Ok(None) => {
-                // The one written under other settings goes: it is not what these give. The original was read just now.
-                let before = entry.written.take();
+                let (before, original) = (entry.written.clone(), entry.read.clone());
                 drop(state);
                 if let Some(before) = before {
+                    // The one written under other settings goes: it is not what these give. Not when it is all that is left.
+                    if !original.is_some_and(|o| o.untouched()) {
+                        let why = "原图刚被改过或不见了，保留了之前的结果";
+                        return self.change(|s| s.changed(file, why));
+                    }
                     before.remove();
                 }
                 return self.change(|s| {
                     if let Some(entry) = s.entry(file) {
+                        entry.written = None;
                         entry.phase = Phase::Small;
                     }
                 });
             }
             // What was written before stays: the original may be gone.
             Err(fail) => {
-                let in_bin = entry.replaced() && !entry.original.exists();
+                let bin = entry.replaced().then(|| entry.original.clone());
                 drop(state);
                 let gone = "原图已经不在回收站里，保留了之前的结果";
-                let fail = if in_bin { Fail::for_good(gone) } else { fail };
+                let fail = match bin {
+                    Some(bin) if !bin.exists() => Fail::for_good(gone),
+                    _ => fail,
+                };
                 return self.change(|s| s.fail(file, fail));
             }
         };
@@ -247,8 +281,7 @@ impl Shared {
                 Err(_) => Err(ErrorKind::Other.into()),
             };
             if matches!(&written, Err(e) if e.kind() == ErrorKind::ResourceBusy) {
-                // What Tinify has is of the picture as it was.
-                entry.location = None;
+                return entry.changed("原图刚被改过，没有替换");
             }
             entry.phase = match written {
                 Ok(put) => {
@@ -267,7 +300,7 @@ impl Shared {
                     ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
                         "原图所在的文件夹不能写入"
                     }
-                    ErrorKind::ResourceBusy => "原图刚被改过，没有替换",
+                    ErrorKind::AlreadyExists => "原处刚有了别的文件，没有写入",
                     ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "磁盘空间不够",
                     _ => "写入失败",
                 })),
@@ -277,13 +310,10 @@ impl Shared {
 
     /// Puts a result beside its original, or in its place.
     fn put(&self, place: &Place, made: &Made) -> std::io::Result<Put> {
-        let mut kept = false;
-        if place.replace {
-            if !place.read.as_ref().is_some_and(Written::untouched) {
-                return Err(ErrorKind::ResourceBusy.into());
-            }
+        let mut kept = None;
+        if let Some(original) = place.replace.as_ref() {
             let recycle = |file: &Path| self.desktop.recycle(file);
-            match files::replace_original(&place.path, &made.bytes, recycle)? {
+            match files::replace_original(original, &made.bytes, recycle)? {
                 Placed::Replaced(written, bin) => {
                     // The one written beside it before is not needed any more.
                     if let Some(before) = &place.before {
@@ -292,7 +322,7 @@ impl Shared {
                     let bin = Some(bin);
                     return Ok(Put { written, bin, kept });
                 }
-                Placed::Kept => kept = true,
+                Placed::Kept(why) => kept = Some(why),
             }
         }
         let before = place.before.as_ref();
@@ -302,7 +332,7 @@ impl Shared {
     }
 
     fn look(&self, look: Look, before: &Path, after: &Path) {
-        let both = read(before).and_then(|b| Ok((b, read(after)?)));
+        let both = read(before).and_then(|b| Ok((b.1, read(after)?.1)));
         let png = both.ok().and_then(|(before, after)| {
             let probe = tinyimg_core::probe(&before).ok()?;
             let _room = self.room(probe);
@@ -331,18 +361,19 @@ impl Shared {
 /// Where a result goes.
 struct Place {
     path: PathBuf,
-    /// In the original's place, which it still has.
-    replace: bool,
-    read: Option<Written>,
-    before: Option<Written>,
+    /// The original whose place it is to take.
+    replace: Option<Known>,
+    before: Option<Known>,
 }
 
 impl Place {
     fn of(entry: &Entry) -> Place {
         Place {
             path: entry.path.clone(),
-            replace: entry.replace && !entry.replaced(),
-            read: entry.read.clone(),
+            replace: entry
+                .read
+                .clone()
+                .filter(|_| entry.replace && !entry.replaced()),
             before: entry.written.clone(),
         }
     }
@@ -350,10 +381,10 @@ impl Place {
 
 /// Where a result is.
 struct Put {
-    written: Written,
+    written: Known,
     /// The original, when the result took its place.
     bin: Option<PathBuf>,
-    kept: bool,
+    kept: Option<&'static str>,
 }
 
 struct Room<'a> {
@@ -368,20 +399,19 @@ impl Drop for Room<'_> {
     }
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, Fail> {
-    let said = |e: std::io::Error| match e.kind() {
+fn read(path: &Path) -> Result<(Known, Vec<u8>), Fail> {
+    let read = Known::read(path, MAX_FILE_BYTES).map_err(|e| match e.kind() {
         ErrorKind::NotFound => Fail::again("文件不见了"),
+        ErrorKind::FileTooLarge => {
+            let size = std::fs::metadata(path).map_or(0, |m| m.len());
+            Fail::too_large(size.max(MAX_FILE_BYTES + 1))
+        }
         _ => Fail::again("读不了这个文件，可能正被其他程序占用"),
-    };
-    let size = std::fs::metadata(path).map_err(said)?.len();
-    if size > MAX_FILE_BYTES {
-        return Err(Fail::too_large(size));
-    }
-    let bytes = std::fs::read(path).map_err(said)?;
-    if bytes.is_empty() {
+    })?;
+    if read.1.is_empty() {
         return Err(Fail::for_good("空文件"));
     }
-    Ok(bytes)
+    Ok(read)
 }
 
 fn explain(e: Error) -> Fail {

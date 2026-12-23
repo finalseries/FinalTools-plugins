@@ -112,13 +112,17 @@ impl Run {
     }
 
     /// Waits for what the plug-in does unasked, from threads of its own, until `enough` says so of one of its actions,
-    /// which is returned.
-    pub fn wait(&mut self, mut enough: impl FnMut(&Action) -> bool) -> Action {
+    /// which is returned. Panics after `limit`.
+    pub fn wait(&mut self, limit: Duration, mut enough: impl FnMut(&Action) -> bool) -> Action {
+        let until = Instant::now() + limit;
         loop {
-            match self.next() {
-                Step::Action(action) if enough(&action) => return action,
-                Step::Action(_) | Step::Done => {}
-                Step::NotGone(end) | Step::Ended(end) => panic!("the plug-in ended: {end:?}"),
+            match self.next_by(until) {
+                Some(Step::Action(action)) if enough(&action) => return action,
+                Some(Step::Action(_) | Step::Done) if Instant::now() < until => {}
+                Some(Step::NotGone(end) | Step::Ended(end)) => {
+                    panic!("the plug-in ended: {end:?}")
+                }
+                _ => panic!("it did not come in {limit:?}"),
             }
         }
     }
@@ -145,13 +149,24 @@ impl Run {
     }
 
     fn next(&mut self) -> Step {
+        // Past the host's own limits there is always a step.
         loop {
-            if let Some(step) = self.host.next() {
+            if let Some(step) = self.next_by(Instant::now() + Duration::from_secs(1)) {
                 return step;
             }
-            // Past the host's own limits there is always a step.
-            let look = Instant::now() + Duration::from_secs(1);
-            let look = self.host.due().map_or(look, |due| due.min(look));
+        }
+    }
+
+    /// The next step, or none by `until`.
+    fn next_by(&mut self, until: Instant) -> Option<Step> {
+        loop {
+            if let Some(step) = self.host.next() {
+                return Some(step);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            let look = self.host.due().map_or(until, |due| due.min(until));
             let _ = self
                 .woken
                 .recv_timeout(look.saturating_duration_since(Instant::now()));

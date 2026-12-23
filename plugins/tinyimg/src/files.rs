@@ -3,59 +3,120 @@
 //! over, but for the file this plug-in wrote for the same picture a moment ago, while it still is as it was left.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use tinyimg_core::Format;
 
+use crate::desktop::move_new;
+
 /// The extensions taken, in lower case.
 pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
-/// Characters of an original's name kept in the result's: with what is added, a file system takes it.
+/// How much of an original's name is kept in the result's, in the UTF-16 units a file system counts, which takes 255.
 const MAX_STEM: usize = 200;
 
-/// A file this plug-in wrote, as it left it.
+/// A file as it was when this plug-in wrote or read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Written {
+pub struct Known {
     pub path: PathBuf,
     size: u64,
     modified: SystemTime,
+    /// Of the bytes: another program may keep the length and the time.
+    hash: u64,
 }
 
-impl Written {
-    /// The file as it is now.
-    pub fn of(path: PathBuf) -> io::Result<Written> {
+impl Known {
+    /// The file at `path`, which holds `bytes`.
+    fn holding(path: PathBuf, bytes: &[u8]) -> io::Result<Known> {
         let meta = fs::metadata(&path)?;
-        Ok(Written {
-            size: meta.len(),
-            modified: meta.modified()?,
+        Ok(Known {
             path,
+            size: bytes.len() as u64,
+            modified: meta.modified()?,
+            hash: hash(bytes),
         })
+    }
+
+    /// Reads a file of `most` bytes at most; a longer one is [`ErrorKind::FileTooLarge`], also one that grows meanwhile.
+    pub fn read(path: &Path, most: u64) -> io::Result<(Known, Vec<u8>)> {
+        let file = File::open(path)?;
+        let modified = file.metadata()?.modified()?;
+        let mut bytes = Vec::new();
+        file.take(most + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > most {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        let known = Known {
+            path: path.into(),
+            size: bytes.len() as u64,
+            modified,
+            hash: hash(&bytes),
+        };
+        Ok((known, bytes))
     }
 
     /// Nobody changed it since.
     pub fn untouched(&self) -> bool {
-        Written::of(self.path.clone()).is_ok_and(|now| now == *self)
+        let modified = fs::metadata(&self.path).and_then(|m| m.modified());
+        modified.is_ok_and(|m| m == self.modified) && self.same_at(&self.path)
+    }
+
+    /// The file at `path` holds the same bytes.
+    fn same_at(&self, path: &Path) -> bool {
+        Known::read(path, self.size).is_ok_and(|(k, _)| (k.size, k.hash) == (self.size, self.hash))
     }
 
     /// Takes it away again, unless somebody changed it.
     pub fn remove(&self) {
-        if self.untouched() {
-            let _ = fs::remove_file(&self.path);
+        if let Some(aside) = self.take_aside() {
+            let _ = fs::remove_file(aside);
         }
     }
+
+    /// Moves the file out of its place, where it still is what it was. It is looked at once more after the move, when
+    /// nobody finds it by its name any more: one that somebody changed at the last moment goes back.
+    fn take_aside(&self) -> Option<PathBuf> {
+        if !self.untouched() {
+            return None;
+        }
+        let aside = passing(&self.path);
+        move_new(&self.path, &aside).ok()?;
+        if self.same_at(&aside) {
+            return Some(aside);
+        }
+        let _ = move_new(&aside, &self.path);
+        None
+    }
+}
+
+fn hash(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
+/// A name in the same folder for a file that has it for a moment, short however long the file's own is.
+fn passing(path: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".tinyimg-{}-{n}.tmp", std::process::id()))
 }
 
 /// The result for `original`, in place of `before` when there is one.
 pub fn write(
     original: &Path,
     format: Format,
-    before: Option<&Written>,
+    before: Option<&Known>,
     bytes: &[u8],
-) -> io::Result<Written> {
+) -> io::Result<Known> {
     if let Some(before) = before.filter(|b| b.untouched()) {
-        return replace(&before.path, bytes);
+        if let Some(written) = replace(before, bytes)? {
+            return Ok(written);
+        }
     }
     let name = original.file_name().unwrap_or_default().to_string_lossy();
     let (stem, ext) = output_name(&name, format);
@@ -66,7 +127,10 @@ pub fn write(
         };
         let path = original.with_file_name(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return fill(file, &path, bytes).and_then(|()| Written::of(path)),
+            Ok(file) => {
+                fill(file, &path, bytes)?;
+                return Known::holding(path, bytes);
+            }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -77,40 +141,52 @@ pub fn write(
 /// What came of putting a result where its original is.
 pub enum Placed {
     /// It is there; the original is in the recycle bin, at this path.
-    Replaced(Written, PathBuf),
-    /// The original stayed where it is, untouched: it is read-only, or there is no recycle bin for it.
-    Kept,
+    Replaced(Known, PathBuf),
+    /// The result is nowhere yet, for this reason.
+    Kept(&'static str),
 }
 
 /// Puts `bytes` where `original` is, once `recycle` has it in the recycle bin. The original is never deleted: the result is
-/// on the disk before it is moved, and it comes back when the result cannot take its place.
+/// on the disk before it is moved, and it comes back when the result cannot take its place, or when it turns out in the bin
+/// that somebody changed it at the last moment ([`ErrorKind::ResourceBusy`]).
 pub fn replace_original(
-    original: &Path,
+    original: &Known,
     bytes: &[u8],
     recycle: impl FnOnce(&Path) -> Option<PathBuf>,
 ) -> io::Result<Placed> {
-    if fs::metadata(original)?.permissions().readonly() {
-        return Ok(Placed::Kept);
+    let path = original.path.as_path();
+    if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
+        return Ok(Placed::Kept("原图只读，没有替换"));
     }
-    let beside = beside(original, bytes)?;
-    let Some(bin) = recycle(original) else {
-        let _ = fs::remove_file(&beside);
-        return Ok(Placed::Kept);
-    };
-    let placed = if original.exists() {
-        // Somebody put a new file there just now.
-        Err(ErrorKind::AlreadyExists.into())
-    } else {
-        fs::rename(&beside, original)
-    };
-    if let Err(e) = placed {
-        if !original.exists() {
-            let _ = fs::rename(&bin, original);
+    let new = beside(path, bytes)?;
+    let placed = || {
+        if !original.untouched() {
+            return Err(ErrorKind::ResourceBusy.into());
         }
-        let _ = fs::remove_file(&beside);
-        return Err(e);
+        let Some(bin) = recycle(path) else {
+            return Ok(Placed::Kept(if path.exists() {
+                "原图不能移到回收站，没有替换"
+            } else {
+                "原图不见了，没有替换"
+            }));
+        };
+        let moved = if original.same_at(&bin) {
+            move_new(&new, path)
+        } else {
+            Err(ErrorKind::ResourceBusy.into())
+        };
+        if let Err(e) = moved {
+            // Where somebody has put a new file meanwhile, that one stays, and the original is in the bin.
+            let _ = move_new(&bin, path);
+            return Err(e);
+        }
+        Ok(Placed::Replaced(Known::holding(path.into(), bytes)?, bin))
+    };
+    let placed = placed();
+    if !matches!(placed, Ok(Placed::Replaced(..))) {
+        let _ = fs::remove_file(&new);
     }
-    Ok(Placed::Replaced(Written::of(original.into())?, bin))
+    placed
 }
 
 /// Whole or not at all: a file that could not be filled goes.
@@ -123,19 +199,25 @@ fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<()> {
     filled
 }
 
-/// The old file stays until the new one is there whole.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<Written> {
-    let beside = beside(path, bytes)?;
-    fs::rename(&beside, path).inspect_err(|_| {
-        let _ = fs::remove_file(&beside);
-    })?;
-    Written::of(path.to_path_buf())
+/// The old file goes when the new one is there whole. `None`: somebody changed the old one, which stays.
+fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
+    let new = beside(&before.path, bytes)?;
+    let Some(old) = before.take_aside() else {
+        let _ = fs::remove_file(&new);
+        return Ok(None);
+    };
+    if let Err(e) = move_new(&new, &before.path) {
+        let _ = move_new(&old, &before.path);
+        let _ = fs::remove_file(&new);
+        return Err(e);
+    }
+    let _ = fs::remove_file(&old);
+    Known::holding(before.path.clone(), bytes).map(Some)
 }
 
 /// The bytes in a file of a passing name in the same folder, from where they take their place in one step.
 fn beside(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let beside = path.with_file_name(format!("{name}.{}.tmp", std::process::id()));
+    let beside = passing(path);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -158,7 +240,12 @@ fn output_name(original: &str, format: Format) -> (String, String) {
         _ => (original, format.extension()),
     };
     let stem = stem.strip_suffix(".min").unwrap_or(stem);
-    let stem: String = stem.chars().take(MAX_STEM).collect();
+    let mut length = 0;
+    let fits = |c: &char| {
+        length += c.len_utf16();
+        length <= MAX_STEM
+    };
+    let stem: String = stem.chars().take_while(fits).collect();
     (format!("{stem}.min"), ext.into())
 }
 
@@ -174,7 +261,7 @@ mod tests {
     use super::*;
     use crate::tests::Folder;
 
-    fn name(written: &Written) -> String {
+    fn name(written: &Known) -> String {
         written
             .path
             .file_name()
@@ -198,6 +285,8 @@ mod tests {
         }
         let long = output_name(&format!("{}.png", "长".repeat(250)), Format::Png).0;
         assert_eq!(long.chars().count(), MAX_STEM + 4);
+        let long = output_name(&format!("{}.png", "𠮷".repeat(120)), Format::Png).0;
+        assert_eq!(long.encode_utf16().count(), MAX_STEM + 4);
     }
 
     #[test]
@@ -236,45 +325,98 @@ mod tests {
         assert_eq!(name(&back), "a.min (1).png");
     }
 
+    /// Regression: length and time alone were compared.
+    #[test]
+    fn a_change_of_the_same_length_and_time_is_seen() {
+        let dir = Folder::new();
+        let written = write(&dir.file("a.png", b""), Format::Png, None, b"one").unwrap();
+        fs::write(&written.path, b"two").unwrap();
+        let file = OpenOptions::new().write(true).open(&written.path).unwrap();
+        file.set_modified(written.modified).unwrap();
+        drop(file);
+        assert!(!written.untouched());
+        written.remove();
+        assert_eq!(fs::read(&written.path).unwrap(), b"two");
+    }
+
+    #[test]
+    fn no_more_is_read_than_asked_for() {
+        let dir = Folder::new();
+        let path = dir.file("a.png", b"12345");
+        assert_eq!(Known::read(&path, 5).unwrap().1, b"12345");
+        let long = Known::read(&path, 4).unwrap_err();
+        assert_eq!(long.kind(), ErrorKind::FileTooLarge);
+    }
+
     #[test]
     fn an_original_is_replaced_only_once_it_is_in_the_bin() {
         let dir = Folder::new();
-        let original = dir.file("a.png", b"original");
-        let bin = dir.file("bin", b"").with_file_name("$R1.png");
+        // As long as a name may be: the passing one is short.
+        let long = format!("{}.png", "a".repeat(251));
+        let path = dir.file(&long, b"original");
+        let original = Known::read(&path, 100).unwrap().0;
+        let bin = path.with_file_name("$R1.png");
+        let to_bin = |from: &Path| {
+            fs::rename(from, &bin).unwrap();
+            Some(bin.clone())
+        };
         let kept = replace_original(&original, b"new", |_| None).unwrap();
-        assert!(matches!(kept, Placed::Kept));
-        assert_eq!(fs::read(&original).unwrap(), b"original");
-        assert_eq!(dir.names(), ["a.png", "bin"], "nothing left over");
+        assert!(matches!(kept, Placed::Kept(why) if why.contains("回收站")));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        assert_eq!(dir.names(), [long.as_str()], "nothing left over");
+
+        // Changed after the last look at it: it comes back out of the bin.
+        let changed = replace_original(&original, b"new", |from| {
+            fs::write(from, b"the person's edit").unwrap();
+            to_bin(from)
+        });
+        assert_eq!(changed.err().unwrap().kind(), ErrorKind::ResourceBusy);
+        assert_eq!(fs::read(&path).unwrap(), b"the person's edit");
+        // And before it: the bin is not asked.
+        let changed = replace_original(&original, b"new", |_| panic!("not asked"));
+        assert_eq!(changed.err().unwrap().kind(), ErrorKind::ResourceBusy);
+        assert_eq!(dir.names(), [long.as_str()]);
 
         // Somebody writes a file there in between: it is theirs, and the original stays in the bin.
+        dir.file(&long, b"original");
+        let original = Known::read(&path, 100).unwrap().0;
         let taken = replace_original(&original, b"new", |from| {
-            fs::rename(from, &bin).unwrap();
+            let bin = to_bin(from);
             fs::write(from, b"somebody's").unwrap();
-            Some(bin.clone())
+            bin
         });
-        assert!(taken.is_err());
-        assert_eq!(fs::read(&original).unwrap(), b"somebody's");
+        assert_eq!(taken.err().unwrap().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"somebody's");
         assert_eq!(fs::read(&bin).unwrap(), b"original");
-        assert_eq!(dir.names(), ["$R1.png", "a.png", "bin"]);
+        assert_eq!(dir.names(), ["$R1.png", long.as_str()]);
+        fs::remove_file(&bin).unwrap();
 
-        let placed = replace_original(&original, b"new", |from| {
-            fs::rename(from, &bin).unwrap();
-            Some(bin.clone())
+        // Gone, and nobody knows where to.
+        let original = Known::read(&path, 100).unwrap().0;
+        let lost = replace_original(&original, b"new", |from| {
+            fs::remove_file(from).unwrap();
+            None
         });
-        let Placed::Replaced(written, at) = placed.unwrap() else {
+        assert!(matches!(lost, Ok(Placed::Kept(why)) if why.contains("不见了")));
+        assert_eq!(dir.names(), [""; 0]);
+
+        dir.file(&long, b"original");
+        let original = Known::read(&path, 100).unwrap().0;
+        let Placed::Replaced(written, at) = replace_original(&original, b"new", to_bin).unwrap()
+        else {
             panic!("kept");
         };
-        assert_eq!((written.path.as_path(), at), (original.as_path(), bin));
-        assert_eq!(fs::read(&original).unwrap(), b"new");
+        assert_eq!((&written.path, &at), (&path, &bin));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
 
-        let mut only_read = fs::metadata(&original).unwrap().permissions();
+        let mut only_read = fs::metadata(&path).unwrap().permissions();
         only_read.set_readonly(true);
-        fs::set_permissions(&original, only_read.clone()).unwrap();
-        let kept = replace_original(&original, b"newer", |_| panic!("not asked")).unwrap();
-        assert!(matches!(kept, Placed::Kept));
+        fs::set_permissions(&path, only_read.clone()).unwrap();
+        let kept = replace_original(&written, b"newer", |_| panic!("not asked")).unwrap();
+        assert!(matches!(kept, Placed::Kept(why) if why.contains("只读")));
         #[allow(clippy::permissions_set_readonly_false)]
         only_read.set_readonly(false);
-        fs::set_permissions(&original, only_read).unwrap();
+        fs::set_permissions(&path, only_read).unwrap();
     }
 
     #[test]

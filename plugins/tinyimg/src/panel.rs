@@ -16,7 +16,7 @@ const LIMITS: &str =
 
 impl State {
     pub fn tree(&self) -> Tree {
-        let cloud = self.settings.uses_cloud();
+        let cloud = self.uploads();
         let mut lines = vec![node(
             "drop",
             Kind::DropZone {
@@ -55,6 +55,9 @@ impl State {
         lines.push(node("over-settings", Kind::Divider));
         if !cloud {
             self.level(&mut lines);
+        }
+        if !cloud || self.typed.unknown.is_some() {
+            lines.push(text("limits", &self.limits(), TextStyle::Hint));
         }
         let replace = self.settings.replace;
         let meaning = if replace {
@@ -179,8 +182,8 @@ impl State {
                 }
                 if entry.replaced() {
                     said += " · 已替换原图";
-                } else if entry.kept {
-                    said += " · 原图不能移到回收站，没有替换";
+                } else if let Some(why) = entry.kept {
+                    said += &format!(" · {why}");
                 }
                 said + &over(entry, *size)
             }
@@ -216,11 +219,15 @@ impl State {
         }
     }
 
-    /// How hard to press, and the limits typed for this task.
+    /// The level the pictures get. A typed quality stands in for it.
+    fn chosen(&self) -> Option<Level> {
+        let typed = self.typed.quality.is_some();
+        (!typed).then_some(self.settings.level)
+    }
+
+    /// How hard to press.
     fn level(&self, lines: &mut Vec<Node>) {
-        let typed = &self.typed;
-        // A typed quality stands in for the levels.
-        let chosen = typed.quality.is_none().then_some(self.settings.level);
+        let chosen = self.chosen();
         let mut levels: Vec<Node> = Level::ALL
             .iter()
             .map(|l| choice(l.id(), l.label(), chosen == Some(*l)))
@@ -231,6 +238,11 @@ impl State {
             TextStyle::Hint,
         ));
         lines.push(row("levels", levels));
+    }
+
+    /// The limits typed for this task.
+    fn limits(&self) -> String {
+        let (typed, chosen) = (&self.typed, self.chosen());
         let mut limits = Vec::new();
         if let Some(bytes) = typed.max_bytes {
             let lossless = chosen == Some(Level::Lossless);
@@ -257,7 +269,7 @@ impl State {
         if said.is_empty() {
             said = LIMITS.into();
         }
-        lines.push(text("limits", &said, TextStyle::Hint));
+        said
     }
 
     /// Where the work is done.
@@ -265,7 +277,9 @@ impl State {
         let s = &self.settings;
         let on_way = |e: &&Entry| matches!(e.job, Job::Cloud(_)) && !e.phase.finished();
         let still = self.files.iter().filter(on_way).count();
-        let said = if s.uses_cloud() {
+        let said = if s.uses_cloud() && !self.uploads() {
+            "写了限制：这次在本机压缩，不会上传".into()
+        } else if s.uses_cloud() {
             "画质由 Tinify 决定；图片在它的服务器上最多保留 48 小时".into()
         } else if still > 0 {
             format!("新加的在本机压缩；之前加的 {still} 张仍在和 Tinify 往来")

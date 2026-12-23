@@ -18,7 +18,7 @@ mod tinify;
 mod typed;
 mod work;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ use ft_plugin_guest::{Host, Plugin};
 
 use desktop::Desktop;
 use settings::Level;
-use state::{Found, State};
+use state::{Found, Order, State};
 use work::Shared;
 
 /// What the end waits for a file being written; FinalTools gives two seconds.
@@ -76,46 +76,54 @@ impl TinyImg {
             state.leave_key_field();
         }
         match event {
-            Event::Dropped { files, .. } => state.add(
-                files
-                    .into_iter()
-                    .map(|f| Found {
-                        path: f.path.map(PathBuf::from),
-                        name: f.name,
-                        size: f.size,
-                    })
-                    .collect(),
-            ),
+            Event::Dropped { files, .. } => {
+                let found = files.into_iter().map(|f| Found {
+                    path: f.path.map(PathBuf::from),
+                    name: f.name,
+                    size: f.size,
+                });
+                let order = state.order();
+                state.add(found.collect(), order);
+            }
             Event::Clicked { id } => match id.as_str() {
                 "choose" if !state.choosing => {
                     state.choosing = true;
+                    let order = state.order();
                     drop(state);
-                    self.aside(|shared, desktop| {
+                    self.aside(move |shared, desktop| {
                         let chosen = desktop.choose();
                         shared.change(|s| s.choosing = false);
-                        take_in(shared, chosen);
+                        take_in(shared, chosen, order);
                     });
                 }
                 "paste" => {
+                    let order = state.order();
                     drop(state);
-                    self.aside(|shared, desktop| {
+                    self.aside(move |shared, desktop| {
                         let copied = desktop.copied();
                         if copied.is_empty() {
                             let how = "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C";
                             shared.lock().warn(how);
                         }
-                        take_in(shared, copied);
+                        take_in(shared, copied, order);
                     });
                 }
                 "copy" => {
-                    let mut files = state.results();
-                    files.retain(|f| f.exists());
-                    if !files.is_empty() && self.desktop.copy(&files) {
-                        let said = format!("已复制 {} 个文件，可以直接粘贴", files.len());
-                        state.remote.notify(&said, Loud::Info);
-                    } else {
-                        state.warn("没有复制：剪贴板正被占用，或文件已不在原处");
-                    }
+                    let files: Vec<PathBuf> = state.results().iter().map(|f| (*f).into()).collect();
+                    drop(state);
+                    // A drive that is gone takes its time to say so.
+                    self.aside(move |shared, desktop| {
+                        let there = files.iter().map(PathBuf::as_path).filter(|f| f.exists());
+                        let there: Vec<&Path> = there.collect();
+                        let copied = !there.is_empty() && desktop.copy(&there);
+                        let state = shared.lock();
+                        if copied {
+                            let said = format!("已复制 {} 个文件，可以直接粘贴", there.len());
+                            state.remote.notify(&said, Loud::Info);
+                        } else {
+                            state.warn("没有复制：剪贴板正被占用，或文件已不在原处");
+                        }
+                    });
                 }
                 "redo" => state.redo(),
                 "clear" => state.clear(),
@@ -159,30 +167,35 @@ impl TinyImg {
 }
 
 /// Adds the pictures among files the host did not look at.
-fn take_in(shared: &Shared, paths: Vec<PathBuf>) {
-    let all = paths.len();
-    let found: Vec<Found> = paths
-        .into_iter()
-        .filter(|p| files::is_picture(p))
-        .filter_map(|p| {
-            let meta = std::fs::metadata(&p).ok().filter(|m| m.is_file())?;
-            Some(Found {
-                name: p.file_name()?.to_string_lossy().into_owned(),
+fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
+    let (mut found, mut others, mut gone) = (Vec::new(), 0, 0);
+    for path in paths {
+        let is_file = |m: &std::fs::Metadata| m.is_file();
+        match (files::is_picture(&path), std::fs::metadata(&path)) {
+            (true, Ok(meta)) if is_file(&meta) => found.push(Found {
+                name: path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into(),
                 size: meta.len(),
-                path: Some(p),
-            })
-        })
-        .collect();
+                path: Some(path),
+            }),
+            (true, Err(_)) => gone += 1,
+            _ => others += 1,
+        }
+    }
     shared.change(|s| {
-        let passed_over = all - found.len();
-        if passed_over > 0 && s.open {
-            s.warn(&format!(
-                "{passed_over} 个不是 PNG、JPG、WebP 图片，没有加入"
-            ));
+        if !s.open {
+            return;
         }
-        if s.open {
-            s.add(found);
+        if others > 0 {
+            s.warn(&format!("{others} 个不是 PNG、JPG、WebP 图片，没有加入"));
         }
+        if gone > 0 {
+            s.warn(&format!("{gone} 张图片不见了或无法访问，没有加入"));
+        }
+        s.add(found, order);
     });
 }
 

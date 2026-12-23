@@ -50,13 +50,24 @@ fn rows(tree: &Tree) -> &[ListRow] {
     }
 }
 
-/// The first tree with every picture finished.
-fn finished(run: &mut Run) -> Tree {
-    let done = |a: &Action| matches!(a, Action::Ui(tree) if !rows(tree).is_empty() && tree.find("progress").is_none());
-    match run.wait(done) {
+/// More than any of this takes.
+const LONG: Duration = Duration::from_secs(120);
+
+/// The first tree that is as asked: among `seen`, what the plug-in did while it was told something, or to come.
+fn tree(run: &mut Run, seen: Vec<Action>, wanted: impl Fn(&Tree) -> bool) -> Tree {
+    let wanted = |a: &Action| matches!(a, Action::Ui(tree) if wanted(tree));
+    let action = seen.into_iter().find(|a| wanted(a));
+    match action.unwrap_or_else(|| run.wait(LONG, wanted)) {
         Action::Ui(tree) => tree,
         other => panic!("{other:?}"),
     }
+}
+
+/// The first tree with every picture finished.
+fn finished(run: &mut Run, seen: Vec<Action>) -> Tree {
+    tree(run, seen, |tree| {
+        !rows(tree).is_empty() && tree.find("progress").is_none()
+    })
 }
 
 #[test]
@@ -78,8 +89,8 @@ fn every_test_picture_is_compressed_beside_its_original() {
         let mut run = Run::open(program(), Record::Empty).0;
         run.tell(|h| h.event(Event::Clicked { id: level.into() }));
         let started = Instant::now();
-        run.tell(|h| h.drop_files("drop", files.into()));
-        let tree = finished(&mut run);
+        let seen = run.tell(|h| h.drop_files("drop", files.into()));
+        let tree = finished(&mut run, seen);
         println!("{level}: {} ms", started.elapsed().as_millis());
         for row in rows(&tree) {
             println!("  {}: {} {}", row.title, row.subtitle, row.right);
@@ -107,15 +118,15 @@ fn a_full_list_goes_by_while_the_panel_answers() {
         .collect();
     let mut run = Run::open(program(), Record::Empty).0;
     let started = Instant::now();
-    run.tell(|h| h.drop_files("drop", files));
+    let mut seen = run.tell(|h| h.drop_files("drop", files));
     let mut slowest = Duration::ZERO;
     for text in ["2", "20", "200", "200k", ""] {
         let asked = Instant::now();
-        run.tell(|h| h.input(text));
+        seen.extend(run.tell(|h| h.input(text)));
         slowest = slowest.max(asked.elapsed());
     }
     let busy = run.memory() >> 20;
-    let tree = finished(&mut run);
+    let tree = finished(&mut run, seen);
     println!(
         "{FILES} pictures: {} ms, the slowest answer {} ms, {busy} MB at work, {} MB after",
         started.elapsed().as_millis(),
@@ -140,8 +151,10 @@ fn ending_in_the_middle_leaves_no_half_file() {
         })
         .collect();
     let mut run = Run::open(program(), Record::Empty).0;
-    run.tell(|h| h.drop_files("drop", files));
-    run.wait(|a| matches!(a, Action::Ui(tree) if rows(tree).iter().any(|r| !r.right.is_empty() && r.right.starts_with('−'))));
+    let seen = run.tell(|h| h.drop_files("drop", files));
+    tree(&mut run, seen, |tree| {
+        rows(tree).iter().any(|r| r.right.starts_with('−'))
+    });
     run.quit();
     for entry in std::fs::read_dir(&dir.0).unwrap() {
         let path = entry.unwrap().path();

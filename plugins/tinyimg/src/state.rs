@@ -14,7 +14,7 @@ use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::Remote;
 use tinyimg_core::{size_text, Probe};
 
-use crate::files::Written;
+use crate::files::Known;
 use crate::settings::{Job, Level, Settings};
 use crate::tinify;
 use crate::typed::{self, Typed};
@@ -49,6 +49,8 @@ pub struct State {
     pub pixels: u64,
     /// Files being written.
     pub writing: usize,
+    /// The requests Tinify has not answered, also those whose picture was taken out of the list.
+    asked: Vec<RequestId>,
     /// What Tinify sent, to be looked at.
     answers: VecDeque<(u32, Vec<u8>)>,
     /// The host keeps a record.
@@ -71,16 +73,18 @@ pub struct Entry {
     pub job: Job,
     /// The result is to take the original's place.
     pub replace: bool,
-    /// It was to, and could not: the original is still there and the result is beside it.
-    pub kept: bool,
+    /// It was to, and could not, for this reason: the result is beside it.
+    pub kept: Option<&'static str>,
+    /// It was handed in again: there may be another picture under the old name.
+    pub handed_in_again: bool,
     pub phase: Phase,
     /// The original as it was when it was read.
-    pub read: Option<Written>,
+    pub read: Option<Known>,
     pub probe: Option<Probe>,
     /// Where Tinify has the result, so that a failed download needs no second upload.
-    pub location: Option<String>,
+    location: Option<String>,
     /// The file this plug-in wrote for it.
-    pub written: Option<Written>,
+    pub written: Option<Known>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,9 +144,15 @@ pub enum Task {
     },
     Make {
         file: u32,
-        path: PathBuf,
         job: Job,
     },
+}
+
+/// What is to be done with pictures, by the settings there were when the person handed them in.
+#[derive(Clone)]
+pub struct Order {
+    pub job: Job,
+    pub replace: bool,
 }
 
 /// A picture as it is handed in.
@@ -171,6 +181,7 @@ impl State {
             choosing: false,
             pixels: 0,
             writing: 0,
+            asked: Vec::new(),
             answers: VecDeque::new(),
             keeps: false,
             saved: Vec::new(),
@@ -232,6 +243,11 @@ impl State {
 
     pub fn job(&self) -> Job {
         self.settings.job(&self.typed)
+    }
+
+    /// Pictures handed in now go to Tinify.
+    pub fn uploads(&self) -> bool {
+        matches!(self.job(), Job::Cloud(_))
     }
 
     // The settings.
@@ -298,9 +314,17 @@ impl State {
 
     // The pictures.
 
-    /// Adds pictures under the settings of now. One that is in the list already is done again, unless it is under way.
-    pub fn add(&mut self, found: Vec<Found>) {
-        let (job, replace) = (self.job(), self.settings.replace);
+    /// What pictures handed in now get.
+    pub fn order(&self) -> Order {
+        Order {
+            job: self.job(),
+            replace: self.settings.replace,
+        }
+    }
+
+    /// Adds pictures. One that is in the list already is done again, unless it is under way.
+    pub fn add(&mut self, found: Vec<Found>, order: Order) {
+        let Order { job, replace } = order;
         let mut left_out = 0usize;
         for f in found {
             let path = f.path.unwrap_or_default();
@@ -308,10 +332,9 @@ impl State {
             if let Some(entry) = self.files.iter_mut().find(known) {
                 if entry.phase.finished() {
                     entry.size = f.size;
-                    if entry.replaced() && !entry.written.as_ref().is_some_and(Written::untouched) {
-                        // Not the result any more, but a new picture under the old name.
-                        entry.original.clone_from(&entry.path);
-                        entry.written = None;
+                    entry.handed_in_again = true;
+                    if self.look.is_some_and(|l| l.file == entry.id) {
+                        self.look = None;
                     }
                     entry.again(job.clone(), replace);
                 }
@@ -336,7 +359,8 @@ impl State {
                 size: f.size,
                 job: job.clone(),
                 replace,
-                kept: false,
+                kept: None,
+                handed_in_again: false,
                 phase,
                 read: None,
                 probe: None,
@@ -427,12 +451,10 @@ impl State {
     // The work.
 
     fn on_way(&self) -> usize {
-        let on_way = |e: &&Entry| {
-            matches!(e.job, Job::Cloud(_))
-                && !e.phase.finished()
-                && !matches!(e.phase, Phase::Queued | Phase::QueuedDownload)
+        let here = |e: &&Entry| {
+            matches!(e.job, Job::Cloud(_)) && matches!(e.phase, Phase::Working | Phase::Checking)
         };
-        self.files.iter().filter(on_way).count()
+        self.asked.len() + self.files.iter().filter(here).count()
     }
 
     /// Downloads that were waiting to be tried again.
@@ -450,6 +472,7 @@ impl State {
             };
             let message = tinify::download(request, at, key);
             entry.phase = Phase::Downloading(request);
+            self.asked.push(request);
             self.remote.send(&message, &[]);
         }
     }
@@ -494,15 +517,14 @@ impl State {
         entry.phase = Phase::Working;
         Some(Task::Make {
             file: entry.id,
-            path: entry.original.clone(),
             job: entry.job.clone(),
         })
     }
 
     /// What reading the picture showed.
-    pub fn seen(&mut self, id: u32, read: Option<Written>, size: u64, probe: Probe) {
+    pub fn seen(&mut self, id: u32, read: Known, size: u64, probe: Probe) {
         if let Some(entry) = self.entry(id) {
-            (entry.read, entry.size, entry.probe) = (read, size, Some(probe));
+            (entry.read, entry.size, entry.probe) = (Some(read), size, Some(probe));
         }
     }
 
@@ -512,11 +534,13 @@ impl State {
         if let Some(entry) = self.entry(id) {
             entry.phase = Phase::Uploading(request);
             entry.location = None;
+            self.asked.push(request);
             self.remote.send(&tinify::upload(request, key), bytes);
         }
     }
 
     pub fn on_http(&mut self, request: RequestId, outcome: HttpOutcome, body: &[u8]) {
+        self.asked.retain(|r| *r != request);
         let next = self.request();
         let waits = |e: &&mut Entry| matches!(e.phase, Phase::Uploading(r) | Phase::Downloading(r) if r == request);
         let Some(entry) = self.files.iter_mut().find(waits) else {
@@ -538,6 +562,7 @@ impl State {
                 Some(at) => {
                     entry.location = Some(at.into());
                     entry.phase = Phase::Downloading(next);
+                    self.asked.push(next);
                     self.remote.send(&tinify::download(next, at, &key), &[]);
                 }
                 None => entry.fail(Fail::again("Tinify 没有给出下载地址")),
@@ -559,6 +584,12 @@ impl State {
         }
         if let Some(n) = tinify::count(&headers) {
             self.cloud_count = Some((key, n));
+        }
+    }
+
+    pub fn changed(&mut self, id: u32, why: &str) {
+        if let Some(entry) = self.entry(id) {
+            entry.changed(why);
         }
     }
 
@@ -591,11 +622,17 @@ impl Entry {
         self.phase = Phase::Failed(fail);
     }
 
+    /// The original is not the one that was read any more: what Tinify has of it is of no use.
+    pub fn changed(&mut self, why: &str) {
+        self.location = None;
+        self.fail(Fail::again(why));
+    }
+
     /// The whole way again; the file written before is replaced by the new one.
     fn again(&mut self, job: Job, replace: bool) {
         self.job = job;
         self.replace = replace;
-        self.kept = false;
+        self.kept = None;
         self.location = None;
         self.phase = Phase::Queued;
     }

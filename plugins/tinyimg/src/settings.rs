@@ -71,7 +71,8 @@ impl Settings {
 
     /// What a picture added now gets.
     pub fn job(&self, typed: &Typed) -> Job {
-        if self.uses_cloud() {
+        // Tinify keeps no limits, so a picture that has one stays here.
+        if self.uses_cloud() && !typed.limits() {
             return Job::Cloud(self.key.clone());
         }
         let mut options = Options {

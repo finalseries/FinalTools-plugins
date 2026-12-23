@@ -11,29 +11,10 @@ const BETWEEN: u32 = 4;
 
 /// A PNG of two halves. On the right the part of `after` with the most in it, `width` by `height` pixels at most; on the
 /// left the same part of `before`, brought to the same size when `after` has fewer pixels. Both the way round a viewer
-/// shows them.
+/// shows them, each by its own EXIF.
 pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    let (old, new) = (decode(before)?, decode(after)?);
-    let turn = new
-        .meta
-        .exif
-        .as_deref()
-        .and_then(Orientation::from_exif_chunk)
-        .unwrap_or(Orientation::NoTransforms);
-    let on_its_side = matches!(
-        turn,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let (w, h) = if on_its_side {
-        (height, width)
-    } else {
-        (width, height)
-    };
-    let (new, old) = (new.image, old.image);
-    let (w, h) = (w.clamp(1, new.width), h.clamp(1, new.height));
+    let (old, new) = (shown(before)?, shown(after)?);
+    let (w, h) = (width.clamp(1, new.width), height.clamp(1, new.height));
     let (x, y) = busiest(&new, w, h);
     let scale =
         |v: u32, from: u32, to: u32| (u64::from(v) * u64::from(to) / u64::from(from.max(1))) as u32;
@@ -49,15 +30,7 @@ pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<V
     if (ow, oh) != (w, h) {
         part = resize::to(&part, w, h);
     }
-    let turned = |image: Image| -> Result<RgbaImage, Error> {
-        let pixels = RgbaImage::from_raw(image.width, image.height, image.rgba);
-        let mut turned =
-            DynamicImage::ImageRgba8(pixels.ok_or_else(|| Error::Encode("size mismatch".into()))?);
-        turned.apply_orientation(turn);
-        Ok(turned.into_rgba8())
-    };
-    let (left, right) = (turned(part)?, turned(crop(&new, x, y, w, h))?);
-    let (w, h) = right.dimensions();
+    let (left, right) = (pixels(part)?, pixels(crop(&new, x, y, w, h))?);
     let mut both = RgbaImage::new(2 * w + BETWEEN, h);
     image::imageops::replace(&mut both, &left, 0, 0);
     image::imageops::replace(&mut both, &right, i64::from(w + BETWEEN), 0);
@@ -70,6 +43,30 @@ pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<V
         &both,
         &Metadata::default(),
     ))
+}
+
+/// The picture the way round a viewer shows it.
+fn shown(bytes: &[u8]) -> Result<Image, Error> {
+    let decoded = decode(bytes)?;
+    let exif = decoded.meta.exif.as_deref();
+    match exif.and_then(Orientation::from_exif_chunk) {
+        None | Some(Orientation::NoTransforms) => Ok(decoded.image),
+        Some(turn) => {
+            let mut turned = DynamicImage::ImageRgba8(pixels(decoded.image)?);
+            turned.apply_orientation(turn);
+            let turned = turned.into_rgba8();
+            Ok(Image {
+                width: turned.width(),
+                height: turned.height(),
+                rgba: turned.into_raw(),
+            })
+        }
+    }
+}
+
+fn pixels(image: Image) -> Result<RgbaImage, Error> {
+    RgbaImage::from_raw(image.width, image.height, image.rgba)
+        .ok_or_else(|| Error::Encode("size mismatch".into()))
 }
 
 fn crop(image: &Image, x: u32, y: u32, width: u32, height: u32) -> Image {
@@ -164,6 +161,17 @@ mod tests {
         let input = jpeg_with_exif_and_icc(6);
         let (_, b) = halves(&compare(&input, &input, 300, 160).unwrap());
         assert_eq!((b.width, b.height), (2, 4));
+    }
+
+    /// Regression: both were turned as the result says, so one whose pixels another program had turned for good stood
+    /// beside an original on its head.
+    #[test]
+    fn each_is_turned_as_it_says_itself() {
+        let turned = |orientation| shown(&jpeg_with_exif_and_icc(orientation)).unwrap();
+        let input = jpeg_with_exif_and_icc(3);
+        let (a, b) = halves(&compare(&input, &png(&turned(3)), 300, 160).unwrap());
+        assert_eq!(a, b);
+        assert_ne!(a, turned(1), "it is turned at all");
     }
 
     #[test]
