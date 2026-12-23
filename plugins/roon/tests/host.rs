@@ -1,5 +1,6 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`), against a Roon Server that is part of the test: it
-//! connects with the record it is given, shows what plays, does what is pressed, and ends by itself.
+//! connects with the record it is given, shows what plays, does what is pressed, and ends by itself. Started without a
+//! panel, it has its hotkeys.
 #![cfg(windows)]
 
 mod core;
@@ -11,7 +12,8 @@ use ft_plugin_guest::core::protocol::SaveOutcome;
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
-use roon::kept::Kept;
+use roon::kept::{Kept, Store};
+use roon::keys::{Combo, Keys};
 use serde_json::json;
 
 /// The text of a component, when it is there and has one.
@@ -76,6 +78,7 @@ fn it_plays_and_ends() {
         at: Some(core.at()),
         tokens: [(ID.into(), TOKEN.into())].into(),
         output: None,
+        ..Kept::default()
     };
     let server = std::thread::spawn(move || {
         let mut song = zone(1, "playing", "歌", 30);
@@ -149,4 +152,45 @@ fn it_plays_and_ends() {
     panel.run.tell(|h| h.close());
     panel.run.quit();
     server.join().unwrap();
+}
+
+/// Whether this process could have the hotkey, which it gives back at once.
+fn free(combo: Combo) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    };
+    // SAFETY: no pointers. Both calls are on this thread, to which the hotkey belongs in between.
+    unsafe {
+        let mods = HOT_KEY_MODIFIERS(combo.mods);
+        let got = RegisterHotKey(None, 1, mods, combo.key.into()).is_ok();
+        got && UnregisterHotKey(None, 1).is_ok()
+    }
+}
+
+#[test]
+fn its_hotkeys_are_there_from_the_start_and_go_with_it() {
+    let exe = build("roon");
+    // No keyboard has it.
+    let next = "Ctrl+Alt+Shift+Win+F22";
+    let combo = Combo::read(next).unwrap();
+    let keys = Keys {
+        next: next.into(),
+        ..Keys::default()
+    };
+    let kept = Kept {
+        keys,
+        ..Kept::default()
+    };
+    assert!(free(combo));
+    let run = Run::start(&exe, |folder| Store::new(folder.into()).write(&kept));
+    let by = Instant::now() + Duration::from_secs(10);
+    while free(combo) {
+        assert!(Instant::now() < by, "it has no hotkey");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let memory = run.memory() >> 10;
+    println!("private memory in the background: {memory} KB");
+    assert!(memory < 10 << 10);
+    run.quit();
+    assert!(free(combo));
 }

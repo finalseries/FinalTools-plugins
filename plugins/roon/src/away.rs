@@ -1,0 +1,292 @@
+//! The hotkeys' work. A press is for the panel when one is open. When none is, this connects to the server by itself, does
+//! what was pressed, and leaves again when nothing more comes. Until the first press it does nothing at all.
+
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ft_plugin_guest::core::protocol::Level;
+use ft_plugin_guest::Remote;
+
+use crate::kept::{Kept, Store};
+use crate::keys::{Keys, Press};
+use crate::link::{Input, Link, News, Order, Patience, Way};
+use crate::panel::Panel;
+use crate::sood::Server;
+use crate::zones::Zones;
+use crate::{find, lock, win, LAST};
+
+pub enum Say {
+    Press(Press),
+    /// What the connection with this number says.
+    News(u64, News),
+    /// A panel is there, for which the server is to be left alone. The last is dropped once that is so.
+    Opened(Arc<Mutex<Panel>>, Remote, Sender<()>),
+    Closed,
+}
+
+/// The registered hotkeys.
+pub struct Hotkeys {
+    say: Sender<Say>,
+    now: Keys,
+    /// Those that another program has.
+    taken: Vec<Press>,
+    listener: Option<win::Listener>,
+}
+
+impl Hotkeys {
+    pub fn new(say: Sender<Say>) -> Hotkeys {
+        Hotkeys {
+            say,
+            now: Keys::default(),
+            taken: Vec::new(),
+            listener: None,
+        }
+    }
+
+    /// From now on these, and which of them another program has. That is tried again each time.
+    pub fn set(&mut self, keys: &Keys) -> Vec<Press> {
+        if self.now != *keys || !self.taken.is_empty() {
+            // The ones before are given back first: these may be the same in another order.
+            self.listener = None;
+            self.taken.clear();
+            self.now = keys.clone();
+            let combos = keys.combos();
+            if !combos.is_empty() {
+                let say = self.say.clone();
+                let on = move |press| say.send(Say::Press(press)).unwrap_or(());
+                let (listener, taken) = win::listen(combos, on);
+                (self.listener, self.taken) = (Some(listener), taken);
+            }
+        }
+        self.taken.clone()
+    }
+}
+
+/// How long to wait for what. Shorter in tests.
+#[derive(Clone, Copy)]
+pub struct Times {
+    /// A press that cannot be done by then is not done any more: nobody wants music out of nowhere.
+    pub press: Duration,
+    /// Until the server is left when no other press comes.
+    pub idle: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Times {
+        Times {
+            press: Duration::from_secs(8),
+            idle: Duration::from_secs(60),
+        }
+    }
+}
+
+struct Away {
+    store: Store,
+    times: Times,
+    say: Sender<Say>,
+    panel: Option<Arc<Mutex<Panel>>>,
+    /// None until the first panel. Until then nothing can be said.
+    remote: Option<Remote>,
+    link: Option<Linked>,
+    links: u64,
+}
+
+struct Linked {
+    number: u64,
+    orders: Sender<Input>,
+    /// Closed when its thread has ended.
+    over: Receiver<()>,
+    /// The output that was shown last.
+    output: Option<String>,
+    zones: Option<Zones>,
+    /// What was pressed and is not done yet.
+    waiting: Vec<Press>,
+    /// When to give up what waits, or to leave when nothing does.
+    until: Instant,
+}
+
+struct Out {
+    number: u64,
+    say: Sender<Say>,
+    store: Store,
+}
+
+impl Way for Out {
+    fn tell(&mut self, news: News) {
+        let _ = self.say.send(Say::News(self.number, news));
+    }
+
+    fn save(&mut self, kept: &Kept) {
+        self.store.write(kept);
+    }
+
+    fn keys(&mut self, _: &Keys) -> Vec<Press> {
+        // They are what brought this about.
+        Vec::new()
+    }
+
+    fn find(&mut self, wanted: Option<&str>) -> Vec<Server> {
+        find(wanted)
+    }
+}
+
+/// Starts the thread, which goes on as long as the process.
+pub fn start(store: Store, times: Times) -> Sender<Say> {
+    let (say, said) = channel();
+    let away = Away {
+        store,
+        times,
+        say: say.clone(),
+        panel: None,
+        remote: None,
+        link: None,
+        links: 0,
+    };
+    std::thread::spawn(move || away.work(&said));
+    say
+}
+
+impl Away {
+    fn work(mut self, said: &Receiver<Say>) {
+        loop {
+            let next = match &self.link {
+                Some(link) => {
+                    said.recv_timeout(link.until.saturating_duration_since(Instant::now()))
+                }
+                None => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match next {
+                Ok(Say::Press(press)) => self.press(press),
+                Ok(Say::News(from, news)) => {
+                    if self.link.as_ref().is_some_and(|l| l.number == from) {
+                        self.news(news);
+                    }
+                }
+                Ok(Say::Opened(panel, remote, _done)) => {
+                    self.leave();
+                    (self.panel, self.remote) = (Some(panel), Some(remote));
+                }
+                Ok(Say::Closed) => self.panel = None,
+                Err(RecvTimeoutError::Timeout) => self.give_up("没有连上 Roon Server"),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn press(&mut self, press: Press) {
+        if let Some(panel) = &self.panel {
+            return lock(panel).hotkey(press);
+        }
+        if self.link.is_none() {
+            let Some(kept) = self.store.read() else {
+                return self.say("请先打开 Roon 控制的面板，连接一次");
+            };
+            self.link = Some(self.connect(kept));
+        }
+        let Some(link) = &mut self.link else { return };
+        if link.waiting.is_empty() {
+            link.until = Instant::now() + self.times.press;
+        }
+        // Pressed again because nothing happened yet: that does not mean the opposite.
+        if press != Press::Play || !link.waiting.contains(&press) {
+            link.waiting.push(press);
+        }
+        self.work_off();
+    }
+
+    fn connect(&mut self, kept: Kept) -> Linked {
+        self.links += 1;
+        let number = self.links;
+        let output = kept.output.clone();
+        let (orders, inputs) = channel();
+        let (alive, over) = channel::<()>();
+        let out = Out {
+            number,
+            say: self.say.clone(),
+            store: self.store.clone(),
+        };
+        let link = Link::new(out, Patience::default(), kept, orders.clone(), inputs);
+        std::thread::spawn(move || {
+            let _alive = alive;
+            link.work();
+        });
+        Linked {
+            number,
+            orders,
+            over,
+            output,
+            zones: None,
+            waiting: Vec::new(),
+            until: Instant::now(),
+        }
+    }
+
+    fn news(&mut self, news: News) {
+        let Some(link) = &mut self.link else { return };
+        match news {
+            News::Zones(zones) => {
+                link.zones = Some(zones);
+                self.work_off();
+            }
+            News::Lost => link.zones = None,
+            News::Failed => self.say("Roon 没有执行这个操作"),
+            News::Found { .. } => self.give_up("没有连上 Roon Server"),
+            News::Waiting { .. } => {
+                self.give_up("要先在 Roon 的「设置 → 扩展」里启用 FinalTools");
+            }
+            News::Refused(_) => self.give_up("Roon Server 不接受这个扩展"),
+            _ => {}
+        }
+    }
+
+    /// Does what waits, if the zones are known.
+    fn work_off(&mut self) {
+        let Some(link) = &mut self.link else { return };
+        let Some(zones) = &link.zones else { return };
+        if link.waiting.is_empty() {
+            return;
+        }
+        let zone = match &link.output {
+            Some(output) => zones.with(output),
+            None => zones.only(),
+        };
+        let mut wrong = None;
+        for press in std::mem::take(&mut link.waiting) {
+            match zone.map(|z| (z.id.clone(), z.pressed(press))) {
+                Some((zone, Ok(what))) => {
+                    let order = Order::Control { zone, what };
+                    let _ = link.orders.send(Input::Order(order));
+                }
+                Some((_, Err(why))) => wrong = Some(why),
+                None => wrong = Some("请先打开 Roon 控制的面板，选择播放区域"),
+            }
+        }
+        link.until = Instant::now() + self.times.idle;
+        if let Some(why) = wrong {
+            self.say(why);
+        }
+    }
+
+    /// Leaves, and says why when something was pressed for nothing.
+    fn give_up(&mut self, why: &str) {
+        if self.link.as_ref().is_some_and(|l| !l.waiting.is_empty()) {
+            self.say(why);
+        }
+        self.leave();
+    }
+
+    fn leave(&mut self) {
+        if let Some(link) = self.link.take() {
+            let _ = link.orders.send(Input::Order(Order::Stop));
+            let _ = link.over.recv_timeout(LAST);
+        }
+    }
+
+    fn say(&self, text: &str) {
+        match &self.remote {
+            Some(remote) => remote.notify(text, Level::Warning),
+            None => win::beep(),
+        }
+    }
+}

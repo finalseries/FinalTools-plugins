@@ -1,5 +1,5 @@
-//! What is shown in the place of the song when it is asked for: the queue of the zone, and its outputs with those that
-//! could join them.
+//! What is shown in the place of the song when it is asked for: the queue of the zone, its outputs with those that could
+//! join them, and the hotkeys.
 
 use super::*;
 use crate::queue::Queued;
@@ -12,7 +12,22 @@ pub(super) enum Side {
         items: Option<Vec<Queued>>,
     },
     Devices,
+    Keys {
+        /// What the fields were given, and what is in them now.
+        given: Keys,
+        typed: Keys,
+        /// What is wrong with what was to be saved.
+        wrong: Vec<(Press, &'static str)>,
+    },
 }
+
+/// The fields of the hotkeys are called this and what they are for.
+pub(super) const KEY: &str = "key-";
+const FIELDS: [(Press, &str, &str); 3] = [
+    (Press::Play, "key-play", "播放 / 暂停"),
+    (Press::Previous, "key-previous", "上一首"),
+    (Press::Next, "key-next", "下一首"),
+];
 
 /// The outputs that can join a zone: they are in another, and fit those that are in it.
 fn joinable<'a>(zones: &'a Zones, zone: &'a Zone) -> impl Iterator<Item = (&'a Zone, &'a Output)> {
@@ -32,7 +47,16 @@ impl Panel {
             "queue" => self.open_queue(),
             _ => {
                 self.close_side();
-                self.side = self.shown().map(|_| Side::Devices);
+                let (given, typed) = (self.keys.0.clone(), self.keys.0.clone());
+                let wrong = Vec::new();
+                self.side = self.shown().map(|_| match which {
+                    "keys" => Side::Keys {
+                        given,
+                        typed,
+                        wrong,
+                    },
+                    _ => Side::Devices,
+                });
             }
         }
     }
@@ -82,6 +106,46 @@ impl Panel {
         *items = Some(told.clone());
         self.want_thumbs(told.iter().filter_map(|i| i.image.as_deref()));
         self.draw();
+    }
+
+    pub(super) fn type_keys(&mut self, field: &str, text: String) {
+        let field = FIELDS.iter().find(|f| f.1 == field);
+        if let (Some((press, ..)), Some(Side::Keys { typed, .. })) = (field, &mut self.side) {
+            typed.set(*press, text);
+        }
+    }
+
+    /// All of them or none.
+    pub(super) fn save_keys(&mut self) {
+        let Some(Side::Keys {
+            given,
+            typed,
+            wrong,
+        }) = &mut self.side
+        else {
+            return;
+        };
+        wrong.clear();
+        let mut keys = Keys::default();
+        for press in Press::ALL {
+            let text = clean(typed.of(press));
+            if text.is_empty() {
+                continue;
+            }
+            let written = Combo::read(&text).map(|c| c.to_string());
+            match written {
+                None => wrong.push((press, "看不懂，要像 Ctrl+Alt+P")),
+                Some(w) if Press::ALL.iter().any(|p| *keys.of(*p) == w) => {
+                    wrong.push((press, "和上面的重复了"));
+                }
+                Some(w) => keys.set(press, w),
+            }
+        }
+        if wrong.is_empty() {
+            (*given, *typed) = (keys.clone(), keys.clone());
+            self.order(Order::Keys(keys));
+            self.remote.notify("快捷键已保存", Level::Info);
+        }
     }
 
     pub(super) fn play_from(&mut self, row: &str) {
@@ -146,11 +210,17 @@ impl Side {
         zones: &Zones,
         zone: &Zone,
         thumbs: &Thumbs,
+        keys: &(Keys, Vec<Press>),
         number: &mut impl FnMut(&str) -> usize,
     ) {
         match self {
             Side::Queue { items, .. } => queue(lines, zone, items.as_deref(), thumbs),
             Side::Devices => devices(lines, zones, zone, number),
+            Side::Keys {
+                given,
+                typed,
+                wrong,
+            } => hotkeys(lines, given, typed, wrong, keys),
         }
         lines.push(press("close-side", "返回", true));
     }
@@ -187,6 +257,43 @@ fn queue(lines: &mut Vec<Node>, zone: &Zone, items: Option<&[Queued]>, thumbs: &
     };
     let rows = items.iter().enumerate().map(row).collect();
     lines.push(node("queued", Kind::List { rows }));
+}
+
+fn hotkeys(
+    lines: &mut Vec<Node>,
+    given: &Keys,
+    typed: &Keys,
+    wrong: &[(Press, &'static str)],
+    (now, taken): &(Keys, Vec<Press>),
+) {
+    lines.push(title("全局快捷键"));
+    lines.push(hint(
+        "state",
+        "在别的程序里也能按，控制最后显示的播放区域。要有 Ctrl、Alt、Shift、Win 里的至少两个，留空就是不用。\n关掉「已安装」里的「在后台运行」后，只在面板开着时有效。",
+    ));
+    for (press, id, label) in FIELDS {
+        let set = now.of(press);
+        let state = match wrong.iter().find(|w| w.0 == press) {
+            Some((_, why)) => why,
+            None if set.is_empty() || set != typed.of(press) => "",
+            None if taken.contains(&press) => "被别的程序占用了，换一个",
+            None => "已生效",
+        };
+        let field = Kind::TextField {
+            value: given.of(press).into(),
+            placeholder: "例如 Ctrl+Alt+P".into(),
+            masked: false,
+        };
+        let mut children = vec![
+            text_line(&format!("{id}-label"), label, TextStyle::Body),
+            node(id, field),
+        ];
+        if !state.is_empty() {
+            children.push(hint(&format!("{id}-state"), state));
+        }
+        lines.push(node(&format!("{id}-row"), Kind::Row { children }));
+    }
+    lines.push(press("save-keys", "保存快捷键", true));
 }
 
 fn devices(

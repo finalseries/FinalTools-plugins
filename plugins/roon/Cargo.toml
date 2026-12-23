@@ -1,6 +1,6 @@
 [package]
 name = "roon"
-version = "0.3.0"
+version = "0.4.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,6 +17,17 @@ ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 # What the Roon Server says and the kept record are JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]
 
 [dev-dependencies]
 # FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.

@@ -13,6 +13,7 @@ use ft_plugin_guest::Remote;
 use serde_json::Value;
 
 use crate::browse::{Heard, Item, Page, Step};
+use crate::keys::{Combo, Keys, Press};
 use crate::link::{Input, News, Order};
 use crate::sood::Server;
 use crate::thumbs::Thumbs;
@@ -50,6 +51,8 @@ pub struct Panel {
     /// something else in the meantime.
     moving: Option<(u64, String)>,
     thumbs: Thumbs,
+    /// The hotkeys, and those of them that another program has.
+    keys: (Keys, Vec<Press>),
     /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's.
     song: (Option<Song>, u64),
     /// How many are to be played, and how far this one is. Fewer, and from the start again, is the same song after it.
@@ -123,6 +126,7 @@ impl Panel {
             side: None,
             moving: None,
             thumbs: Thumbs::default(),
+            keys: Default::default(),
             song: (None, 0),
             place: (0, 0.0),
             names: Vec::new(),
@@ -171,6 +175,10 @@ impl Panel {
                 return self.draw();
             }
             News::Browse { ask, heard } => return self.heard(ask, heard),
+            News::Keys { keys, taken } => {
+                self.keys = (keys, taken);
+                return self.draw();
+            }
             News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
             News::Cover { key, picture } => {
                 // A song later, it is the wrong one.
@@ -206,12 +214,7 @@ impl Panel {
         if self.chosen.is_some() {
             return;
         }
-        let playing = || zones.all.iter().filter(|z| z.state == State::Playing);
-        let only = match (zones.all.as_slice(), playing().count()) {
-            ([zone], _) => Some(zone),
-            (_, 1) => playing().next(),
-            _ => None,
-        };
+        let only = zones.only();
         self.chosen = only.and_then(|z| z.outputs.first()).map(|o| o.id.clone());
     }
 
@@ -263,7 +266,8 @@ impl Panel {
                 None if id == "leave" => self.order(Order::Leave),
                 None if id == "search" => self.search(),
                 None if id == "close" => self.search.found = None,
-                None if id == "queue" || id == "devices" => self.open_side(&id),
+                None if ["queue", "devices", "keys"].contains(&id.as_str()) => self.open_side(&id),
+                None if id == "save-keys" => self.save_keys(),
                 None if id == "close-side" => self.close_side(),
                 None => {}
                 Some((what @ ("back" | "more"), list)) => self.browse(what, list),
@@ -278,6 +282,11 @@ impl Panel {
             Event::Submitted { id, value } if id == "text" => {
                 self.search.typed = value;
                 self.search();
+            }
+            Event::Changed { id, value } => self.type_keys(&id, value),
+            Event::Submitted { id, value } if id.starts_with(side::KEY) => {
+                self.type_keys(&id, value);
+                self.save_keys();
             }
             Event::Submitted { id, value } if id == "address" => {
                 let address = clean(&value);
@@ -339,6 +348,18 @@ impl Panel {
             }
         };
         self.order(Order::Control { zone: of, what });
+    }
+
+    /// A hotkey was pressed while this panel is open.
+    pub fn hotkey(&self, press: Press) {
+        let done = match self.shown() {
+            Some(zone) => zone.pressed(press).map(|what| (zone.id.clone(), what)),
+            None => Err("还没有连上 Roon，或没有选择播放区域"),
+        };
+        match done {
+            Ok((zone, what)) => self.order(Order::Control { zone, what }),
+            Err(why) => self.remote.notify(why, Level::Warning),
+        }
     }
 
     fn seek(&mut self, id: &str, to: i32) {
@@ -592,12 +613,20 @@ impl Panel {
                 if let Some(found) = found {
                     found.draw(&mut lines, &self.thumbs);
                 } else if let (Some(side), Some(zone)) = (side, shown) {
-                    side.draw(&mut lines, zones, zone, &self.thumbs, &mut number);
+                    side.draw(
+                        &mut lines,
+                        zones,
+                        zone,
+                        &self.thumbs,
+                        &self.keys,
+                        &mut number,
+                    );
                 } else if let Some(zone) = shown {
                     playing(&mut lines, zone, self.has_cover, self.song.1, &mut number);
                     let children = vec![
                         press("queue", "播放队列", true),
                         press("devices", "设备与分组", true),
+                        press("keys", "快捷键", true),
                     ];
                     lines.push(node("sides", Kind::Row { children }));
                 }
@@ -1571,6 +1600,86 @@ mod tests {
         t.panel.news(News::Moved { ask: 4 });
         assert_eq!(t.ordered(), []);
         assert_eq!(t.panel.chosen.as_deref(), Some("o1"));
+    }
+
+    #[test]
+    fn hotkeys_are_set_all_or_none() {
+        let mut t = test(None);
+        t.told(
+            "Subscribed",
+            json!({"zones": [zone(1, "playing", "A", 30)]}),
+        );
+        t.panel.news(News::Keys {
+            keys: Keys::default(),
+            taken: vec![],
+        });
+        t.ordered();
+        t.click("keys");
+        let row = |id: &str, label: &str| format!("{label} field{id}");
+        let shown = drawn();
+        assert_eq!(shown[0], "全局快捷键");
+        assert_eq!(shown[2], row("", "播放 / 暂停"));
+        assert_eq!(shown[5], "[保存快捷键 save-keys]");
+        let write = |t: &mut Test, id: &str, value: &str| {
+            let (id, value) = (id.into(), value.into());
+            t.panel.event(Event::Changed { id, value });
+            assert_eq!(t.ordered(), []);
+        };
+        write(&mut t, "key-play", "ctrl alt p");
+        write(&mut t, "key-previous", "Ctrl+Alt+P");
+        write(&mut t, "key-next", "N");
+        assert_eq!(t.click("save-keys"), []);
+        let shown = drawn();
+        assert_eq!(shown[3], row(" 和上面的重复了", "上一首"));
+        assert_eq!(shown[4], row(" 看不懂，要像 Ctrl+Alt+P", "下一首"));
+        write(&mut t, "key-previous", " ");
+        let (id, value) = ("key-next".into(), "ctrl+alt+n".into());
+        t.panel.event(Event::Submitted { id, value });
+        let keys = Keys {
+            play: "Ctrl+Alt+P".into(),
+            next: "Ctrl+Alt+N".into(),
+            ..Keys::default()
+        };
+        assert_eq!(t.ordered(), [Order::Keys(keys.clone())]);
+        let taken = vec![Press::Next];
+        t.panel.news(News::Keys { keys, taken });
+        let shown = drawn();
+        assert_eq!(shown[2], row(" 已生效", "播放 / 暂停"));
+        assert_eq!(shown[3], row("", "上一首"));
+        assert_eq!(shown[4], row(" 被别的程序占用了，换一个", "下一首"));
+        assert_eq!(t.click("close-side"), []);
+    }
+
+    #[test]
+    fn a_hotkey_is_for_the_zone_that_is_shown() {
+        let mut t = test(None);
+        let control = |what| Order::Control {
+            zone: "z1".into(),
+            what,
+        };
+        let press = |t: &Test, press| {
+            sent();
+            t.panel.hotkey(press);
+            let said = sent()
+                .iter()
+                .any(|m| matches!(m.0, FromPlugin::Notify { .. }));
+            (t.ordered(), said)
+        };
+        assert_eq!(press(&t, Press::Play), (vec![], true));
+        let mut told = zone(1, "playing", "A", 30);
+        t.told("Subscribed", json!({"zones": [told]}));
+        t.ordered();
+        let done = |what| (vec![control(what)], false);
+        assert_eq!(press(&t, Press::Play), done("playpause"));
+        assert_eq!(press(&t, Press::Previous), done("previous"));
+        assert_eq!(press(&t, Press::Next), (vec![], true));
+        // Radio that cannot pause, and nothing to play.
+        told["is_pause_allowed"] = json!(false);
+        t.told("Subscribed", json!({"zones": [told]}));
+        assert_eq!(press(&t, Press::Play), done("stop"));
+        (told["state"], told["is_play_allowed"]) = (json!("stopped"), json!(false));
+        t.told("Subscribed", json!({"zones": [told]}));
+        assert_eq!(press(&t, Press::Play), (vec![], true));
     }
 
     #[test]

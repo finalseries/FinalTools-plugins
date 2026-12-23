@@ -4,6 +4,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::keys::Press;
+
 /// Numbers this near to each other are one step of a volume.
 const NEAR: f64 = 1e-6;
 /// Characters of a name or a title that are kept: the host refuses a panel with a text that is very long.
@@ -205,6 +207,23 @@ impl Volume {
     }
 }
 
+impl Zone {
+    /// What the server calls that which a hotkey is for, or why it cannot be done now. The server itself decides between
+    /// playing and pausing: pressed twice quickly, the second time is the other way.
+    pub fn pressed(&self, press: Press) -> Result<&'static str, &'static str> {
+        let plays = matches!(self.state, State::Playing | State::Loading);
+        match press {
+            Press::Play if plays && !self.pause => Ok("stop"),
+            Press::Play if plays || self.play => Ok("playpause"),
+            Press::Play => Err("Roon 里没有可以播放的音乐"),
+            Press::Previous if self.previous => Ok("previous"),
+            Press::Previous => Err("Roon 里没有上一首"),
+            Press::Next if self.next => Ok("next"),
+            Press::Next => Err("Roon 里没有下一首"),
+        }
+    }
+}
+
 /// Every zone there is, in the order the server told them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Zones {
@@ -240,6 +259,16 @@ impl Zones {
     pub fn with(&self, output: &str) -> Option<&Zone> {
         let has = |z: &&Zone| z.outputs.iter().any(|o| o.id == output);
         self.all.iter().find(has)
+    }
+
+    /// The one to take when none was chosen: there is no other, or no other plays.
+    pub fn only(&self) -> Option<&Zone> {
+        let playing = || self.all.iter().filter(|z| z.state == State::Playing);
+        match (self.all.as_slice(), playing().count()) {
+            ([zone], _) => Some(zone),
+            (_, 1) => playing().next(),
+            _ => None,
+        }
     }
 
     pub fn output(&self, id: &str) -> Option<&Output> {

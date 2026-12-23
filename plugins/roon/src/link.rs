@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::browse::{self, Heard, Page, Step};
 use crate::kept::Kept;
+use crate::keys::{Keys, Press};
 use crate::moo::{Body, Message, Verb};
 use crate::queue::{self, Queued};
 use crate::socket;
@@ -111,6 +112,8 @@ pub enum Order {
     Thumb(String),
     /// Remember the zone of this output.
     Keep(String),
+    /// These hotkeys from now on.
+    Keys(Keys),
     Choose(Server),
     /// A server's address as typed.
     Address(String),
@@ -151,6 +154,11 @@ pub enum News {
     /// An [`Order::Transfer`] was done.
     Moved {
         ask: u64,
+    },
+    /// The hotkeys there are, and which of them another program has.
+    Keys {
+        keys: Keys,
+        taken: Vec<Press>,
     },
     /// The server did not do something that was asked.
     Failed,
@@ -199,11 +207,12 @@ impl Default for Patience {
     }
 }
 
-/// The way out of the thread: what there is to show, a record to save, and a look for servers that ends early when it
-/// meets the one named.
+/// The way out of the thread: what there is to show, what to remember, the hotkeys to hear from now on, for which it says
+/// which ones another program has, and a look for servers that ends early when it meets the one named.
 pub trait Way {
     fn tell(&mut self, news: News);
-    fn save(&mut self, record: Vec<u8>);
+    fn save(&mut self, kept: &Kept);
+    fn keys(&mut self, keys: &Keys) -> Vec<Press>;
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server>;
 }
 
@@ -319,6 +328,7 @@ impl<W: Way> Link<W> {
     /// Until it is told to stop.
     pub fn work(mut self) {
         self.way.tell(News::Looking);
+        self.keys();
         loop {
             let end = match self.reach() {
                 Ok((at, connection)) => self.talk(at, connection),
@@ -391,6 +401,12 @@ impl<W: Way> Link<W> {
                 self.save();
                 return None;
             }
+            Order::Keys(keys) => {
+                self.kept.keys = keys;
+                self.save();
+                self.keys();
+                return None;
+            }
             Order::Choose(server) => {
                 self.choosing = false;
                 self.typed = None;
@@ -415,7 +431,14 @@ impl<W: Way> Link<W> {
     }
 
     fn save(&mut self) {
-        self.way.save(self.kept.write());
+        self.kept.saved += 1;
+        self.way.save(&self.kept);
+    }
+
+    fn keys(&mut self) {
+        let keys = self.kept.keys.clone();
+        let taken = self.way.keys(&keys);
+        self.way.tell(News::Keys { keys, taken });
     }
 
     fn talk(
@@ -898,8 +921,13 @@ mod tests {
         fn tell(&mut self, news: News) {
             let _ = self.said.send(Said::News(news));
         }
-        fn save(&mut self, record: Vec<u8>) {
-            let _ = self.said.send(Said::Saved(Kept::read(&record)));
+        fn save(&mut self, kept: &Kept) {
+            let _ = self.said.send(Said::Saved(kept.clone()));
+        }
+        fn keys(&mut self, keys: &Keys) -> Vec<Press> {
+            // The one for the next song is another program's.
+            let next = !keys.next.is_empty();
+            next.then_some(Press::Next).into_iter().collect()
         }
         fn find(&mut self, _: Option<&str>) -> Vec<Server> {
             self.servers.clone()
@@ -990,6 +1018,8 @@ mod tests {
             at: Some(core.at()),
             tokens: [(ID.into(), TOKEN.into())].into(),
             output: None,
+            saved: 1,
+            ..Kept::default()
         }
     }
 
@@ -1382,6 +1412,16 @@ mod tests {
             guest.complete(&request, ends, None);
             run.news(news);
         }
+        // The hotkeys are remembered, and it is told which of them do not work.
+        let next = "Ctrl+Alt+N".into();
+        let keys = Keys {
+            next,
+            ..Keys::default()
+        };
+        run.order(Order::Keys(keys.clone()));
+        assert_eq!(run.saved().keys, keys);
+        let taken = vec![Press::Next];
+        run.news(News::Keys { keys, taken });
         run.order(Order::Thumb("k".into()));
         let request = guest.asked("com.roonlabs.image:1/get_image");
         assert_eq!(request.json()["width"], THUMB);
