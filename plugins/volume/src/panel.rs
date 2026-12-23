@@ -96,7 +96,8 @@ impl Panel {
             let Some(now) = now(*id) else {
                 // Gone, or only without an answer.
                 let whole = |d: &Device| d.whole && d.programs.iter().all(|p| p.known);
-                return done.missing || !devices.iter().flatten().all(whole);
+                let there = done.missing || !devices.iter().flatten().all(whole);
+                return there && (asked.number > done.through || asked.left.is_some());
             };
             // A program's volume is a number of Windows' own, with no steps.
             let is_device = devices.iter().flatten().any(|d| d.id == *id);
@@ -777,16 +778,21 @@ mod tests {
         assert_eq!(drawn().unwrap()[2..], [now[2].clone()]);
         p.filter("");
         drawn();
+        // What was refused for that goes back.
+        p.event(slid(4, 90));
+        assert_eq!(drawn().unwrap()[3], "web 90% off [重试中 wait.4 off]");
+        found(&mut p, Some(part.clone()), 2);
+        assert_eq!(drawn().unwrap()[3], "web 40% off [重试中 wait.4 off]");
         // Both are there again.
-        found(&mut p, Some(speakers(55)), 1);
+        found(&mut p, Some(speakers(55)), 2);
         assert_eq!(drawn().unwrap(), before);
         // Or are gone.
-        found(&mut p, Some(part), 1);
+        found(&mut p, Some(part), 2);
         drawn();
         let mut rest = speakers(0);
         rest[0].programs.truncate(2);
         // Of this device all is known, whatever another one does.
-        p.found(Some(rest), &done(1, vec![], true));
+        p.found(Some(rest), &done(2, vec![], true));
         assert_eq!(drawn().unwrap()[2..], before[4..]);
 
         // Nothing is known of any.

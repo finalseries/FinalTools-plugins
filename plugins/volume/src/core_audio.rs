@@ -307,14 +307,36 @@ const NO_SERVER: HRESULT = HRESULT(0x8007_06ba_u32 as i32);
 /// A session that came.
 struct Kept {
     device: String,
+    session: IAudioSessionControl,
+    /// None until Windows gives it, and with it the one below.
+    control: Option<IAudioSessionControl2>,
     instance: Option<String>,
-    control: IAudioSessionControl2,
 }
 
 impl Kept {
+    fn new(came: Came) -> Kept {
+        let mut kept = Kept {
+            device: came.device,
+            session: came.session,
+            control: None,
+            instance: None,
+        };
+        kept.ask();
+        kept
+    }
+
+    fn ask(&mut self) {
+        if self.control.is_none() {
+            self.control = self.session.cast().ok();
+        }
+        if self.instance.is_none() {
+            self.instance = self.control.as_ref().and_then(instance);
+        }
+    }
+
     fn is_over(&self) -> bool {
         // SAFETY: a call on a live object of this thread.
-        match unsafe { self.control.GetState() } {
+        match unsafe { self.session.GetState() } {
             Ok(state) => state == AudioSessionStateExpired,
             // Its device or Windows' audio service went, and it with them. Else it gives no answer only now.
             Err(e) => [
@@ -396,10 +418,14 @@ impl Listened {
             all.extend(control.ok().map(|c| (c.clone(), instance(&c))));
         }
         for kept in came.iter().filter(|k| k.device == self.id) {
+            let Some(control) = &kept.control else {
+                self.whole = false;
+                continue;
+            };
             // One that cannot be told apart may be there twice, which changes nothing: both are the same program's.
             let is_kept = |id: &Option<String>| id.is_some() && *id == kept.instance;
             if !all.iter().any(|(_, id)| is_kept(id)) {
-                all.push((kept.control.clone(), kept.instance.clone()));
+                all.push((control.clone(), kept.instance.clone()));
             }
         }
         for (control, id) in all {
@@ -569,22 +595,20 @@ impl CoreAudio {
                     .as_ref()
                     .map_err(Clone::clone)
                     .and_then(Watch::sessions);
-                for Came { device, session } in self.rung.try_iter() {
-                    // Every session has this interface since Windows 7.
-                    let Ok(control) = session.cast() else {
-                        continue;
-                    };
-                    let instance = instance(&control);
+                for kept in self.rung.try_iter().map(Kept::new) {
                     // The old watch and the new one may both tell of it.
-                    if instance.is_none() || self.came.iter().all(|k| k.instance != instance) {
-                        self.came.push(Kept {
-                            device,
-                            instance,
-                            control,
-                        });
+                    let same = |k: &Kept| k.instance.is_some() && k.instance == kept.instance;
+                    if !self.came.iter().any(same) {
+                        self.came.push(kept);
                     }
                 }
-                self.came.retain(|k| !k.is_over());
+                self.came.retain_mut(|k| {
+                    let here = k.device == listened.id;
+                    if here {
+                        k.ask();
+                    }
+                    !here || !k.is_over()
+                });
                 listened.hear(listed, &self.came, &mut owner);
                 match watch {
                     Ok(watch) if watch.bell.is_some() => {
@@ -1036,7 +1060,10 @@ mod tests {
             panic!("not in three seconds: {what}");
         };
         let own_came = |audio: &CoreAudio| {
-            let is_own = |k: &&Kept| Whose::of(&k.control, None).is_some_and(|w| w.owner == me);
+            let is_own = |k: &&Kept| {
+                let whose = k.control.as_ref().and_then(|c| Whose::of(c, None));
+                whose.is_some_and(|w| w.owner == me)
+            };
             audio.came.iter().filter(is_own).count()
         };
         until(&mut audio, "it came", &|a| {

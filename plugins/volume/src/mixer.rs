@@ -3,7 +3,7 @@
 //! Windows has sessions: a program may have several, and a browser has many. The person has programs. So the sessions of
 //! one program on one device are one [`Program`] here, and what the person sets goes to all of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -289,6 +289,7 @@ pub fn work(
         marks,
         tell,
         numbers: Numbers::default(),
+        known: HashSet::new(),
         done: Done::default(),
         listed: false,
         next: None,
@@ -304,6 +305,8 @@ struct Worker<'a, M, T> {
     marks: &'a Marks,
     tell: T,
     numbers: Numbers,
+    /// The programs of which each session was there and gave an answer at the last look.
+    known: HashSet<u32>,
     done: Done,
     /// Windows answered the last time.
     listed: bool,
@@ -334,7 +337,10 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             self.again = None;
         }
         (self.next, self.free) = (None, Instant::now() + GAP);
-        (self.tell)(found.map(|f| self.numbers.devices(f.outputs)), &self.done);
+        let devices = found.map(|f| self.numbers.devices(f.outputs));
+        let programs = devices.iter().flatten().flat_map(|d| &d.programs);
+        self.known = programs.filter(|p| p.known).map(|p| p.id).collect();
+        (self.tell)(devices, &self.done);
         self.done.set.clear();
     }
 
@@ -378,7 +384,9 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             self.look();
         }
         for (id, change) in wishes {
-            let key = self.numbers.key(id);
+            // Of a program all is changed or nothing: a part would be heard as before.
+            let all = |k: &&Key| k.owner.is_none() || self.known.contains(&id);
+            let key = self.numbers.key(id).filter(all);
             match change {
                 Change::Percent(p) => {
                     let to = p.clamp(0, 100) as f32 / 100.0;
@@ -755,6 +763,37 @@ mod tests {
         });
         assert_eq!(fake.did, ["list", "list", "web muted true", "read"]);
         assert_eq!(seen, [0, 0, 1]);
+    }
+
+    #[test]
+    fn a_wish_for_a_program_that_is_not_all_there_is_refused() {
+        let usual = || Fake::default().usual();
+        let mut part = usual();
+        (part.outputs[0].whole, part.again) = (false, true);
+        let mut lost = usual();
+        (lost.outputs[0].sessions[0].known, lost.again) = (false, true);
+        for listing in [part, lost] {
+            let mut fake = Fake {
+                lists: vec![Some(listing), Some(usual())],
+                ..Fake::default()
+            };
+            let mut told = Vec::new();
+            run(&mut fake, |look, _, done, marks, to| match look {
+                1 => {
+                    marks.list();
+                    to.send(set(1, Change::Percent(3), 1)).unwrap();
+                    to.send(set(1, Change::Muted(true), 2)).unwrap();
+                    to.send(set(2, Change::Percent(5), 3)).unwrap();
+                }
+                2 => {}
+                _ => {
+                    told = done.set.clone();
+                    to.send(Order::Stop).unwrap();
+                }
+            });
+            assert_eq!(fake.did, ["list", "list", "a 0.05", "read"]);
+            assert_eq!(told, [(1, None), (2, Some(5))]);
+        }
     }
 
     #[test]
