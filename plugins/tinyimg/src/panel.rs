@@ -29,6 +29,7 @@ impl State {
                 .into(),
                 accept: EXTENSIONS.map(String::from).into(),
                 multiple: true,
+                slim: false,
             },
         )];
         if !self.files.is_empty() {
@@ -116,6 +117,7 @@ impl State {
                             picture: look.picture(),
                         },
                         caption: "左：原图　右：压缩后（同一处细节，按原始像素显示）".into(),
+                        large: false,
                     },
                 ),
             });

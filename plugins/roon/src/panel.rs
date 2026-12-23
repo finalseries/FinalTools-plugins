@@ -830,6 +830,7 @@ fn playing(
                 Kind::Picture {
                     picture,
                     caption: String::new(),
+                    large: false,
                 },
             ));
         }

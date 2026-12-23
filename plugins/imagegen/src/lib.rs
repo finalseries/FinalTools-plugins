@@ -1,14 +1,19 @@
-//! AI pictures, the plug-in: type what to draw, and OpenAI's Image API draws up to [`MAX_AT_ONCE`] pictures of it at
-//! the same time, on the person's ChatGPT subscription or with their own API key. Each picture is a request of its own,
-//! so one that fails leaves the others alone, and each is saved in the Downloads folder as it comes, with its prompt
-//! written into the file.
+//! AI pictures, the plug-in: type what to draw, and a service draws up to [`MAX_AT_ONCE`] pictures of it at the same
+//! time: OpenAI's, on the person's ChatGPT subscription or with their own API key, or Google's Nano Banana with their
+//! own Gemini key. Each picture is a request of its own, so one that fails leaves the others alone, and each is saved in
+//! the Downloads folder as it comes, with its prompt written into the file.
 //!
-//! The panel keeps a list of the last pictures (prompt, settings, time, file name and a small copy); the pictures
-//! themselves are files, and the plug-in cannot read back what it wrote. So one made since the panel opened can be
-//! gone on with from here, as long as its bytes are still held ([`HELD_BUDGET`]); an older one is dropped on the panel.
+//! The panel is one path from the words to the pictures: the prompt and the button, the one setting that changes with
+//! every picture (its shape), and the pictures in a gallery. Each press of the button is one more picture, whose tile is
+//! there at once and is filled when it comes; pressing again needs no waiting. What is set once is behind a button, which opens by itself while something is missing. Looking at a
+//! picture never touches what is being written; taking its prompt over is a button, and can be undone.
 //!
-//! The parts that speak to OpenAI, name the files and write the prompt into them are ported from ima2-gen; each of
-//! those modules says so.
+//! The panel keeps the last pictures (prompt, settings, time, file name and a small copy); the pictures themselves are
+//! files, and the plug-in cannot read back what it wrote. So one made since the panel opened can be gone on with from
+//! here, as long as its bytes are still held ([`HELD_BUDGET`]); an older one is dropped on the panel.
+//!
+//! The parts that speak to the services, name the files and write the prompt into them are ported from ima2-gen; each
+//! of those modules says so.
 
 #![forbid(unsafe_code)]
 
@@ -19,34 +24,47 @@ mod name;
 mod picture;
 mod record;
 
+use std::cmp::Reverse;
 use std::rc::Rc;
+use std::time::Instant;
 
 use ft_plugin_guest::core::protocol::{
     FileId, FileOutcome, FromPlugin, Header, HttpOutcome, Level, Method, PictureId, RecordOutcome,
     RequestId, SaveOutcome, ToPlugin, WriteOutcome, MAX_WAIT,
 };
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
+use ft_plugin_guest::core::ui::{
+    Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tile, TileState, Tree, MAX_ID,
+};
 use ft_plugin_guest::{Host, Plugin};
 
-use api::{Auth, Format, Lane, Params, Refusal, MAX_PROMPT, MODELS, QUALITIES, SIZES};
+use api::{
+    Auth, Format, Lane, Params, Refusal, Settings, GEMINI_MODELS, MAX_PROMPT, MODELS, QUALITIES,
+    RESOLUTIONS,
+};
 use chatgpt::{Device, Poll, Session};
 use picture::Origin;
 use record::{Record, MAX_ENTRIES};
 
 /// Pictures being made at once: as many requests as the host carries at the same time.
 pub const MAX_AT_ONCE: usize = 8;
-const COUNTS: [usize; 4] = [1, 2, 4, 8];
-const DEFAULT_COUNT: usize = 4;
 /// Reference pictures sent with a prompt.
 pub const MAX_REFERENCES: usize = 4;
 /// One reference picture; as a data URL it stays under OpenAI's 20 MiB.
 pub const MAX_REFERENCE_BYTES: u64 = 15_000_000;
 /// All of them together: eight requests with them stay under what the host sends at once.
 pub const MAX_REFERENCES_BYTES: usize = 20_000_000;
+/// And for Gemini, whose whole request is 20 MB at most, with the pictures in base64.
+pub const MAX_GEMINI_BYTES: usize = 14_000_000;
 /// The bytes of the pictures made that are held to be gone on with; the oldest ones saved are let go past it.
 pub const HELD_BUDGET: usize = 96 << 20;
-/// Pictures the panel may show at once, each with a number of its own: the list's and the references'.
+/// Small pictures the panel may show at once, each with a number of its own: the gallery's and the references'.
 const PICTURES: u32 = (MAX_ENTRIES + MAX_REFERENCES) as u32;
+/// The number of the one shown large.
+const LARGE: PictureId = PictureId(PICTURES);
+/// Tiles side by side.
+const COLUMNS: usize = 4;
+/// Pictures made since the panel opened that are in sight without asking for all.
+const IN_SIGHT: usize = 2 * COLUMNS;
 
 const OLD_HOST: &str = "这个插件需要更新版的 FinalTools：现在的版本等不了生图那么久，也不能替插件保存密钥。更新后再打开。";
 
@@ -75,17 +93,29 @@ pub struct ImageGen {
     renewing: Option<RequestId>,
     /// Requests whose answers no longer matter. The host carries them all the same, so each still has its place.
     strays: Vec<RequestId>,
-    key: String,
-    key_draft: String,
-    key_editing: bool,
+    openai: KeySlot,
+    gemini: KeySlot,
     prompt: String,
-    params: Params,
-    count: usize,
+    settings: Settings,
+    /// The prompt and settings another picture's took the place of, until something is typed.
+    before: Option<(String, Settings)>,
     references: Vec<Reference>,
     jobs: Vec<Job>,
-    /// Newest first.
+    /// The last one the record brought; those after it were made since.
+    restored: u32,
+    /// The one asked for last first.
     entries: Vec<Entry>,
+    /// The picture or the job shown large.
     shown: Option<u32>,
+    /// The next picture is shown when it comes: the person has not chosen one since they started it.
+    follow: bool,
+    /// The picture sent under [`LARGE`].
+    large: Option<u32>,
+    /// Seconds the last picture took.
+    took: Option<u64>,
+    settings_open: bool,
+    /// The whole gallery is shown.
+    all: bool,
     /// 清空记录 was pressed once.
     clearing: bool,
 }
@@ -108,18 +138,62 @@ impl Default for ImageGen {
             sign_in: SignIn::Idle,
             renewing: None,
             strays: Vec::new(),
-            key: String::new(),
-            key_draft: String::new(),
-            key_editing: true,
+            openai: KeySlot::holding(Lane::Key, String::new()),
+            gemini: KeySlot::holding(Lane::Gemini, String::new()),
             prompt: String::new(),
-            params: Params::default(),
-            count: DEFAULT_COUNT,
+            settings: Settings::default(),
+            before: None,
             references: Vec::new(),
+            restored: 0,
             jobs: Vec::new(),
             entries: Vec::new(),
             shown: None,
+            follow: false,
+            large: None,
+            took: None,
+            settings_open: false,
+            all: false,
             clearing: false,
         }
+    }
+}
+
+/// A service's API key and the field it is typed in.
+struct KeySlot {
+    /// Whose key it is to be.
+    lane: Lane,
+    key: String,
+    draft: String,
+    editing: bool,
+}
+
+impl KeySlot {
+    fn holding(lane: Lane, key: String) -> KeySlot {
+        KeySlot {
+            lane,
+            editing: !key_for(lane, &key),
+            key,
+            draft: String::new(),
+        }
+    }
+
+    /// The key there is can be sent to its service. One that is plainly the other's may be there from an older version.
+    fn usable(&self) -> bool {
+        key_for(self.lane, &self.key)
+    }
+
+    fn ready(&self) -> bool {
+        self.usable() && !self.editing
+    }
+
+    /// Takes the key typed, if it can be one of its service's, and hides the field; true when it did.
+    fn take(&mut self) -> bool {
+        let key = self.draft.trim();
+        if !self.editing || !key_for(self.lane, key) {
+            return false;
+        }
+        *self = KeySlot::holding(self.lane, key.to_string());
+        true
     }
 }
 
@@ -170,17 +244,19 @@ enum Loaded {
 
 /// One picture being made, or that could not be.
 struct Job {
+    /// The picture's too, once it is made: it takes the job's place in the gallery.
     id: u32,
+    started: Instant,
     prompt: String,
     params: Params,
+    /// The [`api::Shape::ratio`] it was asked for in, which `params` has only as near as its service comes to it.
+    shape: String,
     /// What it was started with, which its retries keep; of an account, the newest token.
     auth: Auth,
     /// Its token ran out and it waits for the new one; and it was sent again with one.
     renewal: bool,
     renewed: bool,
     references: Rc<Vec<(Format, Rc<Vec<u8>>)>>,
-    /// Its place in its batch and the batch's size, which spread the retries.
-    place: (usize, usize),
     /// The request on its way; none once it failed.
     pending: Option<RequestId>,
     /// Retries after a per-minute limit so far, and their waits together in seconds.
@@ -194,6 +270,12 @@ struct Job {
 impl Job {
     fn busy(&self) -> bool {
         self.pending.is_some() || self.renewal
+    }
+
+    /// Whether the service `lane` pays takes so much of reference pictures.
+    fn fits(&self, lane: Lane) -> bool {
+        let bytes: usize = self.references.iter().map(|(_, b)| b.len()).sum();
+        lane != Lane::Gemini || bytes <= MAX_GEMINI_BYTES
     }
 }
 
@@ -224,12 +306,24 @@ fn key_ok(key: &str) -> bool {
     (8..=512).contains(&key.len()) && key.bytes().all(|b| (0x21..0x7f).contains(&b))
 }
 
+/// A key that is plainly the other service's, which it must not be sent to.
+fn other_service(lane: Lane, key: &str) -> bool {
+    match lane {
+        Lane::Gemini => key.starts_with("sk-"),
+        Lane::Account | Lane::Key => key.starts_with("AIza"),
+    }
+}
+
+fn key_for(lane: Lane, key: &str) -> bool {
+    key_ok(key) && !other_service(lane, key)
+}
+
 impl Plugin for ImageGen {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         match message {
             ToPlugin::Open { record, .. } => self.on_open(record, payload, host),
             // Comes when a panel opens anew and when the box changes, so an empty one is the person's doing too.
-            ToPlugin::Input { text } => self.prompt = typed(text.trim()),
+            ToPlugin::Input { text } => self.write_prompt(&text),
             ToPlugin::Event { event } => self.on_event(event, host),
             ToPlugin::File { request, outcome } => self.on_file(request, outcome, payload),
             ToPlugin::Http { request, outcome } => self.on_http(request, outcome, payload, host),
@@ -308,13 +402,11 @@ impl ImageGen {
     fn restore(&mut self, r: Record, host: &mut Host) {
         self.lane = r.lane;
         self.session = r.session;
-        self.key_editing = !key_ok(&r.key);
-        self.key = r.key;
-        self.use_params(&r.model, &r.size, &r.quality);
-        if COUNTS.contains(&r.count) {
-            self.count = r.count;
-        }
-        for e in r.entries {
+        self.openai = KeySlot::holding(Lane::Key, r.key);
+        self.gemini = KeySlot::holding(Lane::Gemini, r.gemini_key);
+        self.settings = r.settings;
+        // The oldest first, so a newer one has the higher number.
+        for e in r.entries.into_iter().rev() {
             let icon = self.send_picture(e.thumb.as_ref(), host);
             let id = self.id();
             self.entries.push(Entry {
@@ -329,6 +421,8 @@ impl ImageGen {
                 note: None,
             });
         }
+        self.entries.reverse();
+        self.restored = self.next_id;
     }
 
     fn record(&self) -> Vec<u8> {
@@ -344,11 +438,9 @@ impl ImageGen {
         Record {
             lane: self.lane,
             session: self.session.clone(),
-            key: self.key.clone(),
-            model: self.params.model.clone(),
-            size: self.params.size.clone(),
-            quality: self.params.quality.clone(),
-            count: self.count,
+            key: self.openai.key.clone(),
+            gemini_key: self.gemini.key.clone(),
+            settings: self.settings.clone(),
             entries,
         }
         .encode()
@@ -397,33 +489,58 @@ impl ImageGen {
         }
         // Going on to anything else closes the key field over a usable key, so the key is no longer on the panel.
         let about_key = match &event {
-            Event::Changed { id, .. } | Event::Submitted { id, .. } => id == "key",
-            Event::Clicked { id } => id == "keep_key" || id == "forget_key",
+            Event::Changed { id, .. } | Event::Submitted { id, .. } => key_field(id).is_some(),
+            Event::Clicked { id } => matches!(parts(id).0, "keep_key" | "forget_key"),
             _ => false,
         };
         if !about_key {
-            self.take_key();
+            self.take_keys();
         }
         if !matches!(&event, Event::Clicked { id } if id == "clear") {
             self.clearing = false;
         }
         match event {
-            Event::Changed { id, value } if id == "key" => self.key_draft = typed(&value),
-            Event::Submitted { id, value } if id == "key" => {
-                self.key_draft = typed(&value);
-                if !self.take_key() && !self.key_draft.trim().is_empty() {
-                    host.notify(
-                        "这不像 OpenAI API 密钥：只能是英文字母、数字和符号，中间没有空格",
-                        Level::Warning,
-                    );
+            Event::Changed { id, value } => {
+                if let Some(lane) = key_field(&id) {
+                    self.slot(lane).draft = typed(&value);
+                } else if id == "prompt" {
+                    self.write_prompt(&value);
                 }
             }
-            Event::Changed { id, value } if id == "prompt" => self.prompt = typed(&value),
-            Event::Submitted { id, value } if id == "prompt" => {
-                self.prompt = typed(&value);
-                self.generate(host);
+            Event::Submitted { id, value } => {
+                if let Some(lane) = key_field(&id) {
+                    let slot = self.slot(lane);
+                    slot.draft = typed(&value);
+                    let key = slot.draft.trim();
+                    let why = if key.is_empty() {
+                        None
+                    } else if other_service(lane, key) {
+                        Some(match lane {
+                            Lane::Gemini => "这像是 OpenAI 的密钥；这里要填 Gemini 的，在 aistudio.google.com/apikey 建立",
+                            _ => "这像是 Google 的密钥；这里要填 OpenAI 的，在 platform.openai.com 建立",
+                        })
+                    } else if !key_ok(key) {
+                        Some("这不像 API 密钥：只能是英文字母、数字和符号，中间没有空格")
+                    } else {
+                        None
+                    };
+                    self.take_keys();
+                    if let Some(why) = why {
+                        host.notify(why, Level::Warning);
+                    }
+                } else if id == "prompt" {
+                    self.write_prompt(&value);
+                    self.generate(host);
+                }
             }
             Event::Clicked { id } => self.on_button(&id, host),
+            Event::Chosen { id, option } => self.on_chosen(&id, option),
+            Event::TileClicked { tile, .. } => {
+                if let Some(id) = self.order().into_iter().find(|id| id.to_string() == tile) {
+                    self.follow = false;
+                    self.show(id, host);
+                }
+            }
             Event::Dropped { files, .. } => {
                 let mut left = 0;
                 for f in files {
@@ -460,70 +577,109 @@ impl ImageGen {
                     );
                 }
             }
-            Event::RowClicked { list, row } if list == "history" => {
-                self.shown = self.entry_of(&row).map(|i| self.entries[i].id)
+            Event::RowButton { list, row, button } if list == "references" => {
+                self.on_reference_button(&row, &button)
             }
-            Event::RowButton { list, row, button } => match list.as_str() {
-                "references" => self.on_reference_button(&row, &button),
-                "jobs" => self.on_job_button(&row, &button, host),
-                "history" => self.on_history_button(&row, &button, host),
-                _ => {}
-            },
             _ => {}
         }
     }
 
-    /// Takes the key typed, if it can be one, and hides the field; true when it did.
-    fn take_key(&mut self) -> bool {
-        let key = self.key_draft.trim();
-        if !self.key_editing || !key_ok(key) {
-            return false;
-        }
-        self.key = key.to_string();
-        self.key_draft.clear();
-        self.key_editing = false;
-        self.changed = true;
-        true
+    fn write_prompt(&mut self, text: &str) {
+        self.prompt = typed(text.trim_start());
+        self.before = None;
     }
 
-    fn on_button(&mut self, id: &str, host: &mut Host) {
+    /// The key of the service `lane` pays; OpenAI's for the subscription, which has none.
+    fn slot(&mut self, lane: Lane) -> &mut KeySlot {
+        match lane {
+            Lane::Gemini => &mut self.gemini,
+            Lane::Account | Lane::Key => &mut self.openai,
+        }
+    }
+
+    fn take_keys(&mut self) {
+        let taken = [self.openai.take(), self.gemini.take()];
+        self.changed |= taken.contains(&true);
+    }
+
+    /// One of a few was chosen. The host has checked that the panel offers it.
+    fn on_chosen(&mut self, id: &str, option: String) {
         match id {
-            "generate" => self.generate(host),
             "lane" => {
-                self.stop_sign_in();
-                self.lane = match self.lane {
-                    Lane::Account => Lane::Key,
-                    Lane::Key => Lane::Account,
+                let lanes = [Lane::Account, Lane::Key, Lane::Gemini];
+                if let Some(lane) = lanes.into_iter().find(|l| lane_id(*l) == option) {
+                    if lane != self.lane {
+                        self.stop_sign_in();
+                    }
+                    self.lane = lane;
+                    // Its model and quality are likely the next thing to set.
+                    self.settings_open = true;
+                }
+            }
+            "shape" => {
+                let mut shapes = api::shapes(self.lane).iter();
+                if let Some(shape) = shapes.find(|s| shape_id(s) == option) {
+                    self.settings.shape = shape.ratio.into();
+                }
+            }
+            // One of the panel before, which had the other service's, is none of this one's.
+            "model" if self.lane == Lane::Gemini => {
+                if !GEMINI_MODELS.iter().any(|(id, _)| *id == option) {
+                    return;
+                }
+                self.settings.gemini_model = option;
+            }
+            "model" => {
+                if !MODELS.iter().any(|(id, _)| *id == option) {
+                    return;
+                }
+                self.settings.model = option;
+            }
+            "quality" if self.lane == Lane::Account => self.settings.account_quality = option,
+            "quality" => self.settings.quality = option,
+            "resolution" => self.settings.resolution = option,
+            _ => return,
+        }
+        self.changed = true;
+    }
+
+    /// A button does what it said when it was pressed, to what it was about then: the panel may have changed since, so its id
+    /// names what that is (see [`parts`]).
+    fn on_button(&mut self, id: &str, host: &mut Host) {
+        let (what, lane, about) = parts(id);
+        let lane = lane.unwrap_or(self.lane);
+        match what {
+            "generate" => return self.generate(host),
+            "settings" => {
+                self.settings_open = !self.settings_open;
+                return;
+            }
+            "all" => {
+                self.all = !self.all;
+                return;
+            }
+            "undo" => {
+                let Some((prompt, settings)) = self.before.take() else {
+                    return;
                 };
+                (self.prompt, self.settings) = (prompt, settings);
             }
             "sign_in" => self.start_sign_in(host),
             "cancel_sign_in" => self.stop_sign_in(),
             "sign_out" => self.sign_out(host),
             // The key there is stays, on the panel and in the record, until another is in.
             "change_key" => {
-                self.key_draft.clear();
-                self.key_editing = true;
+                let slot = self.slot(lane);
+                slot.draft.clear();
+                slot.editing = true;
             }
             "keep_key" => {
-                self.key_draft.clear();
-                self.key_editing = !key_ok(&self.key);
+                let slot = self.slot(lane);
+                *slot = KeySlot::holding(slot.lane, std::mem::take(&mut slot.key));
             }
             "forget_key" => {
-                self.key.clear();
-                self.key_draft.clear();
-                self.key_editing = true;
-            }
-            "model" if self.lane == Lane::Key => {
-                self.params.model = following(&MODELS, &self.params.model)
-            }
-            "size" => self.params.size = following(&SIZES, &self.params.size),
-            "quality" => self.params.quality = following(&QUALITIES, &self.params.quality),
-            "count" => {
-                self.count = COUNTS
-                    .iter()
-                    .copied()
-                    .find(|c| *c > self.count)
-                    .unwrap_or(COUNTS[0])
+                let slot = self.slot(lane);
+                *slot = KeySlot::holding(slot.lane, String::new());
             }
             "clear" if self.clearing => {
                 self.clearing = false;
@@ -531,73 +687,30 @@ impl ImageGen {
             }
             "clear" => self.clearing = true,
             "replace_record" if self.foreign => (self.keeps, self.foreign) = (true, false),
-            _ => {}
+            "retry" | "retry_all" => return self.retry(&about, lane, host),
+            // The rest is about one picture.
+            _ => {
+                if let [picture] = about[..] {
+                    self.on_picture_button(picture, what, host);
+                }
+                return;
+            }
         }
         self.changed = true;
     }
 
-    fn on_reference_button(&mut self, row: &str, button: &str) {
-        let Some(i) = self.references.iter().position(|r| r.id.to_string() == row) else {
-            return;
-        };
-        match button {
-            "remove" => {
-                self.references.remove(i);
-            }
-            "reuse" => {
-                if let Some(origin) = self.references[i].origin.clone() {
-                    self.reuse(&origin);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn on_job_button(&mut self, row: &str, button: &str, host: &mut Host) {
-        let Some(i) = self
-            .jobs
-            .iter()
-            .position(|j| j.id.to_string() == row && !j.busy())
-        else {
-            return;
-        };
-        match button {
-            "remove" => {
+    fn on_picture_button(&mut self, id: u32, button: &str, host: &mut Host) {
+        if let Some(i) = self.jobs.iter().position(|j| j.id == id && !j.busy()) {
+            if button == "remove" {
+                let next = self.beside(id);
                 self.jobs.remove(i);
+                self.go_on_from(id, next, host);
             }
-            // With the key this once: what the next pictures are paid with stays as it is.
-            "retry" | "retry_key" => {
-                let lane = if button == "retry" {
-                    self.lane
-                } else {
-                    Lane::Key
-                };
-                if let Some(why) = self.cannot_start(lane, 1) {
-                    host.notify(why, Level::Warning);
-                    return;
-                }
-                let Some(auth) = self.auth(lane) else { return };
-                let model = self.model(lane);
-                let job = &mut self.jobs[i];
-                (job.retries, job.waited, job.held, job.failed) = (0, 0, None, None);
-                job.renewed = false;
-                // The other way of paying has other models.
-                if job.auth.lane() != auth.lane() {
-                    job.params.model = model;
-                }
-                job.auth = auth;
-                self.start(i, None, host);
-            }
-            _ => {}
+            return;
         }
-    }
-
-    fn entry_of(&self, row: &str) -> Option<usize> {
-        self.entries.iter().position(|e| e.id.to_string() == row)
-    }
-
-    fn on_history_button(&mut self, row: &str, button: &str, host: &mut Host) {
-        let Some(i) = self.entry_of(row) else { return };
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
         match button {
             "reuse" => {
                 let origin = self.entries[i].origin.clone();
@@ -611,38 +724,174 @@ impl ImageGen {
             }
             "save" if self.entries[i].writing.is_none() => self.write(i, host),
             "remove" if self.entries[i].writing.is_none() => {
+                let next = self.beside(id);
                 self.entries.remove(i);
                 self.changed = true;
+                self.go_on_from(id, next, host);
             }
             _ => {}
         }
     }
 
-    fn reuse(&mut self, origin: &Origin) {
-        self.prompt = typed(origin.prompt.trim());
-        self.use_params(&origin.model, &origin.size, &origin.quality);
+    /// The pictures and those being made as the gallery shows them: the one asked for last first.
+    fn order(&self) -> Vec<u32> {
+        let jobs = self.jobs.iter().map(|j| j.id);
+        let mut order: Vec<u32> = jobs.chain(self.entries.iter().map(|e| e.id)).collect();
+        order.sort_unstable_by_key(|id| Reverse(*id));
+        order
     }
 
-    /// The settings named, each only when it is still one that is offered.
-    fn use_params(&mut self, model: &str, size: &str, quality: &str) {
-        self.changed = true;
-        for (now, wanted, offered) in [
-            (&mut self.params.model, model, &MODELS[..]),
-            (&mut self.params.size, size, &SIZES[..]),
-            (&mut self.params.quality, quality, &QUALITIES[..]),
-        ] {
-            if offered.iter().any(|(v, _)| *v == wanted) {
-                *now = wanted.to_string();
-            }
+    /// What is shown when `id` goes: the one after it, or before it when it is the last.
+    fn beside(&self, id: u32) -> Option<u32> {
+        let order = self.order();
+        let at = order.iter().position(|o| *o == id)?;
+        let before = at.checked_sub(1).and_then(|i| order.get(i));
+        order.get(at + 1).or(before).copied()
+    }
+
+    /// `gone` went: when it was the one shown, `next` is now.
+    fn go_on_from(&mut self, gone: u32, next: Option<u32>, host: &mut Host) {
+        match next {
+            _ if self.shown != Some(gone) => {}
+            Some(id) => self.show(id, host),
+            None => self.shown = None,
         }
     }
 
-    /// A picture made becomes the first reference of the next, which is the one OpenAI edits.
+    /// Shows picture or job `id` large; a picture whose bytes are held in more detail than its small copy has.
+    fn show(&mut self, id: u32, host: &mut Host) {
+        self.shown = Some(id);
+        if self.large == Some(id) {
+            return;
+        }
+        let entry = self.entries.iter().find(|e| e.id == id);
+        let large = entry
+            .and_then(|e| e.bytes.as_ref())
+            .and_then(|b| picture::small(b, picture::LARGE_SIDE));
+        if let Some(large) = large {
+            host.send(&FromPlugin::Picture { picture: LARGE }, &large);
+            self.large = Some(id);
+        }
+    }
+
+    /// The jobs that failed and may do better.
+    fn again(&self) -> impl Iterator<Item = &Job> {
+        self.jobs
+            .iter()
+            .filter(|j| matches!(j.failed, Some((_, true))))
+    }
+
+    /// Those of them there is room for now and that go to the service in use, the one last tried longest ago first, so that
+    /// each has its turn. One at least, so that why it cannot be is said.
+    fn next_again(&self) -> Vec<u32> {
+        let room = MAX_AT_ONCE.saturating_sub(self.places_taken()).max(1);
+        let mut again: Vec<&Job> = self.again().collect();
+        if again.iter().any(|j| j.fits(self.lane)) {
+            again.retain(|j| j.fits(self.lane));
+        }
+        again.sort_by_key(|j| j.started);
+        let mut next: Vec<u32> = again.iter().map(|j| j.id).take(room).collect();
+        // The button names them all.
+        while retry_id("retry_all", self.lane, &next).len() > MAX_ID {
+            next.pop();
+        }
+        next
+    }
+
+    /// So many failed, or with so much in reference pictures, that no more are taken beside them.
+    fn too_many_failed(&self) -> bool {
+        let failed = || self.jobs.iter().filter(|j| j.failed.is_some());
+        let mut held: Vec<&Rc<Vec<u8>>> = Vec::new();
+        for (_, bytes) in failed().flat_map(|j| j.references.iter()) {
+            if !held.iter().any(|h| Rc::ptr_eq(h, bytes)) {
+                held.push(bytes);
+            }
+        }
+        let bytes: usize = held.iter().map(|b| b.len()).sum();
+        failed().count() >= MAX_AT_ONCE || bytes > HELD_BUDGET
+    }
+
+    /// Makes these again, paid with `lane`: those of them that are still failed.
+    fn retry(&mut self, ids: &[u32], lane: Lane, host: &mut Host) {
+        let mut chosen: Vec<&Job> = self.again().filter(|j| ids.contains(&j.id)).collect();
+        if chosen.is_empty() {
+            return;
+        }
+        chosen.sort_by_key(|j| j.started);
+        // What is too much for this service stays, and holds up none of the others.
+        let ids: Vec<u32> = chosen
+            .iter()
+            .filter(|j| j.fits(lane))
+            .map(|j| j.id)
+            .collect();
+        let too_much = ids.is_empty().then_some("它的参考图超过 14 MB，Gemini 收不了：换成 ChatGPT 或 OpenAI 再重试，或者换小一点的参考图重新生成");
+        if let Some(why) = self.cannot_start(lane, ids.len(), 0).or(too_much) {
+            host.notify(why, Level::Warning);
+            return;
+        }
+        let Some(auth) = self.auth(lane) else { return };
+        for id in ids {
+            let Some(i) = self.jobs.iter().position(|j| j.id == id) else {
+                continue;
+            };
+            let job = &mut self.jobs[i];
+            (job.retries, job.waited, job.held, job.failed) = (0, 0, None, None);
+            job.renewed = false;
+            // The other way of paying has other models, and its own words for the shape.
+            if job.auth.lane() != lane {
+                let mut settings = self.settings.clone();
+                settings.shape.clone_from(&job.shape);
+                job.params = settings.params(lane);
+            }
+            job.auth = auth.clone();
+            job.started = Instant::now();
+            self.start(i, None, host);
+        }
+    }
+
+    fn on_reference_button(&mut self, row: &str, button: &str) {
+        let Some(i) = self.references.iter().position(|r| r.id.to_string() == row) else {
+            return;
+        };
+        match button {
+            "remove" => {
+                self.references.remove(i);
+            }
+            "first" => {
+                let reference = self.references.remove(i);
+                self.references.insert(0, reference);
+            }
+            "reuse" => {
+                if let Some(origin) = self.references[i].origin.clone() {
+                    self.reuse(&origin);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes over what a picture was made with. What was written before can be had back.
+    fn reuse(&mut self, origin: &Origin) {
+        let before = (self.prompt.clone(), self.settings.clone());
+        self.prompt = typed(origin.prompt.trim());
+        self.settings
+            .take(&origin.model, &origin.size, &origin.quality);
+        self.changed = true;
+        // Whatever this press changed can be had back, an empty box too.
+        let now = (self.prompt.clone(), self.settings.clone());
+        if self.before.is_none() && before != now {
+            self.before = Some(before);
+        }
+    }
+
+    /// A picture made becomes the first reference of the next, which is the one that is edited. The prompt that made it
+    /// makes way for what is to change; anything else written stays.
     fn go_on(&mut self, i: usize, host: &mut Host) {
         let entry = &self.entries[i];
         let Some(bytes) = entry.bytes.clone() else {
             return;
         };
+        let used_up = self.prompt.trim() == entry.origin.prompt.trim();
         if let Some(at) = self
             .references
             .iter()
@@ -650,6 +899,9 @@ impl ImageGen {
         {
             let reference = self.references.remove(at);
             self.references.insert(0, reference);
+            if used_up {
+                self.write_prompt("");
+            }
             return;
         }
         if self.references.len() >= MAX_REFERENCES {
@@ -678,21 +930,25 @@ impl ImageGen {
                 origin: Some(origin),
             },
         );
+        if used_up {
+            self.write_prompt("");
+        }
     }
 
-    /// A reference's bytes, admitted when they are a picture OpenAI takes and there is room for them.
-    fn loaded(&self, bytes: Rc<Vec<u8>>) -> Loaded {
-        let others: usize = self
-            .references
+    /// The bytes of the reference pictures together.
+    fn reference_bytes(&self) -> usize {
+        self.references
             .iter()
-            .map(|r| {
-                if let Loaded::Ready(_, b) = &r.state {
-                    b.len()
-                } else {
-                    0
-                }
+            .map(|r| match &r.state {
+                Loaded::Ready(_, b) => b.len(),
+                _ => 0,
             })
-            .sum();
+            .sum()
+    }
+
+    /// A reference's bytes, admitted when they are a picture the services take and there is room for them.
+    fn loaded(&self, bytes: Rc<Vec<u8>>) -> Loaded {
+        let others = self.reference_bytes();
         match Format::of(&bytes) {
             None => Loaded::Failed("不是 PNG、JPG 或 WebP".into()),
             Some(_) if bytes.len() as u64 > MAX_REFERENCE_BYTES => Loaded::Failed(TOO_LARGE.into()),
@@ -720,7 +976,7 @@ impl ImageGen {
             FileOutcome::Failed => Loaded::Failed("读不了这个文件".into()),
         };
         let reference = &mut self.references[i];
-        reference.origin = if matches!(state, Loaded::Ready(Format::Png, _)) {
+        reference.origin = if matches!(state, Loaded::Ready(..)) {
             picture::origin(payload)
         } else {
             None
@@ -743,9 +999,14 @@ impl ImageGen {
     /// What a picture paid with `lane` is sent with, or none when it is not there yet.
     fn auth(&self, lane: Lane) -> Option<Auth> {
         match lane {
-            Lane::Key => {
-                (key_ok(&self.key) && !self.key_editing).then(|| Auth::Key(self.key.clone()))
-            }
+            Lane::Key => self
+                .openai
+                .ready()
+                .then(|| Auth::Key(self.openai.key.clone())),
+            Lane::Gemini => self
+                .gemini
+                .ready()
+                .then(|| Auth::Gemini(self.gemini.key.clone())),
             Lane::Account => self.session.as_ref().map(|s| Auth::Account {
                 access: s.access.clone(),
                 account: s.account.clone(),
@@ -753,15 +1014,8 @@ impl ImageGen {
         }
     }
 
-    fn model(&self, lane: Lane) -> String {
-        match lane {
-            Lane::Key => self.params.model.clone(),
-            Lane::Account => api::ACCOUNT_MODEL.into(),
-        }
-    }
-
-    /// Why `count` more pictures paid with `lane` cannot be started now.
-    fn cannot_start(&self, lane: Lane, count: usize) -> Option<&'static str> {
+    /// Why `count` more pictures paid with `lane`, with this many bytes of reference pictures, cannot be started now.
+    fn cannot_start(&self, lane: Lane, count: usize, references: usize) -> Option<&'static str> {
         let unsaved: usize = self
             .entries
             .iter()
@@ -777,12 +1031,25 @@ impl ImageGen {
                 .filter(|e| e.unsaved())
                 .count()
                 .min(MAX_ENTRIES);
+        let slot = match lane {
+            Lane::Account => None,
+            Lane::Key => Some(&self.openai),
+            Lane::Gemini => Some(&self.gemini),
+        };
         if lane == Lane::Account && self.session.is_none() {
             Some("先登录 ChatGPT，或改用 API 密钥")
-        } else if lane == Lane::Key && !key_ok(&self.key) {
-            Some("先填入你的 OpenAI API 密钥")
-        } else if lane == Lane::Key && self.key_editing {
+        } else if slot.is_some_and(|s| !s.usable() && !s.key.is_empty()) {
+            Some("存着的密钥是另一家的，不会送出去；先填入这一家的密钥")
+        } else if slot.is_some_and(|s| !s.usable()) {
+            Some(if lane == Lane::Gemini {
+                "先填入你的 Gemini API 密钥"
+            } else {
+                "先填入你的 OpenAI API 密钥"
+            })
+        } else if slot.is_some_and(|s| s.editing) {
             Some("先填入新的密钥，或按「不换了」用原来的")
+        } else if lane == Lane::Gemini && references > MAX_GEMINI_BYTES {
+            Some("Gemini 一次最多收 14 MB 的参考图，先移除一张")
         } else if self.places_taken() + count > MAX_AT_ONCE {
             Some("同时最多生成 8 张，等前面的完成再继续")
         } else if unsaved > HELD_BUDGET / 2 || self.active() + count > places {
@@ -792,36 +1059,44 @@ impl ImageGen {
         }
     }
 
-    fn generate(&mut self, host: &mut Host) {
+    /// Why nothing can be started now, as the panel is.
+    fn blocker(&self) -> Option<&'static str> {
         let prompt = one_line(&self.prompt);
-        let why = if prompt.is_empty() {
+        let states = || self.references.iter().map(|r| &r.state);
+        if prompt.is_empty() {
             Some("先写下想画什么")
         } else if prompt.chars().count() > MAX_PROMPT {
             Some("提示词太长，最多 32000 个字符")
-        } else if self
-            .references
-            .iter()
-            .any(|r| matches!(r.state, Loaded::Reading(_)))
-        {
+        } else if states().any(|s| matches!(s, Loaded::Reading(_))) {
             Some("参考图还在读取，稍等一下")
-        } else if self
-            .references
-            .iter()
-            .any(|r| matches!(r.state, Loaded::Failed(_)))
-        {
+        } else if states().any(|s| matches!(s, Loaded::Failed(_))) {
             Some("有参考图用不了，先移除它")
+        } else if self.active() > 0 && self.too_many_failed() {
+            // With none on their way a new start clears them.
+            Some("没画成的太多了：先移除或重试几张，或等正在画的完成")
         } else {
-            self.cannot_start(self.lane, self.count)
-        };
-        if let Some(why) = why {
+            self.cannot_start(self.lane, 1, self.reference_bytes())
+        }
+    }
+
+    /// One more picture of what is written, beside those on their way.
+    fn generate(&mut self, host: &mut Host) {
+        if let Some(why) = self.blocker() {
             host.notify(why, Level::Warning);
             return;
         }
+        let prompt = one_line(&self.prompt);
         let Some(auth) = self.auth(self.lane) else {
             return;
         };
-        // What failed before goes, and the reference pictures it held for a retry with it.
-        self.jobs.retain(Job::busy);
+        // A new start: what failed before goes, and the reference pictures it held for a retry with it. While others are
+        // on their way it stays, so that none of several presses is lost without a word.
+        if self.active() == 0 {
+            self.jobs.clear();
+            self.follow = true;
+        }
+        self.all = false;
+        let params = self.settings.params(self.lane);
         let references = Rc::new(
             self.references
                 .iter()
@@ -834,28 +1109,24 @@ impl ImageGen {
                 })
                 .collect(),
         );
-        for place in 0..self.count {
-            let id = self.id();
-            self.jobs.push(Job {
-                id,
-                prompt: prompt.clone(),
-                params: Params {
-                    model: self.model(self.lane),
-                    ..self.params.clone()
-                },
-                auth: auth.clone(),
-                renewal: false,
-                renewed: false,
-                references: Rc::clone(&references),
-                place: (place, self.count),
-                pending: None,
-                retries: 0,
-                waited: 0,
-                held: None,
-                failed: None,
-            });
-            self.start(self.jobs.len() - 1, None, host);
-        }
+        let id = self.id();
+        self.jobs.push(Job {
+            id,
+            started: Instant::now(),
+            prompt,
+            params,
+            shape: self.settings.shape.clone(),
+            auth,
+            renewal: false,
+            renewed: false,
+            references,
+            pending: None,
+            retries: 0,
+            waited: 0,
+            held: None,
+            failed: None,
+        });
+        self.start(self.jobs.len() - 1, None, host);
     }
 
     /// Sends the request of job `i`, after `held` seconds if any.
@@ -910,80 +1181,93 @@ impl ImageGen {
         let Some(i) = self.jobs.iter().position(|j| j.pending == Some(request)) else {
             return;
         };
+        // Those that wait already, by which the retries are spread.
+        let waiting = self.jobs.iter().filter(|j| j.held.is_some());
+        let waiting = waiting.filter(|j| j.pending != Some(request)).count();
         let job = &mut self.jobs[i];
         (job.pending, job.held) = (None, None);
         let lane = job.auth.lane();
         let failed = match outcome {
-            HttpOutcome::Response { status: 200, .. } => {
-                match api::made(payload).and_then(|m| Some((Format::of(&m.bytes)?, m))) {
-                    Some((format, made)) => {
+            HttpOutcome::Response {
+                status: 200,
+                headers,
+            } => match api::made(lane, payload, chatgpt::sent_at(&headers)) {
+                Ok(made) => match Format::of(&made.bytes) {
+                    Some(format) => {
                         let job = self.jobs.remove(i);
                         self.keep(job, format, made, host);
                         return;
                     }
-                    None => match lane {
-                        Lane::Key => ("OpenAI 的回应里没有图片".into(), true),
-                        Lane::Account => (
-                            format!(
-                                "ChatGPT 的回应里没有图片，这一张可能已经算进用量：可能是 {}",
-                                api::MOVED
-                            ),
-                            true,
-                        ),
-                    },
-                }
-            }
+                    None => (
+                        format!("{} 送来的不是图片，这一张可能已经计费", lane.service()),
+                        true,
+                    ),
+                },
+                Err(why) => why,
+            },
             // That a token ran out is learnt this way.
             HttpOutcome::Response { status: 401, .. } if lane == Lane::Account && !job.renewed => {
                 self.renew(i, host);
                 return;
             }
-            HttpOutcome::Response { status, headers } => match api::refusal(
-                lane, status, &headers, payload,
-            ) {
-                Refusal::Failed { why, again } => (why, again),
-                // Signed out meanwhile, or in with another account: nothing more is sent for the one before.
-                Refusal::Busy { .. }
-                    if matches!(&job.auth, Auth::Account { account, .. }
+            HttpOutcome::Response { status, headers } => {
+                match api::refusal(lane, status, &headers, payload) {
+                    Refusal::Failed { why, again } => (why, again),
+                    // Signed out meanwhile, or in with another account: nothing more is sent for the one before.
+                    Refusal::Busy { .. }
+                        if matches!(&job.auth, Auth::Account { account, .. }
                         if self.session.as_ref().is_none_or(|s| s.account != *account)) =>
-                {
-                    ("ChatGPT 登录已经换过或退出，再重试一次".into(), true)
-                }
-                // Only a per-minute limit is tried again without asking: nothing was made, so nothing is paid twice.
-                Refusal::Busy { hint } => match api::delay(
-                    job.retries + 1,
-                    job.waited,
-                    hint,
-                    job.place.0,
-                    job.place.1,
-                ) {
-                    Some(wait) => {
-                        job.retries += 1;
-                        job.waited += wait;
-                        self.start(i, Some(wait), host);
-                        return;
+                    {
+                        ("ChatGPT 登录已经换过或退出，再重试一次".into(), true)
                     }
-                    None => (
-                        "OpenAI 的每分钟上限满了，自动等也等不到；过几分钟再重试，或一次少生成几张"
-                            .into(),
-                        true,
-                    ),
-                },
-            },
-            HttpOutcome::Refused => ("插件没有访问 OpenAI 的权限".into(), false),
+                    // Only a per-minute limit is tried again without asking: nothing was made, so nothing is paid twice.
+                    Refusal::Busy { hint } => {
+                        match api::delay(job.retries + 1, job.waited, hint, waiting, MAX_AT_ONCE) {
+                            Some(wait) => {
+                                job.retries += 1;
+                                job.waited += wait;
+                                self.start(i, Some(wait), host);
+                                return;
+                            }
+                            None => (
+                                format!(
+                            "{} 的每分钟上限满了，自动等也等不到；过几分钟再重试，或一次少生成几张",
+                            lane.service()
+                        ),
+                                true,
+                            ),
+                        }
+                    }
+                }
+            }
+            HttpOutcome::Refused => (format!("插件没有访问 {} 的权限", lane.service()), false),
             HttpOutcome::Unreachable => (
-                match lane {
-                    Lane::Key => "连不上 OpenAI，或等了 5 分钟没有回应；这一张可能已经计费",
-                    Lane::Account => {
-                        "连不上 ChatGPT，或等了 5 分钟没有回应；这一张可能已经算进用量"
+                format!(
+                    "连不上 {}，或等了 5 分钟没有回应；这一张可能已经{}",
+                    lane.service(),
+                    if lane == Lane::Account {
+                        "算进用量"
+                    } else {
+                        "计费"
                     }
-                }
-                .into(),
+                ),
                 true,
             ),
-            HttpOutcome::TooLarge => ("OpenAI 的回应太大".into(), true),
+            HttpOutcome::TooLarge => (format!("{} 的回应太大", lane.service()), true),
         };
         self.jobs[i].failed = Some(failed);
+        self.after_failure(host);
+    }
+
+    /// When nothing came of all that was started, the last of it is shown, with its reason.
+    fn after_failure(&mut self, host: &mut Host) {
+        if !self.follow || self.active() > 0 {
+            return;
+        }
+        if let Some(id) = self.jobs.iter().map(|j| j.id).max() {
+            self.follow = false;
+            self.show(id, host);
+        }
     }
 
     // The ChatGPT account.
@@ -1209,10 +1493,11 @@ impl ImageGen {
             self.start(i, None, host);
         } else {
             job.failed = Some((why.into(), true));
+            self.after_failure(host);
         }
     }
 
-    /// A picture made: into the list, on the panel, and into a file.
+    /// A picture made: into the gallery in its job's place, and into a file.
     fn keep(&mut self, job: Job, format: Format, made: api::Made, host: &mut Host) {
         let origin = Origin {
             prompt: job.prompt,
@@ -1221,15 +1506,14 @@ impl ImageGen {
             quality: job.params.quality,
             created: made.created,
         };
-        let thumb = if format == Format::Png {
-            picture::thumbnail(&made.bytes)
-        } else {
-            None
-        };
-        let bytes = if format == Format::Png {
-            picture::with_origin(made.bytes, &origin)
-        } else {
-            made.bytes
+        self.took = Some(job.started.elapsed().as_secs());
+        // WebP has neither: the services are not asked for it.
+        let (thumb, bytes) = match format {
+            Format::Webp => (None, made.bytes),
+            Format::Png | Format::Jpeg => (
+                picture::small(&made.bytes, picture::THUMB_SIDE),
+                picture::with_origin(made.bytes, &origin),
+            ),
         };
         while self.entries.len() >= MAX_ENTRIES {
             // The oldest that is in a file: there is one, since no more are started than there are places.
@@ -1239,9 +1523,14 @@ impl ImageGen {
             self.entries.remove(oldest);
         }
         let icon = self.send_picture(thumb.as_ref(), host);
-        let id = self.id();
+        let id = job.id;
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.id < id)
+            .unwrap_or(self.entries.len());
         self.entries.insert(
-            0,
+            at,
             Entry {
                 id,
                 origin,
@@ -1254,9 +1543,12 @@ impl ImageGen {
                 note: None,
             },
         );
-        self.shown = Some(id);
+        if self.follow || self.shown == Some(id) {
+            self.follow = false;
+            self.show(id, host);
+        }
         self.changed = true;
-        self.write(0, host);
+        self.write(at, host);
         self.let_go();
     }
 
@@ -1324,27 +1616,10 @@ impl ImageGen {
     // The panel.
 
     fn tree(&self) -> Tree {
-        let mut children = vec![text("title", "AI 生图", TextStyle::Title)];
         if !self.host_ok {
-            children.push(text("status", OLD_HOST, TextStyle::Body));
-            return column(children);
+            return column(vec![text("status", OLD_HOST, TextStyle::Body)]);
         }
-        let active = self.active();
-        let status = match (active, self.lane) {
-            (0, Lane::Key) => {
-                "提示词和参考图会发给 OpenAI，每张按 OpenAI 的价格算在你的密钥上。".to_string()
-            }
-            (0, Lane::Account) => {
-                "提示词和参考图会发给 ChatGPT，用的是你的订阅用量，不用 API 密钥。".to_string()
-            }
-            (n, _) => format!("正在生成 {n} 张，每张可能要一两分钟。收起窗口也会继续；按 × 或 Esc 关掉面板才会中断，已经发出的仍可能计费或算进用量。"),
-        };
-        children.push(text("status", &status, TextStyle::Hint));
-        let lane = match self.lane {
-            Lane::Account => "用：ChatGPT 订阅",
-            Lane::Key => "用：API 密钥",
-        };
-        children.push(row("lane_row", vec![button("lane", lane, true)]));
+        let mut children = Vec::new();
         if self.foreign {
             children.push(row(
                 "foreign_row",
@@ -1358,135 +1633,342 @@ impl ImageGen {
                 ],
             ));
         }
-        match self.lane {
-            Lane::Account => self.account_part(&mut children),
-            Lane::Key => children.push(self.key_part()),
+        self.composer(&mut children);
+        if self.settings_open || !self.lane_ready() {
+            self.settings_part(&mut children);
         }
-        children.push(field(
-            "prompt",
-            &self.prompt,
-            "想画什么？例如：窗边打盹的橘猫，水彩",
-            false,
-        ));
-        let p = &self.params;
-        children.push(row(
-            "options",
-            vec![
-                button(
-                    "model",
-                    &format!("模型：{}", label(&MODELS, &self.model(self.lane))),
-                    self.lane == Lane::Key,
-                ),
-                button("size", &format!("尺寸：{}", label(&SIZES, &p.size)), true),
-                button(
-                    "quality",
-                    &format!("质量：{}", label(&QUALITIES, &p.quality)),
-                    true,
-                ),
-                button("count", &format!("张数：{}", self.count), true),
-                button(
-                    "generate",
-                    if self.references.is_empty() {
-                        "生成"
-                    } else {
-                        "照参考图生成"
-                    },
-                    true,
-                ),
-            ],
-        ));
-        let accept = ["png", "jpg", "jpeg", "webp"].map(String::from).to_vec();
+        self.references_part(&mut children);
+        self.pictures_part(&mut children);
+        // Last, since a drop anywhere on the panel is its.
         children.push(Node {
             id: "drop".into(),
             kind: Kind::DropZone {
-                label: format!("要改图或照着画，把图片拖到这里（最多 {MAX_REFERENCES} 张）"),
-                accept,
+                label: format!("要改图或照着画，把图片拖进面板（最多 {MAX_REFERENCES} 张）"),
+                accept: ["png", "jpg", "jpeg", "webp"].map(String::from).to_vec(),
                 multiple: true,
+                slim: true,
             },
         });
-        if !self.references.is_empty() {
-            children.push(list(
-                "references",
-                self.references
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| r.row(i == 0 && self.references.len() > 1))
-                    .collect(),
+        if self.jobs.is_empty() && self.entries.is_empty() {
+            children.push(text(
+                "hint",
+                "图好了自动存进「下载」文件夹，提示词写在图片文件里。",
+                TextStyle::Hint,
             ));
         }
-        if active > 0 {
+        column(children)
+    }
+
+    /// The pictures can be paid with what is chosen.
+    fn lane_ready(&self) -> bool {
+        self.auth(self.lane).is_some()
+    }
+
+    /// What is set for every picture, and the button.
+    fn composer(&self, children: &mut Vec<Node>) {
+        let edits = !self.references.is_empty();
+        let mut prompt = vec![field(
+            "prompt",
+            &self.prompt,
+            if edits {
+                "想怎么改？例如：换成晚上，其他不变"
+            } else {
+                "想画什么？例如：窗边打盹的橘猫，水彩"
+            },
+            false,
+        )];
+        if self.before.is_some() {
+            prompt.push(button("undo", "撤销", true));
+        }
+        prompt.push(button("generate", "生成", true));
+        children.push(row("prompt_row", prompt));
+        let shapes: Vec<_> = api::shapes(self.lane)
+            .iter()
+            .map(|s| (shape_id(s), s.label))
+            .collect();
+        children.push(choice(
+            "shape",
+            "形状",
+            shapes.iter().map(|(id, label)| (id.as_str(), *label)),
+            &shape_id(self.settings.shape(self.lane)),
+        ));
+        // Nothing written yet is no reason to complain.
+        let why = self
+            .blocker()
+            .filter(|_| !one_line(&self.prompt).is_empty());
+        let line = why.map_or_else(|| self.cost(), String::from);
+        let mut status = vec![text("status", &line, TextStyle::Hint)];
+        // While something is missing they are open, and nothing would close them.
+        if self.lane_ready() {
+            status.push(button(
+                "settings",
+                if self.settings_open {
+                    "收起设置"
+                } else {
+                    "模型和设置"
+                },
+                true,
+            ));
+        }
+        children.push(row("status_row", status));
+    }
+
+    /// What the next press on the button makes, and what it costs.
+    fn cost(&self) -> String {
+        let p = self.settings.params(self.lane);
+        let quality = format!("质量{}", label(&QUALITIES, &p.quality));
+        let (quality, paid) = match self.lane {
+            Lane::Account => (quality, "算进订阅用量".to_string()),
+            Lane::Key => (quality, "按 OpenAI 的价格计费".to_string()),
+            Lane::Gemini => (
+                p.quality.clone(),
+                match api::price(&p) {
+                    Some(each) => format!("每张约 US${each:.3}"),
+                    None => "按 Google 的价格计费".to_string(),
+                },
+            ),
+        };
+        [api::model_name(&p.model), &quality, &paid].join(" · ")
+    }
+
+    /// What is set once: who draws, with which model, and what it is paid with.
+    fn settings_part(&self, children: &mut Vec<Node>) {
+        let lanes = [
+            (lane_id(Lane::Account), "ChatGPT 订阅"),
+            (lane_id(Lane::Key), "OpenAI 密钥"),
+            (lane_id(Lane::Gemini), "Gemini 密钥"),
+        ];
+        children.push(choice("lane", "用", lanes, lane_id(self.lane)));
+        match self.lane {
+            Lane::Account => self.account_part(children),
+            Lane::Key => children.push(self.key_part(&self.openai)),
+            Lane::Gemini => children.push(self.key_part(&self.gemini)),
+        }
+        let s = &self.settings;
+        match self.lane {
+            Lane::Account => {}
+            Lane::Key => children.push(choice("model", "模型", MODELS, &s.model)),
+            Lane::Gemini => children.push(choice("model", "模型", GEMINI_MODELS, &s.gemini_model)),
+        }
+        children.push(match self.lane {
+            Lane::Account => choice("quality", "质量", QUALITIES, &s.account_quality),
+            Lane::Key => choice("quality", "质量", QUALITIES, &s.quality),
+            Lane::Gemini => choice("resolution", "清晰度", RESOLUTIONS, &s.resolution),
+        });
+        let words = match self.lane {
+            Lane::Account => "提示词和参考图会发给 ChatGPT，算进你的订阅用量，不用 API 密钥。",
+            Lane::Key => "提示词和参考图会发给 OpenAI，每张按 OpenAI 的价格算在你的密钥上。",
+            Lane::Gemini => "提示词和参考图会发给 Google，每张按 Google 的价格算在你的密钥上；Nano Banana 没有免费额度，密钥的项目要先开通付费。",
+        };
+        children.push(text("lane_hint", words, TextStyle::Hint));
+    }
+
+    fn key_part(&self, slot: &KeySlot) -> Node {
+        let (id, new, first) = match self.lane {
+            Lane::Gemini => (
+                "gemini_key",
+                "新的 Gemini API 密钥，填完按 Enter；填好之前原来的还在",
+                "Gemini API 密钥（在 aistudio.google.com/apikey 建立），填完按 Enter；加密存在这台电脑",
+            ),
+            Lane::Account | Lane::Key => (
+                "key",
+                "新的 OpenAI API 密钥，填完按 Enter；填好之前原来的还在",
+                "OpenAI API 密钥（在 platform.openai.com 建立），填完按 Enter；加密存在这台电脑",
+            ),
+        };
+        let of = |what: &str| format!("{what}-{}", lane_id(slot.lane));
+        let children = if slot.editing && slot.usable() {
+            vec![
+                field(id, &slot.draft, new, true),
+                button(&of("keep_key"), "不换了", true),
+                button(&of("forget_key"), "删掉原来的", true),
+            ]
+        } else if slot.editing {
+            let mut children = vec![field(id, &slot.draft, first, true)];
+            if !slot.key.is_empty() {
+                children.push(button(&of("forget_key"), "删掉原来的", true));
+            }
+            children
+        } else {
+            vec![
+                text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
+                button(&of("change_key"), "更换密钥", true),
+            ]
+        };
+        row("key_row", children)
+    }
+
+    fn references_part(&self, children: &mut Vec<Node>) {
+        if !self.references.is_empty() {
+            let several = self.references.len() > 1;
+            let rows = self.references.iter().enumerate();
             children.push(Node {
-                id: "progress".into(),
-                kind: Kind::Progress { value: None },
+                id: "references".into(),
+                kind: Kind::List {
+                    rows: rows
+                        .map(|(i, r)| r.row(several.then_some(i == 0)))
+                        .collect(),
+                },
             });
         }
-        if !self.jobs.is_empty() {
-            let key = self.auth(Lane::Key).is_some();
-            children.push(list(
-                "jobs",
-                self.jobs.iter().map(|j| j.row(self.lane, key)).collect(),
+    }
+
+    /// The gallery, what goes on in it, and the one shown large.
+    fn pictures_part(&self, children: &mut Vec<Node>) {
+        let order = self.order();
+        if order.is_empty() {
+            return;
+        }
+        if self.active() > 0 {
+            let took = self
+                .took
+                .map(|s| format!("上一张用了 {s} 秒"))
+                .unwrap_or("每张可能要一两分钟".into());
+            children.push(text(
+                "progress",
+                &format!("正在生成，{took}。收起窗口也会继续，按 × 或 Esc 关掉面板才会中断。"),
+                TextStyle::Hint,
             ));
         }
-        if let Some((picture, e)) = self
-            .entries
+        self.failures(children);
+        // What was made since the panel opened, as far as two rows go, and whatever is on its way or failed.
+        let job = |id: &u32| self.jobs.iter().any(|j| j.id == *id);
+        let jobs = order.iter().rposition(job).map_or(0, |i| i + 1);
+        let new = order.iter().filter(|id| **id > self.restored).count();
+        let few = new
+            .min(IN_SIGHT)
+            .max(jobs)
+            .max(1)
+            .next_multiple_of(COLUMNS)
+            .min(order.len());
+        let visible = if self.all { order.len() } else { few };
+        let tiles: Vec<Tile> = order[..visible]
             .iter()
-            .find(|e| Some(e.id) == self.shown)
-            .and_then(|e| Some((e.icon?, e)))
+            .filter_map(|id| self.tile(*id))
+            .collect();
+        let chosen = self
+            .shown
+            .map(|id| id.to_string())
+            .filter(|id| tiles.iter().any(|t| t.id == *id));
+        children.push(Node {
+            id: "gallery".into(),
+            kind: Kind::Gallery {
+                tiles,
+                columns: COLUMNS as u8,
+                chosen: chosen.unwrap_or_default(),
+            },
+        });
+        self.stage(children);
+        let mut actions = Vec::new();
+        if few < order.len() {
+            let words = if self.all { "收起" } else { "看全部" };
+            actions.push(button("all", words, true));
+        }
+        if !self.entries.is_empty() && (self.all || few == order.len()) {
+            let words = if self.clearing {
+                "再按一次，清空记录（不删图片文件）"
+            } else {
+                "清空记录"
+            };
+            actions.push(button("clear", words, true));
+        }
+        if !actions.is_empty() {
+            children.push(row("actions", actions));
+        }
+    }
+
+    /// One line for all that failed, unless the only one is shown with its reason.
+    fn failures(&self, children: &mut Vec<Node>) {
+        let failed: Vec<&Job> = self.jobs.iter().filter(|j| j.failed.is_some()).collect();
+        let Some((why, _)) = failed.first().and_then(|j| j.failed.as_ref()) else {
+            return;
+        };
+        if failed.len() == 1 && self.shown == Some(failed[0].id) {
+            return;
+        }
+        let alike = failed
+            .iter()
+            .all(|j| j.failed.as_ref().is_some_and(|(w, _)| w == why));
+        let words = if alike {
+            format!("没画成：{why}")
+        } else {
+            "有几张没画成，原因各不相同：点开那一格看".into()
+        };
+        let mut line = vec![text("failures", &words, TextStyle::Body)];
+        if let Some(job) = self
+            .again()
+            .find(|j| j.auth.lane() != self.lane)
+            .or(self.again().next())
         {
+            let words = retry_label(job.auth.lane(), self.lane);
+            let next = self.next_again();
+            let (all, now) = (self.again().count(), next.len());
+            let words = match all {
+                1 => words.into(),
+                _ if now < all => format!("{words}：先画 {now} 张"),
+                _ => format!("全部{words}"),
+            };
+            let id = retry_id("retry_all", self.lane, &next);
+            line.push(button(&id, &words, true));
+        }
+        children.push(row("failures_row", line));
+    }
+
+    fn tile(&self, id: u32) -> Option<Tile> {
+        let (picture, label, state) = if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
+            match (&j.failed, j.held) {
+                (Some(_), _) => (None, "没画成".into(), TileState::Failed),
+                (None, Some(s)) => (None, format!("太快了，等 {s} 秒"), TileState::Busy),
+                (None, None) => (None, "正在生成…".into(), TileState::Busy),
+            }
+        } else {
+            let e = self.entries.iter().find(|e| e.id == id)?;
+            let picture = e.icon.map(|picture| Picture::Sent { picture });
+            let label = short(&e.origin.prompt, 40);
+            if e.unsaved() && e.writing.is_none() {
+                (picture, format!("没存成 · {label}"), TileState::Ready)
+            } else {
+                (picture, label, TileState::Ready)
+            }
+        };
+        Some(Tile {
+            id: id.to_string(),
+            picture,
+            label,
+            state,
+        })
+    }
+
+    /// The picture or the job shown large, and what can be done with it.
+    fn stage(&self, children: &mut Vec<Node>) {
+        let Some(id) = self.shown else { return };
+        if let Some(j) = self.jobs.iter().find(|j| j.id == id) {
+            children.push(text("about", &j.about(), TextStyle::Body));
+            let asked = format!("提示词：{}", short(&j.prompt, 160));
+            children.push(text("asked", &asked, TextStyle::Hint));
+            let buttons = j.buttons(self.lane, |lane| self.auth(lane).is_some());
+            if !buttons.is_empty() {
+                children.push(row("shown_actions", buttons));
+            }
+            return;
+        }
+        let Some(e) = self.entries.iter().find(|e| e.id == id) else {
+            return;
+        };
+        // Before the picture, so they are in sight however little of it is.
+        children.push(row("shown_actions", e.buttons()));
+        let large = self.large == Some(id);
+        if let Some(picture) = large.then_some(LARGE).or(e.icon) {
             children.push(Node {
                 id: "shown".into(),
                 kind: Kind::Picture {
                     picture: Picture::Sent { picture },
-                    caption: short(&e.origin.prompt, 120),
+                    caption: short(&e.origin.prompt, 160),
+                    large: true,
                 },
             });
         }
-        if !self.entries.is_empty() {
-            children.push(list(
-                "history",
-                self.entries.iter().map(Entry::row).collect(),
-            ));
-            children.push(row(
-                "actions",
-                vec![button(
-                    "clear",
-                    if self.clearing {
-                        "再按一次，清空记录（不删图片文件）"
-                    } else {
-                        "清空记录"
-                    },
-                    true,
-                )],
-            ));
-        }
-        children.push(text("hint", &format!("图片自动存进「下载」文件夹，提示词写在图片文件里；最近 {MAX_ENTRIES} 张留有记录。更早的图想继续改，把文件拖进来就行。"), TextStyle::Hint));
-        column(children)
-    }
-
-    fn key_part(&self) -> Node {
-        let key_field = |hint: &str| field("key", &self.key_draft, hint, true);
-        if self.key_editing && key_ok(&self.key) {
-            row(
-                "key_row",
-                vec![
-                    key_field("新的 OpenAI API 密钥，填完按 Enter；填好之前原来的还在"),
-                    button("keep_key", "不换了", true),
-                    button("forget_key", "删掉原来的", true),
-                ],
-            )
-        } else if self.key_editing {
-            key_field(
-                "OpenAI API 密钥（在 platform.openai.com 建立），填完按 Enter；加密存在这台电脑",
-            )
-        } else {
-            row(
-                "key_row",
-                vec![
-                    text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
-                    button("change_key", "更换密钥", true),
-                ],
-            )
-        }
+        children.push(text("about", &e.about(), TextStyle::Hint));
     }
 
     fn account_part(&self, children: &mut Vec<Node>) {
@@ -1535,12 +2017,13 @@ impl ImageGen {
 const TOO_LARGE: &str = "太大了，一张参考图最多 15 MB";
 
 impl Reference {
-    /// `edited`: the first of several, the one OpenAI changes; the others are looked at for it.
-    fn row(&self, edited: bool) -> ListRow {
+    /// `edited`, when there are several: whether it is the first, the one that is changed; the others are looked at for
+    /// it.
+    fn row(&self, edited: Option<bool>) -> ListRow {
         let (subtitle, right) = match &self.state {
             Loaded::Reading(_) => ("正在读取…".to_string(), String::new()),
             Loaded::Ready(_, bytes) => {
-                let role = if edited {
+                let role = if edited == Some(true) {
                     "以这张为底来改"
                 } else {
                     "参考图"
@@ -1557,6 +2040,9 @@ impl Reference {
             Loaded::Failed(why) => (format!("用不了：{why}"), String::new()),
         };
         let mut buttons = Vec::new();
+        if edited == Some(false) {
+            buttons.push(row_button("first", "以它为底"));
+        }
         if self.origin.is_some() {
             buttons.push(row_button("reuse", "用它的提示词"));
         }
@@ -1572,53 +2058,78 @@ impl Reference {
     }
 }
 
+/// What a button says that makes a picture again which `from` was to pay for, now paid with `to`: one that costs money
+/// it did not before says so.
+fn retry_label(from: Lane, to: Lane) -> &'static str {
+    match to {
+        _ if from == to => "重试",
+        Lane::Account => "用 ChatGPT 订阅重试",
+        Lane::Key => "用 OpenAI 密钥重试（按张收费）",
+        Lane::Gemini => "用 Gemini 密钥重试（按张收费）",
+    }
+}
+
 impl Job {
-    /// `lane` is what a retry is paid with now; `key`: there is a key to pay with.
-    fn row(&self, lane: Lane, key: bool) -> ListRow {
-        let subtitle = match (&self.failed, self.held) {
-            (Some((why, _)), _) => format!("失败：{why}"),
+    fn about(&self) -> String {
+        match (&self.failed, self.held) {
+            (Some((why, _)), _) => format!("没画成：{why}"),
             (None, Some(s)) => format!(
-                "OpenAI 说请求太快，等 {s} 秒自动再试（第 {} 次，最多 {} 次）",
+                "{} 说请求太快，等 {s} 秒自动再试（第 {} 次，最多 {} 次）",
+                self.auth.lane().service(),
                 self.retries,
                 api::MAX_RETRIES
             ),
             (None, None) if self.renewal => "ChatGPT 登录过期了，正在续期…".into(),
             (None, None) => "正在生成…".into(),
+        }
+    }
+
+    /// `lane` is what a retry is paid with now; `ready` says what else could pay.
+    fn buttons(&self, lane: Lane, ready: impl Fn(Lane) -> bool) -> Vec<Node> {
+        let Some((_, again)) = &self.failed else {
+            return vec![];
         };
+        let from = self.auth.lane();
         let mut buttons = Vec::new();
-        if let Some((_, again)) = &self.failed {
-            if *again {
-                // A picture the subscription was to pay for goes to the key only by a button that says it is charged.
-                const PAID: &str = "用 API 密钥重试（按张收费）";
-                match (self.auth.lane(), lane) {
-                    (Lane::Account, Lane::Key) => buttons.push(row_button("retry", PAID)),
-                    (Lane::Account, Lane::Account) if key => {
-                        buttons.push(row_button("retry", "重试"));
-                        buttons.push(row_button("retry_key", PAID));
-                    }
-                    _ => buttons.push(row_button("retry", "重试")),
-                }
+        if *again {
+            let mut paid_with = vec![lane];
+            // What the subscription was to pay for goes to a key only by a button that says it is charged.
+            if from == Lane::Account && lane == Lane::Account {
+                // This once: what the next pictures are paid with stays as it is.
+                let keys = [Lane::Key, Lane::Gemini];
+                paid_with.extend(keys.into_iter().filter(|key| ready(*key)));
             }
-            buttons.push(row_button("remove", "移除"));
+            for to in paid_with {
+                let id = retry_id("retry", to, &[self.id]);
+                buttons.push(button(&id, retry_label(from, to), true));
+            }
         }
-        let right = if self.place.1 > 1 {
-            format!("{}/{}", self.place.0 + 1, self.place.1)
-        } else {
-            String::new()
-        };
-        ListRow {
-            id: self.id.to_string(),
-            icon: None,
-            title: short(&self.prompt, 80),
-            subtitle,
-            right,
-            buttons,
-        }
+        buttons.push(button(&format!("remove-{}", self.id), "移除", true));
+        buttons
     }
 }
 
 impl Entry {
-    fn row(&self) -> ListRow {
+    fn buttons(&self) -> Vec<Node> {
+        let button = |what: &str, label: &str| button(&format!("{what}-{}", self.id), label, true);
+        let mut buttons = Vec::new();
+        if self.bytes.is_some() {
+            buttons.push(button("go_on", "继续改这张"));
+        }
+        buttons.push(button("reuse", "用它的提示词"));
+        if self.writing.is_none() {
+            if self.unsaved() {
+                buttons.push(button("save", "保存"));
+            } else if self.written.is_some() {
+                buttons.push(button("reveal", "打开所在文件夹"));
+            }
+            buttons.push(button("remove", "移除记录"));
+        }
+        buttons
+    }
+
+    /// What made it, where it is, and when.
+    fn about(&self) -> String {
         let o = &self.origin;
         let file = match (&self.file, self.note) {
             (Some(name), _) => name.clone(),
@@ -1626,48 +2137,63 @@ impl Entry {
             (None, None) if self.writing.is_some() => "正在保存…".into(),
             (None, None) => "没有存成文件".into(),
         };
-        let made = [
-            label(&MODELS, &o.model),
-            label(&SIZES, &o.size),
-            file.as_str(),
-        ]
-        .join(" · ");
-        let mut buttons = vec![row_button("reuse", "用它的提示词")];
-        if self.bytes.is_some() {
-            buttons.push(row_button("go_on", "继续改这张"));
+        let mut parts = vec![api::model_name(&o.model).to_string()];
+        if o.size != "auto" && !o.size.is_empty() {
+            parts.push(o.size.replace('x', "×"));
         }
-        if self.writing.is_none() {
-            if self.unsaved() {
-                buttons.push(row_button("save", "保存"));
-            } else if self.written.is_some() {
-                buttons.push(row_button("reveal", "打开所在文件夹"));
-            }
-            buttons.push(row_button("remove", "移除记录"));
+        if RESOLUTIONS.iter().any(|(r, _)| *r == o.quality) {
+            parts.push(o.quality.clone());
+        } else if QUALITIES[1..].iter().any(|(q, _)| *q == o.quality) {
+            parts.push(format!("质量{}", label(&QUALITIES, &o.quality)));
         }
-        let icon = self.icon.map(|picture| Picture::Sent { picture });
-        // The time is OpenAI's, in UTC, and says so.
-        let time = o.created.map(|t| {
+        parts.push(file);
+        // The time is the service's, in UTC, and says so.
+        parts.extend(o.created.map(|t| {
             let (_, m, d) = name::date(t);
             format!("{m}/{d} {:02}:{:02} UTC", t / 3_600 % 24, t / 60 % 60)
-        });
-        ListRow {
-            id: self.id.to_string(),
-            icon,
-            title: short(&o.prompt, 80),
-            subtitle: short(&made, 400),
-            right: time.unwrap_or_default(),
-            buttons,
+        }));
+        if self.bytes.is_none() {
+            parts.push("想继续改，把文件拖进来".into());
         }
+        short(&parts.join(" · "), 400)
     }
 }
 
-/// The value after `now` in what is offered, the first after the last.
-fn following(offered: &[(&str, &str)], now: &str) -> String {
-    let at = offered
-        .iter()
-        .position(|(v, _)| *v == now)
-        .map_or(0, |i| (i + 1) % offered.len());
-    offered[at].0.to_string()
+/// The service whose key a field takes.
+fn key_field(id: &str) -> Option<Lane> {
+    match id {
+        "key" => Some(Lane::Key),
+        "gemini_key" => Some(Lane::Gemini),
+        _ => None,
+    }
+}
+
+/// What a button's id says: what it does, what is paid with or whose key it is, and the pictures it is about.
+fn parts(id: &str) -> (&str, Option<Lane>, Vec<u32>) {
+    let (what, rest) = id.split_once('-').unwrap_or((id, ""));
+    let lanes = [Lane::Account, Lane::Key, Lane::Gemini];
+    let lane = |part: &str| lanes.into_iter().find(|l| lane_id(*l) == part);
+    let about = rest.split('-').filter_map(|p| p.parse().ok()).collect();
+    (what, rest.split('-').find_map(lane), about)
+}
+
+/// The id of a button that makes the pictures `about` again, paid with `lane`.
+fn retry_id(what: &str, lane: Lane, about: &[u32]) -> String {
+    let about = about.iter().map(|id| format!("-{id}"));
+    format!("{what}-{}{}", lane_id(lane), about.collect::<String>())
+}
+
+fn lane_id(lane: Lane) -> &'static str {
+    match lane {
+        Lane::Account => "account",
+        Lane::Key => "openai",
+        Lane::Gemini => "gemini",
+    }
+}
+
+/// "16x9": an id has no colon.
+fn shape_id(shape: &api::Shape) -> String {
+    shape.ratio.replace(':', "x")
 }
 
 /// What the panel calls a value; the value itself when it is no longer offered.
@@ -1724,10 +2250,22 @@ fn row(id: &str, children: Vec<Node>) -> Node {
     }
 }
 
-fn list(id: &str, rows: Vec<ListRow>) -> Node {
+/// One of `offered`, each an id and what it is called.
+fn choice<'a>(
+    id: &str,
+    label: &str,
+    offered: impl IntoIterator<Item = (&'a str, &'a str)>,
+    chosen: &str,
+) -> Node {
+    let offered = offered.into_iter();
     Node {
         id: id.into(),
-        kind: Kind::List { rows },
+        kind: Kind::Choice {
+            label: label.into(),
+            options: offered.map(|(id, label)| row_button(id, label)).collect(),
+            chosen: chosen.into(),
+            enabled: true,
+        },
     }
 }
 

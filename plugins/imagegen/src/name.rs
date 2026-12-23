@@ -22,8 +22,30 @@ fn slug(prompt: &str) -> String {
     }
 }
 
-/// `16x9` for 2048 by 1152.
+/// `16x9` for 2048 by 1152, and for 1376 by 768, which Gemini draws for it: the shape a person knows it by, when it is
+/// within a hundredth of one.
 fn aspect(width: u32, height: u32) -> String {
+    const KNOWN: [(u32, u32); 9] = [
+        (1, 1),
+        (3, 2),
+        (2, 3),
+        (4, 3),
+        (3, 4),
+        (16, 9),
+        (9, 16),
+        (21, 9),
+        (9, 21),
+    ];
+    let near = |(w, h): &(u32, u32)| {
+        let (a, b) = (
+            f64::from(width) * f64::from(*h),
+            f64::from(height) * f64::from(*w),
+        );
+        b > 0.0 && (a - b).abs() <= 0.01 * b
+    };
+    if let Some((w, h)) = KNOWN.iter().find(|k| near(k)) {
+        return format!("{w}x{h}");
+    }
     let (mut a, mut b) = (width, height);
     while b != 0 {
         (a, b) = (b, a % b);
@@ -107,6 +129,20 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaa",
             "no dash left at the end"
         );
+    }
+
+    #[test]
+    fn a_shape_is_called_by_the_nearest_name_people_know() {
+        for (size, name) in [
+            ((1376, 768), "16x9"),
+            ((768, 1376), "9x16"),
+            ((1024, 1024), "1x1"),
+            ((1536, 1024), "3x2"),
+            ((1000, 500), "2x1"),
+            ((0, 0), "0x0"),
+        ] {
+            assert_eq!(aspect(size.0, size.1), name);
+        }
     }
 
     #[test]
