@@ -1,5 +1,5 @@
-//! What the host keeps for this plug-in between two openings: the key, the sign-in, the settings, and the last pictures with a
-//! small JPEG of each (the pictures themselves are files in the Downloads folder). The host encrypts it for the
+//! What the host keeps for this plug-in between two openings: the keys, the sign-in, the settings, and the last pictures
+//! with a small JPEG of each (the pictures themselves are files in the Downloads folder). The host encrypts it for the
 //! person's Windows account.
 //!
 //! The record is one JSON object after its length (four bytes, little-endian), then the small JPEGs one after another
@@ -8,7 +8,7 @@
 use ft_plugin_guest::core::protocol::MAX_RECORD;
 use serde::{Deserialize, Serialize};
 
-use crate::api::Lane;
+use crate::api::{Lane, Settings};
 use crate::chatgpt::Session;
 use crate::picture::Origin;
 
@@ -19,10 +19,8 @@ pub struct Record {
     pub lane: Lane,
     pub session: Option<Session>,
     pub key: String,
-    pub model: String,
-    pub size: String,
-    pub quality: String,
-    pub count: usize,
+    pub gemini_key: String,
+    pub settings: Settings,
     /// Newest first.
     pub entries: Vec<Entry>,
 }
@@ -47,9 +45,18 @@ struct Head {
     model: String,
     size: String,
     quality: String,
-    count: usize,
+    /// These three from version 2 on.
+    #[serde(default)]
+    gemini_key: String,
+    #[serde(default)]
+    gemini_model: String,
+    #[serde(default)]
+    resolution: String,
     entries: Vec<HeadEntry>,
 }
+
+/// Version 1 knew OpenAI alone. It leaves a record of version 2 as it is, so going back to it loses no key.
+const VERSION: u32 = 2;
 
 fn key_lane() -> Lane {
     Lane::Key
@@ -79,14 +86,16 @@ impl Record {
 
     fn encode_with(&self, entries: &[Entry]) -> Vec<u8> {
         let head = Head {
-            v: 1,
+            v: VERSION,
             lane: self.lane,
             session: self.session.clone(),
             key: self.key.clone(),
-            model: self.model.clone(),
-            size: self.size.clone(),
-            quality: self.quality.clone(),
-            count: self.count,
+            model: self.settings.model.clone(),
+            size: self.settings.shape.clone(),
+            quality: self.settings.quality.clone(),
+            gemini_key: self.gemini_key.clone(),
+            gemini_model: self.settings.gemini_model.clone(),
+            resolution: self.settings.resolution.clone(),
             entries: entries
                 .iter()
                 .map(|e| HeadEntry {
@@ -110,7 +119,7 @@ impl Record {
         let (length, rest) = bytes.split_first_chunk::<4>()?;
         let (json, mut thumbs) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
         let head: Head = serde_json::from_slice(json).ok()?;
-        if head.v != 1 || head.entries.len() > MAX_ENTRIES {
+        if !(1..=VERSION).contains(&head.v) || head.entries.len() > MAX_ENTRIES {
             return None;
         }
         let mut entries = Vec::with_capacity(head.entries.len());
@@ -123,14 +132,16 @@ impl Record {
                 thumb: (!thumb.is_empty()).then(|| thumb.to_vec()),
             });
         }
+        // What is no longer offered, and what version 1 did not have, is as at the beginning.
+        let mut settings = Settings::default();
+        settings.take(&head.model, &head.size, &head.quality);
+        settings.take(&head.gemini_model, "", &head.resolution);
         thumbs.is_empty().then_some(Record {
             lane: head.lane,
             session: head.session,
             key: head.key,
-            model: head.model,
-            size: head.size,
-            quality: head.quality,
-            count: head.count,
+            gemini_key: head.gemini_key,
+            settings,
             entries,
         })
     }
@@ -165,10 +176,13 @@ mod tests {
                 plan: None,
             }),
             key: "sk-x".into(),
-            model: "m".into(),
-            size: "auto".into(),
-            quality: "low".into(),
-            count: 4,
+            gemini_key: "AIza-x".into(),
+            settings: Settings {
+                shape: "21:9".into(),
+                quality: "low".into(),
+                resolution: "2K".into(),
+                ..Settings::default()
+            },
             entries,
         }
     }
@@ -185,11 +199,17 @@ mod tests {
     }
 
     #[test]
-    fn a_record_from_before_the_subscription_is_read() {
-        let json = br#"{"v":1,"key":"sk-x","model":"m","size":"auto","quality":"low","count":4,"entries":[]}"#;
+    fn a_record_from_before_the_subscription_and_gemini_is_read() {
+        let json = br#"{"v":1,"key":"sk-x","model":"gone","size":"1024x1536","quality":"low","count":4,"entries":[]}"#;
         let bytes = [&(json.len() as u32).to_le_bytes()[..], json].concat();
         let expected = Record {
             session: None,
+            gemini_key: String::new(),
+            settings: Settings {
+                shape: "2:3".into(),
+                quality: "low".into(),
+                ..Settings::default()
+            },
             ..record(vec![])
         };
         assert_eq!(Record::decode(&bytes), Some(expected));
@@ -206,7 +226,7 @@ mod tests {
         let newer = [
             &good[..4],
             &String::from_utf8_lossy(&good[4..])
-                .replacen("\"v\":1", "\"v\":2", 1)
+                .replacen("\"v\":2", "\"v\":3", 1)
                 .into_bytes(),
         ]
         .concat();

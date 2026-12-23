@@ -459,7 +459,10 @@ impl TinyImg {
                     _ => {}
                 }
             }
-            Event::RowClicked { .. } => {}
+            Event::RowClicked { .. }
+            | Event::Slid { .. }
+            | Event::Chosen { .. }
+            | Event::TileClicked { .. } => {}
         }
     }
 
@@ -829,6 +832,7 @@ impl TinyImg {
                     label: "把 PNG、JPG、WebP 图片拖到这里".into(),
                     accept: vec!["png".into(), "jpg".into(), "jpeg".into(), "webp".into()],
                     multiple: true,
+                    slim: false,
                 },
             },
             Node {

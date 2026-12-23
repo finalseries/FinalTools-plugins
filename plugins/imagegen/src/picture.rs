@@ -1,26 +1,34 @@
 //! What is done with a picture's own bytes: its size, a small JPEG of it for the panel, and the prompt written into a
-//! PNG and read back, so a picture dropped on the panel later can be gone on with.
+//! PNG or JPEG and read back, so a picture dropped on the panel later can be gone on with.
 //!
 //! The prompt goes in as an XMP packet holding one JSON object. The packet's building and reading are ported from
 //! ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b),
 //! `lib/imageMetadata.ts`. Copyright (c) 2026 Jun. MIT licence, see `LICENSE-ima2` beside this crate's `Cargo.toml`.
-//! ima2-gen has its image library write the file anew; here the packet is one more `iTXt` chunk after `IHDR` and
-//! every other byte stays as OpenAI sent it.
+//! ima2-gen has its image library write the file anew; here the packet is one more `iTXt` chunk after a PNG's `IHDR`, or
+//! one more `APP1` segment among those a JPEG starts with, and every other byte stays as the service sent it.
 
 use std::io::Cursor;
 
+use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp";
+/// What an `APP1` segment with an XMP packet starts with.
+const XMP_SEGMENT: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const SCHEMA: &str = "finaltools.imagegen.v1";
 const NAMESPACE: &str = "https://github.com/finalseries/FinalTools-plugins/ns/imagegen/1.0/";
 /// The packet's JSON at most, in bytes; more is not read either.
 const MAX_JSON: usize = 256 * 1024;
 
 /// The longer side of the panel's small picture.
-const THUMB_SIDE: u32 = 320;
-const THUMB_QUALITY: u8 = 70;
+pub const THUMB_SIDE: u32 = 320;
+/// The longer side of the picture shown large.
+pub const LARGE_SIDE: u32 = 1024;
+const SMALL_QUALITY: u8 = 70;
+/// Pixels of a JPEG decoded at most: a 4K picture's and some more.
+const MAX_PIXELS: u64 = 64 << 20;
 
 /// What made a picture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,9 +71,37 @@ fn chunks(png: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], usize)> {
     })
 }
 
-/// A PNG's width and height, from its header.
-pub fn size(png: &[u8]) -> Option<(u32, u32)> {
-    let (kind, data, _) = chunks(png).next()?;
+/// The segments a JPEG starts with, up to its first scan, as (marker, data, offset of the segment's start, and of its
+/// end); ends at the first one that does not fit the file.
+fn segments(jpeg: &[u8]) -> impl Iterator<Item = (u8, &[u8], usize, usize)> {
+    let mut at = if jpeg.starts_with(&[0xff, 0xd8]) {
+        2
+    } else {
+        jpeg.len()
+    };
+    std::iter::from_fn(move || {
+        let [0xff, marker, a, b] = *jpeg.get(at..)?.first_chunk::<4>()? else {
+            return None;
+        };
+        // A scan's start, the picture's end, and markers that have no length.
+        if matches!(marker, 0x00 | 0x01 | 0xd0..=0xda | 0xff) {
+            return None;
+        }
+        let start = at;
+        let end = at + 2 + usize::from(u16::from_be_bytes([a, b]));
+        let data = jpeg.get(at + 4..end)?;
+        at = end;
+        Some((marker, data, start, end))
+    })
+}
+
+/// A PNG's or JPEG's width and height, from its header.
+pub fn size(picture: &[u8]) -> Option<(u32, u32)> {
+    if picture.starts_with(&[0xff, 0xd8]) {
+        let (width, height) = JpegDecoder::new(Cursor::new(picture)).ok()?.dimensions();
+        return (width > 0 && height > 0).then_some((width, height));
+    }
+    let (kind, data, _) = chunks(picture).next()?;
     if kind != b"IHDR" || data.len() != 13 {
         return None;
     }
@@ -119,8 +155,38 @@ fn xmp(origin: &Origin) -> Option<String> {
     ))
 }
 
-/// The PNG with `origin` written into it; the bytes as they were when they are no PNG.
-pub fn with_origin(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
+/// The PNG or JPEG with `origin` written into it; the bytes as they were when they are neither, or when the prompt is
+/// longer than a JPEG's segment.
+pub fn with_origin(picture: Vec<u8>, origin: &Origin) -> Vec<u8> {
+    if !picture.starts_with(&[0xff, 0xd8]) {
+        return in_png(picture, origin);
+    }
+    let Some(xmp) = xmp(origin) else {
+        return picture;
+    };
+    let Ok(length) = u16::try_from(2 + XMP_SEGMENT.len() + xmp.len()) else {
+        return picture;
+    };
+    // After the segments that have to be the first: JFIF's and Exif's.
+    let at = segments(&picture)
+        .take_while(|(marker, data, ..)| {
+            *marker == 0xe0 || *marker == 0xe1 && data.starts_with(b"Exif\0")
+        })
+        .last()
+        .map_or(2, |(.., end)| end);
+    let length = length.to_be_bytes();
+    let parts = [
+        &picture[..at],
+        &[0xff, 0xe1],
+        &length,
+        XMP_SEGMENT,
+        xmp.as_bytes(),
+        &picture[at..],
+    ];
+    parts.concat()
+}
+
+fn in_png(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
     let Some((b"IHDR", _, after)) = chunks(&png).next() else {
         return png;
     };
@@ -139,28 +205,58 @@ pub fn with_origin(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
     out
 }
 
-/// What [`with_origin`] wrote into a PNG, if it is there.
-pub fn origin(png: &[u8]) -> Option<Origin> {
-    chunks(png)
+/// What [`with_origin`] wrote into a picture, if it is there.
+pub fn origin(picture: &[u8]) -> Option<Origin> {
+    let in_jpeg = segments(picture)
+        .filter(|(marker, ..)| *marker == 0xe1)
+        .filter_map(|(_, data, ..)| data.strip_prefix(XMP_SEGMENT));
+    let in_png = chunks(picture)
         .take_while(|(kind, _, _)| *kind != b"IEND")
         .filter(|(kind, _, _)| *kind == b"iTXt")
-        .find_map(|(_, data, _)| {
-            let text = data.strip_prefix(XMP_KEYWORD)?.strip_prefix(&[0; 5])?;
-            let text = std::str::from_utf8(text).ok()?;
-            let value = text.split_once("ftig:Generation=\"")?.1.split_once('"')?.0;
-            if value.len() > 6 * MAX_JSON {
-                return None;
-            }
-            let packet: Packet = serde_json::from_str(&xml_unescape(value)).ok()?;
-            (packet.schema == SCHEMA && !packet.origin.prompt.trim().is_empty())
-                .then_some(packet.origin)
-        })
+        .filter_map(|(_, data, _)| data.strip_prefix(XMP_KEYWORD)?.strip_prefix(&[0; 5]));
+    in_jpeg.chain(in_png).find_map(|xmp| {
+        let text = std::str::from_utf8(xmp).ok()?;
+        let value = text.split_once("ftig:Generation=\"")?.1.split_once('"')?.0;
+        if value.len() > 6 * MAX_JSON {
+            return None;
+        }
+        let packet: Packet = serde_json::from_str(&xml_unescape(value)).ok()?;
+        (packet.schema == SCHEMA && !packet.origin.prompt.trim().is_empty())
+            .then_some(packet.origin)
+    })
 }
 
-/// A small JPEG of a PNG, at most [`THUMB_SIDE`] on its longer side, on white where the picture is transparent. The
-/// picture is read a row at a time, so a large one takes no more memory than a small one. None for one that does not
-/// decode or is interlaced (OpenAI's are not).
-pub fn thumbnail(png: &[u8]) -> Option<Vec<u8>> {
+/// A small JPEG of a PNG or JPEG, at most `side` on its longer side. None for one that does not decode.
+pub fn small(picture: &[u8], side: u32) -> Option<Vec<u8>> {
+    if !picture.starts_with(&[0xff, 0xd8]) {
+        return small_png(picture, side);
+    }
+    let decoder = JpegDecoder::new(Cursor::new(picture)).ok()?;
+    let (width, height) = decoder.dimensions();
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
+    let whole = image::DynamicImage::from_decoder(decoder).ok()?;
+    let fitted = if width.max(height) > side {
+        whole.thumbnail(side, side)
+    } else {
+        whole
+    };
+    let rgb = fitted.into_rgb8();
+    jpeg(&rgb, rgb.width(), rgb.height())
+}
+
+fn jpeg(rgb: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, SMALL_QUALITY)
+        .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(out)
+}
+
+/// A PNG's small JPEG, on white where the picture is transparent. The picture is read a row at a time, so a large one
+/// takes no more memory than a small one. None for one that is interlaced, which the services' are not.
+fn small_png(png: &[u8], longest: u32) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new(Cursor::new(png));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info().ok()?;
@@ -174,10 +270,10 @@ pub fn thumbnail(png: &[u8]) -> Option<Vec<u8>> {
     let channels = reader.output_color_type().0.samples();
     let longer = width.max(height);
     let fit = |side: u32| {
-        if longer <= THUMB_SIDE {
+        if longer <= longest {
             side
         } else {
-            ((u64::from(side) * u64::from(THUMB_SIDE) / u64::from(longer)) as u32).max(1)
+            ((u64::from(side) * u64::from(longest) / u64::from(longer)) as u32).max(1)
         }
     };
     let (tw, th) = (fit(width), fit(height));
@@ -225,11 +321,7 @@ pub fn thumbnail(png: &[u8]) -> Option<Vec<u8>> {
         }
     }
     finish(&mut sums, &mut counts);
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, THUMB_QUALITY)
-        .encode(&out, tw, th, image::ExtendedColorType::Rgb8)
-        .ok()?;
-    Some(jpeg)
+    jpeg(&out, tw, th)
 }
 
 #[cfg(test)]
@@ -286,11 +378,53 @@ pub(crate) mod tests {
         let text = &reader.info().utf8_text[0];
         assert_eq!(text.keyword, "XML:com.adobe.xmp");
         assert!(text.get_text().unwrap().contains("ftig:Generation"));
-        assert!(thumbnail(&written).is_some());
+        assert!(small(&written, THUMB_SIDE).is_some());
+    }
+
+    /// A JPEG as an encoder writes one: JFIF's segment first.
+    pub(crate) fn jpg(width: u32, height: u32) -> Vec<u8> {
+        jpeg(
+            &[200, 0, 0].repeat((width * height) as usize),
+            width,
+            height,
+        )
+        .unwrap()
     }
 
     #[test]
-    fn what_is_no_png_or_not_ours_is_left_alone() {
+    fn a_jpeg_has_the_prompt_in_a_segment_of_its_own() {
+        let plain = jpg(1200, 600);
+        assert_eq!((origin(&plain), size(&plain)), (None, Some((1200, 600))));
+        let written = with_origin(plain.clone(), &made());
+        assert_eq!(origin(&written), Some(made()));
+        let added = written.len() - plain.len();
+        let (marker, _, _, first) = segments(&plain).next().unwrap();
+        assert_eq!(marker, 0xe0, "JFIF's stays the first");
+        assert_eq!(
+            [&written[..first], &written[first + added..]].concat(),
+            plain
+        );
+        assert_eq!(size(&written), Some((1200, 600)));
+        for (side, fitted) in [(THUMB_SIDE, (320, 160)), (LARGE_SIDE, (1024, 512))] {
+            assert_eq!(size(&small(&written, side).unwrap()), Some(fitted));
+        }
+        assert_eq!(size(&small(&jpg(10, 4), 320).unwrap()), Some((10, 4)));
+        let long = Origin {
+            prompt: "长".repeat(30_000),
+            ..made()
+        };
+        assert_eq!(
+            with_origin(plain.clone(), &long),
+            plain,
+            "longer than a segment"
+        );
+        for cut in 0..written.len().min(4_000) {
+            let _ = (origin(&written[..cut]), size(&written[..cut]));
+        }
+    }
+
+    #[test]
+    fn what_is_no_picture_or_not_ours_is_left_alone() {
         assert_eq!(with_origin(b"GIF89a".to_vec(), &made()), b"GIF89a");
         assert_eq!(with_origin(SIGNATURE.to_vec(), &made()), SIGNATURE);
         assert_eq!(
@@ -309,7 +443,7 @@ pub(crate) mod tests {
             let _ = (
                 origin(&other[..cut]),
                 size(&other[..cut]),
-                thumbnail(&other[..cut]),
+                small(&other[..cut], THUMB_SIDE),
             );
         }
         assert_eq!(size(&other), Some((8, 8)));
@@ -318,27 +452,27 @@ pub(crate) mod tests {
 
     #[test]
     fn a_thumbnail_keeps_the_shape_and_shows_transparency_as_white() {
-        let jpeg = thumbnail(&png(1536, 1024)).unwrap();
+        let jpeg = small(&png(1536, 1024), THUMB_SIDE).unwrap();
         assert!(jpeg.len() < 20_000, "{}", jpeg.len());
-        let small = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
+        let little = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .unwrap()
             .to_rgb8();
-        assert_eq!(small.dimensions(), (320, 213));
+        assert_eq!(little.dimensions(), (320, 213));
         let near = |p: &image::Rgb<u8>, want: [u8; 3]| {
             p.0.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 12)
         };
         assert!(
-            near(small.get_pixel(20, 100), [200, 0, 0])
-                && near(small.get_pixel(300, 100), [255, 255, 255])
+            near(little.get_pixel(20, 100), [200, 0, 0])
+                && near(little.get_pixel(300, 100), [255, 255, 255])
         );
         let tiny = image::load_from_memory_with_format(
-            &thumbnail(&png(10, 4)).unwrap(),
+            &small(&png(10, 4), THUMB_SIDE).unwrap(),
             image::ImageFormat::Jpeg,
         )
         .unwrap();
         assert_eq!((tiny.width(), tiny.height()), (10, 4), "never enlarged");
         assert!(
-            thumbnail(&png(4000, 2)).is_some(),
+            small(&png(4000, 2), THUMB_SIDE).is_some(),
             "a side that would shrink to nothing"
         );
     }
