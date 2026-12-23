@@ -12,7 +12,7 @@ use ft_plugin_guest::Remote;
 
 use crate::mixer::{Change, Device, Done, Order, Program};
 
-/// How far Page Up and Page Down go, the farthest that a key does but for Home and End.
+/// How far Page Up and Page Down go; an arrow goes one.
 const PAGE: i32 = 10;
 /// Programs shown at once; the rest is on the next pages.
 pub const MAX_PROGRAMS: usize = 100;
@@ -37,6 +37,8 @@ pub struct Panel {
     asked: HashMap<u32, Asked>,
     /// The devices set with keys, by id.
     keys: HashMap<u32, Keys>,
+    /// The slider that the pointer holds.
+    dragged: Option<u32>,
     /// What could not be changed, until the person does the next thing.
     failed: Option<What>,
     /// The number of the last wish for each.
@@ -69,8 +71,12 @@ struct Asked {
 
 /// The presses of keys that did not move a device yet.
 struct Keys {
-    /// Where the device is.
+    /// Where the device was at the first of them.
     at: i32,
+    /// It was seen elsewhere since.
+    moved: bool,
+    /// How far the last one went.
+    by: i32,
     goal: i32,
 }
 
@@ -88,6 +94,7 @@ impl Panel {
             page: 0,
             asked: HashMap::new(),
             keys: HashMap::new(),
+            dragged: None,
             failed: None,
             wished: HashMap::new(),
             last: 0,
@@ -131,9 +138,14 @@ impl Panel {
         }
         self.missing = done.missing;
         let there = devices.iter().flatten();
-        // Moved since, by the keys or by another, they begin anew, also when it comes back to where it was.
-        self.keys
-            .retain(|id, keys| there.clone().any(|d| d.id == *id && d.percent == keys.at));
+        // Moved, by the keys or by another, they begin anew, also when it comes back to where it was. But not before all that
+        // was asked is done: the next press goes on from the last one, not from what an earlier one did.
+        let asked = &self.asked;
+        self.keys.retain(|id, keys| {
+            let now = there.clone().find(|d| d.id == *id);
+            keys.moved |= now.is_none_or(|d| d.percent != keys.at);
+            !keys.moved || asked.contains_key(id)
+        });
         if !done.missing {
             let ids: Vec<u32> = there.clone().map(|d| d.id).collect();
             self.places.retain(|id, _| ids.contains(id));
@@ -183,27 +195,40 @@ impl Panel {
     /// What to ask Windows for when the slider was put on `value`. That is `value`, but for a device that several presses of
     /// a key did not move, since its next step is farther: then it is as far as they go together.
     fn goal(&mut self, id: u32, value: i32, done: bool) -> i32 {
-        let Found::Devices(devices) = &self.found else {
+        let dragged = std::mem::replace(&mut self.dragged, (!done).then_some(id)) == Some(id);
+        let pending = self.asked.get(&id).map(|a| a.value);
+        let before = self.keys.remove(&id);
+        let Some(at) = self.device(id).map(|d| d.percent) else {
             return value;
         };
-        let Some(at) = devices.iter().find(|d| d.id == id).map(|d| d.percent) else {
-            return value;
-        };
-        let by = value - self.asked.get(&id).map_or(at, |a| a.value);
+        let by = value - pending.unwrap_or(at);
         // Dragged, it is where the pointer is.
-        if !done || by.abs() > PAGE {
-            self.keys.remove(&id);
+        if !done || dragged || !matches!(by.abs(), 1 | PAGE) {
             return value;
         }
-        let before = self.keys.get(&id);
-        let goal = match before {
-            Some(keys) if (keys.goal - at).signum() == by.signum() => {
-                (keys.goal + by).clamp(0, 100)
-            }
-            _ => value,
+        let keys = match before.filter(|keys| keys.by.signum() == by.signum()) {
+            Some(keys) => Keys {
+                by,
+                goal: (keys.goal + by).clamp(0, 100),
+                ..keys
+            },
+            None => Keys {
+                at,
+                moved: false,
+                by,
+                goal: value,
+            },
         };
-        self.keys.insert(id, Keys { at, goal });
+        let goal = keys.goal;
+        self.keys.insert(id, keys);
         goal
+    }
+
+    fn device(&self, id: u32) -> Option<&Device> {
+        match &self.found {
+            Found::Devices(devices) => devices.iter().find(|d| d.id == id),
+            _ => None,
+        }
     }
 
     fn ask(&mut self, id: u32, change: Change) -> u64 {
@@ -233,13 +258,9 @@ impl Panel {
     fn name(&self, what: What) -> Option<&str> {
         let (What::Percent(id) | What::Mute(id)) = what;
         let programs = self.places.values().flatten().find(|p| p.id == id);
-        let device = || match &self.found {
-            Found::Devices(devices) => devices.iter().find(|d| d.id == id),
-            _ => None,
-        };
         programs
             .map(|p| p.name.as_str())
-            .or_else(|| device().map(|d| d.name.as_str()))
+            .or_else(|| self.device(id).map(|d| d.name.as_str()))
     }
 
     fn tree(&mut self) -> Tree {
@@ -718,6 +739,57 @@ mod tests {
             p.event(slid(value, done));
             assert_eq!(asked(), value);
         }
+        // Let go of one or ten from where it is shown, too.
+        look(&mut p, 60, vec![(1, true)]);
+        for end in [61, 64, 70] {
+            p.event(slid(end, false));
+            look(&mut p, 60, vec![(1, true)]);
+            p.event(slid(end, true));
+            look(&mut p, 60, vec![(1, true)]);
+            p.event(slid(61, true));
+            assert_eq!(asked(), 61);
+            look(&mut p, 60, vec![(1, true)]);
+            // Home, so that the presses begin anew.
+            p.event(slid(0, true));
+            look(&mut p, 60, vec![(1, true)]);
+        }
+    }
+
+    #[test]
+    fn a_press_goes_on_from_the_last_though_only_an_earlier_one_was_done() {
+        let (mut p, rx) = panel();
+        let at = |percent| {
+            let mut now = speakers(40);
+            now[0].percent = percent;
+            Some(now)
+        };
+        found(&mut p, at(50), 0);
+        let press = |p: &mut Panel, value| {
+            p.event(Event::Slid {
+                id: "volume.1".into(),
+                value,
+                done: true,
+            });
+            let Some(Order::Set { change, .. }) = rx.try_iter().last() else {
+                panic!()
+            };
+            change
+        };
+        for goal in 51..=54 {
+            assert_eq!(press(&mut p, 51), Change::Percent(goal));
+            let last = p.last;
+            found(&mut p, at(50), last);
+        }
+        // Two quick ones, of which the first moves it; then another.
+        assert_eq!(press(&mut p, 51), Change::Percent(55));
+        assert_eq!(press(&mut p, 52), Change::Percent(56));
+        let first = p.last - 1;
+        found(&mut p, at(60), first);
+        assert_eq!(press(&mut p, 53), Change::Percent(57));
+        // All done, it goes on from where it is.
+        let last = p.last;
+        found(&mut p, at(60), last);
+        assert_eq!(press(&mut p, 61), Change::Percent(61));
     }
 
     #[test]

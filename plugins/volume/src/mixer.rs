@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub const GAP: Duration = Duration::from_millis(50);
 /// When to look again though nothing was heard, while there is no device or Windows does not answer.
 pub const RETRY: Duration = Duration::from_secs(2);
-/// How often the sessions are listed before a wish is done, when others come each time.
+/// How often the sessions are listed before a wish is done, when others come each time or Windows does not answer.
 const LISTS: usize = 3;
 /// Characters of a name that are shown. Names come from other programs.
 pub const MAX_NAME: usize = 40;
@@ -293,6 +293,7 @@ pub fn work(
         numbers: Numbers::default(),
         known: HashSet::new(),
         wishes: Vec::new(),
+        tries: 0,
         through: 0,
         done: Done::default(),
         listed: false,
@@ -313,6 +314,8 @@ struct Worker<'a, M, T> {
     known: HashSet<u32>,
     /// What is still to be done, the newest of each kind for each volume.
     wishes: Vec<(u32, Change)>,
+    /// How often was looked for them.
+    tries: usize,
     /// The number of the last wish that was heard.
     through: u64,
     done: Done,
@@ -389,9 +392,8 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
                 }
             }
         }
-        // To look first may be needed for each value a slider is dragged over, so that waits its time too.
-        if !self.wishes.is_empty() && (stop || !self.is_stale() || self.free <= Instant::now()) {
-            self.fulfil();
+        if !self.wishes.is_empty() {
+            self.fulfil(stop);
         }
         self.next = Some(self.free);
         !stop
@@ -409,16 +411,24 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             || self.again.is_some() && self.wishes.iter().any(of_program)
     }
 
-    fn fulfil(&mut self) {
-        if self.is_stale() {
+    /// Does what is wished, or leaves it until it may be looked first: that waits its time too, for it may be needed for each
+    /// value a slider is dragged over. It is waited for here when this is the `last` time.
+    fn fulfil(&mut self, last: bool) {
+        let mut stale = self.is_stale();
+        while stale {
+            let wait = self.free.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                if !last {
+                    return;
+                }
+                std::thread::sleep(wait);
+            }
             self.again = Some(Instant::now());
             self.look();
+            self.tries += 1;
+            stale = self.tries < LISTS && (self.marks.to_list() || !self.listed);
         }
-        for _ in 1..LISTS {
-            if self.marks.to_list() || !self.listed {
-                self.look();
-            }
-        }
+        self.tries = 0;
         for (id, change) in std::mem::take(&mut self.wishes) {
             // Of a program all is changed or nothing: a part would be heard as before.
             let known = self.known.contains(&id) && !self.marks.to_list();
@@ -823,6 +833,7 @@ mod tests {
             });
             assert_eq!(told, Some(failed));
             assert_eq!(fake.did[..did.len()], *did);
+            assert!(fake.at.windows(2).all(|w| w[1] - w[0] >= GAP));
             let muted = fake.did.iter().any(|d| d == "web muted true");
             assert_eq!(muted, !failed);
         }
@@ -864,6 +875,7 @@ mod tests {
             numbers: Numbers::default(),
             known: HashSet::new(),
             wishes: Vec::new(),
+            tries: 0,
             through: 0,
             done: Done::default(),
             listed: false,
@@ -889,6 +901,30 @@ mod tests {
         assert_eq!(worker.mixer.did.last().unwrap(), "list");
         let at = &worker.mixer.at;
         assert!(at[at.len() - 1] - at[at.len() - 2] >= GAP);
+    }
+
+    #[test]
+    fn a_wish_waits_for_windows_to_answer_also_when_the_panel_closes() {
+        for closes in [false, true] {
+            // From the back: the first answers.
+            let mut lists: Vec<_> = (1..LISTS).map(|_| None).collect();
+            lists.push(Some(Fake::default().usual()));
+            let mut fake = Fake {
+                lists,
+                ..Fake::default()
+            };
+            run(&mut fake, |look, _, done, marks, to| {
+                if look == 1 {
+                    marks.list();
+                    to.send(set(1, Change::Percent(3), 1)).unwrap();
+                }
+                if done.through == 1 || look == 1 && closes {
+                    to.send(Order::Stop).unwrap();
+                }
+            });
+            assert_eq!(fake.did[..5], ["list", "list", "list", "list", "web 0.03"]);
+            assert!(fake.at.windows(2).all(|w| w[1] - w[0] >= GAP));
+        }
     }
 
     #[test]
