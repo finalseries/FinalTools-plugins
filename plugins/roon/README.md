@@ -20,7 +20,7 @@
 | | |
 | --- | --- |
 | 播放区域 | 只有一个，或只有一个在播放时，直接显示它；否则由你选，选过会记住。记的是区域里的设备，所以在 Roon 里重新分组后，仍然跟着那个设备 |
-| 音量 | 每个设备一行，一次一格。分成一组的设备各调各的。不会超过在 Roon 里设的舒适上限和安全上限；已经超过时只能往下调 |
+| 音量 | 每个设备一行，一次一格。按一下之后，等 Roon Server 报告新的音量（最多两秒）才接受下一下，所以按得太快会漏掉几下，但不会突然变得很响。分成一组的设备各调各的。不会超过在 Roon 里设的舒适上限和安全上限；已经超过时只能往下调 |
 | 固定音量的设备 | 不显示音量，Roon 也调不了它 |
 | 不能暂停的内容（例如电台） | 显示「停止」 |
 
@@ -46,7 +46,6 @@ cargo test -p roon --test host      # 编译发行版程序，用 FinalTools 自
 | `src/moo.rs` | 消息的格式 |
 | `src/link.rs` | 和 Roon Server 来往的那个线程：连接、注册、订阅、执行、重连 |
 | `src/zones.rs` | 播放区域、设备与音量 |
-| `src/aims.rs` | 送出去还没有结果的音量，每个设备一次一笔 |
 | `src/panel.rs` | 面板 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测。

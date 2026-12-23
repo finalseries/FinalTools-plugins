@@ -1,22 +1,23 @@
 //! The panel: the song and its cover, the transport, the volume of each output, and the zones to choose from. Before
 //! that, what is needed to reach a Roon Server.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, TextStyle, Tree};
 use ft_plugin_guest::Remote;
 
-use crate::aims::Aims;
 use crate::link::{Input, News, Order};
 use crate::sood::Server;
-use crate::zones::{clean, Output, Playing, State, Volume, Zone, Zones};
+use crate::zones::{clean, near, Output, Playing, State, Zone, Zones};
 
 const COVER: PictureId = PictureId(1);
 /// Rows of zones and of servers, and outputs of one zone: far more than a house has, and few enough for the host.
 const MOST: usize = 100;
-/// For the server to tell a volume that was sent.
+/// How long to wait for the server to tell a volume that was sent. It may never: when the output does not obey, or
+/// when somebody else was quicker.
 const REPORT: Duration = Duration::from_secs(2);
 /// Characters of a song's name, and of each line about it.
 const LINE: usize = 80;
@@ -30,13 +31,21 @@ pub struct Panel {
     /// The cover that was asked for last, and whether one is there to show.
     cover: Option<String>,
     has_cover: bool,
-    /// The volumes on their way. What is shown is what the server says.
-    aims: Aims,
+    /// The volume on its way to each output. Until it is there a press on that output's volume does nothing: one is
+    /// counted from what is shown, and what is shown is what the server says.
+    aims: BTreeMap<String, Aim>,
+    asks: u64,
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
     names: Vec<String>,
     drawn: Option<Tree>,
     closed: bool,
+}
+
+struct Aim {
+    ask: u64,
+    to: f64,
+    at: Instant,
 }
 
 enum View {
@@ -60,7 +69,8 @@ impl Panel {
             chosen,
             cover: None,
             has_cover: false,
-            aims: Aims::new(REPORT),
+            aims: BTreeMap::new(),
+            asks: 0,
             names: Vec::new(),
             drawn: None,
             closed: false,
@@ -84,11 +94,16 @@ impl Panel {
             News::Lost => View::Lost,
             News::Zones(zones) => {
                 self.first_choice(&zones);
-                self.arrived(&zones);
+                self.aims.retain(|id, aim| {
+                    let volume = zones.output(id).and_then(|o| o.volume.as_ref());
+                    !volume
+                        .and_then(|v| v.value)
+                        .is_some_and(|v| near(v, aim.to))
+                });
                 View::Zones(zones)
             }
             News::Volume { done: true, .. } => return,
-            News::Volume { ask, .. } => return self.aims.refused(ask),
+            News::Volume { ask, .. } => return self.aims.retain(|_, a| a.ask != ask),
             News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
             News::Cover { key, picture } => {
                 // A song later, it is the wrong one.
@@ -124,42 +139,6 @@ impl Panel {
             _ => None,
         };
         self.chosen = only.and_then(|z| z.outputs.first()).map(|o| o.id.clone());
-    }
-
-    fn arrived(&mut self, now: &Zones) {
-        let View::Zones(before) = &self.view else {
-            return;
-        };
-        let value = |o: &Output| o.volume.as_ref()?.value;
-        let mut on = Vec::new();
-        for output in now.all.iter().flat_map(|z| &z.outputs) {
-            if before.output(&output.id).and_then(value) != value(output) {
-                on.push((output, self.aims.told(&output.id)));
-            }
-        }
-        for (output, steps) in on {
-            if let Some(volume) = &output.volume {
-                self.turn(&output.id, volume, steps);
-            }
-        }
-    }
-
-    /// So many steps up, or down, from the volume the server told, as far as the limits allow.
-    fn turn(&mut self, output: &str, volume: &Volume, steps: i32) {
-        let Some(from) = volume.value else {
-            return;
-        };
-        let mut to = from;
-        for _ in 0..steps.abs() {
-            match volume.stepped(to, steps > 0) {
-                Some(next) => to = next,
-                None => break,
-            }
-        }
-        if to != from {
-            let (output, ask) = (output.to_string(), self.aims.sent(output));
-            self.order(Order::Volume { output, to, ask });
-        }
     }
 
     fn shown(&self) -> Option<&Zone> {
@@ -262,11 +241,16 @@ impl Panel {
                 Order::Nudge { output, up }
             }
             "up" | "down" => {
-                let (up, volume) = (button == "up", volume.clone());
-                if self.aims.press(&output, up) {
-                    self.turn(&output, &volume, if up { 1 } else { -1 });
-                }
-                return;
+                let up = button == "up";
+                let to = volume.value.and_then(|v| volume.stepped(v, up));
+                let waits = |a: &Aim| a.at.elapsed() < REPORT;
+                let (Some(to), false) = (to, self.aims.get(&output).is_some_and(waits)) else {
+                    return;
+                };
+                self.asks += 1;
+                let (ask, at) = (self.asks, Instant::now());
+                self.aims.insert(output.clone(), Aim { ask, to, at });
+                Order::Volume { output, to, ask }
             }
             "mute" | "unmute" => {
                 let on = button == "mute";
@@ -714,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn presses_in_a_row_go_on_from_each_other_and_never_over_the_limit() {
+    fn one_volume_at_a_time_and_never_over_the_limit() {
         let mut t = test(None);
         t.told(
             "Subscribed",
@@ -728,31 +712,38 @@ mod tests {
         };
         let answer = |ask, done| News::Volume { ask, done };
         assert_eq!(t.click("up.1"), [to(1, 99.0)]);
-        // Until the server tells the volume, no other is sent; that the song goes on says nothing of it.
+        // Until the server tells that volume, no other is sent: not for a yes, nor for the song that goes on.
+        t.panel.news(answer(1, true));
         t.told(
             "Changed",
             json!({"zones_seek_changed": [{"zone_id": "z1", "seek_position": 66}]}),
         );
-        t.panel.news(answer(1, true));
         assert_eq!(t.click("up.1"), []);
-        assert_eq!(t.click("up.1"), []);
-        // What is shown is what the server says. Of the two that waited only one is within the limit.
+        // What is shown is what the server says.
         let at = |value| json!({"zones_changed": [zone(1, "playing", "A", value)]});
         let shown = t.told("Changed", at(99));
         assert_eq!(shown[5], "音箱1  99 [− down.1] [+ up.1] [静音 mute.1]");
-        assert_eq!(t.ordered(), [to(2, 100.0)]);
+        assert_eq!(t.ordered(), []);
+        assert_eq!(t.click("up.1"), [to(2, 100.0)]);
         let shown = t.told("Changed", at(100));
         assert_eq!(shown[5], "音箱1  100 [− down.1] (+) [静音 mute.1]");
         assert_eq!(t.click("up.1"), []);
-        // Somebody else turned it down, to where one of ours led or elsewhere: counted from there.
-        t.told("Changed", at(99));
-        assert_eq!(t.click("down.1"), [to(3, 98.0)]);
+        // Somebody else's volume comes while ours is on its way: ours is still to come, and is waited for.
+        assert_eq!(t.click("down.1"), [to(3, 99.0)]);
+        let shown = t.told("Changed", at(20));
+        assert_eq!(shown[5], "音箱1  20 [− down.1] [+ up.1] [静音 mute.1]");
         assert_eq!(t.click("down.1"), []);
+        t.told("Changed", at(99));
+        assert_eq!(t.click("down.1"), [to(4, 98.0)]);
+        // It never comes: not waited for any longer, and its late refusal is not that of the next.
         t.told("Changed", at(20));
-        assert_eq!(t.ordered(), [to(4, 19.0)]);
-        // Refused: from where it is.
+        t.panel.aims.get_mut("o1").unwrap().at -= REPORT;
+        assert_eq!(t.click("down.1"), [to(5, 19.0)]);
         t.panel.news(answer(4, false));
-        assert_eq!(t.click("up.1"), [to(5, 21.0)]);
+        assert_eq!(t.click("down.1"), []);
+        // Refused: from where it is.
+        t.panel.news(answer(5, false));
+        assert_eq!(t.click("up.1"), [to(6, 21.0)]);
         // Another connection knows nothing of what was on its way.
         t.panel.news(News::Lost);
         t.told(
@@ -760,7 +751,7 @@ mod tests {
             json!({"zones": [zone(1, "playing", "A", 50)]}),
         );
         t.ordered();
-        assert_eq!(t.click("up.1"), [to(6, 51.0)]);
+        assert_eq!(t.click("up.1"), [to(7, 51.0)]);
         let mute = |on| Order::Mute {
             output: "o1".into(),
             on,

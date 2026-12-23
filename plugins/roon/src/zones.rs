@@ -92,6 +92,10 @@ pub struct Lines {
     pub line3: Option<String>,
 }
 
+pub fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < NEAR
+}
+
 impl Volume {
     /// Only louder and quieter, with nothing told of where it is.
     pub fn blind(&self) -> bool {
