@@ -258,10 +258,8 @@ pub trait Mixer {
     fn list(&mut self) -> Option<Listing>;
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Listing>;
-    /// Sets a volume, from 0 to 1. Where that puts it, which for a device may be a step beside. None when Windows did not take
-    /// it for each session it is for: they are as they were then.
-    fn set(&mut self, key: &Key, volume: f32) -> Option<f32>;
-    /// The same: whether Windows took it.
+    /// Sets a volume, from 0 to 1. False when Windows did not take it for each session it is for: they are as they were then.
+    fn set(&mut self, key: &Key, volume: f32) -> bool;
     fn mute(&mut self, key: &Key, muted: bool) -> bool;
 }
 
@@ -270,9 +268,8 @@ pub trait Mixer {
 pub struct Done {
     /// The number of the last one that was tried.
     pub through: u64,
-    /// The volumes set since the look before, by id, and the percentage each had right after the last time. None when
-    /// Windows did not take that.
-    pub set: Vec<(u32, Option<i32>)>,
+    /// The volumes set since the look before, by id, and whether Windows took it the last time.
+    pub set: Vec<(u32, bool)>,
     /// Those muted or unmuted since then, and whether Windows took it the last time.
     pub muted: Vec<(u32, bool)>,
     /// A device may be left out though it is there, or the default one is not known.
@@ -353,7 +350,8 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
     /// Waits for what comes first and does it. False when it was a `Stop`.
     fn turn(&mut self, orders: &Receiver<Order>) -> bool {
         let now = Instant::now();
-        let first = match self.next.into_iter().chain(self.again).min() {
+        let again = self.again.map(|at| at.max(self.free));
+        let first = match self.next.into_iter().chain(again).min() {
             Some(at) if at <= now => Err(RecvTimeoutError::Timeout),
             Some(at) => orders.recv_timeout(at - now),
             None => orders.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -410,9 +408,9 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             match change {
                 Change::Percent(p) => {
                     let to = p.clamp(0, 100) as f32 / 100.0;
-                    let at = key.and_then(|key| self.mixer.set(key, to));
+                    let took = key.is_some_and(|key| self.mixer.set(key, to));
                     self.done.set.retain(|(of, _)| *of != id);
-                    self.done.set.push((id, at.map(percent)));
+                    self.done.set.push((id, took));
                 }
                 Change::Muted(muted) => {
                     let took = key.is_some_and(|key| self.mixer.mute(key, muted));
@@ -585,13 +583,12 @@ mod tests {
             self.reads.pop().unwrap_or_else(|| Some(self.usual()))
         }
 
-        fn set(&mut self, key: &Key, volume: f32) -> Option<f32> {
+        fn set(&mut self, key: &Key, volume: f32) -> bool {
             self.does(key, format!("{volume}"));
-            if self.refuses {
-                return None;
+            if !self.refuses {
+                self.volume = volume;
             }
-            self.volume = volume;
-            Some(volume)
+            !self.refuses
         }
 
         fn mute(&mut self, key: &Key, muted: bool) -> bool {
@@ -651,7 +648,7 @@ mod tests {
         });
         let done = Done {
             through: 7,
-            set: vec![(2, Some(5)), (1, Some(40)), (77, None)],
+            set: vec![(2, true), (1, true), (77, false)],
             muted: vec![(1, true)],
             missing: false,
         };
@@ -839,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn of_two_tries_between_two_looks_the_last_is_told() {
+    fn of_two_tries_the_last_is_told_and_two_looks_are_never_close() {
         let mut fake = Fake::default();
         let (tx, rx) = channel();
         let marks = Marks::new(tx.clone());
@@ -864,8 +861,15 @@ mod tests {
             worker.next = None;
             assert!(worker.turn(&rx));
         }
-        assert_eq!(worker.done.set, [(1, Some(3))]);
+        assert_eq!(worker.done.set, [(1, true)]);
         assert_eq!(worker.done.muted, [(1, true)]);
+        // Something is to be listed again, but a volume was read only now.
+        worker.look();
+        worker.again = Some(Instant::now());
+        assert!(worker.turn(&rx));
+        assert_eq!(worker.mixer.did.last().unwrap(), "list");
+        let at = &worker.mixer.at;
+        assert!(at[at.len() - 1] - at[at.len() - 2] >= GAP);
     }
 
     #[test]
@@ -896,7 +900,7 @@ mod tests {
                 }
             });
             assert_eq!(fake.did, ["list", "list", "a 0.05", "read"]);
-            assert_eq!(told, [(1, None), (2, Some(5))]);
+            assert_eq!(told, [(1, false), (2, true)]);
         }
     }
 
@@ -927,7 +931,7 @@ mod tests {
         };
         assert_eq!(
             seen,
-            [done(0, vec![]), done(2, vec![(1, None)]), done(2, vec![])]
+            [done(0, vec![]), done(2, vec![(1, false)]), done(2, vec![])]
         );
     }
 }

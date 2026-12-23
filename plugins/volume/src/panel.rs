@@ -12,6 +12,8 @@ use ft_plugin_guest::Remote;
 
 use crate::mixer::{Change, Device, Done, Order, Program};
 
+/// How far Page Up and Page Down go, the farthest that a key does but for Home and End.
+const PAGE: i32 = 10;
 /// Programs shown at once; the rest is on the next pages.
 pub const MAX_PROGRAMS: usize = 100;
 
@@ -31,8 +33,10 @@ pub struct Panel {
     shown: Option<u32>,
     /// The page of programs, from 0.
     page: usize,
-    /// The volumes the person set, by id.
+    /// The volumes the person set, by id, until Windows has done it.
     asked: HashMap<u32, Asked>,
+    /// The devices set with keys, by id.
+    keys: HashMap<u32, Keys>,
     /// What could not be changed, until the person does the next thing.
     failed: Option<What>,
     /// The number of the last wish for each.
@@ -59,10 +63,15 @@ enum What {
 
 struct Asked {
     number: u64,
-    percent: i32,
-    /// Where the volume was right after Windows did this. While it is there, what the person set is shown: a device may have
-    /// so few steps that several numbers are the same to it, and the keys go on from the one that is shown.
-    left: Option<i32>,
+    /// Where the slider was put.
+    value: i32,
+}
+
+/// The presses of keys that did not move a device yet.
+struct Keys {
+    /// Where the device is.
+    at: i32,
+    goal: i32,
 }
 
 impl Panel {
@@ -78,6 +87,7 @@ impl Panel {
             shown: None,
             page: 0,
             asked: HashMap::new(),
+            keys: HashMap::new(),
             failed: None,
             wished: HashMap::new(),
             last: 0,
@@ -91,35 +101,26 @@ impl Panel {
         self.closed = true;
     }
 
-    /// What a look at the volumes found, after what was `done`.
+    /// What a look at the volumes found, after what was `done`. From then on it is that what is shown.
     pub fn found(&mut self, devices: Option<Vec<Device>>, done: &Done) {
-        let percent = |d: &Device, id| {
-            let program = |p: &Program| (p.id == id && p.known).then_some(p.percent);
-            if d.id == id {
-                Some(d.percent)
-            } else {
-                d.programs.iter().find_map(program)
-            }
-        };
-        let now = |id| devices.iter().flatten().find_map(|d| percent(d, id));
-        for (id, at) in &done.set {
-            if let Some(asked) = self.asked.get_mut(id) {
-                asked.left = *at;
+        for (id, _) in done.set.iter().filter(|(_, took)| *took) {
+            let asked = self.asked.get(id).filter(|a| a.number <= done.through);
+            let mut programs = self.places.values_mut().flatten();
+            if let (Some(asked), Some(p)) = (asked, programs.find(|p| p.id == *id)) {
+                // The last that is known of it, should it give no answer now.
+                p.percent = asked.value;
             }
         }
-        self.asked.retain(|id, asked| {
-            let Some(now) = now(*id) else {
-                // Gone, or only without an answer.
-                let whole = |d: &Device| d.whole && d.programs.iter().all(|p| p.known);
-                let there = done.missing || !devices.iter().flatten().all(whole);
-                return there && (asked.number > done.through || asked.left.is_some());
-            };
-            asked.number > done.through || asked.left == Some(now)
-        });
-        let set = done.set.iter();
-        let set = set.map(|(id, at)| (What::Percent(*id), at.is_some()));
+        self.asked.retain(|_, asked| asked.number > done.through);
+        let set = done
+            .set
+            .iter()
+            .map(|(id, took)| (What::Percent(*id), *took));
         let muted = done.muted.iter().map(|(id, took)| (What::Mute(*id), *took));
         for (what, took) in set.chain(muted) {
+            if let (What::Percent(id), false) = (what, took) {
+                self.keys.remove(&id);
+            }
             // The person tried again meanwhile, and that is still to come.
             let old = self.wished.get(&what).is_some_and(|n| *n > done.through);
             if !took && !old {
@@ -152,15 +153,11 @@ impl Panel {
     pub fn event(&mut self, event: Event) {
         self.failed = None;
         match event {
-            Event::Slid { id, value, .. } => {
+            Event::Slid { id, value, done } => {
                 if let Some(id) = number(&id, "volume.") {
-                    let number = self.ask(id, Change::Percent(value));
-                    let asked = Asked {
-                        number,
-                        percent: value,
-                        left: None,
-                    };
-                    self.asked.insert(id, asked);
+                    let percent = self.goal(id, value, done);
+                    let number = self.ask(id, Change::Percent(percent));
+                    self.asked.insert(id, Asked { number, value });
                 }
             }
             Event::Clicked { id } if id == "page.next" => self.page += 1,
@@ -178,6 +175,32 @@ impl Panel {
             _ => {}
         }
         self.draw();
+    }
+
+    /// What to ask Windows for when the slider was put on `value`. That is `value`, but for a device that several presses of
+    /// a key did not move, since its next step is farther: then it is as far as they go together.
+    fn goal(&mut self, id: u32, value: i32, done: bool) -> i32 {
+        let Found::Devices(devices) = &self.found else {
+            return value;
+        };
+        let Some(at) = devices.iter().find(|d| d.id == id).map(|d| d.percent) else {
+            return value;
+        };
+        let by = value - self.asked.get(&id).map_or(at, |a| a.value);
+        // Dragged, it is where the pointer is.
+        if !done || by.abs() > PAGE {
+            self.keys.remove(&id);
+            return value;
+        }
+        let before = self.keys.get(&id).filter(|keys| keys.at == at);
+        let goal = match before {
+            Some(keys) if (keys.goal - at).signum() == by.signum() => {
+                (keys.goal + by).clamp(0, 100)
+            }
+            _ => value,
+        };
+        self.keys.insert(id, Keys { at, goal });
+        goal
     }
 
     fn ask(&mut self, id: u32, change: Change) -> u64 {
@@ -380,7 +403,7 @@ fn line(
 ) -> Node {
     let style = TextStyle::Body;
     let slider = Kind::Slider {
-        value: asked.get(&id).map_or(percent, |a| a.percent),
+        value: asked.get(&id).map_or(percent, |a| a.value),
         min: 0,
         max: 100,
         step: 1,
@@ -480,7 +503,7 @@ mod tests {
         p.found(devices, &done(through, vec![], false));
     }
 
-    fn done(through: u64, set: Vec<(u32, Option<i32>)>, missing: bool) -> Done {
+    fn done(through: u64, set: Vec<(u32, bool)>, missing: bool) -> Done {
         Done {
             through,
             set,
@@ -624,42 +647,78 @@ mod tests {
     }
 
     #[test]
-    fn a_device_with_fewer_steps_keeps_the_number_it_was_set_to() {
-        let (mut p, _rx) = panel();
-        let at = |percent| {
+    fn a_device_with_few_steps_is_shown_as_it_is_and_moved_by_the_keys() {
+        // Steps of ten, as a device may have.
+        let (mut p, rx) = panel();
+        let look = |p: &mut Panel, percent: i32, set: Vec<(u32, bool)>| {
             let mut now = speakers(40);
             now[0].percent = percent;
-            Some(now)
+            p.found(Some(now), &done(p.last, set, false));
+            drawn().map(|lines| lines[0].clone())
         };
-        found(&mut p, at(60), 0);
-        p.event(slid(1, 61));
-        assert_eq!(drawn().unwrap()[0], "扬声器 61% [静音 mute.1]");
-        let set = |through, at| done(through, vec![(1, at)], false);
-        p.found(at(60), &set(1, Some(60)));
-        found(&mut p, at(60), 1);
-        assert_eq!(drawn(), None);
-        // From there on it is another's change that shows.
-        found(&mut p, at(62), 1);
-        assert_eq!(drawn().unwrap()[0], "扬声器 62% [静音 mute.1]");
-        // However few steps it has, the next key goes on from the number that is shown.
-        for (number, asked) in (63..=66).enumerate() {
-            p.event(slid(1, asked));
-            drawn();
-            p.found(at(62), &set(number as u64 + 2, Some(62)));
-            found(&mut p, at(62), number as u64 + 2);
-            assert_eq!(drawn(), None, "{asked}%");
+        let line = |percent: i32| Some(format!("扬声器 {percent}% [静音 mute.1]"));
+        let asked = || match rx.try_iter().last() {
+            Some(Order::Set {
+                change: Change::Percent(p),
+                ..
+            }) => p,
+            other => panic!("{other:?}"),
+        };
+        let slid = |value, done| Event::Slid {
+            id: "volume.1".into(),
+            value,
+            done,
+        };
+        look(&mut p, 50, vec![]);
+        // Each press is one on from what is shown, and what is shown is what is.
+        let mut at = 50;
+        for goal in 51..=55 {
+            p.event(slid(at + 1, true));
+            assert_eq!(drawn().unwrap()[0], line(at + 1).unwrap());
+            assert_eq!(asked(), goal);
+            at = (goal + 5) / 10 * 10;
+            assert_eq!(look(&mut p, at, vec![(1, true)]), line(at));
         }
-        // Near it, but only because Windows did not take it.
-        found(&mut p, at(2), 5);
-        p.event(slid(1, 0));
-        assert_eq!(drawn().unwrap()[0], "扬声器 0% [静音 mute.1]");
-        p.found(at(2), &set(6, None));
-        assert_eq!(drawn().unwrap()[0], "扬声器 2% [静音 mute.1]");
-        // Or because another changed it before it was looked at.
-        p.event(slid(1, 0));
-        assert_eq!(drawn().unwrap()[0], "扬声器 0% [静音 mute.1]");
-        p.found(at(2), &set(7, Some(0)));
-        assert_eq!(drawn().unwrap()[0], "扬声器 2% [静音 mute.1]");
+        assert_eq!(at, 60);
+        // From there anew, several before Windows did the first, and back again.
+        for (value, goal) in [(61, 61), (62, 62), (63, 63)] {
+            p.event(slid(value, true));
+            assert_eq!(asked(), goal);
+        }
+        assert_eq!(look(&mut p, 60, vec![(1, true)]), line(60));
+        for (value, goal) in [(61, 64), (59, 59)] {
+            p.event(slid(value, true));
+            assert_eq!(asked(), goal);
+            look(&mut p, 60, vec![(1, true)]);
+        }
+        // Not when Windows did not take it, not when another changed it, and not by dragging.
+        for (now, took) in [(60, false), (30, true)] {
+            p.event(slid(61, true));
+            asked();
+            look(&mut p, now, vec![(1, took)]);
+            p.event(slid(now + 1, true));
+            assert_eq!(asked(), now + 1);
+            look(&mut p, 60, vec![(1, true)]);
+        }
+        p.event(slid(61, true));
+        look(&mut p, 60, vec![(1, true)]);
+        for (value, done) in [(61, false), (62, false), (62, true), (100, true)] {
+            p.event(slid(value, done));
+            assert_eq!(asked(), value);
+        }
+    }
+
+    #[test]
+    fn what_another_program_sets_is_shown() {
+        let (mut p, _rx) = panel();
+        found(&mut p, Some(speakers(40)), 0);
+        p.event(slid(1, 70));
+        assert_eq!(drawn().unwrap()[0], "扬声器 70% [静音 mute.1]");
+        // Set right after the person did, and seen with that.
+        let mut now = speakers(40);
+        now[0].percent = 30;
+        p.found(Some(now), &done(1, vec![(1, true)], false));
+        assert_eq!(drawn().unwrap()[0], "扬声器 30% [静音 mute.1]");
     }
 
     #[test]
@@ -671,9 +730,9 @@ mod tests {
         assert_eq!(drawn().unwrap()[3], "web 40% [静音 mute.4]");
         // Nor is it remembered for a program that comes back.
         p.event(slid(4, 90));
-        found(&mut p, Some(vec![device(1, "扬声器", true, vec![])]), 1);
+        found(&mut p, Some(vec![device(1, "扬声器", true, vec![])]), 2);
         assert_eq!(drawn().unwrap()[2..], ["没有应用在这个设备上播放声音"]);
-        found(&mut p, Some(speakers(40)), 1);
+        found(&mut p, Some(speakers(40)), 2);
         assert!(drawn()
             .unwrap()
             .contains(&"web 40% [静音 mute.4]".to_string()));
@@ -744,10 +803,7 @@ mod tests {
         p.found(Some(speakers(40)), &muted(4, false, last + 1));
         assert_eq!(drawn().unwrap().len(), 7);
         // Another kind of change says nothing of it.
-        p.found(
-            Some(speakers(40)),
-            &done(last + 1, vec![(4, Some(40))], false),
-        );
+        p.found(Some(speakers(40)), &done(last + 1, vec![(4, true)], false));
         assert_eq!(drawn(), None);
         p.found(Some(speakers(40)), &muted(4, true, last + 1));
         assert_eq!(drawn().unwrap(), before);
@@ -904,7 +960,7 @@ mod tests {
         part[0].programs.pop();
         part[0].whole = false;
         (part[0].programs[2].known, part[0].programs[2].muted) = (false, true);
-        p.found(Some(part.clone()), &done(1, vec![(4, Some(55))], false));
+        p.found(Some(part.clone()), &done(1, vec![(4, true)], false));
         let mut now = before.clone();
         now[2] = "Music 80% off [重试中 wait.5 off]".into();
         now[3] = "web 55% off [重试中 wait.4 off]".into();
@@ -917,7 +973,7 @@ mod tests {
         p.event(slid(4, 90));
         assert_eq!(drawn().unwrap()[3], "web 90% off [重试中 wait.4 off]");
         found(&mut p, Some(part.clone()), 2);
-        assert_eq!(drawn().unwrap()[3], "web 40% off [重试中 wait.4 off]");
+        assert_eq!(drawn().unwrap()[3], now[3]);
         // Both are there again.
         found(&mut p, Some(speakers(55)), 2);
         assert_eq!(drawn().unwrap(), before);
