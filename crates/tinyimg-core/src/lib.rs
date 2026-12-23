@@ -1095,20 +1095,14 @@ mod tests {
         assert!(limited(&input, plain - 1) <= plain);
     }
 
-    /// Regression: beside a large profile each try was hardly smaller than the one before, and they ran out.
+    /// Regression: beside a large EXIF block each try was hardly smaller than the one before, and they ran out.
     #[test]
     fn what_fits_only_as_a_pixel_is_found() {
-        let mut icc = decode::fixtures::icc_for(b"RGB ");
-        let mut v = 7u32;
-        icc.extend((0..200_000).map(|_| {
-            v = v.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (v >> 16) as u8
-        }));
-        let meta = Metadata {
-            icc: Some(icc),
-            ..Metadata::default()
-        };
-        let input = png_codec::encode_lossless(&testing::gradient(600, 400, false), &meta);
+        use decode::fixtures::{exif_with_orientation, png_chunk, with_chunks_after_ihdr};
+        let mut exif = exif_with_orientation(1);
+        exif.resize(30_000, 0);
+        let plain = testing::png_of(&testing::gradient(600, 400, false));
+        let input = with_chunks_after_ihdr(&plain, &[png_chunk(b"eXIf", &exif)]);
         let pixel = Options {
             max_side: Some(1),
             ..Options::default()
