@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 pub use ft_plugin_host as host;
-use ft_plugin_host::{Action, End, Host, Launch, Limits, Record, Step, QUIT_GRACE};
+use ft_plugin_host::{Action, End, Host, Launch, Limits, Record, Step};
 
 /// The repository's root.
 pub fn workspace() -> PathBuf {
@@ -118,6 +118,22 @@ impl Run {
         }
     }
 
+    /// Waits for what the plug-in does unasked, from threads of its own, until `enough` says so of one of its actions,
+    /// which is returned. Panics after `limit`.
+    pub fn wait(&mut self, limit: Duration, mut enough: impl FnMut(&Action) -> bool) -> Action {
+        let until = Instant::now() + limit;
+        loop {
+            match self.next_by(until) {
+                Some(Step::Action(action)) if enough(&action) => return action,
+                Some(Step::Action(_) | Step::Done) if Instant::now() < until => {}
+                Some(Step::NotGone(end) | Step::Ended(end)) => {
+                    panic!("the plug-in ended: {end:?}")
+                }
+                _ => panic!("it did not come in {limit:?}"),
+            }
+        }
+    }
+
     /// The bytes of memory that are the process's alone.
     pub fn memory(&self) -> u64 {
         self.host.ender().memory().expect("it runs")
@@ -126,7 +142,6 @@ impl Run {
     /// Tells it to end, which it is to do by itself and in time.
     pub fn quit(mut self) {
         let ender = self.host.ender();
-        let began = Instant::now();
         self.host.quit();
         loop {
             match self.next() {
@@ -135,18 +150,30 @@ impl Run {
                 Step::Action(_) | Step::Done => {}
             }
         }
-        assert!(began.elapsed() < QUIT_GRACE, "it had to be ended");
-        assert_eq!(ender.exit_code(), Some(0));
+        // The host ends one that is late with exit code 1. The clock would not tell: the whole computer may stand still for
+        // longer than the plug-in has.
+        assert_eq!(ender.exit_code(), Some(0), "it had to be ended");
     }
 
     fn next(&mut self) -> Step {
+        // Past the host's own limits there is always a step.
         loop {
-            if let Some(step) = self.host.next() {
+            if let Some(step) = self.next_by(Instant::now() + Duration::from_secs(1)) {
                 return step;
             }
-            // Past the host's own limits there is always a step.
-            let look = Instant::now() + Duration::from_secs(1);
-            let look = self.host.due().map_or(look, |due| due.min(look));
+        }
+    }
+
+    /// The next step, or none by `until`.
+    fn next_by(&mut self, until: Instant) -> Option<Step> {
+        loop {
+            if let Some(step) = self.host.next() {
+                return Some(step);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            let look = self.host.due().map_or(until, |due| due.min(until));
             let _ = self
                 .woken
                 .recv_timeout(look.saturating_duration_since(Instant::now()));

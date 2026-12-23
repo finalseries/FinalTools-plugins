@@ -506,12 +506,16 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "png",
+ "serde",
+ "serde_json",
  "tinyimg-core",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

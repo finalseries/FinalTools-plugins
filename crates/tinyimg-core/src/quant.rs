@@ -28,9 +28,16 @@ pub struct Quantized {
 /// the index rows repeat. (Lossy by nature; the caller decides whether to clear them in the picture itself, which
 /// saves the copy made here otherwise.)
 pub fn quantize(image: &Image, dither: f32) -> Quantized {
+    quantize_to(image, crate::MAX_COLOURS, dither)
+}
+
+/// [`quantize`] to at most `colours`, 2 to 256.
+pub fn quantize_to(image: &Image, colours: u16, dither: f32) -> Quantized {
     let n = (image.width as usize) * (image.height as usize);
     let any_transparent = image.pixels().any(|p| p[3] == 0);
-    let hidden_colour = image.pixels().any(|p| p[3] == 0 && (p[0] | p[1] | p[2]) != 0);
+    let hidden_colour = image
+        .pixels()
+        .any(|p| p[3] == 0 && (p[0] | p[1] | p[2]) != 0);
     let pixels: std::borrow::Cow<[u8]> = if hidden_colour {
         let mut copy = image.clone();
         copy.clear_transparent();
@@ -40,21 +47,43 @@ pub fn quantize(image: &Image, dither: f32) -> Quantized {
     };
     // NeuQuant's sampling factor: 1 looks at every pixel, 10 at a tenth. Small pictures can afford everything;
     // a camera's picture takes 10 in a fraction of a second with no visible difference.
-    let sample = if n <= 256 * 1024 { 1 } else if n <= 1024 * 1024 { 3 } else { 10 };
-    let nq = color_quant::NeuQuant::new(sample, 256, &pixels);
+    let sample = if n <= 256 * 1024 {
+        1
+    } else if n <= 1024 * 1024 {
+        3
+    } else {
+        10
+    };
+    let nq = color_quant::NeuQuant::new(sample, usize::from(colours), &pixels);
     let raw = nq.color_map_rgba();
     let mut palette: Vec<[u8; 4]> = raw.as_chunks::<4>().0.to_vec();
     // The network's entry for the transparent cluster lands near, not at, alpha 0; a cut-out must come back
     // exactly transparent, so the entry nearest to it becomes it.
     if any_transparent {
-        let nearest = palette.iter().enumerate().min_by_key(|(_, c)| c.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>()).map(|(i, _)| i).unwrap_or(0);
+        let nearest = palette
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, c)| c.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>())
+            .map(|(i, _)| i)
+            .unwrap_or(0);
         palette[nearest] = [0, 0, 0, 0];
     }
     palette.sort_by_key(|c| c[3] != 0);
     palette.dedup();
-    let indices = remap(&pixels, image.width as usize, image.height as usize, &palette, dither.clamp(0.0, 1.0));
+    let indices = remap(
+        &pixels,
+        image.width as usize,
+        image.height as usize,
+        &palette,
+        dither.clamp(0.0, 1.0),
+    );
     drop(pixels);
-    Quantized { width: image.width, height: image.height, palette, indices }
+    Quantized {
+        width: image.width,
+        height: image.height,
+        palette,
+        indices,
+    }
 }
 
 /// Exact nearest palette entry, found with the entries sorted by the sum of their channels: by Cauchy-Schwarz the
@@ -71,14 +100,27 @@ struct Nearest {
 
 impl Nearest {
     fn new(palette: &[[u8; 4]]) -> Self {
-        let mut sorted: Vec<([u8; 4], u8)> = palette.iter().enumerate().map(|(i, &c)| (c, i as u8)).collect();
+        let mut sorted: Vec<([u8; 4], u8)> = palette
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| (c, i as u8))
+            .collect();
         sorted.sort_by_key(|(c, _)| c.iter().map(|&v| i32::from(v)).sum::<i32>());
-        let sums = sorted.iter().map(|(c, _)| c.iter().map(|&v| i32::from(v)).sum::<i32>()).collect();
-        Nearest { sorted, sums, cache: vec![(u64::MAX, 0); 1 << 16] }
+        let sums = sorted
+            .iter()
+            .map(|(c, _)| c.iter().map(|&v| i32::from(v)).sum::<i32>())
+            .collect();
+        Nearest {
+            sorted,
+            sums,
+            cache: vec![(u64::MAX, 0); 1 << 16],
+        }
     }
 
     fn of(&mut self, p: [i32; 4]) -> usize {
-        let key = u64::from(u32::from_be_bytes([p[0] as u8, p[1] as u8, p[2] as u8, p[3] as u8]));
+        let key = u64::from(u32::from_be_bytes([
+            p[0] as u8, p[1] as u8, p[2] as u8, p[3] as u8,
+        ]));
         let slot = ((key as u32).wrapping_mul(0x9E37_79B1) >> 16) as usize;
         if self.cache[slot].0 == key {
             return self.cache[slot].1 as usize;
@@ -111,7 +153,9 @@ impl Nearest {
                 break;
             }
             let (c, index) = self.sorted[i];
-            let d: i64 = (0..4).map(|k| i64::from(p[k] - i32::from(c[k])).pow(2)).sum();
+            let d: i64 = (0..4)
+                .map(|k| i64::from(p[k] - i32::from(c[k])).pow(2))
+                .sum();
             if d < best_d {
                 best_d = d;
                 best = index as usize;
@@ -133,7 +177,12 @@ fn remap(rgba: &[u8], width: usize, height: usize, palette: &[[u8; 4]], strength
         for (i, p) in rgba.as_chunks::<4>().0.iter().enumerate() {
             indices[i] = match transparent {
                 Some(t) if p[3] == 0 => t,
-                _ => nearest.of([i32::from(p[0]), i32::from(p[1]), i32::from(p[2]), i32::from(p[3])]) as u8,
+                _ => nearest.of([
+                    i32::from(p[0]),
+                    i32::from(p[1]),
+                    i32::from(p[2]),
+                    i32::from(p[3]),
+                ]) as u8,
             };
         }
         return indices;
@@ -184,7 +233,15 @@ mod tests {
     use crate::testing::*;
 
     fn expand(q: &Quantized) -> Image {
-        Image::new(q.width, q.height, q.indices.iter().flat_map(|&i| q.palette[i as usize]).collect()).unwrap()
+        Image::new(
+            q.width,
+            q.height,
+            q.indices
+                .iter()
+                .flat_map(|&i| q.palette[i as usize])
+                .collect(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -251,8 +308,18 @@ mod tests {
         for _ in 0..5_000 {
             let p = next().to_le_bytes().map(i32::from);
             let got = n.of(p);
-            let brute: i64 = (0..4).map(|k| i64::from(p[k] - i32::from(palette[got][k])).pow(2)).sum();
-            let best = palette.iter().map(|c| (0..4).map(|k| i64::from(p[k] - i32::from(c[k])).pow(2)).sum::<i64>()).min().unwrap();
+            let brute: i64 = (0..4)
+                .map(|k| i64::from(p[k] - i32::from(palette[got][k])).pow(2))
+                .sum();
+            let best = palette
+                .iter()
+                .map(|c| {
+                    (0..4)
+                        .map(|k| i64::from(p[k] - i32::from(c[k])).pow(2))
+                        .sum::<i64>()
+                })
+                .min()
+                .unwrap();
             assert_eq!(brute, best, "{p:?}");
             assert_eq!(n.of(p), got, "the cache answers the same");
         }
