@@ -209,8 +209,20 @@ struct Talk {
     subscribed: bool,
     waiting_told: bool,
     zones: Zones,
-    /// The last step of a search that was asked for.
-    browsing: u64,
+    browsing: Browsing,
+}
+
+/// The place in what was found, as the server has it.
+#[derive(Default)]
+struct Browsing {
+    /// The last step that was asked for.
+    ask: u64,
+    output: String,
+    /// That step opens something.
+    opens: bool,
+    level: u64,
+    /// The levels under this one that led to one thing only, and were passed through both ways.
+    passed: Vec<u64>,
 }
 
 impl Drop for Talk {
@@ -372,7 +384,7 @@ impl<W: Way> Link<W> {
             subscribed: false,
             waiting_told: false,
             zones: Zones::default(),
-            browsing: 0,
+            browsing: Browsing::default(),
         };
         talk.ask(REGISTRY, "info", None, Asked::Info);
         loop {
@@ -499,7 +511,7 @@ impl<W: Way> Link<W> {
                     self.way.tell(News::Failed);
                 }
             }
-            Asked::Step(ask) | Asked::Load { ask, .. } if *ask != talk.browsing => {}
+            Asked::Step(ask) | Asked::Load { ask, .. } if *ask != talk.browsing.ask => {}
             Asked::Step(ask) => {
                 let ask = *ask;
                 match browse::answer(good, message.json()) {
@@ -510,6 +522,17 @@ impl<W: Way> Link<W> {
             Asked::Load { ask, from } => {
                 let (ask, from) = (*ask, *from);
                 let page = browse::page(message.json(), from).filter(|_| good);
+                if let Some(page) = page.as_ref().filter(|_| from == 0) {
+                    let place = &mut talk.browsing;
+                    let further = page.level > place.level;
+                    place.level = page.level;
+                    place.passed.retain(|l| *l < page.level);
+                    if let (Some(key), true, true) = (page.only(), place.opens, further) {
+                        place.passed.push(page.level);
+                        talk.step(&Step::Open(key.clone()));
+                        return None;
+                    }
+                }
                 let heard = match page {
                     Some(page) if from == 0 => Heard::Page(page),
                     Some(page) => Heard::More(page),
@@ -588,6 +611,14 @@ impl Talk {
         self.requests += 1;
     }
 
+    fn step(&mut self, step: &Step) {
+        let place = &self.browsing;
+        let kept = (0..place.level).rev().find(|l| !place.passed.contains(l));
+        let back = place.level - kept.unwrap_or(0);
+        let (ask, body) = (place.ask, browse::step(step, &place.output, back));
+        self.ask(browse::SERVICE, "browse", Some(body), Asked::Step(ask));
+    }
+
     fn load(&mut self, level: u64, from: usize, ask: u64) {
         let body = Some(browse::load(level, from));
         self.ask(browse::SERVICE, "load", body, Asked::Load { ask, from });
@@ -640,12 +671,16 @@ impl Talk {
                 )
             }
             Order::Browse { output, step, ask } => {
-                self.browsing = ask;
-                let body = browse::step(&step, &output);
-                (browse::SERVICE, "browse", body, Asked::Step(ask))
+                if self.registered.is_some() {
+                    let opens = matches!(step, Step::Open(_));
+                    (self.browsing.ask, self.browsing.output) = (ask, output);
+                    self.browsing.opens = opens;
+                    self.step(&step);
+                }
+                return None;
             }
             Order::More { level, from, ask } => {
-                self.browsing = ask;
+                self.browsing.ask = ask;
                 let body = browse::load(level, from);
                 (browse::SERVICE, "load", body, Asked::Load { ask, from })
             }
@@ -1141,6 +1176,56 @@ mod tests {
         let load = guest.asked("com.roonlabs.browse:1/load");
         guest.complete(&load, "InvalidLevel", None);
         news(6, Heard::Failed);
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_list_of_one_is_passed_through_both_ways() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, _) = core.listener(json!([]));
+        run.zones();
+        let told = |guest: &mut Guest, level: u64, titles: &[&str]| {
+            let step = guest.asked("com.roonlabs.browse:1/browse");
+            let list = json!({"title": "L", "level": level, "count": titles.len()});
+            let body = json!({"action": "list", "list": list});
+            guest.complete(&step, "Success", Some(body));
+            let load = guest.asked("com.roonlabs.browse:1/load");
+            let item =
+                |t: &&str| json!({"title": t, "item_key": format!("{level}:{t}"), "hint": "list"});
+            let items: Vec<Value> = titles.iter().map(item).collect();
+            let body = json!({"list": list, "items": items});
+            guest.complete(&load, "Success", Some(body.clone()));
+            (
+                step.json().clone(),
+                Heard::Page(browse::page(&body, 0).unwrap()),
+            )
+        };
+        let go = |ask, step| {
+            let output = "o1".into();
+            run.order(Order::Browse { output, step, ask });
+        };
+        let news = |ask, heard| run.news(News::Browse { ask, heard });
+        // One result of a search is shown.
+        go(1, Step::Search("a".into()));
+        let (_, page) = told(&mut guest, 0, &["A"]);
+        news(1, page);
+        go(2, Step::Open("0:A".into()));
+        told(&mut guest, 1, &["B"]);
+        let (opened, _) = told(&mut guest, 2, &["C"]);
+        assert_eq!(opened["item_key"], "1:B");
+        let (opened, page) = told(&mut guest, 3, &["D", "E"]);
+        assert_eq!(opened["item_key"], "2:C");
+        news(2, page);
+        go(3, Step::Open("3:D".into()));
+        let (_, page) = told(&mut guest, 4, &["F", "G"]);
+        news(3, page);
+        for (ask, back, level, titles) in [(4, 1, 3, ["D", "E"].as_slice()), (5, 3, 0, &["A"])] {
+            go(ask, Step::Back);
+            let (asked, page) = told(&mut guest, level, titles);
+            assert_eq!(asked["pop_levels"], back);
+            news(ask, page);
+        }
         run.stop(guest);
     }
 

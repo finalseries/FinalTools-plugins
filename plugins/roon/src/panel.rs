@@ -58,6 +58,9 @@ struct Search {
 
 /// The place in what was found.
 struct Found {
+    text: String,
+    /// What is being done by the step that is on its way, when it is more than a way to another list.
+    doing: Option<String>,
     /// The last request, and what it was, while it has no answer.
     ask: u64,
     open: Option<Step>,
@@ -234,7 +237,7 @@ impl Panel {
                             self.order(Order::Choose(server.clone()));
                         }
                     }
-                    View::Zones(zones) if list == "zones" => {
+                    View::Zones(zones) if list == "zones" && self.search.found.is_none() => {
                         let zone = self.names.get(number);
                         let zone = zones.all.iter().find(|z| Some(&z.id) == zone);
                         if let Some(output) = zone.and_then(|z| z.outputs.first()) {
@@ -284,6 +287,8 @@ impl Panel {
             return;
         }
         self.search.found = Some(Found {
+            text: text.clone(),
+            doing: None,
             ask: 0,
             open: None,
             number: 0,
@@ -333,8 +338,12 @@ impl Panel {
             let item: usize = row.parse().ok()?;
             found.page.as_ref().filter(|_| same)?.items.get(item)
         });
-        if let Some(key) = item.and_then(|i| i.key.clone()) {
+        let Some(item) = item.cloned() else { return };
+        if let Some(key) = item.key {
             self.step(Step::Open(key));
+            if let Some(found) = self.search.found.as_mut().filter(|_| item.action) {
+                found.doing = Some(item.title);
+            }
         }
     }
 
@@ -342,7 +351,12 @@ impl Panel {
         let Some(found) = self.search.found.as_mut().filter(|f| f.ask == ask) else {
             return;
         };
-        let step = found.open.take();
+        found.open = None;
+        let done = found
+            .doing
+            .take()
+            .map(|what| format!("{what}：已交给 Roon"));
+        let mut back = false;
         match heard {
             Heard::Page(page) => {
                 if found.page.is_none() {
@@ -350,6 +364,7 @@ impl Panel {
                 }
                 found.number += 1;
                 found.page = Some(page);
+                self.said(done);
             }
             Heard::More(more) => {
                 if let Some(page) = &mut found.page {
@@ -357,19 +372,31 @@ impl Panel {
                     page.items.extend(more.items);
                 }
             }
-            Heard::Done => {}
+            // Back from what can be done to the list it was chosen in.
+            Heard::Done => {
+                back = done.is_some();
+                self.said(done);
+            }
             Heard::Said { text, error } => {
                 let level = if error { Level::Warning } else { Level::Info };
                 self.remote.notify(&short(&text), level);
             }
             Heard::Failed => {
                 self.remote.notify("Roon 没有执行这个操作", Level::Warning);
-                if matches!(step, Some(Step::Search(_))) {
-                    self.search.found = None;
-                }
+                // Where the server is now is not known, and the keys of the list may be old.
+                self.search.found = None;
             }
         }
+        if back {
+            self.step(Step::Back);
+        }
         self.draw();
+    }
+
+    fn said(&self, text: Option<String>) {
+        if let Some(text) = text {
+            self.remote.notify(&text, Level::Info);
+        }
     }
 
     fn sound(&mut self, button: &str, output: String) {
@@ -519,7 +546,10 @@ impl Found {
             lines.push(press("close", "关闭搜索", true));
             return;
         };
-        lines.push(title(&short(&page.title)));
+        lines.push(match page.level == self.top {
+            true => title(&format!("「{}」的搜索结果", short(&self.text))),
+            false => title(&short(&page.title)),
+        });
         if page.items.is_empty() {
             lines.push(hint("state", "没有找到"));
         } else {
@@ -951,6 +981,7 @@ mod tests {
             subtitle: String::new(),
             key: key.map(Into::into),
             action: false,
+            list: true,
         }
     }
 
@@ -998,7 +1029,11 @@ mod tests {
         let shown = heard(&mut t, 2, Heard::Page(page(1, 3, list)));
         assert_eq!(
             shown[..3],
-            ["L1", "1.0:组//; 1.1:B//", "[更多 more] [关闭搜索 close]"]
+            [
+                "「b」的搜索结果",
+                "1.0:组//; 1.1:B//",
+                "[更多 more] [关闭搜索 close]"
+            ]
         );
         // What plays goes on behind it.
         assert_eq!(
@@ -1043,15 +1078,44 @@ mod tests {
         });
         let (text, level) = ("no".into(), Level::Warning);
         assert_eq!(sent()[0].0, FromPlugin::Notify { text, level });
+        // Something to do: it is told, and the way leads back, whether the server goes there itself or not.
+        let list = |level| {
+            let mut now = item("加入队列", Some("q"));
+            now.action = true;
+            page(level, 2, vec![now, item("D", Some("kd"))])
+        };
+        let done = || FromPlugin::Notify {
+            text: "加入队列：已交给 Roon".into(),
+            level: Level::Info,
+        };
+        assert_eq!(t.row("found", "3.0"), [go(7, Step::Open("kb2".into()))]);
+        heard(&mut t, 7, Heard::Page(list(2)));
+        assert_eq!(t.row("found", "4.0"), [go(8, Step::Open("q".into()))]);
+        sent();
+        t.panel.news(News::Browse {
+            ask: 8,
+            heard: Heard::Done,
+        });
+        assert_eq!(sent()[0].0, done());
+        assert_eq!(t.ordered(), [go(9, Step::Back)]);
+        heard(&mut t, 9, Heard::Page(list(1)));
+        assert_eq!(t.row("found", "5.0"), [go(10, Step::Open("q".into()))]);
+        sent();
+        t.panel.news(News::Browse {
+            ask: 10,
+            heard: Heard::Page(list(1)),
+        });
+        assert_eq!(sent()[0].0, done());
+        assert_eq!(t.ordered(), []);
         // Left, the panel is as before; an answer comes too late.
         t.click("close");
         let mut now = drawn();
         now[2] = whole[2].clone();
         assert_eq!(now, whole);
-        assert_eq!(heard(&mut t, 6, Heard::Done), [""; 0]);
+        assert_eq!(heard(&mut t, 10, Heard::Done), [""; 0]);
         // A search that fails leaves nothing open, and neither does a zone that is gone.
         t.click("search");
-        assert_eq!(heard(&mut t, 7, Heard::Failed)[0], "A");
+        assert_eq!(heard(&mut t, 11, Heard::Failed)[0], "A");
         t.click("search");
         t.told("Changed", json!({"zones_removed": ["z1"]}));
         assert_eq!(t.told("Subscribed", playing)[0], "A");
