@@ -47,16 +47,15 @@ impl Panel {
             "queue" => self.open_queue(),
             _ => {
                 self.close_side();
-                let (given, typed) = (self.keys.0.clone(), self.keys.0.clone());
-                let wrong = Vec::new();
-                self.side = self.shown().map(|_| match which {
-                    "keys" => Side::Keys {
-                        given,
-                        typed,
-                        wrong,
-                    },
-                    _ => Side::Devices,
-                });
+                self.side = match which {
+                    // Also with no server: they are to be had back.
+                    "keys" => Some(Side::Keys {
+                        given: self.keys.0.clone(),
+                        typed: self.keys.0.clone(),
+                        wrong: Vec::new(),
+                    }),
+                    _ => self.shown().map(|_| Side::Devices),
+                };
             }
         }
     }
@@ -85,6 +84,8 @@ impl Panel {
     pub(super) fn keep_side(&mut self) {
         let shown = self.shown().map(|z| &z.id);
         match &self.side {
+            // These are nobody's.
+            Some(Side::Keys { .. }) => {}
             Some(_) if shown.is_none() => self.close_side(),
             Some(Side::Queue { zone, .. }) if shown != Some(zone) => self.open_queue(),
             _ => {}
@@ -144,7 +145,6 @@ impl Panel {
         if wrong.is_empty() {
             (*given, *typed) = (keys.clone(), keys.clone());
             self.order(Order::Keys(keys));
-            self.remote.notify("快捷键已保存", Level::Info);
         }
     }
 
@@ -210,19 +210,30 @@ impl Side {
         zones: &Zones,
         zone: &Zone,
         thumbs: &Thumbs,
-        keys: &(Keys, Vec<Press>),
         number: &mut impl FnMut(&str) -> usize,
     ) {
         match self {
             Side::Queue { items, .. } => queue(lines, zone, items.as_deref(), thumbs),
             Side::Devices => devices(lines, zones, zone, number),
-            Side::Keys {
-                given,
-                typed,
-                wrong,
-            } => hotkeys(lines, given, typed, wrong, keys),
+            Side::Keys { .. } => return,
         }
         lines.push(press("close-side", "返回", true));
+    }
+
+    /// The page of the hotkeys, whatever there is of a server; none for the others.
+    pub(super) fn hotkeys(&self, keys: &(Keys, Vec<Press>)) -> Option<Vec<Node>> {
+        let Side::Keys {
+            given,
+            typed,
+            wrong,
+        } = self
+        else {
+            return None;
+        };
+        let mut lines = Vec::new();
+        hotkeys(&mut lines, given, typed, wrong, keys);
+        lines.push(press("close-side", "返回", true));
+        Some(lines)
     }
 }
 

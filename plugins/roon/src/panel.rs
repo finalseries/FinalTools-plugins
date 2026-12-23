@@ -175,8 +175,16 @@ impl Panel {
                 return self.draw();
             }
             News::Browse { ask, heard } => return self.heard(ask, heard),
-            News::Keys { keys, taken } => {
+            News::Keys { keys, taken, kept } => {
                 self.keys = (keys, taken);
+                match kept {
+                    Some(true) => self.remote.notify("快捷键已保存", Level::Info),
+                    Some(false) => self.remote.notify(
+                        "快捷键没有保存好，下次启动时可能还是原来的。请再保存一次",
+                        Level::Warning,
+                    ),
+                    None => {}
+                }
                 return self.draw();
             }
             News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
@@ -216,6 +224,10 @@ impl Panel {
         }
         let only = zones.only();
         self.chosen = only.and_then(|z| z.outputs.first()).map(|o| o.id.clone());
+        if let Some(output) = &self.chosen {
+            // The next panel chooses anew, but a hotkey is for this one.
+            self.order(Order::Shown(output.clone()));
+        }
     }
 
     fn shown(&self) -> Option<&Zone> {
@@ -575,6 +587,11 @@ impl Panel {
     }
 
     fn tree(&mut self) -> Tree {
+        let keys = self.side.as_ref().and_then(|s| s.hotkeys(&self.keys));
+        if let Some(children) = keys {
+            let root = node("all", Kind::Column { children });
+            return Tree { root };
+        }
         let mut lines = Vec::new();
         let mut names = std::mem::take(&mut self.names);
         let mut number = |name: &str| match names.iter().position(|n| n == name) {
@@ -613,14 +630,7 @@ impl Panel {
                 if let Some(found) = found {
                     found.draw(&mut lines, &self.thumbs);
                 } else if let (Some(side), Some(zone)) = (side, shown) {
-                    side.draw(
-                        &mut lines,
-                        zones,
-                        zone,
-                        &self.thumbs,
-                        &self.keys,
-                        &mut number,
-                    );
+                    side.draw(&mut lines, zones, zone, &self.thumbs, &mut number);
                 } else if let Some(zone) = shown {
                     playing(&mut lines, zone, self.has_cover, self.song.1, &mut number);
                     let children = vec![
@@ -664,6 +674,10 @@ impl Panel {
             }
         }
         self.names = names;
+        if self.shown().is_none() {
+            let children = vec![press("keys", "快捷键", true)];
+            lines.push(node("sides", Kind::Row { children }));
+        }
         Tree {
             root: node("all", Kind::Column { children: lines }),
         }
@@ -1023,7 +1037,9 @@ mod tests {
                 Input::Order(order) => order,
                 Input::Heard(..) => panic!(),
             };
-            self.orders.try_iter().map(order).collect()
+            // Told with the first zone in nearly every test; one of them looks at it.
+            let told = |o: &Order| !matches!(o, Order::Shown(_));
+            self.orders.try_iter().map(order).filter(told).collect()
         }
     }
 
@@ -1613,6 +1629,7 @@ mod tests {
         t.panel.news(News::Keys {
             keys: Keys::default(),
             taken: vec![],
+            kept: None,
         });
         t.ordered();
         t.click("keys");
@@ -1643,11 +1660,35 @@ mod tests {
         };
         assert_eq!(t.ordered(), [Order::Keys(keys.clone())]);
         let taken = vec![Press::Next];
-        t.panel.news(News::Keys { keys, taken });
+        let kept = Some(false);
+        t.panel.news(News::Keys {
+            keys: keys.clone(),
+            taken: taken.clone(),
+            kept,
+        });
+        assert!(sent().iter().any(|m| matches!(
+            m.0,
+            FromPlugin::Notify {
+                level: Level::Warning,
+                ..
+            }
+        )));
+        t.panel.drawn = None;
+        let kept = Some(true);
+        t.panel.news(News::Keys { keys, taken, kept });
         let shown = drawn();
         assert_eq!(shown[2], row(" 已生效", "播放 / 暂停"));
         assert_eq!(shown[3], row("", "上一首"));
         assert_eq!(shown[4], row(" 被别的程序占用了，换一个", "下一首"));
+        // What is typed stays when the server goes, and without one they can be taken back.
+        write(&mut t, "key-play", "");
+        t.panel.news(News::Lost);
+        t.click("close-side");
+        t.click("keys");
+        write(&mut t, "key-play", "");
+        t.panel.news(News::Looking);
+        write(&mut t, "key-next", "");
+        assert_eq!(t.click("save-keys"), [Order::Keys(Keys::default())]);
         assert_eq!(t.click("close-side"), []);
     }
 
@@ -1852,6 +1893,12 @@ mod tests {
 
     #[test]
     fn the_one_that_plays_is_taken_and_stays() {
+        let mut t = test(None);
+        let zones = json!([zone(1, "paused", "A", 30), zone(2, "playing", "B", 30)]);
+        t.told("Subscribed", json!({"zones": zones}));
+        // For the hotkeys, not for the next panel.
+        let shown = |i: &Input| matches!(i, Input::Order(Order::Shown(o)) if o == "o2");
+        assert_eq!(t.orders.try_iter().filter(|i| shown(i)).count(), 1);
         let mut t = test(None);
         let zones = json!([zone(1, "paused", "A", 1), zone(2, "playing", "B", 2)]);
         assert_eq!(t.told("Subscribed", json!({"zones": zones}))[0], "B");

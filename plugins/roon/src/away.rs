@@ -16,6 +16,8 @@ use crate::sood::Server;
 use crate::zones::Zones;
 use crate::{find, lock, win, LAST};
 
+const TOO_LATE: &str = "没有连上 Roon Server";
+
 pub enum Say {
     Press(Press),
     /// What the connection with this number says.
@@ -117,8 +119,8 @@ impl Way for Out {
         let _ = self.say.send(Say::News(self.number, news));
     }
 
-    fn save(&mut self, kept: &Kept) {
-        self.store.write(kept);
+    fn save(&mut self, kept: &Kept) -> bool {
+        self.store.write(kept)
     }
 
     fn keys(&mut self, _: &Keys) -> Vec<Press> {
@@ -168,7 +170,7 @@ impl Away {
                     (self.panel, self.remote) = (Some(panel), Some(remote));
                 }
                 Ok(Say::Closed) => self.panel = None,
-                Err(RecvTimeoutError::Timeout) => self.give_up("没有连上 Roon Server"),
+                Err(RecvTimeoutError::Timeout) => self.give_up(TOO_LATE),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
@@ -198,7 +200,7 @@ impl Away {
     fn connect(&mut self, kept: Kept) -> Linked {
         self.links += 1;
         let number = self.links;
-        let output = kept.output.clone();
+        let output = kept.shown.clone().or_else(|| kept.output.clone());
         let (orders, inputs) = channel();
         let (alive, over) = channel::<()>();
         let out = Out {
@@ -231,7 +233,7 @@ impl Away {
             }
             News::Lost => link.zones = None,
             News::Failed => self.say("Roon 没有执行这个操作"),
-            News::Found { .. } => self.give_up("没有连上 Roon Server"),
+            News::Found { .. } => self.give_up(TOO_LATE),
             News::Waiting { .. } => {
                 self.give_up("要先在 Roon 的「设置 → 扩展」里启用 FinalTools");
             }
@@ -246,6 +248,10 @@ impl Away {
         let Some(zones) = &link.zones else { return };
         if link.waiting.is_empty() {
             return;
+        }
+        // What came late is read before the time that ran out is noticed.
+        if Instant::now() > link.until {
+            return self.give_up(TOO_LATE);
         }
         let zone = match &link.output {
             Some(output) => zones.with(output),

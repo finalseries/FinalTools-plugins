@@ -2,6 +2,7 @@
 //! hotkeys.
 
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -21,6 +22,8 @@ pub struct Kept {
     pub tokens: BTreeMap<String, String>,
     /// An output of the zone that was chosen. Zones get new ids when they are grouped, outputs do not.
     pub output: Option<String>,
+    /// An output of the zone that was shown last, chosen or not: the hotkeys are for it.
+    pub shown: Option<String>,
     pub keys: Keys,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
@@ -52,17 +55,22 @@ impl Store {
         serde_json::from_slice(&open).ok()
     }
 
-    pub fn write(&self, kept: &Kept) {
+    /// Whether the file is now as it is to be.
+    pub fn write(&self, kept: &Kept) -> bool {
         let new = self.0.with_extension("new");
-        let written = kept.keys != Keys::default()
+        let wanted = kept.keys != Keys::default();
+        let written = wanted
             && win::seal(&kept.write()).is_some_and(|sealed| {
                 std::fs::write(&new, sealed).is_ok() && std::fs::rename(&new, &self.0).is_ok()
             });
         if !written {
             // Rather none than one that is not so any more.
-            let _ = std::fs::remove_file(&self.0);
             let _ = std::fs::remove_file(&new);
+            let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
+            let removed = std::fs::remove_file(&self.0);
+            return !wanted && removed.map_or_else(|e| gone(&e), |()| true);
         }
+        true
     }
 }
 
@@ -77,6 +85,7 @@ mod tests {
             at: Some("10.0.0.7:9331".parse().unwrap()),
             tokens: [("s".into(), "t".into())].into(),
             output: Some("o".into()),
+            shown: Some("p".into()),
             keys: Keys {
                 play: "Ctrl+Alt+P".into(),
                 ..Keys::default()
@@ -103,14 +112,24 @@ mod tests {
             ..Kept::default()
         };
         kept.keys.next = "Ctrl+Alt+N".into();
-        store.write(&kept);
+        assert!(store.write(&kept));
         assert_eq!(store.read(), Some(kept.clone()));
         let files = || std::fs::read_dir(&folder.0).unwrap().count();
         assert_eq!(files(), 1);
         let bytes = std::fs::read(&store.0).unwrap();
         assert!(!bytes.windows(3).any(|w| w == b"the"));
-        kept.keys = Keys::default();
-        store.write(&kept);
+        // A file that somebody holds stays, which is told.
+        let none = Kept::default();
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true).share_mode(1).open(&store.0).unwrap()
+        };
+        assert!(!store.write(&none));
+        assert_eq!(store.read(), Some(kept));
+        drop(held);
+        assert!(store.write(&none));
         assert_eq!(files(), 0);
+        assert!(store.write(&none));
     }
 }

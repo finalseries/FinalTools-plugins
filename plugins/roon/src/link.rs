@@ -112,6 +112,8 @@ pub enum Order {
     Thumb(String),
     /// Remember the zone of this output.
     Keep(String),
+    /// The zone of this output is shown.
+    Shown(String),
     /// These hotkeys from now on.
     Keys(Keys),
     Choose(Server),
@@ -159,6 +161,8 @@ pub enum News {
     Keys {
         keys: Keys,
         taken: Vec<Press>,
+        /// Whether they are remembered: none when they are the ones from before.
+        kept: Option<bool>,
     },
     /// The server did not do something that was asked.
     Failed,
@@ -211,7 +215,8 @@ impl Default for Patience {
 /// which ones another program has, and a look for servers that ends early when it meets the one named.
 pub trait Way {
     fn tell(&mut self, news: News);
-    fn save(&mut self, kept: &Kept);
+    /// Whether it was saved, as far as that is known.
+    fn save(&mut self, kept: &Kept) -> bool;
     fn keys(&mut self, keys: &Keys) -> Vec<Press>;
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server>;
 }
@@ -328,7 +333,7 @@ impl<W: Way> Link<W> {
     /// Until it is told to stop.
     pub fn work(mut self) {
         self.way.tell(News::Looking);
-        self.keys();
+        self.keys(None);
         loop {
             let end = match self.reach() {
                 Ok((at, connection)) => self.talk(at, connection),
@@ -397,14 +402,22 @@ impl<W: Way> Link<W> {
         match order {
             Order::Stop => return Some(End::Stop),
             Order::Keep(output) => {
-                self.kept.output = Some(output);
+                self.kept.output = Some(output.clone());
+                self.kept.shown = Some(output);
                 self.save();
+                return None;
+            }
+            Order::Shown(output) => {
+                if self.kept.shown.as_ref() != Some(&output) {
+                    self.kept.shown = Some(output);
+                    self.save();
+                }
                 return None;
             }
             Order::Keys(keys) => {
                 self.kept.keys = keys;
-                self.save();
-                self.keys();
+                let kept = self.save();
+                self.keys(Some(kept));
                 return None;
             }
             Order::Choose(server) => {
@@ -430,15 +443,15 @@ impl<W: Way> Link<W> {
         Some(End::Again)
     }
 
-    fn save(&mut self) {
+    fn save(&mut self) -> bool {
         self.kept.saved += 1;
-        self.way.save(&self.kept);
+        self.way.save(&self.kept)
     }
 
-    fn keys(&mut self) {
+    fn keys(&mut self, kept: Option<bool>) {
         let keys = self.kept.keys.clone();
         let taken = self.way.keys(&keys);
-        self.way.tell(News::Keys { keys, taken });
+        self.way.tell(News::Keys { keys, taken, kept });
     }
 
     fn talk(
@@ -921,8 +934,8 @@ mod tests {
         fn tell(&mut self, news: News) {
             let _ = self.said.send(Said::News(news));
         }
-        fn save(&mut self, kept: &Kept) {
-            let _ = self.said.send(Said::Saved(kept.clone()));
+        fn save(&mut self, kept: &Kept) -> bool {
+            self.said.send(Said::Saved(kept.clone())).is_ok()
         }
         fn keys(&mut self, keys: &Keys) -> Vec<Press> {
             // The one for the next song is another program's.
@@ -1421,7 +1434,14 @@ mod tests {
         run.order(Order::Keys(keys.clone()));
         assert_eq!(run.saved().keys, keys);
         let taken = vec![Press::Next];
-        run.news(News::Keys { keys, taken });
+        let kept = Some(true);
+        run.news(News::Keys { keys, taken, kept });
+        // The same zone is not saved again.
+        for shown in ["o1", "o1", "o2"] {
+            run.order(Order::Shown(shown.into()));
+        }
+        let saved = [run.saved(), run.saved()].map(|k| (k.shown.unwrap(), k.output));
+        assert_eq!(saved, [("o1".into(), None), ("o2".into(), None)]);
         run.order(Order::Thumb("k".into()));
         let request = guest.asked("com.roonlabs.image:1/get_image");
         assert_eq!(request.json()["width"], THUMB);

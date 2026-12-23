@@ -182,12 +182,12 @@ fn its_hotkeys_are_there_from_the_start_and_go_with_it() {
         ..Kept::default()
     };
     assert!(free(combo));
-    let run = Run::start(&exe, |folder| Store::new(folder.into()).write(&kept));
-    let by = Instant::now() + Duration::from_secs(10);
-    while free(combo) {
-        assert!(Instant::now() < by, "it has no hotkey");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let mut run = Run::start(&exe, |folder| {
+        assert!(Store::new(folder.into()).write(&kept));
+    });
+    // It has them before it hears of anything. To look any sooner would be to take them from it.
+    run.tell(|h| h.theme(false));
+    assert!(!free(combo));
     let memory = run.memory() >> 10;
     println!("private memory in the background: {memory} KB");
     assert!(memory < 10 << 10);

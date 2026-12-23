@@ -130,12 +130,12 @@ impl Way for Out {
         }
     }
 
-    fn save(&mut self, kept: &Kept) {
+    fn save(&mut self, kept: &Kept) -> bool {
         if self.keeps {
             self.saved += 1;
             self.remote.save(RequestId(self.saved), &kept.write());
         }
-        self.store.write(kept);
+        self.store.write(kept)
     }
 
     fn keys(&mut self, keys: &Keys) -> Vec<Press> {
@@ -276,7 +276,8 @@ mod tests {
             server: Some(ID.into()),
             at: Some(core.at()),
             tokens: [(ID.into(), TOKEN.into())].into(),
-            output: Some("o2".into()),
+            shown: Some("o2".into()),
+            output: None,
             keys,
             saved: 5,
         }
@@ -347,7 +348,10 @@ mod tests {
     #[test]
     fn with_a_panel_a_hotkey_is_the_panels() {
         let (folder, core) = (Folder::new(), Core::new());
-        let kept = kept(&core, keys());
+        let kept = Kept {
+            output: Some("o2".into()),
+            ..kept(&core, keys())
+        };
         let store = Store::new(folder.0.clone());
         store.write(&kept);
         let mut roon = roon(&folder.0, Times::default());
@@ -357,6 +361,7 @@ mod tests {
         assert_eq!(controlled(&mut away).1, "playpause");
         // The panel connects once that one has left. Its record is the older one.
         let old = Kept {
+            shown: Some("o1".into()),
             output: Some("o1".into()),
             saved: 1,
             ..kept.clone()
