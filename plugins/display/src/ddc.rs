@@ -1,0 +1,427 @@
+//! The monitors through Windows' monitor configuration functions (`Dxva2`), which speak DDC/CI over the picture's cable;
+//! and which window is in front.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use windows::core::BOOL;
+use windows::Win32::Devices::Display::{
+    DestroyPhysicalMonitor, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, SetMonitorBrightness, PHYSICAL_MONITOR,
+};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+};
+
+use crate::config::{self, until_nul, Target};
+use crate::desk::{Desk, Screen};
+use crate::maker;
+use crate::place::{self, Area};
+
+/// How often a monitor is asked before it counts as one that does not answer, and how long it is left alone in between.
+/// A word is lost now and then.
+const TRIES: usize = 3;
+const PAUSE: Duration = Duration::from_millis(40);
+
+pub struct Monitors {
+    /// FinalTools, which started this program.
+    host: Option<u32>,
+    /// The input window: the first one of FinalTools' that was seen in front, as the person may have gone to another
+    /// before this program had a look.
+    window: Option<isize>,
+    /// What Windows had when `open` was made.
+    places: Vec<Place>,
+    targets: Vec<Target>,
+    here: isize,
+    open: Vec<Open>,
+    told: Option<Vec<Screen>>,
+    /// The numbers the panel knows the monitors by: a monitor's is one more than its place here.
+    keys: Vec<(Vec<u16>, usize)>,
+}
+
+/// A part of the desktop, on one monitor or on several that show the same.
+#[derive(Clone, PartialEq)]
+struct Place {
+    monitor: isize,
+    device: Vec<u16>,
+    area: Area,
+}
+
+struct Open {
+    id: u32,
+    handle: HANDLE,
+    /// The monitor's own numbers for the darkest and the brightest.
+    range: OnceLock<(u32, u32)>,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        // SAFETY: the handle is this one's alone and is not used after.
+        let _ = unsafe { DestroyPhysicalMonitor(self.handle) };
+    }
+}
+
+impl Open {
+    fn read(&self, tries: usize) -> Option<i32> {
+        let (mut min, mut now, mut max) = (0, 0, 0);
+        // SAFETY: the handle is open, and the three numbers are there for the call.
+        let answered = tried(tries, || unsafe {
+            GetMonitorBrightness(self.handle, &mut min, &mut now, &mut max) != 0
+        });
+        if !answered || min >= max {
+            return None;
+        }
+        let _ = self.range.set((min, max));
+        Some(percent(min, now, max))
+    }
+
+    fn set(&self, to: i32) -> bool {
+        if self.range.get().is_none() {
+            self.read(TRIES);
+        }
+        let Some((min, max)) = self.range.get() else {
+            return false;
+        };
+        // SAFETY: the handle is open.
+        tried(TRIES, || unsafe {
+            SetMonitorBrightness(self.handle, raw(*min, to, *max)) != 0
+        })
+    }
+}
+
+fn tried(tries: usize, mut word: impl FnMut() -> bool) -> bool {
+    (0..tries).any(|n| {
+        if n > 0 {
+            std::thread::sleep(PAUSE);
+        }
+        word()
+    })
+}
+
+fn percent(min: u32, now: u32, max: u32) -> i32 {
+    let (up, all) = (u64::from(now.clamp(min, max) - min), u64::from(max - min));
+    ((up * 100 + all / 2) / all) as i32
+}
+
+fn raw(min: u32, percent: i32, max: u32) -> u32 {
+    let (part, all) = (percent.clamp(0, 100) as u64, u64::from(max - min));
+    min + ((part * all + 50) / 100) as u32
+}
+
+impl Monitors {
+    pub fn new() -> Monitors {
+        Monitors {
+            host: parent(),
+            window: None,
+            places: Vec::new(),
+            targets: Vec::new(),
+            here: 0,
+            open: Vec::new(),
+            told: None,
+            keys: Vec::new(),
+        }
+    }
+
+    fn id(&mut self, device: &[u16], nth: usize) -> u32 {
+        let same = |k: &(Vec<u16>, usize)| k.0 == device && k.1 == nth;
+        let at = self.keys.iter().position(same).unwrap_or_else(|| {
+            self.keys.push((device.to_vec(), nth));
+            self.keys.len() - 1
+        });
+        at as u32 + 1
+    }
+
+    fn device(&self, id: u32) -> Option<&[u16]> {
+        let key = self.keys.get((id as usize).checked_sub(1)?)?;
+        Some(&key.0)
+    }
+
+    /// The window in front and the input window, when both are known.
+    fn windows(&mut self) -> Option<(isize, isize)> {
+        // SAFETY: takes nothing and may give none.
+        let front = unsafe { GetForegroundWindow() };
+        if front.is_invalid() {
+            return None;
+        }
+        if self.window.is_none() {
+            let mut of = 0;
+            // SAFETY: a window that is gone is of no process, and `of` is there for the call.
+            unsafe { GetWindowThreadProcessId(front, Some(&mut of)) };
+            self.window = (of != 0 && self.host == Some(of)).then_some(front.0 as isize);
+        }
+        Some((front.0 as isize, self.window?))
+    }
+
+    /// The monitor the input window is on, or the main one.
+    fn here(&mut self) -> isize {
+        self.windows();
+        let window = HWND(self.window.unwrap_or(0) as *mut _);
+        // SAFETY: a window that is gone, or none, gives the main monitor.
+        unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY) }.0 as isize
+    }
+}
+
+impl Desk for Monitors {
+    fn screens(&mut self, anew: bool) -> Option<Vec<Screen>> {
+        let (places, here) = (places(), self.here());
+        let known: &[Target] = if anew { &[] } else { &self.targets };
+        let targets = config::targets(known);
+        let same = places == self.places && here == self.here && targets == self.targets;
+        if self.told.is_some() && !anew && same {
+            return None;
+        }
+        self.open.clear();
+        let mut about = Vec::new();
+        let mut areas = Vec::new();
+        let mut first = 0;
+        for place in &places {
+            if place.monitor == here {
+                first = areas.len();
+            }
+            let physical = physical(place.monitor);
+            // Of several that show the same, nothing says which is which.
+            let mut its = targets.iter().filter(|t| t.device == place.device);
+            let target = its
+                .next()
+                .filter(|_| its.next().is_none() && physical.len() == 1);
+            for (nth, handle) in physical.into_iter().enumerate() {
+                let id = self.id(&place.device, nth);
+                let range = OnceLock::new();
+                self.open.push(Open { id, handle, range });
+                areas.push(place.area);
+                about.push(target);
+            }
+        }
+        let first = first.min(areas.len().saturating_sub(1));
+        let screen = |(at, place): (usize, String)| {
+            let (id, plain) = (self.open[at].id, Screen::default());
+            let Some(t): Option<&Target> = about[at] else {
+                return Screen { id, place, ..plain };
+            };
+            let maker = t.spec.maker.as_deref();
+            let model = maker::name(maker, t.model.as_deref());
+            Screen {
+                id,
+                place,
+                logo: maker::logo(maker, model.as_deref()),
+                model,
+                path: t.path.clone(),
+                built_in: t.built_in,
+                spec: t.spec.clone(),
+                link: t.link,
+                size: (t.now.0, t.now.1),
+                rate: t.now.2,
+                rates: t.rates.clone(),
+                hdr: t.hdr,
+            }
+        };
+        let screens: Vec<Screen> = place::named(&areas, first)
+            .into_iter()
+            .map(screen)
+            .collect();
+        (self.places, self.targets, self.here) = (places, targets, here);
+        let other = self.told.as_ref() != Some(&screens);
+        other.then(|| self.told.insert(screens).clone())
+    }
+
+    fn read(&mut self, id: u32, once: bool) -> Option<i32> {
+        let tries = if once { 1 } else { TRIES };
+        self.open.iter().find(|o| o.id == id)?.read(tries)
+    }
+
+    fn set(&mut self, id: u32, percent: i32) -> bool {
+        let one = self.open.iter().find(|o| o.id == id);
+        one.is_some_and(|o| o.set(percent))
+    }
+
+    fn rate(&mut self, id: u32, rate: u32, keep: bool) -> bool {
+        self.device(id)
+            .is_some_and(|d| config::set_rate(d, rate, keep))
+    }
+
+    fn hdr(&mut self, id: u32, on: bool) -> bool {
+        let device = self.device(id);
+        let one = self.targets.iter().find(|t| Some(&*t.device) == device);
+        one.is_some_and(|t| t.set_hdr(on))
+    }
+
+    fn off(&mut self) {
+        config::screens_off();
+    }
+
+    fn shown(&self) -> bool {
+        let window = HWND(self.window.unwrap_or(0) as *mut _);
+        // SAFETY: both only look, and take a window that is gone. Without the window, nothing says that it is hidden.
+        unsafe { !IsWindow(Some(window)).as_bool() || IsWindowVisible(window).as_bool() }
+    }
+
+    /// With no window in front, as between two or behind a password prompt, nobody has gone anywhere yet.
+    fn away(&mut self) -> bool {
+        self.windows().is_some_and(|(front, own)| front != own)
+    }
+}
+
+fn places() -> Vec<Place> {
+    unsafe extern "system" fn found(m: HMONITOR, _: HDC, _: *mut RECT, to: LPARAM) -> BOOL {
+        // SAFETY: `to` is the list below, which nothing else uses while Windows calls this.
+        unsafe { &mut *(to.0 as *mut Vec<HMONITOR>) }.push(m);
+        true.into()
+    }
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    let to = LPARAM(&raw mut monitors as isize);
+    // SAFETY: Windows calls `found` before this returns, and not after.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(found), to) };
+    monitors.into_iter().filter_map(place).collect()
+}
+
+/// None for one that has just gone.
+fn place(monitor: HMONITOR) -> Option<Place> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: `cbSize` says that the longer kind is meant, which begins with the shorter.
+    let told = unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast::<MONITORINFO>()) };
+    let r = info.monitorInfo.rcMonitor;
+    let place = Place {
+        monitor: monitor.0 as isize,
+        device: until_nul(&info.szDevice).to_vec(),
+        area: Area {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        },
+    };
+    told.as_bool().then_some(place)
+}
+
+/// The monitors behind a part of the desktop, each to be let go.
+fn physical(monitor: isize) -> Vec<HANDLE> {
+    let monitor = HMONITOR(monitor as *mut _);
+    let mut count = 0;
+    // SAFETY: a monitor that is gone is an error, and `count` is there for the call.
+    if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) }.is_err() {
+        return Vec::new();
+    }
+    let mut all = vec![PHYSICAL_MONITOR::default(); count as usize];
+    // SAFETY: the list has as many places as it says.
+    if all.is_empty() || unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, &mut all) }.is_err() {
+        return Vec::new();
+    }
+    all.iter().map(|p| p.hPhysicalMonitor).collect()
+}
+
+/// The process that started this one.
+fn parent() -> Option<u32> {
+    // SAFETY: takes no pointer. The handle is closed below.
+    let all = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut one = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let own = std::process::id();
+    // SAFETY: `one` says how long it is and is there for each call, and the snapshot is open.
+    let mut there = unsafe { Process32FirstW(all, &mut one) }.is_ok();
+    while there && one.th32ProcessID != own {
+        // SAFETY: as above.
+        there = unsafe { Process32NextW(all, &mut one) }.is_ok();
+    }
+    // SAFETY: opened above and not used after.
+    let _ = unsafe { CloseHandle(all) };
+    there.then_some(one.th32ParentProcessID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_percent_is_of_the_monitors_own_range() {
+        assert_eq!((percent(0, 80, 100), raw(0, 80, 100)), (80, 80));
+        assert_eq!((percent(20, 20, 220), raw(20, 0, 220)), (0, 20));
+        assert_eq!((percent(0, 300, 255), raw(0, 100, 255)), (100, 255));
+        for p in 0..=100 {
+            assert_eq!(percent(0, raw(0, p, 255), 255), p);
+        }
+        assert_eq!(raw(0, 50, u32::MAX), u32::MAX / 2 + 1);
+    }
+
+    /// Reads the monitors there are, if any, and changes nothing.
+    #[test]
+    fn the_monitors_here_are_read() {
+        let mut desk = Monitors::new();
+        let screens = desk.screens(false).expect("the first look tells");
+        assert_eq!(desk.screens(false), None);
+        assert_eq!(desk.screens(true), None, "the same ones, opened again");
+        for s in &screens {
+            let began = std::time::Instant::now();
+            let level = desk.read(s.id, false);
+            println!("{s:?}: {level:?} in {} ms", began.elapsed().as_millis());
+            assert!(level.is_none_or(|l| (0..=100).contains(&l)));
+        }
+        assert_eq!(desk.read(99, true), None);
+        assert!(!desk.set(99, 50));
+        // FinalTools did not start this, so none of the windows is its.
+        assert!(desk.shown() && !desk.away());
+        assert!(parent().is_some_and(|p| p != 0 && p != std::process::id()));
+    }
+
+    /// Changes the brightness of the monitors here for some seconds, by 20 at most, and puts it back.
+    #[test]
+    #[ignore = "changes the brightness of the monitors for some seconds"]
+    fn the_monitors_here_take_a_brightness() {
+        struct Back(Monitors, u32, i32);
+        impl Drop for Back {
+            fn drop(&mut self) {
+                let took = self.0.set(self.1, self.2);
+                std::thread::sleep(Duration::from_millis(500));
+                println!(
+                    "back to {}: {took}, now {:?}",
+                    self.2,
+                    self.0.read(self.1, false)
+                );
+            }
+        }
+        let mut desk = Monitors::new();
+        for s in desk.screens(false).expect("the first look tells") {
+            let mut one = Monitors::new();
+            one.screens(false);
+            let Some(before) = one.read(s.id, false) else {
+                println!("{s:?} does not answer");
+                continue;
+            };
+            let mut back = Back(one, s.id, before);
+            let by = if before >= 50 { -1 } else { 1 };
+            for to in [10, 20, 10, 0].map(|d| before + by * d) {
+                assert!(back.0.set(s.id, to));
+                let at_once = back.0.read(s.id, false);
+                std::thread::sleep(Duration::from_millis(400));
+                let later = back.0.read(s.id, false);
+                println!(
+                    "{:?}: asked {to}, at once {at_once:?}, later {later:?}",
+                    s.model
+                );
+                assert!(later.is_some_and(|l| (l - to).abs() <= 2), "{later:?}");
+            }
+            // As a slider that is dragged: one after the other without a pause.
+            let mut times = Vec::new();
+            for to in (1..=20).chain((0..20).rev()).map(|d| before + by * d) {
+                let began = std::time::Instant::now();
+                assert!(back.0.set(s.id, to), "{to}");
+                times.push(began.elapsed().as_millis());
+            }
+            println!("{:?}: {} words, ms each: {times:?}", s.model, times.len());
+            assert!(back
+                .0
+                .read(s.id, false)
+                .is_some_and(|l| (l - before).abs() <= 2));
+        }
+    }
+}
