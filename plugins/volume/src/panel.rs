@@ -115,7 +115,7 @@ impl Panel {
             let mut programs = self.places.values_mut().flatten();
             if let (Some(asked), Some(p)) = (asked, programs.find(|p| p.id == *id)) {
                 // The last that is known of it, should it give no answer now.
-                p.percent = asked.value;
+                p.percent = Some(asked.value);
             }
         }
         self.asked.retain(|_, asked| asked.number > done.through);
@@ -125,13 +125,13 @@ impl Panel {
             .map(|(id, took)| (What::Percent(*id), *took));
         let muted = done.muted.iter().map(|(id, took)| (What::Mute(*id), *took));
         for (what, took) in set.chain(muted) {
-            if let (What::Percent(id), false) = (what, took) {
-                self.keys.remove(&id);
-            }
             // The person tried again meanwhile, and that is still to come.
             let old = self.wished.get(&what).is_some_and(|n| *n > done.through);
             if !took && !old {
                 self.failed = Some(what);
+                if let What::Percent(id) = what {
+                    self.keys.remove(&id);
+                }
             } else if took && self.failed == Some(what) {
                 self.failed = None;
             }
@@ -294,7 +294,7 @@ impl Panel {
                             &self.asked,
                             device.id,
                             &device.name,
-                            device.percent,
+                            Some(device.percent),
                             Some(device.muted),
                         ));
                         lines.push(node("under-device", Kind::Divider));
@@ -417,21 +417,23 @@ fn hint(id: &str, text: &str) -> Node {
     )
 }
 
-/// `muted` is None for what gives no answer now: nothing can be done to it until it does.
+/// `percent` is None for what never gave an answer. `muted` is for what gives none now: nothing can be done to it until it
+/// does.
 fn line(
     asked: &HashMap<u32, Asked>,
     id: u32,
     name: &str,
-    percent: i32,
+    percent: Option<i32>,
     muted: Option<bool>,
 ) -> Node {
     let style = TextStyle::Body;
+    let value = asked.get(&id).map(|a| a.value).or(percent);
     let slider = Kind::Slider {
-        value: asked.get(&id).map_or(percent, |a| a.value),
+        value: value.unwrap_or(0),
         min: 0,
         max: 100,
         step: 1,
-        shown: true,
+        shown: value.is_some(),
         unit: "%".into(),
         enabled: muted.is_some(),
     };
@@ -488,7 +490,7 @@ mod tests {
         Program {
             id,
             name: name.into(),
-            percent,
+            percent: Some(percent),
             muted: false,
             playing,
             system: name == "系统声音",
@@ -557,10 +559,16 @@ mod tests {
                 value,
                 unit,
                 enabled,
+                shown,
                 ..
             } => {
                 let off = if *enabled { "" } else { " off" };
-                format!("{value}{unit}{off}")
+                let number = if *shown {
+                    format!("{value}{unit}")
+                } else {
+                    "?".into()
+                };
+                format!("{number}{off}")
             }
             Kind::Button { label, enabled } => {
                 let off = if *enabled { "" } else { " off" };
@@ -775,6 +783,20 @@ mod tests {
             };
             change
         };
+        for goal in 51..=54 {
+            assert_eq!(press(&mut p, 51), Change::Percent(goal));
+            let last = p.last;
+            found(&mut p, at(50), last);
+        }
+        // One that Windows did not take, told when the next is on its way already.
+        assert_eq!(press(&mut p, 51), Change::Percent(55));
+        assert_eq!(press(&mut p, 52), Change::Percent(56));
+        let first = p.last - 1;
+        p.found(at(50), &done(first, vec![(1, false)], false));
+        assert_eq!(press(&mut p, 53), Change::Percent(57));
+        // The last one, and the presses begin anew.
+        let last = p.last;
+        p.found(at(50), &done(last, vec![(1, false)], false));
         for goal in 51..=54 {
             assert_eq!(press(&mut p, 51), Change::Percent(goal));
             let last = p.last;
@@ -1069,6 +1091,19 @@ mod tests {
         // Of this device all is known, whatever another one does.
         p.found(Some(rest), &done(2, vec![], true));
         assert_eq!(drawn().unwrap()[2..], before[4..]);
+
+        // One that never gave an answer has no number, until it does.
+        let (mut p, _rx) = panel();
+        let mut new = speakers(40);
+        (new[0].programs[2].known, new[0].programs[2].percent) = (false, None);
+        found(&mut p, Some(new), 0);
+        let web = || {
+            let mut lines = drawn().unwrap().into_iter();
+            lines.find(|l| l.starts_with("web")).unwrap()
+        };
+        assert_eq!(web(), "web ? off [重试中 wait.4 off]");
+        found(&mut p, Some(speakers(40)), 0);
+        assert_eq!(web(), "web 40% [静音 mute.4]");
 
         // Nothing is known of any.
         let (mut p, _rx) = panel();

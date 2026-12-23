@@ -85,8 +85,8 @@ pub struct Device {
 pub struct Program {
     pub id: u32,
     pub name: String,
-    /// The loudest of its sessions.
-    pub percent: i32,
+    /// The loudest of its sessions. None when not all of them are known.
+    pub percent: Option<i32>,
     /// All of its sessions are.
     pub muted: bool,
     pub playing: bool,
@@ -126,11 +126,11 @@ impl Numbers {
                 output: output.id.clone(),
                 owner: Some(s.owner),
             });
-            let percent = percent(s.volume);
             let known = s.known && output.whole;
+            let percent = known.then(|| percent(s.volume));
             match programs.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
-                    p.percent = p.percent.max(percent);
+                    p.percent = p.percent.zip(percent).map(|(a, b)| a.max(b));
                     p.muted &= s.muted;
                     p.playing |= s.playing;
                     p.known &= known;
@@ -507,7 +507,15 @@ mod tests {
         let seen: Vec<_> = a
             .programs
             .iter()
-            .map(|p| (p.name.as_str(), p.percent, p.muted, p.playing, p.system))
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.percent.unwrap(),
+                    p.muted,
+                    p.playing,
+                    p.system,
+                )
+            })
             .collect();
         assert_eq!(
             seen,
@@ -563,6 +571,8 @@ mod tests {
                 .iter()
                 .map(|p| (p.name.as_str(), p.known));
             assert_eq!(known.collect::<Vec<_>>(), [("Web", false), ("B", true)]);
+            let percents = devices[0].programs.iter().map(|p| p.percent);
+            assert_eq!(percents.collect::<Vec<_>>(), [None, Some(20)]);
         }
         // The one that is not there may be of any program on that device, and of none on another.
         let mut part = output("a", vec![quiet.clone()]);
@@ -666,7 +676,7 @@ mod tests {
                 to.send(set(1, Change::Percent(40), 6)).unwrap();
                 to.send(set(77, Change::Percent(40), 7)).unwrap();
             } else {
-                last = Some((found.unwrap()[0].programs[0].percent, done.clone()));
+                last = Some((found.unwrap()[0].programs[0].percent.unwrap(), done.clone()));
                 // Done though the panel closes with it.
                 to.send(set(2, Change::Muted(false), 8)).unwrap();
                 to.send(Order::Stop).unwrap();
