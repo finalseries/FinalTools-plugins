@@ -74,12 +74,12 @@ impl Key {
     /// The monitor among these, or none when it is gone. No answer when it is not sure to be the same one; whether the
     /// others are does not matter.
     fn find(&self, all: Vec<Target>) -> Option<Option<Target>> {
-        // Of one that is not sure the part of the desktop may be unknown too.
-        let its = |t: &Target| t.path == self.path && (t.device == self.device || !t.sure);
-        match all.into_iter().find(its) {
-            Some(target) => target.sure.then_some(Some(target)),
-            None => Some(None),
+        let mut its: Vec<Target> = all.into_iter().filter(|t| t.path == self.path).collect();
+        if let Some(n) = its.iter().position(|t| t.sure && t.device == self.device) {
+            return Some(Some(its.swap_remove(n)));
         }
+        // Of one that is not sure the part of the desktop may be unknown too.
+        its.iter().all(|t| t.sure).then_some(None)
     }
 
     /// Whether it is behind this part of the desktop still, as far as Windows says which monitor is there.
@@ -433,7 +433,8 @@ mod tests {
     fn an_order_waits_for_its_own_monitor_only() {
         let target = |device: u16, path: &str, sure| {
             let mut one = Target::default();
-            (one.sure, one.device, one.path) = (sure, vec![device], Some(path.into()));
+            (one.sure, one.device) = (sure, vec![device]);
+            one.path = (!path.is_empty()).then(|| path.into());
             one
         };
         let key = Key {
@@ -447,6 +448,13 @@ mod tests {
         assert_eq!(found(vec![target(1, "a", false)]), None, "asked again");
         assert_eq!(found(vec![target(0, "a", false)]), None);
         assert_eq!(found(vec![target(1, "c", true), other()]), Some(false));
+        let old = Key {
+            path: None,
+            ..key.clone()
+        };
+        let found = old.find(vec![target(2, "", false), target(1, "", true)]);
+        assert_eq!(found.flatten().map(|t| t.device), Some(vec![1]));
+        assert!(old.find(vec![target(2, "", false)]).is_none());
         assert!(key.stays(&[1], Some(&target(1, "a", false))));
         assert!(!key.stays(&[1], Some(&target(1, "c", true))));
         assert!(!key.stays(&[2], Some(&target(2, "a", true))));
