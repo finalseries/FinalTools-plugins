@@ -5,10 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Running a plug-in: the WebAssembly engine, the sandbox around it (the files it was handed, the domains it declared, memory, table and time limits), and the session that turns its messages into actions for the program and the program's answers into messages."
+description = "Running a plug-in: its program started and ended with everything it started, the messages over its two pipes, and the session that turns them into actions for FinalTools and FinalTools' answers into messages."
 
 [dependencies]
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
-# `auto-dispatch`: tail-call dispatch in optimised builds, a loop in debug builds, where LLVM does not make the
-# tail calls and the interpreter would recurse once per instruction.
-wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+
+[target.'cfg(windows)'.dependencies]
+ft-win-common = { path = "../ft-win-common", version = "0.0.0" }

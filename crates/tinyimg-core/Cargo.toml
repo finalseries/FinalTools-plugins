@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "TinyImg's local image compression: PNG lossless reduction and lossy palette quantization, JPEG re-encoding, WebP lossless re-encoding. Pure Rust, no operating-system call, builds for wasm32-unknown-unknown."
+description = "TinyImg's local image compression: PNG lossless reduction and lossy palette quantization, JPEG re-encoding, WebP lossless re-encoding. Pure Rust, no operating-system call."
 
 [dependencies]
 # PNG decoding and the ordinary encoder (filters, deflate levels).

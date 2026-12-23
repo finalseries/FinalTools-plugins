@@ -1,0 +1,3 @@
+# A plug-in is one file. The C runtime is linked into it: vcruntime140.dll is not on every computer.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

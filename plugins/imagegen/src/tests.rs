@@ -203,6 +203,7 @@ fn drop_file(p: &mut ImageGen, file: u32, name: &str, bytes: &[u8]) {
                 file: FileId(file),
                 name: name.into(),
                 size: bytes.len() as u64,
+                path: None,
             }],
         },
     );
@@ -511,6 +512,7 @@ fn pictures_dropped_go_along_and_say_what_made_them() {
             file: FileId(n),
             name: "x.png".into(),
             size: if n == 10 { MAX_REFERENCE_BYTES + 1 } else { 5 },
+            path: None,
         })
         .collect();
     let out = event(
@@ -1031,15 +1033,21 @@ fn bearer(a: &Asked) -> &str {
 }
 
 #[test]
-fn the_manifest_allows_every_address_asked() {
-    let manifest = ft_plugin_guest::core::manifest::decode(include_str!("../plugin.json")).unwrap();
-    for lane in [Lane::Key, Lane::Account] {
-        let (url, _) = api::request(lane, "x", &Params::default(), &[]);
-        assert!(manifest.allows_url(url), "{url}");
+fn only_openai_is_asked() {
+    let lanes = [Lane::Key, Lane::Account];
+    let made = lanes.map(|lane| api::request(lane, "x", &Params::default(), &[]).0);
+    let sign_in = [chatgpt::USER_CODE, chatgpt::DEVICE_TOKEN, chatgpt::TOKEN];
+    for url in made.into_iter().chain(sign_in) {
+        let host = ft_plugin_guest::core::manifest::plugin_url(url).map(|u| u.host);
+        let named = ["api.openai.com", "auth.openai.com", "chatgpt.com"];
+        assert!(host.is_some_and(|h| named.contains(&&*h)), "{url}");
     }
-    for url in [chatgpt::USER_CODE, chatgpt::DEVICE_TOKEN, chatgpt::TOKEN] {
-        assert!(manifest.allows_url(url), "{url}");
-    }
+}
+
+#[test]
+fn the_manifest_is_one_the_host_takes() {
+    let plugin = ft_plugin_guest::core::manifest::decode(include_str!("../plugin.json")).unwrap();
+    assert_eq!(plugin.version.to_string(), env!("CARGO_PKG_VERSION"));
 }
 
 #[test]

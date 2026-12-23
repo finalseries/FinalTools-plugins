@@ -4,7 +4,7 @@
 
 在输入框打 `生图`（或 `imagegen`、`画图`）打开面板；关键字后面接着打的字就是提示词，例如 `生图 窗边打盹的橘猫，水彩`。
 
-需要会替插件保存记录、收起窗口时不关掉插件的 FinalTools（FinalTools #100 和 #106 起）。在更旧的版本上，面板只会说明要更新：旧版等一个请求最多 15 秒，等不到图。
+需要插件接口版本 2 的 FinalTools。更旧的 FinalTools 会在商店里显示「需要更新 FinalTools」，已装好的 0.1.0 照常能用。
 
 ## 怎么用
 
@@ -40,8 +40,8 @@
 - **用订阅生图走的是 Codex 用的接口，OpenAI 没有公开说明它**，也没有承诺第三方可以用：可能随时改掉或不能用，是否符合你的订阅条款请自行判断。真的改了时，面板会直接说明；填过 API 密钥的话，失败的那一张可以按「用 API 密钥重试（按张收费）」，插件不会自己改用密钥。要稳定就用 API 密钥。
 - 插件有自己的 ChatGPT 登录，不读也不改 Codex 的登录（`~/.codex/auth.json`）：两个程序共用一份会互相把对方登出。「退出登录」会从这台电脑删掉它。
 - 有些模型需要先在 OpenAI 后台完成组织验证；没有时面板会说明。
-- 登录、密钥和记录由 FinalTools 加密（Windows DPAPI，绑定你的 Windows 账户）存在这台电脑；移除插件时一并删除。
-- 记录里的时间是 OpenAI 给的 UTC 时间（沙盒里没有时钟和时区）。文件名里的日期也是 UTC。
+- 登录、密钥和记录由 FinalTools 加密（Windows DPAPI，绑定你的 Windows 账户）存在这台电脑；移除插件时一并删除。加密挡不住以你的账户运行的其他程序，别的插件也算在内：只安装你信任的插件。
+- 记录里的时间是 OpenAI 给的 UTC 时间。文件名里的日期也是 UTC。
 - 图片文件里写有提示词和设置（XMP）。把文件给别人时，对方看得到。写入时只在 PNG 里多加一个文字块，其他内容一个字节也不动；但 OpenAI 若在图里附了内容凭证（C2PA），它的校验会因此认为文件改过。
 
 ## 不做的
@@ -57,10 +57,8 @@
 ## 开发
 
 ```sh
-cargo test -p imagegen --lib                                       # 原生跑逻辑测试
-cargo test -p imagegen --release --test host -- --nocapture        # 用 FinalTools 的沙盒跑编译好的模块，不连网
-cargo build -p imagegen --release --target wasm32-unknown-unknown
-cargo run -p ft-store -- pack --plugin plugins/imagegen --wasm target/wasm32-unknown-unknown/release/imagegen.wasm --extra LICENSE-MIT --extra LICENSE-APACHE --extra plugins/imagegen/LICENSE-ima2 --out dist
+cargo test -p imagegen --lib                              # 逻辑测试
+cargo test -p imagegen --test host -- --nocapture         # 用 FinalTools 自己的宿主跑发行版程序，不连网
 ```
 
 测试都不连 OpenAI，回应是测试里造的。

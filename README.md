@@ -2,19 +2,22 @@
 
 [FinalTools](https://github.com/finalseries/FinalTools) 的官方插件商店。
 
-- 插件用 Rust 编写，编译成 WebAssembly，在 FinalTools 的沙盒里运行：只能读取你交给它的文件，只能连接它在 `plugin.json` 里声明的网域。
+- 插件是 Windows 程序，用 Rust 编写，各自在自己的进程里运行，面板由 FinalTools 绘制。**插件以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的插件。**
+- 商店里的程序由 GitHub 的机器从本仓库合并后的源码编译，每个包都有可以查证的来源证明（`gh attestation verify <包> --repo finalseries/FinalTools-plugins`）。
 - `index.json` 是商店的索引，用 FinalTools 的发布密钥签名；FinalTools 只安装签名与 SHA-256 都验证通过的插件。
 - 上架方式：对本仓库开 Pull Request，经审核合并后发布。
 
-插件格式见 FinalTools 仓库的 `docs/08-plugins/design.md`；本仓库的索引与插件包格式、发布步骤见 [`docs/store.md`](docs/store.md)。
+插件格式见 FinalTools 仓库的 `docs/08-plugins/design.md` 与 `native.md`；本仓库的索引与插件包格式、发布步骤见 [`docs/store.md`](docs/store.md)。
 
 ## 仓库布局
 
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、src/、README.md
 crates/              插件之间共用的库（tinyimg-core：纯 Rust 图片压缩）
-vendor/              从 FinalTools 复制的 ft-plugin-core、ft-plugin-guest 与测试用的 ft-plugin-host（来源见各自 SOURCE.md）
+vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
+tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行
+tools/pack.sh        编译并打包所有插件；tools/publish.ps1 发布 CI 编出的包（所有者用）
 testdata/            生成的测试图片与生成脚本
 ```
 
@@ -22,18 +25,28 @@ testdata/            生成的测试图片与生成脚本
 
 | 插件 | 说明 |
 | --- | --- |
-| [AI 生图](plugins/imagegen/) | 用你自己的 OpenAI API 密钥生图，一次最多 8 张；可以拖入参考图，也可以拿生成的图继续改 |
+| [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅或 OpenAI API 密钥生图，一次最多 8 张；可以拖入参考图，也可以拿生成的图继续改 |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
+
+## 上架要求
+
+| | |
+| --- | --- |
+| 界面 | 面板能显示的就用面板，不要自带一套界面框架开窗口 |
+| 后台 | 功能真的需要才常驻，闲置时独占内存不超过 10 MB |
+| 行为 | 收到结束就结束，不留下任何进程，在各种显示缩放下都正确 |
+| 依赖 | 依赖和插件有一样的权限。新增的依赖要在 PR 里逐个说明 |
+| 自有版本 | FinalTools 可以不收某个插件，改为提供自己独立写的版本，但不会使用你提交的代码 |
 
 ## 开发
 
-需要稳定版 Rust（最低 1.100）与 `wasm32-unknown-unknown` 目标（`rustup target add wasm32-unknown-unknown`）。
+需要 64 位 Windows 与稳定版 Rust（最低 1.100）。C 运行库会静态链接进插件（`.cargo/config.toml`）。
 
 ```sh
-cargo test --workspace                                         # 逻辑测试在原生跑
-cargo build -p tinyimg --release --target wasm32-unknown-unknown
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo deny check                                               # 许可证与来源（deny.toml 与 FinalTools 相同）
+cargo test -p <crate> --lib            # 逻辑测试
+cargo test -p <插件> --test host       # 编译发行版程序，用 FinalTools 自己的宿主运行
+cargo clippy --all-targets -- -D warnings
+cargo deny check                       # 许可证与来源（deny.toml 与 FinalTools 相同）
 ```
 
 插件里不能有 git 依赖；新的依赖要在 `deny.toml` 的许可证允许清单内。

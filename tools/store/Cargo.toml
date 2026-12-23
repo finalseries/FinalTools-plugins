@@ -1,6 +1,6 @@
 [package]
 name = "ft-store"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,8 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-core = { path = "../../vendor/ft-plugin-core", version = "0.0.0" }
+# What FinalTools' package reader (`vendor/ft-plugin-store/zip.rs`) inflates with.
+miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"

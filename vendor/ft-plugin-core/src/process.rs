@@ -1,0 +1,140 @@
+//! What a plug-in that is a process of its own needs beside [`crate::protocol`] (`docs/08-plugins/native.md`,
+//! section 3): how frames follow each other on its standard input and output, and the few messages about the process
+//! itself. Those are a pair of their own, so the SDK can answer them and a plug-in's logic never meets them.
+//!
+//! **The stream.** A 4-byte little-endian length, then a frame of [`crate::wire`] of that length.
+//!
+//! **The order.** The host speaks first ([`ToProcess::Hello`]) and the plug-in answers [`FromProcess::Ready`]. From then
+//! on the host sends one message at a time and waits for [`FromProcess::Done`] before the next; [`ToProcess::Quit`]
+//! alone does not wait. The plug-in sends whatever else it likes at any time.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize};
+
+use crate::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
+#[cfg(test)]
+use crate::API;
+
+/// The longest frame either side takes.
+pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
+
+/// Host to plug-in, about the process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToProcess {
+    /// The first message. `data_dir` is the plug-in's own folder, there already.
+    Hello { api: u32, data_dir: String, dark: bool },
+    /// The person changed the theme.
+    Theme { dark: bool },
+    /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
+    Quit,
+}
+
+/// Plug-in to host, about the process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromProcess {
+    /// The answer to `Hello`, with the [`crate::API`] the plug-in was built against.
+    Ready { api: u32 },
+    /// The last message of the host's is handled; it may send the next.
+    Done,
+}
+
+/// Writes one frame, whole.
+pub fn write_frame(to: &mut impl Write, frame: &[u8]) -> io::Result<()> {
+    to.write_all(&prefix(frame)?)?;
+    to.write_all(frame)?;
+    to.flush()
+}
+
+/// What goes before a frame: its length, unless that is over [`MAX_FRAME`].
+pub fn prefix(frame: &[u8]) -> io::Result<[u8; HEADER]> {
+    if frame.len() > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    u32::try_from(frame.len()).map(u32::to_le_bytes).map_err(io::Error::other)
+}
+
+/// The next frame, or none when the stream ended between two. One that ends inside a frame is `UnexpectedEof`, a
+/// length over [`MAX_FRAME`] `InvalidData`. The buffer grows with what arrives, never to what the length announces.
+pub fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut head = Vec::with_capacity(HEADER);
+    from.by_ref().take(HEADER as u64).read_to_end(&mut head)?;
+    let Ok(head) = <[u8; HEADER]>::try_from(head.as_slice()) else {
+        return if head.is_empty() { Ok(None) } else { Err(io::ErrorKind::UnexpectedEof.into()) };
+    };
+    let len = u32::from_le_bytes(head) as usize;
+    if len > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut frame = Vec::new();
+    from.by_ref().take(len as u64).read_to_end(&mut frame)?;
+    if frame.len() != len {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(frame))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{FromPlugin, ToPlugin};
+    use crate::wire;
+
+    /// Gives one byte a read, as a pipe may.
+    struct Drip<'a>(&'a [u8]);
+
+    impl Read for Drip<'_> {
+        fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+            let n = to.len().min(1).min(self.0.len());
+            to[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn frames_follow_each_other_however_they_arrive() {
+        let mut stream = Vec::new();
+        for frame in [&b"one"[..], b"", b"three"] {
+            write_frame(&mut stream, frame).unwrap();
+        }
+        assert_eq!(stream, b"\x03\0\0\0one\0\0\0\0\x05\0\0\0three");
+        let mut from = Drip(&stream);
+        for frame in [&b"one"[..], b"", b"three"] {
+            assert_eq!(read_frame(&mut from).unwrap().as_deref(), Some(frame));
+        }
+        assert_eq!(read_frame(&mut from).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stream_cut_inside_a_frame_or_with_a_length_over_the_limit_is_an_error() {
+        let whole = b"\x03\0\0\0abc";
+        for end in 1..whole.len() {
+            assert_eq!(read_frame(&mut Drip(&whole[..end])).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{end}");
+        }
+        for len in [MAX_FRAME as u32 + 1, u32::MAX] {
+            assert_eq!(read_frame(&mut Drip(&len.to_le_bytes())).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        }
+        // Announced and not sent: refused for being short, with nothing of that size made first.
+        assert_eq!(read_frame(&mut Drip(&(MAX_FRAME as u32).to_le_bytes())).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true }, ToProcess::Theme { dark: false }, ToProcess::Quit];
+        for m in to {
+            let frame = wire::encode(&m, &[]);
+            assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);
+            assert_eq!(wire::decode::<ToPlugin>(&frame).err(), Some(wire::Error::Json));
+        }
+        for m in [FromProcess::Ready { api: API }, FromProcess::Done] {
+            let frame = wire::encode(&m, &[]);
+            assert_eq!(wire::decode::<FromProcess>(&frame).unwrap().0, m);
+            assert_eq!(wire::decode::<FromPlugin>(&frame).err(), Some(wire::Error::Json));
+        }
+        assert_eq!(wire::decode::<ToProcess>(&wire::encode(&ToPlugin::Close, &[])).err(), Some(wire::Error::Json));
+        assert_eq!(wire::decode::<FromProcess>(&wire::encode(&FromPlugin::Close, &[])).err(), Some(wire::Error::Json));
+    }
+}
