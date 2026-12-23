@@ -114,19 +114,45 @@ fn passing(path: &Path) -> PathBuf {
     path.with_file_name(format!(".tinyimg-{}-{n}.tmp", std::process::id()))
 }
 
-/// Gives a file its name back. Where another has taken that name meanwhile it gets the next free one, and the error says
-/// which, for the person to find it.
+/// Gives a file its name back. Where another has taken that name meanwhile it gets the next free one. The error says, for
+/// the person, where the file is.
 fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
-    if move_new(aside, path).is_ok() {
-        return Ok(());
-    }
     let part = |p: Option<&OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
     let (stem, ext) = (part(path.file_stem()), part(path.extension()));
-    let names = (1..1_000).map(|n| path.with_file_name(format!("{stem} ({n}).{ext}")));
-    let now = names.into_iter().find(|to| move_new(aside, to).is_ok());
-    let now = part(now.as_deref().unwrap_or(aside).file_name());
-    let why = format!("原处刚有了别的文件；之前的文件现在叫 {now}");
-    Err(io::Error::new(ErrorKind::AlreadyExists, why))
+    let mut to = path.to_path_buf();
+    for n in 1..1_000 {
+        match move_new(aside, &to) {
+            Ok(()) if n == 1 => return Ok(()),
+            Ok(()) => {
+                let now = part(to.file_name());
+                let why = format!("原处刚有了别的文件；之前的文件现在叫 {now}");
+                return Err(io::Error::other(why));
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                to = path.with_file_name(format!("{stem} ({n}).{ext}"));
+            }
+            Err(_) => break,
+        }
+    }
+    Err(io::Error::other(if aside.exists() {
+        let now = part(aside.file_name());
+        format!("之前的文件没能改回原名，现在叫 {now}")
+    } else {
+        "之前的文件不见了".into()
+    }))
+}
+
+/// Brings an original back from the recycle bin. The error says, for the person, where it is.
+fn bring_back(bin: &Path, path: &Path) -> io::Result<()> {
+    move_new(bin, path).map_err(|e| {
+        io::Error::other(if !bin.exists() {
+            "没能替换，原图也已经不在回收站里"
+        } else if e.kind() == ErrorKind::AlreadyExists {
+            "原处刚有了别的文件；原图在回收站里"
+        } else {
+            "没能把原图放回原处；原图在回收站里"
+        })
+    })
 }
 
 /// The result for `original`, in place of `before` when there is one.
@@ -200,11 +226,7 @@ pub fn replace_original(
         };
         if let Err(e) = moved {
             // Where somebody has put a new file meanwhile, that one stays.
-            if move_new(&bin, path).is_err() {
-                let why = "原处刚有了别的文件；原图在回收站里";
-                return Err(io::Error::new(ErrorKind::AlreadyExists, why));
-            }
-            return Err(e);
+            return Err(bring_back(&bin, path).err().unwrap_or(e));
         }
         Ok(Placed::Replaced(Known::holding(path.into(), bytes)?, bin))
     };
@@ -381,6 +403,23 @@ mod tests {
         assert_eq!(fs::read(dir.0.join(names[1])).unwrap(), b"ours");
     }
 
+    /// Regression: whatever went wrong was told as a name that was taken, also of a file that was gone.
+    #[test]
+    fn a_file_that_cannot_go_back_is_told_as_it_is() {
+        let dir = Folder::new();
+        let (aside, place) = (dir.0.join("aside.tmp"), dir.0.join("a.png"));
+        let said = |e: io::Result<()>| e.unwrap_err().to_string();
+        assert_eq!(said(put_back(&aside, &place)), "之前的文件不见了");
+        let gone = said(bring_back(&aside, &place));
+        assert_eq!(gone, "没能替换，原图也已经不在回收站里");
+        // Another reason than the name: there is no such folder.
+        dir.file("aside.tmp", b"ours");
+        let nowhere = dir.0.join("none").join("a.png");
+        assert!(said(put_back(&aside, &nowhere)).ends_with("现在叫 aside.tmp"));
+        assert!(said(bring_back(&aside, &nowhere)).starts_with("没能把原图放回原处"));
+        assert_eq!(fs::read(&aside).unwrap(), b"ours");
+    }
+
     #[test]
     fn no_more_is_read_than_asked_for() {
         let dir = Folder::new();
@@ -428,8 +467,7 @@ mod tests {
             bin
         });
         let taken = taken.err().unwrap();
-        assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
-        assert!(taken.to_string().contains("回收站"));
+        assert_eq!(taken.to_string(), "原处刚有了别的文件；原图在回收站里");
         assert_eq!(fs::read(&path).unwrap(), b"somebody's");
         assert_eq!(fs::read(&bin).unwrap(), b"original");
         assert_eq!(dir.names(), ["$R1.png", long.as_str()]);

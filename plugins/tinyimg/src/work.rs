@@ -298,10 +298,8 @@ impl Shared {
                         height: made.height,
                     }
                 }
-                // It says where the file is that was there.
-                Err(e) if e.kind() == ErrorKind::AlreadyExists && e.get_ref().is_some() => {
-                    Phase::Failed(Fail::again(&e.to_string()))
-                }
+                // In the person's words: where a file is that could not go back.
+                Err(e) if e.get_ref().is_some() => Phase::Failed(Fail::again(&e.to_string())),
                 Err(e) => Phase::Failed(Fail::again(match e.kind() {
                     ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
                         "原图所在的文件夹不能写入"
