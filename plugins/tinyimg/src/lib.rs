@@ -459,7 +459,7 @@ impl TinyImg {
                     _ => {}
                 }
             }
-            Event::RowClicked { .. } | Event::Slid { .. } => {}
+            Event::RowClicked { .. } | Event::Slid { .. } | Event::Entered { .. } => {}
         }
     }
 
@@ -1081,6 +1081,7 @@ fn button(id: &str, label: &str, enabled: bool) -> Node {
         kind: Kind::Button {
             label: label.into(),
             enabled,
+            strong: false,
         },
     }
 }
@@ -2094,14 +2095,14 @@ mod tests {
         assert_eq!(p.settings().mode, Mode::Lossless);
         // Cloud on but no key yet: files are compressed here, so the options are this computer's and stay on.
         let out = click(&mut p, "cloud");
-        let Kind::Button { enabled, label } = &ui(&out).find("mode").unwrap().kind else {
+        let Kind::Button { enabled, label, .. } = &ui(&out).find("mode").unwrap().kind else {
             panic!()
         };
         assert!(enabled);
         assert_eq!(label, "模式：无损");
         cloud_on_key(&mut p, "k1");
         let out = click(&mut p, "nothing");
-        let Kind::Button { enabled, label } = &ui(&out).find("mode").unwrap().kind else {
+        let Kind::Button { enabled, label, .. } = &ui(&out).find("mode").unwrap().kind else {
             panic!()
         };
         assert!(!enabled);
