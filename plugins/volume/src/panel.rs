@@ -10,7 +10,7 @@ use std::sync::mpsc::Sender;
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree};
 use ft_plugin_guest::Remote;
 
-use crate::mixer::{Change, Device, Order, Program};
+use crate::mixer::{Change, Device, Done, Order, Program};
 
 /// How far from what was set a device may stay, since some have fewer steps than a hundred.
 const ROUGH: i32 = 2;
@@ -72,8 +72,8 @@ impl Panel {
         self.closed = true;
     }
 
-    /// What a look at the volumes found, when the wishes up to number `through` were done.
-    pub fn found(&mut self, devices: Option<Vec<Device>>, through: u64) {
+    /// What a look at the volumes found, after what was `done`.
+    pub fn found(&mut self, devices: Option<Vec<Device>>, done: &Done) {
         let percent = |d: &Device, id| {
             let program = |p: &Program| (p.id == id).then_some(p.percent);
             if d.id == id {
@@ -85,11 +85,14 @@ impl Panel {
         let now = |id| devices.iter().flatten().find_map(|d| percent(d, id));
         self.asked.retain(|id, asked| {
             let Some(now) = now(*id) else { return false };
-            if asked.number > through {
+            if asked.number > done.through {
                 return true;
             }
+            // A program's volume is a number of Windows' own, with no steps.
+            let is_device = devices.iter().flatten().any(|d| d.id == *id);
+            let rough = if is_device { ROUGH } else { 0 };
             let left = *asked.left.get_or_insert(now);
-            now == left && (now - asked.percent).abs() <= ROUGH
+            !done.refused.contains(id) && now == left && (now - asked.percent).abs() <= rough
         });
         self.found = devices.map_or(Found::Nothing, Found::Devices);
         self.draw();
@@ -357,6 +360,11 @@ mod tests {
         (Panel::new(Host::default().remote(), tx), rx)
     }
 
+    fn found(p: &mut Panel, devices: Option<Vec<Device>>, through: u64) {
+        let refused = Vec::new();
+        p.found(devices, &Done { through, refused });
+    }
+
     /// The last tree sent since the call before, as lines of text.
     fn drawn() -> Option<Vec<String>> {
         let last = sent().pop()?.0;
@@ -402,7 +410,7 @@ mod tests {
         let (mut p, _rx) = panel();
         p.draw();
         assert_eq!(drawn().unwrap(), ["正在读取音量…"]);
-        p.found(Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(40)), 0);
         assert_eq!(
             drawn().unwrap(),
             [
@@ -415,7 +423,7 @@ mod tests {
             ]
         );
         // Nothing new is nothing sent.
-        p.found(Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(40)), 0);
         assert_eq!(drawn(), None);
         // One stops, one goes, one comes and one is muted.
         let mut now = speakers(40);
@@ -425,7 +433,7 @@ mod tests {
             program(6, "A", 10, true),
         ];
         now[0].programs[0].muted = true;
-        p.found(Some(now), 0);
+        found(&mut p, Some(now), 0);
         let names = [
             "Music 80% [静音 mute.5]",
             "Notes 50% [恢复 unmute.3]",
@@ -437,7 +445,7 @@ mod tests {
     #[test]
     fn a_number_that_was_set_stays_until_it_is_done() {
         let (mut p, rx) = panel();
-        p.found(Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(40)), 0);
         let web = |shown: &[String]| shown[3].clone();
         p.event(slid(4, 55));
         assert_eq!(web(&drawn().unwrap()), "web 55% [静音 mute.4]");
@@ -456,29 +464,57 @@ mod tests {
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), wishes);
         assert_eq!(web(&drawn().unwrap()), "web 70% [静音 mute.4]");
         // Seen before it was done, or when only the first of them was.
-        p.found(Some(speakers(40)), 0);
-        p.found(Some(speakers(55)), 1);
+        found(&mut p, Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(55)), 1);
         assert_eq!(drawn(), None);
-        // A device with fewer steps ends beside it; from there on it is another's change that shows.
-        p.found(Some(speakers(69)), 3);
-        p.found(Some(speakers(69)), 3);
+        // Then it is what Windows says.
+        found(&mut p, Some(speakers(70)), 3);
         assert_eq!(drawn(), None);
-        p.found(Some(speakers(68)), 3);
-        assert_eq!(web(&drawn().unwrap()), "web 68% [静音 mute.4]");
+        found(&mut p, Some(speakers(69)), 3);
+        assert_eq!(web(&drawn().unwrap()), "web 69% [静音 mute.4]");
+    }
+
+    #[test]
+    fn a_device_with_fewer_steps_keeps_the_number_it_was_set_to() {
+        let (mut p, _rx) = panel();
+        let at = |percent| {
+            let mut now = speakers(40);
+            now[0].percent = percent;
+            Some(now)
+        };
+        found(&mut p, at(60), 0);
+        p.event(slid(1, 61));
+        assert_eq!(drawn().unwrap()[0], "扬声器 61% [静音 mute.1]");
+        found(&mut p, at(60), 1);
+        found(&mut p, at(60), 1);
+        assert_eq!(drawn(), None);
+        // From there on it is another's change that shows.
+        found(&mut p, at(62), 1);
+        assert_eq!(drawn().unwrap()[0], "扬声器 62% [静音 mute.1]");
+        // Near it, but only because Windows did not take it.
+        found(&mut p, at(2), 1);
+        p.event(slid(1, 0));
+        assert_eq!(drawn().unwrap()[0], "扬声器 0% [静音 mute.1]");
+        let refused = Done {
+            through: 2,
+            refused: vec![1],
+        };
+        p.found(at(2), &refused);
+        assert_eq!(drawn().unwrap()[0], "扬声器 2% [静音 mute.1]");
     }
 
     #[test]
     fn a_number_windows_did_not_take_goes_back() {
         let (mut p, _rx) = panel();
-        p.found(Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(40)), 0);
         p.event(slid(4, 90));
-        p.found(Some(speakers(40)), 1);
+        found(&mut p, Some(speakers(40)), 1);
         assert_eq!(drawn().unwrap()[3], "web 40% [静音 mute.4]");
         // Nor is it remembered for a program that comes back.
         p.event(slid(4, 90));
-        p.found(Some(vec![device(1, "扬声器", true, vec![])]), 1);
+        found(&mut p, Some(vec![device(1, "扬声器", true, vec![])]), 1);
         assert_eq!(drawn().unwrap()[2..], ["没有应用在这个设备上播放声音"]);
-        p.found(Some(speakers(40)), 1);
+        found(&mut p, Some(speakers(40)), 1);
         assert!(drawn()
             .unwrap()
             .contains(&"web 40% [静音 mute.4]".to_string()));
@@ -488,7 +524,7 @@ mod tests {
     fn what_is_typed_picks_the_programs() {
         let (mut p, _rx) = panel();
         p.filter(" WEB ");
-        p.found(Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(40)), 0);
         assert_eq!(drawn().unwrap()[2..], ["web 40% [静音 mute.4]"]);
         p.filter("nothing");
         assert_eq!(drawn().unwrap()[2..], ["没有匹配的应用"]);
@@ -496,7 +532,11 @@ mod tests {
         assert_eq!(drawn().unwrap().len(), 6);
         let many =
             (10..10 + 2 * MAX_PROGRAMS as u32).map(|id| program(id, &format!("p{id}"), 1, true));
-        p.found(Some(vec![device(1, "扬声器", true, many.collect())]), 0);
+        found(
+            &mut p,
+            Some(vec![device(1, "扬声器", true, many.collect())]),
+            0,
+        );
         let shown = drawn().unwrap();
         assert_eq!(shown.len(), 2 + MAX_PROGRAMS + 1);
         assert_eq!(
@@ -514,13 +554,13 @@ mod tests {
             two.push(device(7, "耳机", default == 7, vec![]));
             two
         };
-        p.found(Some(two(1)), 0);
+        found(&mut p, Some(two(1)), 0);
         assert_eq!(
             drawn().unwrap()[6..],
             ["---", "播放设备", "扬声器<正在显示 · 默认>耳机<>"]
         );
         // The default one is followed until the person chooses.
-        p.found(Some(two(7)), 0);
+        found(&mut p, Some(two(7)), 0);
         assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
         p.event(Event::RowClicked {
             list: "devices".into(),
@@ -529,10 +569,10 @@ mod tests {
         let shown = drawn().unwrap();
         assert_eq!(shown[0], "扬声器 60% [静音 mute.1]");
         assert_eq!(shown.last().unwrap(), "扬声器<正在显示>耳机<默认>");
-        p.found(Some(two(7)), 0);
+        found(&mut p, Some(two(7)), 0);
         assert_eq!(drawn(), None);
         // Gone, and the default one is there.
-        p.found(Some(two(7).split_off(1)), 0);
+        found(&mut p, Some(two(7).split_off(1)), 0);
         assert_eq!(
             drawn().unwrap(),
             [
@@ -546,12 +586,12 @@ mod tests {
     #[test]
     fn it_says_so_when_there_is_nothing_and_is_silent_once_closed() {
         let (mut p, _rx) = panel();
-        p.found(None, 0);
+        found(&mut p, None, 0);
         assert_eq!(drawn().unwrap(), ["读取不到 Windows 的音量，正在重试…"]);
-        p.found(Some(vec![]), 0);
+        found(&mut p, Some(vec![]), 0);
         assert_eq!(drawn().unwrap(), ["没有可用的播放设备"]);
         p.close();
-        p.found(Some(speakers(40)), 0);
+        found(&mut p, Some(speakers(40)), 0);
         p.filter("a");
         assert_eq!(drawn(), None);
     }

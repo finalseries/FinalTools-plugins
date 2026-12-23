@@ -67,9 +67,9 @@ mod plugin {
             let panel = open.panel.clone();
             std::thread::spawn(move || {
                 let _alive = alive;
-                core_audio::work(&taken, orders, |found, through| {
+                core_audio::work(&taken, orders, |found, done| {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
-                    panel.found(found, through);
+                    panel.found(found, done);
                     let _ = looked.send(());
                 });
             });

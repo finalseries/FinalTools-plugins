@@ -216,23 +216,46 @@ impl Marks {
         }
     }
 
-    /// Whether there may be other devices or sessions. What changes from here on is told again.
-    fn take(&self) -> bool {
+    /// Whether there may be other devices or sessions than those listed.
+    fn to_list(&self) -> bool {
+        self.list.load(Ordering::SeqCst)
+    }
+
+    /// The same, and what changes from here on is told again.
+    pub(crate) fn take(&self) -> bool {
         self.read.store(false, Ordering::SeqCst);
         self.list.swap(false, Ordering::SeqCst)
     }
 }
 
+/// What there is to hear.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listing {
+    pub outputs: Vec<Output>,
+    /// Nothing is left out because it gave no answer. What is left out tells nobody when it is there again.
+    pub whole: bool,
+}
+
 /// Windows' mixer.
 pub trait Mixer {
     /// The devices and sessions there are now, which are listened to from here on. None when Windows does not answer.
-    fn list(&mut self) -> Option<Vec<Output>>;
+    fn list(&mut self) -> Option<Listing>;
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Vec<Output>>;
-    fn set(&mut self, key: &Key, change: Change);
+    /// Whether Windows took it, for each session it is for.
+    fn set(&mut self, key: &Key, change: Change) -> bool;
 }
 
-/// The thread, until a `Stop`: `tell` gets what each look found and the number of the last wish that was done before it.
+/// What became of the person's wishes, up to a look at the volumes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Done {
+    /// The number of the last one that was tried.
+    pub through: u64,
+    /// The volumes that Windows did not change to the percentage asked for since the look before.
+    pub refused: Vec<u32>,
+}
+
+/// The thread, until a `Stop`: `tell` gets what each look found and what was done before it.
 ///
 /// The first change is looked at at once and the next ones [`GAP`] after it, together. Of the wishes that wait for the same
 /// volume only the newest is done.
@@ -240,38 +263,74 @@ pub fn work(
     mixer: &mut impl Mixer,
     marks: &Marks,
     orders: &Receiver<Order>,
-    mut tell: impl FnMut(Option<Vec<Device>>, u64),
+    tell: impl FnMut(Option<Vec<Device>>, &Done),
 ) {
-    let mut numbers = Numbers::default();
-    let mut through = 0;
-    let mut listed = false;
-    let mut free = Instant::now();
-    let mut look = Some(free);
-    loop {
+    let mut worker = Worker {
+        mixer,
+        marks,
+        tell,
+        numbers: Numbers::default(),
+        done: Done::default(),
+        listed: false,
+        next: None,
+        again: None,
+        free: Instant::now(),
+    };
+    worker.look();
+    while worker.turn(orders) {}
+}
+
+struct Worker<'a, M, T> {
+    mixer: &'a mut M,
+    marks: &'a Marks,
+    tell: T,
+    numbers: Numbers,
+    done: Done,
+    /// Windows answered the last time.
+    listed: bool,
+    /// When to look. None until something changes.
+    next: Option<Instant>,
+    /// When to list again though nothing was heard: something is missing.
+    again: Option<Instant>,
+    /// When the next look may be at the earliest.
+    free: Instant,
+}
+
+impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
+    fn look(&mut self) {
+        let due = self.again.is_some_and(|at| at <= Instant::now());
+        let list = self.marks.take() || !self.listed || due;
+        let read = if list { None } else { self.mixer.read() };
+        let found = read.or_else(|| {
+            let listing = self.mixer.list();
+            let whole = |l: &Listing| l.whole && !l.outputs.is_empty();
+            self.again = (!listing.as_ref().is_some_and(whole)).then(|| Instant::now() + RETRY);
+            self.listed = listing.is_some();
+            listing.map(|l| l.outputs)
+        });
+        (self.next, self.free) = (None, Instant::now() + GAP);
+        (self.tell)(found.map(|f| self.numbers.devices(f)), &self.done);
+        self.done.refused.clear();
+    }
+
+    /// Waits for what comes first and does it. False when it was a `Stop`.
+    fn turn(&mut self, orders: &Receiver<Order>) -> bool {
         let now = Instant::now();
-        if look.is_some_and(|at| at <= now) {
-            let list = marks.take() || !listed;
-            let read = if list { None } else { mixer.read() };
-            let found = read.or_else(|| mixer.list());
-            listed = found.is_some();
-            free = Instant::now() + GAP;
-            look = found.as_ref().is_none_or(Vec::is_empty).then(|| {
-                listed = false;
-                Instant::now() + RETRY
-            });
-            tell(found.map(|f| numbers.devices(f)), through);
-            continue;
-        }
-        let first = match look {
+        let first = match self.next.into_iter().chain(self.again).min() {
+            Some(at) if at <= now => Err(RecvTimeoutError::Timeout),
             Some(at) => orders.recv_timeout(at - now),
             None => orders.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let first = match first {
             Ok(order) => order,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                self.look();
+                return true;
+            }
+            Err(RecvTimeoutError::Disconnected) => return false,
         };
         let mut wishes: Vec<(u32, Change)> = Vec::new();
+        let mut through = self.done.through;
         let mut stop = false;
         for order in std::iter::once(first).chain(orders.try_iter()) {
             match order {
@@ -289,15 +348,20 @@ pub fn work(
                 }
             }
         }
+        // A session that came meanwhile is its program's too.
+        if !wishes.is_empty() && (self.marks.to_list() || !self.listed) {
+            self.look();
+        }
         for (id, change) in wishes {
-            if let Some(key) = numbers.key(id) {
-                mixer.set(key, change);
+            let key = self.numbers.key(id);
+            let took = key.is_some_and(|key| self.mixer.set(key, change));
+            if let (Change::Percent(_), false) = (change, took) {
+                self.done.refused.push(id);
             }
         }
-        if stop {
-            return;
-        }
-        look = Some(look.map_or(free, |at| at.min(free)));
+        self.done.through = through;
+        self.next = Some(self.next.map_or(self.free, |at| at.min(self.free)));
+        !stop
     }
 }
 
@@ -398,9 +462,10 @@ mod tests {
     struct Fake {
         did: Vec<String>,
         /// What the next `list` and `read` give; the usual once empty.
-        lists: Vec<Option<Vec<Output>>>,
+        lists: Vec<Option<Listing>>,
         reads: Vec<Option<Vec<Output>>>,
         volume: f32,
+        refuses: bool,
     }
 
     impl Fake {
@@ -411,9 +476,9 @@ mod tests {
     }
 
     impl Mixer for Fake {
-        fn list(&mut self) -> Option<Vec<Output>> {
+        fn list(&mut self) -> Option<Listing> {
             self.did.push("list".into());
-            self.lists.pop().unwrap_or_else(|| self.usual())
+            self.lists.pop().unwrap_or_else(|| self.usual().map(whole))
         }
 
         fn read(&mut self) -> Option<Vec<Output>> {
@@ -421,16 +486,24 @@ mod tests {
             self.reads.pop().unwrap_or_else(|| self.usual())
         }
 
-        fn set(&mut self, key: &Key, change: Change) {
+        fn set(&mut self, key: &Key, change: Change) -> bool {
             let of = if key.owner.is_some() {
                 "web"
             } else {
                 &key.output
             };
             self.did.push(format!("{of} {change:?}"));
-            if let Change::Percent(p) = change {
+            if let (Change::Percent(p), false) = (change, self.refuses) {
                 self.volume = p as f32 / 100.0;
             }
+            !self.refuses
+        }
+    }
+
+    fn whole(outputs: Vec<Output>) -> Listing {
+        Listing {
+            outputs,
+            whole: true,
         }
     }
 
@@ -438,14 +511,14 @@ mod tests {
     /// were done, and gives orders or marks. It ends with a `Stop`.
     fn run(
         fake: &mut Fake,
-        mut then: impl FnMut(usize, Option<Vec<Device>>, u64, &Marks, &Sender<Order>),
+        mut then: impl FnMut(usize, Option<Vec<Device>>, &Done, &Marks, &Sender<Order>),
     ) {
         let (tx, rx) = channel();
         let marks = Marks::new(tx.clone());
         let mut looks = 0;
-        work(fake, &marks, &rx, |found, through| {
+        work(fake, &marks, &rx, |found, done| {
             looks += 1;
-            then(looks, found, through, &marks, &tx);
+            then(looks, found, done, &marks, &tx);
         });
     }
 
@@ -457,9 +530,9 @@ mod tests {
     fn of_the_wishes_that_wait_the_newest_is_done_and_then_seen() {
         let mut fake = Fake::default();
         let mut last = None;
-        run(&mut fake, |look, found, through, _, to| {
+        run(&mut fake, |look, found, done, _, to| {
             if look == 1 {
-                assert_eq!(through, 0);
+                assert_eq!(done, &Done::default());
                 for (at, p) in [10, 20, 30].into_iter().enumerate() {
                     to.send(set(1, Change::Percent(p), at as u64 + 1)).unwrap();
                 }
@@ -468,14 +541,18 @@ mod tests {
                 to.send(set(1, Change::Percent(40), 6)).unwrap();
                 to.send(set(77, Change::Percent(40), 7)).unwrap();
             } else {
-                last = Some((found.unwrap()[0].programs[0].percent, through));
+                last = Some((found.unwrap()[0].programs[0].percent, done.clone()));
                 // Done though the panel closes with it.
                 to.send(set(2, Change::Muted(false), 8)).unwrap();
                 to.send(Order::Stop).unwrap();
                 to.send(set(2, Change::Muted(true), 9)).unwrap();
             }
         });
-        assert_eq!(last, Some((40, 7)));
+        let done = Done {
+            through: 7,
+            refused: vec![77],
+        };
+        assert_eq!(last, Some((40, done)));
         assert_eq!(
             fake.did,
             [
@@ -525,7 +602,7 @@ mod tests {
     #[test]
     fn with_no_answer_or_no_device_it_looks_again_by_itself() {
         let mut fake = Fake {
-            lists: vec![Some(Vec::new()), None],
+            lists: vec![Some(whole(Vec::new())), None],
             ..Fake::default()
         };
         let mut seen = Vec::new();
@@ -539,5 +616,69 @@ mod tests {
         assert_eq!(seen, [None, Some(0), Some(1)]);
         assert_eq!(fake.did, ["list"; 3]);
         assert!(began.elapsed() >= 2 * RETRY);
+    }
+
+    #[test]
+    fn what_gave_no_answer_is_listed_again_and_the_rest_is_there_meanwhile() {
+        let part = Fake::default().usual().map(|outputs| Listing {
+            outputs,
+            whole: false,
+        });
+        let mut fake = Fake {
+            lists: vec![part],
+            ..Fake::default()
+        };
+        let began = Instant::now();
+        run(&mut fake, |look, found, _, marks, to| {
+            assert_eq!(found.unwrap().len(), 1);
+            match look {
+                1 | 2 => marks.read(),
+                3 => {}
+                _ => to.send(Order::Stop).unwrap(),
+            }
+        });
+        assert_eq!(fake.did, ["list", "read", "read", "list"]);
+        assert!(began.elapsed() >= RETRY);
+    }
+
+    #[test]
+    fn a_wish_is_for_the_session_that_just_came_too() {
+        let mut fake = Fake::default();
+        let mut seen = Vec::new();
+        run(&mut fake, |look, _, done, marks, to| {
+            seen.push(done.through);
+            match look {
+                1 => {
+                    marks.list();
+                    to.send(set(1, Change::Muted(true), 1)).unwrap();
+                }
+                2 => {}
+                _ => to.send(Order::Stop).unwrap(),
+            }
+        });
+        assert_eq!(fake.did, ["list", "list", "web Muted(true)", "read"]);
+        assert_eq!(seen, [0, 0, 1]);
+    }
+
+    #[test]
+    fn a_percentage_that_was_refused_is_told_once() {
+        let mut fake = Fake {
+            refuses: true,
+            ..Fake::default()
+        };
+        let mut seen = Vec::new();
+        run(&mut fake, |look, _, done, marks, to| {
+            seen.push(done.clone());
+            match look {
+                1 => {
+                    to.send(set(1, Change::Percent(3), 1)).unwrap();
+                    to.send(set(1, Change::Muted(true), 2)).unwrap();
+                }
+                2 => marks.read(),
+                _ => to.send(Order::Stop).unwrap(),
+            }
+        });
+        let done = |through, refused| Done { through, refused };
+        assert_eq!(seen, [done(0, vec![]), done(2, vec![1]), done(2, vec![])]);
     }
 }

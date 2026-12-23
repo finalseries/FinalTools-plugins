@@ -35,13 +35,15 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::{implement, Interface, Ref, Result, BOOL, GUID, HSTRING, PCWSTR, PWSTR};
 
-use crate::mixer::{self, Change, Device, Key, Marks, Mixer, Order, Output, Owner, Session};
+use crate::mixer::{
+    self, Change, Device, Done, Key, Listing, Marks, Mixer, Order, Output, Owner, Session,
+};
 
 /// The whole of the thread: until `orders` says `Stop`. `to` is the other end of `orders`, for what Windows tells.
 pub fn work(
     orders: &Receiver<Order>,
     to: Sender<Order>,
-    tell: impl FnMut(Option<Vec<Device>>, u64),
+    tell: impl FnMut(Option<Vec<Device>>, &Done),
 ) {
     let _com = Com::enter();
     let marks = Arc::new(Marks::new(to));
@@ -169,7 +171,7 @@ struct CoreAudio {
     devices: Option<Devices>,
     /// Whose each session is, by Windows' identifier of it. Looked up when it is first seen: later its process number may
     /// be another program's.
-    owners: HashMap<String, (Owner, String)>,
+    owners: HashMap<String, Whose>,
 }
 
 /// One [`Ear`], by each of its interfaces.
@@ -226,6 +228,8 @@ struct Listened {
     volume: IAudioEndpointVolume,
     manager: IAudioSessionManager2,
     sessions: Vec<Heard>,
+    /// No session is left out because it gave no answer.
+    whole: bool,
     ears: Ears,
 }
 
@@ -242,7 +246,7 @@ impl Listened {
         device: &IMMDevice,
         default: Option<&str>,
         ears: &Ears,
-        owner: impl FnMut(&IAudioSessionControl2) -> (Owner, String),
+        owner: impl FnMut(&IAudioSessionControl2) -> Whose,
     ) -> Result<Listened> {
         // SAFETY: calls on live objects of this thread; what they return is freed by `text` or is counted.
         unsafe {
@@ -254,6 +258,7 @@ impl Listened {
                 volume: device.Activate(CLSCTX_ALL, None)?,
                 manager: device.Activate(CLSCTX_ALL, None)?,
                 sessions: Vec::new(),
+                whole: true,
                 ears: ears.clone(),
             };
             // From here on the drop takes back whatever of this was done.
@@ -270,7 +275,7 @@ impl Listened {
     /// the list was asked for its length.
     fn hear_sessions(
         &mut self,
-        mut owner: impl FnMut(&IAudioSessionControl2) -> (Owner, String),
+        mut owner: impl FnMut(&IAudioSessionControl2) -> Whose,
     ) -> Result<()> {
         // SAFETY: as in `new`.
         unsafe {
@@ -280,17 +285,17 @@ impl Listened {
                     let control: IAudioSessionControl2 = s.cast()?;
                     let volume = control.cast()?;
                     let ear = self.ears.session.clone();
-                    let (owner, name) = owner(&control);
+                    let whose = owner(&control);
                     control.RegisterAudioSessionNotification(&ear)?;
                     Ok(Heard {
+                        name: whose.name(&control),
+                        owner: whose.owner,
                         control,
                         volume,
-                        owner,
-                        name,
                         ear,
                     })
                 });
-                // One that went at this moment.
+                self.whole &= heard.is_ok();
                 self.sessions.extend(heard.ok());
             }
         }
@@ -370,7 +375,7 @@ impl CoreAudio {
         }
     }
 
-    fn listen(&mut self) -> Result<Vec<Output>> {
+    fn listen(&mut self) -> Result<Listing> {
         self.outputs.clear();
         let devices = match &mut self.devices {
             Some(devices) => devices,
@@ -382,10 +387,13 @@ impl CoreAudio {
             // SAFETY: calls on a live object of this thread.
             let id =
                 unsafe { session.GetSessionInstanceIdentifier() }.map(|id| unsafe { text(id) });
-            let Ok(id) = id else { return owner_of(session) };
-            let of = known.get(&id).cloned().unwrap_or_else(|| owner_of(session));
-            owners.insert(id, of.clone());
-            of
+            let Ok(id) = id else {
+                return Whose::of(session);
+            };
+            let whose = known.get(&id).cloned();
+            let whose = whose.unwrap_or_else(|| Whose::of(session));
+            owners.insert(id, whose.clone());
+            whose
         };
         // SAFETY: calls on live objects of this thread; `text` frees what it is given.
         let (default, all) = unsafe {
@@ -398,25 +406,30 @@ impl CoreAudio {
                     .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?,
             )
         };
-        let mut found = Vec::new();
+        let mut found = Listing {
+            outputs: Vec::new(),
+            whole: true,
+        };
         // SAFETY: as above.
         for i in 0..unsafe { all.GetCount()? } {
-            // One that was unplugged at this moment is left out.
+            // One that gives no answer now is left out, and looked for again.
             let listened = unsafe { all.Item(i) }
                 .and_then(|d| Listened::new(&d, default.as_deref(), &self.ear, &mut owner));
-            let Ok(listened) = listened else { continue };
-            let Ok(output) = listened.read() else {
-                continue;
-            };
-            self.outputs.push(listened);
-            found.push(output);
+            match listened.and_then(|l| Ok((l.read()?, l))) {
+                Ok((output, listened)) => {
+                    found.whole &= listened.whole;
+                    self.outputs.push(listened);
+                    found.outputs.push(output);
+                }
+                Err(_) => found.whole = false,
+            }
         }
         Ok(found)
     }
 }
 
 impl Mixer for CoreAudio {
-    fn list(&mut self) -> Option<Vec<Output>> {
+    fn list(&mut self) -> Option<Listing> {
         let found = self.listen().ok();
         if found.is_none() {
             // Windows' audio service may have been started anew: nothing of the old one is of use.
@@ -430,63 +443,81 @@ impl Mixer for CoreAudio {
         self.outputs.iter().map(|o| o.read().ok()).collect()
     }
 
-    /// What does not work is seen at the next look.
-    fn set(&mut self, key: &Key, change: Change) {
+    fn set(&mut self, key: &Key, change: Change) -> bool {
         let Some(output) = self.outputs.iter().find(|o| o.id == key.output) else {
-            return;
+            return false;
         };
         let part = |percent: i32| percent.clamp(0, 100) as f32 / 100.0;
         let nobody = std::ptr::null();
-        // SAFETY: calls on live objects of this thread. The context is not looked at by anyone and may be null.
-        unsafe {
-            let Some(owner) = &key.owner else {
-                let _ = match change {
+        let Some(owner) = &key.owner else {
+            // SAFETY: calls on live objects of this thread. The context is not looked at by anyone and may be null.
+            let set = unsafe {
+                match change {
                     Change::Percent(p) => output.volume.SetMasterVolumeLevelScalar(part(p), nobody),
                     Change::Muted(muted) => output.volume.SetMute(muted, nobody),
-                };
-                return;
+                }
             };
-            for session in output.sessions.iter().filter(|s| s.owner == *owner) {
-                let _ = match change {
+            return set.is_ok();
+        };
+        let mut all = true;
+        for session in output.sessions.iter().filter(|s| s.owner == *owner) {
+            // SAFETY: as above.
+            let set = unsafe {
+                match change {
                     Change::Percent(p) => session.volume.SetMasterVolume(part(p), nobody),
                     Change::Muted(muted) => session.volume.SetMute(muted, nobody),
-                };
-            }
+                }
+            };
+            all &= set.is_ok();
         }
+        all
     }
 }
 
-/// Whose session this is, and that program's name.
-fn owner_of(session: &IAudioSessionControl2) -> (Owner, String) {
-    // SAFETY: calls on a live object of this thread; `text` frees what it is given.
-    unsafe {
-        if session.IsSystemSoundsSession() == S_OK {
-            return (Owner::System, String::new());
+/// Whose a session is, and what its file says of the program's name. Neither changes while the session lives.
+#[derive(Clone)]
+struct Whose {
+    owner: Owner,
+    described: Option<String>,
+    file: Option<String>,
+}
+
+impl Whose {
+    fn of(session: &IAudioSessionControl2) -> Whose {
+        let nameless = |owner| Whose {
+            owner,
+            described: None,
+            file: None,
+        };
+        // SAFETY: calls on a live object of this thread; `text` frees what it is given.
+        unsafe {
+            if session.IsSystemSoundsSession() == S_OK {
+                return nameless(Owner::System);
+            }
+            let Some(path) = session.GetProcessId().ok().and_then(program_of) else {
+                let id = session.GetSessionIdentifier().map(|id| text(id));
+                return nameless(Owner::Unknown(id.unwrap_or_default()));
+            };
+            let file = Path::new(&path).file_stem();
+            Whose {
+                owner: Owner::Program(path.to_lowercase()),
+                described: description(&path),
+                file: file.map(|f| f.to_string_lossy().into_owned()),
+            }
         }
+    }
+
+    /// The session's own name may change at any time.
+    fn name(&self, session: &IAudioSessionControl2) -> String {
+        if let Some(described) = &self.described {
+            return described.clone();
+        }
+        // SAFETY: as in `of`.
+        let called = unsafe { session.GetDisplayName().map(|n| text(n)) };
         // A resource's address, not a name, when it begins with `@`.
-        let called = session
-            .GetDisplayName()
-            .map(|n| text(n))
-            .unwrap_or_default();
-        let called = Some(called).filter(|n| !n.trim().is_empty() && !n.starts_with('@'));
-        let path = session.GetProcessId().ok().and_then(program_of);
-        let Some(path) = path else {
-            let id = session
-                .GetSessionIdentifier()
-                .map(|id| text(id))
-                .unwrap_or_default();
-            return (Owner::Unknown(id), called.unwrap_or_default());
-        };
-        let stem = || {
-            Path::new(&path)
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-        };
-        let name = description(&path)
-            .or(called)
-            .or_else(stem)
-            .unwrap_or_default();
-        (Owner::Program(path.to_lowercase()), name)
+        let named = |n: &String| !n.trim().is_empty() && !n.starts_with('@');
+        let called = called.ok().filter(named);
+        called.or_else(|| self.file.clone()).unwrap_or_default()
     }
 }
 
@@ -608,7 +639,7 @@ unsafe fn text(from: PWSTR) -> String {
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use windows::Win32::Media::Audio::{
         IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
     };
@@ -635,12 +666,13 @@ mod tests {
         for _ in 0..2 {
             let mut audio = CoreAudio::new(marks.clone());
             let first = audio.list();
-            let ids = |outputs: Option<Vec<Output>>| {
-                outputs.map(|o| o.into_iter().map(|o| o.id).collect::<Vec<_>>())
+            let ids = |outputs: Option<Listing>| {
+                outputs.map(|l| l.outputs.into_iter().map(|o| o.id).collect::<Vec<_>>())
             };
             if let Some(first) = &first {
-                assert!(first.iter().filter(|o| o.default).count() <= 1);
+                assert!(first.outputs.iter().filter(|o| o.default).count() <= 1);
                 assert!(first
+                    .outputs
                     .iter()
                     .all(|o| !o.id.is_empty() && (0.0..=1.0).contains(&o.volume)));
             }
@@ -649,7 +681,7 @@ mod tests {
         drop(orders);
     }
 
-    /// Plays silence, and changes the volume of that alone: this test program's own session on the default device.
+    /// Plays silence, and changes the volume of that alone: the session of the very program this test runs in.
     #[test]
     #[ignore = "needs a playback device"]
     fn what_is_set_is_heard_and_read_back() {
@@ -673,61 +705,48 @@ mod tests {
             client.Start().unwrap();
             (client, render)
         };
-        let me = Path::new(&program_of(std::process::id()).unwrap())
-            .file_stem()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
-        let me = me.chars().take(mixer::MAX_NAME - 1).collect::<String>();
+        let me = Owner::Program(program_of(std::process::id()).unwrap().to_lowercase());
         let (to, orders) = channel();
-        let (tx, looks) = channel();
-        let own = to.clone();
-        let thread = std::thread::spawn(move || {
-            work(&orders, own, move |found, through| {
-                tx.send((found, through)).unwrap()
-            })
-        });
-        let own = |found: &Option<Vec<Device>>| {
-            let default = found.iter().flatten().find(|d| d.default).unwrap().clone();
-            default
-                .programs
-                .into_iter()
-                .find(|p| p.name.starts_with(&me))
-                .unwrap_or_else(|| panic!("{me}"))
+        let marks = Arc::new(Marks::new(to));
+        let mut audio = CoreAudio::new(marks.clone());
+        let listing = audio.list().unwrap();
+        assert!(listing.whole);
+        let output = listing.outputs.iter().find(|o| o.default).unwrap();
+        let key = Key {
+            output: output.id.clone(),
+            owner: Some(me.clone()),
         };
-        let next = |number| loop {
-            let (found, through) = looks.recv_timeout(Duration::from_secs(3)).unwrap();
-            if through >= number {
-                break own(&found);
+        let own = |outputs: &[Output]| {
+            let output = outputs.iter().find(|o| o.id == key.output).unwrap();
+            let own = output.sessions.iter().find(|s| s.owner == me);
+            own.expect("this program's session").clone()
+        };
+        assert!(own(&listing.outputs).playing);
+        let changes = [37, 0, 73, 100].map(Change::Percent);
+        for change in changes.into_iter().chain([true, false].map(Change::Muted)) {
+            marks.take();
+            orders.try_iter().for_each(drop);
+            assert!(audio.set(&key, change));
+            let told = orders.recv_timeout(Duration::from_secs(3));
+            assert_eq!(told, Ok(Order::Look), "Windows tells of {change:?}");
+            let now = own(&audio.read().unwrap());
+            match change {
+                Change::Percent(p) => assert!((now.volume - p as f32 / 100.0).abs() < 1e-4),
+                Change::Muted(muted) => assert_eq!(now.muted, muted),
             }
-        };
-        let first = next(0);
-        assert!(first.playing);
-        let set = |change, number| {
-            to.send(Order::Set {
-                id: first.id,
-                change,
-                number,
-            })
-            .unwrap()
-        };
-        for (number, percent) in [(1, 37), (2, 0), (3, 73), (4, 100)] {
-            set(Change::Percent(percent), number);
-            assert_eq!(next(number).percent, percent);
         }
-        set(Change::Muted(true), 5);
-        assert!(next(5).muted);
-        set(Change::Muted(false), 6);
-        assert!(!next(6).muted);
+        // Listed again it is the same program, and there is nothing at a device that is not there.
+        assert!(own(&audio.list().unwrap().outputs).playing);
+        let nowhere = Key {
+            output: "?".into(),
+            owner: None,
+        };
+        assert!(!audio.set(&nowhere, Change::Percent(1)));
         // Then nothing happens, but for what other programs do.
         std::thread::sleep(Duration::from_millis(300));
-        let before = looks.try_iter().count();
+        marks.take();
+        orders.try_iter().for_each(drop);
         std::thread::sleep(Duration::from_secs(2));
-        let idle = looks.try_iter().count();
-        println!("looks after the last change: {before}, then in two seconds: {idle}");
-        let stopped = Instant::now();
-        to.send(Order::Stop).unwrap();
-        thread.join().unwrap();
-        println!("ended in {:?}", stopped.elapsed());
+        println!("told of in two idle seconds: {}", orders.try_iter().count());
     }
 }
