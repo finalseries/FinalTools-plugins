@@ -69,8 +69,6 @@ struct Put {
     value: i32,
     /// Where its device stood still, the last time Windows did a wish for it.
     stood: Option<i32>,
-    /// The number of the wish, until Windows has done it.
-    number: Option<u64>,
 }
 
 impl Panel {
@@ -158,10 +156,10 @@ impl Panel {
             let is = self.device(*id).map(|d| d.percent);
             let same = |at: &i32| is.map_or(done.missing, |is| is == *at);
             put.stood = put.stood.filter(same);
-            if put.number.is_some_and(|n| n > done.through) {
+            let wish = self.wished.get(&What::Percent(*id));
+            if wish.is_some_and(|number| *number > done.through) {
                 return true;
             }
-            put.number = None;
             put.stood.is_some_and(|at| at != put.value)
         });
         self.puts = puts;
@@ -185,9 +183,9 @@ impl Panel {
                     let put = Put {
                         value,
                         stood: self.puts.get(&id).and_then(|before| before.stood),
-                        number: Some(self.ask(id, Change::Percent(value))),
                     };
                     self.puts.insert(id, put);
+                    self.ask(id, Change::Percent(value));
                 }
             }
             Event::Clicked { id } if id == "page.next" => self.page += 1,
@@ -223,7 +221,7 @@ impl Panel {
         }
     }
 
-    fn ask(&mut self, id: u32, change: Change) -> u64 {
+    fn ask(&mut self, id: u32, change: Change) {
         self.last += 1;
         let number = self.last;
         let what = match change {
@@ -232,7 +230,6 @@ impl Panel {
         };
         self.wished.insert(what, number);
         let _ = self.orders.send(Order::Set { id, change, number });
-        number
     }
 
     pub fn draw(&mut self) {
@@ -373,7 +370,7 @@ fn programs(
     page: &mut usize,
     puts: &HashMap<u32, Put>,
 ) {
-    let fits = |p: &&Program| p.name.to_lowercase().contains(filter);
+    let fits = |p: &&Program| filter.is_empty() || p.name.to_lowercase().contains(filter);
     let fitting: Vec<&Program> = places.iter().filter(fits).collect();
     let pages = fitting.len().div_ceil(MAX_PROGRAMS).max(1);
     *page = (*page).min(pages - 1);

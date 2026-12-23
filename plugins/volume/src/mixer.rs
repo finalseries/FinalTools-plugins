@@ -303,8 +303,9 @@ pub trait Mixer {
     /// Sets a volume, from 0 to 1. False when Windows did not take it for each session it is for: they are as they were then.
     fn set(&mut self, key: &Key, volume: f32) -> bool;
     fn mute(&mut self, key: &Key, muted: bool) -> bool;
-    /// The volume at this moment, of a program that of its quietest session. None when one gives no answer.
-    fn at(&self, key: &Key) -> Option<f32>;
+    /// The volumes at this moment of the quietest and of the loudest of a program's sessions; of a device it is one. None
+    /// when one gives no answer.
+    fn at(&self, key: &Key) -> Option<(f32, f32)>;
 }
 
 /// What became of the person's wishes, up to a look at the volumes, and what that look is worth.
@@ -338,6 +339,17 @@ pub fn work(
     let mut worker = Worker::new(mixer, marks, tell);
     worker.look();
     while worker.turn(orders) {}
+}
+
+/// What a wish does to what is heard, in the order in which they are done.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Mute,
+    Quieter,
+    /// One session is to be quieter and another louder, or it is not known.
+    Either,
+    Louder,
+    Unmute,
 }
 
 /// A wish to make something quieter that was not done: what is heard through it is louder than the person thinks.
@@ -509,17 +521,20 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
         self.tries = 0;
         // Nothing may be heard louder than the person wants it at last. So what makes it quieter is first, and is always done.
         // When it is not taken, what would be louder and was wished before the person knew is not done either.
-        let quieter = |id: u32, percent: i32| {
-            let at = self.numbers.key(id).and_then(|k| self.mixer.at(k));
-            percent <= 0 || at.is_some_and(|at| percent as f32 / 100.0 <= at + 1e-4)
-        };
         let wishes = std::mem::take(&mut self.wishes).into_iter();
         let ranked = wishes.map(|(id, change, number)| {
             let rank = match change {
-                Change::Muted(true) => 0,
-                Change::Percent(p) if quieter(id, p) => 1,
-                Change::Percent(_) => 2,
-                Change::Muted(false) => 3,
+                Change::Muted(true) => Rank::Mute,
+                Change::Percent(p) => {
+                    let to = p.clamp(0, 100) as f32 / 100.0;
+                    match self.whole(id).and_then(|key| self.mixer.at(key)) {
+                        _ if p <= 0 => Rank::Quieter,
+                        Some((least, _)) if to <= least + 1e-4 => Rank::Quieter,
+                        Some((_, most)) if to >= most - 1e-4 => Rank::Louder,
+                        _ => Rank::Either,
+                    }
+                }
+                Change::Muted(false) => Rank::Unmute,
             };
             (rank, id, change, number)
         });
@@ -531,23 +546,20 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
             }
         }
         for (rank, id, change, number) in ranked {
-            let louder = rank > 1;
-            let held = louder && {
+            let held = rank > Rank::Quieter && {
                 let before = |r: &&Refused| r.until.is_none_or(|until| number <= until);
                 let mut refused = self.refused.iter().filter(before);
                 refused.any(|r| self.numbers.meet(r.id, id))
             };
-            // Of a program all is changed or nothing: a part would be heard as before.
-            let known = self.known.contains(&id) && !self.marks.to_list();
-            let all = |k: &&Key| k.owner.is_none() || known;
-            let key = self.numbers.key(id).filter(all);
+            let key = self.whole(id).cloned();
+            let key = key.as_ref();
             match change {
                 Change::Percent(p) => {
                     let to = p.clamp(0, 100) as f32 / 100.0;
                     let device = key.filter(|k| k.owner.is_none());
-                    let before = device.and_then(|d| self.mixer.at(d));
+                    let before = device.and_then(|d| self.mixer.at(d)).map(|at| at.0);
                     let took = !held && key.is_some_and(|key| self.mixer.set(key, to));
-                    let after = device.and_then(|d| self.mixer.at(d));
+                    let after = device.and_then(|d| self.mixer.at(d)).map(|at| at.0);
                     self.done.stood.retain(|(of, _)| *of != id);
                     if let Some((before, after)) = before.zip(after).filter(|_| took) {
                         if (before - after).abs() < 1e-4 {
@@ -556,9 +568,8 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
                     }
                     self.done.set.retain(|(of, _)| *of != id);
                     self.done.set.push((id, took));
-                    // Where not all is known it may be louder now than it was to be.
-                    let known = key.and_then(|key| self.mixer.at(key)).is_some();
-                    if took || !louder || !known {
+                    // Else nothing of it is louder than it was to be.
+                    if took || rank < Rank::Louder || key.is_none() {
                         self.took(id, false, took);
                     }
                     if took {
@@ -581,6 +592,13 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
         let through = self.through;
         self.refused.retain(|r| r.until.is_none_or(|u| u > through));
         last
+    }
+
+    /// What has this number, if it can be changed. Of a program all is or nothing: a part would be heard as before.
+    fn whole(&self, id: u32) -> Option<&Key> {
+        let known = self.known.contains(&id) && !self.marks.to_list();
+        let all = |k: &&Key| k.owner.is_none() || known;
+        self.numbers.key(id).filter(all)
     }
 
     /// Notes whether Windows `took` a wish to `mute`, or else to set a volume.
@@ -779,7 +797,11 @@ mod tests {
         reads: Vec<Option<Listing>>,
         volume: f32,
         refuses: bool,
-        /// The same, but only the next one.
+        /// Of the program's other session, if it is another.
+        loudest: Option<f32>,
+        /// The program gives no answer to `at`.
+        silent: bool,
+        /// The same as `refuses`, but only the next one.
         refuses_once: bool,
         /// Where the device is, if not at the usual 0.6, and how far its steps are apart.
         device: Option<f32>,
@@ -828,13 +850,13 @@ mod tests {
             true
         }
 
-        fn at(&self, key: &Key) -> Option<f32> {
+        fn at(&self, key: &Key) -> Option<(f32, f32)> {
             let device = self.device.unwrap_or(0.6);
-            Some(if key.owner.is_some() {
-                self.volume
-            } else {
-                device
-            })
+            if key.owner.is_none() {
+                return Some((device, device));
+            }
+            let most = self.loudest.unwrap_or(self.volume);
+            (!self.silent).then_some((self.volume, most))
         }
 
         fn mute(&mut self, key: &Key, muted: bool) -> bool {
@@ -896,7 +918,7 @@ mod tests {
         });
         let done = Done {
             through: 7,
-            set: vec![(2, true), (1, true), (77, false)],
+            set: vec![(2, true), (77, false), (1, true)],
             taken: vec![(2, 5), (1, 40)],
             stood: Vec::new(),
             muted: vec![(1, true)],
@@ -1218,6 +1240,38 @@ mod tests {
             let changes: Vec<_> = fake.did.iter().filter(|d| d.starts_with("web")).collect();
             assert_eq!(changes, did);
             assert_eq!((told.through, told.muted), (3, vec![(1, !refuses)]));
+        }
+    }
+
+    #[test]
+    fn what_may_be_too_loud_is_tried_first_and_holds_back_the_rest() {
+        let soft = Change::Percent(10);
+        // The program has a session at 0% and one at 100%, or does not say, or is not all there.
+        for (loudest, silent, gone) in [
+            (Some(1.0), false, false),
+            (None, true, false),
+            (None, false, true),
+        ] {
+            for then in [(2, Change::Percent(100)), (1, Change::Muted(false))] {
+                let mut fake = Fake {
+                    loudest,
+                    silent,
+                    ..Fake::default()
+                };
+                let (to, orders) = channel();
+                let marks = Marks::new(to);
+                let mut worker = Worker::new(&mut fake, &marks, |_, _: &Done| 0);
+                worker.look();
+                worker.mixer.refuses_once = !gone;
+                if gone {
+                    worker.known.clear();
+                }
+                worker.wishes.extend([(then.0, then.1, 1), (1, soft, 2)]);
+                worker.fulfil(&orders, false);
+                let did = &worker.mixer.did[1..];
+                assert!(did.iter().all(|d| d == "web 0.1"), "{did:?}");
+                assert_eq!(did.len(), usize::from(!gone));
+            }
         }
     }
 

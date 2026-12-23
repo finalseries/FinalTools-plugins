@@ -733,18 +733,19 @@ impl Mixer for CoreAudio {
         all_or_none(output.volumes(owner), volume, get, set, same)
     }
 
-    fn at(&self, key: &Key) -> Option<f32> {
+    fn at(&self, key: &Key) -> Option<(f32, f32)> {
         let output = self.outputs.iter().find(|o| o.id == key.output)?;
         let Some(owner) = &key.owner else {
             // SAFETY: a call on a live object of this thread.
-            return unsafe { output.volume.GetMasterVolumeLevelScalar() }.ok();
+            let at = unsafe { output.volume.GetMasterVolumeLevelScalar() }.ok()?;
+            return Some((at, at));
         };
         // SAFETY: as above.
         let all = output.volumes(owner)?;
         let all = all.iter().map(|v| unsafe { v.GetMasterVolume() }.ok());
-        all.collect::<Option<Vec<f32>>>()?
-            .into_iter()
-            .reduce(f32::min)
+        let all = all.map(|v| v.map(|v| (v, v)));
+        let both = |a: (f32, f32), b: (f32, f32)| (a.0.min(b.0), a.1.max(b.1));
+        all.collect::<Option<Vec<_>>>()?.into_iter().reduce(both)
     }
 
     fn mute(&mut self, key: &Key, muted: bool) -> bool {
@@ -1313,7 +1314,8 @@ mod tests {
             last = volume;
             let now = own(&audio.read().unwrap().outputs);
             assert!((now.volume - volume).abs() < 1e-4);
-            assert!((audio.at(&key).unwrap() - volume).abs() < 1e-4);
+            let (least, most) = audio.at(&key).unwrap();
+            assert!((least - volume).abs() < 1e-4 && (most - volume).abs() < 1e-4);
         }
         for muted in [!old.muted, old.muted] {
             assert!(audio.mute(&key, muted));
@@ -1333,7 +1335,7 @@ mod tests {
                 output: key.output.clone(),
                 owner: None
             })
-            .is_some_and(|v| (0.0..=1.0).contains(&v)));
+            .is_some_and(|(a, b)| a == b && (0.0..=1.0).contains(&a)));
         // The same program is started again: another session comes. It is kept, and is there once, or alone when Windows
         // does not list it.
         let mine = |sessions: &[Heard]| sessions.iter().filter(|s| s.owner == me).count();
