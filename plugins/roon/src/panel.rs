@@ -604,12 +604,14 @@ impl Panel {
             Ordering::Less => lower || start,
             Ordering::Equal => false,
             Ordering::Greater if lower => true,
-            // Neither has begun: it is the one before when this song came on top, and else another was queued.
+            // Neither has begun: it is the one before when this song came on top, and else another was queued. Not
+            // told how long all take, it may be the one before: rather a slider that has to be moved again than one
+            // that moves another song.
             Ordering::Greater => match (place.2, was.2, length) {
                 (Some(now), Some(then), Some(length)) => {
                     start && place.0 == was.0 + 1 && (now - then - length).abs() < 1.0
                 }
-                _ => false,
+                _ => start,
             },
         };
         self.place = place;
@@ -1481,24 +1483,27 @@ mod tests {
         t.told("Subscribed", place(1, 0));
         assert_eq!(slide(&mut t, "seek.4", 90, true), []);
         assert_eq!(slide(&mut t, "seek.5", 90, true).len(), 1);
+        // And once more, with neither begun.
+        t.told("Subscribed", place(2, 0));
+        assert_eq!(slide(&mut t, "seek.5", 90, true), []);
         // Another one is queued before this one begins, which stays the same.
         let lasting = |queue, left: u64| {
             let mut told = place(queue, 0);
             told["zones"][0]["queue_time_remaining"] = json!(left);
             told
         };
-        for (queue, left) in [(1, 200), (2, 380), (4, 580)] {
+        for (queue, left) in [(2, 400), (3, 580), (5, 780)] {
             t.told("Subscribed", lasting(queue, left));
-            assert_eq!(slide(&mut t, "seek.5", 90, true).len(), 1);
+            assert_eq!(slide(&mut t, "seek.6", 90, true).len(), 1);
         }
         // And back to the same song before it, with neither begun.
-        t.told("Subscribed", lasting(5, 780));
-        assert_eq!(slide(&mut t, "seek.5", 90, true), []);
+        t.told("Subscribed", lasting(6, 980));
+        assert_eq!(slide(&mut t, "seek.6", 90, true), []);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],
             "0.32 1:05 / 3:20"
         );
-        assert_eq!(slide(&mut t, "seek.5", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.6", 90, true), []);
     }
 
     #[test]
