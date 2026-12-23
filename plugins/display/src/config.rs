@@ -67,13 +67,33 @@ pub struct Target {
 pub fn targets(known: &[Target], anew: bool) -> Option<Vec<Target>> {
     let old = if anew { &[] } else { known };
     let one = |p: &DISPLAYCONFIG_PATH_INFO| {
+        let device = shown(p);
+        if let Some(target) = device.clone().and_then(|d| target(p, d, old)) {
+            return Some((target, true));
+        }
         let of = (p.targetInfo.adapterId, p.targetInfo.id);
-        let known = || known.iter().find(|t| (t.adapter, t.id) == of).cloned();
-        let unsure = |t| Target { sure: false, ..t };
-        target(p, old).or_else(|| known().map(unsure))
+        let mut target = known.iter().find(|t| (t.adapter, t.id) == of)?.clone();
+        target.sure = false;
+        let placed = device.is_some();
+        target.device = device.unwrap_or(target.device);
+        Some((target, placed))
     };
     let paths = (0..TRIES).find_map(|_| paths())?;
-    Some(paths.iter().filter_map(one).collect())
+    Some(settled(paths.iter().filter_map(one).collect()))
+}
+
+/// The monitors, each with whether Windows said now which part of the desktop it shows. One of which it did not is not
+/// left where another one is by now.
+fn settled(all: Vec<(Target, bool)>) -> Vec<Target> {
+    let placed = all.iter().filter(|(_, placed)| *placed);
+    let taken: Vec<Vec<u16>> = placed.map(|(t, _)| t.device.clone()).collect();
+    let settle = |(mut target, placed): (Target, bool)| {
+        if !placed && taken.contains(&target.device) {
+            target.device.clear();
+        }
+        target
+    };
+    all.into_iter().map(settle).collect()
 }
 
 fn paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
@@ -197,10 +217,15 @@ fn order<T: Packet>(mut packet: T, adapter: LUID, id: u32) -> bool {
     unsafe { DisplayConfigSetDeviceInfo(header) == 0 }
 }
 
-fn target(path: &DISPLAYCONFIG_PATH_INFO, old: &[Target]) -> Option<Target> {
-    let (source, info) = (&path.sourceInfo, &path.targetInfo);
+/// The part of the desktop it shows.
+fn shown(path: &DISPLAYCONFIG_PATH_INFO) -> Option<Vec<u16>> {
+    let source = &path.sourceInfo;
     let shown: DISPLAYCONFIG_SOURCE_DEVICE_NAME = ask(source.adapterId, source.id)?;
-    let device = until_nul(&shown.viewGdiDeviceName).to_vec();
+    Some(until_nul(&shown.viewGdiDeviceName).to_vec())
+}
+
+fn target(path: &DISPLAYCONFIG_PATH_INFO, device: Vec<u16>, old: &[Target]) -> Option<Target> {
+    let info = &path.targetInfo;
     let name: DISPLAYCONFIG_TARGET_DEVICE_NAME = ask(info.adapterId, info.id)?;
     let path = words(&name.monitorDevicePath);
     let current = mode(&device, ENUM_CURRENT_SETTINGS);
@@ -414,6 +439,27 @@ mod tests {
         assert_eq!(words(&wide("\0rest")), None);
         assert_eq!(words(&[]), None);
         assert_eq!(until_nul(&wide("ab")), wide("ab"));
+    }
+
+    #[test]
+    fn one_that_is_not_sure_is_not_put_beside_another() {
+        let on = |device: u16| Target {
+            device: vec![device],
+            ..Target::default()
+        };
+        let devices = |all| {
+            settled(all)
+                .into_iter()
+                .map(|t| t.device)
+                .collect::<Vec<_>>()
+        };
+        let (one, none) = (vec![1], vec![]);
+        assert_eq!(
+            devices(vec![(on(1), true), (on(1), false)]),
+            [one.clone(), none]
+        );
+        assert_eq!(devices(vec![(on(1), true), (on(1), true)]), [&one[..]; 2]);
+        assert_eq!(devices(vec![(on(2), true), (on(1), false)])[1], one);
     }
 
     #[test]

@@ -74,7 +74,8 @@ impl Key {
     /// The monitor among these, or none when it is gone. No answer when it is not sure to be the same one; whether the
     /// others are does not matter.
     fn find(&self, all: Vec<Target>) -> Option<Option<Target>> {
-        let its = |t: &Target| t.device == self.device && t.path == self.path;
+        // Of one that is not sure the part of the desktop may be unknown too.
+        let its = |t: &Target| t.path == self.path && (t.device == self.device || !t.sure);
         match all.into_iter().find(its) {
             Some(target) => target.sure.then_some(Some(target)),
             None => Some(None),
@@ -265,11 +266,13 @@ impl Desk for Monitors {
                     old.extract_if(.., stays).collect()
                 }
             };
-            let target = there.filter(|_| behind.len() == 1);
+            let alone = behind.len() == 1;
             for open in behind {
+                // One from before it was known which monitor it is, is none of these yet.
+                let path = &self.keys[open.id as usize - 1].path;
+                about.push(there.filter(|t| alone && t.path == *path));
                 self.open.push(open);
                 areas.push(place.area);
-                about.push(target);
             }
         }
         let first = first.min(areas.len().saturating_sub(1));
@@ -442,6 +445,7 @@ mod tests {
         let other = || target(2, "b", false);
         assert_eq!(found(vec![other(), target(1, "a", true)]), Some(true));
         assert_eq!(found(vec![target(1, "a", false)]), None, "asked again");
+        assert_eq!(found(vec![target(0, "a", false)]), None);
         assert_eq!(found(vec![target(1, "c", true), other()]), Some(false));
         assert!(key.stays(&[1], Some(&target(1, "a", false))));
         assert!(!key.stays(&[1], Some(&target(1, "c", true))));
