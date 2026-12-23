@@ -540,7 +540,8 @@ impl Panel {
         let song = now.map(|(z, now)| (z.id.clone(), now.lines.clone(), now.length));
         let place = now.map(|(z, now)| (z.queue.unwrap_or(0), now.position.unwrap_or(0.0)));
         let place = place.unwrap_or_default();
-        let again = place.0 < self.place.0 && place.1 < self.place.1;
+        let start = place.1 < self.place.1 || place.1 == 0.0;
+        let again = place.0 < self.place.0 && start;
         self.place = place;
         if song != self.song.0 || again {
             self.song = (song, self.song.1 + 1);
@@ -1370,11 +1371,15 @@ mod tests {
             "<0/200 seek.3> 0:00 / 3:20"
         );
         assert_eq!(slide(&mut t, "seek.2", 90, true), []);
+        // And another, skipped to before that one had begun.
+        t.told("Subscribed", place(0, 0));
+        assert_eq!(slide(&mut t, "seek.3", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.4", 90, true).len(), 1);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],
             "0.32 1:05 / 3:20"
         );
-        assert_eq!(slide(&mut t, "seek.3", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.4", 90, true), []);
     }
 
     #[test]
