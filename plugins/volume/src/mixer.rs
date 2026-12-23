@@ -292,6 +292,8 @@ pub fn work(
         tell,
         numbers: Numbers::default(),
         known: HashSet::new(),
+        wishes: Vec::new(),
+        through: 0,
         done: Done::default(),
         listed: false,
         next: None,
@@ -309,6 +311,10 @@ struct Worker<'a, M, T> {
     numbers: Numbers,
     /// The programs of which each session was there and gave an answer at the last look.
     known: HashSet<u32>,
+    /// What is still to be done, the newest of each kind for each volume.
+    wishes: Vec<(u32, Change)>,
+    /// The number of the last wish that was heard.
+    through: u64,
     done: Done,
     /// Windows answered the last time.
     listed: bool,
@@ -358,14 +364,14 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         };
         let first = match first {
             Ok(order) => order,
-            Err(RecvTimeoutError::Timeout) => {
+            Err(RecvTimeoutError::Timeout) if self.wishes.is_empty() => {
                 self.look();
                 return true;
             }
-            Err(RecvTimeoutError::Disconnected) => return false,
+            // For what waits.
+            Err(RecvTimeoutError::Timeout) => Order::Look,
+            Err(RecvTimeoutError::Disconnected) => Order::Stop,
         };
-        let mut wishes: Vec<(u32, Change)> = Vec::new();
-        let mut through = self.done.through;
         let mut stop = false;
         for order in std::iter::once(first).chain(orders.try_iter()) {
             match order {
@@ -373,9 +379,9 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
                 Order::Set { id, change, number } => {
                     let same =
                         |c: &Change| std::mem::discriminant(c) == std::mem::discriminant(&change);
-                    wishes.retain(|(of, c)| *of != id || !same(c));
-                    wishes.push((id, change));
-                    through = number;
+                    self.wishes.retain(|(of, c)| *of != id || !same(c));
+                    self.wishes.push((id, change));
+                    self.through = number;
                 }
                 Order::Stop => {
                     stop = true;
@@ -383,24 +389,37 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
                 }
             }
         }
-        // A session that came meanwhile is its program's too.
-        let key = |id| self.numbers.key(id);
-        let of_program = wishes
-            .iter()
-            .any(|(id, _)| key(*id).is_some_and(|k| k.owner.is_some()));
-        if of_program && self.again.is_some() {
-            // Perhaps not all is listened to, and one came that was not told of.
-            self.again = Some(now);
+        // To look first may be needed for each value a slider is dragged over, so that waits its time too.
+        if !self.wishes.is_empty() && (stop || !self.is_stale() || self.free <= Instant::now()) {
+            self.fulfil();
+        }
+        self.next = Some(self.free);
+        !stop
+    }
+
+    /// Whether there may be sessions, of a program that is to be changed, that the last look did not find.
+    fn is_stale(&self) -> bool {
+        let of_program = |(id, _): &(u32, Change)| {
+            let key = self.numbers.key(*id);
+            key.is_some_and(|k| k.owner.is_some())
+        };
+        // With something to be listed again perhaps not all is listened to, and one came that was not told of.
+        self.marks.to_list()
+            || !self.listed
+            || self.again.is_some() && self.wishes.iter().any(of_program)
+    }
+
+    fn fulfil(&mut self) {
+        if self.is_stale() {
+            self.again = Some(Instant::now());
             self.look();
         }
-        if !wishes.is_empty() {
-            for _ in 0..LISTS {
-                if self.marks.to_list() || !self.listed {
-                    self.look();
-                }
+        for _ in 1..LISTS {
+            if self.marks.to_list() || !self.listed {
+                self.look();
             }
         }
-        for (id, change) in wishes {
+        for (id, change) in std::mem::take(&mut self.wishes) {
             // Of a program all is changed or nothing: a part would be heard as before.
             let known = self.known.contains(&id) && !self.marks.to_list();
             let all = |k: &&Key| k.owner.is_none() || known;
@@ -419,9 +438,7 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
                 }
             }
         }
-        self.done.through = through;
-        self.next = Some(self.free);
-        !stop
+        self.done.through = self.through;
     }
 }
 
@@ -846,6 +863,8 @@ mod tests {
             tell: |_, _: &Done| {},
             numbers: Numbers::default(),
             known: HashSet::new(),
+            wishes: Vec::new(),
+            through: 0,
             done: Done::default(),
             listed: false,
             next: None,
@@ -870,6 +889,43 @@ mod tests {
         assert_eq!(worker.mixer.did.last().unwrap(), "list");
         let at = &worker.mixer.at;
         assert!(at[at.len() - 1] - at[at.len() - 2] >= GAP);
+    }
+
+    #[test]
+    fn a_slider_that_is_dragged_does_not_list_each_time() {
+        // Something is never listened to.
+        let deaf = || {
+            let mut listing = Fake::default().usual();
+            listing.again = true;
+            Some(listing)
+        };
+        let mut fake = Fake {
+            lists: (0..100).map(|_| deaf()).collect(),
+            ..Fake::default()
+        };
+        run(&mut fake, |look, _, done, _, to| {
+            let to = to.clone();
+            if look == 1 {
+                // More than one a millisecond, for several times the least time between two looks.
+                std::thread::spawn(move || {
+                    for number in 1..=200 {
+                        let percent = Change::Percent(number as i32 % 100);
+                        if to.send(set(1, percent, number)).is_err() {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                });
+            } else if done.through == 200 {
+                to.send(Order::Stop).unwrap();
+            }
+        });
+        // The last look of all may be one for the volumes only.
+        let lists = fake.did.iter().filter(|d| *d == "list").count();
+        assert!(lists > 2);
+        assert!(fake.at.windows(2).all(|w| w[1] - w[0] >= GAP));
+        let last = fake.did.iter().rfind(|d| d.starts_with("web"));
+        assert_eq!(last.unwrap(), "web 0");
     }
 
     #[test]

@@ -131,6 +131,9 @@ impl Panel {
         }
         self.missing = done.missing;
         let there = devices.iter().flatten();
+        // Moved since, by the keys or by another, they begin anew, also when it comes back to where it was.
+        self.keys
+            .retain(|id, keys| there.clone().any(|d| d.id == *id && d.percent == keys.at));
         if !done.missing {
             let ids: Vec<u32> = there.clone().map(|d| d.id).collect();
             self.places.retain(|id, _| ids.contains(id));
@@ -192,7 +195,7 @@ impl Panel {
             self.keys.remove(&id);
             return value;
         }
-        let before = self.keys.get(&id).filter(|keys| keys.at == at);
+        let before = self.keys.get(&id);
         let goal = match before {
             Some(keys) if (keys.goal - at).signum() == by.signum() => {
                 (keys.goal + by).clamp(0, 100)
@@ -691,6 +694,15 @@ mod tests {
             assert_eq!(asked(), goal);
             look(&mut p, 60, vec![(1, true)]);
         }
+        // Nor after it went elsewhere and came back.
+        p.event(slid(61, true));
+        assert_eq!(asked(), 61);
+        look(&mut p, 70, vec![(1, true)]);
+        look(&mut p, 60, vec![]);
+        p.event(slid(61, true));
+        assert_eq!(asked(), 61);
+        look(&mut p, 50, vec![(1, true)]);
+        look(&mut p, 60, vec![]);
         // Not when Windows did not take it, not when another changed it, and not by dragging.
         for (now, took) in [(60, false), (30, true)] {
             p.event(slid(61, true));

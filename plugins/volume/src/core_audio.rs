@@ -701,7 +701,8 @@ impl Mixer for CoreAudio {
         // SAFETY: as above.
         let get = |v: &ISimpleAudioVolume| unsafe { v.GetMasterVolume() };
         let set = |v: &ISimpleAudioVolume, to| unsafe { v.SetMasterVolume(to, std::ptr::null()) };
-        all_or_none(output.volumes(owner), volume, get, set)
+        let same = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        all_or_none(output.volumes(owner), volume, get, set, same)
     }
 
     fn mute(&mut self, key: &Key, muted: bool) -> bool {
@@ -715,17 +716,18 @@ impl Mixer for CoreAudio {
         // SAFETY: as in `set`.
         let get = |v: &ISimpleAudioVolume| unsafe { v.GetMute() }.map(|m| m.as_bool());
         let set = |v: &ISimpleAudioVolume, to| unsafe { v.SetMute(to, std::ptr::null()) };
-        all_or_none(output.volumes(owner), muted, get, set)
+        all_or_none(output.volumes(owner), muted, get, set, |a, b| a == b)
     }
 }
 
 /// Sets each to `to`. When one does not take it, those before are set back, and it is false: a part of a program would
-/// look as if it were done.
+/// look as if it were done. One that another program changed since is left as that wants it.
 fn all_or_none<V, T: Copy>(
     volumes: Option<Vec<V>>,
     to: T,
     get: impl Fn(&V) -> Result<T>,
     set: impl Fn(&V, T) -> Result<()>,
+    same: impl Fn(T, T) -> bool,
 ) -> bool {
     let Some(volumes) = volumes else {
         return false;
@@ -737,7 +739,9 @@ fn all_or_none<V, T: Copy>(
             Err(_) => {
                 // The last first: one that is there twice gets what it had at first.
                 for (volume, was) in before.into_iter().rev() {
-                    let _ = set(volume, was);
+                    if get(volume).is_ok_and(|now| same(now, to)) {
+                        let _ = set(volume, was);
+                    }
                 }
                 return false;
             }
@@ -1031,6 +1035,7 @@ mod tests {
             }
             v.1.then_some(()).ok_or(E_FAIL.into())
         };
+        let same = |a, b| a == b;
         let volumes = |takes: [bool; 3]| [1, 2, 3].map(|n| (Cell::new(n), takes[n as usize - 1]));
         for (takes, done, then) in [
             ([true, true, true], true, [9, 9, 9]),
@@ -1040,16 +1045,33 @@ mod tests {
             let volumes = volumes(takes);
             let all = volumes.iter().collect();
             let (get, set) = (|v: &&_| get(v), |v: &&_, to| set(v, to));
-            assert_eq!(all_or_none(Some(all), 9, get, set), done);
+            assert_eq!(all_or_none(Some(all), 9, get, set, same), done);
             assert_eq!(volumes.map(|v| v.0.get()), then);
         }
+        // Another program changed the first one before the last did not take it.
+        let [one, two, last] = volumes([true, true, false]);
+        let all = vec![&one, &two, &last];
+        let by_another = |v: &&(Cell<i32>, bool), to| {
+            if !v.1 {
+                one.0.set(5);
+            }
+            set(v, to)
+        };
+        assert!(!all_or_none(Some(all), 9, |v| get(v), by_another, same));
+        assert_eq!((one.0.get(), two.0.get()), (5, 2));
         // One is there twice, before the one that does not take it.
         let [one, two, _] = volumes([true, false, true]);
         let all = vec![&one, &one, &two];
-        assert!(!all_or_none(Some(all), 9, |v| get(v), |v, to| set(v, to)));
+        assert!(!all_or_none(
+            Some(all),
+            9,
+            |v| get(v),
+            |v, to| set(v, to),
+            same
+        ));
         assert_eq!((one.0.get(), two.0.get()), (1, 2));
         let (get, set) = (|_: &()| Ok(1), |_: &(), _| Ok(()));
-        assert!(!all_or_none(None, 9, get, set));
+        assert!(!all_or_none(None, 9, get, set, same));
     }
 
     #[test]
