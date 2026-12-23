@@ -48,6 +48,8 @@ pub struct Output {
     pub volume: f32,
     pub muted: bool,
     pub sessions: Vec<Session>,
+    /// Each session on it is among these. Else one that is not may be of any program.
+    pub whole: bool,
 }
 
 /// What a volume is of: a device, or a program on it.
@@ -73,6 +75,8 @@ pub struct Device {
     pub percent: i32,
     pub muted: bool,
     pub programs: Vec<Program>,
+    /// Each program on it is among these.
+    pub whole: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,12 +125,13 @@ impl Numbers {
                 owner: Some(s.owner),
             });
             let percent = percent(s.volume);
+            let known = s.known && output.whole;
             match programs.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     p.percent = p.percent.max(percent);
                     p.muted &= s.muted;
                     p.playing |= s.playing;
-                    p.known &= s.known;
+                    p.known &= known;
                 }
                 None => programs.push(Program {
                     id,
@@ -139,7 +144,7 @@ impl Numbers {
                     muted: s.muted,
                     playing: s.playing,
                     system,
-                    known: s.known,
+                    known,
                 }),
             }
         }
@@ -153,6 +158,7 @@ impl Numbers {
             percent: percent(output.volume),
             muted: output.muted,
             programs,
+            whole: output.whole,
         }
     }
 }
@@ -238,8 +244,10 @@ impl Marks {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub outputs: Vec<Output>,
-    /// Nothing is left out because it gave no answer. What is left out tells nobody when it is there again.
+    /// No device is left out because it gave no answer, and the default one is known.
     pub whole: bool,
+    /// Something gave no answer or could not be listened to, and tells nobody when it can be.
+    pub again: bool,
 }
 
 /// Windows' mixer.
@@ -262,7 +270,7 @@ pub struct Done {
     /// The volumes set since the look before, by id, and the percentage each had right then. None when Windows did not
     /// take it.
     pub set: Vec<(u32, Option<i32>)>,
-    /// A device or a program may be left out though it is there: something gave no answer.
+    /// A device may be left out though it is there, or the default one is not known.
     pub missing: bool,
 }
 
@@ -318,7 +326,8 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         // What a list left out is not in what is read after it either.
         let was = !anew && self.done.missing;
         self.done.missing = was || !found.as_ref().is_some_and(|l| l.whole);
-        if self.done.missing || found.as_ref().is_some_and(|l| l.outputs.is_empty()) {
+        let wants = |l: &Listing| l.again || l.outputs.is_empty();
+        if self.done.missing || found.as_ref().is_some_and(wants) {
             let at = Instant::now() + RETRY;
             self.again = self.again.filter(|_| !anew).or(Some(at));
         } else if anew {
@@ -417,6 +426,7 @@ mod tests {
             volume: 0.6,
             muted: false,
             sessions,
+            whole: true,
         }
     }
 
@@ -490,15 +500,22 @@ mod tests {
         let other = session(program("b.exe"), "B", 0.2, true, false);
         for sessions in [
             vec![lost.clone(), quiet.clone(), other.clone()],
-            vec![quiet, other, lost],
+            vec![quiet.clone(), other, lost],
         ] {
             let devices = Numbers::default().devices(vec![output("a", sessions)]);
+            assert!(devices[0].whole);
             let known = devices[0]
                 .programs
                 .iter()
                 .map(|p| (p.name.as_str(), p.known));
             assert_eq!(known.collect::<Vec<_>>(), [("Web", false), ("B", true)]);
         }
+        // The one that is not there may be of any program on that device, and of none on another.
+        let mut part = output("a", vec![quiet.clone()]);
+        part.whole = false;
+        let devices = Numbers::default().devices(vec![part, output("b", vec![quiet])]);
+        let known = devices.iter().map(|d| (d.whole, d.programs[0].known));
+        assert_eq!(known.collect::<Vec<_>>(), [(false, false), (true, true)]);
     }
 
     /// Does as it is told, and writes that down.
@@ -553,6 +570,7 @@ mod tests {
         Listing {
             outputs,
             whole: true,
+            again: false,
         }
     }
 
@@ -695,14 +713,21 @@ mod tests {
         assert!(began.elapsed() >= RETRY);
         assert_eq!(missing, [true, true, true, false]);
 
-        // What is missing only later is looked for too, and once is enough.
+        // What gives no answer only later is looked for too, and once is enough. No device is missing for that.
+        let part = || {
+            Some(Listing {
+                again: true,
+                ..Fake::default().usual()
+            })
+        };
         let mut fake = Fake {
             reads: vec![part(), part()],
             ..Fake::default()
         };
         let mut at = Vec::new();
-        run(&mut fake, |look, _, _, marks, to| {
+        run(&mut fake, |look, _, done, marks, to| {
             at.push(Instant::now());
+            assert!(!done.missing);
             match look {
                 1 | 2 => marks.read(),
                 3 => {}

@@ -2,16 +2,20 @@
 //!
 //! Every object here is made, used and let go on the one thread that runs [`work`], which is in the multithreaded
 //! apartment: Windows tells of new sessions nowhere else. Windows calls [`Ear`] on threads of its own, where nothing may
-//! wait and nothing may be let go, so all it does there is leave a mark.
+//! wait and nothing may be let go, so all it does there is leave a mark. A new session is handed over by [`Bell`]: Windows
+//! may leave it out of the list it gives.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, E_FAIL, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_NOT_FOUND, E_FAIL, PROPERTYKEY, RPC_E_DISCONNECTED,
+    S_OK,
+};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
@@ -21,6 +25,7 @@ use windows::Win32::Media::Audio::{
     IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
     IAudioSessionNotification, IAudioSessionNotification_Impl, IMMDevice, IMMDeviceEnumerator,
     IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume, MMDeviceEnumerator,
+    AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Storage::FileSystem::{
@@ -33,7 +38,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows_core::{implement, Interface, Ref, Result, BOOL, GUID, HSTRING, PCWSTR, PWSTR};
+use windows_core::{
+    implement, Interface, Ref, Result, BOOL, GUID, HRESULT, HSTRING, PCWSTR, PWSTR,
+};
 
 use crate::mixer::{self, Device, Done, Key, Listing, Marks, Mixer, Order, Output, Owner, Session};
 
@@ -71,7 +78,6 @@ impl Drop for Com {
 #[implement(
     IMMNotificationClient,
     IAudioEndpointVolumeCallback,
-    IAudioSessionNotification,
     IAudioSessionEvents
 )]
 struct Ear {
@@ -126,9 +132,33 @@ impl IAudioEndpointVolumeCallback_Impl for Ear_Impl {
     }
 }
 
-impl IAudioSessionNotification_Impl for Ear_Impl {
-    fn OnSessionCreated(&self, _: Ref<IAudioSessionControl>) -> Result<()> {
-        self.list()
+/// What Windows calls when a session comes to `device`.
+#[implement(IAudioSessionNotification)]
+struct Bell {
+    device: String,
+    to: Sender<Came>,
+    marks: Arc<Marks>,
+}
+
+struct Came {
+    device: String,
+    session: IAudioSessionControl,
+}
+
+// SAFETY: Windows calls `Bell` in the multithreaded apartment, which the audio thread is in too. Any thread in it may use
+// the object.
+unsafe impl Send for Came {}
+
+impl IAudioSessionNotification_Impl for Bell_Impl {
+    fn OnSessionCreated(&self, session: Ref<IAudioSessionControl>) -> Result<()> {
+        let came = Came {
+            device: self.device.clone(),
+            session: session.ok()?.clone(),
+        };
+        // Not taken any more, it is let go here, but not as the last: the caller has it too.
+        let _ = self.to.send(came);
+        self.marks.list();
+        Ok(())
     }
 }
 
@@ -167,6 +197,13 @@ struct CoreAudio {
     // Before `devices`, so that they are let go first.
     outputs: Vec<Listened>,
     devices: Option<Devices>,
+    /// One for each device. The old one stays until there is a new one, so that no session comes unheard.
+    watches: Vec<Watch>,
+    /// The sessions that came since this began, until they are over.
+    came: Vec<Kept>,
+    bell: Sender<Came>,
+    rung: Receiver<Came>,
+    marks: Arc<Marks>,
     /// Whose each session is, by Windows' identifier of it. Looked up when it is first seen: later its process number may
     /// be another program's.
     owners: HashMap<String, Whose>,
@@ -177,7 +214,6 @@ struct CoreAudio {
 struct Ears {
     devices: IMMNotificationClient,
     volume: IAudioEndpointVolumeCallback,
-    created: IAudioSessionNotification,
     session: IAudioSessionEvents,
 }
 
@@ -187,7 +223,6 @@ impl Ears {
         Ears {
             devices: ear.to_interface(),
             volume: ear.to_interface(),
-            created: ear.to_interface(),
             session: ear.to_interface(),
         }
     }
@@ -218,16 +253,101 @@ impl Drop for Devices {
     }
 }
 
+/// Tells of the sessions that come to a device.
+struct Watch {
+    device: String,
+    manager: IAudioSessionManager2,
+    /// None when Windows did not take it.
+    bell: Option<IAudioSessionNotification>,
+}
+
+impl Watch {
+    fn new(device: &IMMDevice, id: &str, to: &Sender<Came>, marks: &Arc<Marks>) -> Result<Watch> {
+        let bell: IAudioSessionNotification = Bell {
+            device: id.into(),
+            to: to.clone(),
+            marks: marks.clone(),
+        }
+        .into();
+        // SAFETY: calls on live objects of this thread; `bell` is kept until the drop takes this back.
+        unsafe {
+            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
+            let hears = manager.RegisterSessionNotification(&bell).is_ok();
+            Ok(Watch {
+                device: id.into(),
+                manager,
+                bell: hears.then_some(bell),
+            })
+        }
+    }
+
+    /// The sessions Windows lists. After the registration: it tells of none that come before it was asked for the length.
+    fn sessions(&self) -> Result<Vec<Result<IAudioSessionControl2>>> {
+        // SAFETY: calls on live objects of this thread.
+        unsafe {
+            let all = self.manager.GetSessionEnumerator()?;
+            let one = |i| all.GetSession(i).and_then(|s| s.cast());
+            Ok((0..all.GetCount()?).map(one).collect())
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(bell) = &self.bell {
+            // SAFETY: registered in `new`.
+            let _ = unsafe { self.manager.UnregisterSessionNotification(bell) };
+        }
+    }
+}
+
+/// `RPC_S_SERVER_UNAVAILABLE`.
+const NO_SERVER: HRESULT = HRESULT(0x8007_06ba_u32 as i32);
+
+/// A session that came.
+struct Kept {
+    device: String,
+    instance: Option<String>,
+    control: IAudioSessionControl2,
+}
+
+impl Kept {
+    fn is_over(&self) -> bool {
+        // SAFETY: a call on a live object of this thread.
+        match unsafe { self.control.GetState() } {
+            Ok(state) => state == AudioSessionStateExpired,
+            // Its device or Windows' audio service went, and it with them. Else it gives no answer only now.
+            Err(e) => [
+                AUDCLNT_E_DEVICE_INVALIDATED,
+                AUDCLNT_E_RESOURCES_INVALIDATED,
+                AUDCLNT_E_SERVICE_NOT_RUNNING,
+                CO_E_OBJNOTCONNECTED,
+                RPC_E_DISCONNECTED,
+                NO_SERVER,
+            ]
+            .contains(&e.code()),
+        }
+    }
+}
+
+/// Windows' identifier of this very session.
+fn instance(session: &IAudioSessionControl2) -> Option<String> {
+    // SAFETY: a call on a live object of this thread; `text` frees what it is given.
+    let id = unsafe { session.GetSessionInstanceIdentifier().map(|id| text(id)) };
+    id.ok().filter(|id| !id.is_empty())
+}
+
 /// A device, its volume and its sessions, each of which tells when it changes.
 struct Listened {
     id: String,
     name: String,
     default: bool,
     volume: IAudioEndpointVolume,
-    manager: IAudioSessionManager2,
     sessions: Vec<Heard>,
-    /// No session is left out because it gave no answer, and all of this is listened to.
+    /// No session is left out because it gave no answer.
     whole: bool,
+    /// All of this is listened to.
+    heard: bool,
     ears: Ears,
 }
 
@@ -242,64 +362,63 @@ struct Heard {
 }
 
 impl Listened {
-    fn new(
-        device: &IMMDevice,
-        default: Option<&str>,
-        ears: &Ears,
-        owner: impl FnMut(&IAudioSessionControl2) -> Option<Whose>,
-    ) -> Result<Listened> {
-        // SAFETY: calls on live objects of this thread; what they return is freed by `text` or is counted.
+    fn new(device: &IMMDevice, id: String, default: Option<&str>, ears: &Ears) -> Result<Listened> {
+        // SAFETY: calls on live objects of this thread.
         unsafe {
-            let id = text(device.GetId()?);
             let mut listened = Listened {
                 name: friendly_name(device).unwrap_or_default(),
                 default: default == Some(id.as_str()),
                 id,
                 volume: device.Activate(CLSCTX_ALL, None)?,
-                manager: device.Activate(CLSCTX_ALL, None)?,
                 sessions: Vec::new(),
                 whole: true,
+                heard: true,
                 ears: ears.clone(),
             };
-            // From here on the drop takes back whatever of this was done.
-            let volume = listened.volume.RegisterControlChangeNotify(&ears.volume);
-            let created = listened.manager.RegisterSessionNotification(&ears.created);
-            let sessions = listened.hear_sessions(owner);
-            // What is not listened to is still read and set. It is listed again soon.
-            listened.whole &= volume.is_ok() && created.is_ok() && sessions.is_ok();
+            // From here on the drop takes it back. What is not listened to is still read and set, and listed again soon.
+            let told = listened.volume.RegisterControlChangeNotify(&ears.volume);
+            listened.heard = told.is_ok();
             Ok(listened)
         }
     }
 
-    /// After the registration: a session that comes meanwhile is told of or in the list. Windows tells of none before
-    /// the list was asked for its length.
-    fn hear_sessions(
+    /// Those that Windows `listed`, and those that `came` and are not among them.
+    fn hear(
         &mut self,
-        mut owner: impl FnMut(&IAudioSessionControl2) -> Option<Whose>,
-    ) -> Result<()> {
-        // SAFETY: as in `new`.
-        unsafe {
-            let all = self.manager.GetSessionEnumerator()?;
-            for i in 0..all.GetCount()? {
-                let heard = all.GetSession(i).and_then(|s| {
-                    let control: IAudioSessionControl2 = s.cast()?;
-                    let volume = control.cast().ok();
-                    let ear = self.ears.session.clone();
-                    let whose = owner(&control).ok_or(E_FAIL)?;
-                    let hears = control.RegisterAudioSessionNotification(&ear).is_ok();
-                    Ok(Heard {
-                        name: whose.name(&control),
-                        owner: whose.owner,
-                        control,
-                        volume,
-                        ear: hears.then_some(ear),
-                    })
-                });
-                self.whole &= heard.as_ref().is_ok_and(|h| h.ear.is_some());
-                self.sessions.extend(heard.ok());
+        listed: Result<Vec<Result<IAudioSessionControl2>>>,
+        came: &[Kept],
+        mut owner: impl FnMut(&IAudioSessionControl2, Option<String>) -> Option<Whose>,
+    ) {
+        self.whole &= listed.is_ok();
+        let mut all: Vec<(IAudioSessionControl2, Option<String>)> = Vec::new();
+        for control in listed.into_iter().flatten() {
+            self.whole &= control.is_ok();
+            all.extend(control.ok().map(|c| (c.clone(), instance(&c))));
+        }
+        for kept in came.iter().filter(|k| k.device == self.id) {
+            // One that cannot be told apart may be there twice, which changes nothing: both are the same program's.
+            let is_kept = |id: &Option<String>| id.is_some() && *id == kept.instance;
+            if !all.iter().any(|(_, id)| is_kept(id)) {
+                all.push((kept.control.clone(), kept.instance.clone()));
             }
         }
-        Ok(())
+        for (control, id) in all {
+            let Some(whose) = owner(&control, id) else {
+                self.whole = false;
+                continue;
+            };
+            let ear = self.ears.session.clone();
+            // SAFETY: a call on a live object of this thread; `ear` is kept until the drop takes this back.
+            let hears = unsafe { control.RegisterAudioSessionNotification(&ear) }.is_ok();
+            self.heard &= hears;
+            self.sessions.push(Heard {
+                name: whose.name(&control),
+                owner: whose.owner,
+                volume: control.cast().ok(),
+                control,
+                ear: hears.then_some(ear),
+            });
+        }
     }
 
     /// And whether every session gave an answer.
@@ -311,10 +430,10 @@ impl Listened {
                 self.volume.GetMute()?,
             )
         };
-        let mut whole = self.whole;
+        let mut answered = true;
         let read = |s: &Heard| {
             s.read().unwrap_or_else(|_| {
-                whole = false;
+                answered = false;
                 Some(s.lost())
             })
         };
@@ -326,8 +445,9 @@ impl Listened {
             volume,
             muted: muted.as_bool(),
             sessions,
+            whole: self.whole,
         };
-        Ok((output, whole))
+        Ok((output, answered))
     }
 }
 
@@ -335,12 +455,7 @@ impl Drop for Listened {
     fn drop(&mut self) {
         self.sessions.clear();
         // SAFETY: registered in `new`, or not, which is an error that means nothing here.
-        unsafe {
-            let _ = self
-                .manager
-                .UnregisterSessionNotification(&self.ears.created);
-            let _ = self.volume.UnregisterControlChangeNotify(&self.ears.volume);
-        }
+        let _ = unsafe { self.volume.UnregisterControlChangeNotify(&self.ears.volume) };
     }
 }
 
@@ -389,8 +504,14 @@ impl Drop for Heard {
 
 impl CoreAudio {
     fn new(marks: Arc<Marks>) -> CoreAudio {
+        let (bell, rung) = channel();
         CoreAudio {
-            ear: Ears::new(marks),
+            ear: Ears::new(marks.clone()),
+            watches: Vec::new(),
+            came: Vec::new(),
+            bell,
+            rung,
+            marks,
             outputs: Vec::new(),
             devices: None,
             owners: HashMap::new(),
@@ -405,10 +526,7 @@ impl CoreAudio {
         };
         let known = std::mem::take(&mut self.owners);
         let owners = &mut self.owners;
-        let mut owner = |session: &IAudioSessionControl2| {
-            // SAFETY: calls on a live object of this thread; `text` frees what it is given.
-            let id = unsafe { session.GetSessionInstanceIdentifier().map(|id| text(id)) };
-            let id = id.ok().filter(|id| !id.is_empty());
+        let mut owner = |session: &IAudioSessionControl2, id: Option<String>| {
             let known = id.as_ref().and_then(|id| known.get(id)).cloned();
             let whose = known.or_else(|| Whose::of(session, id.as_deref()))?;
             if let Some(id) = id {
@@ -437,20 +555,60 @@ impl CoreAudio {
         let mut found = Listing {
             outputs: Vec::new(),
             whole: told,
+            again: !told,
         };
+        let mut ids = Vec::new();
         // SAFETY: as above.
         for i in 0..unsafe { all.GetCount()? } {
-            // One that gives no answer now is left out, and looked for again.
-            let listened = unsafe { all.Item(i) }
-                .and_then(|d| Listened::new(&d, default, &self.ear, &mut owner));
-            match listened.and_then(|l| Ok((l.read()?, l))) {
-                Ok(((output, whole), listened)) => {
-                    found.whole &= whole;
+            let device = unsafe { all.Item(i).and_then(|d| Ok((text(d.GetId()?), d))) };
+            ids.push(device.as_ref().ok().map(|(id, _)| id.clone()));
+            let listened = device.and_then(|(id, device)| {
+                let watch = Watch::new(&device, &id, &self.bell, &self.marks);
+                let mut listened = Listened::new(&device, id, default, &self.ear)?;
+                let listed = watch
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(Watch::sessions);
+                for Came { device, session } in self.rung.try_iter() {
+                    // Every session has this interface since Windows 7.
+                    let Ok(control) = session.cast() else {
+                        continue;
+                    };
+                    let instance = instance(&control);
+                    // The old watch and the new one may both tell of it.
+                    if instance.is_none() || self.came.iter().all(|k| k.instance != instance) {
+                        self.came.push(Kept {
+                            device,
+                            instance,
+                            control,
+                        });
+                    }
+                }
+                self.came.retain(|k| !k.is_over());
+                listened.hear(listed, &self.came, &mut owner);
+                match watch {
+                    Ok(watch) if watch.bell.is_some() => {
+                        self.watches.retain(|w| w.device != watch.device);
+                        self.watches.push(watch);
+                    }
+                    _ => listened.heard = false,
+                }
+                Ok((listened.read()?, listened))
+            });
+            match listened {
+                Ok(((output, answered), listened)) => {
+                    found.again |= !answered || !listened.whole || !listened.heard;
                     self.outputs.push(listened);
                     found.outputs.push(output);
                 }
+                // One that gives no answer now is left out, and looked for again.
                 Err(_) => found.whole = false,
             }
+        }
+        // Those of a device that is gone.
+        if let Some(ids) = ids.into_iter().collect::<Option<Vec<_>>>() {
+            self.watches.retain(|w| ids.contains(&w.device));
+            self.came.retain(|k| ids.contains(&k.device));
         }
         found.whole &= default.is_none() || found.outputs.iter().any(|o| o.default);
         Ok(found)
@@ -470,11 +628,12 @@ impl Mixer for CoreAudio {
 
     fn read(&mut self) -> Option<Listing> {
         let read = self.outputs.iter().map(|o| o.read().ok());
-        let (outputs, whole): (Vec<_>, Vec<_>) =
+        let (outputs, answered): (Vec<_>, Vec<_>) =
             read.collect::<Option<Vec<_>>>()?.into_iter().unzip();
         Some(Listing {
             outputs,
-            whole: whole.into_iter().all(|w| w),
+            whole: true,
+            again: answered.contains(&false),
         })
     }
 
@@ -767,13 +926,10 @@ mod tests {
         drop(orders);
     }
 
-    /// Plays silence, and changes the volume of that alone: the session of the very program this test runs in.
-    #[test]
-    #[ignore = "needs a playback device"]
-    fn what_is_set_is_heard_and_read_back() {
-        let _com = Com::enter();
+    /// A session of this program's own that plays silence for as long as this lives.
+    fn play() -> (IAudioClient, IAudioRenderClient) {
         // SAFETY: as Windows documents them; the format is freed with the process.
-        let (_client, _render) = unsafe {
+        unsafe {
             let all: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
             let device = all.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
@@ -790,13 +946,34 @@ mod tests {
                 .unwrap();
             client.Start().unwrap();
             (client, render)
-        };
+        }
+    }
+
+    const OTHER: &str = "FT_VOLUME_TEST_PLAYS";
+
+    /// Not a test but for the one below, which starts it: it plays until its input ends.
+    #[test]
+    #[ignore = "does nothing by itself"]
+    fn another_program_that_plays() {
+        if std::env::var_os(OTHER).is_some() {
+            let _com = Com::enter();
+            let _playing = play();
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+    }
+
+    /// Plays silence, and changes the volume of that alone: the session of the very program this test runs in.
+    #[test]
+    #[ignore = "needs a playback device"]
+    fn what_is_set_is_heard_and_read_back() {
+        let _com = Com::enter();
+        let playing = play();
         let me = Owner::Program(program_of(std::process::id()).unwrap().to_lowercase());
         let (to, orders) = channel();
         let marks = Arc::new(Marks::new(to));
         let mut audio = CoreAudio::new(marks.clone());
         let listing = audio.list().unwrap();
-        assert!(listing.whole);
+        assert!(listing.whole && !listing.again);
         let output = listing.outputs.iter().find(|o| o.default).unwrap();
         let key = Key {
             output: output.id.clone(),
@@ -834,6 +1011,46 @@ mod tests {
             owner: None,
         };
         assert_eq!(audio.set(&nowhere, 0.01), None);
+        // The same program is started again: another session comes. It is kept, and is there once, or alone when Windows does not list it.
+        let mine = |sessions: &[Heard]| sessions.iter().filter(|s| s.owner == me).count();
+        let there = |audio: &CoreAudio| {
+            let output = audio.outputs.iter().find(|o| o.id == key.output);
+            mine(&output.unwrap().sessions)
+        };
+        assert_eq!((there(&audio), audio.came.len()), (1, 0));
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["another_program_that_plays", "--include-ignored"])
+            .env(OTHER, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let until = |audio: &mut CoreAudio, what: &str, is: &dyn Fn(&CoreAudio) -> bool| {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(100));
+                audio.list().unwrap();
+                if is(audio) {
+                    return;
+                }
+            }
+            panic!("not in three seconds: {what}");
+        };
+        let own_came = |audio: &CoreAudio| {
+            let is_own = |k: &&Kept| Whose::of(&k.control, None).is_some_and(|w| w.owner == me);
+            audio.came.iter().filter(is_own).count()
+        };
+        until(&mut audio, "it came", &|a| {
+            own_came(a) == 1 && there(a) == 2
+        });
+        let CoreAudio { outputs, came, .. } = &mut audio;
+        let output = outputs.iter_mut().find(|o| o.id == key.output).unwrap();
+        output.sessions.clear();
+        output.hear(Ok(Vec::new()), came, |s, id| Whose::of(s, id.as_deref()));
+        assert_eq!(mine(&output.sessions), 1);
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+        until(&mut audio, "it is over", &|a| own_came(a) == 0);
+        drop(playing);
         // Then nothing happens, but for what other programs do.
         std::thread::sleep(Duration::from_millis(300));
         marks.take();
