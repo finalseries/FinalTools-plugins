@@ -170,6 +170,8 @@ pub struct Options {
     pub mode: Mode,
     /// JPEG quality, 1 to 100; clamped. Nothing else reads it.
     pub quality: u8,
+    /// Store a lossy JPEG's colour at half the size each way, also when the original has it whole.
+    pub half_colour: bool,
     /// Colours of a lossy PNG's palette, 2 to 256; clamped.
     pub colours: u16,
     /// The output's longer side is at most this many pixels; a smaller picture stays as it is.
@@ -184,6 +186,7 @@ impl Default for Options {
         Options {
             mode: Mode::Lossy,
             quality: DEFAULT_QUALITY,
+            half_colour: false,
             colours: MAX_COLOURS,
             max_side: None,
             max_bytes: None,
@@ -351,20 +354,20 @@ fn encode(
         }
         Format::Jpeg => {
             // A JPEG made smaller in lossless mode has no exact form; it gets the quality that shows no loss.
-            let quality = if options.mode == Mode::Lossless {
-                95
+            let (quality, half_colour) = if options.mode == Mode::Lossless {
+                (95, false)
             } else {
-                options.quality
+                (options.quality, options.half_colour)
             };
-            (jpeg::encode(image, quality, meta)?, false)
+            (jpeg::encode(image, quality, half_colour, meta)?, false)
         }
         Format::WebP => (webp::encode(image, meta)?, true),
     })
 }
 
 /// `image` in at most `limit` bytes, or the smallest there is when even that is over it. `first` is what the settings as
-/// they are gave, over the limit. A JPEG takes the best quality that fits, down to [`LEAST_QUALITY`]. What is then still
-/// over is made smaller in pixels, by as much as the bytes ask for.
+/// they are gave, over the limit. A JPEG stores its colour at half the size, and then takes the best quality that fits, down
+/// to [`LEAST_QUALITY`]. What is then still over is made smaller in pixels, by as much as the bytes ask for.
 fn squeeze(
     image: &Image,
     format: Format,
@@ -377,6 +380,17 @@ fn squeeze(
     let mut options = *options;
     let mut best = first;
     let fits = |bytes: &[u8]| bytes.len() as u64 <= limit;
+    if format == Format::Jpeg && !options.half_colour && !meta.half_colour {
+        // Colour goes first: in as many bytes the picture looks better with it at half the size.
+        options.half_colour = true;
+        let half = encode(image, format, meta, &options)?.0;
+        if half.len() < best.len() {
+            best = half;
+        }
+        if fits(&best) {
+            return Ok((best, whole));
+        }
+    }
     if format == Format::Jpeg && options.quality > LEAST_QUALITY {
         // `low` is not known to fit until one did, `high` is known not to.
         let (mut low, mut high) = (LEAST_QUALITY, options.quality);
@@ -1113,6 +1127,29 @@ mod tests {
             ..Options::default()
         };
         assert!(shrunk(&input, &options).0.len() as u64 <= least);
+    }
+
+    /// Regression: colour was only halved together with the quality, and not at all where that could go no lower.
+    #[test]
+    fn a_jpeg_gives_up_fine_colour_before_anything_else() {
+        let picture = testing::gradient(320, 240, false);
+        let plain = Metadata::default();
+        let input = jpeg::encode(&picture, 100, false, &plain).unwrap();
+        for quality in [LEAST_QUALITY - 10, LEAST_QUALITY, 80] {
+            let options = |half_colour, max_bytes| Options {
+                quality,
+                half_colour,
+                max_bytes,
+                ..Options::default()
+            };
+            let whole = shrunk(&input, &options(false, None)).0;
+            let half = shrunk(&input, &options(true, None)).0;
+            assert!(half.len() < whole.len(), "{quality}");
+            let limit = Some(half.len() as u64);
+            let (bytes, _, size) = shrunk(&input, &options(false, limit));
+            assert_eq!(size, (320, 240));
+            assert!(bytes == half, "{quality}: {} of {limit:?}", bytes.len());
+        }
     }
 
     #[test]

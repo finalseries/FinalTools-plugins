@@ -82,7 +82,9 @@ impl Settings {
         };
         match self.level {
             Level::Balanced => {}
-            Level::Smaller => (options.quality, options.colours) = (60, 128),
+            Level::Smaller => {
+                (options.quality, options.colours, options.half_colour) = (60, 128, true)
+            }
             Level::Lossless => options.mode = Mode::Lossless,
         }
         if let Some(quality) = typed.quality {

@@ -35,6 +35,8 @@ pub struct Metadata {
     /// `gAMA`, `cHRM`, `sRGB`, `iCCP`, `cICP`, `mDCV`, `cLLI`, and `eXIf`. The PNG encoder writes them back byte
     /// for byte right after `IHDR`, where every one of them may stand.
     pub png_chunks: Vec<u8>,
+    /// A JPEG that stores its colour at half the size each way (4:2:0), as most cameras do.
+    pub half_colour: bool,
 }
 
 /// The channels an ICC profile is written for, which the encoder has to keep to: a `GRAY` profile on a colour
@@ -61,7 +63,9 @@ impl Metadata {
 }
 
 /// The PNG chunks [`Metadata::png_chunks`] keeps.
-const KEPT_PNG_CHUNKS: [&[u8; 4]; 8] = [b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"cICP", b"mDCV", b"cLLI", b"eXIf"];
+const KEPT_PNG_CHUNKS: [&[u8; 4]; 8] = [
+    b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"cICP", b"mDCV", b"cLLI", b"eXIf",
+];
 
 /// The [`KEPT_PNG_CHUNKS`] of a PNG the decoder has already read, copied whole.
 fn kept_png_chunks(bytes: &[u8]) -> Vec<u8> {
@@ -69,7 +73,13 @@ fn kept_png_chunks(bytes: &[u8]) -> Vec<u8> {
     let mut at = 8;
     while let Some(head) = bytes.get(at..at + 8) {
         let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-        let Some(end) = at.checked_add(12).and_then(|n| n.checked_add(len)).filter(|&e| e <= bytes.len()) else { break };
+        let Some(end) = at
+            .checked_add(12)
+            .and_then(|n| n.checked_add(len))
+            .filter(|&e| e <= bytes.len())
+        else {
+            break;
+        };
         let kind = &head[4..8];
         if KEPT_PNG_CHUNKS.iter().any(|k| &k[..] == kind) {
             out.extend_from_slice(&bytes[at..end]);
@@ -114,7 +124,9 @@ fn check_size(width: u32, height: u32) -> Result<(), Error> {
 }
 
 fn limits() -> png::Limits {
-    png::Limits { bytes: (MAX_PIXELS * 4 + (1 << 20)) as usize }
+    png::Limits {
+        bytes: (MAX_PIXELS * 4 + (1 << 20)) as usize,
+    }
 }
 
 /// Whether the file is an animation by its own chunks: a PNG with an `acTL` chunk (APNG), or a WebP whose `VP8X`
@@ -123,7 +135,11 @@ fn limits() -> png::Limits {
 pub fn is_animated(bytes: &[u8]) -> bool {
     let u32_at = |at: usize, big: bool| -> Option<usize> {
         let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
-        Some(if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) } as usize)
+        Some(if big {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        } as usize)
     };
     match sniff(bytes) {
         Some(Format::Png) => {
@@ -134,13 +150,17 @@ pub fn is_animated(bytes: &[u8]) -> bool {
                     b"IEND" => break,
                     _ => {}
                 }
-                let Some(next) = len.checked_add(12).and_then(|n| n.checked_add(at)) else { break };
+                let Some(next) = len.checked_add(12).and_then(|n| n.checked_add(at)) else {
+                    break;
+                };
                 at = next;
             }
             false
         }
         Some(Format::WebP) => {
-            if bytes.get(12..16) == Some(b"VP8X") && bytes.get(20).is_some_and(|flags| flags & 0x02 != 0) {
+            if bytes.get(12..16) == Some(b"VP8X")
+                && bytes.get(20).is_some_and(|flags| flags & 0x02 != 0)
+            {
                 return true;
             }
             let mut at = 12;
@@ -148,7 +168,12 @@ pub fn is_animated(bytes: &[u8]) -> bool {
                 if kind == b"ANIM" || kind == b"ANMF" {
                     return true;
                 }
-                let Some(next) = size.checked_add(8 + (size & 1)).and_then(|n| n.checked_add(at)) else { break };
+                let Some(next) = size
+                    .checked_add(8 + (size & 1))
+                    .and_then(|n| n.checked_add(at))
+                else {
+                    break;
+                };
                 at = next;
             }
             false
@@ -166,14 +191,24 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
     }
     let (width, height) = match format {
         Format::Png => {
-            let reader = png::Decoder::new_with_limits(Cursor::new(bytes), limits()).read_info().map_err(|e| Error::Decode(e.to_string()))?;
+            let reader = png::Decoder::new_with_limits(Cursor::new(bytes), limits())
+                .read_info()
+                .map_err(|e| Error::Decode(e.to_string()))?;
             (reader.info().width, reader.info().height)
         }
-        Format::Jpeg => image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|e| Error::Decode(e.to_string()))?.dimensions(),
-        Format::WebP => image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| Error::Decode(e.to_string()))?.dimensions(),
+        Format::Jpeg => image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
+            .map_err(|e| Error::Decode(e.to_string()))?
+            .dimensions(),
+        Format::WebP => image_webp::WebPDecoder::new(Cursor::new(bytes))
+            .map_err(|e| Error::Decode(e.to_string()))?
+            .dimensions(),
     };
     check_size(width, height)?;
-    Ok(Probe { format, width, height })
+    Ok(Probe {
+        format,
+        width,
+        height,
+    })
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Decoded, Error> {
@@ -192,7 +227,9 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, Error> {
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits());
     decoder.set_ignore_text_chunk(true);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().map_err(|e| Error::Decode(e.to_string()))?;
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| Error::Decode(e.to_string()))?;
     let info = reader.info();
     check_size(info.width, info.height)?;
     if info.animation_control.is_some() {
@@ -203,10 +240,18 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, Error> {
         exif: info.exif_metadata.as_deref().map(<[u8]>::to_vec),
         xmp: None,
         png_chunks: kept_png_chunks(bytes),
+        half_colour: false,
     };
     let exact = info.bit_depth != png::BitDepth::Sixteen;
-    let mut buf = vec![0u8; reader.output_buffer_size().ok_or_else(|| Error::Decode("size overflow".into()))?];
-    let out = reader.next_frame(&mut buf).map_err(|e| Error::Decode(e.to_string()))?;
+    let mut buf = vec![
+        0u8;
+        reader
+            .output_buffer_size()
+            .ok_or_else(|| Error::Decode("size overflow".into()))?
+    ];
+    let out = reader
+        .next_frame(&mut buf)
+        .map_err(|e| Error::Decode(e.to_string()))?;
     let n = (out.width * out.height) as usize;
     let rgba: Vec<u8> = match out.color_type {
         png::ColorType::Rgba => {
@@ -214,52 +259,109 @@ fn decode_png(bytes: &[u8]) -> Result<Decoded, Error> {
             buf.truncate(n * 4);
             buf
         }
-        png::ColorType::Rgb => buf[..n * 3].as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Rgb => buf[..n * 3]
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect(),
         png::ColorType::Grayscale => buf[..n].iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => buf[..n * 2].as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::GrayscaleAlpha => buf[..n * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[0], p[0], p[1]])
+            .collect(),
         png::ColorType::Indexed => return Err(Error::Decode("palette not expanded".into())),
     };
-    let image = Image::new(out.width, out.height, rgba).ok_or_else(|| Error::Decode("size mismatch".into()))?;
-    Ok(Decoded { format: Format::Png, image, exact, meta })
+    let image = Image::new(out.width, out.height, rgba)
+        .ok_or_else(|| Error::Decode("size mismatch".into()))?;
+    Ok(Decoded {
+        format: Format::Png,
+        image,
+        exact,
+        meta,
+    })
 }
 
 fn decode_jpeg(bytes: &[u8]) -> Result<Decoded, Error> {
-    let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes)).map_err(|e| Error::Decode(e.to_string()))?;
+    let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
+        .map_err(|e| Error::Decode(e.to_string()))?;
     let (width, height) = decoder.dimensions();
     check_size(width, height)?;
     // The pixels stay as stored and the EXIF goes out as it came in, orientation included, so the output is turned
     // by a viewer exactly as the input was. (Turning the pixels and keeping the tag would turn it twice.)
     let meta = Metadata {
-        icc: decoder.icc_profile().map_err(|e| Error::Decode(e.to_string()))?,
-        exif: decoder.exif_metadata().map_err(|e| Error::Decode(e.to_string()))?,
+        icc: decoder
+            .icc_profile()
+            .map_err(|e| Error::Decode(e.to_string()))?,
+        exif: decoder
+            .exif_metadata()
+            .map_err(|e| Error::Decode(e.to_string()))?,
+        half_colour: crate::jpeg::has_half_colour(bytes),
         ..Metadata::default()
     };
-    let dynamic = image::DynamicImage::from_decoder(decoder).map_err(|e| Error::Decode(e.to_string()))?;
+    let dynamic =
+        image::DynamicImage::from_decoder(decoder).map_err(|e| Error::Decode(e.to_string()))?;
     let rgba = dynamic.into_rgba8();
     let (width, height) = rgba.dimensions();
-    let image = Image::new(width, height, rgba.into_raw()).ok_or_else(|| Error::Decode("size mismatch".into()))?;
-    Ok(Decoded { format: Format::Jpeg, image, exact: false, meta })
+    let image = Image::new(width, height, rgba.into_raw())
+        .ok_or_else(|| Error::Decode("size mismatch".into()))?;
+    Ok(Decoded {
+        format: Format::Jpeg,
+        image,
+        exact: false,
+        meta,
+    })
 }
 
 fn decode_webp(bytes: &[u8]) -> Result<Decoded, Error> {
-    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| Error::Decode(e.to_string()))?;
+    let mut decoder = image_webp::WebPDecoder::new(Cursor::new(bytes))
+        .map_err(|e| Error::Decode(e.to_string()))?;
     let (width, height) = decoder.dimensions();
     check_size(width, height)?;
     if decoder.is_animated() {
         return Err(Error::Unsupported(Unsupported::Animated));
     }
     let meta = Metadata {
-        icc: decoder.icc_profile().map_err(|e| Error::Decode(e.to_string()))?,
-        exif: decoder.exif_metadata().map_err(|e| Error::Decode(e.to_string()))?,
-        xmp: decoder.xmp_metadata().map_err(|e| Error::Decode(e.to_string()))?,
+        icc: decoder
+            .icc_profile()
+            .map_err(|e| Error::Decode(e.to_string()))?,
+        exif: decoder
+            .exif_metadata()
+            .map_err(|e| Error::Decode(e.to_string()))?,
+        xmp: decoder
+            .xmp_metadata()
+            .map_err(|e| Error::Decode(e.to_string()))?,
         ..Metadata::default()
     };
-    let mut buf = vec![0u8; decoder.output_buffer_size().ok_or_else(|| Error::Decode("size overflow".into()))?];
-    decoder.read_image(&mut buf).map_err(|e| Error::Decode(e.to_string()))?;
-    let rgba = if decoder.has_alpha() { buf } else { buf.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect() };
-    let image = Image::new(width, height, rgba).ok_or_else(|| Error::Decode("size mismatch".into()))?;
+    let mut buf = vec![
+        0u8;
+        decoder
+            .output_buffer_size()
+            .ok_or_else(|| Error::Decode("size overflow".into()))?
+    ];
+    decoder
+        .read_image(&mut buf)
+        .map_err(|e| Error::Decode(e.to_string()))?;
+    let rgba = if decoder.has_alpha() {
+        buf
+    } else {
+        buf.as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2], 255])
+            .collect()
+    };
+    let image =
+        Image::new(width, height, rgba).ok_or_else(|| Error::Decode("size mismatch".into()))?;
     // A lossy WebP's pixels are a decoder's output too, but re-encoding them losslessly keeps them as they are.
-    Ok(Decoded { format: Format::WebP, image, exact: true, meta })
+    Ok(Decoded {
+        format: Format::WebP,
+        image,
+        exact: true,
+        meta,
+    })
 }
 
 #[cfg(test)]
@@ -329,7 +431,9 @@ pub(crate) mod fixtures {
             rgb.extend_from_slice(&[255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255]);
         }
         let mut jpeg = Vec::new();
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100).encode(&rgb, 4, 2, image::ExtendedColorType::Rgb8).unwrap();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .encode(&rgb, 4, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
         let mut app1 = b"Exif\0\0".to_vec();
         app1.extend_from_slice(&exif_with_orientation(orientation));
         let mut app2 = b"ICC_PROFILE\0\x01\x01".to_vec();
@@ -367,7 +471,16 @@ pub(crate) mod fixtures {
         // The fastest level, so there is something for `compress` to shrink.
         e.set_compression(png::Compression::Fastest);
         e.write_header().unwrap().write_image_data(&data).unwrap();
-        let mut chunks = vec![png_chunk(b"gAMA", &55_556u32.to_be_bytes()), png_chunk(b"cHRM", &[0u8, 0, 122, 47, 0, 0, 128, 132, 0, 0, 250, 0, 0, 0, 128, 232, 0, 0, 117, 48, 0, 0, 234, 96, 0, 0, 58, 152, 0, 0, 23, 112])];
+        let mut chunks = vec![
+            png_chunk(b"gAMA", &55_556u32.to_be_bytes()),
+            png_chunk(
+                b"cHRM",
+                &[
+                    0u8, 0, 122, 47, 0, 0, 128, 132, 0, 0, 250, 0, 0, 0, 128, 232, 0, 0, 117, 48,
+                    0, 0, 234, 96, 0, 0, 58, 152, 0, 0, 23, 112,
+                ],
+            ),
+        ];
         if space.is_none() {
             chunks.push(png_chunk(b"sRGB", &[0]));
             chunks.push(png_chunk(b"cICP", &[1, 13, 0, 1]));
@@ -415,7 +528,13 @@ pub(crate) mod fixtures {
         e.set_icc_profile(fake_icc());
         e.set_exif_metadata(exif_with_orientation(8));
         e.set_xmp_metadata(b"<x:xmpmeta/>".to_vec());
-        e.encode(&img.rgba, img.width, img.height, image_webp::ColorType::Rgba8).unwrap();
+        e.encode(
+            &img.rgba,
+            img.width,
+            img.height,
+            image_webp::ColorType::Rgba8,
+        )
+        .unwrap();
         out
     }
 }
@@ -428,7 +547,10 @@ mod tests {
 
     #[test]
     fn the_signature_decides_not_the_name() {
-        assert_eq!(sniff(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]), Some(Format::Png));
+        assert_eq!(
+            sniff(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]),
+            Some(Format::Png)
+        );
         assert_eq!(sniff(&[0xFF, 0xD8, 0xFF, 0xE0]), Some(Format::Jpeg));
         assert_eq!(sniff(b"RIFF\x00\x00\x00\x00WEBPVP8 "), Some(Format::WebP));
         assert_eq!(sniff(b"RIFF\x00\x00\x00\x00WAVE"), None);
@@ -440,9 +562,16 @@ mod tests {
     #[test]
     fn a_jpeg_keeps_its_stored_orientation_and_its_metadata_is_read() {
         let d = decode(&jpeg_with_exif_and_icc(6)).unwrap();
-        assert_eq!((d.image.width, d.image.height), (4, 2), "as stored, not turned");
+        assert_eq!(
+            (d.image.width, d.image.height),
+            (4, 2),
+            "as stored, not turned"
+        );
         let left = &d.image.rgba[..4];
-        assert!(left[0] > 200 && left[2] < 60, "red stays on the left: {left:?}");
+        assert!(
+            left[0] > 200 && left[2] < 60,
+            "red stays on the left: {left:?}"
+        );
         assert_eq!(d.meta.exif.as_deref(), Some(&exif_with_orientation(6)[..]));
         assert_eq!(d.meta.icc.as_deref(), Some(&fake_icc()[..]));
         assert!(!d.exact);
@@ -466,22 +595,50 @@ mod tests {
             }
             out
         };
-        assert_eq!(kinds(&d.meta.png_chunks), ["gAMA", "cHRM", "eXIf", "iCCP"], "in file order");
+        assert_eq!(
+            kinds(&d.meta.png_chunks),
+            ["gAMA", "cHRM", "eXIf", "iCCP"],
+            "in file order"
+        );
         let gama = png_chunk(b"gAMA", &55_556u32.to_be_bytes());
-        assert!(d.meta.png_chunks.windows(gama.len()).any(|w| w == gama), "byte for byte, CRC included");
+        assert!(
+            d.meta.png_chunks.windows(gama.len()).any(|w| w == gama),
+            "byte for byte, CRC included"
+        );
         let d = decode(&png_with_colour_chunks(&img, None)).unwrap();
-        assert_eq!(kinds(&d.meta.png_chunks), ["gAMA", "cHRM", "sRGB", "cICP", "eXIf"]);
-        assert_eq!(decode(&png_of(&img)).unwrap().meta, Metadata::default(), "a plain PNG has none");
+        assert_eq!(
+            kinds(&d.meta.png_chunks),
+            ["gAMA", "cHRM", "sRGB", "cICP", "eXIf"]
+        );
+        assert_eq!(
+            decode(&png_of(&img)).unwrap().meta,
+            Metadata::default(),
+            "a plain PNG has none"
+        );
     }
 
     #[test]
     fn the_profile_s_colour_space_decides_the_channels() {
-        let with = |space: &[u8; 4]| Metadata { icc: Some(icc_for(space)), ..Metadata::default() };
+        let with = |space: &[u8; 4]| Metadata {
+            icc: Some(icc_for(space)),
+            ..Metadata::default()
+        };
         assert_eq!(Metadata::default().channels(), Ok(Channels::Any));
         assert_eq!(with(b"RGB ").channels(), Ok(Channels::Colour));
         assert_eq!(with(b"GRAY").channels(), Ok(Channels::Grey));
-        assert_eq!(with(b"CMYK").channels(), Err(Error::Unsupported(Unsupported::ColourMetadata)));
-        assert_eq!(Metadata { icc: Some(vec![1, 2, 3]), ..Metadata::default() }.channels(), Err(Error::Unsupported(Unsupported::ColourMetadata)), "too short to say");
+        assert_eq!(
+            with(b"CMYK").channels(),
+            Err(Error::Unsupported(Unsupported::ColourMetadata))
+        );
+        assert_eq!(
+            Metadata {
+                icc: Some(vec![1, 2, 3]),
+                ..Metadata::default()
+            }
+            .channels(),
+            Err(Error::Unsupported(Unsupported::ColourMetadata)),
+            "too short to say"
+        );
     }
 
     #[test]
@@ -521,24 +678,58 @@ mod tests {
         assert!(is_animated(&flagged));
         assert_eq!(probe(&flagged).map(|_| ()), animated);
         assert_eq!(decode(&flagged).map(|_| ()), animated);
-        let unflagged = webp_of_chunks(&[(b"VP8X", &vp8x(0)), (b"ICCP", &[1, 2, 3]), (b"ANMF", &[0; 16])]);
-        assert!(is_animated(&unflagged), "an odd-sized chunk before it, padded");
+        let unflagged = webp_of_chunks(&[
+            (b"VP8X", &vp8x(0)),
+            (b"ICCP", &[1, 2, 3]),
+            (b"ANMF", &[0; 16]),
+        ]);
+        assert!(
+            is_animated(&unflagged),
+            "an odd-sized chunk before it, padded"
+        );
         assert_eq!(probe(&unflagged).map(|_| ()), animated);
         let anim_only = webp_of_chunks(&[(b"ANIM", &[0; 6])]);
         assert!(is_animated(&anim_only));
         let img = gradient(20, 10, true);
-        assert!(!is_animated(&webp_with_metadata(&img)), "VP8X with metadata flags only");
+        assert!(
+            !is_animated(&webp_with_metadata(&img)),
+            "VP8X with metadata flags only"
+        );
         assert!(probe(&webp_with_metadata(&img)).is_ok());
         assert!(!is_animated(&jpeg_with_exif_and_icc(1)));
-        assert!(!is_animated(b"RIFF\xff\xff\xff\xffWEBPANI"), "cut off: not an animation by what is there");
+        assert!(
+            !is_animated(b"RIFF\xff\xff\xff\xffWEBPANI"),
+            "cut off: not an animation by what is there"
+        );
     }
 
     #[test]
     fn the_probe_reads_the_header_only() {
         let img = gradient(30, 20, false);
-        assert_eq!(probe(&png_of(&img)).unwrap(), Probe { format: Format::Png, width: 30, height: 20 });
-        assert_eq!(probe(&jpeg_with_exif_and_icc(6)).unwrap(), Probe { format: Format::Jpeg, width: 4, height: 2 });
-        assert_eq!(probe(&webp_with_metadata(&img)).unwrap(), Probe { format: Format::WebP, width: 30, height: 20 });
+        assert_eq!(
+            probe(&png_of(&img)).unwrap(),
+            Probe {
+                format: Format::Png,
+                width: 30,
+                height: 20
+            }
+        );
+        assert_eq!(
+            probe(&jpeg_with_exif_and_icc(6)).unwrap(),
+            Probe {
+                format: Format::Jpeg,
+                width: 4,
+                height: 2
+            }
+        );
+        assert_eq!(
+            probe(&webp_with_metadata(&img)).unwrap(),
+            Probe {
+                format: Format::WebP,
+                width: 30,
+                height: 20
+            }
+        );
         assert_eq!(probe(b"hello"), Err(Error::Unrecognised));
         let png = png_of(&img);
         // The header is whole and the data has begun, but not ended: the probe answers, the decoder does not.
