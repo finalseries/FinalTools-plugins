@@ -119,7 +119,11 @@ pub fn run<P: Plugin>() -> ! {
     let say = |message: FromProcess| link.send(&wire::encode(&message, &[]));
     say(FromProcess::Ready { api: API });
     for frame in rx {
-        match wire::decode::<ToProcess>(&frame) {
+        let message = wire::decode::<ToProcess>(&frame);
+        if !matches!(message, Ok((ToProcess::Quit, _))) {
+            say(FromProcess::Taken);
+        }
+        match message {
             Ok((ToProcess::Theme { dark }, _)) => {
                 link.dark.store(dark, Ordering::Relaxed);
                 plugin.theme(dark, &mut host);

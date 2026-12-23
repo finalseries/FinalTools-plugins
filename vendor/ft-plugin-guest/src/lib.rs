@@ -41,7 +41,8 @@ pub struct Host {
 
 impl Host {
     /// The way back for a thread of the plug-in's own, good as long as the process. What it sends with no panel open is
-    /// dropped, but for a notice.
+    /// dropped, but for a notice. What it sends once the plug-in is handling the next `Open` is that panel's, so a thread
+    /// that worked for the one before is to stop at its `Close`.
     pub fn remote(&self) -> Remote {
         self.remote.clone()
     }

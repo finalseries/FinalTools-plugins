@@ -6,7 +6,8 @@
 //!
 //! **The order.** The host speaks first ([`ToProcess::Hello`]) and the plug-in answers [`FromProcess::Ready`]. From then
 //! on the host sends one message at a time and waits for [`FromProcess::Done`] before the next; [`ToProcess::Quit`]
-//! alone does not wait. The plug-in sends whatever else it likes at any time.
+//! alone does not wait. The plug-in sends whatever else it likes at any time. What it sends before
+//! [`FromProcess::Taken`], it sent without the message that is on its way: a tree from then is none of a panel that opens.
 
 use std::io::{self, Read, Write};
 
@@ -37,7 +38,9 @@ pub enum ToProcess {
 pub enum FromProcess {
     /// The answer to `Hello`, with the [`crate::API`] the plug-in was built against.
     Ready { api: u32 },
-    /// The last message of the host's is handled; it may send the next.
+    /// The plug-in begins with the last message of the host's. Before anything it does about it.
+    Taken,
+    /// That message is handled; the host may send the next.
     Done,
 }
 
@@ -129,7 +132,7 @@ mod tests {
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);
             assert_eq!(wire::decode::<ToPlugin>(&frame).err(), Some(wire::Error::Json));
         }
-        for m in [FromProcess::Ready { api: API }, FromProcess::Done] {
+        for m in [FromProcess::Ready { api: API }, FromProcess::Taken, FromProcess::Done] {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<FromProcess>(&frame).unwrap().0, m);
             assert_eq!(wire::decode::<FromPlugin>(&frame).err(), Some(wire::Error::Json));

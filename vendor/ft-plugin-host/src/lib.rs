@@ -13,7 +13,7 @@ use std::time::Duration;
 
 pub use action::{Action, Dropped, Record};
 #[cfg(windows)]
-pub use native::{End, Ender, Fault, Host, Launch, Step, MAX_PICTURES, MAX_REQUESTS, QUIT_GRACE};
+pub use native::{End, Ender, Fault, Host, Launch, Step, MAX_PICTURES, MAX_REQUESTS, MAX_WRITTEN, QUIT_GRACE};
 
 /// What the host takes from one plug-in, and how long it waits for it. The defaults are the document's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

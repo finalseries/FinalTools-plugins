@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,14 +11,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::PWSTR;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 
-/// A single-threaded COM apartment for the current thread, left when dropped.
-pub struct Apartment(bool);
+/// A single-threaded COM apartment for the current thread, left when dropped: on that thread, so it stays there.
+///
+/// ```compile_fail,E0277
+/// let apartment = ft_win_common::util::Apartment::enter();
+/// std::thread::spawn(move || drop(apartment));
+/// ```
+pub struct Apartment(bool, PhantomData<*const ()>);
 
 impl Apartment {
     pub fn enter() -> Apartment {
         // SAFETY: plain initialisation of the calling thread; balanced in `drop` when it succeeded.
         let ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok();
-        Apartment(ok)
+        Apartment(ok, PhantomData)
     }
 }
 
@@ -122,7 +128,7 @@ fn logger() -> &'static Logger {
 }
 
 /// Starts the log thread, writing to `launcher.log` in the data folder. A log over 1 MB, at start or while
-/// running, is kept as `launcher.log.1` and started afresh.
+/// running, is kept as `launcher.log.1` and started afresh. When the thread cannot be started, the next call tries again.
 pub fn open_log(dir: &Path) {
     let l = logger();
     let Ok(mut q) = l.queue.lock() else { return };
@@ -130,10 +136,10 @@ pub fn open_log(dir: &Path) {
         return;
     }
     let path = dir.join("launcher.log");
-    q.path = Some(path.clone());
-    drop(q);
-    let _ = std::thread::Builder::new().name("log".into()).spawn(move || {
-        let mut file = LogFile::open(&path, LOG_LIMIT);
+    let to = path.clone();
+    // The thread waits for the queue until this returns.
+    let started = std::thread::Builder::new().name("log".into()).spawn(move || {
+        let mut file = LogFile::open(&to, LOG_LIMIT);
         loop {
             let batch: Vec<String> = {
                 let Ok(mut q) = l.queue.lock() else { return };
@@ -161,6 +167,9 @@ pub fn open_log(dir: &Path) {
             l.done.notify_all();
         }
     });
+    if started.is_ok() {
+        q.path = Some(path);
+    }
 }
 
 /// Queues one line for the log. Never waits on the disk.

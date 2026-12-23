@@ -24,14 +24,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
-use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
+use ft_plugin_core::protocol::{self, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
 
 use crate::{Action, Dropped, Limits, Record};
-pub use session::MAX_PICTURES;
-use session::{Outgoing, Sent, Session};
+pub use session::{MAX_PICTURES, MAX_WRITTEN};
+use session::{Outgoing, Session};
 
 /// How long a plug-in has to end after it was told to.
 pub const QUIT_GRACE: Duration = Duration::from_secs(2);
@@ -166,10 +166,8 @@ pub struct Host {
     state: State,
     /// When the time is up for what the plug-in is handling, on the reader's clock.
     handling: Option<Instant>,
-    /// How many frames had been read when the plug-in was handed something last: those say nothing about it.
+    /// How many frames had been read when the plug-in was handed something last: none of those takes it up.
     handed: u64,
-    /// And when that was `Open`.
-    opened: Option<u64>,
 }
 
 impl Host {
@@ -197,7 +195,7 @@ impl Host {
             // Neither is what it reads of use, though a program it left behind may hold that pipe as well.
             writer.stop();
         })?;
-        let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0, opened: None };
+        let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
         host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark }, &[]));
         Ok(host)
     }
@@ -399,8 +397,7 @@ impl Host {
                 if let State::Starting(_) = self.state {
                     return Err(Fault::Order);
                 }
-                let sent = Sent { in_panel: self.opened.is_some_and(|opened| number >= opened), since: number >= self.handed };
-                let action = self.session.receive(message, payload, sent)?;
+                let action = self.session.receive(message, payload)?;
                 // It may have closed the panel, or left an answer to hand over.
                 self.hand_over();
                 Ok(action.map(Step::Action))
@@ -412,7 +409,8 @@ impl Host {
                     Ok(None)
                 }
                 (FromProcess::Ready { api }, State::Starting(_)) => Err(Fault::Api(api)),
-                (FromProcess::Done, State::Running) if number >= self.handed && self.handling.take().is_some() => {
+                (FromProcess::Taken, State::Running) if number >= self.handed && self.handling.is_some() && self.session.take_up() => Ok(None),
+                (FromProcess::Done, State::Running) if self.session.is_taken_up() && self.handling.take().is_some() => {
                     self.session.done();
                     self.hand_over();
                     Ok(Some(Step::Done))
@@ -435,16 +433,16 @@ impl Host {
         if self.handling.is_some() || !matches!(self.state, State::Running) {
             return;
         }
-        let (frame, opens) = loop {
+        let frame = loop {
             let (message, payload) = match self.session.hand_over() {
                 Some(Outgoing::Message(message, payload)) => (message, payload),
                 Some(Outgoing::Own(message)) => (message, Vec::new()),
-                Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), false),
+                Some(Outgoing::Theme(dark)) => break wire::encode(&ToProcess::Theme { dark }, &[]),
                 None => return,
             };
             let frame = wire::to_plugin(&message, &payload);
             if wire::fits(&frame) {
-                break (frame, matches!(message, ToPlugin::Open { .. }));
+                break frame;
             }
             self.session.too_long(message);
         };
@@ -454,9 +452,6 @@ impl Host {
             (state.now(), state.read)
         };
         self.handed = read;
-        if opens {
-            self.opened = Some(read);
-        }
         self.handling = Some(now + self.limits.time_per_message);
         self.say(frame);
     }
@@ -814,9 +809,44 @@ mod tests {
         let mut host = silent();
         host.open(None);
         assert_eq!(host.next(), None);
-        says(&host, &FromProcess::Done);
-        assert_eq!(host.next(), Some(Step::Done));
+        does(&mut host);
         host
+    }
+
+    /// It takes up what it was handed, and is done with it.
+    fn does(host: &mut Host) {
+        says(host, &FromProcess::Taken);
+        says(host, &FromProcess::Done);
+        assert_eq!(host.next(), Some(Step::Done));
+    }
+
+    #[test]
+    fn what_a_thread_sent_without_a_panel_is_not_the_next_ones_however_late_it_is_read() {
+        let mut host = opened();
+        host.close();
+        does(&mut host);
+        host.open(None);
+        // Read after `Open` was handed over, and sent before the plug-in had it.
+        says_to(&host, &protocol::FromPlugin::Close);
+        assert_eq!(host.next(), None);
+        assert!(host.is_open());
+        says(&host, &FromProcess::Taken);
+        says_to(&host, &protocol::FromPlugin::Close);
+        assert_eq!(host.next(), Some(Step::Action(Action::Close)));
+        assert!(!host.is_open());
+    }
+
+    #[test]
+    fn a_message_is_taken_up_once_and_before_it_is_done_with() {
+        for said in [&[FromProcess::Done][..], &[FromProcess::Taken, FromProcess::Taken]] {
+            let mut host = opened();
+            host.input("a");
+            said.iter().for_each(|m| says(&host, m));
+            assert_eq!(ended(&mut host), End::Fault(Fault::Order), "{said:?}");
+        }
+        let mut host = opened();
+        says(&host, &FromProcess::Taken);
+        assert_eq!(ended(&mut host), End::Fault(Fault::Order), "nothing was handed over");
     }
 
     #[test]
@@ -824,7 +854,9 @@ mod tests {
         let mut host = opened();
         host.input("a");
         host.input("b");
+        says(&host, &FromProcess::Taken);
         says(&host, &FromProcess::Done);
+        says(&host, &FromProcess::Taken);
         says(&host, &FromProcess::Done);
         assert_eq!(host.next(), Some(Step::Done), "with \"a\"; \"b\" is handed over");
         assert_eq!(ended(&mut host), End::Fault(Fault::Order));
@@ -905,19 +937,17 @@ mod tests {
             says(&host, &FromProcess::Done);
         }
         let to = host.inbox.clone();
-        let reader = std::thread::spawn(move || to.put(wire::encode(&protocol::FromPlugin::Close, &[])));
+        let reader = std::thread::spawn(move || to.put(wire::encode(&FromProcess::Taken, &[])));
         while host.inbox.state().since.is_none() {
             std::thread::sleep(Duration::from_millis(1));
         }
         host.open(None);
-        let opened = host.opened.unwrap();
         host.inbox.state().clear();
         host.inbox.changed.notify_all();
         assert!(reader.join().unwrap());
         let Taken::Frame(frame) = host.inbox.take() else { panic!("the one that waited") };
-        assert!(frame.number < opened);
-        assert_eq!(host.receive(frame), Ok(None));
-        assert!(host.is_open(), "a `Close` from before the panel does not close it");
+        assert!(frame.number < host.handed);
+        assert_eq!(host.receive(frame), Err(Fault::Order), "it does not take up what came after it");
     }
 
     #[test]
