@@ -138,8 +138,8 @@ impl Default for ImageGen {
             sign_in: SignIn::Idle,
             renewing: None,
             strays: Vec::new(),
-            openai: KeySlot::default(),
-            gemini: KeySlot::default(),
+            openai: KeySlot::holding(Lane::Key, String::new()),
+            gemini: KeySlot::holding(Lane::Gemini, String::new()),
             prompt: String::new(),
             settings: Settings::default(),
             before: None,
@@ -160,37 +160,39 @@ impl Default for ImageGen {
 
 /// A service's API key and the field it is typed in.
 struct KeySlot {
+    /// Whose key it is to be.
+    lane: Lane,
     key: String,
     draft: String,
     editing: bool,
 }
 
-impl Default for KeySlot {
-    fn default() -> Self {
-        KeySlot::holding(String::new())
-    }
-}
-
 impl KeySlot {
-    fn holding(key: String) -> KeySlot {
+    fn holding(lane: Lane, key: String) -> KeySlot {
         KeySlot {
-            editing: !key_ok(&key),
+            lane,
+            editing: !key_for(lane, &key),
             key,
             draft: String::new(),
         }
     }
 
-    fn ready(&self) -> bool {
-        key_ok(&self.key) && !self.editing
+    /// The key there is can be sent to its service. One that is plainly the other's may be there from an older version.
+    fn usable(&self) -> bool {
+        key_for(self.lane, &self.key)
     }
 
-    /// Takes the key typed, if it can be one of `lane`'s, and hides the field; true when it did.
-    fn take(&mut self, lane: Lane) -> bool {
+    fn ready(&self) -> bool {
+        self.usable() && !self.editing
+    }
+
+    /// Takes the key typed, if it can be one of its service's, and hides the field; true when it did.
+    fn take(&mut self) -> bool {
         let key = self.draft.trim();
-        if !self.editing || !key_ok(key) || other_service(lane, key) {
+        if !self.editing || !key_for(self.lane, key) {
             return false;
         }
-        *self = KeySlot::holding(key.to_string());
+        *self = KeySlot::holding(self.lane, key.to_string());
         true
     }
 }
@@ -304,6 +306,10 @@ fn other_service(lane: Lane, key: &str) -> bool {
     }
 }
 
+fn key_for(lane: Lane, key: &str) -> bool {
+    key_ok(key) && !other_service(lane, key)
+}
+
 impl Plugin for ImageGen {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         match message {
@@ -388,8 +394,8 @@ impl ImageGen {
     fn restore(&mut self, r: Record, host: &mut Host) {
         self.lane = r.lane;
         self.session = r.session;
-        self.openai = KeySlot::holding(r.key);
-        self.gemini = KeySlot::holding(r.gemini_key);
+        self.openai = KeySlot::holding(Lane::Key, r.key);
+        self.gemini = KeySlot::holding(Lane::Gemini, r.gemini_key);
         self.settings = r.settings;
         // The oldest first, so a newer one has the higher number.
         for e in r.entries.into_iter().rev() {
@@ -584,7 +590,7 @@ impl ImageGen {
     }
 
     fn take_keys(&mut self) {
-        let taken = [self.openai.take(Lane::Key), self.gemini.take(Lane::Gemini)];
+        let taken = [self.openai.take(), self.gemini.take()];
         self.changed |= taken.contains(&true);
     }
 
@@ -610,6 +616,7 @@ impl ImageGen {
             }
             "model" if self.lane == Lane::Gemini => self.settings.gemini_model = option,
             "model" => self.settings.model = option,
+            "quality" if self.lane == Lane::Account => self.settings.account_quality = option,
             "quality" => self.settings.quality = option,
             "resolution" => self.settings.resolution = option,
             _ => return,
@@ -645,10 +652,13 @@ impl ImageGen {
                 slot.editing = true;
             }
             "keep_key" => {
-                let key = std::mem::take(&mut self.slot(lane).key);
-                *self.slot(lane) = KeySlot::holding(key);
+                let slot = self.slot(lane);
+                *slot = KeySlot::holding(slot.lane, std::mem::take(&mut slot.key));
             }
-            "forget_key" => *self.slot(lane) = KeySlot::default(),
+            "forget_key" => {
+                let slot = self.slot(lane);
+                *slot = KeySlot::holding(slot.lane, String::new());
+            }
             "clear" if self.clearing => {
                 self.clearing = false;
                 self.entries.retain(|e| e.unsaved() || e.writing.is_some());
@@ -656,7 +666,7 @@ impl ImageGen {
             "clear" => self.clearing = true,
             "replace_record" if self.foreign => (self.keeps, self.foreign) = (true, false),
             "retry_all" => {
-                let failed: Vec<u32> = self.again().map(|j| j.id).collect();
+                let failed = self.next_again();
                 return self.retry(&failed, lane, host);
             }
             // The rest is about the picture shown.
@@ -757,6 +767,25 @@ impl ImageGen {
             .filter(|j| matches!(j.failed, Some((_, true))))
     }
 
+    /// Those of them there is room for now, the first started first. One at least, so that why it cannot be is said.
+    fn next_again(&self) -> Vec<u32> {
+        let room = MAX_AT_ONCE.saturating_sub(self.places_taken()).max(1);
+        self.again().map(|j| j.id).take(room).collect()
+    }
+
+    /// So many failed, or with so much in reference pictures, that no more are taken beside them.
+    fn too_many_failed(&self) -> bool {
+        let failed = || self.jobs.iter().filter(|j| j.failed.is_some());
+        let mut held: Vec<&Rc<Vec<u8>>> = Vec::new();
+        for (_, bytes) in failed().flat_map(|j| j.references.iter()) {
+            if !held.iter().any(|h| Rc::ptr_eq(h, bytes)) {
+                held.push(bytes);
+            }
+        }
+        let bytes: usize = held.iter().map(|b| b.len()).sum();
+        failed().count() >= MAX_AT_ONCE || bytes > HELD_BUDGET
+    }
+
     /// Makes these failed ones again, paid with `lane`.
     fn retry(&mut self, ids: &[u32], lane: Lane, host: &mut Host) {
         let mut chosen = self.jobs.iter().filter(|j| ids.contains(&j.id));
@@ -817,7 +846,8 @@ impl ImageGen {
         self.settings
             .take(&origin.model, &origin.size, &origin.quality);
         self.changed = true;
-        if self.before.is_none() && !before.0.trim().is_empty() && before.0 != self.prompt {
+        let written = !before.0.trim().is_empty() && before.0 != self.prompt;
+        if self.before.is_none() && (written || before.1 != self.settings) {
             self.before = Some(before);
         }
     }
@@ -976,7 +1006,9 @@ impl ImageGen {
         };
         if lane == Lane::Account && self.session.is_none() {
             Some("先登录 ChatGPT，或改用 API 密钥")
-        } else if slot.is_some_and(|s| !key_ok(&s.key)) {
+        } else if slot.is_some_and(|s| !s.usable() && !s.key.is_empty()) {
+            Some("存着的密钥是另一家的，不会送出去；先填入这一家的密钥")
+        } else if slot.is_some_and(|s| !s.usable()) {
             Some(if lane == Lane::Gemini {
                 "先填入你的 Gemini API 密钥"
             } else {
@@ -1007,6 +1039,9 @@ impl ImageGen {
             Some("参考图还在读取，稍等一下")
         } else if states().any(|s| matches!(s, Loaded::Failed(_))) {
             Some("有参考图用不了，先移除它")
+        } else if self.active() > 0 && self.too_many_failed() {
+            // With none on their way a new start clears them.
+            Some("没画成的太多了：先移除或重试几张，或等正在画的完成")
         } else {
             self.cannot_start(self.lane, 1, self.reference_bytes())
         }
@@ -1566,11 +1601,7 @@ impl ImageGen {
             ));
         }
         self.composer(&mut children);
-        if self.lane_ready() {
-            if self.settings_open {
-                self.settings_part(&mut children);
-            }
-        } else {
+        if self.settings_open || !self.lane_ready() {
             self.settings_part(&mut children);
         }
         self.references_part(&mut children);
@@ -1687,7 +1718,8 @@ impl ImageGen {
             Lane::Gemini => children.push(choice("model", "模型", GEMINI_MODELS, &s.gemini_model)),
         }
         children.push(match self.lane {
-            Lane::Account | Lane::Key => choice("quality", "质量", QUALITIES, &s.quality),
+            Lane::Account => choice("quality", "质量", QUALITIES, &s.account_quality),
+            Lane::Key => choice("quality", "质量", QUALITIES, &s.quality),
             Lane::Gemini => choice("resolution", "清晰度", RESOLUTIONS, &s.resolution),
         });
         let words = match self.lane {
@@ -1711,14 +1743,18 @@ impl ImageGen {
                 "OpenAI API 密钥（在 platform.openai.com 建立），填完按 Enter；加密存在这台电脑",
             ),
         };
-        let children = if slot.editing && key_ok(&slot.key) {
+        let children = if slot.editing && slot.usable() {
             vec![
                 field(id, &slot.draft, new, true),
                 button("keep_key", "不换了", true),
                 button("forget_key", "删掉原来的", true),
             ]
         } else if slot.editing {
-            vec![field(id, &slot.draft, first, true)]
+            let mut children = vec![field(id, &slot.draft, first, true)];
+            if !slot.key.is_empty() {
+                children.push(button("forget_key", "删掉原来的", true));
+            }
+            children
         } else {
             vec![
                 text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
@@ -1831,16 +1867,13 @@ impl ImageGen {
             .or(self.again().next())
         {
             let words = retry_label(job.auth.lane(), self.lane);
-            let several = self.again().count() > 1;
-            line.push(button(
-                "retry_all",
-                &if several {
-                    format!("全部{words}")
-                } else {
-                    words.into()
-                },
-                true,
-            ));
+            let (all, now) = (self.again().count(), self.next_again().len());
+            let words = match all {
+                1 => words.into(),
+                _ if now < all => format!("{words}：先画 {now} 张"),
+                _ => format!("全部{words}"),
+            };
+            line.push(button("retry_all", &words, true));
         }
         children.push(row("failures_row", line));
     }

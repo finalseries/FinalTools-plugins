@@ -8,7 +8,7 @@
 use ft_plugin_guest::core::protocol::MAX_RECORD;
 use serde::{Deserialize, Serialize};
 
-use crate::api::{Lane, Settings};
+use crate::api::{Lane, Settings, ACCOUNT_MODEL};
 use crate::chatgpt::Session;
 use crate::picture::Origin;
 
@@ -45,7 +45,9 @@ struct Head {
     model: String,
     size: String,
     quality: String,
-    /// These three from version 2 on.
+    /// These four from version 2 on; before, the subscription had the key's quality.
+    #[serde(default)]
+    account_quality: Option<String>,
     #[serde(default)]
     gemini_key: String,
     #[serde(default)]
@@ -93,6 +95,7 @@ impl Record {
             model: self.settings.model.clone(),
             size: self.settings.shape.clone(),
             quality: self.settings.quality.clone(),
+            account_quality: Some(self.settings.account_quality.clone()),
             gemini_key: self.gemini_key.clone(),
             gemini_model: self.settings.gemini_model.clone(),
             resolution: self.settings.resolution.clone(),
@@ -135,6 +138,8 @@ impl Record {
         // What is no longer offered, and what version 1 did not have, is as at the beginning.
         let mut settings = Settings::default();
         settings.take(&head.model, &head.size, &head.quality);
+        let account = head.account_quality.as_ref().unwrap_or(&head.quality);
+        settings.take(ACCOUNT_MODEL, "", account);
         settings.take(&head.gemini_model, "", &head.resolution);
         thumbs.is_empty().then_some(Record {
             lane: head.lane,
@@ -180,6 +185,7 @@ mod tests {
             settings: Settings {
                 shape: "21:9".into(),
                 quality: "low".into(),
+                account_quality: "high".into(),
                 resolution: "2K".into(),
                 ..Settings::default()
             },
@@ -208,6 +214,7 @@ mod tests {
             settings: Settings {
                 shape: "2:3".into(),
                 quality: "low".into(),
+                account_quality: "low".into(),
                 ..Settings::default()
             },
             ..record(vec![])

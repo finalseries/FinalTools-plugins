@@ -600,6 +600,67 @@ fn a_spent_account_a_bad_key_and_no_network_wait_for_the_person() {
     );
 }
 
+/// Fails the picture asked for, for a reason that may pass.
+fn fail(p: &mut ImageGen, a: &Asked) {
+    answer(p, a.request, 500, vec![], b"");
+}
+
+/// Failed ones stay beside one that is on its way, as many as can be made again at a time and some more; trying all again
+/// takes as many as there is room for.
+#[test]
+fn what_failed_does_not_pile_up_and_is_tried_again_in_parts() {
+    let mut p = ready();
+    let slow = presses(&mut p, 1);
+    for a in presses(&mut p, 7) {
+        fail(&mut p, &a);
+    }
+    for a in presses(&mut p, 7) {
+        fail(&mut p, &a);
+    }
+    assert_eq!((p.jobs.len(), p.active()), (15, 1));
+    let out = click(&mut p, "generate");
+    assert!(asked(&out).is_empty() && notices(&out)[0].contains("没画成的太多了"));
+
+    let label = |p: &ImageGen| match p.tree().find("retry_all").map(|n| n.kind.clone()) {
+        Some(Kind::Button { label, .. }) => label,
+        _ => String::new(),
+    };
+    assert_eq!(label(&p), "重试：先画 7 张");
+    fail(&mut p, &slow[0]);
+    assert_eq!(label(&p), "重试：先画 8 张");
+    let first = asked(&click(&mut p, "retry_all"));
+    assert_eq!((first.len(), p.active()), (8, 8));
+    let out = click(&mut p, "retry_all");
+    assert!(asked(&out).is_empty() && notices(&out)[0].contains("最多生成 8 张"));
+    for (i, a) in first.iter().enumerate() {
+        make(&mut p, a.request, &png(8, 8), i as u32);
+    }
+    assert_eq!(label(&p), "全部重试");
+    assert_eq!(asked(&click(&mut p, "retry_all")).len(), 7);
+}
+
+/// Different reference pictures with each: what failed holds only so many bytes of them.
+#[test]
+fn what_failed_holds_only_so_much() {
+    let mut p = ready();
+    let mut slow = None;
+    let mut tries = 0;
+    loop {
+        p.references.clear();
+        let mut large = png(8, 8);
+        large.resize(MAX_REFERENCE_BYTES as usize, 0);
+        drop_file(&mut p, tries, "a.png", &large);
+        let all = presses(&mut p, 1);
+        match (all.first(), &slow) {
+            (None, _) => break,
+            (Some(a), None) => slow = Some(a.request),
+            (Some(a), Some(_)) => fail(&mut p, a),
+        }
+        tries += 1;
+    }
+    assert_eq!(tries, 8, "one on its way, and seven failed of 15 MB each");
+}
+
 #[test]
 fn pictures_dropped_go_along_and_say_what_made_them() {
     let mut p = ready();
@@ -638,6 +699,19 @@ fn pictures_dropped_go_along_and_say_what_made_them() {
     press(&mut p, "references", 0, "reuse");
     change(&mut p, "prompt", "写了别的");
     assert!(p.tree().find("undo").is_none(), "typing goes on from here");
+    // The settings alone can be had back too.
+    for prompt in ["", "旧的 提示词"] {
+        change(&mut p, "prompt", prompt);
+        p.settings = Settings::default();
+        press(&mut p, "references", 0, "reuse");
+        assert_eq!(p.settings.shape, "2:3");
+        click(&mut p, "undo");
+        assert_eq!(
+            (p.prompt.as_str(), &p.settings),
+            (prompt, &Settings::default())
+        );
+    }
+    change(&mut p, "prompt", "写了别的");
     // Which one is changed can be chosen.
     press(&mut p, "references", 1, "first");
     assert_eq!(rows(&p, "references")[0].title, "b.jpg");
@@ -1567,8 +1641,8 @@ fn a_changed_interface_is_said_and_the_key_takes_over_when_asked() {
 #[test]
 fn the_key_is_offered_only_where_it_may_help() {
     let mut p = signed_in("at-1", "rt-1");
-    p.openai = KeySlot::holding(KEY.into());
-    p.gemini = KeySlot::holding(GEMINI_KEY.into());
+    p.openai = KeySlot::holding(Lane::Key, KEY.into());
+    p.gemini = KeySlot::holding(Lane::Gemini, GEMINI_KEY.into());
     let all = presses(&mut p, 2);
     let blocked = br#"{"error":{"code":"moderation_blocked","message":"no"}}"#;
     answer(&mut p, all[0].request, 400, vec![], blocked);
@@ -1737,6 +1811,42 @@ fn a_key_does_not_go_to_the_other_service() {
     assert!(!p.openai.ready() && !p.gemini.ready());
     assert!(notices(&submit(&mut p, "gemini_key", GEMINI_KEY)).is_empty());
     assert_eq!(presses(&mut p, 1).len(), 1);
+
+    // An older version took any key: what it left is not sent either, and can be replaced or deleted.
+    let left = Record {
+        lane: Lane::Key,
+        key: GEMINI_KEY.into(),
+        ..Record::default()
+    };
+    let bytes = left.encode();
+    let there = RecordOutcome::Data {
+        size: bytes.len() as u64,
+    };
+    let (mut p, _) = open(there, &bytes);
+    change(&mut p, "prompt", "x");
+    let out = click(&mut p, "generate");
+    assert!(asked(&out).is_empty() && notices(&out)[0].contains("另一家"));
+    assert!(p.tree().find("key").is_some() && p.tree().find("keep_key").is_none());
+    click(&mut p, "forget_key");
+    assert!(p.openai.key.is_empty() && p.tree().find("forget_key").is_none());
+    change(&mut p, "key", KEY);
+    assert_eq!(bearer(&presses(&mut p, 1)[0]), KEY);
+}
+
+/// Each way of paying keeps its own quality, also across an opening.
+#[test]
+fn each_way_of_paying_has_its_own_quality() {
+    let mut p = ready();
+    p.settings_open = true;
+    for (lane, quality) in [("account", "high"), ("openai", "low")] {
+        pick(&mut p, "lane", lane);
+        pick(&mut p, "quality", quality);
+    }
+    pick(&mut p, "lane", "gemini");
+    pick(&mut p, "resolution", "2K");
+    let kept = Record::decode(&p.record()).unwrap().settings;
+    let each = [Lane::Account, Lane::Key, Lane::Gemini].map(|lane| kept.params(lane).quality);
+    assert_eq!(each, ["high", "low", "2K"]);
 }
 
 #[test]

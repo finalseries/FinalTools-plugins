@@ -5,11 +5,13 @@
 //! ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b),
 //! `lib/imageMetadata.ts`. Copyright (c) 2026 Jun. MIT licence, see `LICENSE-ima2` beside this crate's `Cargo.toml`.
 //! ima2-gen has its image library write the file anew; here the packet is one more `iTXt` chunk after a PNG's `IHDR`, or
-//! one more `APP1` segment among those a JPEG starts with, and every other byte stays as the service sent it.
+//! one more `APP1` segment among those a JPEG starts with, or a part of the packet the JPEG has already; every other byte
+//! stays as the service sent it.
 
 use std::io::Cursor;
 
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::metadata::Orientation;
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 
@@ -80,16 +82,20 @@ fn segments(jpeg: &[u8]) -> impl Iterator<Item = (u8, &[u8], usize, usize)> {
         jpeg.len()
     };
     std::iter::from_fn(move || {
-        let [0xff, marker, a, b] = *jpeg.get(at..)?.first_chunk::<4>()? else {
+        // Any number of 0xff may fill the place before a marker.
+        let mut start = at;
+        while jpeg.get(start..start + 2)? == [0xff, 0xff] {
+            start += 1;
+        }
+        let [0xff, marker, a, b] = *jpeg.get(start..)?.first_chunk::<4>()? else {
             return None;
         };
         // A scan's start, the picture's end, and markers that have no length.
-        if matches!(marker, 0x00 | 0x01 | 0xd0..=0xda | 0xff) {
+        if matches!(marker, 0x00 | 0x01 | 0xd0..=0xda) {
             return None;
         }
-        let start = at;
-        let end = at + 2 + usize::from(u16::from_be_bytes([a, b]));
-        let data = jpeg.get(at + 4..end)?;
+        let end = start + 2 + usize::from(u16::from_be_bytes([a, b]));
+        let data = jpeg.get(start + 4..end)?;
         at = end;
         Some((marker, data, start, end))
     })
@@ -140,7 +146,8 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn xmp(origin: &Origin) -> Option<String> {
+/// What of an XMP packet is this plug-in's.
+fn description(origin: &Origin) -> Option<String> {
     let json = serde_json::to_string(&Packet {
         schema: SCHEMA.into(),
         origin: origin.clone(),
@@ -150,38 +157,69 @@ fn xmp(origin: &Origin) -> Option<String> {
         return None;
     }
     Some(format!(
-        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:ftig=\"{NAMESPACE}\" ftig:Generation=\"{}\"/></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>",
+        "{DESCRIPTION}\"{NAMESPACE}\" ftig:Generation=\"{}\"/>",
         xml_escape(&json)
     ))
 }
 
-/// The PNG or JPEG with `origin` written into it; the bytes as they were when they are neither, or when the prompt is
-/// longer than a JPEG's segment.
+const DESCRIPTION: &str = "<rdf:Description xmlns:ftig=";
+
+fn xmp(description: &str) -> String {
+    format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{description}</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>"
+    )
+}
+
+/// The packet `there` with `description` in it, in place of one written before. None when there is no place for it.
+fn merged(there: &[u8], description: &str) -> Option<String> {
+    let mut packet = std::str::from_utf8(there).ok()?.to_string();
+    // It ends at the first `/>`: what is in it is escaped.
+    while let Some(from) = packet.find(DESCRIPTION) {
+        let to = from + packet[from..].find("/>")? + 2;
+        packet.replace_range(from..to, "");
+    }
+    packet.insert_str(packet.rfind("</rdf:RDF>")?, description);
+    Some(packet)
+}
+
+/// The PNG or JPEG with `origin` written into it; the bytes as they were when they are neither, when the prompt is longer
+/// than a JPEG's segment, or when a JPEG has XMP it cannot be added to: a second packet would hide the first.
 pub fn with_origin(picture: Vec<u8>, origin: &Origin) -> Vec<u8> {
     if !picture.starts_with(&[0xff, 0xd8]) {
         return in_png(picture, origin);
     }
-    let Some(xmp) = xmp(origin) else {
+    let Some(own) = description(origin).filter(|_| size(&picture).is_some()) else {
         return picture;
+    };
+    let there = segments(&picture)
+        .filter(|(marker, ..)| *marker == 0xe1)
+        .find_map(|(_, data, start, end)| Some((data.strip_prefix(XMP_SEGMENT)?, start, end)));
+    let (xmp, from, to) = if let Some((packet, start, end)) = there {
+        let Some(packet) = merged(packet, &own) else {
+            return picture;
+        };
+        (packet, start, end)
+    } else {
+        // After the segments that have to be the first: JFIF's and Exif's.
+        let at = segments(&picture)
+            .take_while(|(marker, data, ..)| {
+                *marker == 0xe0 || *marker == 0xe1 && data.starts_with(b"Exif\0")
+            })
+            .last()
+            .map_or(2, |(.., end)| end);
+        (xmp(&own), at, at)
     };
     let Ok(length) = u16::try_from(2 + XMP_SEGMENT.len() + xmp.len()) else {
         return picture;
     };
-    // After the segments that have to be the first: JFIF's and Exif's.
-    let at = segments(&picture)
-        .take_while(|(marker, data, ..)| {
-            *marker == 0xe0 || *marker == 0xe1 && data.starts_with(b"Exif\0")
-        })
-        .last()
-        .map_or(2, |(.., end)| end);
     let length = length.to_be_bytes();
     let parts = [
-        &picture[..at],
+        &picture[..from],
         &[0xff, 0xe1],
         &length,
         XMP_SEGMENT,
         xmp.as_bytes(),
-        &picture[at..],
+        &picture[to..],
     ];
     parts.concat()
 }
@@ -190,7 +228,9 @@ fn in_png(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
     let Some((b"IHDR", _, after)) = chunks(&png).next() else {
         return png;
     };
-    let Some(xmp) = xmp(origin) else { return png };
+    let Some(xmp) = description(origin).map(|own| xmp(&own)) else {
+        return png;
+    };
     // iTXt: the keyword, a null, not compressed (two zeros), no language and no translated keyword (a null each).
     let mut data = XMP_KEYWORD.to_vec();
     data.extend_from_slice(&[0; 5]);
@@ -226,22 +266,24 @@ pub fn origin(picture: &[u8]) -> Option<Origin> {
     })
 }
 
-/// A small JPEG of a PNG or JPEG, at most `side` on its longer side. None for one that does not decode.
+/// A small JPEG of a PNG or JPEG, at most `side` on its longer side and the way up it is to be seen. None for one that does not decode.
 pub fn small(picture: &[u8], side: u32) -> Option<Vec<u8>> {
     if !picture.starts_with(&[0xff, 0xd8]) {
         return small_png(picture, side);
     }
-    let decoder = JpegDecoder::new(Cursor::new(picture)).ok()?;
+    let mut decoder = JpegDecoder::new(Cursor::new(picture)).ok()?;
+    let turned = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let (width, height) = decoder.dimensions();
     if u64::from(width) * u64::from(height) > MAX_PIXELS {
         return None;
     }
     let whole = image::DynamicImage::from_decoder(decoder).ok()?;
-    let fitted = if width.max(height) > side {
+    let mut fitted = if width.max(height) > side {
         whole.thumbnail(side, side)
     } else {
         whole
     };
+    fitted.apply_orientation(turned);
     let rgb = fitted.into_rgb8();
     jpeg(&rgb, rgb.width(), rgb.height())
 }
@@ -420,6 +462,98 @@ pub(crate) mod tests {
         );
         for cut in 0..written.len().min(4_000) {
             let _ = (origin(&written[..cut]), size(&written[..cut]));
+        }
+    }
+
+    /// A JPEG with this put in after its JFIF segment.
+    fn jpg_with(parts: &[&[u8]]) -> Vec<u8> {
+        let plain = jpg(120, 60);
+        let (.., first) = segments(&plain).next().unwrap();
+        [&plain[..first], &parts.concat(), &plain[first..]].concat()
+    }
+
+    fn app1(data: &[u8]) -> Vec<u8> {
+        let length = (data.len() as u16 + 2).to_be_bytes();
+        [&[0xff, 0xe1], &length[..], data].concat()
+    }
+
+    /// Exif that says how the picture is turned and nothing else.
+    fn exif(turned: u8) -> Vec<u8> {
+        let tiff = [
+            &b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0"[..],
+            &[turned, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        app1(&tiff.concat())
+    }
+
+    #[test]
+    fn bytes_that_fill_before_a_marker_are_passed_over() {
+        let filled = jpg_with(&[&[0xff, 0xff], &exif(1)]);
+        let written = with_origin(filled.clone(), &made());
+        assert_eq!(origin(&written), Some(made()));
+        let markers: Vec<u8> = segments(&written).map(|(marker, ..)| marker).collect();
+        assert_eq!(markers[..3], [0xe0, 0xe1, 0xe1], "after JFIF's and Exif's");
+        assert!(segments(&written).nth(1).unwrap().1.starts_with(b"Exif"));
+        assert!(small(&written, THUMB_SIDE).is_some());
+        let again = jpg_with(&[
+            &[0xff, 0xff, 0xff],
+            &app1(&[XMP_SEGMENT, xmp(&description(&made()).unwrap()).as_bytes()].concat()),
+        ]);
+        assert_eq!(origin(&again), Some(made()));
+    }
+
+    #[test]
+    fn a_jpeg_cut_off_is_left_alone() {
+        for cut in [&b"\xff\xd8"[..], b"\xff\xd8\xff\xe0", &jpg(12, 6)[..30]] {
+            assert_eq!(with_origin(cut.to_vec(), &made()), cut);
+        }
+    }
+
+    #[test]
+    fn xmp_that_is_there_is_added_to_and_stays() {
+        let theirs = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"r\"><rdf:Description about=\"\"/></rdf:RDF></x:xmpmeta>";
+        let picture = jpg_with(&[&app1(&[XMP_SEGMENT, theirs.as_bytes()].concat())]);
+        let packets = |p: &[u8]| -> Vec<String> {
+            segments(p)
+                .filter_map(|(_, data, ..)| data.strip_prefix(XMP_SEGMENT))
+                .map(|x| String::from_utf8(x.to_vec()).unwrap())
+                .collect()
+        };
+        let once = with_origin(picture.clone(), &made());
+        let other = Origin {
+            prompt: "另一句 /> 话".into(),
+            ..made()
+        };
+        for (written, wanted) in [
+            (once.clone(), made()),
+            (with_origin(once.clone(), &other), other),
+            (
+                with_origin(with_origin(jpg(8, 8), &made()), &made()),
+                made(),
+            ),
+        ] {
+            assert_eq!(origin(&written), Some(wanted));
+            let all = packets(&written);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].matches("ftig:Generation").count(), 1);
+            assert!(small(&written, THUMB_SIDE).is_some());
+        }
+        assert!(packets(&once)[0].contains("<rdf:Description about=\"\"/>"));
+        // XMP of a form it cannot be put into: nothing is hidden behind a second packet.
+        let odd = jpg_with(&[&app1(&[XMP_SEGMENT, b"<x/>"].concat())]);
+        assert_eq!(with_origin(odd.clone(), &made()), odd);
+    }
+
+    #[test]
+    fn a_picture_that_is_turned_is_shown_the_way_up_it_is() {
+        for (turned, shown) in [
+            (1, (120, 60)),
+            (3, (120, 60)),
+            (6, (60, 120)),
+            (8, (60, 120)),
+        ] {
+            let picture = jpg_with(&[&exif(turned)]);
+            assert_eq!(size(&small(&picture, THUMB_SIDE).unwrap()), Some(shown));
         }
     }
 

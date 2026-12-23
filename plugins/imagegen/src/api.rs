@@ -165,6 +165,8 @@ pub struct Settings {
     pub shape: String,
     pub model: String,
     pub quality: String,
+    /// The subscription's quality; its model is fixed.
+    pub account_quality: String,
     pub gemini_model: String,
     pub resolution: String,
 }
@@ -175,6 +177,7 @@ impl Default for Settings {
             shape: SHAPES[0].ratio.into(),
             model: MODELS[0].0.into(),
             quality: QUALITIES[0].0.into(),
+            account_quality: QUALITIES[0].0.into(),
             gemini_model: GEMINI_MODELS[0].0.into(),
             resolution: RESOLUTIONS[0].0.into(),
         }
@@ -200,7 +203,7 @@ impl Settings {
     pub fn params(&self, lane: Lane) -> Params {
         let shape = self.shape(lane);
         let (model, size, quality) = match lane {
-            Lane::Account => (ACCOUNT_MODEL, shape.pixels, self.quality.as_str()),
+            Lane::Account => (ACCOUNT_MODEL, shape.pixels, self.account_quality.as_str()),
             Lane::Key => (self.model.as_str(), shape.pixels, self.quality.as_str()),
             Lane::Gemini => (
                 self.gemini_model.as_str(),
@@ -220,10 +223,15 @@ impl Settings {
         if let Some(shape) = SHAPES.iter().find(|s| s.ratio == size || s.pixels == size) {
             self.shape = shape.ratio.into();
         }
+        let openai = if model == ACCOUNT_MODEL {
+            &mut self.account_quality
+        } else {
+            &mut self.quality
+        };
         for (now, wanted, offered) in [
             (&mut self.model, model, &MODELS[..]),
             (&mut self.gemini_model, model, &GEMINI_MODELS[..]),
-            (&mut self.quality, quality, &QUALITIES[..]),
+            (openai, quality, &QUALITIES[..]),
             (&mut self.resolution, quality, &RESOLUTIONS[..]),
         ] {
             if offered.iter().any(|(v, _)| *v == wanted) {
@@ -457,14 +465,15 @@ fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
             .flatten()
             .rev()
     };
-    let picture = blocks()
-        .filter(|b| b["type"] == "image")
-        .find_map(|b| base64::decode(b["data"].as_str()?));
-    if let Some(bytes) = picture {
-        return Ok(Made {
-            bytes,
-            created: sent,
-        });
+    // Never an earlier one when the last cannot be read: a draft is not what was asked for.
+    if let Some(last) = blocks().find(|b| b["type"] == "image") {
+        return match last["data"].as_str().and_then(base64::decode) {
+            Some(bytes) => Ok(Made {
+                bytes,
+                created: sent,
+            }),
+            None => Err(("Gemini 送来的图片读不出来，这一张可能已经计费".into(), true)),
+        };
     }
     let codes = [&answer["errors"][0], &answer["error"]].map(|e| e["code"].as_str());
     let code = codes.into_iter().flatten().next().unwrap_or_default();
@@ -992,12 +1001,17 @@ mod tests {
         let unsafe_one =
             json!({"status": "failed", "errors": [{"code": "image_safety", "message": "x"}]});
         assert_eq!(made(unsafe_one), Err((BLOCKED.into(), false)));
-        for empty in [
-            json!({}),
-            json!([]),
-            json!({"steps": [{"type": "model_output", "content": [image("?")]}]}),
-        ] {
+        for empty in [json!({}), json!([])] {
             assert!(made(empty).unwrap_err().0.contains("没有图片"));
+        }
+        for last in [image("?"), json!({"type": "image"})] {
+            let draft_first =
+                json!({"steps": [{"type": "model_output", "content": [image("ZGU="), last]}]});
+            let (why, again) = made(draft_first).unwrap_err();
+            assert!(
+                why.contains("读不出来") && again,
+                "never the draft before it: {why}"
+            );
         }
     }
 
@@ -1090,6 +1104,14 @@ mod tests {
                 assert_eq!(back.shape, shape.ratio, "read back from a picture");
             }
         }
+        // The subscription's quality and the key's are each their own.
+        let mut each = Settings::default();
+        each.take(ACCOUNT_MODEL, "", "high");
+        each.take(MODELS[0].0, "", "low");
+        assert_eq!(
+            [Lane::Account, Lane::Key].map(|lane| each.params(lane).quality),
+            ["high", "low"]
+        );
         // A picture's settings go to its own service; the other's stay.
         s.take(GEMINI_MODELS[1].0, "gone", "2K");
         assert_eq!(
