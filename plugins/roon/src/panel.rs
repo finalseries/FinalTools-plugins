@@ -187,6 +187,12 @@ impl Panel {
                 }
                 return self.draw();
             }
+            News::Unkept => {
+                return self.remote.notify(
+                    "没能记住现在的播放区域。关掉面板后，快捷键可能还是控制之前那个",
+                    Level::Warning,
+                )
+            }
             News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
             News::Cover { key, picture } => {
                 // A song later, it is the wrong one.

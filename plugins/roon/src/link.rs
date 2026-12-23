@@ -164,6 +164,8 @@ pub enum News {
         /// Whether they are remembered: none when they are the ones from before.
         kept: Option<bool>,
     },
+    /// The hotkeys are still for the zone from before once there is no panel.
+    Unkept,
     /// The server did not do something that was asked.
     Failed,
     /// The answer to an [`Order::Volume`].
@@ -228,6 +230,8 @@ pub struct Link<W> {
     back: Sender<Input>,
     patience: Patience,
     kept: Kept,
+    /// The last save went wrong. It is tried once more at the end.
+    unsaved: bool,
     /// The address the person typed, while it is not known to be right.
     typed: Option<String>,
     /// The person left a server: the next one is theirs to name, also when only one answers.
@@ -323,6 +327,7 @@ impl<W: Way> Link<W> {
             back,
             patience,
             kept,
+            unsaved: false,
             typed: None,
             choosing: false,
             without_token: false,
@@ -344,6 +349,9 @@ impl<W: Way> Link<W> {
                 end => end,
             };
             if let End::Stop = end {
+                if self.unsaved {
+                    self.save();
+                }
                 return;
             }
         }
@@ -404,13 +412,13 @@ impl<W: Way> Link<W> {
             Order::Keep(output) => {
                 self.kept.output = Some(output.clone());
                 self.kept.shown = Some(output);
-                self.save();
+                self.save_shown();
                 return None;
             }
             Order::Shown(output) => {
                 if self.kept.shown.as_ref() != Some(&output) {
                     self.kept.shown = Some(output);
-                    self.save();
+                    self.save_shown();
                 }
                 return None;
             }
@@ -445,7 +453,15 @@ impl<W: Way> Link<W> {
 
     fn save(&mut self) -> bool {
         self.kept.saved += 1;
-        self.way.save(&self.kept)
+        let saved = self.way.save(&self.kept);
+        self.unsaved = !saved;
+        saved
+    }
+
+    fn save_shown(&mut self) {
+        if !self.save() {
+            self.way.tell(News::Unkept);
+        }
     }
 
     fn keys(&mut self, kept: Option<bool>) {
@@ -935,7 +951,9 @@ mod tests {
             let _ = self.said.send(Said::News(news));
         }
         fn save(&mut self, kept: &Kept) -> bool {
-            self.said.send(Said::Saved(kept.clone())).is_ok()
+            let _ = self.said.send(Said::Saved(kept.clone()));
+            // One output that never can be.
+            kept.shown.as_deref() != Some("unsaved")
         }
         fn keys(&mut self, keys: &Keys) -> Vec<Press> {
             // The one for the next song is another program's.
@@ -1442,13 +1460,20 @@ mod tests {
         }
         let saved = [run.saved(), run.saved()].map(|k| (k.shown.unwrap(), k.output));
         assert_eq!(saved, [("o1".into(), None), ("o2".into(), None)]);
+        run.order(Order::Shown("unsaved".into()));
+        let failed = run.saved().saved;
+        run.news(News::Unkept);
         run.order(Order::Thumb("k".into()));
         let request = guest.asked("com.roonlabs.image:1/get_image");
         assert_eq!(request.json()["width"], THUMB);
         guest.picture(&request, b"jpeg");
         let (key, picture) = ("k".into(), Some(b"jpeg".to_vec()));
         run.news(News::Thumb { key, picture });
-        run.stop(guest);
+        // Tried once more at the end.
+        run.order(Order::Stop);
+        assert_eq!(run.saved().saved, failed + 1);
+        run.thread.join().unwrap();
+        while guest.next().is_some() {}
     }
 
     #[test]
