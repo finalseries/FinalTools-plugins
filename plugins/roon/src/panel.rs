@@ -10,6 +10,7 @@ use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, TextStyle, 
 use ft_plugin_guest::Remote;
 use serde_json::Value;
 
+use crate::browse::{Heard, Item, Page, Step};
 use crate::link::{Input, News, Order};
 use crate::sood::Server;
 use crate::zones::{clean, near, Again, Output, Playing, Settings, State, Zone, Zones};
@@ -17,6 +18,8 @@ use crate::zones::{clean, near, Again, Output, Playing, Settings, State, Zone, Z
 const COVER: PictureId = PictureId(1);
 /// Rows of zones and of servers, and outputs of one zone: far more than a house has, and few enough for the host.
 const MOST: usize = 100;
+/// Rows of what was found. Who has not seen it by then searches for it better.
+const MOST_FOUND: usize = 500;
 /// How long to wait for the server to tell a volume that was sent. It may never: when the output does not obey, or
 /// when somebody else was quicker.
 const REPORT: Duration = Duration::from_secs(2);
@@ -36,6 +39,7 @@ pub struct Panel {
     /// counted from what is shown, and what is shown is what the server says.
     aims: BTreeMap<String, Aim>,
     asks: u64,
+    search: Search,
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
     names: Vec<String>,
@@ -43,6 +47,28 @@ pub struct Panel {
     closed: bool,
 }
 
+#[derive(Default)]
+struct Search {
+    /// What the field was given, and what is in it now.
+    given: String,
+    typed: String,
+    /// None while there is nothing but the field.
+    found: Option<Found>,
+}
+
+/// The place in what was found.
+struct Found {
+    /// The last request, and what it was, while it has no answer.
+    ask: u64,
+    open: Option<Step>,
+    /// Counts the lists, so that a press on a row of the one before is not one on this one's.
+    number: u64,
+    page: Option<Page>,
+    /// The level of the first list: there is no way back from there.
+    top: u64,
+}
+
+/// A volume that was sent.
 struct Aim {
     ask: u64,
     to: f64,
@@ -72,6 +98,7 @@ impl Panel {
             has_cover: false,
             aims: BTreeMap::new(),
             asks: 0,
+            search: Search::default(),
             names: Vec::new(),
             drawn: None,
             closed: false,
@@ -105,6 +132,7 @@ impl Panel {
             }
             News::Volume { done: true, .. } => return,
             News::Volume { ask, .. } => return self.aims.retain(|_, a| a.ask != ask),
+            News::Browse { ask, heard } => return self.heard(ask, heard),
             News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
             News::Cover { key, picture } => {
                 // A song later, it is the wrong one.
@@ -123,6 +151,9 @@ impl Panel {
             // Asked for again when there is a server again.
             self.cover = None;
             self.aims.clear();
+        }
+        if self.shown().is_none() {
+            self.search.found = None;
         }
         self.want_cover();
         self.draw();
@@ -171,20 +202,27 @@ impl Panel {
         match event {
             Event::Clicked { id } => match id.split_once('.') {
                 None if id == "leave" => self.order(Order::Leave),
+                None if id == "search" => self.search(),
+                None => self.browse(&id),
                 Some((what, number)) => {
                     let name = number.parse().ok().and_then(|n: usize| self.names.get(n));
                     if let Some(name) = name.cloned() {
                         self.pressed(what, name);
                     }
                 }
-                None => {}
             },
+            Event::Changed { id, value } if id == "text" => self.search.typed = value,
+            Event::Submitted { id, value } if id == "text" => {
+                self.search.typed = value;
+                self.search();
+            }
             Event::Submitted { id, value } if id == "address" => {
                 let address = clean(&value);
                 if !address.is_empty() {
                     self.order(Order::Address(address));
                 }
             }
+            Event::RowClicked { list, row } if list == "found" => self.opened(&row),
             Event::RowClicked { list, row } => {
                 let Some(number) = row.parse::<usize>().ok() else {
                     return;
@@ -231,6 +269,107 @@ impl Panel {
             }
         };
         self.order(Order::Control { zone: of, what });
+    }
+
+    /// What was typed after the keyword in the input window.
+    pub fn input(&mut self, text: &str) {
+        self.search.given = clean(text);
+        self.search.typed = self.search.given.clone();
+        self.draw();
+    }
+
+    fn search(&mut self) {
+        let text = clean(&self.search.typed);
+        if text.is_empty() || self.shown().is_none() {
+            return;
+        }
+        self.search.found = Some(Found {
+            ask: 0,
+            open: None,
+            number: 0,
+            page: None,
+            top: 0,
+        });
+        self.step(Step::Search(text));
+    }
+
+    /// Nothing while another step is on its way: it was pressed on a list that is about to go.
+    fn step(&mut self, step: Step) {
+        let output = self.chosen.clone();
+        let (Some(output), Some(found)) = (output, &mut self.search.found) else {
+            return;
+        };
+        if found.open.is_some() {
+            return;
+        }
+        self.asks += 1;
+        let ask = self.asks;
+        (found.ask, found.open) = (ask, Some(step.clone()));
+        self.order(Order::Browse { output, step, ask });
+    }
+
+    fn browse(&mut self, button: &str) {
+        let Some(found) = &mut self.search.found else {
+            return;
+        };
+        match button {
+            "close" => self.search.found = None,
+            "back" => self.step(Step::Back),
+            "more" if found.open.is_none() => {
+                let Some(page) = &found.page else { return };
+                self.asks += 1;
+                let (level, from, ask) = (page.level, page.loaded, self.asks);
+                found.ask = ask;
+                self.order(Order::More { level, from, ask });
+            }
+            _ => {}
+        }
+    }
+
+    fn opened(&mut self, row: &str) {
+        let item = self.search.found.as_ref().and_then(|found| {
+            let (number, row) = row.split_once('.')?;
+            let same = number.parse() == Ok(found.number);
+            let item: usize = row.parse().ok()?;
+            found.page.as_ref().filter(|_| same)?.items.get(item)
+        });
+        if let Some(key) = item.and_then(|i| i.key.clone()) {
+            self.step(Step::Open(key));
+        }
+    }
+
+    fn heard(&mut self, ask: u64, heard: Heard) {
+        let Some(found) = self.search.found.as_mut().filter(|f| f.ask == ask) else {
+            return;
+        };
+        let step = found.open.take();
+        match heard {
+            Heard::Page(page) => {
+                if found.page.is_none() {
+                    found.top = page.level;
+                }
+                found.number += 1;
+                found.page = Some(page);
+            }
+            Heard::More(more) => {
+                if let Some(page) = &mut found.page {
+                    page.loaded = more.loaded;
+                    page.items.extend(more.items);
+                }
+            }
+            Heard::Done => {}
+            Heard::Said { text, error } => {
+                let level = if error { Level::Warning } else { Level::Info };
+                self.remote.notify(&short(&text), level);
+            }
+            Heard::Failed => {
+                self.remote.notify("Roon 没有执行这个操作", Level::Warning);
+                if matches!(step, Some(Step::Search(_))) {
+                    self.search.found = None;
+                }
+            }
+        }
+        self.draw();
     }
 
     fn sound(&mut self, button: &str, output: String) {
@@ -309,7 +448,13 @@ impl Panel {
             }
             View::Zones(zones) => {
                 let shown = self.chosen.as_ref().and_then(|o| zones.with(o));
-                if let Some(zone) = shown {
+                if shown.is_some() {
+                    lines.push(self.search.field());
+                }
+                let found = self.search.found.as_ref().filter(|_| shown.is_some());
+                if let Some(found) = found {
+                    found.draw(&mut lines);
+                } else if let Some(zone) = shown {
                     playing(&mut lines, zone, self.has_cover, &mut number);
                 }
                 let others = shown.is_none() || zones.all.len() > 1;
@@ -318,7 +463,7 @@ impl Panel {
                         "state",
                         "没有可用的播放区域。请在 Roon 的「设置 → 音频」里启用一个设备。",
                     ));
-                } else if others {
+                } else if others && found.is_none() {
                     if shown.is_some() {
                         lines.push(node("over-zones", Kind::Divider));
                     }
@@ -349,6 +494,56 @@ impl Panel {
         Tree {
             root: node("all", Kind::Column { children: lines }),
         }
+    }
+}
+
+impl Search {
+    fn field(&self) -> Node {
+        let field = Kind::TextField {
+            value: self.given.clone(),
+            placeholder: "搜索专辑、艺术家、歌曲…".into(),
+            masked: false,
+        };
+        let children = vec![
+            node("text", field),
+            press("search", "搜索", !clean(&self.typed).is_empty()),
+        ];
+        node("search-row", Kind::Row { children })
+    }
+}
+
+impl Found {
+    fn draw(&self, lines: &mut Vec<Node>) {
+        let Some(page) = &self.page else {
+            lines.push(hint("state", "正在搜索…"));
+            lines.push(press("close", "关闭搜索", true));
+            return;
+        };
+        lines.push(title(&short(&page.title)));
+        if page.items.is_empty() {
+            lines.push(hint("state", "没有找到"));
+        } else {
+            let row = |(n, item): (usize, &Item)| ListRow {
+                id: format!("{}.{n}", self.number),
+                icon: None,
+                title: short(&item.title),
+                subtitle: short(&item.subtitle),
+                right: String::new(),
+                buttons: vec![],
+            };
+            let rows = page.items.iter().take(MOST_FOUND).enumerate().map(row);
+            let rows = rows.collect();
+            lines.push(node("found", Kind::List { rows }));
+        }
+        let mut children = Vec::new();
+        if page.level > self.top {
+            children.push(press("back", "返回", true));
+        }
+        if page.loaded < page.count && page.loaded < MOST_FOUND {
+            children.push(press("more", "更多", true));
+        }
+        children.push(press("close", "关闭搜索", true));
+        lines.push(node("found-row", Kind::Row { children }));
     }
 }
 
@@ -549,15 +744,13 @@ fn button(does: &str, of: usize, label: &str, enabled: bool) -> Node {
     node(&format!("{does}.{of}"), Kind::Button { label, enabled })
 }
 
+fn press(id: &str, label: &str, enabled: bool) -> Node {
+    let label = label.into();
+    node(id, Kind::Button { label, enabled })
+}
+
 fn leave() -> Node {
-    let label = "更换 Roon Server".into();
-    node(
-        "leave",
-        Kind::Button {
-            label,
-            enabled: true,
-        },
-    )
+    press("leave", "更换 Roon Server", true)
 }
 
 fn row(number: usize, title: &str, subtitle: &str, right: &str) -> ListRow {
@@ -637,7 +830,9 @@ mod tests {
         let Kind::Column { children } = tree.root.kind else {
             panic!()
         };
-        children.iter().map(said).collect()
+        // The field to search with is over all that is told of a zone.
+        let field = |n: &&Node| n.id != "search-row";
+        children.iter().filter(field).map(said).collect()
     }
 
     fn said(node: &Node) -> String {
@@ -748,6 +943,118 @@ mod tests {
                 assert_eq!(t.click(id), [Order::Setting { zone, name, to }]);
             }
         }
+    }
+
+    fn item(title: &str, key: Option<&str>) -> Item {
+        Item {
+            title: title.into(),
+            subtitle: String::new(),
+            key: key.map(Into::into),
+            action: false,
+        }
+    }
+
+    fn page(level: u64, count: usize, items: Vec<Item>) -> Page {
+        Page {
+            title: format!("L{level}"),
+            level,
+            count,
+            loaded: items.len(),
+            items,
+        }
+    }
+
+    #[test]
+    fn what_is_found_is_walked_through_and_left() {
+        let mut t = test(None);
+        // Nowhere to play it yet.
+        t.panel.input("a");
+        assert_eq!(t.click("search"), []);
+        let playing = json!({"zones": [zone(1, "playing", "A", 30)]});
+        let whole = t.told("Subscribed", playing.clone());
+        t.ordered();
+        let go = |ask, step| Order::Browse {
+            output: "o1".into(),
+            step,
+            ask,
+        };
+        let heard = |t: &mut Test, ask, heard| {
+            t.panel.news(News::Browse { ask, heard });
+            drawn()
+        };
+        assert_eq!(t.click("search"), [go(1, Step::Search("a".into()))]);
+        assert_eq!(
+            drawn(),
+            ["正在搜索…", "[关闭搜索 close]", "[更换 Roon Server leave]"]
+        );
+        // What is typed into the field counts as well, and a search begun meanwhile is the one that is waited for.
+        t.panel.event(Event::Submitted {
+            id: "text".into(),
+            value: " b ".into(),
+        });
+        assert_eq!(t.ordered(), [go(2, Step::Search("b".into()))]);
+        let list = vec![item("组", None), item("B", Some("kb"))];
+        assert_eq!(heard(&mut t, 1, Heard::Done), [""; 0]);
+        let shown = heard(&mut t, 2, Heard::Page(page(1, 3, list)));
+        assert_eq!(
+            shown[..3],
+            ["L1", "1.0:组//; 1.1:B//", "[更多 more] [关闭搜索 close]"]
+        );
+        // What plays goes on behind it.
+        assert_eq!(
+            t.told(
+                "Changed",
+                json!({"zones_seek_changed": [{"zone_id": "z1", "seek_position": 9}]})
+            ),
+            [""; 0]
+        );
+        let (level, from, ask) = (1, 2, 3);
+        assert_eq!(t.click("more"), [Order::More { level, from, ask }]);
+        let mut more = page(1, 3, vec![item("C", Some("kc"))]);
+        more.loaded = 3;
+        let shown = heard(&mut t, 3, Heard::More(more));
+        assert_eq!(
+            shown[1..3],
+            ["1.0:组//; 1.1:B//; 1.2:C//", "[关闭搜索 close]"]
+        );
+        assert_eq!(t.row("found", "1.0"), []);
+        assert_eq!(t.row("found", "1.9"), []);
+        assert_eq!(t.row("found", "1.2"), [go(4, Step::Open("kc".into()))]);
+        // One thing at a time.
+        assert_eq!(t.row("found", "1.1"), []);
+        let shown = heard(&mut t, 4, Heard::Page(page(2, 0, vec![])));
+        assert_eq!(
+            shown[..3],
+            ["L2", "没有找到", "[返回 back] [关闭搜索 close]"]
+        );
+        // A press on the list before.
+        assert_eq!(t.row("found", "1.1"), []);
+        assert_eq!(t.click("back"), [go(5, Step::Back)]);
+        let list = vec![item("B", Some("kb2"))];
+        heard(&mut t, 5, Heard::Page(page(1, 1, list)));
+        assert_eq!(t.row("found", "3.0"), [go(6, Step::Open("kb2".into()))]);
+        let said = |text: &str, error| Heard::Said {
+            text: text.into(),
+            error,
+        };
+        t.panel.news(News::Browse {
+            ask: 6,
+            heard: said("no", true),
+        });
+        let (text, level) = ("no".into(), Level::Warning);
+        assert_eq!(sent()[0].0, FromPlugin::Notify { text, level });
+        // Left, the panel is as before; an answer comes too late.
+        t.click("close");
+        let mut now = drawn();
+        now[2] = whole[2].clone();
+        assert_eq!(now, whole);
+        assert_eq!(heard(&mut t, 6, Heard::Done), [""; 0]);
+        // A search that fails leaves nothing open, and neither does a zone that is gone.
+        t.click("search");
+        assert_eq!(heard(&mut t, 7, Heard::Failed)[0], "A");
+        t.click("search");
+        t.told("Changed", json!({"zones_removed": ["z1"]}));
+        assert_eq!(t.told("Subscribed", playing)[0], "A");
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::browse::{self, Heard, Step};
 use crate::kept::Kept;
 use crate::moo::{Body, Message, Verb};
 use crate::socket;
@@ -57,6 +58,18 @@ pub enum Order {
         output: String,
         on: bool,
     },
+    /// A step of a search. What it has to play it plays on `output`.
+    Browse {
+        output: String,
+        step: Step,
+        ask: u64,
+    },
+    /// The items from this one on of the list at this level.
+    More {
+        level: u64,
+        from: usize,
+        ask: u64,
+    },
     Cover(String),
     /// Remember the zone of this output.
     Keep(String),
@@ -94,6 +107,11 @@ pub enum News {
     Volume {
         ask: u64,
         done: bool,
+    },
+    /// What became of an [`Order::Browse`] or an [`Order::More`]. Nothing for one that another came after.
+    Browse {
+        ask: u64,
+        heard: Heard,
     },
     Lost,
 }
@@ -169,6 +187,8 @@ enum Asked {
     Zones,
     Action,
     Volume(u64),
+    Step(u64),
+    Load { ask: u64, from: usize },
     Cover(String),
     Life,
 }
@@ -189,6 +209,8 @@ struct Talk {
     subscribed: bool,
     waiting_told: bool,
     zones: Zones,
+    /// The last step of a search that was asked for.
+    browsing: u64,
 }
 
 impl Drop for Talk {
@@ -350,6 +372,7 @@ impl<W: Way> Link<W> {
             subscribed: false,
             waiting_told: false,
             zones: Zones::default(),
+            browsing: 0,
         };
         talk.ask(REGISTRY, "info", None, Asked::Info);
         loop {
@@ -476,6 +499,24 @@ impl<W: Way> Link<W> {
                     self.way.tell(News::Failed);
                 }
             }
+            Asked::Step(ask) | Asked::Load { ask, .. } if *ask != talk.browsing => {}
+            Asked::Step(ask) => {
+                let ask = *ask;
+                match browse::answer(good, message.json()) {
+                    Ok(level) => talk.load(level, 0, ask),
+                    Err(heard) => self.way.tell(News::Browse { ask, heard }),
+                }
+            }
+            Asked::Load { ask, from } => {
+                let (ask, from) = (*ask, *from);
+                let page = browse::page(message.json(), from).filter(|_| good);
+                let heard = match page {
+                    Some(page) if from == 0 => Heard::Page(page),
+                    Some(page) => Heard::More(page),
+                    None => Heard::Failed,
+                };
+                self.way.tell(News::Browse { ask, heard });
+            }
             Asked::Action if !good => self.way.tell(News::Failed),
             Asked::Action | Asked::Life => {}
         }
@@ -500,7 +541,7 @@ impl<W: Way> Link<W> {
             // It has to be there, and may be empty.
             "email": "",
             "website": WEBSITE,
-            "required_services": [TRANSPORT, IMAGE],
+            "required_services": [TRANSPORT, IMAGE, browse::SERVICE],
             "optional_services": [],
             "provided_services": [PAIRING, PING],
         });
@@ -545,6 +586,11 @@ impl Talk {
         self.send(&Message::new(Verb::Request, &name, self.requests, body));
         self.asked.insert(self.requests, about);
         self.requests += 1;
+    }
+
+    fn load(&mut self, level: u64, from: usize, ask: u64) {
+        let body = Some(browse::load(level, from));
+        self.ask(browse::SERVICE, "load", body, Asked::Load { ask, from });
     }
 
     /// The server asks: whether we are there, and which server we belong to, which is the one we are connected to.
@@ -592,6 +638,16 @@ impl Talk {
                     json!({"output_id": output, "how": how}),
                     Asked::Action,
                 )
+            }
+            Order::Browse { output, step, ask } => {
+                self.browsing = ask;
+                let body = browse::step(&step, &output);
+                (browse::SERVICE, "browse", body, Asked::Step(ask))
+            }
+            Order::More { level, from, ask } => {
+                self.browsing = ask;
+                let body = browse::load(level, from);
+                (browse::SERVICE, "load", body, Asked::Load { ask, from })
             }
             Order::Cover(key) => {
                 let body = json!({
@@ -1021,6 +1077,70 @@ mod tests {
                 picture,
             });
         }
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_step_of_a_search_ends_with_a_list_or_without() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, _) = core.listener(json!([]));
+        run.zones();
+        let go = |ask, step| {
+            let output = "o1".into();
+            run.order(Order::Browse { output, step, ask });
+        };
+        let list =
+            |level| json!({"action": "list", "list": {"title": "L", "level": level, "count": 2}});
+        let items = |title: &str| {
+            let item = json!({"title": title, "item_key": "k"});
+            json!({"list": {"title": "L", "level": 1, "count": 2}, "items": [item]})
+        };
+        go(1, Step::Search("a".into()));
+        let first = guest.asked("com.roonlabs.browse:1/browse");
+        assert_eq!(first.json()["input"], "a");
+        assert_eq!(first.json()["pop_all"], true);
+        assert_eq!(first.json()["zone_or_output_id"], "o1");
+        // Another search before the answer: nothing more is asked or told of this one.
+        go(2, Step::Search("b".into()));
+        let second = guest.asked("com.roonlabs.browse:1/browse");
+        guest.complete(&first, "Success", Some(list(1)));
+        guest.complete(&second, "Success", Some(list(1)));
+        let load = guest.asked("com.roonlabs.browse:1/load");
+        assert_eq!(
+            (&load.json()["level"], &load.json()["offset"]),
+            (&json!(1), &json!(0))
+        );
+        guest.complete(&load, "Success", Some(items("b")));
+        let page = |title: &str, from| browse::page(&items(title), from).unwrap();
+        let news = |ask, heard| run.news(News::Browse { ask, heard });
+        news(2, Heard::Page(page("b", 0)));
+        let (level, from) = (1, 1);
+        run.order(Order::More {
+            level,
+            from,
+            ask: 3,
+        });
+        let load = guest.asked("com.roonlabs.browse:1/load");
+        assert_eq!(load.json()["offset"], 1);
+        guest.complete(&load, "Success", Some(items("c")));
+        news(3, Heard::More(page("c", 1)));
+        go(4, Step::Open("k".into()));
+        let open = guest.asked("com.roonlabs.browse:1/browse");
+        assert_eq!(open.json()["item_key"], "k");
+        guest.complete(&open, "Success", Some(json!({"action": "none"})));
+        news(4, Heard::Done);
+        go(5, Step::Back);
+        let back = guest.asked("com.roonlabs.browse:1/browse");
+        assert_eq!(back.json()["pop_levels"], 1);
+        guest.complete(&back, "InvalidLevels", None);
+        news(5, Heard::Failed);
+        go(6, Step::Back);
+        let back = guest.asked("com.roonlabs.browse:1/browse");
+        guest.complete(&back, "Success", Some(list(0)));
+        let load = guest.asked("com.roonlabs.browse:1/load");
+        guest.complete(&load, "InvalidLevel", None);
+        news(6, Heard::Failed);
         run.stop(guest);
     }
 
