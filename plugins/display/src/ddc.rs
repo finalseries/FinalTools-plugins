@@ -1,7 +1,7 @@
 //! The monitors through Windows' monitor configuration functions (`Dxva2`), which speak DDC/CI over the picture's cable;
 //! and which window is in front.
 
-use std::sync::OnceLock;
+use std::cell::Cell;
 use std::time::Duration;
 
 use windows::core::BOOL;
@@ -74,6 +74,10 @@ impl Key {
     /// The monitor among these, or none when it is gone. No answer when it is not sure to be the same one; whether the
     /// others are does not matter.
     fn find(&self, all: Vec<Target>) -> Option<Option<Target>> {
+        // Several show the same by now: what is asked of one would be done to all of them.
+        if all.iter().filter(|t| t.device == self.device).count() > 1 {
+            return Some(None);
+        }
         let mut its: Vec<Target> = all.into_iter().filter(|t| t.path == self.path).collect();
         if let Some(n) = its.iter().position(|t| t.sure && t.device == self.device) {
             return Some(Some(its.swap_remove(n)));
@@ -92,8 +96,8 @@ impl Key {
 struct Open {
     id: u32,
     handle: Handle,
-    /// The monitor's own numbers for the darkest and the brightest.
-    range: OnceLock<(u32, u32)>,
+    /// The monitor's own numbers for the darkest and the brightest, as it said last: they may change with its mode.
+    range: Cell<Option<(u32, u32)>>,
 }
 
 /// A monitor's, let go with this.
@@ -113,10 +117,18 @@ impl Open {
         let answered = tried(tries, || unsafe {
             GetMonitorBrightness(self.handle.0, &mut min, &mut now, &mut max) != 0
         });
-        if !answered || min >= max {
+        if answered {
+            self.says(min, now, max)
+        } else {
+            None
+        }
+    }
+
+    fn says(&self, min: u32, now: u32, max: u32) -> Option<i32> {
+        if min >= max {
             return None;
         }
-        let _ = self.range.set((min, max));
+        self.range.set(Some((min, max)));
         Some(percent(min, now, max))
     }
 
@@ -129,7 +141,7 @@ impl Open {
         };
         // SAFETY: the handle is open.
         tried(TRIES, || unsafe {
-            SetMonitorBrightness(self.handle.0, raw(*min, to, *max)) != 0
+            SetMonitorBrightness(self.handle.0, raw(min, to, max)) != 0
         })
     }
 }
@@ -237,11 +249,8 @@ impl Desk for Monitors {
         let mut old = std::mem::take(&mut self.open);
         let mut about = Vec::new();
         let mut areas = Vec::new();
-        let mut first = 0;
+        let mut first = None;
         for place in &places {
-            if place.monitor == here {
-                first = areas.len();
-            }
             // Of several that show the same, nothing says which is which.
             let mut its = targets.iter().filter(|t| t.device == place.device);
             let there = its.next().filter(|_| its.next().is_none());
@@ -253,7 +262,7 @@ impl Desk for Monitors {
                     let open = |(nth, handle)| {
                         let (device, path) = (place.device.clone(), path.clone());
                         let id = self.id(Key { device, nth, path });
-                        let range = OnceLock::new();
+                        let range = Cell::new(None);
                         Open { id, handle, range }
                     };
                     handles.into_iter().enumerate().map(open).collect()
@@ -266,6 +275,9 @@ impl Desk for Monitors {
                     old.extract_if(.., stays).collect()
                 }
             };
+            if place.monitor == here && !behind.is_empty() {
+                first = Some(areas.len());
+            }
             let alone = behind.len() == 1;
             for open in behind {
                 // One from before it was known which monitor it is, is none of these yet.
@@ -275,7 +287,10 @@ impl Desk for Monitors {
                 areas.push(place.area);
             }
         }
-        let first = first.min(areas.len().saturating_sub(1));
+        // With nothing known behind the one the person looks at, the others are still where they are from there.
+        let from = places.iter().find(|p| p.monitor == here);
+        let from = from.or(places.first()).map(|p| p.area);
+        let from = from.unwrap_or_default();
         let screen = |(at, place): (usize, String)| {
             let (id, plain) = (self.open[at].id, Screen::default());
             let Some(t): Option<&Target> = about[at] else {
@@ -298,7 +313,7 @@ impl Desk for Monitors {
                 hdr: t.hdr,
             }
         };
-        let screens: Vec<Screen> = place::named(&areas, first)
+        let screens: Vec<Screen> = place::named(&areas, first, &from)
             .into_iter()
             .map(screen)
             .collect();
@@ -430,6 +445,19 @@ mod tests {
     }
 
     #[test]
+    fn the_range_is_the_one_the_monitor_said_last() {
+        let one = Open {
+            id: 1,
+            handle: Handle(HANDLE::default()),
+            range: Cell::new(None),
+        };
+        assert_eq!(one.says(0, 50, 100), Some(50));
+        assert_eq!(one.says(0, 25, 50), Some(50));
+        assert_eq!(one.says(5, 5, 5), None);
+        assert_eq!(one.range.get(), Some((0, 50)));
+    }
+
+    #[test]
     fn an_order_waits_for_its_own_monitor_only() {
         let target = |device: u16, path: &str, sure| {
             let mut one = Target::default();
@@ -445,6 +473,8 @@ mod tests {
         let found = |all| key.find(all).map(|t| t.is_some());
         let other = || target(2, "b", false);
         assert_eq!(found(vec![other(), target(1, "a", true)]), Some(true));
+        let mirrored = vec![target(1, "a", true), target(1, "b", true)];
+        assert_eq!(found(mirrored), Some(false), "it is not alone any more");
         assert_eq!(found(vec![target(1, "a", false)]), None, "asked again");
         assert_eq!(found(vec![target(0, "a", false)]), None);
         assert_eq!(found(vec![target(1, "c", true), other()]), Some(false));
