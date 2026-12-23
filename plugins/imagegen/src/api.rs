@@ -465,8 +465,11 @@ fn drawn(body: &[u8], sent: Option<u64>) -> Result<Made, (String, bool)> {
             .flatten()
             .rev()
     };
-    let codes = [&answer["errors"][0], &answer["error"]].map(|e| e["code"].as_str());
-    if codes.into_iter().flatten().any(blocked) {
+    let errors = answer["errors"].as_array().into_iter().flatten();
+    let mut codes = errors
+        .chain([&answer["error"]])
+        .filter_map(|e| e["code"].as_str());
+    if codes.any(blocked) {
         return Err((BLOCKED.into(), false));
     }
     // Never an earlier one when the last cannot be read, nor one of an answer that failed: a draft is not what was asked for.
@@ -1001,6 +1004,9 @@ mod tests {
         let unsafe_one =
             json!({"status": "failed", "errors": [{"code": "image_safety", "message": "x"}]});
         assert_eq!(made(unsafe_one), Err((BLOCKED.into(), false)));
+        let said_second =
+            json!({"status": "failed", "errors": [{"code": "internal"}, {"code": "image_safety"}]});
+        assert_eq!(made(said_second), Err((BLOCKED.into(), false)));
         let drafts = json!([{"type": "model_output", "content": [image("ZGU=")]}]);
         let after_a_draft =
             json!({"status": "failed", "errors": [{"code": "image_safety"}], "steps": drafts});

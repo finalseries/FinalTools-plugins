@@ -29,8 +29,24 @@ fn event(p: &mut ImageGen, event: Event) -> Sent {
     tell(p, ToPlugin::Event { event }, &[])
 }
 
-fn click(p: &mut ImageGen, id: &str) -> Sent {
-    event(p, Event::Clicked { id: id.into() })
+/// Presses the button `what`, whatever its id says it is about besides.
+fn click(p: &mut ImageGen, what: &str) -> Sent {
+    let id = id_of(p, what).unwrap_or_else(|| what.into());
+    event(p, Event::Clicked { id })
+}
+
+/// The id of the first button on the panel that does `what`.
+fn id_of(p: &ImageGen, what: &str) -> Option<String> {
+    fn find(n: &Node, what: &str) -> Option<String> {
+        match &n.kind {
+            Kind::Row { children } | Kind::Column { children } => {
+                children.iter().find_map(|c| find(c, what))
+            }
+            Kind::Button { .. } if parts(&n.id).0 == what => Some(n.id.clone()),
+            _ => None,
+        }
+    }
+    find(&p.tree().root, what)
 }
 
 fn change(p: &mut ImageGen, id: &str, value: &str) -> Sent {
@@ -117,15 +133,26 @@ fn actions(p: &ImageGen) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Those ids without the picture's own, which is the one shown.
 fn action_ids(p: &ImageGen) -> Vec<String> {
-    actions(p).into_iter().map(|(id, _)| id).collect()
+    let shown = format!("-{}", p.shown.unwrap());
+    let own = |id: String| id.strip_suffix(&shown).unwrap().to_string();
+    actions(p).into_iter().map(|(id, _)| own(id)).collect()
 }
 
 /// Presses a button of the picture shown.
 fn act(p: &mut ImageGen, button: &str) -> Sent {
     let there = action_ids(p);
     assert!(there.iter().any(|b| b == button), "{button} in {there:?}");
-    click(p, button)
+    let id = format!("{button}-{}", p.shown.unwrap());
+    event(p, Event::Clicked { id })
+}
+
+/// Presses the first button that makes the picture shown again.
+fn retry(p: &mut ImageGen) -> Sent {
+    let first = action_ids(p)[0].clone();
+    assert!(first.starts_with("retry-"), "{first}");
+    act(p, &first)
 }
 
 fn press(p: &mut ImageGen, list: &str, at: usize, button: &str) -> Sent {
@@ -384,7 +411,7 @@ fn each_press_is_a_picture_and_one_failure_leaves_the_others_alone() {
         "the last press first, and each stays in its place"
     );
     assert!(words(&p, "failures").contains("没画成：被 OpenAI 的内容审查拦下"));
-    assert!(p.tree().find("retry_all").is_none());
+    assert!(id_of(&p, "retry_all").is_none());
 
     // The first one that came is shown.
     let (made, chosen) = gallery(&p);
@@ -524,7 +551,7 @@ fn a_per_minute_limit_is_waited_out_by_itself() {
         }
     }
     assert!(about(&p).contains("没画成"), "it ends");
-    let retried = asked(&act(&mut p, "retry"));
+    let retried = asked(&retry(&mut p));
     assert_eq!((retried.len(), retried[0].after), (1, None));
     assert!(
         retried[0]
@@ -621,7 +648,9 @@ fn what_failed_does_not_pile_up_and_is_tried_again_in_parts() {
     let out = click(&mut p, "generate");
     assert!(asked(&out).is_empty() && notices(&out)[0].contains("没画成的太多了"));
 
-    let label = |p: &ImageGen| match p.tree().find("retry_all").map(|n| n.kind.clone()) {
+    let label = |p: &ImageGen| match id_of(p, "retry_all")
+        .and_then(|id| p.tree().find(&id).map(|n| n.kind.clone()))
+    {
         Some(Kind::Button { label, .. }) => label,
         _ => String::new(),
     };
@@ -672,11 +701,11 @@ fn a_failed_one_keeps_its_prompt_and_its_shape() {
     assert_eq!(words(&p, "asked"), format!("提示词：{prompt}"));
     pick(&mut p, "lane", "openai");
     change(&mut p, "key", KEY);
-    let again = asked(&act(&mut p, "retry"));
+    let again = asked(&retry(&mut p));
     assert_eq!(again[0].body["size"], "1536x1024");
     fail(&mut p, &again[0]);
     pick(&mut p, "lane", "gemini");
-    let again = asked(&act(&mut p, "retry"));
+    let again = asked(&retry(&mut p));
     assert_eq!(again[0].body["response_format"]["aspect_ratio"], "4:3");
 }
 
@@ -1003,7 +1032,7 @@ fn the_record_brings_back_the_key_the_settings_and_the_list() {
         "nothing is missing, so the settings are closed"
     );
     click(&mut again, "settings");
-    assert!(again.tree().find("key").is_none() && again.tree().find("change_key").is_some());
+    assert!(again.tree().find("key").is_none() && id_of(&again, "change_key").is_some());
     assert_eq!(
         (
             again.openai.key.as_str(),
@@ -1581,7 +1610,7 @@ fn a_renewal_refused_signs_out_and_one_that_did_not_arrive_does_not() {
         answer(&mut p, renewal, status, vec![], b"{}");
         assert_eq!(p.session.is_none(), signed_out, "{status}");
         look(&mut p, 3);
-        assert!(about(&p).contains("没画成") && action_ids(&p).contains(&"retry".into()));
+        assert!(about(&p).contains("没画成") && action_ids(&p)[0].starts_with("retry-"));
         assert_eq!(p.active(), 3);
     }
     let mut p = signed_in("at-1", "rt-1");
@@ -1608,7 +1637,7 @@ fn what_failed_is_tried_again_with_the_other_way_of_paying() {
     click(&mut p, "settings");
     pick(&mut p, "lane", "openai");
     change(&mut p, "key", KEY);
-    let again = asked(&act(&mut p, "retry"));
+    let again = asked(&retry(&mut p));
     assert_eq!(bearer(&again[0]), KEY);
     assert_eq!(
         (again[0].url.as_str(), &again[0].body["model"]),
@@ -1624,7 +1653,7 @@ fn what_failed_is_tried_again_with_the_other_way_of_paying() {
     change(&mut p, "gemini_key", GEMINI_KEY);
     let label = actions(&p)[0].1.clone();
     assert_eq!(label, "用 Gemini 密钥重试（按张收费）");
-    let again = asked(&act(&mut p, "retry"));
+    let again = asked(&retry(&mut p));
     assert_eq!(again[0].body["model"], GEMINI_MODELS[0].0);
     assert_eq!(again[0].body["response_format"]["aspect_ratio"], "16:9");
 }
@@ -1650,7 +1679,11 @@ fn a_changed_interface_is_said_and_the_key_takes_over_when_asked() {
             "{status}: {}",
             about(&p)
         );
-        assert_eq!(action_ids(&p), ["retry", "remove"], "no key to pay with");
+        assert_eq!(
+            action_ids(&p),
+            ["retry-account", "remove"],
+            "no key to pay with"
+        );
         click(&mut p, "settings");
         pick(&mut p, "lane", "openai");
         change(&mut p, "key", KEY);
@@ -1662,7 +1695,7 @@ fn a_changed_interface_is_said_and_the_key_takes_over_when_asked() {
         assert_eq!(labels(&p), [paid, "移除"]);
         pick(&mut p, "lane", "account");
         assert_eq!(labels(&p), ["重试", paid, "移除"]);
-        let again = asked(&act(&mut p, "retry_key"));
+        let again = asked(&act(&mut p, "retry-openai"));
         assert_eq!(again.len(), 1);
         assert_eq!(bearer(&again[0]), KEY);
         assert_eq!(
@@ -1691,13 +1724,13 @@ fn the_key_is_offered_only_where_it_may_help() {
     look(&mut p, 0);
     assert_eq!(
         action_ids(&p),
-        ["retry", "retry_key", "retry_gemini", "remove"]
+        ["retry-account", "retry-openai", "retry-gemini", "remove"]
     );
     let mut p = ready();
     let all = asked(&click(&mut p, "generate"));
     answer(&mut p, all[0].request, 500, vec![], b"");
     look(&mut p, 0);
-    assert_eq!(action_ids(&p), ["retry", "remove"]);
+    assert_eq!(action_ids(&p), ["retry-openai", "remove"]);
 }
 
 #[test]
@@ -1903,7 +1936,7 @@ fn gemini_takes_less_of_reference_pictures() {
     let all = asked(&click(&mut p, "generate"));
     answer(&mut p, all[0].request, 500, vec![], b"");
     pick(&mut p, "lane", "gemini");
-    let out = act(&mut p, "retry");
+    let out = retry(&mut p);
     assert!(asked(&out).is_empty() && notices(&out)[0].contains("14 MB"));
     p.references.clear();
     large.truncate(MAX_GEMINI_BYTES);
@@ -1914,6 +1947,87 @@ fn gemini_takes_less_of_reference_pictures() {
         .find(|(m, _)| matches!(m, FromPlugin::Http { .. }))
         .map(|(_, b)| b.len());
     assert!(body.is_some_and(|b| b < 20_000_000), "{body:?}");
+}
+
+/// Of some that failed, only those Gemini takes go to it; the rest stay for another service, with the reason.
+#[test]
+fn one_with_too_much_for_gemini_holds_up_none_of_the_others() {
+    let mut p = ready();
+    let mut large = png(8, 8);
+    large.resize(MAX_GEMINI_BYTES + 1, 0);
+    drop_file(&mut p, 1, "a.png", &large);
+    let mut all = presses(&mut p, 1);
+    p.references.clear();
+    all.extend(presses(&mut p, 2));
+    all.iter().for_each(|a| fail(&mut p, a));
+    click(&mut p, "settings");
+    pick(&mut p, "lane", "gemini");
+    change(&mut p, "gemini_key", GEMINI_KEY);
+    assert_eq!(asked(&click(&mut p, "retry_all")).len(), 2);
+    let out = click(&mut p, "retry_all");
+    assert!(asked(&out).is_empty() && notices(&out)[0].contains("14 MB"));
+    pick(&mut p, "lane", "openai");
+    assert_eq!(asked(&click(&mut p, "retry_all")).len(), 1);
+}
+
+/// The panel may be another by the time a press on it comes: it is about what it was on, and paid as it said.
+#[test]
+fn a_late_press_is_about_what_was_there() {
+    // One that failed after the button was drawn is not among those it said, nor goes to what is paid with since.
+    let mut p = signed_in("at-1", "rt-1");
+    p.openai = KeySlot::holding(Lane::Key, KEY.into());
+    p.gemini = KeySlot::holding(Lane::Gemini, GEMINI_KEY.into());
+    let all = presses(&mut p, 2);
+    click(&mut p, "settings");
+    pick(&mut p, "lane", "gemini");
+    fail(&mut p, &all[0]);
+    let late = id_of(&p, "retry_all").unwrap_or_else(|| {
+        look(&mut p, 1);
+        id_of(&p, "retry").unwrap()
+    });
+    fail(&mut p, &all[1]);
+    pick(&mut p, "lane", "openai");
+    let press = |p: &mut ImageGen, id: &str| event(p, Event::Clicked { id: id.into() });
+    let again = asked(&press(&mut p, &late));
+    assert_eq!(again.len(), 1);
+    assert!(again[0].url.contains("generativelanguage"), "as it said");
+    assert!(asked(&press(&mut p, &late)).is_empty(), "it is on its way");
+    // A second press on the same button takes nothing else away.
+    let mut p = ready();
+    for a in presses(&mut p, 3) {
+        make(&mut p, a.request, &png(8, 8), 1);
+    }
+    for e in &mut p.entries {
+        (e.writing, e.file) = (None, Some("a.png".into()));
+    }
+    look(&mut p, 1);
+    let late = id_of(&p, "remove").unwrap();
+    press(&mut p, &late);
+    let shown = p.shown;
+    press(&mut p, &late);
+    assert_eq!((p.entries.len(), p.shown), (2, shown));
+    // A key that is not the one the button was beside stays; and one service's model is none of the other's.
+    let mut p = ready();
+    p.gemini = KeySlot::holding(Lane::Gemini, GEMINI_KEY.into());
+    click(&mut p, "settings");
+    click(&mut p, "change_key");
+    let late = id_of(&p, "forget_key").unwrap();
+    pick(&mut p, "lane", "gemini");
+    press(&mut p, &late);
+    assert_eq!(
+        (p.openai.key.as_str(), p.gemini.key.as_str()),
+        ("", GEMINI_KEY)
+    );
+    let model = p.settings.gemini_model.clone();
+    let option = MODELS[1].0.into();
+    event(
+        &mut p,
+        Event::Chosen {
+            id: "model".into(),
+            option,
+        },
+    );
+    assert_eq!(p.settings.gemini_model, model);
 }
 
 /// The gallery shows what comes, and never takes the person's eyes off what they chose.

@@ -21,6 +21,7 @@ const XMP_KEYWORD: &[u8] = b"XML:com.adobe.xmp";
 /// What an `APP1` segment with an XMP packet starts with.
 const XMP_SEGMENT: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
 const SCHEMA: &str = "finaltools.imagegen.v1";
+const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const NAMESPACE: &str = "https://github.com/finalseries/FinalTools-plugins/ns/imagegen/1.0/";
 /// The packet's JSON at most, in bytes; more is not read either.
 const MAX_JSON: usize = 256 * 1024;
@@ -102,11 +103,24 @@ fn segments(jpeg: &[u8]) -> impl Iterator<Item = (u8, &[u8], usize, usize)> {
     })
 }
 
-/// A PNG's or JPEG's width and height, from its header.
+/// A PNG's or JPEG's width and height, from its header, the way up it is to be seen.
 pub fn size(picture: &[u8]) -> Option<(u32, u32)> {
     if picture.starts_with(&[0xff, 0xd8]) {
-        let (width, height) = JpegDecoder::new(Cursor::new(picture)).ok()?.dimensions();
-        return (width > 0 && height > 0).then_some((width, height));
+        let mut decoder = JpegDecoder::new(Cursor::new(picture)).ok()?;
+        let (width, height) = decoder.dimensions();
+        let on_its_side = matches!(
+            decoder.orientation(),
+            Ok(Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH)
+        );
+        let seen = if on_its_side {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        return (width > 0 && height > 0).then_some(seen);
     }
     let (kind, data, _) = chunks(picture).next()?;
     if kind != b"IHDR" || data.len() != 13 {
@@ -157,14 +171,17 @@ fn attribute(origin: &Origin) -> Option<String> {
     (json.len() <= MAX_JSON).then(|| xml_escape(&json))
 }
 
-/// What of an XMP packet is this plug-in's.
-fn description(attribute: &str) -> String {
-    format!("<rdf:Description xmlns:ftig=\"{NAMESPACE}\" ftig:Generation=\"{attribute}\"/>")
+/// What of an XMP packet is this plug-in's, where `prefix` is RDF's (as "" when it needs none).
+fn description(prefix: &str, attribute: &str) -> String {
+    let colon = if prefix.is_empty() { "" } else { ":" };
+    format!(
+        "<{prefix}{colon}Description xmlns:ftig=\"{NAMESPACE}\" ftig:Generation=\"{attribute}\"/>"
+    )
 }
 
 fn xmp(description: &str) -> String {
     format!(
-        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">{description}</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>"
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"{RDF}\">{description}</rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>"
     )
 }
 
@@ -231,20 +248,20 @@ fn tag(xml: &str, start: usize) -> Option<Tag<'_>> {
 
 /// What of an XMP packet matters here.
 #[derive(Default)]
-struct Found {
+struct Found<'a> {
     /// The values of this plug-in's attribute, with their quotes: those whose name means it where they stand, whatever prefix
     /// another program gave it.
     values: Vec<Range<usize>>,
-    /// Where the last `rdf:RDF` ends, before its end tag.
-    end: Option<usize>,
+    /// Where the last `RDF` of RDF's own ends, before its end tag, and its prefix, whatever it is.
+    end: Option<(usize, &'a str)>,
 }
 
 /// Reads an XMP packet. None when it is not well formed, or has what is this plug-in's in another form.
-fn read_xmp(xml: &str) -> Option<Found> {
-    // The prefixes declared around the place read, none (as "") for the elements without one, each with whether it is ours;
-    // and the elements that are open, each with how many of those there were before it.
-    let mut prefixes: Vec<(&str, bool)> = Vec::new();
-    let mut open: Vec<(&str, usize)> = Vec::new();
+fn read_xmp(xml: &str) -> Option<Found<'_>> {
+    // The prefixes declared around the place read, none (as "") for the elements without one, each with what it stands for;
+    // and the elements that are open, each with how many of those there were before it, and the prefix of an `RDF`.
+    let mut prefixes: Vec<(&str, &str)> = Vec::new();
+    let mut open: Vec<(&str, usize, Option<&str>)> = Vec::new();
     let mut found = Found::default();
     let mut at = 0;
     while let Some(next) = xml[at..].find('<') {
@@ -257,12 +274,12 @@ fn read_xmp(xml: &str) -> Option<Found> {
         }
         if let Some(rest) = rest.strip_prefix('/') {
             let name = rest.split_once('>')?.0;
-            let (opened, before) = open.pop()?;
+            let (opened, before, rdf) = open.pop()?;
             if name.trim_end_matches(BLANKS) != opened {
                 return None;
             }
-            if opened == "rdf:RDF" {
-                found.end = Some(from - 1);
+            if let Some(prefix) = rdf {
+                found.end = Some((from - 1, prefix));
             }
             prefixes.truncate(before);
             at = from + 1 + name.len() + 1;
@@ -273,17 +290,19 @@ fn read_xmp(xml: &str) -> Option<Found> {
         for (name, value) in &attributes {
             let prefix = name.strip_prefix("xmlns:");
             if let Some(prefix) = prefix.or((*name == "xmlns").then_some("")) {
-                prefixes.push((prefix, xml[value.start + 1..value.end - 1] == *NAMESPACE));
+                prefixes.push((prefix, &xml[value.start + 1..value.end - 1]));
             }
         }
-        let ours = |prefix: &str, name: &str| {
+        let stands_for = |prefix: &str, namespace: &str| {
             let declared = prefixes.iter().rev().find(|(p, _)| *p == prefix);
-            name == "Generation" && declared.is_some_and(|(_, ours)| *ours)
+            declared.is_some_and(|(_, n)| *n == namespace)
         };
+        let ours = |prefix: &str, name: &str| name == "Generation" && stands_for(prefix, NAMESPACE);
         let (prefix, own) = name.split_once(':').unwrap_or(("", name));
         if ours(prefix, own) {
             return None;
         }
+        let rdf = (own == "RDF" && stands_for(prefix, RDF)).then_some(prefix);
         // An attribute without a prefix is in no namespace.
         for (name, value) in attributes {
             if name.split_once(':').is_some_and(|(p, n)| ours(p, n)) {
@@ -297,7 +316,7 @@ fn read_xmp(xml: &str) -> Option<Found> {
         if closed {
             prefixes.truncate(before);
         } else {
-            open.push((name, before));
+            open.push((name, before, rdf));
         }
         at = end + usize::from(closed) + 1;
     }
@@ -309,11 +328,15 @@ fn read_xmp(xml: &str) -> Option<Found> {
 fn merged(there: &[u8], attribute: &str) -> Option<String> {
     let mut packet = std::str::from_utf8(there).ok()?.to_string();
     let found = read_xmp(&packet)?;
-    match &found.values[..] {
-        [one] => packet.replace_range(one.clone(), &format!("\"{attribute}\"")),
-        [] => packet.insert_str(found.end?, &description(attribute)),
+    let (place, own) = match &found.values[..] {
+        [one] => (one.clone(), format!("\"{attribute}\"")),
+        [] => {
+            let (end, prefix) = found.end?;
+            (end..end, description(prefix, attribute))
+        }
         _ => return None,
-    }
+    };
+    packet.replace_range(place, &own);
     Some(packet)
 }
 
@@ -342,7 +365,7 @@ pub fn with_origin(picture: Vec<u8>, origin: &Origin) -> Vec<u8> {
             })
             .last()
             .map_or(2, |(.., end)| end);
-        (xmp(&description(&own)), at, at)
+        (xmp(&description("rdf", &own)), at, at)
     };
     let Ok(length) = u16::try_from(2 + XMP_SEGMENT.len() + xmp.len()) else {
         return picture;
@@ -363,7 +386,7 @@ fn in_png(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
     let Some((b"IHDR", _, after)) = chunks(&png).next() else {
         return png;
     };
-    let Some(xmp) = attribute(origin).map(|own| xmp(&description(&own))) else {
+    let Some(xmp) = attribute(origin).map(|own| xmp(&description("rdf", &own))) else {
         return png;
     };
     // iTXt: the keyword, a null, not compressed (two zeros), no language and no translated keyword (a null each).
@@ -636,7 +659,7 @@ pub(crate) mod tests {
             &app1(
                 &[
                     XMP_SEGMENT,
-                    xmp(&description(&attribute(&made()).unwrap())).as_bytes(),
+                    xmp(&description("rdf", &attribute(&made()).unwrap())).as_bytes(),
                 ]
                 .concat(),
             ),
@@ -653,7 +676,7 @@ pub(crate) mod tests {
 
     #[test]
     fn xmp_that_is_there_is_added_to_and_stays() {
-        let theirs = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"r\"><rdf:Description about=\"\"/></rdf:RDF></x:xmpmeta>";
+        let theirs = format!("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"{RDF}\"><rdf:Description about=\"\"/></rdf:RDF></x:xmpmeta>");
         let picture = jpg_with(&[&app1(&[XMP_SEGMENT, theirs.as_bytes()].concat())]);
         let packets = |p: &[u8]| -> Vec<String> {
             segments(p)
@@ -684,7 +707,7 @@ pub(crate) mod tests {
         // Another program put more around it, in another order and on other lines, or under another name, or declared it
         // further out: only the prompt changes.
         let packet = |outer: &str, inner: &str| {
-            format!("<?xpacket begin=\"\"?><!-- <a --><rdf:RDF xmlns:rdf=\"r\"{outer}><rdf:Description rdf:about=\"\"\n {inner}\n dc:title='a > \"b\"'><dc:x/>y</rdf:Description></rdf:RDF>")
+            format!("<?xpacket begin=\"\"?><!-- <a --><rdf:RDF xmlns:rdf=\"{RDF}\"{outer}><rdf:Description rdf:about=\"\"\n {inner}\n dc:title='a > \"b\"'><dc:x/>y</rdf:Description></rdf:RDF>")
         };
         let rewritten =
             |packet: &str| jpg_with(&[&app1(&[XMP_SEGMENT, packet.as_bytes()].concat())]);
@@ -720,9 +743,26 @@ pub(crate) mod tests {
             let written = with_origin(rewritten(&theirs), &other);
             assert_eq!(origin(&written), Some(other.clone()));
             assert_eq!(
-                packets(&written)[0].replace(&description(&attribute(&other).unwrap()), ""),
+                packets(&written)[0].replace(&description("rdf", &attribute(&other).unwrap()), ""),
                 theirs
             );
+        }
+        // RDF under another prefix, or under none: ours goes in under the same.
+        for prefix in ["r", ""] {
+            let theirs = packet("", "")
+                .replace("rdf:", if prefix.is_empty() { "" } else { "r:" })
+                .replace(
+                    "xmlns:rdf",
+                    if prefix.is_empty() {
+                        "xmlns"
+                    } else {
+                        "xmlns:r"
+                    },
+                );
+            let written = with_origin(rewritten(&theirs), &other);
+            assert_eq!(origin(&written), Some(other.clone()), "{theirs}");
+            let own = description(prefix, &attribute(&other).unwrap());
+            assert_eq!(packets(&written)[0].replace(&own, ""), theirs);
         }
         // Two of them, ours as an element, or no XML at all: which is meant is not known, so the picture stays as it is.
         for unclear in [
@@ -736,6 +776,7 @@ pub(crate) mod tests {
             packet("", "").replace("<dc:x/>", "<dc:x\u{a0}y></dc:x\u{a0}y>"),
             packet("", "").replace("<dc:x/>", "<dc:x:y/>"),
             packet("", "").replace("<dc:x/>", "<1/>"),
+            packet("", "").replace(RDF, "something else"),
             packet("", "\u{a0}dc:b=\"1\""),
             packet("", "dc:b=\"1\" dc:b=\"2\""),
             packet("", "dc:b=\"1\"dc:c=\"2\""),
@@ -760,10 +801,12 @@ pub(crate) mod tests {
             (1, (120, 60)),
             (3, (120, 60)),
             (6, (60, 120)),
+            (5, (60, 120)),
             (8, (60, 120)),
         ] {
             let picture = jpg_with(&[&exif(turned)]);
             assert_eq!(size(&small(&picture, THUMB_SIDE).unwrap()), Some(shown));
+            assert_eq!(size(&picture), Some(shown), "and its file is named so");
         }
     }
 
