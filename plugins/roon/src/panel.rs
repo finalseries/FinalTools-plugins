@@ -3,6 +3,7 @@
 
 mod side;
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -55,9 +56,9 @@ pub struct Panel {
     keys: Option<(Keys, Vec<Press>)>,
     /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's.
     song: (Option<Song>, u64),
-    /// How many are to be played, and how far this one is. With another number, and from the start again, it is the same
-    /// song after it or before it.
-    place: (u64, f64),
+    /// How many are to be played, how far this one is, and how long all take. With another number, and from the start
+    /// again, it is the same song after it or before it.
+    place: (u64, f64, Option<f64>),
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
     names: Vec<String>,
@@ -129,7 +130,7 @@ impl Panel {
             thumbs: Thumbs::default(),
             keys: None,
             song: (None, 0),
-            place: (0, 0.0),
+            place: (0, 0.0, None),
             names: Vec::new(),
             drawn: None,
             closed: false,
@@ -592,10 +593,25 @@ impl Panel {
         let zone = self.shown();
         let now = zone.and_then(|z| Some((z, z.playing.as_ref()?)));
         let song = now.map(|(z, now)| (z.id.clone(), now.lines.clone(), now.length));
-        let place = now.map(|(z, now)| (z.queue.unwrap_or(0), now.position.unwrap_or(0.0)));
-        let place = place.unwrap_or_default();
-        let start = place.1 < self.place.1 || place.1 == 0.0;
-        let again = place.0 != self.place.0 && start;
+        let place = |(z, now): (&Zone, &Playing)| {
+            let position = now.position.unwrap_or(0.0);
+            (z.queue.unwrap_or(0), position, z.left)
+        };
+        let place = now.map(place).unwrap_or_default();
+        let (was, length) = (self.place, now.and_then(|(_, now)| now.length));
+        let (lower, start) = (place.1 < was.1, place.1 == 0.0);
+        let again = match place.0.cmp(&was.0) {
+            Ordering::Less => lower || start,
+            Ordering::Equal => false,
+            Ordering::Greater if lower => true,
+            // Neither has begun: it is the one before when this song came on top, and else another was queued.
+            Ordering::Greater => match (place.2, was.2, length) {
+                (Some(now), Some(then), Some(length)) => {
+                    start && place.0 == was.0 + 1 && (now - then - length).abs() < 1.0
+                }
+                _ => false,
+            },
+        };
         self.place = place;
         if song != self.song.0 || again {
             self.song = (song, self.song.1 + 1);
@@ -1465,8 +1481,18 @@ mod tests {
         t.told("Subscribed", place(1, 0));
         assert_eq!(slide(&mut t, "seek.4", 90, true), []);
         assert_eq!(slide(&mut t, "seek.5", 90, true).len(), 1);
-        // And once more, with neither begun.
-        t.told("Subscribed", place(2, 0));
+        // Another one is queued before this one begins, which stays the same.
+        let lasting = |queue, left: u64| {
+            let mut told = place(queue, 0);
+            told["zones"][0]["queue_time_remaining"] = json!(left);
+            told
+        };
+        for (queue, left) in [(1, 200), (2, 380), (4, 580)] {
+            t.told("Subscribed", lasting(queue, left));
+            assert_eq!(slide(&mut t, "seek.5", 90, true).len(), 1);
+        }
+        // And back to the same song before it, with neither begun.
+        t.told("Subscribed", lasting(5, 780));
         assert_eq!(slide(&mut t, "seek.5", 90, true), []);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],

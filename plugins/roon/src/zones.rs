@@ -35,6 +35,9 @@ pub struct Zone {
     /// How many items are to be played, this one counted.
     #[serde(rename = "queue_items_remaining", default)]
     pub queue: Option<u64>,
+    /// And how long they take from here on, in seconds.
+    #[serde(rename = "queue_time_remaining", default)]
+    pub left: Option<f64>,
     #[serde(rename = "now_playing", default)]
     pub playing: Option<Playing>,
     /// None when the server tells none.
@@ -249,7 +252,9 @@ impl Zones {
         }
         for moved in list("zones_seek_changed") {
             let zone = self.all.iter_mut().find(|z| moved["zone_id"] == *z.id);
-            if let Some(playing) = zone.and_then(|z| z.playing.as_mut()) {
+            let Some(zone) = zone else { continue };
+            zone.left = moved["queue_time_remaining"].as_f64().or(zone.left);
+            if let Some(playing) = &mut zone.playing {
                 playing.position = moved["seek_position"].as_f64();
             }
         }
@@ -357,9 +362,10 @@ mod tests {
         assert_eq!(now.lines.line2, None);
         assert_eq!(now.lines.line3.unwrap().len(), LONGEST);
         assert!(zones.all[0].pause && !zones.all[0].next);
-        let moved = |to: Value| json!({"zones_seek_changed": [{"zone_id": "1", "seek_position": to}, {"zone_id": "9"}]});
+        let moved = |to: Value| json!({"zones_seek_changed": [{"zone_id": "1", "seek_position": to, "queue_time_remaining": 196}, {"zone_id": "9"}]});
         zones.hear("Changed", &moved(json!(4)));
         assert_eq!(playing(&zones).position, Some(4.0));
+        assert_eq!(zones.all[0].left, Some(196.0));
         zones.hear("Changed", &moved(Value::Null));
         assert_eq!(playing(&zones).position, None);
     }
