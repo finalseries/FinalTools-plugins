@@ -95,6 +95,7 @@ mod plugin {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                     panel.found(found, done);
                     let _ = looked.send(());
+                    panel.last()
                 });
             });
             let _ = first.recv_timeout(FIRST);

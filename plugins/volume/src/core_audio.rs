@@ -53,7 +53,7 @@ use crate::mixer::{self, Device, Done, Key, Listing, Marks, Mixer, Order, Output
 pub fn work(
     orders: &Receiver<Order>,
     to: Sender<Order>,
-    tell: impl FnMut(Option<Vec<Device>>, &Done),
+    tell: impl FnMut(Option<Vec<Device>>, &Done) -> u64,
 ) {
     let _com = Com::enter();
     let marks = Arc::new(Marks::new(to));

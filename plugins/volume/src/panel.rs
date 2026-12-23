@@ -104,6 +104,11 @@ impl Panel {
         self.closed
     }
 
+    /// The number of the last wish.
+    pub fn last(&self) -> u64 {
+        self.last
+    }
+
     /// What a look at the volumes found, after what was `done`. From then on it is that what is shown.
     pub fn found(&mut self, devices: Option<Vec<Device>>, done: &Done) {
         for (id, taken) in &done.taken {
