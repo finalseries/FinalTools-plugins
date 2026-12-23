@@ -87,8 +87,8 @@ pub enum News {
         took: bool,
         at: Instant,
     },
-    /// HDR could not be turned on or off.
-    HdrStays,
+    /// HDR is on or off as asked, or stayed as it was.
+    Hdr { id: u32, on: bool, took: bool },
     /// Told again and again.
     Time(Instant),
     /// The person is at another window. Told again and again while they are.
@@ -174,9 +174,8 @@ pub fn work(desk: &mut impl Desk, orders: &Receiver<Order>, mut tell: impl FnMut
                     anew = true;
                 }
                 Order::Hdr { id, on } => {
-                    if !desk.hdr(id, on) {
-                        tell(News::HdrStays);
-                    }
+                    let took = desk.hdr(id, on);
+                    tell(News::Hdr { id, on, took });
                     anew = true;
                 }
                 Order::Off => desk.off(),
@@ -193,6 +192,10 @@ pub fn work(desk: &mut impl Desk, orders: &Receiver<Order>, mut tell: impl FnMut
             tell(News::Left);
         }
         tell(News::Time(Instant::now()));
+        if !to_read.is_empty() && !desk.shown() {
+            to_read.clear();
+            seen = false;
+        }
         if let Some(id) = to_read.pop_front() {
             let percent = desk.read(id, silent.contains(&id));
             if percent.is_some() {
@@ -242,6 +245,8 @@ pub fn work(desk: &mut impl Desk, orders: &Receiver<Order>, mut tell: impl FnMut
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::mpsc::{channel, Sender};
 
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -262,7 +267,8 @@ mod tests {
         levels: Vec<Option<i32>>,
         told: usize,
         takes: bool,
-        hidden: std::cell::Cell<u32>,
+        /// How often it says from here on that it cannot be seen.
+        hidden: Rc<Cell<u32>>,
         away: bool,
         built_in: Option<u32>,
         did: Vec<Did>,
@@ -277,7 +283,7 @@ mod tests {
                 levels: levels.to_vec(),
                 told: 0,
                 takes: true,
-                hidden: 0.into(),
+                hidden: Rc::default(),
                 away: false,
                 built_in: None,
                 did: vec![],
@@ -529,13 +535,14 @@ mod tests {
         ];
         assert_eq!(desk.did, expected);
         assert!(matches!(news[0], News::Rate { took: false, .. }));
-        assert_eq!(news[1], News::HdrStays);
+        let (id, on, took) = (0, true, false);
+        assert_eq!(news[1], News::Hdr { id, on, took });
     }
 
     #[test]
     fn nothing_is_asked_while_the_panel_cannot_be_seen_but_wishes_are_done() {
         let (mut desk, orders) = Fake::new(&[Some(80)]);
-        desk.hidden = 2.into();
+        desk.hidden.set(2);
         desk.to.send(set(0, 30, 1)).unwrap();
         desk.during = vec![(Did::Read(0), Order::Stop)];
         let began = Instant::now();
@@ -543,5 +550,25 @@ mod tests {
         assert!(began.elapsed() >= TICK, "it waited to be seen");
         let expected = [Did::Set(0, 30), Did::Listed { anew: false }, Did::Read(0)];
         assert_eq!(desk.did, expected);
+    }
+
+    #[test]
+    fn once_it_cannot_be_seen_the_rest_is_not_read_until_it_can() {
+        let (mut desk, orders) = Fake::new(&[Some(80), Some(60)]);
+        desk.during = vec![(Did::Read(1), Order::Stop)];
+        let hidden = desk.hidden.clone();
+        let mut hide = Some(3);
+        let began = Instant::now();
+        work(&mut desk, &orders, |n| {
+            if matches!(n, News::Read { .. }) {
+                hidden.set(hide.take().unwrap_or_default());
+            }
+        });
+        assert!(began.elapsed() >= TICK, "it waited to be seen");
+        let look = Did::Listed { anew: false };
+        assert_eq!(
+            desk.did,
+            [look, Did::Read(0), look, Did::Read(0), Did::Read(1)]
+        );
     }
 }

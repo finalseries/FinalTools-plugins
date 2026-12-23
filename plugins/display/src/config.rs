@@ -215,7 +215,7 @@ fn target(path: &DISPLAYCONFIG_PATH_INFO, old: &[Target]) -> Option<Target> {
             None => path.as_deref().and_then(spec).unwrap_or_default(),
         },
         rates: match known {
-            Some(old) if (old.now.0, old.now.1) == (now.0, now.1) => old.rates.clone(),
+            Some(old) if old.now == now => old.rates.clone(),
             _ => rates(&device, now),
         },
         hdr: hdr(info.adapterId, info.id),
@@ -422,7 +422,8 @@ mod tests {
                 "{:?} {:?} {:?} {:?} {:?} hdr {:?}",
                 t.model, t.link, t.spec, t.now, t.rates, t.hdr
             );
-            assert!(t.now.2 == 0 || t.rates.is_empty() || t.rates.contains(&t.now.2));
+            // The one that is on may be none to choose, as where every other line is left out.
+            assert!(t.rates.is_sorted() && t.rates.iter().all(|r| *r > 1));
         }
         assert!(targets(&first) == first);
         assert!(!set_rate(&wide(r"\\.\NONE"), 60, false));

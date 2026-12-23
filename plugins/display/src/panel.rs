@@ -51,6 +51,8 @@ pub struct Panel {
     names: Option<Names>,
     view: View,
     trial: Option<Trial>,
+    /// Refresh rates that were asked for and not heard of yet.
+    rates_out: u32,
     /// The logos the host has, by their number.
     sent: HashSet<u32>,
     /// The number of the last record sent.
@@ -66,11 +68,17 @@ pub struct Panel {
 
 enum View {
     Levels,
-    /// All about monitor `id`. `name` is what the person has written and not saved, while they write one.
+    /// All about monitor `id`, and the name the person is writing for it, if they are.
     One {
         id: u32,
-        name: Option<String>,
+        name: Option<Draft>,
     },
+}
+
+struct Draft {
+    /// What the field began with. The host keeps what is written in it since, as long as this and the field stay.
+    from: String,
+    now: String,
 }
 
 /// A refresh rate the person has not said yet that they see.
@@ -105,6 +113,9 @@ struct One {
     asked: u64,
     /// It did not take the last one.
     refused: bool,
+    /// How often HDR was turned on or off and not heard of yet, and what it was turned to last.
+    hdr_out: u32,
+    hdr_to: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -129,7 +140,15 @@ impl One {
             min: FLOOR,
             asked: 0,
             refused: false,
+            hdr_out: 0,
+            hdr_to: false,
         }
+    }
+
+    /// Whether HDR is on, or will be when what was asked is done.
+    fn hdr(&self) -> Option<bool> {
+        let is = self.screen.hdr?;
+        Some(if self.hdr_out > 0 { self.hdr_to } else { is })
     }
 
     fn at(&self) -> Option<i32> {
@@ -157,6 +176,7 @@ impl Panel {
             names,
             view: View::Levels,
             trial: None,
+            rates_out: 0,
             sent: HashSet::new(),
             saves: 0,
             held: None,
@@ -192,6 +212,8 @@ impl Panel {
     pub fn news(&mut self, news: News) {
         match news {
             News::Screens(screens) => {
+                let known = |panel: &Panel| Vec::from_iter(panel.known().map(|o| o.screen.id));
+                let before = known(self);
                 let mut old = self.screens.take().unwrap_or_default();
                 let mut one = |screen: Screen| {
                     let same =
@@ -210,7 +232,14 @@ impl Panel {
                     .map(&mut one)
                     .collect();
                 self.screens = Some(now);
-                self.rest();
+                let mut after = known(self);
+                // The host tells nothing more of a slider that is gone.
+                self.held = self.held.filter(|id| after.contains(id));
+                // Only another desk ends what was moved together.
+                after.retain(|id| before.contains(id));
+                if after.len() < before.len() {
+                    self.rest();
+                }
             }
             News::Read {
                 id,
@@ -223,7 +252,17 @@ impl Panel {
                 }
             }
             News::Rate { id, rate, took, at } => self.rate_is(id, rate, took.then_some(at)),
-            News::HdrStays => self.say("HDR 没有切换成功，请在 Windows 设置里试试"),
+            News::Hdr { id, on, took } => {
+                if let Some(one) = self.one(id) {
+                    one.hdr_out = one.hdr_out.saturating_sub(1);
+                    if took {
+                        one.screen.hdr = Some(on);
+                    }
+                }
+                if !took {
+                    self.say("HDR 没有切换成功，请在 Windows 设置里试试");
+                }
+            }
             News::Time(now) => {
                 if self.trial.is_none() {
                     return;
@@ -265,11 +304,12 @@ impl Panel {
             return;
         };
         let from = screen.rate;
-        if self.trial.is_some() || from == to || !screen.rates.contains(&to) {
+        // `from` is where it goes back to, so it must be known.
+        let busy = self.trial.is_some() || self.rates_out > 0;
+        if busy || from == to || !screen.rates.contains(&to) {
             return;
         }
-        let (rate, keep) = (to, false);
-        self.order(Order::Rate { id, rate, keep });
+        self.ask_rate(id, to, false);
         self.trial = Some(Trial {
             id,
             from,
@@ -279,8 +319,17 @@ impl Panel {
         });
     }
 
+    fn ask_rate(&mut self, id: u32, rate: u32, keep: bool) {
+        self.rates_out += 1;
+        self.order(Order::Rate { id, rate, keep });
+    }
+
     /// It has it since `at`, or not at all.
     fn rate_is(&mut self, id: u32, rate: u32, at: Option<Instant>) {
+        self.rates_out = self.rates_out.saturating_sub(1);
+        if let Some(one) = self.one(id).filter(|_| at.is_some()) {
+            one.screen.rate = rate;
+        }
         let asked = |t: &&mut Trial| (t.id, t.to) == (id, rate) && t.until.is_none();
         match (self.trial.as_mut().filter(asked), at) {
             (Some(trial), Some(at)) => trial.until = Some(at + TRIAL),
@@ -308,25 +357,23 @@ impl Panel {
         }
     }
 
-    /// The person sees the picture.
+    /// The person sees the picture, and says so in time.
     fn keep(&mut self) {
-        if let Some(Trial { id, to: rate, .. }) = self.trial.take_if(|t| t.until.is_some()) {
-            self.order(Order::Rate {
-                id,
-                rate,
-                keep: true,
-            });
+        let Some(until) = self.trial.as_ref().and_then(|t| t.until) else {
+            return;
+        };
+        if until <= Instant::now() {
+            return self.back();
+        }
+        if let Some(Trial { id, to, .. }) = self.trial.take() {
+            self.ask_rate(id, to, true);
         }
     }
 
     /// The refresh rate from before the trial.
     fn back(&mut self) {
-        if let Some(Trial { id, from: rate, .. }) = self.trial.take() {
-            self.order(Order::Rate {
-                id,
-                rate,
-                keep: false,
-            });
+        if let Some(Trial { id, from, .. }) = self.trial.take() {
+            self.ask_rate(id, from, false);
         }
     }
 
@@ -375,7 +422,7 @@ impl Panel {
         if self.waits {
             return;
         }
-        let first = self.first().map(|s| (s.id, s.hdr));
+        let first = self.first().map(|s| (s.id, self.first_hdr()));
         match self.typed {
             Typed::To(to) => {
                 self.set(|_| Some(to));
@@ -400,6 +447,10 @@ impl Panel {
     /// The one the person looks at, which is meant when a word can be of only one.
     fn first(&self) -> Option<&Screen> {
         self.screens.iter().flatten().map(|o| &o.screen).next()
+    }
+
+    fn first_hdr(&self) -> Option<bool> {
+        self.screens.iter().flatten().next()?.hdr()
     }
 
     fn screen(&self, id: u32) -> Option<&Screen> {
@@ -434,14 +485,10 @@ impl Panel {
                 }
             }
             Event::Changed { value, .. } => {
-                if let View::One { name, .. } = &mut self.view {
-                    *name = Some(value);
-                }
+                self.write(value);
             }
             Event::Submitted { value, .. } => {
-                if let View::One { name, .. } = &mut self.view {
-                    *name = Some(value);
-                }
+                self.write(value);
                 self.named();
             }
             Event::Clicked { id } => self.clicked(&id),
@@ -478,7 +525,8 @@ impl Panel {
             ("alias", Some(id), _) => {
                 let one = self.screens.iter().flatten().find(|o| o.screen.id == id);
                 let now = one.and_then(|o| self.alias(o)).unwrap_or_default();
-                let name = Some(now.to_string());
+                let (from, now) = (now.to_string(), now.to_string());
+                let name = Some(Draft { from, now });
                 self.view = View::One { id, name };
             }
             ("save", ..) => self.named(),
@@ -490,9 +538,17 @@ impl Panel {
         }
     }
 
-    fn hdr(&self, id: u32, on: bool) {
-        if self.screen(id).and_then(|s| s.hdr) == Some(!on) {
+    fn hdr(&mut self, id: u32, on: bool) {
+        if let Some(one) = self.one(id).filter(|o| o.hdr() == Some(!on)) {
+            one.hdr_out += 1;
+            one.hdr_to = on;
             self.order(Order::Hdr { id, on });
+        }
+    }
+
+    fn write(&mut self, value: String) {
+        if let View::One { name: Some(it), .. } = &mut self.view {
+            it.now = value;
         }
     }
 
@@ -514,7 +570,7 @@ impl Panel {
         let Some(screen) = self.screen(id) else {
             return;
         };
-        let name = names::clean(&name);
+        let name = names::clean(&name.now);
         // The maker and the model are what it is called anyway.
         let plain = screen.model.as_ref() == Some(&name);
         let (Some(path), Some(names)) = (screen.path.clone(), &mut self.names) else {
@@ -572,7 +628,16 @@ impl Panel {
 
     /// All together, each as far as it goes.
     fn shift(&mut self, by: i32) {
-        let to = self.moved + by;
+        // No further than the last one goes, or the way back would begin with nothing.
+        let ends = |one: &One| (one.base.min(FLOOR) - one.base, 100 - one.base);
+        let ends = self
+            .known()
+            .map(ends)
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        let Some((least, most)) = ends else {
+            return;
+        };
+        let to = (self.moved + by).clamp(least, most);
         let goes = |one: &One| one.at().is_some() && one.moved(to) != one.moved(self.moved);
         if self.known().any(goes) {
             self.moved = to;
@@ -646,6 +711,13 @@ impl Panel {
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
             self.remote.ui(tree.clone());
+            // Where the field is not shown, as during a trial, it begins the next time with what was written.
+            if let View::One { name: Some(it), .. } = &mut self.view {
+                let field = tree.find("alias").map(|n| &n.kind);
+                if !matches!(field, Some(Kind::TextField { .. })) {
+                    it.from.clone_from(&it.now);
+                }
+            }
             self.drawn = Some(tree);
         }
     }
@@ -746,12 +818,15 @@ impl Panel {
         let screen = &one.screen;
         self.others(screen.id, lines);
         let can_name = self.names.is_some() && screen.path.is_some();
-        let writes = matches!(self.view, View::One { name: Some(_), .. });
+        let draft = match &self.view {
+            View::One { name, .. } => name.as_ref(),
+            View::Levels => None,
+        };
         let mut head = vec![icon("logo", screen)];
         // The field has the button's id, so that the host hands it the focus.
-        if writes {
+        if let Some(draft) = draft {
             let field = Kind::TextField {
-                value: self.alias(one).unwrap_or_default().into(),
+                value: draft.from.clone(),
                 placeholder: maker::beside(
                     screen.logo,
                     screen.model.as_deref().unwrap_or_default(),
@@ -784,7 +859,7 @@ impl Panel {
         }
         lines.push(node("over", Kind::Divider));
         let mut blinks = false;
-        if let Some(on) = screen.hdr {
+        if let Some(on) = one.hdr() {
             let (off, on) = (choice("hdr.off", "关闭", !on), choice("hdr.on", "开启", on));
             lines.push(row("hdr", vec![text("hdr-name", "HDR"), off, on]));
             blinks = true;
@@ -802,7 +877,7 @@ impl Panel {
         if blinks {
             lines.push(node("under", Kind::Divider));
         }
-        lines.push(foot(match (writes, blinks) {
+        lines.push(foot(match (draft.is_some(), blinks) {
             (true, _) => "按 Enter 保存，留空就显示型号",
             (_, true) => "切换 HDR 或刷新率时，画面会黑一下",
             _ => "",
@@ -822,7 +897,7 @@ impl Panel {
                 None
             }
             Level::Silent => {
-                let locked = screen.hdr == Some(true);
+                let locked = one.hdr() == Some(true);
                 let why = match screen.built_in {
                     true => "笔记本自带的屏幕，还不能调亮度",
                     false if locked => "没有回应。HDR 开着时，有的显示器不让改亮度",
@@ -854,7 +929,7 @@ impl Panel {
                 if screen.rate > 1 {
                     called += &format!(" · {} Hz", screen.rate);
                 }
-                if screen.hdr == Some(true) {
+                if one.hdr() == Some(true) {
                     called += " · HDR";
                 }
                 under = Some(slider);
@@ -932,7 +1007,7 @@ impl Panel {
                 };
             }
             Typed::Hdr(_) => {
-                return match first.and_then(|s| s.hdr) {
+                return match self.first_hdr() {
                     Some(true) => "HDR 已经开着",
                     Some(false) => "HDR 已经关着",
                     None => "这个显示器不支持 HDR",
@@ -971,7 +1046,7 @@ impl Panel {
             Typed::Rate(rate) if rate != first.rate && first.rates.contains(&rate) => {
                 Some(format!("{here}改为 {rate} Hz"))
             }
-            Typed::Hdr(to) => match (first.hdr?, to) {
+            Typed::Hdr(to) => match (self.first_hdr()?, to) {
                 (false, None | Some(true)) => Some(format!("{here}开启 HDR")),
                 (true, None | Some(false)) => Some(format!("{here}关闭 HDR")),
                 _ => None,
@@ -1283,9 +1358,10 @@ mod tests {
         assert_eq!(t.asked(), [(0, 70), (0, 60), (0, 50)]);
         let foot = "按 Enter 生效 [调暗 10%!] [恢复 80%]";
         assert_eq!(drawn().unwrap()[2], foot);
-        t.enter("30");
-        t.enter("30");
-        assert_eq!(t.asked(), [(0, 30)]);
+        for text in ["+100", "-10", "30", "30"] {
+            t.enter(text);
+        }
+        assert_eq!(t.asked(), [(0, 100), (0, 90), (0, 30)]);
         // It is there: the button would do nothing.
         let rest = "· [恢复 80%] [详情] [关闭屏幕]";
         assert_eq!(drawn().unwrap()[2], rest);
@@ -1365,6 +1441,10 @@ mod tests {
         t.enter("+100");
         t.enter("+100");
         assert_eq!(t.asked(), [(0, 100), (1, 100)]);
+        t.enter("-10");
+        assert_eq!(t.asked(), [(1, 90)], "80 and 70 more is 100 still");
+        t.enter("+100");
+        t.asked();
         t.panel.typed("40");
         let foot = "按 Enter 生效 [全部设为 40%!]";
         assert_eq!(drawn().unwrap()[2..], [all, foot]);
@@ -1573,6 +1653,48 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_is_being_written_is_there_again_after_a_trial() {
+        let mut t = open(&[80]);
+        t.click("more");
+        t.click("alias");
+        t.write("书桌");
+        assert_eq!(
+            drawn().unwrap()[0],
+            "<> [保存!] [取消]",
+            "the host has the rest"
+        );
+        t.click("rate.60");
+        t.rate_is(60, true);
+        t.click("back");
+        assert_eq!(drawn().unwrap()[0], "<书桌> [保存!] [取消]");
+        t.click("save");
+        assert_eq!(drawn().unwrap()[0], "书桌 [重命名]");
+    }
+
+    #[test]
+    fn another_look_at_the_same_desk_ends_nothing_the_person_does() {
+        let mut t = open(&[80, 20]);
+        for _ in 0..3 {
+            t.click("down");
+        }
+        t.panel.news(News::Screens(screens(&[0, 1])));
+        t.asked();
+        for _ in 0..3 {
+            t.click("up");
+        }
+        assert_eq!(t.asked().last(), Some(&(1, 20)), "they keep their distance");
+        // One goes with its thumb held: the host says nothing more of it.
+        t.slide(1, 40, false);
+        t.panel.news(News::Screens(screens(&[0])));
+        t.panel.news(News::Left);
+        assert_eq!(sent().pop(), Some((FromPlugin::Close, vec![])));
+        t.panel.begin();
+        t.panel.news(News::Screens(screens(&[0, 1])));
+        t.reads(1, Some(50), 99);
+        assert_eq!(drawn().unwrap()[1], "s1 · 右1 10<50%");
+    }
+
+    #[test]
     fn one_that_hdr_may_lock_has_the_way_out_beside_it() {
         let mut t = unread(1, None);
         let mut now = screens(&[0]);
@@ -1585,7 +1707,7 @@ mod tests {
         t.click("unlock.0");
         assert_eq!(t.ordered(), [Order::Hdr { id: 0, on: false }]);
         t.reads(0, Some(40), 1);
-        assert_eq!(drawn().unwrap()[0], "s0 · 144 Hz · HDR");
+        assert_eq!(drawn().unwrap()[0], "s0 · 144 Hz", "HDR is as good as off");
     }
 
     #[test]
@@ -1611,8 +1733,9 @@ mod tests {
         assert_eq!(t.ordered(), []);
         t.panel.news(News::Time(at + TRIAL));
         assert_eq!(t.ordered(), order(144, false));
-        assert_eq!(drawn().unwrap()[0], "s0 · 144 Hz");
+        assert_eq!(drawn().unwrap()[0], "s0 · 60 Hz", "until it is done");
         t.rate_is(144, true);
+        assert_eq!(drawn().unwrap()[0], "s0 · 144 Hz");
 
         // Kept.
         t.click("return");
@@ -1620,14 +1743,27 @@ mod tests {
         let at = t.rate_is(60, true);
         t.panel.news(News::Time(at + Duration::from_secs(2)));
         t.enter("60 hz");
+        // Not before it is known where another one would go back to.
+        t.enter("100hz");
         let kept = [order(60, false), order(60, true)].concat();
         assert_eq!(t.ordered(), kept);
+        t.rate_is(60, true);
 
         // The panel closed before the person said so.
         t.enter("100hz");
         t.rate_is(100, true);
         t.panel.close();
-        assert_eq!(t.ordered(), [order(100, keep), order(144, keep)].concat());
+        assert_eq!(t.ordered(), [order(100, keep), order(60, keep)].concat());
+
+        // Too late, though the time was not told yet.
+        sent();
+        let mut t = open(&[80]);
+        t.enter("60hz");
+        let at = Instant::now().checked_sub(TRIAL).unwrap();
+        let (rate, took) = (60, true);
+        t.panel.news(News::Rate { id, rate, took, at });
+        t.click("keep");
+        assert_eq!(t.ordered(), [order(60, keep), order(144, keep)].concat());
     }
 
     #[test]
@@ -1662,17 +1798,30 @@ mod tests {
         t.panel.typed("hdr");
         assert_eq!(drawn().unwrap()[3], "按 Enter 生效 [此屏幕开启 HDR!]");
         t.enter("hdr");
+        assert_eq!(drawn().unwrap()[3], "按 Enter 生效 [此屏幕关闭 HDR!]");
+        // The last word counts, though the first is not done yet.
         t.enter("hdr off");
         assert_eq!(drawn().unwrap()[3], "HDR 已经关着 [详情]");
         let id = 0;
-        assert_eq!(t.ordered(), [Order::Hdr { id, on: true }]);
+        let (on, off) = (Order::Hdr { id, on: true }, Order::Hdr { id, on: false });
+        assert_eq!(t.ordered(), [on, off]);
+        let done = |on, took| News::Hdr { id, on, took };
+        t.panel.news(done(true, true));
+        t.enter("hdr off");
+        assert_eq!(t.ordered(), []);
+        t.panel.news(done(false, false));
+        assert_eq!(
+            drawn().unwrap()[3],
+            "按 Enter 生效 [此屏幕关闭 HDR!]",
+            "it is on still"
+        );
         let mut now = screens(&[0, 1]);
         now[0].hdr = Some(true);
         t.panel.news(News::Screens(now));
         t.enter("hdr");
         assert_eq!(t.ordered(), [Order::Hdr { id, on: false }]);
         t.click("more");
-        assert_eq!(drawn().unwrap()[4], "HDR [关闭] (开启)");
+        assert_eq!(drawn().unwrap()[4], "HDR (关闭) [开启]");
         t.click("return");
         sent();
         t.click("off");

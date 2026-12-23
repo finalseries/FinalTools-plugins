@@ -43,28 +43,33 @@ impl Names {
             None if name.is_empty() => return,
             None => {}
         }
+        self.kept.retain(|(p, _)| p != path);
         self.kept.push((path.to_string(), name));
         let over = self.kept.len().saturating_sub(MAX_KEPT);
         self.kept.drain(..over);
     }
 
-    /// The path has the socket in it. So a monitor without an entry of its own takes that of one of its kind that is not
-    /// there, as after it was put into another socket, when no other of either could be meant.
+    /// The path has the socket in it. So a monitor without a name of its own takes that of one of its kind that is not
+    /// there, as after it was put into another socket, when no other of either could be meant; but not one from before its
+    /// own was taken away.
     fn at(&self, path: &str, there: &[String]) -> Option<usize> {
         let own = |path: &str| self.kept.iter().position(|(p, _)| p == path);
-        if let Some(at) = own(path) {
-            return Some(at);
+        let named = |path: &str| own(path).is_some_and(|at| !self.kept[at].1.is_empty());
+        let mine = own(path);
+        if named(path) {
+            return mine;
         }
-        let like = kind(path)?;
-        let alike = |p: &&String| kind(p) == Some(like) && own(p).is_none();
-        if there.iter().filter(alike).count() > 1 {
-            return None;
+        let like = kind(path);
+        let alike = |p: &&String| kind(p) == like && !named(p);
+        if like.is_none() || there.iter().filter(alike).count() > 1 {
+            return mine;
         }
         let gone = |(p, name): &(String, String)| {
-            !name.is_empty() && kind(p) == Some(like) && !there.contains(p)
+            !name.is_empty() && kind(p) == like && !there.contains(p)
         };
-        let mut gone = (0..self.kept.len()).filter(|i| gone(&self.kept[*i]));
-        gone.next().filter(|_| gone.next().is_none())
+        let since = mine.map_or(0, |at| at + 1);
+        let mut gone = (since..self.kept.len()).filter(|i| gone(&self.kept[*i]));
+        gone.next().filter(|_| gone.next().is_none()).or(mine)
     }
 }
 
@@ -121,6 +126,13 @@ mod tests {
         let mut less = names.clone();
         less.give(&own(2), &[own(2)], "");
         assert_eq!(less.of(&own(2), &[own(2)]), None);
+        // But one that was given since, in another socket, does come along, and is then kept here.
+        less.give(&own(1), &[own(1)], "新");
+        assert_eq!(less.of(&own(2), &[own(2)]), Some("新"));
+        assert_eq!(less.of(&own(2), &[own(2), own(3)]), None);
+        less.give(&own(2), &[own(2)], "新的");
+        assert_eq!(less.of(&own(2), &[own(2)]), Some("新的"));
+        assert_eq!(less.kept.len(), 1);
         // Two that are gone: neither.
         names.give(&own(2), &[own(1), own(2)], "右");
         assert_eq!(names.of(&own(3), &[own(3)]), None);

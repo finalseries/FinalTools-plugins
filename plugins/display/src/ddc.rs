@@ -43,8 +43,19 @@ pub struct Monitors {
     here: isize,
     open: Vec<Open>,
     told: Option<Vec<Screen>>,
+    /// Some did not say what is behind them: they are looked at again the next time.
+    missed: bool,
     /// The numbers the panel knows the monitors by: a monitor's is one more than its place here.
-    keys: Vec<(Vec<u16>, usize)>,
+    keys: Vec<Key>,
+}
+
+/// What makes a monitor the same one: the part of the desktop, which of those behind it, and Windows' path of it, since
+/// another one may come in its place.
+#[derive(Clone, PartialEq)]
+struct Key {
+    device: Vec<u16>,
+    nth: usize,
+    path: Option<String>,
 }
 
 /// A part of the desktop, on one monitor or on several that show the same.
@@ -126,22 +137,25 @@ impl Monitors {
             here: 0,
             open: Vec::new(),
             told: None,
+            missed: false,
             keys: Vec::new(),
         }
     }
 
-    fn id(&mut self, device: &[u16], nth: usize) -> u32 {
-        let same = |k: &(Vec<u16>, usize)| k.0 == device && k.1 == nth;
-        let at = self.keys.iter().position(same).unwrap_or_else(|| {
-            self.keys.push((device.to_vec(), nth));
+    fn id(&mut self, key: Key) -> u32 {
+        let at = self.keys.iter().position(|k| *k == key);
+        let at = at.unwrap_or_else(|| {
+            self.keys.push(key);
             self.keys.len() - 1
         });
         at as u32 + 1
     }
 
-    fn device(&self, id: u32) -> Option<&[u16]> {
+    /// What Windows says now of monitor `id`. None when it is gone, though another may be in its place.
+    fn target(&self, id: u32) -> Option<Target> {
         let key = self.keys.get((id as usize).checked_sub(1)?)?;
-        Some(&key.0)
+        let mut now = config::targets(&self.targets).into_iter();
+        now.find(|t| t.device == key.device && t.path == key.path)
     }
 
     /// The window in front and the input window, when both are known.
@@ -175,25 +189,31 @@ impl Desk for Monitors {
         let known: &[Target] = if anew { &[] } else { &self.targets };
         let targets = config::targets(known);
         let same = places == self.places && here == self.here && targets == self.targets;
-        if self.told.is_some() && !anew && same {
+        if self.told.is_some() && !anew && same && !self.missed {
             return None;
         }
         self.open.clear();
         let mut about = Vec::new();
         let mut areas = Vec::new();
         let mut first = 0;
+        self.missed = false;
         for place in &places {
             if place.monitor == here {
                 first = areas.len();
             }
-            let physical = physical(place.monitor);
+            let physical = physical(place.monitor).unwrap_or_else(|| {
+                self.missed = true;
+                Vec::new()
+            });
             // Of several that show the same, nothing says which is which.
             let mut its = targets.iter().filter(|t| t.device == place.device);
             let target = its
                 .next()
                 .filter(|_| its.next().is_none() && physical.len() == 1);
             for (nth, handle) in physical.into_iter().enumerate() {
-                let id = self.id(&place.device, nth);
+                let path = target.and_then(|t| t.path.clone());
+                let device = place.device.clone();
+                let id = self.id(Key { device, nth, path });
                 let range = OnceLock::new();
                 self.open.push(Open { id, handle, range });
                 areas.push(place.area);
@@ -243,14 +263,15 @@ impl Desk for Monitors {
     }
 
     fn rate(&mut self, id: u32, rate: u32, keep: bool) -> bool {
-        self.device(id)
-            .is_some_and(|d| config::set_rate(d, rate, keep))
+        // What came of it is told in any case.
+        self.told = None;
+        self.target(id)
+            .is_some_and(|t| config::set_rate(&t.device, rate, keep))
     }
 
     fn hdr(&mut self, id: u32, on: bool) -> bool {
-        let device = self.device(id);
-        let one = self.targets.iter().find(|t| Some(&*t.device) == device);
-        one.is_some_and(|t| t.set_hdr(on))
+        self.told = None;
+        self.target(id).is_some_and(|t| t.set_hdr(on))
     }
 
     fn off(&mut self) {
@@ -302,20 +323,20 @@ fn place(monitor: HMONITOR) -> Option<Place> {
     told.as_bool().then_some(place)
 }
 
-/// The monitors behind a part of the desktop, each to be let go.
-fn physical(monitor: isize) -> Vec<HANDLE> {
+/// The monitors behind a part of the desktop, each to be let go. None when Windows does not say.
+fn physical(monitor: isize) -> Option<Vec<HANDLE>> {
     let monitor = HMONITOR(monitor as *mut _);
     let mut count = 0;
     // SAFETY: a monitor that is gone is an error, and `count` is there for the call.
     if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(monitor, &mut count) }.is_err() {
-        return Vec::new();
+        return None;
     }
     let mut all = vec![PHYSICAL_MONITOR::default(); count as usize];
     // SAFETY: the list has as many places as it says.
-    if all.is_empty() || unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, &mut all) }.is_err() {
-        return Vec::new();
+    if !all.is_empty() && unsafe { GetPhysicalMonitorsFromHMONITOR(monitor, &mut all) }.is_err() {
+        return None;
     }
-    all.iter().map(|p| p.hPhysicalMonitor).collect()
+    Some(all.iter().map(|p| p.hPhysicalMonitor).collect())
 }
 
 /// The process that started this one.
@@ -360,9 +381,20 @@ mod tests {
         let screens = desk.screens(false).expect("the first look tells");
         assert_eq!(desk.screens(false), None);
         assert_eq!(desk.screens(true), None, "the same ones, opened again");
+        let key = |device: &str, path: Option<&str>| Key {
+            device: device.encode_utf16().collect(),
+            nth: 0,
+            path: path.map(str::to_string),
+        };
+        let ids = [Some("a"), Some("b"), Some("a"), None].map(|p| desk.id(key("X", p)));
+        assert_eq!(ids[0], ids[2]);
+        assert!(ids[0] != ids[1] && ids[3] != ids[0], "another in its place");
+        assert!(!desk.rate(ids[0], 60, false) && !desk.hdr(ids[0], true));
         for s in &screens {
             let began = std::time::Instant::now();
             let level = desk.read(s.id, false);
+            let there = desk.target(s.id).map(|t| t.path);
+            assert!(s.path.is_none() || there == Some(s.path.clone()));
             println!("{s:?}: {level:?} in {} ms", began.elapsed().as_millis());
             assert!(level.is_none_or(|l| (0..=100).contains(&l)));
         }

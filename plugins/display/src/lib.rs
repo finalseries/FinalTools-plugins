@@ -28,8 +28,9 @@ pub use plugin::Display;
 
 #[cfg(windows)]
 mod plugin {
-    use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+    use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
     use ft_plugin_guest::core::protocol::{RecordOutcome, SaveOutcome, ToPlugin};
@@ -48,8 +49,8 @@ mod plugin {
     #[derive(Default)]
     pub struct Display {
         open: Option<Open>,
-        /// One for each thread that may be still at work: closed when it has ended.
-        threads: Vec<Receiver<()>>,
+        /// The last thread, which may be still at work, and what is closed when it has ended.
+        thread: Option<(JoinHandle<()>, Receiver<()>)>,
     }
 
     struct Open {
@@ -74,15 +75,20 @@ mod plugin {
             let (told, news) = channel();
             let (alive, ended) = channel::<()>();
             let panel = open.panel.clone();
-            std::thread::spawn(move || {
+            let before = self.thread.take();
+            let thread = std::thread::spawn(move || {
                 let _alive = alive;
+                // What was asked of the panel before is done first, or it would undo what is asked of this one.
+                if let Some((before, _)) = before {
+                    let _ = before.join();
+                }
                 desk::work(&mut Monitors::new(), &taken, |news| {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                     panel.news(news);
                     let _ = told.send(());
                 });
             });
-            self.threads.push(ended);
+            self.thread = Some((thread, ended));
             let by = Instant::now() + FIRST;
             while !open.panel().settled() {
                 let left = by.saturating_duration_since(Instant::now());
@@ -100,8 +106,6 @@ mod plugin {
                 open.panel().close();
                 let _ = open.orders.send(Order::Stop);
             }
-            self.threads
-                .retain(|t| t.try_recv() != Err(TryRecvError::Disconnected));
         }
     }
 
@@ -137,9 +141,8 @@ mod plugin {
 
         fn quit(&mut self, _: &mut Host) {
             self.close();
-            let by = Instant::now() + LAST;
-            for thread in &self.threads {
-                let _ = thread.recv_timeout(by.saturating_duration_since(Instant::now()));
+            if let Some((_, ended)) = &self.thread {
+                let _ = ended.recv_timeout(LAST);
             }
         }
     }
