@@ -25,6 +25,8 @@ mod decode;
 mod jpeg;
 mod png_codec;
 mod quant;
+mod resize;
+mod view;
 mod webp;
 
 use std::fmt;
@@ -34,6 +36,7 @@ pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
 #[doc(hidden)]
 pub use png_codec::candidates as png_candidates;
 pub use quant::{quantize, Quantized};
+pub use view::compare;
 
 /// A quantized picture as a palette PNG, for callers that quantize themselves. `meta` goes in as it is.
 pub fn encode_palette(q: &Quantized, meta: &Metadata) -> Vec<u8> {
@@ -167,6 +170,13 @@ pub struct Options {
     pub mode: Mode,
     /// JPEG quality, 1 to 100; clamped. Nothing else reads it.
     pub quality: u8,
+    /// Colours of a lossy PNG's palette, 2 to 256; clamped.
+    pub colours: u16,
+    /// The output's longer side is at most this many pixels; a smaller picture stays as it is.
+    pub max_side: Option<u32>,
+    /// The output is at most this many bytes, for which lossy mode gives up quality first ([`LEAST_QUALITY`]) and size
+    /// in pixels then. Lossless mode does neither: what is over the limit is over it.
+    pub max_bytes: Option<u64>,
 }
 
 impl Default for Options {
@@ -174,12 +184,21 @@ impl Default for Options {
         Options {
             mode: Mode::Lossy,
             quality: DEFAULT_QUALITY,
+            colours: MAX_COLOURS,
+            max_side: None,
+            max_bytes: None,
         }
     }
 }
 
 /// The JPEG quality when none is chosen: visibly the same as a camera's output at a fraction of the size.
 pub const DEFAULT_QUALITY: u8 = 80;
+
+/// The colours of a PNG palette, at most.
+pub const MAX_COLOURS: u16 = 256;
+
+/// Under this JPEG quality the blocks show; for [`Options::max_bytes`] a smaller picture looks better than a worse one.
+pub const LEAST_QUALITY: u8 = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -189,6 +208,8 @@ pub enum Outcome {
         bytes: Vec<u8>,
         /// Whether the pixels are exactly the input's.
         lossless: bool,
+        width: u32,
+        height: u32,
     },
     /// Nothing this crate can do makes the file smaller; the input is the output.
     AlreadySmall { format: Format },
@@ -256,8 +277,8 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The whole job: sniff, decode, encode under `options` with the metadata carried over, keep the smaller of input
-/// and output.
+/// The whole job: sniff, decode, make smaller where `options` say so, encode with the metadata carried over, keep the
+/// smaller of input and output.
 pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
     let Decoded {
         format,
@@ -265,46 +286,131 @@ pub fn compress(input: &[u8], options: &Options) -> Result<Outcome, Error> {
         exact,
         meta,
     } = decode(input)?;
-    let (bytes, lossless) = match format {
-        Format::Png => {
-            if options.mode == Mode::Lossless && !exact {
-                return Err(Error::Unsupported(Unsupported::SixteenBitLossless));
-            }
-            // A profile for pixels other than the ones written would show them in other colours.
-            let channels = meta.channels()?;
-            if channels == decode::Channels::Grey && !image.is_grey() {
-                return Err(Error::Unsupported(Unsupported::ColourMetadata));
-            }
-            // Clearing the colour under transparent pixels is a change to the pixels, so only lossy mode does it.
-            let cleared = options.mode == Mode::Lossy && image.clear_transparent();
-            // A palette is RGB, which a GRAY profile is not for: under one, the grey layouts are all there is.
-            let lossy = options.mode == Mode::Lossy
-                && channels != decode::Channels::Grey
-                && image.colours(256).is_none();
-            if lossy {
-                let q = quantize(&image, quant::DEFAULT_DITHER);
-                (png_codec::encode_indexed(&q, &meta), false)
-            } else {
-                (png_codec::encode_lossless(&image, &meta), exact && !cleared)
-            }
+    if format == Format::Png {
+        if options.mode == Mode::Lossless && !exact {
+            return Err(Error::Unsupported(Unsupported::SixteenBitLossless));
         }
-        Format::Jpeg => {
-            if options.mode == Mode::Lossless {
-                return Ok(Outcome::AlreadySmall { format });
-            }
-            (jpeg::encode(&image, options.quality, &meta)?, false)
+        // A profile for pixels other than the ones written would show them in other colours.
+        if meta.channels()? == decode::Channels::Grey && !image.is_grey() {
+            return Err(Error::Unsupported(Unsupported::ColourMetadata));
         }
-        Format::WebP => (webp::encode(&image, &meta)?, exact),
-    };
+    }
+    let mut same = exact;
+    if let Some(smaller) = options.max_side.and_then(|s| resize::within(&image, s)) {
+        image = smaller;
+        same = false;
+    } else if format == Format::Jpeg && options.mode == Mode::Lossless {
+        // A re-encode is never exact.
+        return Ok(Outcome::AlreadySmall { format });
+    }
+    // Clearing the colour under transparent pixels is a change to the pixels, so only lossy mode does it.
+    if format == Format::Png && options.mode == Mode::Lossy && image.clear_transparent() {
+        same = false;
+    }
+    let (mut bytes, lossless) = encode(&image, format, &meta, options)?;
+    let mut size = (image.width, image.height);
+    if let Some(limit) = options.max_bytes.filter(|_| options.mode == Mode::Lossy) {
+        // An input within the limit that is not beaten stays as it is.
+        if bytes.len() as u64 > limit && input.len() as u64 > limit {
+            (bytes, size) = squeeze(&image, format, &meta, options, limit, bytes)?;
+        }
+    }
     if bytes.len() < input.len() {
         Ok(Outcome::Shrunk {
             format,
             bytes,
-            lossless,
+            lossless: lossless && same && size == (image.width, image.height),
+            width: size.0,
+            height: size.1,
         })
     } else {
         Ok(Outcome::AlreadySmall { format })
     }
+}
+
+/// One encoding at these settings, and whether it holds `image` exactly.
+fn encode(
+    image: &Image,
+    format: Format,
+    meta: &Metadata,
+    options: &Options,
+) -> Result<(Vec<u8>, bool), Error> {
+    Ok(match format {
+        Format::Png => {
+            let colours = options.colours.clamp(2, MAX_COLOURS);
+            // A palette is RGB, which a GRAY profile is not for: under one, the grey layouts are all there is.
+            let lossy = options.mode == Mode::Lossy
+                && meta.channels()? != decode::Channels::Grey
+                && image.colours(usize::from(colours)).is_none();
+            if lossy {
+                let q = quant::quantize_to(image, colours, quant::DEFAULT_DITHER);
+                (png_codec::encode_indexed(&q, meta), false)
+            } else {
+                (png_codec::encode_lossless(image, meta), true)
+            }
+        }
+        Format::Jpeg => {
+            // A JPEG made smaller in lossless mode has no exact form; it gets the quality that shows no loss.
+            let quality = if options.mode == Mode::Lossless {
+                95
+            } else {
+                options.quality
+            };
+            (jpeg::encode(image, quality, meta)?, false)
+        }
+        Format::WebP => (webp::encode(image, meta)?, true),
+    })
+}
+
+/// `image` in at most `limit` bytes, or the smallest there is when even that is over it. `first` is what the settings as
+/// they are gave, over the limit. A JPEG takes the best quality that fits, down to [`LEAST_QUALITY`]. What is then still
+/// over is made smaller in pixels, by as much as the bytes ask for.
+fn squeeze(
+    image: &Image,
+    format: Format,
+    meta: &Metadata,
+    options: &Options,
+    limit: u64,
+    first: Vec<u8>,
+) -> Result<(Vec<u8>, (u32, u32)), Error> {
+    let mut size = (image.width, image.height);
+    let mut options = *options;
+    let mut best = first;
+    let fits = |bytes: &[u8]| bytes.len() as u64 <= limit;
+    if format == Format::Jpeg && options.quality > LEAST_QUALITY {
+        // `low` is not known to fit until one did, `high` is known not to.
+        let (mut low, mut high) = (LEAST_QUALITY, options.quality);
+        options.quality = LEAST_QUALITY;
+        best = encode(image, format, meta, &options)?.0;
+        if fits(&best) {
+            while high - low > 1 {
+                options.quality = low + (high - low) / 2;
+                let bytes = encode(image, format, meta, &options)?.0;
+                if fits(&bytes) {
+                    (low, best) = (options.quality, bytes);
+                } else {
+                    high = options.quality;
+                }
+            }
+            return Ok((best, size));
+        }
+    }
+    // Bytes go about with the pixels, so each try is close to the one that fits; the profile and the EXIF do not shrink,
+    // which the bound on the tries is for.
+    for _ in 0..12 {
+        if fits(&best) || size.0.max(size.1) <= 16 {
+            break;
+        }
+        let by = (limit as f64 / best.len() as f64).sqrt().clamp(0.1, 0.99) * 0.97;
+        let side = ((f64::from(size.0.max(size.1)) * by) as u32).max(16);
+        let Some(smaller) = resize::within(image, side) else {
+            break;
+        };
+        size = (smaller.width, smaller.height);
+        let bytes = encode(&smaller, format, meta, &options)?.0;
+        best = bytes;
+    }
+    Ok((best, size))
 }
 
 /// `1.2 MB`, `340 KB`, `12 B`.
@@ -447,6 +553,7 @@ mod tests {
                 format,
                 bytes,
                 lossless,
+                ..
             } = out
             else {
                 panic!("{out:?}")
@@ -629,6 +736,7 @@ mod tests {
             format,
             bytes,
             lossless,
+            ..
         } = out
         else {
             panic!("{out:?}")
@@ -691,6 +799,7 @@ mod tests {
                 format,
                 bytes,
                 lossless,
+                ..
             } => {
                 assert_eq!(format, Format::WebP);
                 assert!(lossless);
@@ -835,6 +944,7 @@ mod tests {
                     bytes,
                     lossless,
                     format,
+                    ..
                 } = out
                 {
                     assert_eq!(format, original.format);
@@ -867,5 +977,108 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn shrunk(input: &[u8], options: &Options) -> (Vec<u8>, bool, (u32, u32)) {
+        match compress(input, options).unwrap() {
+            Outcome::Shrunk {
+                bytes,
+                lossless,
+                width,
+                height,
+                ..
+            } => {
+                let p = probe(&bytes).unwrap();
+                assert_eq!((p.width, p.height), (width, height));
+                (bytes, lossless, (width, height))
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn testdata(name: &str) -> Vec<u8> {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
+        std::fs::read(format!("{dir}{name}")).unwrap()
+    }
+
+    #[test]
+    fn a_longer_side_over_the_limit_is_brought_to_it() {
+        for name in ["photo.jpg", "gradient.png"] {
+            let input = testdata(name);
+            for mode in [Mode::Lossy, Mode::Lossless] {
+                let options = Options {
+                    mode,
+                    max_side: Some(200),
+                    ..Options::default()
+                };
+                let (_, lossless, size) = shrunk(&input, &options);
+                assert_eq!(size.0.max(size.1), 200, "{name}");
+                assert!(!lossless, "{name}: fewer pixels are not the same pixels");
+            }
+        }
+    }
+
+    /// A form that takes 100 KB takes 100,000 bytes at least, however it counts.
+    #[test]
+    fn a_limit_in_bytes_is_kept() {
+        for (name, limits) in [
+            ("photo.jpg", [200_000, 60_000, 8_000]),
+            ("gradient.png", [100_000, 30_000, 4_000]),
+            ("screenshot.png", [20_000, 8_000, 2_000]),
+        ] {
+            let input = testdata(name);
+            let mut last = u64::MAX;
+            for limit in limits {
+                let options = Options {
+                    max_bytes: Some(limit),
+                    ..Options::default()
+                };
+                let (bytes, _, size) = shrunk(&input, &options);
+                let len = bytes.len() as u64;
+                assert!(len <= limit, "{name}: {len} of {limit}, {size:?}");
+                assert!(
+                    len * 2 > limit,
+                    "{name}: {len} of {limit} is far too small, {size:?}"
+                );
+                assert!(len < last);
+                last = len;
+            }
+        }
+    }
+
+    #[test]
+    fn a_limit_gives_up_quality_first_and_nothing_in_lossless_mode() {
+        let input = testdata("photo.jpg");
+        let p = probe(&input).unwrap();
+        let limit = |max_bytes| Options {
+            max_bytes: Some(max_bytes),
+            ..Options::default()
+        };
+        assert_eq!(shrunk(&input, &limit(230_000)).2, (p.width, p.height));
+        // One that fits as it is comes out as without a limit.
+        let free = compress(&input, &Options::default()).unwrap();
+        assert_eq!(compress(&input, &limit(1 << 30)).unwrap(), free);
+        let input = testdata("gradient.png");
+        let options = Options {
+            mode: Mode::Lossless,
+            ..limit(1_000)
+        };
+        let (bytes, lossless, _) = shrunk(&input, &options);
+        assert!(lossless && bytes.len() > 1_000);
+    }
+
+    #[test]
+    fn fewer_colours_make_a_smaller_png() {
+        let input = testdata("gradient.png");
+        let colours = |colours| Options {
+            colours,
+            ..Options::default()
+        };
+        let (many, few) = (
+            shrunk(&input, &colours(256)).0,
+            shrunk(&input, &colours(64)).0,
+        );
+        assert!(few.len() < many.len());
+        assert!(decode(&few).unwrap().image.colours(64).is_some());
     }
 }

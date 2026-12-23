@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 pub use ft_plugin_host as host;
-use ft_plugin_host::{Action, End, Host, Launch, Limits, Record, Step, QUIT_GRACE};
+use ft_plugin_host::{Action, End, Host, Launch, Limits, Record, Step};
 
 /// The repository's root.
 pub fn workspace() -> PathBuf {
@@ -111,6 +111,18 @@ impl Run {
         }
     }
 
+    /// Waits for what the plug-in does unasked, from threads of its own, until `enough` says so of one of its actions,
+    /// which is returned.
+    pub fn wait(&mut self, mut enough: impl FnMut(&Action) -> bool) -> Action {
+        loop {
+            match self.next() {
+                Step::Action(action) if enough(&action) => return action,
+                Step::Action(_) | Step::Done => {}
+                Step::NotGone(end) | Step::Ended(end) => panic!("the plug-in ended: {end:?}"),
+            }
+        }
+    }
+
     /// The bytes of memory that are the process's alone.
     pub fn memory(&self) -> u64 {
         self.host.ender().memory().expect("it runs")
@@ -119,7 +131,6 @@ impl Run {
     /// Tells it to end, which it is to do by itself and in time.
     pub fn quit(mut self) {
         let ender = self.host.ender();
-        let began = Instant::now();
         self.host.quit();
         loop {
             match self.next() {
@@ -128,8 +139,9 @@ impl Run {
                 Step::Action(_) | Step::Done => {}
             }
         }
-        assert!(began.elapsed() < QUIT_GRACE, "it had to be ended");
-        assert_eq!(ender.exit_code(), Some(0));
+        // The host ends one that is late with exit code 1. The clock would not tell: the whole computer may stand still for
+        // longer than the plug-in has.
+        assert_eq!(ender.exit_code(), Some(0), "it had to be ended");
     }
 
     fn next(&mut self) -> Step {

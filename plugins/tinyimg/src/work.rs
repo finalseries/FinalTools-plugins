@@ -1,0 +1,419 @@
+//! The work: a few threads that read, compress and write, so that the panel answers while they do. Each result is written as
+//! soon as it is there and is let go then; what is held is what is being worked on.
+
+use std::io::ErrorKind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tinyimg_core::{size_text, Error, Format, Outcome, Probe, Unsupported};
+
+use crate::desktop::Desktop;
+use crate::files::{self, Placed, Written};
+use crate::settings::Job;
+use crate::state::{Entry, Look, Phase, State, Task, MAX_FILE_BYTES};
+
+/// Pixels worked on at the same time: one of the largest pictures there may be, or many small ones. An encoder holds up
+/// to sixteen bytes for each.
+const MAX_PIXELS_AT_ONCE: u64 = tinyimg_core::MAX_PIXELS * 3 / 2;
+const MAX_THREADS: usize = 8;
+/// The least time between two trees while the work goes on.
+const FRAME: Duration = Duration::from_millis(60);
+
+/// The part of a picture shown before and after, in pixels: at a scale of 100 % half the panel's width and a picture's
+/// height there, and never made smaller on a finer screen.
+const LOOK: (u32, u32) = (300, 160);
+
+pub struct Shared {
+    state: Mutex<State>,
+    desktop: Arc<dyn Desktop>,
+    /// There may be work, room for more pixels, or one file less being written.
+    changed: Condvar,
+    /// There is something to draw.
+    paint: Condvar,
+}
+
+/// A smaller picture.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Made {
+    pub bytes: Vec<u8>,
+    pub format: Format,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Why a picture has no result, in the person's words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fail {
+    pub why: String,
+    /// Trying again may help.
+    pub retry: bool,
+}
+
+impl Shared {
+    pub fn new(state: State, desktop: Arc<dyn Desktop>) -> Shared {
+        Shared {
+            state: Mutex::new(state),
+            desktop,
+            changed: Condvar::new(),
+            paint: Condvar::new(),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the state from a thread: what follows from it is done and drawn soon.
+    pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = self.lock();
+        let out = change(&mut state);
+        state.pump();
+        state.dirty = true;
+        drop(state);
+        self.paint.notify_one();
+        self.changed.notify_all();
+        out
+    }
+
+    pub fn wake(&self) {
+        self.changed.notify_all();
+    }
+
+    /// Starts the threads, which go on until the process ends.
+    pub fn start(self: &Arc<Shared>) {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        // One core is left for the person.
+        for _ in 0..cores.saturating_sub(1).clamp(1, MAX_THREADS) {
+            let shared = self.clone();
+            std::thread::spawn(move || loop {
+                let mut state = shared.lock();
+                let task = loop {
+                    match state.next() {
+                        Some(task) => break task,
+                        None => {
+                            state = shared
+                                .changed
+                                .wait(state)
+                                .unwrap_or_else(PoisonError::into_inner)
+                        }
+                    }
+                };
+                state.dirty = true;
+                drop(state);
+                shared.paint.notify_one();
+                shared.run(task);
+            });
+        }
+        let shared = self.clone();
+        std::thread::spawn(move || loop {
+            let state = shared.lock();
+            let mut state = shared
+                .paint
+                .wait_while(state, |s| !s.dirty)
+                .unwrap_or_else(PoisonError::into_inner);
+            state.draw();
+            drop(state);
+            std::thread::sleep(FRAME);
+        });
+    }
+
+    /// Waits until no file is being written, but no longer than `most`.
+    pub fn settle(&self, most: Duration) {
+        let state = self.lock();
+        let _ = self
+            .changed
+            .wait_timeout_while(state, most, |s| s.writing > 0);
+    }
+
+    pub fn run(&self, task: Task) {
+        let file = match &task {
+            Task::Look { .. } => None,
+            Task::Check { file, .. } | Task::Make { file, .. } => Some(*file),
+        };
+        // A decoder that gives up on a strange file takes one picture with it, not the panel.
+        let done = catch_unwind(AssertUnwindSafe(|| match task {
+            Task::Look {
+                look,
+                before,
+                after,
+            } => self.look(look, &before, &after),
+            Task::Check {
+                file,
+                body,
+                original,
+                size,
+            } => {
+                let _room = self.room(original);
+                self.finish(file, crate::tinify::check(body, original, size));
+            }
+            Task::Make { file, path, job } => self.make(file, &path, &job),
+        }));
+        if done.is_err() {
+            self.change(|s| match (file, s.look) {
+                (Some(file), _) => s.fail(file, Fail::again("处理这张图片时出错")),
+                (None, Some(look)) => s.looked(look, None),
+                (None, None) => {}
+            });
+        }
+    }
+
+    fn make(&self, file: u32, path: &Path, job: &Job) {
+        // Before it is read: a change while it is read counts as one.
+        let as_it_is = Written::of(path.into()).ok();
+        let read = read(path).and_then(|bytes| {
+            // The header first: what cannot be done is known before an upload spends a compression.
+            let probe = tinyimg_core::probe(&bytes).map_err(explain)?;
+            Ok((bytes, probe))
+        });
+        let (bytes, probe) = match read {
+            Ok(read) => read,
+            Err(fail) => return self.finish(file, Err(fail)),
+        };
+        self.change(|s| s.seen(file, as_it_is, bytes.len() as u64, probe));
+        let options = match job {
+            Job::Cloud(key) => return self.change(|s| s.upload(file, key, &bytes)),
+            Job::Local(options) => options,
+        };
+        let room = self.room(probe);
+        let made = match tinyimg_core::compress(&bytes, options) {
+            Ok(Outcome::Shrunk {
+                format,
+                bytes,
+                width,
+                height,
+                ..
+            }) => Ok(Some(Made {
+                bytes,
+                format,
+                width,
+                height,
+            })),
+            Ok(Outcome::AlreadySmall { .. }) => Ok(None),
+            Err(e) => Err(explain(e)),
+        };
+        drop(room);
+        self.finish(file, made);
+    }
+
+    /// Writes what was made. A picture taken out of the list meanwhile leaves nothing behind.
+    fn finish(&self, file: u32, made: Result<Option<Made>, Fail>) {
+        let mut state = self.lock();
+        let Some(entry) = state.entry(file) else {
+            return;
+        };
+        let made = match made {
+            Ok(Some(made)) => made,
+            // The result in the original's place stays: without it nothing would be there.
+            Ok(None) if entry.replaced() => {
+                drop(state);
+                let why = "这样压不小，保留了之前的结果";
+                return self.change(|s| s.fail(file, Fail::for_good(why)));
+            }
+            Ok(None) => {
+                // The one written under other settings goes: it is not what these give. The original was read just now.
+                let before = entry.written.take();
+                drop(state);
+                if let Some(before) = before {
+                    before.remove();
+                }
+                return self.change(|s| {
+                    if let Some(entry) = s.entry(file) {
+                        entry.phase = Phase::Small;
+                    }
+                });
+            }
+            // What was written before stays: the original may be gone.
+            Err(fail) => {
+                let in_bin = entry.replaced() && !entry.original.exists();
+                drop(state);
+                let gone = "原图已经不在回收站里，保留了之前的结果";
+                let fail = if in_bin { Fail::for_good(gone) } else { fail };
+                return self.change(|s| s.fail(file, fail));
+            }
+        };
+        let place = Place::of(entry);
+        state.writing += 1;
+        drop(state);
+        // Whatever happens, the file is no longer being written.
+        let written = catch_unwind(AssertUnwindSafe(|| self.put(&place, &made)));
+        self.change(|s| {
+            s.writing -= 1;
+            let Some(entry) = s.entry(file) else { return };
+            let written = match written {
+                Ok(Ok(written)) => Ok(written),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err(ErrorKind::Other.into()),
+            };
+            if matches!(&written, Err(e) if e.kind() == ErrorKind::ResourceBusy) {
+                // What Tinify has is of the picture as it was.
+                entry.location = None;
+            }
+            entry.phase = match written {
+                Ok(put) => {
+                    entry.written = Some(put.written);
+                    entry.kept = put.kept;
+                    if let Some(bin) = put.bin {
+                        entry.original = bin;
+                    }
+                    Phase::Done {
+                        size: made.bytes.len() as u64,
+                        width: made.width,
+                        height: made.height,
+                    }
+                }
+                Err(e) => Phase::Failed(Fail::again(match e.kind() {
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+                        "原图所在的文件夹不能写入"
+                    }
+                    ErrorKind::ResourceBusy => "原图刚被改过，没有替换",
+                    ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "磁盘空间不够",
+                    _ => "写入失败",
+                })),
+            };
+        });
+    }
+
+    /// Puts a result beside its original, or in its place.
+    fn put(&self, place: &Place, made: &Made) -> std::io::Result<Put> {
+        let mut kept = false;
+        if place.replace {
+            if !place.read.as_ref().is_some_and(Written::untouched) {
+                return Err(ErrorKind::ResourceBusy.into());
+            }
+            let recycle = |file: &Path| self.desktop.recycle(file);
+            match files::replace_original(&place.path, &made.bytes, recycle)? {
+                Placed::Replaced(written, bin) => {
+                    // The one written beside it before is not needed any more.
+                    if let Some(before) = &place.before {
+                        before.remove();
+                    }
+                    let bin = Some(bin);
+                    return Ok(Put { written, bin, kept });
+                }
+                Placed::Kept => kept = true,
+            }
+        }
+        let before = place.before.as_ref();
+        let written = files::write(&place.path, made.format, before, &made.bytes)?;
+        let bin = None;
+        Ok(Put { written, bin, kept })
+    }
+
+    fn look(&self, look: Look, before: &Path, after: &Path) {
+        let both = read(before).and_then(|b| Ok((b, read(after)?)));
+        let png = both.ok().and_then(|(before, after)| {
+            let probe = tinyimg_core::probe(&before).ok()?;
+            let _room = self.room(probe);
+            tinyimg_core::compare(&before, &after, LOOK.0, LOOK.1).ok()
+        });
+        self.change(|s| s.looked(look, png));
+    }
+
+    /// Waits until there is room for the picture's pixels, which it takes until the answer is dropped.
+    fn room(&self, probe: Probe) -> Room<'_> {
+        let pixels = u64::from(probe.width) * u64::from(probe.height);
+        let state = self.lock();
+        let full = |s: &mut State| s.pixels > 0 && s.pixels + pixels > MAX_PIXELS_AT_ONCE;
+        let mut state = self
+            .changed
+            .wait_while(state, full)
+            .unwrap_or_else(PoisonError::into_inner);
+        state.pixels += pixels;
+        Room {
+            shared: self,
+            pixels,
+        }
+    }
+}
+
+/// Where a result goes.
+struct Place {
+    path: PathBuf,
+    /// In the original's place, which it still has.
+    replace: bool,
+    read: Option<Written>,
+    before: Option<Written>,
+}
+
+impl Place {
+    fn of(entry: &Entry) -> Place {
+        Place {
+            path: entry.path.clone(),
+            replace: entry.replace && !entry.replaced(),
+            read: entry.read.clone(),
+            before: entry.written.clone(),
+        }
+    }
+}
+
+/// Where a result is.
+struct Put {
+    written: Written,
+    /// The original, when the result took its place.
+    bin: Option<PathBuf>,
+    kept: bool,
+}
+
+struct Room<'a> {
+    shared: &'a Shared,
+    pixels: u64,
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        self.shared.lock().pixels -= self.pixels;
+        self.shared.changed.notify_all();
+    }
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, Fail> {
+    let said = |e: std::io::Error| match e.kind() {
+        ErrorKind::NotFound => Fail::again("文件不见了"),
+        _ => Fail::again("读不了这个文件，可能正被其他程序占用"),
+    };
+    let size = std::fs::metadata(path).map_err(said)?.len();
+    if size > MAX_FILE_BYTES {
+        return Err(Fail::too_large(size));
+    }
+    let bytes = std::fs::read(path).map_err(said)?;
+    if bytes.is_empty() {
+        return Err(Fail::for_good("空文件"));
+    }
+    Ok(bytes)
+}
+
+fn explain(e: Error) -> Fail {
+    let why = match e {
+        Error::Unrecognised => "内容不是 PNG、JPG 或 WebP".into(),
+        Error::Unsupported(Unsupported::Animated) => "暂不支持动图".into(),
+        Error::Unsupported(Unsupported::SixteenBitLossless) => {
+            "16 位 PNG 不能无损压缩，可改用「均衡」".into()
+        }
+        Error::Unsupported(Unsupported::ColourMetadata) => {
+            "色彩描述档不是 RGB 或灰阶（如 CMYK），压缩会变色".into()
+        }
+        Error::TooLarge { width, height } => format!(
+            "图片太大（{width}×{height}，上限 {} 万像素、单边 {}）",
+            tinyimg_core::MAX_PIXELS / 10_000,
+            tinyimg_core::MAX_SIDE
+        ),
+        Error::Decode(_) => "文件已损坏或不完整".into(),
+        Error::Encode(_) => "编码失败".into(),
+    };
+    Fail { why, retry: false }
+}
+
+/// How much smaller `after` is than `before`.
+pub fn saved(before: u64, after: u64) -> String {
+    match 100 - (after * 100).div_ceil(before.max(1)).min(100) {
+        0 => "不到 1%".into(),
+        n => format!("{n}%"),
+    }
+}
+
+/// `1.8 MB → 420 KB`.
+pub fn change_text(before: u64, after: u64) -> String {
+    format!("{} → {}", size_text(before), size_text(after))
+}
