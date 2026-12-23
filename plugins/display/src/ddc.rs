@@ -70,6 +70,24 @@ struct Place {
     area: Area,
 }
 
+impl Key {
+    /// The monitor among these, or none when it is gone. No answer when it is not sure to be the same one; whether the
+    /// others are does not matter.
+    fn find(&self, all: Vec<Target>) -> Option<Option<Target>> {
+        let its = |t: &Target| t.device == self.device && t.path == self.path;
+        match all.into_iter().find(its) {
+            Some(target) => target.sure.then_some(Some(target)),
+            None => Some(None),
+        }
+    }
+
+    /// Whether it is behind this part of the desktop still, as far as Windows says which monitor is there.
+    fn stays(&self, device: &[u16], there: Option<&Target>) -> bool {
+        let path = there.and_then(|t| t.path.as_ref());
+        self.device == device && (self.path.is_none() || self.path.as_ref() == path)
+    }
+}
+
 struct Open {
     id: u32,
     handle: Handle,
@@ -168,17 +186,10 @@ impl Monitors {
         at as u32 + 1
     }
 
-    /// Whether a monitor behind this part of the desktop is open.
-    fn has(&self, place: &Place) -> bool {
-        let key = |o: &Open| &self.keys[o.id as usize - 1];
-        self.open.iter().any(|o| key(o).device == place.device)
-    }
-
     /// What Windows says now of monitor `id`. None when it is gone, though another may be in its place.
     fn target(&self, id: u32) -> Option<Target> {
         let key = self.keys.get((id as usize).checked_sub(1)?)?;
-        let mut now = said(|| config::targets(&self.targets, false))?.into_iter();
-        now.find(|t| t.device == key.device && t.path == key.path)
+        said(|| key.find(config::targets(&self.targets, false)?))?
     }
 
     /// The window in front and the input window, when both are known.
@@ -209,7 +220,7 @@ impl Monitors {
 impl Desk for Monitors {
     fn screens(&mut self, anew: bool) -> Option<Vec<Screen>> {
         let (places, here) = (places(), self.here());
-        let anew = anew || std::mem::take(&mut self.missed);
+        let anew = anew || self.missed;
         let targets = config::targets(&self.targets, anew);
         self.missed = targets.is_none();
         if self.missed && !self.targets.is_empty() {
@@ -217,36 +228,46 @@ impl Desk for Monitors {
             return None;
         }
         let targets = targets.unwrap_or_default();
+        self.missed |= targets.iter().any(|t| !t.sure);
         let same = places == self.places && here == self.here && targets == self.targets;
         if self.told.is_some() && !anew && same {
             return None;
         }
-        let behind: Vec<_> = places.iter().map(|p| physical(p.monitor)).collect();
-        self.missed |= behind.iter().any(Option::is_none);
-        let lost = |(place, behind): (&Place, &Option<_>)| behind.is_none() && self.has(place);
-        if places.iter().zip(&behind).any(lost) {
-            return None;
-        }
-        self.open.clear();
+        let mut old = std::mem::take(&mut self.open);
         let mut about = Vec::new();
         let mut areas = Vec::new();
         let mut first = 0;
-        for (place, physical) in places.iter().zip(behind) {
+        for place in &places {
             if place.monitor == here {
                 first = areas.len();
             }
-            let physical = physical.unwrap_or_default();
             // Of several that show the same, nothing says which is which.
             let mut its = targets.iter().filter(|t| t.device == place.device);
-            let target = its
-                .next()
-                .filter(|_| its.next().is_none() && physical.len() == 1);
-            for (nth, handle) in physical.into_iter().enumerate() {
-                let path = target.and_then(|t| t.path.clone());
-                let device = place.device.clone();
-                let id = self.id(Key { device, nth, path });
-                let range = OnceLock::new();
-                self.open.push(Open { id, handle, range });
+            let there = its.next().filter(|_| its.next().is_none());
+            let sure = there.is_none_or(|t| t.sure);
+            let behind: Vec<Open> = match physical(place.monitor).filter(|_| sure) {
+                Some(handles) => {
+                    let path = there.filter(|_| handles.len() == 1);
+                    let path = path.and_then(|t| t.path.clone());
+                    let open = |(nth, handle)| {
+                        let (device, path) = (place.device.clone(), path.clone());
+                        let id = self.id(Key { device, nth, path });
+                        let range = OnceLock::new();
+                        Open { id, handle, range }
+                    };
+                    handles.into_iter().enumerate().map(open).collect()
+                }
+                // What was known behind it stays until Windows says more.
+                None => {
+                    self.missed = true;
+                    let keys = &self.keys;
+                    let stays = |o: &mut Open| keys[o.id as usize - 1].stays(&place.device, there);
+                    old.extract_if(.., stays).collect()
+                }
+            };
+            let target = there.filter(|_| behind.len() == 1);
+            for open in behind {
+                self.open.push(open);
                 areas.push(place.area);
                 about.push(target);
             }
@@ -403,6 +424,29 @@ mod tests {
             assert_eq!(percent(0, raw(0, p, 255), 255), p);
         }
         assert_eq!(raw(0, 50, u32::MAX), u32::MAX / 2 + 1);
+    }
+
+    #[test]
+    fn an_order_waits_for_its_own_monitor_only() {
+        let target = |device: u16, path: &str, sure| {
+            let mut one = Target::default();
+            (one.sure, one.device, one.path) = (sure, vec![device], Some(path.into()));
+            one
+        };
+        let key = Key {
+            device: vec![1],
+            nth: 0,
+            path: Some("a".into()),
+        };
+        let found = |all| key.find(all).map(|t| t.is_some());
+        let other = || target(2, "b", false);
+        assert_eq!(found(vec![other(), target(1, "a", true)]), Some(true));
+        assert_eq!(found(vec![target(1, "a", false)]), None, "asked again");
+        assert_eq!(found(vec![target(1, "c", true), other()]), Some(false));
+        assert!(key.stays(&[1], Some(&target(1, "a", false))));
+        assert!(!key.stays(&[1], Some(&target(1, "c", true))));
+        assert!(!key.stays(&[2], Some(&target(2, "a", true))));
+        assert!(!key.stays(&[1], None));
     }
 
     #[test]

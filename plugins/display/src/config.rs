@@ -40,8 +40,10 @@ const HANDS_OFF: Duration = Duration::from_millis(800);
 const MAX_EDID: usize = 32 * 1024;
 
 /// A monitor that is on.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Target {
+    /// Windows said all this just now. Otherwise it is what was known of the monitor there.
+    pub sure: bool,
     /// The part of the desktop it shows, such as `\\.\DISPLAY1`.
     pub device: Vec<u16>,
     adapter: LUID,
@@ -60,17 +62,18 @@ pub struct Target {
 }
 
 /// The monitors that are on. What is long to ask and does not change is taken from `known`, unless `anew`. None when
-/// Windows does not say, or not of one that is known: that may pass, and does not mean that a monitor is gone.
+/// Windows does not say; one of which it does not say is as it was `known`. Either may pass, and does not mean that a
+/// monitor is gone.
 pub fn targets(known: &[Target], anew: bool) -> Option<Vec<Target>> {
     let old = if anew { &[] } else { known };
     let one = |p: &DISPLAYCONFIG_PATH_INFO| {
-        let (adapter, id) = (p.targetInfo.adapterId, p.targetInfo.id);
-        let known = || known.iter().any(|t| (t.adapter, t.id) == (adapter, id));
-        let target = target(p, old);
-        (target.is_some() || !known()).then_some(target)
+        let of = (p.targetInfo.adapterId, p.targetInfo.id);
+        let known = || known.iter().find(|t| (t.adapter, t.id) == of).cloned();
+        let unsure = |t| Target { sure: false, ..t };
+        target(p, old).or_else(|| known().map(unsure))
     };
-    let all: Option<Vec<_>> = (0..TRIES).find_map(|_| paths())?.iter().map(one).collect();
-    Some(all?.into_iter().flatten().collect())
+    let paths = (0..TRIES).find_map(|_| paths())?;
+    Some(paths.iter().filter_map(one).collect())
 }
 
 fn paths() -> Option<Vec<DISPLAYCONFIG_PATH_INFO>> {
@@ -212,6 +215,7 @@ fn target(path: &DISPLAYCONFIG_PATH_INFO, old: &[Target]) -> Option<Target> {
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
     ];
     Some(Target {
+        sure: true,
         adapter: info.adapterId,
         id: info.id,
         model: words(&name.monitorFriendlyDeviceName),
