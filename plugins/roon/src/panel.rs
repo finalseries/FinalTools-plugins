@@ -52,6 +52,8 @@ struct Search {
     /// What the field was given, and what is in it now.
     given: String,
     typed: String,
+    /// Counts the lists of all searches, so that a press on a row of one before is not one on this one's.
+    lists: u64,
     /// None while there is nothing but the field.
     found: Option<Found>,
 }
@@ -64,7 +66,7 @@ struct Found {
     /// The last request, and what it was, while it has no answer.
     ask: u64,
     open: Option<Step>,
-    /// Counts the lists, so that a press on a row of the one before is not one on this one's.
+    /// The list's among all.
     number: u64,
     page: Option<Page>,
     /// The level of the first list: there is no way back from there.
@@ -332,7 +334,8 @@ impl Panel {
     }
 
     fn opened(&mut self, row: &str) {
-        let item = self.search.found.as_ref().and_then(|found| {
+        let still = self.search.found.as_ref().filter(|f| f.open.is_none());
+        let item = still.and_then(|found| {
             let (number, row) = row.split_once('.')?;
             let same = number.parse() == Ok(found.number);
             let item: usize = row.parse().ok()?;
@@ -362,7 +365,8 @@ impl Panel {
                 if found.page.is_none() {
                     found.top = page.level;
                 }
-                found.number += 1;
+                self.search.lists += 1;
+                found.number = self.search.lists;
                 found.page = Some(page);
                 self.said(done);
             }
@@ -374,10 +378,17 @@ impl Panel {
             }
             // Back from what can be done to the list it was chosen in.
             Heard::Done => {
-                back = done.is_some();
+                match &found.page {
+                    Some(page) => back = done.is_some() && page.level > found.top,
+                    // A search that ended without a list.
+                    None => self.search.found = None,
+                }
                 self.said(done);
             }
             Heard::Said { text, error } => {
+                if found.page.is_none() {
+                    self.search.found = None;
+                }
                 let level = if error { Level::Warning } else { Level::Info };
                 self.remote.notify(&short(&text), level);
             }
@@ -1100,6 +1111,8 @@ mod tests {
         assert_eq!(t.ordered(), [go(9, Step::Back)]);
         heard(&mut t, 9, Heard::Page(list(1)));
         assert_eq!(t.row("found", "5.0"), [go(10, Step::Open("q".into()))]);
+        // Another press meanwhile is none, and is not told as done.
+        assert_eq!(t.row("found", "5.1"), []);
         sent();
         t.panel.news(News::Browse {
             ask: 10,
@@ -1116,6 +1129,19 @@ mod tests {
         // A search that fails leaves nothing open, and neither does a zone that is gone.
         t.click("search");
         assert_eq!(heard(&mut t, 11, Heard::Failed)[0], "A");
+        // Nor does one that ends with a word or with nothing.
+        for (ask, end) in [(12, said("busy", false)), (13, Heard::Done)] {
+            t.click("search");
+            assert_eq!(heard(&mut t, ask, end)[0], "A");
+        }
+        // The rows of a search are not those of the one before. What is done in the first list leaves it open.
+        t.click("search");
+        let shown = heard(&mut t, 14, Heard::Page(list(1)));
+        assert_eq!(shown[1], "7.0:加入队列//; 7.1:D//");
+        assert_eq!(t.row("found", "1.0"), []);
+        assert_eq!(t.row("found", "7.0"), [go(15, Step::Open("q".into()))]);
+        assert_eq!(heard(&mut t, 15, Heard::Done), [""; 0]);
+        assert_eq!(t.ordered(), []);
         t.click("search");
         t.told("Changed", json!({"zones_removed": ["z1"]}));
         assert_eq!(t.told("Subscribed", playing)[0], "A");

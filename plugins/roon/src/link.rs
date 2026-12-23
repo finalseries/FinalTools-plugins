@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::browse::{self, Heard, Step};
+use crate::browse::{self, Heard, Page, Step};
 use crate::kept::Kept;
 use crate::moo::{Body, Message, Verb};
 use crate::socket;
@@ -223,6 +223,8 @@ struct Browsing {
     level: u64,
     /// The levels under this one that led to one thing only, and were passed through both ways.
     passed: Vec<u64>,
+    /// The last of them while the step after it has no answer. If that leads nowhere, this is the place.
+    through: Option<Page>,
 }
 
 impl Drop for Talk {
@@ -516,7 +518,14 @@ impl<W: Way> Link<W> {
                 let ask = *ask;
                 match browse::answer(good, message.json()) {
                     Ok(level) => talk.load(level, 0, ask),
-                    Err(heard) => self.way.tell(News::Browse { ask, heard }),
+                    Err(heard) => {
+                        if let Some(page) = talk.browsing.through.take() {
+                            talk.browsing.passed.pop();
+                            let heard = Heard::Page(page);
+                            self.way.tell(News::Browse { ask, heard });
+                        }
+                        self.way.tell(News::Browse { ask, heard });
+                    }
                 }
             }
             Asked::Load { ask, from } => {
@@ -526,9 +535,11 @@ impl<W: Way> Link<W> {
                     let place = &mut talk.browsing;
                     let further = page.level > place.level;
                     place.level = page.level;
+                    place.through = None;
                     place.passed.retain(|l| *l < page.level);
                     if let (Some(key), true, true) = (page.only(), place.opens, further) {
                         place.passed.push(page.level);
+                        place.through = Some(page.clone());
                         talk.step(&Step::Open(key.clone()));
                         return None;
                     }
@@ -675,6 +686,7 @@ impl Talk {
                     let opens = matches!(step, Step::Open(_));
                     (self.browsing.ask, self.browsing.output) = (ask, output);
                     self.browsing.opens = opens;
+                    self.browsing.through = None;
                     self.step(&step);
                 }
                 return None;
@@ -1226,6 +1238,19 @@ mod tests {
             assert_eq!(asked["pop_levels"], back);
             news(ask, page);
         }
+        // The one thing there is does not open: the list with it is where the server is, and is shown.
+        go(6, Step::Open("0:A".into()));
+        told(&mut guest, 1, &["B"]);
+        let (_, page) = told(&mut guest, 2, &["C"]);
+        let open = guest.asked("com.roonlabs.browse:1/browse");
+        let no = json!({"action": "message", "message": "no", "is_error": true});
+        guest.complete(&open, "Success", Some(no));
+        news(6, page);
+        let (text, error) = ("no".into(), true);
+        news(6, Heard::Said { text, error });
+        go(7, Step::Back);
+        let (asked, _) = told(&mut guest, 0, &["A"]);
+        assert_eq!(asked["pop_levels"], 2);
         run.stop(guest);
     }
 
