@@ -246,7 +246,9 @@ impl Shared {
                         let why = "原图刚被改过或不见了，保留了之前的结果";
                         return self.change(|s| s.changed(file, why));
                     }
-                    before.remove();
+                    if let Err(e) = before.remove() {
+                        return self.change(|s| s.changed(file, &e.to_string()));
+                    }
                 }
                 return self.change(|s| {
                     if let Some(entry) = s.entry(file) {
@@ -286,7 +288,7 @@ impl Shared {
             entry.phase = match written {
                 Ok(put) => {
                     entry.written = Some(put.written);
-                    entry.kept = put.kept;
+                    entry.note = put.note;
                     if let Some(bin) = put.bin {
                         entry.original = bin;
                     }
@@ -295,6 +297,10 @@ impl Shared {
                         width: made.width,
                         height: made.height,
                     }
+                }
+                // It says where the file is that was there.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists && e.get_ref().is_some() => {
+                    Phase::Failed(Fail::again(&e.to_string()))
                 }
                 Err(e) => Phase::Failed(Fail::again(match e.kind() {
                     ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
@@ -310,25 +316,25 @@ impl Shared {
 
     /// Puts a result beside its original, or in its place.
     fn put(&self, place: &Place, made: &Made) -> std::io::Result<Put> {
-        let mut kept = None;
+        let mut note = None;
         if let Some(original) = place.replace.as_ref() {
             let recycle = |file: &Path| self.desktop.recycle(file);
             match files::replace_original(original, &made.bytes, recycle)? {
                 Placed::Replaced(written, bin) => {
                     // The one written beside it before is not needed any more.
-                    if let Some(before) = &place.before {
-                        before.remove();
+                    if let Some(Err(e)) = place.before.as_ref().map(Known::remove) {
+                        note = Some(e.to_string());
                     }
                     let bin = Some(bin);
-                    return Ok(Put { written, bin, kept });
+                    return Ok(Put { written, bin, note });
                 }
-                Placed::Kept(why) => kept = Some(why),
+                Placed::Kept(why) => note = Some(why.into()),
             }
         }
         let before = place.before.as_ref();
         let written = files::write(&place.path, made.format, before, &made.bytes)?;
         let bin = None;
-        Ok(Put { written, bin, kept })
+        Ok(Put { written, bin, note })
     }
 
     fn look(&self, look: Look, before: &Path, after: &Path) {
@@ -384,7 +390,7 @@ struct Put {
     written: Known,
     /// The original, when the result took its place.
     bin: Option<PathBuf>,
-    kept: Option<&'static str>,
+    note: Option<String>,
 }
 
 struct Room<'a> {

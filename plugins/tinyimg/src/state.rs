@@ -73,8 +73,8 @@ pub struct Entry {
     pub job: Job,
     /// The result is to take the original's place.
     pub replace: bool,
-    /// It was to, and could not, for this reason: the result is beside it.
-    pub kept: Option<&'static str>,
+    /// What the person is to know of where the result is.
+    pub note: Option<String>,
     /// It was handed in again: there may be another picture under the old name.
     pub handed_in_again: bool,
     pub phase: Phase,
@@ -359,7 +359,7 @@ impl State {
                 size: f.size,
                 job: job.clone(),
                 replace,
-                kept: None,
+                note: None,
                 handed_in_again: false,
                 phase,
                 read: None,
@@ -632,7 +632,7 @@ impl Entry {
     fn again(&mut self, job: Job, replace: bool) {
         self.job = job;
         self.replace = replace;
-        self.kept = None;
+        self.note = None;
         self.location = None;
         self.phase = Phase::Queued;
     }

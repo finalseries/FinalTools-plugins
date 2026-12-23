@@ -2,6 +2,7 @@
 //! original's place, once that is in the recycle bin ([`replace_original`]). Nothing that is there is written
 //! over, but for the file this plug-in wrote for the same picture a moment ago, while it still is as it was left.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, ErrorKind, Read, Write};
@@ -61,8 +62,13 @@ impl Known {
 
     /// Nobody changed it since.
     pub fn untouched(&self) -> bool {
-        let modified = fs::metadata(&self.path).and_then(|m| m.modified());
-        modified.is_ok_and(|m| m == self.modified) && self.same_at(&self.path)
+        self.seems_untouched() && self.same_at(&self.path)
+    }
+
+    /// By its length and time alone, without reading it.
+    fn seems_untouched(&self) -> bool {
+        let now = fs::metadata(&self.path).and_then(|m| Ok((m.len(), m.modified()?)));
+        now.is_ok_and(|now| now == (self.size, self.modified))
     }
 
     /// The file at `path` holds the same bytes.
@@ -71,25 +77,27 @@ impl Known {
     }
 
     /// Takes it away again, unless somebody changed it.
-    pub fn remove(&self) {
-        if let Some(aside) = self.take_aside() {
+    pub fn remove(&self) -> io::Result<()> {
+        if let Some(aside) = self.take_aside()? {
             let _ = fs::remove_file(aside);
         }
+        Ok(())
     }
 
     /// Moves the file out of its place, where it still is what it was. It is looked at once more after the move, when
     /// nobody finds it by its name any more: one that somebody changed at the last moment goes back.
-    fn take_aside(&self) -> Option<PathBuf> {
+    fn take_aside(&self) -> io::Result<Option<PathBuf>> {
         if !self.untouched() {
-            return None;
+            return Ok(None);
         }
         let aside = passing(&self.path);
-        move_new(&self.path, &aside).ok()?;
-        if self.same_at(&aside) {
-            return Some(aside);
+        if move_new(&self.path, &aside).is_err() {
+            return Ok(None);
         }
-        let _ = move_new(&aside, &self.path);
-        None
+        if self.same_at(&aside) {
+            return Ok(Some(aside));
+        }
+        put_back(&aside, &self.path).map(|()| None)
     }
 }
 
@@ -106,6 +114,21 @@ fn passing(path: &Path) -> PathBuf {
     path.with_file_name(format!(".tinyimg-{}-{n}.tmp", std::process::id()))
 }
 
+/// Gives a file its name back. Where another has taken that name meanwhile it gets the next free one, and the error says
+/// which, for the person to find it.
+fn put_back(aside: &Path, path: &Path) -> io::Result<()> {
+    if move_new(aside, path).is_ok() {
+        return Ok(());
+    }
+    let part = |p: Option<&OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let (stem, ext) = (part(path.file_stem()), part(path.extension()));
+    let names = (1..1_000).map(|n| path.with_file_name(format!("{stem} ({n}).{ext}")));
+    let now = names.into_iter().find(|to| move_new(aside, to).is_ok());
+    let now = part(now.as_deref().unwrap_or(aside).file_name());
+    let why = format!("原处刚有了别的文件；之前的文件现在叫 {now}");
+    Err(io::Error::new(ErrorKind::AlreadyExists, why))
+}
+
 /// The result for `original`, in place of `before` when there is one.
 pub fn write(
     original: &Path,
@@ -113,7 +136,7 @@ pub fn write(
     before: Option<&Known>,
     bytes: &[u8],
 ) -> io::Result<Known> {
-    if let Some(before) = before.filter(|b| b.untouched()) {
+    if let Some(before) = before.filter(|b| b.seems_untouched()) {
         if let Some(written) = replace(before, bytes)? {
             return Ok(written);
         }
@@ -176,8 +199,11 @@ pub fn replace_original(
             Err(ErrorKind::ResourceBusy.into())
         };
         if let Err(e) = moved {
-            // Where somebody has put a new file meanwhile, that one stays, and the original is in the bin.
-            let _ = move_new(&bin, path);
+            // Where somebody has put a new file meanwhile, that one stays.
+            if move_new(&bin, path).is_err() {
+                let why = "原处刚有了别的文件；原图在回收站里";
+                return Err(io::Error::new(ErrorKind::AlreadyExists, why));
+            }
             return Err(e);
         }
         Ok(Placed::Replaced(Known::holding(path.into(), bytes)?, bin))
@@ -202,15 +228,17 @@ fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// The old file goes when the new one is there whole. `None`: somebody changed the old one, which stays.
 fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
     let new = beside(&before.path, bytes)?;
-    let Some(old) = before.take_aside() else {
+    let placed = before.take_aside().and_then(|old| {
+        let Some(old) = old else { return Ok(None) };
+        match move_new(&new, &before.path) {
+            Ok(()) => Ok(Some(old)),
+            Err(e) => Err(put_back(&old, &before.path).err().unwrap_or(e)),
+        }
+    });
+    let Ok(Some(old)) = placed else {
         let _ = fs::remove_file(&new);
-        return Ok(None);
+        return placed.map(|_| None);
     };
-    if let Err(e) = move_new(&new, &before.path) {
-        let _ = move_new(&old, &before.path);
-        let _ = fs::remove_file(&new);
-        return Err(e);
-    }
     let _ = fs::remove_file(&old);
     Known::holding(before.path.clone(), bytes).map(Some)
 }
@@ -316,9 +344,9 @@ mod tests {
         fs::write(&again.path, b"the person's edit").unwrap();
         let new = write(&original, Format::Png, Some(&again), b"four").unwrap();
         assert_eq!(name(&new), "a.min (1).png");
-        again.remove();
+        again.remove().unwrap();
         assert_eq!(fs::read(&again.path).unwrap(), b"the person's edit");
-        new.remove();
+        new.remove().unwrap();
         assert_eq!(dir.names(), ["a.min.png", "a.png"]);
         // One that is gone is written anew.
         let back = write(&original, Format::Png, Some(&new), b"five").unwrap();
@@ -335,8 +363,22 @@ mod tests {
         file.set_modified(written.modified).unwrap();
         drop(file);
         assert!(!written.untouched());
-        written.remove();
+        written.remove().unwrap();
         assert_eq!(fs::read(&written.path).unwrap(), b"two");
+    }
+
+    /// Regression: it stayed under its passing name, and nobody was told.
+    #[test]
+    fn a_file_whose_name_was_taken_gets_one_that_can_be_found() {
+        let dir = Folder::new();
+        let place = dir.file("a.min.png", b"somebody's");
+        dir.file("a.min (1).png", b"another");
+        let aside = dir.file(".tinyimg-1-1.tmp", b"ours");
+        let said = put_back(&aside, &place).unwrap_err();
+        assert!(said.to_string().ends_with("现在叫 a.min (2).png"));
+        let names = ["a.min (1).png", "a.min (2).png", "a.min.png"];
+        assert_eq!(dir.names(), names);
+        assert_eq!(fs::read(dir.0.join(names[1])).unwrap(), b"ours");
     }
 
     #[test]
@@ -385,7 +427,9 @@ mod tests {
             fs::write(from, b"somebody's").unwrap();
             bin
         });
-        assert_eq!(taken.err().unwrap().kind(), ErrorKind::AlreadyExists);
+        let taken = taken.err().unwrap();
+        assert_eq!(taken.kind(), ErrorKind::AlreadyExists);
+        assert!(taken.to_string().contains("回收站"));
         assert_eq!(fs::read(&path).unwrap(), b"somebody's");
         assert_eq!(fs::read(&bin).unwrap(), b"original");
         assert_eq!(dir.names(), ["$R1.png", long.as_str()]);

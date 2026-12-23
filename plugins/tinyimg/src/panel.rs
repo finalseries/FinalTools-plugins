@@ -182,8 +182,9 @@ impl State {
                 }
                 if entry.replaced() {
                     said += " · 已替换原图";
-                } else if let Some(why) = entry.kept {
-                    said += &format!(" · {why}");
+                }
+                if let Some(note) = &entry.note {
+                    said += &format!(" · {note}");
                 }
                 said + &over(entry, *size)
             }
@@ -278,7 +279,11 @@ impl State {
         let on_way = |e: &&Entry| matches!(e.job, Job::Cloud(_)) && !e.phase.finished();
         let still = self.files.iter().filter(on_way).count();
         let said = if s.uses_cloud() && !self.uploads() {
-            "写了限制：这次在本机压缩，不会上传".into()
+            if still > 0 {
+                format!("写了限制：新加的在本机压缩；之前加的 {still} 张仍会用 Tinify")
+            } else {
+                "写了限制：这次在本机压缩，不会上传".into()
+            }
         } else if s.uses_cloud() {
             "画质由 Tinify 决定；图片在它的服务器上最多保留 48 小时".into()
         } else if still > 0 {

@@ -17,7 +17,7 @@ use crate::state::{MAX_FILES, MAX_FILE_BYTES, MAX_ON_WAY};
 use crate::{tinify, TinyImg};
 
 /// A folder that goes with the test.
-pub struct Folder(PathBuf);
+pub struct Folder(pub PathBuf);
 
 impl Folder {
     pub fn new() -> Folder {
@@ -588,6 +588,31 @@ fn a_picture_with_a_limit_is_not_uploaded() {
     panel.input("");
     assert!(panel.tree.find("levels").is_none());
     assert_eq!(panel.text("redo"), "上传到 Tinify 重做 1 张");
+}
+
+/// Regression: the panel said that nothing would be uploaded while some still were to be.
+#[test]
+fn a_limit_does_not_hide_what_is_still_to_go_to_tinify() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::cloud("k");
+    panel.drop(&[&path]);
+    panel.input("30k");
+    let said = panel.text("place-meaning");
+    assert!(said.contains("之前加的 1 张仍会用 Tinify"), "{said}");
+}
+
+/// Regression: a copy that waited for a slow drive wrote over a later one.
+#[test]
+fn the_last_copy_asked_for_is_the_one_on_the_clipboard() {
+    let dir = Folder::new();
+    let (a, b) = (dir.file("a.png", b"a"), dir.file("b.png", b"b"));
+    let desk = Desk::default();
+    let copies = crate::Copies::default();
+    let (first, second) = (copies.ask(), copies.ask());
+    assert_eq!(copies.copy(second, &desk, &[&b]), Some(true));
+    assert_eq!(copies.copy(first, &desk, &[&a]), None);
+    assert_eq!(*desk.copied.lock().unwrap(), [b]);
 }
 
 /// Regression: requests of pictures taken out of the list were not counted.

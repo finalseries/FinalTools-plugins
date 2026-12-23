@@ -19,7 +19,8 @@ mod typed;
 mod work;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::{Level as Loud, ToPlugin};
@@ -37,6 +38,7 @@ const LAST: Duration = Duration::from_millis(1_500);
 pub struct TinyImg {
     shared: Arc<Shared>,
     desktop: Arc<dyn Desktop>,
+    copies: Arc<Copies>,
     /// The work goes on by itself. Off in tests, which do it step by step.
     threads: bool,
     started: bool,
@@ -55,6 +57,7 @@ impl TinyImg {
         TinyImg {
             shared: Arc::new(Shared::new(State::new(nowhere), desktop.clone())),
             desktop,
+            copies: Arc::default(),
             threads,
             started: false,
         }
@@ -111,11 +114,15 @@ impl TinyImg {
                 "copy" => {
                     let files: Vec<PathBuf> = state.results().iter().map(|f| (*f).into()).collect();
                     drop(state);
+                    let copies = self.copies.clone();
+                    let asked = copies.ask();
                     // A drive that is gone takes its time to say so.
                     self.aside(move |shared, desktop| {
                         let there = files.iter().map(PathBuf::as_path).filter(|f| f.exists());
                         let there: Vec<&Path> = there.collect();
-                        let copied = !there.is_empty() && desktop.copy(&there);
+                        let Some(copied) = copies.copy(asked, desktop, &there) else {
+                            return;
+                        };
                         let state = shared.lock();
                         if copied {
                             let said = format!("已复制 {} 个文件，可以直接粘贴", there.len());
@@ -166,13 +173,38 @@ impl TinyImg {
     }
 }
 
+/// The copies asked for, each on a thread of its own: only the last one counts.
+#[derive(Default)]
+struct Copies {
+    last: AtomicU32,
+    writing: Mutex<()>,
+}
+
+impl Copies {
+    fn ask(&self) -> u32 {
+        self.last.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Whether the files are on the clipboard now; `None` when another copy was asked for since.
+    fn copy(&self, asked: u32, desktop: &dyn Desktop, files: &[&Path]) -> Option<bool> {
+        // One that is asked for from here on writes after this one.
+        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = self.last.load(Ordering::SeqCst) == asked;
+        last.then(|| !files.is_empty() && desktop.copy(files))
+    }
+}
+
 /// Adds the pictures among files the host did not look at.
 fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
     let (mut found, mut others, mut gone) = (Vec::new(), 0, 0);
     for path in paths {
         let is_file = |m: &std::fs::Metadata| m.is_file();
-        match (files::is_picture(&path), std::fs::metadata(&path)) {
-            (true, Ok(meta)) if is_file(&meta) => found.push(Found {
+        if !files::is_picture(&path) {
+            others += 1;
+            continue;
+        }
+        match std::fs::metadata(&path) {
+            Ok(meta) if is_file(&meta) => found.push(Found {
                 name: path
                     .file_name()
                     .unwrap_or_default()
@@ -181,8 +213,8 @@ fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
                 size: meta.len(),
                 path: Some(path),
             }),
-            (true, Err(_)) => gone += 1,
-            _ => others += 1,
+            Err(_) => gone += 1,
+            Ok(_) => others += 1,
         }
     }
     shared.change(|s| {
