@@ -16,7 +16,7 @@ use tinyimg_core::{size_text, Probe};
 
 use crate::files::Known;
 use crate::settings::{Job, Level, Settings};
-use crate::tinify;
+use crate::tinify::{self, Month};
 use crate::typed::{self, Typed};
 use crate::work::Fail;
 
@@ -117,6 +117,8 @@ impl Phase {
 pub struct Count {
     pub key: String,
     pub times: u32,
+    /// By Tinify's clock.
+    month: Option<Month>,
     /// The requests from this one on were sent after this count was heard.
     after: RequestId,
 }
@@ -640,16 +642,32 @@ impl State {
             }
         }
         if let Some(times) = tinify::count(&headers) {
-            self.counted(key, times, request, next);
+            self.counted(key, times, tinify::month(&headers), request, next);
         }
     }
 
-    /// Answers overtake each other: a lower count is news only when it was asked for after the one there is, as in a new
-    /// month.
-    fn counted(&mut self, key: String, times: u32, request: RequestId, after: RequestId) {
-        let old = |c: &Count| c.key == key && request.0 < c.after.0 && times <= c.times;
+    /// Answers overtake each other: a lower count is news only from a later month, or when it was asked for after the one
+    /// there is.
+    fn counted(
+        &mut self,
+        key: String,
+        times: u32,
+        month: Option<Month>,
+        request: RequestId,
+        after: RequestId,
+    ) {
+        let old = |c: &Count| match (month, c.month) {
+            _ if c.key != key => false,
+            (Some(new), Some(there)) if new != there => new < there,
+            _ => request.0 < c.after.0 && times <= c.times,
+        };
         if key == self.settings.key && !self.cloud_count.as_ref().is_some_and(old) {
-            self.cloud_count = Some(Count { key, times, after });
+            self.cloud_count = Some(Count {
+                key,
+                times,
+                month,
+                after,
+            });
         }
     }
 

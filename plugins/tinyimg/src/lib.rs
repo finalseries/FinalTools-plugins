@@ -203,7 +203,8 @@ impl Copies {
         }
     }
 
-    /// Whether the files are on the clipboard now; `None` when another copy was asked for since.
+    /// Whether the files are on the clipboard now; not when another program has put something there since the copy was asked
+    /// for. `None` when another copy was asked for since.
     fn copy(&self, asked: Asked, desktop: &dyn Desktop, files: &[&Path]) -> Option<bool> {
         // One that is asked for from here on writes after this one.
         let mut ours = self.ours.lock().unwrap_or_else(PoisonError::into_inner);
@@ -216,11 +217,12 @@ impl Copies {
         } else {
             (asked.at, asked.at)
         };
-        let copied = !files.is_empty() && desktop.copy(files, at);
-        if copied {
-            *ours = (from, desktop.clipboard());
-        }
-        Some(copied)
+        let there = (!files.is_empty()).then(|| desktop.copy(files, at));
+        let Some(now) = there.flatten() else {
+            return Some(false);
+        };
+        *ours = (from, now);
+        Some(true)
     }
 }
 

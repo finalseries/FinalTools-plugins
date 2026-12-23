@@ -63,7 +63,7 @@ struct Desk {
     /// The clipboard's number.
     clipboard: AtomicU32,
     revealed: Mutex<Vec<PathBuf>>,
-    /// What happens while the file dialog is open or an original goes to the recycle bin.
+    /// What happens while the file dialog is open, while an original goes to the recycle bin, or right after a copy.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Its recycle bin; without one nothing goes there.
     bin: Mutex<Option<PathBuf>>,
@@ -92,14 +92,15 @@ impl Desktop for Desk {
         (at == self.clipboard()).then(|| self.files.lock().unwrap().clone())
     }
 
-    fn copy(&self, files: &[&Path], at: u32) -> bool {
+    fn copy(&self, files: &[&Path], at: u32) -> Option<u32> {
         if at != self.clipboard() {
-            return false;
+            return None;
         }
         *self.copied.lock().unwrap() = files.iter().map(|f| f.to_path_buf()).collect();
         // Emptied, and filled.
-        self.clipboard.fetch_add(2, Ordering::SeqCst);
-        true
+        let now = self.clipboard.fetch_add(2, Ordering::SeqCst) + 2;
+        self.meanwhile();
+        Some(now)
     }
 
     fn reveal(&self, file: &Path) {
@@ -675,6 +676,22 @@ fn what_comes_on_the_clipboard_later_is_left_alone() {
         assert_eq!(copies.copy(asked, &desk, &[&a]), Some(true));
         desk.copied.lock().unwrap().clear();
     }
+
+    // Regression: right after one of these copies, with another one waiting that was asked for before it.
+    let desk = Arc::new(desk);
+    let first = copies.ask(&*desk);
+    let second = crate::Asked {
+        copy: first.copy + 1,
+        ..first
+    };
+    let other = desk.clone();
+    let program = move || {
+        other.clipboard.fetch_add(1, Ordering::SeqCst);
+    };
+    *desk.meanwhile.lock().unwrap() = Some(Box::new(program));
+    assert_eq!(copies.copy(first, &*desk, &[&a]), Some(true));
+    copies.ask(&*desk);
+    assert_eq!(copies.copy(second, &*desk, &[&a]), Some(false));
 }
 
 /// Regression: the pictures went where the settings had said when the dialog opened, whatever the panel said by then.
@@ -807,6 +824,22 @@ fn tinify_s_count_goes_back_only_with_a_new_month() {
     let next = panel.requests().remove(0).0;
     panel.answer(next, 429, &[("Compression-Count", "1")], &[]);
     said(&panel, 1);
+
+    // Regression: three sent together over the end of a month, the last of the old one answered last.
+    panel.click("clear");
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    panel.drop(&paths);
+    panel.work();
+    let sent = panel.requests();
+    let (old, new) = (
+        "Thu, 31 Dec 2026 23:59:59 GMT",
+        "Fri, 01 Jan 2027 00:00:01 GMT",
+    );
+    for (i, count, date, shown) in [(0, "499", old, 499), (1, "2", new, 2), (2, "500", old, 2)] {
+        let headers = [("Compression-Count", count), ("Date", date)];
+        panel.answer(sent[i].0, 429, &headers, &[]);
+        said(&panel, shown);
+    }
 }
 
 /// Regression: requests of pictures taken out of the list were not counted.

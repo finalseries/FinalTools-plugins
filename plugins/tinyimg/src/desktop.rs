@@ -10,8 +10,9 @@ pub trait Desktop: Send + Sync {
     fn clipboard(&self) -> u32;
     /// The files on the clipboard. `None`: its number is not `at` any more, or another program has it.
     fn copied(&self, at: u32) -> Option<Vec<PathBuf>>;
-    /// Puts files on the clipboard, as Explorer's 复制 does, unless its number is not `at` any more.
-    fn copy(&self, files: &[&Path], at: u32) -> bool;
+    /// Puts files on the clipboard, as Explorer's 复制 does, unless its number is not `at` any more. The number they have
+    /// there, or `None`.
+    fn copy(&self, files: &[&Path], at: u32) -> Option<u32>;
     /// Opens the file's folder with the file selected.
     fn reveal(&self, file: &Path);
     /// Puts the file in the recycle bin, and says where it is now. `None`: it is not known to be there. Mostly it is where
@@ -87,8 +88,8 @@ mod windows_desktop {
             })
         }
 
-        fn copy(&self, files: &[&Path], at: u32) -> bool {
-            copy(files, at).is_some()
+        fn copy(&self, files: &[&Path], at: u32) -> Option<u32> {
+            copy(files, at)
         }
 
         fn reveal(&self, file: &Path) {
@@ -445,7 +446,7 @@ mod windows_desktop {
         }
     }
 
-    fn copy(files: &[&Path], at: u32) -> Option<()> {
+    fn copy(files: &[&Path], at: u32) -> Option<u32> {
         let block = Block::of(files)?;
         // Without a window to own it the clipboard takes nothing after it was emptied.
         let owner = Owner::new().ok()?;
@@ -456,8 +457,10 @@ mod windows_desktop {
             SetClipboardData(u32::from(CF_HDROP.0), Some(HANDLE(block.0 .0))).ok()?;
         }
         std::mem::forget(block);
+        // While nobody else can write there: closing it leaves the number as it is.
+        let now = Windows.clipboard();
         drop(open);
-        Some(())
+        Some(now)
     }
 
     #[cfg(test)]

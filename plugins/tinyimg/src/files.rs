@@ -9,6 +9,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tinyimg_core::Format;
 
@@ -20,32 +21,37 @@ pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// How much of an original's name is kept in the result's, in the UTF-16 units a file system counts, which takes 255.
 const MAX_STEM: usize = 200;
 
-/// A file as it was when this plug-in wrote or read it. Its bytes tell, not its time: another program may put that back.
+/// A file as it was when this plug-in wrote or read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
     pub path: PathBuf,
     size: u64,
+    /// Another file with the same bytes may hold more than these: other streams, other rights.
+    modified: SystemTime,
+    /// Of the bytes: another program may keep the length and the time.
     hash: u64,
 }
 
 impl Known {
-    /// The file at `path`, which holds `bytes`.
-    fn holding(path: PathBuf, bytes: &[u8]) -> Known {
+    fn new(path: &Path, bytes: &[u8], modified: SystemTime) -> Known {
         Known {
-            path,
+            path: path.into(),
             size: bytes.len() as u64,
+            modified,
             hash: hash(bytes),
         }
     }
 
     /// Reads a file of `most` bytes at most; a longer one is [`ErrorKind::FileTooLarge`], also one that grows meanwhile.
     pub fn read(path: &Path, most: u64) -> io::Result<(Known, Vec<u8>)> {
+        let file = File::open(path)?;
+        let modified = file.metadata()?.modified()?;
         let mut bytes = Vec::new();
-        File::open(path)?.take(most + 1).read_to_end(&mut bytes)?;
+        file.take(most + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 > most {
             return Err(ErrorKind::FileTooLarge.into());
         }
-        Ok((Known::holding(path.into(), &bytes), bytes))
+        Ok((Known::new(path, &bytes, modified), bytes))
     }
 
     /// Both held the same bytes, wherever they are.
@@ -55,14 +61,20 @@ impl Known {
 
     /// Nobody changed it since.
     pub fn untouched(&self) -> bool {
-        self.same_at(&self.path)
+        self.is_at(&self.path)
     }
 
-    /// The file at `path` holds the same bytes.
-    fn same_at(&self, path: &Path) -> bool {
-        let long = fs::metadata(path).map(|m| m.len());
-        long.is_ok_and(|n| n == self.size)
-            && Known::read(path, self.size).is_ok_and(|(k, _)| k.same(self))
+    /// The file at `path` is this one.
+    fn is_at(&self, path: &Path) -> bool {
+        self.seems_at(path)
+            && Known::read(path, self.size)
+                .is_ok_and(|(now, _)| now.same(self) && now.modified == self.modified)
+    }
+
+    /// By its length and time alone, without reading it.
+    fn seems_at(&self, path: &Path) -> bool {
+        let now = fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?)));
+        now.is_ok_and(|now| now == (self.size, self.modified))
     }
 
     /// Takes it away again, unless somebody changed it.
@@ -83,7 +95,7 @@ impl Known {
         if move_new(&self.path, &aside).is_err() {
             return Ok(None);
         }
-        if self.same_at(&aside) {
+        if self.is_at(&aside) {
             return Ok(Some(aside));
         }
         put_back(&aside, &self.path).map(|()| None)
@@ -157,7 +169,7 @@ pub fn write(
     before: Option<&Known>,
     bytes: &[u8],
 ) -> io::Result<Known> {
-    if let Some(before) = before.filter(|b| b.untouched()) {
+    if let Some(before) = before.filter(|b| b.seems_at(&b.path)) {
         if let Some(written) = replace(before, bytes)? {
             return Ok(written);
         }
@@ -171,10 +183,7 @@ pub fn write(
         };
         let path = original.with_file_name(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => {
-                fill(file, &path, bytes)?;
-                return Ok(Known::holding(path, bytes));
-            }
+            Ok(file) => return Ok(fill(file, &path, bytes)?.known),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -214,8 +223,8 @@ pub fn replace_original(
                 "原图不能移到回收站，没有替换"
             }));
         };
-        let moved = if original.same_at(&bin) {
-            move_new(&new.path, path)
+        let moved = if original.is_at(&bin) {
+            move_new(&new.known.path, path)
         } else {
             Err(ErrorKind::ResourceBusy.into())
         };
@@ -223,7 +232,7 @@ pub fn replace_original(
             // Where somebody has put a new file meanwhile, that one stays.
             return Err(bring_back(&bin, path).err().unwrap_or(e));
         }
-        Ok(Placed::Replaced(Known::holding(path.into(), bytes), bin))
+        Ok(Placed::Replaced(new.known_at(path), bin))
     };
     let placed = placed();
     if !matches!(placed, Ok(Placed::Replaced(..))) {
@@ -233,13 +242,26 @@ pub fn replace_original(
 }
 
 /// Whole or not at all: a file that could not be filled goes.
-fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<File> {
-    if let Err(e) = file.write_all(bytes) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(e);
+fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
+    // Set by hand the time is final, whenever the file is closed. In whole even seconds it is the same on every drive: that
+    // is as fine as FAT has it.
+    let filled = file.write_all(bytes).and_then(|()| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let even = now.map_or(0, |now| now.as_secs() / 2 * 2);
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(even))?;
+        file.metadata()?.modified()
+    });
+    match filled {
+        Ok(modified) => Ok(New {
+            known: Known::new(path, bytes, modified),
+            file,
+        }),
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(path);
+            Err(e)
+        }
     }
-    Ok(file)
 }
 
 /// The old file goes when the new one is there whole. `None`: somebody changed the old one, which stays.
@@ -247,7 +269,7 @@ fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
     let new = New::beside(&before.path, bytes)?;
     let placed = before.take_aside().and_then(|old| {
         let Some(old) = old else { return Ok(None) };
-        match move_new(&new.path, &before.path) {
+        match move_new(&new.known.path, &before.path) {
             Ok(()) => Ok(Some(old)),
             Err(e) => Err(put_back(&old, &before.path).err().unwrap_or(e)),
         }
@@ -257,17 +279,18 @@ fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
         return placed.map(|_| None);
     };
     let _ = fs::remove_file(&old);
-    Ok(Some(Known::holding(before.path.clone(), bytes)))
+    Ok(Some(new.known_at(&before.path)))
 }
 
-/// A result in a file of a passing name in the same folder, from where it takes its place in one step. It stays open until
-/// then, and nobody else can write to it.
+/// A file just written, and still open.
 struct New {
-    path: PathBuf,
+    known: Known,
     file: File,
 }
 
 impl New {
+    /// The result in a file of a passing name in the same folder, from where it takes its place in one step. Until this is
+    /// dropped nobody else can write to it.
     fn beside(path: &Path, bytes: &[u8]) -> io::Result<New> {
         let path = passing(path);
         let mut options = OpenOptions::new();
@@ -275,13 +298,20 @@ impl New {
             .write(true)
             .create_new(true)
             .share_mode(READ_AND_MOVE);
-        let file = fill(options.open(&path)?, &path, bytes)?;
-        Ok(New { path, file })
+        fill(options.open(&path)?, &path, bytes)
+    }
+
+    /// Once it was moved to `path`.
+    fn known_at(&self, path: &Path) -> Known {
+        Known {
+            path: path.into(),
+            ..self.known.clone()
+        }
     }
 
     fn remove(self) {
         drop(self.file);
-        let _ = fs::remove_file(self.path);
+        let _ = fs::remove_file(self.known.path);
     }
 }
 
@@ -390,15 +420,37 @@ mod tests {
         let dir = Folder::new();
         let place = dir.file("a.png", b"");
         let new = New::beside(&place, b"new").unwrap();
-        assert!(fs::write(&new.path, b"other").is_err());
-        assert_eq!(fs::read(&new.path).unwrap(), b"new");
+        assert!(fs::write(&new.known.path, b"other").is_err());
+        assert_eq!(fs::read(&new.known.path).unwrap(), b"new");
         let to = dir.0.join("b.png");
-        move_new(&new.path, &to).unwrap();
+        move_new(&new.known.path, &to).unwrap();
         assert!(fs::write(&to, b"other").is_err());
+        let known = new.known_at(&to);
         drop(new);
         assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(known.untouched(), "closing it changes nothing");
         New::beside(&place, b"new").unwrap().remove();
         assert_eq!(dir.names(), ["a.png", "b.png"]);
+    }
+
+    /// Regression: the bytes alone were compared, and what else the other file held went with it.
+    #[test]
+    fn another_file_with_the_same_bytes_is_not_this_one() {
+        let dir = Folder::new();
+        let original = dir.file("a.png", b"");
+        let written = write(&original, Format::Png, None, b"one").unwrap();
+        fs::remove_file(&written.path).unwrap();
+        fs::write(&written.path, b"one").unwrap();
+        let stream = format!("{}:note", written.path.display());
+        fs::write(&stream, b"the person's").unwrap();
+        let file = OpenOptions::new().write(true).open(&written.path).unwrap();
+        file.set_modified(written.modified + Duration::from_secs(60))
+            .unwrap();
+        drop(file);
+        written.remove().unwrap();
+        let next = write(&original, Format::Png, Some(&written), b"two").unwrap();
+        assert_eq!(name(&next), "a.min (1).png");
+        assert_eq!(fs::read(&stream).unwrap(), b"the person's");
     }
 
     /// Regression: length and time alone were compared.

@@ -78,6 +78,20 @@ pub fn count(headers: &[Header]) -> Option<u32> {
     header(headers, "Compression-Count")?.trim().parse().ok()
 }
 
+/// A year, and a month from 0.
+pub type Month = (u16, usize);
+
+/// The month in which Tinify answered, from the `Date` every server gives: `Thu, 31 Dec 2026 23:59:59 GMT`.
+pub fn month(headers: &[Header]) -> Option<Month> {
+    const NAMES: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = header(headers, "Date")?.split_whitespace().skip(2);
+    let month = parts.next()?;
+    let month = NAMES.iter().position(|name| *name == month)?;
+    Some((parts.next()?.parse().ok()?, month))
+}
+
 fn header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
     let named = |h: &&Header| h.name.eq_ignore_ascii_case(name);
     headers.iter().find(named).map(|h| h.value.as_str())
