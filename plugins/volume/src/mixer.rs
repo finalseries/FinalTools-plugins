@@ -21,7 +21,7 @@ pub const MAX_NAME: usize = 40;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Owner {
     System,
-    /// The path of its program, in lower case.
+    /// What tells the file of its program from any other.
     Program(String),
     /// Windows' identifier of a session whose program it does not tell.
     Unknown(String),

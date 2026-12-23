@@ -7,6 +7,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::io::ErrorKind;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -14,7 +17,7 @@ use std::sync::Arc;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
     CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_FOUND, E_FAIL, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
+    ERROR_NOT_FOUND, E_FAIL, HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -29,7 +32,8 @@ use windows::Win32::Media::Audio::{
     AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetDriveTypeW, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFileVersionInfoSizeW,
+    GetFileVersionInfoW, VerQueryValueW, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -300,6 +304,9 @@ impl Drop for Watch {
         }
     }
 }
+
+/// `AUDCLNT_S_NO_SINGLE_PROCESS`.
+const NO_SINGLE_PROCESS: HRESULT = HRESULT(0x0889_000d);
 
 /// `RPC_S_SERVER_UNAVAILABLE`.
 const NO_SERVER: HRESULT = HRESULT(0x8007_06ba_u32 as i32);
@@ -761,14 +768,14 @@ impl Whose {
             if session.IsSystemSoundsSession() == S_OK {
                 return nameless(Owner::System);
             }
-            let Some(path) = session.GetProcessId().and_then(program_of).ok()? else {
+            let Some(path) = maker(session).and_then(program_of).ok()? else {
                 let id = text(session.GetSessionIdentifier().ok()?);
                 let id = if id.is_empty() { instance.into() } else { id };
                 return nameless(Owner::Unknown(id));
             };
             let file = Path::new(&path).file_stem();
             Some(Whose {
-                owner: Owner::Program(path.to_lowercase()),
+                owner: Owner::Program(file_of(&path).ok()?),
                 described: description(&path),
                 file: file.map(|f| f.to_string_lossy().into_owned()),
             })
@@ -787,6 +794,59 @@ impl Whose {
         let called = called.ok().filter(named);
         called.or_else(|| self.file.clone()).unwrap_or_default()
     }
+}
+
+/// The process that a session is of. 0 when it is of several: Windows gives the number of the one that made it then, which
+/// may have ended long ago and its number may be another's.
+fn maker(session: &IAudioSessionControl2) -> Result<u32> {
+    let mut process = 0;
+    // The method by its table: the wrapper does not tell one success from the other.
+    // SAFETY: a call on a live object of this thread, with room for what it writes.
+    let told = unsafe {
+        let get = Interface::vtable(session).GetProcessId;
+        get(session.as_raw(), &mut process)
+    };
+    told.ok()?;
+    Ok(if told == NO_SINGLE_PROCESS {
+        0
+    } else {
+        process
+    })
+}
+
+/// What tells a file from any other. Not its path: that is spelled as the program was started, and folders may tell capital
+/// letters from small ones. The path all the same for a file that is not on this computer or may not be asked.
+fn file_of(path: &str) -> Result<String> {
+    if !is_local(path) {
+        return Ok(path.into());
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => {
+            return match e.kind() {
+                ErrorKind::NotFound | ErrorKind::PermissionDenied => Ok(path.into()),
+                _ => Err(e.into()),
+            }
+        }
+    };
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the handle is open through the call, and `id` is what this question is answered with.
+    let told = unsafe {
+        GetFileInformationByHandleEx(
+            HANDLE(file.as_raw_handle()),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    // Some file systems have none.
+    Ok(told.map_or(path.into(), |()| {
+        let file = u128::from_le_bytes(id.FileId.Identifier);
+        format!("{:x}:{file:x}", id.VolumeSerialNumber)
+    }))
 }
 
 /// The path of a running program. None for one that this may not ask, and for one that is no more.
@@ -988,6 +1048,23 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_the_same_however_it_is_spelled() {
+        let own = std::env::current_exe().unwrap();
+        let own = own.to_str().unwrap();
+        let file = file_of(own).unwrap();
+        assert_eq!(file_of(&own.to_uppercase()).unwrap(), file);
+        assert_eq!(file_of(&own.to_lowercase()).unwrap(), file);
+        let system = std::env::var("SystemRoot").unwrap();
+        let other = |name: &str| file_of(&format!(r"{system}\{name}")).unwrap();
+        assert_ne!(other("explorer.exe"), other("regedit.exe"));
+        assert_ne!(other("explorer.exe"), file);
+        // Not looked at, or not there.
+        for path in [r"\\server\Share\App.exe", r"C:\no\such\App.exe"] {
+            assert_eq!(file_of(path).unwrap(), path);
+        }
+    }
+
+    #[test]
     fn a_program_has_a_path_and_a_name() {
         let path = program_of(std::process::id()).unwrap().unwrap();
         assert!(path.ends_with(".exe"), "{path}");
@@ -1070,12 +1147,8 @@ mod tests {
     fn what_is_set_is_heard_and_read_back() {
         let _com = Com::enter();
         let playing = play();
-        let me = Owner::Program(
-            program_of(std::process::id())
-                .unwrap()
-                .unwrap()
-                .to_lowercase(),
-        );
+        let path = program_of(std::process::id()).unwrap().unwrap();
+        let me = Owner::Program(file_of(&path).unwrap());
         let (to, orders) = channel();
         let marks = Arc::new(Marks::new(to));
         let mut audio = CoreAudio::new(marks.clone());
