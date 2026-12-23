@@ -1,0 +1,23 @@
+[package]
+name = "roon"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Roon 控制, the FinalTools plug-in: what a Roon Server on the local network is playing, its transport controls, zones and volumes."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `roon.exe`.
+[[bin]]
+name = "roon-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# What the Roon Server says and the kept record are JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

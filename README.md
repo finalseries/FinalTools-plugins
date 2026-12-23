@@ -26,6 +26,7 @@ testdata/            生成的测试图片与生成脚本
 | 插件 | 说明 |
 | --- | --- |
 | [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅或 OpenAI API 密钥生图，一次最多 8 张；可以拖入参考图，也可以拿生成的图继续改 |
+| [Roon 控制](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，播放、暂停、切歌，切换区域，调音量；需要局域网里有 Roon Server |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 
 ## 上架要求

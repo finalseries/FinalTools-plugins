@@ -1,0 +1,1059 @@
+//! The one thread that speaks with the Roon Server: it finds the server, connects, registers this extension, listens to
+//! the zones and does what the person asks. Whatever breaks, it starts over, until it is told to stop.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::kept::Kept;
+use crate::moo::{Body, Message, Verb};
+use crate::socket;
+use crate::sood::Server;
+use crate::zones::{clean, Zones};
+
+/// Roon knows this extension by it. Another one would have to be enabled anew by everybody.
+const EXTENSION: &str = "com.finalseries.finaltools.roon";
+const WEBSITE: &str = "https://github.com/finalseries/FinalTools-plugins";
+const REGISTRY: &str = "com.roonlabs.registry:1";
+const TRANSPORT: &str = "com.roonlabs.transport:2";
+const IMAGE: &str = "com.roonlabs.image:1";
+const PAIRING: &str = "com.roonlabs.pairing:1";
+const PING: &str = "com.roonlabs.ping:1";
+/// The first port a Roon Server tries, for an address typed without one.
+const USUAL_PORT: u16 = 9330;
+/// A cover's sides in pixels: twice the height the panel draws it with, for a screen at 200 %.
+const COVER: u32 = 320;
+
+/// What the person, or the panel for them, wants.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Order {
+    /// `play`, `pause`, `stop`, `previous` or `next`.
+    Control {
+        zone: String,
+        what: &'static str,
+    },
+    /// The volume to go to. Not a step from wherever it is: this one is inside the limits whatever happened meanwhile.
+    Volume {
+        output: String,
+        to: f64,
+        /// Comes back with the answer.
+        ask: u64,
+    },
+    /// One step louder or quieter, for a volume that does not say where it is.
+    Nudge {
+        output: String,
+        up: bool,
+    },
+    Mute {
+        output: String,
+        on: bool,
+    },
+    Cover(String),
+    /// Remember the zone of this output.
+    Keep(String),
+    Choose(Server),
+    /// A server's address as typed.
+    Address(String),
+    /// Leave this server and look at which there are.
+    Leave,
+    Stop,
+}
+
+/// What there is to show.
+#[derive(Clone, Debug, PartialEq)]
+pub enum News {
+    Looking,
+    /// The servers to choose from, or none, and the typed address that did not answer.
+    Found {
+        servers: Vec<Server>,
+        failed: Option<String>,
+    },
+    /// The server waits for the person to enable the extension.
+    Waiting {
+        server: String,
+    },
+    /// The server does not take the extension, and says why.
+    Refused(String),
+    Zones(Zones),
+    Cover {
+        key: String,
+        picture: Option<Vec<u8>>,
+    },
+    /// The server did not do something that was asked.
+    Failed,
+    /// The answer to an [`Order::Volume`].
+    Volume {
+        ask: u64,
+        done: bool,
+    },
+    Lost,
+}
+
+pub enum Input {
+    Order(Order),
+    /// From the thread that listens to connection `.0`: a message, or none at its end.
+    Heard(u64, Option<Vec<u8>>),
+}
+
+/// How long to wait for what. Shorter in tests.
+#[derive(Clone, Copy)]
+pub struct Patience {
+    /// Between two attempts.
+    pub rest: Duration,
+    /// Until a server without an answer to the registration is taken to wait for the person.
+    pub enable: Duration,
+    /// Until a server that was sent a token and says nothing is asked again without it: one whose leave was taken back
+    /// in Roon may be passed over in silence.
+    pub token: Duration,
+    /// Until a silent server is asked for a sign of life, and again as long until it is given up. A Roon Server sends
+    /// a ping every two seconds.
+    pub silence: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Patience {
+        Patience {
+            rest: Duration::from_secs(3),
+            enable: Duration::from_millis(700),
+            token: Duration::from_secs(5),
+            silence: Duration::from_secs(10),
+        }
+    }
+}
+
+/// The way out of the thread: what there is to show, a record to save, and a look for servers that ends early when it
+/// meets the one named.
+pub trait Way {
+    fn tell(&mut self, news: News);
+    fn save(&mut self, record: Vec<u8>);
+    fn find(&mut self, wanted: Option<&str>) -> Vec<Server>;
+}
+
+pub struct Link<W> {
+    way: W,
+    inputs: Receiver<Input>,
+    /// For the threads that listen.
+    back: Sender<Input>,
+    patience: Patience,
+    kept: Kept,
+    /// The address the person typed, while it is not known to be right.
+    typed: Option<String>,
+    /// The person left a server: the next one is theirs to name, also when only one answers.
+    choosing: bool,
+    /// Leave the token out of the next registration.
+    without_token: bool,
+    connections: u64,
+}
+
+enum End {
+    Stop,
+    /// Start over at once.
+    Again,
+    /// Start over after a rest.
+    Later,
+}
+
+/// What a request was about, for its answer.
+enum Asked {
+    Info,
+    Register,
+    Zones,
+    Action,
+    Volume(u64),
+    Cover(String),
+    Life,
+}
+
+struct Talk {
+    sender: socket::Sender,
+    at: SocketAddr,
+    began: Instant,
+    heard: Instant,
+    alive_asked: bool,
+    requests: u64,
+    asked: BTreeMap<u64, Asked>,
+    /// The server's id and name, once it said them.
+    server: Option<(String, String)>,
+    token_sent: bool,
+    /// Since when; and whether the zones came, which they do at once.
+    registered: Option<Instant>,
+    subscribed: bool,
+    waiting_told: bool,
+    zones: Zones,
+}
+
+impl Drop for Talk {
+    fn drop(&mut self) {
+        self.sender.close();
+    }
+}
+
+impl<W: Way> Link<W> {
+    /// `back` leads to `inputs`.
+    pub fn new(
+        way: W,
+        patience: Patience,
+        kept: Kept,
+        back: Sender<Input>,
+        inputs: Receiver<Input>,
+    ) -> Link<W> {
+        Link {
+            way,
+            inputs,
+            back,
+            patience,
+            kept,
+            typed: None,
+            choosing: false,
+            without_token: false,
+            connections: 0,
+        }
+    }
+
+    /// Until it is told to stop.
+    pub fn work(mut self) {
+        self.way.tell(News::Looking);
+        loop {
+            let end = match self.reach() {
+                Ok((at, connection)) => self.talk(at, connection),
+                Err(end) => end,
+            };
+            let end = match end {
+                End::Later => self.rest(),
+                end => end,
+            };
+            if let End::Stop = end {
+                return;
+            }
+        }
+    }
+
+    /// Finds a server and connects: the one used last where it was last, or where it is now, or the only one there is.
+    fn reach(&mut self) -> Result<(SocketAddr, (socket::Sender, socket::Receiver)), End> {
+        if let Some(typed) = &self.typed {
+            self.kept.at = resolve(typed);
+        }
+        if let Some(at) = self.kept.at {
+            if let Ok(connection) = socket::connect(at) {
+                return Ok((at, connection));
+            }
+        }
+        let mut servers = self.way.find(self.kept.server.as_deref());
+        let wanted = |s: &Server| self.kept.server.as_ref().is_none_or(|id| *id == s.id);
+        let mut fitting = servers.iter().filter(|s| wanted(s));
+        // Nor is an address that was typed exchanged for another in silence.
+        let free = !self.choosing && self.typed.is_none();
+        if let (Some(server), None, true) = (fitting.next(), fitting.next(), free) {
+            if let Ok(connection) = socket::connect(server.at) {
+                return Ok((server.at, connection));
+            }
+        }
+        servers.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
+        self.way.tell(News::Found {
+            servers,
+            failed: self.typed.clone(),
+        });
+        Err(End::Later)
+    }
+
+    /// Lets some time go by, unless the person wants something.
+    fn rest(&mut self) -> End {
+        let by = Instant::now() + self.patience.rest;
+        loop {
+            match self
+                .inputs
+                .recv_timeout(by.saturating_duration_since(Instant::now()))
+            {
+                Ok(Input::Order(order)) => {
+                    if let Some(end) = self.order(order) {
+                        return end;
+                    }
+                }
+                Ok(Input::Heard(..)) => {}
+                Err(RecvTimeoutError::Timeout) => return End::Again,
+                Err(RecvTimeoutError::Disconnected) => return End::Stop,
+            }
+        }
+    }
+
+    /// An order about which server, or none of the kind.
+    fn order(&mut self, order: Order) -> Option<End> {
+        match order {
+            Order::Stop => return Some(End::Stop),
+            Order::Keep(output) => {
+                self.kept.output = Some(output);
+                self.save();
+                return None;
+            }
+            Order::Choose(server) => {
+                self.choosing = false;
+                self.typed = None;
+                self.kept.server = Some(server.id);
+                self.kept.at = Some(server.at);
+            }
+            Order::Address(address) => {
+                self.choosing = false;
+                self.typed = Some(address);
+                self.kept.server = None;
+            }
+            Order::Leave => {
+                self.choosing = true;
+                self.typed = None;
+                self.kept.server = None;
+                self.kept.at = None;
+            }
+            _ => return None,
+        }
+        self.way.tell(News::Looking);
+        Some(End::Again)
+    }
+
+    fn save(&mut self) {
+        self.way.save(self.kept.write());
+    }
+
+    fn talk(
+        &mut self,
+        at: SocketAddr,
+        (sender, mut receiver): (socket::Sender, socket::Receiver),
+    ) -> End {
+        self.connections += 1;
+        let (number, back) = (self.connections, self.back.clone());
+        std::thread::spawn(move || loop {
+            let message = receiver.message().ok();
+            let over = message.is_none();
+            if back.send(Input::Heard(number, message)).is_err() || over {
+                return;
+            }
+        });
+        let now = Instant::now();
+        let mut talk = Talk {
+            sender,
+            at,
+            began: now,
+            heard: now,
+            alive_asked: false,
+            requests: 0,
+            asked: BTreeMap::new(),
+            server: None,
+            token_sent: false,
+            registered: None,
+            subscribed: false,
+            waiting_told: false,
+            zones: Zones::default(),
+        };
+        talk.ask(REGISTRY, "info", None, Asked::Info);
+        loop {
+            if let Some(end) = self.look_at_the_time(&mut talk) {
+                return end;
+            }
+            let tick = self.patience.enable / 2;
+            let end = match self.inputs.recv_timeout(tick) {
+                Ok(Input::Order(order)) => match talk.does(order) {
+                    Some(other) => self.order(other),
+                    None => None,
+                },
+                Ok(Input::Heard(from, _)) if from != number => None,
+                Ok(Input::Heard(_, Some(bytes))) => {
+                    (talk.heard, talk.alive_asked) = (Instant::now(), false);
+                    // One that does not read is passed over.
+                    Message::decode(&bytes).and_then(|m| self.hear(&mut talk, m))
+                }
+                Ok(Input::Heard(_, None)) => {
+                    self.way.tell(News::Lost);
+                    Some(End::Later)
+                }
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(End::Stop),
+            };
+            if let Some(end) = end {
+                return end;
+            }
+        }
+    }
+
+    fn look_at_the_time(&mut self, talk: &mut Talk) -> Option<End> {
+        let Patience {
+            enable,
+            token,
+            silence,
+            ..
+        } = self.patience;
+        let quiet = talk.heard.elapsed();
+        let late = match (&talk.server, talk.registered) {
+            (None, _) => talk.began.elapsed() > token,
+            (_, Some(since)) => !talk.subscribed && since.elapsed() > token,
+            _ => false,
+        };
+        if quiet > silence * 2 || late {
+            self.way.tell(News::Lost);
+            return Some(End::Later);
+        }
+        if quiet > silence && !talk.alive_asked {
+            talk.alive_asked = true;
+            talk.ask(REGISTRY, "info", None, Asked::Life);
+        }
+        let (Some((_, name)), false) = (&talk.server, talk.registered.is_some()) else {
+            return None;
+        };
+        if talk.token_sent {
+            if talk.began.elapsed() > token {
+                self.without_token = true;
+                return Some(End::Again);
+            }
+        } else if !talk.waiting_told && talk.began.elapsed() > enable {
+            talk.waiting_told = true;
+            self.way.tell(News::Waiting {
+                server: name.clone(),
+            });
+        }
+        None
+    }
+
+    fn hear(&mut self, talk: &mut Talk, message: Message) -> Option<End> {
+        if message.verb == Verb::Request {
+            talk.answer(&message);
+            return None;
+        }
+        let about = talk.asked.remove(&message.request)?;
+        let end = self.answered(talk, &about, &message);
+        if message.verb == Verb::Continue {
+            talk.asked.insert(message.request, about);
+        }
+        end
+    }
+
+    fn answered(&mut self, talk: &mut Talk, about: &Asked, message: &Message) -> Option<End> {
+        let good = message.name == "Success";
+        match about {
+            Asked::Info => return self.met(talk, message.json()),
+            Asked::Register if message.name == "Registered" => {
+                self.registered(talk, message.json());
+            }
+            Asked::Register if talk.token_sent => {
+                self.without_token = true;
+                return Some(End::Again);
+            }
+            Asked::Register => {
+                let why = message.json()["message"].as_str();
+                let why = clean(why.unwrap_or(&message.name));
+                self.way.tell(News::Refused(why));
+                return Some(End::Later);
+            }
+            Asked::Zones if message.verb == Verb::Continue => {
+                talk.subscribed = true;
+                talk.zones.hear(&message.name, message.json());
+                self.way.tell(News::Zones(talk.zones.clone()));
+            }
+            // The subscription is over, and with it all that is to show.
+            Asked::Zones => {
+                self.way.tell(News::Lost);
+                return Some(End::Later);
+            }
+            Asked::Cover(key) => {
+                let picture = match &message.body {
+                    Body::Bytes(picture) if good => Some(picture.clone()),
+                    _ => None,
+                };
+                self.way.tell(News::Cover {
+                    key: key.clone(),
+                    picture,
+                });
+            }
+            Asked::Volume(ask) => {
+                let ask = *ask;
+                self.way.tell(News::Volume { ask, done: good });
+                if !good {
+                    self.way.tell(News::Failed);
+                }
+            }
+            Asked::Action if !good => self.way.tell(News::Failed),
+            Asked::Action | Asked::Life => {}
+        }
+        None
+    }
+
+    /// The server said who it is.
+    fn met(&mut self, talk: &mut Talk, info: &Value) -> Option<End> {
+        let id = info["core_id"].as_str().unwrap_or_default().to_string();
+        let name = clean(info["display_name"].as_str().unwrap_or_default());
+        let another = self.kept.server.as_ref().is_some_and(|w| *w != id) && !id.is_empty();
+        if id.is_empty() || another {
+            // Its address belongs to something else today.
+            self.kept.at = None;
+            return Some(if another { End::Again } else { End::Later });
+        }
+        let mut me = json!({
+            "extension_id": EXTENSION,
+            "display_name": "FinalTools",
+            "display_version": env!("CARGO_PKG_VERSION"),
+            "publisher": "FinalTools",
+            // It has to be there, and may be empty.
+            "email": "",
+            "website": WEBSITE,
+            "required_services": [TRANSPORT, IMAGE],
+            "optional_services": [],
+            "provided_services": [PAIRING, PING],
+        });
+        if let (Some(token), false) = (self.kept.tokens.get(&id), self.without_token) {
+            me["token"] = json!(token);
+            talk.token_sent = true;
+        }
+        self.without_token = false;
+        talk.server = Some((id, name));
+        talk.began = Instant::now();
+        talk.ask(REGISTRY, "register", Some(me), Asked::Register);
+        None
+    }
+
+    fn registered(&mut self, talk: &mut Talk, body: &Value) {
+        if let (Some(token), Some((id, _))) = (body["token"].as_str(), &talk.server) {
+            self.kept.tokens.insert(id.clone(), token.into());
+            self.kept.server = Some(id.clone());
+            self.kept.at = Some(talk.at);
+            self.typed = None;
+            self.save();
+        }
+        if talk.registered.replace(Instant::now()).is_none() {
+            talk.ask(
+                TRANSPORT,
+                "subscribe_zones",
+                Some(json!({"subscription_key": 0})),
+                Asked::Zones,
+            );
+        }
+    }
+}
+
+impl Talk {
+    fn send(&self, message: &Message) {
+        // One that cannot be sent ended the connection, which the listening thread tells.
+        let _ = self.sender.send(&message.encode());
+    }
+
+    fn ask(&mut self, service: &str, method: &str, body: Option<Value>, about: Asked) {
+        let name = format!("{service}/{method}");
+        self.send(&Message::new(Verb::Request, &name, self.requests, body));
+        self.asked.insert(self.requests, about);
+        self.requests += 1;
+    }
+
+    /// The server asks: whether we are there, and which server we belong to, which is the one we are connected to.
+    fn answer(&self, request: &Message) {
+        let paired = || Some(json!({"paired_core_id": self.server.as_ref().map(|s| &s.0)}));
+        let (service, method) = request.name.split_once('/').unwrap_or_default();
+        let (verb, outcome, body) = match (service, method) {
+            (PING, "ping") | (PAIRING, "pair") => (Verb::Complete, "Success", None),
+            (PAIRING, "get_pairing") => (Verb::Complete, "Success", paired()),
+            (PAIRING, "subscribe_pairing") => (Verb::Continue, "Subscribed", paired()),
+            (PAIRING, "unsubscribe_pairing") => (Verb::Complete, "Unsubscribed", None),
+            _ => {
+                let error = json!({"error": format!("unknown request: {}", request.name)});
+                (Verb::Complete, "InvalidRequest", Some(error))
+            }
+        };
+        self.send(&Message::new(verb, outcome, request.request, body));
+    }
+
+    /// Does an order that is for the server; gives any other back.
+    fn does(&mut self, order: Order) -> Option<Order> {
+        let (service, method, body, about) = match order {
+            Order::Control { zone, what } => {
+                let body = json!({"zone_or_output_id": zone, "control": what});
+                (TRANSPORT, "control", body, Asked::Action)
+            }
+            Order::Volume { output, to, ask } => {
+                let body = json!({"output_id": output, "how": "absolute", "value": to});
+                (TRANSPORT, "change_volume", body, Asked::Volume(ask))
+            }
+            Order::Nudge { output, up } => {
+                let value = if up { 1 } else { -1 };
+                let body = json!({"output_id": output, "how": "relative", "value": value});
+                (TRANSPORT, "change_volume", body, Asked::Action)
+            }
+            Order::Mute { output, on } => {
+                let how = if on { "mute" } else { "unmute" };
+                (
+                    TRANSPORT,
+                    "mute",
+                    json!({"output_id": output, "how": how}),
+                    Asked::Action,
+                )
+            }
+            Order::Cover(key) => {
+                let body = json!({
+                    "image_key": key, "scale": "fit", "width": COVER, "height": COVER, "format": "image/jpeg",
+                });
+                (IMAGE, "get_image", body, Asked::Cover(key))
+            }
+            other => return Some(other),
+        };
+        if self.registered.is_some() {
+            self.ask(service, method, Some(body), about);
+        }
+        None
+    }
+}
+
+/// The address as typed, with or without a port.
+fn resolve(typed: &str) -> Option<SocketAddr> {
+    let first = |found: std::io::Result<std::vec::IntoIter<SocketAddr>>| {
+        let found: BTreeSet<SocketAddr> = found.ok()?.collect();
+        // An IPv4 address comes first in this order, and is where a Roon Server listens.
+        found.into_iter().next()
+    };
+    first(typed.to_socket_addrs()).or_else(|| first((typed, USUAL_PORT).to_socket_addrs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{zone, Core, Guest, ID, TOKEN};
+    use std::sync::mpsc::channel;
+    use std::thread::JoinHandle;
+
+    const SOON: Duration = Duration::from_secs(10);
+    const HASTY: Patience = Patience {
+        rest: Duration::from_millis(50),
+        enable: Duration::from_millis(100),
+        token: Duration::from_millis(1500),
+        silence: Duration::from_secs(30),
+    };
+
+    enum Said {
+        News(News),
+        Saved(Kept),
+    }
+
+    struct Test {
+        said: Sender<Said>,
+        /// What answers on this network.
+        servers: Vec<Server>,
+    }
+
+    impl Way for Test {
+        fn tell(&mut self, news: News) {
+            let _ = self.said.send(Said::News(news));
+        }
+        fn save(&mut self, record: Vec<u8>) {
+            let _ = self.said.send(Said::Saved(Kept::read(&record)));
+        }
+        fn find(&mut self, _: Option<&str>) -> Vec<Server> {
+            self.servers.clone()
+        }
+    }
+
+    struct Running {
+        orders: Sender<Input>,
+        said: Receiver<Said>,
+        thread: JoinHandle<()>,
+    }
+
+    fn run(servers: &[Server], kept: Kept, patience: Patience) -> Running {
+        let (orders, inputs) = channel();
+        let (say, said) = channel();
+        let way = Test {
+            said: say,
+            servers: servers.into(),
+        };
+        let link = Link::new(way, patience, kept, orders.clone(), inputs);
+        let thread = std::thread::spawn(move || link.work());
+        Running {
+            orders,
+            said,
+            thread,
+        }
+    }
+
+    impl Running {
+        fn order(&self, order: Order) {
+            self.orders.send(Input::Order(order)).unwrap();
+        }
+
+        /// The first thing it says that `is` one waited for.
+        fn until<T>(&self, is: impl Fn(Said) -> Option<T>) -> T {
+            let by = Instant::now() + SOON;
+            loop {
+                let left = by.saturating_duration_since(Instant::now());
+                if let Some(found) = is(self.said.recv_timeout(left).expect("it says so")) {
+                    return found;
+                }
+            }
+        }
+
+        fn news(&self, news: News) {
+            self.until(|s| matches!(s, Said::News(n) if n == news).then_some(()));
+        }
+
+        fn saved(&self) -> Kept {
+            self.until(|s| {
+                if let Said::Saved(kept) = s {
+                    Some(kept)
+                } else {
+                    None
+                }
+            })
+        }
+
+        fn zones(&self) -> Zones {
+            self.until(|s| {
+                if let Said::News(News::Zones(z)) = s {
+                    Some(z)
+                } else {
+                    None
+                }
+            })
+        }
+
+        fn stop(self, mut guest: Guest) {
+            self.order(Order::Stop);
+            self.thread.join().unwrap();
+            // What was on its way, and then the end.
+            while guest.next().is_some() {}
+        }
+    }
+
+    fn server(id: &str, core: &Core) -> Server {
+        Server {
+            id: id.into(),
+            name: id.into(),
+            at: core.at(),
+        }
+    }
+
+    fn known(core: &Core) -> Kept {
+        Kept {
+            server: Some(ID.into()),
+            at: Some(core.at()),
+            tokens: [(ID.into(), TOKEN.into())].into(),
+            output: None,
+        }
+    }
+
+    /// An address nobody listens at. Not a port that was free a moment ago: another test may have it by now.
+    fn nobody() -> SocketAddr {
+        ([127, 0, 0, 1], 1).into()
+    }
+
+    #[test]
+    fn the_first_time_it_waits_for_the_person_and_keeps_the_token() {
+        let core = Core::new();
+        let run = run(&[server(ID, &core)], Kept::default(), HASTY);
+        let (mut guest, register) = core.guest();
+        let me = register.json();
+        assert_eq!(me["extension_id"], EXTENSION);
+        assert_eq!(me["email"], "");
+        assert!(me.get("token").is_none());
+        run.news(News::Waiting {
+            server: "书房".into(),
+        });
+        guest.registered(&register);
+        let kept = run.saved();
+        assert_eq!(kept, known(&core));
+        let zones = guest.asked("com.roonlabs.transport:2/subscribe_zones");
+        guest.go_on(
+            &zones,
+            "Subscribed",
+            json!({"zones": [zone(1, "playing", "A", 30)]}),
+        );
+        assert_eq!(run.zones().all.len(), 1);
+        guest.go_on(&zones, "Changed", json!({"zones_removed": ["z1"]}));
+        assert_eq!(run.zones(), Zones::default());
+        run.stop(guest);
+    }
+
+    #[test]
+    fn the_server_used_last_is_reached_without_a_look() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, register) = core.guest();
+        assert_eq!(register.json()["token"], TOKEN);
+        guest.registered(&register);
+        // Gone, and there again: at once the same way.
+        drop(guest);
+        run.news(News::Lost);
+        let (guest, _) = core.listener(json!([]));
+        assert_eq!(run.zones(), Zones::default());
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_server_that_moved_is_found_again() {
+        let core = Core::new();
+        let elsewhere = Kept {
+            at: Some(nobody()),
+            ..known(&core)
+        };
+        let run = run(
+            &[server("another", &core), server(ID, &core)],
+            elsewhere,
+            HASTY,
+        );
+        let (mut guest, register) = core.guest();
+        assert_eq!(register.json()["token"], TOKEN);
+        guest.registered(&register);
+        assert_eq!(run.saved().at, Some(core.at()));
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_token_that_is_passed_over_is_left_out() {
+        for silent in [true, false] {
+            let core = Core::new();
+            let run = run(&[], known(&core), HASTY);
+            let (mut guest, register) = core.guest();
+            assert_eq!(register.json()["token"], TOKEN);
+            if !silent {
+                guest.complete(&register, "InvalidToken", None);
+            }
+            let (guest, register) = core.guest();
+            assert!(register.json().get("token").is_none());
+            run.news(News::Waiting {
+                server: "书房".into(),
+            });
+            run.stop(guest);
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_told() {
+        let core = Core::new();
+        let run = run(&[server(ID, &core)], Kept::default(), HASTY);
+        let (mut guest, register) = core.guest();
+        guest.complete(
+            &register,
+            "InvalidRequest",
+            Some(json!({"message": "no\n"})),
+        );
+        run.news(News::Refused("no".into()));
+        let (guest, _) = core.guest();
+        run.stop(guest);
+    }
+
+    #[test]
+    fn with_several_servers_the_person_chooses() {
+        let core = Core::new();
+        let servers = [server(ID, &core), server("b", &core)];
+        let run = run(&servers, Kept::default(), HASTY);
+        let sorted = vec![servers[1].clone(), servers[0].clone()];
+        run.news(News::Found {
+            servers: sorted.clone(),
+            failed: None,
+        });
+        run.order(Order::Choose(servers[0].clone()));
+        let (guest, _) = core.listener(json!([]));
+        assert_eq!(run.saved().server.unwrap(), ID);
+        run.zones();
+        run.order(Order::Leave);
+        run.news(News::Found {
+            servers: sorted,
+            failed: None,
+        });
+        drop(guest);
+        run.order(Order::Stop);
+        run.thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_was_left_is_not_taken_again_unasked() {
+        let core = Core::new();
+        let only = server(ID, &core);
+        let run = run(std::slice::from_ref(&only), Kept::default(), HASTY);
+        let (guest, _) = core.listener(json!([]));
+        run.zones();
+        run.order(Order::Leave);
+        drop(guest);
+        // Not the first time it looks, nor the second.
+        for _ in 0..2 {
+            run.news(News::Found {
+                servers: vec![only.clone()],
+                failed: None,
+            });
+        }
+        run.order(Order::Choose(only));
+        let (guest, _) = core.listener(json!([]));
+        run.zones();
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_server_that_pings_but_tells_no_zones_is_left() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, register) = core.guest();
+        guest.registered(&register);
+        guest.asked("com.roonlabs.transport:2/subscribe_zones");
+        let began = Instant::now();
+        for number in 0.. {
+            guest.send(Message::new(
+                Verb::Request,
+                "com.roonlabs.ping:1/ping",
+                number,
+                None,
+            ));
+            if guest.next().is_none() {
+                break;
+            }
+            assert!(began.elapsed() < SOON);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        run.news(News::Lost);
+        let (guest, _) = core.guest();
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_typed_address_is_tried_and_told_when_it_fails() {
+        let core = Core::new();
+        let run = run(&[], Kept::default(), HASTY);
+        run.news(News::Found {
+            servers: vec![],
+            failed: None,
+        });
+        let wrong = nobody().to_string();
+        run.order(Order::Address(wrong.clone()));
+        run.news(News::Found {
+            servers: vec![],
+            failed: Some(wrong),
+        });
+        run.order(Order::Address(core.at().to_string()));
+        let (guest, _) = core.listener(json!([]));
+        assert_eq!(run.saved(), known(&core));
+        run.stop(guest);
+    }
+
+    #[test]
+    fn an_address_needs_no_port() {
+        let at = |typed| resolve(typed).map(|a| a.to_string());
+        assert_eq!(at("10.0.0.7").unwrap(), "10.0.0.7:9330");
+        assert_eq!(at("10.0.0.7:9331").unwrap(), "10.0.0.7:9331");
+        assert_eq!(at("10.0.0.7:x"), None);
+    }
+
+    #[test]
+    fn orders_are_requests_and_a_failure_is_told() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, _) = core.listener(json!([]));
+        run.zones();
+        let output = || "o1".to_string();
+        let orders = [
+            (
+                Order::Control {
+                    zone: "z1".into(),
+                    what: "pause",
+                },
+                "control",
+                json!({"zone_or_output_id": "z1", "control": "pause"}),
+            ),
+            (
+                Order::Nudge {
+                    output: output(),
+                    up: false,
+                },
+                "change_volume",
+                json!({"output_id": "o1", "how": "relative", "value": -1}),
+            ),
+            (
+                Order::Mute {
+                    output: output(),
+                    on: true,
+                },
+                "mute",
+                json!({"output_id": "o1", "how": "mute"}),
+            ),
+        ];
+        for (order, method, body) in orders {
+            run.order(order);
+            let request = guest.asked(&format!("com.roonlabs.transport:2/{method}"));
+            assert_eq!(*request.json(), body);
+            guest.complete(&request, "Success", None);
+        }
+        for (ask, done) in [(1, true), (2, false)] {
+            let (output, to) = (output(), -23.5);
+            run.order(Order::Volume { output, to, ask });
+            let request = guest.asked("com.roonlabs.transport:2/change_volume");
+            let body = json!({"output_id": "o1", "how": "absolute", "value": -23.5});
+            assert_eq!(*request.json(), body);
+            guest.complete(&request, if done { "Success" } else { "NotAllowed" }, None);
+            run.news(News::Volume { ask, done });
+        }
+        run.news(News::Failed);
+        run.order(Order::Control {
+            zone: "z1".into(),
+            what: "next",
+        });
+        let request = guest.next().unwrap();
+        guest.complete(&request, "NotAllowed", None);
+        run.news(News::Failed);
+        for (picture, name) in [(Some(b"jpeg".to_vec()), "Success"), (None, "NotFound")] {
+            run.order(Order::Cover("k".into()));
+            let request = guest.asked("com.roonlabs.image:1/get_image");
+            assert_eq!(request.json()["scale"], "fit");
+            match &picture {
+                Some(bytes) => guest.picture(&request, bytes),
+                None => guest.complete(&request, name, None),
+            }
+            run.news(News::Cover {
+                key: "k".into(),
+                picture,
+            });
+        }
+        run.stop(guest);
+    }
+
+    #[test]
+    fn the_servers_own_requests_are_answered() {
+        let core = Core::new();
+        let run = run(&[], known(&core), HASTY);
+        let (mut guest, _) = core.listener(json!([]));
+        let paired = json!({"paired_core_id": ID});
+        // The numbers are those of requests of ours, which stay as they are.
+        let requests = [
+            ("com.roonlabs.ping:1/ping", "Success", Value::Null),
+            (
+                "com.roonlabs.pairing:1/get_pairing",
+                "Success",
+                paired.clone(),
+            ),
+            (
+                "com.roonlabs.pairing:1/subscribe_pairing",
+                "Subscribed",
+                paired,
+            ),
+        ];
+        for (number, (name, outcome, body)) in requests.into_iter().enumerate() {
+            guest.send(Message::new(Verb::Request, name, number as u64, None));
+            let answer = guest.next().unwrap();
+            assert_eq!(
+                (answer.name.as_str(), answer.request),
+                (outcome, number as u64)
+            );
+            assert_eq!(*answer.json(), body);
+        }
+        guest.send(Message::new(Verb::Request, "other:1/thing", 9, None));
+        assert_eq!(guest.next().unwrap().name, "InvalidRequest");
+        run.stop(guest);
+    }
+
+    #[test]
+    fn a_silent_server_is_asked_and_then_given_up() {
+        let core = Core::new();
+        let patience = Patience {
+            silence: Duration::from_secs(1),
+            ..HASTY
+        };
+        let run = run(&[], known(&core), patience);
+        let (mut guest, _) = core.listener(json!([]));
+        run.zones();
+        let life = guest.asked("com.roonlabs.registry:1/info");
+        guest.complete(&life, "Success", None);
+        guest.asked("com.roonlabs.registry:1/info");
+        run.news(News::Lost);
+        let (guest, _) = core.guest();
+        run.stop(guest);
+    }
+}
