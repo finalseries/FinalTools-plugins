@@ -228,7 +228,7 @@ impl Marks {
     }
 }
 
-/// What there is to hear.
+/// What was found.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub outputs: Vec<Output>,
@@ -241,9 +241,11 @@ pub trait Mixer {
     /// The devices and sessions there are now, which are listened to from here on. None when Windows does not answer.
     fn list(&mut self) -> Option<Listing>;
     /// The volumes of those listed last. None when they are to be listed again.
-    fn read(&mut self) -> Option<Vec<Output>>;
-    /// Whether Windows took it, for each session it is for.
-    fn set(&mut self, key: &Key, change: Change) -> bool;
+    fn read(&mut self) -> Option<Listing>;
+    /// Sets a volume, from 0 to 1. Where it is then, which for a device may be a step beside. None when Windows did not take
+    /// it, for each session it is for.
+    fn set(&mut self, key: &Key, volume: f32) -> Option<f32>;
+    fn mute(&mut self, key: &Key, muted: bool);
 }
 
 /// What became of the person's wishes, up to a look at the volumes.
@@ -251,8 +253,9 @@ pub trait Mixer {
 pub struct Done {
     /// The number of the last one that was tried.
     pub through: u64,
-    /// The volumes that Windows did not change to the percentage asked for since the look before.
-    pub refused: Vec<u32>,
+    /// The volumes set since the look before, by id, and the percentage each had right then. None when Windows did not
+    /// take it.
+    pub set: Vec<(u32, Option<i32>)>,
 }
 
 /// The thread, until a `Stop`: `tell` gets what each look found and what was done before it.
@@ -301,16 +304,19 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         let due = self.again.is_some_and(|at| at <= Instant::now());
         let list = self.marks.take() || !self.listed || due;
         let read = if list { None } else { self.mixer.read() };
-        let found = read.or_else(|| {
-            let listing = self.mixer.list();
-            let whole = |l: &Listing| l.whole && !l.outputs.is_empty();
-            self.again = (!listing.as_ref().is_some_and(whole)).then(|| Instant::now() + RETRY);
-            self.listed = listing.is_some();
-            listing.map(|l| l.outputs)
-        });
+        let anew = read.is_none();
+        let found = read.or_else(|| self.mixer.list());
+        self.listed = found.is_some();
+        let whole = |l: &Listing| l.whole && !l.outputs.is_empty();
+        if !found.as_ref().is_some_and(whole) {
+            let at = Instant::now() + RETRY;
+            self.again = self.again.filter(|_| !anew).or(Some(at));
+        } else if anew {
+            self.again = None;
+        }
         (self.next, self.free) = (None, Instant::now() + GAP);
-        (self.tell)(found.map(|f| self.numbers.devices(f)), &self.done);
-        self.done.refused.clear();
+        (self.tell)(found.map(|f| self.numbers.devices(f.outputs)), &self.done);
+        self.done.set.clear();
     }
 
     /// Waits for what comes first and does it. False when it was a `Stop`.
@@ -354,9 +360,17 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         }
         for (id, change) in wishes {
             let key = self.numbers.key(id);
-            let took = key.is_some_and(|key| self.mixer.set(key, change));
-            if let (Change::Percent(_), false) = (change, took) {
-                self.done.refused.push(id);
+            match change {
+                Change::Percent(p) => {
+                    let to = p.clamp(0, 100) as f32 / 100.0;
+                    let at = key.and_then(|key| self.mixer.set(key, to));
+                    self.done.set.push((id, at.map(percent)));
+                }
+                Change::Muted(muted) => {
+                    if let Some(key) = key {
+                        self.mixer.mute(key, muted);
+                    }
+                }
             }
         }
         self.done.through = through;
@@ -463,40 +477,45 @@ mod tests {
         did: Vec<String>,
         /// What the next `list` and `read` give; the usual once empty.
         lists: Vec<Option<Listing>>,
-        reads: Vec<Option<Vec<Output>>>,
+        reads: Vec<Option<Listing>>,
         volume: f32,
         refuses: bool,
     }
 
     impl Fake {
-        fn usual(&self) -> Option<Vec<Output>> {
+        fn usual(&self) -> Listing {
             let web = session(program("web.exe"), "Web", self.volume, false, false);
-            Some(vec![output("a", vec![web])])
+            whole(vec![output("a", vec![web])])
+        }
+
+        fn does(&mut self, key: &Key, what: String) {
+            let of = key.owner.as_ref().map_or(key.output.as_str(), |_| "web");
+            self.did.push(format!("{of} {what}"));
         }
     }
 
     impl Mixer for Fake {
         fn list(&mut self) -> Option<Listing> {
             self.did.push("list".into());
-            self.lists.pop().unwrap_or_else(|| self.usual().map(whole))
+            self.lists.pop().unwrap_or_else(|| Some(self.usual()))
         }
 
-        fn read(&mut self) -> Option<Vec<Output>> {
+        fn read(&mut self) -> Option<Listing> {
             self.did.push("read".into());
-            self.reads.pop().unwrap_or_else(|| self.usual())
+            self.reads.pop().unwrap_or_else(|| Some(self.usual()))
         }
 
-        fn set(&mut self, key: &Key, change: Change) -> bool {
-            let of = if key.owner.is_some() {
-                "web"
-            } else {
-                &key.output
-            };
-            self.did.push(format!("{of} {change:?}"));
-            if let (Change::Percent(p), false) = (change, self.refuses) {
-                self.volume = p as f32 / 100.0;
+        fn set(&mut self, key: &Key, volume: f32) -> Option<f32> {
+            self.does(key, format!("{volume}"));
+            if self.refuses {
+                return None;
             }
-            !self.refuses
+            self.volume = volume;
+            Some(volume)
+        }
+
+        fn mute(&mut self, key: &Key, muted: bool) {
+            self.does(key, format!("muted {muted}"));
         }
     }
 
@@ -550,18 +569,18 @@ mod tests {
         });
         let done = Done {
             through: 7,
-            refused: vec![77],
+            set: vec![(2, Some(5)), (1, Some(40)), (77, None)],
         };
         assert_eq!(last, Some((40, done)));
         assert_eq!(
             fake.did,
             [
                 "list",
-                "web Muted(true)",
-                "a Percent(5)",
-                "web Percent(40)",
+                "web muted true",
+                "a 0.05",
+                "web 0.4",
                 "read",
-                "a Muted(false)"
+                "a muted false"
             ]
         );
     }
@@ -620,12 +639,14 @@ mod tests {
 
     #[test]
     fn what_gave_no_answer_is_listed_again_and_the_rest_is_there_meanwhile() {
-        let part = Fake::default().usual().map(|outputs| Listing {
-            outputs,
-            whole: false,
-        });
+        let part = || {
+            Some(Listing {
+                whole: false,
+                ..Fake::default().usual()
+            })
+        };
         let mut fake = Fake {
-            lists: vec![part],
+            lists: vec![part()],
             ..Fake::default()
         };
         let began = Instant::now();
@@ -639,6 +660,23 @@ mod tests {
         });
         assert_eq!(fake.did, ["list", "read", "read", "list"]);
         assert!(began.elapsed() >= RETRY);
+
+        // What is missing only later is looked for too, and once is enough.
+        let mut fake = Fake {
+            reads: vec![part(), part()],
+            ..Fake::default()
+        };
+        let mut at = Vec::new();
+        run(&mut fake, |look, _, _, marks, to| {
+            at.push(Instant::now());
+            match look {
+                1 | 2 => marks.read(),
+                3 => {}
+                _ => to.send(Order::Stop).unwrap(),
+            }
+        });
+        assert_eq!(fake.did, ["list", "read", "read", "list"]);
+        assert!(at[3] - at[1] >= RETRY && at[3] - at[1] < RETRY + RETRY / 2);
     }
 
     #[test]
@@ -656,7 +694,7 @@ mod tests {
                 _ => to.send(Order::Stop).unwrap(),
             }
         });
-        assert_eq!(fake.did, ["list", "list", "web Muted(true)", "read"]);
+        assert_eq!(fake.did, ["list", "list", "web muted true", "read"]);
         assert_eq!(seen, [0, 0, 1]);
     }
 
@@ -678,7 +716,10 @@ mod tests {
                 _ => to.send(Order::Stop).unwrap(),
             }
         });
-        let done = |through, refused| Done { through, refused };
-        assert_eq!(seen, [done(0, vec![]), done(2, vec![1]), done(2, vec![])]);
+        let done = |through, set| Done { through, set };
+        assert_eq!(
+            seen,
+            [done(0, vec![]), done(2, vec![(1, None)]), done(2, vec![])]
+        );
     }
 }

@@ -47,7 +47,7 @@ enum Found {
 struct Asked {
     number: u64,
     percent: i32,
-    /// Where Windows left the volume when it had done this. While it is there, what the person set is shown.
+    /// Where the volume was right after Windows did this. While it is there, what the person set is shown.
     left: Option<i32>,
 }
 
@@ -83,16 +83,18 @@ impl Panel {
             }
         };
         let now = |id| devices.iter().flatten().find_map(|d| percent(d, id));
+        for (id, at) in &done.set {
+            if let Some(asked) = self.asked.get_mut(id) {
+                asked.left = *at;
+            }
+        }
         self.asked.retain(|id, asked| {
             let Some(now) = now(*id) else { return false };
-            if asked.number > done.through {
-                return true;
-            }
             // A program's volume is a number of Windows' own, with no steps.
             let is_device = devices.iter().flatten().any(|d| d.id == *id);
             let rough = if is_device { ROUGH } else { 0 };
-            let left = *asked.left.get_or_insert(now);
-            !done.refused.contains(id) && now == left && (now - asked.percent).abs() <= rough
+            asked.number > done.through
+                || asked.left == Some(now) && (now - asked.percent).abs() <= rough
         });
         self.found = devices.map_or(Found::Nothing, Found::Devices);
         self.draw();
@@ -154,11 +156,13 @@ impl Panel {
             Found::Nothing => lines.push(hint("state", "读取不到 Windows 的音量，正在重试…")),
             Found::Devices(devices) => {
                 let is = |id| devices.iter().find(|d| Some(d.id) == id);
+                let only = || devices.first().filter(|_| devices.len() == 1);
                 let shown = is(self.chosen)
                     .or_else(|| devices.iter().find(|d| d.default))
-                    .or(devices.first());
+                    .or_else(only);
                 match shown {
-                    None => lines.push(hint("state", "没有可用的播放设备")),
+                    None if devices.is_empty() => lines.push(hint("state", "没有可用的播放设备")),
+                    None => lines.push(hint("state", "请选一个播放设备")),
                     Some(device) => {
                         place(&mut self.places, device);
                         lines.push(line(
@@ -178,13 +182,13 @@ impl Panel {
                         );
                     }
                 }
-                if let (Some(shown), 2..) = (shown, devices.len()) {
+                if devices.len() > 1 {
                     lines.push(node("over-devices", Kind::Divider));
                     lines.push(hint("choose", "播放设备"));
                     let rows = devices
                         .iter()
                         .take(MAX_DEVICES)
-                        .map(|d| row(d, d.id == shown.id));
+                        .map(|d| row(d, shown.is_some_and(|s| s.id == d.id)));
                     lines.push(node(
                         "devices",
                         Kind::List {
@@ -361,8 +365,8 @@ mod tests {
     }
 
     fn found(p: &mut Panel, devices: Option<Vec<Device>>, through: u64) {
-        let refused = Vec::new();
-        p.found(devices, &Done { through, refused });
+        let set = Vec::new();
+        p.found(devices, &Done { through, set });
     }
 
     /// The last tree sent since the call before, as lines of text.
@@ -485,7 +489,11 @@ mod tests {
         found(&mut p, at(60), 0);
         p.event(slid(1, 61));
         assert_eq!(drawn().unwrap()[0], "扬声器 61% [静音 mute.1]");
-        found(&mut p, at(60), 1);
+        let set = |through, at| Done {
+            through,
+            set: vec![(1, at)],
+        };
+        p.found(at(60), &set(1, Some(60)));
         found(&mut p, at(60), 1);
         assert_eq!(drawn(), None);
         // From there on it is another's change that shows.
@@ -495,11 +503,12 @@ mod tests {
         found(&mut p, at(2), 1);
         p.event(slid(1, 0));
         assert_eq!(drawn().unwrap()[0], "扬声器 0% [静音 mute.1]");
-        let refused = Done {
-            through: 2,
-            refused: vec![1],
-        };
-        p.found(at(2), &refused);
+        p.found(at(2), &set(2, None));
+        assert_eq!(drawn().unwrap()[0], "扬声器 2% [静音 mute.1]");
+        // Or because another changed it before it was looked at.
+        p.event(slid(1, 0));
+        assert_eq!(drawn().unwrap()[0], "扬声器 0% [静音 mute.1]");
+        p.found(at(2), &set(3, Some(0)));
         assert_eq!(drawn().unwrap()[0], "扬声器 2% [静音 mute.1]");
     }
 
@@ -571,6 +580,18 @@ mod tests {
         assert_eq!(shown.last().unwrap(), "扬声器<正在显示>耳机<默认>");
         found(&mut p, Some(two(7)), 0);
         assert_eq!(drawn(), None);
+        // Of several with no default one none is picked for the person.
+        let (mut q, _rx) = panel();
+        found(&mut q, Some(two(0)), 0);
+        assert_eq!(
+            drawn().unwrap(),
+            ["请选一个播放设备", "---", "播放设备", "扬声器<>耳机<>"]
+        );
+        q.event(Event::RowClicked {
+            list: "devices".into(),
+            row: "device.7".into(),
+        });
+        assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
         // Gone, and the default one is there.
         found(&mut p, Some(two(7).split_off(1)), 0);
         assert_eq!(

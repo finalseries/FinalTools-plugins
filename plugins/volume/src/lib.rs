@@ -21,7 +21,7 @@ pub use plugin::Volume;
 mod plugin {
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use ft_plugin_guest::core::protocol::ToPlugin;
     use ft_plugin_guest::{Host, Plugin};
@@ -38,8 +38,8 @@ mod plugin {
     #[derive(Default)]
     pub struct Volume {
         open: Option<Open>,
-        /// One for each thread that may be still at work: closed when it has ended.
-        threads: Vec<Receiver<()>>,
+        /// Closed when the last thread that was started has ended, and with it those before.
+        last: Option<Receiver<()>>,
     }
 
     struct Open {
@@ -53,6 +53,19 @@ mod plugin {
         }
     }
 
+    /// Starts a thread for `work`, which begins when the one started `last` has ended.
+    fn in_turn(last: &mut Option<Receiver<()>>, work: impl FnOnce() + Send + 'static) {
+        let (alive, ended) = channel::<()>();
+        let before = last.replace(ended);
+        std::thread::spawn(move || {
+            let _alive = alive;
+            if let Some(before) = before {
+                let _ = before.recv();
+            }
+            work();
+        });
+    }
+
     impl Volume {
         fn open(&mut self, host: &Host) {
             self.close();
@@ -63,17 +76,15 @@ mod plugin {
                 orders: orders.clone(),
             };
             let (looked, first) = channel();
-            let (alive, ended) = channel::<()>();
             let panel = open.panel.clone();
-            std::thread::spawn(move || {
-                let _alive = alive;
+            // What was asked in the panel before comes first.
+            in_turn(&mut self.last, move || {
                 core_audio::work(&taken, orders, |found, done| {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                     panel.found(found, done);
                     let _ = looked.send(());
                 });
             });
-            self.threads.push(ended);
             let _ = first.recv_timeout(FIRST);
             open.panel().draw();
             self.open = Some(open);
@@ -85,9 +96,6 @@ mod plugin {
                 open.panel().close();
                 let _ = open.orders.send(Order::Stop);
             }
-            let over =
-                |t: &Receiver<()>| t.try_recv() == Err(std::sync::mpsc::TryRecvError::Disconnected);
-            self.threads.retain(|t| !over(t));
         }
     }
 
@@ -104,10 +112,40 @@ mod plugin {
 
         fn quit(&mut self, _: &mut Host) {
             self.close();
-            let by = Instant::now() + LAST;
-            for thread in &self.threads {
-                let _ = thread.recv_timeout(by.saturating_duration_since(Instant::now()));
+            if let Some(last) = &self.last {
+                let _ = last.recv_timeout(LAST);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::mpsc::RecvTimeoutError;
+
+        /// Or a volume set in a closed panel would overwrite the one set in the next.
+        #[test]
+        fn each_thread_waits_for_the_one_before() {
+            let (did, order) = channel();
+            let (go, wait) = channel::<()>();
+            let mut last = None;
+            let first = did.clone();
+            in_turn(&mut last, move || {
+                wait.recv().unwrap();
+                first.send(1).unwrap();
+            });
+            let second = did.clone();
+            in_turn(&mut last, move || second.send(2).unwrap());
+            in_turn(&mut last, move || did.send(3).unwrap());
+            let soon = Duration::from_millis(50);
+            assert!(order.recv_timeout(soon).is_err());
+            assert!(
+                last.as_ref().unwrap().recv_timeout(soon) != Err(RecvTimeoutError::Disconnected)
+            );
+            go.send(()).unwrap();
+            assert_eq!(order.iter().collect::<Vec<i32>>(), [1, 2, 3]);
+            let ended = last.unwrap().recv_timeout(Duration::from_secs(5));
+            assert_eq!(ended, Err(RecvTimeoutError::Disconnected));
         }
     }
 }

@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{CloseHandle, PROPERTYKEY, S_OK};
+use windows::Win32::Foundation::{CloseHandle, ERROR_NOT_FOUND, E_FAIL, PROPERTYKEY, S_OK};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
@@ -35,9 +35,7 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::{implement, Interface, Ref, Result, BOOL, GUID, HSTRING, PCWSTR, PWSTR};
 
-use crate::mixer::{
-    self, Change, Device, Done, Key, Listing, Marks, Mixer, Order, Output, Owner, Session,
-};
+use crate::mixer::{self, Device, Done, Key, Listing, Marks, Mixer, Order, Output, Owner, Session};
 
 /// The whole of the thread: until `orders` says `Stop`. `to` is the other end of `orders`, for what Windows tells.
 pub fn work(
@@ -172,6 +170,8 @@ struct CoreAudio {
     /// Whose each session is, by Windows' identifier of it. Looked up when it is first seen: later its process number may
     /// be another program's.
     owners: HashMap<String, Whose>,
+    /// The default device the last time that Windows told.
+    default: Option<String>,
 }
 
 /// One [`Ear`], by each of its interfaces.
@@ -246,7 +246,7 @@ impl Listened {
         device: &IMMDevice,
         default: Option<&str>,
         ears: &Ears,
-        owner: impl FnMut(&IAudioSessionControl2) -> Whose,
+        owner: impl FnMut(&IAudioSessionControl2) -> Option<Whose>,
     ) -> Result<Listened> {
         // SAFETY: calls on live objects of this thread; what they return is freed by `text` or is counted.
         unsafe {
@@ -275,7 +275,7 @@ impl Listened {
     /// the list was asked for its length.
     fn hear_sessions(
         &mut self,
-        mut owner: impl FnMut(&IAudioSessionControl2) -> Whose,
+        mut owner: impl FnMut(&IAudioSessionControl2) -> Option<Whose>,
     ) -> Result<()> {
         // SAFETY: as in `new`.
         unsafe {
@@ -285,7 +285,7 @@ impl Listened {
                     let control: IAudioSessionControl2 = s.cast()?;
                     let volume = control.cast()?;
                     let ear = self.ears.session.clone();
-                    let whose = owner(&control);
+                    let whose = owner(&control).ok_or(E_FAIL)?;
                     control.RegisterAudioSessionNotification(&ear)?;
                     Ok(Heard {
                         name: whose.name(&control),
@@ -302,7 +302,8 @@ impl Listened {
         Ok(())
     }
 
-    fn read(&self) -> Result<Output> {
+    /// And whether every session gave an answer.
+    fn read(&self) -> Result<(Output, bool)> {
         // SAFETY: calls on live objects of this thread.
         let (volume, muted) = unsafe {
             (
@@ -310,18 +311,23 @@ impl Listened {
                 self.volume.GetMute()?,
             )
         };
-        Ok(Output {
+        let mut whole = self.whole;
+        let read = |s: &Heard| {
+            s.read().unwrap_or_else(|_| {
+                whole = false;
+                None
+            })
+        };
+        let sessions = self.sessions.iter().filter_map(read).collect();
+        let output = Output {
             id: self.id.clone(),
             name: self.name.clone(),
             default: self.default,
             volume,
             muted: muted.as_bool(),
-            sessions: self
-                .sessions
-                .iter()
-                .filter_map(|s| s.read().ok().flatten())
-                .collect(),
-        })
+            sessions,
+        };
+        Ok((output, whole))
     }
 }
 
@@ -372,6 +378,7 @@ impl CoreAudio {
             outputs: Vec::new(),
             devices: None,
             owners: HashMap::new(),
+            default: None,
         }
     }
 
@@ -384,40 +391,51 @@ impl CoreAudio {
         let known = std::mem::take(&mut self.owners);
         let owners = &mut self.owners;
         let mut owner = |session: &IAudioSessionControl2| {
-            // SAFETY: calls on a live object of this thread.
-            let id =
-                unsafe { session.GetSessionInstanceIdentifier() }.map(|id| unsafe { text(id) });
-            let Ok(id) = id else {
-                return Whose::of(session);
-            };
-            let whose = known.get(&id).cloned();
-            let whose = whose.unwrap_or_else(|| Whose::of(session));
-            owners.insert(id, whose.clone());
-            whose
+            // SAFETY: calls on a live object of this thread; `text` frees what it is given.
+            let id = unsafe { session.GetSessionInstanceIdentifier().map(|id| text(id)) };
+            let id = id.ok().filter(|id| !id.is_empty());
+            let known = id.as_ref().and_then(|id| known.get(id)).cloned();
+            let whose = known.or_else(|| Whose::of(session, id.as_deref()))?;
+            if let Some(id) = id {
+                owners.insert(id, whose.clone());
+            }
+            Some(whose)
         };
         // SAFETY: calls on live objects of this thread; `text` frees what it is given.
         let (default, all) = unsafe {
             let default = devices.all.GetDefaultAudioEndpoint(eRender, eMultimedia);
-            let default = default.and_then(|d| d.GetId()).map(|id| text(id)).ok();
             (
-                default,
+                default.and_then(|d| d.GetId()).map(|id| text(id)),
                 devices
                     .all
                     .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?,
             )
         };
+        let told = match default {
+            Ok(id) => {
+                self.default = Some(id);
+                true
+            }
+            // There is none.
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => {
+                self.default = None;
+                true
+            }
+            Err(_) => false,
+        };
+        let default = self.default.as_deref();
         let mut found = Listing {
             outputs: Vec::new(),
-            whole: true,
+            whole: told,
         };
         // SAFETY: as above.
         for i in 0..unsafe { all.GetCount()? } {
             // One that gives no answer now is left out, and looked for again.
             let listened = unsafe { all.Item(i) }
-                .and_then(|d| Listened::new(&d, default.as_deref(), &self.ear, &mut owner));
+                .and_then(|d| Listened::new(&d, default, &self.ear, &mut owner));
             match listened.and_then(|l| Ok((l.read()?, l))) {
-                Ok((output, listened)) => {
-                    found.whole &= listened.whole;
+                Ok(((output, whole), listened)) => {
+                    found.whole &= whole;
                     self.outputs.push(listened);
                     found.outputs.push(output);
                 }
@@ -439,38 +457,52 @@ impl Mixer for CoreAudio {
         found
     }
 
-    fn read(&mut self) -> Option<Vec<Output>> {
-        self.outputs.iter().map(|o| o.read().ok()).collect()
+    fn read(&mut self) -> Option<Listing> {
+        let read = self.outputs.iter().map(|o| o.read().ok());
+        let (outputs, whole): (Vec<_>, Vec<_>) =
+            read.collect::<Option<Vec<_>>>()?.into_iter().unzip();
+        Some(Listing {
+            outputs,
+            whole: whole.into_iter().all(|w| w),
+        })
     }
 
-    fn set(&mut self, key: &Key, change: Change) -> bool {
-        let Some(output) = self.outputs.iter().find(|o| o.id == key.output) else {
-            return false;
-        };
-        let part = |percent: i32| percent.clamp(0, 100) as f32 / 100.0;
-        let nobody = std::ptr::null();
+    fn set(&mut self, key: &Key, volume: f32) -> Option<f32> {
+        let output = self.outputs.iter().find(|o| o.id == key.output)?;
         let Some(owner) = &key.owner else {
             // SAFETY: calls on live objects of this thread. The context is not looked at by anyone and may be null.
-            let set = unsafe {
-                match change {
-                    Change::Percent(p) => output.volume.SetMasterVolumeLevelScalar(part(p), nobody),
-                    Change::Muted(muted) => output.volume.SetMute(muted, nobody),
-                }
+            return unsafe {
+                output
+                    .volume
+                    .SetMasterVolumeLevelScalar(volume, std::ptr::null())
+                    .ok()?;
+                output.volume.GetMasterVolumeLevelScalar().ok()
             };
-            return set.is_ok();
         };
         let mut all = true;
         for session in output.sessions.iter().filter(|s| s.owner == *owner) {
             // SAFETY: as above.
-            let set = unsafe {
-                match change {
-                    Change::Percent(p) => session.volume.SetMasterVolume(part(p), nobody),
-                    Change::Muted(muted) => session.volume.SetMute(muted, nobody),
-                }
-            };
+            let set = unsafe { session.volume.SetMasterVolume(volume, std::ptr::null()) };
             all &= set.is_ok();
         }
-        all
+        all.then_some(volume)
+    }
+
+    /// What does not work is seen at the next look.
+    fn mute(&mut self, key: &Key, muted: bool) {
+        let Some(output) = self.outputs.iter().find(|o| o.id == key.output) else {
+            return;
+        };
+        // SAFETY: as in `set`.
+        unsafe {
+            let Some(owner) = &key.owner else {
+                let _ = output.volume.SetMute(muted, std::ptr::null());
+                return;
+            };
+            for session in output.sessions.iter().filter(|s| s.owner == *owner) {
+                let _ = session.volume.SetMute(muted, std::ptr::null());
+            }
+        }
     }
 }
 
@@ -483,11 +515,14 @@ struct Whose {
 }
 
 impl Whose {
-    fn of(session: &IAudioSessionControl2) -> Whose {
-        let nameless = |owner| Whose {
-            owner,
-            described: None,
-            file: None,
+    /// `instance` is Windows' identifier of this very session. None when nothing tells it from another.
+    fn of(session: &IAudioSessionControl2, instance: Option<&str>) -> Option<Whose> {
+        let nameless = |owner| {
+            Some(Whose {
+                owner,
+                described: None,
+                file: None,
+            })
         };
         // SAFETY: calls on a live object of this thread; `text` frees what it is given.
         unsafe {
@@ -496,14 +531,15 @@ impl Whose {
             }
             let Some(path) = session.GetProcessId().ok().and_then(program_of) else {
                 let id = session.GetSessionIdentifier().map(|id| text(id));
-                return nameless(Owner::Unknown(id.unwrap_or_default()));
+                let id = id.ok().filter(|id| !id.is_empty());
+                return nameless(Owner::Unknown(id.or(instance.map(Into::into))?));
             };
             let file = Path::new(&path).file_stem();
-            Whose {
+            Some(Whose {
                 owner: Owner::Program(path.to_lowercase()),
                 described: description(&path),
                 file: file.map(|f| f.to_string_lossy().into_owned()),
-            }
+            })
         }
     }
 
@@ -722,18 +758,24 @@ mod tests {
             own.expect("this program's session").clone()
         };
         assert!(own(&listing.outputs).playing);
-        let changes = [37, 0, 73, 100].map(Change::Percent);
-        for change in changes.into_iter().chain([true, false].map(Change::Muted)) {
+        let heard = |what: &str| {
+            let told = orders.recv_timeout(Duration::from_secs(3));
+            assert_eq!(told, Ok(Order::Look), "Windows tells of {what}");
             marks.take();
             orders.try_iter().for_each(drop);
-            assert!(audio.set(&key, change));
-            let told = orders.recv_timeout(Duration::from_secs(3));
-            assert_eq!(told, Ok(Order::Look), "Windows tells of {change:?}");
-            let now = own(&audio.read().unwrap());
-            match change {
-                Change::Percent(p) => assert!((now.volume - p as f32 / 100.0).abs() < 1e-4),
-                Change::Muted(muted) => assert_eq!(now.muted, muted),
-            }
+        };
+        marks.take();
+        orders.try_iter().for_each(drop);
+        for volume in [0.37, 0.0, 0.73, 1.0] {
+            assert_eq!(audio.set(&key, volume), Some(volume));
+            heard("a volume");
+            let now = own(&audio.read().unwrap().outputs);
+            assert!((now.volume - volume).abs() < 1e-4);
+        }
+        for muted in [true, false] {
+            audio.mute(&key, muted);
+            heard("a mute");
+            assert_eq!(own(&audio.read().unwrap().outputs).muted, muted);
         }
         // Listed again it is the same program, and there is nothing at a device that is not there.
         assert!(own(&audio.list().unwrap().outputs).playing);
@@ -741,7 +783,7 @@ mod tests {
             output: "?".into(),
             owner: None,
         };
-        assert!(!audio.set(&nowhere, Change::Percent(1)));
+        assert_eq!(audio.set(&nowhere, 0.01), None);
         // Then nothing happens, but for what other programs do.
         std::thread::sleep(Duration::from_millis(300));
         marks.take();
