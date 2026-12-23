@@ -353,20 +353,24 @@ impl Kept {
     }
 
     fn is_over(&self) -> bool {
-        // SAFETY: a call on a live object of this thread.
-        match unsafe { self.session.GetState() } {
-            Ok(state) => state == AudioSessionStateExpired,
-            // Its device or Windows' audio service went, and it with them. Else it gives no answer only now.
-            Err(e) => [
-                AUDCLNT_E_DEVICE_INVALIDATED,
-                AUDCLNT_E_RESOURCES_INVALIDATED,
-                AUDCLNT_E_SERVICE_NOT_RUNNING,
-                CO_E_OBJNOTCONNECTED,
-                RPC_E_DISCONNECTED,
-                NO_SERVER,
-            ]
-            .contains(&e.code()),
-        }
+        is_over(&self.session)
+    }
+}
+
+fn is_over(session: &IAudioSessionControl) -> bool {
+    // SAFETY: a call on a live object of this thread.
+    match unsafe { session.GetState() } {
+        Ok(state) => state == AudioSessionStateExpired,
+        // Its device or Windows' audio service went, and it with them. Else it gives no answer only now.
+        Err(e) => [
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_RESOURCES_INVALIDATED,
+            AUDCLNT_E_SERVICE_NOT_RUNNING,
+            CO_E_OBJNOTCONNECTED,
+            RPC_E_DISCONNECTED,
+            NO_SERVER,
+        ]
+        .contains(&e.code()),
     }
 }
 
@@ -423,13 +427,13 @@ impl Listened {
     }
 
     /// Those that Windows `listed`, and those that `came` and are not among them. Gives their identifiers, also of those
-    /// whose owner is not known yet; None when one of them may be missing.
+    /// whose owner is not known yet, and whether none is missing.
     fn hear(
         &mut self,
         listed: Result<Vec<Result<IAudioSessionControl2>>>,
         came: &[Kept],
         mut owner: impl FnMut(&IAudioSessionControl2, &str) -> Option<Whose>,
-    ) -> Option<HashSet<String>> {
+    ) -> (HashSet<String>, bool) {
         self.whole &= listed.is_ok();
         let mut all: Vec<(IAudioSessionControl2, Option<String>)> = Vec::new();
         for control in listed.into_iter().flatten() {
@@ -470,7 +474,7 @@ impl Listened {
                 ear: hears.then_some(ear),
             });
         }
-        named.then_some(ids)
+        (ids, named)
     }
 
     /// Of the sessions of one program that are not over. None when one gives no answer or has none, and when there is none.
@@ -645,22 +649,20 @@ impl CoreAudio {
                 let counted = listed.is_ok();
                 let device = listened.id.clone();
                 let owners = &mut self.owners;
-                let ids = listened.hear(listed, &self.came, |session, id| {
-                    let whose = match owners.get(id) {
-                        Some(owned) => owned.whose.clone(),
-                        None => Whose::of(session, id)?,
-                    };
+                let (there, all) = listened.hear(listed, &self.came, |session, id| {
+                    if let Some(owned) = owners.get(id) {
+                        return Some(owned.whose.clone());
+                    }
+                    let whose = Whose::of(session, id)?;
                     let owned = Owned {
                         device: device.clone(),
+                        session: session.cast().ok()?,
                         whose: whose.clone(),
                     };
                     owners.insert(id.into(), owned);
                     Some(whose)
                 });
-                // Only then the others are gone. One that is not would be looked up anew, when its number may be another's.
-                if let Some(ids) = ids {
-                    owners.retain(|id, owned| owned.device != listened.id || ids.contains(id));
-                }
+                forget(owners, &device, &there, all);
                 listened.heard &= watch.is_ok_and(|w| relieve(&mut self.watches, w, counted));
                 Ok((listened.read()?, listened))
             });
@@ -772,10 +774,19 @@ fn all_or_none<V, T: Copy>(
     true
 }
 
-/// Whose a session on `device` is.
+/// Whose a `session` on `device` is.
 struct Owned {
     device: String,
+    session: IAudioSessionControl,
     whose: Whose,
+}
+
+/// Forgets the sessions on `device` that are gone: not among those `there`, and either those are `all` or it is over. One
+/// that is not would be looked up anew, when its process number may be another's.
+fn forget(owners: &mut HashMap<String, Owned>, device: &str, there: &HashSet<String>, all: bool) {
+    owners.retain(|id, owned| {
+        owned.device != device || there.contains(id) || !(all || is_over(&owned.session))
+    });
 }
 
 /// Whose a session is, and what its file says of the program's name. Neither changes while the session lives.
@@ -1282,11 +1293,11 @@ mod tests {
         assert_eq!((mine(&output.sessions), output.whole), (1, true));
         // Whose it is may stay unknown: it is there all the same, and the others are known to be gone.
         output.sessions.clear();
-        assert!(ids.is_some());
+        assert!(ids.1);
         assert_eq!(output.hear(Ok(Vec::new()), came, |_, _| None), ids);
         assert_eq!((output.sessions.len(), output.whole), (0, false));
         // Not so when Windows did not list them.
-        assert_eq!(output.hear(Err(E_FAIL.into()), came, Whose::of), None);
+        assert!(!output.hear(Err(E_FAIL.into()), came, Whose::of).1);
         // A watch that did not count the sessions tells of none: the old one stays until one did.
         let device = audio.devices.as_ref().unwrap();
         // SAFETY: a call on a live object of this thread.
@@ -1317,6 +1328,11 @@ mod tests {
         });
         assert!(over);
         assert!(!audio.set(&key, 0.5));
+        // It is forgotten though never all are told of. The one that lives is not.
+        forget(&mut audio.owners, "?", &HashSet::new(), true);
+        assert_eq!(looked_up(&audio), 2);
+        forget(&mut audio.owners, &key.output, &HashSet::new(), false);
+        assert_eq!(looked_up(&audio), 1);
         until(&mut audio, "it is over", &|a| {
             own_came(a) == 0 && looked_up(a) == 1
         });

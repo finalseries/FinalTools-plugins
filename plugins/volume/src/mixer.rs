@@ -72,6 +72,8 @@ pub enum Change {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub id: u32,
+    /// Windows' identifier, which is the same when the device is plugged in again.
+    pub output: String,
     pub name: String,
     pub default: bool,
     pub percent: i32,
@@ -118,25 +120,22 @@ impl Numbers {
         self.keys.get(&id)
     }
 
-    /// Forgets the programs that are gone, which is not known of one that was known once while its device's are not all there,
-    /// or while its device may be `missing`. Those `wished` for stay. So do the devices: there are only as many as Windows
-    /// has, and one that is plugged in again is still the one the person chose.
+    /// Forgets what is gone. That is not known of a device while one may be `missing`, nor of its programs then, nor of a
+    /// program that was known once while its device's are not all there. What is `wished` for stays.
     fn forget(&mut self, devices: &[Device], missing: bool, wished: impl Fn(u32) -> bool) {
         let programs = || devices.iter().flat_map(|d| &d.programs);
         let known = programs().filter(|p| p.known).map(|p| p.id);
         self.known.extend(known);
-        let there: HashSet<u32> = programs().map(|p| p.id).collect();
-        let whole = devices.iter().filter_map(|d| {
-            let key = self.keys.get(&d.id)?;
-            Some((key.output.as_str(), d.whole))
-        });
+        let there = programs().map(|p| p.id).chain(devices.iter().map(|d| d.id));
+        let there: HashSet<u32> = there.collect();
+        let whole = devices.iter().map(|d| (d.output.as_str(), d.whole));
         let whole: HashMap<&str, bool> = whole.collect();
         let gone = |(id, key): (&u32, &Key)| {
             let may_be_there = match whole.get(key.output.as_str()) {
                 Some(whole) => !whole && self.known.contains(id),
                 None => missing,
             };
-            let kept = key.owner.is_none() || there.contains(id) || may_be_there || wished(*id);
+            let kept = there.contains(id) || may_be_there || wished(*id);
             (!kept).then_some(*id)
         };
         let gone: Vec<u32> = self.keys.iter().filter_map(gone).collect();
@@ -186,9 +185,10 @@ impl Numbers {
         }
         Device {
             id: self.of(Key {
-                output: output.id,
+                output: output.id.clone(),
                 owner: None,
             }),
+            output: output.id,
             name: named(&output.name, "未知设备"),
             default: output.default,
             percent: percent(output.volume),
@@ -609,8 +609,8 @@ mod tests {
         numbers.forget(&[], true, |_| false);
         assert_eq!(numbers.keys.len(), 2);
         numbers.forget(&[], false, |_| false);
-        assert_eq!((numbers.keys.len(), numbers.known.len()), (1, 0));
-        assert!(numbers.key(3).is_some());
+        assert!(numbers.keys.is_empty() && numbers.ids.is_empty() && numbers.known.is_empty());
+        assert_eq!(numbers.devices(vec![output("a", vec![])])[0].id, 8);
     }
 
     #[test]

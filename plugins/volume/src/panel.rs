@@ -20,6 +20,8 @@ use crate::mixer::{Change, Device, Done, Order, Program};
 pub const MAX_PROGRAMS: usize = 100;
 /// Devices listed at once, as above.
 const MAX_DEVICES: usize = 100;
+/// A device that did not move is this many percent at most from where it was put. Farther, another put it back.
+const MAX_SHORT: u32 = 25;
 
 pub struct Panel {
     remote: Remote,
@@ -29,8 +31,8 @@ pub struct Panel {
     missing: bool,
     /// What is typed after the keyword, in lower case.
     filter: String,
-    /// The device the person chose; the default one until then.
-    chosen: Option<u32>,
+    /// The device the person chose, by Windows' identifier; the default one until then.
+    chosen: Option<String>,
     /// The programs of each device in their places, as they were when last known.
     places: HashMap<u32, Vec<Program>>,
     /// The device that is shown.
@@ -146,7 +148,11 @@ impl Panel {
             (put.number, put.done) = (None, true);
             // A program takes each volume, so where it is is where Windows or another put it.
             let device = self.device(*id).map(|d| d.percent);
-            device.is_some_and(|is| is != put.value && Some(is) == put.from)
+            // To the ends goes every device.
+            let short = |is: i32| {
+                (1..100).contains(&put.value) && (1..=MAX_SHORT).contains(&is.abs_diff(put.value))
+            };
+            device.is_some_and(|is| Some(is) == put.from && short(is))
         });
         self.puts = puts;
         self.wished.retain(|_, number| *number > done.through);
@@ -192,7 +198,12 @@ impl Panel {
                     self.ask(id, Change::Muted(false));
                 }
             }
-            Event::RowClicked { row, .. } => self.chosen = number(&row, "device."),
+            Event::RowClicked { row, .. } => {
+                let device = number(&row, "device.").and_then(|id| self.device(id));
+                if let Some(output) = device.map(|d| d.output.clone()) {
+                    self.chosen = Some(output);
+                }
+            }
             _ => {}
         }
         self.draw();
@@ -243,8 +254,8 @@ impl Panel {
             Found::NotYet => lines.push(hint("state", "正在读取音量…")),
             Found::Nothing => lines.push(hint("state", "读取不到 Windows 的音量，正在重试…")),
             Found::Devices(devices) => {
-                let is = |id| devices.iter().find(|d| Some(d.id) == id);
-                let chosen = is(self.chosen);
+                let is_chosen = |d: &&Device| self.chosen.as_ref() == Some(&d.output);
+                let chosen = devices.iter().find(is_chosen);
                 // No other takes the place of one that may be there still: its slider would be under the person's hand.
                 let may_be_gone = self.chosen.is_none() || !self.missing;
                 let default = || devices.iter().find(|d| d.default && may_be_gone);
@@ -317,21 +328,18 @@ impl Panel {
 /// Gives the programs of `device` their places: the ones that have one keep it until they are gone, which is not known
 /// while the device's are not all there. Until then what gives no answer stays as it was, but for one that never gave any.
 fn place(places: &mut Vec<Program>, device: &Device) {
-    let there = |id: u32| device.programs.iter().find(|p| p.id == id);
-    places.retain(|p| there(p.id).is_some() || !device.whole && p.percent.is_some());
-    for p in places.iter_mut() {
-        match there(p.id).filter(|now| now.known) {
-            Some(now) => *p = now.clone(),
-            None => p.known = false,
+    let mut now: HashMap<u32, &Program> = device.programs.iter().map(|p| (p.id, p)).collect();
+    places.retain_mut(|p| match now.remove(&p.id) {
+        Some(now) if now.known => {
+            p.clone_from(now);
+            true
         }
-    }
-    let has = |p: &Program| places.iter().any(|old| old.id == p.id);
-    let mut new: Vec<Program> = device
-        .programs
-        .iter()
-        .filter(|p| !has(p))
-        .cloned()
-        .collect();
+        there => {
+            p.known = false;
+            there.is_some() || !device.whole && p.percent.is_some()
+        }
+    });
+    let mut new: Vec<Program> = now.into_values().cloned().collect();
     new.sort_by_cached_key(|p| (p.system, !p.playing, p.name.to_lowercase(), p.id));
     places.extend(new);
 }
@@ -495,6 +503,7 @@ mod tests {
     fn device(id: u32, name: &str, default: bool, programs: Vec<Program>) -> Device {
         Device {
             id,
+            output: name.into(),
             name: name.into(),
             default,
             percent: 60,
@@ -773,6 +782,13 @@ mod tests {
         let (n, _) = put(&mut p, &rx, 1, 62);
         assert_eq!(look(&mut p, 60, first, false), None);
         assert_eq!(look(&mut p, 60, n, true), apart(62));
+        // Every device goes to its ends, and none is this far from a step: another put it back.
+        for value in [100, 0, 86, 34] {
+            let (n, _) = put(&mut p, &rx, 1, value);
+            assert_eq!(look(&mut p, 60, n, true), line(60));
+        }
+        let (n, _) = put(&mut p, &rx, 1, 62);
+        assert_eq!(look(&mut p, 60, n, true), apart(62));
         // Gone, and back.
         found(&mut p, Some(vec![]), n);
         assert_eq!(look(&mut p, 60, n, true), line(60));
@@ -981,6 +997,17 @@ mod tests {
                 "没有应用在这个设备上播放声音"
             ]
         );
+        // The chosen one is plugged in again, and has another number.
+        let mut again = two(7);
+        again[0].id = 9;
+        found(&mut p, Some(again), 0);
+        assert_eq!(drawn().unwrap()[0], "扬声器 60% [静音 mute.9]");
+        // A press on one that is gone changes nothing.
+        p.event(Event::RowClicked {
+            list: "devices".into(),
+            row: "device.1".into(),
+        });
+        assert_eq!(drawn(), None);
     }
 
     #[test]
