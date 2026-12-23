@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tinyimg_core::Format;
 
-use crate::desktop::{move_new, READ_AND_MOVE};
+use crate::desktop::{move_new, on_fat, READ_AND_MOVE};
 
 /// The extensions taken, in lower case.
 pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
@@ -68,13 +68,13 @@ impl Known {
     fn is_at(&self, path: &Path) -> bool {
         self.seems_at(path)
             && Known::read(path, self.size)
-                .is_ok_and(|(now, _)| now.same(self) && same_time(self.modified, now.modified))
+                .is_ok_and(|(now, _)| now.same(self) && now.modified == self.modified)
     }
 
     /// By its length and time alone, without reading it.
     fn seems_at(&self, path: &Path) -> bool {
         let now = fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?)));
-        now.is_ok_and(|(size, time)| size == self.size && same_time(self.modified, time))
+        now.is_ok_and(|now| now == (self.size, self.modified))
     }
 
     /// Takes it away again, unless somebody changed it.
@@ -100,18 +100,6 @@ impl Known {
         }
         put_back(&aside, &self.path).map(|()| None)
     }
-}
-
-/// A file that was given the time `then` has the time `now`. FAT keeps whole even seconds, which may show only once the file
-/// is closed.
-fn same_time(then: SystemTime, now: SystemTime) -> bool {
-    const FAT: Duration = Duration::from_secs(2);
-    let apart = now.duration_since(then).unwrap_or_else(|e| e.duration());
-    let even = |t: SystemTime| {
-        let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
-        since.as_nanos().is_multiple_of(FAT.as_nanos())
-    };
-    apart.is_zero() || (apart < FAT && even(now))
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -253,11 +241,21 @@ pub fn replace_original(
     placed
 }
 
+/// `now` as the drive the file is on can keep it. FAT keeps whole even seconds, and what is finer may be gone only once the
+/// file is closed.
+fn time_to_keep(file: &File, now: SystemTime) -> SystemTime {
+    if !on_fat(file) {
+        return now;
+    }
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH + Duration::from_secs(since.as_secs() / 2 * 2)
+}
+
 /// Whole or not at all: a file that could not be filled goes.
 fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
     // Set by hand the time is final, whenever the file is closed.
     let filled = file.write_all(bytes).and_then(|()| {
-        file.set_modified(SystemTime::now())?;
+        file.set_modified(time_to_keep(&file, SystemTime::now()))?;
         file.metadata()?.modified()
     });
     match filled {
@@ -452,13 +450,9 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         let second = write(&original, Format::Png, Some(&first), b"two").unwrap();
         assert_eq!(first.path, second.path);
-        assert!(second.modified > first.modified);
-
-        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
-        assert!(same_time(at(4_700), at(4_700)));
-        assert!(same_time(at(4_700), at(4_000)) && same_time(at(4_700), at(6_000)));
-        assert!(!same_time(at(4_700), at(4_701)) && !same_time(at(4_700), at(5_000)));
-        assert!(!same_time(at(4_000), at(6_000)));
+        if !on_fat(&File::open(&original).unwrap()) {
+            assert!(second.modified > first.modified);
+        }
     }
 
     /// Regression: the bytes alone were compared, and what else the other file held went with it.

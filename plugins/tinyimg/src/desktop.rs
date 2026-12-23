@@ -21,14 +21,16 @@ pub trait Desktop: Send + Sync {
 }
 
 #[cfg(windows)]
-pub use windows_desktop::{move_new, Windows, READ_AND_MOVE};
+pub use windows_desktop::{move_new, on_fat, Windows, READ_AND_MOVE};
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows_desktop {
     use std::ffi::OsString;
+    use std::fs::File;
     use std::io;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{channel, Sender};
     use std::time::Duration;
@@ -36,7 +38,8 @@ mod windows_desktop {
     use windows::core::{implement, w, Ref, Result, HRESULT, HSTRING, PCWSTR};
     use windows::Win32::Foundation::{GlobalFree, E_ABORT, HANDLE, HGLOBAL, HWND, POINT};
     use windows::Win32::Storage::FileSystem::{
-        MoveFileExW, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS,
+        GetVolumeInformationByHandleW, MoveFileExW, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        MOVE_FILE_FLAGS,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
@@ -119,6 +122,23 @@ mod windows_desktop {
         unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
             // The code in a HRESULT made from one.
             .map_err(|e| io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+    }
+
+    /// The file is on a drive of the FAT family. Not when Windows does not say.
+    pub fn on_fat(file: &File) -> bool {
+        let mut name = [0; 32];
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: the file is open through the call, and the name is as long as its slice says.
+        let told = unsafe {
+            GetVolumeInformationByHandleW(handle, None, None, None, None, Some(&mut name))
+        };
+        told.is_ok() && is_fat(&String::from_utf16_lossy(&name))
+    }
+
+    /// Of a file system's name with the zeros after it: `FAT`, `FAT32`, `exFAT`.
+    fn is_fat(name: &str) -> bool {
+        let name = name.trim_end_matches('\0').to_ascii_uppercase();
+        name.starts_with("FAT") || name == "EXFAT"
     }
 
     /// The path in the form that may be longer than 260 characters, as `std` gives it to Windows.
@@ -487,6 +507,16 @@ mod windows_desktop {
                 Windows.recycle(&dir.file("a", b"").with_file_name("none")),
                 None
             );
+        }
+
+        #[test]
+        fn a_drive_of_the_fat_family_is_told_by_its_name() {
+            for name in ["FAT\0", "FAT32\0\0", "exFAT"] {
+                assert!(is_fat(name), "{name}");
+            }
+            for name in ["NTFS\0", "ReFS", "", "\0"] {
+                assert!(!is_fat(name), "{name}");
+            }
         }
 
         #[test]
