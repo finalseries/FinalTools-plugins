@@ -295,6 +295,8 @@ pub trait Mixer {
     /// Sets a volume, from 0 to 1. False when Windows did not take it for each session it is for: they are as they were then.
     fn set(&mut self, key: &Key, volume: f32) -> bool;
     fn mute(&mut self, key: &Key, muted: bool) -> bool;
+    /// The volume of a device at this moment. None when it gives no answer.
+    fn at(&self, output: &str) -> Option<f32>;
 }
 
 /// What became of the person's wishes, up to a look at the volumes, and what that look is worth.
@@ -306,6 +308,8 @@ pub struct Done {
     pub set: Vec<(u32, bool)>,
     /// The last percentage that Windows did take since then, by id, whatever became of a later one.
     pub taken: Vec<(u32, i32)>,
+    /// Where a device stood still the last time though Windows took it, by id: its next step is farther.
+    pub stood: Vec<(u32, i32)>,
     /// Those muted or unmuted since then, and whether Windows took it the last time.
     pub muted: Vec<(u32, bool)>,
     /// A device may be left out though it is there, or the default one is not known.
@@ -322,21 +326,7 @@ pub fn work(
     orders: &Receiver<Order>,
     tell: impl FnMut(Option<Vec<Device>>, &Done),
 ) {
-    let mut worker = Worker {
-        mixer,
-        marks,
-        tell,
-        numbers: Numbers::default(),
-        known: HashSet::new(),
-        wishes: Vec::new(),
-        tries: 0,
-        through: 0,
-        done: Done::default(),
-        listed: false,
-        next: None,
-        again: None,
-        free: Instant::now(),
-    };
+    let mut worker = Worker::new(mixer, marks, tell);
     worker.look();
     while worker.turn(orders) {}
 }
@@ -365,7 +355,25 @@ struct Worker<'a, M, T> {
     free: Instant,
 }
 
-impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
+impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'a, M, T> {
+    fn new(mixer: &'a mut M, marks: &'a Marks, tell: T) -> Self {
+        Worker {
+            mixer,
+            marks,
+            tell,
+            numbers: Numbers::default(),
+            known: HashSet::new(),
+            wishes: Vec::new(),
+            tries: 0,
+            through: 0,
+            done: Done::default(),
+            listed: false,
+            next: None,
+            again: None,
+            free: Instant::now(),
+        }
+    }
+
     fn look(&mut self) {
         let due = self.again.is_some_and(|at| at <= Instant::now());
         let list = self.marks.take() || !self.listed || due;
@@ -394,6 +402,7 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
         (self.tell)(devices, &self.done);
         self.done.set.clear();
         self.done.taken.clear();
+        self.done.stood.clear();
         self.done.muted.clear();
     }
 
@@ -478,7 +487,17 @@ impl<M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'_, M, T> {
             match change {
                 Change::Percent(p) => {
                     let to = p.clamp(0, 100) as f32 / 100.0;
+                    let device = key.filter(|k| k.owner.is_none());
+                    let device = device.map(|k| k.output.as_str());
+                    let before = device.and_then(|d| self.mixer.at(d));
                     let took = key.is_some_and(|key| self.mixer.set(key, to));
+                    let after = device.and_then(|d| self.mixer.at(d));
+                    self.done.stood.retain(|(of, _)| *of != id);
+                    if let Some((before, after)) = before.zip(after).filter(|_| took) {
+                        if (before - after).abs() < 1e-4 {
+                            self.done.stood.push((id, percent(after)));
+                        }
+                    }
                     self.done.set.retain(|(of, _)| *of != id);
                     self.done.set.push((id, took));
                     if took {
@@ -669,12 +688,17 @@ mod tests {
         reads: Vec<Option<Listing>>,
         volume: f32,
         refuses: bool,
+        /// Where the device is, if not at the usual 0.6, and how far its steps are apart.
+        device: Option<f32>,
+        step: f32,
     }
 
     impl Fake {
         fn usual(&self) -> Listing {
             let web = session(program("web.exe"), "Web", self.volume, false, false);
-            whole(vec![output("a", vec![web])])
+            let mut a = output("a", vec![web]);
+            a.volume = self.device.unwrap_or(a.volume);
+            whole(vec![a])
         }
 
         fn does(&mut self, key: &Key, what: String) {
@@ -698,10 +722,19 @@ mod tests {
 
         fn set(&mut self, key: &Key, volume: f32) -> bool {
             self.does(key, format!("{volume}"));
-            if !self.refuses {
+            if self.refuses {
+            } else if key.owner.is_some() {
                 self.volume = volume;
+            } else if self.step > 0.0 {
+                self.device = Some((volume / self.step).round() * self.step);
+            } else {
+                self.device = Some(volume);
             }
             !self.refuses
+        }
+
+        fn at(&self, _: &str) -> Option<f32> {
+            Some(self.device.unwrap_or(0.6))
         }
 
         fn mute(&mut self, key: &Key, muted: bool) -> bool {
@@ -763,6 +796,7 @@ mod tests {
             through: 7,
             set: vec![(2, true), (1, true), (77, false)],
             taken: vec![(2, 5), (1, 40)],
+            stood: Vec::new(),
             muted: vec![(1, true)],
             missing: false,
         };
@@ -1022,6 +1056,48 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_stood_still_is_told_whatever_was_done_before_it() {
+        let mut fake = Fake {
+            step: 0.1,
+            ..Fake::default()
+        };
+        let marks = Marks::new(channel().0);
+        let mut told = Vec::new();
+        let mut worker = Worker::new(&mut fake, &marks, |found, done: &Done| {
+            let device = &found.unwrap()[0];
+            told.push((device.percent, done.stood.clone()));
+        });
+        worker.look();
+        // Several with no look between them. The program is 1, the device 2.
+        for all in [
+            &[(2, 70), (2, 71)][..],
+            &[(2, 72), (2, 77)],
+            &[(2, 81), (1, 5)],
+        ] {
+            for (id, percent) in all {
+                worker.wishes.push((*id, Change::Percent(*percent)));
+                worker.fulfil(false);
+            }
+            worker.look();
+        }
+        worker.mixer.refuses = true;
+        worker.wishes.push((2, Change::Percent(82)));
+        worker.fulfil(false);
+        worker.look();
+        let still = |at| vec![(2, at)];
+        assert_eq!(
+            told,
+            [
+                (60, vec![]),
+                (70, still(70)),
+                (80, vec![]),
+                (80, still(80)),
+                (80, vec![])
+            ]
+        );
+    }
+
+    #[test]
     fn a_slider_that_is_dragged_does_not_list_each_time() {
         // Something is never listened to.
         let deaf = || {
@@ -1114,6 +1190,7 @@ mod tests {
             muted: set.iter().map(|(id, _)| (*id, false)).collect(),
             set,
             taken: Vec::new(),
+            stood: Vec::new(),
             missing,
         };
         assert_eq!(

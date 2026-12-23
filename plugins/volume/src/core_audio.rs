@@ -733,6 +733,12 @@ impl Mixer for CoreAudio {
         all_or_none(output.volumes(owner), volume, get, set, same)
     }
 
+    fn at(&self, output: &str) -> Option<f32> {
+        let output = self.outputs.iter().find(|o| o.id == output)?;
+        // SAFETY: a call on a live object of this thread.
+        unsafe { output.volume.GetMasterVolumeLevelScalar() }.ok()
+    }
+
     fn mute(&mut self, key: &Key, muted: bool) -> bool {
         let Some(output) = self.outputs.iter().find(|o| o.id == key.output) else {
             return false;
@@ -1312,6 +1318,10 @@ mod tests {
             owner: None,
         };
         assert!(!audio.set(&nowhere, 0.01));
+        assert!(audio.at(&nowhere.output).is_none());
+        assert!(audio
+            .at(&key.output)
+            .is_some_and(|v| (0.0..=1.0).contains(&v)));
         // The same program is started again: another session comes. It is kept, and is there once, or alone when Windows
         // does not list it.
         let mine = |sessions: &[Heard]| sessions.iter().filter(|s| s.owner == me).count();

@@ -20,9 +20,6 @@ use crate::mixer::{Change, Device, Done, Order, Program};
 pub const MAX_PROGRAMS: usize = 100;
 /// Devices listed at once, as above.
 const MAX_DEVICES: usize = 100;
-/// The farthest a slider is put at once, in percent, without its device moving at all. Farther, another put it back. Bit by
-/// bit it may go on until there is a step, wherever that is.
-const MAX_SHORT: u32 = 25;
 
 pub struct Panel {
     remote: Remote,
@@ -70,12 +67,8 @@ enum What {
 
 struct Put {
     value: i32,
-    /// Where the device was then. None for a program.
-    from: Option<i32>,
-    /// Where the slider was when nothing was waited for.
-    base: i32,
-    /// This one, or the one before it, was done and did not move the device.
-    done: bool,
+    /// Where its device stood still, the last time Windows did a wish for it.
+    stood: Option<i32>,
     /// The number of the wish, until Windows has done it.
     number: Option<u64>,
 }
@@ -148,25 +141,22 @@ impl Panel {
             place(self.places.entry(device.id).or_default(), device);
         }
         self.found = devices.map_or(Found::Nothing, Found::Devices);
+        for (id, _) in &done.set {
+            if let Some(put) = self.puts.get_mut(id) {
+                let stood = done.stood.iter().find(|(of, _)| of == id);
+                put.stood = stood.map(|(_, at)| *at);
+            }
+        }
         let mut puts = std::mem::take(&mut self.puts);
         puts.retain(|id, put| {
-            // A program takes each volume, so where it is is where Windows or another put it.
-            let device = self.device(*id).map(|d| d.percent);
+            // Moved since then, it is where another put it.
+            let is = self.device(*id).map(|d| d.percent);
+            put.stood = put.stood.filter(|at| is == Some(*at));
             if put.number.is_some_and(|n| n > done.through) {
-                // One before it moved the device: this one goes on from there.
-                if let Some(is) = device.filter(|is| put.from != Some(*is)) {
-                    (put.from, put.base, put.done) = (Some(is), is, false);
-                }
                 return true;
             }
-            (put.number, put.done) = (None, true);
-            // To the ends goes every device.
-            let short = |is: i32| {
-                is != put.value
-                    && (1..100).contains(&put.value)
-                    && put.base.abs_diff(put.value) <= MAX_SHORT
-            };
-            device.is_some_and(|is| Some(is) == put.from && short(is))
+            put.number = None;
+            put.stood.is_some_and(|at| at != put.value)
         });
         self.puts = puts;
         self.wished.retain(|_, number| *number > done.through);
@@ -186,14 +176,9 @@ impl Panel {
         match event {
             Event::Slid { id, value, .. } => {
                 if let Some(id) = number(&id, "volume.") {
-                    let from = self.device(id).map(|d| d.percent);
-                    let before = self.puts.get(&id).filter(|b| b.from == from);
-                    let base = before.map(|b| if b.number.is_some() { b.base } else { b.value });
                     let put = Put {
                         value,
-                        from,
-                        base: base.or(from).unwrap_or(value),
-                        done: before.is_some_and(|b| b.done),
+                        stood: self.puts.get(&id).and_then(|before| before.stood),
                         number: Some(self.ask(id, Change::Percent(value))),
                     };
                     self.puts.insert(id, put);
@@ -460,7 +445,7 @@ fn line(
     let put = puts.get(&id);
     let value = put.map(|p| p.value).or(percent);
     // Not before it was done: then it is only a moment behind.
-    let still = put.is_some_and(|p| p.done);
+    let still = put.is_some_and(|p| p.stood.is_some());
     let name = match percent.filter(|is| still && value != Some(*is)) {
         Some(percent) => format!("{name}（实际 {percent}%）"),
         None => name.into(),
@@ -567,6 +552,7 @@ mod tests {
             through,
             set,
             taken: Vec::new(),
+            stood: Vec::new(),
             muted: Vec::new(),
             missing,
         }
@@ -737,105 +723,106 @@ mod tests {
         (number, drawn().unwrap()[0].clone())
     }
 
+    /// The first line once the device is at `is` and the wishes are done `through` there; `stood` when the last of them did
+    /// not move it.
+    fn look(p: &mut Panel, is: i32, through: u64, stood: bool) -> Option<String> {
+        let mut now = speakers(40);
+        now[0].percent = is;
+        let done = Done {
+            stood: stood.then_some((1, is)).into_iter().collect(),
+            ..done(through, vec![(1, true)], false)
+        };
+        p.found(Some(now), &done);
+        drawn().map(|lines| lines[0].clone())
+    }
+
     #[test]
     fn a_device_with_few_steps_is_moved_by_the_keys() {
-        let line = |value: i32| format!("扬声器 {value}% [静音 mute.1]");
-        let apart = |value: i32, is: i32| format!("扬声器（实际 {is}%） {value}% [静音 mute.1]");
-        for step in [10, 25, 40, 100] {
+        // Each press is done before the next, or only when so many more were made.
+        for (step, behind) in [(10, 0), (25, 0), (100, 0), (10, 1), (100, 1), (100, 30)] {
             let (mut p, rx) = panel();
-            let mut is = 0;
-            let mut now = speakers(40);
-            let mut look = |p: &mut Panel, is: i32, through: u64| {
-                now[0].percent = is;
-                p.found(Some(now.clone()), &done(through, vec![(1, true)], false));
-                drawn().map(|lines| lines[0].clone())
-            };
-            look(&mut p, 0, 0);
-            // Up by single presses, each done before the next, as far as there is a step.
-            let (mut at, mut presses) = (0, 0);
-            let steps = (100 / step).min(2);
-            while is < steps * step {
-                let before = is;
-                let (n, shown) = put(&mut p, &rx, 1, at + 1);
-                presses += 1;
-                is = (at + 1 + step / 2) / step * step;
-                // Once it is said it stays while the next is on its way, so that nothing flickers.
-                let first = at == before;
-                let on_its_way = if first {
-                    line(at + 1)
-                } else {
-                    apart(at + 1, before)
-                };
-                assert_eq!(shown, on_its_way);
-                let then = look(&mut p, is, n);
-                at = if is == before { at + 1 } else { is };
-                let changed = is != before || first;
-                let there = if is == before {
-                    apart(at, is)
-                } else {
-                    line(at)
-                };
-                assert_eq!(then, changed.then_some(there));
+            look(&mut p, 0, 0, false);
+            let (mut at, mut is) = (0, 0);
+            let mut waiting = Vec::new();
+            for press in 1.. {
+                at += 1;
+                waiting.push((put(&mut p, &rx, 1, at).0, at));
+                if waiting.len() <= behind {
+                    continue;
+                }
+                let (n, value) = waiting.remove(0);
+                let before = std::mem::replace(&mut is, (value + step / 2) / step * step);
+                let shown = look(&mut p, is, n, is == before);
+                if is != before {
+                    // It moved as soon as half a step was made up.
+                    assert_eq!(press, step - step / 2 + behind as i32, "{step} {behind}");
+                    break;
+                }
+                let line = format!("扬声器（实际 {is}%） {at}% [静音 mute.1]");
+                assert!(shown.is_none_or(|s| s == line));
             }
-            assert_eq!(presses, steps * (step - step / 2), "steps of {step}");
         }
     }
 
     #[test]
     fn a_slider_goes_where_its_device_went() {
         let (mut p, rx) = panel();
-        let look = |p: &mut Panel, is: i32, through: u64, took: bool| {
-            let mut now = speakers(40);
-            now[0].percent = is;
-            p.found(Some(now), &done(through, vec![(1, took)], false));
-            drawn().map(|lines| lines[0].clone())
-        };
         let line = |value: i32| Some(format!("扬声器 {value}% [静音 mute.1]"));
-        let apart = |value: i32| Some(format!("扬声器（实际 60%） {value}% [静音 mute.1]"));
-        look(&mut p, 60, 0, true);
-        // Two before the first was done.
+        let apart =
+            |value: i32, is: i32| Some(format!("扬声器（实际 {is}%） {value}% [静音 mute.1]"));
+        look(&mut p, 60, 0, false);
+        // Two before the first was done. That it stood still is said from then on, so that nothing flickers.
         let (first, _) = put(&mut p, &rx, 1, 61);
         let (n, shown) = put(&mut p, &rx, 1, 62);
         assert_eq!(Some(shown), line(62));
-        assert_eq!(look(&mut p, 60, first, true), None);
-        assert_eq!(look(&mut p, 60, n, true), apart(62));
-        // So too when the first moved it.
-        assert_eq!(look(&mut p, 50, n, true), line(50));
-        let (first, _) = put(&mut p, &rx, 1, 60);
-        let (n, _) = put(&mut p, &rx, 1, 61);
-        assert_eq!(look(&mut p, 60, first, true), None);
-        assert_eq!(look(&mut p, 60, n, true), apart(61));
-        // Moved elsewhere it is there, also when it comes back.
-        assert_eq!(look(&mut p, 70, n, true), line(70));
-        assert_eq!(look(&mut p, 60, n, true), line(60));
-        // So too when another moved it before the first look, by much or little, and when Windows did not take it.
-        for (is, took) in [(30, true), (58, true), (60, false)] {
-            let (n, _) = put(&mut p, &rx, 1, 61);
-            assert_eq!(look(&mut p, is, n, took), line(is));
-            look(&mut p, 60, n, true);
+        assert_eq!(look(&mut p, 60, first, true), apart(62, 60));
+        assert_eq!(look(&mut p, 60, n, true), None);
+        let (n, shown) = put(&mut p, &rx, 1, 63);
+        assert_eq!(Some(shown), apart(63, 60));
+        assert_eq!(look(&mut p, 60, n, true), None);
+        // The first of two moves it, and the other does not, told one by one or together.
+        for together in [false, true] {
+            look(&mut p, 60, n, false);
+            let (first, _) = put(&mut p, &rx, 1, 70);
+            let (n, _) = put(&mut p, &rx, 1, 71);
+            if !together {
+                assert_eq!(look(&mut p, 70, first, false), None);
+            }
+            assert_eq!(look(&mut p, 70, n, true), apart(71, 70));
         }
-        // Not taken, but the person went on meanwhile.
+        // Moved elsewhere it is there, also when it comes back.
+        let n = p.last;
+        found(&mut p, Some(speakers(40)), n);
+        assert_eq!(drawn().unwrap()[0], line(60).unwrap());
+        // It moved, and another put it elsewhere or back before it was looked at.
+        for (value, is) in [(61, 58), (100, 60), (61, 60)] {
+            let (n, _) = put(&mut p, &rx, 1, value);
+            assert_eq!(look(&mut p, is, n, false), line(is));
+        }
+        // It stood still, and another moved it since.
+        let (n, _) = put(&mut p, &rx, 1, 61);
+        let mut now = speakers(40);
+        now[0].percent = 30;
+        let stood = Done {
+            stood: vec![(1, 60)],
+            ..done(n, vec![(1, true)], false)
+        };
+        p.found(Some(now), &stood);
+        assert_eq!(drawn().unwrap()[0], line(30).unwrap());
+        // Not taken, and with the person going on meanwhile.
+        look(&mut p, 60, n, false);
+        let (n, _) = put(&mut p, &rx, 1, 61);
+        p.found(Some(speakers(40)), &done(n, vec![(1, false)], false));
+        assert_eq!(drawn().unwrap()[0], line(60).unwrap());
         let (first, _) = put(&mut p, &rx, 1, 61);
         let (n, _) = put(&mut p, &rx, 1, 62);
-        assert_eq!(look(&mut p, 60, first, false), None);
-        assert_eq!(look(&mut p, 60, n, true), apart(62));
-        // Every device goes to its ends, and none is this far from a step: another put it back.
-        for value in [100, 0, 86, 34] {
-            let (n, _) = put(&mut p, &rx, 1, value);
-            assert_eq!(look(&mut p, 60, n, true), line(60));
-        }
-        // Nor by several, of which only the last was done.
-        for value in [70, 80, 90] {
-            put(&mut p, &rx, 1, value);
-        }
-        let last = p.last;
-        assert_eq!(look(&mut p, 60, last, true), line(60));
-        let (n, _) = put(&mut p, &rx, 1, 62);
-        assert_eq!(look(&mut p, 60, n, true), apart(62));
+        p.found(Some(speakers(40)), &done(first, vec![(1, false)], false));
+        assert_eq!(drawn(), None);
+        assert_eq!(look(&mut p, 60, n, true), apart(62, 60));
         // Gone, and back.
         found(&mut p, Some(vec![]), n);
-        assert_eq!(look(&mut p, 60, n, true), line(60));
-        // A program takes each volume: what else is found is another's, and what was before is too.
+        assert_eq!(look(&mut p, 60, n, false), line(60));
+        // A program takes each volume: what else is found is another's.
         for is in [45, 40] {
             let (n, _) = put(&mut p, &rx, 4, 50);
             found(&mut p, Some(speakers(is)), n);
