@@ -2,6 +2,7 @@
 
 use std::sync::mpsc::channel;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HLOCAL, LPARAM, WPARAM};
@@ -65,11 +66,14 @@ pub fn listen(
 
 impl Drop for Listener {
     fn drop(&mut self) {
+        let Some(work) = self.work.take() else { return };
         // SAFETY: no pointers. The thread's number is still its own, since its handle is held.
-        let told = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        if let (Ok(()), Some(work)) = (told, self.work.take()) {
-            let _ = work.join();
+        let told = || unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        // Its queue may be full for a moment.
+        while !work.is_finished() && told().is_err() {
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = work.join();
     }
 }
 
@@ -128,7 +132,6 @@ pub fn beep() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn a_hotkey_is_heard_and_given_back() {
@@ -147,6 +150,32 @@ mod tests {
         assert_eq!(heard.recv_timeout(soon), Ok(Press::Next));
         drop(first);
         assert_eq!(listen(vec![(Press::Play, combo)], |_| ()).1, []);
+    }
+
+    #[test]
+    fn a_full_queue_does_not_keep_the_hotkey() {
+        let combo = Combo::read("Ctrl+Alt+Shift+Win+F22").unwrap();
+        let (go, gate) = channel::<()>();
+        let (busy, is_busy) = channel();
+        let wait = move |_| {
+            let _ = (busy.send(()), gate.recv());
+        };
+        let (listener, taken) = listen(vec![(Press::Next, combo)], wait);
+        assert_eq!(taken, []);
+        let post = |what| {
+            // SAFETY: no pointers.
+            unsafe { PostThreadMessageW(listener.thread, what, WPARAM(0), LPARAM(0)) }
+        };
+        post(WM_HOTKEY).unwrap();
+        is_busy.recv().unwrap();
+        while post(WM_USER).is_ok() {}
+        let free = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(go);
+        });
+        drop(listener);
+        assert_eq!(listen(vec![(Press::Play, combo)], |_| ()).1, []);
+        free.join().unwrap();
     }
 
     #[test]

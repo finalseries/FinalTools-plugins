@@ -123,6 +123,8 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
     }
     let all = body["items"].as_array()?;
     let loaded = from + all.len();
+    let list = &body["list"];
+    let count = list["count"].as_u64().map_or(loaded, |c| c as usize);
     let items = all.iter().filter_map(|item| {
         let told = Told::deserialize(item).ok()?;
         let hint = told.hint.as_deref();
@@ -133,7 +135,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
         let title = clean(&told.title.unwrap_or_default());
         let subtitle = clean(&told.subtitle.unwrap_or_default());
         // How the server says that there is nothing. A song of that name comes with more.
-        let alone = loaded == 1 && subtitle.is_empty() && hint.is_none();
+        let alone = loaded == 1 && count == 1 && subtitle.is_empty() && hint.is_none();
         let nothing = alone && title == "No Results";
         Some(Item {
             title: match nothing {
@@ -147,14 +149,13 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             list: matches!(hint, Some("list" | "action_list")),
         })
     });
-    let list = &body["list"];
     let title = clean(list["title"].as_str().unwrap_or_default());
     let subtitle = list["subtitle"].as_str().unwrap_or_default();
     let hint = list["hint"].as_str().or(Some("list"));
     Some(Page {
         title: said(&title, subtitle, hint).unwrap_or(title),
         level: list["level"].as_u64().unwrap_or(0),
-        count: list["count"].as_u64().map_or(loaded, |c| c as usize),
+        count,
         loaded,
         items: items.collect(),
     })
@@ -313,6 +314,10 @@ mod tests {
             (two.items[0].title.as_str(), two.items[0].key.is_some()),
             ("No Results", true)
         );
+        // The first of two, of which the server gave only one for now.
+        let one = json!([{"title": "No Results", "item_key": "a"}]);
+        let one = page(&json!({"list": {"count": 2}, "items": one}), 0).unwrap();
+        assert!(one.items[0].key.is_some());
         assert_eq!(
             read("99 Luftballons", "10 Years", list),
             ("99 Luftballons/10 Years".into(), true)

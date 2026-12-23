@@ -3,7 +3,6 @@
 
 mod side;
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
@@ -151,70 +150,69 @@ impl Panel {
         if self.closed {
             return;
         }
-        self.view = match news {
-            News::Looking => View::Looking,
-            News::Found { servers, failed } => View::Found { servers, failed },
-            News::Waiting { server } => View::Waiting(server),
-            News::Refused(why) => View::Refused(why),
-            News::Lost => View::Lost,
-            News::Zones(zones) => {
-                self.first_choice(&zones);
-                self.aims.retain(|id, aim| {
-                    let volume = zones.output(id).and_then(|o| o.volume.as_ref());
-                    !volume
-                        .and_then(|v| v.value)
-                        .is_some_and(|v| near(v, aim.to))
-                });
-                View::Zones(zones)
-            }
-            News::Volume { done: true, .. } => return,
-            News::Volume { ask, .. } => return self.aims.retain(|_, a| a.ask != ask),
-            News::Queue { ask, items } => return self.queued(ask, items),
-            News::Thumb { key, picture } => return self.thumb(&key, picture),
-            News::Moved { ask } => {
-                let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) else {
-                    return;
-                };
-                self.order(Order::Keep(output.clone()));
-                self.chosen = Some(output);
-                self.close_side();
-                self.want_cover();
-                return self.draw();
-            }
-            News::Browse { ask, heard } => return self.heard(ask, heard),
-            News::Keys { keys, taken, kept } => {
-                self.know_keys(&keys);
-                self.keys = Some((keys, taken));
-                match kept {
-                    Some(true) => self.remote.notify("快捷键已保存", Level::Info),
-                    Some(false) => self.remote.notify(
-                        "快捷键没有保存好，下次启动时可能还是原来的。请再保存一次",
-                        Level::Warning,
-                    ),
-                    None => {}
+        self.view =
+            match news {
+                News::Looking => View::Looking,
+                News::Found { servers, failed } => View::Found { servers, failed },
+                News::Waiting { server } => View::Waiting(server),
+                News::Refused(why) => View::Refused(why),
+                News::Lost => View::Lost,
+                News::Zones(zones) => {
+                    self.first_choice(&zones);
+                    self.aims.retain(|id, aim| {
+                        let volume = zones.output(id).and_then(|o| o.volume.as_ref());
+                        !volume
+                            .and_then(|v| v.value)
+                            .is_some_and(|v| near(v, aim.to))
+                    });
+                    View::Zones(zones)
                 }
-                return self.draw();
-            }
-            News::Unkept => {
-                return self.remote.notify(
-                    "没能记住现在的播放区域。关掉面板后，快捷键可能还是控制之前那个",
+                News::Volume { done: true, .. } => return,
+                News::Volume { ask, .. } => return self.aims.retain(|_, a| a.ask != ask),
+                News::Queue { ask, items } => return self.queued(ask, items),
+                News::Thumb { ask, picture } => return self.thumb(ask, picture),
+                News::Moved { ask } => {
+                    let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) else {
+                        return;
+                    };
+                    self.order(Order::Keep(output.clone()));
+                    self.chosen = Some(output);
+                    self.close_side();
+                    self.want_cover();
+                    return self.draw();
+                }
+                News::Browse { ask, heard } => return self.heard(ask, heard),
+                News::Keys { keys, taken, kept } => {
+                    self.know_keys(&keys);
+                    self.keys = Some((keys, taken));
+                    match kept {
+                        Some(true) => self.remote.notify("快捷键已保存", Level::Info),
+                        Some(false) => self.remote.notify(
+                            "快捷键没有保存好，下次启动时可能还是原来的。请再保存一次",
+                            Level::Warning,
+                        ),
+                        None => {}
+                    }
+                    return self.draw();
+                }
+                News::Unkept => return self.remote.notify(
+                    "没能保存现在的播放区域。重新启动 FinalTools 后，快捷键可能还是控制之前那个",
                     Level::Warning,
-                )
-            }
-            News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
-            News::Cover { key, picture } => {
-                // A song later, it is the wrong one.
-                if self.cover.as_ref() != Some(&key) {
-                    return;
+                ),
+                News::Failed => return self.remote.notify("Roon 没有执行这个操作", Level::Warning),
+                News::Cover { key, picture } => {
+                    // A song later, it is the wrong one.
+                    if self.cover.as_ref() != Some(&key) {
+                        return;
+                    }
+                    self.has_cover = picture.is_some();
+                    if let Some(picture) = picture {
+                        self.remote
+                            .send(&FromPlugin::Picture { picture: COVER }, &picture);
+                    }
+                    return self.draw();
                 }
-                self.has_cover = picture.is_some();
-                if let Some(picture) = picture {
-                    self.remote
-                        .send(&FromPlugin::Picture { picture: COVER }, &picture);
-                }
-                return self.draw();
-            }
-        };
+            };
         if !matches!(self.view, View::Zones(_)) {
             // Asked for again when there is a server again.
             self.cover = None;
@@ -266,13 +264,13 @@ impl Panel {
     }
 
     fn want_thumbs<'a>(&mut self, keys: impl Iterator<Item = &'a str>) {
-        for key in self.thumbs.want(keys) {
-            self.order(Order::Thumb(key));
+        for (key, ask) in self.thumbs.want(keys) {
+            self.order(Order::Thumb { key, ask });
         }
     }
 
-    fn thumb(&mut self, key: &str, picture: Option<Vec<u8>>) {
-        let (place, show) = self.thumbs.came(key, picture.is_some());
+    fn thumb(&mut self, ask: u64, picture: Option<Vec<u8>>) {
+        let (place, show) = self.thumbs.came(ask, picture.is_some());
         if let (Some(place), Some(bytes)) = (place, picture) {
             self.remote
                 .send(&FromPlugin::Picture { picture: place }, &bytes);
@@ -382,7 +380,7 @@ impl Panel {
 
     /// A hotkey was pressed while this panel is open. False when it is not any more, or when there may be zones in a
     /// moment: then nothing is done.
-    pub fn hotkey(&self, press: Press) -> bool {
+    pub fn hotkey(&self, press: Press, by: Instant) -> bool {
         if self.closed || matches!(self.view, View::Looking | View::Lost) {
             return false;
         }
@@ -391,7 +389,7 @@ impl Panel {
             None => Err("还没有连上 Roon，或没有选择播放区域"),
         };
         match done {
-            Ok((zone, what)) => self.order(Order::Control { zone, what }),
+            Ok((zone, what)) => self.order(Order::Press { zone, what, by }),
             Err(why) => self.remote.notify(why, Level::Warning),
         }
         true
@@ -596,13 +594,8 @@ impl Panel {
         let song = now.map(|(z, now)| (z.id.clone(), now.lines.clone(), now.length));
         let place = now.map(|(z, now)| (z.queue.unwrap_or(0), now.position.unwrap_or(0.0)));
         let place = place.unwrap_or_default();
-        let lower = place.1 < self.place.1;
-        let again = match place.0.cmp(&self.place.0) {
-            Ordering::Less => lower || place.1 == 0.0,
-            // Back to it, or more is queued, which nobody does while the song jumps back.
-            Ordering::Greater => lower,
-            Ordering::Equal => false,
-        };
+        let start = place.1 < self.place.1 || place.1 == 0.0;
+        let again = place.0 != self.place.0 && start;
         self.place = place;
         if song != self.song.0 || again {
             self.song = (song, self.song.1 + 1);
@@ -1472,6 +1465,9 @@ mod tests {
         t.told("Subscribed", place(1, 0));
         assert_eq!(slide(&mut t, "seek.4", 90, true), []);
         assert_eq!(slide(&mut t, "seek.5", 90, true).len(), 1);
+        // And once more, with neither begun.
+        t.told("Subscribed", place(2, 0));
+        assert_eq!(slide(&mut t, "seek.5", 90, true), []);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],
             "0.32 1:05 / 3:20"
@@ -1517,9 +1513,10 @@ mod tests {
         let shown = drawn();
         assert_eq!(shown[1], "300 首，列出前 2 首。按一首从它开始播放");
         assert_eq!(shown[2], "1.7:A/歌手 · 专辑/正在播放; 1.9:未知曲目//1:01");
-        assert_eq!(t.ordered(), [Order::Thumb("ka".into())]);
-        let (key, picture) = ("ka".into(), Some(b"a".to_vec()));
-        t.panel.news(News::Thumb { key, picture });
+        let (key, ask) = ("ka".into(), 1);
+        assert_eq!(t.ordered(), [Order::Thumb { key, ask }]);
+        let picture = Some(b"a".to_vec());
+        t.panel.news(News::Thumb { ask, picture });
         assert!(drawn()[2].starts_with("*1.7:A/"));
         let zone_of = |zone: &str, item| Order::PlayFrom {
             zone: zone.into(),
@@ -1715,7 +1712,11 @@ mod tests {
         let shown = drawn();
         assert_eq!(shown[3], row(" 和上面的重复了", "上一首"));
         assert_eq!(shown[4], row(" 看不懂，要像 Ctrl+Alt+P", "下一首"));
+        // Once one is another, what was said may be wrong.
         write(&mut t, "key-previous", " ");
+        let shown = drawn();
+        assert_eq!(shown[3], row("", "上一首"));
+        assert_eq!(shown[4], row("", "下一首"));
         let (id, value) = ("key-next".into(), "ctrl+alt+n".into());
         t.panel.event(Event::Submitted { id, value });
         let keys = Keys {
@@ -1813,22 +1814,24 @@ mod tests {
     #[test]
     fn a_hotkey_is_for_the_zone_that_is_shown() {
         let mut t = test(None);
-        let control = |what| Order::Control {
+        let by = Instant::now();
+        let control = |what| Order::Press {
             zone: "z1".into(),
             what,
+            by,
         };
         let press = |t: &Test, press| {
             sent();
-            assert!(t.panel.hotkey(press));
+            assert!(t.panel.hotkey(press, by));
             let said = sent()
                 .iter()
                 .any(|m| matches!(m.0, FromPlugin::Notify { .. }));
             (t.ordered(), said)
         };
         // There may be zones in a moment.
-        assert!(!t.panel.hotkey(Press::Play));
+        assert!(!t.panel.hotkey(Press::Play, by));
         t.panel.news(News::Lost);
-        assert!(!t.panel.hotkey(Press::Play));
+        assert!(!t.panel.hotkey(Press::Play, by));
         let server = "书房".into();
         t.panel.news(News::Waiting { server });
         assert_eq!(press(&t, Press::Play), (vec![], true));

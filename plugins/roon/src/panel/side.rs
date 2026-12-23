@@ -131,8 +131,11 @@ impl Panel {
 
     pub(super) fn type_keys(&mut self, field: &str, text: String) {
         let field = FIELDS.iter().find(|f| f.1 == field);
-        if let (Some((press, ..)), Some(Side::Keys { typed, .. })) = (field, &mut self.side) {
+        if let (Some((press, ..)), Some(Side::Keys { typed, wrong, .. })) = (field, &mut self.side)
+        {
             typed.set(*press, text);
+            // It may be another's fault no longer.
+            wrong.clear();
         }
     }
 

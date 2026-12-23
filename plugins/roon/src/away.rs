@@ -226,9 +226,11 @@ impl Away {
 
     fn hold(&mut self, press: Press, by: Instant) {
         self.drop_late();
-        // Pressed again because nothing happened yet: that does not mean the opposite.
-        if press != Press::Play || !self.held.iter().any(|h| h.0 == press) {
-            self.held.push((press, by));
+        // Pressed again because nothing happened yet: that does not mean the opposite, but it is wanted for longer.
+        let mut again = self.held.iter_mut();
+        match again.find(|h| press == Press::Play && h.0 == press) {
+            Some(held) => held.1 = held.1.max(by),
+            None => self.held.push((press, by)),
         }
     }
 
@@ -248,7 +250,7 @@ impl Away {
         // The panel may be busy for a while: what is late is seen after that.
         let panel = lock(&panel);
         self.drop_late();
-        self.held.retain(|h| !panel.hotkey(h.0));
+        self.held.retain(|h| !panel.hotkey(h.0, h.1));
     }
 
     fn connect(&mut self, kept: Kept) -> Linked {
@@ -309,10 +311,10 @@ impl Away {
             None => zones.only(),
         };
         let mut wrong = None;
-        for (press, _) in std::mem::take(&mut self.held) {
+        for (press, by) in std::mem::take(&mut self.held) {
             match zone.map(|z| (z.id.clone(), z.pressed(press))) {
                 Some((zone, Ok(what))) => {
-                    let order = Order::Control { zone, what };
+                    let order = Order::Press { zone, what, by };
                     let _ = link.orders.send(Input::Order(order));
                 }
                 Some((_, Err(why))) => wrong = Some(why),
@@ -383,7 +385,7 @@ mod tests {
 
     fn controls(orders: &Receiver<Input>) -> Vec<&'static str> {
         let what = |input| match input {
-            Input::Order(Order::Control { what, .. }) => Some(what),
+            Input::Order(Order::Press { what, .. }) => Some(what),
             _ => None,
         };
         orders.try_iter().filter_map(what).collect()
@@ -424,8 +426,10 @@ mod tests {
         let now = Instant::now();
         away.held = vec![(Press::Play, now)];
         away.press(Press::Play, now + LONG);
+        // The later one counts.
+        away.press(Press::Play, now + 2 * LONG);
         away.press(Press::Play, now + LONG);
-        assert_eq!(away.held, [(Press::Play, now + LONG)]);
+        assert_eq!(away.held, [(Press::Play, now + 2 * LONG)]);
         lock(&panel).news(News::Zones(zones()));
         away.hand();
         assert_eq!(controls(&orders), ["playpause"]);

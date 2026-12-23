@@ -40,6 +40,12 @@ pub enum Order {
         zone: String,
         what: &'static str,
     },
+    /// The same from a hotkey, which is not done any more after `by`.
+    Press {
+        zone: String,
+        what: &'static str,
+        by: Instant,
+    },
     /// One of the zone's settings and what it is to be, as the server calls them.
     Setting {
         zone: String,
@@ -109,7 +115,10 @@ pub enum Order {
     },
     Cover(String),
     /// A small one.
-    Thumb(String),
+    Thumb {
+        key: String,
+        ask: u64,
+    },
     /// Remember the zone of this output.
     Keep(String),
     /// The zone of this output is shown.
@@ -144,8 +153,9 @@ pub enum News {
         key: String,
         picture: Option<Vec<u8>>,
     },
+    /// The answer to an [`Order::Thumb`].
     Thumb {
-        key: String,
+        ask: u64,
         picture: Option<Vec<u8>>,
     },
     /// What an [`Order::Queue`] is about, each time it is another. None when there is no telling.
@@ -164,7 +174,7 @@ pub enum News {
         /// Whether they are remembered: none when they are the ones from before.
         kept: Option<bool>,
     },
-    /// The hotkeys are still for the zone from before once there is no panel.
+    /// The hotkeys are for the zone from before again, once the process starts anew.
     Unkept,
     /// The server did not do something that was asked.
     Failed,
@@ -262,7 +272,7 @@ enum Asked {
         from: usize,
     },
     Cover(String),
-    Thumb(String),
+    Thumb(u64),
     /// The subscription with this key.
     Queue(u64),
     Moved(u64),
@@ -440,6 +450,11 @@ impl<W: Way> Link<W> {
                 self.choosing = false;
                 self.typed = Some(address);
                 self.kept.server = None;
+            }
+            // Too late, or no server.
+            Order::Press { .. } => {
+                self.way.tell(News::Failed);
+                return None;
             }
             Order::Leave => {
                 self.choosing = true;
@@ -625,13 +640,13 @@ impl<W: Way> Link<W> {
                     picture,
                 });
             }
-            Asked::Thumb(key) => {
+            Asked::Thumb(ask) => {
                 let picture = match &message.body {
                     Body::Bytes(picture) if good => Some(picture.clone()),
                     _ => None,
                 };
-                let key = key.clone();
-                self.way.tell(News::Thumb { key, picture });
+                let ask = *ask;
+                self.way.tell(News::Thumb { ask, picture });
             }
             Asked::Queue(key) => {
                 let (ask, zone, _) = talk.queue.clone().filter(|q| q.2 == *key)?;
@@ -818,7 +833,10 @@ impl Talk {
     /// Does an order that is for the server; gives any other back.
     fn does(&mut self, order: Order) -> Option<Order> {
         let (service, method, body, about) = match order {
-            Order::Control { zone, what } => {
+            Order::Press { by, .. } if self.registered.is_none() || Instant::now() > by => {
+                return Some(order);
+            }
+            Order::Control { zone, what } | Order::Press { zone, what, .. } => {
                 let body = json!({"zone_or_output_id": zone, "control": what});
                 (TRANSPORT, "control", body, Asked::Action)
             }
@@ -899,7 +917,9 @@ impl Talk {
                 (browse::SERVICE, "load", body, Asked::Load { ask, from })
             }
             Order::Cover(key) => (IMAGE, "get_image", image(&key, COVER), Asked::Cover(key)),
-            Order::Thumb(key) => (IMAGE, "get_image", image(&key, THUMB), Asked::Thumb(key)),
+            Order::Thumb { key, ask } => {
+                (IMAGE, "get_image", image(&key, THUMB), Asked::Thumb(ask))
+            }
             other => return Some(other),
         };
         if self.registered.is_some() {
@@ -1367,6 +1387,15 @@ mod tests {
         let request = guest.next().unwrap();
         guest.complete(&request, "NotAllowed", None);
         run.news(News::Failed);
+        // A press that lay here too long is told and not sent: the next request is the other one.
+        let now = Instant::now();
+        for (what, by) in [("next", now), ("previous", now + 100 * SOON)] {
+            let zone = "z1".into();
+            run.order(Order::Press { zone, what, by });
+        }
+        run.news(News::Failed);
+        let request = guest.asked("com.roonlabs.transport:2/control");
+        assert_eq!(request.json()["control"], "previous");
         for (picture, name) in [(Some(b"jpeg".to_vec()), "Success"), (None, "NotFound")] {
             run.order(Order::Cover("k".into()));
             let request = guest.asked("com.roonlabs.image:1/get_image");
@@ -1469,12 +1498,13 @@ mod tests {
         run.order(Order::Shown("unsaved".into()));
         let failed = run.saved().saved;
         run.news(News::Unkept);
-        run.order(Order::Thumb("k".into()));
+        let (key, ask) = ("k".into(), 7);
+        run.order(Order::Thumb { key, ask });
         let request = guest.asked("com.roonlabs.image:1/get_image");
         assert_eq!(request.json()["width"], THUMB);
         guest.picture(&request, b"jpeg");
-        let (key, picture) = ("k".into(), Some(b"jpeg".to_vec()));
-        run.news(News::Thumb { key, picture });
+        let picture = Some(b"jpeg".to_vec());
+        run.news(News::Thumb { ask, picture });
         // Tried once more at the end.
         run.order(Order::Stop);
         assert_eq!(run.saved().saved, failed + 1);
