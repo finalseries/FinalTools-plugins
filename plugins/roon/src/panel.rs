@@ -50,9 +50,10 @@ pub struct Panel {
     /// something else in the meantime.
     moving: Option<(u64, String)>,
     thumbs: Thumbs,
-    /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's. How
-    /// many are to be played tells one from the same song after it.
+    /// The song that is shown, with its zone, and how many there were: the slider of one is not the next one's.
     song: (Option<Song>, u64),
+    /// How many are to be played, and how far this one is. Fewer, and from the start again, is the same song after it.
+    place: (u64, f64),
     /// What Roon calls zones, outputs and servers, by the number their components have here. A number stays its owner's
     /// for as long as the panel is open, so a press on something that is gone is a press on nothing else.
     names: Vec<String>,
@@ -60,7 +61,7 @@ pub struct Panel {
     closed: bool,
 }
 
-type Song = (String, Lines, Option<f64>, Option<u64>);
+type Song = (String, Lines, Option<f64>);
 
 #[derive(Default)]
 struct Search {
@@ -123,6 +124,7 @@ impl Panel {
             moving: None,
             thumbs: Thumbs::default(),
             song: (None, 0),
+            place: (0, 0.0),
             names: Vec::new(),
             drawn: None,
             closed: false,
@@ -533,11 +535,14 @@ impl Panel {
         if self.closed {
             return;
         }
-        let song = self.shown().and_then(|z| {
-            let now = z.playing.as_ref()?;
-            Some((z.id.clone(), now.lines.clone(), now.length, z.queue))
-        });
-        if song != self.song.0 {
+        let zone = self.shown();
+        let now = zone.and_then(|z| Some((z, z.playing.as_ref()?)));
+        let song = now.map(|(z, now)| (z.id.clone(), now.lines.clone(), now.length));
+        let place = now.map(|(z, now)| (z.queue.unwrap_or(0), now.position.unwrap_or(0.0)));
+        let place = place.unwrap_or_default();
+        let again = place.0 < self.place.0 && place.1 < self.place.1;
+        self.place = place;
+        if song != self.song.0 || again {
             self.song = (song, self.song.1 + 1);
         }
         let tree = self.tree();
@@ -1348,19 +1353,28 @@ mod tests {
         );
         t.ordered();
         assert_eq!(slide(&mut t, "seek.1", 90, true), []);
+        // More is queued, and this goes on.
+        let place = |queue: u64, at: u64| {
+            let mut told = song("B", true);
+            told["zones"][0]["queue_items_remaining"] = json!(queue);
+            told["zones"][0]["now_playing"]["seek_position"] = json!(at);
+            told
+        };
+        for (queue, at) in [(2, 65), (3, 66), (3, 20), (2, 21)] {
+            t.told("Subscribed", place(queue, at));
+            assert_eq!(slide(&mut t, "seek.2", 90, true).len(), 1);
+        }
         // The same song once more in the queue.
-        let mut again = song("B", true);
-        again["zones"][0]["queue_items_remaining"] = json!(1);
         assert_eq!(
-            t.told("Subscribed", again)[2],
-            "<65/200 seek.3> 1:05 / 3:20"
+            t.told("Subscribed", place(1, 0))[2],
+            "<0/200 seek.3> 0:00 / 3:20"
         );
         assert_eq!(slide(&mut t, "seek.2", 90, true), []);
         assert_eq!(
             t.told("Subscribed", song("B", false))[2],
             "0.32 1:05 / 3:20"
         );
-        assert_eq!(slide(&mut t, "seek.4", 90, true), []);
+        assert_eq!(slide(&mut t, "seek.3", 90, true), []);
     }
 
     #[test]
