@@ -37,14 +37,64 @@ function Assert-Built([string]$zip) {
   } | Out-Null
 }
 
-# plugin.json as the package has it.
-function Read-Manifest([string]$zip) {
+# plugin.json as the package has it. The icon it names, if any, is written into $folder under its name: the index points at
+# it beside the package.
+function Read-Package([string]$zip, [string]$folder) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
   try {
     $reader = New-Object System.IO.StreamReader($archive.GetEntry('plugin.json').Open(), [System.Text.Encoding]::UTF8)
-    try { return $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    try { $plugin = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    $icon = $null
+    if ($plugin.PSObject.Properties['icon'] -and $plugin.icon) {
+      if ($plugin.icon -notmatch '^[A-Za-z0-9_-][A-Za-z0-9._-]*$') { throw "$zip names the icon '$($plugin.icon)', which is no file name" }
+      $entry = $archive.GetEntry($plugin.icon)
+      if (-not $entry) { throw "$zip has no $($plugin.icon), the icon it names" }
+      New-Item -ItemType Directory -Force $folder | Out-Null
+      $icon = Join-Path $folder $plugin.icon
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $icon, $true)
+    }
+    return [pscustomobject]@{ Id = $plugin.id; Name = $plugin.name; Version = $plugin.version; Description = "$(if ($plugin.PSObject.Properties['description']) { $plugin.description })"; Icon = $icon }
   } finally { $archive.Dispose() }
+}
+
+# Every Release, drafts too, by tag. A query that fails stops the script; it is not taken for "none".
+function Get-Releases {
+  $all = @{}
+  foreach ($line in @(Invoke-Checked 'asking for the releases' { gh api --paginate "repos/$Repo/releases?per_page=100" --jq '.[] | {tag: .tag_name, draft: .draft, assets: [.assets[].name]}' })) {
+    $release = $line | ConvertFrom-Json
+    if ($all.ContainsKey($release.tag) -and $all[$release.tag].draft -ne $release.draft) { $release.draft = $true }
+    $all[$release.tag] = $release
+  }
+  return $all
+}
+
+function Assert-Same([string]$one, [string]$other, [string]$what) {
+  if ((Get-FileHash -Algorithm SHA256 $one).Hash -ne (Get-FileHash -Algorithm SHA256 $other).Hash) { throw $what }
+}
+
+# Puts index.json and its signature in the store's Release and looks whether they arrived. FinalTools takes the two only
+# together, so when anything fails the pair from before goes back.
+function Publish-Index([string]$json, [string]$work) {
+  $names = @('index.json', 'index.json.sig')
+  $release = (Get-Releases)[$IndexTag]
+  if (-not $release -or $release.draft) { throw "there is no published Release $IndexTag to put the index in" }
+  $there = @($names | Where-Object { $release.assets -contains $_ })
+  foreach ($name in $there) { Invoke-Checked "keeping the $name from before" { gh release download $IndexTag -R $Repo -p $name -D "$work\before" } | Out-Null }
+  try {
+    Invoke-Checked 'uploading the index' { gh release upload $IndexTag $json "$json.sig" -R $Repo --clobber } | Out-Null
+    foreach ($name in $names) {
+      Invoke-Checked "looking at the new $name" { gh release download $IndexTag -R $Repo -p $name -D "$work\after" } | Out-Null
+      Assert-Same "$work\after\$name" (Join-Path (Split-Path -Parent $json) $name) "the $name in the store is not the one that was uploaded"
+    }
+  } catch {
+    $why = $_
+    if ($there.Count -ne 2) { throw "$why; there was no whole index before, so the store may have half of one now: run -Index again" }
+    try {
+      Invoke-Checked 'putting the index from before back' { gh release upload $IndexTag "$work\before\index.json" "$work\before\index.json.sig" -R $Repo --clobber } | Out-Null
+    } catch { throw "$why; and $_. The store may have half an index now. The one from before is in $work\before: upload both files to $IndexTag, or run -Index again" }
+    throw "$why; the store has the index from before again"
+  }
 }
 
 # The 64-byte r||s signature of $bytes, ECDSA P-256 over SHA-256, in base64.
@@ -81,18 +131,20 @@ $build = Invoke-Checked "asking for CI's runs" { gh run list -R $Repo --workflow
 if (-not $build) { throw "CI has not finished well for main ($main) yet" }
 Invoke-Checked "fetching the packages of run $build" { gh run download $build -R $Repo -n packages -D "$work\built" }
 Write-Host "main is $main, built by run $build"
-$released = @(Invoke-Checked 'asking for the releases' { gh release list -R $Repo --limit 1000 --json tagName --jq '.[].tagName' })
+$released = Get-Releases
 
 foreach ($zip in Get-ChildItem "$work\built" -Filter *.zip) {
   Assert-Built $zip.FullName
-  $plugin = Read-Manifest $zip.FullName
-  $tag = "$($plugin.id)-v$($plugin.version)"
-  if ($released -contains $tag) {
+  $plugin = Read-Package $zip.FullName "$work\icons\$($zip.BaseName)"
+  $tag = "$($plugin.Id)-v$($plugin.Version)"
+  if ($released.ContainsKey($tag) -and $released[$tag].draft) { throw "there is a draft Release $tag, left by an upload that failed or made by hand; delete it and run again" }
+  if ($released.ContainsKey($tag)) {
     Write-Host "$tag is released already; that package stays"
   } elseif ($Packages) {
     $notes = "$work\$tag.md"
-    [IO.File]::WriteAllText($notes, "$($plugin.description)`n")
-    Invoke-Checked "releasing $tag" { gh release create $tag $zip.FullName -R $Repo --target $main --title "$($plugin.name) $($plugin.version)" --notes-file $notes --latest=false } | Write-Host
+    [IO.File]::WriteAllText($notes, "$($plugin.Description)`n")
+    $files = @($zip.FullName, $plugin.Icon | Where-Object { $_ })
+    Invoke-Checked "releasing $tag" { gh release create $tag $files -R $Repo --target $main --title "$($plugin.Name) $($plugin.Version)" --notes-file $notes --latest=false } | Write-Host
   } else {
     if ($Index) { throw "$tag is not released yet; run with -Packages first" }
     Write-Host "$tag would be released"
@@ -101,6 +153,13 @@ foreach ($zip in Get-ChildItem "$work\built" -Filter *.zip) {
   if ($Index) {
     Invoke-Checked "fetching $tag" { gh release download $tag -R $Repo -p $zip.Name -D "$work\released" }
     Assert-Built "$work\released\$($zip.Name)"
+    # The icon the index will point at, as the released package has it.
+    $icon = (Read-Package "$work\released\$($zip.Name)" "$work\released\$tag").Icon
+    if ($icon) {
+      $name = Split-Path -Leaf $icon
+      Invoke-Checked "fetching the icon of $tag" { gh release download $tag -R $Repo -p $name -D "$work\released\$tag\there" }
+      Assert-Same $icon "$work\released\$tag\there\$name" "the $name of Release $tag is not the one in its package"
+    }
   }
 }
 
@@ -111,6 +170,6 @@ if ($Index) {
   try { Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json $zips } | Write-Host } finally { Pop-Location }
   if ($SkipSign) { Write-Host "not signed: $json"; return }
   [IO.File]::WriteAllText("$json.sig", "$(Get-Signature ([IO.File]::ReadAllBytes($json)))`n")
-  Invoke-Checked 'uploading the index' { gh release upload $IndexTag $json "$json.sig" -R $Repo --clobber }
+  Publish-Index $json $work
   Write-Host 'the store has the new index'
 }

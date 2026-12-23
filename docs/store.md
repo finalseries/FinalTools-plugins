@@ -69,6 +69,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Packages 
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Index     # 生成索引、签名，替换 Release store-index 的两个资产
 ```
 
+- 插件有图标时（`icon.png` 放在插件文件夹里，`plugin.json` 的 `icon` 写它的名字），包里的那个图标也附在同一个 Release 上，索引的 `icon` 指的就是它。
+- 索引与签名必须成对：上传后会下载回来比对，任何一步失败就把原来那一对放回去。
 - 版本已有 Release 的插件不重发，索引用的是那个 Release 里的包。要发新版本，先改 `plugin.json` 和 `Cargo.toml` 的版本。
 - 索引是整个商店的，每次都包含所有插件。
 - `-Packages` 与 `-Index` 分开，因为改接口版本时顺序是：插件包、FinalTools、索引。索引先换的话，还没更新的用户会看到装不了的版本。

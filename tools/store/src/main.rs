@@ -39,8 +39,8 @@ pub const MAX_ENTRIES: usize = 32;
 pub const MAX_ENTRY_BYTES: u64 = 64 << 20;
 pub const MAX_TOTAL_BYTES: u64 = 96 << 20;
 pub const MAX_PACKAGE_BYTES: u64 = 64 << 20;
-/// The Visual C++ runtime's DLL.
-const RUNTIME: &[u8] = b"vcruntime140";
+/// How the names of the Visual C++ runtime's DLLs begin.
+const RUNTIME: &str = "vcruntime140";
 pub const MAX_ICON_BYTES: u64 = 1 << 20;
 pub const MAX_PLUGINS: usize = 500;
 /// The index file as written, bytes, not a compact rendering of it.
@@ -208,12 +208,10 @@ pub fn pack(
             exe.display()
         ));
     }
-    // Every program that wants the DLL has its name in it.
-    if program
-        .windows(RUNTIME.len())
-        .any(|w| w.eq_ignore_ascii_case(RUNTIME))
-    {
-        return Err(format!("{} needs vcruntime140.dll, which is not on every computer; build it in this repository, whose .cargo/config.toml links the C runtime in", exe.display()));
+    let dlls =
+        dlls(&program).ok_or_else(|| format!("{}: its imports cannot be read", exe.display()))?;
+    if let Some(dll) = dlls.iter().find(|d| d.starts_with(RUNTIME)) {
+        return Err(format!("{} needs {dll}, which is not on every computer; build it in this repository, whose .cargo/config.toml links the C runtime in", exe.display()));
     }
     let mut files: Vec<(String, Vec<u8>)> = vec![
         (manifest::FILE.to_string(), text.into_bytes()),
@@ -353,6 +351,55 @@ pub fn is_program(bytes: &[u8]) -> bool {
         .then_some(())
     };
     bytes.starts_with(b"MZ") && whole().is_some()
+}
+
+/// The DLLs a program ([`is_program`]) names in its import table and its delay-load import table, in lower case. None when
+/// a table is not where the program says it is.
+/// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-idata-section>
+fn dlls(program: &[u8]) -> Option<Vec<String>> {
+    /// Up to its directories, of 8 bytes each.
+    const OPTIONAL: usize = 112;
+    const SECTION: usize = 40;
+    /// The number of each directory, the size of one of its records, and where in that the DLL's name is told.
+    const TABLES: [(usize, usize, usize); 2] = [(1, 20, 12), (13, 32, 4)];
+    let part = |offset: usize, len: usize| program.get(offset..offset.checked_add(len)?);
+    let word = |offset: usize| {
+        Some(usize::from(u16::from_le_bytes(
+            part(offset, 2)?.try_into().ok()?,
+        )))
+    };
+    let long =
+        |offset: usize| usize::try_from(u32::from_le_bytes(part(offset, 4)?.try_into().ok()?)).ok();
+    let pe = long(0x3c)?;
+    let (sections, optional) = (word(pe + 6)?, pe + 24);
+    let table = optional + word(pe + 20)?;
+    // Where in the file something is that is at `rva` in memory.
+    let place = |rva: usize| {
+        (0..sections).find_map(|n| {
+            let section = table + n * SECTION;
+            let within = rva.checked_sub(long(section + 12)?)?;
+            (within < long(section + 16)?).then_some(long(section + 20)? + within)
+        })
+    };
+    let mut names = Vec::new();
+    for (directory, record, name) in TABLES {
+        if directory >= long(optional + OPTIONAL - 4)? {
+            continue;
+        }
+        let rva = long(optional + OPTIONAL + directory * 8)?;
+        if rva == 0 {
+            continue;
+        }
+        let mut at = place(rva)?;
+        // A record without a name ends the table.
+        while let Some(name) = Some(long(at + name)?).filter(|name| *name != 0) {
+            let text = program.get(place(name)?..)?;
+            let text = &text[..text.iter().position(|b| *b == 0)?];
+            names.push(String::from_utf8_lossy(text).to_ascii_lowercase());
+            at += record;
+        }
+    }
+    Some(names)
 }
 
 /// The checks FinalTools makes before it installs a package, so a bad one is caught here first: the archive through
@@ -555,6 +602,57 @@ mod tests {
         (b[0xc8 + 16], b[0xc8 + 20]) = (0x10, 0xf0);
         b
     };
+
+    /// A program with these tables of DLLs, at 0x1000 in memory and 0x200 in the file.
+    fn program_with(imported: &[&str], delayed: &[&str]) -> Vec<u8> {
+        let mut b = PROGRAM[..0x58 + 112].to_vec();
+        // Sixteen directories, then the section.
+        (b[0x54], b[0x58 + 108]) = (240, 16);
+        b.resize(0x200, 0);
+        let mut put = |at: usize, value: usize| {
+            b[at..at + 4].copy_from_slice(&u32::try_from(value).unwrap().to_le_bytes());
+        };
+        let section = 0x58 + 240;
+        put(section + 12, 0x1000);
+        put(section + 16, 0x1000);
+        put(section + 20, 0x200);
+        put(0x58 + 112 + 8, 0x1000);
+        put(0x58 + 112 + 13 * 8, 0x1400);
+        b.resize(0x1200, 0);
+        let mut text = 0x800;
+        for (names, table, record, name) in [(imported, 0, 20, 12), (delayed, 0x400, 32, 4)] {
+            for (n, dll) in names.iter().enumerate() {
+                let at = 0x200 + table + n * record + name;
+                b[at..at + 4].copy_from_slice(&(0x1000 + text as u32).to_le_bytes());
+                b[0x200 + text..][..dll.len()].copy_from_slice(dll.as_bytes());
+                text += dll.len() + 1;
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn the_dlls_of_a_program_are_the_ones_in_its_tables() {
+        let program = program_with(&["KERNEL32.dll", "ntdll.dll"], &["Shell32.dll"]);
+        assert!(is_program(&program));
+        assert_eq!(
+            dlls(&program).unwrap(),
+            ["kernel32.dll", "ntdll.dll", "shell32.dll"]
+        );
+        assert_eq!(dlls(PROGRAM).unwrap(), [""; 0]);
+        // Its tables are said to be past its end.
+        let mut broken = program;
+        broken[0x58 + 112 + 8 + 1] = 0x90;
+        assert_eq!(dlls(&broken), None);
+        // A real one: this test.
+        let this = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let this = dlls(&this).unwrap();
+        assert!(
+            this.iter().any(|d| d == "kernel32.dll")
+                && !this.iter().any(|d| d.starts_with(RUNTIME)),
+            "{this:?}"
+        );
+    }
 
     /// Bytes that do not compress a hundredfold, unlike a run of zeros, standing in for a program's.
     fn noise(n: usize) -> Vec<u8> {
@@ -789,7 +887,7 @@ mod tests {
         assert!(err.contains("not a program for 64-bit Windows"), "{err}");
         std::fs::write(
             s.path("needs.exe"),
-            [PROGRAM, b"\0VCRUNTIME140.dll\0"].concat(),
+            program_with(&["KERNEL32.dll", "VCRUNTIME140.dll"], &[]),
         )
         .unwrap();
         let err = pack(
@@ -801,6 +899,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("vcruntime140.dll"), "{err}");
+        // One that only speaks of it.
+        std::fs::write(
+            s.path("speaks.exe"),
+            [PROGRAM, b"\0VCRUNTIME140.dll\0", &noise(4000)].concat(),
+        )
+        .unwrap();
+        pack(
+            &folder,
+            &s.path("speaks.exe"),
+            Some(&s.path("icon.png")),
+            &[],
+            &s.path("dist"),
+        )
+        .unwrap();
         std::fs::write(s.path("bad name!.txt"), b"x").unwrap();
         let err = pack(
             &folder,

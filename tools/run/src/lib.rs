@@ -4,6 +4,7 @@
 #![cfg(windows)]
 #![forbid(unsafe_code)]
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
@@ -48,6 +49,22 @@ pub struct Run {
 
 struct Folder(PathBuf);
 
+impl Folder {
+    /// One that was not there: it is removed with all that is in it.
+    fn new() -> Folder {
+        let path =
+            |n| std::env::temp_dir().join(format!("ft-plugin-run-{}-{n}", std::process::id()));
+        (0..)
+            .map(path)
+            .find_map(|path| match std::fs::create_dir(&path) {
+                Ok(()) => Some(Folder(path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => None,
+                Err(e) => panic!("{}: {e}", path.display()),
+            })
+            .expect("a number that is free")
+    }
+}
+
 impl Drop for Folder {
     fn drop(&mut self) {
         // The process that worked in it was ended a moment ago.
@@ -63,14 +80,10 @@ impl Drop for Folder {
 impl Run {
     /// Starts `exe` and opens its panel; what it did then.
     pub fn open(exe: &Path, record: Record) -> (Run, Vec<Action>) {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static RUNS: AtomicU32 = AtomicU32::new(0);
-        let n = RUNS.fetch_add(1, Ordering::Relaxed);
-        let folder = std::env::temp_dir().join(format!("ft-plugin-run-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = Folder::new();
         let launch = Launch {
             exe: exe.into(),
-            data_dir: folder.clone(),
+            data_dir: folder.0.clone(),
             dark: false,
         };
         let (tx, woken) = channel();
@@ -79,7 +92,7 @@ impl Run {
         let mut run = Run {
             host,
             woken,
-            _folder: Folder(folder),
+            _folder: folder,
         };
         let actions = run.tell(|h| h.open(Some(record)));
         (run, actions)
@@ -108,7 +121,13 @@ impl Run {
         let ender = self.host.ender();
         let began = Instant::now();
         self.host.quit();
-        while !matches!(self.next(), Step::Ended(End::Quit)) {}
+        loop {
+            match self.next() {
+                Step::Ended(end) => break assert_eq!(end, End::Quit),
+                Step::NotGone(end) => panic!("it is still there: {end:?}"),
+                Step::Action(_) | Step::Done => {}
+            }
+        }
         assert!(began.elapsed() < QUIT_GRACE, "it had to be ended");
         assert_eq!(ender.exit_code(), Some(0));
     }

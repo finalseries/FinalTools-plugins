@@ -2,23 +2,24 @@
 # Copies what this repository uses of FinalTools again, unchanged: `tools/vendor.sh <a FinalTools checkout> [<commit>]`.
 # `deny.toml` refuses git dependencies, so the copies live in vendor/. Do not edit them; change FinalTools and copy again.
 set -euo pipefail
-from=${1:?a FinalTools checkout}
+from=$(cd "${1:?a FinalTools checkout}" && pwd)
 commit=$(git -C "$from" rev-parse --verify "${2:-origin/main}^{commit}")
 cd "$(dirname "$0")/.."
 
 take() { git -C "$from" archive "$commit" "$@"; }
 crates=(ft-plugin-core ft-plugin-guest ft-plugin-host ft-win-common)
-rm -rf vendor
-mkdir vendor
+# Made whole beside the old one, which stays until then.
+new=$(mktemp -d ./vendor.new.XXXXXX)
+trap 'rm -rf "$new"' EXIT
 for crate in "${crates[@]}"; do
     # Not the host's own tests and example, which need FinalTools' example plug-in.
-    take "crates/$crate/Cargo.toml" "crates/$crate/src" | tar -x -C vendor --strip-components=1
+    take "crates/$crate/Cargo.toml" "crates/$crate/src" | tar -x -C "$new" --strip-components=1
 done
 # The package reader FinalTools installs with.
-mkdir vendor/ft-plugin-store
-take crates/ft-plugin-store/src/zip.rs | tar -x -O > vendor/ft-plugin-store/zip.rs
+mkdir "$new/ft-plugin-store"
+take crates/ft-plugin-store/src/zip.rs | tar -x -O > "$new/ft-plugin-store/zip.rs"
 
-cat > vendor/SOURCE.md <<END
+cat > "$new/SOURCE.md" <<END
 # Source
 
 Copied unchanged by \`tools/vendor.sh\` from FinalTools (<https://github.com/finalseries/FinalTools>), commit
@@ -32,3 +33,6 @@ plug-ins in tests; nothing that ships has them in it.
 
 When FinalTools changes one of them, run the script again. Do not edit the copies.
 END
+
+rm -rf vendor
+mv "$new" vendor
