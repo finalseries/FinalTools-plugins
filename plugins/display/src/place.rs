@@ -23,21 +23,19 @@ impl Area {
 }
 
 /// The monitors in the order they are shown, by their index, each with its place in words: number `here` first,
-/// then the nearest. One alone has no words, since there is nothing to tell it from.
-pub fn named(areas: &[Area], here: usize) -> Vec<(usize, String)> {
-    let Some(from) = areas.get(here) else {
-        return Vec::new();
-    };
-    if areas.len() == 1 {
+/// then the nearest to it, which is at `from`. One alone has no words, since there is nothing to tell it from. With no
+/// `here`, the one the person looks at is none of these, and none is called so.
+pub fn named(areas: &[Area], here: Option<usize>, from: &Area) -> Vec<(usize, String)> {
+    if here.is_some() && areas.len() == 1 {
         return vec![(0, String::new())];
     }
-    let mut others: Vec<usize> = (0..areas.len()).filter(|i| *i != here).collect();
+    let mut others: Vec<usize> = (0..areas.len()).filter(|i| Some(*i) != here).collect();
     others.sort_by_key(|i| {
         let (x, y) = areas[*i].away(from);
         (x.abs() + y.abs(), x, y)
     });
     let sides: Vec<&str> = others.iter().map(|i| side(areas[*i].away(from))).collect();
-    let mut all = vec![(here, HERE.to_string())];
+    let mut all = Vec::from_iter(here.map(|here| (here, HERE.to_string())));
     for (at, (i, side)) in others.iter().zip(&sides).enumerate() {
         let same = |sides: &[&str]| sides.iter().filter(|s| *s == side).count();
         let name = if same(&sides) > 1 {
@@ -74,7 +72,7 @@ mod tests {
     }
 
     fn names(areas: &[Area], here: usize) -> Vec<(usize, String)> {
-        named(areas, here)
+        named(areas, Some(here), &areas[here])
     }
 
     #[test]
@@ -105,6 +103,11 @@ mod tests {
                 (0, "左侧屏幕 2"),
             ])
         );
-        assert!(names(&[], 0).is_empty());
+        assert!(named(&[], None, &at(0, 0)).is_empty());
+        // The one in front of the person does not answer.
+        let there = named(&two, None, &at(-1920, 0));
+        assert_eq!(there, own(&[(0, "右侧屏幕 1"), (1, "右侧屏幕 2")]));
+        let there = named(&two[1..], None, &two[0]);
+        assert_eq!(there, own(&[(0, "右侧屏幕")]));
     }
 }

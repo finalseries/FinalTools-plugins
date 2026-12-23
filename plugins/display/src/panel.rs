@@ -111,6 +111,8 @@ struct One {
     min: i32,
     /// The number of the last wish for it.
     asked: u64,
+    /// Where that was, until the monitor says that it is somewhere else.
+    goal: Option<i32>,
     /// It did not take the last one.
     refused: bool,
     /// How often HDR was turned on or off and not heard of yet, and what it was turned to last.
@@ -139,6 +141,7 @@ impl One {
             before: None,
             min: FLOOR,
             asked: 0,
+            goal: None,
             refused: false,
             hdr_out: 0,
             hdr_to: false,
@@ -207,6 +210,7 @@ impl Panel {
     pub fn close(&mut self) {
         self.back();
         self.live = false;
+        self.waits = false;
     }
 
     pub fn news(&mut self, news: News) {
@@ -287,6 +291,7 @@ impl Panel {
 
     fn leave(&mut self) {
         self.live = false;
+        self.waits = false;
         self.remote.close();
     }
 
@@ -389,11 +394,12 @@ impl Panel {
         };
         let level = percent.map_or(Level::Silent, Level::At);
         // One that was set is where it was set, though its own steps end beside it.
-        let beside = |now: i32| one.asked > 0 && percent.is_some_and(|p| (p - now).abs() <= ROUGH);
-        if one.level == level || (!one.refused && one.at().is_some_and(beside)) {
+        let beside = |goal: i32| percent.is_some_and(|p| (p - goal).abs() <= ROUGH);
+        if one.level == level || (!one.refused && one.goal.is_some_and(beside)) {
             return;
         }
         one.level = level;
+        one.goal = None;
         one.before = one.before.or(percent);
         self.rest();
     }
@@ -638,7 +644,10 @@ impl Panel {
             return;
         };
         let to = (self.moved + by).clamp(least, most);
-        let goes = |one: &One| one.at().is_some() && one.moved(to) != one.moved(self.moved);
+        // One that did not take it is asked again, though it is shown at the end already.
+        let goes = |one: &One| {
+            one.at().is_some() && (one.refused || one.moved(to) != one.moved(self.moved))
+        };
         if self.known().any(goes) {
             self.moved = to;
             self.set(|one| Some(one.moved(to)));
@@ -656,6 +665,7 @@ impl Panel {
                 self.last += 1;
                 one.level = Level::At(to);
                 one.asked = self.last;
+                one.goal = Some(to);
                 one.refused = false;
                 let _ = self.orders.send(Order::Set {
                     id: one.screen.id,
@@ -675,17 +685,15 @@ impl Panel {
         self.ends();
     }
 
-    /// Where the sliders begin: at the floor, or at 0 for a monitor that is under it. Not while one is held, or its track
-    /// would change under the pointer.
+    /// Where the sliders begin: at the floor, or at 0 for a monitor that is under it. One that is held does not go back to
+    /// the floor, or its track would change under the pointer for nothing.
     fn ends(&mut self) {
         let held = self.held;
         for one in self.screens.iter_mut().flatten() {
-            if held != Some(one.screen.id) {
-                one.min = if one.at().is_some_and(|at| at < FLOOR) {
-                    0
-                } else {
-                    FLOOR
-                };
+            if one.at().is_some_and(|at| at < FLOOR) {
+                one.min = 0;
+            } else if held != Some(one.screen.id) {
+                one.min = FLOOR;
             }
         }
     }
@@ -947,7 +955,7 @@ impl Panel {
         let known: Vec<&One> = self.known().collect();
         let several = known.len() > 1;
         let alone = self.screens.iter().flatten().count() == 1;
-        let changed = |o: &&One| o.before.is_some() && o.at() != o.before;
+        let changed = |o: &&One| o.before.is_some() && (o.at() != o.before || o.refused);
         let restore = known.iter().any(changed).then(|| {
             let label = match known.first().and_then(|o| o.before) {
                 Some(before) if !several => format!("恢复 {before}%"),
@@ -1031,11 +1039,8 @@ impl Panel {
     fn apply_label(&self, several: bool) -> Option<String> {
         let all = if several { "全部" } else { "" };
         let first = self.first()?;
-        let here = if first.place.is_empty() {
-            ""
-        } else {
-            place::HERE
-        };
+        // It is another one when the one the person looks at does not answer.
+        let here = first.place.as_str();
         let some = self.known().next().is_some();
         match self.typed {
             Typed::To(to) if self.known().any(|o| o.at() != Some(to) || o.refused) => {
@@ -1333,6 +1338,71 @@ mod tests {
         t.click("restore");
         assert_eq!(t.asked(), [(0, 80)]);
         assert_eq!(drawn().unwrap()[2], "· [详情] [关闭屏幕]");
+    }
+
+    fn refuse(t: &mut Test, id: u32) {
+        let (number, took) = (t.panel.one(id).unwrap().asked, false);
+        t.panel.news(News::Set { id, number, took });
+    }
+
+    #[test]
+    fn what_waits_for_the_monitors_goes_with_the_panel() {
+        for host in [true, false] {
+            let mut t = unread(1, None);
+            t.panel.begin();
+            t.enter("50");
+            if host {
+                t.panel.close();
+            } else {
+                t.panel.news(News::Left);
+            }
+            t.reads(0, Some(80), 0);
+            assert_eq!(t.asked(), []);
+        }
+    }
+
+    #[test]
+    fn a_monitor_that_was_moved_by_hand_is_followed_from_there() {
+        let mut t = open(&[80]);
+        t.enter("50");
+        let through = t.panel.last;
+        // Its own steps end beside it.
+        for (says, shown) in [(51, 50), (49, 50), (80, 80), (82, 82), (51, 51)] {
+            t.reads(0, Some(says), through);
+            assert_eq!(t.panel.one(0).unwrap().at(), Some(shown));
+        }
+    }
+
+    #[test]
+    fn what_a_monitor_did_not_take_can_be_asked_again() {
+        let mut t = open(&[15]);
+        t.enter("-10");
+        assert_eq!(t.asked(), [(0, 10)]);
+        refuse(&mut t, 0);
+        t.enter("-10");
+        assert_eq!(t.asked(), [(0, 10)]);
+        t.enter("-10");
+        assert_eq!(t.asked(), [], "it was not refused this time");
+        sent();
+        let mut t = open(&[80]);
+        t.enter("50");
+        t.click("restore");
+        assert_eq!(t.asked(), [(0, 50), (0, 80)]);
+        refuse(&mut t, 0);
+        assert!(drawn().unwrap().iter().any(|l| l.contains("恢复 80%")));
+        t.click("restore");
+        assert_eq!(t.asked(), [(0, 80)]);
+    }
+
+    #[test]
+    fn a_slider_that_is_held_makes_room_for_what_is_typed() {
+        let mut t = open(&[30]);
+        t.slide(0, 20, false);
+        t.enter("0");
+        assert_eq!(t.asked(), [(0, 20), (0, 0)]);
+        let tree = t.panel.drawn.as_ref().unwrap();
+        assert_eq!(tree.check(), Ok(()));
+        assert_eq!(t.panel.one(0).unwrap().min, 0);
     }
 
     #[test]
