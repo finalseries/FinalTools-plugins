@@ -68,13 +68,13 @@ impl Known {
     fn is_at(&self, path: &Path) -> bool {
         self.seems_at(path)
             && Known::read(path, self.size)
-                .is_ok_and(|(now, _)| now.same(self) && now.modified == self.modified)
+                .is_ok_and(|(now, _)| now.same(self) && same_time(self.modified, now.modified))
     }
 
     /// By its length and time alone, without reading it.
     fn seems_at(&self, path: &Path) -> bool {
         let now = fs::metadata(path).and_then(|m| Ok((m.len(), m.modified()?)));
-        now.is_ok_and(|now| now == (self.size, self.modified))
+        now.is_ok_and(|(size, time)| size == self.size && same_time(self.modified, time))
     }
 
     /// Takes it away again, unless somebody changed it.
@@ -100,6 +100,18 @@ impl Known {
         }
         put_back(&aside, &self.path).map(|()| None)
     }
+}
+
+/// A file that was given the time `then` has the time `now`. FAT keeps whole even seconds, which may show only once the file
+/// is closed.
+fn same_time(then: SystemTime, now: SystemTime) -> bool {
+    const FAT: Duration = Duration::from_secs(2);
+    let apart = now.duration_since(then).unwrap_or_else(|e| e.duration());
+    let even = |t: SystemTime| {
+        let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+        since.as_nanos().is_multiple_of(FAT.as_nanos())
+    };
+    apart.is_zero() || (apart < FAT && even(now))
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -243,12 +255,9 @@ pub fn replace_original(
 
 /// Whole or not at all: a file that could not be filled goes.
 fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
-    // Set by hand the time is final, whenever the file is closed. In whole even seconds it is the same on every drive: that
-    // is as fine as FAT has it.
+    // Set by hand the time is final, whenever the file is closed.
     let filled = file.write_all(bytes).and_then(|()| {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let even = now.map_or(0, |now| now.as_secs() / 2 * 2);
-        file.set_modified(UNIX_EPOCH + Duration::from_secs(even))?;
+        file.set_modified(SystemTime::now())?;
         file.metadata()?.modified()
     });
     match filled {
@@ -431,6 +440,25 @@ mod tests {
         assert!(known.untouched(), "closing it changes nothing");
         New::beside(&place, b"new").unwrap().remove();
         assert_eq!(dir.names(), ["a.png", "b.png"]);
+    }
+
+    /// Regression: the times were whole even seconds everywhere, so that a program that copies what is newer passed over a
+    /// second result.
+    #[test]
+    fn a_result_has_the_time_it_was_written_at() {
+        let dir = Folder::new();
+        let original = dir.file("a.png", b"");
+        let first = write(&original, Format::Png, None, b"one").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let second = write(&original, Format::Png, Some(&first), b"two").unwrap();
+        assert_eq!(first.path, second.path);
+        assert!(second.modified > first.modified);
+
+        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        assert!(same_time(at(4_700), at(4_700)));
+        assert!(same_time(at(4_700), at(4_000)) && same_time(at(4_700), at(6_000)));
+        assert!(!same_time(at(4_700), at(4_701)) && !same_time(at(4_700), at(5_000)));
+        assert!(!same_time(at(4_000), at(6_000)));
     }
 
     /// Regression: the bytes alone were compared, and what else the other file held went with it.
