@@ -161,8 +161,11 @@ fn xml_unescape(s: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        // None is longer: the rest is not looked through for its end at each `&`.
-        let ends = rest.bytes().take(16).position(|b| b == b';');
+        // As far as one can go on, which is not past the next `&`: nothing is looked through twice.
+        let ends = rest[1..].find(|c: char| !c.is_ascii_alphanumeric() && c != '#');
+        let ends = ends
+            .map(|end| 1 + end)
+            .filter(|end| rest[*end..].starts_with(';'));
         let named = ends.and_then(|end| {
             let (name, after) = (&rest[1..end], &rest[end + 1..]);
             let number = |digits: &str, base| {
@@ -801,6 +804,13 @@ pub(crate) mod tests {
             let written = with_origin(rewritten(&theirs), &other);
             assert_eq!(origin(&written), Some(other.clone()), "{theirs}");
         }
+        // Ours is found also where its namespace is written so: it is not put in a second time.
+        let long = NAMESPACE.replace("ns/", "ns&#00000000000000000047;");
+        let theirs = packet("", &format!("ftig:Generation={}{ours}", own(&made())));
+        let theirs = theirs.replace(NAMESPACE, &long).replace("-ns#", "-ns&#35;");
+        let written = with_origin(rewritten(&theirs), &other);
+        assert_eq!(origin(&written), Some(other.clone()));
+        assert_eq!(packets(&written)[0].matches("Generation").count(), 1);
         // Two of them, ours as an element, or no XML at all: which is meant is not known, so the picture stays as it is.
         for unclear in [
             packet(&ours, "ftig:Generation=\"a\"")
@@ -837,6 +847,8 @@ pub(crate) mod tests {
         for (written, read) in [
             ("&lt;a b=&quot;1&quot;&gt; &apos;", "<a b=\"1\"> '"),
             ("&amp;lt; &#38;gt; &#x4F60;&#22909;", "&lt; &gt; 你好"),
+            ("&#0000000000000000000035;&#x00000000000000000023;", "##"),
+            ("&#99999999999999999999;", "&#99999999999999999999;"),
             (
                 "a & b &c; &#; &#x; &#xD800; &#+5; &",
                 "a & b &c; &#; &#x; &#xD800; &#+5; &",
@@ -847,8 +859,10 @@ pub(crate) mod tests {
         let odd = "a&\"<>'&amp;#35;";
         assert_eq!(xml_unescape(&xml_escape(odd)), odd);
         let started = std::time::Instant::now();
-        let many = "&".repeat(4_000_000);
-        assert_eq!(xml_unescape(&many), many);
+        for part in ["&", "&#0", "&a"] {
+            let many = part.repeat(1_000_000);
+            assert_eq!(xml_unescape(&many), many);
+        }
         assert!(started.elapsed().as_secs() < 5);
     }
 
