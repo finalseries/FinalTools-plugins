@@ -355,7 +355,14 @@ fn text(id: &str, text: &str, style: TextStyle) -> Node {
 
 fn button(id: &str, label: &str, enabled: bool) -> Node {
     let label = label.into();
-    node(id, Kind::Button { label, enabled })
+    node(
+        id,
+        Kind::Button {
+            label,
+            enabled,
+            strong: false,
+        },
+    )
 }
 
 /// One of several of which one is chosen. Its width does not change with the choice.

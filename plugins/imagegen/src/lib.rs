@@ -1747,6 +1747,7 @@ fn button(id: &str, label: &str, enabled: bool) -> Node {
         kind: Kind::Button {
             label: label.into(),
             enabled,
+            strong: false,
         },
     }
 }

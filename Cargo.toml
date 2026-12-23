@@ -1,7 +1,7 @@
 [workspace]
-members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "vendor/ft-win-common", "crates/tinyimg-core", "plugins/imagegen", "plugins/tinyimg", "tools/run", "tools/store"]
+members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "vendor/ft-win-common", "crates/tinyimg-core", "plugins/display", "plugins/imagegen", "plugins/roon", "plugins/tinyimg", "tools/run", "tools/store"]
 # The rest is FinalTools' (vendor/SOURCE.md), and tested there.
-default-members = ["crates/tinyimg-core", "plugins/imagegen", "plugins/tinyimg", "tools/run", "tools/store"]
+default-members = ["crates/tinyimg-core", "plugins/display", "plugins/imagegen", "plugins/roon", "plugins/tinyimg", "tools/run", "tools/store"]
 resolver = "3"
 
 [workspace.package]
