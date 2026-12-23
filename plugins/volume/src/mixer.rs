@@ -346,8 +346,10 @@ pub fn work(
 enum Rank {
     Mute,
     Quieter,
-    /// One session is to be quieter and another louder, or it is not known.
-    Either,
+    /// It cannot be told. Such a program is not changed; two that are heard through each other are never both changed then.
+    Unknown,
+    /// One session of a program is to be quieter and another louder.
+    Both,
     Louder,
     Unmute,
 }
@@ -531,7 +533,8 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
                         _ if p <= 0 => Rank::Quieter,
                         Some((least, _)) if to <= least + 1e-4 => Rank::Quieter,
                         Some((_, most)) if to >= most - 1e-4 => Rank::Louder,
-                        _ => Rank::Either,
+                        Some(_) => Rank::Both,
+                        None => Rank::Unknown,
                     }
                 }
                 Change::Muted(false) => Rank::Unmute,
@@ -546,10 +549,13 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
             }
         }
         for (rank, id, change, number) in ranked {
+            let percent_again = matches!(change, Change::Percent(_));
             let held = rank > Rank::Quieter && {
                 let before = |r: &&Refused| r.until.is_none_or(|until| number <= until);
                 let mut refused = self.refused.iter().filter(before);
-                refused.any(|r| self.numbers.meet(r.id, id))
+                // A newer volume takes the place of the one that was refused.
+                let old = |r: &Refused| percent_again && !r.mute && r.id == id;
+                refused.any(|r| self.numbers.meet(r.id, id) && !old(r))
             };
             let key = self.whole(id).cloned();
             let key = key.as_ref();
@@ -568,9 +574,12 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
                     }
                     self.done.set.retain(|(of, _)| *of != id);
                     self.done.set.push((id, took));
-                    // Else nothing of it is louder than it was to be.
-                    if took || rank < Rank::Louder || key.is_none() {
-                        self.took(id, false, took);
+                    // A device may take it and stay louder, for its next step is farther. What was to be louder is not louder
+                    // than that in any case.
+                    let quiet = took && after.is_none_or(|at| percent(at) <= p.max(0));
+                    let louder = rank == Rank::Louder && key.is_some();
+                    if took || !louder {
+                        self.took(id, false, quiet || louder);
                     }
                     if took {
                         self.done.taken.retain(|(of, _)| *of != id);
@@ -799,8 +808,9 @@ mod tests {
         refuses: bool,
         /// Of the program's other session, if it is another.
         loudest: Option<f32>,
-        /// The program gives no answer to `at`.
+        /// The program gives no answer to `at`, or the device.
         silent: bool,
+        deaf: bool,
         /// The same as `refuses`, but only the next one.
         refuses_once: bool,
         /// Where the device is, if not at the usual 0.6, and how far its steps are apart.
@@ -853,7 +863,7 @@ mod tests {
         fn at(&self, key: &Key) -> Option<(f32, f32)> {
             let device = self.device.unwrap_or(0.6);
             if key.owner.is_none() {
-                return Some((device, device));
+                return (!self.deaf).then_some((device, device));
             }
             let most = self.loudest.unwrap_or(self.volume);
             (!self.silent).then_some((self.volume, most))
@@ -1276,6 +1286,55 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_stays_louder_than_wished_is_not_unmuted_before_that_is_told() {
+        let run = |wishes: &[(u32, Change)]| {
+            let mut fake = Fake {
+                device: Some(0.2),
+                step: 0.2,
+                ..Fake::default()
+            };
+            let (to, orders) = channel();
+            let marks = Marks::new(to);
+            let mut worker = Worker::new(&mut fake, &marks, |_, _: &Done| 0);
+            worker.look();
+            for (id, change) in wishes {
+                worker.wishes.push((*id, *change, 1));
+                worker.fulfil(&orders, false);
+            }
+            worker.mixer.did.split_off(1)
+        };
+        let to = Change::Percent;
+        let unmute = Change::Muted(false);
+        // It stays at 20%, which is more than 11% and not more than 25%.
+        assert_eq!(run(&[(2, to(11)), (2, unmute)]), ["a 0.11"]);
+        assert_eq!(run(&[(2, to(11)), (1, to(90))]), ["a 0.11"]);
+        assert_eq!(
+            run(&[(2, to(25)), (2, unmute)]),
+            ["a 0.25", "a muted false"]
+        );
+        // Dragged down and up again.
+        assert_eq!(run(&[(2, to(11)), (2, to(60))]), ["a 0.11", "a 0.6"]);
+    }
+
+    #[test]
+    fn a_device_that_does_not_tell_is_set_before_a_program_with_both() {
+        let mut fake = Fake {
+            loudest: Some(1.0),
+            deaf: true,
+            ..Fake::default()
+        };
+        let (to, orders) = channel();
+        let marks = Marks::new(to);
+        let mut worker = Worker::new(&mut fake, &marks, |_, _: &Done| 0);
+        worker.look();
+        worker.mixer.refuses_once = true;
+        let soft = Change::Percent(10);
+        worker.wishes.extend([(1, soft, 1), (2, soft, 2)]);
+        worker.fulfil(&orders, false);
+        assert_eq!(worker.mixer.did[1..], ["a 0.1"]);
+    }
+
+    #[test]
     fn what_is_wished_during_a_look_takes_the_place_of_what_waits() {
         for stop in [false, true] {
             let mut fake = Fake::default();
@@ -1307,10 +1366,12 @@ mod tests {
         let (soft, loud) = (Change::Percent(10), Change::Percent(100));
         // The program is 1, the device 2: one is heard through the other. What is quieter is done all the same.
         for (one, other) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+            // A newer volume is what counts, unless it is another's.
+            let another = usize::from(one != other);
             for (first, then, held) in [
                 (soft, unmute, 1),
                 (mute, loud, 1),
-                (soft, loud, 1),
+                (soft, loud, another),
                 (mute, soft, 0),
                 (mute, Change::Percent(0), 0),
                 // It was to be louder, and is not.
