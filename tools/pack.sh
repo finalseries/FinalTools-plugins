@@ -13,7 +13,7 @@ for manifest in plugins/*/plugin.json; do
         sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\//g' | grep "/$id-plugin\.exe\$" | tail -n 1)
     extras=()
     if [[ -f "$folder/icon.png" ]]; then extras+=(--icon "$folder/icon.png"); fi
-    for file in LICENSE-MIT LICENSE-APACHE "$folder"/LICENSE*; do
+    for file in LICENSE-APACHE NOTICE "$folder"/LICENSE*; do
         if [[ -f "$file" ]]; then extras+=(--extra "$file"); fi
     done
     cargo run --locked -q -p ft-store -- pack --plugin "$folder" \
