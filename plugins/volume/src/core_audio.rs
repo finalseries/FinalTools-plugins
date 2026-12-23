@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{
-    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_FOUND, E_FAIL, HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
+    CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, E_FAIL, HANDLE, PROPERTYKEY,
+    RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -840,6 +841,10 @@ impl Whose {
 
     /// The same, with what the session is `called`.
     fn name_or(&self, called: impl FnOnce() -> Result<String>) -> (String, bool) {
+        // The panel has its own name for it.
+        if self.owner == Owner::System {
+            return (String::new(), true);
+        }
         if let Some(described) = &self.described {
             return (described.clone(), true);
         }
@@ -899,11 +904,26 @@ fn file_of(path: &str) -> Result<String> {
             size_of::<FILE_ID_INFO>() as u32,
         )
     };
-    // Some file systems have none.
-    Ok(told.map_or(path.into(), |()| {
-        let file = u128::from_le_bytes(id.FileId.Identifier);
-        format!("{:x}:{file:x}", id.VolumeSerialNumber)
-    }))
+    match told {
+        Ok(()) => {
+            let file = u128::from_le_bytes(id.FileId.Identifier);
+            Ok(format!("{:x}:{file:x}", id.VolumeSerialNumber))
+        }
+        Err(e) if has_no_ids(&e) => Ok(path.into()),
+        // Else the same file would be two, once by its path and once by its number.
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a file system said so when it was asked for a file's number.
+fn has_no_ids(e: &windows_core::Error) -> bool {
+    [
+        ERROR_INVALID_PARAMETER,
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+    ]
+    .iter()
+    .any(|no| no.to_hresult() == e.code())
 }
 
 /// The path of a running program. None for one that this may not ask, and for one that is no more.
@@ -1129,7 +1149,7 @@ mod tests {
     #[test]
     fn a_name_that_was_not_told_is_asked_for_again() {
         let whose = |described: Option<&str>| Whose {
-            owner: Owner::System,
+            owner: Owner::Program("app".into()),
             described: described.map(String::from),
             file: Some("app".into()),
         };
@@ -1142,6 +1162,11 @@ mod tests {
         // Not even asked for when its file says it.
         let described = whose(Some("The App")).name_or(|| panic!());
         assert_eq!(described, ("The App".into(), true));
+        let system = Whose {
+            owner: Owner::System,
+            ..whose(None)
+        };
+        assert_eq!(system.name_or(|| panic!()), (String::new(), true));
     }
 
     #[test]
@@ -1150,6 +1175,9 @@ mod tests {
         let same = file_of(&system(r"System32\.\kernel32.dll")).unwrap();
         assert_eq!(same, file);
         assert_ne!(file_of(&system("explorer.exe")).unwrap(), file);
+        // Only what says that there are no numbers is an answer.
+        assert!(has_no_ids(&ERROR_INVALID_PARAMETER.to_hresult().into()));
+        assert!(!has_no_ids(&ERROR_ACCESS_DENIED.to_hresult().into()));
         // Not looked at, or not there.
         for path in [r"\\server\Share\App.exe", r"C:\no\such\App.exe"] {
             assert_eq!(file_of(path).unwrap(), path);

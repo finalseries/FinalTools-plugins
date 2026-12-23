@@ -150,12 +150,16 @@ impl Panel {
         self.found = devices.map_or(Found::Nothing, Found::Devices);
         let mut puts = std::mem::take(&mut self.puts);
         puts.retain(|id, put| {
+            // A program takes each volume, so where it is is where Windows or another put it.
+            let device = self.device(*id).map(|d| d.percent);
             if put.number.is_some_and(|n| n > done.through) {
+                // One before it moved the device: this one goes on from there.
+                if let Some(is) = device.filter(|is| put.from != Some(*is)) {
+                    (put.from, put.base, put.done) = (Some(is), is, false);
+                }
                 return true;
             }
             (put.number, put.done) = (None, true);
-            // A program takes each volume, so where it is is where Windows or another put it.
-            let device = self.device(*id).map(|d| d.percent);
             // To the ends goes every device.
             let short = |is: i32| {
                 is != put.value
@@ -795,6 +799,12 @@ mod tests {
         assert_eq!(Some(shown), line(62));
         assert_eq!(look(&mut p, 60, first, true), None);
         assert_eq!(look(&mut p, 60, n, true), apart(62));
+        // So too when the first moved it.
+        assert_eq!(look(&mut p, 50, n, true), line(50));
+        let (first, _) = put(&mut p, &rx, 1, 60);
+        let (n, _) = put(&mut p, &rx, 1, 61);
+        assert_eq!(look(&mut p, 60, first, true), None);
+        assert_eq!(look(&mut p, 60, n, true), apart(61));
         // Moved elsewhere it is there, also when it comes back.
         assert_eq!(look(&mut p, 70, n, true), line(70));
         assert_eq!(look(&mut p, 60, n, true), line(60));
