@@ -176,6 +176,7 @@ impl Panel {
             }
             News::Browse { ask, heard } => return self.heard(ask, heard),
             News::Keys { keys, taken, kept } => {
+                self.know_keys(&keys);
                 self.keys = (keys, taken);
                 match kept {
                     Some(true) => self.remote.notify("快捷键已保存", Level::Info),
@@ -330,7 +331,11 @@ impl Panel {
                             self.order(Order::Choose(server.clone()));
                         }
                     }
-                    View::Zones(zones) if list == "zones" && self.search.found.is_none() => {
+                    View::Zones(zones)
+                        if list == "zones"
+                            && self.search.found.is_none()
+                            && self.side.is_none() =>
+                    {
                         let zone = self.names.get(number);
                         let zone = zones.all.iter().find(|z| Some(&z.id) == zone);
                         if let Some(output) = zone.and_then(|z| z.outputs.first()) {
@@ -368,8 +373,11 @@ impl Panel {
         self.order(Order::Control { zone: of, what });
     }
 
-    /// A hotkey was pressed while this panel is open.
-    pub fn hotkey(&self, press: Press) {
+    /// A hotkey was pressed while this panel is open. False when it is not any more: then nothing is done.
+    pub fn hotkey(&self, press: Press) -> bool {
+        if self.closed {
+            return false;
+        }
         let done = match self.shown() {
             Some(zone) => zone.pressed(press).map(|what| (zone.id.clone(), what)),
             None => Err("还没有连上 Roon，或没有选择播放区域"),
@@ -378,6 +386,7 @@ impl Panel {
             Ok((zone, what)) => self.order(Order::Control { zone, what }),
             Err(why) => self.remote.notify(why, Level::Warning),
         }
+        true
     }
 
     fn seek(&mut self, id: &str, to: i32) {
@@ -1713,6 +1722,59 @@ mod tests {
     }
 
     #[test]
+    fn a_page_is_not_mixed_up_with_what_was_there_before() {
+        let mut t = test(Some("o1"));
+        let mut zones = json!([zone(1, "playing", "A", 30), zone(2, "paused", "B", 30)]);
+        zones[0]["queue_items_remaining"] = json!(3);
+        t.told("Subscribed", json!({"zones": zones}));
+        t.ordered();
+        // A press on the zones that were there before the queue.
+        t.click("queue");
+        t.row("zones", "2");
+        assert_eq!(t.panel.chosen.as_deref(), Some("o1"));
+        // What is typed when a transfer is done stays.
+        t.click("devices");
+        let sent_to = t.row("targets", "2");
+        let [Order::Transfer { ask, .. }] = sent_to[..] else {
+            panic!("{sent_to:?}")
+        };
+        t.click("keys");
+        let typed = |t: &mut Test, id: &str, value: &str| {
+            let (id, value) = (id.into(), value.into());
+            t.panel.event(Event::Changed { id, value });
+        };
+        typed(&mut t, "key-play", "Ctrl+Al");
+        t.panel.news(News::Moved { ask });
+        assert_eq!(t.ordered(), []);
+        // Hotkeys that come late are shown where nothing was typed.
+        let keys = Keys {
+            play: "Ctrl+Alt+P".into(),
+            next: "Ctrl+Alt+N".into(),
+            ..Keys::default()
+        };
+        let (taken, kept) = (vec![], None);
+        t.panel.news(News::Keys { keys, taken, kept });
+        let tree = t.panel.drawn.clone().unwrap();
+        let value = |id: &str| match &tree.find(id).unwrap().kind {
+            Kind::TextField { value, .. } => value.clone(),
+            _ => panic!(),
+        };
+        assert_eq!([value("key-play"), value("key-next")], ["", "Ctrl+Alt+N"]);
+        t.click("save-keys");
+        assert!(matches!(&t.panel.side, Some(Side::Keys { wrong, .. }) if wrong.len() == 1));
+        // The field to search with comes back as it was.
+        t.click("close-side");
+        typed(&mut t, "text", "周");
+        t.click("keys");
+        t.click("close-side");
+        let tree = t.panel.drawn.clone().unwrap();
+        let Kind::TextField { value, .. } = &tree.find("text").unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(value, "周");
+    }
+
+    #[test]
     fn a_hotkey_is_for_the_zone_that_is_shown() {
         let mut t = test(None);
         let control = |what| Order::Control {
@@ -1721,7 +1783,7 @@ mod tests {
         };
         let press = |t: &Test, press| {
             sent();
-            t.panel.hotkey(press);
+            assert!(t.panel.hotkey(press));
             let said = sent()
                 .iter()
                 .any(|m| matches!(m.0, FromPlugin::Notify { .. }));

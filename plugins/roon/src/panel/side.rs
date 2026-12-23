@@ -43,6 +43,10 @@ fn joinable<'a>(zones: &'a Zones, zone: &'a Zone) -> impl Iterator<Item = (&'a Z
 impl Panel {
     pub(super) fn open_side(&mut self, which: &str) {
         self.search.found = None;
+        // The field to search with goes with some pages, and comes back with what was in it.
+        self.search.given = clean(&self.search.typed);
+        // This is something else than waiting for a transfer.
+        self.moving = None;
         match which {
             "queue" => self.open_queue(),
             _ => {
@@ -107,6 +111,18 @@ impl Panel {
         *items = Some(told.clone());
         self.want_thumbs(told.iter().filter_map(|i| i.image.as_deref()));
         self.draw();
+    }
+
+    /// The hotkeys are these now. A field in which nothing was typed shows it.
+    pub(super) fn know_keys(&mut self, keys: &Keys) {
+        if let Some(Side::Keys { given, typed, .. }) = &mut self.side {
+            for press in Press::ALL {
+                if typed.of(press) == given.of(press) {
+                    given.set(press, keys.of(press).into());
+                    typed.set(press, keys.of(press).into());
+                }
+            }
+        }
     }
 
     pub(super) fn type_keys(&mut self, field: &str, text: String) {

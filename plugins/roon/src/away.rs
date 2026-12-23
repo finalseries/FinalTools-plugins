@@ -14,17 +14,22 @@ use crate::link::{Input, Link, News, Order, Patience, Way};
 use crate::panel::Panel;
 use crate::sood::Server;
 use crate::zones::Zones;
-use crate::{find, lock, win, LAST};
+use crate::{find, lock, win};
 
 const TOO_LATE: &str = "没有连上 Roon Server";
 
 pub enum Say {
-    Press(Press),
+    /// And when it was pressed, which may be a while ago.
+    Press(Press, Instant),
     /// What the connection with this number says.
     News(u64, News),
-    /// A panel is there, for which the server is to be left alone. The last is dropped once that is so.
+    /// A panel is there, which connects once the last is dropped: two connections of one extension would be in each
+    /// other's way.
     Opened(Arc<Mutex<Panel>>, Remote, Sender<()>),
-    Closed,
+    /// It goes. The other end is dropped once its connection has ended.
+    Closed(Receiver<()>),
+    /// The process ends.
+    End,
 }
 
 /// The registered hotkeys.
@@ -56,7 +61,7 @@ impl Hotkeys {
             let combos = keys.combos();
             if !combos.is_empty() {
                 let say = self.say.clone();
-                let on = move |press| say.send(Say::Press(press)).unwrap_or(());
+                let on = move |press| say.send(Say::Press(press, Instant::now())).unwrap_or(());
                 let (listener, taken) = win::listen(combos, on);
                 (self.listener, self.taken) = (Some(listener), taken);
             }
@@ -88,6 +93,10 @@ struct Away {
     times: Times,
     say: Sender<Say>,
     panel: Option<Arc<Mutex<Panel>>>,
+    /// Of the panel before, as long as it may have one.
+    before: Option<Receiver<()>>,
+    /// Pressed when a panel was about to go.
+    held: Vec<(Press, Instant)>,
     /// None until the first panel. Until then nothing can be said.
     remote: Option<Remote>,
     link: Option<Linked>,
@@ -103,7 +112,7 @@ struct Linked {
     output: Option<String>,
     zones: Option<Zones>,
     /// What was pressed and is not done yet.
-    waiting: Vec<Press>,
+    waiting: Vec<(Press, Instant)>,
     /// When to give up what waits, or to leave when nothing does.
     until: Instant,
 }
@@ -141,6 +150,8 @@ pub fn start(store: Store, times: Times) -> Sender<Say> {
         times,
         say: say.clone(),
         panel: None,
+        before: None,
+        held: Vec::new(),
         remote: None,
         link: None,
         links: 0,
@@ -159,7 +170,7 @@ impl Away {
                 None => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match next {
-                Ok(Say::Press(press)) => self.press(press),
+                Ok(Say::Press(press, at)) => self.press(press, at),
                 Ok(Say::News(from, news)) => {
                     if self.link.as_ref().is_some_and(|l| l.number == from) {
                         self.news(news);
@@ -167,18 +178,32 @@ impl Away {
                 }
                 Ok(Say::Opened(panel, remote, _done)) => {
                     self.leave();
+                    self.wait();
                     (self.panel, self.remote) = (Some(panel), Some(remote));
                 }
-                Ok(Say::Closed) => self.panel = None,
+                Ok(Say::Closed(over)) => {
+                    (self.panel, self.before) = (None, Some(over));
+                    for (press, at) in std::mem::take(&mut self.held) {
+                        self.press(press, at);
+                    }
+                }
+                Ok(Say::End) => return self.leave(),
                 Err(RecvTimeoutError::Timeout) => self.give_up(TOO_LATE),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
         }
     }
 
-    fn press(&mut self, press: Press) {
+    fn press(&mut self, press: Press, at: Instant) {
         if let Some(panel) = &self.panel {
-            return lock(panel).hotkey(press);
+            if !lock(panel).hotkey(press) {
+                self.held.push((press, at));
+            }
+            return;
+        }
+        self.wait();
+        if at.elapsed() > self.times.press {
+            return self.say(TOO_LATE);
         }
         if self.link.is_none() {
             let Some(kept) = self.store.read() else {
@@ -188,11 +213,11 @@ impl Away {
         }
         let Some(link) = &mut self.link else { return };
         if link.waiting.is_empty() {
-            link.until = Instant::now() + self.times.press;
+            link.until = at + self.times.press;
         }
         // Pressed again because nothing happened yet: that does not mean the opposite.
-        if press != Press::Play || !link.waiting.contains(&press) {
-            link.waiting.push(press);
+        if press != Press::Play || !link.waiting.iter().any(|w| w.0 == press) {
+            link.waiting.push((press, at));
         }
         self.work_off();
     }
@@ -258,7 +283,7 @@ impl Away {
             None => zones.only(),
         };
         let mut wrong = None;
-        for press in std::mem::take(&mut link.waiting) {
+        for (press, _) in std::mem::take(&mut link.waiting) {
             match zone.map(|z| (z.id.clone(), z.pressed(press))) {
                 Some((zone, Ok(what))) => {
                     let order = Order::Control { zone, what };
@@ -285,7 +310,15 @@ impl Away {
     fn leave(&mut self) {
         if let Some(link) = self.link.take() {
             let _ = link.orders.send(Input::Order(Order::Stop));
-            let _ = link.over.recv_timeout(LAST);
+            // Seconds at most, when it is just connecting.
+            let _ = link.over.recv();
+        }
+    }
+
+    /// Until the connection of the panel before has ended.
+    fn wait(&mut self) {
+        if let Some(over) = self.before.take() {
+            let _ = over.recv();
         }
     }
 

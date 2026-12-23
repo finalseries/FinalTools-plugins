@@ -59,18 +59,18 @@ impl Store {
     pub fn write(&self, kept: &Kept) -> bool {
         let new = self.0.with_extension("new");
         let wanted = kept.keys != Keys::default();
-        let written = wanted
-            && win::seal(&kept.write()).is_some_and(|sealed| {
-                std::fs::write(&new, sealed).is_ok() && std::fs::rename(&new, &self.0).is_ok()
-            });
-        if !written {
-            // Rather none than one that is not so any more.
-            let _ = std::fs::remove_file(&new);
-            let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
+        if !wanted {
             let removed = std::fs::remove_file(&self.0);
-            return !wanted && removed.map_or_else(|e| gone(&e), |()| true);
+            return removed.map_or_else(|e| e.kind() == ErrorKind::NotFound, |()| true);
         }
-        true
+        let written = win::seal(&kept.write()).is_some_and(|sealed| {
+            std::fs::write(&new, sealed).is_ok() && std::fs::rename(&new, &self.0).is_ok()
+        });
+        if !written {
+            // The one from before stays: it still leads to the server.
+            let _ = std::fs::remove_file(&new);
+        }
+        written
     }
 }
 
@@ -126,6 +126,10 @@ mod tests {
             open.read(true).share_mode(1).open(&store.0).unwrap()
         };
         assert!(!store.write(&none));
+        let mut newer = kept.clone();
+        newer.saved += 1;
+        assert!(!store.write(&newer));
+        assert_eq!(files(), 1);
         assert_eq!(store.read(), Some(kept));
         drop(held);
         assert!(store.write(&none));
