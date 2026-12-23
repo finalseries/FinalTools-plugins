@@ -381,8 +381,11 @@ impl Session {
         }
         if let Event::Changed { id, .. } = &event {
             self.text(Typed::Field(id.clone()), ToPlugin::Event { event });
-        } else if let Event::Slid { id, .. } = &event {
-            self.text(Typed::Slider(id.clone()), ToPlugin::Event { event });
+        } else if let Event::Slid { id, value, .. } = &event {
+            // One that was set in the tree before, as this one no longer takes it, is nobody's: see `forget_texts`.
+            if self.tree.as_ref().is_some_and(|t| t.slides_to(id, *value)) {
+                self.text(Typed::Slider(id.clone()), ToPlugin::Event { event });
+            }
         } else if self.has_room_for_an_event() {
             self.send(ToPlugin::Event { event }, Vec::new());
         }
@@ -960,6 +963,10 @@ mod tests {
         }
         ask(&mut s, FromPlugin::Ui { tree });
         assert_eq!([handed(&mut s), handed(&mut s)], [told(click()), told(slid("a", 50, true))]);
+        assert!(!s.has_work());
+        // Also when it comes after that tree, or from a slider that is not there.
+        s.event(slid("a", 80, true));
+        s.event(slid("c", 1, true));
         assert!(!s.has_work());
         // Not held up by a text that was too long.
         let mut s = opened();
