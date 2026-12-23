@@ -243,19 +243,19 @@ fn queue(lines: &mut Vec<Node>, zone: &Zone, items: Option<&[Queued]>, thumbs: &
     if items.is_empty() {
         return;
     }
-    let row = |(n, item): (usize, &Queued)| ListRow {
+    let row = |item: &Queued| ListRow {
         id: item.id.to_string(),
         icon: thumbs.of(item.image.as_ref()),
         title: short(item.lines.line1.as_deref().unwrap_or("未知曲目")),
         subtitle: by(&item.lines),
         right: match item.length {
-            _ if n == 0 && zone.state == State::Playing => "正在播放".into(),
+            _ if item.first && zone.state == State::Playing => "正在播放".into(),
             Some(length) if length > 0.0 => time(length),
             _ => String::new(),
         },
         buttons: vec![],
     };
-    let rows = items.iter().enumerate().map(row).collect();
+    let rows = items.iter().map(row).collect();
     lines.push(node("queued", Kind::List { rows }));
 }
 

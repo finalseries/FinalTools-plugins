@@ -18,6 +18,9 @@ pub struct Queued {
     pub image: Option<String>,
     #[serde(rename = "three_line", default)]
     pub lines: Lines,
+    /// The one the queue begins with, which is what plays.
+    #[serde(skip)]
+    pub first: bool,
 }
 
 pub fn subscribe(zone: &str, key: u64) -> Value {
@@ -27,7 +30,8 @@ pub fn subscribe(zone: &str, key: u64) -> Value {
 /// The items of the first answer to the subscription, each once.
 pub fn items(body: &Value) -> Vec<Queued> {
     let mut items: Vec<Queued> = Vec::new();
-    for item in body["items"].as_array().into_iter().flatten() {
+    let all = body["items"].as_array().into_iter().flatten();
+    for (n, item) in all.enumerate() {
         let Ok(mut item) = Queued::deserialize(item) else {
             continue;
         };
@@ -35,6 +39,7 @@ pub fn items(body: &Value) -> Vec<Queued> {
             continue;
         }
         item.lines = item.lines.cleaned();
+        item.first = n == 0;
         items.push(item);
     }
     items
@@ -60,6 +65,10 @@ mod tests {
         );
         assert_eq!(items[0].lines.line1.as_deref(), Some("A"));
         assert_eq!(items[0].lines.line3, None);
+        assert!(items[0].first && !items[1].first);
+        // What plays does not read: the one after it is not it.
+        let rest = super::items(&json!({"items": [{"length": 1}, {"queue_item_id": 8}]}));
+        assert!(rest.len() == 1 && !rest[0].first);
         assert_eq!((items[1].id, &items[1].lines), (8, &Lines::default()));
         let many: Vec<Value> = (0..200).map(|n| json!({"queue_item_id": n})).collect();
         assert_eq!(super::items(&json!({"items": many})).len(), MOST);

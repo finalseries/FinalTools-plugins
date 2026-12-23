@@ -423,7 +423,7 @@ impl Panel {
                 let Some(page) = &found.page else { return };
                 self.asks += 1;
                 let (level, from, ask) = (page.level, page.loaded, self.asks);
-                found.ask = ask;
+                (found.ask, found.open) = (ask, true);
                 self.order(Order::More { level, from, ask });
             }
             _ => {}
@@ -1235,6 +1235,7 @@ mod tests {
         );
         let (level, from, ask) = (1, 2, 3);
         assert_eq!(t.click("more.1"), [Order::More { level, from, ask }]);
+        assert_eq!(t.click("more.1"), []);
         let mut more = page(1, 3, vec![item("C", Some("kc"))]);
         more.loaded = 3;
         let shown = heard(&mut t, 3, Heard::More(more));
