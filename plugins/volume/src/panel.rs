@@ -149,9 +149,10 @@ impl Panel {
         }
         let mut puts = std::mem::take(&mut self.puts);
         puts.retain(|id, put| {
-            // Moved since then, it is where another put it.
+            // Moved since then, it is where another put it. One that only gives no answer may still be there.
             let is = self.device(*id).map(|d| d.percent);
-            put.stood = put.stood.filter(|at| is == Some(*at));
+            let same = |at: &i32| is.map_or(done.missing, |is| is == *at);
+            put.stood = put.stood.filter(same);
             if put.number.is_some_and(|n| n > done.through) {
                 return true;
             }
@@ -819,6 +820,20 @@ mod tests {
         p.found(Some(speakers(40)), &done(first, vec![(1, false)], false));
         assert_eq!(drawn(), None);
         assert_eq!(look(&mut p, 60, n, true), apart(62, 60));
+        // It, or Windows, gives no answer for a while. It is where it was after that, or it is not.
+        for (is, then) in [(60, apart(62, 60)), (59, line(59))] {
+            for devices in [Some(vec![]), None] {
+                p.found(devices, &done(n, vec![], true));
+                assert!(drawn().is_some());
+            }
+            let mut now = speakers(40);
+            now[0].percent = is;
+            found(&mut p, Some(now), n);
+            assert_eq!(drawn().map(|lines| lines[0].clone()), then);
+        }
+        look(&mut p, 60, n, false);
+        let (n, _) = put(&mut p, &rx, 1, 62);
+        look(&mut p, 60, n, true);
         // Gone, and back.
         found(&mut p, Some(vec![]), n);
         assert_eq!(look(&mut p, 60, n, false), line(60));

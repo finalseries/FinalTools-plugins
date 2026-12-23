@@ -989,21 +989,7 @@ mod tests {
         let mut fake = Fake::default();
         let (tx, rx) = channel();
         let marks = Marks::new(tx.clone());
-        let mut worker = Worker {
-            mixer: &mut fake,
-            marks: &marks,
-            tell: |_, _: &Done| {},
-            numbers: Numbers::default(),
-            known: HashSet::new(),
-            wishes: Vec::new(),
-            tries: 0,
-            through: 0,
-            done: Done::default(),
-            listed: false,
-            next: None,
-            again: None,
-            free: Instant::now(),
-        };
+        let mut worker = Worker::new(&mut fake, &marks, |_, _: &Done| {});
         worker.look();
         for refuses in [true, false] {
             worker.mixer.refuses = refuses;
