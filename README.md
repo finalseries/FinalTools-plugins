@@ -55,4 +55,4 @@ cargo deny check                       # 许可证与来源（deny.toml 与 Fina
 
 ## 许可证
 
-除各插件目录另有说明外，本仓库以 MIT 或 Apache-2.0 双许可证发布，见 `LICENSE-MIT` 与 `LICENSE-APACHE`。
+除各插件目录另有说明外，本仓库以 Apache-2.0 许可证发布，见 `LICENSE-APACHE`；再分发时请保留 `NOTICE` 里的署名。
