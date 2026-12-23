@@ -44,7 +44,7 @@ enum Pending {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Typed {
     Input,
-    /// In the panel's text field with this id.
+    /// In the panel's text field or text area with this id.
     Field(String),
     /// The panel's slider with this id.
     Slider(String),
@@ -351,7 +351,7 @@ impl Session {
     fn shows(&self, typed: &Typed) -> bool {
         match typed {
             Typed::Input => true,
-            Typed::Field(id) => self.tree.as_ref().and_then(|t| t.find(id)).is_some_and(|n| matches!(n.kind, Kind::TextField { .. })),
+            Typed::Field(id) => self.tree.as_ref().is_some_and(|t| t.takes_text(id)),
             Typed::Slider(id) => self.tree.as_ref().and_then(|t| t.find(id)).is_some_and(|n| matches!(n.kind, Kind::Slider { enabled: true, .. })),
         }
     }
@@ -362,6 +362,7 @@ impl Session {
         let tree = self.tree.as_ref();
         self.queue.retain(|o| match o {
             Outgoing::Message(ToPlugin::Event { event: Event::Slid { id, value, .. } }, _) => tree.is_some_and(|t| t.slides_to(id, *value)),
+            Outgoing::Message(ToPlugin::Event { event }, _) => !too_many_lines(tree, event),
             _ => true,
         });
         let gone: Vec<usize> = self.last_texts().filter(|(_, typed)| !matches!(typed, Typed::Slider(_)) && !self.shows(typed)).map(|(at, _)| at).collect();
@@ -376,13 +377,17 @@ impl Session {
     /// Files dropped go through [`Session::drop_files`], which numbers them. Passed over when [`MAX_EVENTS`] wait, but for
     /// a field's text and a slider's number.
     pub(crate) fn event(&mut self, event: Event) {
-        if !self.open || matches!(event, Event::Dropped { .. }) {
+        // Lines typed in the tree before come to nobody either, as in `forget_texts`.
+        if !self.open || matches!(event, Event::Dropped { .. }) || too_many_lines(self.tree.as_ref(), &event) {
             return;
         }
         if let Event::Changed { id, .. } = &event {
             self.text(Typed::Field(id.clone()), ToPlugin::Event { event });
-        } else if let Event::Slid { id, .. } = &event {
-            self.text(Typed::Slider(id.clone()), ToPlugin::Event { event });
+        } else if let Event::Slid { id, value, .. } = &event {
+            // One that was set in the tree before, as this one no longer takes it, is nobody's: see `forget_texts`.
+            if self.tree.as_ref().is_some_and(|t| t.slides_to(id, *value)) {
+                self.text(Typed::Slider(id.clone()), ToPlugin::Event { event });
+            }
         } else if self.has_room_for_an_event() {
             self.send(ToPlugin::Event { event }, Vec::new());
         }
@@ -599,6 +604,12 @@ fn answers(message: &ToPlugin) -> Option<RequestId> {
         ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } => Some(*request),
         ToPlugin::Open { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
     }
+}
+
+/// Whether it is a text of many lines for what is a field of one now: it goes, whatever was done with it.
+fn too_many_lines(tree: Option<&Tree>, event: &Event) -> bool {
+    let (Event::Changed { id, value } | Event::Submitted { id, value }) = event else { return false };
+    value.contains('\n') && tree.is_some_and(|t| matches!(t.find(id).map(|n| &n.kind), Some(Kind::TextField { .. })))
 }
 
 #[cfg(test)]
@@ -961,6 +972,10 @@ mod tests {
         ask(&mut s, FromPlugin::Ui { tree });
         assert_eq!([handed(&mut s), handed(&mut s)], [told(click()), told(slid("a", 50, true))]);
         assert!(!s.has_work());
+        // Also when it comes after that tree, or from a slider that is not there.
+        s.event(slid("a", 80, true));
+        s.event(slid("c", 1, true));
+        assert!(!s.has_work());
         // Not held up by a text that was too long.
         let mut s = opened();
         ask(&mut s, FromPlugin::Ui { tree: shown(true) });
@@ -1104,9 +1119,27 @@ mod tests {
     }
 
     #[test]
+    fn lines_typed_in_a_text_area_are_not_told_to_the_field_in_its_place() {
+        let mut s = opened();
+        for value in ["一", "一\n二"] {
+            s.event(Event::Changed { id: "f".into(), value: value.into() });
+            s.event(Event::Submitted { id: "f".into(), value: value.into() });
+        }
+        show(&mut s, &["f"]);
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Changed { id: "f".into(), value: "一".into() } });
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Submitted { id: "f".into(), value: "一".into() } });
+        s.event(Event::Clicked { id: "x".into() });
+        assert_eq!(handed(&mut s), ToPlugin::Event { event: Event::Clicked { id: "x".into() } });
+        // Also when they come after that tree.
+        s.event(Event::Changed { id: "f".into(), value: "一\n二".into() });
+        s.event(Event::Submitted { id: "f".into(), value: "一\n二".into() });
+        assert!(!s.has_work());
+    }
+
+    #[test]
     fn a_field_whose_place_a_button_took_needs_no_mending() {
         let click = || Event::Clicked { id: "f".into() };
-        let button = || Tree { root: Node { id: "f".into(), kind: Kind::Button { label: "f".into(), enabled: true } } };
+        let button = || Tree { root: Node { id: "f".into(), kind: Kind::Button { label: "f".into(), enabled: true, strong: false } } };
         let mut s = opened();
         show(&mut s, &["f"]);
         s.event(Event::Changed { id: "f".into(), value: "long".into() });

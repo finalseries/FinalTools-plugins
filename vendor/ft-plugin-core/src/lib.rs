@@ -8,6 +8,7 @@
 //! - [`protocol`]: the messages the host sends a plug-in and the messages a plug-in sends back.
 //! - [`process`]: how those follow each other on a pipe, and the few messages about the process itself.
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
+//! - [`document`]: how the formatted text of a document component is read.
 //! - [`wire`]: how a message and the bytes that go with it are framed when they cross between the two.
 //! - [`version`]: `MAJOR.MINOR.PATCH`, the plug-in's own version.
 //! - [`url`]: the one reading of an address in the program: a plug-in's requests are checked by it and the update
@@ -17,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod document;
 pub mod manifest;
 pub mod process;
 pub mod protocol;

@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 pub use ft_plugin_host as host;
-use ft_plugin_host::{Action, End, Host, Launch, Limits, Record, Step, QUIT_GRACE};
+use ft_plugin_host::{Action, End, Host, Launch, Limits, Record, Step};
 
 /// The repository's root.
 pub fn workspace() -> PathBuf {
@@ -39,7 +39,7 @@ pub fn build(package: &str) -> PathBuf {
         .expect("cargo names the program")
 }
 
-/// A plug-in's process, with its panel open.
+/// A plug-in's process.
 pub struct Run {
     host: Host,
     woken: Receiver<()>,
@@ -80,7 +80,16 @@ impl Drop for Folder {
 impl Run {
     /// Starts `exe` and opens its panel; what it did then.
     pub fn open(exe: &Path, record: Record) -> (Run, Vec<Action>) {
+        let mut run = Run::start(exe, |_| ());
+        let actions = run.tell(|h| h.open(Some(record)));
+        (run, actions)
+    }
+
+    /// Starts `exe` as FinalTools starts one that runs in the background, without a panel. `before` finds the plug-in's
+    /// folder as an earlier process would have left it.
+    pub fn start(exe: &Path, before: impl FnOnce(&Path)) -> Run {
         let folder = Folder::new();
+        before(&folder.0);
         let launch = Launch {
             exe: exe.into(),
             data_dir: folder.0.clone(),
@@ -89,13 +98,11 @@ impl Run {
         let (tx, woken) = channel();
         let wake = move || tx.send(()).unwrap_or(());
         let host = Host::start(&launch, Limits::default(), wake).expect("the program starts");
-        let mut run = Run {
+        Run {
             host,
             woken,
             _folder: folder,
-        };
-        let actions = run.tell(|h| h.open(Some(record)));
-        (run, actions)
+        }
     }
 
     /// Hands the plug-in one message, by the host's method for it; what it did until it was done with that.
@@ -111,6 +118,22 @@ impl Run {
         }
     }
 
+    /// Waits for what the plug-in does unasked, from threads of its own, until `enough` says so of one of its actions,
+    /// which is returned. Panics after `limit`.
+    pub fn wait(&mut self, limit: Duration, mut enough: impl FnMut(&Action) -> bool) -> Action {
+        let until = Instant::now() + limit;
+        loop {
+            match self.next_by(until) {
+                Some(Step::Action(action)) if enough(&action) => return action,
+                Some(Step::Action(_) | Step::Done) if Instant::now() < until => {}
+                Some(Step::NotGone(end) | Step::Ended(end)) => {
+                    panic!("the plug-in ended: {end:?}")
+                }
+                _ => panic!("it did not come in {limit:?}"),
+            }
+        }
+    }
+
     /// The bytes of memory that are the process's alone.
     pub fn memory(&self) -> u64 {
         self.host.ender().memory().expect("it runs")
@@ -119,7 +142,6 @@ impl Run {
     /// Tells it to end, which it is to do by itself and in time.
     pub fn quit(mut self) {
         let ender = self.host.ender();
-        let began = Instant::now();
         self.host.quit();
         loop {
             match self.next() {
@@ -128,18 +150,30 @@ impl Run {
                 Step::Action(_) | Step::Done => {}
             }
         }
-        assert!(began.elapsed() < QUIT_GRACE, "it had to be ended");
-        assert_eq!(ender.exit_code(), Some(0));
+        // The host ends one that is late with exit code 1. The clock would not tell: the whole computer may stand still for
+        // longer than the plug-in has.
+        assert_eq!(ender.exit_code(), Some(0), "it had to be ended");
     }
 
     fn next(&mut self) -> Step {
+        // Past the host's own limits there is always a step.
         loop {
-            if let Some(step) = self.host.next() {
+            if let Some(step) = self.next_by(Instant::now() + Duration::from_secs(1)) {
                 return step;
             }
-            // Past the host's own limits there is always a step.
-            let look = Instant::now() + Duration::from_secs(1);
-            let look = self.host.due().map_or(look, |due| due.min(look));
+        }
+    }
+
+    /// The next step, or none by `until`.
+    fn next_by(&mut self, until: Instant) -> Option<Step> {
+        loop {
+            if let Some(step) = self.host.next() {
+                return Some(step);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            let look = self.host.due().map_or(until, |due| due.min(until));
             let _ = self
                 .woken
                 .recv_timeout(look.saturating_duration_since(Instant::now()));

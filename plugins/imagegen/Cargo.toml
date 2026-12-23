@@ -4,7 +4,7 @@ version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 # Parts are ported from ima2-gen under the MIT licence alone (`LICENSE-ima2`; the files that hold them say so).
-license = "(MIT OR Apache-2.0) AND MIT"
+license = "Apache-2.0 AND MIT"
 publish = false
 description = "AI pictures, the FinalTools plug-in: type what to draw, get up to eight pictures at once from OpenAI or Gemini with your own subscription or key, saved in the Downloads folder."
 

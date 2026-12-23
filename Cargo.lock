@@ -119,6 +119,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "display"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "windows",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -275,6 +284,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,12 +413,13 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "roon"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "serde",
  "serde_json",
+ "windows",
 ]
 
 [[package]]
@@ -496,12 +512,16 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.2.0"
+version = "0.3.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "png",
+ "serde",
+ "serde_json",
  "tinyimg-core",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -511,6 +531,7 @@ dependencies = [
  "color_quant",
  "image",
  "image-webp",
+ "jpeg-encoder",
  "png",
 ]
 

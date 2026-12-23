@@ -4,6 +4,8 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::keys::Press;
+
 /// Numbers this near to each other are one step of a volume.
 const NEAR: f64 = 1e-6;
 /// Characters of a name or a title that are kept: the host refuses a panel with a text that is very long.
@@ -28,8 +30,41 @@ pub struct Zone {
     pub pause: bool,
     #[serde(rename = "is_play_allowed", default)]
     pub play: bool,
+    #[serde(rename = "is_seek_allowed", default)]
+    pub seek: bool,
+    /// How many items are to be played, this one counted.
+    #[serde(rename = "queue_items_remaining", default)]
+    pub queue: Option<u64>,
+    /// And how long they take from here on, in seconds.
+    #[serde(rename = "queue_time_remaining", default)]
+    pub left: Option<f64>,
     #[serde(rename = "now_playing", default)]
     pub playing: Option<Playing>,
+    /// None when the server tells none.
+    #[serde(default)]
+    pub settings: Option<Settings>,
+}
+
+/// How the queue goes on.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub shuffle: bool,
+    #[serde(rename = "loop")]
+    pub again: Again,
+    /// Music like it when the queue is over.
+    #[serde(rename = "auto_radio")]
+    pub radio: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Again {
+    Loop,
+    LoopOne,
+    #[default]
+    #[serde(other)]
+    Disabled,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -52,6 +87,32 @@ pub struct Output {
     /// None when it cannot be set from here.
     #[serde(default)]
     pub volume: Option<Volume>,
+    /// The outputs that can play the same together with this one.
+    #[serde(rename = "can_group_with_output_ids", default)]
+    pub fitting: Vec<String>,
+    #[serde(rename = "source_controls", default)]
+    pub sources: Vec<Source>,
+}
+
+/// What an output's device is switched with.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Source {
+    pub supports_standby: bool,
+    pub status: String,
+}
+
+impl Output {
+    /// Whether it sleeps; None for one that cannot be put to sleep from here.
+    pub fn sleeps(&self) -> Option<bool> {
+        let mut able = self
+            .sources
+            .iter()
+            .filter(|s| s.supports_standby)
+            .peekable();
+        able.peek()?;
+        Some(able.all(|s| s.status == "standby"))
+    }
 }
 
 /// All numbers may have fractions and be under zero.
@@ -96,6 +157,17 @@ pub fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < NEAR
 }
 
+impl Lines {
+    pub fn cleaned(self) -> Lines {
+        let line = |l: Option<String>| l.map(|l| clean(&l)).filter(|l| !l.is_empty());
+        Lines {
+            line1: line(self.line1),
+            line2: line(self.line2),
+            line3: line(self.line3),
+        }
+    }
+}
+
 impl Volume {
     /// Only louder and quieter, with nothing told of where it is.
     pub fn blind(&self) -> bool {
@@ -138,6 +210,23 @@ impl Volume {
     }
 }
 
+impl Zone {
+    /// What the server calls that which a hotkey is for, or why it cannot be done now. The server itself decides between
+    /// playing and pausing: pressed twice quickly, the second time is the other way.
+    pub fn pressed(&self, press: Press) -> Result<&'static str, &'static str> {
+        let plays = matches!(self.state, State::Playing | State::Loading);
+        match press {
+            Press::Play if plays && !self.pause => Ok("stop"),
+            Press::Play if plays || self.play => Ok("playpause"),
+            Press::Play => Err("Roon 里没有可以播放的音乐"),
+            Press::Previous if self.previous => Ok("previous"),
+            Press::Previous => Err("Roon 里没有上一首"),
+            Press::Next if self.next => Ok("next"),
+            Press::Next => Err("Roon 里没有下一首"),
+        }
+    }
+}
+
 /// Every zone there is, in the order the server told them.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Zones {
@@ -163,7 +252,9 @@ impl Zones {
         }
         for moved in list("zones_seek_changed") {
             let zone = self.all.iter_mut().find(|z| moved["zone_id"] == *z.id);
-            if let Some(playing) = zone.and_then(|z| z.playing.as_mut()) {
+            let Some(zone) = zone else { continue };
+            zone.left = moved["queue_time_remaining"].as_f64().or(zone.left);
+            if let Some(playing) = &mut zone.playing {
                 playing.position = moved["seek_position"].as_f64();
             }
         }
@@ -173,6 +264,16 @@ impl Zones {
     pub fn with(&self, output: &str) -> Option<&Zone> {
         let has = |z: &&Zone| z.outputs.iter().any(|o| o.id == output);
         self.all.iter().find(has)
+    }
+
+    /// The one to take when none was chosen: there is no other, or no other plays.
+    pub fn only(&self) -> Option<&Zone> {
+        let playing = || self.all.iter().filter(|z| z.state == State::Playing);
+        match (self.all.as_slice(), playing().count()) {
+            ([zone], _) => Some(zone),
+            (_, 1) => playing().next(),
+            _ => None,
+        }
     }
 
     pub fn output(&self, id: &str) -> Option<&Output> {
@@ -189,10 +290,8 @@ fn zone(value: &Value) -> Option<Zone> {
     for output in &mut zone.outputs {
         output.name = clean(&output.name);
     }
-    if let Some(Playing { lines, .. }) = &mut zone.playing {
-        for line in [&mut lines.line1, &mut lines.line2, &mut lines.line3] {
-            *line = line.take().map(|l| clean(&l)).filter(|l| !l.is_empty());
-        }
+    if let Some(playing) = &mut zone.playing {
+        playing.lines = std::mem::take(&mut playing.lines).cleaned();
     }
     Some(zone)
 }
@@ -263,9 +362,10 @@ mod tests {
         assert_eq!(now.lines.line2, None);
         assert_eq!(now.lines.line3.unwrap().len(), LONGEST);
         assert!(zones.all[0].pause && !zones.all[0].next);
-        let moved = |to: Value| json!({"zones_seek_changed": [{"zone_id": "1", "seek_position": to}, {"zone_id": "9"}]});
+        let moved = |to: Value| json!({"zones_seek_changed": [{"zone_id": "1", "seek_position": to, "queue_time_remaining": 196}, {"zone_id": "9"}]});
         zones.hear("Changed", &moved(json!(4)));
         assert_eq!(playing(&zones).position, Some(4.0));
+        assert_eq!(zones.all[0].left, Some(196.0));
         zones.hear("Changed", &moved(Value::Null));
         assert_eq!(playing(&zones).position, None);
     }
@@ -320,6 +420,28 @@ mod tests {
         let number = volume("number", 0.0, 100.0, 45.0, 1.0);
         assert_eq!(number.shown().unwrap(), "45");
         assert_eq!(volume("number", 0.0, 9.0, -0.01, 1.0).shown().unwrap(), "0");
+    }
+
+    #[test]
+    fn an_output_sleeps_when_all_that_can_sleep_do() {
+        let output = |sources: Value| -> Output {
+            serde_json::from_value(json!({"output_id": "o", "source_controls": sources})).unwrap()
+        };
+        let source = |able: bool, status: &str| json!({"supports_standby": able, "status": status});
+        assert_eq!(output(json!([])).sleeps(), None);
+        assert_eq!(output(json!([source(false, "standby")])).sleeps(), None);
+        assert_eq!(
+            output(json!([source(true, "indeterminate"), source(false, "x")])).sleeps(),
+            Some(false)
+        );
+        assert_eq!(
+            output(json!([source(true, "standby"), source(false, "x")])).sleeps(),
+            Some(true)
+        );
+        assert_eq!(
+            output(json!([source(true, "standby"), source(true, "selected")])).sleeps(),
+            Some(false)
+        );
     }
 
     #[test]

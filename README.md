@@ -26,8 +26,9 @@ testdata/            生成的测试图片与生成脚本
 | 插件 | 说明 |
 | --- | --- |
 | [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图，按一次画一张，可以连按；可以拖入参考图，也可以拿生成的图继续改 |
-| [Roon 控制](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，播放、暂停、切歌，切换区域，调音量；需要局域网里有 Roon Server |
+| [Roon 控制](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；可以设全局快捷键，不打开面板就暂停和切歌；需要局域网里有 Roon Server |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
+| [显示器](plugins/display/) | 调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕；多个显示器可以一起调亮或调暗 |
 
 ## 上架要求
 
@@ -54,4 +55,4 @@ cargo deny check                       # 许可证与来源（deny.toml 与 Fina
 
 ## 许可证
 
-除各插件目录另有说明外，本仓库以 MIT 或 Apache-2.0 双许可证发布，见 `LICENSE-MIT` 与 `LICENSE-APACHE`。
+除各插件目录另有说明外，本仓库以 Apache-2.0 许可证发布，见 `LICENSE-APACHE`；再分发时请保留 `NOTICE` 里的署名。

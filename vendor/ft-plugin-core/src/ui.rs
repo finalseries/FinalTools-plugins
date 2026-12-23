@@ -9,11 +9,16 @@
 //! text field whose `value` did not change between two trees, so a plug-in that redraws on every keystroke does not
 //! fight the caret.
 //!
+//! **A component, once released, stays.** Kinds, fields and events are only added; a field added later has a default, so
+//! what an older plug-in sends means what it did. `tests/released.jsonl` holds one of each as it is on the wire, and a test
+//! that reads it. A kind this host does not know yet is [`Kind::Unknown`], one line in its place, not the plug-in's end.
+//!
 //! [`Tree::check`] is the shape check the host runs on every tree before it draws it: a plug-in whose tree fails is
 //! told nothing and is stopped, as for any other protocol fault.
 
 use serde::{Deserialize, Serialize};
 
+use crate::document;
 use crate::protocol::{FileId, PictureId};
 
 /// Components in one tree.
@@ -35,6 +40,14 @@ pub const MAX_ACCEPT: usize = 32;
 pub const MAX_UNIT: usize = 8;
 /// Options of one choice.
 pub const MAX_OPTIONS: usize = 16;
+/// Options of one select.
+pub const MAX_SELECT: usize = 200;
+/// Lines a text area is high.
+pub const MAX_LINES: u8 = 16;
+/// Characters in a document. Each of its blocks counts as a component.
+pub const MAX_DOCUMENT: usize = 32_768;
+/// Actions of one panel.
+pub const MAX_ACTIONS: usize = 24;
 /// Tiles in one gallery.
 pub const MAX_TILES: usize = 200;
 /// Tiles side by side in a gallery.
@@ -65,11 +78,14 @@ pub enum Kind {
         #[serde(default)]
         style: TextStyle,
     },
-    /// A press is [`Event::Clicked`].
+    /// A press is [`Event::Clicked`]. `strong` fills it with the accent: what Enter in the input box does, or the one of
+    /// several that is on. The one that is on has nothing to do, so it is not `enabled` either; it keeps its colours.
     Button {
         label: String,
         #[serde(default = "yes")]
         enabled: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        strong: bool,
     },
     /// A single line of text the person edits. Each change is [`Event::Changed`]; Enter is [`Event::Submitted`].
     /// `masked` is for a secret such as a service key: the host draws a dot for each character instead of the text,
@@ -107,6 +123,49 @@ pub enum Kind {
         #[serde(default = "yes")]
         enabled: bool,
     },
+    /// Something that is on or off. A press is [`Event::Switched`] with what it is to be; the host draws what the tree says,
+    /// as with a choice. `check` draws a box with a tick instead of a switch: for one of several things picked, or
+    /// something agreed to, rather than something that is on from now.
+    Toggle {
+        label: String,
+        #[serde(default)]
+        on: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        check: bool,
+        #[serde(default = "yes")]
+        enabled: bool,
+    },
+    /// One of many options, which show when it is pressed; for a few, a [`Kind::Choice`] shows them all the time. Its events
+    /// and its `chosen` are a choice's. `placeholder` stands there while none is chosen.
+    Select {
+        #[serde(default)]
+        label: String,
+        options: Vec<RowButton>,
+        #[serde(default)]
+        chosen: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default = "yes")]
+        enabled: bool,
+    },
+    /// Text of any number of lines the person edits, `lines` of them in sight. Its breaks are `\n` alone, both ways. Each
+    /// change is [`Event::Changed`]; Enter is a new line, and Ctrl+Enter is [`Event::Submitted`] on a panel without
+    /// [`Kind::Actions`], whose first action it is otherwise.
+    TextArea {
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        placeholder: String,
+        #[serde(default = "four")]
+        lines: u8,
+    },
+    /// Formatted text: headings, lists, quotes, code, bold, links ([`crate::document`] says what is written how). A press on
+    /// a link is [`Event::LinkClicked`]; opening it is the plug-in's to do.
+    Document { text: String },
+    /// What can be done on this panel, the first of them the main one. At most one in a tree, and wherever it is there, it is
+    /// drawn as a bar under the panel that does not scroll: the first as a button, which Ctrl+Enter presses anywhere and
+    /// Enter in the input box, all of them, when there are more, in a menu, which Ctrl+K opens. Each is [`Event::Acted`].
+    Actions { actions: Vec<Action> },
     /// Pictures side by side in `columns`, as many rows as they take. A press on a tile, and an arrow key that moves to it,
     /// is [`Event::TileClicked`]; the host marks the tile `chosen` names (empty for none), as with a choice.
     Gallery {
@@ -150,7 +209,13 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "is_false")]
         large: bool,
     },
+    /// A small picture for a row, such as a logo or a sign, in a box of the same size for all of them. It is drawn in its
+    /// own colours, so the plug-in sends one that goes with the person's theme.
+    Icon { picture: Picture },
     Divider,
+    /// A kind of a later host: drawn as a line that says so. A plug-in does not send this one.
+    #[serde(other)]
+    Unknown,
 }
 
 fn yes() -> bool {
@@ -163,6 +228,10 @@ fn hundred() -> i32 {
 
 fn one() -> i32 {
     1
+}
+
+fn four() -> u8 {
+    4
 }
 
 fn is_false(b: &bool) -> bool {
@@ -202,6 +271,35 @@ pub struct RowButton {
     pub label: String,
 }
 
+/// One thing that can be done on a panel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Action {
+    /// Unique among the actions.
+    pub id: String,
+    pub label: String,
+    /// The keys that do it wherever the focus is: `ctrl+` or `ctrl+shift+` and a letter or a digit ([`shortcut`]), or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shortcut: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// It takes something away for good: its label is in the warning colour.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub danger: bool,
+}
+
+/// An action's keys: whether Shift is held with Ctrl, and the letter or digit. None for what cannot be one: the keys that
+/// edit a text or are the window's own ([`TAKEN`]) among them.
+pub fn shortcut(keys: &str) -> Option<(bool, char)> {
+    let rest = keys.strip_prefix("ctrl+")?;
+    let (shift, key) = rest.strip_prefix("shift+").map_or((false, rest), |key| (true, key));
+    let mut chars = key.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    ((c.is_ascii_lowercase() || c.is_ascii_digit()) && !TAKEN.contains(&(shift, c))).then_some((shift, c))
+}
+
+/// Select all, copy, cut, paste, undo and redo; the actions' menu, and the window's.
+pub const TAKEN: [(bool, char); 9] = [(false, 'a'), (false, 'c'), (false, 'x'), (false, 'v'), (false, 'z'), (false, 'y'), (true, 'z'), (false, 'k'), (false, 'm')];
+
 /// One picture of a gallery, or the place of one that is not there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tile {
@@ -237,7 +335,7 @@ pub enum Picture {
     Sent { picture: PictureId },
 }
 
-/// What the person did to a component, named by the ids the plug-in gave.
+/// What the person did to a component, named by the ids the plug-in gave, or in the input box.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Event {
@@ -253,10 +351,19 @@ pub enum Event {
     Dropped { id: String, files: Vec<DroppedFile> },
     RowClicked { list: String, row: String },
     RowButton { list: String, row: String, button: String },
-    /// Another option of choice `id`.
+    /// Another option of choice or select `id`.
     Chosen { id: String, option: String },
+    /// Toggle `id` is to be on, or off.
+    Switched { id: String, on: bool },
+    /// Action `action` of the actions `id`.
+    Acted { id: String, action: String },
+    /// A link in document `id`, by its address.
+    LinkClicked { id: String, link: String },
     /// Tile `tile` of gallery `id`.
     TileClicked { id: String, tile: String },
+    /// Enter in the input box, with the text there; and the Enter or click that opened the panel, when text followed the
+    /// keyword. The same text was told as [`crate::protocol::ToPlugin::Input`] before.
+    Entered { text: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,10 +401,14 @@ pub enum Fault {
     Accept(String),
     /// More rows than [`MAX_ROWS`], or more buttons on a row than [`MAX_ROW_BUTTONS`].
     Rows(String),
-    /// A choice of no options or more than [`MAX_OPTIONS`], or whose `chosen` is none of them.
+    /// A choice of no options or more than [`MAX_OPTIONS`] ([`MAX_SELECT`] for a select), or whose `chosen` is none of them.
     Choice(String),
     /// More tiles than [`MAX_TILES`], no columns or more than [`MAX_COLUMNS`], or a `chosen` that is none of the tiles.
     Gallery(String),
+    /// A text area of no lines or more than [`MAX_LINES`].
+    Lines(String),
+    /// No actions or more than [`MAX_ACTIONS`], a second [`Kind::Actions`], a shortcut that is none, or one given twice.
+    Actions(String),
 }
 
 /// An id as a plug-in writes it.
@@ -331,14 +442,49 @@ fn text_ok(s: &str, max: usize) -> bool {
 
 impl Tree {
     /// Whether slider `id` is there, enabled, and reaches `value`. What the person set on an older tree counts no more
-    /// otherwise.
+    /// otherwise. By its range alone: a number between two steps is a slider's too, for a tree may say one and the keys go
+    /// on from there.
     pub fn slides_to(&self, id: &str, value: i32) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Slider { min, max, enabled: true, .. }) if (min..=max).contains(&&value))
     }
 
-    /// Whether choice `id` is there, enabled, and has `option`.
+    /// Whether choice or select `id` is there, enabled, and has `option`.
     pub fn offers(&self, id: &str, option: &str) -> bool {
-        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Choice { options, enabled: true, .. }) if options.iter().any(|o| o.id == option))
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Choice { options, enabled: true, .. } | Kind::Select { options, enabled: true, .. }) if options.iter().any(|o| o.id == option))
+    }
+
+    /// Whether `id` is there and a text is typed in it: a text field or a text area.
+    pub fn takes_text(&self, id: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::TextField { .. } | Kind::TextArea { .. }))
+    }
+
+    /// Whether `value` can have been typed in `id`: no line break in a text field, which a text area may have been before it.
+    pub fn takes_value(&self, id: &str, value: &str) -> bool {
+        match self.find(id).map(|n| &n.kind) {
+            Some(Kind::TextArea { .. }) => true,
+            Some(Kind::TextField { .. }) => !value.contains('\n'),
+            _ => false,
+        }
+    }
+
+    /// Whether toggle `id` is there and enabled.
+    pub fn switches(&self, id: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Toggle { enabled: true, .. }))
+    }
+
+    /// The panel's actions and the id of their component.
+    pub fn actions(&self) -> Option<(&str, &[Action])> {
+        self.root.actions()
+    }
+
+    /// Whether `id` is the panel's actions and has `action`, enabled.
+    pub fn acts(&self, id: &str, action: &str) -> bool {
+        self.actions().is_some_and(|(at, actions)| at == id && actions.iter().any(|a| a.id == action && a.enabled))
+    }
+
+    /// Whether document `id` is there and has a link to `address`.
+    pub fn links_to(&self, id: &str, address: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Document { text }) if document::links_to(&document::parse(text), address))
     }
 
     /// Whether gallery `id` is there and has `tile`.
@@ -350,7 +496,10 @@ impl Tree {
     pub fn check(&self) -> Result<(), Fault> {
         let mut seen = Vec::new();
         let mut count = 0usize;
-        self.root.check(1, &mut seen, &mut count)
+        self.root.check(1, &mut seen, &mut count)?;
+        let mut bars = Vec::new();
+        self.root.bars(&mut bars);
+        bars.get(1).map_or(Ok(()), |second| Err(Fault::Actions((*second).into())))
     }
 
     /// The component with this id, if any.
@@ -442,9 +591,41 @@ impl Node {
                     return Err(Fault::Slider(self.id.clone()));
                 }
             }
-            Kind::Choice { label, options, chosen, .. } => {
+            Kind::Toggle { label, .. } => text(label, MAX_TEXT)?,
+            Kind::TextArea { value, placeholder, lines } => {
+                text(value, MAX_VALUE)?;
+                text(placeholder, MAX_TEXT)?;
+                if !(1..=MAX_LINES).contains(lines) {
+                    return Err(Fault::Lines(self.id.clone()));
+                }
+            }
+            Kind::Document { text: t } => {
+                text(t, MAX_DOCUMENT)?;
+                *count += document::parse(t).len();
+                if *count > MAX_NODES {
+                    return Err(Fault::Nodes);
+                }
+            }
+            Kind::Actions { actions } => {
+                if !(1..=MAX_ACTIONS).contains(&actions.len()) {
+                    return Err(Fault::Actions(self.id.clone()));
+                }
+                unique(actions.iter().map(|a| a.id.as_str()))?;
+                actions.iter().try_for_each(|a| text(&a.label, MAX_TEXT))?;
+                let keys: Vec<&str> = actions.iter().map(|a| a.shortcut.as_str()).filter(|k| !k.is_empty()).collect();
+                if keys.iter().enumerate().any(|(i, k)| shortcut(k).is_none() || keys[..i].contains(k)) {
+                    return Err(Fault::Actions(self.id.clone()));
+                }
+            }
+            Kind::Choice { label, options, chosen, .. } | Kind::Select { label, options, chosen, .. } => {
                 text(label, MAX_TEXT)?;
-                if !(1..=MAX_OPTIONS).contains(&options.len()) {
+                let most = if let Kind::Select { placeholder, .. } = &self.kind {
+                    text(placeholder, MAX_TEXT)?;
+                    MAX_SELECT
+                } else {
+                    MAX_OPTIONS
+                };
+                if !(1..=most).contains(&options.len()) {
                     return Err(Fault::Choice(self.id.clone()));
                 }
                 unique(options.iter().map(|o| o.id.as_str()))?;
@@ -464,9 +645,26 @@ impl Node {
                 }
             }
             Kind::Picture { caption, .. } => text(caption, MAX_TEXT)?,
-            Kind::Divider => {}
+            Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
         }
         Ok(())
+    }
+
+    /// The ids of every [`Kind::Actions`] here, of which a tree has one at most.
+    fn bars<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match &self.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.bars(out)),
+            Kind::Actions { .. } => out.push(&self.id),
+            _ => {}
+        }
+    }
+
+    fn actions(&self) -> Option<(&str, &[Action])> {
+        match &self.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().find_map(Node::actions),
+            Kind::Actions { actions } => Some((&self.id, actions)),
+            _ => None,
+        }
     }
 
     fn find(&self, id: &str) -> Option<&Node> {
@@ -514,8 +712,9 @@ mod tests {
                     ),
                     node("progress", Kind::Progress { value: Some(0.5) }),
                     node("sep", Kind::Divider),
-                    node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true })] }),
+                    node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true, strong: false })] }),
                     node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new(), large: false }),
+                    node("logo", Kind::Icon { picture: Picture::Sent { picture: PictureId(8) } }),
                 ],
             ),
         }
@@ -536,6 +735,7 @@ mod tests {
         let text = r#"{"root":{"id":"r","kind":"column","children":[
             {"id":"t","kind":"text","text":"hi"},
             {"id":"b","kind":"button","label":"go"},
+            {"id":"o","kind":"button","label":"on","enabled":false,"strong":true},
             {"id":"f","kind":"text_field"},
             {"id":"d","kind":"drop_zone","label":"drop"},
             {"id":"l","kind":"list","rows":[{"id":"x","title":"X"}]},
@@ -546,13 +746,81 @@ mod tests {
         let t: Tree = serde_json::from_str(text).unwrap();
         assert_eq!(t.check(), Ok(()));
         assert_eq!(t.find("t").unwrap().kind, Kind::Text { text: "hi".into(), style: TextStyle::Body });
-        assert_eq!(t.find("b").unwrap().kind, Kind::Button { label: "go".into(), enabled: true });
+        assert_eq!(t.find("b").unwrap().kind, Kind::Button { label: "go".into(), enabled: true, strong: false });
+        assert_eq!(t.find("o").unwrap().kind, Kind::Button { label: "on".into(), enabled: false, strong: true });
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
         assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false });
-        assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r","kind":"window"}}"#).is_err());
+        assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r"}}"#).is_err(), "a component of no kind");
+    }
+
+    /// A plug-in made for a later host has a line where its new component would be, and goes on.
+    #[test]
+    fn a_kind_of_a_later_host_is_unknown_and_no_fault() {
+        let text = r#"{"root":{"id":"r","kind":"column","children":[{"id":"m","kind":"map","at":[1,2],"children":[{"id":"x"}]},{"id":"t","kind":"text","text":"hi","glow":true}]}}"#;
+        let t: Tree = serde_json::from_str(text).unwrap();
+        assert_eq!((t.check(), &t.find("m").unwrap().kind), (Ok(()), &Kind::Unknown));
+        assert_eq!(t.find("t").unwrap().kind, Kind::Text { text: "hi".into(), style: TextStyle::Body }, "a field of a later one is passed over");
+    }
+
+    #[test]
+    fn a_select_has_more_options_than_a_choice() {
+        let select = |count: usize, chosen: &str| Tree { root: node("s", Kind::Select { label: String::new(), options: (0..count).map(|i| option(&i.to_string())).collect(), chosen: chosen.into(), placeholder: "选一个".into(), enabled: true }) };
+        assert_eq!(select(MAX_SELECT, "7").check(), Ok(()));
+        for (count, chosen) in [(0, ""), (MAX_SELECT + 1, ""), (3, "3")] {
+            assert_eq!(select(count, chosen).check(), Err(Fault::Choice("s".into())));
+        }
+        assert!(select(3, "").offers("s", "2") && !select(3, "").offers("s", "3"));
+    }
+
+    #[test]
+    fn a_text_area_keeps_its_line_breaks_and_its_lines_are_few() {
+        let area = |value: &str, lines| Tree { root: node("a", Kind::TextArea { value: value.into(), placeholder: "一行\n两行".into(), lines }) };
+        assert_eq!(area("一\n二\n", MAX_LINES).check(), Ok(()));
+        assert_eq!(area("一\r\n二", 4).check(), Err(Fault::Text("a".into())));
+        for lines in [0, MAX_LINES + 1] {
+            assert_eq!(area("", lines).check(), Err(Fault::Lines("a".into())));
+        }
+        assert!(area("", 1).takes_text("a") && !area("", 1).takes_text("b"));
+        let field = Tree { root: node("a", Kind::TextField { value: String::new(), placeholder: String::new(), masked: false }) };
+        assert_eq!([area("", 1).takes_value("a", "一\n二"), field.takes_value("a", "一\n二"), field.takes_value("a", "一"), field.takes_value("b", "一")], [true, false, true, false]);
+    }
+
+    #[test]
+    fn a_document_counts_its_blocks() {
+        let document = |text: String| Tree { root: node("d", Kind::Document { text }) };
+        assert_eq!(document("- a\n".repeat(MAX_NODES - 1)).check(), Ok(()));
+        assert_eq!(document("- a\n".repeat(MAX_NODES)).check(), Err(Fault::Nodes));
+        assert_eq!(document("a".repeat(MAX_DOCUMENT + 1)).check(), Err(Fault::Text("d".into())));
+        let t = document("[a](https://a.b)".into());
+        assert_eq!([t.links_to("d", "https://a.b"), t.links_to("d", "https://a.c"), t.links_to("e", "https://a.b")], [true, false, false]);
+    }
+
+    #[test]
+    fn actions_are_one_bar_with_keys_of_their_own() {
+        let action = |id: &str, shortcut: &str, enabled| Action { id: id.into(), label: id.into(), shortcut: shortcut.into(), enabled, danger: false };
+        let bar = |id: &str, actions: Vec<Action>| node(id, Kind::Actions { actions });
+        let alone = |actions| Tree { root: bar("do", actions) };
+        let t = Tree { root: column("root", vec![column("in", vec![bar("do", vec![action("send", "", true), action("drop", "ctrl+shift+d", false)])])]) };
+        assert_eq!(t.check(), Ok(()));
+        assert_eq!(t.actions().map(|(id, actions)| (id, actions.len())), Some(("do", 2)));
+        assert_eq!([t.acts("do", "send"), t.acts("do", "drop"), t.acts("do", "x"), t.acts("in", "send")], [true, false, false, false]);
+        let two = Tree { root: column("root", vec![bar("one", vec![action("a", "", true)]), bar("two", vec![action("a", "", true)])]) };
+        assert_eq!(two.check(), Err(Fault::Actions("two".into())));
+        for actions in [vec![], (0..=MAX_ACTIONS).map(|i| action(&i.to_string(), "", true)).collect(), vec![action("a", "ctrl+d", true), action("b", "ctrl+d", true)], vec![action("a", "ctrl+c", true)]] {
+            assert_eq!(alone(actions).check(), Err(Fault::Actions("do".into())));
+        }
+        assert_eq!(alone(vec![action("a", "", true), action("a", "", true)]).check(), Err(Fault::Duplicate("a".into())));
+    }
+
+    #[test]
+    fn a_shortcut_is_ctrl_and_a_key_that_is_free() {
+        assert_eq!(["ctrl+d", "ctrl+shift+c", "ctrl+1"].map(shortcut), [Some((false, 'd')), Some((true, 'c')), Some((false, '1'))]);
+        for none in ["", "d", "ctrl+", "ctrl+D", "ctrl+dd", "ctrl+enter", "alt+d", "shift+ctrl+d", "ctrl+é", "ctrl+k", "ctrl+v", "ctrl+shift+z"] {
+            assert_eq!(shortcut(none), None, "{none}");
+        }
     }
 
     fn option(id: &str) -> RowButton {
