@@ -851,8 +851,9 @@ impl ImageGen {
         self.settings
             .take(&origin.model, &origin.size, &origin.quality);
         self.changed = true;
-        let written = !before.0.trim().is_empty() && before.0 != self.prompt;
-        if self.before.is_none() && (written || before.1 != self.settings) {
+        // Whatever this press changed can be had back, an empty box too.
+        let now = (self.prompt.clone(), self.settings.clone());
+        if self.before.is_none() && before != now {
             self.before = Some(before);
         }
     }
@@ -1651,7 +1652,7 @@ impl ImageGen {
             false,
         )];
         if self.before.is_some() {
-            prompt.push(button("undo", "恢复刚才写的", true));
+            prompt.push(button("undo", "撤销", true));
         }
         prompt.push(button("generate", "生成", true));
         children.push(row("prompt_row", prompt));

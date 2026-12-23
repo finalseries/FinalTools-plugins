@@ -157,12 +157,9 @@ fn attribute(origin: &Origin) -> Option<String> {
     (json.len() <= MAX_JSON).then(|| xml_escape(&json))
 }
 
-/// What the attribute starts with.
-const GENERATION: &str = "ftig:Generation=\"";
-
 /// What of an XMP packet is this plug-in's.
 fn description(attribute: &str) -> String {
-    format!("<rdf:Description xmlns:ftig=\"{NAMESPACE}\" {GENERATION}{attribute}\"/>")
+    format!("<rdf:Description xmlns:ftig=\"{NAMESPACE}\" ftig:Generation=\"{attribute}\"/>")
 }
 
 fn xmp(description: &str) -> String {
@@ -171,39 +168,96 @@ fn xmp(description: &str) -> String {
     )
 }
 
-/// Where in an XMP packet the values of this plug-in's attribute are: those whose own tag says what `ftig` is.
-fn values(packet: &str) -> Vec<Range<usize>> {
-    let own = format!("xmlns:ftig=\"{NAMESPACE}\"");
-    let value = |(at, _): (usize, &str)| {
-        let from = at + GENERATION.len();
-        let to = from + packet[from..].find('"')?;
-        // No `<` stands in a tag but the one it starts with, and it ends at the first `>` outside quotes.
-        let tag = &packet[packet[..at].rfind('<')?..];
-        let mut quote = None;
-        let end = tag.find(|c| match quote {
-            Some(q) => {
-                quote = (c != q).then_some(q);
-                false
-            }
-            None => {
-                quote = matches!(c, '"' | '\'').then_some(c);
-                c == '>'
-            }
-        })?;
-        tag[..end].contains(&own).then_some(from..to)
+/// A tag's name, its attributes as (name, where the value is with its quotes), and what follows the tag. None for one that
+/// is not well formed.
+type Tag<'a> = (&'a str, Vec<(&'a str, Range<usize>)>, usize);
+
+fn tag(xml: &str, start: usize) -> Option<Tag<'_>> {
+    let word = |from: usize| {
+        let ends = |c: char| c.is_whitespace() || matches!(c, '=' | '>' | '/');
+        from + xml[from..].find(ends).unwrap_or(0)
     };
-    packet.match_indices(GENERATION).filter_map(value).collect()
+    let past_blanks = |from: usize| xml.len() - xml[from..].trim_start().len();
+    let mut at = word(start);
+    let name = &xml[start..at];
+    let mut attributes = Vec::new();
+    loop {
+        at = past_blanks(at);
+        if xml[at..].starts_with(['/', '>']) {
+            return (!name.is_empty()).then_some((name, attributes, at));
+        }
+        let end = word(at);
+        let equals = past_blanks(end);
+        let from = past_blanks(equals + xml[equals..].strip_prefix('=').map(|_| 1)?);
+        let quote = xml[from..]
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''))?;
+        let to = from + 2 + xml[from + 1..].find(quote)?;
+        attributes.push((&xml[at..end], from..to));
+        at = to;
+    }
 }
 
-/// The packet `there` with `attribute` in it: the one written before has it instead of its own, wherever another program put
-/// that, and all else stays as it is. None when there is no place for it, or one is there that is not surely ours.
+/// Where in an XMP packet the values of this plug-in's attribute are, with their quotes: those whose name means it where they
+/// stand, whatever prefix another program gave it. None when the packet is not well formed, or has it in another form.
+fn values(xml: &str) -> Option<Vec<Range<usize>>> {
+    // The prefixes declared around the place read, each with whether it is ours; and how many there were before each element
+    // that is open.
+    let (mut prefixes, mut open): (Vec<(&str, bool)>, Vec<usize>) = (Vec::new(), Vec::new());
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(next) = xml[at..].find('<') {
+        let from = at + next + 1;
+        let rest = &xml[from..];
+        let passed = [("!--", "-->"), ("![CDATA[", "]]>"), ("?", "?>"), ("!", ">")];
+        if let Some((_, end)) = passed.iter().find(|(start, _)| rest.starts_with(start)) {
+            at = from + rest.find(end)? + end.len();
+            continue;
+        }
+        if rest.starts_with('/') {
+            prefixes.truncate(open.pop()?);
+            at = from + rest.find('>')? + 1;
+            continue;
+        }
+        let (name, attributes, end) = tag(xml, from)?;
+        let before = prefixes.len();
+        for (name, value) in &attributes {
+            if let Some(prefix) = name.strip_prefix("xmlns:") {
+                prefixes.push((prefix, xml[value.start + 1..value.end - 1] == *NAMESPACE));
+            }
+        }
+        let ours = |name: &str| {
+            let prefix = name.strip_suffix(":Generation");
+            let declared = prefixes.iter().rev().find(|(p, _)| Some(*p) == prefix);
+            declared.is_some_and(|(_, ours)| *ours)
+        };
+        if ours(name) {
+            return None;
+        }
+        found.extend(
+            attributes
+                .iter()
+                .filter(|(name, _)| ours(name))
+                .map(|(_, value)| value.clone()),
+        );
+        if xml[end..].starts_with('/') {
+            prefixes.truncate(before);
+        } else {
+            open.push(before);
+        }
+        at = end + xml[end..].find('>')? + 1;
+    }
+    open.is_empty().then_some(found)
+}
+
+/// The packet `there` with `attribute` in it: the one written before has it instead of its own, and all else stays as it is.
+/// None when there is no place for it, or when more than one is there.
 fn merged(there: &[u8], attribute: &str) -> Option<String> {
     let mut packet = std::str::from_utf8(there).ok()?.to_string();
-    match &values(&packet)[..] {
-        [one] => packet.replace_range(one.clone(), attribute),
-        [] if !(packet.contains(NAMESPACE) && packet.contains("Generation")) => {
-            packet.insert_str(packet.rfind("</rdf:RDF>")?, &description(attribute))
-        }
+    match &values(&packet)?[..] {
+        [one] => packet.replace_range(one.clone(), &format!("\"{attribute}\"")),
+        [] => packet.insert_str(packet.rfind("</rdf:RDF>")?, &description(attribute)),
         _ => return None,
     }
     Some(packet)
@@ -283,7 +337,8 @@ pub fn origin(picture: &[u8]) -> Option<Origin> {
         .filter_map(|(_, data, _)| data.strip_prefix(XMP_KEYWORD)?.strip_prefix(&[0; 5]));
     in_jpeg.chain(in_png).find_map(|xmp| {
         let text = std::str::from_utf8(xmp).ok()?;
-        let value = &text[values(text).first()?.clone()];
+        let value = values(text)?.first()?.clone();
+        let value = &text[value.start + 1..value.end - 1];
         if value.len() > 6 * MAX_JSON {
             return None;
         }
@@ -572,32 +627,58 @@ pub(crate) mod tests {
             assert!(small(&written, THUMB_SIDE).is_some());
         }
         assert!(packets(&once)[0].contains("<rdf:Description about=\"\"/>"));
-        // Another program put more beside it, in another order and on other lines: only the prompt changes.
-        let around = |own: &str| {
-            format!("<rdf:RDF xmlns:rdf=\"r\"><rdf:Description rdf:about=\"\"\n xmlns:ftig=\"{NAMESPACE}\"\n dc:title=\"猫\"\n {GENERATION}{own}\"\n dc:format=\"image/jpeg\"><dc:x/></rdf:Description></rdf:RDF>")
+        // Another program put more around it, in another order and on other lines, or under another name, or declared it
+        // further out: only the prompt changes.
+        let packet = |outer: &str, inner: &str| {
+            format!("<?xpacket begin=\"\"?><!-- <a --><rdf:RDF xmlns:rdf=\"r\"{outer}><rdf:Description rdf:about=\"\"\n {inner}\n dc:title='a > \"b\"'><dc:x/>y</rdf:Description></rdf:RDF>")
         };
         let rewritten =
-            |own: &str| jpg_with(&[&app1(&[XMP_SEGMENT, around(own).as_bytes()].concat())]);
-        let own = |o: &Origin| attribute(o).unwrap();
-        assert_eq!(
-            packets(&with_origin(rewritten(&own(&made())), &other)),
-            [around(&own(&other))]
-        );
-        // Two of them, or one under another name: which is meant is not known, so the picture stays as it is.
-        let twice = around("a").replace("<dc:x/>", &description("b"));
-        let renamed = around("a")
-            .replace("ftig:", "own:")
-            .replace(":ftig", ":own");
-        // Ours is declared around it, and the tag itself gives the name to another.
-        let rebound = format!("<rdf:RDF xmlns:rdf=\"r\" xmlns:ftig=\"{NAMESPACE}\"><rdf:Description xmlns:ftig=\"other\" {GENERATION}a\"/></rdf:RDF>");
-        for unclear in [twice, renamed, rebound] {
-            let picture = jpg_with(&[&app1(&[XMP_SEGMENT, unclear.as_bytes()].concat())]);
-            assert_eq!(with_origin(picture.clone(), &other), picture);
+            |packet: &str| jpg_with(&[&app1(&[XMP_SEGMENT, packet.as_bytes()].concat())]);
+        let own = |o: &Origin| format!("\"{}\"", attribute(o).unwrap());
+        let ours = format!(" xmlns:ftig=\"{NAMESPACE}\"");
+        type Form<'a> = &'a dyn Fn(&str) -> String;
+        let forms: [Form; 4] = [
+            &|own| packet("", &format!("dc:a=\"1\"{ours} ftig:Generation={own}")),
+            &|own| packet("", &format!("ftig:Generation={own}{ours}")),
+            &|own| packet(&ours, &format!("ftig:Generation = {own}")).replace(" = ", "="),
+            &|own| {
+                packet(
+                    &ours.replace("ftig", "own"),
+                    &format!(
+                        "xmlns:ftig=\"other\" ftig:Generation=\"theirs\" own:Generation={own}"
+                    ),
+                )
+            },
+        ];
+        for form in forms {
+            let picture = rewritten(&form(&own(&made())));
+            assert_eq!(origin(&picture), Some(made()));
+            assert_eq!(packets(&with_origin(picture, &other)), [form(&own(&other))]);
         }
-        // Declared and not used: there is room for it.
-        let declared = format!("<rdf:RDF xmlns:rdf=\"r\" xmlns:ftig=\"{NAMESPACE}\"><rdf:Description rdf:about=\"\"/></rdf:RDF>");
-        let picture = jpg_with(&[&app1(&[XMP_SEGMENT, declared.as_bytes()].concat())]);
-        assert_eq!(origin(&with_origin(picture, &other)), Some(other.clone()));
+        // Declared and not used, or what is used is another's: there is room for ours, and theirs stays.
+        for theirs in [
+            packet(&ours, ""),
+            packet(&ours, "xftig:Generation=\"theirs\""),
+            packet(&ours, "xmlns:ftig=\"other\" ftig:Generation=\"theirs\""),
+        ] {
+            let written = with_origin(rewritten(&theirs), &other);
+            assert_eq!(origin(&written), Some(other.clone()));
+            assert_eq!(
+                packets(&written)[0].replace(&description(&attribute(&other).unwrap()), ""),
+                theirs
+            );
+        }
+        // Two of them, ours as an element, or no XML at all: which is meant is not known, so the picture stays as it is.
+        for unclear in [
+            packet(&ours, "ftig:Generation=\"a\"")
+                .replace("<dc:x/>", "<dc:x ftig:Generation=\"b\"/>"),
+            packet(&ours, "").replace("<dc:x/>", "<ftig:Generation>a</ftig:Generation>"),
+            packet(&ours, "ftig:Generation=a"),
+            packet("", "").replace("</rdf:Description>", ""),
+        ] {
+            let picture = rewritten(&unclear);
+            assert_eq!(with_origin(picture.clone(), &other), picture, "{unclear}");
+        }
         // XMP of a form it cannot be put into: nothing is hidden behind a second packet.
         let odd = jpg_with(&[&app1(&[XMP_SEGMENT, b"<x/>"].concat())]);
         assert_eq!(with_origin(odd.clone(), &made()), odd);

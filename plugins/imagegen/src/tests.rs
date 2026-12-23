@@ -1030,10 +1030,8 @@ fn the_record_brings_back_the_key_the_settings_and_the_list() {
     );
     act(&mut again, "reuse");
     assert_eq!(again.prompt, "一只猫");
-    assert!(
-        again.tree().find("undo").is_none(),
-        "nothing was written before"
-    );
+    click(&mut again, "undo");
+    assert_eq!(again.prompt, "", "as it was before that press");
     let tree = format!("{:?}", again.tree());
     assert!(!tree.contains(KEY), "the key is never shown");
 }
