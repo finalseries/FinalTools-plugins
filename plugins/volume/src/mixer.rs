@@ -479,7 +479,15 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'a, M, T> {
             stale = self.tries < LISTS && (self.marks.to_list() || !self.listed);
         }
         self.tries = 0;
-        for (id, change) in std::mem::take(&mut self.wishes) {
+        let mut wishes = std::mem::take(&mut self.wishes);
+        // So that nothing is heard at a volume it is no longer meant to have.
+        wishes.sort_by_key(|(_, change)| match change {
+            Change::Muted(true) => 0,
+            Change::Percent(_) => 1,
+            Change::Muted(false) => 2,
+        });
+        let mut refused = HashSet::new();
+        for (id, change) in wishes {
             // Of a program all is changed or nothing: a part would be heard as before.
             let known = self.known.contains(&id) && !self.marks.to_list();
             let all = |k: &&Key| k.owner.is_none() || known;
@@ -500,13 +508,16 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done)> Worker<'a, M, T> {
                     }
                     self.done.set.retain(|(of, _)| *of != id);
                     self.done.set.push((id, took));
-                    if took {
+                    if !took {
+                        refused.insert(id);
+                    } else {
                         self.done.taken.retain(|(of, _)| *of != id);
                         self.done.taken.push((id, p.clamp(0, 100)));
                     }
                 }
                 Change::Muted(muted) => {
-                    let took = key.is_some_and(|key| self.mixer.mute(key, muted));
+                    let may = muted || !refused.contains(&id);
+                    let took = may && key.is_some_and(|key| self.mixer.mute(key, muted));
                     self.done.muted.retain(|(of, _)| *of != id);
                     self.done.muted.push((id, took));
                 }
@@ -1081,6 +1092,39 @@ mod tests {
                 (80, vec![])
             ]
         );
+    }
+
+    #[test]
+    fn nothing_is_unmuted_before_its_volume_is_set() {
+        let wishes = |muted| {
+            let unmute = [Change::Percent(10), Change::Muted(muted)];
+            unmute.into_iter().chain([Change::Percent(11)])
+        };
+        for (muted, refuses, did) in [
+            (false, false, &["web 0.11", "web muted false"][..]),
+            (true, false, &["web muted true", "web 0.11"]),
+            // As loud as it was it stays muted, and that is told.
+            (false, true, &["web 0.11"]),
+        ] {
+            let mut fake = Fake {
+                refuses,
+                ..Fake::default()
+            };
+            let mut told = Done::default();
+            run(&mut fake, |look, _, done, _, to| {
+                if look == 1 {
+                    for (at, change) in wishes(muted).enumerate() {
+                        to.send(set(1, change, at as u64 + 1)).unwrap();
+                    }
+                } else {
+                    told = done.clone();
+                    to.send(Order::Stop).unwrap();
+                }
+            });
+            let changes: Vec<_> = fake.did.iter().filter(|d| d.starts_with("web")).collect();
+            assert_eq!(changes, did);
+            assert_eq!((told.through, told.muted), (3, vec![(1, !refuses)]));
+        }
     }
 
     #[test]
