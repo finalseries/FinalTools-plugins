@@ -9,7 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::time::{Duration, Instant};
 
 use safe_read::location::{extension, visible};
-use safe_read::{Selected, State, View};
+use safe_read::{Place, Selected, State, View};
 
 /// So many windows can be pinned.
 pub const MOST: usize = 6;
@@ -349,7 +349,7 @@ impl Desk {
     }
 
     /// What there is to say of a file that is read.
-    pub fn seen(&mut self, load: Load, view: View, now: Instant) -> Vec<Effect> {
+    pub fn seen(&mut self, load: Load, mut view: View, now: Instant) -> Vec<Effect> {
         let of = |w: &Window| {
             let front = w.front.as_ref().map(|f| f.load);
             front == Some(load) || w.next.as_ref().map(|n| n.load) == Some(load)
@@ -358,6 +358,11 @@ impl Desk {
             return Vec::new();
         };
         let is_loading = view.state == State::Loading;
+        let front = window.front.as_ref().filter(|f| f.load == load);
+        let next = window.next.as_ref().map(|n| &n.subject);
+        if let Some(name) = front.map(|f| &f.subject).or(next).and_then(named) {
+            view.name = name;
+        }
         if let Some(front) = window.front.as_mut().filter(|f| f.load == load) {
             if is_loading && front.view.state != State::Loading {
                 front.held.get_or_insert(now);
@@ -443,20 +448,44 @@ fn turn(id: Id, window: &mut Window, next: Next, view: View) -> Vec<Effect> {
 fn selected(subject: &Subject, skipped: bool) -> Selected {
     match &subject.path {
         _ if skipped => Selected::Skipped(subject.name.to_string_lossy().into_owned()),
+        Some(path) if subject.what == What::Folder => Selected::Folder(path.into()),
         Some(path) => Selected::File(path.into()),
-        None => Selected::Item {
-            name: subject.title.clone(),
-            size: subject.size,
-            modified: subject.modified,
-        },
+        None => {
+            let name = subject.title.clone();
+            match place(&subject.id) {
+                Some(place) => Selected::Place { place, name },
+                None => Selected::Item {
+                    name,
+                    size: subject.size,
+                    modified: subject.modified,
+                },
+            }
+        }
     }
 }
 
+/// By the names Windows has given its own.
+/// <https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid>
+fn place(id: &[u16]) -> Option<Place> {
+    let id = String::from_utf16_lossy(id).to_uppercase();
+    [
+        ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", Place::Computer),
+        ("::{645FF040-5081-101B-9F08-00AA002F954E}", Place::Bin),
+    ]
+    .into_iter()
+    .find_map(|(name, place)| (id == name).then_some(place))
+}
+
+/// A drive has no name but the one File Explorer writes.
+fn named(subject: &Subject) -> Option<String> {
+    let path = subject.path.as_ref().map(std::path::Path::new);
+    let none = path.is_none_or(|p| p.file_name().is_none());
+    none.then(|| visible(&subject.title))
+        .filter(|t| !t.is_empty())
+}
+
 fn loading(subject: &Subject) -> View {
-    let name = match subject.what {
-        What::Other => visible(&subject.title),
-        _ => visible(&subject.name.to_string_lossy()),
-    };
+    let name = named(subject).unwrap_or_else(|| visible(&subject.name.to_string_lossy()));
     View {
         choice: 1,
         name,

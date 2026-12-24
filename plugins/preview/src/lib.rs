@@ -7,12 +7,11 @@
 //! - a reader for each file (`safe_read::worker`), which may crash or hang on it;
 //! - one that opens a file with the program it belongs to, and ends ([`open`]).
 //!
-//! There is no decoder yet. In its place is [`Count`], which reads a file and says how much that was.
+//! There is no decoder yet ([`DECODERS`]): of every file there is a card with what is known of it.
 
 #![cfg(windows)]
 #![forbid(unsafe_code)]
 
-mod count;
 mod panel;
 mod resident;
 mod settings;
@@ -23,10 +22,13 @@ use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::ToPlugin;
 use ft_plugin_guest::{Host, Plugin};
+use safe_read::worker::Decoder;
 
-pub use count::Count;
 use resident::Word;
 pub use shown::{open, show, OPEN, READ, SHOW};
+
+/// What can show a content.
+pub const DECODERS: &[&dyn Decoder] = &[];
 
 /// The windows have a second to end by themselves.
 const LAST: Duration = Duration::from_secs(3);

@@ -11,6 +11,7 @@ mod app;
 pub mod body;
 #[allow(unsafe_code)]
 mod canvas;
+mod card;
 pub mod desk;
 pub mod keys;
 pub mod kinds;
@@ -23,6 +24,7 @@ mod pane;
 pub mod place;
 #[allow(unsafe_code)]
 mod reader;
+mod region;
 #[allow(unsafe_code)]
 mod system;
 

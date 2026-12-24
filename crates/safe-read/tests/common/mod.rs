@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
-use safe_read::{Config, Previewer, Reason, Selected, State, View, Why};
+use safe_read::facts::{About, Counting, Fact, Tree};
+use safe_read::{Card, Config, Previewer, Reason, Selected, State, View, Why};
 
 pub const SOON: Duration = Duration::from_secs(5);
 
@@ -93,8 +94,11 @@ impl Preview {
     }
 
     pub fn select(&self, path: impl AsRef<Path>) {
-        let file = Selected::File(path.as_ref().to_path_buf());
-        self.choice.set(self.previewer.select(file));
+        self.choose(Selected::File(path.as_ref().to_path_buf()));
+    }
+
+    pub fn choose(&self, chosen: Selected) {
+        self.choice.set(self.previewer.select(chosen));
     }
 
     pub fn fetch(&self) {
@@ -111,6 +115,8 @@ impl Preview {
         let mut last = None;
         loop {
             match self.views.recv_timeout(by - Instant::now().min(by)) {
+                // Still of the one before.
+                Ok((_, view)) if view.choice < self.choice.get() => {}
                 Ok((_, view)) if enough(&view) => return view,
                 Ok((_, view)) => last = Some(brief(&view)),
                 Err(_) => panic!("not in {limit:?}; the last was {last:?}"),
@@ -144,7 +150,17 @@ pub fn settled(view: &View) -> bool {
     match &view.state {
         State::Loading | State::Fetching => false,
         State::Content(content) => !content.coming,
-        State::Card(_) => true,
+        State::Card(card) => {
+            let more = match &card.about {
+                About::Folder(Tree::Counted(_, counting)) => *counting == Counting::Going,
+                About::Computer(drives) => {
+                    drives.is_empty() || drives.iter().any(|d| d.space == Fact::Coming)
+                }
+                About::Bin(bin) => *bin == Fact::Coming,
+                _ => false,
+            };
+            !more && card.kind != Fact::Coming
+        }
     }
 }
 
@@ -155,11 +171,16 @@ pub fn content(view: &View) -> Vec<u8> {
     }
 }
 
-pub fn why(view: &View) -> Why {
+pub fn card(view: &View) -> &Card {
     match &view.state {
-        State::Card(card) => card.why.clone(),
+        State::Card(card) => card,
         _ => panic!("{:?}", brief(view)),
     }
+}
+
+pub fn why(view: &View) -> Why {
+    let why = card(view).why.clone();
+    why.unwrap_or_else(|| panic!("{:?}", brief(view)))
 }
 
 pub fn failed(view: &View) -> Reason {
@@ -176,6 +197,15 @@ pub fn brief(view: &View) -> (String, Vec<String>) {
         state => format!("{state:?}"),
     };
     (state, view.notes())
+}
+
+/// `mklink`, for which one need be nobody special.
+pub fn junction(link: &Path, target: &Path) {
+    let done = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([link, target])
+        .output();
+    assert!(done.unwrap().status.success());
 }
 
 /// What needs something this computer does not have. It must not go unseen where everything is there.

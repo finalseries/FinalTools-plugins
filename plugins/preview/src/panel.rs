@@ -83,12 +83,12 @@ pub(crate) fn of(look: &Look) -> Tree {
         slim: true,
     };
     all.push(node("file", drop_zone));
-    let so_far = "开发中：还不能显示文件的内容，预览窗口里只写读取了多少字节";
+    let so_far = "开发中：还不能显示文件的内容，预览窗口里只有文件、文件夹和磁盘的信息";
     all.push(text("so_far", so_far, TextStyle::Hint));
 
     all.push(node("line2", Kind::Divider));
     all.push(text("skips", "略过的类型", TextStyle::Title));
-    let what = "这些扩展名的文件只显示一张提示卡，不读取内容。";
+    let what = "这些扩展名的文件只显示信息，不读取内容。";
     all.push(text("skips_what", what, TextStyle::Hint));
     let field = Kind::TextField {
         value: look.draft.into(),

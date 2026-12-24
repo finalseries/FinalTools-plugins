@@ -511,3 +511,146 @@ fn when_the_scale_changes_it_is_as_sharp_and_all_there() {
         }
     }
 }
+
+/// How numbers are written, until it is dropped.
+struct Thousands(Vec<u16>);
+
+impl Thousands {
+    fn set(to: &[u16]) {
+        // SAFETY: the text ends with a 0 and outlives the call, and so do the others.
+        unsafe {
+            use windows::core::{w, PCWSTR};
+            use windows::Win32::Globalization::*;
+            let user = GetUserDefaultLCID();
+            SetLocaleInfoW(user, LOCALE_STHOUSAND, PCWSTR(to.as_ptr())).unwrap();
+            let what = LPARAM(w!("intl").as_ptr() as isize);
+            let (how, none) = (SMTO_ABORTIFHUNG, WPARAM(0));
+            SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, none, what, how, 200, None);
+        }
+    }
+
+    fn new(to: char) -> Thousands {
+        let mut before = vec![0; 8];
+        // SAFETY: no more is written than there is room for.
+        unsafe {
+            use windows::Win32::Globalization::*;
+            let length = GetLocaleInfoEx(None, LOCALE_STHOUSAND, Some(&mut before));
+            assert!(length > 0);
+            before.truncate(length as usize);
+        }
+        Thousands::set(&[to as u16, 0]);
+        Thousands(before)
+    }
+}
+
+impl Drop for Thousands {
+    fn drop(&mut self) {
+        Thousands::set(&self.0);
+    }
+}
+
+#[test]
+#[ignore = "takes the screen, and changes how all programs write numbers for a second"]
+fn numbers_are_written_as_they_are_set_and_at_once() {
+    let stage = Stage::new();
+    let folder = stage.at("box");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("f"), [0; 1_536]).unwrap();
+    stage.show(&folder, 1);
+    let window = stage.one();
+    stage.sees(window, &["总大小：1.5 KB（1,536 字节）"], ms(2_000));
+    {
+        let _other = Thousands::new('\'');
+        stage.sees(window, &["总大小：1.5 KB（1'536 字节）"], ms(1_000));
+    }
+    stage.sees(window, &["总大小：1.5 KB（1,536 字节）"], ms(1_000));
+}
+
+#[test]
+#[ignore = "takes the screen"]
+fn a_target_of_any_length_keeps_nobody_waiting() {
+    let stage = Stage::new();
+    let url = format!("https://example.com/{}\u{7}end", "a b/".repeat(90_000));
+    let long = stage.file("long.url", &format!("[InternetShortcut]\r\nURL={url}\r\n"));
+    let next = stage.file("next.txt", "here");
+    let began = Instant::now();
+    stage.show(&long, 1);
+    let window = stage.one();
+    stage.sees(
+        window,
+        &["快捷方式", "https://example.com/a b/a b/"],
+        ms(3_000),
+    );
+    println!("seen after {:?}", began.elapsed());
+    assert!(began.elapsed() < ms(1_500));
+    picture(window, "endless");
+    let began = Instant::now();
+    stage.follow(&next, 1);
+    stage.sees(window, &["here"], ms(3_000));
+    println!("the next one after {:?}", began.elapsed());
+    assert!(began.elapsed() < ms(1_000));
+    stage.close();
+}
+
+/// For somebody to look at: see `common::picture`.
+#[test]
+#[ignore = "takes the screen, and switches the colours of all programs"]
+fn cards_of_all_kinds() {
+    let stage = Stage::new();
+    let folder = stage.at("项目资料");
+    std::fs::create_dir_all(folder.join("一").join("二")).unwrap();
+    std::fs::write(folder.join("一").join("f"), "12345").unwrap();
+    let link = folder.join("一").join("二").join("回到上面");
+    let made = std::process::Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .args([&link, &folder])
+        .output();
+    assert!(made.unwrap().status.success());
+    let far = r"file://no-such-computer.invalid/share/setup.exe";
+    let shortcut = format!("[InternetShortcut]\r\nURL={far}\r\n");
+    let shortcut = stage.file("季度报告.pdf.url", &shortcut);
+    let long = format!("{}.unknown", "很长的名字 with spaces ".repeat(8));
+    let long = stage.file(&long, "fail");
+    let program = stage.file("photo.jpg.exe", "fail");
+    let was = colours();
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            set_colours(self.0);
+        }
+    }
+    let _back = Back(was);
+    for (light, name) in [(true, "light"), (false, "dark")] {
+        set_colours(light);
+        nap(300);
+        let see = |what: &str, words: &[&str]| {
+            let window = stage.one();
+            stage.sees(window, words, ms(3_000));
+            nap(250);
+            picture(window, &format!("{what}-{name}"));
+            stage.close();
+        };
+        stage.show(&folder, 1);
+        see("folder", &["至少", "有 1 个链接已略过，没有进入"]);
+        stage.show(&shortcut, 1);
+        see(
+            "shortcut",
+            &[
+                "没有检查目标是否存在",
+                far,
+                "目标在其他电脑上",
+                "目标是程序",
+            ],
+        );
+        stage.show(&long, 1);
+        see("long", &["名称：很长", "大小：4 字节"]);
+        stage.show(&program, 1);
+        see("program", &["程序"]);
+        stage.show(std::path::Path::new(r"C:\"), 1);
+        see("drive", &["代号：C:", "可用空间", "使用比例"]);
+        stage.show_own(COMPUTER, "此电脑");
+        see("computer", &["此电脑", "C:：", "已使用"]);
+        stage.show_own(BIN, "回收站");
+        see("bin", &["回收站"]);
+    }
+}

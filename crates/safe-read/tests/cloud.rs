@@ -12,11 +12,14 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
+use safe_read::facts::{About, Count, Counting, Fact, Tree};
 use safe_read::{Action, Reason, State, Why};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS};
 use windows::Win32::Storage::CloudFilters::*;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES,
+};
 
 const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
 const SIZE: usize = 300_000;
@@ -36,6 +39,8 @@ struct Cloud {
     ways: HashMap<String, Way>,
     /// Bytes asked for, by file.
     asked: Mutex<HashMap<String, u64>>,
+    /// How often a list was asked for.
+    lists: Mutex<u32>,
     go: Mutex<bool>,
     went: Condvar,
 }
@@ -70,6 +75,29 @@ unsafe extern "system" fn fetch(
     }
 }
 
+/// Somebody wants to know what is in a folder whose list is online. There is nothing in it.
+unsafe extern "system" fn list(info: *const CF_CALLBACK_INFO, _: *const CF_CALLBACK_PARAMETERS) {
+    // SAFETY: as in `fetch`.
+    unsafe {
+        let info = &*info;
+        let cloud = &*info.CallbackContext.cast::<Cloud>();
+        *cloud.lists.lock().unwrap() += 1;
+        let operation = CF_OPERATION_INFO {
+            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+            Type: CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS,
+            ConnectionKey: info.ConnectionKey,
+            TransferKey: info.TransferKey,
+            ..CF_OPERATION_INFO::default()
+        };
+        let mut parameters = CF_OPERATION_PARAMETERS {
+            ParamSize: size_of::<CF_OPERATION_PARAMETERS>() as u32,
+            ..CF_OPERATION_PARAMETERS::default()
+        };
+        parameters.Anonymous.TransferPlaceholders.CompletionStatus = STATUS_SUCCESS;
+        let _ = CfExecute(&operation, &mut parameters);
+    }
+}
+
 unsafe fn give(info: &CF_CALLBACK_INFO, status: NTSTATUS, bytes: &[u8], offset: i64, length: i64) {
     let operation = CF_OPERATION_INFO {
         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
@@ -100,7 +128,20 @@ struct Online {
 
 impl Online {
     fn new(files: &[(&str, Way)]) -> windows::core::Result<Online> {
+        Online::with(files, CF_POPULATION_POLICY_ALWAYS_FULL)
+    }
+
+    fn with(
+        files: &[(&str, Way)],
+        lists: CF_POPULATION_POLICY_PRIMARY,
+    ) -> windows::core::Result<Online> {
         let folder = Folder::new("cloud");
+        for parent in files
+            .iter()
+            .filter_map(|(name, _)| Path::new(name).parent())
+        {
+            std::fs::create_dir_all(folder.0.join(parent)).unwrap();
+        }
         let ways = files.iter().map(|(n, w)| (n.to_string(), *w)).collect();
         let cloud = Arc::new(Cloud {
             ways,
@@ -120,11 +161,15 @@ impl Online {
         };
         // Only what is asked for comes, so that a file can be here in part.
         policies.Hydration.Primary = CF_HYDRATION_POLICY_PARTIAL;
-        policies.Population.Primary = CF_POPULATION_POLICY_ALWAYS_FULL;
+        policies.Population.Primary = lists;
         let table = [
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_FETCH_DATA,
                 Callback: Some(fetch),
+            },
+            CF_CALLBACK_REGISTRATION {
+                Type: CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS,
+                Callback: Some(list),
             },
             CF_CALLBACK_REGISTRATION {
                 Type: CF_CALLBACK_TYPE_NONE,
@@ -154,6 +199,16 @@ impl Online {
 
     /// Puts a file there that is online.
     fn place(&self, name: &str) -> windows::core::Result<()> {
+        self.put(name, FILE_ATTRIBUTE_NORMAL, SIZE)
+    }
+
+    /// Or a folder of which only that is known.
+    fn put(
+        &self,
+        name: &str,
+        attributes: FILE_FLAGS_AND_ATTRIBUTES,
+        size: usize,
+    ) -> windows::core::Result<()> {
         let root = HSTRING::from(self.folder.0.as_path());
         let wide = HSTRING::from(name);
         let mut file = CF_PLACEHOLDER_CREATE_INFO {
@@ -163,13 +218,13 @@ impl Online {
             Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
             ..CF_PLACEHOLDER_CREATE_INFO::default()
         };
-        file.FsMetadata.FileSize = SIZE as i64;
+        file.FsMetadata.FileSize = size as i64;
         file.FsMetadata.BasicInfo = FILE_BASIC_INFO {
             CreationTime: 133_000_000_000_000_000,
             LastAccessTime: 133_000_000_000_000_000,
             LastWriteTime: 133_000_000_000_000_000,
             ChangeTime: 133_000_000_000_000_000,
-            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+            FileAttributes: attributes.0,
         };
         // SAFETY: as above.
         unsafe { CfCreatePlaceholders(&root, &mut [file], CF_CREATE_FLAG_NONE, None)? };
@@ -235,10 +290,7 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
         let view = preview.show(path(name));
         assert_eq!(why(&view), Why::Online, "{name}");
         assert_eq!(view.action(), Some((Action::Fetch, "下载并预览")));
-        let State::Card(card) = &view.state else {
-            panic!()
-        };
-        assert_eq!(card.size, Some(SIZE as u64));
+        assert_eq!(card(&view).size, Fact::Is(SIZE as u64));
         assert!(preview.during(Duration::from_millis(500)).is_empty());
         // Looked at again it is still there.
         assert_eq!(why(&preview.reload()), Why::Online);
@@ -295,4 +347,50 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
     assert!(content(&view) == png(SIZE, 7));
     online.go();
     assert!(preview.during(Duration::from_secs(1)).is_empty());
+}
+
+#[test]
+fn a_folder_with_files_that_are_online_is_counted_and_nothing_comes() {
+    let names = [r"box\a.png", r"box\b.txt"];
+    let files = names.map(|name| (name, Way::Comes));
+    // Files alone, and with a folder whose list is online as well.
+    for lists in [
+        CF_POPULATION_POLICY_ALWAYS_FULL,
+        CF_POPULATION_POLICY_PARTIAL,
+    ] {
+        let online = match Online::with(&files, lists) {
+            Ok(online) => online,
+            Err(e) => return cannot(&format!("no files can be kept online here: {e}")),
+        };
+        let unlisted = lists == CF_POPULATION_POLICY_PARTIAL;
+        if unlisted {
+            let name = r"box\unlisted";
+            online.put(name, FILE_ATTRIBUTE_DIRECTORY, 0).unwrap();
+        }
+        online.folder.file(r"box\here", "12345");
+        let before = *online.cloud.lists.lock().unwrap();
+        let preview = Preview::new();
+        let view = preview.show(online.folder.path("box"));
+        let count = Count {
+            files: 3,
+            folders: u64::from(unlisted),
+            bytes: 2 * SIZE as u64 + 5,
+            online: 2,
+            unlisted: u64::from(unlisted),
+            ..Count::default()
+        };
+        let about = About::Folder(Tree::Counted(count, Counting::Whole));
+        assert_eq!(card(&view).about, about);
+        assert_eq!(count.misses(), unlisted);
+        if unlisted {
+            // Chosen itself it is not listed either.
+            let view = preview.show(online.folder.path(r"box\unlisted"));
+            assert_eq!(card(&view).about, About::Folder(Tree::Online));
+        }
+        for name in names {
+            assert!(online.is_online(name));
+            assert_eq!(online.asked(name), 0);
+        }
+        assert_eq!(*online.cloud.lists.lock().unwrap(), before);
+    }
 }

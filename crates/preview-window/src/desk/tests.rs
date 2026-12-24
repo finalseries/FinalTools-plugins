@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use safe_read::facts::About;
 use safe_read::{Card, Content, Why};
 
 use super::*;
@@ -38,11 +39,7 @@ fn content(name: &str) -> State {
 }
 
 fn card() -> State {
-    State::Card(Card {
-        why: Why::Empty,
-        size: None,
-        modified: None,
-    })
+    State::Card(Card::of(Some(Why::Empty), About::File))
 }
 
 struct Test {
@@ -72,9 +69,11 @@ impl Test {
             match effect {
                 Effect::Start(load, selected) => {
                     let name = match selected {
-                        Selected::File(path) => path.file_name().unwrap().to_str().unwrap().into(),
+                        Selected::File(path) | Selected::Folder(path) => {
+                            path.file_name().unwrap().to_str().unwrap().into()
+                        }
                         Selected::Skipped(name) => format!("skipped {name}"),
-                        Selected::Item { name, .. } => name,
+                        Selected::Item { name, .. } | Selected::Place { name, .. } => name,
                     };
                     assert!(self.loads.insert(load, name).is_none());
                 }
@@ -464,4 +463,34 @@ fn five_thousand_things_in_any_order() {
         test.close(id);
     }
     assert!(test.open.is_empty() && test.loads.is_empty());
+}
+
+#[test]
+fn folders_drives_and_what_is_windows_own_are_chosen_as_that() {
+    let of = |what, path: Option<&str>, title: &str, id: &str| {
+        let subject = Subject {
+            what,
+            path: path.map(Into::into),
+            title: title.into(),
+            id: id.encode_utf16().collect(),
+            ..file("a.b")
+        };
+        (selected(&subject, false), loading(&subject).name)
+    };
+    let folder = of(What::Folder, Some(r"C:\a.b"), "x", "");
+    assert_eq!(folder, (Selected::Folder(r"C:\a.b".into()), "a.b".into()));
+    // A drive is called as File Explorer has it.
+    let drive = of(What::Folder, Some(r"C:\"), "系统 (C:)", "");
+    assert_eq!(drive, (Selected::Folder(r"C:\".into()), "系统 (C:)".into()));
+    for (id, place) in [
+        ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", Place::Computer),
+        ("::{645ff040-5081-101b-9f08-00aa002f954e}", Place::Bin),
+    ] {
+        let name = "名称".to_string();
+        let own = of(What::Other, None, "名称", id).0;
+        assert_eq!(own, Selected::Place { place, name });
+        // What is in it is not it.
+        let inside = of(What::Other, None, "名称", &format!(r"{id}\x")).0;
+        assert!(matches!(inside, Selected::Item { .. }));
+    }
 }

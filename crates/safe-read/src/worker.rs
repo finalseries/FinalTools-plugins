@@ -5,16 +5,23 @@
 use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::process::{read_frame, write_frame};
 use ft_plugin_core::wire;
 use serde::{Deserialize, Serialize};
 
+use crate::count::{self, count};
+use crate::facts::{Aim, Bin, Count, Drive, DriveKind, Fact, Halt};
 use crate::kind::{self, Format, HEAD};
+use crate::location::{self, visible, Location, Root};
 use crate::reason::{Limit, Reason};
+use crate::shell::{self, Kind};
+use crate::shortcut;
 use crate::source::{Fault, Source};
-use crate::survey::{survey, Stop, Surveyed};
+use crate::survey::{survey, Place, Stop, Surveyed};
 use crate::win;
 
 /// The most one piece of what is shown may be.
@@ -23,6 +30,12 @@ pub const MAX_PART: usize = 4 << 20;
 const TRIES: usize = 3;
 /// How long a file that was brought here whole may still be said to be online.
 const SETTLED: Duration = Duration::from_secs(3);
+/// How often a count that goes on is told.
+const STEP: Duration = Duration::from_millis(200);
+/// A card waits so long for its icon, not to change as soon as it is there.
+const ICON: Duration = Duration::from_millis(80);
+/// After so long without a word from the disk, what a file is called by its name is found out meanwhile.
+const LATE: Duration = Duration::from_secs(1);
 
 /// Shows files of some formats. A decoder says what it takes and how large a file it takes on; it may crash or hang.
 pub trait Decoder: Sync {
@@ -145,11 +158,18 @@ impl Out<'_> {
     }
 }
 
-/// To the worker. The path is the frame's payload: a name need not be Unicode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Order {
-    /// Fetch the file first, if it is online only and still this one.
-    pub fetch: Option<Mark>,
+/// To the worker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Order {
+    /// The path is the frame's payload: a name need not be Unicode.
+    Look {
+        /// Fetch the file first, if it is online only and still this one.
+        fetch: Option<Mark>,
+    },
+    /// Only what files with this extension are called: the one in question is on no disk.
+    Kind(String),
+    Computer,
+    Bin,
 }
 
 pub(crate) fn path_to_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
@@ -181,6 +201,19 @@ pub(crate) enum Said {
         total: Option<u64>,
     },
     End(End),
+    // What a card is told besides, after its `End`; the first two also before.
+    Kind(Option<String>),
+    /// The payload is an icon this wide and high.
+    Icon(u32),
+    /// What was counted so far: it is said also if that is no more, as long as the disk answers.
+    Count(Count),
+    /// It is counted, or cannot be.
+    Counted(Result<Option<Halt>, Reason>),
+    /// All of them, as far as they are known.
+    Drives(Vec<Drive>),
+    Bin(Option<Bin>),
+    /// There is nothing more to come.
+    Done,
 }
 
 /// By what a file is known again, and whether it is as it was.
@@ -225,8 +258,17 @@ pub(crate) enum End {
     },
     Online,
     Elsewhere(String),
-    Shortcut,
-    Folder,
+    Shortcut(Aim),
+    Folder {
+        modified: Option<u64>,
+        network: bool,
+        online: bool,
+    },
+    Drive(Drive),
+    NoDrive {
+        kind: DriveKind,
+        why: Reason,
+    },
     Empty,
     /// Nothing here shows files like it.
     Unsupported,
@@ -235,7 +277,7 @@ pub(crate) enum End {
     Failed(Reason),
 }
 
-struct Pipe(std::cell::RefCell<std::fs::File>);
+struct Pipe(Mutex<std::fs::File>);
 
 impl Pipe {
     fn say(&self, said: &Said) {
@@ -244,7 +286,8 @@ impl Pipe {
 
     fn send(&self, said: &Said, payload: &[u8]) {
         let frame = wire::encode(said, payload);
-        if write_frame(&mut *self.0.borrow_mut(), &frame).is_err() {
+        let mut to = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if write_frame(&mut *to, &frame).is_err() {
             // Nobody listens any more.
             std::process::exit(0);
         }
@@ -259,7 +302,7 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let Ok(Some(frame)) = read_frame(&mut input) else {
         std::process::exit(0)
     };
-    let Ok((Order { fetch }, path)) = wire::decode(&frame) else {
+    let Ok((order, path)) = wire::decode::<Order>(&frame) else {
         std::process::exit(2)
     };
     let path = path_from_bytes(path);
@@ -271,10 +314,247 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let Some(output) = win::take_output() else {
         std::process::exit(2)
     };
-    let pipe = Pipe(output.into());
-    let end = preview(&path, fetch, decoders, &pipe);
-    pipe.say(&Said::End(end));
+    let pipe = Arc::new(Pipe(Mutex::new(output)));
+    match order {
+        Order::Look { fetch } => look(&path, fetch, decoders, &pipe),
+        Order::Kind(extension) => {
+            Looks::start(&pipe, None).show(Kind::File(Some(extension)));
+        }
+        Order::Computer => {
+            let looks = Looks::start(&pipe, None);
+            looks.ask(Kind::Computer);
+            computer(&pipe);
+            looks.wait();
+        }
+        Order::Bin => {
+            let bin = shell::bin();
+            pipe.say(&Said::Bin(bin));
+            let full = bin.is_some_and(|b| b.items > 0);
+            Looks::start(&pipe, None).show(Kind::Bin(full));
+        }
+    }
+    pipe.say(&Said::Done);
     std::process::exit(0)
+}
+
+/// Previews what is at `path`, and of what has no content to show says what else there is to know.
+fn look(path: &std::ffi::OsStr, fetch: Option<Mark>, decoders: &[&dyn Decoder], pipe: &Arc<Pipe>) {
+    let name = Location::parse(path).and_then(|at| at.name().map(OsString::from));
+    let by_name = name.map(|n| Kind::File(location::extension(&n)));
+    let looks = Looks::start(pipe, by_name.clone());
+    let mut place = None;
+    let end = preview(path, fetch, decoders, pipe, &mut place);
+    let kind = match &end {
+        End::Whole { .. } | End::Part { .. } => return pipe.say(&Said::End(end)),
+        End::Folder { .. } => Some(Kind::Folder),
+        End::Drive(Drive { kind, .. }) | End::NoDrive { kind, .. } => Some(Kind::Drive(*kind)),
+        _ => by_name,
+    };
+    // Counted from here on, not from when its icon is there.
+    let counted = place.map(start_to_count);
+    if let Some(kind) = kind {
+        looks.ask(kind);
+        looks.wait_for(ICON);
+    } else {
+        pipe.say(&Said::Kind(None));
+    }
+    pipe.say(&Said::End(end));
+    if let Some(counted) = counted {
+        tell_count(&counted, pipe);
+    }
+    looks.wait();
+}
+
+/// The thread that finds out what a kind of thing is called and looks like: Windows may take its time for it, and the rest
+/// does not wait for that.
+struct Looks {
+    kinds: Sender<Kind>,
+    done: Receiver<()>,
+    asked: std::cell::Cell<bool>,
+}
+
+impl Looks {
+    /// If nobody asks for another in good time, it is `late` that is looked for.
+    fn start(pipe: &Arc<Pipe>, late: Option<Kind>) -> Looks {
+        let (kinds, asked) = channel::<Kind>();
+        let (tell, done) = channel();
+        let pipe = pipe.clone();
+        std::thread::spawn(move || {
+            let mut known = None;
+            let first = match asked.recv_timeout(LATE) {
+                Err(RecvTimeoutError::Timeout) => late.or_else(|| asked.recv().ok()),
+                first => first.ok(),
+            };
+            let mut next = first;
+            while let Some(kind) = next {
+                if known.as_ref() != Some(&kind) {
+                    if known.is_none() {
+                        shell::begin();
+                    }
+                    let (word, icon) = shell::kind(&kind);
+                    if let Some(icon) = icon {
+                        pipe.send(&Said::Icon(icon.side), &icon.dots);
+                    }
+                    pipe.say(&Said::Kind(word));
+                    known = Some(kind);
+                }
+                let _ = tell.send(());
+                next = asked.recv().ok();
+            }
+        });
+        Looks {
+            kinds,
+            done,
+            asked: false.into(),
+        }
+    }
+
+    fn ask(&self, kind: Kind) {
+        self.asked.set(self.kinds.send(kind).is_ok());
+    }
+
+    fn wait_for(&self, time: Duration) {
+        if self.asked.get() && self.done.recv_timeout(time) != Err(RecvTimeoutError::Timeout) {
+            self.asked.set(false);
+        }
+    }
+
+    /// As long as it takes: whoever listens does not wait for good.
+    fn wait(&self) {
+        if self.asked.replace(false) {
+            let _ = self.done.recv();
+        }
+    }
+
+    fn show(&self, kind: Kind) {
+        self.ask(kind);
+        self.wait();
+    }
+}
+
+type Counted = (
+    Arc<Mutex<(Count, u64)>>,
+    Receiver<Result<Option<Halt>, Reason>>,
+);
+
+/// On a thread of its own, so that what is counted is told also while the disk takes its time.
+fn start_to_count(place: Place) -> Counted {
+    let so_far = Arc::<Mutex<(Count, u64)>>::default();
+    let (tell, end) = channel();
+    let to = so_far.clone();
+    std::thread::spawn(move || {
+        let root: Vec<u16> = place.at.path().encode_wide().collect();
+        let end = count(&root, count::ITEMS, |count| {
+            let mut to = to.lock().unwrap_or_else(PoisonError::into_inner);
+            *to = (*count, to.1 + 1);
+        });
+        let _ = tell.send(end);
+    });
+    (so_far, end)
+}
+
+fn tell_count((so_far, end): &Counted, pipe: &Pipe) {
+    let mut told = 0;
+    loop {
+        let end = match end.recv_timeout(STEP) {
+            Ok(end) => Some(end),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => Some(Ok(Some(Halt::Broken))),
+        };
+        let (count, steps) = *so_far.lock().unwrap_or_else(PoisonError::into_inner);
+        // Nothing is said as long as the disk does not answer.
+        if steps != told {
+            told = steps;
+            pipe.say(&Said::Count(count));
+        }
+        if let Some(end) = end {
+            return pipe.say(&Said::Counted(end));
+        }
+    }
+}
+
+/// The drives there are, each asked by a thread of its own: one that hangs does not hold up the others. Those of other
+/// computers are not asked, for the person chose none of them.
+fn computer(pipe: &Pipe) {
+    let (tell, answers) = channel();
+    let mut drives: Vec<Drive> = Vec::new();
+    for letter in win::drives() {
+        let (name, root) = (format!("{letter}:"), format!(r"{letter}:\"));
+        let is_far = win::is_network_drive(letter);
+        let kind = if is_far {
+            DriveKind::Network
+        } else {
+            win::drive_kind(&root)
+        };
+        let n = drives.len();
+        drives.push(Drive {
+            name,
+            kind,
+            space: if is_far { Fact::Unknown } else { Fact::Coming },
+        });
+        if !is_far {
+            let tell = tell.clone();
+            std::thread::spawn(move || tell.send((n, drive_space(&root).ok())));
+        }
+    }
+    drop(tell);
+    pipe.say(&Said::Drives(drives.clone()));
+    while let Ok((n, space)) = answers.recv() {
+        drives[n].space = Fact::or_unknown(space);
+        pipe.say(&Said::Drives(drives.clone()));
+    }
+}
+
+fn drive_space(root: &str) -> Result<crate::facts::Space, u32> {
+    let mut space = win::space(root)?;
+    space.label = visible(&space.label);
+    Ok(space)
+}
+
+/// The one the person chose.
+fn drive(at: &Location) -> End {
+    let (name, root, is_far) = match &at.root {
+        Root::Drive(letter) => {
+            let root = format!(r"{letter}:\");
+            (format!("{letter}:"), root, win::is_network_drive(*letter))
+        }
+        _ => (at.shown(), at.path().to_string_lossy().into_owned(), false),
+    };
+    let kind = if is_far {
+        DriveKind::Network
+    } else {
+        win::drive_kind(&root)
+    };
+    match drive_space(&root) {
+        Ok(space) => End::Drive(Drive {
+            name,
+            kind,
+            space: Fact::Is(space),
+        }),
+        Err(error) => End::NoDrive {
+            kind,
+            why: Reason::of(error),
+        },
+    }
+}
+
+/// What is written in the shortcut, or why that cannot be read.
+fn shortcut(file: Surveyed, pipe: &Pipe) -> Result<Aim, Fault> {
+    let is_link = file.at.extension().as_deref() == Some("lnk");
+    if file.facts.size > shortcut::LIMIT {
+        return Ok(Aim::TooLarge);
+    }
+    let mut source = Source::new(file, false)?;
+    let mut bytes = vec![0; source.facts().size as usize];
+    let mut got = 0;
+    while got < bytes.len() {
+        match read(&mut source, pipe, got as u64, &mut bytes[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    source.check()?;
+    Ok(shortcut::read(&bytes[..got], is_link, &win::Language))
 }
 
 fn preview(
@@ -282,6 +562,7 @@ fn preview(
     fetch: Option<Mark>,
     decoders: &[&dyn Decoder],
     pipe: &Pipe,
+    to_count: &mut Option<Place>,
 ) -> End {
     pipe.say(&Said::Waiting);
     if let Some(seen) = fetch {
@@ -292,6 +573,25 @@ fn preview(
     for _ in 0..TRIES {
         let file = match survey(path, false) {
             Ok(file) => file,
+            Err(Stop::Shortcut(file)) => {
+                found(&file, pipe);
+                match shortcut(*file, pipe) {
+                    Ok(aim) => return End::Shortcut(aim),
+                    Err(Fault::Replaced) => continue,
+                    Err(Fault::Online) => return End::Online,
+                    Err(Fault::Failed(reason)) => return End::Failed(reason),
+                }
+            }
+            Err(Stop::Folder(place)) => {
+                let (modified, network, online) = (place.modified, place.network, place.online);
+                *to_count = (!network && !online).then_some(place);
+                return End::Folder {
+                    modified,
+                    network,
+                    online,
+                };
+            }
+            Err(Stop::Drive(at)) => return drive(&at),
             Err(stop) => return stopped(stop, pipe),
         };
         found(&file, pipe);
@@ -341,10 +641,13 @@ fn stopped(stop: Stop, pipe: &Pipe) -> End {
             End::Online
         }
         Stop::Elsewhere(target) => End::Elsewhere(target),
-        Stop::Shortcut => End::Shortcut,
-        Stop::Folder => End::Folder,
-        Stop::Empty => End::Empty,
+        Stop::Empty(file) => {
+            found(&file, pipe);
+            End::Empty
+        }
         Stop::Failed(reason) => End::Failed(reason),
+        // What becomes of these is up to `preview`.
+        Stop::Shortcut(_) | Stop::Folder(_) | Stop::Drive(_) => End::Unsupported,
     }
 }
 
@@ -474,7 +777,10 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
     }
     // To open it may be to fetch it, so that is said first.
     pipe.say(&Said::Fetching);
-    let file = survey(path, true);
+    let file = match survey(path, true) {
+        Err(Stop::Shortcut(file)) => Ok(*file),
+        file => file,
+    };
     if file.as_ref().is_ok_and(|f| !seen.is_when(&Mark::of(f))) {
         // Another one took its place just now. It is looked at like any other, with nothing agreed to.
         return Ok(());

@@ -366,6 +366,17 @@ impl Pane {
         if let Some(body) = body {
             *self.body.borrow_mut() = Some(body);
         }
+        self.name_content();
+        if changed {
+            self.arrange();
+            self.redraw();
+        } else {
+            self.redraw_content();
+        }
+    }
+
+    /// What the content is called for who does not see it: all that is written there.
+    pub fn name_content(&self) {
         let says = {
             let (text, body) = (self.text.borrow(), self.body.borrow());
             let mut says = body.as_ref().map(|b| b.says()).unwrap_or_default();
@@ -380,12 +391,9 @@ impl Pane {
             }
             says
         };
-        title(self.content.get(), &says);
-        if changed {
-            self.arrange();
-            self.redraw();
-        } else {
-            self.redraw_content();
+        // Who reads the window aloud hears of each new name.
+        if text_of(self.content.get()) != says {
+            title(self.content.get(), &says);
         }
     }
 
@@ -899,6 +907,17 @@ impl Pane {
         });
         if drawn.is_err() {
             told(Event::Lost);
+        }
+        if let Some(reader) = self.reader.get() {
+            let dot = |n: f32| (n * self.dpi.get() as f32 / 96.0).round() as i32;
+            let place = |at: crate::body::Area| RECT {
+                left: dot(at.x),
+                top: dot(at.y),
+                right: dot(at.x + at.w),
+                bottom: dot(at.y + at.h),
+            };
+            let rows = body.rows().into_iter();
+            reader.set(rows.map(|(says, at)| (says, place(at))).collect());
         }
     }
 
@@ -1729,9 +1748,11 @@ extern "system" fn button_procedure(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::body::Words;
-    use crate::canvas::Style;
+    use crate::card::Info;
+    use crate::desk::{Subject, What};
     use crate::look::{DARK, LIGHT};
+    use safe_read::facts::{About, Drive, DriveKind, Fact, Space};
+    use safe_read::{Card, State, View, Why};
 
     /// One of those Windows has for contrast.
     const CONTRAST: Look = Look {
@@ -1819,15 +1840,36 @@ mod tests {
             open: true,
             ..Text::default()
         };
-        let body = || {
-            let lines = vec![
-                (Style::Title, "标题 Title".into()),
-                (Style::Plain, "正文 1,234".into()),
-                (Style::Quiet, "次要".into()),
-            ];
-            Box::new(Words::new(lines))
+        // As full as can be told by looking.
+        let half = Space {
+            label: "数据".into(),
+            system: "NTFS".into(),
+            total: 1 << 40,
+            free: 1 << 39,
+            available: 1 << 38,
+            limited: true,
         };
-        pane.show(text.clone(), Some(body()));
+        let (name, kind, space) = ("D:".into(), DriveKind::Fixed, Fact::Is(half));
+        let about = About::Drive(Drive { name, kind, space });
+        let view = View {
+            choice: 1,
+            name: "数据 (D:)".into(),
+            state: State::Card(Card::of(Some(Why::NoFile), about)),
+            actual: None,
+            changed: false,
+            gone: false,
+        };
+        let subject = Subject {
+            what: What::Folder,
+            path: Some(r"D:\".into()),
+            name: "D:".into(),
+            title: "数据 (D:)".into(),
+            size: None,
+            modified: None,
+            id: Vec::new(),
+        };
+        let body = Info::of(&view, &subject).unwrap();
+        pane.show(text.clone(), Some(Box::new(body)));
         let size = pane.wanted(screen, &tools);
         pane.put(place::around(screen.work.middle(), size, screen.work));
         pane.appear();

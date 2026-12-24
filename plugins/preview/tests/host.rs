@@ -190,11 +190,11 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let began = Instant::now();
     drop_file(&mut run, &large);
     let (preview, _) = preview_of(plugin);
-    let window = shows(preview, &["private-large.png", "已读取 3000000 字节"]);
+    let window = shows(preview, &["private-large.png", "3,000,000 字节"]);
     println!("the first file after {:?}", began.elapsed());
     let began = Instant::now();
     drop_file(&mut run, &small);
-    let read = ["private-small.txt", "已读取 5 字节"];
+    let read = ["private-small.txt", "大小：5 字节"];
     assert_eq!(shows(preview, &read), window, "in the same one");
     println!("the next one after {:?}", began.elapsed());
 
@@ -207,7 +207,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     shows(preview, &["private-locked.png", "其他程序使用"]);
     drop(held);
     press(window, "重试");
-    shows(preview, &["private-locked.png", "已读取 9 字节"]);
+    shows(preview, &["private-locked.png", "大小：9 字节"]);
     // One that is pinned stays as it is, and the next is in another.
     press(window, "固定");
     shows(preview, &["private-locked.png", "已固定"]);
@@ -267,7 +267,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     run.tell(|h| h.open(Some(Record::Empty)));
     drop_file(&mut run, &large);
     let preview = preview_of(plugin);
-    let window = shows(preview.0, &["已读取 3000000 字节"]);
+    let window = shows(preview.0, &["3,000,000 字节"]);
     press(window, "固定");
     drop_file(&mut run, &small);
     shows(preview.0, &read);
@@ -281,7 +281,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     drop_file(&mut run, &large);
     let plugin = started_by(here)[0];
     let preview = preview_of(plugin);
-    shows(preview.0, &["已读取 3000000 字节"]);
+    shows(preview.0, &["3,000,000 字节"]);
     end(plugin);
     until("they end with it", SOON, || gone(&[preview]));
     drop(run);

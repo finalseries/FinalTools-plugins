@@ -6,18 +6,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::facts::{About, Count, Counting, Drive, Fact, Halt, Picture, Tree};
 use crate::kind::Format;
 use crate::location::{extension, visible};
 use crate::problems::Problem;
 use crate::reason::{Limit, Reason};
 use crate::view::{Card, Content, Partial, State, View, Why};
-use crate::worker::{path_from_bytes, End, Mark, Said};
+use crate::worker::{path_from_bytes, End, Mark, Order, Said};
 
 /// How long nothing at all may come from the disk or the network.
 const SILENCE: Duration = Duration::from_secs(8);
 /// How long the decoder may be at work before something shows, and again before more does. What it waits for the disk does
 /// not count.
 const WORK: Duration = Duration::from_secs(10);
+/// How long a folder may be counted in all. That is no work of a decoder's, nor does it end with its first ten seconds.
+const COUNT: Duration = Duration::from_secs(60);
 /// Another computer's file nothing was heard of for this long is out of reach. It is looked at more often than that.
 const UNHEARD: Duration = Duration::from_secs(9);
 
@@ -25,6 +28,13 @@ const UNHEARD: Duration = Duration::from_secs(9);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Selected {
     File(PathBuf),
+    /// The same of what is known to be a folder or a drive: what is after a dot in its name is no extension.
+    Folder(PathBuf),
+    /// One of Windows' own.
+    Place {
+        place: Place,
+        name: String,
+    },
     /// Something that is no file of a disk, with what File Explorer knows of it. Nothing of it is read.
     Item {
         name: String,
@@ -35,6 +45,14 @@ pub enum Selected {
     Skipped(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// All drives.
+    Computer,
+    /// The recycle bin.
+    Bin,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Effect {
     Show(View),
@@ -42,9 +60,9 @@ pub(crate) enum Effect {
     Stop,
     Start {
         run: u64,
+        /// None unless there is something to look at.
         path: OsString,
-        /// Bring this one here first.
-        fetch: Option<Mark>,
+        order: Order,
     },
     Watch {
         run: u64,
@@ -79,6 +97,9 @@ pub(crate) struct Session {
     held: u64,
     shown: u64,
     total: Option<u64>,
+    /// For the card, if there is to be one.
+    kind: Fact<String>,
+    icon: Option<Picture>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,6 +110,9 @@ enum Phase {
     /// It waits for data since then, having worked so long before.
     Waiting(Instant, Duration),
     Fetching,
+    /// The card is there, and the worker goes on with what else belongs on it, since the first of these. It was heard of at
+    /// the second: a count that goes on is heard of all the time.
+    Telling(Instant, Instant),
     /// The content is there; its file was heard of then.
     Watching(Instant),
 }
@@ -107,6 +131,8 @@ impl Session {
             held: 0,
             shown: 0,
             total: None,
+            kind: Fact::Coming,
+            icon: None,
         }
     }
 
@@ -143,30 +169,45 @@ impl Session {
                 name,
                 size,
                 modified,
-            } => self.unread(&name, Why::NoFile, size, modified),
-            Selected::Skipped(name) => self.unread(&name, Why::Skipped, None, None),
-            Selected::File(path) => {
+            } => {
+                let mut card = Card::of(Some(Why::NoFile), About::Item);
+                (card.size, card.modified) = (Fact::or_unknown(size), Fact::or_unknown(modified));
+                if let Some(extension) = extension(name.as_ref()) {
+                    (card.about, card.kind) = (About::File, Fact::Coming);
+                    self.phase = Phase::Telling(now, now);
+                    effects.push(ask(run, Order::Kind(extension)));
+                }
+                self.view = loading(visible(&name));
+                self.view.state = State::Card(card);
+            }
+            Selected::Place { place, name } => {
+                let (about, order) = match place {
+                    Place::Computer => (About::Computer(Vec::new()), Order::Computer),
+                    Place::Bin => (About::Bin(Fact::Coming), Order::Bin),
+                };
+                self.phase = Phase::Telling(now, now);
+                self.view = loading(visible(&name));
+                let mut card = Card::of(None, about);
+                card.kind = Fact::Coming;
+                self.view.state = State::Card(card);
+                effects.push(ask(run, order));
+            }
+            Selected::Skipped(name) => {
+                self.view = loading(visible(&name));
+                self.view.state = State::Card(Card::of(Some(Why::Skipped), About::Item));
+            }
+            Selected::File(path) | Selected::Folder(path) => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 self.view = loading(visible(&name.to_string_lossy()));
                 self.phase = Phase::Working(now, Duration::ZERO);
-                let path = path.into_os_string();
-                effects.push(Effect::Start { run, path, fetch });
+                let (path, order) = (path.into_os_string(), Order::Look { fetch });
+                effects.push(Effect::Start { run, path, order });
             }
         }
         self.view.choice = self.choice;
         // What is seen changes first, whatever the rest takes.
         effects.splice(0..0, [self.show(), Effect::Stop, Effect::Unwatch]);
         effects
-    }
-
-    /// Says so of something nobody looks at.
-    fn unread(&mut self, name: &str, why: Why, size: Option<u64>, modified: Option<u64>) {
-        self.view = loading(visible(name));
-        self.view.state = State::Card(Card {
-            why,
-            size,
-            modified,
-        });
     }
 
     pub fn close(&mut self) -> Vec<Effect> {
@@ -185,13 +226,17 @@ impl Session {
         run == self.run
             && matches!(
                 self.phase,
-                Phase::Working(..) | Phase::Waiting(..) | Phase::Fetching
+                Phase::Working(..) | Phase::Waiting(..) | Phase::Fetching | Phase::Telling(..)
             )
     }
 
     pub fn said(&mut self, run: u64, said: Said, payload: &[u8], now: Instant) -> Vec<Effect> {
         if !self.reads(run) {
             return Vec::new();
+        }
+        if let Phase::Telling(_, heard) = &mut self.phase {
+            *heard = now;
+            return self.told(said, payload);
         }
         match said {
             Said::Waiting => {
@@ -237,8 +282,85 @@ impl Session {
                 return vec![self.show()];
             }
             Said::End(end) => return self.ended(end, now),
+            // The disk takes its time, and this is known without it.
+            Said::Kind(_) | Said::Icon(_) => self.kind(said, payload),
+            Said::Count(_) | Said::Counted(_) | Said::Drives(_) | Said::Bin(_) | Said::Done => {}
         }
         Vec::new()
+    }
+
+    fn kind(&mut self, said: Said, payload: &[u8]) {
+        match said {
+            Said::Kind(kind) => self.kind = Fact::or_unknown(kind.map(|k| visible(&k))),
+            Said::Icon(side) => self.icon = Picture::new(side, payload),
+            _ => {}
+        }
+    }
+
+    /// What there is on the card besides.
+    fn told(&mut self, said: Said, payload: &[u8]) -> Vec<Effect> {
+        if matches!(said, Said::Done) {
+            return self.finish(Halt::Broken);
+        }
+        self.kind(said.clone(), payload);
+        let State::Card(card) = &mut self.view.state else {
+            return Vec::new();
+        };
+        let before = card.clone();
+        if matches!(said, Said::Kind(_) | Said::Icon(_)) {
+            (card.kind, card.icon) = (self.kind.clone(), self.icon.clone());
+        }
+        match (said, &mut card.about) {
+            (Said::Count(new), About::Folder(Tree::Counted(count, Counting::Going))) => {
+                *count = new
+            }
+            (Said::Counted(end), About::Folder(tree)) => match (end, &mut *tree) {
+                (Err(reason), _) => *tree = Tree::Closed(reason),
+                (Ok(halt), Tree::Counted(_, state)) => {
+                    *state = halt.map_or(Counting::Whole, Counting::Stopped);
+                }
+                _ => {}
+            },
+            (Said::Drives(new), About::Computer(drives)) => *drives = new,
+            (Said::Bin(new), About::Bin(bin)) => *bin = Fact::or_unknown(new),
+            _ => {}
+        }
+        if *card == before {
+            Vec::new()
+        } else {
+            vec![self.show()]
+        }
+    }
+
+    /// Nothing more is told: what is missing will be. `why` is why, for a count that is not at its end.
+    fn finish(&mut self, why: Halt) -> Vec<Effect> {
+        self.phase = Phase::Idle;
+        let State::Card(card) = &mut self.view.state else {
+            return vec![Effect::Stop];
+        };
+        let before = card.clone();
+        card.kind.end();
+        match &mut card.about {
+            About::Folder(Tree::Counted(_, state @ Counting::Going)) => {
+                *state = Counting::Stopped(why);
+            }
+            About::Computer(drives) => drives.iter_mut().for_each(|d| d.space.end()),
+            About::Bin(bin) => bin.end(),
+            _ => {}
+        }
+        let changed = *card != before;
+        let mut effects = vec![Effect::Stop];
+        if changed {
+            effects.insert(0, self.show());
+        }
+        effects
+    }
+
+    fn counts(&self) -> bool {
+        let State::Card(card) = &self.view.state else {
+            return false;
+        };
+        matches!(card.about, About::Folder(Tree::Counted(_, Counting::Going)))
     }
 
     fn content(&mut self) -> &mut Content {
@@ -264,36 +386,78 @@ impl Session {
     }
 
     fn ended(&mut self, end: End, now: Instant) -> Vec<Effect> {
+        let mut about = About::File;
         let why = match end {
             End::Whole { changed } => return self.content_ended(None, changed, now),
             End::Part { why, changed } => {
                 let (shown, total) = (self.shown, self.total);
                 return self.content_ended(Some(Partial { shown, total, why }), changed, now);
             }
-            End::Failed(reason) => return self.failed(reason, now),
-            End::Online => Why::Online,
-            End::Elsewhere(target) => Why::Elsewhere(target),
-            End::Shortcut => Why::Shortcut,
-            End::Folder => Why::Folder,
-            End::Empty => Why::Empty,
-            End::Unsupported => Why::Unsupported(self.format),
-            End::NoSupport => match self.format {
+            End::Failed(reason) => {
+                if let State::Content(_) = self.view.state {
+                    return self.failed(reason, now);
+                }
+                self.no_content(reason);
+                self.phase = Phase::Telling(now, now);
+                return vec![self.show(), self.log(reason)];
+            }
+            End::Online => Some(Why::Online),
+            End::Elsewhere(target) => Some(Why::Elsewhere(target)),
+            End::Shortcut(aim) => {
+                about = About::Shortcut(aim);
+                Some(Why::Shortcut)
+            }
+            End::Folder {
+                modified,
+                network,
+                online,
+            } => {
+                about = About::Folder(match (network, online) {
+                    (true, _) => Tree::Far,
+                    (_, true) => Tree::Online,
+                    _ => Tree::Counted(Count::default(), Counting::Going),
+                });
+                self.card(None, about);
+                if let State::Card(card) = &mut self.view.state {
+                    card.modified = Fact::or_unknown(modified);
+                }
+                self.phase = Phase::Telling(now, now);
+                return vec![self.show()];
+            }
+            End::Drive(drive) => {
+                about = About::Drive(drive);
+                None
+            }
+            End::NoDrive { kind, why } => {
+                let (name, space) = (self.view.name.clone(), Fact::Unknown);
+                let drive = Drive { name, kind, space };
+                self.card(Some(Why::Drive(why)), About::Drive(drive));
+                self.phase = Phase::Telling(now, now);
+                return vec![self.show(), self.log(why)];
+            }
+            End::Empty => Some(Why::Empty),
+            End::Unsupported => Some(Why::Unsupported(self.format)),
+            End::NoSupport => Some(match self.format {
                 Some(format) => Why::NoSupport(format),
                 None => Why::Unsupported(None),
-            },
+            }),
         };
-        self.card(why)
+        self.card(why, about);
+        self.phase = Phase::Telling(now, now);
+        vec![self.show()]
     }
 
-    fn card(&mut self, why: Why) -> Vec<Effect> {
+    fn card(&mut self, why: Option<Why>, about: About) {
         let mark = self.found.as_ref().map(|(_, mark)| mark);
+        let modified = mark.map(|m| m.modified).filter(|&m| m != 0);
         self.view.state = State::Card(Card {
-            size: mark.map(|m| m.size).filter(|_| why != Why::Empty),
-            modified: mark.map(|m| m.modified),
             why,
+            about,
+            kind: self.kind.clone(),
+            icon: self.icon.clone(),
+            size: Fact::or_unknown(mark.map(|m| m.size)),
+            modified: Fact::or_unknown(modified),
         });
-        self.phase = Phase::Idle;
-        vec![self.show(), Effect::Stop]
     }
 
     fn content_ended(
@@ -322,9 +486,17 @@ impl Session {
             let (shown, total, why) = (self.shown, self.total, Some(reason));
             return self.content_ended(Some(Partial { shown, total, why }), false, now);
         }
-        let mut effects = self.card(Why::Failed(reason));
-        effects.push(self.log(reason));
-        effects
+        self.no_content(reason);
+        self.finish(Halt::Broken);
+        vec![self.show(), Effect::Stop, self.log(reason)]
+    }
+
+    fn no_content(&mut self, reason: Reason) {
+        let about = match self.chosen {
+            Some(Selected::Folder(_)) => About::Item,
+            _ => About::File,
+        };
+        self.card(Some(Why::Failed(reason)), about);
     }
 
     fn log(&self, reason: Reason) -> Effect {
@@ -340,6 +512,9 @@ impl Session {
         if !self.reads(run) {
             return Vec::new();
         }
+        if let Phase::Telling(..) = self.phase {
+            return self.finish(Halt::Broken);
+        }
         self.failed(self.broken(), now)
     }
 
@@ -354,6 +529,9 @@ impl Session {
     pub fn uses(&mut self, run: u64, memory: u64, now: Instant) -> Vec<Effect> {
         if !self.reads(run) || memory + self.held <= self.budget {
             return Vec::new();
+        }
+        if let Phase::Telling(..) = self.phase {
+            return self.finish(Halt::Broken);
         }
         self.too_much(now)
     }
@@ -386,6 +564,10 @@ impl Session {
         match self.phase {
             Phase::Working(since, before) => Some(since + WORK.saturating_sub(before)),
             Phase::Waiting(since, _) => Some(since + SILENCE),
+            Phase::Telling(since, heard) => {
+                let end = self.counts().then_some(since + COUNT);
+                Some(end.map_or(heard + SILENCE, |end| end.min(heard + SILENCE)))
+            }
             Phase::Watching(at) if self.is_network() && !self.view.gone => Some(at + UNHEARD),
             _ => None,
         }
@@ -402,12 +584,21 @@ impl Session {
         match self.phase {
             Phase::Working(..) => self.failed(Reason::Unreadable, now),
             Phase::Waiting(..) => self.failed(Reason::TimedOut, now),
+            Phase::Telling(since, _) if self.counts() && now >= since + COUNT => {
+                self.finish(Halt::Time)
+            }
+            Phase::Telling(..) => self.finish(Halt::Silence),
             _ => {
                 self.view.gone = true;
                 vec![self.show()]
             }
         }
     }
+}
+
+fn ask(run: u64, order: Order) -> Effect {
+    let path = OsString::new();
+    Effect::Start { run, path, order }
 }
 
 fn loading(name: String) -> View {
@@ -484,8 +675,50 @@ mod tests {
 
         fn why(&self) -> Option<Why> {
             match &self.session.view.state {
-                State::Card(card) => Some(card.why.clone()),
+                State::Card(card) => card.why.clone(),
                 _ => None,
+            }
+        }
+
+        fn card(&self) -> &Card {
+            match &self.session.view.state {
+                State::Card(card) => card,
+                state => panic!("{state:?}"),
+            }
+        }
+
+        /// A folder that is being counted.
+        fn folder() -> Test {
+            let mut test = Test::new();
+            let folder = Selected::Folder(r"\?\C:.jpg".into());
+            test.session.select(1, folder, test.now);
+            test.say(Said::End(End::Folder {
+                modified: Some(5),
+                network: false,
+                online: false,
+            }));
+            test
+        }
+
+        /// Counts on for so long, a step every 200 ms.
+        fn count(&mut self, seconds: u32) -> bool {
+            for _ in 0..seconds * 5 {
+                let count = Count {
+                    files: self.tree().0.files + 1,
+                    ..Count::default()
+                };
+                self.say(Said::Count(count));
+                if !self.pass(0.2).is_empty() {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn tree(&self) -> (Count, Counting) {
+            match self.card().about {
+                About::Folder(Tree::Counted(count, counting)) => (count, counting),
+                ref about => panic!("{about:?}"),
             }
         }
 
@@ -519,7 +752,15 @@ mod tests {
         assert_eq!(test.session.again(old, true, test.now), []);
         let new = test.session.view.choice;
         let effects = test.session.again(new, true, test.now);
-        let fetches = |e: &Effect| matches!(e, Effect::Start { fetch: Some(_), .. });
+        let fetches = |e: &Effect| {
+            matches!(
+                e,
+                Effect::Start {
+                    order: Order::Look { fetch: Some(_) },
+                    ..
+                }
+            )
+        };
         assert!(!effects.iter().any(fetches), "nothing was seen of it yet");
         let mark = Mark {
             size: 7,
@@ -528,7 +769,8 @@ mod tests {
         test.say(Said::Found(mark));
         test.say(Said::End(End::Online));
         let effects = test.session.again(new, true, test.now);
-        let this = |e: &Effect| matches!(e, Effect::Start { fetch, .. } if *fetch == Some(mark));
+        let order = Order::Look { fetch: Some(mark) };
+        let this = |e: &Effect| matches!(e, Effect::Start { order: o, .. } if *o == order);
         assert!(effects.iter().any(this));
         // It is the same choice still.
         assert_eq!(test.session.view.choice, new);
@@ -741,10 +983,165 @@ mod tests {
             modified: None,
         };
         let effects = test.session.select(1, item, test.now);
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Start { .. })));
+        // Only for what such files are called.
+        let order = Order::Kind("exe".into());
+        let started = |e: &Effect| match e {
+            Effect::Start { path, order: o, .. } => path.is_empty() && *o == order,
+            _ => false,
+        };
+        assert!(effects.iter().any(started));
         assert_eq!(test.why(), Some(Why::NoFile));
         assert_eq!(test.session.view.name, "photo[U+202E]gpj.exe");
+        assert_eq!(test.card().size, Fact::Is(5));
+        assert_eq!(test.card().modified, Fact::Unknown);
+        test.say(Said::Kind(Some("应用程序".into())));
+        test.say(Said::Done);
+        assert_eq!(test.card().kind, Fact::Is("应用程序".into()));
         assert_eq!(test.session.due(), None);
+        // A folder in a phone, say.
+        let (name, size, modified) = ("DCIM".into(), None, None);
+        let item = Selected::Item {
+            name,
+            size,
+            modified,
+        };
+        let effects = test.session.select(2, item, test.now);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Start { .. })));
+        assert_eq!(test.card().about, About::Item);
+    }
+
+    #[test]
+    fn a_folder_is_counted_for_sixty_seconds_and_a_decoders_ten_are_no_end_of_it() {
+        let mut test = Test::folder();
+        assert_eq!(test.card().modified, Fact::Is(5));
+        assert!(test.count(59));
+        assert_eq!(test.tree().1, Counting::Going);
+        assert!(!test.count(2));
+        let (count, counting) = test.tree();
+        assert_eq!(counting, Counting::Stopped(Halt::Time));
+        assert!(count.files > 290, "what was counted stays");
+        assert_eq!(test.session.due(), None);
+        // What is still heard of it changes nothing.
+        assert_eq!(test.say(Said::Count(Count::default())), []);
+        assert_eq!(test.tree().0, count);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_for_eight_seconds_ends_a_count() {
+        let mut test = Test::folder();
+        test.count(12);
+        let count = test.tree().0;
+        assert_eq!(test.pass(7.7), []);
+        // It answers, though there is nothing more to count: that is no news, and starts the eight seconds again.
+        assert_eq!(test.say(Said::Count(count)), []);
+        assert_eq!(test.pass(7.9), []);
+        let effects = test.pass(0.2);
+        assert!(matches!(effects[..], [Effect::Show(_), Effect::Stop]));
+        assert_eq!(test.tree(), (count, Counting::Stopped(Halt::Silence)));
+    }
+
+    #[test]
+    fn a_count_ends_as_the_worker_says() {
+        let count = Count {
+            files: 3,
+            ..Count::default()
+        };
+        for (end, counting) in [
+            (None, Counting::Whole),
+            (Some(Halt::Items), Counting::Stopped(Halt::Items)),
+        ] {
+            let mut test = Test::folder();
+            test.say(Said::Count(count));
+            test.say(Said::Counted(Ok(end)));
+            assert_eq!(test.tree(), (count, counting));
+            // The rest of its sixty seconds is not waited for.
+            test.pass(8.0);
+            assert_eq!(test.session.due(), None);
+            assert_eq!(test.tree(), (count, counting));
+        }
+        let mut test = Test::folder();
+        test.say(Said::Counted(Err(Reason::NoPermission)));
+        let closed = About::Folder(Tree::Closed(Reason::NoPermission));
+        assert_eq!(test.card().about, closed);
+        // The worker breaks.
+        let mut test = Test::folder();
+        test.say(Said::Count(count));
+        let effects = test.session.broke(1, test.now);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Log(_))));
+        assert_eq!(test.tree(), (count, Counting::Stopped(Halt::Broken)));
+        assert_eq!(test.card().kind, Fact::Unknown);
+    }
+
+    #[test]
+    fn what_a_file_is_called_may_be_known_before_the_rest_and_after() {
+        let mut test = Test::found(false);
+        test.pass(6.0);
+        assert_eq!(test.say(Said::Kind(Some("图片".into()))), []);
+        test.say(Said::Waiting);
+        test.pass(6.0);
+        assert_eq!(test.say(Said::Icon(1)), []);
+        // That is no word from the disk.
+        test.pass(2.0);
+        assert_eq!(test.why(), failed(Reason::TimedOut));
+        assert_eq!(test.card().kind, Fact::Is("图片".into()));
+        assert!(test.card().icon.is_some());
+
+        let mut test = Test::found(false);
+        test.say(Said::End(End::Failed(Reason::Damaged)));
+        assert_eq!(test.card().kind, Fact::Coming);
+        assert_eq!(test.card().size, Fact::Is(7));
+        assert_eq!(test.say(Said::Kind(Some("图片".into()))).len(), 1);
+        assert_eq!(test.say(Said::Icon(1)).len(), 1);
+        assert_eq!(test.say(Said::Icon(1)), [], "the same again");
+        // Too few dots for that.
+        test.say(Said::Icon(2));
+        assert_eq!(test.card().icon, None);
+        assert_eq!(test.say(Said::Done), [Effect::Stop]);
+        assert_eq!(test.why(), failed(Reason::Damaged));
+    }
+
+    #[test]
+    fn a_drive_that_does_not_answer_is_said_to_and_the_others_stay() {
+        let mut test = Test::new();
+        let (place, name) = (Place::Computer, "此电脑".into());
+        let effects = test
+            .session
+            .select(1, Selected::Place { place, name }, test.now);
+        let order = Order::Computer;
+        assert_eq!(effects.last(), Some(&ask(1, order)));
+        let drive = |name: &str, space| Drive {
+            name: name.into(),
+            kind: crate::facts::DriveKind::Fixed,
+            space,
+        };
+        let names = (String::new(), String::new());
+        let space = crate::facts::Space::new(names, None, (9, 5), false);
+        let drives = |d| vec![drive("C:", Fact::Is(space.clone())), drive("D:", d)];
+        test.say(Said::Drives(drives(Fact::Coming)));
+        test.pass(8.0);
+        let about = About::Computer(drives(Fact::Unknown));
+        assert_eq!(test.card().about, about);
+        assert_eq!(test.session.due(), None);
+    }
+
+    #[test]
+    fn of_folders_and_drives_no_part_of_the_name_is_written_down() {
+        for end in [
+            End::Failed(Reason::NoPermission),
+            End::NoDrive {
+                kind: crate::facts::DriveKind::Removable,
+                why: Reason::Disconnected,
+            },
+        ] {
+            let mut test = Test::new();
+            let folder = Selected::Folder(r"C:\secret.plan".into());
+            test.session.select(1, folder, test.now);
+            let effects = test.say(Said::End(end));
+            let Some(Effect::Log(problem)) = effects.last() else {
+                panic!("{effects:?}")
+            };
+            assert_eq!((&problem.extension, problem.size), (&None, None));
+        }
     }
 
     #[test]

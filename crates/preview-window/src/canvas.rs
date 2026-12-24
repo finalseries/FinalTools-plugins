@@ -14,6 +14,8 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
+use safe_read::facts::Picture;
+
 use crate::body::Area;
 use crate::look::{Color, Look};
 
@@ -206,6 +208,57 @@ impl Painter<'_> {
 
     /// Its middle in the middle, in as many lines as it takes.
     pub fn text(&self, text: &str, style: Style, area: Area) {
+        self.write(text, style, area, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    /// The same from the left edge on.
+    pub fn left(&self, text: &str, style: Style, area: Area) {
+        self.write(text, style, area, DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+
+    /// So much of it is full, from 0 to 1. Its frame is as easy to see as what is written.
+    pub fn bar(&self, area: Area, full: f32) {
+        let line = 1.0;
+        let inside = Area {
+            x: area.x + line,
+            y: area.y + line,
+            w: (area.w - 2.0 * line).max(0.0),
+            h: (area.h - 2.0 * line).max(0.0),
+        };
+        self.fill(area, self.look.quiet);
+        self.fill(inside, self.look.back);
+        let w = inside.w * full.clamp(0.0, 1.0);
+        self.fill(Area { w, ..inside }, self.look.on);
+    }
+
+    pub(crate) fn picture(&self, picture: &Picture, area: Area) {
+        let size = D2D_SIZE_U {
+            width: picture.side,
+            height: picture.side,
+        };
+        let how = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: FORMAT,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        // SAFETY: as in `fill`; a `Picture` has four bytes for each of its dots.
+        unsafe {
+            let context = &self.canvas.context;
+            let dots = Some(picture.dots.as_ptr().cast());
+            // The two contexts have a call of this name each.
+            let target: &ID2D1RenderTarget = context;
+            if let Ok(bitmap) = target.CreateBitmap(size, dots, picture.side * 4, &how) {
+                let soft = D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+                let at = rect(area);
+                context.DrawBitmap(&bitmap, Some(&at), 1.0, soft, None, None);
+            }
+        }
+    }
+
+    fn write(&self, text: &str, style: Style, area: Area, aligned: DWRITE_TEXT_ALIGNMENT) {
         let with = match style {
             Style::Quiet => self.look.quiet,
             _ => self.look.text,
@@ -216,6 +269,7 @@ impl Painter<'_> {
         // SAFETY: as in `fill`.
         unsafe {
             let context = &self.canvas.context;
+            let _ = layout.SetTextAlignment(aligned);
             if let Ok(brush) = context.CreateSolidColorBrush(&color(with), None) {
                 let at = windows_numerics::Vector2 {
                     x: area.x,

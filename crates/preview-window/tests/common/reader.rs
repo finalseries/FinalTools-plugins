@@ -82,6 +82,35 @@ impl Words {
         }
     }
 
+    /// Each line of the content that is one by itself, with where it is on the screen.
+    pub fn lines(&self, window: HWND) -> Vec<(String, RECT)> {
+        let content = children(window, windows::core::w!("FinalTools.Preview.Content"))[0];
+        let mut lines = Vec::new();
+        // SAFETY: only asks.
+        unsafe {
+            let all = self.client.RawViewWalker().unwrap();
+            let of = self.client.ElementFromHandle(content).unwrap();
+            let mut next = all.GetFirstChildElement(&of);
+            while let Ok(line) = next {
+                assert_eq!(line.CurrentControlType(), Ok(UIA_TextControlTypeId));
+                let at = line.CurrentBoundingRectangle().unwrap();
+                let says = String::from_utf16_lossy(&line.CurrentName().unwrap());
+                let middle = POINT {
+                    x: (at.left + at.right) / 2,
+                    y: (at.top + at.bottom) / 2,
+                };
+                if at.bottom > at.top && IsWindowVisible(window).as_bool() {
+                    let there = self.client.ElementFromPoint(middle).unwrap();
+                    let there = String::from_utf16_lossy(&there.CurrentName().unwrap());
+                    assert_eq!(there, says, "the one there is the one that says so");
+                }
+                lines.push((says, at));
+                next = all.GetNextSiblingElement(&line);
+            }
+        }
+        lines
+    }
+
     /// The one in which Windows asks for a program.
     pub fn dialog(&self) -> Option<HWND> {
         // SAFETY: only asks.

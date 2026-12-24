@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use windows::core::{Owned, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -26,6 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::look::{Color, Look, DARK, LIGHT};
 use crate::place::Rect;
+use crate::region::Region;
 
 /// A window as others know it. It may be gone by now, and then nothing is true of it.
 pub fn window(number: isize) -> HWND {
@@ -267,22 +269,57 @@ fn contrasted() -> Look {
     }
 }
 
-/// In units of 100 ns since 1601, as a clock on the wall here shows it.
-pub fn time(modified: u64) -> Option<String> {
+/// How numbers are written there, by the name of the language and the country; or where the person is, as they have set it.
+pub fn region(name: Option<&str>) -> Region {
+    let wide = name.map(|n| wide(OsStr::new(n)));
+    let of = |what| {
+        let mut text = [0; 80];
+        // SAFETY: the name ends with a 0 and outlives the call; no more is written than there is room for.
+        let length = unsafe { GetLocaleInfoEx(there(wide.as_deref()), what, Some(&mut text)) };
+        let length = usize::try_from(length).unwrap_or(0).saturating_sub(1);
+        String::from_utf16_lossy(&text[..length])
+    };
+    let decimal = Some(of(LOCALE_SDECIMAL)).filter(|d| !d.is_empty());
+    Region::new(
+        name,
+        decimal.unwrap_or_else(|| ".".into()),
+        of(LOCALE_STHOUSAND),
+        &of(LOCALE_SGROUPING),
+    )
+}
+
+fn there(name: Option<&[u16]>) -> PCWSTR {
+    // Null for the person's own.
+    name.map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()))
+}
+
+/// In units of 100 ns since 1601, as a clock on the wall here shows it. None for what is no time.
+pub fn time(modified: u64, region: &Region) -> Option<String> {
     let time = FILETIME {
         dwLowDateTime: modified as u32,
         dwHighDateTime: (modified >> 32) as u32,
     };
     let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    // SAFETY: only reads and writes structures that outlive the calls.
-    unsafe {
+    let name = region.name.as_ref().map(|n| wide(OsStr::new(n)));
+    let (mut date, mut clock) = ([0; 80], [0; 80]);
+    // SAFETY: only reads and writes what outlives the calls, and the name ends with a 0.
+    let lengths = unsafe {
         FileTimeToSystemTime(&time, &mut world).ok()?;
         SystemTimeToTzSpecificLocalTime(None, &world, &mut here).ok()?;
+        let there = there(name.as_deref());
+        let (day, no) = (Some(&raw const here), PCWSTR::null());
+        [
+            GetDateFormatEx(there, DATE_SHORTDATE, day, no, Some(&mut date), no),
+            GetTimeFormatEx(there, TIME_FORMAT_FLAGS(0), day, no, Some(&mut clock)),
+        ]
+    };
+    // Counted from the beginning of 1601: a moment after it is one that was never set.
+    if here.wYear < 1602 || lengths.contains(&0) {
+        return None;
     }
-    Some(format!(
-        "{}-{:02}-{:02} {:02}:{:02}",
-        here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute
-    ))
+    let [date, clock] = [(date, lengths[0]), (clock, lengths[1])]
+        .map(|(text, length)| String::from_utf16_lossy(&text[..length as usize - 1]));
+    Some(format!("{date} {clock}"))
 }
 
 /// What Windows warns of before it opens it, by the extension with its dot.

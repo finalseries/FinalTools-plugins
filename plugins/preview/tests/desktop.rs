@@ -181,7 +181,9 @@ impl Drop for Folder {
             let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             nap(800);
         }
-        let _ = std::fs::remove_dir_all(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -287,13 +289,13 @@ fn a_space_in_file_explorer_shows_the_file() {
         until("a window", common::SOON, || !all().is_empty());
         println!("a window after {:?}", began.elapsed());
         assert!(began.elapsed() <= AT_ONCE);
-        let window = one(&["a.txt", "已读取 5 字节"]);
+        let window = one(&["a.txt", "大小：5 字节"]);
         println!("the content after {:?}", began.elapsed());
         assert_eq!(front(), folder.window);
         folder.press(VK_DOWN);
         assert_eq!(one(&["b.mp4", "略过预览"]), window);
         folder.press(VK_DOWN);
-        one(&["c.txt", "已读取 3 字节"]);
+        one(&["c.txt", "大小：3 字节"]);
         folder.press(VK_SPACE);
         until("it closes", AT_ONCE * 2, || all().is_empty());
         folder.press(VK_HOME);
@@ -302,7 +304,7 @@ fn a_space_in_file_explorer_shows_the_file() {
 
     // The panel closes and the preview does not.
     folder.press(VK_SPACE);
-    let window = one(&["a.txt", "已读取 5 字节"]);
+    let window = one(&["a.txt", "大小：5 字节"]);
     plugin.run.tell(|h| h.close());
     nap(300);
     assert_eq!(all(), [window]);
@@ -325,12 +327,12 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
     folder.open("a.txt");
     for key in [VK_ESCAPE, VK_SPACE] {
         folder.press(VK_SPACE);
-        let window = one(&["a.txt", "已读取 5 字节"]);
+        let window = one(&["a.txt", "大小：5 字节"]);
         click(window);
         // What is a key for the list is none for the preview.
         press_in(window, VK_DOWN);
         nap(200);
-        assert!(says(window).starts_with("a.txt"));
+        assert!(says(window).contains("a.txt"));
         press_in(window, key);
         until("it closes", AT_ONCE, || all().is_empty());
         until("the list", AT_ONCE * 2, || front() == folder.window);
@@ -340,7 +342,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
         folder.press(VK_DOWN);
         nap(200);
         folder.press(VK_SPACE);
-        one(&["b.txt", "已读取 4 字节"]);
+        one(&["b.txt", "大小：4 字节"]);
         folder.press(VK_SPACE);
         until("it closes", AT_ONCE * 2, || all().is_empty());
         folder.press(VK_HOME);
@@ -351,7 +353,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
     assert_eq!(front(), folder.window);
     key(VK_SPACE, false);
     until("a preview", common::SOON, || !all().is_empty());
-    let held = one(&["a.txt", "已读取 5 字节"]);
+    let held = one(&["a.txt", "大小：5 字节"]);
     press(held, "固定");
     one(&["a.txt", "已固定"]);
     nap(700);
@@ -363,7 +365,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
 
     // A pinned one stays while the selection and the keys are about another.
     folder.press(VK_SPACE);
-    let pinned = one(&["a.txt", "已读取 5 字节"]);
+    let pinned = one(&["a.txt", "大小：5 字节"]);
     press(pinned, "固定");
     one(&["a.txt", "已固定"]);
     nap(200);
@@ -378,7 +380,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
         until("it closes", AT_ONCE * 2, || all() == [pinned]);
         nap(200);
     }
-    assert!(says(pinned).starts_with("a.txt"));
+    assert!(says(pinned).contains("a.txt"));
     press(pinned, "关闭");
     until("it closes", AT_ONCE * 2, || all().is_empty());
     plugin.run.quit();
@@ -396,14 +398,14 @@ fn who_wants_it_so_leaves_the_preview_behind() {
     other.open("z.txt");
     folder.open("a.txt");
     folder.press(VK_SPACE);
-    let window = one(&["a.txt", "已读取 5 字节"]);
+    let window = one(&["a.txt", "大小：5 字节"]);
     click(window);
     until("the preview", AT_ONCE * 2, || front() == window);
     nap(300);
     folder.front();
     assert_eq!(all(), [window]);
     folder.press(VK_DOWN);
-    one(&["b.txt", "已读取 4 字节"]);
+    one(&["b.txt", "大小：4 字节"]);
     other.front();
     assert!(all().is_empty());
     assert_eq!(front(), other.window);
@@ -418,7 +420,7 @@ fn on_another_desktop_there_is_only_what_is_opened_there() {
     let mut other = Folder::new(&[("z.txt", "z")]);
     folder.open("a.txt");
     folder.press(VK_SPACE);
-    let first = one(&["a.txt", "已读取 5 字节"]);
+    let first = one(&["a.txt", "大小：5 字节"]);
     let desktop = Desktop::new();
     assert!(is_elsewhere(folder.window));
     assert!(
@@ -428,7 +430,7 @@ fn on_another_desktop_there_is_only_what_is_opened_there() {
     other.open("z.txt");
     assert!(!is_elsewhere(other.window));
     other.press(VK_SPACE);
-    let here = one(&["z.txt", "已读取 1 字节"]);
+    let here = one(&["z.txt", "大小：1 字节"]);
     println!("the same window: {}", here == first);
     assert!(!is_elsewhere(here));
     assert_eq!(front(), other.window);
@@ -436,5 +438,83 @@ fn on_another_desktop_there_is_only_what_is_opened_there() {
     until("it closes", AT_ONCE * 2, || all().is_empty());
     drop(desktop);
     assert!(all().is_empty());
+    plugin.run.quit();
+}
+
+/// All of File Explorer's windows.
+fn explorers() -> Vec<HWND> {
+    let mut all: Vec<HWND> = Vec::new();
+    // SAFETY: only asks.
+    while let Ok(found) =
+        unsafe { FindWindowExW(None, all.last().copied(), w!("CabinetWClass"), None) }
+    {
+        all.push(found);
+    }
+    all
+}
+
+/// With what has this name of Windows' own selected in a window of its own.
+fn selected(name: &str) -> Folder {
+    let before = explorers();
+    let select = format!("/select,{name}");
+    Command::new("explorer.exe").arg(select).status().unwrap();
+    let new = || explorers().into_iter().find(|w| !before.contains(w));
+    until("a window opens", common::SOON, || new().is_some());
+    nap(1_200);
+    let folder = Folder {
+        // There is none to be removed.
+        path: PathBuf::new(),
+        window: new().unwrap(),
+    };
+    folder.front();
+    folder
+}
+
+#[test]
+#[ignore = "takes the keyboard and the screen"]
+fn what_is_no_file_has_a_card_too() {
+    let plugin = Plugin::new("mp4");
+    let mut folder = Folder::new(&[("z.txt", "hello")]);
+    // A name that looks like that of a file.
+    let inner = folder.path.join("a.mp4");
+    std::fs::create_dir_all(inner.join("in")).unwrap();
+    std::fs::write(inner.join("in").join("f"), "12345").unwrap();
+    folder.open("a.mp4");
+    let began = Instant::now();
+    folder.press(VK_SPACE);
+    until("a window", common::SOON, || !all().is_empty());
+    println!("a window after {:?}", began.elapsed());
+    let window = one(&["名称：a.mp4", "文件：1", "文件夹：1", "总大小：5 字节"]);
+    println!("counted after {:?}", began.elapsed());
+    folder.press(VK_DOWN);
+    assert_eq!(one(&["名称：z.txt", "大小：5 字节"]), window);
+    folder.press(VK_SPACE);
+    until("it closes", AT_ONCE * 2, || all().is_empty());
+    drop(folder);
+
+    let drive = std::env::var("SystemDrive").unwrap();
+    let letter = format!("代号：{drive}");
+    for (name, words) in [
+        (
+            format!(r"{drive}\"),
+            &[&*letter, "总容量：", "已使用"] as &[&str],
+        ),
+        (
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".into(),
+            &[&format!("{drive}："), "可用"],
+        ),
+        (
+            "::{645FF040-5081-101B-9F08-00AA002F954E}".into(),
+            &["回收站"],
+        ),
+    ] {
+        let own = selected(&name);
+        own.press(VK_SPACE);
+        let window = one(words);
+        println!("{}", says(window));
+        assert!(!says(window).contains("无法取得"));
+        own.press(VK_SPACE);
+        until("it closes", AT_ONCE * 2, || all().is_empty());
+    }
     plugin.run.quit();
 }

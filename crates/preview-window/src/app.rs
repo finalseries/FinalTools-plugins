@@ -13,7 +13,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use safe_read::location::{visible, Location};
-use safe_read::{Action, Config, Previewer, State, View};
+use safe_read::{Action, Config, Previewer, State, View, Why};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{
@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::body::{self, Did, Make, Motion};
 use crate::canvas::Tools;
+use crate::card::brief;
 use crate::desk::{Desk, Effect, Front, Id, Load, Rules, Subject, Window, MOST};
 use crate::keys::{self, Does, Focus, Key, Layers};
 use crate::kinds::Kind;
@@ -232,7 +233,7 @@ extern "system" fn hub_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             pane::told(Event::Screens);
             pane::told(Event::Look);
         }
-        WM_SYSCOLORCHANGE | WM_THEMECHANGED => pane::told(Event::Look),
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_TIMECHANGE => pane::told(Event::Look),
         _ => {}
     }
     // SAFETY: as it came.
@@ -290,6 +291,8 @@ struct Open {
     /// When it is read aloud, and what was last.
     aloud: Option<Instant>,
     was: String,
+    /// The one that was read aloud, as [`Front::run`] counts.
+    read: Option<u64>,
 }
 
 /// A file is being opened, from this window.
@@ -536,6 +539,7 @@ impl App {
                 word: None,
                 aloud: None,
                 was: String::new(),
+                read: None,
             };
             self.open.insert(id, open);
         }
@@ -555,10 +559,18 @@ impl App {
         let is_new = !std::mem::replace(&mut open.seen, true);
         let pane = open.pane.clone();
         let made = open.made.as_ref().filter(|(run, _)| *run == front.run);
+        let mut was_complete = false;
         let kept = match (made.map(|(_, view)| &view.state), &front.view.state) {
             (Some(State::Content(_)), State::Content(content)) => {
                 pane.with_body(|body| body.more(content));
                 true
+            }
+            (Some(State::Card(before)), State::Card(now)) => {
+                let renew = |b: &mut dyn body::Body| {
+                    was_complete = b.is_complete();
+                    b.renew(&front.view, &front.subject)
+                };
+                before == now || pane.with_body(renew).unwrap_or(false)
             }
             (Some(before), now) => before == now,
             (None, _) => false,
@@ -571,8 +583,13 @@ impl App {
             pane.say(None);
         }
         open.made = Some((front.run, front.view.clone()));
-        open.aloud = Some(Instant::now() + ALOUD);
+        let is_card = matches!(front.view.state, State::Card(_));
         pane.show(text(window, front, self.desk.is_full()), body);
+        // How far a count is, is not read aloud all the time: what it comes to is.
+        let is_complete = pane.with_body(|b| b.is_complete()).unwrap_or(true);
+        if !(kept && is_card) || is_complete && !was_complete {
+            open.aloud = Some(Instant::now() + ALOUD);
+        }
         let is_content = matches!(front.view.state, State::Content(_));
         let sizes = window.sizes;
         if is_new {
@@ -645,6 +662,26 @@ impl App {
                         open.pane.set_look(look);
                     }
                 }
+                self.rewrite();
+            }
+        }
+    }
+
+    /// How numbers and times are written may have changed: that is no news of any file.
+    fn rewrite(&mut self) {
+        for (id, open) in &mut self.open {
+            let front = self.desk.window(*id).and_then(|w| w.front.as_ref());
+            let Some(front) = front.filter(|f| matches!(f.view.state, State::Card(_))) else {
+                continue;
+            };
+            let is_it = open.made.as_ref().is_some_and(|(run, _)| *run == front.run);
+            let renew = |b: &mut dyn body::Body| b.renew(&front.view, &front.subject);
+            if is_it && open.pane.with_body(renew).unwrap_or(false) {
+                open.pane.name_content();
+                if open.aloud.is_none() {
+                    open.was = open.pane.says();
+                }
+                open.pane.redraw_content();
             }
         }
     }
@@ -987,10 +1024,18 @@ impl App {
             if open.aloud.is_some_and(|at| now >= at) {
                 open.aloud = None;
                 let says = open.pane.says();
-                if open.was != says {
+                let run = open.made.as_ref().map(|(run, _)| *run);
+                let rows = open.pane.with_body(|b| b.rows()).unwrap_or_default();
+                // Of a card that was read, only what is new on it.
+                let is_new = |says: &String| !open.was.contains(says.as_str());
+                let mut new = rows.into_iter().map(|(says, _)| brief(says));
+                let new: Vec<_> = new.by_ref().filter(is_new).collect();
+                if open.read == run && !new.is_empty() {
+                    open.pane.announce(&new.join("。"));
+                } else if open.was != says {
                     open.pane.announce(&says);
-                    open.was = says;
                 }
+                (open.was, open.read) = (says, run);
             }
             let due = open.pane.with_body(|b| b.due()).flatten();
             if due.is_some_and(|due| now >= due) {
@@ -1053,8 +1098,8 @@ fn text(window: &Window, front: &Front, is_full: bool) -> Text {
     // The content says it.
     match &view.state {
         State::Card(card) => {
-            let why = card.why.text();
-            notes.retain(|n| *n != why);
+            let why = card.why.as_ref().map(Why::text);
+            notes.retain(|n| Some(n) != why.as_ref());
         }
         State::Loading | State::Fetching => notes.clear(),
         State::Content(_) => {}

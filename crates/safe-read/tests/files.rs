@@ -13,6 +13,7 @@ use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 
 use common::*;
+use safe_read::facts::{About, Fact, Tree};
 use safe_read::kind::Format;
 use safe_read::source::{Fault, Source};
 use safe_read::survey::{survey, Stop, Surveyed};
@@ -213,7 +214,7 @@ fn a_file_is_afterwards_as_it_was_before() {
             fs::set_permissions(&path, writable).unwrap();
             (view.name, view.choice) = (String::new(), 0);
             if let State::Card(card) = &mut view.state {
-                card.modified = None;
+                card.modified = Fact::Unknown;
             }
             shown.push(view);
         }
@@ -517,7 +518,6 @@ fn a_file_the_person_may_not_read_or_that_is_not_there_says_so() {
         .find(|d| !Path::new(&format!("{d}:\\")).exists());
     let view = preview.show(format!(r"{}:\a.png", gone.unwrap()));
     assert_eq!(failed(&view), Reason::Disconnected);
-    assert_eq!(why(&preview.show(&folder.0)), Why::Folder);
 }
 
 #[test]
@@ -586,24 +586,6 @@ fn paths_of_any_length_and_names_of_any_kind_are_read() {
     }
 }
 
-#[test]
-fn a_shortcut_is_a_card() {
-    let folder = Folder::new("shortcuts");
-    let preview = Preview::new();
-    for name in ["a.lnk", "b.URL"] {
-        let alone = folder.file(name, r"[InternetShortcut] URL=\\server\share");
-        // Nobody could read it now.
-        let _alone = fs::File::options()
-            .write(true)
-            .share_mode(0)
-            .open(&alone)
-            .unwrap();
-        let view = preview.show(&alone);
-        assert_eq!(why(&view), Why::Shortcut);
-        assert_eq!(view.action(), None);
-    }
-}
-
 /// This computer as another one, if it lets us.
 fn share_of(path: &Path) -> Option<PathBuf> {
     let path = path.to_str().unwrap();
@@ -640,15 +622,6 @@ fn a_share_is_read_in_small_pieces_and_let_go_after_each() {
     assert_eq!(failed(&view), Reason::Disconnected);
 }
 
-/// `mklink`, for which one need be nobody special.
-fn junction(link: &Path, target: &Path) {
-    let done = std::process::Command::new("cmd")
-        .args(["/c", "mklink", "/J"])
-        .args([link, target])
-        .output();
-    assert!(done.unwrap().status.success());
-}
-
 #[test]
 fn folders_that_are_links_are_gone_through() {
     let folder = Folder::new("junctions");
@@ -660,7 +633,17 @@ fn folders_that_are_links_are_gone_through() {
     junction(&link, &real);
     let view = preview.show(link.join("a.png"));
     assert_eq!(content(&view), png(100, 1));
-    assert_eq!(why(&preview.show(&link)), Why::Folder);
+}
+
+#[test]
+fn a_folder_of_another_computer_is_not_counted() {
+    let folder = Folder::new("far");
+    let Some(share) = share_of(&folder.0) else {
+        return cannot("this computer does not share its disk with itself");
+    };
+    let view = Preview::new().show(share);
+    assert_eq!(card(&view).about, About::Folder(Tree::Far));
+    assert!(matches!(card(&view).modified, Fact::Is(_)));
 }
 
 #[test]

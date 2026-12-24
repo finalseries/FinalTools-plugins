@@ -446,6 +446,46 @@ fn a_screen_reader_has_all_of_it() {
 }
 
 #[test]
+#[ignore = "takes the screen"]
+fn a_screen_reader_goes_through_a_card_line_by_line() {
+    let stage = Stage::new();
+    let words = Words::hear();
+    let folder = stage.at("box");
+    std::fs::create_dir_all(folder.join("in")).unwrap();
+    std::fs::write(folder.join("in").join("f"), "12345").unwrap();
+    stage.show(&folder, 1);
+    let window = stage.one();
+    stage.sees(
+        window,
+        &["名称：box", "文件：1", "文件夹：1", "总大小：5 字节"],
+        ms(2_000),
+    );
+    nap(300);
+    let lines = words.lines(window);
+    let says: Vec<_> = lines.iter().map(|(says, _)| says.as_str()).collect();
+    assert_eq!(says.len(), 6, "{says:?}");
+    assert_eq!((says[0], says[2]), ("名称：box", "文件：1"));
+    assert!(lines.windows(2).all(|two| two[0].1.bottom <= two[1].1.top));
+    // Once, however often it was drawn: what it came to is not said again.
+    words.until("总大小：5 字节");
+    nap(500);
+    let said = words.took();
+    let times = said.iter().filter(|s| s.contains("总大小：5 字节")).count();
+    assert_eq!(times, 1, "{said:?}");
+    // The next has other lines, and none of the last.
+    let file = stage.file("a.lnk", "no shortcut");
+    stage.follow(&file, 1);
+    stage.sees(window, &["快捷方式已损坏"], ms(2_000));
+    nap(300);
+    let lines = words.lines(window);
+    assert!(
+        lines.iter().all(|(says, _)| !says.contains("box")),
+        "{lines:?}"
+    );
+    words.until("快捷方式已损坏");
+}
+
+#[test]
 #[ignore = "takes the keyboard and the mouse"]
 fn enter_opens_it_once_and_the_program_has_the_focus() {
     let mut stage = Stage::new();

@@ -171,6 +171,25 @@ impl Stage {
         self.tell(path, total, Some(tick()));
     }
 
+    /// As when Space is pressed on one of Windows' own, which File Explorer calls so.
+    pub fn show_own(&self, id: &str, title: &str) {
+        self.remote.tell(Order::Show {
+            subject: Subject {
+                what: What::Other,
+                path: None,
+                name: id.into(),
+                title: title.into(),
+                size: None,
+                modified: None,
+                id: id.encode_utf16().collect(),
+            },
+            total: 1,
+            window: self.source,
+            spot: None,
+            pressed: Some(tick()),
+        });
+    }
+
     /// As when it is selected while a preview is open.
     pub fn follow(&self, path: &Path, total: u32) {
         self.tell(path, total, None);
@@ -349,7 +368,8 @@ fn small(window: HWND) -> bool {
 }
 
 pub fn name(path: &Path) -> String {
-    path.file_name().unwrap().to_string_lossy().into_owned()
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
 }
 
 pub fn children(window: HWND, class: PCWSTR) -> Vec<HWND> {
@@ -411,6 +431,9 @@ pub fn dot(window: HWND, x: i32, y: i32) -> u32 {
         is
     }
 }
+
+pub const COMPUTER: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+pub const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 
 const COLOURS: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
 

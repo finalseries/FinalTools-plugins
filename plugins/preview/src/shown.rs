@@ -11,12 +11,11 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
 use ft_plugin_guest::core::wire;
+use preview_window::body::Words;
 use preview_window::desk::{Likings, Rules, Subject, What};
 use preview_window::{Order, Remote, Setup, Windows};
 use safe_read::Config;
 use serde::{Deserialize, Serialize};
-
-use crate::count::Counted;
 
 /// The argument the program is started with to be this process, before the folder for the problems; to be a reader; and to
 /// open a file with the program it belongs to.
@@ -198,7 +197,8 @@ fn serve(problems: Option<PathBuf>) -> io::Result<()> {
     let mut to = io::stdout();
     let (windows, remote) = Windows::new(Setup {
         config,
-        make: Box::new(|content, _| Box::new(Counted::of(content))),
+        // Without a decoder there is no content to be seen.
+        make: Box::new(|_, _| Box::new(Words::default())),
         opener: program,
         open: OPEN,
         said: Box::new(move |said| {
