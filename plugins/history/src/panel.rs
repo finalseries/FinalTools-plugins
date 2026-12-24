@@ -21,6 +21,8 @@ const MAX_TEXT: usize = 200;
 /// What was read longer ago than this, in seconds, is read again when the person types.
 const OLD: i64 = 30;
 const DAY: i64 = 86_400;
+/// Pages have their times in parts of a second this small.
+const MICROS: i64 = 1_000_000;
 
 /// A moment where the person is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,7 +32,12 @@ pub struct Local {
     pub day: u16,
     pub hour: u16,
     pub minute: u16,
-    pub second: u16,
+}
+
+impl Local {
+    fn date(&self) -> (u16, u16, u16) {
+        (self.year, self.month, self.day)
+    }
 }
 
 /// What the panel needs of the computer. Times are in seconds since 1970.
@@ -213,8 +220,7 @@ impl Panel {
         };
         let now = self.desktop.now();
         let today = self.desktop.local(now);
-        // An hour off on the two days a year when the clocks change.
-        let midnight = now - seconds(&today);
+        let midnight = midnight(&*self.desktop, now);
         let since = match self.when {
             "today" => midnight,
             "week" => now - 7 * DAY,
@@ -223,8 +229,8 @@ impl Panel {
         };
         let from = self.from.as_str();
         let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
-        let found = pages.find(&self.text, since, counts);
-        let yesterday = self.desktop.local(midnight - DAY / 2);
+        let found = pages.find(&self.text, since.saturating_mul(MICROS), counts);
+        let yesterday = self.desktop.local(midnight - 1);
 
         let state = match found.len() {
             _ if pages.sources.is_empty() => "没有找到浏览器的历史记录".to_string(),
@@ -237,7 +243,12 @@ impl Panel {
         let row = |hit: &Hit| ListRow {
             id: row_id(&hit.page.url),
             icon: icon(&pages.sources[hit.source]),
-            ..about(hit, &self.desktop.local(hit.time), &today, &yesterday)
+            ..about(
+                hit,
+                &self.desktop.local(hit.time.div_euclid(MICROS)),
+                &today,
+                &yesterday,
+            )
         };
         let hits = &found[..found.len().min(MAX_ROWS)];
         let rows: Vec<ListRow> = hits.iter().map(row).collect();
@@ -295,7 +306,7 @@ impl Panel {
 /// A row, but for its id and its icon.
 fn about(hit: &Hit, at: &Local, today: &Local, yesterday: &Local) -> ListRow {
     let address = clean(&shown(&hit.page.url));
-    let title = clean(&hit.page.title);
+    let title = clean(hit.title);
     let (title, subtitle) = if title.is_empty() {
         (address, String::new())
     } else {
@@ -312,11 +323,10 @@ fn about(hit: &Hit, at: &Local, today: &Local, yesterday: &Local) -> ListRow {
 }
 
 fn when(at: &Local, today: &Local, yesterday: &Local) -> String {
-    let date = |l: &Local| (l.year, l.month, l.day);
     let clock = format!("{:02}:{:02}", at.hour, at.minute);
-    if date(at) == date(today) {
+    if at.date() == today.date() {
         format!("今天 {clock}")
-    } else if date(at) == date(yesterday) {
+    } else if at.date() == yesterday.date() {
         format!("昨天 {clock}")
     } else if at.year == today.year {
         format!("{}月{}日 {clock}", at.month, at.day)
@@ -325,9 +335,21 @@ fn when(at: &Local, today: &Local, yesterday: &Local) -> String {
     }
 }
 
-/// Since midnight.
-fn seconds(at: &Local) -> i64 {
-    i64::from(at.hour) * 3600 + i64::from(at.minute) * 60 + i64::from(at.second)
+/// When the person's day began that `now` is in. It is looked for by the date: when the clocks change, the time of day is not
+/// how long ago that was.
+fn midnight(desktop: &dyn Desktop, now: i64) -> i64 {
+    let today = desktop.local(now).date();
+    // No day is longer than 25 hours.
+    let (mut before, mut within) = (now - 26 * 3600, now);
+    while within - before > 1 {
+        let middle = before + (within - before) / 2;
+        if desktop.local(middle).date() == today {
+            within = middle;
+        } else {
+            before = middle;
+        }
+    }
+    within
 }
 
 /// All browsers, each of them, and each profile of one that has several.
@@ -436,8 +458,13 @@ mod tests {
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex};
 
-    use crate::pages::tests::{source, visit};
+    use crate::pages::tests::source;
+    use crate::read::Visit;
     use ft_plugin_guest::{sent, Host};
+
+    fn visit(url: &str, title: &str, second: i64) -> Visit {
+        crate::pages::tests::visit(url, title, second * MICROS)
+    }
 
     /// Noon of the 100th day, in a year of days alone.
     const NOW: i64 = 100 * DAY + DAY / 2;
@@ -447,6 +474,8 @@ mod tests {
         did: Arc<Mutex<Vec<String>>>,
         broken: bool,
         later: Arc<Mutex<i64>>,
+        /// How far the clocks were put on, in the second hour of the 100th day.
+        clocks: i64,
     }
 
     impl Fake {
@@ -474,13 +503,14 @@ mod tests {
         }
 
         fn local(&self, time: i64) -> Local {
+            let changed = time >= 100 * DAY + 2 * 3600;
+            let time = time + if changed { self.clocks } else { 0 };
             Local {
                 year: 2026,
                 month: 1,
                 day: time.div_euclid(DAY) as u16,
                 hour: (time.rem_euclid(DAY) / 3600) as u16,
                 minute: (time.rem_euclid(3600) / 60) as u16,
-                second: (time % 60) as u16,
             }
         }
     }
@@ -586,6 +616,27 @@ mod tests {
             when(&long_ago, &Local::default(), &Local::default()),
             "2月3日 00:00"
         );
+    }
+
+    #[test]
+    fn today_begins_at_midnight_when_the_clocks_change_too() {
+        for clocks in [3600, 0, -3600] {
+            let fake = Fake {
+                clocks,
+                ..Fake::default()
+            };
+            let (mut panel, _asked) = panel(&fake);
+            let day = 100 * DAY;
+            let visits = vec![
+                visit("https://a/", "first", day),
+                visit("https://b/", "last", day - 1),
+            ];
+            panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+            let all = rows(&tree()).into_iter().map(|r| r.right);
+            assert_eq!(all.collect::<Vec<_>>(), ["今天 00:00", "昨天 23:59"]);
+            panel.event(chosen("when", "today"));
+            assert_eq!(titles(&tree()), ["first"], "{clocks}");
+        }
     }
 
     #[test]

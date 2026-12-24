@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyIcon, DestroyWindow, PrivateExtractIconsW, HICON, HWND_MESSAGE,
     WINDOW_EX_STYLE, WINDOW_STYLE,
 };
-use windows_core::{w, Result, PWSTR};
+use windows_core::{w, Result, HSTRING, PWSTR};
 
 use crate::panel::{Desktop, Local};
 
@@ -37,7 +37,8 @@ pub struct Windows;
 
 impl Desktop for Windows {
     fn open(&self, url: &str) -> bool {
-        command(default_browser(), url).is_some_and(|mut c| outlive(&mut c, 0).spawn().is_ok())
+        command(default_browser(protocol(url)), url)
+            .is_some_and(|mut c| outlive(&mut c, 0).spawn().is_ok())
     }
 
     fn copy(&self, text: &str) -> bool {
@@ -54,8 +55,17 @@ impl Desktop for Windows {
     }
 }
 
-/// The program Windows opens web pages with, as the person chose it.
-fn default_browser() -> Option<PathBuf> {
+/// A person may have chosen another browser for each of the two. A file is a page of the usual one.
+fn protocol(url: &str) -> &'static str {
+    if url.starts_with("http:") {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// The program Windows opens the pages of a protocol with, as the person chose it.
+fn default_browser(protocol: &str) -> Option<PathBuf> {
     let mut path = [0; 1024];
     let mut length = path.len() as u32;
     // SAFETY: the texts and the place for the path, which is as long as said, live through the call.
@@ -63,7 +73,7 @@ fn default_browser() -> Option<PathBuf> {
         AssocQueryStringW(
             ASSOCF_IS_PROTOCOL,
             ASSOCSTR_EXECUTABLE,
-            w!("https"),
+            &HSTRING::from(protocol),
             w!("open"),
             Some(PWSTR(path.as_mut_ptr())),
             &mut length,
@@ -112,7 +122,6 @@ fn local(time: i64) -> Result<Local> {
         day: at.wDay,
         hour: at.wHour,
         minute: at.wMinute,
-        second: at.wSecond,
     })
 }
 
@@ -269,14 +278,19 @@ mod tests {
         assert_eq!(said[1..], ["url.dll,FileProtocolHandler", "https://a/"]);
         assert!(command(None, "file:///C:/a.exe").is_none());
         // Whichever this computer has.
-        println!("the default browser: {:?}", default_browser());
+        for of in ["http", "https"] {
+            println!("the default browser for {of}: {:?}", default_browser(of));
+        }
+        assert!(default_browser("no-such-protocol").is_none());
+        let of = ["http://a/", "https://a/", "file:///C:/a.html"].map(protocol);
+        assert_eq!(of, ["http", "https", "https"]);
     }
 
     #[test]
     fn local_time_is_windows_own() {
         // Every time zone is a whole number of quarters of an hour away, and less than a day.
         let at = local(1_700_000_000).unwrap();
-        assert_eq!((at.year, at.month, at.second), (2023, 11, 20));
+        assert_eq!((at.year, at.month), (2023, 11));
         assert_eq!(at.minute % 15, 13);
         assert!((14..=15).contains(&at.day));
         assert!(local(i64::MAX).is_err());

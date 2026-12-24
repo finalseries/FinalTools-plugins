@@ -30,6 +30,7 @@ mod plugin {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+    use std::thread::JoinHandle;
     use std::time::Duration;
 
     use ft_plugin_guest::core::protocol::ToPlugin;
@@ -49,6 +50,8 @@ mod plugin {
         open: Option<Arc<Mutex<Panel>>>,
         /// How many panels there were.
         opened: u32,
+        /// The threads that read, until they have ended.
+        readers: Vec<JoinHandle<()>>,
     }
 
     fn lock(panel: &Mutex<Panel>) -> MutexGuard<'_, Panel> {
@@ -74,11 +77,12 @@ mod plugin {
             let panel = Arc::new(Mutex::new(panel));
             let shown = Arc::downgrade(&panel);
             let (first, looked) = channel();
-            std::thread::spawn(move || {
+            self.readers.retain(|reader| !reader.is_finished());
+            self.readers.push(std::thread::spawn(move || {
                 work(&asked, &shown, &own, || {
                     let _ = first.send(());
                 });
-            });
+            }));
             let _ = looked.recv_timeout(FIRST);
             lock(&panel).draw();
             self.open = Some(panel);
@@ -100,7 +104,8 @@ mod plugin {
                 let one = |(n, source): (usize, Source)| {
                     let own = own.join(n.to_string());
                     scope.spawn(move || {
-                        let pages = read(source.browser.engine, &source.file, &own);
+                        let wants = || panel.strong_count() > 0;
+                        let pages = read(source.browser.engine, &source.file, &own, &wants);
                         (source, pages.ok())
                     })
                 };
@@ -133,6 +138,10 @@ mod plugin {
 
         fn quit(&mut self, host: &mut Host) {
             self.close();
+            // They stop when the panel is gone, and take their copies along.
+            for reader in self.readers.drain(..) {
+                let _ = reader.join();
+            }
             let _ = fs::remove_dir_all(copies(host));
         }
     }
