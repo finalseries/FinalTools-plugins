@@ -1,4 +1,4 @@
-//! Roon 控制, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
+//! Roon 播放器, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
 //! volumes, without Roon's own program open.
 //!
 //! One thread speaks with the server as long as the panel is open ([`link::Link`]) and tells the [`panel::Panel`] what it
