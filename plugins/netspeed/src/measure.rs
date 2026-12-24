@@ -9,7 +9,7 @@
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -200,6 +200,26 @@ fn with(
     Ok(report)
 }
 
+/// The server's addresses. A computer that has just reached it itself knows them at once; behind a proxy, which finds the
+/// server for it, it may ask for them in vain and for long. Then there are none.
+fn known(server: &Server) -> Vec<SocketAddr> {
+    let host = (server.host.clone(), server.port);
+    let find = move || host.to_socket_addrs().map(Vec::from_iter);
+    within(KNOCK_WAIT, find)
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
+
+/// What `find` finds, unless it takes longer than `wait`. It then ends by itself, and nobody hears of it.
+fn within<T: Send + 'static>(
+    wait: Duration,
+    find: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (found, hear) = mpsc::channel();
+    thread::spawn(move || found.send(find()));
+    hear.recv_timeout(wait).ok()
+}
+
 /// How the latency is measured on this line.
 #[derive(Clone)]
 enum Probe {
@@ -218,10 +238,7 @@ impl Probe {
         wanted(stop)?;
         // From an address that is none of the server's, it came by a proxy.
         let direct = from.filter(|from| {
-            let host = (server.host.as_str(), server.port);
-            let known = host.to_socket_addrs();
-            known
-                .is_ok_and(|mut all| all.any(|at| (at.ip(), at.port()) == (from.ip(), from.port())))
+            from.port() == server.port && known(server).iter().any(|at| at.ip() == from.ip())
         });
         if let Some(at) = direct {
             let probe = Probe::Handshake(at);

@@ -130,6 +130,17 @@ fn an_answer_says_where_it_came_from() {
 }
 
 #[test]
+fn addresses_that_do_not_come_are_not_waited_for() {
+    let began = Instant::now();
+    let never = || thread::sleep(Duration::from_secs(20));
+    assert_eq!(within(Duration::from_millis(50), never), None);
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert_eq!(within(Duration::from_secs(5), || 7), Some(7));
+    let server = at("one", 80);
+    assert_eq!(known(&server), [SocketAddr::from(([127, 0, 0, 1], 80))]);
+}
+
+#[test]
 fn it_stops_soon_and_a_fast_line_is_known_sooner() {
     let (server, _) = server("one", Wrong::Nothing);
     let stop = AtomicBool::new(false);
