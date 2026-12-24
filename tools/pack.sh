@@ -19,3 +19,6 @@ for manifest in plugins/*/plugin.json; do
     cargo run --locked -q -p ft-store -- pack --plugin "$folder" \
         --exe "$exe" "${extras[@]}" --out dist/packages
 done
+# The index these would make: a store.json that is off, or about another version, is told here and not at the release.
+rm -rf dist/images
+cargo run --locked -q -p ft-store -- index --out dist/index.json --store plugins --images dist/images dist/packages/*.zip

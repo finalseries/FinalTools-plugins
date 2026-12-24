@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "display"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -180,7 +180,9 @@ dependencies = [
 name = "ft-plugin-run"
 version = "0.0.0"
 dependencies = [
+ "ft-plugin-core",
  "ft-plugin-host",
+ "serde_json",
 ]
 
 [[package]]
@@ -257,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -413,7 +415,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "roon"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -512,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -555,7 +557,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "volume"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

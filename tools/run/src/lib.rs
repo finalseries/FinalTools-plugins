@@ -4,6 +4,8 @@
 #![cfg(windows)]
 #![forbid(unsafe_code)]
 
+pub mod shots;
+
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

@@ -2,19 +2,25 @@
 //!
 //!     ft-store pack  --plugin <folder with plugin.json> --exe <built .exe> [--icon <png>] [--extra <file>]... --out <dir>
 //!     ft-store verify <zip>...
-//!     ft-store index --out <index.json> <zip>...
+//!     ft-store index --out <index.json> [--store <plugins folder> --images <folder>] <zip>...
 //!
 //! `pack` writes `<id>-<version>.zip` into `--out` with every file at the zip's root (`plugin.json`, the `.exe`
 //! under the manifest's `entry` name, the icon, the extras), stored or deflated, nothing else; `verify` reads a zip
 //! with the very reader FinalTools installs with ([`zip`]) and then checks what the installer checks;
 //! `index` reads each zip's `plugin.json`, hashes the zip and writes `index.json` with the download address each
-//! package will have on this repository's Releases, refusing an index whose written bytes are over the limit.
+//! package will have on this repository's Releases, refusing an index whose written bytes are over the limit. With
+//! `--store`, what `<plugins folder>/<id>/store/store.json` says becomes the entry's `page`, and its screenshots are
+//! written into `--images` under the names the index gives them ([`Told`]).
 //! Signing (`index.json.sig`) is the release script's with the release key, which this tool never touches.
 //!
 //! The formats are `docs/store.md`'s.
 
 #![forbid(unsafe_code)]
 
+/// The very rules FinalTools holds a page to.
+#[allow(dead_code)]
+#[path = "../../../vendor/ft-plugin-store/page.rs"]
+mod page;
 /// The very file FinalTools reads packages with, tests and writer included.
 #[allow(dead_code)]
 #[path = "../../../vendor/ft-plugin-store/zip.rs"]
@@ -29,6 +35,7 @@ use std::process::ExitCode;
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, ZipWriter};
 use ft_plugin_core::manifest::{self, Manifest, Plugin};
+use page::{Image, Page, Shot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -82,8 +89,49 @@ pub struct Entry {
     pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// What the store's page of it shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<Page>,
     pub package: Package,
 }
+
+/// `plugins/<id>/store/store.json`: what the store shows of a plug-in besides its manifest. It is not in the package, so
+/// words and screenshots change without a new version.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Told {
+    /// The version `changes` and `released` are of; the package's, or it is out of date.
+    version: String,
+    released: String,
+    summary: String,
+    features: Vec<String>,
+    changes: Vec<String>,
+    #[serde(default)]
+    needs: String,
+    #[serde(default)]
+    network: String,
+    #[serde(default)]
+    running: String,
+    #[serde(default)]
+    cost: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    shots: Vec<ToldShot>,
+}
+
+/// A `.png` beside `store.json`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToldShot {
+    file: String,
+    title: String,
+}
+
+/// The Release that holds the index, and the screenshots with it.
+const INDEX_TAG: &str = "store-index";
+const STORE_FILE: &str = "store.json";
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
 fn yes() -> bool {
     true
@@ -152,26 +200,39 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("index") => {
-            let mut out = None;
+            let (mut out, mut store, mut images) = (None, None, None);
             let mut zips = Vec::new();
             let mut i = 1;
             while i < args.len() {
-                if args[i] == "--out" {
-                    out = Some(PathBuf::from(args.get(i + 1).ok_or("--out needs a value")?));
-                    i += 2;
-                } else {
-                    zips.push(PathBuf::from(&args[i]));
-                    i += 1;
-                }
+                let of = match args[i].as_str() {
+                    "--out" => &mut out,
+                    "--store" => &mut store,
+                    "--images" => &mut images,
+                    _ => {
+                        zips.push(PathBuf::from(&args[i]));
+                        i += 1;
+                        continue;
+                    }
+                };
+                *of = Some(PathBuf::from(
+                    args.get(i + 1)
+                        .ok_or_else(|| format!("{} needs a value", args[i]))?,
+                ));
+                i += 2;
             }
             let out = out.ok_or("--out is required")?;
-            let index = index(&zips, now())?;
+            let mut index = index(&zips, now())?;
+            match (store, images) {
+                (Some(store), Some(images)) => add_pages(&mut index, &zips, &store, &images)?,
+                (None, None) => {}
+                _ => return Err("--store and --images go together".into()),
+            }
             let text = render(&index)?;
             std::fs::write(&out, text).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("{}: {} plug-in(s)", out.display(), index.plugins.len());
             Ok(())
         }
-        _ => Err("usage: ft-store pack --plugin <dir> --exe <file> [--icon <png>] [--extra <file>]... --out <dir> | ft-store verify <zip>... | ft-store index --out <index.json> <zip>...".into()),
+        _ => Err("usage: ft-store pack --plugin <dir> --exe <file> [--icon <png>] [--extra <file>]... --out <dir> | ft-store verify <zip>... | ft-store index --out <index.json> [--store <dir> --images <dir>] <zip>...".into()),
     }
 }
 
@@ -498,10 +559,7 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
         }
         // The index copies the manifest's own fields, not the checked form, so they match byte for byte.
         let m = manifest_in(&entries).map_err(|e| format!("{}: {e}", zip.display()))?;
-        let sha256 = Sha256::digest(&bytes)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let sha256 = sha256(&bytes);
         let tag = package_tag(&plugin);
         let file = package_file(&plugin);
         plugins.push(Entry {
@@ -515,6 +573,7 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
             panel: m.panel,
             background: m.background,
             icon: m.icon.map(|icon| format!("{RELEASES}/{tag}/{icon}")),
+            page: None,
             package: Package {
                 url: format!("{RELEASES}/{tag}/{file}"),
                 size: bytes.len() as u64,
@@ -530,6 +589,119 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
     };
     render(&index)?;
     Ok(index)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Gives each plug-in of `index` that has a `store.json` under `store` its page, and writes the screenshots into `images`
+/// under the names their addresses end with. A name holds the picture's hash, so a new picture never takes the place of
+/// one an index still names.
+fn add_pages(
+    index: &mut Index,
+    zips: &[PathBuf],
+    store: &Path,
+    images: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(images).map_err(|e| format!("{}: {e}", images.display()))?;
+    for entry in &mut index.plugins {
+        let folder = store.join(&entry.id).join("store");
+        let file = folder.join(STORE_FILE);
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", file.display())),
+        };
+        let told: Told =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+        if told.version != entry.version {
+            return Err(format!(
+                "{} is about {}, and the package is {}: say what is new",
+                file.display(),
+                told.version,
+                entry.version
+            ));
+        }
+        let mut shots = Vec::new();
+        for shot in &told.shots {
+            let path = folder.join(&shot.file);
+            let stem = shot
+                .file
+                .strip_suffix(".png")
+                .filter(|_| is_entry_name(&shot.file))
+                .ok_or_else(|| {
+                    format!(
+                        "{}: {:?} is not the name of a .png beside it",
+                        file.display(),
+                        shot.file
+                    )
+                })?;
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            if !bytes.starts_with(&PNG) {
+                return Err(format!("{} is not a PNG", path.display()));
+            }
+            let sha256 = sha256(&bytes);
+            let name = format!("{}-{stem}-{}.png", entry.id, &sha256[..12]);
+            std::fs::write(images.join(&name), &bytes)
+                .map_err(|e| format!("{}: {e}", images.join(&name).display()))?;
+            shots.push(Shot {
+                title: shot.title.clone(),
+                image: Image {
+                    url: format!("{RELEASES}/{INDEX_TAG}/{name}"),
+                    size: bytes.len() as u64,
+                    sha256,
+                },
+            });
+        }
+        let page = Page {
+            summary: told.summary,
+            features: told.features,
+            changes: told.changes,
+            released: told.released,
+            needs: told.needs,
+            network: told.network,
+            running: told.running,
+            cost: told.cost,
+            note: told.note,
+            icon: icon_of(entry, zips)?,
+            shots,
+        };
+        page.check(&|url| {
+            url.strip_prefix(RELEASES)
+                .and_then(|rest| rest.strip_prefix('/')?.split_once('/'))
+                .is_some_and(|(tag, name)| is_entry_name(tag) && is_entry_name(name))
+        })
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+        entry.page = Some(page);
+    }
+    render(index)?;
+    Ok(())
+}
+
+/// The icon in the package of `entry`, which its Release holds beside the package.
+fn icon_of(entry: &Entry, zips: &[PathBuf]) -> Result<Option<Image>, String> {
+    let Some(url) = &entry.icon else {
+        return Ok(None);
+    };
+    let zip = zips
+        .iter()
+        .find(|z| entry.package.url.rsplit('/').next() == z.file_name().and_then(|n| n.to_str()))
+        .ok_or_else(|| format!("no package of {}", entry.id))?;
+    let bytes = std::fs::read(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
+    let (_, entries) = verify_bytes(&bytes, None).map_err(|e| format!("{}: {e}", zip.display()))?;
+    let icon = entries
+        .iter()
+        .find(|e| url.rsplit('/').next() == Some(e.name.as_str()))
+        .ok_or_else(|| format!("{}: no icon", zip.display()))?;
+    Ok(Some(Image {
+        url: url.clone(),
+        size: icon.data.len() as u64,
+        sha256: sha256(&icon.data),
+    }))
 }
 
 /// `index.json` as it is written: indented, a newline at the end. FinalTools reads at most [`MAX_INDEX_BYTES`] of
@@ -764,6 +936,100 @@ mod tests {
         );
     }
 
+    /// A plug-in's `store.json` becomes its page, held to FinalTools' own rules; the icon is the package's, and the
+    /// screenshots are written out under the names the index gives them.
+    #[test]
+    fn the_page_comes_from_store_json_and_the_package() {
+        let s = Scratch::new("page");
+        let folder = plugin_folder(&s);
+        let icon = s.path("icon.png");
+        let zip = pack(
+            &folder,
+            &s.path("echo.exe"),
+            Some(&icon),
+            &[],
+            &s.path("dist"),
+        )
+        .unwrap();
+        let zips = [zip];
+        let (store, images) = (s.path("plugins"), s.path("images"));
+        let made = || {
+            let mut index = index(&zips, 1).unwrap();
+            add_pages(&mut index, &zips, &store, &images).map(|()| index)
+        };
+        assert_eq!(
+            made().unwrap().plugins[0].page,
+            None,
+            "nothing told: no page"
+        );
+        let told = store.join("echo/store");
+        std::fs::create_dir_all(&told).unwrap();
+        let shot = [&PNG[..], b"a picture"].concat();
+        std::fs::write(told.join("main.png"), &shot).unwrap();
+        std::fs::write(told.join("text.png"), "text").unwrap();
+        let good = r#"{ "version": "0.2.0", "released": "2026-12-24", "summary": "说一遍", "features": ["听"], "changes": ["新"], "cost": "免费", "shots": [{ "file": "main.png", "title": "主画面" }] }"#;
+        let say = |text: &str| std::fs::write(told.join(STORE_FILE), text).unwrap();
+        say(good);
+        let index = made().unwrap();
+        let page = index.plugins[0].page.as_ref().unwrap();
+        let icon = std::fs::read(&icon).unwrap();
+        assert_eq!(
+            page.icon.as_ref().unwrap(),
+            &Image {
+                url: format!("{RELEASES}/echo-v0.2.0/icon.png"),
+                size: icon.len() as u64,
+                sha256: sha256(&icon)
+            }
+        );
+        let name = format!("echo-main-{}.png", &sha256(&shot)[..12]);
+        assert_eq!(
+            page.shots[0].image.url,
+            format!("{RELEASES}/store-index/{name}")
+        );
+        assert_eq!(std::fs::read(images.join(name)).unwrap(), shot);
+        let back: Index = serde_json::from_str(&render(&index).unwrap()).unwrap();
+        assert_eq!(back, index);
+        for (from, to, why) in [
+            ("0.2.0", "0.1.0", "say what is new"),
+            ("说一遍", "", "summary"),
+            ("main.png", "../main.png", "is not the name"),
+            ("main.png", "gone.png", "gone.png"),
+            ("main.png", "text.png", "is not a PNG"),
+            ("cost", "price", "unknown field"),
+        ] {
+            say(&good.replacen(from, to, 1));
+            let e = made().unwrap_err();
+            assert!(e.contains(why), "{to}: {e}");
+        }
+    }
+
+    /// The store data of this repository's own plug-ins is whole and about the versions they are at.
+    #[test]
+    fn every_plug_in_here_has_a_page() {
+        let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let mut seen = 0;
+        for folder in std::fs::read_dir(&plugins).unwrap() {
+            let folder = folder.unwrap().path();
+            let id = folder.file_name().unwrap().to_str().unwrap().to_string();
+            let s = Scratch::new(&format!("own-{id}"));
+            std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
+            let zip = pack(
+                &folder,
+                &s.path("p.exe"),
+                Some(&folder.join("icon.png")),
+                &[],
+                &s.path("dist"),
+            )
+            .unwrap();
+            let zips = [zip];
+            let mut index = index(&zips, 1).unwrap();
+            add_pages(&mut index, &zips, &plugins, &s.path("images")).unwrap();
+            assert!(index.plugins[0].page.is_some(), "{id} has no store.json");
+            seen += 1;
+        }
+        assert!(seen > 0);
+    }
+
     /// The installer's reader is the one that decides: what it refuses, though the zip crate reads it, neither command
     /// takes.
     #[test]
@@ -826,6 +1092,7 @@ mod tests {
             panel: false,
             background: true,
             icon: Some(format!("{RELEASES}/plugin-{i:03}-v1.0.0/icon.png")),
+            page: None,
             package: Package {
                 url: format!("{RELEASES}/plugin-{i:03}-v1.0.0/plugin-{i:03}-1.0.0.zip"),
                 size: 1_234_567,
