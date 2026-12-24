@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+mod exact;
 pub mod money;
 pub mod panel;
 pub mod rates;

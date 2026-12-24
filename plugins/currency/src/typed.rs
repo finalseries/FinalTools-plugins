@@ -2,6 +2,7 @@
 //! `100 usd`, `$1,299`, `1.5万日元`, `usd jpy`, `(100+20)美元换欧元`. A word that is not finished stands for every currency it
 //! may become, so that there is an answer while the person types.
 
+use crate::exact::Exact;
 use crate::money::{by_code, Currency, CURRENCIES};
 
 pub type Money = &'static Currency;
@@ -65,7 +66,7 @@ pub fn read(text: &str, home: Money) -> Typed {
                 at,
                 unfinished: false,
             };
-            match sum.whole() {
+            match sum.whole().map(Exact::value) {
                 Some(n) if n == 0.0 || (MIN_AMOUNT..=MAX_AMOUNT).contains(&n) => {
                     asked.amount = Some(n);
                 }
@@ -209,14 +210,6 @@ fn starts_number(mut rest: &[char]) -> bool {
     }
 }
 
-/// A sum without the last digits, which are not right: `0.1+0.2-0.3` is 0. How many are depends on the largest part of it.
-fn settled(sum: f64, largest: f64) -> f64 {
-    let decimals = 14.0 - largest.max(1e-200).log10().floor();
-    let step = 10f64.powi(decimals.max(0.0) as i32);
-    // No negative zero.
-    (sum * step).round() / step + 0.0
-}
-
 /// A number, or a sum of some.
 struct Sum<'a> {
     text: &'a [char],
@@ -225,25 +218,23 @@ struct Sum<'a> {
 }
 
 impl Sum<'_> {
-    fn whole(&mut self) -> Option<f64> {
+    fn whole(&mut self) -> Option<Exact> {
         let mut sum = self.product()?;
-        let mut largest = sum.abs();
         while let Some(sign) = self.sign("+-") {
             let next = self.product()?;
-            largest = largest.max(next.abs());
-            sum = settled(if sign == '+' { sum + next } else { sum - next }, largest);
+            sum = sum.plus(if sign == '+' { next } else { next.negative()? })?;
         }
-        sum.is_finite().then_some(sum)
+        Some(sum)
     }
 
-    fn product(&mut self) -> Option<f64> {
+    fn product(&mut self) -> Option<Exact> {
         let mut product = self.part()?;
         while let Some(sign) = self.sign("*×/÷") {
             let next = self.part()?;
             product = if "*×".contains(sign) {
-                product * next
+                product.times(next)?
             } else {
-                product / next
+                product.over(next)?
             };
         }
         Some(product)
@@ -267,11 +258,11 @@ impl Sum<'_> {
         from + spaces.count()
     }
 
-    fn part(&mut self) -> Option<f64> {
+    fn part(&mut self) -> Option<Exact> {
         match self.text.get(self.at)? {
             '-' => {
                 self.at = self.past_space(self.at + 1);
-                self.part().map(|n| -n)
+                self.part()?.negative()
             }
             '(' => {
                 self.at = self.past_space(self.at + 1);
@@ -293,21 +284,21 @@ impl Sum<'_> {
     }
 
     /// `1,234.5`, `1.5万`, `3百万`, `20k`, `1万5千`, and `3万5`, which is 35,000.
-    fn number(&mut self) -> Option<f64> {
-        let mut sum = 0.0;
-        let mut last = f64::INFINITY;
+    fn number(&mut self) -> Option<Exact> {
+        let mut sum = Exact::from(0);
+        let mut last = i64::MAX;
         loop {
             let from = self.at;
             let digits = self.digits()?;
             let one = self.at == from + 1;
             let times = match self.times() {
-                None if one && last.is_finite() => last / 10.0,
-                times => times.unwrap_or(1.0),
+                None if one && last < i64::MAX => last / 10,
+                times => times.unwrap_or(1),
             };
             if times >= last {
                 return None;
             }
-            sum += digits * times;
+            sum = sum.plus(digits.times(times.into())?)?;
             if !self.text.get(self.at).is_some_and(char::is_ascii_digit) {
                 return Some(sum);
             }
@@ -315,7 +306,7 @@ impl Sum<'_> {
         }
     }
 
-    fn digits(&mut self) -> Option<f64> {
+    fn digits(&mut self) -> Option<Exact> {
         let rest = &self.text[self.at..];
         let part = |(i, c): (usize, &char)| {
             let within = *c == ',' && rest.get(i + 1).is_some_and(char::is_ascii_digit);
@@ -344,31 +335,31 @@ impl Sum<'_> {
         {
             return None;
         }
-        written.replace(',', "").parse().ok()
+        Exact::read(&written.replace(',', ""))
     }
 
     /// What a number is multiplied by, when that is written after it.
-    fn times(&mut self) -> Option<f64> {
+    fn times(&mut self) -> Option<i64> {
         let mut times = None;
         loop {
             let at = self.past_space(self.at);
             let time = match self.text.get(at) {
-                Some('百') => 1e2,
-                Some('千') => 1e3,
-                Some('万') => 1e4,
-                Some('亿') => 1e8,
+                Some('百') => 100,
+                Some('千') => 1_000,
+                Some('万') => 10_000,
+                Some('亿') => 100_000_000,
                 _ => break,
             };
-            times = Some(times.unwrap_or(1.0) * time);
+            times = Some(times.unwrap_or(1i64).saturating_mul(time));
             self.at = at + 1;
         }
         if times.is_some() {
             return times;
         }
         let time = match self.text.get(self.at)? {
-            'k' => 1e3,
-            'w' => 1e4,
-            'm' => 1e6,
+            'k' => 1_000,
+            'w' => 10_000,
+            'm' => 1_000_000,
             _ => return None,
         };
         // Otherwise a currency begins there.
@@ -479,6 +470,10 @@ mod tests {
             ("1.00000001-1 usd", 1e-8, "USD", ""),
             ("100000.1-100000 usd", 0.1, "USD", ""),
             ("999999999999999.5+0.5 usd", 1e15, "USD", ""),
+            ("100000000000000-100000000000000+0.25 usd", 0.25, "USD", ""),
+            ("100000000000000.1-100000000000000 usd", 0.1, "USD", ""),
+            ("1/3*3 usd", 1.0, "USD", ""),
+            ("0.1*3-0.3 usd", 0.0, "USD", ""),
             (".5 usd", 0.5, "USD", ""),
         ] {
             let (amount, from, to) = (Some(amount), from.into(), to.into());
