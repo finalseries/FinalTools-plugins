@@ -2077,3 +2077,42 @@ fn what_comes_late_does_not_take_the_place_of_what_is_looked_at() {
         assert_eq!(gallery(&p).1 == new, !choose);
     }
 }
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    use ft_plugin_run::shots::{sample, Shots};
+    const PROMPTS: [&str; 4] = [
+        "一台白瓷质感的显示器，屏幕是天蓝色，浅灰背景",
+        "四角星形的白瓷摆件，嵌在粉紫渐变的方块里",
+        "唱片从粉色封套里露出一半，封套上有白瓷音符",
+        "白瓷音量旋钮，一道橙色刻度，柔和的影子",
+    ];
+    let Some(mut shots) = Shots::of("imagegen") else {
+        return;
+    };
+    let mut p = gemini();
+    for (at, prompt) in PROMPTS.iter().enumerate() {
+        shots.take(change(&mut p, "prompt", prompt));
+        let request = presses(&mut p, 1).remove(0).request;
+        let picture = sample(&format!("made-{}.jpg", 4 - at));
+        let out = answer(&mut p, request, 200, vec![], &gemini_answer(&picture));
+        let (write, name, _) = written(&out).expect("saved at once");
+        shots.take(out);
+        let file = FileId(at as u32 + 1);
+        let outcome = WriteOutcome::Written { file, name };
+        let request = write;
+        shots.take(tell(&mut p, ToPlugin::Written { request, outcome }, &[]));
+    }
+    p.took = Some(38);
+    shots.take(click(&mut p, "settings"));
+    shots.save("made", "");
+    // The next one is on its way, after a picture dropped on the panel.
+    drop_file(&mut p, 9, "旋钮.jpg", &sample("made-1.jpg"));
+    shots.file(FileId(9), sample("made-1.jpg"));
+    shots.take(change(&mut p, "prompt", "换成黑色，刻度改成蓝色"));
+    shots.take(click(&mut p, "generate"));
+    let tree = p.tree();
+    shots.take([(FromPlugin::Ui { tree }, vec![])]);
+    shots.save("reference", "");
+}

@@ -63,13 +63,12 @@ impl Pages {
             };
             for Visit { url, title, time } in visits {
                 let at = *places.entry(url).or_insert_with_key(|url| {
-                    let (address, tail) = parts(url);
-                    let address = decoded(address).to_lowercase();
+                    let (address, tail) = searched(url);
                     all.pages.push(Page {
                         url: url.clone(),
                         visits: Vec::new(),
                         tail: address.len(),
-                        address: address + &decoded(tail).to_lowercase(),
+                        address: address + &tail,
                     });
                     all.pages.len() - 1
                 });
@@ -89,7 +88,10 @@ impl Pages {
     pub fn find(&self, text: &str, since: i64, counts: impl Fn(&Source) -> bool) -> Vec<Hit<'_>> {
         let words: Vec<String> = text
             .split_whitespace()
-            .map(|w| decoded(bare(w)).to_lowercase())
+            .map(|w| {
+                let (address, tail) = searched(w);
+                address + &tail
+            })
             .filter(|w| !w.is_empty())
             .collect();
         let counts: Vec<bool> = self.sources.iter().map(counts).collect();
@@ -170,6 +172,16 @@ fn bare(url: &str) -> &str {
 fn parts(url: &str) -> (&str, &str) {
     let url = bare(url);
     url.split_at(url.find(['?', '#']).unwrap_or(url.len()))
+}
+
+/// The [`parts`] as they are searched, each decoded by itself: one that is no text leaves the other readable. An address and
+/// what is typed go through the same, so that a whole address finds its page.
+fn searched(url: &str) -> (String, String) {
+    let (address, tail) = parts(url);
+    (
+        decoded(address).to_lowercase(),
+        decoded(tail).to_lowercase(),
+    )
 }
 
 /// With each `%XX` as what it stands for; as it is when that is no text.
@@ -311,6 +323,21 @@ pub mod tests {
             assert!(pages.find("old", 0, |_| true).is_empty());
             let found = pages.find("old", 0, |s| s.browser.name == "Firefox");
             assert_eq!((found[0].title, found[0].time), ("old", 30));
+        }
+    }
+
+    #[test]
+    fn a_whole_address_finds_its_page_whatever_is_in_it() {
+        for url in [
+            "https://a.example/%E4%BD%A0?q=%FF",
+            "https://a.example/%FF?q=%E4%BD%A0",
+            "https://a.example/%E4%BD%A0#%E5%A5%BD",
+        ] {
+            let pages = Pages::new(vec![(
+                source("Chrome", ""),
+                Some(vec![visit(url, "", 1), visit("https://b.example/", "", 2)]),
+            )]);
+            assert_eq!(found(&pages, url), [url]);
         }
     }
 

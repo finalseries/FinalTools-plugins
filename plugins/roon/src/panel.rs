@@ -2134,4 +2134,93 @@ mod tests {
         t.panel.draw();
         assert!(sent().is_empty());
     }
+
+    #[test]
+    #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+    fn store_shots() {
+        use ft_plugin_run::shots::{sample, Shots};
+        const SONGS: [(&str, &str, &str, u32); 6] = [
+            ("月光码头", "林夜", "潮汐以后", 254),
+            ("潮汐以后", "林夜", "潮汐以后", 231),
+            ("橙色海面", "南岸乐队", "日落电台", 198),
+            ("绿洲", "陈默 / 弦乐四重奏", "同心圆", 312),
+            ("三个形状", "白纸合奏团", "纸上建筑", 276),
+            ("末班渡轮", "林夜", "潮汐以后", 243),
+        ];
+        const COVERS: [&str; 6] = ["1", "1", "2", "3", "4", "1"];
+        let Some(mut shots) = Shots::of("roon") else {
+            return;
+        };
+        let cover = |key: &str| sample(&format!("cover-{key}.jpg"));
+        let lines = |n: usize| {
+            let (song, by, album, _) = SONGS[n];
+            json!({"line1": song, "line2": by, "line3": album})
+        };
+        let mut told = zone(1, "playing", "", 42);
+        told["display_name"] = json!("客厅");
+        told["is_next_allowed"] = json!(true);
+        told["is_seek_allowed"] = json!(true);
+        told["queue_items_remaining"] = json!(SONGS.len());
+        told["settings"] = json!({"shuffle": false, "loop": "disabled", "auto_radio": true});
+        told["outputs"][0]["display_name"] = json!("客厅音箱");
+        told["now_playing"] =
+            json!({"seek_position": 97, "length": 254, "image_key": "1", "three_line": lines(0)});
+        let mut t = test(None);
+        // Each cover that was asked for comes at once.
+        let mut shoot = |t: &mut Test, name, typed| {
+            while let Ok(Input::Order(order)) = t.orders.try_recv() {
+                match order {
+                    Order::Cover(key) => {
+                        let picture = Some(cover(&key));
+                        t.panel.news(News::Cover { key, picture });
+                    }
+                    Order::Thumb { key, ask } => {
+                        let picture = Some(cover(&key));
+                        t.panel.news(News::Thumb { ask, picture });
+                    }
+                    _ => {}
+                }
+            }
+            shots.take(sent());
+            shots.save(name, typed);
+        };
+        t.zones.hear("Subscribed", &json!({"zones": [told]}));
+        t.panel.news(News::Zones(t.zones.clone()));
+        shoot(&mut t, "playing", "");
+
+        t.panel.event(Event::Clicked { id: "queue".into() });
+        let queued = |n: usize| json!({"queue_item_id": n, "length": SONGS[n].3, "image_key": COVERS[n], "three_line": lines(n)});
+        let queue: Vec<Value> = (0..SONGS.len()).map(queued).collect();
+        let items = Some(crate::queue::items(&json!({"items": queue})));
+        t.panel.news(News::Queue { ask: 1, items });
+        shoot(&mut t, "queue", "");
+
+        t.panel.event(Event::Clicked {
+            id: "close-side".into(),
+        });
+        t.panel.input("潮汐");
+        t.panel.event(Event::Clicked {
+            id: "search".into(),
+        });
+        let asks = t.orders.try_iter().filter_map(|i| match i {
+            Input::Order(Order::Browse { ask, .. }) => Some(ask),
+            _ => None,
+        });
+        let ask = asks.last().expect("a search");
+        let found = |title: &str, subtitle: &str, image: &str| Item {
+            subtitle: subtitle.into(),
+            image: Some(image.into()),
+            ..item(title, Some(title))
+        };
+        let items = vec![
+            found("潮汐以后", "专辑 · 林夜", "1"),
+            found("潮汐以后", "歌曲 · 林夜", "1"),
+            found("潮汐表", "歌曲 · 南岸乐队", "2"),
+            found("在潮汐之间", "专辑 · 陈默", "3"),
+            found("潮汐练习曲", "歌曲 · 白纸合奏团", "4"),
+        ];
+        let heard = Heard::Page(page(1, items.len(), items));
+        t.panel.news(News::Browse { ask, heard });
+        shoot(&mut t, "search", "潮汐");
+    }
 }

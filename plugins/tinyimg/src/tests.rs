@@ -1350,3 +1350,32 @@ fn another_key_does_not_show_the_count_of_the_one_before() {
     panel.answer(request, 429, &[("Compression-Count", "500")], &[]);
     assert_eq!(panel.text("key-state"), "密钥已加密保存在这台电脑");
 }
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    use ft_plugin_run::shots::{sample, Shots};
+    let Some(mut shots) = Shots::of("tinyimg") else {
+        return;
+    };
+    let dir = Folder::new();
+    let files = [
+        dir.file("旋钮.jpg", &sample("made-1.jpg")),
+        dir.file("唱片.jpg", &sample("made-2.jpg")),
+        dir.file("网页截图.png", &testdata("screenshot.png")),
+        dir.file("风景.jpg", &testdata("photo.jpg")),
+    ];
+    let mut panel = Panel::open();
+    panel.drop(&files.each_ref().map(|f| f.as_path()));
+    panel.work();
+    let mut shoot = |panel: &mut Panel, name| {
+        shots.take(std::mem::take(&mut panel.out));
+        let tree = panel.tree.clone();
+        shots.take([(FromPlugin::Ui { tree }, vec![])]);
+        shots.save(name, "");
+    };
+    shoot(&mut panel, "done");
+    panel.press(0, "look");
+    panel.work();
+    shoot(&mut panel, "compare");
+}
