@@ -12,6 +12,7 @@ param(
     [ValidateSet('light', 'dark')][string]$Look = 'light'
 )
 $ErrorActionPreference = 'Stop'
+$FinalTools = (Resolve-Path -LiteralPath $FinalTools).ProviderPath
 $root = Split-Path $PSScriptRoot
 $out = Join-Path $root 'target\shots'
 New-Item -ItemType Directory -Force $out | Out-Null

@@ -192,6 +192,7 @@ dependencies = [
  "flate2",
  "ft-plugin-core",
  "miniz_oxide 0.8.9",
+ "png",
  "serde",
  "serde_json",
  "sha2",

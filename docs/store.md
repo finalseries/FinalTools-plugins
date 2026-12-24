@@ -73,7 +73,7 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 | `summary` | 列表里的一句话，至多 40 字 |
 | `features`、`changes` | 能做什么、这一版改了什么。各至多 8 条，每条至多 100 字 |
 | `needs`、`network`、`running`、`cost`、`note` | 需要什么、会连到哪里、关掉面板之后、费用、其他要说的。可省，每条至多 100 字 |
-| `shots` | 至多 5 张，`{ "file", "title" }`：`store/` 里的 PNG（至多 2 MiB）和至多 24 字的标题 |
+| `shots` | 至多 5 张，`{ "file", "title" }`：`store/` 里完整的 PNG（至多 2 MiB，每边至多 4096 像素）和至多 24 字的标题 |
 
 截图放在 Release `store-index` 上，文件名带内容的 SHA-256 前 12 位，所以换了图就是另一个文件，旧索引指的那张不会变。
 
@@ -128,4 +128,4 @@ cargo run -p ft-store -- verify dist/packages/*.zip      # 照安装器的规则
 
 ## 工具的依赖
 
-`ft-store` 不进任何插件：`serde`、`serde_json`、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。
+`ft-store` 不进任何插件：`serde`、`serde_json`、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`png`（发布前把每张截图完整解码一遍）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。

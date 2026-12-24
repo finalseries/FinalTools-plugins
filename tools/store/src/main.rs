@@ -131,7 +131,8 @@ struct ToldShot {
 /// The Release that holds the index, and the screenshots with it.
 const INDEX_TAG: &str = "store-index";
 const STORE_FILE: &str = "store.json";
-const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+/// The longest side of a picture FinalTools decodes for the store (`ft-ui`, `SENT_SIDE`).
+const MAX_SHOT_SIDE: u32 = 4096;
 
 fn yes() -> bool {
     true
@@ -641,9 +642,7 @@ fn add_pages(
                     )
                 })?;
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            if !bytes.starts_with(&PNG) {
-                return Err(format!("{} is not a PNG", path.display()));
-            }
+            whole_png(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
             let sha256 = sha256(&bytes);
             let name = format!("{}-{stem}-{}.png", entry.id, &sha256[..12]);
             std::fs::write(images.join(&name), &bytes)
@@ -678,8 +677,24 @@ fn add_pages(
         .map_err(|e| format!("{}: {e}", file.display()))?;
         entry.page = Some(page);
     }
-    render(index)?;
     Ok(())
+}
+
+/// That FinalTools can show this screenshot: all of a PNG, no side longer than [`MAX_SHOT_SIDE`].
+fn whole_png(bytes: &[u8]) -> Result<(), String> {
+    let off = |e: png::DecodingError| format!("not a whole PNG: {e}");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .map_err(off)?;
+    let (width, height) = reader.info().size();
+    if width.max(height) > MAX_SHOT_SIDE {
+        return Err(format!(
+            "{width} by {height}; FinalTools shows up to {MAX_SHOT_SIDE} on a side"
+        ));
+    }
+    let size = reader.output_buffer_size().ok_or("too large")?;
+    reader.next_frame(&mut vec![0; size]).map_err(off)?;
+    reader.finish().map_err(off)
 }
 
 /// The icon in the package of `entry`, which its Release holds beside the package.
@@ -722,6 +737,8 @@ pub fn render(index: &Index) -> Result<String, String> {
 mod tests {
     use super::*;
     use ::zip::ZipArchive;
+
+    const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
     /// A folder of this test's own under the system's temporary folder, removed when dropped.
     struct Scratch(PathBuf);
@@ -964,9 +981,29 @@ mod tests {
         );
         let told = store.join("echo/store");
         std::fs::create_dir_all(&told).unwrap();
-        let shot = [&PNG[..], b"a picture"].concat();
-        std::fs::write(told.join("main.png"), &shot).unwrap();
-        std::fs::write(told.join("text.png"), "text").unwrap();
+        let drawn = |width: u32| {
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, width, 2);
+            encoder.set_color(png::ColorType::Grayscale);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&vec![7; width as usize * 2])
+                .unwrap();
+            writer.finish().unwrap();
+            out
+        };
+        let shot = drawn(3);
+        let begun = [&PNG[..], b"a picture"].concat();
+        for (name, bytes) in [
+            ("main.png", &shot[..]),
+            ("text.png", b"text"),
+            ("begun.png", &begun),
+            ("cut.png", &shot[..shot.len() - 20]),
+            ("no-end.png", &shot[..shot.len() - 12]),
+            ("wide.png", &drawn(MAX_SHOT_SIDE + 1)),
+        ] {
+            std::fs::write(told.join(name), bytes).unwrap();
+        }
         let good = r#"{ "version": "0.2.0", "released": "2026-12-24", "summary": "说一遍", "features": ["听"], "changes": ["新"], "cost": "免费", "shots": [{ "file": "main.png", "title": "主画面" }] }"#;
         let say = |text: &str| std::fs::write(told.join(STORE_FILE), text).unwrap();
         say(good);
@@ -994,7 +1031,11 @@ mod tests {
             ("说一遍", "", "summary"),
             ("main.png", "../main.png", "is not the name"),
             ("main.png", "gone.png", "gone.png"),
-            ("main.png", "text.png", "is not a PNG"),
+            ("main.png", "text.png", "not a whole PNG"),
+            ("main.png", "begun.png", "not a whole PNG"),
+            ("main.png", "cut.png", "not a whole PNG"),
+            ("main.png", "no-end.png", "not a whole PNG"),
+            ("main.png", "wide.png", "on a side"),
             ("cost", "price", "unknown field"),
         ] {
             say(&good.replacen(from, to, 1));
