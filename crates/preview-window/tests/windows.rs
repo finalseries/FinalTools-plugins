@@ -490,7 +490,7 @@ fn when_the_scale_changes_it_is_as_sharp_and_all_there() {
             }
         }
     }
-    let _back = Back(set, *all.last().unwrap());
+    let back = Back(set, *all.last().unwrap());
     for scale in all {
         assert!(set(scale));
         let is_so = |window| {
@@ -519,6 +519,8 @@ fn when_the_scale_changes_it_is_as_sharp_and_all_there() {
             picture(window, &format!("scale-{scale}-{n}"));
         }
     }
+    // The last one was as it was.
+    std::mem::forget(back);
 }
 
 /// How numbers are written, until it is dropped: one part of that.

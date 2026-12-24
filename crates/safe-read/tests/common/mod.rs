@@ -208,9 +208,23 @@ pub fn junction(link: &Path, target: &Path) {
     assert!(done.unwrap().status.success());
 }
 
-/// Without the right to list whatever there is, as for a backup, which an administrator's shell may have turned on. The
-/// workers started from here on have what this process has.
-pub fn as_everybody() {
+/// Runs the test of this name in a process of its own, where this is true, without the right to list whatever there is, as
+/// for a backup, which an administrator's shell may have turned on. Its workers have what it has, and those of the other
+/// tests what they had.
+pub fn as_everybody(test: &str) -> bool {
+    const ALONE: &str = "SAFE_READ_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let own = std::env::current_exe().unwrap();
+        let mut alone = std::process::Command::new(own);
+        let done = alone.args(["--exact", test, "--nocapture"]).env(ALONE, "1");
+        let done = done.output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        let error = String::from_utf8_lossy(&done.stderr);
+        eprint!("{error}");
+        assert!(done.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "it was run: {said}");
+        return false;
+    }
     use windows::Win32::Foundation::*;
     use windows::Win32::Security::*;
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -228,6 +242,7 @@ pub fn as_everybody() {
         let _ = CloseHandle(token);
         done.unwrap();
     }
+    true
 }
 
 /// What needs something this computer does not have. It must not go unseen where everything is there.

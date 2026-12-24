@@ -407,9 +407,13 @@ fn the_path_is_copied_or_it_is_said_that_it_is_not() {
         println!("there is something else than text on it, which would be lost");
         return;
     };
-    let kept = Kept(before.clone());
     let words = Words::hear();
     let file = stage.file("复制 me.txt", "a");
+    let keep = || Kept {
+        before: before.clone(),
+        ours: file.to_str().unwrap().into(),
+    };
+    let kept = keep();
     stage.show(&file, 1);
     let window = stage.one();
     stage.sees(window, &["复制 me.txt"], ms(2_000));
@@ -419,6 +423,7 @@ fn the_path_is_copied_or_it_is_said_that_it_is_not() {
     drop(kept);
     assert_eq!(clipboard().as_ref(), Some(&before));
     // Another program has it.
+    let _kept = keep();
     let held = Held::new();
     stage.press(window, "复制路径");
     words.until("没有复制成功");
@@ -568,9 +573,11 @@ fn who_picks_a_program_gets_it_and_who_does_not_keeps_the_preview() {
         click(x, y);
         in_front(window);
         stage.press(window, "打开方式");
-        until("the dialog", ms(8_000), || words.dialog().is_some());
+        until("the dialog", ms(8_000), || {
+            words.dialog(&kind.name).is_some()
+        });
         nap(1_500);
-        let dialog = words.dialog().unwrap();
+        let dialog = words.dialog(&kind.name).unwrap();
         if picks {
             words.pick(dialog);
             until("it is opened", ms(8_000), || find(&opened).is_some());
@@ -580,7 +587,9 @@ fn who_picks_a_program_gets_it_and_who_does_not_keeps_the_preview() {
             let _ = unsafe { SendMessageW(find(&opened).unwrap(), WM_CLOSE, None, None) };
         } else {
             words.cancel(dialog);
-            until("no dialog", ms(5_000), || words.dialog().is_none());
+            until("no dialog", ms(5_000), || {
+                words.dialog(&kind.name).is_none()
+            });
             nap(5_500);
             assert_eq!(stage.windows(), [window]);
             assert!(find(&opened).is_none());

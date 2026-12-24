@@ -76,7 +76,8 @@ impl Queue {
         let kind = std::mem::discriminant(&ask);
         let old = |a: &&mut (Ask, Instant)| std::mem::discriminant(&a.0) == kind;
         match (ask, self.asks.iter_mut().find(old)) {
-            (Ask::Forget, _) => self.forget = true,
+            // It is a question like the others, so that the thread wakes up for it also if there is none after it.
+            (Ask::Forget, _) => return !std::mem::replace(&mut self.forget, true),
             (Ask::Press(..), _) | (_, None) => {
                 self.asks.push_back((ask, now));
                 return true;
@@ -102,7 +103,7 @@ fn locked(queue: &Shared) -> MutexGuard<'_, Queue> {
 
 struct Asker {
     queue: Shared,
-    /// Once for each that is in it.
+    /// Once for each that is in it, and for what is to be forgotten.
     more: Sender<()>,
     done: Receiver<()>,
     /// Its number for Windows, once it runs.
@@ -290,7 +291,7 @@ mod tests {
             assert_eq!(queue.add(Ask::Ahead(n, LIST), now), new);
             assert_eq!(queue.add(Ask::Look(n, source), now), new);
             assert_eq!(queue.add(Ask::InputMethod(n, 1), now), new);
-            assert!(!queue.add(Ask::Forget, now));
+            assert_eq!(queue.add(Ask::Forget, now), new);
         }
         assert!(queue.add(Ask::Press(1, LIST), now) && queue.add(Ask::Press(2, LIST), now));
         assert!(queue.forget);
@@ -307,7 +308,7 @@ mod tests {
 
     /// One that hangs for as long as it is told to, whatever is taken back.
     #[derive(Clone, Default)]
-    struct Hung(Arc<(Mutex<bool>, Condvar)>);
+    struct Hung(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicU32>);
 
     impl Hung {
         fn set(&self, hung: bool) {
@@ -331,7 +332,9 @@ mod tests {
             false
         }
 
-        fn forget(&mut self) {}
+        fn forget(&mut self) {
+            self.1.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     impl Way for Hung {
@@ -344,6 +347,25 @@ mod tests {
         fn take_back(&self, thread: u32) {
             assert_ne!(thread, 0);
         }
+    }
+
+    #[test]
+    fn what_holds_no_more_is_forgotten_also_if_nothing_is_asked_after_it() {
+        let (hung, (said, hear)) = (Hung::default(), channel());
+        let said = Mutex::new(said);
+        let mut reader = Reader::new(hung.clone(), move |s| {
+            let _ = said.lock().unwrap().send(s);
+        });
+        let (now, soon) = (Instant::now(), Duration::from_secs(5));
+        reader.ask(Ask::Press(1, LIST), now);
+        assert!(hear.recv_timeout(soon).is_ok());
+        reader.ask(Ask::Forget, now);
+        while hung.1.load(Ordering::Acquire) == 0 || reader.due().is_some() {
+            assert!(now.elapsed() < soon);
+            std::thread::sleep(Duration::from_millis(5));
+            reader.count(now);
+        }
+        assert_eq!(hung.1.load(Ordering::Acquire), 1);
     }
 
     #[test]

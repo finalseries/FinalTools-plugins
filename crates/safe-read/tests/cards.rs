@@ -148,8 +148,10 @@ fn how_a_folder_wants_to_look_is_not_looked_for() {
 
 #[test]
 fn what_may_not_be_listed_is_counted_as_that() {
+    if !as_everybody("what_may_not_be_listed_is_counted_as_that") {
+        return;
+    }
     let folder = Folder::new("closed");
-    as_everybody();
     let preview = Preview::new();
     let closed = folder.path("closed");
     fs::create_dir(&closed).unwrap();

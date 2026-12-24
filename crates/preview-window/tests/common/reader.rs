@@ -128,12 +128,29 @@ impl Words {
         lines
     }
 
-    /// The one in which Windows asks for a program, since this hears. More than one cannot be told apart.
-    pub fn dialog(&self) -> Option<HWND> {
+    /// The one in which Windows asks for a program for files of this kind, which only this test has. Any other one is
+    /// somebody else's.
+    pub fn dialog(&self, kind: &str) -> Option<HWND> {
         let mut all = dialogs();
-        all.retain(|w| !self.others.contains(w));
-        assert!(all.len() < 2, "somebody else opens one too");
+        all.retain(|w| !self.others.contains(w) && self.names(*w, kind));
+        assert!(all.len() < 2, "there is only one for it");
         all.pop()
+    }
+
+    fn names(&self, window: HWND, what: &str) -> bool {
+        // SAFETY: only asks. It may be gone at any time, and then it names nothing.
+        let named = || unsafe {
+            let of = self.client.ElementFromHandle(window)?;
+            let all = of.FindAll(TreeScope_Subtree, &self.client.CreateTrueCondition()?)?;
+            for n in 0..all.Length()? {
+                let name = all.GetElement(n)?.CurrentName()?;
+                if String::from_utf16_lossy(&name).contains(what) {
+                    return Ok(true);
+                }
+            }
+            windows::core::Result::Ok(false)
+        };
+        named().unwrap_or(false)
     }
 
     /// Picks the program of the tests, for this once.
@@ -215,6 +232,11 @@ impl Drop for Held {
 /// None if there is something else than plain text on it.
 pub fn clipboard() -> Option<String> {
     let _held = Held::new();
+    text_on_it()
+}
+
+/// While it is open.
+fn text_on_it() -> Option<String> {
     // SAFETY: the text ends with a 0, and is Windows' as long as the clipboard is open.
     unsafe {
         // Text as Windows has it by itself, in its four ways: what else there is would be lost.
@@ -234,19 +256,24 @@ pub fn clipboard() -> Option<String> {
     }
 }
 
-/// What was on the clipboard, which is there again once this is dropped, whatever became of the test.
-pub struct Kept(pub String);
+/// What was on the clipboard, which is there again once this is dropped, whatever became of the test: in the place of what the
+/// test puts there, and of nothing else.
+pub struct Kept {
+    pub before: String,
+    pub ours: String,
+}
 
 impl Drop for Kept {
     fn drop(&mut self) {
         // No panic: there may be one already.
-        if let Err(error) = put_on_clipboard(&self.0) {
+        if let Err(error) = put_on_clipboard(&self.before, &self.ours) {
             println!("  THE CLIPBOARD IS NOT AS IT WAS: {error}");
         }
     }
 }
 
-fn put_on_clipboard(text: &str) -> windows::core::Result<()> {
+/// If the other text is there.
+fn put_on_clipboard(text: &str, in_place_of: &str) -> windows::core::Result<()> {
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
     // SAFETY: the window is this thread's and outlives the clipboard being open. The memory is as long as the text, and
     // Windows' once it has taken it.
@@ -263,10 +290,13 @@ fn put_on_clipboard(text: &str) -> windows::core::Result<()> {
             let _ = GlobalUnlock(memory);
             let held = Held::by(Some(window)).ok_or(windows::core::Error::from(E_ACCESSDENIED));
             let done = held.and_then(|_held| {
+                if text_on_it().as_deref() != Some(in_place_of) {
+                    return Ok(false);
+                }
                 EmptyClipboard()?;
-                SetClipboardData(TEXT, Some(HANDLE(memory.0)))
+                SetClipboardData(TEXT, Some(HANDLE(memory.0))).map(|_| true)
             });
-            if done.is_err() {
+            if !matches!(done, Ok(true)) {
                 let _ = GlobalFree(Some(memory));
             }
             done.map(|_| ())
