@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 fn main() {
-    ft_plugin_guest::run::<gemini::Gemini>()
+    ft_plugin_guest::run::<gemini::Ask>()
 }
 
 #[cfg(not(windows))]

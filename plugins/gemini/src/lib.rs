@@ -1,8 +1,9 @@
-//! 问 Gemini, a FinalTools plug-in: what is typed goes to a new chat of the Gemini app, or to Google's API with the
-//! person's own key, whose answer the panel shows.
+//! 问 AI, a FinalTools plug-in: what is typed goes to a new chat of Gemini, Claude, ChatGPT or Grok, or to the API of one
+//! with the person's own key, whose answer the panel shows. It began as 问 Gemini, and its id stays `gemini`: what a person
+//! has installed and kept is found by that.
 //!
-//! The [`panel::Panel`] is all the plug-in knows and draws itself. A question for the app is sent by a thread of its own
-//! ([`app::send`] over `win.rs`), since that takes a second or, when the app has to start, many; it ends with the panel.
+//! The [`panel::Panel`] is all the plug-in knows and draws itself. A question for the Gemini app is sent by a thread of its
+//! own ([`app::send`] over `win.rs`), since that takes a second or, when the app has to start, many; it ends with the panel.
 
 #![deny(unsafe_code)]
 
@@ -10,13 +11,15 @@ mod answer;
 mod api;
 mod app;
 mod panel;
+mod route;
+mod who;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod win;
 
 #[cfg(windows)]
-pub use plugin::Gemini;
+pub use plugin::Ask;
 
 #[cfg(windows)]
 mod plugin {
@@ -27,13 +30,14 @@ mod plugin {
 
     use crate::app::{send, Why};
     use crate::panel::{Desktop, Panel, Question};
+    use crate::who::Who;
     use crate::win;
 
     struct Windows;
 
     impl Desktop for Windows {
-        fn installed(&self) -> bool {
-            win::installed()
+        fn installed(&self, who: Who) -> bool {
+            win::installed(who)
         }
 
         fn copy(&self, text: &str) -> bool {
@@ -46,7 +50,7 @@ mod plugin {
     }
 
     #[derive(Default)]
-    pub struct Gemini {
+    pub struct Ask {
         open: Option<Arc<Mutex<Panel>>>,
     }
 
@@ -72,7 +76,7 @@ mod plugin {
         });
     }
 
-    impl Plugin for Gemini {
+    impl Plugin for Ask {
         fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
             match (message, &self.open) {
                 (ToPlugin::Open { record, .. }, _) => {

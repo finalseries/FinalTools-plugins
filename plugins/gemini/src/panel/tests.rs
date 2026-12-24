@@ -1,22 +1,23 @@
 use std::sync::{Arc, Mutex};
 
 use ft_plugin_guest::core::protocol::Header;
+use ft_plugin_guest::core::ui::{Action, Kind};
 use ft_plugin_guest::{sent, Host};
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::*;
 
 #[derive(Clone, Default)]
 struct Desk {
-    installed: bool,
+    apps: Vec<Who>,
     busy: bool,
     /// What was copied and opened, in order.
     did: Arc<Mutex<Vec<String>>>,
 }
 
 impl Desktop for Desk {
-    fn installed(&self) -> bool {
-        self.installed
+    fn installed(&self, who: Who) -> bool {
+        self.apps.contains(&who)
     }
 
     fn copy(&self, text: &str) -> bool {
@@ -31,17 +32,21 @@ impl Desktop for Desk {
     }
 }
 
+impl Desk {
+    fn did(&self) -> Vec<String> {
+        std::mem::take(&mut *self.did.lock().unwrap())
+    }
+}
+
 fn desk() -> Desk {
     Desk {
-        installed: true,
+        apps: vec![Who::Gemini, Who::Claude],
         ..Desk::default()
     }
 }
 
 fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
-    let bytes = kept
-        .map(|k| serde_json::to_vec(k).unwrap())
-        .unwrap_or_default();
+    let bytes = kept.map(Kept::record).unwrap_or_default();
     let record = if kept.is_some() {
         RecordOutcome::Data {
             size: bytes.len() as u64,
@@ -53,98 +58,180 @@ fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
     Panel::new(Host::default().remote(), desk, Some(record), &bytes)
 }
 
-fn api() -> Kept {
-    Kept {
-        v: VERSION,
-        to: To::Api,
-        key: "AIza-abcdefgh".into(),
-        model: MODELS[0].id.into(),
+fn key(who: Who) -> &'static str {
+    match who {
+        Who::Gemini => "AIza-abcdefgh",
+        Who::Claude => "sk-ant-abcdefgh",
+        Who::ChatGpt => "sk-abcdefgh",
+        Who::Grok => "xai-abcdefgh",
     }
+}
+
+/// All of them answer here, and `who` is chosen.
+fn here(who: Who) -> Kept {
+    let mut kept = Kept::new(who);
+    for who in Who::ALL {
+        let own = kept.of_mut(who);
+        (own.way, own.key) = (Way::Here, key(who).into());
+    }
+    kept
 }
 
 fn event(panel: &mut Panel, event: Event) -> Option<Question> {
     panel.hear(ToPlugin::Event { event }, &[])
 }
 
-fn enter(panel: &mut Panel, text: &str) -> Option<Question> {
+fn write(panel: &mut Panel, text: &str) {
     panel.hear(ToPlugin::Input { text: text.into() }, &[]);
-    event(panel, Event::Entered { text: text.into() })
 }
 
-fn click(panel: &mut Panel, id: &str) -> Option<Question> {
-    event(panel, Event::Clicked { id: id.into() })
+/// Presses one of the actions, which must be there and on.
+fn act(panel: &mut Panel, id: &str) -> Option<Question> {
+    let there = actions(panel).into_iter().find(|a| a.id == id);
+    assert!(there.is_some_and(|a| a.enabled), "{id}");
+    let (id, action) = ("do".into(), id.into());
+    event(panel, Event::Acted { id, action })
 }
 
-/// The requests to Google since the last look, and their bodies.
-fn asked() -> Vec<(RequestId, Vec<Header>, serde_json::Value)> {
+/// Writes a text and presses Enter: the first action, when it is on.
+fn enter(panel: &mut Panel, text: &str) -> Option<Question> {
+    write(panel, text);
+    let first = actions(panel).remove(0);
+    first.enabled.then(|| act(panel, &first.id)).flatten()
+}
+
+fn choose(panel: &mut Panel, id: &str, option: &str) {
+    let (id, option) = (id.into(), option.into());
+    event(panel, Event::Chosen { id, option });
+}
+
+fn actions(panel: &Panel) -> Vec<Action> {
+    let tree = panel.tree();
+    assert_eq!(tree.check(), Ok(()));
+    match tree.find("do").map(|n| n.kind.clone()) {
+        Some(Kind::Actions { actions }) => actions,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn can(panel: &Panel, id: &str) -> bool {
+    actions(panel).iter().any(|a| a.id == id && a.enabled)
+}
+
+fn has(panel: &Panel, id: &str) -> bool {
+    panel.tree().find(id).is_some()
+}
+
+fn reads(panel: &Panel, id: &str) -> String {
+    match panel.tree().find(id).map(|n| n.kind.clone()) {
+        Some(Kind::Text { text, .. } | Kind::Document { text }) => text,
+        _ => String::new(),
+    }
+}
+
+/// The requests since the last look: where to, and their bodies.
+fn asked() -> Vec<(RequestId, String, Vec<Header>, Value)> {
     let http = |(message, body): (FromPlugin, Vec<u8>)| match message {
         FromPlugin::Http {
             request,
             url,
             headers,
             ..
-        } => {
-            assert_eq!(url, api::ENDPOINT);
-            Some((request, headers, serde_json::from_slice(&body).unwrap()))
-        }
+        } => Some((request, url, headers, serde_json::from_slice(&body).ok()?)),
         _ => None,
     };
     sent().into_iter().filter_map(http).collect()
 }
 
-fn reply(panel: &mut Panel, request: RequestId, text: &str) {
-    let body = json!({"status": "completed", "steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}]});
-    let outcome = HttpOutcome::Response {
-        status: 200,
-        headers: vec![],
-    };
-    panel.hear(
-        ToPlugin::Http { request, outcome },
-        body.to_string().as_bytes(),
-    );
+fn answer(who: Who, text: &str) -> Value {
+    match who {
+        Who::Gemini => {
+            json!({"status": "completed", "steps": [{"type": "model_output", "content": [{"type": "text", "text": text}]}]})
+        }
+        Who::Claude => {
+            json!({"stop_reason": "end_turn", "content": [{"type": "text", "text": text}]})
+        }
+        Who::ChatGpt | Who::Grok => {
+            json!({"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]})
+        }
+    }
 }
 
-fn has(panel: &Panel, id: &str) -> bool {
-    let tree = panel.tree();
-    assert_eq!(tree.check(), Ok(()));
-    tree.find(id).is_some()
+fn reply(panel: &mut Panel, request: RequestId, status: u16, body: &Value) {
+    let outcome = HttpOutcome::Response {
+        status,
+        headers: vec![],
+    };
+    let body = body.to_string();
+    panel.hear(ToPlugin::Http { request, outcome }, body.as_bytes());
 }
 
 fn closed() -> bool {
     sent().iter().any(|(m, _)| *m == FromPlugin::Close)
 }
 
+/// What was given to the host to keep, the last first.
+fn saves() -> Vec<(RequestId, Kept)> {
+    let save = |(m, body): (FromPlugin, Vec<u8>)| match m {
+        FromPlugin::Save { request } => Some((request, Kept::read(&body).unwrap())),
+        _ => None,
+    };
+    sent().into_iter().filter_map(save).rev().collect()
+}
+
 #[test]
-fn enter_sends_to_the_app_and_the_panel_goes() {
+fn the_first_one_asked_is_one_whose_app_is_here() {
+    let with = |apps: &[Who]| {
+        let apps = apps.to_vec();
+        open(&Desk { apps, ..desk() }, None).who()
+    };
+    assert_eq!(with(&[Who::Gemini, Who::Claude]), Who::Gemini);
+    assert_eq!(with(&[Who::Claude]), Who::Claude);
+    assert_eq!(with(&[]), Who::Gemini);
+}
+
+#[test]
+fn enter_sends_to_the_gemini_app_and_the_panel_goes() {
     let mut panel = open(&desk(), None);
     assert_eq!(enter(&mut panel, "  "), None);
     let question = enter(&mut panel, " 天为什么蓝 ").unwrap();
     assert_eq!(question.text, "天为什么蓝");
-    // Enter once more, while it is on its way.
+    // Enter once more, while it is on its way, neither sends it again nor stops it.
     assert_eq!(enter(&mut panel, " 天为什么蓝 "), None);
     assert!(panel.step(question.number, Step::Writing));
-    assert!(has(&panel, "stop"));
+    assert!(can(&panel, "stop"));
+    // Whom it goes to is settled by now.
+    choose(&mut panel, "who", "claude");
+    assert!(panel.who() == Who::Gemini && !can(&panel, "next") && !can(&panel, "way"));
     assert!(panel.step(question.number, Step::Sent));
-    assert!(!has(&panel, "stop"), "it is too late for that");
+    assert!(!can(&panel, "stop"), "it is too late for that");
     assert!(!closed());
     panel.sent(question.number, Ok(()));
     assert!(closed());
 }
 
 #[test]
+fn a_question_the_panel_is_opened_with_goes_at_once() {
+    let mut panel = open(&desk(), None);
+    write(&mut panel, "a");
+    let entered = Event::Entered { text: "a".into() };
+    assert_eq!(event(&mut panel, entered).unwrap().text, "a");
+}
+
+#[test]
 fn one_that_was_stopped_counts_no_more() {
     let mut panel = open(&desk(), None);
     let first = enter(&mut panel, "a").unwrap();
-    click(&mut panel, "stop");
+    act(&mut panel, "stop");
     assert!(!panel.step(first.number, Step::Writing));
-    let second = click(&mut panel, "send").unwrap();
+    let second = act(&mut panel, "ask").unwrap();
     panel.sent(first.number, Err(Why::Stopped));
     assert!(panel.step(second.number, Step::Opening));
     assert!(has(&panel, "busy") && !closed());
 }
 
 #[test]
-fn every_failure_keeps_the_panel_and_offers_the_browser() {
+fn every_failure_keeps_the_panel_and_offers_the_browser_and_the_others() {
     let desk = desk();
     for why in [
         Why::NoPage,
@@ -157,172 +244,355 @@ fn every_failure_keeps_the_panel_and_offers_the_browser() {
         let mut panel = open(&desk, None);
         let question = enter(&mut panel, "a").unwrap();
         panel.sent(question.number, Err(why));
-        assert!(has(&panel, "failed") && has(&panel, "web") && has(&panel, "send"));
-        assert!(!closed() && desk.did.lock().unwrap().is_empty());
-        click(&mut panel, "web");
-        let did = std::mem::take(&mut *desk.did.lock().unwrap());
-        assert_eq!(did, ["copy a".to_string(), format!("open {WEB}")]);
+        assert!(has(&panel, "failed") && can(&panel, "ask"));
+        assert!(!closed() && desk.did().is_empty());
+        act(&mut panel, "web");
+        let page = "open https://gemini.google.com/app";
+        assert_eq!(desk.did(), ["copy a", page]);
+        assert!(closed());
+        act(&mut panel, "next");
+        assert!(!has(&panel, "failed"), "that was Gemini's");
+        act(&mut panel, "ask");
+        assert_eq!(desk.did(), ["open claude://claude.ai/new?q=a"]);
         assert!(closed());
     }
 }
 
 #[test]
-fn without_the_app_enter_opens_the_browser() {
-    let desk = Desk::default();
-    let mut panel = open(&desk, None);
-    assert_eq!(enter(&mut panel, "a b"), None);
-    assert_eq!(
-        *desk.did.lock().unwrap(),
-        ["copy a b".to_string(), format!("open {WEB}")]
-    );
-    assert!(closed());
+fn what_enter_will_do_is_said_before_and_done() {
+    let without = Desk {
+        apps: vec![],
+        ..desk()
+    };
+    let long = "问".repeat(5_000);
+    for (desk, who, text, says, does) in [
+        (
+            &desk(),
+            "claude",
+            "a b",
+            "再按一次 Enter 才会发送",
+            vec!["open claude://claude.ai/new?q=a%20b"],
+        ),
+        (
+            &without,
+            "claude",
+            "a b",
+            "没有自动发送的话",
+            vec!["open https://claude.ai/new?q=a%20b"],
+        ),
+        (
+            &desk(),
+            "chatgpt",
+            "a",
+            "没有自动发送的话",
+            vec!["open https://chatgpt.com/?q=a"],
+        ),
+        (
+            &desk(),
+            "grok",
+            "a",
+            "没有自动发送的话",
+            vec!["open https://grok.com/?q=a"],
+        ),
+        (
+            &without,
+            "gemini",
+            "a",
+            "Ctrl+V",
+            vec!["copy a", "open https://gemini.google.com/app"],
+        ),
+        (
+            &desk(),
+            "grok",
+            &long,
+            "问题太长",
+            vec![&format!("copy {long}"), "open https://grok.com/"],
+        ),
+        (
+            &desk(),
+            "claude",
+            &long,
+            "问题太长",
+            vec![&format!("copy {long}"), "open claude://claude.ai/new"],
+        ),
+    ] {
+        let mut panel = open(desk, None);
+        choose(&mut panel, "who", who);
+        write(&mut panel, text);
+        assert!(
+            reads(&panel, "does").contains(says),
+            "{who}: {}",
+            reads(&panel, "does")
+        );
+        assert!(!closed());
+        act(&mut panel, "ask");
+        assert_eq!(desk.did(), does);
+        assert!(closed());
+    }
+}
 
-    let busy = Desk { busy: true, ..desk };
+#[test]
+fn a_clipboard_that_is_taken_keeps_the_panel() {
+    let busy = Desk {
+        apps: vec![],
+        busy: true,
+        ..desk()
+    };
     let mut panel = open(&busy, None);
     enter(&mut panel, "a");
-    assert!(has(&panel, "trouble") && !closed());
+    assert!(has(&panel, "trouble") && !closed() && busy.did().is_empty());
 }
 
 #[test]
 fn a_key_is_checked_kept_and_not_shown() {
     let mut panel = open(&desk(), None);
-    let to = |option: &str| Event::Chosen {
-        id: "to".into(),
-        option: option.into(),
+    act(&mut panel, "way");
+    assert!(has(&panel, "key") && has(&panel, "price") && has(&panel, "data"));
+    let submit = |panel: &mut Panel, value: &str| {
+        let (id, value) = ("key".into(), value.into());
+        event(panel, Event::Submitted { id, value });
     };
-    event(&mut panel, to("api"));
-    let before = panel.saving.unwrap();
+    // Enter in the box asks nobody.
     enter(&mut panel, "a");
-    assert!(asked().is_empty() && has(&panel, "trouble"));
-    let key = |value: &str| Event::Submitted {
-        id: "key".into(),
-        value: value.into(),
-    };
-    for bad in ["sk-abcdefgh", "a b c d e f", "短"] {
-        event(&mut panel, key(bad));
-        assert!(has(&panel, "trouble") && has(&panel, "key"), "{bad}");
+    assert!(asked().is_empty());
+    for (bad, word) in [
+        ("sk-abcdefgh", "OpenAI"),
+        ("sk-ant-abcdefgh", "Claude"),
+        ("a b c d e f", "不像"),
+        ("短", "不像"),
+    ] {
+        submit(&mut panel, bad);
+        assert!(reads(&panel, "trouble").contains(word) && has(&panel, "key"));
     }
-    event(&mut panel, key(" AIza-abcdefgh "));
-    assert!(!has(&panel, "key") && !has(&panel, "trouble"));
+    submit(&mut panel, " AIza-abcdefgh ");
+    assert!(!has(&panel, "key") && !has(&panel, "trouble") && can(&panel, "ask"));
     assert!(!format!("{:?}", panel.tree()).contains("AIza"));
-    // None waits for the answer to the one before: the panel may be closed by then.
-    let saves = |sent: Vec<(FromPlugin, Vec<u8>)>| -> Vec<(RequestId, Kept)> {
-        let save = |(m, body): (FromPlugin, Vec<u8>)| match m {
-            FromPlugin::Save { request } => Some((request, serde_json::from_slice(&body).unwrap())),
-            _ => None,
-        };
-        sent.into_iter().filter_map(save).collect()
-    };
-    let with = saves(sent()).pop().unwrap();
-    assert_eq!(with.1, api());
+    let mut expected = Kept::new(Who::Gemini);
+    let own = expected.of_mut(Who::Gemini);
+    (own.way, own.key) = (Way::Here, "AIza-abcdefgh".into());
+    assert_eq!(saves()[0].1, expected);
+    // The bar's first action keeps one as well.
+    act(&mut panel, "next");
+    act(&mut panel, "way");
+    assert!(!can(&panel, "save_key"));
+    let value = key(Who::Claude).to_string();
+    let id = "key".into();
+    event(&mut panel, Event::Changed { id, value });
+    act(&mut panel, "save_key");
+    assert_eq!(saves()[0].1.of(Who::Claude).key, key(Who::Claude));
+}
+
+#[test]
+fn a_key_in_the_input_box_is_not_sent_as_a_question() {
+    let desk = desk();
+    let key = format!("sk-ant-{}", "a".repeat(40));
+    for who in Who::ALL {
+        for kept in [here(who), Kept::new(who)] {
+            let mut panel = open(&desk, Some(&kept));
+            assert_eq!(enter(&mut panel, &key), None);
+            assert!(asked().is_empty() && desk.did().is_empty());
+            assert!(reads(&panel, "trouble").contains("密钥"));
+        }
+    }
+    let mut panel = open(&desk, None);
+    assert!(enter(&mut panel, &format!("{key} 是什么")).is_some());
+}
+
+#[test]
+fn what_could_not_be_kept_is_told_once() {
+    let mut panel = open(&desk(), None);
+    act(&mut panel, "way");
+    let first = saves()[0].0;
+    // It does not wait for the answer to the one before: the panel may be closed by then.
+    act(&mut panel, "next");
+    let second = saves()[0].0;
     let answer = |panel: &mut Panel, request, outcome| {
         panel.hear(ToPlugin::Saved { request, outcome }, &[]);
-        let all = sent();
-        let note = |(m, _): &&(FromPlugin, Vec<u8>)| matches!(m, FromPlugin::Notify { .. });
-        all.iter().filter(note).count()
+        let note = |(m, _): &(FromPlugin, Vec<u8>)| matches!(m, FromPlugin::Notify { .. });
+        sent().iter().filter(|m| note(m)).count()
     };
-    // The first failed, but the key was kept after it, and can be taken away again.
-    assert_eq!(answer(&mut panel, before, SaveOutcome::Failed), 0);
-    assert_eq!(answer(&mut panel, with.0, SaveOutcome::Saved), 0);
-    click(&mut panel, "change_key");
-    click(&mut panel, "forget_key");
-    let gone = saves(sent()).pop().unwrap();
-    assert_eq!(gone.1.key, "");
-    // Once the last one failed the person is told, and nothing is saved after it.
-    assert_eq!(answer(&mut panel, gone.0, SaveOutcome::Failed), 1);
-    event(&mut panel, key("AIza-abcdefgh"));
-    click(&mut panel, "forget_key");
-    assert!(saves(sent()).is_empty());
+    assert_eq!(answer(&mut panel, first, SaveOutcome::Failed), 0);
+    assert_eq!(answer(&mut panel, second, SaveOutcome::Failed), 1);
+    act(&mut panel, "next");
+    assert!(saves().is_empty());
 }
 
 #[test]
 fn a_question_is_answered_and_gone_on_with() {
-    let mut panel = open(&desk(), Some(&api()));
+    for who in Who::ALL {
+        let mut panel = open(&desk(), Some(&here(who)));
+        enter(&mut panel, "天为什么蓝");
+        let (request, url, headers, _) = asked().remove(0);
+        assert_eq!(url, api::endpoint(who));
+        assert!(headers.iter().any(|h| h.value.ends_with(key(who))));
+        // Neither asked again nor thrown away.
+        enter(&mut panel, "天为什么蓝");
+        assert!(asked().is_empty() && has(&panel, "busy"));
+        reply(&mut panel, request, 200, &answer(who, "**散射**"));
+        assert_eq!(reads(&panel, "a.0"), "**散射**");
+        enter(&mut panel, "天为什么蓝");
+        assert!(asked().is_empty() && has(&panel, "trouble"));
+        enter(&mut panel, "晚霞呢");
+        let (request, .., body) = asked().remove(0);
+        let body = body.to_string();
+        assert!(body.contains("散射") && body.contains("天为什么蓝"));
+        reply(&mut panel, request, 200, &answer(who, "也是"));
+        let tree = format!("{:?}", panel.tree());
+        assert!(
+            tree.find("晚霞呢") < tree.find("天为什么蓝"),
+            "the newest first"
+        );
+        act(&mut panel, "new");
+        enter(&mut panel, "天为什么蓝");
+        assert!(!asked()[0].3.to_string().contains("散射"));
+    }
+}
+
+#[test]
+fn the_same_question_goes_to_another_who_is_told_nothing_of_the_first() {
+    let mut panel = open(&desk(), Some(&here(Who::Gemini)));
     enter(&mut panel, "天为什么蓝");
-    let (request, headers, body) = asked().remove(0);
-    assert!(headers.iter().any(|h| h.value == "AIza-abcdefgh"));
-    assert_eq!(body["input"].as_array().unwrap().len(), 1);
-    enter(&mut panel, "天为什么蓝");
-    assert!(asked().is_empty(), "it is asked already");
-    reply(&mut panel, request, "**散射**");
-    assert!(has(&panel, "a.0"));
-    enter(&mut panel, "天为什么蓝");
-    assert!(asked().is_empty() && has(&panel, "trouble"));
-    enter(&mut panel, "晚霞呢");
-    let (request, _, body) = asked().remove(0);
-    assert_eq!(body["input"].as_array().unwrap().len(), 3);
-    reply(&mut panel, request, "也是");
-    let tree = format!("{:?}", panel.tree());
+    let (gemini, ..) = asked().remove(0);
+    act(&mut panel, "next");
     assert!(
-        tree.find("晚霞呢") < tree.find("天为什么蓝"),
-        "the newest first"
+        reads(&panel, "others").contains("Gemini"),
+        "closing would lose it"
     );
-    click(&mut panel, "new");
-    enter(&mut panel, "天为什么蓝");
-    assert_eq!(asked()[0].2["input"].as_array().unwrap().len(), 1);
+    act(&mut panel, "ask");
+    let (claude, url, _, body) = asked().remove(0);
+    assert_eq!(url, api::endpoint(Who::Claude));
+    assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    // The answers come in any order, each to its own talk.
+    reply(&mut panel, gemini, 200, &answer(Who::Gemini, "瑞利散射"));
+    assert!(!has(&panel, "a.0") && has(&panel, "busy"));
+    assert!(reads(&panel, "news").contains("Gemini") && !has(&panel, "others"));
+    reply(&mut panel, claude, 200, &answer(Who::Claude, "短波散射"));
+    assert_eq!(reads(&panel, "a.0"), "短波散射");
+    enter(&mut panel, "晚霞呢");
+    assert!(!asked()[0].3.to_string().contains("瑞利"));
+    choose(&mut panel, "who", "gemini");
+    assert_eq!(reads(&panel, "a.0"), "瑞利散射");
+    assert!(!has(&panel, "news") && reads(&panel, "others").contains("Claude"));
 }
 
 #[test]
 fn an_answer_that_is_not_waited_for_is_passed_over() {
-    let mut panel = open(&desk(), Some(&api()));
+    let mut panel = open(&desk(), Some(&here(Who::Grok)));
     enter(&mut panel, "a");
     let (request, ..) = asked().remove(0);
-    click(&mut panel, "stop");
-    reply(&mut panel, request, "late");
-    assert!(panel.turns.is_empty() && !has(&panel, "busy"));
+    act(&mut panel, "stop");
+    reply(&mut panel, request, 200, &answer(Who::Grok, "late"));
+    assert!(!has(&panel, "a.0") && !has(&panel, "busy"));
     enter(&mut panel, "a");
     let (request, ..) = asked().remove(0);
     let outcome = HttpOutcome::Unreachable;
     panel.hear(ToPlugin::Http { request, outcome }, &[]);
-    assert!(has(&panel, "trouble") && has(&panel, "ask"));
+    assert!(reads(&panel, "trouble").contains("Grok") && can(&panel, "ask"));
+}
+
+#[test]
+fn another_accounts_thoughts_are_not_sent() {
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    let mut thought = answer(Who::Claude, "散射");
+    let content = thought["content"].as_array_mut().unwrap();
+    content.insert(0, json!({"type": "thinking", "signature": "sealed"}));
+    let change = |panel: &mut Panel, key: &str| {
+        act(panel, "settings");
+        let id = "change_key".into();
+        event(panel, Event::Clicked { id });
+        let (id, value) = ("key".into(), key.into());
+        event(panel, Event::Submitted { id, value });
+        act(panel, "back");
+    };
+    enter(&mut panel, "一");
+    let (request, ..) = asked().remove(0);
+    reply(&mut panel, request, 200, &thought);
+    enter(&mut panel, "二");
+    let (request, .., body) = asked().remove(0);
+    assert!(body.to_string().contains("sealed"));
+    // Both what was there and what was still on its way.
+    change(&mut panel, "sk-ant-another0");
+    reply(&mut panel, request, 200, &thought);
+    enter(&mut panel, "三");
+    let (.., body) = asked().remove(0);
+    assert!(!body.to_string().contains("sealed") && body.to_string().contains("散射"));
+}
+
+#[test]
+fn the_settings_are_those_of_the_one_that_is_chosen() {
+    let mut kept = here(Who::Claude);
+    kept.of_mut(Who::ChatGpt).way = Way::App;
+    kept.of_mut(Who::Grok).key.clear();
+    kept.of_mut(Who::Grok).way = Way::App;
+    let mut panel = open(&desk(), Some(&kept));
+    act(&mut panel, "settings");
+    assert!(has(&panel, "who") && has(&panel, "way") && has(&panel, "change_key"));
+    choose(&mut panel, "model", "claude-haiku-5-5");
+    assert!(reads(&panel, "price").contains("Haiku"));
+    // A key that is there can be taken away though it is not used; where there is none, none is asked for.
+    act(&mut panel, "next");
+    assert!(has(&panel, "change_key") && reads(&panel, "data").contains("OpenAI"));
+    let click = |panel: &mut Panel, id: &str| event(panel, Event::Clicked { id: id.into() });
+    click(&mut panel, "change_key");
+    click(&mut panel, "forget_key");
+    act(&mut panel, "next");
+    assert!(!has(&panel, "model") && !has(&panel, "key_row"));
+    choose(&mut panel, "way", "here");
+    assert!(has(&panel, "model") && has(&panel, "key"));
+    let last = saves().remove(0).1;
+    assert_eq!(last.of(Who::Claude).model, "claude-haiku-5-5");
+    assert_eq!(last.of(Who::ChatGpt).key, "");
+    // Enter goes back to the question.
+    enter(&mut panel, "a");
+    assert!(asked().is_empty() && !panel.setting);
+}
+
+#[test]
+fn a_link_in_an_answer_opens_a_page_and_no_app() {
+    let desk = desk();
+    let mut panel = open(&desk, Some(&here(Who::Gemini)));
+    for link in ["claude://claude.ai/new?q=x", "https://example.com/"] {
+        let (id, link) = ("a.0".into(), link.into());
+        event(&mut panel, Event::LinkClicked { id, link });
+    }
+    assert_eq!(desk.did(), ["open https://example.com/"]);
 }
 
 #[test]
 fn a_long_talk_still_fits_the_panel() {
-    let mut panel = open(&desk(), Some(&api()));
+    let mut panel = open(&desk(), Some(&here(Who::ChatGpt)));
+    let long = answer(Who::ChatGpt, &"- 一\n\n".repeat(3_000));
     for i in 0..12 {
         enter(&mut panel, &format!("{i}{}", "问".repeat(5_000)));
         let (request, ..) = asked().remove(0);
-        reply(&mut panel, request, &"- 一\n\n".repeat(3_000));
-        assert!(has(&panel, &format!("a.{i}")));
+        reply(&mut panel, request, 200, &long);
+        assert!(can(&panel, "copy") && has(&panel, &format!("a.{i}")));
     }
     assert!(has(&panel, "older"));
 }
 
 #[test]
 fn a_record_that_is_not_understood_is_not_written_over() {
-    let newer = Kept {
-        v: VERSION + 1,
-        ..api()
-    };
-    let mut panel = open(&desk(), Some(&newer));
-    event(
-        &mut panel,
-        Event::Chosen {
-            id: "to".into(),
-            option: "api".into(),
-        },
-    );
-    let saved = sent()
-        .iter()
-        .any(|(m, _)| matches!(m, FromPlugin::Save { .. }));
-    assert!(!saved && has(&panel, "key"));
+    let bytes = br#"{"v":3}"#;
+    let record = Some(RecordOutcome::Data { size: 7 });
+    let mut panel = Panel::new(Host::default().remote(), Box::new(desk()), record, bytes);
+    act(&mut panel, "way");
+    assert!(has(&panel, "key") && saves().is_empty());
 }
 
 #[test]
 fn what_was_chosen_is_there_the_next_time() {
-    let kept = Kept {
-        model: MODELS[1].id.into(),
-        ..api()
-    };
+    let mut kept = here(Who::Grok);
+    kept.of_mut(Who::Grok).model = "grok-4.3".into();
     let panel = open(&desk(), Some(&kept));
     assert_eq!(panel.kept, kept);
-    let gone = Kept {
-        model: "gone".into(),
-        ..api()
-    };
-    assert_eq!(open(&desk(), Some(&gone)).kept.model, MODELS[0].id);
+    assert!(saves().is_empty(), "nothing changed");
 }
+
+const TYPED: &str = "天空为什么是蓝的";
+const ANSWER: &str = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
+    - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
+    傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。";
 
 #[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
@@ -331,21 +601,42 @@ fn store_shots() {
     let Some(mut shots) = Shots::of("gemini") else {
         return;
     };
-    let typed = "天空为什么是蓝的";
+    let mut save = |name: &str, typed: &str| {
+        shots.take(sent());
+        shots.save(name, typed);
+    };
     let mut panel = open(&desk(), None);
-    panel.hear(ToPlugin::Input { text: typed.into() }, &[]);
-    shots.take(sent());
-    shots.save("app", typed);
+    write(&mut panel, TYPED);
+    save("app", TYPED);
 
-    let mut panel = open(&desk(), Some(&api()));
-    enter(&mut panel, typed);
-    let (request, ..) = asked().remove(0);
-    let answer = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
-        - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
-        傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。";
-    reply(&mut panel, request, answer);
+    choose(&mut panel, "who", "claude");
+    save("claude", TYPED);
+
+    act(&mut panel, "way");
+    save("key", TYPED);
+
+    let mut panel = open(&desk(), Some(&here(Who::Gemini)));
+    enter(&mut panel, TYPED);
+    let (gemini, ..) = asked().remove(0);
+    act(&mut panel, "next");
+    act(&mut panel, "ask");
+    let (claude, ..) = asked().remove(0);
+    panel.draw();
+    save("waiting", TYPED);
+
+    reply(&mut panel, claude, 200, &answer(Who::Claude, ANSWER));
+    reply(&mut panel, gemini, 200, &answer(Who::Gemini, ANSWER));
+    choose(&mut panel, "who", "gemini");
+    choose(&mut panel, "who", "claude");
     let next = "那为什么不是紫色";
-    panel.hear(ToPlugin::Input { text: next.into() }, &[]);
-    shots.take(sent());
-    shots.save("answer", next);
+    write(&mut panel, next);
+    save("answer", next);
+
+    act(&mut panel, "settings");
+    save("settings", next);
+
+    let mut panel = open(&desk(), None);
+    let question = enter(&mut panel, TYPED).unwrap();
+    panel.sent(question.number, Err(Why::Draft));
+    save("failed", TYPED);
 }
