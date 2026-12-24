@@ -252,6 +252,8 @@ fn nothing_private_is_left_behind() {
 /// What it is told is longer than a pipe holds, and it does not take it.
 #[test]
 fn a_worker_that_does_not_listen_keeps_nobody_waiting() {
+    // To wait for it would take the eight seconds nothing may come for. How soon a file shows is measured elsewhere.
+    const HELD_UP: Duration = Duration::from_secs(2);
     for ahead in [true, false] {
         let mut config = config();
         (config.arguments, config.ahead) = (vec!["deaf".into()], ahead);
@@ -262,13 +264,13 @@ fn a_worker_that_does_not_listen_keeps_nobody_waiting() {
             let began = Instant::now();
             let choice = preview.previewer.select(file(path));
             preview.until(SOON, |v| v.choice == choice);
-            assert!(began.elapsed() < Duration::from_millis(200));
+            assert!(began.elapsed() < HELD_UP);
             // By then it was told to a worker, and from the second one on to a spare one, if there is one.
             std::thread::sleep(Duration::from_millis(500));
         }
         let began = Instant::now();
         drop(preview);
-        assert!(began.elapsed() < Duration::from_millis(200));
+        assert!(began.elapsed() < HELD_UP);
     }
 }
 

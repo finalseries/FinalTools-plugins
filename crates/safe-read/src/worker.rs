@@ -194,10 +194,10 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
-    /// Whether that is this file, as it was. One that would be fetched by being opened has no number before it is.
-    fn is(&self, other: &Mark) -> bool {
+    /// Whether this file, once it was `opened`, is that one. Before, one that would be fetched by it has no number.
+    fn is_when(&self, opened: &Mark) -> bool {
         let looks = |m: &Mark| (m.size, m.created, m.modified);
-        looks(self) == looks(other) && (self.id.is_none() || self.id == other.id)
+        looks(self) == looks(opened) && (self.id.is_none() || self.id == opened.id)
     }
 
     fn of(file: &Surveyed) -> Mark {
@@ -465,7 +465,7 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
     match survey(path, false) {
         Err(Stop::Online(file)) => {
             found(&file, pipe);
-            if !seen.is(&Mark::of(&file)) {
+            if Mark::of(&file) != *seen {
                 return Err(End::Online);
             }
         }
@@ -475,7 +475,7 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
     // To open it may be to fetch it, so that is said first.
     pipe.say(&Said::Fetching);
     let file = survey(path, true);
-    if file.as_ref().is_ok_and(|f| !seen.is(&Mark::of(f))) {
+    if file.as_ref().is_ok_and(|f| !seen.is_when(&Mark::of(f))) {
         // Another one took its place just now. It is looked at like any other, with nothing agreed to.
         return Ok(());
     }
@@ -503,4 +503,28 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
     fetched().ok_or(failed)?;
     pipe.say(&Said::Waiting);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_file_that_had_no_number_may_get_one_by_being_opened() {
+        let numbered = |id| Mark {
+            id,
+            size: 3,
+            ..Mark::default()
+        };
+        let (none, one, other) = (
+            numbered(None),
+            numbered(Some((1, 1))),
+            numbered(Some((1, 2))),
+        );
+        assert!(none.is_when(&one) && one.is_when(&one));
+        assert!(!one.is_when(&other) && !one.is_when(&none));
+        assert!(!none.is_when(&Mark { size: 4, ..one }));
+        // Before it is opened, one that has a number by now is another file.
+        assert_ne!(none, one);
+    }
 }

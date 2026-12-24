@@ -158,6 +158,7 @@ impl Preview {
 
     /// Starts the process if there is none. One that broke is not started again before something is chosen.
     pub fn tell(&mut self, order: &Order, problems: &Path) {
+        let chooses = matches!(order, Order::File(_) | Order::Item { .. });
         let mut frame = wire::encode(order, &[]);
         if lock(&self.panel).alive {
             if let Some(running) = &self.running {
@@ -165,9 +166,14 @@ impl Preview {
                     Ok(()) => return,
                     Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => frame,
                 };
+                if !chooses {
+                    // Another one would not know what the button is about.
+                    self.close_process();
+                    lock(&self.panel).say("预览没有响应，请重新选择文件");
+                }
             }
         }
-        if !matches!(order, Order::File(_) | Order::Item { .. }) {
+        if !chooses {
             return;
         }
         self.close_process();
@@ -327,6 +333,31 @@ mod tests {
             safe_read::Reason::InUse,
         ))));
         assert_eq!(seen.button, Some((false, "重试".into())));
+    }
+
+    #[test]
+    fn one_that_does_not_listen_is_ended_when_a_button_does_not_reach_it() {
+        let (input, _orders) = sync_channel(1);
+        // Any program will do: nobody hears from it here.
+        let process = Command::new("cmd")
+            .args(["/c", "exit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut preview = Preview {
+            running: Some(Running { process, input }),
+            ..Preview::default()
+        };
+        lock(&preview.panel).alive = true;
+        let nowhere = Path::new("");
+        preview.tell(&Order::Reload(1), nowhere);
+        assert!(preview.running.is_some(), "it was told");
+        preview.tell(&Order::Fetch(1), nowhere);
+        assert!(preview.running.is_none());
+        let panel = lock(&preview.panel);
+        // What it still says is not heard, nor is a button of its.
+        assert_eq!((panel.process, panel.alive), (1, false));
     }
 
     #[test]
