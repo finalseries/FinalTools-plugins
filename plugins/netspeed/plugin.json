@@ -4,7 +4,7 @@
   "name": "网速测试",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "测这台电脑上网的下载、上传速度和延迟，约 15 秒。按了才开始，会用掉几十到几百 MB 流量，网速越快用得越多。连接的是 Cloudflare 的测速服务器，它会看到你的 IP 地址；结果只存在这台电脑上。不是 Cloudflare 的产品。",
+  "description": "测这台电脑上网的下载、上传速度和延迟，约 15 秒。按了才开始，会用掉几十 MB 到几 GB 流量，网速越快用得越多（100 Mbps 约 150 MB，千兆约 800 MB）。连接的是 Cloudflare 的测速服务器，它会看到你的 IP 地址；结果只存在这台电脑上。不是 Cloudflare 的产品。",
   "keywords": ["测速", "网速", "netspeed", "speedtest", "cs"],
   "entry": "netspeed.exe",
   "icon": "icon.png"

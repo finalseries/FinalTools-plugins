@@ -17,7 +17,8 @@ use crate::measure::{Fail, Report, Speed, Stage};
 use crate::paint::{HIGH, MIDDLE, OUTER, PAST, WIDE};
 use crate::server;
 
-const COST: &str = "约 15 秒，几百 MB 流量";
+const COST: &str = "约 15 秒，几十 MB 到几 GB";
+const LOST: &str = "关掉面板后，这些结果不会保留";
 
 /// The one picture: each that is sent takes the place of the one before.
 const DIAL: PictureId = PictureId(1);
@@ -46,6 +47,8 @@ pub struct Panel {
     remote: Remote,
     /// Whether FinalTools keeps records.
     keeps: bool,
+    /// What is shown would not be there the next time.
+    lost: bool,
     saves: u32,
     kept: Kept,
     /// The test that runs.
@@ -72,6 +75,7 @@ impl Panel {
             closed: false,
             remote,
             keeps,
+            lost: !keeps,
             saves: 0,
             kept,
             running: None,
@@ -202,6 +206,14 @@ impl Panel {
         }
     }
 
+    /// Whether the record arrived where FinalTools keeps it.
+    pub fn saved(&mut self, saved: bool) {
+        if self.lost == saved {
+            self.lost = !saved;
+            self.draw();
+        }
+    }
+
     pub fn draw(&self) {
         self.turn();
         self.remote.ui(self.tree());
@@ -236,7 +248,11 @@ impl Panel {
             _ => COST.into(),
         };
         let (title, hint) = match &self.rest {
-            _ if running => ("测延迟", ""),
+            _ if running => match report.stage {
+                Stage::Down => ("测下载", ""),
+                Stage::Up => ("测上传", ""),
+                Stage::Latency | Stage::Over => ("测延迟", ""),
+            },
             // The button says it all.
             Rest::Opened => ("", ""),
             Rest::Stopped => ("已停止", "这次没有记下来"),
@@ -301,6 +317,11 @@ impl Panel {
     }
 
     fn tree(&self) -> Tree {
+        self.tree_of(self.past)
+    }
+
+    /// The results before, or the dial.
+    fn tree_of(&self, past: bool) -> Tree {
         let button = |id: &str, label: &str, strong, enabled| {
             let label = label.into();
             let kind = Kind::Button {
@@ -310,14 +331,14 @@ impl Panel {
             };
             node(id, kind)
         };
-        let children = if self.past {
+        let children = if past {
             let rows = self.kept.past.iter().enumerate();
             let rows = rows.map(|(n, past)| before(n, past, self.copied));
             let rows = rows.collect();
             let below = vec![
                 button("back", "返回", true, true),
                 // It stretches between the two.
-                text("space", "", TextStyle::Hint),
+                text("space", if self.lost { LOST } else { "" }, TextStyle::Hint),
                 button("forget", "清空", false, true),
             ];
             vec![
@@ -596,7 +617,7 @@ mod tests {
         // The tree is not sent again for every number.
         assert!(sent().is_empty());
         let shown = Shown {
-            title: "测延迟".into(),
+            title: "测下载".into(),
             down: Some(80.0),
             runs: Some((Stage::Down, 0.4)),
             latency: Some(5.02),
@@ -613,6 +634,16 @@ mod tests {
             live: 90.0,
             ..half
         };
+        // Nothing has moved yet, or nothing does any more.
+        let still = Report {
+            live: 0.0,
+            ..up.clone()
+        };
+        panel.told(&test, &still);
+        assert_eq!(
+            (panel.shown().title.as_str(), panel.shown().now()),
+            ("测上传", None)
+        );
         panel.told(&test, &up);
         assert_eq!(panel.shown().down, Some(271.3));
         assert_eq!(panel.shown().now(), Some(90.0));
@@ -736,12 +767,29 @@ mod tests {
         assert_eq!(panel.kept.past.len(), 1);
     }
 
+    /// Under the results before.
+    fn said(panel: &Panel) -> String {
+        let tree = Panel::tree_of(panel, true);
+        match tree.find("space").map(|n| &n.kind) {
+            Some(Kind::Text { text, .. }) => text.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_host_that_keeps_no_records_is_sent_none() {
         let mut panel = with(Kept::default(), false);
         let test = begin(&mut panel);
         panel.ended(&test, Ok(report()), String::new());
         assert_eq!(saved(), 0);
+        // It says so.
+        assert_eq!(said(&panel), LOST);
+        let mut panel = self::panel();
+        assert_eq!(said(&panel), "");
+        panel.saved(false);
+        assert_eq!(said(&panel), LOST);
+        panel.saved(true);
+        assert_eq!(said(&panel), "");
     }
 
     #[test]

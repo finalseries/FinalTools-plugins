@@ -5,7 +5,7 @@
 //!
 //! **Latency** is the time of a TCP handshake: a request would count the server's own work too, which is several times
 //! that. Where a handshake does not go to the server, with a proxy or a VPN that answers in its place, it is a request's
-//! time without what the server says it worked.
+//! time without what the server says it worked. Which it is, the connection of the first request tells.
 
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::http::{proxied, Site};
+use crate::http::Site;
 use crate::server::{self, Server};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +143,14 @@ pub fn run(
     Err(failed)
 }
 
+/// Asked before anything goes out: a test that waited for the one before may be stopped by its turn.
+fn wanted(stop: &AtomicBool) -> Result<(), Fail> {
+    if stop.load(Relaxed) {
+        return Err(Fail::Stopped);
+    }
+    Ok(())
+}
+
 fn with(
     server: &Server,
     times: Times,
@@ -153,6 +161,7 @@ fn with(
         server: server.name.clone(),
         ..Report::default()
     };
+    wanted(stop)?;
     tell(&report);
     let site = Site::new(server)?;
     // Whether it answers at all, and the connection the next requests use.
@@ -161,9 +170,10 @@ fn with(
         .headers("CF-RAY")
         .first()
         .and_then(|ray| server::place(ray));
+    let from = answer.from();
     let _ = answer.read(&mut [0; 256]);
     drop(answer);
-    let (probe, latency) = Probe::find(server, &site, stop)?;
+    let (probe, latency) = Probe::find(server, &site, from, stop)?;
     report.latency = Some(latency);
     let flow = |way, report: &mut Report, tell: &mut dyn FnMut(&Report)| {
         flow(&site, way, times, &probe, stop, |live, part| {
@@ -198,20 +208,26 @@ enum Probe {
 }
 
 impl Probe {
-    /// The way that fits this line, and what it finds.
-    fn find(server: &Server, site: &Site, stop: &AtomicBool) -> Result<(Probe, Latency), Fail> {
-        if !proxied() {
+    /// The way that fits this line, and what it finds. `from` is where the server's first answer came from.
+    fn find(
+        server: &Server,
+        site: &Site,
+        from: Option<SocketAddr>,
+        stop: &AtomicBool,
+    ) -> Result<(Probe, Latency), Fail> {
+        wanted(stop)?;
+        // From an address that is none of the server's, it came by a proxy.
+        let direct = from.filter(|from| {
             let host = (server.host.as_str(), server.port);
-            let found = host.to_socket_addrs().ok();
-            let near = found.and_then(|mut all| {
-                all.find(|at| TcpStream::connect_timeout(at, KNOCK_WAIT).is_ok())
-            });
-            if let Some(at) = near {
-                let probe = Probe::Handshake(at);
-                let latency = probe.latency(stop)?;
-                if let Some(latency) = latency.filter(|l| l.ms >= TOO_NEAR) {
-                    return Ok((probe, latency));
-                }
+            let known = host.to_socket_addrs();
+            known
+                .is_ok_and(|mut all| all.any(|at| (at.ip(), at.port()) == (from.ip(), from.port())))
+        });
+        if let Some(at) = direct {
+            let probe = Probe::Handshake(at);
+            let latency = probe.latency(stop)?;
+            if let Some(latency) = latency.filter(|l| l.ms >= TOO_NEAR) {
+                return Ok((probe, latency));
             }
         }
         let probe = Probe::Request(site.clone());
@@ -222,35 +238,37 @@ impl Probe {
     fn latency(&self, stop: &AtomicBool) -> Result<Option<Latency>, Fail> {
         let mut took = Vec::new();
         for _ in 0..KNOCKS {
-            if stop.load(Relaxed) {
-                return Err(Fail::Stopped);
+            wanted(stop)?;
+            match self.knock() {
+                Ok(ms) => took.push(ms),
+                // Asking on would only make it longer.
+                Err(fail @ Fail::Later(_)) => return Err(fail),
+                Err(_) => {}
             }
-            took.extend(self.knock());
             thread::sleep(BETWEEN_KNOCKS);
         }
         Ok(latency(&took))
     }
 
     /// In milliseconds.
-    fn knock(&self) -> Option<f64> {
+    fn knock(&self) -> Result<f64, Fail> {
         let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0;
         match self {
             Probe::Handshake(at) => {
                 let began = Instant::now();
-                let stream = TcpStream::connect_timeout(at, KNOCK_WAIT).ok()?;
+                let stream = TcpStream::connect_timeout(at, KNOCK_WAIT);
                 let took = ms(began);
-                drop(stream);
-                Some(took)
+                stream.map(|_| took).map_err(|_| Fail::Unreachable)
             }
             Probe::Request(site) => {
                 let began = Instant::now();
-                let mut answer = site.get(&server::down(0)).ok()?;
+                let mut answer = site.get(&server::down(0))?;
                 let took = ms(began);
                 let worked = server::worked(&answer.headers("Server-Timing"));
                 // To its end, or the connection is not used again.
-                while answer.read(&mut [0; 256]).ok()? > 0 {}
+                while answer.read(&mut [0; 256])? > 0 {}
                 // Its clock is not this one, and it rounds.
-                Some(if worked < took { took - worked } else { took })
+                Ok(if worked < took { took - worked } else { took })
             }
         }
     }
@@ -265,10 +283,13 @@ fn latency(took: &[f64]) -> Option<Latency> {
     })
 }
 
+/// Of an even number, halfway between the two in the middle.
 fn middle(of: &[f64]) -> Option<f64> {
     let mut sorted = of.to_vec();
     sorted.sort_by(f64::total_cmp);
-    sorted.get(sorted.len() / 2).copied()
+    let upper = *sorted.get(sorted.len() / 2)?;
+    let lower = sorted[(sorted.len() - 1) / 2];
+    Some((lower + upper) / 2.0)
 }
 
 /// What the threads of one way share.
@@ -277,6 +298,8 @@ struct Shared {
     moved: AtomicU64,
     over: AtomicBool,
     fail: Mutex<Option<Fail>>,
+    /// Why the server did not take an upload. What went by then is counted already, and was for nothing.
+    refused: Mutex<Option<Fail>>,
     loaded: Mutex<Vec<f64>>,
 }
 
@@ -289,7 +312,12 @@ fn flow(
     stop: &AtomicBool,
     mut tick: impl FnMut(f64, f32),
 ) -> Result<Speed, Fail> {
+    wanted(stop)?;
     let shared = Arc::new(Shared::default());
+    let refused = || {
+        let refused = shared.refused.lock();
+        *refused.unwrap_or_else(PoisonError::into_inner)
+    };
     let began = Instant::now();
     let mut threads: Vec<_> = (0..times.lines)
         .map(|_| {
@@ -305,6 +333,9 @@ fn flow(
         if stop.load(Relaxed) {
             break Err(Fail::Stopped);
         }
+        if let Some(fail) = refused() {
+            break Err(fail);
+        }
         if threads[..times.lines].iter().all(|t| t.is_finished()) {
             let fail = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
             break Err(fail.unwrap_or(Fail::Unreachable));
@@ -317,6 +348,9 @@ fn flow(
             threads.push(thread::spawn(move || {
                 while !shared.over.load(Relaxed) {
                     let took = probe.knock();
+                    if matches!(took, Err(Fail::Later(_))) {
+                        return;
+                    }
                     let mut loaded = shared.loaded.lock().unwrap_or_else(PoisonError::into_inner);
                     loaded.extend(took);
                     drop(loaded);
@@ -333,6 +367,10 @@ fn flow(
         thread::sleep(Duration::from_millis(5));
     }
     ended?;
+    // One of the last may have been refused since.
+    if let Some(fail) = refused() {
+        return Err(fail);
+    }
     let mbps = samples.steady(times.warm).filter(|mbps| *mbps > 0.0);
     let Some(mbps) = mbps else {
         let fail = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
@@ -369,6 +407,12 @@ fn line(site: &Site, way: Way, shared: &Shared) {
                 if began.elapsed() < SOON {
                     size = (size * 2).min(UP.1);
                 }
+            }
+            // Its bytes are no speed, so there is no result with them. A connection that breaks is another matter.
+            Err(fail @ (Fail::Refused(_) | Fail::Later(_))) if way == Way::Up => {
+                let refused = shared.refused.lock();
+                *refused.unwrap_or_else(PoisonError::into_inner) = Some(fail);
+                return;
             }
             Err(fail) => {
                 let mut last = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);

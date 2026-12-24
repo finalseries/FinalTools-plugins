@@ -98,6 +98,38 @@ fn the_speed_down_is_a_result_without_the_one_up() {
 }
 
 #[test]
+fn what_the_server_did_not_take_is_no_speed() {
+    let (server, counted) = server("one", Wrong::Late);
+    let report = test(&[server]).unwrap();
+    // It read all of an upload before it said no.
+    assert!(counted.up.load(Relaxed) > 0);
+    assert!(report.down.is_some() && report.up.is_none());
+}
+
+#[test]
+fn a_server_that_has_enough_while_the_latency_is_measured_is_asked_no_more() {
+    let (server, counted) = server("one", Wrong::Soon);
+    assert_eq!(test(&[server]), Err(Fail::Later(3403)));
+    assert_eq!(counted.asked.load(Relaxed), 2);
+}
+
+#[test]
+fn a_test_that_was_stopped_before_its_turn_asks_nobody() {
+    let (server, counted) = server("one", Wrong::Nothing);
+    let stopped = run(&[server], quick(), &AtomicBool::new(true), |_| {});
+    assert_eq!(stopped, Err(Fail::Stopped));
+    assert_eq!(counted.asked.load(Relaxed), 0);
+}
+
+#[test]
+fn an_answer_says_where_it_came_from() {
+    let (server, _) = server("one", Wrong::Nothing);
+    let answer = Site::new(&server).unwrap().get(&server::down(0)).unwrap();
+    let from = SocketAddr::from(([127, 0, 0, 1], server.port));
+    assert_eq!(answer.from(), Some(from));
+}
+
+#[test]
 fn it_stops_soon_and_a_fast_line_is_known_sooner() {
     let (server, _) = server("one", Wrong::Nothing);
     let stop = AtomicBool::new(false);
@@ -151,6 +183,8 @@ fn the_latency_is_the_middle_one() {
         (6.0, (2.0 + 1.0 + 84.0 + 85.0) / 4.0)
     );
     assert_eq!(latency(&[4.0]).unwrap().jitter, 0.0);
+    // Of an even number, halfway between the two in the middle.
+    assert_eq!(latency(&[100.0, 10.0, 10.0, 100.0]).unwrap().ms, 55.0);
     assert_eq!(latency(&[]), None);
 }
 

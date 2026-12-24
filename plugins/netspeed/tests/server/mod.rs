@@ -17,6 +17,10 @@ pub enum Wrong {
     Down,
     /// 413 to an upload.
     Up,
+    /// 413 to an upload, a while after all of it was read.
+    Late,
+    /// 429 to everything but the first request.
+    Soon,
     /// Says that a download begins, and nothing after that.
     Silent,
 }
@@ -26,6 +30,8 @@ pub struct Counted {
     /// Bytes of downloads it wrote, and of uploads it read.
     pub down: Arc<AtomicU64>,
     pub up: Arc<AtomicU64>,
+    /// Requests.
+    pub asked: Arc<AtomicU64>,
 }
 
 /// Megabits a second for each connection.
@@ -67,13 +73,17 @@ fn answer(stream: TcpStream, wrong: Wrong, counted: &Counted) -> std::io::Result
         let bytes = bytes.expect("each request says how many bytes");
         let upload = first.starts_with("POST /__up?");
         assert!(upload || first.starts_with("GET /__down?"), "{first}");
+        let before = counted.asked.fetch_add(1, Relaxed);
         let status = match wrong {
             Wrong::All => 429,
+            Wrong::Soon if before > 0 => 429,
             Wrong::Down if !upload && bytes > 0 => 403,
-            Wrong::Up if upload => 413,
+            Wrong::Up | Wrong::Late if upload => 413,
             _ => 200,
         };
-        let (mut chunk, mut left) = (vec![0; 16 * 1024], if status == 200 { bytes } else { 0 });
+        let late = upload && wrong == Wrong::Late;
+        let moves = status == 200 || late;
+        let (mut chunk, mut left) = (vec![0; 16 * 1024], if moves { bytes } else { 0 });
         let pause = Duration::from_micros(chunk.len() as u64 * 8 / PACE);
         if upload {
             while left > 0 {
@@ -83,6 +93,9 @@ fn answer(stream: TcpStream, wrong: Wrong, counted: &Counted) -> std::io::Result
                 left -= part as u64;
                 std::thread::sleep(pause);
             }
+        }
+        if late {
+            std::thread::sleep(Duration::from_millis(700));
         }
         let close = if status == 200 {
             ""

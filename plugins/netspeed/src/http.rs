@@ -3,12 +3,13 @@
 //! [`LONGEST`] for the other side.
 
 use std::ffi::c_void;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 
-use windows::core::{Error, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows::core::{Error, HSTRING, PCWSTR};
 use windows::Win32::Networking::WinHttp::*;
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::measure::Fail;
@@ -191,6 +192,43 @@ impl Answer {
         Ok(came as usize)
     }
 
+    /// What this computer is connected to for it: the server, or the proxy that Windows found for it.
+    pub fn from(&self) -> Option<SocketAddr> {
+        let mut info = WINHTTP_CONNECTION_INFO::default();
+        let mut size = size_of_val(&info) as u32;
+        info.cbSize = size;
+        let to = (&raw mut info).cast();
+        // SAFETY: the answer is there, and at most `size` bytes are written to the struct.
+        unsafe {
+            WinHttpQueryOption(
+                self.request.0,
+                WINHTTP_OPTION_CONNECTION_INFO,
+                Some(to),
+                &mut size,
+            )
+        }
+        .ok()?;
+        let at = &raw const info.RemoteAddress;
+        // SAFETY: a `SOCKADDR_STORAGE` is large enough for either, and its family says which one it holds.
+        let (ip, port) = unsafe {
+            match info.RemoteAddress.ss_family {
+                AF_INET => {
+                    let at = *at.cast::<SOCKADDR_IN>();
+                    let ip = u32::from_be(at.sin_addr.S_un.S_addr);
+                    (IpAddr::V4(ip.into()), at.sin_port)
+                }
+                AF_INET6 => {
+                    let at = *at.cast::<SOCKADDR_IN6>();
+                    let ip = Ipv6Addr::from(at.sin6_addr.u.Byte);
+                    // One of the old kind may be written as one of the new.
+                    (ip.to_canonical(), at.sin6_port)
+                }
+                _ => return None,
+            }
+        };
+        Some(SocketAddr::new(ip, u16::from_be(port)))
+    }
+
     /// The values of each header with this name. One of more than a kilobyte ends them.
     pub fn headers(&self, name: &str) -> Vec<String> {
         let name = HSTRING::from(name);
@@ -215,28 +253,6 @@ impl Answer {
             found.push(String::from_utf16_lossy(&value[..size as usize / 2]));
         }
     }
-}
-
-/// Whether the person has set a proxy: a connection made beside it is not the way the bytes go.
-pub fn proxied() -> bool {
-    let mut config = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
-    // SAFETY: it writes the struct, whose strings are then the caller's to free.
-    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut config) }.is_err() {
-        return false;
-    }
-    let set = |text: PWSTR| !text.is_null();
-    let proxied = set(config.lpszProxy) || set(config.lpszAutoConfigUrl);
-    for text in [
-        config.lpszProxy,
-        config.lpszAutoConfigUrl,
-        config.lpszProxyBypass,
-    ] {
-        if set(text) {
-            // SAFETY: made by the call above with `GlobalAlloc`, and freed once.
-            let _ = unsafe { GlobalFree(Some(HGLOBAL(text.0.cast()))) };
-        }
-    }
-    proxied
 }
 
 /// The person's clock: `12-24 17:30`.

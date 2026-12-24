@@ -27,7 +27,7 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
+use ft_plugin_guest::core::protocol::{RecordOutcome, SaveOutcome, ToPlugin};
 use ft_plugin_guest::{Host, Plugin};
 
 use kept::Kept;
@@ -115,7 +115,12 @@ impl Plugin for Netspeed {
                     Some(RecordOutcome::Data { .. }) => Kept::read(payload),
                     _ => Kept::default(),
                 };
-                self.open(host, record.is_some(), kept);
+                // After `Failed` the host would refuse to save, so that what is there stays.
+                let keeps = !matches!(record, None | Some(RecordOutcome::Failed));
+                self.open(host, keeps, kept);
+            }
+            (ToPlugin::Saved { outcome, .. }, Some(panel)) => {
+                lock(panel).saved(outcome == SaveOutcome::Saved);
             }
             (ToPlugin::Close, _) => self.close(),
             (ToPlugin::Event { event }, Some(panel)) => {
