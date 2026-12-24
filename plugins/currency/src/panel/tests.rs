@@ -605,6 +605,77 @@ fn one_answer_alone_has_the_rates_of_the_past() {
     assert_eq!(said(&tree, "trend"), "这两种货币没有过去的汇率");
 }
 
+/// Today's rates without these.
+fn rates_without(codes: &[&str]) -> Vec<u8> {
+    let mut all: Value = serde_json::from_slice(&rates()).unwrap();
+    let there = |r: &Value| !codes.contains(&r["quote"].as_str().unwrap());
+    all.as_array_mut().unwrap().retain(there);
+    all.to_string().into_bytes()
+}
+
+#[test]
+fn a_currency_without_a_rate_is_not_turned_to_and_not_stayed_at() {
+    let mut panel = new(&Fake::default());
+    panel.open(None, true);
+    let request = look().asked.remove(0).0;
+    panel.answered(request, &OK, &rates_without(&["THB"]));
+    let tree = typed(&mut panel, "100 usd thb jpy");
+    assert_eq!(said(&tree, "answer"), "100 美元 = 16,182 日元");
+    let tree = click(&mut panel, "turn");
+    assert_eq!(said(&tree, "answer"), "100 日元 = 0.618 美元");
+
+    typed(&mut panel, "100 usd");
+    click(&mut panel, "trend");
+    let (request, _) = act(&mut panel, "fetch").asked.remove(0);
+    panel.answered(request, &OK, &rates_without(&["CNY"]));
+    let tree = look().tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 93.56 欧元");
+    assert_eq!(titles(&tree).len(), 4, "the list again");
+}
+
+#[test]
+fn what_was_kept_for_long_is_not_of_the_last_days() {
+    let fake = Fake::default();
+    let mut panel = ready(&fake);
+    look();
+    panel.typed("100 usd jpy");
+    let request = look().asked.remove(0).0;
+    panel.answered(request, &OK, &past());
+    let kept = look().saved.remove(0);
+
+    // Three weeks later there are rates of today, and none of the days since.
+    fake.now.set(21 * 24 * 3600);
+    panel.open(Some(&kept), true);
+    let request = look().asked.remove(0).0;
+    let today = String::from_utf8(rates()).unwrap();
+    let today = today.replace(DAY, "2027-01-14");
+    panel.answered(request, &OK, today.as_bytes());
+    look();
+    panel.typed("100 usd jpy");
+    let request = look().asked.remove(0).0;
+    panel.answered(request, &HttpOutcome::Unreachable, &[]);
+    let tree = typed(&mut panel, "200 usd jpy");
+    match tree.find("chart").map(|n| &n.kind) {
+        Some(Kind::Picture { caption, .. }) => {
+            assert!(
+                caption.starts_with("2026-12-15 到 2027-01-14 · "),
+                "{caption}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // And three months later.
+    let later = today.replace("2027-01-14", "2027-03-14");
+    let (request, _) = act(&mut panel, "fetch").asked.remove(0);
+    panel.answered(request, &OK, later.as_bytes());
+    let request = panel.asked_past.expect("it asks again").0;
+    panel.answered(request, &HttpOutcome::Unreachable, &[]);
+    let tree = look().tree.unwrap();
+    assert_eq!(said(&tree, "trend"), "没能取得走势，按 Ctrl+R 再试");
+    assert!(tree.find("chart").is_none());
+}
+
 #[test]
 fn a_span_that_failed_is_not_the_one_looked_at_by_now() {
     let mut panel = ready(&Fake::default());
@@ -675,9 +746,16 @@ fn every_row_has_a_flag_and_the_host_gets_no_more_pictures_than_it_takes() {
         places.iter().all(|p| *p < FLAG_PLACES as u32),
         "taken in turns"
     );
-    let every: Vec<&str> = CURRENCIES[..45].iter().map(|c| c.code).collect();
-    panel.typed(&every.join(" "));
-    look().tree.unwrap().check().unwrap();
+    // Each of them is counted once, though one is in every pair.
+    panel.close();
+    panel.open(None, true);
+    look();
+    let many: Vec<&str> = CURRENCIES[..45].iter().map(|c| c.code).collect();
+    panel.typed(&many.join(" "));
+    let tree = look().tree.unwrap();
+    tree.check().unwrap();
+    assert_eq!(rows(&tree, "others").len(), 43);
+    assert!(rows(&tree, "others").iter().all(|r| r.icon.is_some()));
     panel.close();
     panel.open(None, true);
     assert!(panel.flags.len() <= 8, "the host has none of them any more");

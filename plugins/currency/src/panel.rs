@@ -420,9 +420,15 @@ impl Panel {
         }
     }
 
-    /// The picture of a currency's flag, which the host has before the tree that shows it. `shown` are all in that tree.
-    fn send_flags(&mut self, shown: &[Money]) {
-        for money in shown.iter().take(FLAG_PLACES) {
+    /// The picture of a currency's flag, which the host has before the tree that shows it. `all` are all in that tree.
+    fn send_flags(&mut self, all: impl Iterator<Item = Money>) {
+        let mut shown = Vec::new();
+        for money in all {
+            if !shown.contains(&money) && shown.len() < FLAG_PLACES {
+                shown.push(money);
+            }
+        }
+        for money in &shown {
             if self.flags.contains(money) {
                 continue;
             }
@@ -430,7 +436,7 @@ impl Panel {
                 self.flags.push(money);
                 self.flags.len() - 1
             } else {
-                let spare = |m: &Money| !shown.iter().take(FLAG_PLACES).any(|s| s == m);
+                let spare = |m: &Money| !shown.contains(m);
                 let Some(place) = self.flags.iter().position(spare) else {
                     return;
                 };
@@ -475,7 +481,12 @@ impl Panel {
     }
 
     /// The same question the other way: from what the first answer is in.
-    fn turn(&self, from: Vec<Money>, to: Vec<Money>) -> (Vec<Money>, Vec<Money>) {
+    fn turn(&self, mut from: Vec<Money>, mut to: Vec<Money>) -> (Vec<Money>, Vec<Money>) {
+        // One without a rate is in no answer.
+        if let Some(rates) = &self.rates {
+            to.retain(|t| from.iter().any(|f| rates.rate(f, t).is_some()));
+            from.retain(|f| to.iter().any(|t| rates.rate(f, t).is_some()));
+        }
         match (from.as_slice(), to.as_slice()) {
             ([one], [first, _, ..]) => {
                 let others = self.common.iter().filter(|m| *m != one && *m != first);
@@ -511,6 +522,10 @@ impl Panel {
                 (not(several, to), vec![to])
             }
         };
+        // Newer rates may be without one of the two: there is the list again, then.
+        if let Some(rates) = &self.rates {
+            self.alone = self.alone.filter(|(f, t)| rates.rate(f, t).is_some());
+        }
         let (from, to) = match (self.alone, self.turned) {
             (Some((from, to)), _) => (vec![from], vec![to]),
             (None, true) => self.turn(from, to),
@@ -543,7 +558,7 @@ impl Panel {
             Typed::Unclear(_) => self.pairs.clear(),
         }
         let shown: Vec<Money> = self.pairs.iter().flat_map(|p| [p.from, p.to]).collect();
-        self.send_flags(&shown);
+        self.send_flags(shown.into_iter());
         if let Some(first) = self.pairs.first().copied() {
             lines.push(self.headline(&first));
             // Nothing was asked yet, so there is room to say how to.
@@ -650,13 +665,14 @@ impl Panel {
             let days = past.rates(pair.from, pair.to).into_iter();
             days.map(|(day, rate)| (day.into(), rate)).collect()
         });
-        // The line ends in the rate the answer has.
+        // The line ends in the rate the answer has, and what was kept for long may begin before the span does.
         let today = self
             .rates
             .as_ref()
             .and_then(|r| r.pair_day(pair.from, pair.to));
         if let Some(today) = today.filter(|_| !days.is_empty()) {
-            days.retain(|(day, _)| day.as_str() < today);
+            let first = self.span.first_day(today).unwrap_or_default();
+            days.retain(|(day, _)| (first.as_str()..today).contains(&day.as_str()));
             days.push((today.into(), pair.rate));
         }
         let line = |says: &str| {
@@ -665,10 +681,10 @@ impl Panel {
             node("past", Kind::Row { children })
         };
         if days.len() < 2 {
-            let says = match (&self.asked_past, past) {
+            let says = match (&self.asked_past, self.failed_past) {
                 (Some(_), _) => "正在取得走势…",
-                (None, None) => "没能取得走势，按 Ctrl+R 再试",
-                (None, Some(_)) => "这两种货币没有过去的汇率",
+                (None, true) => "没能取得走势，按 Ctrl+R 再试",
+                (None, false) => "这两种货币没有过去的汇率",
             };
             let mut lines = vec![line(says)];
             if self.asked_past.is_some() {
@@ -688,7 +704,7 @@ impl Panel {
         }
         let (first, last) = (&days[0].0, &days[days.len() - 1].0);
         let each = match self.span {
-            Span::Year => "每周平均",
+            Span::Year => "由每周对美元的平均汇率折算",
             _ => "每日参考汇率",
         };
         let mean = grouped(&short(mean, 5));
@@ -760,7 +776,7 @@ impl Panel {
 
     fn sorted(&mut self) -> Tree {
         let shown = self.common.clone();
-        self.send_flags(&shown);
+        self.send_flags(shown.into_iter());
         let some_to_spare = self.common.len() > MIN_COMMON;
         let row = |(i, c): (usize, &Money)| {
             let mut buttons = Vec::new();

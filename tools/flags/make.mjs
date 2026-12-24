@@ -4,14 +4,17 @@
 //
 // A currency's flag is that of the first two letters of its code. One that several countries share, or none any more, has
 // a plate with its code.
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { Resvg } from '@resvg/resvg-js';
 
 const plugin = new URL('../../plugins/currency/', import.meta.url);
 const svgs = new URL('./node_modules/flag-icons/', import.meta.url);
 const out = new URL('flags/', plugin);
+const table = new URL('src/flags.rs', plugin);
 mkdirSync(out, { recursive: true });
-for (const old of readdirSync(out)) rmSync(new URL(old, out));
+// The pictures that were made the last time.
+const before = existsSync(table) ? readFileSync(table, 'utf8').matchAll(/"\.\.\/flags\/([a-z]+\.png)"/g) : [];
+const old = new Set([...before].map(([, name]) => name));
 
 // Twice the box of a row's icon, which is 28 wide: sharp at 200 %, and not so large that it flickers at 100 %.
 const WIDTH = 64;
@@ -21,6 +24,7 @@ const frame = (inside) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 const money = readFileSync(new URL('src/money.rs', plugin), 'utf8');
 const lines = [];
+const made = new Set();
 for (const [, code] of money.matchAll(/^    c\("([A-Z]{3})"/gm)) {
     const country = code.slice(0, 2).toLowerCase();
     const svg = new URL(`flags/4x3/${country}.svg`, svgs);
@@ -31,11 +35,12 @@ for (const [, code] of money.matchAll(/^    c\("([A-Z]{3})"/gm)) {
         : `<rect width="32" height="24" fill="#5b6b82"/><text x="16" y="16" font-family="Segoe UI" font-weight="700" font-size="11" fill="#fff" text-anchor="middle">${code}</text>`;
     const picture = new Resvg(frame(inside), { fitTo: { mode: 'width', value: WIDTH } }).render();
     writeFileSync(new URL(`${name}.png`, out), picture.asPng());
+    made.add(`${name}.png`);
     lines.push(`    ("${code}", include_bytes!("../flags/${name}.png")),`);
 }
 writeFileSync(new URL('LICENSE-flag-icons', plugin), readFileSync(new URL('LICENSE', svgs)));
 writeFileSync(
-    new URL('src/flags.rs', plugin),
+    table,
     `//! The flags of the currencies, as PNGs of 64 by 48. Written by \`tools/flags/make.mjs\`, from flag-icons (MIT).
 
 /// In the order of [\`crate::money::CURRENCIES\`].
@@ -60,4 +65,6 @@ mod tests {
 }
 `,
 );
-console.log(lines.length, 'currencies', readdirSync(out).length, 'pictures');
+// Those that are shown no more, and nothing else that may be there.
+for (const name of old) if (!made.has(name)) rmSync(new URL(name, out), { force: true });
+console.log(lines.length, 'currencies', made.size, 'pictures');

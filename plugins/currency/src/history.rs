@@ -18,7 +18,7 @@ pub enum Span {
     Month,
     /// Each day of the last 90.
     Quarter,
-    /// The mean of each week of the last year. Each day's would be four megabytes.
+    /// The mean of each week of the last year, against the dollar. Each day's would be four megabytes.
     Year,
 }
 
@@ -45,13 +45,30 @@ impl Span {
         }
     }
 
-    pub fn url(self, now: i64) -> String {
-        let (days, group) = match self {
-            Span::Month => (30, ""),
-            Span::Quarter => (90, ""),
-            Span::Year => (365, "&group=week"),
+    fn days(self) -> i64 {
+        match self {
+            Span::Month => 30,
+            Span::Quarter => 90,
+            Span::Year => 365,
+        }
+    }
+
+    /// The first day of the span that ends on `last`.
+    pub fn first_day(self, last: &str) -> Option<String> {
+        // A week has the day it begins on, which may be before the span does.
+        let more = match self {
+            Span::Year => 6,
+            _ => 0,
         };
-        let from = date(now - days * DAY);
+        Some(date((day_number(last)? - self.days() - more) * DAY))
+    }
+
+    pub fn url(self, now: i64) -> String {
+        let group = match self {
+            Span::Year => "&group=week",
+            _ => "",
+        };
+        let from = date(now - self.days() * DAY);
         format!("https://api.frankfurter.dev/v2/rates?base=USD&from={from}{group}")
     }
 }
@@ -97,7 +114,8 @@ impl History {
         (days.len() > 1).then_some(History { at, days, of })
     }
 
-    /// How much of `to` one `from` was, by day. A day that one of them has no rate of is left out.
+    /// How much of `to` one `from` was, by day. A day that one of them has no rate of is left out. Of means of weeks it is
+    /// not the mean of the two currencies' own rates, but near it, and the panel says what it is.
     pub fn rates(&self, from: Money, to: Money) -> Vec<(&str, f64)> {
         let (Some(from), Some(to)) = (self.of.get(from.code), self.of.get(to.code)) else {
             return Vec::new();
@@ -152,6 +170,19 @@ fn date(at: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// The other way round: days since 1970.
+fn day_number(day: &str) -> Option<i64> {
+    if !is_day(day) {
+        return None;
+    }
+    let part = |range: std::ops::Range<usize>| day[range].parse::<i64>().ok();
+    let (year, month, day) = (part(0..4)?, part(5..7)?, part(8..10)?);
+    let year = year - i64::from(month <= 2);
+    let (era, year) = (year.div_euclid(400), year.rem_euclid(400));
+    let day = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    Some(era * 146_097 + year * 365 + year / 4 - year / 100 + day - 719_468)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,7 +201,11 @@ mod tests {
             (4_107_542_400, "2100-03-01"),
         ] {
             assert_eq!(date(at), day);
+            assert_eq!(day_number(day), Some(at.div_euclid(DAY)));
         }
+        assert_eq!(day_number("today"), None);
+        let first = Span::Month.first_day("2026-12-24");
+        assert_eq!(first.as_deref(), Some("2026-11-24"));
         let url = Span::Quarter.url(1_798_156_800);
         assert!(url.ends_with("?base=USD&from=2026-09-26"), "{url}");
         assert!(Span::Year
