@@ -94,6 +94,9 @@ unsafe extern "system" fn list(info: *const CF_CALLBACK_INFO, _: *const CF_CALLB
             ..CF_OPERATION_PARAMETERS::default()
         };
         parameters.Anonymous.TransferPlaceholders.CompletionStatus = STATUS_SUCCESS;
+        // That is all of it: nobody is to ask again.
+        parameters.Anonymous.TransferPlaceholders.Flags =
+            CF_OPERATION_TRANSFER_PLACEHOLDERS_FLAG_DISABLE_ON_DEMAND_POPULATION;
         let _ = CfExecute(&operation, &mut parameters);
     }
 }
@@ -392,7 +395,12 @@ fn a_folder_with_files_that_are_online_is_counted_and_nothing_comes() {
             online.put(name, FILE_ATTRIBUTE_DIRECTORY, 0).unwrap();
         }
         online.folder.file(r"box\here", "12345");
+        // File Explorer has listed the folder in which somebody chooses. Of its own process Windows asks nothing.
+        let mut other = std::process::Command::new("cmd");
+        let done = other.args(["/c", "dir"]).arg(&online.folder.0).output();
+        assert!(done.unwrap().status.success());
         let before = *online.cloud.lists.lock().unwrap();
+        assert_eq!(before, u32::from(unlisted));
         let preview = Preview::new();
         let view = preview.show(online.folder.path("box"));
         let count = Count {
