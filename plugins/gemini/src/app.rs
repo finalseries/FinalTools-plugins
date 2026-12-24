@@ -1,0 +1,449 @@
+//! A question sent through the Gemini app: a new chat, the question written in its box, and its send button pressed. The
+//! app has no way in for this, so it is done as a screen reader would, through UI Automation (`win.rs`). What is here is
+//! the order of things and when to stop, on a [`Gemini`] that a test can stand in for.
+//!
+//! Nothing is pressed on a guess. When the page is not as it is known to be, it is left as it is and the person is told.
+
+use std::time::Duration;
+
+/// How long the app has to start and show its page.
+const START: Duration = Duration::from_secs(30);
+/// How long a new chat has to open, and its page to come to rest.
+const OPEN: Duration = Duration::from_secs(2);
+/// How often the link to one is pressed: a window that was just shown may pass over the first.
+const PRESSES: u32 = 5;
+const REST: Duration = Duration::from_secs(10);
+/// How long the page has to take the question in and show its send button.
+const TAKE: Duration = Duration::from_secs(5);
+/// How long the question has to leave the box once it is sent.
+const LEAVE: Duration = Duration::from_secs(8);
+
+/// Where a page of the app is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// A chat with nothing in it yet.
+    New,
+    Chat,
+    /// The settings, a list of chats and the like.
+    Other,
+}
+
+/// Where `url` is, or none when it is not a page of the main window: the small window's has `/mini`.
+pub fn place(url: &str) -> Option<Place> {
+    let rest = url.strip_prefix("https://gemini.google.com")?;
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    if !path.is_empty() && !path.starts_with('/') {
+        return None;
+    }
+    let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+    // `/u/1` is the second account signed in.
+    if parts.next_if_eq(&"u").is_some() {
+        parts.next();
+    }
+    match (parts.next(), parts.next()) {
+        (None | Some("app"), None) => Some(Place::New),
+        (Some("app"), Some(_)) => Some(Place::Chat),
+        (Some("mini"), _) => None,
+        _ => Some(Place::Other),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Button {
+    /// UI Automation's name for it, the same as long as it is there.
+    pub id: Vec<i32>,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// The page as it is at one moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub place: Place,
+    /// What is written in the box: empty when nothing is, none when there is no box.
+    pub draft: Option<String>,
+    /// Whether there is a link to a new chat.
+    pub start: bool,
+    pub buttons: Vec<Button>,
+}
+
+pub trait Gemini {
+    /// Brings the app's window to the front, starting the app if it has none. Whether there is an app at all.
+    fn surface(&mut self) -> bool;
+    /// None while there is no page to see.
+    fn look(&mut self) -> Option<Look>;
+    /// Presses the link to a new chat that the last look found.
+    fn start(&mut self);
+    /// Writes in the box that the last look found.
+    fn write(&mut self, text: &str);
+    /// Presses a button of the last look.
+    fn press(&mut self, button: &Button) -> bool;
+    /// Waits a moment. The time since the first.
+    fn pause(&mut self) -> Duration;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Opening,
+    Starting,
+    Writing,
+    Sent,
+}
+
+/// Why the question was not sent, or is not known to be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    Stopped,
+    NotInstalled,
+    /// No page with a box or a link to a new chat came.
+    NoPage,
+    /// Something the person wrote is in the box.
+    Draft,
+    NoNewChat,
+    NotWritten,
+    /// The question is in the box, but no button is known to send it.
+    NoButton,
+    /// The button was pressed, and the question is still in the box.
+    Unsure,
+}
+
+/// The send button in the languages it is likely to be in, for when more than it is new.
+const SEND: [&str; 5] = [
+    "Send message",
+    "发送",
+    "傳送訊息",
+    "メッセージを送信",
+    "메시지 보내기",
+];
+
+/// The button that is there now that something is written, whatever the language: it was not there before.
+fn send_button<'a>(before: &[Button], now: &'a [Button]) -> Option<&'a Button> {
+    let new = |b: &&Button| b.enabled && !before.iter().any(|a| a.id == b.id);
+    let mut found = now.iter().filter(new);
+    match (found.next(), found.next()) {
+        (one, None) => one,
+        _ => now.iter().filter(new).find(|b| SEND.contains(&&*b.name)),
+    }
+}
+
+/// The page may write a space in its own way.
+fn same(a: &str, b: &str) -> bool {
+    let words = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
+    words(a) == words(b)
+}
+
+/// Looks until `enough`: the look that was, or none after `limit`.
+fn until(
+    g: &mut impl Gemini,
+    limit: Duration,
+    going: &mut dyn FnMut() -> bool,
+    mut enough: impl FnMut(&Look) -> bool,
+) -> Result<Option<Look>, Why> {
+    let began = g.pause();
+    loop {
+        if !going() {
+            return Err(Why::Stopped);
+        }
+        if let Some(look) = g.look().filter(|l| enough(l)) {
+            return Ok(Some(look));
+        }
+        if g.pause() - began > limit {
+            return Ok(None);
+        }
+    }
+}
+
+/// Sends `question` to a new chat. `step` hears where it is, and says whether to go on; once the button is pressed it is
+/// not asked any more.
+pub fn send(
+    g: &mut impl Gemini,
+    question: &str,
+    mut step: impl FnMut(Step) -> bool,
+) -> Result<(), Why> {
+    if !g.surface() {
+        return Err(Why::NotInstalled);
+    }
+    let ready = |l: &Look| l.draft.is_some() || l.start;
+    let page = until(g, START, &mut || step(Step::Opening), ready)?.ok_or(Why::NoPage)?;
+    // It may just have started, behind other windows.
+    g.surface();
+    if page.draft.as_ref().is_some_and(|d| !d.is_empty()) {
+        return Err(Why::Draft);
+    }
+    let empty = |l: &Look| l.place == Place::New && l.draft.as_deref() == Some("");
+    let mut opened = empty(&page);
+    for _ in 0..PRESSES {
+        if opened {
+            break;
+        }
+        g.start();
+        let mut typed = false;
+        let new = |l: &Look| {
+            // The person may have begun to write while this went on.
+            typed = l.draft.as_ref().is_some_and(|d| !d.is_empty());
+            typed || empty(l)
+        };
+        opened = until(g, OPEN, &mut || step(Step::Starting), new)?.is_some();
+        if typed {
+            return Err(Why::Draft);
+        }
+    }
+    if !opened {
+        return Err(Why::NoNewChat);
+    }
+    // A page that has just opened still gets buttons of its own.
+    let mut last: Option<Vec<Button>> = None;
+    let settled = |l: &Look| {
+        let is = empty(l) && last.as_ref() == Some(&l.buttons);
+        last = Some(l.buttons.clone());
+        is
+    };
+    let before = until(g, REST, &mut || step(Step::Writing), settled)?.ok_or(Why::NoNewChat)?;
+    g.write(question);
+    let mut written = false;
+    let taken = until(g, TAKE, &mut || step(Step::Writing), |l| {
+        written = l.draft.as_ref().is_some_and(|d| same(d, question));
+        written && send_button(&before.buttons, &l.buttons).is_some()
+    })?;
+    let Some(taken) = taken else {
+        return Err(if written {
+            Why::NoButton
+        } else {
+            Why::NotWritten
+        });
+    };
+    let button = send_button(&before.buttons, &taken.buttons).ok_or(Why::NoButton)?;
+    if !step(Step::Writing) {
+        return Err(Why::Stopped);
+    }
+    if !g.press(button) {
+        return Err(Why::NoButton);
+    }
+    step(Step::Sent);
+    let left = |l: &Look| l.place == Place::Chat || l.draft.as_deref() == Some("");
+    let gone = until(g, LEAVE, &mut || true, left)?;
+    gone.map(|_| ()).ok_or(Why::Unsure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const QUESTION: &str = "天空 为什么是蓝的";
+
+    /// An app that does what is asked of it, but for what a test says.
+    struct App {
+        installed: bool,
+        /// Looks before there is a page.
+        loading: u32,
+        page: Look,
+        /// The press on the link that opens a new chat, from 1; 0 for none.
+        starts: u32,
+        /// What the person writes when the link is pressed.
+        types: &'static str,
+        takes: bool,
+        /// What is new once something is written.
+        shows: Vec<Button>,
+        sends: bool,
+        pressed: Vec<String>,
+        started: u32,
+        time: Duration,
+    }
+
+    fn button(id: i32, name: &str) -> Button {
+        Button {
+            id: vec![42, id],
+            name: name.into(),
+            enabled: true,
+        }
+    }
+
+    fn app(place: Place, draft: &str) -> App {
+        App {
+            installed: true,
+            loading: 3,
+            page: Look {
+                place,
+                draft: Some(draft.into()),
+                start: true,
+                buttons: vec![button(1, "Tools"), button(2, "Microphone")],
+            },
+            starts: 1,
+            types: "",
+            takes: true,
+            shows: vec![button(3, "Verzenden")],
+            sends: true,
+            pressed: vec![],
+            started: 0,
+            time: Duration::ZERO,
+        }
+    }
+
+    impl Gemini for App {
+        fn surface(&mut self) -> bool {
+            self.installed
+        }
+
+        fn look(&mut self) -> Option<Look> {
+            if self.loading > 0 {
+                self.loading -= 1;
+                return None;
+            }
+            Some(self.page.clone())
+        }
+
+        fn start(&mut self) {
+            self.started += 1;
+            if self.starts == self.started {
+                self.page.place = Place::New;
+                self.page.draft = Some(String::new());
+            } else if !self.types.is_empty() {
+                self.page.draft = Some(self.types.into());
+            }
+        }
+
+        fn write(&mut self, text: &str) {
+            if self.takes {
+                self.page.draft = Some(text.replace(' ', "\u{a0}"));
+                self.page.buttons.append(&mut self.shows);
+            }
+        }
+
+        fn press(&mut self, button: &Button) -> bool {
+            self.pressed.push(button.name.clone());
+            if self.sends {
+                self.page.place = Place::Chat;
+                self.page.draft = Some(String::new());
+            }
+            true
+        }
+
+        fn pause(&mut self) -> Duration {
+            self.time += Duration::from_millis(100);
+            self.time
+        }
+    }
+
+    fn ask(app: &mut App) -> Result<(), Why> {
+        send(app, QUESTION, |_| true)
+    }
+
+    #[test]
+    fn a_question_goes_to_a_new_chat() {
+        let mut app = app(Place::Chat, "");
+        assert_eq!(ask(&mut app), Ok(()));
+        assert_eq!((app.started, app.pressed), (1, vec!["Verzenden".into()]));
+    }
+
+    #[test]
+    fn an_empty_chat_is_used_as_it_is() {
+        let mut app = app(Place::New, "");
+        assert_eq!(ask(&mut app), Ok(()));
+        assert_eq!((app.started, app.pressed.len()), (0, 1));
+    }
+
+    #[test]
+    fn a_page_without_a_box_has_a_link_to_a_new_chat() {
+        let mut app = app(Place::Other, "");
+        app.page.draft = None;
+        assert_eq!(ask(&mut app), Ok(()));
+        assert_eq!(app.started, 1);
+    }
+
+    #[test]
+    fn what_the_person_wrote_is_left_there() {
+        for place in [Place::New, Place::Chat] {
+            let mut app = app(place, "half a sentence");
+            assert_eq!(ask(&mut app), Err(Why::Draft));
+            assert_eq!(app.page.draft.as_deref(), Some("half a sentence"));
+            assert_eq!((app.started, app.pressed.len()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_link_that_did_nothing_is_pressed_again() {
+        let mut late = app(Place::Chat, "");
+        late.starts = 3;
+        assert_eq!(ask(&mut late), Ok(()));
+        assert_eq!((late.started, late.pressed.len()), (3, 1));
+
+        let mut writing = app(Place::Chat, "");
+        (writing.starts, writing.types) = (3, "half");
+        assert_eq!(ask(&mut writing), Err(Why::Draft));
+        assert_eq!((writing.started, writing.pressed.len()), (1, 0));
+    }
+
+    #[test]
+    fn nothing_is_pressed_on_a_page_that_is_not_as_it_should_be() {
+        let mut none = app(Place::New, "");
+        none.installed = false;
+        assert_eq!(ask(&mut none), Err(Why::NotInstalled));
+
+        let mut silent = app(Place::New, "");
+        silent.loading = u32::MAX;
+        assert_eq!(ask(&mut silent), Err(Why::NoPage));
+
+        let mut stuck = app(Place::Chat, "");
+        stuck.starts = 0;
+        assert_eq!(ask(&mut stuck), Err(Why::NoNewChat));
+
+        let mut deaf = app(Place::New, "");
+        deaf.takes = false;
+        assert_eq!(ask(&mut deaf), Err(Why::NotWritten));
+
+        let mut bare = app(Place::New, "");
+        bare.shows = vec![];
+        assert_eq!(ask(&mut bare), Err(Why::NoButton));
+
+        let mut two = app(Place::New, "");
+        two.shows = vec![button(3, "a"), button(4, "b")];
+        assert_eq!(ask(&mut two), Err(Why::NoButton));
+
+        for app in [none, silent, stuck, deaf, bare, two] {
+            assert!(app.pressed.is_empty());
+        }
+    }
+
+    #[test]
+    fn of_several_new_buttons_the_one_that_says_so_sends() {
+        let mut app = app(Place::New, "");
+        app.shows = vec![button(3, "提示"), button(4, "傳送訊息")];
+        assert_eq!(ask(&mut app), Ok(()));
+        assert_eq!(app.pressed, ["傳送訊息"]);
+    }
+
+    #[test]
+    fn a_question_that_stays_in_the_box_is_not_pressed_again() {
+        let mut app = app(Place::New, "");
+        app.sends = false;
+        assert_eq!(ask(&mut app), Err(Why::Unsure));
+        assert_eq!(app.pressed.len(), 1);
+    }
+
+    #[test]
+    fn it_stops_when_told_to_until_the_button_is_pressed() {
+        for at in [Step::Opening, Step::Starting, Step::Writing] {
+            let mut app = app(Place::Chat, "");
+            assert_eq!(send(&mut app, QUESTION, |s| s != at), Err(Why::Stopped));
+            assert!(app.pressed.is_empty());
+        }
+        let mut app = app(Place::Chat, "");
+        assert_eq!(send(&mut app, QUESTION, |s| s != Step::Sent), Ok(()));
+    }
+
+    #[test]
+    fn an_address_says_where_the_page_is() {
+        let at = |path: &str| place(&format!("https://gemini.google.com{path}"));
+        for path in ["", "/", "/app", "/app/", "/app?hl=en", "/u/1/app", "/u/1"] {
+            assert_eq!(at(path), Some(Place::New), "{path}");
+        }
+        for path in ["/app/0123abcd", "/u/2/app/0123abcd?x=1"] {
+            assert_eq!(at(path), Some(Place::Chat), "{path}");
+        }
+        assert_eq!(at("/gems/view"), Some(Place::Other));
+        assert_eq!(at("/mini"), None);
+        assert_eq!(at("/u/1/mini/0123"), None);
+        assert_eq!(place("https://gemini.google.com.evil.com/app"), None);
+        assert_eq!(place("https://accounts.google.com/"), None);
+    }
+}

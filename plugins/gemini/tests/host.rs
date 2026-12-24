@@ -1,0 +1,106 @@
+//! The release program run by FinalTools' own host (`ft-plugin-run`). Google is stood in for by an answer made here, and
+//! the Gemini app is not touched, but by the test that is run by hand.
+#![cfg(windows)]
+
+use std::time::{Duration, Instant};
+
+use ft_plugin_guest::core::protocol::{HttpOutcome, SaveOutcome};
+use ft_plugin_guest::core::ui::{Event, Kind, Tree};
+use ft_plugin_run::host::{Action, Record};
+use ft_plugin_run::{build, Run};
+
+fn tree(actions: &[Action]) -> &Tree {
+    let ui = |a: &&Action| matches!(a, Action::Ui(_));
+    let Some(Action::Ui(tree)) = actions.iter().rfind(ui) else {
+        panic!("no tree")
+    };
+    tree
+}
+
+#[test]
+fn it_asks_shows_the_answer_and_remembers_the_key() {
+    let exe = build("gemini");
+    println!("program: {} KB", exe.metadata().unwrap().len() / 1024);
+    let began = Instant::now();
+    let (mut run, actions) = Run::open(&exe, Record::Empty);
+    println!("first tree after {} ms", began.elapsed().as_millis());
+    assert!(tree(&actions).find("to").is_some());
+
+    let mut record = Vec::new();
+    let events = [
+        Event::Chosen {
+            id: "to".into(),
+            option: "api".into(),
+        },
+        Event::Submitted {
+            id: "key".into(),
+            value: "AIza-abcdefgh".into(),
+        },
+    ];
+    for event in events {
+        for action in run.tell(|h| h.event(event)) {
+            if let Action::Save { request, bytes } = action {
+                record = bytes;
+                run.tell(|h| h.saved(request, SaveOutcome::Saved));
+            }
+        }
+    }
+    run.tell(|h| h.close());
+
+    let actions = run.tell(|h| h.open(Some(Record::Data(record))));
+    assert!(tree(&actions).find("change_key").is_some());
+    run.tell(|h| h.input("天为什么蓝"));
+    let entered = Event::Entered {
+        text: "天为什么蓝".into(),
+    };
+    let actions = run.tell(|h| h.event(entered));
+    let request = actions.iter().find_map(|a| match a {
+        Action::Http {
+            request, target, ..
+        } => {
+            assert_eq!(target.host, "generativelanguage.googleapis.com");
+            Some(*request)
+        }
+        _ => None,
+    });
+    let body = r#"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"因为**散射**"}]}]}"#;
+    let outcome = HttpOutcome::Response {
+        status: 200,
+        headers: vec![],
+    };
+    let actions = run.tell(|h| h.http(request.expect("it asks"), outcome, body.into()));
+    let answer = tree(&actions).find("a.0").map(|n| &n.kind);
+    assert!(matches!(answer, Some(Kind::Document { text }) if text == "因为**散射**"));
+    println!("private memory: {} KB", run.memory() >> 10);
+    run.tell(|h| h.close());
+    run.quit();
+}
+
+/// The whole way, with the Gemini app of this computer and the account signed in there.
+#[test]
+#[ignore = "sends a question to the Gemini app"]
+fn a_question_reaches_the_app() {
+    let exe = build("gemini");
+    let (mut run, _) = Run::open(&exe, Record::Empty);
+    let began = Instant::now();
+    let question = "测试：请只回复“收到”";
+    run.tell(|h| h.input(question));
+    let entered = Event::Entered {
+        text: question.into(),
+    };
+    run.tell(|h| h.event(entered));
+    let done = run.wait(Duration::from_secs(60), |action| {
+        if let Action::Ui(tree) = action {
+            for id in ["state", "failed"] {
+                if let Some(Kind::Text { text, .. }) = tree.find(id).map(|n| &n.kind) {
+                    println!("{} ms: {text}", began.elapsed().as_millis());
+                }
+            }
+        }
+        let failed = matches!(action, Action::Ui(tree) if tree.find("failed").is_some());
+        failed || matches!(action, Action::Close)
+    });
+    assert_eq!(done, Action::Close);
+    println!("sent after {} ms", began.elapsed().as_millis());
+    run.quit();
+}
