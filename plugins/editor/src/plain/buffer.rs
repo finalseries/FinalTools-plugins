@@ -1,0 +1,515 @@
+//! Plain text by the line, with a selection and undo.
+
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
+
+/// Typing after a longer rest is undone by itself.
+const REST: Duration = Duration::from_secs(2);
+/// What is remembered to undo, in bytes.
+const MEMORY: usize = 64 << 20;
+
+/// A line and a byte in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Place {
+    pub line: usize,
+    pub at: usize,
+}
+
+struct Change {
+    from: Place,
+    gone: String,
+    new: String,
+    /// The selection before it.
+    was: (Place, Place),
+    /// The numbers of the texts before and after it.
+    numbers: (u64, u64),
+    when: Instant,
+}
+
+pub struct Buffer {
+    lines: Vec<String>,
+    /// Where the selection began, and where it goes on.
+    pub anchor: Place,
+    pub caret: Place,
+    done: Vec<Change>,
+    undone: Vec<Change>,
+    /// Every text gets a number, and undo goes back to the old one: equal numbers are equal texts.
+    revision: u64,
+    next: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    Space,
+    Word,
+    Chinese,
+    Other,
+}
+
+fn class(c: char) -> Class {
+    if c.is_whitespace() {
+        Class::Space
+    } else if ('\u{2E80}'..='\u{9FFF}').contains(&c) && c.is_alphanumeric() {
+        Class::Chinese
+    } else if c.is_alphanumeric() || c == '_' {
+        Class::Word
+    } else {
+        Class::Other
+    }
+}
+
+/// The place after `text` put in at `from`.
+fn after(from: Place, text: &str) -> Place {
+    match text.rfind('\n') {
+        Some(last) => Place {
+            line: from.line + text.matches('\n').count(),
+            at: text.len() - last - 1,
+        },
+        None => Place {
+            line: from.line,
+            at: from.at + text.len(),
+        },
+    }
+}
+
+impl Buffer {
+    pub fn new(text: &str) -> Buffer {
+        Buffer {
+            lines: text.split('\n').map(String::from).collect(),
+            anchor: Place::default(),
+            caret: Place::default(),
+            done: Vec::new(),
+            undone: Vec::new(),
+            revision: 0,
+            next: 1,
+        }
+    }
+
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    pub fn end(&self) -> Place {
+        let line = self.lines.len() - 1;
+        Place {
+            line,
+            at: self.lines[line].len(),
+        }
+    }
+
+    pub fn selection(&self) -> Range<Place> {
+        self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    pub fn selected(&self) -> String {
+        self.part(self.selection())
+    }
+
+    fn part(&self, range: Range<Place>) -> String {
+        let (from, to) = (range.start, range.end);
+        if from.line == to.line {
+            return self.lines[from.line][from.at..to.at].into();
+        }
+        let mut out = String::from(&self.lines[from.line][from.at..]);
+        for line in &self.lines[from.line + 1..to.line] {
+            out.push('\n');
+            out.push_str(line);
+        }
+        out.push('\n');
+        out.push_str(&self.lines[to.line][..to.at]);
+        out
+    }
+
+    fn put(&mut self, range: Range<Place>, text: &str) -> Place {
+        let (from, to) = (range.start, range.end);
+        let tail = self.lines[to.line].split_off(to.at);
+        self.lines[from.line].truncate(from.at);
+        let mut new = text.split('\n');
+        self.lines[from.line].push_str(new.next().unwrap_or_default());
+        let more: Vec<String> = new.map(String::from).collect();
+        let last = from.line + more.len();
+        self.lines.splice(from.line + 1..=to.line, more);
+        self.lines[last].push_str(&tail);
+        after(from, text)
+    }
+
+    /// Puts `text` in place of the selection.
+    pub fn insert(&mut self, text: &str) {
+        self.replace(self.selection(), text);
+    }
+
+    pub fn replace(&mut self, range: Range<Place>, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if range.is_empty() && text.is_empty() {
+            return;
+        }
+        let was = (self.anchor, self.caret);
+        let gone = self.part(range.clone());
+        let end = self.put(range.clone(), &text);
+        (self.anchor, self.caret) = (end, end);
+        self.undone.clear();
+        let numbers = (self.revision, self.next);
+        self.revision = self.next;
+        self.next += 1;
+        // Letters typed one after the other are undone together, up to a word's end.
+        if let Some(last) = self.done.last_mut() {
+            let on = after(last.from, &last.new) == range.start
+                && gone.is_empty()
+                && last.gone.is_empty()
+                && last.when.elapsed() < REST
+                && text != "\n"
+                && !last.new.ends_with('\n')
+                && !(last.new.ends_with(char::is_whitespace)
+                    && !text.starts_with(char::is_whitespace));
+            if on {
+                last.new.push_str(&text);
+                last.when = Instant::now();
+                last.numbers.1 = self.revision;
+                return;
+            }
+        }
+        self.done.push(Change {
+            from: range.start,
+            gone,
+            new: text,
+            was,
+            numbers,
+            when: Instant::now(),
+        });
+        let mut held: usize = self.done.iter().map(|c| c.gone.len() + c.new.len()).sum();
+        while held > MEMORY && self.done.len() > 1 {
+            let first = self.done.remove(0);
+            held -= first.gone.len() + first.new.len();
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(change) = self.done.pop() else {
+            return false;
+        };
+        let end = after(change.from, &change.new);
+        self.put(change.from..end, &change.gone);
+        (self.anchor, self.caret) = change.was;
+        self.revision = change.numbers.0;
+        self.undone.push(change);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(change) = self.undone.pop() else {
+            return false;
+        };
+        let end = after(change.from, &change.gone);
+        let end = self.put(change.from..end, &change.new);
+        (self.anchor, self.caret) = (end, end);
+        self.revision = change.numbers.1;
+        self.done.push(change);
+        true
+    }
+
+    pub fn select(&mut self, to: Place, extend: bool) {
+        self.caret = to;
+        if !extend {
+            self.anchor = to;
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.anchor = Place::default();
+        self.caret = self.end();
+    }
+
+    /// The next place in one direction, by the character as it is seen.
+    pub fn beside(&self, from: Place, forward: bool) -> Place {
+        let line = &self.lines[from.line];
+        let mut cursor = GraphemeCursor::new(from.at, line.len(), true);
+        let next = if forward {
+            cursor.next_boundary(line, 0)
+        } else {
+            cursor.prev_boundary(line, 0)
+        };
+        match next.ok().flatten() {
+            Some(at) => Place { at, ..from },
+            None if forward && from.line + 1 < self.lines.len() => Place {
+                line: from.line + 1,
+                at: 0,
+            },
+            None if !forward && from.line > 0 => Place {
+                line: from.line - 1,
+                at: self.lines[from.line - 1].len(),
+            },
+            None => from,
+        }
+    }
+
+    /// The next beginning of a word, or the one before. At an end of a line it goes on in the next.
+    pub fn word(&self, from: Place, forward: bool) -> Place {
+        match word(&self.lines[from.line], from.at, forward) {
+            at if at == from.at => self.beside(from, forward),
+            at => Place { at, ..from },
+        }
+    }
+
+    /// Selects the word at a place, as a double click does.
+    pub fn select_word(&mut self, at: Place) {
+        let line = &self.lines[at.line];
+        let bounds = line.split_word_bound_indices();
+        let word = bounds
+            .map(|(i, word)| i..i + word.len())
+            .find(|r| r.contains(&at.at) || r.end == at.at && r.end == line.len());
+        if let Some(word) = word {
+            self.anchor = Place {
+                at: word.start,
+                ..at
+            };
+            self.caret = Place { at: word.end, ..at };
+        }
+    }
+
+    pub fn delete(&mut self, forward: bool, word: bool) {
+        let mut range = self.selection();
+        if range.is_empty() {
+            let to = if word {
+                self.word(self.caret, forward)
+            } else {
+                self.beside(self.caret, forward)
+            };
+            range = self.caret.min(to)..self.caret.max(to);
+        }
+        self.replace(range, "");
+    }
+
+    /// The next `what` after the selection, or the one before it, going on at the other end. Case does not count.
+    pub fn find(&self, what: &str, forward: bool) -> Option<Range<Place>> {
+        let what = what.to_lowercase();
+        let selection = self.selection();
+        let n = self.lines.len();
+        let from = if forward {
+            selection.end
+        } else {
+            selection.start
+        };
+        for step in 0..=n {
+            let line = if forward {
+                (from.line + step) % n
+            } else {
+                (from.line + 2 * n - step) % n
+            };
+            let found = found(&self.lines[line], &what);
+            let hit = if forward {
+                let mut found = found.into_iter();
+                found.find(|r| step > 0 || r.start >= from.at)
+            } else {
+                let found = found.into_iter().rev();
+                let mut found = found.filter(|r| step > 0 || r.end <= from.at);
+                found.next()
+            };
+            if let Some(r) = hit {
+                return Some(Place { line, at: r.start }..Place { line, at: r.end });
+            }
+        }
+        None
+    }
+}
+
+/// The next beginning of a word in a text, or the one before. `from` itself when there is none.
+pub fn word(text: &str, from: usize, forward: bool) -> usize {
+    // A character as it is seen, with all that is set on it.
+    let kind = |seen: &str| seen.chars().next().map_or(Class::Other, class);
+    if forward {
+        let mut rest = text[from..].grapheme_indices(true).peekable();
+        let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
+            return from;
+        };
+        while rest
+            .next_if(|(_, c)| kind(c) == first && first != Class::Space)
+            .is_some()
+        {}
+        while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
+        return rest.peek().map_or(text.len(), |(i, _)| from + i);
+    }
+    let mut rest = text[..from].grapheme_indices(true).rev().peekable();
+    while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
+    let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
+        return 0;
+    };
+    let mut at = 0;
+    while let Some((i, _)) = rest.next_if(|(_, c)| kind(c) == first) {
+        at = i;
+    }
+    at
+}
+
+/// Where a line has `what`, which is in small letters.
+pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
+    if what.is_empty() {
+        return Vec::new();
+    }
+    if line.is_ascii() {
+        let low = line.to_ascii_lowercase();
+        let all = low.match_indices(what).map(|(i, m)| i..i + m.len());
+        return all.collect();
+    }
+    // A sigma at the end of a word has a small letter of its own.
+    let one = |c: char| if c == 'ς' { 'σ' } else { c };
+    let what: String = what.chars().map(one).collect();
+    let small = |c: char| c.to_lowercase().map(one);
+    let low: String = line.chars().flat_map(small).collect();
+    if !low.contains(&what) {
+        return Vec::new();
+    }
+    // Small letters may be longer: where each character begins in `low`, and where in the line.
+    let mut begins = Vec::with_capacity(line.len());
+    let mut at = 0;
+    for (i, c) in line.char_indices() {
+        begins.push((at, i));
+        at += small(c).map(char::len_utf8).sum::<usize>();
+    }
+    begins.push((at, line.len()));
+    let real = |at: usize| {
+        let found = begins.binary_search_by_key(&at, |b| b.0);
+        found.ok().map(|i| begins[i].1)
+    };
+    // Knuth, Morris and Pratt: a place that ends within a character may have the beginning of one that does not, and no
+    // byte is looked at again for that. `back` is how much of `what` still fits when the byte after a part does not.
+    let what = what.as_bytes();
+    let step = |back: &[usize], mut fits: usize, byte: u8| {
+        while fits > 0 && what[fits] != byte {
+            fits = back[fits - 1];
+        }
+        fits + usize::from(what[fits] == byte)
+    };
+    let mut back = vec![0; what.len()];
+    for i in 1..what.len() {
+        back[i] = step(&back, back[i - 1], what[i]);
+    }
+    let mut all = Vec::new();
+    let mut fits = 0;
+    for (i, byte) in low.bytes().enumerate() {
+        fits = step(&back, fits, byte);
+        if fits == what.len() {
+            let place = (real(i + 1 - fits), real(i + 1));
+            fits = if let (Some(from), Some(to)) = place {
+                all.push(from..to);
+                0
+            } else {
+                back[fits - 1]
+            };
+        }
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(line: usize, at: usize) -> Place {
+        Place { line, at }
+    }
+
+    #[test]
+    fn undo_goes_back_to_every_text() {
+        let mut dice = 9u64;
+        let mut roll = |n: usize| {
+            dice = dice
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (dice >> 33) as usize % n
+        };
+        let mut b = Buffer::new("一二\nabc def\n\nx");
+        let mut texts = vec![(b.revision(), b.text())];
+        for _ in 0..500 {
+            let mut any = || {
+                let line = roll(b.lines().len());
+                let ends: Vec<_> = b.lines()[line]
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain([b.lines()[line].len()])
+                    .collect();
+                at(line, ends[roll(ends.len())])
+            };
+            let (x, y) = (any(), any());
+            let new = ["", "字", "a\nb", "\n", "z", "\r\n"][roll(6)];
+            b.replace(x.min(y)..x.max(y), new);
+            texts.push((b.revision(), b.text()));
+        }
+        let last = b.text();
+        while b.undo() {
+            let known = texts.iter().find(|t| t.0 == b.revision()).unwrap();
+            assert_eq!(known.1, b.text());
+        }
+        assert_eq!(b.text(), "一二\nabc def\n\nx");
+        while b.redo() {}
+        assert_eq!(b.text(), last);
+    }
+
+    #[test]
+    fn letters_typed_are_one_step() {
+        let mut b = Buffer::new("");
+        for c in ["h", "i", " ", "y", "o", "\n", "a"] {
+            b.insert(c);
+        }
+        let mut seen = Vec::new();
+        while b.undo() {
+            seen.push(b.text());
+        }
+        assert_eq!(seen, ["hi yo\n", "hi yo", "hi ", ""]);
+        assert_eq!(b.revision(), 0);
+    }
+
+    #[test]
+    fn steps_by_character_and_by_word() {
+        let b = Buffer::new("a👨‍👩‍👧b 中文，let_x = 1\nz");
+        assert_eq!(b.beside(at(0, 1), true), at(0, 19));
+        assert_eq!(b.beside(at(0, 19), false), at(0, 1));
+        assert_eq!(b.beside(b.word(at(0, 30), true), true).line, 0);
+        let line = b.lines()[0].len();
+        assert_eq!(b.beside(at(0, line), true), at(1, 0));
+        assert_eq!(b.beside(at(1, 0), false), at(0, line));
+        let word = b.lines()[0].find("let").unwrap();
+        assert_eq!(b.word(at(0, word + 3), false), at(0, word));
+        assert_eq!(b.word(at(0, word), true), at(0, word + 6));
+    }
+
+    #[test]
+    fn letters_that_are_longer_when_small_and_marks_on_letters() {
+        assert_eq!(found("İ ABC ẞabc", "abc"), [3..6, 10..13]);
+        assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
+        assert!(found("İ", "i").is_empty());
+        assert_eq!(found("İİi İi", &"İi".to_lowercase()), [2..5, 6..9]);
+        let half = "İ".repeat(100_000);
+        let what = format!("{half}i").to_lowercase();
+        let line = format!("{half}{half}i");
+        assert_eq!(found(&line, &what), vec![half.len()..line.len()]);
+        // An accent that is a character of its own stays on its letter.
+        let text = "e\u{301}te\u{301} x";
+        assert_eq!(word(text, 0, true), text.len() - 1);
+        assert_eq!(word(text, text.len() - 2, false), 0);
+    }
+
+    #[test]
+    fn find_goes_round() {
+        let mut b = Buffer::new("One two\none\nthree 一");
+        let first = b.find("one", true).unwrap();
+        assert_eq!(first, at(0, 0)..at(0, 3));
+        (b.anchor, b.caret) = (first.start, first.end);
+        let second = b.find("ONE", true).unwrap();
+        assert_eq!(second, at(1, 0)..at(1, 3));
+        (b.anchor, b.caret) = (second.start, second.end);
+        assert_eq!(b.find("one", true), Some(first.clone()));
+        assert_eq!(b.find("one", false), Some(first));
+        assert_eq!(b.find("一", true), Some(at(2, 6)..at(2, 9)));
+        assert_eq!(b.find("nothing", true), None);
+    }
+}

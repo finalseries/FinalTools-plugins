@@ -1,0 +1,12 @@
+{
+  "api": 2,
+  "id": "editor",
+  "name": "文件编辑器",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "轻巧的文件编辑器：Markdown 直接在排版后的样子里改，也能改 .txt 等文本文件。只改动过的地方会写回文件，其余一字不动；不联网。",
+  "keywords": ["编辑", "编辑器", "editor", "markdown", "md", "txt", "bj"],
+  "entry": "editor.exe",
+  "icon": "icon.png",
+  "panel": false
+}

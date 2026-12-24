@@ -1,0 +1,62 @@
+[package]
+name = "editor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "文件编辑器, the FinalTools plug-in: a small editor for Markdown and text files."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `editor.exe`.
+[[bin]]
+name = "editor-plugin"
+path = "src/main.rs"
+
+[dependencies]
+encoding_rs = "0.8"
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+gpdoc = "0.4"
+gpdoc-plugin = "0.4"
+gpdoc-plugin-blockquote = "0.4"
+gpdoc-plugin-bold = "0.4"
+gpdoc-plugin-bullet-list = "0.3"
+# Without its `syntect`, whose grammars of all languages are larger than the rest of this program: see `src/code.rs`.
+gpdoc-plugin-code-block = { version = "0.4", default-features = false, features = ["gpui"] }
+gpdoc-plugin-hard-break = "0.3"
+gpdoc-plugin-heading = "0.4"
+gpdoc-plugin-horizontal-rule = "0.4"
+gpdoc-plugin-italic = "0.3"
+gpdoc-plugin-link = "0.4"
+gpdoc-plugin-list-item = "0.4"
+gpdoc-plugin-ordered-list = "0.3"
+gpdoc-plugin-paragraph = "0.3"
+gpdoc-plugin-strike = "0.3"
+gpdoc-plugin-table = "0.4"
+gpdoc-plugin-task-list = "0.3"
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+raw-window-handle = "0.6"
+serde_json = "1"
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# Windows that are not on the screen, for `src/desk/tests.rs`.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = ["Win32_Graphics_Gdi", "Win32_UI_HiDpi"]

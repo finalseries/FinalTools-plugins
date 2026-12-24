@@ -1,0 +1,852 @@
+//! Drawing plain text, and turning keys, the mouse and the input method into changes of it.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, fill, font, point, px, size, App, Bounds, ClipboardItem, ContentMask, Context,
+    CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, Font,
+    FontFallbacks, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    WrappedLine,
+};
+
+use super::buffer::{found, Buffer, Place};
+use crate::theme;
+
+const PAD: f32 = 28.;
+/// Columns between the stops of a tab.
+const TAB: usize = 4;
+
+/// A line as it was laid out, with spaces for its tabs.
+struct Laid {
+    line: WrappedLine,
+    /// Where each tab is in the text, and how many spaces it got.
+    tabs: Vec<(usize, usize)>,
+}
+
+/// Where a byte of the text is when every tab before it is spaces.
+fn shown(tabs: &[(usize, usize)], at: usize) -> usize {
+    let before = tabs.iter().take_while(|t| t.0 < at);
+    at + before.map(|t| t.1 - 1).sum::<usize>()
+}
+
+impl Laid {
+    fn shown(&self, at: usize) -> usize {
+        shown(&self.tabs, at)
+    }
+
+    fn real(&self, shown: usize) -> usize {
+        let mut more = 0;
+        for &(at, wide) in &self.tabs {
+            let start = at + more;
+            if shown <= start {
+                break;
+            }
+            if shown < start + wide {
+                // Nearer to its beginning or to its end.
+                return at + usize::from(shown - start > wide / 2);
+            }
+            more += wide - 1;
+        }
+        shown - more
+    }
+
+    /// Where a place in the text is: across, and down from the top of the line.
+    fn spot(&self, at: usize, row: f32) -> (f32, f32) {
+        let spot = self.line.position_for_index(self.shown(at), px(row));
+        spot.map_or((0., 0.), |p| (f32::from(p.x), f32::from(p.y)))
+    }
+
+    /// The boxes of a part: left, right and row. `on` is a selection that goes on in the next line.
+    fn rows(&self, range: Range<usize>, row: f32, on: bool) -> Vec<(f32, f32, usize)> {
+        let nth = |y: f32| (y / row).round() as usize;
+        let (from, first) = self.spot(range.start, row);
+        let (to, last) = self.spot(range.end, row);
+        let (first, last) = (nth(first), nth(last));
+        let boxes = (first..=last).map(|n| {
+            let a = if n == first { from } else { 0. };
+            let b = if n == last {
+                to + if on { 6. } else { 0. }
+            } else {
+                let end = &self.line.wrap_boundaries()[n];
+                let end = self.line.runs()[end.run_ix].glyphs[end.glyph_ix].index;
+                let end = self.line.position_for_index(end, px(row));
+                end.map_or(0., |p| f32::from(p.x))
+            };
+            (a, b, n)
+        });
+        boxes.filter(|(a, b, _)| b > a).collect()
+    }
+}
+
+pub struct PlainView {
+    focus: FocusHandle,
+    pub buffer: Buffer,
+    /// A fixed-width font, for source.
+    mono: bool,
+    pub locked: bool,
+    /// One line, as in a box to type a name in.
+    single: bool,
+    /// How much of that line is left of the box.
+    shift: f32,
+    zoom: f32,
+    /// The first line on the screen, and how much of it is above.
+    top: (usize, f32),
+    bounds: Bounds<Pixels>,
+    /// Lines as they were laid out last, by number.
+    laid: HashMap<usize, Laid>,
+    follow: bool,
+    composing: String,
+    selecting: bool,
+    /// The x the caret keeps while it moves up and down.
+    goal: Option<f32>,
+    /// What is looked for, in small letters.
+    pub finding: String,
+}
+
+/// Something in it changed.
+pub struct Changed;
+
+impl gpui::EventEmitter<Changed> for PlainView {}
+
+impl PlainView {
+    pub fn new(text: &str, mono: bool, cx: &mut Context<Self>) -> PlainView {
+        PlainView {
+            focus: cx.focus_handle(),
+            buffer: Buffer::new(text),
+            mono,
+            locked: false,
+            single: false,
+            shift: 0.,
+            zoom: 1.,
+            top: (0, 0.),
+            bounds: Bounds::default(),
+            laid: HashMap::new(),
+            follow: false,
+            composing: String::new(),
+            selecting: false,
+            goal: None,
+            finding: String::new(),
+        }
+    }
+
+    /// A box for one line, all of it selected.
+    pub fn field(text: &str, cx: &mut Context<Self>) -> PlainView {
+        let mut view = PlainView::new(text, false, cx);
+        view.single = true;
+        view.buffer.select_all();
+        view
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        self.top.1 *= zoom / self.zoom;
+        self.zoom = zoom;
+        self.laid.clear();
+        cx.notify();
+    }
+
+    pub fn redraw(&mut self, cx: &mut Context<Self>) {
+        self.laid.clear();
+        cx.notify();
+    }
+
+    pub fn composing(&self) -> bool {
+        !self.composing.is_empty()
+    }
+
+    fn font(&self) -> Font {
+        let mut one = font(if self.mono {
+            "Consolas"
+        } else {
+            "Microsoft YaHei UI"
+        });
+        let others = [
+            "Microsoft YaHei UI",
+            "Microsoft JhengHei UI",
+            "Segoe UI Emoji",
+        ];
+        one.fallbacks = Some(FontFallbacks::from_fonts(others.map(String::from).to_vec()));
+        one
+    }
+
+    /// Left of the text.
+    fn pad(&self) -> f32 {
+        if self.single {
+            8. - self.shift
+        } else {
+            PAD
+        }
+    }
+
+    fn size(&self) -> f32 {
+        if self.single {
+            return 13.;
+        }
+        (if self.mono { 14. } else { 15. }) * self.zoom
+    }
+
+    fn row(&self) -> f32 {
+        (self.size() * 1.6).round()
+    }
+
+    fn width(&self) -> f32 {
+        if self.single {
+            return 1e5;
+        }
+        (f32::from(self.bounds.size.width) - 2. * PAD).max(40.)
+    }
+
+    fn lay(&mut self, line: usize, window: &Window) -> &Laid {
+        if !self.laid.contains_key(&line) {
+            let mut text = self.buffer.lines()[line].clone();
+            let start = self.buffer.selection().start;
+            let mut own = 0..0;
+            if self.composing() && start.line == line {
+                text.insert_str(start.at, &self.composing);
+                own = start.at..start.at + self.composing.len();
+            }
+            let mut tabs = Vec::new();
+            if text.contains('\t') {
+                let mut wide = String::with_capacity(text.len() + 16);
+                let mut column = 0;
+                for (at, c) in text.char_indices() {
+                    if c == '\t' {
+                        let n = TAB - column % TAB;
+                        tabs.push((at, n));
+                        wide.extend(std::iter::repeat_n(' ', n));
+                        column += n;
+                    } else {
+                        wide.push(c);
+                        column += if (c as u32) < 0x1100 { 1 } else { 2 };
+                    }
+                }
+                text = wide;
+                own = shown(&tabs, own.start)..shown(&tabs, own.end);
+            }
+            let run = |len, underline| TextRun {
+                len,
+                font: self.font(),
+                color: theme::text(),
+                background_color: None,
+                underline,
+                strikethrough: None,
+            };
+            let under = UnderlineStyle {
+                thickness: px(1.),
+                color: Some(theme::text()),
+                wavy: false,
+            };
+            let runs = [
+                run(own.start, None),
+                run(own.len(), Some(under)),
+                run(text.len() - own.end, None),
+            ];
+            let size = px(self.size());
+            let wide = px(self.width());
+            let system = window.text_system();
+            let shaped = system.shape_text(text.into(), size, &runs, Some(wide), None);
+            let shaped = shaped.ok().and_then(|lines| lines.into_iter().next());
+            let line_ = shaped.unwrap_or_default();
+            self.laid.insert(line, Laid { line: line_, tabs });
+        }
+        &self.laid[&line]
+    }
+
+    fn height(&mut self, line: usize, window: &Window) -> f32 {
+        let row = self.row();
+        (self.lay(line, window).line.wrap_boundaries().len() + 1) as f32 * row
+    }
+
+    /// Where a place is on the screen from the top of its line.
+    fn spot(&mut self, place: Place, window: &Window) -> (f32, f32) {
+        let row = self.row();
+        let mut at = place.at;
+        if !self.composing.is_empty() && self.buffer.selection().start == place {
+            at += self.composing.len();
+        }
+        self.lay(place.line, window).spot(at, row)
+    }
+
+    /// The place under a point of the window.
+    fn at(&mut self, p: Point<Pixels>, window: &Window) -> Place {
+        let x = f32::from(p.x - self.bounds.left()) - self.pad();
+        let mut y = f32::from(p.y - self.bounds.top()) + self.top.1;
+        let mut line = self.top.0;
+        while y < 0. && line > 0 {
+            line -= 1;
+            y += self.height(line, window);
+        }
+        loop {
+            let height = self.height(line, window);
+            if y < height || line + 1 == self.buffer.lines().len() {
+                y = y.clamp(0., height - 1.);
+                break;
+            }
+            y -= height;
+            line += 1;
+        }
+        self.place_in(line, x, y, window)
+    }
+
+    fn place_in(&mut self, line: usize, x: f32, y: f32, window: &Window) -> Place {
+        let row = px(self.row());
+        let laid = self.lay(line, window);
+        let near = laid
+            .line
+            .closest_index_for_position(point(px(x.max(0.)), px(y)), row);
+        let near = laid.real(near.unwrap_or_else(|e| e));
+        let text = &self.buffer.lines()[line];
+        let mut at = near.min(text.len());
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        Place { line, at }
+    }
+
+    fn scroll(&mut self, by: f32, window: &Window) {
+        self.top.1 += by;
+        while self.top.1 < 0. && self.top.0 > 0 {
+            self.top.0 -= 1;
+            self.top.1 += self.height(self.top.0, window);
+        }
+        self.top.1 = self.top.1.max(0.);
+        while self.top.0 + 1 < self.buffer.lines().len() {
+            let height = self.height(self.top.0, window);
+            if self.top.1 < height {
+                break;
+            }
+            self.top.1 -= height;
+            self.top.0 += 1;
+        }
+        // The last line does not go above the bottom.
+        let mut below = f32::from(self.bounds.size.height) - 16.;
+        let mut line = self.buffer.lines().len();
+        while line > 0 {
+            line -= 1;
+            let height = self.height(line, window);
+            if height >= below {
+                let last = (line, height - below);
+                if last < self.top {
+                    self.top = last;
+                }
+                return;
+            }
+            below -= height;
+        }
+        self.top = (0, 0.);
+    }
+
+    /// Brings the caret onto the screen.
+    fn reveal(&mut self, window: &Window) {
+        let caret = self.buffer.caret;
+        let (_, y) = self.spot(caret, window);
+        let row = self.row();
+        let height = f32::from(self.bounds.size.height);
+        if (caret.line, y) < self.top {
+            self.top = (caret.line, y);
+            return;
+        }
+        // Far below there is no need to know every line between.
+        let mut above = -self.top.1;
+        for line in self.top.0..caret.line {
+            above += self.height(line, window);
+            if above > height {
+                break;
+            }
+        }
+        if above + y + row > height - 8. {
+            self.top = (caret.line, y);
+            self.scroll(row + 8. - height, window);
+        }
+    }
+
+    fn moved(&mut self, cx: &mut Context<Self>) {
+        self.follow = true;
+        self.goal = None;
+        cx.notify();
+    }
+
+    fn go(&mut self, to: Place, extend: bool, cx: &mut Context<Self>) {
+        self.buffer.select(to, extend);
+        self.moved(cx);
+    }
+
+    pub fn go_to(&mut self, to: Place, cx: &mut Context<Self>) {
+        self.go(to, false, cx);
+    }
+
+    /// Runs a change of the text.
+    pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+        if self.locked {
+            return;
+        }
+        let before = (self.buffer.revision(), self.buffer.lines().len());
+        let first = self.buffer.selection().start.line.saturating_sub(1);
+        change(&mut self.buffer);
+        if self.buffer.revision() != before.0 {
+            // A change inside one line leaves the others as they are.
+            let one = before.1 == self.buffer.lines().len();
+            let line = self.buffer.caret.line;
+            if one && line >= first && line <= first + 2 {
+                (first..=first + 2).for_each(|l| drop(self.laid.remove(&l)));
+            } else {
+                self.laid.clear();
+            }
+            cx.emit(Changed);
+        }
+        self.moved(cx);
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        self.laid.clear();
+        self.edit(cx, |b| {
+            b.undo();
+        });
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        self.laid.clear();
+        self.edit(cx, |b| {
+            b.redo();
+        });
+    }
+
+    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let Some(hit) = self.buffer.find(&self.finding, forward) else {
+            return false;
+        };
+        (self.buffer.anchor, self.buffer.caret) = (hit.start, hit.end);
+        self.moved(cx);
+        true
+    }
+
+    fn up_down(&mut self, by: f32, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        let caret = self.buffer.caret;
+        let (x, y) = self.spot(caret, window);
+        let x = self.goal.unwrap_or(x);
+        let (mut line, mut y) = (caret.line, y + self.row() / 2. + by);
+        while y < 0. && line > 0 {
+            line -= 1;
+            y += self.height(line, window);
+        }
+        loop {
+            let height = self.height(line, window);
+            if y < height {
+                break;
+            }
+            if line + 1 == self.buffer.lines().len() {
+                y = height - 1.;
+                break;
+            }
+            y -= height;
+            line += 1;
+        }
+        let to = self.place_in(line, x, y.max(0.), window);
+        self.go(to, extend, cx);
+        self.goal = Some(x);
+    }
+
+    /// Home and End: of the line as it is shown.
+    fn row_end(&mut self, end: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
+        let caret = self.buffer.caret;
+        let (_, y) = self.spot(caret, window);
+        let x = if end { 1e6 } else { 0. };
+        let to = self.place_in(caret.line, x, y + self.row() / 2., window);
+        self.go(to, extend, cx);
+    }
+
+    fn copy(&self, cx: &mut Context<Self>) -> bool {
+        let text = self.buffer.selected();
+        if !text.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.replace('\n', "\r\n")));
+        }
+        !text.is_empty()
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let (ctrl, shift) = (k.modifiers.control, k.modifiers.shift);
+        if k.modifiers.alt || k.modifiers.platform || self.composing() {
+            return;
+        }
+        let caret = self.buffer.caret;
+        let selection = self.buffer.selection();
+        let page = f32::from(self.bounds.size.height) - 2. * self.row();
+        if self.single && matches!(k.key.as_str(), "enter" | "tab" | "up" | "down") {
+            return;
+        }
+        match (ctrl, k.key.as_str()) {
+            (_, "left") if !ctrl && !shift && !selection.is_empty() => {
+                self.go(selection.start, false, cx);
+            }
+            (_, "right") if !ctrl && !shift && !selection.is_empty() => {
+                self.go(selection.end, false, cx);
+            }
+            (false, "left") => self.go(self.buffer.beside(caret, false), shift, cx),
+            (false, "right") => self.go(self.buffer.beside(caret, true), shift, cx),
+            (true, "left") => self.go(self.buffer.word(caret, false), shift, cx),
+            (true, "right") => self.go(self.buffer.word(caret, true), shift, cx),
+            (false, "up") => self.up_down(-self.row(), shift, window, cx),
+            (false, "down") => self.up_down(self.row(), shift, window, cx),
+            (false, "pageup") => self.up_down(-page, shift, window, cx),
+            (false, "pagedown") => self.up_down(page, shift, window, cx),
+            (false, "home") => self.row_end(false, shift, window, cx),
+            (false, "end") => self.row_end(true, shift, window, cx),
+            (true, "home") => self.go(Place::default(), shift, cx),
+            (true, "end") => self.go(self.buffer.end(), shift, cx),
+            (_, "backspace") => self.edit(cx, |b| b.delete(false, ctrl)),
+            (_, "delete") => self.edit(cx, |b| b.delete(true, ctrl)),
+            (false, "enter") => self.edit(cx, |b| {
+                // The next line begins as far in as this one.
+                let start = b.selection().start;
+                let line = &b.lines()[start.line][..start.at];
+                let rest = line.trim_start_matches([' ', '\t', '\u{3000}']);
+                let indent = line[..line.len() - rest.len()].to_owned();
+                b.insert(&format!("\n{indent}"));
+            }),
+            (false, "tab") if !shift => self.edit(cx, |b| b.insert("\t")),
+            (true, "a") => {
+                self.buffer.select_all();
+                cx.notify();
+            }
+            (true, "c") => drop(self.copy(cx)),
+            (true, "x") => {
+                if !self.locked && self.copy(cx) {
+                    self.edit(cx, |b| b.insert(""));
+                }
+            }
+            (true, "v") => {
+                if let Some(mut text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    if self.single {
+                        text = text.trim().replace(['\r', '\n'], " ");
+                    }
+                    self.edit(cx, |b| b.insert(&text));
+                }
+            }
+            (true, "z") if shift => self.redo(cx),
+            (true, "z") => self.undo(cx),
+            (true, "y") => self.redo(cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let to = self.at(e.position, window);
+        match e.click_count {
+            2 => self.buffer.select_word(to),
+            3 => {
+                let end = self.buffer.lines()[to.line].len();
+                self.buffer.anchor = Place { at: 0, ..to };
+                self.buffer.caret = Place { at: end, ..to };
+            }
+            _ => {
+                self.buffer.select(to, e.modifiers.shift);
+                self.selecting = true;
+            }
+        }
+        self.goal = None;
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.selecting {
+            return;
+        }
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.selecting = false;
+            return;
+        }
+        let to = self.at(e.position, window);
+        if self.buffer.caret != to {
+            self.buffer.select(to, true);
+            // Beyond an edge the text comes along.
+            self.follow = true;
+            cx.notify();
+        }
+    }
+
+    fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if e.modifiers.control || self.single {
+            return;
+        }
+        let y = match e.delta {
+            ScrollDelta::Pixels(p) => f32::from(p.y),
+            ScrollDelta::Lines(l) => l.y * 40.,
+        };
+        self.scroll(-y, window);
+        cx.notify();
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bounds.size.width != bounds.size.width {
+            self.laid.clear();
+        }
+        self.bounds = bounds;
+        self.top.0 = self.top.0.min(self.buffer.lines().len() - 1);
+        if self.single {
+            // The one line is half way down the box.
+            self.follow = false;
+            self.top = (0, (self.row() - f32::from(bounds.size.height)) / 2.);
+        } else if std::mem::take(&mut self.follow) {
+            self.reveal(window);
+        } else {
+            self.scroll(0., window);
+        }
+        let row = self.row();
+        if self.single {
+            let (x, _) = self.spot(self.buffer.caret, window);
+            let room = f32::from(bounds.size.width) - 16.;
+            self.shift = self.shift.clamp((x - room).max(0.), x);
+        }
+        let left = bounds.left() + px(self.pad());
+        let height = f32::from(bounds.size.height);
+        let selection = self.buffer.selection();
+        let finding = self.finding.clone();
+        let focused = self.focus.is_focused(window);
+        let mut y = -self.top.1;
+        let mut line = self.top.0;
+        while y < height && line < self.buffer.lines().len() {
+            let top = bounds.top() + px(y);
+            let tall = self.height(line, window);
+            let mut marks = Vec::new();
+            for hit in found(&self.buffer.lines()[line], &finding) {
+                marks.push((hit, theme::found(), false));
+            }
+            if !selection.is_empty() && (selection.start.line..=selection.end.line).contains(&line)
+            {
+                let from = if line == selection.start.line {
+                    selection.start.at
+                } else {
+                    0
+                };
+                let whole = line < selection.end.line;
+                let to = if whole {
+                    self.buffer.lines()[line].len()
+                } else {
+                    selection.end.at
+                };
+                marks.push((from..to, theme::selection(), whole));
+            }
+            let laid = self.lay(line, window);
+            for (range, color, on) in marks {
+                for (a, b, n) in laid.rows(range, row, on) {
+                    let at = point(left + px(a), top + px(n as f32 * row));
+                    window.paint_quad(fill(Bounds::new(at, size(px(b - a), px(row))), color));
+                }
+            }
+            let at = point(left, top);
+            let _ = laid
+                .line
+                .paint(at, px(row), TextAlign::Left, None, window, cx);
+            if line == self.buffer.caret.line && focused {
+                let (x, dy) = self.spot(self.buffer.caret, window);
+                let tall = self.size() * 1.25;
+                let at = point(left + px(x - 0.5), top + px(dy + (row - tall) / 2.));
+                window.paint_quad(fill(
+                    Bounds::new(at, size(px(1.5), px(tall))),
+                    theme::caret(),
+                ));
+            }
+            y += tall;
+            line += 1;
+        }
+        // Lines far away are laid out again when they come back.
+        if self.laid.len() > 2000 {
+            let near = self.top.0.saturating_sub(100)..line + 100;
+            self.laid.retain(|l, _| near.contains(l));
+        }
+        let all = self.buffer.lines().len();
+        let shown = line - self.top.0;
+        if shown < all && !self.single {
+            let len = (height * shown as f32 / all as f32).max(30.);
+            let y = (height - len) * self.top.0 as f32 / (all - shown).max(1) as f32;
+            let at = point(
+                bounds.right() - px(9.),
+                bounds.top() + px(y.min(height - len)),
+            );
+            let bar = Bounds::new(at, size(px(6.), px(len)));
+            window.paint_quad(fill(bar, theme::faint().opacity(0.4)).corner_radii(px(3.)));
+        }
+    }
+
+    /// Shows what the input method composes. The text itself changes when it is done.
+    fn compose(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.locked || self.composing == text {
+            return;
+        }
+        self.composing = text.into();
+        self.laid.remove(&self.buffer.selection().start.line);
+        self.moved(cx);
+    }
+}
+
+impl Focusable for PlainView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EntityInputHandler for PlainView {
+    fn text_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        None
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        (!self.locked).then_some(UTF16Selection {
+            range: 0..0,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composing()
+            .then(|| 0..self.composing.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.compose("", cx);
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose("", cx);
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !text.is_empty() {
+            self.edit(cx, |b| b.insert(&text));
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.compose(text, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _: Range<usize>,
+        _: Bounds<Pixels>,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let start = self.buffer.selection().start;
+        // Where what is composed begins, in the line as it is shown with it.
+        let row = self.row();
+        let (x, mut y) = self.lay(start.line, window).spot(start.at, row);
+        for line in self.top.0..start.line {
+            y += self.height(line, window);
+        }
+        let at = point(px(x + self.pad()), px(y - self.top.1)) + self.bounds.origin;
+        // The list of candidates is put half way down: twice the height is the bottom of the line.
+        Some(Bounds::new(at, size(px(1.), px(row * 2.))))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+impl Render for PlainView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity();
+        let page = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let focus = me.read(cx).focus.clone();
+                window.handle_input(&focus, ElementInputHandler::new(bounds, me.clone()), cx);
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    me.update(cx, |v, cx| v.paint(bounds, window, cx));
+                });
+            },
+        );
+        div()
+            .size_full()
+            .bg(theme::paper())
+            .track_focus(&self.focus)
+            .key_context("plainText")
+            .cursor(CursorStyle::IBeam)
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_move(cx.listener(Self::mouse_move))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, _| v.selecting = false),
+            )
+            .on_scroll(cx.listener(Self::wheel))
+            .child(page.size_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn composing_after_a_tab(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("\tx", false, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            v.go_to(Place { line: 0, at: 1 }, cx);
+            v.replace_and_mark_text_in_range(None, "abcd", None, window, cx);
+            // The input method may ask before the line is drawn again.
+            let bounds = v.bounds;
+            assert!(v.bounds_for_range(0..0, bounds, window, cx).is_some());
+            assert_eq!(v.laid[&0].line.text.as_ref(), "    abcdx");
+            assert_eq!(v.laid[&0].tabs, [(0, 4)]);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            v.replace_text_in_range(None, "字", window, cx);
+            assert_eq!(v.buffer.text(), "\t字x");
+        });
+    }
+
+    #[gpui::test]
+    fn the_last_line_stays_at_the_bottom(cx: &mut TestAppContext) {
+        let text = vec!["a"; 500].join("\n");
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(&text, false, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, _| {
+            let screen = f32::from(v.bounds.size.height);
+            assert!(screen > 100.);
+            for by in [1e6, 40., 40.] {
+                v.scroll(by, window);
+                let above = (500 - v.top.0) as f32 * v.row() - v.top.1;
+                assert!((above - (screen - 16.)).abs() < 1., "{:?}", v.top);
+            }
+            v.scroll(-1e6, window);
+            assert_eq!(v.top, (0, 0.));
+        });
+    }
+}
