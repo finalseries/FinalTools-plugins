@@ -69,6 +69,8 @@ pub enum Why {
     Empty,
     /// No file of a disk: in a phone, an archive, the recycle bin.
     NoFile,
+    /// A kind of file the person does not want to see.
+    Skipped,
     Unsupported(Option<Format>),
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
@@ -93,6 +95,7 @@ impl Why {
             Why::Folder => "这是文件夹".into(),
             Why::Empty => "文件是空的".into(),
             Why::NoFile => "这里的项目不能直接预览".into(),
+            Why::Skipped => "此类型已设定为略过预览".into(),
             Why::Unsupported(Some(format)) => format!("暂不支持预览 {} 文件", format.name()),
             Why::Unsupported(None) => "不支持预览这种类型的文件".into(),
             Why::NoSupport(format) => {

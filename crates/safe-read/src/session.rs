@@ -31,6 +31,8 @@ pub enum Selected {
         size: Option<u64>,
         modified: Option<u64>,
     },
+    /// A file of a kind the person does not want to see, by its name. Nothing of it is read.
+    Skipped(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,14 +143,8 @@ impl Session {
                 name,
                 size,
                 modified,
-            } => {
-                self.view = loading(visible(&name));
-                self.view.state = State::Card(Card {
-                    why: Why::NoFile,
-                    size,
-                    modified,
-                });
-            }
+            } => self.unread(&name, Why::NoFile, size, modified),
+            Selected::Skipped(name) => self.unread(&name, Why::Skipped, None, None),
             Selected::File(path) => {
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 self.view = loading(visible(&name.to_string_lossy()));
@@ -161,6 +157,16 @@ impl Session {
         // What is seen changes first, whatever the rest takes.
         effects.splice(0..0, [self.show(), Effect::Stop, Effect::Unwatch]);
         effects
+    }
+
+    /// Says so of something nobody looks at.
+    fn unread(&mut self, name: &str, why: Why, size: Option<u64>, modified: Option<u64>) {
+        self.view = loading(visible(name));
+        self.view.state = State::Card(Card {
+            why,
+            size,
+            modified,
+        });
     }
 
     pub fn close(&mut self) -> Vec<Effect> {
@@ -739,6 +745,19 @@ mod tests {
         assert_eq!(test.why(), Some(Why::NoFile));
         assert_eq!(test.session.view.name, "photo[U+202E]gpj.exe");
         assert_eq!(test.session.due(), None);
+    }
+
+    #[test]
+    fn of_a_skipped_file_only_the_name_is_seen_and_what_was_there_is_gone() {
+        let mut test = Test::found(false);
+        let effects = test
+            .session
+            .select(2, Selected::Skipped("a.mp4".into()), test.now);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Start { .. })));
+        assert!(effects.contains(&Effect::Stop) && effects.contains(&Effect::Unwatch));
+        assert_eq!(test.why(), Some(Why::Skipped));
+        assert_eq!(test.session.view.name, "a.mp4");
+        assert_eq!(test.session.view.action(), None);
     }
 
     #[test]

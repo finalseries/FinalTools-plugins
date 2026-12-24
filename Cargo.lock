@@ -145,6 +145,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "explorer-trigger"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,10 +422,12 @@ dependencies = [
 name = "preview"
 version = "0.1.0"
 dependencies = [
+ "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
  "safe-read",
  "serde",
+ "serde_json",
  "windows",
 ]
 

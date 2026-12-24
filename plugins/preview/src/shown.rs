@@ -1,20 +1,18 @@
 //! The process the preview is in: what is said to it and what it says back, from both sides.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
 use ft_plugin_guest::core::wire;
-use ft_plugin_guest::Remote;
 use safe_read::{Action, Config, Previewer, Selected, State, View};
 use serde::{Deserialize, Serialize};
-
-use crate::panel;
 
 /// The argument the program is started with to be this process, before the folder for the problems; and to be a reader.
 pub const SHOW: &str = "--show";
@@ -26,15 +24,18 @@ const LAST: Duration = Duration::from_secs(1);
 /// Orders the process may be behind with. One that is behind with more does not listen, and another takes its place.
 const WAITING: usize = 16;
 
-/// To the process.
+/// To the process. The path of a [`Order::File`] goes along beside it as Windows has it, which need not be text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Order {
-    File(String),
+    File,
     /// Something that is no file of a disk.
     Item {
         name: String,
-        size: u64,
+        size: Option<u64>,
+        modified: Option<u64>,
     },
+    /// A file of a kind that is not to be shown, by its name.
+    Skipped(String),
     /// What was seen of this choice, once more as it is now.
     Reload(u64),
     /// Have the file of this choice brought here.
@@ -95,20 +96,26 @@ fn serve(
         let _ = write_frame(&mut to, &wire::encode(&Seen::of(&view), &[]));
     })?;
     while let Some(frame) = read_frame(from)? {
-        let Ok((order, _)) = wire::decode::<Order>(&frame) else {
+        let Ok((order, path)) = wire::decode::<Order>(&frame) else {
             break;
         };
         match order {
-            Order::File(path) => {
-                previewer.select(Selected::File(path.into()));
+            Order::File => {
+                previewer.select(Selected::File(path_of(path).into()));
             }
-            Order::Item { name, size } => {
-                let (size, modified) = (Some(size), None);
+            Order::Item {
+                name,
+                size,
+                modified,
+            } => {
                 previewer.select(Selected::Item {
                     name,
                     size,
                     modified,
                 });
+            }
+            Order::Skipped(name) => {
+                previewer.select(Selected::Skipped(name));
             }
             Order::Reload(choice) => previewer.reload(choice),
             Order::Fetch(choice) => previewer.fetch(choice),
@@ -117,76 +124,32 @@ fn serve(
     Ok(())
 }
 
-/// The plug-in's side: the process, while there is one, and the panel that shows what it says.
-#[derive(Default)]
-pub(crate) struct Preview {
-    running: Option<Running>,
-    panel: Arc<Mutex<Panel>>,
+/// The order to show the file of this path.
+pub(crate) fn file(path: &OsStr) -> Vec<u8> {
+    let path: Vec<u8> = path.encode_wide().flat_map(u16::to_le_bytes).collect();
+    wire::encode(&Order::File, &path)
 }
 
-struct Running {
+fn path_of(bytes: &[u8]) -> OsString {
+    let units = bytes.as_chunks::<2>().0.iter();
+    let units: Vec<u16> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
+    OsString::from_wide(&units)
+}
+
+/// The process, from the plug-in's side.
+pub(crate) struct Running {
     process: Child,
     /// To the thread that writes to it: one that does not listen keeps that thread waiting, and nobody else. Its input ends
     /// when this is dropped.
     input: SyncSender<Vec<u8>>,
 }
 
-#[derive(Default)]
-struct Panel {
-    /// None while it is closed.
-    remote: Option<Remote>,
-    /// Counts the processes: only the last one is heard.
-    process: u64,
-    /// Whether that one is there still.
-    alive: bool,
-}
-
-impl Preview {
-    pub fn open(&mut self, remote: Remote) {
-        remote.ui(panel::empty(None));
-        lock(&self.panel).remote = Some(remote);
-    }
-
-    /// The button `id` was pressed. One of a process before this one says nothing about what this one shows.
-    pub fn press(&mut self, id: &str, problems: &Path) {
-        if let Some((process, order)) = panel::pressed(id) {
-            if process == lock(&self.panel).process {
-                self.tell(&order, problems);
-            }
-        }
-    }
-
-    /// Starts the process if there is none. One that broke is not started again before something is chosen.
-    pub fn tell(&mut self, order: &Order, problems: &Path) {
-        let chooses = matches!(order, Order::File(_) | Order::Item { .. });
-        let mut frame = wire::encode(order, &[]);
-        if lock(&self.panel).alive {
-            if let Some(running) = &self.running {
-                frame = match running.input.try_send(frame) {
-                    Ok(()) => return,
-                    Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => frame,
-                };
-                if !chooses {
-                    // Another one would not know what the button is about.
-                    self.close_process();
-                    lock(&self.panel).say("预览没有响应，请重新选择文件");
-                }
-            }
-        }
-        if !chooses {
-            return;
-        }
-        self.close_process();
-        match self.start(problems) {
-            Ok(running) => {
-                let _ = running.input.try_send(frame);
-                self.running = Some(running);
-            }
-            Err(_) => lock(&self.panel).say("预览没有启动，请再试一次"),
-        }
-    }
-
-    fn start(&self, problems: &Path) -> io::Result<Running> {
+impl Running {
+    /// `heard` is told what it says, on a thread of its own, and nothing when it is gone.
+    pub fn start(
+        problems: &Path,
+        mut heard: impl FnMut(Option<Seen>) + Send + 'static,
+    ) -> io::Result<Running> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut process = Command::new(std::env::current_exe()?)
             .arg(SHOW)
@@ -207,64 +170,26 @@ impl Preview {
                 }
             }
         });
-        let number = {
-            let mut panel = lock(&self.panel);
-            panel.process += 1;
-            panel.alive = true;
-            panel.process
-        };
-        let panel = self.panel.clone();
         std::thread::spawn(move || {
             while let Ok(Some(frame)) = read_frame(&mut output) {
                 let Ok((seen, _)) = wire::decode::<Seen>(&frame) else {
                     break;
                 };
-                let panel = lock(&panel);
-                if panel.process != number {
-                    return;
-                }
-                if let Some(remote) = &panel.remote {
-                    remote.ui(panel::of(&seen, number));
-                }
+                heard(Some(seen));
             }
-            let mut panel = lock(&panel);
-            if panel.process == number {
-                panel.alive = false;
-                panel.say("预览意外结束了，请重新选择文件");
-            }
+            heard(None);
         });
         Ok(Running { process, input })
     }
 
-    /// The panel closes, and the preview with it. Nobody waits for that.
-    pub fn close(&mut self) {
-        lock(&self.panel).remote = None;
-        self.close_process();
+    /// Gives it back if the process does not listen.
+    pub fn tell(&self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
+        self.input.try_send(frame).map_err(|e| match e {
+            TrySendError::Full(frame) | TrySendError::Disconnected(frame) => frame,
+        })
     }
 
-    fn close_process(&mut self) {
-        if let Some(running) = self.forget() {
-            std::thread::spawn(|| running.end());
-        }
-    }
-
-    /// The same for the last time, when nobody is left to see to it later.
-    pub fn end(&mut self) {
-        if let Some(running) = self.forget() {
-            running.end();
-        }
-    }
-
-    fn forget(&mut self) -> Option<Running> {
-        let mut panel = lock(&self.panel);
-        panel.process += 1;
-        panel.alive = false;
-        self.running.take()
-    }
-}
-
-impl Running {
-    fn end(self) {
+    pub fn end(self) {
         let Running { mut process, input } = self;
         // That it is not spoken to any more is the word to end.
         drop(input);
@@ -278,18 +203,20 @@ impl Running {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-}
 
-impl Panel {
-    fn say(&self, what: &str) {
-        if let Some(remote) = &self.remote {
-            remote.ui(panel::empty(Some(what)));
-        }
+    /// One that never listens, with room for one order.
+    #[cfg(test)]
+    pub fn deaf() -> (Running, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (input, orders) = sync_channel(1);
+        // Any program will do: nobody hears from it here.
+        let process = Command::new("cmd")
+            .args(["/c", "exit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        (Running { process, input }, orders)
     }
-}
-
-fn lock(panel: &Mutex<Panel>) -> MutexGuard<'_, Panel> {
-    panel.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -336,43 +263,23 @@ mod tests {
     }
 
     #[test]
-    fn one_that_does_not_listen_is_ended_when_a_button_does_not_reach_it() {
-        let (input, _orders) = sync_channel(1);
-        // Any program will do: nobody hears from it here.
-        let process = Command::new("cmd")
-            .args(["/c", "exit"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        let mut preview = Preview {
-            running: Some(Running { process, input }),
-            ..Preview::default()
-        };
-        lock(&preview.panel).alive = true;
-        let nowhere = Path::new("");
-        preview.tell(&Order::Reload(1), nowhere);
-        assert!(preview.running.is_some(), "it was told");
-        preview.tell(&Order::Fetch(1), nowhere);
-        assert!(preview.running.is_none());
-        let panel = lock(&preview.panel);
-        // What it still says is not heard, nor is a button of its.
-        assert_eq!((panel.process, panel.alive), (1, false));
-    }
-
-    #[test]
     fn words_cross_as_they_are() {
-        for order in [
-            Order::File(r"C:\图片\a b.png".into()),
-            Order::Item {
-                name: "x".into(),
-                size: 3,
-            },
-            Order::Reload(1),
-            Order::Fetch(2),
-        ] {
+        let item = Order::Item {
+            name: "x".into(),
+            size: Some(3),
+            modified: None,
+        };
+        let skipped = Order::Skipped("a.mp4".into());
+        for order in [item, skipped, Order::Reload(1), Order::Fetch(2)] {
             let frame = wire::encode(&order, &[]);
             assert_eq!(wire::decode::<Order>(&frame).unwrap().0, order);
+        }
+        // Half of a character stands there alone: Windows takes that for a name.
+        let odd = OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD83D, 0x61]);
+        for path in [OsString::from(r"C:\图片\a b.png"), odd] {
+            let frame = file(&path);
+            let (order, payload) = wire::decode::<Order>(&frame).unwrap();
+            assert_eq!((order, path_of(payload)), (Order::File, path));
         }
     }
 }

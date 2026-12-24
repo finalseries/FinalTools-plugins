@@ -13,12 +13,14 @@ name = "preview-plugin"
 path = "src/main.rs"
 
 [dependencies]
+explorer-trigger = { path = "../../crates/explorer-trigger", version = "0.1.0" }
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 safe-read = { path = "../../crates/safe-read", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
-# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+# FinalTools' own host, for `tests`: the release program run as FinalTools runs it.
 ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
 
 [target.'cfg(windows)'.dev-dependencies.windows]
@@ -27,4 +29,6 @@ features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ]
