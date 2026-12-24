@@ -108,6 +108,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "currency"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde_json",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

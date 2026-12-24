@@ -1,0 +1,35 @@
+[package]
+name = "currency"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "汇率换算, the FinalTools plug-in: type an amount and a currency, read what it is in the ones you use."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `currency.exe`.
+[[bin]]
+name = "currency-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# The rates and the kept record are JSON.
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.101"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
