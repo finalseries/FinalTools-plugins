@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::LazyLock;
 use std::time::SystemTime;
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 use crate::file::{replace, Kind};
 
 const RECENT: usize = 12;
+const SIGNATURES: usize = 5;
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -33,6 +35,10 @@ pub enum Body {
     Text(String),
     /// The screen's own tree, for one that could not be written as Markdown.
     Tree(String),
+    /// A whole file, to be kept.
+    Bytes(Rc<[u8]>),
+    /// Where one is kept.
+    File(PathBuf),
 }
 
 /// What the names of this program's drafts begin with. Windows gives the number of a process again, so it has the time too.
@@ -75,7 +81,7 @@ impl Store {
     }
 
     pub fn set_zoom(&self, zoom: f32) {
-        self.write_state(&self.recent(), zoom);
+        self.set("zoom", json!(zoom));
     }
 
     pub fn opened(&self, path: &Path) {
@@ -83,24 +89,61 @@ impl Store {
         all.retain(|p| p != path);
         all.insert(0, path.into());
         all.truncate(RECENT);
-        self.write_state(&all, self.zoom());
+        self.set_recent(&all);
     }
 
     pub fn forget(&self, path: &Path) {
         let mut all = self.recent();
         all.retain(|p| p != path);
-        self.write_state(&all, self.zoom());
+        self.set_recent(&all);
     }
 
-    fn write_state(&self, recent: &[PathBuf], zoom: f32) {
-        let recent: Vec<_> = recent.iter().filter_map(|p| p.to_str()).collect();
-        let state = json!({ "recent": recent, "zoom": zoom });
+    fn set_recent(&self, all: &[PathBuf]) {
+        let all: Vec<_> = all.iter().filter_map(|p| p.to_str()).collect();
+        self.set("recent", json!(all));
+    }
+
+    /// Whether something is shown that can be put away, such as the pages beside a PDF.
+    pub fn on(&self, name: &str) -> bool {
+        self.state()[name].as_bool().unwrap_or(true)
+    }
+
+    pub fn set(&self, name: &str, value: Value) {
+        let mut state = self.state();
+        if !state.is_object() {
+            state = json!({});
+        }
+        state[name] = value;
         let _ = fs::create_dir_all(&self.folder);
         // Not to have it is no reason to disturb.
         let _ = replace(
             &self.folder.join("state.json"),
             state.to_string().as_bytes(),
         );
+    }
+
+    /// The signatures that were kept, the newest first.
+    pub fn signatures(&self) -> Vec<PathBuf> {
+        let folder = fs::read_dir(self.folder.join("signatures"));
+        let files = folder.into_iter().flatten().flatten().map(|f| f.path());
+        let mut all: Vec<_> = files
+            .filter(|f| f.extension().is_some_and(|e| e == "png"))
+            .collect();
+        all.sort();
+        all.reverse();
+        all
+    }
+
+    /// Keeps a signature, a PNG file. The oldest goes when there are many.
+    pub fn sign(&self, png: &[u8]) {
+        let folder = self.folder.join("signatures");
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let name = format!("{:013}.png", now.map_or(0, |d| d.as_millis()));
+        if fs::create_dir_all(&folder).is_ok() && replace(&folder.join(name), png).is_ok() {
+            for old in self.signatures().iter().skip(SIGNATURES) {
+                let _ = fs::remove_file(old);
+            }
+        }
     }
 
     /// A place for one window's draft.
@@ -116,19 +159,33 @@ impl Store {
     }
 
     pub fn keep(&self, place: &Path, draft: &Draft) -> bool {
+        if fs::create_dir_all(self.drafts()).is_err() {
+            return false;
+        }
         let (tree, body) = match &draft.body {
-            Body::Text(text) => (false, text),
-            Body::Tree(tree) => (true, tree),
+            Body::Text(text) => (false, &**text),
+            Body::Tree(tree) => (true, &**tree),
+            Body::File(_) => return true,
+            Body::Bytes(bytes) => {
+                if replace(&place.with_extension("bin"), bytes).is_err() {
+                    return false;
+                }
+                (false, "")
+            }
         };
         let draft = json!({
             "path": draft.path.as_deref().and_then(Path::to_str),
             "known": draft.known,
-            "markdown": draft.kind == Kind::Markdown,
+            "kind": draft.kind.end(),
             "tree": tree,
             "body": body,
         });
-        fs::create_dir_all(self.drafts()).is_ok()
-            && replace(place, draft.to_string().as_bytes()).is_ok()
+        replace(place, draft.to_string().as_bytes()).is_ok()
+    }
+
+    pub fn unkeep(place: &Path) {
+        let _ = fs::remove_file(place);
+        let _ = fs::remove_file(place.with_extension("bin"));
     }
 
     /// The drafts earlier programs left.
@@ -140,25 +197,33 @@ impl Store {
                 let name = name.to_string_lossy();
                 name.ends_with(".json") && !name.starts_with(&*OWN)
             })
-            .filter_map(|f| Some((f.path(), draft(&fs::read(f.path()).ok()?)?)))
+            .filter_map(|f| Some((f.path(), draft(&f.path())?)))
             .collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
     }
 }
 
-fn draft(bytes: &[u8]) -> Option<Draft> {
-    let file: Value = serde_json::from_slice(bytes).ok()?;
+fn draft(place: &Path) -> Option<Draft> {
+    let file: Value = serde_json::from_slice(&fs::read(place).ok()?).ok()?;
     let body = file["body"].as_str()?.to_owned();
+    let kind = match file["kind"].as_str() {
+        Some("md") => Kind::Markdown,
+        Some("docx") => Kind::Word,
+        Some("pdf") => Kind::Pdf,
+        Some(_) => Kind::Text,
+        // As the first version wrote it.
+        None if file["markdown"].as_bool()? => Kind::Markdown,
+        None => Kind::Text,
+    };
+    let whole = place.with_extension("bin");
     Some(Draft {
         path: file["path"].as_str().map(PathBuf::from),
         known: file["known"].as_u64()?,
-        kind: if file["markdown"].as_bool()? {
-            Kind::Markdown
-        } else {
-            Kind::Text
-        },
-        body: if file["tree"].as_bool()? {
+        kind,
+        body: if !kind.text() {
+            whole.exists().then_some(Body::File(whole))?
+        } else if file["tree"].as_bool()? {
             Body::Tree(body)
         } else {
             Body::Text(body)
@@ -199,6 +264,29 @@ mod tests {
         fs::write(folder.join("drafts").join("0-1.json"), b"{").unwrap();
         assert_eq!(store.left().len(), 1);
         assert_eq!(store.left()[0].1, draft);
+        // One that is no text has a file of its own.
+        let place = folder.join("drafts").join("0-2.json");
+        let word = Draft {
+            kind: Kind::Word,
+            body: Body::Bytes(Rc::from(&b"PK"[..])),
+            ..draft
+        };
+        assert!(store.keep(&place, &word));
+        let left = store.left().pop().unwrap();
+        let Body::File(whole) = &left.1.body else {
+            panic!("{left:?}")
+        };
+        assert_eq!(fs::read(whole).unwrap(), b"PK");
+        Store::unkeep(&place);
+        assert!(!whole.exists() && store.left().len() == 1);
+        // What the first version wrote.
+        let old = r#"{"path":null,"known":1,"markdown":true,"tree":false,"body":"x"}"#;
+        fs::write(&place, old).unwrap();
+        assert_eq!(store.left()[1].1.kind, Kind::Markdown);
+
+        assert!(store.on("pages"));
+        store.set("pages", json!(false));
+        assert!(!store.on("pages") && store.zoom() == 1.5);
         fs::remove_dir_all(&folder).unwrap();
     }
 }

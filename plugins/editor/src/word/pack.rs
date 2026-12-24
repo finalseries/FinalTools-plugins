@@ -1,0 +1,333 @@
+//! The zip a Word file is. Parts that are not changed are copied as they are, still compressed.
+
+use std::collections::BTreeMap;
+use std::io::{Cursor, Read, Write};
+use std::rc::Rc;
+
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
+
+use super::xml::{self, El, Node};
+
+/// What all parts may unpack to. A file that is made to fill the memory would.
+const LARGEST: u64 = 512 << 20;
+
+const RELS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const TYPES: &str = "[Content_Types].xml";
+
+/// Parts that are not as they are in the file, or not there yet.
+pub type Parts = BTreeMap<String, Rc<[u8]>>;
+
+pub struct Pack {
+    bytes: Rc<[u8]>,
+    /// The part with the document, which nearly always is `word/document.xml`.
+    pub main: String,
+    /// Somebody signed it: any change makes that void.
+    pub signed: bool,
+}
+
+type Archive<'a> = ZipArchive<Cursor<&'a [u8]>>;
+
+fn archive(bytes: &[u8]) -> Option<Archive<'_>> {
+    ZipArchive::new(Cursor::new(bytes)).ok()
+}
+
+/// Where the relations of a part are.
+fn rels_of(part: &str) -> String {
+    let (folder, name) = part.rsplit_once('/').unwrap_or(("", part));
+    let slash = if folder.is_empty() { "" } else { "/" };
+    format!("{folder}{slash}_rels/{name}.rels")
+}
+
+/// A target as the name of a part.
+fn resolve(from: &str, target: &str) -> String {
+    if let Some(whole) = target.strip_prefix('/') {
+        return whole.into();
+    }
+    let mut path: Vec<&str> = from.split('/').collect();
+    path.pop();
+    for step in target.split('/') {
+        match step {
+            ".." => {
+                path.pop();
+            }
+            "." => {}
+            step => path.push(step),
+        }
+    }
+    path.join("/")
+}
+
+impl Pack {
+    pub fn open(bytes: Rc<[u8]>) -> Result<Pack, String> {
+        if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+            return Err(
+                "是旧的 .doc 格式，或者设了密码。请先在 Word 或 WPS 里另存成没有密码的 .docx"
+                    .into(),
+            );
+        }
+        let broken = || String::from("不是完整的 Word 文件");
+        let mut zip = archive(&bytes).ok_or_else(broken)?;
+        let mut whole = 0u64;
+        let mut signed = false;
+        for i in 0..zip.len() {
+            let part = zip.by_index_raw(i).map_err(|_| broken())?;
+            whole = whole.saturating_add(part.size());
+            signed |= part.name().is_ok_and(|n| n.starts_with("_xmlsignatures/"));
+        }
+        if whole > LARGEST {
+            return Err("里面的内容太大了".into());
+        }
+        drop(zip);
+        let mut pack = Pack {
+            bytes,
+            main: String::new(),
+            signed,
+        };
+        let rels = pack.text("_rels/.rels").ok_or_else(broken)?;
+        let rels = xml::root(&rels).ok_or_else(broken)?;
+        let main = rels.els().find(|e| {
+            let kind = e.attr("Type").unwrap_or_default();
+            kind.ends_with("/officeDocument")
+        });
+        let main = main.and_then(|e| e.attr("Target")).ok_or_else(broken)?;
+        pack.main = resolve("", &main);
+        Ok(pack)
+    }
+
+    fn part(&self, name: &str) -> Option<Vec<u8>> {
+        let mut zip = archive(&self.bytes)?;
+        let part = zip.by_name(name).ok()?;
+        let mut out = Vec::new();
+        // The size it says it has may be a lie.
+        part.take(LARGEST).read_to_end(&mut out).ok()?;
+        Some(out)
+    }
+
+    fn text(&self, name: &str) -> Option<String> {
+        decode(self.part(name)?)
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        archive(&self.bytes).is_some_and(|z| z.index_for_name(name).is_some())
+    }
+
+    /// A new file with these parts instead of its own.
+    pub fn write(&self, parts: &Parts) -> Option<Vec<u8>> {
+        let mut old = archive(&self.bytes)?;
+        let mut out = ZipWriter::new(Cursor::new(Vec::with_capacity(self.bytes.len() + 4096)));
+        let options = SimpleFileOptions::default();
+        for i in 0..old.len() {
+            let part = old.by_index_raw(i).ok()?;
+            let name = part.name().ok()?.into_owned();
+            match parts.get(&name) {
+                Some(new) => {
+                    drop(part);
+                    out.start_file(name, options).ok()?;
+                    out.write_all(new).ok()?;
+                }
+                None => out.raw_copy_file(part).ok()?,
+            }
+        }
+        for (name, new) in parts {
+            if old.index_for_name(name).is_none() {
+                out.start_file(name.as_str(), options).ok()?;
+                out.write_all(new).ok()?;
+            }
+        }
+        Some(out.finish().ok()?.into_inner())
+    }
+}
+
+fn decode(bytes: Vec<u8>) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        let (text, _, bad) = encoding_rs::UTF_16LE.decode(&bytes);
+        return (!bad).then(|| text.into_owned());
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    Some(
+        text.strip_prefix('\u{FEFF}')
+            .map(Into::into)
+            .unwrap_or(text),
+    )
+}
+
+/// The parts as they are now, with what was changed.
+pub struct Now<'a> {
+    pub pack: &'a Pack,
+    pub parts: &'a mut Parts,
+}
+
+/// Reads parts: the changed one if there is one.
+pub fn bytes(pack: &Pack, parts: &Parts, name: &str) -> Option<Rc<[u8]>> {
+    match parts.get(name) {
+        Some(new) => Some(new.clone()),
+        None => pack.part(name).map(Into::into),
+    }
+}
+
+pub fn text(pack: &Pack, parts: &Parts, name: &str) -> Option<String> {
+    decode(bytes(pack, parts, name)?.to_vec())
+}
+
+/// Where a relation of the document leads: the name of a part, or an address outside.
+pub fn target(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
+    let rels = xml::root(&text(pack, parts, &rels_of(&pack.main))?)?;
+    let mut all = rels.els();
+    let e = all.find(|e| e.attr("Id").as_deref() == Some(rel))?;
+    let target = e.attr("Target")?;
+    if e.attr("TargetMode").as_deref() == Some("External") {
+        return Some(target);
+    }
+    Some(resolve(&pack.main, &target))
+}
+
+/// The part a relation of a kind leads to, such as `styles`.
+pub fn kind(pack: &Pack, parts: &Parts, kind: &str) -> Option<String> {
+    let rels = xml::root(&text(pack, parts, &rels_of(&pack.main))?)?;
+    let end = format!("/{kind}");
+    let mut all = rels.els();
+    let e = all.find(|e| e.attr("Type").is_some_and(|t| t.ends_with(&end)))?;
+    Some(resolve(&pack.main, &e.attr("Target")?))
+}
+
+impl Now<'_> {
+    pub fn text(&self, name: &str) -> Option<String> {
+        text(self.pack, self.parts, name)
+    }
+
+    /// Changes the root element of a part. `new` is the part when there is none.
+    pub fn edit(&mut self, name: &str, new: &str, change: impl FnOnce(&mut El)) -> Option<()> {
+        let text = self.text(name).unwrap_or_else(|| new.into());
+        let at = xml::begin(&text)?;
+        let mut root = xml::element(&text, at)?.0;
+        change(&mut root);
+        let mut out = text[..at].to_owned();
+        root.write(&mut out);
+        self.parts.insert(name.into(), out.into_bytes().into());
+        Some(())
+    }
+
+    /// Adds a relation of the document, and gives its name.
+    pub fn relate(&mut self, kind: &str, target: &str, outside: bool) -> Option<String> {
+        let new = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>";
+        let kind = format!("{RELS}/{kind}");
+        let mut id = String::new();
+        self.edit(&rels_of(&self.pack.main), new, |root| {
+            let same = |e: &&El| {
+                e.attr("Type").as_deref() == Some(&kind)
+                    && e.attr("Target").as_deref() == Some(target)
+            };
+            if let Some(old) = root.els().find(same).and_then(|e| e.attr("Id")) {
+                id = old;
+                return;
+            }
+            let ids: Vec<_> = root.els().filter_map(|e| e.attr("Id")).collect();
+            let mut n = ids.len() + 1;
+            while ids.contains(&format!("rId{n}")) {
+                n += 1;
+            }
+            id = format!("rId{n}");
+            let mut rel = El::new("Relationship")
+                .with("Id", &id)
+                .with("Type", &kind)
+                .with("Target", target);
+            if outside {
+                rel.set("TargetMode", "External");
+            }
+            root.kids.push(Node::El(rel));
+        })?;
+        Some(id)
+    }
+
+    /// Says what a new part is.
+    fn declare(&mut self, name: &str, mime: &str) -> Option<()> {
+        self.edit(TYPES, "", |root| {
+            let part = format!("/{name}");
+            let has = root.els().any(|e| {
+                e.attr("PartName")
+                    .is_some_and(|p| p.eq_ignore_ascii_case(&part))
+            });
+            if !has {
+                let e = El::new("Override")
+                    .with("PartName", &part)
+                    .with("ContentType", mime);
+                root.kids.push(Node::El(e));
+            }
+        })
+    }
+
+    /// The part of a kind, made when there is none.
+    pub fn need(&mut self, name: &str, mime: &str, new: &str) -> Option<String> {
+        if let Some(there) = kind(self.pack, self.parts, name) {
+            return Some(there);
+        }
+        let part = resolve(&self.pack.main, &format!("{name}.xml"));
+        self.parts.insert(part.clone(), new.as_bytes().into());
+        self.declare(&part, mime)?;
+        self.relate(name, &format!("{name}.xml"), false)?;
+        Some(part)
+    }
+
+    /// Puts a picture into the file, and gives the relation that leads to it.
+    pub fn picture(&mut self, bytes: &[u8], end: &str) -> Option<String> {
+        let mime = match end {
+            "png" => "image/png",
+            "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            _ => return None,
+        };
+        // The same picture again is the same part.
+        let mut n = 1;
+        let name = loop {
+            let name = format!("media/image{n}.{end}");
+            let part = resolve(&self.pack.main, &name);
+            match self.parts.get(&part) {
+                Some(there) if **there == *bytes => break name,
+                Some(_) => {}
+                None if !self.pack.has(&part) => {
+                    self.parts.insert(part, bytes.into());
+                    break name;
+                }
+                None => {}
+            }
+            n += 1;
+        };
+        self.edit(TYPES, "", |root| {
+            let has = root.els().any(|e| {
+                e.attr("Extension")
+                    .is_some_and(|x| x.eq_ignore_ascii_case(end))
+            });
+            if !has {
+                let e = El::new("Default")
+                    .with("Extension", end)
+                    .with("ContentType", mime);
+                // These come first.
+                root.kids.insert(0, Node::El(e));
+            }
+        })?;
+        self.relate("image", &name, false)
+    }
+}
+
+/// An empty document, set as Word sets one in Chinese.
+pub fn new() -> Vec<u8> {
+    let parts = [
+        (TYPES, include_str!("new/types.xml")),
+        ("_rels/.rels", include_str!("new/rels.xml")),
+        ("word/document.xml", include_str!("new/document.xml")),
+        (
+            "word/_rels/document.xml.rels",
+            include_str!("new/document.rels.xml"),
+        ),
+        ("word/styles.xml", include_str!("new/styles.xml")),
+    ];
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, text) in parts {
+        // Into memory, which does not fail.
+        let _ = out.start_file(name, SimpleFileOptions::default());
+        let _ = out.write_all(text.as_bytes());
+    }
+    out.finish().map(Cursor::into_inner).unwrap_or_default()
+}

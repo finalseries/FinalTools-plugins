@@ -363,3 +363,128 @@ fn a_new_file_gets_a_place(cx: &mut TestAppContext) {
         assert_eq!(cx.global::<Shared>().store.recent().len(), 1);
     });
 }
+
+fn words(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> String {
+    desk.update(cx, |d, cx| match &d.page {
+        Page::Word(view) => view.read(cx).editor.text().trim_end().to_owned(),
+        _ => panic!("no Word document"),
+    })
+}
+
+#[gpui::test]
+fn a_word_file_from_new_to_saved_to_opened_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("word");
+    let (desk, cx) = folder.open(Begin::New(Kind::Word), cx);
+    desk.update(cx, |d, cx| assert!(!d.dirty(cx)));
+    cx.simulate_input("标题一");
+    cx.simulate_keystrokes("ctrl-alt-1 enter");
+    cx.simulate_input("one two one");
+    cx.simulate_keystrokes("shift-home ctrl-b end");
+    assert_eq!(words(&desk, cx), "标题一\none two one");
+    // All of them in one step.
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("1");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(words(&desk, cx), "标题一\n1 two 1");
+    desk.update(cx, |d, _| {
+        assert!(d.status.contains("2 处"), "{}", d.status)
+    });
+    cx.simulate_keystrokes("escape ctrl-z");
+    assert_eq!(words(&desk, cx), "标题一\none two one");
+    // One after the other.
+    cx.simulate_keystrokes("ctrl-home ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter tab");
+    cx.simulate_input("3");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(words(&desk, cx), "标题一\n3 two one");
+    cx.simulate_keystrokes("escape ctrl-s");
+    let to = folder.0.join("报告");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    let path = to.with_extension("docx");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(
+            !d.dirty(cx) && d.path() == Some(&path),
+            "{} {:?} {:?} {:?}",
+            d.status,
+            d.path(),
+            d.clean,
+            d.question.as_ref().map(|q| &q.text)
+        );
+        // A draft of it, as the next program finds it.
+        d.word(cx, |e| e.insert("稿"));
+        d.keep(cx);
+        assert!(d.kept && d.place.with_extension("bin").exists());
+        let place = d.place.with_file_name("0-0.json");
+        fs::rename(&d.place, &place).unwrap();
+        fs::rename(d.place.with_extension("bin"), place.with_extension("bin")).unwrap();
+        let (at, draft) = cx.global::<Shared>().store.left().remove(0);
+        d.begin(Begin::Draft(at, draft), window, cx);
+        assert!(d.dirty(cx) && !place.exists() && !place.with_extension("bin").exists());
+    });
+    assert!(words(&desk, cx).contains('稿'));
+    cx.simulate_keystrokes("ctrl-s");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(!d.dirty(cx) && !d.place.exists(), "{}", d.status);
+        assert!(d.load(&path, window, cx));
+    });
+    assert!(words(&desk, cx).contains('稿'));
+}
+
+#[gpui::test]
+fn menus_open_and_close(cx: &mut TestAppContext) {
+    let folder = Folder::new("menus");
+    let (desk, cx) = folder.open(Begin::New(Kind::Word), cx);
+    for menu in [
+        menus::Menu::Style,
+        menus::Menu::Font,
+        menus::Menu::Table,
+        menus::Menu::More(3),
+    ] {
+        desk.update(cx, |d, cx| {
+            d.toggle(menu, 100.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        desk.update(cx, |d, _| assert!(d.menu.is_none()));
+    }
+    // The keys belong to the document.
+    cx.simulate_input("x");
+    assert_eq!(words(&desk, cx), "x");
+    desk.update_in(cx, |d, window, cx| d.insert_table(2, 2, window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("a");
+    cx.simulate_keystrokes("tab tab tab tab");
+    cx.simulate_input("b");
+    desk.update(cx, |d, cx| {
+        let Page::Word(view) = &d.page else { panic!() };
+        assert!(view.read(cx).table_corner().is_some());
+        assert_eq!(
+            view.read(cx).sheet().cells.len(),
+            6,
+            "the last cell adds a row"
+        );
+    });
+}
+
+#[gpui::test]
+fn replacing_in_markdown_and_text(cx: &mut TestAppContext) {
+    let folder = Folder::new("replace");
+    let path = folder.file("a.md", "**one** two\n\n- one\n");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    for _ in 0..2 {
+        cx.simulate_keystrokes("ctrl-h");
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("ctrl-enter escape");
+        assert_eq!(text(&desk, cx), "**x** two\n\n- x\n");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&desk, cx), "**one** two\n\n- one\n");
+        cx.simulate_keystrokes("ctrl-/");
+    }
+}

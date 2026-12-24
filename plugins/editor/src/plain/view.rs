@@ -413,13 +413,49 @@ impl PlainView {
         });
     }
 
-    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        let Some(hit) = self.buffer.find(&self.finding, forward) else {
-            return false;
-        };
+    /// Selects the next place that is looked for: which one, from 1, and how many there are.
+    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let hit = self.buffer.find(&self.finding, forward)?;
+        let (mut nth, mut all) = (0, 0);
+        for (n, line) in self.buffer.lines().iter().enumerate() {
+            for found in found(line, &self.finding) {
+                all += 1;
+                if (n, found.start) <= (hit.start.line, hit.start.at) {
+                    nth = all;
+                }
+            }
+        }
         (self.buffer.anchor, self.buffer.caret) = (hit.start, hit.end);
         self.moved(cx);
-        true
+        Some((nth, all))
+    }
+
+    /// Puts another text in all places that say `what`. Gives how many there were.
+    pub fn replace_all(&mut self, what: &str, with: &str, cx: &mut Context<Self>) -> usize {
+        let mut count = 0;
+        let lines = self.buffer.lines().iter().map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut from = 0;
+            for hit in found(line, what) {
+                out.push_str(&line[from..hit.start]);
+                out.push_str(with);
+                from = hit.end;
+                count += 1;
+            }
+            out.push_str(&line[from..]);
+            out
+        });
+        let text = lines.collect::<Vec<_>>().join("\n");
+        if count > 0 {
+            let caret = self.buffer.caret;
+            let all = Place::default()..self.buffer.end();
+            self.edit(cx, |b| {
+                b.replace(all, &text);
+                let line = caret.line.min(b.lines().len() - 1);
+                b.select(Place { line, at: 0 }, false);
+            });
+        }
+        count
     }
 
     fn up_down(&mut self, by: f32, extend: bool, window: &Window, cx: &mut Context<Self>) {

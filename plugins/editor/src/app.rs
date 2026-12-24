@@ -224,7 +224,7 @@ pub fn with_file(path: &Path, cx: &App) -> Option<WindowHandle<Desk>> {
 pub fn open(begin: Begin, cx: &mut App) {
     let shared = cx.global::<Shared>();
     let (count, quiet) = (shared.desks.len() as f32, shared.quiet);
-    let mut bounds = Bounds::centered(None, size(px(980.), px(860.)), cx);
+    let mut bounds = Bounds::centered(None, size(px(1080.), px(860.)), cx);
     bounds.origin.x += px(28. * (count % 8.));
     bounds.origin.y += px(28. * (count % 8.));
     let options = WindowOptions {

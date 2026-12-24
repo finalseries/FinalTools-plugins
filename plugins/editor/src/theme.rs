@@ -25,6 +25,10 @@ macro_rules! colors {
 colors! {
     /// Behind the text.
     paper 0xffffffff 0x1e1f22ff
+    /// Behind sheets of paper.
+    canvas 0xebeef2ff 0x141518ff
+    /// Paper with ink on it. In the dark it is a little less bright.
+    sheet 0xffffffff 0xf5f6f7ff
     /// The bars above and below it.
     bar 0xf6f7f8ff 0x26282cff
     line 0xdfe2e6ff 0x393c42ff
