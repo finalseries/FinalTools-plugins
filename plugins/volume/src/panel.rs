@@ -1,4 +1,6 @@
-//! The panel: a line for the device, one for each program on it, and the devices to choose from when there are several.
+//! The panel: a line for the device, whose name is where another is chosen when there are several, and one for each program
+//! on it. What is typed picks the programs, which are above the device then, and says what Enter does to the first of them:
+//! the first slider is always the one that the keys are for.
 //!
 //! What the person set shows at once and stays until Windows has done it, so that a look at the volumes from a moment
 //! before does not throw the slider back. Then it is where Windows has it. Only when a device did not move, since its next
@@ -6,20 +8,26 @@
 //! key goes on from the last one until the device moves.
 //!
 //! The programs keep their places while the panel is open, so that nothing moves under the pointer: those playing when it
-//! opened first, by name; later ones below.
+//! opened first, by name; later ones below. Those that play now have a note after their name.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, TextStyle, Tree};
+use ft_plugin_guest::core::protocol::{FromPlugin, PictureId};
+use ft_plugin_guest::core::ui::{
+    Event, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
+};
 use ft_plugin_guest::Remote;
 
-use crate::mixer::{Change, Device, Done, Order, Program};
+use crate::mixer::{Change, Device, Done, Icon, Order, Program};
+use crate::typed::{self, Does, Typed};
 
 /// Programs shown at once; the rest is on the next pages.
 pub const MAX_PROGRAMS: usize = 100;
-/// Devices listed at once, as above.
-const MAX_DEVICES: usize = 100;
+/// How far a key moves a slider: as the volume keys of a keyboard do.
+const STEP: i32 = 2;
+/// The room for a name before the slider, in half widths of a Chinese character. A longer one would take a second line.
+const NAME: usize = 28;
 
 pub struct Panel {
     remote: Remote,
@@ -27,8 +35,11 @@ pub struct Panel {
     found: Found,
     /// A device may be there that was not found.
     missing: bool,
-    /// What is typed after the keyword, in lower case.
-    filter: String,
+    /// What is typed after the keyword, and what is read in it. What is to be done is gone from there once it is done.
+    text: String,
+    typed: Typed,
+    /// Enter was pressed before the first look at the volumes.
+    entered: bool,
     /// The device the person chose, by Windows' identifier; the default one until then.
     chosen: Option<String>,
     /// The programs of each device in their places, as they were when last known.
@@ -37,18 +48,37 @@ pub struct Panel {
     shown: Option<u32>,
     /// The page of programs, from 0.
     page: usize,
-    /// The page of devices, from 0.
-    devices: usize,
     /// The sliders that are where the person put them, by id.
     puts: HashMap<u32, Put>,
     /// What could not be changed, until the person does the next thing.
     failed: Vec<What>,
-    /// The number of the last wish for each, until Windows has done it.
-    wished: HashMap<What, u64>,
+    /// The last wish for each and its number, until Windows has done it.
+    wished: HashMap<What, (u64, Change)>,
     /// The number of the last wish.
     last: u64,
+    pictures: Pictures,
     drawn: Option<Tree>,
     closed: bool,
+}
+
+/// The pictures asked for in this panel, each once, by the numbers FinalTools gets them with.
+struct Pictures {
+    ids: HashMap<Icon, u32>,
+    ask: Sender<(u32, Icon)>,
+}
+
+impl Pictures {
+    /// Its place is there from the start, so that nothing moves when it comes.
+    fn of(&mut self, id: u32, icon: &Icon) -> Node {
+        let next = self.ids.len() as u32 + 1;
+        let picture = *self.ids.entry(icon.clone()).or_insert_with(|| {
+            let _ = self.ask.send((next, icon.clone()));
+            next
+        });
+        let picture = PictureId(picture);
+        let picture = Picture::Sent { picture };
+        node(&format!("icon.{id}"), Kind::Icon { picture })
+    }
 }
 
 enum Found {
@@ -72,22 +102,28 @@ struct Put {
 }
 
 impl Panel {
-    pub fn new(remote: Remote, orders: Sender<Order>) -> Panel {
+    /// `ask` is told each picture that is needed, for [`Panel::picture`].
+    pub fn new(remote: Remote, orders: Sender<Order>, ask: Sender<(u32, Icon)>) -> Panel {
         Panel {
             remote,
             orders,
             found: Found::NotYet,
             missing: false,
-            filter: String::new(),
+            text: String::new(),
+            typed: Typed::default(),
+            entered: false,
             chosen: None,
             places: HashMap::new(),
             shown: None,
             page: 0,
-            devices: 0,
             puts: HashMap::new(),
             failed: Vec::new(),
             wished: HashMap::new(),
             last: 0,
+            pictures: Pictures {
+                ids: HashMap::new(),
+                ask,
+            },
             drawn: None,
             closed: false,
         }
@@ -100,6 +136,15 @@ impl Panel {
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// A picture that was asked for. False once the panel is closed: its number would be another's in the next one.
+    pub fn picture(&self, id: u32, png: &[u8]) -> bool {
+        if !self.closed {
+            let picture = PictureId(id);
+            self.remote.send(&FromPlugin::Picture { picture }, png);
+        }
+        !self.closed
     }
 
     /// The number of the last wish.
@@ -123,7 +168,10 @@ impl Panel {
         let muted = done.muted.iter().map(|(id, took)| (What::Mute(*id), *took));
         for (what, took) in set.chain(muted) {
             // The person tried again meanwhile, and that is still to come.
-            let old = self.wished.get(&what).is_some_and(|n| *n > done.through);
+            let old = self
+                .wished
+                .get(&what)
+                .is_some_and(|(n, _)| *n > done.through);
             if took || !old {
                 self.failed.retain(|f| *f != what);
             }
@@ -157,22 +205,69 @@ impl Panel {
             let same = |at: &i32| is.map_or(done.missing, |is| is == *at);
             put.stood = put.stood.filter(same);
             let wish = self.wished.get(&What::Percent(*id));
-            if wish.is_some_and(|number| *number > done.through) {
+            if wish.is_some_and(|(number, _)| *number > done.through) {
                 return true;
             }
             put.stood.is_some_and(|at| at != put.value)
         });
         self.puts = puts;
-        self.wished.retain(|_, number| *number > done.through);
+        self.wished.retain(|_, (number, _)| *number > done.through);
+        if std::mem::take(&mut self.entered) {
+            self.enter();
+        }
         self.draw();
     }
 
-    pub fn filter(&mut self, text: &str) {
-        let filter = text.trim().to_lowercase();
-        if filter != self.filter {
-            (self.filter, self.page) = (filter, 0);
+    pub fn typed(&mut self, text: &str) {
+        if text != self.text {
+            self.text = text.into();
+            self.read();
+            // Enter was for what was there before.
+            self.entered = false;
         }
         self.draw();
+    }
+
+    fn read(&mut self) {
+        let typed = typed::read(&self.text);
+        if typed.name != self.typed.name {
+            self.page = 0;
+        }
+        self.typed = typed;
+    }
+
+    /// Does what is typed, to the one it is for.
+    fn enter(&mut self) {
+        let Some(does) = self.typed.does else { return };
+        let target = self.target().filter(|t| !t.has(does));
+        let Some(target) = target else { return };
+        let id = target.id;
+        match does {
+            Does::To(_) | Does::By(_) => self.put(id, target.after(does)),
+            Does::Muted(muted) => self.ask(id, Change::Muted(muted)),
+        }
+        self.typed.does = None;
+    }
+
+    /// What is typed is for the first of the programs that are shown, on whichever page, or for the device when it names none.
+    fn target(&self) -> Option<Target<'_>> {
+        let device = showing(&self.found, self.chosen.as_deref(), self.missing)?;
+        let (id, name, percent) = if self.typed.name.is_empty() {
+            (device.id, &device.name, device.percent)
+        } else {
+            let places = self.places.get(&device.id)?;
+            // One that gives no answer now is still the one that is meant, and not the next.
+            let page = Page::of(places, &self.typed.name, self.page);
+            let first = page.programs.first().filter(|p| p.known)?;
+            (first.id, &first.name, first.percent?)
+        };
+        let at = self.puts.get(&id).map_or(percent, |put| put.value);
+        Some(Target {
+            id,
+            name,
+            at,
+            muted: self.is_muted(id),
+        })
     }
 
     pub fn event(&mut self, event: Event) {
@@ -180,21 +275,25 @@ impl Panel {
         match event {
             Event::Slid { id, value, .. } => {
                 if let Some(id) = number(&id, "volume.") {
-                    let put = Put {
-                        value,
-                        stood: self.puts.get(&id).and_then(|before| before.stood),
-                    };
-                    self.puts.insert(id, put);
-                    self.ask(id, Change::Percent(value));
+                    self.put(id, value);
+                }
+            }
+            Event::Entered { text } => {
+                self.text = text;
+                self.read();
+                self.entered = matches!(self.found, Found::NotYet);
+                self.enter();
+            }
+            Event::Clicked { id } if id.starts_with("enter.") => {
+                // The button says for what and to what: it is gone when that is another now, and the press with it.
+                let now = self.typed.does.zip(self.target());
+                if now.is_some_and(|(does, target)| target.button(does) == id) {
+                    self.enter();
                 }
             }
             Event::Clicked { id } if id == "page.next" => self.page += 1,
             Event::Clicked { id } if id == "page.back" => {
                 self.page = self.page.saturating_sub(1);
-            }
-            Event::Clicked { id } if id == "devices.next" => self.devices += 1,
-            Event::Clicked { id } if id == "devices.back" => {
-                self.devices = self.devices.saturating_sub(1);
             }
             Event::Clicked { id } => {
                 if let Some(id) = number(&id, "mute.") {
@@ -203,8 +302,8 @@ impl Panel {
                     self.ask(id, Change::Muted(false));
                 }
             }
-            Event::RowClicked { row, .. } => {
-                let device = number(&row, "device.").and_then(|id| self.device(id));
+            Event::Chosen { option, .. } => {
+                let device = number(&option, "device.").and_then(|id| self.device(id));
                 if let Some(output) = device.map(|d| d.output.clone()) {
                     self.chosen = Some(output);
                 }
@@ -212,6 +311,32 @@ impl Panel {
             _ => {}
         }
         self.draw();
+    }
+
+    /// Puts a slider somewhere. Who does that wants to hear it, so what is muted is not any more, but for a slider at 0.
+    fn put(&mut self, id: u32, value: i32) {
+        let put = Put {
+            value,
+            stood: self.puts.get(&id).and_then(|before| before.stood),
+        };
+        self.puts.insert(id, put);
+        // The volume comes first: it is not heard as loud as it was.
+        self.ask(id, Change::Percent(value));
+        if value > 0 && self.is_muted(id) {
+            self.ask(id, Change::Muted(false));
+        }
+    }
+
+    /// As the person wants it, or else as it is known to be.
+    fn is_muted(&self, id: u32) -> bool {
+        if let Some((_, Change::Muted(muted))) = self.wished.get(&What::Mute(id)) {
+            return *muted;
+        }
+        let mut programs = self.places.values().flatten();
+        match programs.find(|p| p.id == id) {
+            Some(program) => program.known && program.muted,
+            None => self.device(id).is_some_and(|d| d.muted),
+        }
     }
 
     fn device(&self, id: u32) -> Option<&Device> {
@@ -228,7 +353,7 @@ impl Panel {
             Change::Percent(_) => What::Percent(id),
             Change::Muted(_) => What::Mute(id),
         };
-        self.wished.insert(what, number);
+        self.wished.insert(what, (number, change));
         let _ = self.orders.send(Order::Set { id, change, number });
     }
 
@@ -259,67 +384,59 @@ impl Panel {
             Found::NotYet => lines.push(hint("state", "正在读取音量…")),
             Found::Nothing => lines.push(hint("state", "读取不到 Windows 的音量，正在重试…")),
             Found::Devices(devices) => {
-                let is_chosen = |d: &&Device| self.chosen.as_ref() == Some(&d.output);
-                let chosen = devices.iter().find(is_chosen);
-                // No other takes the place of one that may be there still: its slider would be under the person's hand.
-                let may_be_gone = self.chosen.is_none() || !self.missing;
-                let default = || devices.iter().find(|d| d.default && may_be_gone);
-                let only = || {
-                    devices
-                        .first()
-                        .filter(|_| devices.len() == 1 && !self.missing)
-                };
-                let shown = chosen.or_else(default).or_else(only);
+                let shown = showing(&self.found, self.chosen.as_deref(), self.missing);
+                let several = devices.len() > 1 || (shown.is_none() && !devices.is_empty());
                 match shown {
                     None if self.missing => {
                         lines.push(hint("state", "读取不到要显示的播放设备，正在重试…"));
                     }
                     None if devices.is_empty() => lines.push(hint("state", "没有可用的播放设备")),
-                    None => lines.push(hint("state", "请选一个播放设备")),
+                    None => {}
                     Some(device) => {
                         if self.shown.replace(device.id) != Some(device.id) {
                             self.page = 0;
                         }
-                        lines.push(line(
+                        let apart = apart(&self.puts, device.id, Some(device.percent));
+                        let name = if several {
+                            choice(devices, Some(device), apart)
+                        } else {
+                            let name = fitting(&device.name, apart, "");
+                            text(&format!("name.{}", device.id), &name)
+                        };
+                        let first = line(
                             &self.puts,
                             device.id,
-                            &device.name,
+                            [self.pictures.of(device.id, &device.icon), name],
                             Some(device.percent),
                             Some(device.muted),
-                        ));
-                        lines.push(node("under-device", Kind::Divider));
+                        );
+                        let under = node("under-device", Kind::Divider);
+                        let mut on_it = Vec::new();
                         programs(
-                            &mut lines,
+                            &mut on_it,
                             self.places.get(&device.id).map_or(&[], Vec::as_slice),
                             device.whole,
-                            &self.filter,
+                            &self.typed.name,
                             &mut self.page,
                             &self.puts,
+                            &mut self.pictures,
                         );
+                        if self.typed.name.is_empty() {
+                            lines.extend([first, under]);
+                            lines.append(&mut on_it);
+                        } else {
+                            lines.append(&mut on_it);
+                            lines.extend([under, first]);
+                        }
                     }
                 }
-                if devices.len() > 1 || (shown.is_none() && !devices.is_empty()) {
-                    lines.push(node("over-devices", Kind::Divider));
-                    lines.push(hint("choose", "播放设备"));
-                    let pages = devices.len().div_ceil(MAX_DEVICES);
-                    self.devices = self.devices.min(pages - 1);
-                    let rows = devices
-                        .iter()
-                        .skip(self.devices * MAX_DEVICES)
-                        .take(MAX_DEVICES)
-                        .map(|d| row(d, shown.is_some_and(|s| s.id == d.id)));
-                    lines.push(node(
-                        "devices",
-                        Kind::List {
-                            rows: rows.collect(),
-                        },
-                    ));
-                    if pages > 1 {
-                        let of = format!("共 {} 个播放设备", devices.len());
-                        lines.push(turner("devices", self.devices, pages, &of));
-                    }
+                if several && shown.is_none() {
+                    lines.push(choice(devices, None, None));
                 }
             }
+        }
+        if let Some((does, target)) = self.typed.does.zip(self.target()) {
+            lines.insert(0, enter(does, &target));
         }
         let mut failed: Vec<(u32, &str)> = Vec::new();
         for (id, name) in self.failed.iter().filter_map(|what| self.name(*what)) {
@@ -341,6 +458,141 @@ impl Panel {
             root: node("all", Kind::Column { children: lines }),
         }
     }
+}
+
+/// What something typed is for: `at` is where its slider is.
+struct Target<'a> {
+    id: u32,
+    name: &'a str,
+    at: i32,
+    muted: bool,
+}
+
+impl Target<'_> {
+    /// Where its slider is after that.
+    fn after(&self, does: Does) -> i32 {
+        match does {
+            Does::To(to) => to,
+            Does::By(by) => (self.at + by).clamp(0, 100),
+            Does::Muted(_) => self.at,
+        }
+    }
+
+    /// The id of the button that does it.
+    fn button(&self, does: Does) -> String {
+        let to = match does {
+            Does::Muted(true) => "mute".into(),
+            Does::Muted(false) => "unmute".into(),
+            _ => self.after(does).to_string(),
+        };
+        format!("enter.{}.{to}", self.id)
+    }
+
+    /// Whether it is so already.
+    fn has(&self, does: Does) -> bool {
+        let silent = self.muted && self.at > 0;
+        match does {
+            Does::Muted(muted) => self.muted == muted,
+            _ => self.after(does) == self.at && !silent,
+        }
+    }
+}
+
+/// The device that is shown: the one the person `chosen`, by Windows' identifier, or else the default one.
+fn showing<'a>(found: &'a Found, chosen: Option<&str>, missing: bool) -> Option<&'a Device> {
+    let Found::Devices(devices) = found else {
+        return None;
+    };
+    let is_chosen = |d: &&Device| chosen == Some(&d.output);
+    // No other takes the place of one that may be there still: its slider would be under the person's hand.
+    let may_be_gone = chosen.is_none() || !missing;
+    let default = || devices.iter().find(|d| d.default && may_be_gone);
+    let only = || devices.first().filter(|_| devices.len() == 1 && !missing);
+    let chosen = devices.iter().find(is_chosen);
+    chosen.or_else(default).or_else(only)
+}
+
+/// The programs that are shown together, of `count` that fit what is typed.
+struct Page<'a> {
+    programs: Vec<&'a Program>,
+    /// Of how many pages it is which one, from 0.
+    at: usize,
+    pages: usize,
+    count: usize,
+}
+
+impl<'a> Page<'a> {
+    /// Page `at` of those with this `name`, or the last one there is.
+    fn of(places: &'a [Program], name: &str, at: usize) -> Page<'a> {
+        let fits = |p: &&Program| typed::plain(&p.name).contains(name);
+        let found: Vec<&Program> = places.iter().filter(fits).collect();
+        let count = found.len();
+        let pages = count.div_ceil(MAX_PROGRAMS).max(1);
+        let at = at.min(pages - 1);
+        let programs = found.into_iter().skip(at * MAX_PROGRAMS);
+        Page {
+            programs: programs.take(MAX_PROGRAMS).collect(),
+            at,
+            pages,
+            count,
+        }
+    }
+}
+
+/// What Enter does, with a button that does it too; or that there is nothing to do.
+fn enter(does: Does, target: &Target) -> Node {
+    let (name, at, to) = (target.name, target.at, target.after(does));
+    if target.has(does) {
+        let is = match does {
+            Does::Muted(true) => "静音了".into(),
+            Does::Muted(false) => "有声音".into(),
+            _ => format!("是 {to}%"),
+        };
+        return hint("typed", &format!("「{name}」已经{is}"));
+    }
+    let (says, label) = match does {
+        Does::Muted(true) => (format!("按 Enter 静音「{name}」"), "静音".into()),
+        Does::Muted(false) => (format!("按 Enter 恢复「{name}」的声音"), "恢复".into()),
+        _ => (
+            format!("按 Enter 调整「{name}」：{at}% → {to}%"),
+            format!("设为 {to}%"),
+        ),
+    };
+    let button = Kind::Button {
+        label,
+        enabled: true,
+        strong: true,
+    };
+    let children = vec![hint("says", &says), node(&target.button(does), button)];
+    node("typed", Kind::Row { children })
+}
+
+/// The devices to choose from, with the one that is `shown`.
+fn choice(devices: &[Device], shown: Option<&Device>, apart: Option<i32>) -> Node {
+    let mut offered: Vec<&Device> = devices.iter().take(MAX_SELECT).collect();
+    // More than any computer has: the one that is shown is there in any case.
+    if let Some(shown) = shown.filter(|s| offered.iter().all(|d| d.id != s.id)) {
+        offered.pop();
+        offered.push(shown);
+    }
+    let option = |d: &&Device| {
+        let is_shown = shown.is_some_and(|s| s.id == d.id);
+        let apart = apart.filter(|_| is_shown);
+        let apart = apart.map_or(String::new(), |is| format!("实际 {is}% · "));
+        let default = if d.default { " · 默认" } else { "" };
+        RowButton {
+            id: format!("device.{}", d.id),
+            label: format!("{apart}{}{default}", d.name),
+        }
+    };
+    let select = Kind::Select {
+        label: String::new(),
+        options: offered.iter().map(option).collect(),
+        chosen: shown.map_or(String::new(), |s| format!("device.{}", s.id)),
+        placeholder: "请选一个播放设备".into(),
+        enabled: true,
+    };
+    node("device", select)
 }
 
 /// Gives the programs of `device` their places: the ones that have one keep it until they are gone, which is not known
@@ -369,33 +621,36 @@ fn programs(
     filter: &str,
     page: &mut usize,
     puts: &HashMap<u32, Put>,
+    pictures: &mut Pictures,
 ) {
-    let fits = |p: &&Program| filter.is_empty() || p.name.to_lowercase().contains(filter);
-    let fitting: Vec<&Program> = places.iter().filter(fits).collect();
-    let pages = fitting.len().div_ceil(MAX_PROGRAMS).max(1);
-    *page = (*page).min(pages - 1);
-    for p in fitting.iter().skip(*page * MAX_PROGRAMS).take(MAX_PROGRAMS) {
+    let shown = Page::of(places, filter, *page);
+    *page = shown.at;
+    for p in &shown.programs {
         let muted = p.known.then_some(p.muted);
-        lines.push(line(puts, p.id, &p.name, p.percent, muted));
+        let plays = if p.known && p.playing { " ♪" } else { "" };
+        let name = fitting(&p.name, apart(puts, p.id, p.percent), plays);
+        let name = text(&format!("name.{}", p.id), &name);
+        let head = [pictures.of(p.id, &p.icon), name];
+        lines.push(line(puts, p.id, head, p.percent, muted));
     }
-    if fitting.is_empty() && !whole {
+    if shown.count == 0 && !whole {
         lines.push(hint("none", "有应用读取不到，正在重试…"));
     } else if places.is_empty() {
         lines.push(hint("none", "没有应用在这个设备上播放声音"));
-    } else if fitting.is_empty() {
+    } else if shown.count == 0 {
         lines.push(hint("none", "没有匹配的应用"));
-    } else if pages > 1 {
-        let of = format!("共 {} 个应用", fitting.len());
-        lines.push(turner("page", *page, pages, &of));
+    } else if shown.pages > 1 {
+        let of = format!("共 {} 个应用", shown.count);
+        lines.push(turner(shown.at, shown.pages, &of));
     }
 }
 
-/// Says which page is shown, and turns it with `<name>.back` and `<name>.next`.
-fn turner(name: &str, page: usize, pages: usize, of: &str) -> Node {
+/// Says which page is shown, and turns it.
+fn turner(page: usize, pages: usize, of: &str) -> Node {
     let button = |to: &str, label: &str, enabled| {
         let label = label.into();
         node(
-            &format!("{name}.{to}"),
+            &format!("page.{to}"),
             Kind::Button {
                 label,
                 enabled,
@@ -405,11 +660,11 @@ fn turner(name: &str, page: usize, pages: usize, of: &str) -> Node {
     };
     let at = format!("第 {} / {pages} 页，{of}", page + 1);
     let children = vec![
-        hint(&format!("{name}.at"), &at),
+        hint("page.at", &at),
         button("back", "上一页", page > 0),
         button("next", "下一页", page + 1 < pages),
     ];
-    node(&format!("{name}.turn"), Kind::Row { children })
+    node("page.turn", Kind::Row { children })
 }
 
 /// The number in a component's id.
@@ -425,14 +680,39 @@ fn node(id: &str, kind: Kind) -> Node {
 }
 
 fn hint(id: &str, text: &str) -> Node {
-    let style = TextStyle::Hint;
-    node(
-        id,
-        Kind::Text {
-            text: text.into(),
-            style,
-        },
-    )
+    let (text, style) = (text.into(), TextStyle::Hint);
+    node(id, Kind::Text { text, style })
+}
+
+fn text(id: &str, text: &str) -> Node {
+    let (text, style) = (text.into(), TextStyle::Body);
+    node(id, Kind::Text { text, style })
+}
+
+/// Where Windows has it, when its slider is elsewhere and stays there.
+fn apart(puts: &HashMap<u32, Put>, id: u32, percent: Option<i32>) -> Option<i32> {
+    let put = puts.get(&id)?;
+    // Not before it was done: then it is only a moment behind.
+    percent.filter(|is| put.stood.is_some() && put.value != *is)
+}
+
+/// A name with where it is `apart` before it and a `note` after it, in one line: of a long one the end is left out.
+fn fitting(name: &str, apart: Option<i32>, note: &str) -> String {
+    let wide = |c: char| if c < '\u{1100}' { 1 } else { 2 };
+    let width = |s: &str| s.chars().map(wide).sum::<usize>();
+    let before = apart.map_or(String::new(), |is| format!("实际 {is}% · "));
+    let room = NAME.saturating_sub(width(&before) + width(note));
+    if width(name) <= room {
+        return format!("{before}{name}{note}");
+    }
+    let mut left = room - 1;
+    let within = |c: &char| {
+        let fits = wide(*c) <= left;
+        left = left.saturating_sub(wide(*c));
+        fits
+    };
+    let cut: String = name.chars().take_while(within).collect();
+    format!("{before}{}…{note}", cut.trim_end())
 }
 
 /// `percent` is None for what never gave an answer. `muted` is for what gives none now: nothing can be done to it until it
@@ -440,69 +720,41 @@ fn hint(id: &str, text: &str) -> Node {
 fn line(
     puts: &HashMap<u32, Put>,
     id: u32,
-    name: &str,
+    head: [Node; 2],
     percent: Option<i32>,
     muted: Option<bool>,
 ) -> Node {
-    let style = TextStyle::Body;
-    let put = puts.get(&id);
-    let value = put.map(|p| p.value).or(percent);
-    // Not before it was done: then it is only a moment behind.
-    let still = put.is_some_and(|p| p.stood.is_some());
-    let name = match percent.filter(|is| still && value != Some(*is)) {
-        Some(percent) => format!("{name}（实际 {percent}%）"),
-        None => name.into(),
-    };
+    let value = puts.get(&id).map(|p| p.value).or(percent);
     let slider = Kind::Slider {
         value: value.unwrap_or(0),
         min: 0,
         max: 100,
-        step: 1,
+        step: STEP,
         shown: value.is_some(),
         unit: "%".into(),
         enabled: muted.is_some(),
     };
     // The button's id says what it does, so that a press made just as the sound was muted elsewhere is not turned into the
-    // opposite: that button is gone, and the press with it.
+    // opposite: that button is gone, and the press with it. It is filled for what is muted, which is seen at a glance.
     let (does, label) = match muted {
         Some(true) => ("unmute", "恢复"),
         Some(false) => ("mute", "静音"),
-        None => ("wait", "重试中"),
+        None => ("wait", "稍候"),
     };
     let button = Kind::Button {
         label: label.into(),
         enabled: muted.is_some(),
-        strong: false,
+        strong: muted == Some(true),
     };
-    let children = vec![
-        node(&format!("name.{id}"), Kind::Text { text: name, style }),
-        node(&format!("volume.{id}"), slider),
-        node(&format!("{does}.{id}"), button),
-    ];
+    let mut children = Vec::from(head);
+    children.push(node(&format!("volume.{id}"), slider));
+    children.push(node(&format!("{does}.{id}"), button));
     node(&format!("line.{id}"), Kind::Row { children })
-}
-
-fn row(device: &Device, shown: bool) -> ListRow {
-    let right = match (shown, device.default) {
-        (true, true) => "正在显示 · 默认",
-        (true, false) => "正在显示",
-        (false, true) => "默认",
-        (false, false) => "",
-    };
-    ListRow {
-        id: format!("device.{}", device.id),
-        icon: None,
-        title: device.name.clone(),
-        subtitle: String::new(),
-        right: right.into(),
-        buttons: Vec::new(),
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_plugin_guest::core::protocol::FromPlugin;
     use ft_plugin_guest::{sent, Host};
     use std::sync::mpsc::{channel, Receiver};
 
@@ -510,6 +762,7 @@ mod tests {
         Program {
             id,
             name: name.into(),
+            icon: Icon::Shell(name.into()),
             percent: Some(percent),
             muted: false,
             playing,
@@ -523,6 +776,7 @@ mod tests {
             id,
             output: name.into(),
             name: name.into(),
+            icon: Icon::device(None),
             default,
             percent: 60,
             muted: false,
@@ -543,7 +797,7 @@ mod tests {
 
     fn panel() -> (Panel, Receiver<Order>) {
         let (tx, rx) = channel();
-        (Panel::new(Host::default().remote(), tx), rx)
+        (Panel::new(Host::default().remote(), tx, channel().0), rx)
     }
 
     fn found(p: &mut Panel, devices: Option<Vec<Device>>, through: u64) {
@@ -576,7 +830,11 @@ mod tests {
 
     fn said(node: &Node) -> String {
         match &node.kind {
-            Kind::Row { children } => children.iter().map(said).collect::<Vec<_>>().join(" "),
+            Kind::Row { children } => {
+                let icon = |n: &&Node| matches!(n.kind, Kind::Icon { .. });
+                let others = children.iter().filter(|n| !icon(n)).map(said);
+                others.collect::<Vec<_>>().join(" ")
+            }
             Kind::Text { text, .. } => text.clone(),
             Kind::Slider {
                 value,
@@ -593,15 +851,23 @@ mod tests {
                 };
                 format!("{number}{off}")
             }
-            Kind::Button { label, enabled, .. } => {
+            Kind::Button {
+                label,
+                enabled,
+                strong,
+            } => {
                 let off = if *enabled { "" } else { " off" };
-                format!("[{label} {}{off}]", node.id)
+                let strong = if *strong { "!" } else { "" };
+                format!("[{label}{strong} {}{off}]", node.id)
             }
             Kind::Divider => "---".into(),
-            Kind::List { rows } => rows
-                .iter()
-                .map(|r| format!("{}<{}>", r.title, r.right))
-                .collect(),
+            Kind::Select {
+                options, chosen, ..
+            } => {
+                let shown = |o: &RowButton| if o.id == *chosen { "*" } else { "" };
+                let options = options.iter().map(|o| format!("{}{}", shown(o), o.label));
+                format!("<{}>", options.collect::<Vec<_>>().join("|"))
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -618,6 +884,13 @@ mod tests {
         Event::Clicked { id: id.into() }
     }
 
+    fn choose(id: u32) -> Event {
+        Event::Chosen {
+            id: "device".into(),
+            option: format!("device.{id}"),
+        }
+    }
+
     #[test]
     fn the_programs_that_play_come_first_and_keep_their_places() {
         let (mut p, _rx) = panel();
@@ -629,10 +902,10 @@ mod tests {
             [
                 "扬声器 60% [静音 mute.1]",
                 "---",
-                "Music 80% [静音 mute.5]",
-                "web 40% [静音 mute.4]",
+                "Music ♪ 80% [静音 mute.5]",
+                "web ♪ 40% [静音 mute.4]",
                 "Notes 50% [静音 mute.3]",
-                "系统声音 100% [静音 mute.2]",
+                "系统声音 ♪ 100% [静音 mute.2]",
             ]
         );
         // Nothing new is nothing sent.
@@ -649,8 +922,8 @@ mod tests {
         found(&mut p, Some(now), 0);
         let names = [
             "Music 80% [静音 mute.5]",
-            "Notes 50% [恢复 unmute.3]",
-            "A 10% [静音 mute.6]",
+            "Notes ♪ 50% [恢复! unmute.3]",
+            "A ♪ 10% [静音 mute.6]",
         ];
         assert_eq!(drawn().unwrap()[2..], names);
         // One that only gave no answer comes back to its place, one that was gone comes last.
@@ -685,7 +958,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         let web = |shown: &[String]| shown[3].clone();
         p.event(slid(4, 55));
-        assert_eq!(web(&drawn().unwrap()), "web 55% [静音 mute.4]");
+        assert_eq!(web(&drawn().unwrap()), "web ♪ 55% [静音 mute.4]");
         p.event(slid(4, 70));
         p.event(clicked("mute.4"));
         let set = |change, number| Order::Set {
@@ -699,7 +972,7 @@ mod tests {
             set(Change::Muted(true), 3),
         ];
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), wishes);
-        assert_eq!(web(&drawn().unwrap()), "web 70% [静音 mute.4]");
+        assert_eq!(web(&drawn().unwrap()), "web ♪ 70% [静音 mute.4]");
         // Seen before it was done, or when only the first of them was.
         found(&mut p, Some(speakers(40)), 0);
         found(&mut p, Some(speakers(55)), 1);
@@ -708,7 +981,7 @@ mod tests {
         found(&mut p, Some(speakers(70)), 3);
         assert_eq!(drawn(), None);
         found(&mut p, Some(speakers(69)), 3);
-        assert_eq!(web(&drawn().unwrap()), "web 69% [静音 mute.4]");
+        assert_eq!(web(&drawn().unwrap()), "web ♪ 69% [静音 mute.4]");
     }
 
     /// The slider of one with the number `id` is put on `value`. What the number of the wish is, and the first line then.
@@ -761,7 +1034,7 @@ mod tests {
                     assert_eq!(press, step - step / 2 + behind as i32, "{step} {behind}");
                     break;
                 }
-                let line = format!("扬声器（实际 {is}%） {at}% [静音 mute.1]");
+                let line = format!("实际 {is}% · 扬声器 {at}% [静音 mute.1]");
                 assert!(shown.is_none_or(|s| s == line));
             }
         }
@@ -772,7 +1045,7 @@ mod tests {
         let (mut p, rx) = panel();
         let line = |value: i32| Some(format!("扬声器 {value}% [静音 mute.1]"));
         let apart =
-            |value: i32, is: i32| Some(format!("扬声器（实际 {is}%） {value}% [静音 mute.1]"));
+            |value: i32, is: i32| Some(format!("实际 {is}% · 扬声器 {value}% [静音 mute.1]"));
         look(&mut p, 60, 0, false);
         // Two before the first was done. That it stood still is said from then on, so that nothing flickers.
         let (first, _) = put(&mut p, &rx, 1, 61);
@@ -843,7 +1116,7 @@ mod tests {
         for is in [45, 40] {
             let (n, _) = put(&mut p, &rx, 4, 50);
             found(&mut p, Some(speakers(is)), n);
-            assert_eq!(drawn().unwrap()[3], format!("web {is}% [静音 mute.4]"));
+            assert_eq!(drawn().unwrap()[3], format!("web ♪ {is}% [静音 mute.4]"));
         }
         assert!(p.puts.is_empty() && p.wished.is_empty());
     }
@@ -867,7 +1140,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         p.event(slid(4, 90));
         found(&mut p, Some(speakers(40)), 1);
-        assert_eq!(drawn().unwrap()[3], "web 40% [静音 mute.4]");
+        assert_eq!(drawn().unwrap()[3], "web ♪ 40% [静音 mute.4]");
         // Nor is it remembered for a program that comes back.
         p.event(slid(4, 90));
         found(&mut p, Some(vec![device(1, "扬声器", true, vec![])]), 2);
@@ -875,7 +1148,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 2);
         assert!(drawn()
             .unwrap()
-            .contains(&"web 40% [静音 mute.4]".to_string()));
+            .contains(&"web ♪ 40% [静音 mute.4]".to_string()));
     }
 
     #[test]
@@ -890,19 +1163,19 @@ mod tests {
             ])
         };
         let choose = |p: &mut Panel, id: u32| {
-            p.event(Event::RowClicked {
-                list: "devices".into(),
-                row: format!("device.{id}"),
-            });
-            drawn().unwrap()[2..4].to_vec()
+            p.event(super::tests::choose(id));
+            drawn().unwrap()[2..].to_vec()
         };
         found(&mut p, two(true), 0);
         let first = drawn().unwrap()[2..4].to_vec();
-        assert_eq!(first, ["web 1% [静音 mute.4]", "Music 2% [静音 mute.5]"]);
-        assert_eq!(choose(&mut p, 7)[0], "web 3% [静音 mute.8]");
+        assert_eq!(first, ["web ♪ 1% [静音 mute.4]", "Music 2% [静音 mute.5]"]);
+        assert_eq!(choose(&mut p, 7)[0], "web ♪ 3% [静音 mute.8]");
         // Now the other one plays.
         found(&mut p, two(false), 0);
-        assert_eq!(choose(&mut p, 1), first);
+        assert_eq!(
+            choose(&mut p, 1),
+            ["web 1% [静音 mute.4]", "Music ♪ 2% [静音 mute.5]"]
+        );
         // A device that is gone is forgotten, not one that only gives no answer.
         let one = || two(true).map(|d| d[1..].to_vec());
         p.found(one(), &done(0, vec![], true));
@@ -968,12 +1241,15 @@ mod tests {
     #[test]
     fn what_is_typed_picks_the_programs() {
         let (mut p, _rx) = panel();
-        p.filter(" WEB ");
+        p.typed(" WEB ");
         found(&mut p, Some(speakers(40)), 0);
-        assert_eq!(drawn().unwrap()[2..], ["web 40% [静音 mute.4]"]);
-        p.filter("nothing");
-        assert_eq!(drawn().unwrap()[2..], ["没有匹配的应用"]);
-        p.filter("");
+        assert_eq!(drawn().unwrap()[..2], ["web ♪ 40% [静音 mute.4]", "---"]);
+        p.typed("nothing");
+        assert_eq!(
+            drawn().unwrap(),
+            ["没有匹配的应用", "---", "扬声器 60% [静音 mute.1]"]
+        );
+        p.typed("");
         assert_eq!(drawn().unwrap().len(), 6);
         // All of the same name, which no word tells apart.
         let many = |n: usize| {
@@ -983,30 +1259,30 @@ mod tests {
         found(&mut p, many(2 * MAX_PROGRAMS + 1), 0);
         let shown = drawn().unwrap();
         assert_eq!(shown.len(), 2 + MAX_PROGRAMS + 1);
-        assert_eq!(shown[2], "未知应用 1% [静音 mute.10]");
+        assert_eq!(shown[2], "未知应用 ♪ 1% [静音 mute.10]");
         assert_eq!(
             shown.last().unwrap(),
             "第 1 / 3 页，共 201 个应用 [上一页 page.back off] [下一页 page.next]"
         );
         p.event(clicked("page.next"));
-        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.110]");
+        assert_eq!(drawn().unwrap()[2], "未知应用 ♪ 1% [静音 mute.110]");
         p.event(clicked("page.next"));
         let last = [
-            "未知应用 1% [静音 mute.210]",
+            "未知应用 ♪ 1% [静音 mute.210]",
             "第 3 / 3 页，共 201 个应用 [上一页 page.back] [下一页 page.next off]",
         ];
         assert_eq!(drawn().unwrap()[2..], last);
         p.event(clicked("page.next"));
         assert_eq!(drawn(), None);
         p.event(clicked("page.back"));
-        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.110]");
+        assert_eq!(drawn().unwrap()[2], "未知应用 ♪ 1% [静音 mute.110]");
         // Fewer, and other words, are begun where there is something.
         found(&mut p, many(3), 0);
         assert_eq!(drawn().unwrap().len(), 5);
         found(&mut p, many(2 * MAX_PROGRAMS), 0);
         p.event(clicked("page.next"));
-        p.filter("应用");
-        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.10]");
+        p.typed("应用");
+        assert_eq!(drawn().unwrap()[0], "未知应用 ♪ 1% [静音 mute.10]");
     }
 
     #[test]
@@ -1018,35 +1294,23 @@ mod tests {
             two.push(device(7, "耳机", default == 7, vec![]));
             two
         };
+        let first = |lines: Option<Vec<String>>| lines.unwrap()[0].clone();
         found(&mut p, Some(two(1)), 0);
-        assert_eq!(
-            drawn().unwrap()[6..],
-            ["---", "播放设备", "扬声器<正在显示 · 默认>耳机<>"]
-        );
+        assert_eq!(first(drawn()), "<*扬声器 · 默认|耳机> 60% [静音 mute.1]");
         // The default one is followed until the person chooses.
         found(&mut p, Some(two(7)), 0);
-        assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
-        p.event(Event::RowClicked {
-            list: "devices".into(),
-            row: "device.1".into(),
-        });
-        let shown = drawn().unwrap();
-        assert_eq!(shown[0], "扬声器 60% [静音 mute.1]");
-        assert_eq!(shown.last().unwrap(), "扬声器<正在显示>耳机<默认>");
+        assert_eq!(first(drawn()), "<扬声器|*耳机 · 默认> 60% [静音 mute.7]");
+        p.event(choose(1));
+        let speaker = "<*扬声器|耳机 · 默认> 60% [静音 mute.1]";
+        assert_eq!(first(drawn()), speaker);
         found(&mut p, Some(two(7)), 0);
         assert_eq!(drawn(), None);
         // Of several with no default one none is picked for the person.
         let (mut q, _rx) = panel();
         found(&mut q, Some(two(0)), 0);
-        assert_eq!(
-            drawn().unwrap(),
-            ["请选一个播放设备", "---", "播放设备", "扬声器<>耳机<>"]
-        );
-        q.event(Event::RowClicked {
-            list: "devices".into(),
-            row: "device.7".into(),
-        });
-        assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
+        assert_eq!(drawn().unwrap(), ["<扬声器|耳机>"]);
+        q.event(choose(7));
+        assert_eq!(first(drawn()), "<扬声器|*耳机> 60% [静音 mute.7]");
         // Gone, and the default one is there.
         found(&mut p, Some(two(7).split_off(1)), 0);
         assert_eq!(
@@ -1061,52 +1325,266 @@ mod tests {
         let mut again = two(7);
         again[0].id = 9;
         found(&mut p, Some(again), 0);
-        assert_eq!(drawn().unwrap()[0], "扬声器 60% [静音 mute.9]");
-        // A press on one that is gone changes nothing.
-        p.event(Event::RowClicked {
-            list: "devices".into(),
-            row: "device.1".into(),
-        });
+        assert_eq!(first(drawn()), speaker.replace("mute.1", "mute.9"));
+        // A choice of one that is gone changes nothing.
+        p.event(choose(1));
         assert_eq!(drawn(), None);
     }
 
     #[test]
-    fn every_one_of_many_devices_can_be_chosen() {
+    fn of_too_many_devices_the_one_that_is_shown_is_there() {
         let (mut p, _rx) = panel();
-        let many = |n: u32| {
-            let devices = (1..=n).map(|id| device(id, &format!("设备{id}。"), id == 1, vec![]));
-            Some(devices.collect::<Vec<_>>())
-        };
-        let count = 10 * MAX_DEVICES as u32 + 1;
-        found(&mut p, many(count), 0);
-        assert_eq!(
-            drawn().unwrap().last().unwrap(),
-            "第 1 / 11 页，共 1001 个播放设备 [上一页 devices.back off] [下一页 devices.next]"
-        );
-        for _ in 0..11 {
-            p.event(clicked("devices.next"));
+        let count = MAX_SELECT as u32 + 1;
+        let many = (1..=count).map(|id| device(id, &format!("设备{id}"), id == count, vec![]));
+        found(&mut p, Some(many.collect()), 0);
+        let shown = drawn().unwrap()[0].clone();
+        assert_eq!(shown.matches('|').count(), MAX_SELECT - 1);
+        assert!(shown.contains(&format!("|*设备{count} · 默认>")), "{shown}");
+    }
+
+    #[test]
+    fn what_is_typed_is_done_on_enter() {
+        let entered = |text: &str| Event::Entered { text: text.into() };
+        let mut now = speakers(40);
+        now[0].programs[3].muted = true;
+        let set = |id, change, number| Order::Set { id, change, number };
+        // Enter opened the panel, before anything is known.
+        let (mut p, rx) = panel();
+        p.typed("web 30");
+        p.event(entered("web 30"));
+        assert_eq!(rx.try_iter().count(), 0);
+        found(&mut p, Some(now.clone()), 0);
+        let asked: Vec<Order> = rx.try_iter().collect();
+        assert_eq!(asked, [set(4, Change::Percent(30), 1)]);
+        // The first slider is the one the keys are for then.
+        let shown = drawn().unwrap();
+        assert_eq!(shown[0], "web ♪ 30% [静音 mute.4]");
+        assert_eq!(shown[2], "扬声器 60% [静音 mute.1]");
+        // It goes on from there, once for each Enter.
+        for (number, to) in [(2, 35), (3, 40)] {
+            p.typed("web +5");
+            p.event(entered("web +5"));
+            let asked: Vec<Order> = rx.try_iter().collect();
+            assert_eq!(asked, [set(4, Change::Percent(to), number)]);
         }
-        let last = [
-            "设备1001。<>",
-            "第 11 / 11 页，共 1001 个播放设备 [上一页 devices.back] [下一页 devices.next off]",
-        ];
-        assert!(drawn().unwrap().ends_with(&last.map(String::from)));
-        p.event(Event::RowClicked {
-            list: "devices".into(),
-            row: format!("device.{count}"),
+        // Not again when the volumes are looked at.
+        found(&mut p, Some(now.clone()), 3);
+        assert_eq!(rx.try_iter().count(), 0);
+
+        // It is said first, and nothing is done until then.
+        let says = |p: &mut Panel, text: &str| {
+            p.typed(text);
+            drawn().unwrap()[0].clone()
+        };
+        for (text, line) in [
+            (
+                "80",
+                "按 Enter 调整「扬声器」：60% → 80% [设为 80%! enter.1.80]",
+            ),
+            (
+                "-100",
+                "按 Enter 调整「扬声器」：60% → 0% [设为 0%! enter.1.0]",
+            ),
+            ("静音", "按 Enter 静音「扬声器」 [静音! enter.1.mute]"),
+            ("恢复", "「扬声器」已经有声音"),
+            ("60", "「扬声器」已经是 60%"),
+            (
+                "mus 恢复",
+                "按 Enter 恢复「Music」的声音 [恢复! enter.5.unmute]",
+            ),
+            // It is muted, and is to be heard.
+            (
+                "mus 80",
+                "按 Enter 调整「Music」：80% → 80% [设为 80%! enter.5.80]",
+            ),
+            ("nothing 80", "没有匹配的应用"),
+        ] {
+            assert_eq!(says(&mut p, text), line, "{text}");
+        }
+        p.event(entered("nothing 80"));
+        assert_eq!(rx.try_iter().count(), 0);
+        // Its button does the same.
+        says(&mut p, "mute");
+        p.event(clicked("enter.1.mute"));
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [set(1, Change::Muted(true), 4)]
+        );
+        assert_eq!(drawn().unwrap()[0], "扬声器 60% [静音 mute.1]");
+        p.event(clicked("enter.1.mute"));
+        assert_eq!(rx.try_iter().count(), 0);
+
+        // It gives no answer, and no other is meant.
+        now[0].programs[2].known = false;
+        now[0].programs.push(program(9, "web too", 40, false));
+        found(&mut p, Some(now), 4);
+        drawn();
+        assert_eq!(says(&mut p, "web 5"), "web 40% off [稍候 wait.4 off]");
+    }
+
+    #[test]
+    fn only_what_the_person_saw_and_confirmed_is_done() {
+        let entered = |text: &str| Event::Entered { text: text.into() };
+        let set = |id, change, number| Order::Set { id, change, number };
+        let asked = |rx: &Receiver<Order>| rx.try_iter().collect::<Vec<_>>();
+        // Enter, and then something else typed before anything is known.
+        let (mut p, rx) = panel();
+        p.event(entered("web 30"));
+        p.typed("100");
+        found(&mut p, Some(speakers(40)), 0);
+        assert_eq!(asked(&rx), []);
+
+        // The program is gone, or its volume another, when the press comes.
+        let mut now = speakers(40);
+        now[0].programs.push(program(9, "web too", 40, false));
+        found(&mut p, Some(now.clone()), 0);
+        p.typed("web +10");
+        now[0].programs[2].percent = Some(60);
+        found(&mut p, Some(now.clone()), 0);
+        p.event(clicked("enter.4.50"));
+        now[0].programs.remove(2);
+        found(&mut p, Some(now), 0);
+        p.event(clicked("enter.4.70"));
+        assert_eq!(asked(&rx), []);
+        p.event(clicked("enter.9.50"));
+        assert_eq!(asked(&rx), [set(9, Change::Percent(50), 1)]);
+
+        // Where it is said to be so already nothing is done.
+        let (mut p, rx) = panel();
+        found(&mut p, Some(speakers(100)), 0);
+        p.event(entered("web +10"));
+        assert_eq!(drawn().unwrap()[0], "「web」已经是 100%");
+        assert_eq!(asked(&rx), []);
+        // But not by how it was before a wish that is on its way.
+        p.event(entered("web 静音"));
+        p.event(entered("web 恢复"));
+        let muted = |to, number| set(4, Change::Muted(to), number);
+        assert_eq!(asked(&rx), [muted(true, 1), muted(false, 2)]);
+    }
+
+    #[test]
+    fn what_is_typed_is_for_the_page_that_is_shown() {
+        let (mut p, rx) = panel();
+        let count = MAX_PROGRAMS as u32 + 1;
+        let programs = (10..10 + count).map(|id| program(id, "ＡＢＣ—1", 1, true));
+        let many = vec![device(1, "扬声器", true, programs.collect())];
+        found(&mut p, Some(many), 0);
+        // However wide it is written.
+        for name in ["abc-1", "ＡＢＣ—1"] {
+            p.typed("");
+            p.typed(name);
+            assert!(drawn().unwrap()[0].starts_with("ＡＢＣ—1 ♪ 1%"), "{name}");
+        }
+        p.event(clicked("page.next"));
+        let last = 10 + MAX_PROGRAMS as u32;
+        p.typed("abc-1 30");
+        let shown = drawn().unwrap();
+        assert!(shown[0].ends_with(&format!("enter.{last}.30]")));
+        assert!(shown[1].ends_with(&format!("mute.{last}]")));
+        p.event(Event::Entered {
+            text: "abc-1 30".into(),
         });
-        assert_eq!(
-            drawn().unwrap()[0],
-            format!("设备1001。 60% [静音 mute.{count}]")
-        );
-        p.event(clicked("devices.back"));
-        assert!(drawn().unwrap()[5].starts_with("设备901。<>"));
-        // Fewer: it is on a page that is there.
-        found(&mut p, many(2), 0);
-        assert_eq!(
-            drawn().unwrap().last().unwrap(),
-            "设备1。<正在显示 · 默认>设备2。<>"
-        );
+        let change = Change::Percent(30);
+        let set = Order::Set {
+            id: last,
+            change,
+            number: 1,
+        };
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [set]);
+    }
+
+    #[test]
+    fn a_slider_that_is_moved_is_heard() {
+        let (mut p, rx) = panel();
+        let mut now = speakers(40);
+        (now[0].muted, now[0].programs[2].muted) = (true, true);
+        found(&mut p, Some(now.clone()), 0);
+        for id in [1, 4] {
+            p.event(slid(id, 0));
+            p.event(slid(id, 10));
+            p.event(slid(id, 12));
+        }
+        let changes = |rx: &Receiver<Order>| {
+            let change = |o| match o {
+                Order::Set { id, change, .. } => (id, change),
+                other => panic!("{other:?}"),
+            };
+            rx.try_iter().map(change).collect::<Vec<_>>()
+        };
+        // The volume first, and it is said to be heard once.
+        let each = |id| {
+            [
+                (id, Change::Percent(0)),
+                (id, Change::Percent(10)),
+                (id, Change::Muted(false)),
+                (id, Change::Percent(12)),
+            ]
+        };
+        assert_eq!(changes(&rx), [each(1), each(4)].concat());
+        // Muted a moment ago, which was not seen yet.
+        let (mut p, rx) = panel();
+        found(&mut p, Some(speakers(40)), 0);
+        p.event(clicked("mute.4"));
+        p.event(slid(4, 50));
+        let last = (4, Change::Muted(false));
+        assert_eq!(changes(&rx).last(), Some(&last));
+    }
+
+    #[test]
+    fn each_picture_is_asked_for_once() {
+        let (ask, asked) = channel();
+        let mut p = Panel::new(Host::default().remote(), channel().0, ask);
+        let mut now = speakers(40);
+        now[0].programs[0].icon = Icon::Shell("web".into());
+        found(&mut p, Some(now.clone()), 0);
+        let icons: Vec<(u32, Icon)> = asked.try_iter().collect();
+        let numbers = icons.iter().map(|(id, _)| *id);
+        assert!(numbers.eq(1..=4), "{icons:?}");
+        let web = icons.iter().find(|(_, i)| *i == Icon::Shell("web".into()));
+        let web = web.unwrap().0;
+        // Two of the same picture have the same one.
+        let FromPlugin::Ui { tree } = sent().pop().unwrap().0 else {
+            panic!()
+        };
+        for id in ["icon.2", "icon.4"] {
+            let picture = PictureId(web);
+            let picture = Picture::Sent { picture };
+            assert_eq!(tree.find(id).unwrap().kind, Kind::Icon { picture });
+        }
+        p.typed("web");
+        found(&mut p, Some(now), 0);
+        assert_eq!(asked.try_iter().count(), 0);
+        sent();
+        assert!(p.picture(web, b"png"));
+        let picture = PictureId(web);
+        assert_eq!(sent(), [(FromPlugin::Picture { picture }, b"png".to_vec())]);
+        p.close();
+        assert!(!p.picture(web, b"png") && sent().is_empty());
+    }
+
+    #[test]
+    fn a_long_name_stays_on_its_line() {
+        let name = "Microsoft Edge WebView2 Runtime";
+        for (name, apart, note, line) in [
+            ("Music", None, " ♪", "Music ♪"),
+            (name, None, "", "Microsoft Edge WebView2 Run…"),
+            (name, None, " ♪", "Microsoft Edge WebView2… ♪"),
+            (name, Some(50), "", "实际 50% · Microsoft Edge W…"),
+            (
+                "一二三四五六七八九十一二三四",
+                None,
+                "",
+                "一二三四五六七八九十一二三四",
+            ),
+            (
+                "一二三四五六七八九十一二三四五",
+                None,
+                "",
+                "一二三四五六七八九十一二三…",
+            ),
+        ] {
+            assert_eq!(fitting(name, apart, note), line);
+        }
     }
 
     #[test]
@@ -1118,7 +1596,7 @@ mod tests {
         assert_eq!(drawn().unwrap(), ["没有可用的播放设备"]);
         p.close();
         found(&mut p, Some(speakers(40)), 0);
-        p.filter("a");
+        p.typed("a");
         assert_eq!(drawn(), None);
     }
 
@@ -1130,7 +1608,7 @@ mod tests {
         // The default one.
         let (mut p, _rx) = panel();
         missing(&mut p, other());
-        assert_eq!(drawn().unwrap(), [wait, "---", "播放设备", "耳机<>"]);
+        assert_eq!(drawn().unwrap(), [wait, "<耳机>"]);
         // There is none.
         found(&mut p, Some(other()), 0);
         assert_eq!(drawn().unwrap()[0], "耳机 60% [静音 mute.7]");
@@ -1138,12 +1616,9 @@ mod tests {
         let mut two = speakers(40);
         two.extend(other());
         found(&mut p, Some(two), 0);
-        p.event(Event::RowClicked {
-            list: "devices".into(),
-            row: "device.7".into(),
-        });
+        p.event(choose(7));
         missing(&mut p, speakers(40));
-        assert_eq!(drawn().unwrap(), [wait, "---", "播放设备", "扬声器<默认>"]);
+        assert_eq!(drawn().unwrap(), [wait, "<扬声器 · 默认>"]);
         found(&mut p, Some(speakers(40)), 0);
         assert_eq!(drawn().unwrap()[0], "扬声器 60% [静音 mute.1]");
         // None at all.
@@ -1157,7 +1632,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         p.event(slid(4, 55));
         let before = drawn().unwrap();
-        assert_eq!(before[3], "web 55% [静音 mute.4]");
+        assert_eq!(before[3], "web ♪ 55% [静音 mute.4]");
         // The first one is left out, and of the second one only a silent session is there.
         let mut part = speakers(0);
         part[0].programs.pop();
@@ -1169,16 +1644,16 @@ mod tests {
         };
         p.found(Some(part.clone()), &taken);
         let mut now = before.clone();
-        now[2] = "Music 80% off [重试中 wait.5 off]".into();
-        now[3] = "web 55% off [重试中 wait.4 off]".into();
+        now[2] = "Music 80% off [稍候 wait.5 off]".into();
+        now[3] = "web 55% off [稍候 wait.4 off]".into();
         assert_eq!(drawn().unwrap(), now);
-        p.filter("music");
-        assert_eq!(drawn().unwrap()[2..], [now[2].clone()]);
-        p.filter("");
+        p.typed("music");
+        assert_eq!(drawn().unwrap()[..1], now[2..3]);
+        p.typed("");
         drawn();
         // What was refused for that goes back.
         p.event(slid(4, 90));
-        assert_eq!(drawn().unwrap()[3], "web 90% off [重试中 wait.4 off]");
+        assert_eq!(drawn().unwrap()[3], "web 90% off [稍候 wait.4 off]");
         found(&mut p, Some(part.clone()), 2);
         assert_eq!(drawn().unwrap()[3], now[3]);
         // What one try did stays known though the next, on its way by then, fails.
@@ -1190,7 +1665,7 @@ mod tests {
         };
         p.found(Some(part.clone()), &taken);
         found(&mut p, Some(part.clone()), 4);
-        assert_eq!(drawn().unwrap()[3], "web 60% off [重试中 wait.4 off]");
+        assert_eq!(drawn().unwrap()[3], "web 60% off [稍候 wait.4 off]");
         // Both are there again.
         found(&mut p, Some(speakers(55)), 4);
         assert_eq!(drawn().unwrap(), before);
@@ -1212,9 +1687,9 @@ mod tests {
             let mut lines = drawn().unwrap().into_iter();
             lines.find(|l| l.starts_with("web")).unwrap()
         };
-        assert_eq!(web(), "web ? off [重试中 wait.4 off]");
+        assert_eq!(web(), "web ? off [稍候 wait.4 off]");
         found(&mut p, Some(speakers(40)), 0);
-        assert_eq!(web(), "web 40% [静音 mute.4]");
+        assert_eq!(web(), "web ♪ 40% [静音 mute.4]");
 
         // Nothing is known of any.
         let (mut p, _rx) = panel();
@@ -1226,10 +1701,10 @@ mod tests {
         let mut some = speakers(40);
         some[0].whole = false;
         found(&mut p, Some(some.clone()), 0);
-        p.filter("browser");
-        assert_eq!(drawn().unwrap()[2..], ["有应用读取不到，正在重试…"]);
+        p.typed("browser");
+        assert_eq!(drawn().unwrap()[..1], ["有应用读取不到，正在重试…"]);
         some[0].whole = true;
         found(&mut p, Some(some), 0);
-        assert_eq!(drawn().unwrap()[2..], ["没有匹配的应用"]);
+        assert_eq!(drawn().unwrap()[..1], ["没有匹配的应用"]);
     }
 }
