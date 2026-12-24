@@ -1,0 +1,49 @@
+[package]
+name = "safe-read"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Reads a file the person chose without getting in anybody's way: in a process of its own that may crash or hang, with limits on time and memory."
+
+[lib]
+doctest = false
+
+# The process that reads, with decoders made for the tests. Nothing that ships has it in it.
+[[bin]]
+name = "safe-read-test-worker"
+path = "test-worker/main.rs"
+test = false
+
+[dependencies]
+# Frames on a pipe, as between FinalTools and a plug-in.
+ft-plugin-core = { path = "../../vendor/ft-plugin-core", version = "0.0.0" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_ErrorReporting",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+]
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_CloudFilters",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_CorrelationVector",
+]

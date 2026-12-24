@@ -401,6 +401,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "safe-read",
+ "serde",
+ "windows",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -452,6 +463,15 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "safe-read"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-core",
+ "serde",
+ "windows",
+]
 
 [[package]]
 name = "serde"

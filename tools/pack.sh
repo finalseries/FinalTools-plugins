@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Builds every plug-in's program and packs it: dist/packages/<id>-<version>.zip. CI runs this on main, and the packages
 # it makes there are the only ones that are released (docs/store.md). What it makes on a developer's machine is for a look.
+# One with a file named UNRELEASED in its folder is not for people yet, and left out.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 rm -rf dist/packages
 for manifest in plugins/*/plugin.json; do
     folder=$(dirname "$manifest")
+    if [[ -f "$folder/UNRELEASED" ]]; then continue; fi
     id=$(basename "$folder")
     # The program where cargo says it is, which a target chosen in its settings changes.
     exe=$(cargo build --locked --release --bins -p "$id" --target-dir target/plugins --message-format json-render-diagnostics |

@@ -99,7 +99,7 @@ base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名�
 2. GitHub 为每个包的 SHA-256 与提交签一份来源证明（artifact attestation），包留在那次运行的 `packages` 里。
 3. 所有者执行 `tools/publish.ps1`。它只收有这份证明的包：由本仓库的 `ci.yml` 在 GitHub 的机器上从 `main` 编出来，一个字节都没变。
 
-开发者机器上编的包不发布。
+开发者机器上编的包不发布。还不能给人用的插件，在它的文件夹里放一个 `UNRELEASED` 文件：`tools/pack.sh` 跳过它，所以没有包，也不会发布；CI 照样检查和测试它。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1            # 看 main 编出了什么，不改动任何东西
