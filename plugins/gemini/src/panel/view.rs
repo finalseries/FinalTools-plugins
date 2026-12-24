@@ -32,8 +32,8 @@ impl Panel {
             self.settings_part(&mut children)
         } else if !self.here() {
             self.app_part(&mut children)
-        } else if self.kept.of(self.who()).key.is_empty() {
-            self.first_key_part(&mut children)
+        } else if self.kept.of(self.who()).key.is_empty() && self.talk().asking.is_none() {
+            self.no_key_part(&mut children)
         } else {
             self.talk_part(&mut children)
         };
@@ -142,11 +142,21 @@ impl Panel {
         }
     }
 
-    /// What must be there before anything is answered here.
-    fn first_key_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
+    /// Why the last question has no answer; only where the answer would be.
+    fn lost_part(&self, children: &mut Vec<Node>) {
+        let lost = &self.talk().lost;
+        if !lost.is_empty() {
+            children.push(text("lost", lost, TextStyle::Body));
+        }
+    }
+
+    /// What must be there before anything is answered here. The key can be taken away in the middle of a talk, whose
+    /// answers stay.
+    fn no_key_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
         let who = self.who();
         self.key_part(children);
         self.trouble_part(children);
+        self.lost_part(children);
         let model = who.model(&self.kept.of(who).model);
         let price = format!("用 {} 回答：{}。换模型按 Ctrl+S。", model.name, model.price);
         children.push(text("price", &price, TextStyle::Hint));
@@ -156,7 +166,9 @@ impl Panel {
             .draft
             .as_ref()
             .is_some_and(|d| !d.trim().is_empty());
-        vec![action("save_key", "保存密钥", "", typed)]
+        let mut actions = vec![action("save_key", "保存密钥", "", typed)];
+        self.turns_part(children, &mut actions);
+        actions
     }
 
     fn key_part(&self, children: &mut Vec<Node>) {
@@ -166,7 +178,12 @@ impl Panel {
             let none = self.kept.of(who).key.is_empty();
             let name = who.key_name();
             let placeholder = if none {
-                format!("点这里填 {name}，再按 Enter；加密存在这台电脑")
+                let where_to = if self.keeps {
+                    "加密存在这台电脑"
+                } else {
+                    "这次不会保存"
+                };
+                format!("点这里填 {name}，再按 Enter；{where_to}")
             } else {
                 format!("点这里填新的 {name}，再按 Enter；填好之前原来的还在")
             };
@@ -185,7 +202,15 @@ impl Panel {
                 key.push(button("forget_key", "删掉原来的"));
             }
         } else {
-            let there = format!("{}：已保存", who.key_name());
+            // Only what the host said it has.
+            let there = if self.stored.of(who).key == self.kept.of(who).key {
+                "已保存"
+            } else if self.keeps {
+                "已填入"
+            } else {
+                "已填入，但没有保存"
+            };
+            let there = format!("{}：{there}", who.key_name());
             key.push(text("key_there", &there, TextStyle::Body));
             key.push(button("change_key", "更换"));
         }
@@ -238,6 +263,7 @@ impl Panel {
         let talk = self.talk();
         let model = who.model(&self.kept.of(who).model).name;
         self.trouble_part(children);
+        self.lost_part(children);
         let mut actions = Vec::new();
         if let Some(asking) = &talk.asking {
             let title = short(&asking.question);
@@ -266,14 +292,20 @@ impl Panel {
                 children.push(text("other", &other, TextStyle::Hint));
             }
         }
+        self.turns_part(children, &mut actions);
+        actions
+    }
+
+    /// The answers, and what can be done with them.
+    fn turns_part(&self, children: &mut Vec<Node>, actions: &mut Vec<Action>) {
+        let talk = self.talk();
         if !talk.turns.is_empty() {
             actions.push(action("copy", "复制最新的回答", "ctrl+shift+c", true));
             let mut new = action("new", "清空，开始新对话", "ctrl+n", true);
             new.danger = true;
             actions.push(new);
         }
-        turns_part(talk, who, children);
-        actions
+        turns_part(talk, self.who(), children);
     }
 
     /// What goes on with those the person does not see: closing the panel would lose it.

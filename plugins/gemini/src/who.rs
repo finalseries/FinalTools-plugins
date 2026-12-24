@@ -190,6 +190,7 @@ impl Who {
             ("sk-", Who::ChatGpt),
             ("xai-", Who::Grok),
             ("AIza", Who::Gemini),
+            ("AQ.", Who::Gemini),
         ]
         .into_iter()
         .find(|(start, _)| key.starts_with(start))
@@ -218,7 +219,8 @@ mod tests {
             ("sk-proj-x", Some(Who::ChatGpt)),
             ("xai-x", Some(Who::Grok)),
             ("AIzaSy", Some(Who::Gemini)),
-            ("AQ.x", None),
+            ("AQ.Ab8x", Some(Who::Gemini)),
+            ("0123456789", None),
         ] {
             assert_eq!(Who::of_key(key), who);
         }

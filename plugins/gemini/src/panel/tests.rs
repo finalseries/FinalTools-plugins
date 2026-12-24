@@ -58,6 +58,13 @@ fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
     Panel::new(Host::default().remote(), desk, Some(record), &bytes)
 }
 
+/// With what a newer version kept.
+fn open_unread() -> Panel {
+    let record = Some(RecordOutcome::Data { size: 7 });
+    let remote = Host::default().remote();
+    Panel::new(remote, Box::new(desk()), record, br#"{"v":3}"#)
+}
+
 fn key(who: Who) -> &'static str {
     match who {
         Who::Gemini => "AIza-abcdefgh",
@@ -394,8 +401,19 @@ fn a_key_in_the_input_box_is_not_sent_as_a_question() {
             assert!(reads(&panel, "trouble").contains("密钥"));
         }
     }
+    // One that is kept is known however it looks, whoever is asked.
+    let mut kept = here(Who::Gemini);
+    kept.of_mut(Who::Grok).key = "0123456789".into();
+    for who in Who::ALL {
+        kept.who = who;
+        let mut panel = open(&desk, Some(&kept));
+        enter(&mut panel, "0123456789");
+        assert!(asked().is_empty() && has(&panel, "trouble"));
+    }
     let mut panel = open(&desk, None);
     assert!(enter(&mut panel, &format!("{key} 是什么")).is_some());
+    let mut panel = open(&desk, None);
+    assert!(enter(&mut panel, "0123456789").is_some());
 }
 
 #[test]
@@ -415,6 +433,35 @@ fn what_could_not_be_kept_is_told_once() {
     assert_eq!(answer(&mut panel, second, SaveOutcome::Failed), 1);
     act(&mut panel, "next");
     assert!(saves().is_empty());
+}
+
+#[test]
+fn a_key_is_said_to_be_kept_when_it_is() {
+    let fill = |panel: &mut Panel, key: &str| {
+        let (id, value) = ("key".into(), key.into());
+        event(panel, Event::Submitted { id, value });
+        act(panel, "settings");
+    };
+    for (outcome, says) in [
+        (SaveOutcome::Saved, "已保存"),
+        (SaveOutcome::Failed, "没有保存"),
+    ] {
+        let mut panel = open(&desk(), None);
+        act(&mut panel, "way");
+        fill(&mut panel, key(Who::Gemini));
+        assert!(reads(&panel, "key_there").ends_with("已填入"));
+        let request = saves()[0].0;
+        panel.hear(ToPlugin::Saved { request, outcome }, &[]);
+        assert!(reads(&panel, "key_there").ends_with(says));
+        // Who is asked has nothing to do with it.
+        act(&mut panel, "next");
+        choose(&mut panel, "who", "gemini");
+        assert!(reads(&panel, "key_there").ends_with(says));
+    }
+    let mut panel = open_unread();
+    act(&mut panel, "way");
+    fill(&mut panel, key(Who::Gemini));
+    assert!(reads(&panel, "key_there").ends_with("没有保存"));
 }
 
 #[test]
@@ -487,7 +534,54 @@ fn an_answer_that_is_not_waited_for_is_passed_over() {
     let (request, ..) = asked().remove(0);
     let outcome = HttpOutcome::Unreachable;
     panel.hear(ToPlugin::Http { request, outcome }, &[]);
-    assert!(reads(&panel, "trouble").contains("Grok") && can(&panel, "ask"));
+    assert!(reads(&panel, "lost").contains("Grok") && can(&panel, "ask"));
+    write(&mut panel, "b");
+    assert!(!has(&panel, "lost"), "it was read");
+}
+
+#[test]
+fn why_there_is_no_answer_stays_until_it_was_seen() {
+    let click = |panel: &mut Panel, id: &str| event(panel, Event::Clicked { id: id.into() });
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    enter(&mut panel, "a");
+    let (request, ..) = asked().remove(0);
+    // To the app, and to the settings: neither shows it.
+    act(&mut panel, "way");
+    reply(&mut panel, request, 500, &json!({}));
+    write(&mut panel, "ab");
+    assert!(!has(&panel, "lost") && reads(&panel, "news").contains("Claude"));
+    act(&mut panel, "settings");
+    choose(&mut panel, "way", "here");
+    click(&mut panel, "change_key");
+    click(&mut panel, "keep_key");
+    act(&mut panel, "back");
+    assert!(has(&panel, "lost") && !has(&panel, "news"));
+    act(&mut panel, "way");
+    act(&mut panel, "way");
+    assert!(!has(&panel, "lost"));
+}
+
+#[test]
+fn a_talk_outlives_its_key() {
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    let forget = |panel: &mut Panel| {
+        act(panel, "settings");
+        for id in ["change_key", "forget_key"] {
+            event(panel, Event::Clicked { id: id.into() });
+        }
+        act(panel, "back");
+    };
+    enter(&mut panel, "a");
+    let (request, ..) = asked().remove(0);
+    forget(&mut panel);
+    assert!(has(&panel, "busy") && can(&panel, "stop"));
+    reply(&mut panel, request, 200, &answer(Who::Claude, "散射"));
+    assert_eq!(reads(&panel, "a.0"), "散射");
+    assert!(has(&panel, "key") && can(&panel, "copy") && can(&panel, "new"));
+    let (id, value) = ("key".into(), key(Who::Claude).into());
+    event(&mut panel, Event::Submitted { id, value });
+    enter(&mut panel, "b");
+    assert!(asked()[0].3.to_string().contains("散射"));
 }
 
 #[test]
@@ -573,9 +667,7 @@ fn a_long_talk_still_fits_the_panel() {
 
 #[test]
 fn a_record_that_is_not_understood_is_not_written_over() {
-    let bytes = br#"{"v":3}"#;
-    let record = Some(RecordOutcome::Data { size: 7 });
-    let mut panel = Panel::new(Host::default().remote(), Box::new(desk()), record, bytes);
+    let mut panel = open_unread();
     act(&mut panel, "way");
     assert!(has(&panel, "key") && saves().is_empty());
 }

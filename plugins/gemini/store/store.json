@@ -4,7 +4,7 @@
   "summary": "打一句话，发给 Gemini、Claude、ChatGPT 或 Grok",
   "features": [
     "打「? 问题」按 Enter，就在你上次用的那一家开新对话；换一家按 Ctrl+J",
-    "Gemini 桌面版会自动发送；Claude 桌面版、ChatGPT 和 Grok 网页会填好问题，由你按发送",
+    "Gemini 桌面版会自动发送；Claude 桌面版、ChatGPT 和 Grok 网页会填好问题，网页会不会自动发送由网站决定；填不了时先复制好，由你粘贴",
     "用你在那里登录的账号，不用密钥",
     "也可以用自己的 API 密钥，直接在面板里看回答、接着追问",
     "同一句话可以接着问另一家，各家的对话分开，互不相传",

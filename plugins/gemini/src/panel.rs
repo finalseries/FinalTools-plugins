@@ -48,12 +48,25 @@ struct Talk {
     asking: Option<Asking>,
     /// The oldest first.
     turns: Vec<Turn>,
-    /// Why the last thing asked for did not come.
+    /// Why what the person did last came to nothing.
     trouble: String,
+    /// Why the last question that was asked here has no answer. It can come while another thing is looked at, and stays
+    /// until it was seen.
+    lost: String,
     /// The key that is being typed, while the person changes it.
     draft: Option<String>,
     /// Something came while another was looked at.
     news: bool,
+}
+
+impl Talk {
+    /// The person goes on: what they have read of what went wrong is over.
+    fn go_on(&mut self) {
+        self.trouble.clear();
+        if !self.news {
+            self.lost.clear();
+        }
+    }
 }
 
 pub struct Panel {
@@ -66,6 +79,8 @@ pub struct Panel {
     kept: Kept,
     /// What the host was last given.
     saved: Kept,
+    /// What it is known to have.
+    stored: Kept,
     /// The save that has it.
     saving: Option<RequestId>,
     /// The host has a record that may be written over.
@@ -119,6 +134,7 @@ impl Panel {
             desktop,
             text: String::new(),
             saved: kept.clone(),
+            stored: kept.clone(),
             kept,
             saving: None,
             keeps,
@@ -174,7 +190,9 @@ impl Panel {
             // What became of one before it does not matter: the last has everything.
             ToPlugin::Saved { request, outcome } if self.saving == Some(request) => {
                 self.saving = None;
-                if outcome != SaveOutcome::Saved {
+                if outcome == SaveOutcome::Saved {
+                    self.stored = self.saved.clone();
+                } else {
                     self.keeps = false;
                     let text = "没有保存成功：下次打开时要重新填密钥和选择";
                     self.remote.notify(text, Level::Warning);
@@ -193,7 +211,7 @@ impl Panel {
     fn write(&mut self, text: String) {
         if text != self.text {
             self.text = text;
-            self.talk_mut().trouble.clear();
+            self.talk_mut().go_on();
             if self.sending.is_none() {
                 self.failed = None;
             }
@@ -213,7 +231,7 @@ impl Panel {
                 "change_key" => self.talk_mut().draft = Some(String::new()),
                 "keep_key" => {
                     self.talk_mut().draft = None;
-                    self.talk_mut().trouble.clear();
+                    self.talk_mut().go_on();
                 }
                 "forget_key" => {
                     self.set_key(String::new());
@@ -223,7 +241,7 @@ impl Panel {
             },
             Event::Changed { id, value } if id == "key" => {
                 self.talk_mut().draft = Some(value);
-                self.talk_mut().trouble.clear();
+                self.talk_mut().go_on();
             }
             Event::Submitted { id, value } if id == "key" => self.take_key(value.trim()),
             Event::Chosen { id, option } => match id.as_str() {
@@ -282,6 +300,7 @@ impl Panel {
                 talk.asking = None;
                 talk.turns.clear();
                 talk.trouble.clear();
+                talk.lost.clear();
             }
             _ => {}
         }
@@ -306,13 +325,14 @@ impl Panel {
             let who = self.who();
             self.kept.of_mut(who).way = way;
             self.failed = None;
-            self.talk_mut().trouble.clear();
+            self.talk_mut().go_on();
         }
     }
 
     fn take_key(&mut self, key: &str) {
         let who = self.who();
         let of = Who::of_key(key);
+        self.talk_mut().go_on();
         self.talk_mut().trouble = match of {
             Some(other) if other != who => {
                 format!("这是 {}；这里要填 {}", other.key_name(), who.key_name())
@@ -355,7 +375,7 @@ impl Panel {
             return None;
         }
         // Pasted here instead of the field for it, it would be told to somebody.
-        if Who::of_key(&text).is_some() && text.len() >= 20 && api::key_ok(&text) {
+        if self.is_key(&text) {
             self.talk_mut().trouble = "输入框里像是一个密钥，没有发送：先把它删掉".into();
             return None;
         }
@@ -378,6 +398,12 @@ impl Panel {
             Route::Paste(page) => self.paste(page),
         }
         None
+    }
+
+    /// Whether `text` is one of the keys that are kept, or looks like one.
+    fn is_key(&self, text: &str) -> bool {
+        Who::ALL.iter().any(|who| self.kept.of(*who).key == text)
+            || Who::of_key(text).is_some() && text.len() >= 20 && api::key_ok(text)
     }
 
     fn paste(&mut self, page: &str) {
@@ -441,6 +467,7 @@ impl Panel {
             return;
         }
         talk.trouble.clear();
+        talk.lost.clear();
         let body = api::request(who, model, &talk.turns, &question);
         let request = RequestId(self.number());
         let http = FromPlugin::Http {
@@ -489,7 +516,7 @@ impl Panel {
                 }
                 talk.turns.push(turn);
             }
-            Err(why) => talk.trouble = why,
+            Err(why) => talk.lost = why,
         }
     }
 
