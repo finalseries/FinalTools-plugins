@@ -166,7 +166,8 @@ fn likely(words: &[String], title: &str, front: &str, count: u32, ago: i64) -> f
         if named || front.starts_with(word) || title.starts_with(word) {
             3.0
         } else if title.contains(word) {
-            2.0
+            // Hardly less: a Chinese title has its words anywhere.
+            2.5
         } else {
             1.0
         }
@@ -183,7 +184,15 @@ fn likely(words: &[String], title: &str, front: &str, count: u32, ago: i64) -> f
 fn essence(address: &str, tail: &str) -> u64 {
     let (query, place) = tail.split_at(tail.find('#').unwrap_or(tail.len()));
     let from = |name: &str| {
-        name.starts_with("utm_") || ["fbclid", "gclid", "msclkid", "spm"].contains(&name)
+        const OTHERS: [&str; 6] = [
+            "fbclid",
+            "gclid",
+            "msclkid",
+            "spm",
+            "spm_id_from",
+            "vd_source",
+        ];
+        name.starts_with("utm_") || OTHERS.contains(&name)
     };
     let kept = query.trim_start_matches('?').split('&');
     let kept = kept.filter(|p| !p.is_empty() && !from(p.split('=').next().unwrap_or(p)));
@@ -481,6 +490,15 @@ pub mod tests {
             ]
         );
         assert_eq!(urls("")[0], "https://x/github-tips", "only by time");
+        let pages = Pages::new(vec![(
+            source("Chrome", ""),
+            Some(vec![
+                visit("https://a/", "徒步鞋怎么选", now - DAY),
+                visit("https://b/", "三条徒步路线", now),
+            ]),
+        )]);
+        let hits = pages.find("徒步", 0, now, |_| true);
+        assert_eq!(hits[0].page.url, "https://b/", "the one of a moment ago");
     }
 
     #[test]
@@ -493,7 +511,7 @@ pub mod tests {
         let same = [
             "https://www.a.b/c/?id=1&utm_source=x",
             "http://a.b/c?id=1",
-            "https://a.b/c?fbclid=y&id=1#part",
+            "https://a.b/c?fbclid=y&id=1&spm_id_from=1.2&vd_source=z#part",
         ];
         let visits = |urls: &[&str], title: &str| {
             let one = |(n, url): (usize, &&str)| visit(url, title, 9 - n as i64);

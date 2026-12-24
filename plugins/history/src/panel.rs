@@ -19,6 +19,8 @@ use crate::pages::{shown, Hit, Pages};
 const MAX_ROWS: usize = 200;
 /// Characters of a title or an address: more than a row has room for.
 const MAX_TEXT: usize = 200;
+/// Characters of an address in a notice, which is one line.
+const MAX_SAID: usize = 60;
 /// What was read longer ago than this, in seconds, is read again when the person types.
 const OLD: i64 = 30;
 const DAY: i64 = 86_400;
@@ -167,14 +169,16 @@ impl Panel {
                 }
             }
             Event::Acted { action, .. } if action == "filter" => {
-                self.filter = !self.filter;
-                if !self.filter {
+                if self.filter {
                     self.everything();
+                } else {
+                    self.filter = true;
                 }
             }
             Event::Acted { action, .. } if action == "when" => {
                 self.when = after(self.when).0;
-                self.filter = true;
+                // Put away again once it leaves nothing out.
+                self.filter = self.narrowed();
             }
             Event::Acted { action, .. } if action == "everything" => self.everything(),
             Event::Acted { action, .. } if action == "read" => self.read(),
@@ -216,15 +220,21 @@ impl Panel {
 
     fn copy(&self, url: &str) {
         if self.desktop.copy(url) {
-            self.remote.notify("已复制链接", Level::Info);
+            // Which one: the keys copy the first, wherever the person is in the list.
+            let page: String = clean(&shown(url)).chars().take(MAX_SAID).collect();
+            self.remote.notify(&format!("已复制 {page}"), Level::Info);
         } else {
             self.remote.notify("没能复制链接，请再试一次", Level::Error);
         }
     }
 
-    /// From every browser and of any time.
+    /// From every browser and of any time, with nothing left to choose.
     fn everything(&mut self) {
-        (self.from, self.when) = (ALL.into(), ALL);
+        (self.from, self.when, self.filter) = (ALL.into(), ALL, false);
+    }
+
+    fn narrowed(&self) -> bool {
+        self.from != ALL || self.when != ALL
     }
 
     pub fn draw(&mut self) {
@@ -260,7 +270,7 @@ impl Panel {
         let times = MICROS.saturating_mul(now);
         let found = pages.find(&self.text, since.saturating_mul(MICROS), times, counts);
         let yesterday = self.desktop.local(midnight - 1);
-        let narrowed = self.from != ALL || self.when != ALL;
+        let narrowed = self.narrowed();
 
         let mut lines = Vec::new();
         let row = |hit: &Hit| {
@@ -299,6 +309,8 @@ impl Panel {
         } else {
             let state = if pages.sources.is_empty() {
                 "没有找到浏览器的历史记录"
+            } else if pages.failed.len() == pages.sources.len() {
+                "没能读取浏览器的历史记录，按 Ctrl+R 再试一次"
             } else if pages.count() == 0 {
                 "历史记录是空的"
             } else if narrowed {
@@ -865,11 +877,12 @@ mod tests {
         for _ in 0..4 {
             panel.event(acted("when"));
             let shown = tree();
-            assert!(shown.find("filter").is_some());
+            assert_eq!(shown.find("filter").is_some(), panel.when != ALL);
             found.push((panel.when, titles(&shown).len()));
         }
         assert_eq!(found, [("today", 1), ("week", 3), ("month", 3), (ALL, 4)]);
         // With one browser there is only the time to choose.
+        panel.event(acted("filter"));
         let visits = vec![visit("https://a/", "A", NOW)];
         panel.loaded(Pages::new(vec![(source("Chrome", "x"), Some(visits))]));
         let shown = tree();
@@ -892,6 +905,7 @@ mod tests {
         panel.event(acted("everything"));
         let shown = tree();
         assert_eq!(titles(&shown), ["Home"]);
+        assert!(shown.find("filter").is_none());
         assert_eq!(actions(&shown)[0].id, "open");
         panel.typed("nowhere");
         let shown = tree();
@@ -907,7 +921,11 @@ mod tests {
         let (mut panel, _asked, fake) = open();
         panel.event(acted("copy"));
         assert_eq!(fake.did(), ["copy https://a.b/new"]);
-        assert!(!sent().contains(&(FromPlugin::Close, vec![])));
+        let said = sent().pop().unwrap().0;
+        assert!(
+            matches!(&said, FromPlugin::Notify { text, .. } if text == "已复制 a.b/new"),
+            "{said:?}"
+        );
     }
 
     #[test]
@@ -1039,6 +1057,8 @@ mod tests {
         assert_eq!(says(&tree(), "state"), "没有找到浏览器的历史记录");
         panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(Vec::new()))]));
         assert_eq!(says(&tree(), "state"), "历史记录是空的");
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), None)]));
+        assert!(says(&tree(), "state").starts_with("没能读取"));
     }
 
     /// The days of the store's pictures: the 100th day of [`Fake`] is one in December.
