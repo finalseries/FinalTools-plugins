@@ -1968,4 +1968,42 @@ mod tests {
         t.panel.news(News::Left);
         assert_eq!(sent(), [(FromPlugin::Close, vec![])]);
     }
+
+    #[test]
+    #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+    fn store_shots() {
+        let Some(mut shots) = ft_plugin_run::shots::Shots::of("display") else {
+            return;
+        };
+        let mut all = screens(&[0, 1]);
+        let there: Vec<String> = all.iter().filter_map(|s| s.path.clone()).collect();
+        let mut names = Names::default();
+        for (screen, name) in all.iter_mut().zip(["主屏幕", "竖屏"]) {
+            names.give(screen.path.as_ref().unwrap(), &there, name);
+            screen.model = None;
+        }
+        let first = &mut all[0];
+        first.link = Some("DisplayPort");
+        first.size = (3840, 2160);
+        first.hdr = Some(true);
+        first.spec = crate::edid::Spec {
+            maker: None,
+            size: Some((597, 336)),
+            native: Some((3840, 2160)),
+            year: Some(2025),
+            nits: Some(600),
+        };
+        let (tx, orders) = channel();
+        let panel = Panel::new(Host::default().remote(), tx, Some(names));
+        let mut test = Test { panel, orders };
+        test.panel.news(News::Screens(all));
+        test.reads(0, Some(70), 0);
+        test.reads(1, Some(45), 0);
+        test.panel.begin();
+        shots.take(sent());
+        shots.save("levels", "");
+        test.click("more");
+        shots.take(sent());
+        shots.save("about", "");
+    }
 }

@@ -7,12 +7,14 @@
 #![deny(unsafe_code)]
 
 pub mod browsers;
-pub mod pages;
-pub mod panel;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod desktop;
+#[cfg(windows)]
+pub mod pages;
+#[cfg(windows)]
+pub mod panel;
 #[cfg(windows)]
 pub mod read;
 #[cfg(windows)]

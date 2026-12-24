@@ -9,3 +9,5 @@ description = "For the plug-ins' tests: a plug-in's program, built as it is ship
 
 [target.'cfg(windows)'.dependencies]
 ft-plugin-host = { path = "../../vendor/ft-plugin-host", version = "0.0.0" }
+ft-plugin-core = { path = "../../vendor/ft-plugin-core", version = "0.0.0" }
+serde_json = "1"

@@ -64,8 +64,7 @@ fn it_finds_a_page_opens_again_and_ends() {
     fs::create_dir_all(&profile).unwrap();
     let file = profile.join("History");
     fs::write(&file, b"").unwrap();
-    let uri = format!("file:///{}", file.display().to_string().replace('\\', "/"));
-    let running = Database::open(&uri, true).unwrap();
+    let running = Database::open(file.to_str().unwrap(), true).unwrap();
     for sql in [
         "CREATE TABLE urls (url, title, last_visit_time INTEGER, hidden INTEGER)",
         "INSERT INTO urls VALUES ('https://a.b/', '第一页', 13400000000000000, 0), ('https://c.d/', '第二页', 13400000001000000, 0)",
