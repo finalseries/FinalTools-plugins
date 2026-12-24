@@ -130,7 +130,11 @@ fn closed_up(text: Vec<char>) -> Vec<char> {
     let mut at = 0;
     while at < text.len() {
         let length = digits(at);
-        let within = out.last().is_some_and(|c| ".,".contains(*c));
+        let within = match out.as_slice() {
+            [.., before, ','] => before.is_ascii_digit(),
+            [.., last] => *last == '.',
+            [] => false,
+        };
         let end = at + length.max(1);
         out.extend(&text[at..end]);
         at = end;
@@ -519,6 +523,7 @@ mod tests {
             ("usd-jpy 100", 100.0, "USD", "JPY"),
             ("usd-jpy:100", 100.0, "USD", "JPY"),
             ("usd-jpy,100", 100.0, "USD", "JPY"),
+            ("usd-jpy,1 000", 1000.0, "USD", "JPY"),
             ("usd-jpy=100", 100.0, "USD", "JPY"),
             ("100 jpy -> $", 100.0, "JPY", "USD"),
             ("0.1*3-0.3 usd", 0.0, "USD", ""),

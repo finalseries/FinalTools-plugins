@@ -38,17 +38,30 @@ Add-Type -AssemblyName System.Drawing
 Add-Type 'using System; using System.Runtime.InteropServices; public class Dpi { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); }'
 [void][Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
 Add-Type 'using System; using System.Runtime.InteropServices; public class Seen {
-    [StructLayout(LayoutKind.Sequential)] struct At { public int X, Y; }
-    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(At at);
+    [StructLayout(LayoutKind.Sequential)] struct Box { public int Left, Top, Right, Bottom; }
+    delegate bool Each(IntPtr window, IntPtr data);
+    [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-    // Whether nothing but this process is to be seen there. A window that is gone or behind another one leaves gaps.
-    public static bool Only(int process, int left, int top, int width, int height) {
-        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
-            uint owner;
-            GetWindowThreadProcessId(WindowFromPoint(new At { X = left + width * (2 * x + 1) / 32, Y = top + height * (2 * y + 1) / 32 }), out owner);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Box box);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int what, out int value, int size);
+    // Whether one window of this process fills the place and no other process has one over any of it. The picture is of two
+    // windows, glass over a backdrop, so neither has it alone.
+    public static bool Only(int process, int[] at) {
+        bool filled = false;
+        // From the uppermost down.
+        EnumWindows((window, data) => {
+            uint owner; Box box; int cloaked;
+            if (!IsWindowVisible(window) || !GetWindowRect(window, out box)) return true;
+            if (DwmGetWindowAttribute(window, 14, out cloaked, 4) == 0 && cloaked != 0) return true;
+            int right = at[0] + at[2], bottom = at[1] + at[3];
+            if (box.Left >= right || box.Right <= at[0] || box.Top >= bottom || box.Bottom <= at[1]) return true;
+            GetWindowThreadProcessId(window, out owner);
             if (owner != process) return false;
-        }
-        return true;
+            filled = box.Left <= at[0] && box.Top <= at[1] && box.Right >= right && box.Bottom >= bottom;
+            return !filled;
+        }, IntPtr.Zero);
+        return filled;
     }
 }'
 foreach ($panel in Get-ChildItem $out -Filter '*.json' | Where-Object { $ids -contains $_.Name.Split('-')[0] }) {
@@ -62,10 +75,10 @@ foreach ($panel in Get-ChildItem $out -Filter '*.json' | Where-Object { $ids -co
         Start-Sleep -Milliseconds 1800
         $picture = New-Object System.Drawing.Bitmap $at[2], $at[3]
         $canvas = [System.Drawing.Graphics]::FromImage($picture)
-        # Only the window itself is to be in the picture, never what somebody has open behind it or over it.
-        $alone = [Seen]::Only($run.Id, $at[0], $at[1], $at[2], $at[3])
+        # Never what somebody has open behind it or over it.
+        $alone = [Seen]::Only($run.Id, $at)
         $canvas.CopyFromScreen($at[0], $at[1], 0, 0, $picture.Size)
-        if (!$alone -or ![Seen]::Only($run.Id, $at[0], $at[1], $at[2], $at[3])) {
+        if (!$alone -or ![Seen]::Only($run.Id, $at)) {
             throw "$($panel.Name): its window was gone or covered while its picture was taken"
         }
         $picture.Save((Join-Path $out "$($panel.BaseName).png"))
