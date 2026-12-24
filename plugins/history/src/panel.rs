@@ -279,11 +279,10 @@ impl Panel {
             let whose = clean(&source.profile);
             let told = whose.is_empty() || !several(pages, source) || from == profile(source);
             let time = hit.time.div_euclid(MICROS);
-            let this_week = time >= midnight - 6 * DAY;
             ListRow {
                 id: row_id(&hit.page.url),
                 icon: icon(source),
-                right: when(&self.desktop.local(time), &today, &yesterday, this_week),
+                right: when(&self.desktop.local(time), &today, &yesterday),
                 ..about(hit, if told { "" } else { &whose })
             }
         };
@@ -321,9 +320,12 @@ impl Panel {
             lines.push(hint("state", state));
         }
         if self.filter && !pages.sources.is_empty() {
+            let options = choices(pages, &self.from);
+            // All of them, and the only one there is.
+            let one = options.len() < 3;
             let from = Kind::Select {
                 label: String::new(),
-                options: choices(pages, &self.from),
+                options,
                 chosen: self.from.clone(),
                 placeholder: String::new(),
                 enabled: true,
@@ -335,8 +337,7 @@ impl Panel {
                 enabled: true,
             };
             let mut children = vec![node("from", from), node("when", when)];
-            // All of them, and the only one there is.
-            if choices(pages, &self.from).len() < 3 {
+            if one {
                 children.remove(0);
             }
             lines.push(node("filter", Kind::Row { children }));
@@ -421,13 +422,13 @@ fn about(hit: &Hit, whose: &str) -> ListRow {
 
 /// When that was, as people remember it, and as short as it can be. Never how long ago: the panel may stay for hours, and
 /// that would be wrong by then.
-fn when(at: &Local, today: &Local, yesterday: &Local, this_week: bool) -> String {
+fn when(at: &Local, today: &Local, yesterday: &Local) -> String {
     let clock = format!("{:02}:{:02}", at.hour, at.minute);
     if at.date() == today.date() {
         format!("今天 {clock}")
     } else if at.date() == yesterday.date() {
         format!("昨天 {clock}")
-    } else if this_week && weekday(at) != weekday(today) {
+    } else if (1..7).contains(&(day(today) - day(at))) {
         format!("{} {clock}", weekday(at))
     } else if at.year == today.year {
         format!("{}月{}日", at.month, at.day)
@@ -436,14 +437,18 @@ fn when(at: &Local, today: &Local, yesterday: &Local, this_week: bool) -> String
     }
 }
 
+/// The number of a day, one more for each. Not how many times 24 hours: the clocks change.
+fn day(at: &Local) -> i64 {
+    // A year that begins in March has the day that may be there at its end.
+    let year = i64::from(at.year) - i64::from(at.month < 3);
+    let month = (i64::from(at.month) + 9) % 12;
+    let leaps = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    365 * year + leaps + (153 * month + 2) / 5 + i64::from(at.day)
+}
+
 fn weekday(at: &Local) -> &'static str {
-    // Sakamoto's way: a year begins in March, so that the day that may be there is its last.
-    const MONTHS: [u32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
-    const DAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-    let year = u32::from(at.year) - u32::from(at.month < 3 && at.year > 0);
-    let month = MONTHS[usize::from(at.month.clamp(1, 12)) - 1];
-    let days = year + year / 4 - year / 100 + year / 400 + month + u32::from(at.day);
-    DAYS[days as usize % 7]
+    const DAYS: [&str; 7] = ["周二", "周三", "周四", "周五", "周六", "周日", "周一"];
+    DAYS[day(at).rem_euclid(7) as usize]
 }
 
 /// When the person's day began that `now` is in. It is looked for by the date: when the clocks change, the time of day is not
@@ -735,10 +740,10 @@ mod tests {
             day: 3,
             ..Local::default()
         };
-        let day = Local::default();
-        assert_eq!(when(&long_ago, &day, &day, false), "2025年2月3日");
+        let none = Local::default();
+        assert_eq!(when(&long_ago, &none, &none), "2025年2月3日");
         long_ago.year = 0;
-        assert_eq!(when(&long_ago, &day, &day, false), "2月3日");
+        assert_eq!(when(&long_ago, &none, &none), "2月3日");
         for (year, month, day, name) in [
             (2026, 12, 25, "周五"),
             (2024, 2, 29, "周四"),
@@ -752,6 +757,24 @@ mod tests {
             };
             assert_eq!(weekday(&at), name);
         }
+    }
+
+    #[test]
+    fn a_page_of_the_last_seven_days_has_its_weekday() {
+        let at = |month, day, hour| Local {
+            year: 2026,
+            month,
+            day,
+            hour,
+            minute: 30,
+        };
+        // In New York the clocks change on the first of November.
+        let (today, yesterday) = (at(11, 4, 12), at(11, 3, 0));
+        let said = |time: Local| when(&time, &today, &yesterday);
+        assert_eq!(said(at(11, 2, 9)), "周一 09:30");
+        assert_eq!(said(at(10, 29, 0)), "周四 00:30");
+        assert_eq!(said(at(10, 28, 23)), "10月28日");
+        assert_eq!(said(at(11, 5, 0)), "11月5日", "a clock that was wrong");
     }
 
     #[test]

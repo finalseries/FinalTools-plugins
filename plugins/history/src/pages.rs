@@ -2,7 +2,7 @@
 //! that took over another's history has all of that again.
 
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -76,7 +76,7 @@ impl Pages {
                     let (address, tail) = searched(url);
                     all.pages.push(Page {
                         url: url.clone(),
-                        essence: essence(&address, &tail),
+                        essence: essence(url),
                         visits: Vec::new(),
                         tail: address.len(),
                         address: address + &tail,
@@ -96,7 +96,7 @@ impl Pages {
     /// The pages with every word of `text`, visited since `since` (as [`Hit::time`], and so is `now`) in a source that `counts`.
     /// Without a word the last visited is first. With words the likeliest is ([`likely`]), and after all of them come those
     /// where a word is only in the part of the address for the server: often that is a long key with every short word in it
-    /// somewhere. Of several that look the same and are the same but for their address, the first is there alone.
+    /// somewhere. Several with the same title and in [`essence`] the same address are one, as it was visited last.
     pub fn find(
         &self,
         text: &str,
@@ -140,17 +140,39 @@ impl Pages {
                 found.push((far, likely, hit));
             }
         }
+        let mut found = together(found);
         found.sort_by(|(far, likely, hit), (far_b, likely_b, hit_b)| {
             let order = far.cmp(far_b).then(likely_b.total_cmp(likely));
             order.then(hit_b.time.cmp(&hit.time))
         });
-        let mut seen = HashSet::new();
-        // Without a title nothing says that it is the same page.
-        found.retain(|(_, _, hit)| {
-            hit.title.trim().is_empty() || seen.insert((hit.page.essence, hit.title))
-        });
         found.into_iter().map(|(_, _, hit)| hit).collect()
     }
+}
+
+/// Makes one of those that are the same page: the last visited, as likely as the likeliest of them. Without a title nothing
+/// says that they are the same.
+fn together(found: Vec<(bool, f64, Hit)>) -> Vec<(bool, f64, Hit)> {
+    let mut places: HashMap<(u64, &str), usize> = HashMap::new();
+    let mut all: Vec<(bool, f64, Hit)> = Vec::with_capacity(found.len());
+    for (far, likely, hit) in found {
+        if hit.title.trim().is_empty() {
+            all.push((far, likely, hit));
+            continue;
+        }
+        let at = *places
+            .entry((hit.page.essence, hit.title))
+            .or_insert(all.len());
+        let Some((far_too, likely_too, last)) = all.get_mut(at) else {
+            all.push((far, likely, hit));
+            continue;
+        };
+        *far_too &= far;
+        *likely_too = likely_too.max(likely);
+        if hit.time > last.time {
+            *last = hit;
+        }
+    }
+    all
 }
 
 /// How likely a page is the one the words are for: how well they fit, how often it was visited and how long ago. All the
@@ -179,10 +201,15 @@ fn likely(words: &[String], title: &str, front: &str, count: u32, ago: i64) -> f
     fit * (1.0 + f64::from(count.max(1)).ln()) / (1.0 + days / 2.0)
 }
 
-/// What is left of an address, as it is searched, without what does not change the page: `www.`, the last `/`, where the
+/// What is left of an address without what does not change the page: `https:` or `http:`, `www.`, the last `/`, where the
 /// reader came from, and the place on the page. Some pages keep in that place which one of them it is, after `#/` or `#!`.
-fn essence(address: &str, tail: &str) -> u64 {
-    let (query, place) = tail.split_at(tail.find('#').unwrap_or(tail.len()));
+/// The rest is as it was written, since only in the name of the site capital letters are the same as small ones.
+fn essence(url: &str) -> u64 {
+    let url = bare(url);
+    let (url, place) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let (page, query) = url.split_once('?').unwrap_or((url, ""));
+    let (site, path) = page.split_at(page.find('/').unwrap_or(page.len()));
+    let site = site.to_ascii_lowercase();
     let from = |name: &str| {
         const OTHERS: [&str; 6] = [
             "fbclid",
@@ -194,12 +221,12 @@ fn essence(address: &str, tail: &str) -> u64 {
         ];
         name.starts_with("utm_") || OTHERS.contains(&name)
     };
-    let kept = query.trim_start_matches('?').split('&');
+    let kept = query.split('&');
     let kept = kept.filter(|p| !p.is_empty() && !from(p.split('=').next().unwrap_or(p)));
     let routed = place.starts_with("#/") || place.starts_with("#!");
     let mut hasher = DefaultHasher::new();
-    let address = address.strip_prefix("www.").unwrap_or(address);
-    address.trim_end_matches('/').hash(&mut hasher);
+    site.strip_prefix("www.").unwrap_or(&site).hash(&mut hasher);
+    path.trim_end_matches('/').hash(&mut hasher);
     kept.for_each(|p| p.hash(&mut hasher));
     if routed { place } else { "" }.hash(&mut hasher);
     hasher.finish()
@@ -510,11 +537,11 @@ pub mod tests {
         };
         let same = [
             "https://www.a.b/c/?id=1&utm_source=x",
-            "http://a.b/c?id=1",
+            "http://A.b/c?id=1",
             "https://a.b/c?fbclid=y&id=1&spm_id_from=1.2&vd_source=z#part",
         ];
         let visits = |urls: &[&str], title: &str| {
-            let one = |(n, url): (usize, &&str)| visit(url, title, 9 - n as i64);
+            let one = |(n, url): (usize, &&str)| visit(url, title, 99 - n as i64);
             urls.iter().enumerate().map(one).collect::<Vec<_>>()
         };
         assert_eq!(shown(visits(&same, "Page")), same[..1]);
@@ -526,11 +553,41 @@ pub mod tests {
             "https://a.b/#/one",
             "https://a.b/#/two",
             "https://x.a.b/c",
+            "https://a.b/C",
+            "https://a.b/c?id=a",
+            "https://a.b/c?id=A",
+            "https://a.b/c?q=%23one",
+            "https://a.b/c?q=%23two",
+            "https://a.b/c?q=x%26id=1",
+            "https://a.b/c?q=x&id=1",
         ];
         assert_eq!(shown(visits(&others, "Page")), others);
         let mut two = visits(&same[..2], "Page");
         two[1].title = "Another".into();
         assert_eq!(shown(two).len(), 2);
+    }
+
+    #[test]
+    fn of_one_page_the_last_visit_is_shown_however_often_it_was_visited_before() {
+        let now = 100 * DAY;
+        let often = Visit {
+            count: 100,
+            ..visit("https://a/?utm_source=x", "Page", now - DAY)
+        };
+        let pages = Pages::new(vec![
+            (source("Chrome", ""), Some(vec![often])),
+            (
+                source("Edge", ""),
+                Some(vec![
+                    visit("https://a/", "Page", now),
+                    visit("https://b/", "Page of today", now),
+                ]),
+            ),
+        ]);
+        let hits = pages.find("page", 0, now, |_| true);
+        let shown = hits.iter().map(|h| (h.page.url.as_str(), h.source, h.time));
+        // And it is as likely as it was before.
+        assert!(shown.eq([("https://a/", 1, now), ("https://b/", 1, now)]));
     }
 
     #[test]

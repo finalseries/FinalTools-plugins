@@ -24,6 +24,7 @@ const DAY: u64 = 86_400;
 /// When a file was changed last, and its length: another one after an update.
 pub type Stamp = (u64, u64);
 
+#[derive(Clone)]
 struct Entry {
     icon: Icon,
     /// Of the file the picture is from, when it is known.
@@ -33,6 +34,15 @@ struct Entry {
     /// The program's own, and not what stands for one that has none.
     own: bool,
     png: Arc<[u8]>,
+    /// What happened since it was read or written.
+    since: Since,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Since {
+    Nothing,
+    Asked,
+    Made,
 }
 
 #[derive(Default)]
@@ -40,20 +50,14 @@ pub struct Kept {
     folder: PathBuf,
     /// Those asked for last are at the end.
     all: Vec<Entry>,
-    changed: bool,
 }
 
 impl Kept {
     /// Those in `folder`. With an empty one nothing is read or written.
     pub fn read(folder: &Path) -> Kept {
-        let file = folder.join(NAME);
-        let fits = |m: fs::Metadata| m.len() <= MAX_FILE;
-        let kept = !folder.as_os_str().is_empty() && fs::metadata(&file).is_ok_and(fits);
-        let bytes = kept.then(|| fs::read(&file).ok()).flatten();
         Kept {
             folder: folder.into(),
-            all: bytes.and_then(|b| parse(&b)).unwrap_or_default(),
-            changed: false,
+            all: written(folder),
         }
     }
 
@@ -67,11 +71,14 @@ impl Kept {
         let Some(at) = self.all.iter().position(|e| e.icon == *icon) else {
             return false;
         };
-        let used = self.all.remove(at);
+        let mut used = self.all.remove(at);
         let told = used.own && stamp.is_some();
         // One from the future is of a clock that was wrong.
         let young = now().checked_sub(used.made).is_some_and(|age| age < DAY);
         let current = used.stamp == stamp && (told || young);
+        if used.since == Since::Nothing {
+            used.since = Since::Asked;
+        }
         self.all.push(used);
         current
     }
@@ -86,28 +93,53 @@ impl Kept {
             made: now(),
             own,
             png: png.into(),
+            since: Since::Made,
         });
-        self.changed = true;
         before.is_none_or(|b| *b.png != *png)
     }
 
-    /// Writes them down when there is something new. When that fails they are made again the next time.
+    /// Writes down what was made and what was asked for, among what is written by now: the thread of a panel that was closed
+    /// may end after the next one's has written. When it fails they are made again the next time.
     pub fn write(&mut self) {
-        if !std::mem::take(&mut self.changed) || self.folder.as_os_str().is_empty() {
+        let same = self.all.iter().all(|e| e.since == Since::Nothing);
+        if same || self.folder.as_os_str().is_empty() {
             return;
         }
-        self.all
-            .drain(..self.all.len().saturating_sub(MAX_KEPT))
-            .for_each(drop);
-        // The thread of a panel that was closed may still be at it.
         static ONE: Mutex<()> = Mutex::new(());
         let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let new = self.folder.join("icons.new");
-        // The old file stays whole until the new one is.
-        if fs::write(&new, bytes(&self.all)).is_ok() {
-            let _ = fs::rename(&new, self.folder.join(NAME));
+        let mut all = written(&self.folder);
+        let icons = |all: &[Entry]| all.iter().map(|e| e.icon.clone()).collect::<Vec<_>>();
+        let order = icons(&all);
+        let mut made = false;
+        for own in self.all.iter().filter(|e| e.since != Since::Nothing) {
+            let there = all.iter().position(|e| e.icon == own.icon);
+            let there = there.map(|at| all.remove(at));
+            let newer = |e: &Entry| own.since == Since::Asked || e.made > own.made;
+            let mut last = there.filter(newer).unwrap_or_else(|| {
+                made = true;
+                own.clone()
+            });
+            last.since = Since::Nothing;
+            all.push(last);
         }
+        all.drain(..all.len().saturating_sub(MAX_KEPT));
+        if made || icons(&all) != order {
+            let new = self.folder.join("icons.new");
+            // The old file stays whole until the new one is.
+            if fs::write(&new, bytes(&all)).is_ok() {
+                let _ = fs::rename(&new, self.folder.join(NAME));
+            }
+        }
+        self.all = all;
     }
+}
+
+fn written(folder: &Path) -> Vec<Entry> {
+    let file = folder.join(NAME);
+    let fits = |m: fs::Metadata| m.len() <= MAX_FILE;
+    let kept = !folder.as_os_str().is_empty() && fs::metadata(&file).is_ok_and(fits);
+    let bytes = kept.then(|| fs::read(&file).ok()).flatten();
+    bytes.and_then(|b| parse(&b)).unwrap_or_default()
 }
 
 fn now() -> u64 {
@@ -160,6 +192,7 @@ fn parse(file: &[u8]) -> Option<Vec<Entry>> {
             made,
             own: own != 0,
             png: part(&mut rest)?.into(),
+            since: Since::Nothing,
         });
     }
     Some(all)
@@ -289,6 +322,44 @@ pub mod tests {
         let pictures = Kept::read(&folder.0).pictures();
         assert_eq!(pictures.len(), MAX_KEPT);
         assert!(pictures.contains_key(&shell("0")) && !pictures.contains_key(&shell("1")));
+    }
+
+    #[test]
+    fn what_was_asked_for_is_the_last_to_go_the_next_time_too() {
+        let folder = Folder::new("order");
+        let mut kept = Kept::read(&folder.0);
+        for n in 0..MAX_KEPT {
+            kept.put(shell(&n.to_string()), Some((1, 1)), true, b"x");
+        }
+        kept.write();
+        // A panel that shows only the oldest, and makes none.
+        let mut kept = Kept::read(&folder.0);
+        assert!(kept.is_current(&shell("0"), Some((1, 1))));
+        kept.write();
+        let mut kept = Kept::read(&folder.0);
+        kept.put(shell("new"), None, true, b"x");
+        kept.write();
+        let pictures = Kept::read(&folder.0).pictures();
+        assert!(pictures.contains_key(&shell("0")) && !pictures.contains_key(&shell("1")));
+    }
+
+    #[test]
+    fn a_panel_that_ends_late_takes_nothing_from_the_next() {
+        let folder = Folder::new("late");
+        let mut first = Kept::read(&folder.0);
+        first.put(shell("both"), Some((1, 1)), true, b"old");
+        first.write();
+        let mut late = Kept::read(&folder.0);
+        assert!(late.is_current(&shell("both"), Some((1, 1))));
+        let mut next = Kept::read(&folder.0);
+        next.put(shell("both"), Some((2, 2)), true, b"new");
+        next.put(shell("next"), None, true, b"next");
+        next.write();
+        late.put(shell("late"), None, true, b"late");
+        late.write();
+        let pictures = Kept::read(&folder.0).pictures();
+        assert_eq!(pictures.len(), 3);
+        assert_eq!(*pictures[&shell("both")], *b"new");
     }
 
     #[test]
