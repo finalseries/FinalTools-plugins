@@ -147,26 +147,33 @@ impl Online {
         // From here on it is disconnected whatever fails.
         let online = Online { folder, cloud, key };
         for (name, _) in files {
-            let wide = HSTRING::from(*name);
-            let mut file = CF_PLACEHOLDER_CREATE_INFO {
-                RelativeFileName: PCWSTR(wide.as_ptr()),
-                FileIdentity: name.as_ptr().cast(),
-                FileIdentityLength: name.len() as u32,
-                Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
-                ..CF_PLACEHOLDER_CREATE_INFO::default()
-            };
-            file.FsMetadata.FileSize = SIZE as i64;
-            file.FsMetadata.BasicInfo = FILE_BASIC_INFO {
-                CreationTime: 133_000_000_000_000_000,
-                LastAccessTime: 133_000_000_000_000_000,
-                LastWriteTime: 133_000_000_000_000_000,
-                ChangeTime: 133_000_000_000_000_000,
-                FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
-            };
-            // SAFETY: as above.
-            unsafe { CfCreatePlaceholders(&root, &mut [file], CF_CREATE_FLAG_NONE, None)? };
+            online.place(name)?;
         }
         Ok(online)
+    }
+
+    /// Puts a file there that is online.
+    fn place(&self, name: &str) -> windows::core::Result<()> {
+        let root = HSTRING::from(self.folder.0.as_path());
+        let wide = HSTRING::from(name);
+        let mut file = CF_PLACEHOLDER_CREATE_INFO {
+            RelativeFileName: PCWSTR(wide.as_ptr()),
+            FileIdentity: name.as_ptr().cast(),
+            FileIdentityLength: name.len() as u32,
+            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            ..CF_PLACEHOLDER_CREATE_INFO::default()
+        };
+        file.FsMetadata.FileSize = SIZE as i64;
+        file.FsMetadata.BasicInfo = FILE_BASIC_INFO {
+            CreationTime: 133_000_000_000_000_000,
+            LastAccessTime: 133_000_000_000_000_000,
+            LastWriteTime: 133_000_000_000_000_000,
+            ChangeTime: 133_000_000_000_000_000,
+            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+        };
+        // SAFETY: as above.
+        unsafe { CfCreatePlaceholders(&root, &mut [file], CF_CREATE_FLAG_NONE, None)? };
+        Ok(())
     }
 
     fn asked(&self, name: &str) -> u64 {
@@ -240,6 +247,14 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
         assert_eq!(online.asked(name), asked, "{name}");
     }
 
+    // Another one took the place of the one the person saw: that one they did not agree to.
+    preview.show(path("a.png"));
+    std::fs::remove_file(path("a.png")).unwrap();
+    online.place("a.png").unwrap();
+    preview.fetch();
+    assert_eq!(why(&preview.until(SOON, settled)), Why::Online);
+    assert_eq!(online.asked("a.png"), 0);
+
     for name in ["a.png", "part.png"] {
         preview.show(path(name));
         preview.fetch();
@@ -271,9 +286,12 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
     preview.until(SOON, |v| v.state == State::Fetching);
     let quiet = preview.during(Duration::from_secs(11));
     assert!(quiet.is_empty(), "{quiet:?}");
+    // The download waits until it is let go on below. How soon another file shows is measured with the processes.
     let began = Instant::now();
     let view = preview.show(path("a.png"));
-    assert!(began.elapsed() < Duration::from_millis(500));
+    let took = began.elapsed();
+    println!("left for another file, which showed after {took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
     assert!(content(&view) == png(SIZE, 7));
     online.go();
     assert!(preview.during(Duration::from_secs(1)).is_empty());

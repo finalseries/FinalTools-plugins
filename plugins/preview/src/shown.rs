@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,9 @@ pub const READ: &str = "--read";
 
 /// How long the process has to end by itself once it is told to.
 const LAST: Duration = Duration::from_secs(1);
+
+/// Orders the process may be behind with. One that is behind with more does not listen, and another takes its place.
+const WAITING: usize = 16;
 
 /// To the process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,7 +128,7 @@ struct Running {
     process: Child,
     /// To the thread that writes to it: one that does not listen keeps that thread waiting, and nobody else. Its input ends
     /// when this is dropped.
-    input: Sender<Vec<u8>>,
+    input: SyncSender<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -155,11 +158,13 @@ impl Preview {
 
     /// Starts the process if there is none. One that broke is not started again before something is chosen.
     pub fn tell(&mut self, order: &Order, problems: &Path) {
-        let frame = wire::encode(order, &[]);
+        let mut frame = wire::encode(order, &[]);
         if lock(&self.panel).alive {
             if let Some(running) = &self.running {
-                let _ = running.input.send(frame);
-                return;
+                frame = match running.input.try_send(frame) {
+                    Ok(()) => return,
+                    Err(TrySendError::Full(frame) | TrySendError::Disconnected(frame)) => frame,
+                };
             }
         }
         if !matches!(order, Order::File(_) | Order::Item { .. }) {
@@ -168,7 +173,7 @@ impl Preview {
         self.close_process();
         match self.start(problems) {
             Ok(running) => {
-                let _ = running.input.send(frame);
+                let _ = running.input.try_send(frame);
                 self.running = Some(running);
             }
             Err(_) => lock(&self.panel).say("预览没有启动，请再试一次"),
@@ -187,7 +192,7 @@ impl Preview {
             .spawn()?;
         let pipes = process.stdin.take().zip(process.stdout.take());
         let (mut pipe, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
-        let (input, orders) = channel::<Vec<u8>>();
+        let (input, orders) = sync_channel::<Vec<u8>>(WAITING);
         std::thread::spawn(move || {
             // One that is gone is heard of by the thread below.
             while let Ok(frame) = orders.recv() {

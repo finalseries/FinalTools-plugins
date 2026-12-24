@@ -194,6 +194,12 @@ pub(crate) struct Mark {
 }
 
 impl Mark {
+    /// Whether that is this file, as it was. One that would be fetched by being opened has no number before it is.
+    fn is(&self, other: &Mark) -> bool {
+        let looks = |m: &Mark| (m.size, m.created, m.modified);
+        looks(self) == looks(other) && (self.id.is_none() || self.id == other.id)
+    }
+
     fn of(file: &Surveyed) -> Mark {
         let f = &file.facts;
         Mark {
@@ -454,28 +460,25 @@ fn by_kind(
 }
 
 /// Has the file fetched, by reading all of it: whoever keeps it online brings each piece as it is asked for. The person
-/// agreed to the one they had `seen`: of another one they are asked anew.
+/// agreed to the one they had `seen`. Of another one that is online they are asked anew, and nothing of it is read here.
 fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End> {
     match survey(path, false) {
         Err(Stop::Online(file)) => {
             found(&file, pipe);
-            if Mark::of(&file) != *seen {
+            if !seen.is(&Mark::of(&file)) {
                 return Err(End::Online);
             }
         }
         // It is here already, or there is something else about it.
         _ => return Ok(()),
     }
-    let file = survey(path, true);
-    // What reads it notices another file from here on. One that is not opened before it is agreed to has no number until now,
-    // and was compared by what its folder says.
-    if file
-        .as_ref()
-        .is_ok_and(|f| seen.id.is_some() && Mark::of(f) != *seen)
-    {
-        return Err(End::Online);
-    }
+    // To open it may be to fetch it, so that is said first.
     pipe.say(&Said::Fetching);
+    let file = survey(path, true);
+    if file.as_ref().is_ok_and(|f| !seen.is(&Mark::of(f))) {
+        // Another one took its place just now. It is looked at like any other, with nothing agreed to.
+        return Ok(());
+    }
     let failed = End::Failed(Reason::DownloadFailed);
     let fetched = || {
         let file = file.ok()?;

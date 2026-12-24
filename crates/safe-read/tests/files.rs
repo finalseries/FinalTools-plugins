@@ -9,6 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -399,16 +400,28 @@ fn a_change_between_two_pieces_is_noticed() {
     fs::remove_file(path).unwrap();
     let gone = Err(Fault::Failed(Reason::NotFound));
     assert_eq!(source.read(1 << 20, &mut into), gone);
-    // Missing for a moment, as when a program saves: it is the same file again.
-    let (path, mut source) = start("save");
-    let away = path.with_extension("away");
-    fs::rename(&path, &away).unwrap();
-    let back = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
-        fs::rename(away, path).unwrap();
+    // Missing for a moment, as when a program saves: it is the same file again. It is waited for half a second; on a computer
+    // too busy to bring it back within that, nothing is learnt, and it is done again.
+    let learnt = (0..10).any(|n| {
+        let (path, mut source) = start(&format!("save{n}"));
+        let away = path.with_extension("away");
+        let left = Instant::now();
+        fs::rename(&path, &away).unwrap();
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            fs::rename(away, path).unwrap();
+            left.elapsed()
+        });
+        let read = source.read(1 << 20, &mut into);
+        let took = back.join().unwrap();
+        if took > Duration::from_millis(400) {
+            println!("too busy: back after {took:?}, {read:?}");
+            return false;
+        }
+        assert_eq!(read, Ok(1 << 20), "back after {took:?}");
+        true
     });
-    assert_eq!(source.read(1 << 20, &mut into), Ok(1 << 20));
-    back.join().unwrap();
+    assert!(learnt);
 }
 
 #[test]
@@ -418,9 +431,9 @@ fn a_log_that_grows_shows_what_there_was() {
     let path = folder.file("a.log", "line\n".repeat(1_000));
     let mut log = fs::File::options().append(true).open(&path).unwrap();
     // Until the test is done with it, however long that takes.
-    let (done, is_done) = std::sync::mpsc::channel::<()>();
+    let (done, is_done) = channel::<()>();
     let writer = std::thread::spawn(move || {
-        while is_done.try_recv().is_err() {
+        while is_done.try_recv() == Err(TryRecvError::Empty) {
             std::io::Write::write_all(&mut log, b"more\n").unwrap();
             std::thread::sleep(Duration::from_millis(100));
         }
