@@ -209,6 +209,14 @@ fn starts_number(mut rest: &[char]) -> bool {
     }
 }
 
+/// A sum without the last digits, which are not right: `0.1+0.2-0.3` is 0. How many are depends on the largest part of it.
+fn settled(sum: f64, largest: f64) -> f64 {
+    let decimals = 14.0 - largest.max(1e-200).log10().floor();
+    let step = 10f64.powi(decimals.max(0.0) as i32);
+    // No negative zero.
+    (sum * step).round() / step + 0.0
+}
+
 /// A number, or a sum of some.
 struct Sum<'a> {
     text: &'a [char],
@@ -219,9 +227,11 @@ struct Sum<'a> {
 impl Sum<'_> {
     fn whole(&mut self) -> Option<f64> {
         let mut sum = self.product()?;
+        let mut largest = sum.abs();
         while let Some(sign) = self.sign("+-") {
             let next = self.product()?;
-            sum += if sign == '+' { next } else { -next };
+            largest = largest.max(next.abs());
+            sum = settled(if sign == '+' { sum + next } else { sum - next }, largest);
         }
         sum.is_finite().then_some(sum)
     }
@@ -464,6 +474,11 @@ mod tests {
             ("(100 + 20) * 2 / 3 美元", 80.0, "USD", ""),
             ("100-20.5usd", 79.5, "USD", ""),
             ("0 usd", 0.0, "USD", ""),
+            ("0.1+0.2-0.3 usd", 0.0, "USD", ""),
+            ("0.3-0.1-0.2 usd", 0.0, "USD", ""),
+            ("1.00000001-1 usd", 1e-8, "USD", ""),
+            ("100000.1-100000 usd", 0.1, "USD", ""),
+            ("999999999999999.5+0.5 usd", 1e15, "USD", ""),
             (".5 usd", 0.5, "USD", ""),
         ] {
             let (amount, from, to) = (Some(amount), from.into(), to.into());
@@ -558,6 +573,7 @@ mod tests {
             ("- 5 usd", "- 5 usd"),
             ("usd -.5", "-.5"),
             ("0.000000001 usd", "0.000000001 usd"),
+            ("0.000000002-0.000000001", "0.000000002-0.000000001"),
             ("1.2.3 usd", "1.2.3 usd"),
             ("1.5,000 usd", "1.5,000 usd"),
             ("5千3万 usd", "5千3万 usd"),
