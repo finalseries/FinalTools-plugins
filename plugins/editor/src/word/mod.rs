@@ -1,6 +1,6 @@
 //! Word files: reading, editing and writing them. What is not understood stays as it is in the file.
 
-mod breaks;
+pub mod breaks;
 pub mod cut;
 pub mod edit;
 pub mod layout;

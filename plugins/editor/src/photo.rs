@@ -41,3 +41,29 @@ pub fn read(bytes: &[u8]) -> Option<(ImageFormat, bool, DynamicImage)> {
     image.apply_orientation(way);
     Some((kind, way != Orientation::NoTransforms, image))
 }
+
+/// A signature as a PNG file with nothing behind its ink: one that was photographed or scanned has paper there.
+pub fn ink(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (_, _, image) = read(bytes)?;
+    let mut image = image.thumbnail(1600, 1600).to_rgba8();
+    if image.pixels().all(|p| p.0[3] > 250) {
+        let light = |p: &image::Rgba<u8>| {
+            let [r, g, b, _] = p.0.map(u32::from);
+            (r * 3 + g * 6 + b) / 10
+        };
+        let mut all: Vec<u32> = image.pixels().map(light).collect();
+        all.sort_unstable();
+        // Most of it is paper; the darkest part is ink.
+        let paper = all[all.len() * 7 / 10] as f32;
+        let ink = all[all.len() / 200] as f32;
+        if paper - ink > 40. {
+            for pixel in image.pixels_mut() {
+                let there = (paper * 0.93 - light(pixel) as f32) / (paper * 0.93 - ink) * 1.6;
+                pixel.0[3] = (there.clamp(0., 1.) * 255.) as u8;
+            }
+        }
+    }
+    let mut out = Cursor::new(Vec::new());
+    image.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}

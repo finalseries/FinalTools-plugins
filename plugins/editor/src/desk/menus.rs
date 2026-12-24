@@ -18,6 +18,9 @@ pub(super) enum Menu {
     Align,
     Spacing,
     Table,
+    /// The signatures there are, and the pad to write one on.
+    Sign,
+    Draw,
     /// The tools from this one on.
     More(usize),
 }
@@ -72,7 +75,7 @@ fn row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .child(mark)
 }
 
-fn line() -> AnyElement {
+pub(super) fn line() -> AnyElement {
     let line = div().h(px(1.)).my(px(4.)).mx(px(6.)).flex_none();
     line.bg(theme::line()).into_any_element()
 }
@@ -88,7 +91,7 @@ impl Desk {
     }
 
     /// A line of a menu. The menu is gone when it is clicked.
-    fn choice(
+    pub(super) fn choice(
         &self,
         id: impl Into<ElementId>,
         words: impl Into<SharedString>,
@@ -244,6 +247,8 @@ impl Desk {
                 (126., all.into())
             }
             Menu::Table => self.table_menu(cx),
+            Menu::Sign => (244., self.signatures(cx)),
+            Menu::Draw => (signing::PAD.0 + 12., self.pad(cx)),
             Menu::More(from) => {
                 let all = self.rest(from, cx).into_iter();
                 let all = all.map(|tool| self.rare(tool, cx));
@@ -266,7 +271,7 @@ impl Desk {
         }
         let picture = match face {
             Face::Icon("") | Face::Words(..) => None,
-            Face::Icon(data) | Face::Color(data, _) => Some(icon(data)),
+            Face::Icon(data) | Face::Color(data, _) | Face::Both(data, _) => Some(icon(data)),
         };
         let x = self.menu.map_or(8., |m| m.1);
         self.choice(name, name, on, cx, move |d, w, cx| match &does {
@@ -279,7 +284,7 @@ impl Desk {
         .into_any_element()
     }
 
-    fn dot(
+    pub(super) fn dot(
         &self,
         id: impl Into<ElementId>,
         color: Hsla,

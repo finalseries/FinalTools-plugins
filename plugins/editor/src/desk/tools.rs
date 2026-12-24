@@ -13,7 +13,12 @@ pub(super) const ROW: f32 = 38.;
 pub(super) type Act = Rc<dyn Fn(&mut Desk, &mut Window, &mut Context<Desk>)>;
 
 /// What a button says when the mouse rests on it.
-pub(super) struct Tip(pub SharedString);
+pub(crate) struct Tip(pub SharedString);
+
+/// Shows it.
+pub(crate) fn tip(words: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |_, cx| AnyView::from(cx.new(|_| Tip(words.into())))
+}
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -32,7 +37,7 @@ impl Render for Tip {
     }
 }
 
-pub(super) fn icon(data: &'static str) -> gpui::Svg {
+pub(crate) fn icon(data: &'static str) -> gpui::Svg {
     svg()
         .data(data.as_bytes())
         .size(px(17.))
@@ -51,6 +56,8 @@ pub(super) enum Face {
     Color(&'static str, Hsla),
     /// Words in a box of this width.
     Words(SharedString, f32),
+    /// A picture and what it means, for tools that are not in every program.
+    Both(&'static str, &'static str),
 }
 
 #[derive(Clone)]
@@ -116,6 +123,8 @@ impl Tool {
         match (&self.does, &self.face) {
             (Does::Gap, _) => 9.,
             (_, Face::Words(_, width)) => *width,
+            (Does::Menu(_), Face::Both(..)) => 78.,
+            (_, Face::Both(..)) => 60.,
             (Does::Menu(_), _) => 40.,
             _ => 28.,
         }
@@ -217,6 +226,7 @@ impl Desk {
                 let line = line.left(px(6.)).bg(*color);
                 button.relative().child(icon(data).mb(px(3.))).child(line)
             }
+            Face::Both(data, words) => button.gap(px(4.)).child(icon(data)).child(*words),
             Face::Words(words, _) => button
                 .justify_between()
                 .px(px(6.))
@@ -284,6 +294,7 @@ impl Desk {
             Page::Word(view) => !view.read(cx).locked,
             Page::Rich { .. } => true,
             Page::Plain(view) => !view.read(cx).locked,
+            Page::Pdf(view) => !view.read(cx).locked(),
         }
     }
 
@@ -307,18 +318,23 @@ impl Desk {
             match &self.page {
                 Page::Rich { view, .. } => all.extend(markdown(view.read(cx).editor())),
                 Page::Word(view) => all.extend(word(view.read(cx))),
+                Page::Pdf(view) => all.extend(pdf(view.read(cx))),
                 _ => {}
             }
         }
         all
     }
 
-    fn right(&self, _: &App) -> Vec<Tool> {
+    fn right(&self, cx: &App) -> Vec<Tool> {
         let finding = self.entry.as_ref().is_some_and(|e| e.what == For::Find);
         let find = Tool::new(
             icons::FIND,
             "查找",
-            "Ctrl+F，替换 Ctrl+H",
+            if self.kind == Kind::Pdf {
+                "Ctrl+F"
+            } else {
+                "Ctrl+F，替换 Ctrl+H"
+            },
             |d, w, cx| {
                 if d.entry.as_ref().is_some_and(|e| e.what == For::Find) {
                     d.leave(w, cx);
@@ -328,6 +344,10 @@ impl Desk {
             },
         );
         let mut all = vec![find.on(finding)];
+        if let Page::Pdf(view) = &self.page {
+            let panel = Tool::new(icons::PANEL, "页面", "Ctrl+\\", |d, _, cx| d.toggle_pages(cx));
+            all.push(panel.on(view.read(cx).panel));
+        }
         if self.kind == Kind::Markdown && self.file.locked.is_none() {
             let source = matches!(self.page, Page::Plain(_));
             let turn = Tool::new(icons::SOURCE, "源码", "Ctrl+/", |d, w, cx| d.turn(w, cx));
@@ -362,7 +382,7 @@ impl Desk {
         all.push(Tool::new("", "另存为…", "Ctrl+Shift+S", |d, w, cx| {
             d.ask_place(false, w, cx)
         }));
-        if self.free(cx) {
+        if self.replaces(cx) {
             all.push(Tool::new(icons::REPLACE, "替换", "Ctrl+H", |d, w, cx| {
                 d.enter_replace(w, cx)
             }));
@@ -457,6 +477,37 @@ fn markdown(editor: &gpdoc_plugin::prelude::Editor) -> Vec<Tool> {
         all.push(run(icons::SOURCE, "代码块", "行首输入“``` ”", code));
     }
     all
+}
+
+fn pdf(view: &PdfView) -> Vec<Tool> {
+    use crate::pdf::Tool as Use;
+    let tool = |icon, name, words, keys, tool: Use| {
+        let mut one = Tool::new(icon, name, keys, move |d, _, cx| {
+            if let Page::Pdf(view) = &d.page {
+                view.update(cx, |v, cx| {
+                    // Once more puts it away.
+                    let same = v.tool == tool;
+                    v.set_tool(if same { Use::Look } else { tool }, cx);
+                });
+            }
+        });
+        one.face = Face::Both(icon, words);
+        one.on(view.tool == tool)
+    };
+    let mut look = tool(icons::LOOK, "选择", "", "V", Use::Look);
+    look.face = Face::Icon(icons::LOOK);
+    let mut picture = Tool::new(icons::PICTURE, "放一张图片", "", |d, w, cx| d.ask_picture(w, cx));
+    picture.face = Face::Both(icons::PICTURE, "图片");
+    vec![
+        Tool::gap(),
+        look,
+        tool(icons::MARKER, "高亮文字", "高亮", "H", Use::Mark),
+        tool(icons::ADD_TEXT, "在页面上加字", "加字", "T", Use::Write),
+        tool(icons::EDIT_TEXT, "改页面原有的字", "改字", "E", Use::Retype),
+        Tool::gap(),
+        Tool::menu(Face::Both(icons::SIGN, "签名"), "签名", Menu::Sign),
+        picture,
+    ]
 }
 
 /// A size as Chinese documents name it, or in points.

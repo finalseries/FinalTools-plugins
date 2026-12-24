@@ -2,9 +2,10 @@
 
 mod bars;
 mod menus;
+mod signing;
 #[cfg(test)]
 mod tests;
-mod tools;
+pub(crate) mod tools;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ use gpui::{
 use crate::app::{self, Shared};
 use crate::file::{self, hash, File, Kind, SaveError, Whole};
 use crate::md::{self, Source};
+use crate::pdf::{Found, Insert, Paper, PdfView, Refused, Told};
 use crate::plain::{Changed, Place, PlainView};
 use crate::store::{Body, Draft, Store};
 use crate::text::Code;
@@ -52,6 +54,7 @@ enum Page {
     },
     Plain(Entity<PlainView>),
     Word(Entity<WordView>),
+    Pdf(Entity<PdfView>),
 }
 
 /// What a box below the buttons is for.
@@ -85,6 +88,8 @@ enum Then {
     Replace,
     Utf8,
     Discard,
+    /// Puts words over the ones of a PDF that could not be changed.
+    Cover,
 }
 
 /// A place to save to, and what was there when it was chosen ([`file::seen`]).
@@ -130,6 +135,8 @@ pub struct Desk {
     menu: Option<(menus::Menu, f32)>,
     /// The rows and columns of a new table under the mouse.
     pick: (usize, usize),
+    /// What is drawn on the pad for signatures.
+    ink: signing::Ink,
     zoom: f32,
     /// Where the draft is kept, and whether one is.
     place: PathBuf,
@@ -176,6 +183,7 @@ impl Desk {
             entry: None,
             menu: None,
             pick: (0, 0),
+            ink: signing::Ink::default(),
             zoom: store.zoom(),
             place: store.place(),
             kept: false,
@@ -250,6 +258,12 @@ impl Desk {
                 let focus = view.focus_handle(cx);
                 window.focus(&focus, cx);
             }
+            // The keys stay with what is typed on a page.
+            Page::Pdf(view) if view.read(cx).typing() => {}
+            Page::Pdf(view) => {
+                let focus = view.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
         }
     }
 
@@ -259,6 +273,7 @@ impl Desk {
             Page::Rich { view, .. } => view.read(cx).editor().revision(),
             Page::Plain(view) => view.read(cx).buffer.revision(),
             Page::Word(view) => view.read(cx).editor.revision(),
+            Page::Pdf(view) => view.read(cx).paper.revision(),
         }
     }
 
@@ -279,6 +294,10 @@ impl Desk {
             let bytes = view.read(cx).editor.write()?;
             return Ok((Body::Bytes(bytes.into()), Vec::new()));
         }
+        if let Page::Pdf(view) = &self.page {
+            let bytes = view.read(cx).paper.write()?;
+            return Ok((Body::Bytes(bytes.into()), Vec::new()));
+        }
         match self.text(cx) {
             Ok((text, lost)) => Ok((Body::Text(text), lost)),
             Err(where_) => Err(format!(
@@ -290,7 +309,7 @@ impl Desk {
     /// A text as it would be in the file.
     fn text(&self, cx: &App) -> Result<(String, Vec<String>), String> {
         match &self.page {
-            Page::Start | Page::Word(_) => Ok(Default::default()),
+            Page::Start | Page::Word(_) | Page::Pdf(_) => Ok(Default::default()),
             Page::Plain(view) => Ok((view.read(cx).buffer.text(), Vec::new())),
             Page::Rich { view, source } => {
                 let blocks = view.read(cx).editor().document().blocks();
@@ -366,6 +385,94 @@ impl Desk {
         cx.notify();
     }
 
+    fn show_pdf(
+        &mut self,
+        paper: Paper,
+        clean: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry = None;
+        let panel = cx.global::<Shared>().store.on("pages") && paper.leaves().len() > 1;
+        let view = cx.new(|cx| {
+            let mut view = PdfView::new(paper, cx);
+            view.panel = panel;
+            view
+        });
+        self.watch.truncate(1);
+        let more = [
+            cx.subscribe_in(&view, window, |desk, _, _: &Changed, window, cx| {
+                desk.touched(window, cx);
+            }),
+            cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()),
+            cx.subscribe(&view, |desk, _, told: &Told, cx| {
+                desk.status = told.what.clone();
+                desk.alarm = told.alarm;
+                cx.notify();
+            }),
+            cx.subscribe(&view, |desk, _, found: &Found, cx| {
+                desk.found(found.0);
+                cx.notify();
+            }),
+            cx.subscribe_in(&view, window, |desk, _, _: &Insert, window, cx| {
+                desk.ask_pages(window, cx);
+            }),
+            cx.subscribe_in(&view, window, |desk, _, why: &Refused, window, cx| {
+                desk.ask(
+                    why.0.clone(),
+                    "可以在原处盖一块底色，再写上新的字。看上去是改好了，但原来的字还在文件里，能被搜到或复制出来。",
+                    vec![("盖住再写", Then::Cover), ("取消", Then::Nothing)],
+                    window,
+                    cx,
+                );
+            }),
+        ];
+        self.watch.extend(more);
+        self.page = Page::Pdf(view);
+        self.seen = self.revision(cx);
+        self.clean = clean.then_some(self.seen);
+        self.name(window, cx);
+        cx.notify();
+    }
+
+    /// Asks for another PDF, whose pages come after the one that is looked at.
+    fn ask_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("插入 PDF".into()),
+        });
+        cx.spawn_in(window, async move |desk, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = desk.update(cx, |desk, cx| {
+                    let read = paths.first().map(|path| File::load(path).map(|f| f.1));
+                    match (read, &desk.page) {
+                        (Some(Ok(bytes)), Page::Pdf(view)) => {
+                            view.update(cx, |v, cx| v.insert(&bytes, cx));
+                        }
+                        (Some(Err(why)), _) => desk.warn(format!("插入不了：{why}")),
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// What is typed on a page of a PDF becomes part of it. Tells whether something was typed.
+    fn settle(&mut self, cx: &mut Context<Self>) -> bool {
+        match &self.page {
+            Page::Pdf(view) => view.update(cx, |v, cx| {
+                let typing = v.typing();
+                v.settle(cx);
+                typing
+            }),
+            _ => false,
+        }
+    }
+
     /// Changes the Word document.
     fn word(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Editor)) {
         if let Page::Word(view) = &self.page {
@@ -419,6 +526,7 @@ impl Desk {
         let kind = Kind::of(path);
         let done = match kind {
             Kind::Word => self.load_word(path, window, cx),
+            Kind::Pdf => self.load_pdf(path, window, cx),
             _ => self.load_text(path, kind, window, cx),
         };
         if let Err(why) = &done {
@@ -452,6 +560,22 @@ impl Desk {
         self.file = file;
         self.say_locked();
         self.show_word(editor, true, window, cx);
+        Ok(())
+    }
+
+    fn load_pdf(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (mut file, bytes) = File::load(path)?;
+        let paper = Paper::open(bytes)?;
+        file.locked = paper.locked;
+        self.kind = Kind::Pdf;
+        self.file = file;
+        self.say_locked();
+        self.show_pdf(paper, true, window, cx);
         Ok(())
     }
 
@@ -520,6 +644,13 @@ impl Desk {
         let Ok(bytes) = std::fs::read(whole) else {
             return false;
         };
+        if self.kind == Kind::Pdf {
+            let Ok(paper) = Paper::open(bytes) else {
+                return false;
+            };
+            self.show_pdf(paper, false, window, cx);
+            return true;
+        }
         let Ok(editor) = Editor::open(bytes.into()) else {
             return false;
         };
@@ -547,8 +678,14 @@ impl Desk {
         }
         self.name(window, cx);
         if self.keeping.is_none() {
+            // A large file is written less often.
+            let size = match &self.page {
+                Page::Pdf(view) => view.read(cx).paper.size(),
+                _ => 0,
+            };
+            let wait = DRAFT + Duration::from_micros(size as u64 / 5);
             self.keeping = Some(cx.spawn(async move |desk, cx| {
-                cx.background_executor().timer(DRAFT).await;
+                cx.background_executor().timer(wait).await;
                 let _ = desk.update(cx, |desk, cx| {
                     desk.keeping = None;
                     desk.keep(cx);
@@ -621,6 +758,17 @@ impl Desk {
 
     fn write(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.page, Page::Start) {
+            return;
+        }
+        if self.settle(cx) {
+            // The view tells what came of it when this is over.
+            self.focus_page(window, cx);
+            return cx.defer_in(window, |desk, window, cx| desk.write(order, window, cx));
+        }
+        let refused = matches!(&self.page, Page::Pdf(view) if view.read(cx).refused());
+        if refused && self.question.is_some() {
+            // What was typed did not go in, and there is a question about it.
+            self.closing = false;
             return;
         }
         let (body, lost) = match self.whole(cx) {
@@ -812,7 +960,17 @@ impl Desk {
         cx.notify();
         let mut order = std::mem::take(&mut self.asked);
         match then {
-            Then::Nothing => self.closing = false,
+            Then::Nothing => {
+                self.closing = false;
+                if let Page::Pdf(view) = &self.page {
+                    view.update(cx, |v, _| v.uncover());
+                }
+            }
+            Then::Cover => {
+                if let Page::Pdf(view) = &self.page {
+                    view.update(cx, |v, cx| v.cover(cx));
+                }
+            }
             Then::Save => self.save(window, cx),
             Then::SaveAs => self.ask_place(order.utf8, window, cx),
             Then::Over => {
@@ -835,6 +993,12 @@ impl Desk {
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.settle(cx) {
+            self.focus_page(window, cx);
+            if matches!(&self.page, Page::Pdf(view) if view.read(cx).refused()) {
+                return false;
+            }
+        }
         if !self.differs(cx) {
             self.unkeep();
             self.keeping = None;
@@ -895,6 +1059,21 @@ impl Desk {
         }
     }
 
+    /// Files were dropped on the window. A picture goes into a document that can have one.
+    fn dropped(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let picture = |path: &Path| {
+            let end = path.extension().unwrap_or_default().to_string_lossy();
+            word::view::format(&format!("x.{end}")).is_some()
+        };
+        match &*paths {
+            [path] if self.free(cx) && picture(path) && !matches!(self.page, Page::Plain(_)) => {
+                self.picture(path, window, cx);
+                self.focus_page(window, cx);
+            }
+            _ => self.open_all(paths, window, cx),
+        }
+    }
+
     /// From the document to its source, or back.
     fn turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file.locked.is_some() {
@@ -912,7 +1091,7 @@ impl Desk {
         };
         let saved = self.saved;
         match &self.page {
-            Page::Start | Page::Word(_) => return,
+            Page::Start | Page::Word(_) | Page::Pdf(_) => return,
             Page::Rich { view, .. } => {
                 // The caret goes to the beginning of the same block.
                 let editor = view.read(cx).editor();
@@ -980,7 +1159,28 @@ impl Desk {
                 view.update(cx, |v, cx| if redo { v.redo(cx) } else { v.undo(cx) })
             }
             Page::Word(view) => view.update(cx, |v, cx| v.back(redo, cx)),
+            Page::Pdf(view) => view.update(cx, |v, cx| v.back(redo, cx)),
         }
+    }
+
+    /// How large the document is shown.
+    fn zoom(&self, cx: &App) -> f32 {
+        match &self.page {
+            Page::Pdf(view) => view.read(cx).zoom(),
+            _ => self.zoom,
+        }
+    }
+
+    /// Larger or smaller by a step; none is back to the usual size, which for a PDF is that of the window.
+    fn step_zoom(&mut self, up: Option<bool>, cx: &mut Context<Self>) {
+        if let Page::Pdf(view) = &self.page {
+            view.update(cx, |v, cx| {
+                let zoom = up.map(|up| v.zoom() * if up { 1.15 } else { 1. / 1.15 });
+                v.set_zoom(zoom, cx);
+            });
+            return cx.notify();
+        }
+        self.set_zoom(up.map_or(1., |up| self.zoom + if up { 0.1 } else { -0.1 }), cx);
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -1007,13 +1207,14 @@ impl Desk {
             Page::Rich { view, .. } => view.update(cx, |_, cx| cx.notify()),
             Page::Plain(view) => view.update(cx, |v, cx| v.redraw(cx)),
             Page::Word(view) => view.update(cx, |_, cx| cx.notify()),
+            Page::Pdf(view) => view.update(cx, |_, cx| cx.notify()),
         }
         window.refresh();
         cx.notify();
     }
 
     /// What is selected, to look for it. Text of more than one line is none.
-    fn chosen(&self, cx: &App) -> String {
+    fn chosen(&self, cx: &mut Context<Self>) -> String {
         let text = match &self.page {
             Page::Start => String::new(),
             Page::Rich { view, .. } => {
@@ -1025,6 +1226,7 @@ impl Desk {
             }
             Page::Plain(view) => view.read(cx).buffer.selected(),
             Page::Word(view) => view.read(cx).editor.selected_text(),
+            Page::Pdf(view) => return view.update(cx, |v, _| v.selected()).replace('\n', " "),
         };
         if text.contains(['\n', '\u{fffc}']) {
             return String::new();
@@ -1080,9 +1282,14 @@ impl Desk {
         cx.notify();
     }
 
+    /// Whether what is found can be replaced.
+    fn replaces(&self, cx: &App) -> bool {
+        self.free(cx) && !matches!(self.page, Page::Pdf(_))
+    }
+
     /// Opens the boxes to find something and to put something else there.
     fn enter_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.free(cx) {
+        if !self.replaces(cx) {
             return;
         }
         if !self.entry.as_ref().is_some_and(|e| e.what == For::Find) {
@@ -1108,6 +1315,10 @@ impl Desk {
                 cx.notify();
             }),
             Page::Word(view) => view.update(cx, |v, cx| {
+                v.finding = what;
+                cx.notify();
+            }),
+            Page::Pdf(view) => view.update(cx, |v, cx| {
                 v.finding = what;
                 cx.notify();
             }),
@@ -1183,7 +1394,23 @@ impl Desk {
                 v.select_document(hit, window, cx).ok()?;
                 Some((nth, all))
             }),
+            Page::Pdf(view) => {
+                let found = view.update(cx, |v, cx| {
+                    v.finding = what.into();
+                    v.find(forward, cx)
+                });
+                let Some(found) = found else {
+                    self.say("正在找…");
+                    return cx.notify();
+                };
+                found
+            }
         };
+        self.found(nth);
+        cx.notify();
+    }
+
+    fn found(&mut self, nth: Option<(usize, usize)>) {
         if nth.is_some() {
             self.say("");
         } else {
@@ -1192,7 +1419,6 @@ impl Desk {
         if let Some(entry) = &mut self.entry {
             entry.nth = nth.or(Some((0, 0)));
         }
-        cx.notify();
     }
 
     /// Puts what the second box says in the place of what is found: here, or everywhere.
@@ -1207,7 +1433,7 @@ impl Desk {
         };
         let what = field.read(cx).buffer.text().to_lowercase();
         let with = with.read(cx).buffer.text();
-        if what.is_empty() || !self.free(cx) {
+        if what.is_empty() || !self.replaces(cx) {
             return;
         }
         if all {
@@ -1220,7 +1446,7 @@ impl Desk {
                 Page::Rich { view, .. } => view.update(cx, |v, cx| {
                     rich::replace(v, &rich::all(v.editor(), &what), &with, window, cx)
                 }),
-                Page::Start => return,
+                Page::Start | Page::Pdf(_) => return,
             };
             match count {
                 0 => self.warn("没有找到"),
@@ -1248,7 +1474,7 @@ impl Desk {
                     let here = [(range.start.0, range.end.0)];
                     rich::replace(v, &here, &with, window, cx);
                 }),
-                Page::Start => return,
+                Page::Start | Page::Pdf(_) => return,
             }
         }
         if let Page::Word(view) = &self.page {
@@ -1290,6 +1516,10 @@ impl Desk {
             Page::Word(view) => {
                 let bytes = std::fs::read(path).unwrap_or_default();
                 view.update(cx, |v, cx| v.insert_picture(&bytes, cx))
+            }
+            Page::Pdf(view) => {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                view.update(cx, |v, cx| v.hold(&bytes, false, cx))
             }
             Page::Rich { view, .. } => {
                 let folder = self.path().and_then(Path::parent);
@@ -1418,12 +1648,26 @@ impl Desk {
                     window.remove_window();
                 }
             }
-            ("=" | "+", _) => self.set_zoom(self.zoom + 0.1, cx),
-            ("-", false) => self.set_zoom(self.zoom - 0.1, cx),
-            ("0", false) => self.set_zoom(1., cx),
+            ("=" | "+", _) => self.step_zoom(Some(true), cx),
+            ("-", false) => self.step_zoom(Some(false), cx),
+            ("0", false) => self.step_zoom(None, cx),
+            ("\\", false) if self.kind == Kind::Pdf => self.toggle_pages(cx),
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Shows the pages beside a PDF, or puts them away.
+    fn toggle_pages(&mut self, cx: &mut Context<Self>) {
+        if let Page::Pdf(view) = &self.page {
+            let on = view.update(cx, |v, cx| {
+                v.panel = !v.panel;
+                cx.notify();
+                v.panel
+            });
+            cx.global::<Shared>().store.set("pages", on.into());
+            cx.notify();
+        }
     }
 
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1451,6 +1695,13 @@ impl Desk {
                 .overflow_hidden()
                 .child(view.clone())
                 .children(self.table_strip(cx))
+                .into_any_element(),
+            Page::Pdf(view) => div()
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .child(view.clone())
+                .children(self.paper_strip(cx))
                 .into_any_element(),
             Page::Rich { view, .. } => EditorSurface::new(view)
                 .layout(|page| {
@@ -1519,8 +1770,7 @@ impl Render for Desk {
                         ScrollDelta::Lines(l) => l.y,
                     };
                     cx.stop_propagation();
-                    let step = if y > 0. { 0.1 } else { -0.1 };
-                    let _ = me.update(cx, |desk, cx| desk.set_zoom(desk.zoom + step, cx));
+                    let _ = me.update(cx, |desk, cx| desk.step_zoom(Some(y > 0.), cx));
                 });
             },
         );
@@ -1542,7 +1792,7 @@ impl Render for Desk {
             .on_action(cx.listener(|d, _: &rich::Copy, window, cx| d.copy(false, window, cx)))
             .on_action(cx.listener(|d, _: &rich::Cut, window, cx| d.copy(true, window, cx)))
             .on_drop(cx.listener(|desk, paths: &ExternalPaths, window, cx| {
-                desk.open_all(paths.paths().to_vec(), window, cx);
+                desk.dropped(paths.paths().to_vec(), window, cx);
             }))
             .children(self.tools(window, cx))
             .children(self.entry_bar(cx))

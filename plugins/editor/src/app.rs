@@ -1,11 +1,8 @@
 //! The program: what FinalTools asks of it, and its windows.
 
-use std::collections::VecDeque;
-use std::future::poll_fn;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
-use std::task::{Poll, Waker};
+use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::ToPlugin;
@@ -19,6 +16,7 @@ use gpui::{
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 
 use crate::desk::{Begin, Desk};
+use crate::mail::Mail;
 use crate::store::Store;
 use crate::{pictures, theme};
 
@@ -31,41 +29,7 @@ enum Ask {
     Keep(mpsc::Sender<()>),
 }
 
-#[derive(Default)]
-struct Inbox {
-    asks: VecDeque<Ask>,
-    waker: Option<Waker>,
-}
-
-/// The way from FinalTools' thread to the windows'.
-#[derive(Clone, Default)]
-pub struct Mail(Arc<Mutex<Inbox>>);
-
-impl Mail {
-    fn send(&self, ask: Ask) {
-        let mut own = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        own.asks.push_back(ask);
-        if let Some(waker) = own.waker.take() {
-            waker.wake();
-        }
-    }
-
-    async fn next(&self) -> Ask {
-        poll_fn(|cx| {
-            let mut own = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            match own.asks.pop_front() {
-                Some(ask) => Poll::Ready(ask),
-                None => {
-                    own.waker = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
-        })
-        .await
-    }
-}
-
-static MAIL: Mutex<Option<Mail>> = Mutex::new(None);
+static MAIL: Mutex<Option<Mail<Ask>>> = Mutex::new(None);
 
 /// What FinalTools talks to, on a thread of its own.
 #[derive(Default)]
@@ -143,11 +107,11 @@ pub fn run_alone(folder: PathBuf, dark: bool, files: Vec<PathBuf>) {
     });
 }
 
-fn serve(mail: Mail) {
+fn serve(mail: Mail<Ask>) {
     start(mail, |_| ());
 }
 
-fn start(mail: Mail, first: impl FnOnce(&mut App) + 'static) {
+fn start(mail: Mail<Ask>, first: impl FnOnce(&mut App) + 'static) {
     let platform = gpui_platform_windows::WindowsPlatform::new(false).expect("a screen");
     Application::with_platform(Rc::new(platform))
         .with_assets(pictures::Pictures)

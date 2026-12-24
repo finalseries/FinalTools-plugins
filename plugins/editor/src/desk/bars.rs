@@ -1,9 +1,9 @@
 //! What a window shows around the document besides the buttons: the row to find things with, the line below, questions,
 //! and the page it begins with.
 
-use gpui::{AnyView, Div, ElementId, FontWeight, Stateful};
+use gpui::{Div, ElementId, FontWeight, Stateful};
 
-use super::tools::{bar, icon, Tip};
+use super::tools::{bar, icon, tip};
 use super::*;
 use crate::icons;
 
@@ -67,7 +67,14 @@ impl Desk {
                     .child(boxed(field, 260.))
                     .child(up.child(icon(icons::UP)))
                     .child(down.child(icon(icons::DOWN)))
-                    .child(name("").min_w(px(48.)).child(count));
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(4.))
+                            .min_w(px(48.))
+                            .text_color(theme::faint())
+                            .child(count),
+                    );
                 match with {
                     Some(with) => bar
                         .child(name("替换为"))
@@ -76,7 +83,7 @@ impl Desk {
                         .child(self.words("全部替换", "Ctrl+Enter", cx, |d, w, cx| {
                             d.replace(true, w, cx)
                         })),
-                    None if self.free(cx) => bar.child(self.words(
+                    None if self.replaces(cx) => bar.child(self.words(
                         "替换…",
                         "Ctrl+H",
                         cx,
@@ -120,6 +127,10 @@ impl Desk {
                 self.count.set((now, count));
                 format!("{count} 字")
             }
+            Page::Pdf(view) => {
+                let view = view.read(cx);
+                format!("第 {} / {} 页", view.here() + 1, view.paper.leaves().len())
+            }
             _ => self.file.form.name(),
         }
     }
@@ -145,27 +156,28 @@ impl Desk {
         if !shown {
             return Some(bar);
         }
-        let step = |id: &'static str, data, by: f32, cx: &mut Context<Self>| {
+        let step = |id: &'static str, data, up, cx: &mut Context<Self>| {
             let button = self.button(id, "", false, cx, move |d, _, cx| {
-                d.set_zoom(d.zoom + by, cx)
+                d.step_zoom(Some(up), cx)
             });
             let picture = icon(data).size(px(13.)).text_color(theme::faint());
             button.h(px(20.)).min_w(px(20.)).child(picture)
         };
-        let less = step("smaller", icons::MINUS, -0.1, cx);
-        let more = step("larger", icons::PLUS, 0.1, cx);
+        let less = step("smaller", icons::MINUS, false, cx);
+        let more = step("larger", icons::PLUS, true, cx);
         let zoom = div()
             .id("zoom")
             .flex_none()
             .w(px(38.))
             .text_center()
             .cursor_pointer()
-            .child(format!("{:.0}%", self.zoom * 100.))
-            .tooltip(|_, cx| {
-                let tip = "Ctrl+滚轮缩放，点一下回到 100%";
-                AnyView::from(cx.new(|_| Tip(tip.into())))
-            })
-            .on_click(cx.listener(|desk, _, _, cx| desk.set_zoom(1., cx)));
+            .child(format!("{:.0}%", self.zoom(cx) * 100.))
+            .tooltip(tip(if self.kind == Kind::Pdf {
+                "Ctrl+滚轮缩放，点一下适合窗口"
+            } else {
+                "Ctrl+滚轮缩放，点一下回到 100%"
+            }))
+            .on_click(cx.listener(|desk, _, _, cx| desk.step_zoom(None, cx)));
         let zoom = div()
             .flex()
             .items_center()

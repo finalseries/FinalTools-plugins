@@ -87,8 +87,8 @@ fn a_window_opens_and_what_is_typed_outlives_the_end() {
         GetClientRect(window, &mut client).unwrap();
         GetDpiForWindow(window) as f32 / 96.
     };
-    let x = client.right as f32 / 2. - 130. * scale;
-    let at = ((111. * scale) as isize) << 16 | x as isize;
+    let x = client.right as f32 / 2. - 42. * scale;
+    let at = ((63. * scale) as isize) << 16 | x as isize;
     for (message, button) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
         post(window, message, button, at);
     }
