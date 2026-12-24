@@ -1,0 +1,434 @@
+//! One test: how long an answer takes, then as much down as goes, then as much up.
+//!
+//! **Speed** is what several connections move together ([`Times::lines`]), counted from the time they are up to speed
+//! ([`Times::warm`]) to the end. One connection alone does not fill a fast line.
+//!
+//! **Latency** is the time of a TCP handshake: a request would count the server's own work too, which is several times
+//! that. Where a handshake does not go to the server, with a proxy or a VPN that answers in its place, it is a request's
+//! time without what the server says it worked.
+
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::http::{proxied, Site};
+use crate::server::{self, Server};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fail {
+    /// No name, no connection, or it broke.
+    Unreachable,
+    /// The server answered with this status.
+    Refused(u32),
+    /// The server has had enough of this computer for so many seconds; 0 when it does not say how many.
+    Later(u32),
+    /// The person did not want it any more.
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    Down,
+    Up,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Stage {
+    #[default]
+    Latency,
+    Down,
+    Up,
+    Over,
+}
+
+/// In milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Latency {
+    pub ms: f64,
+    /// How much one differs from the next.
+    pub jitter: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Speed {
+    /// Megabits in a second.
+    pub mbps: f64,
+    /// The latency meanwhile, in milliseconds.
+    pub loaded: Option<f64>,
+}
+
+/// What is known so far.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Report {
+    pub stage: Stage,
+    /// The server's name, and its data centre.
+    pub server: String,
+    pub place: Option<String>,
+    pub latency: Option<Latency>,
+    pub down: Option<Speed>,
+    pub up: Option<Speed>,
+    /// The speed right now, in the stages that have one.
+    pub live: f64,
+    /// How much of this stage is done, from 0 to 1.
+    pub part: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Times {
+    /// Connections at once.
+    pub lines: usize,
+    /// How long each way takes.
+    pub flow: Duration,
+    /// What of it does not count.
+    pub warm: Duration,
+    /// A way ends sooner, at half its time, when it has moved this many bytes: a very fast line is known by then.
+    pub plenty: u64,
+    /// How often the report is told.
+    pub tick: Duration,
+}
+
+impl Default for Times {
+    fn default() -> Times {
+        Times {
+            lines: 4,
+            flow: Duration::from_secs(6),
+            warm: Duration::from_millis(1500),
+            plenty: 400_000_000,
+            tick: Duration::from_millis(200),
+        }
+    }
+}
+
+/// Handshakes, or requests, for the latency.
+const KNOCKS: usize = 10;
+const BETWEEN_KNOCKS: Duration = Duration::from_millis(50);
+/// The same while bytes move, where each one is in their way.
+const BETWEEN_LOADED: Duration = Duration::from_millis(300);
+const KNOCK_WAIT: Duration = Duration::from_secs(1);
+/// No server on the internet is this near, in milliseconds: something on this computer answers in its place.
+const TOO_NEAR: f64 = 1.0;
+/// Bytes asked for at once. Cloudflare refuses 100 MB.
+const DOWN: u32 = 50_000_000;
+/// Bytes sent in one request: from the first to the last, twice as many each time one was over soon.
+const UP: (u32, u32) = (1 << 20, 16 << 20);
+const SOON: Duration = Duration::from_millis(500);
+const CHUNK: usize = 64 * 1024;
+/// How often in a row a connection may fail before it is given up.
+const TRIES: u32 = 3;
+const BEFORE_AGAIN: Duration = Duration::from_millis(300);
+/// How long the connections of one way have to end before the next begins.
+const TO_END: Duration = Duration::from_secs(2);
+/// The speed shown right now is that of this long.
+const LIVE: Duration = Duration::from_secs(1);
+
+/// Tests with the first of `servers` that does it. `tell` hears what is known, several times a second.
+pub fn run(
+    servers: &[Server],
+    times: Times,
+    stop: &AtomicBool,
+    mut tell: impl FnMut(&Report),
+) -> Result<Report, Fail> {
+    let mut failed = Fail::Unreachable;
+    for server in servers {
+        match with(server, times, stop, &mut tell) {
+            Err(Fail::Stopped) => return Err(Fail::Stopped),
+            // One that answers says more than one that does not.
+            Err(fail @ (Fail::Refused(_) | Fail::Later(_))) => failed = fail,
+            Err(_) => {}
+            Ok(report) => return Ok(report),
+        }
+    }
+    Err(failed)
+}
+
+fn with(
+    server: &Server,
+    times: Times,
+    stop: &AtomicBool,
+    tell: &mut impl FnMut(&Report),
+) -> Result<Report, Fail> {
+    let mut report = Report {
+        server: server.name.clone(),
+        ..Report::default()
+    };
+    tell(&report);
+    let site = Site::new(server)?;
+    // Whether it answers at all, and the connection the next requests use.
+    let mut answer = site.get(&server::down(0))?;
+    report.place = answer
+        .headers("CF-RAY")
+        .first()
+        .and_then(|ray| server::place(ray));
+    let _ = answer.read(&mut [0; 256]);
+    drop(answer);
+    let (probe, latency) = Probe::find(server, &site, stop)?;
+    report.latency = Some(latency);
+    let flow = |way, report: &mut Report, tell: &mut dyn FnMut(&Report)| {
+        flow(&site, way, times, &probe, stop, |live, part| {
+            report.live = live;
+            report.part = part;
+            tell(report);
+        })
+    };
+    report.stage = Stage::Down;
+    tell(&report);
+    report.down = Some(flow(Way::Down, &mut report, tell)?);
+    report.part = 0.0;
+    report.live = 0.0;
+    report.stage = Stage::Up;
+    tell(&report);
+    // The speed down is a result without the one up.
+    report.up = match flow(Way::Up, &mut report, tell) {
+        Err(Fail::Stopped) => return Err(Fail::Stopped),
+        up => up.ok(),
+    };
+    report.live = 0.0;
+    report.part = 1.0;
+    report.stage = Stage::Over;
+    Ok(report)
+}
+
+/// How the latency is measured on this line.
+#[derive(Clone)]
+enum Probe {
+    Handshake(SocketAddr),
+    Request(Site),
+}
+
+impl Probe {
+    /// The way that fits this line, and what it finds.
+    fn find(server: &Server, site: &Site, stop: &AtomicBool) -> Result<(Probe, Latency), Fail> {
+        if !proxied() {
+            let host = (server.host.as_str(), server.port);
+            let found = host.to_socket_addrs().ok();
+            let near = found.and_then(|mut all| {
+                all.find(|at| TcpStream::connect_timeout(at, KNOCK_WAIT).is_ok())
+            });
+            if let Some(at) = near {
+                let probe = Probe::Handshake(at);
+                let latency = probe.latency(stop)?;
+                if let Some(latency) = latency.filter(|l| l.ms >= TOO_NEAR) {
+                    return Ok((probe, latency));
+                }
+            }
+        }
+        let probe = Probe::Request(site.clone());
+        let latency = probe.latency(stop)?.ok_or(Fail::Unreachable)?;
+        Ok((probe, latency))
+    }
+
+    fn latency(&self, stop: &AtomicBool) -> Result<Option<Latency>, Fail> {
+        let mut took = Vec::new();
+        for _ in 0..KNOCKS {
+            if stop.load(Relaxed) {
+                return Err(Fail::Stopped);
+            }
+            took.extend(self.knock());
+            thread::sleep(BETWEEN_KNOCKS);
+        }
+        Ok(latency(&took))
+    }
+
+    /// In milliseconds.
+    fn knock(&self) -> Option<f64> {
+        let ms = |since: Instant| since.elapsed().as_secs_f64() * 1000.0;
+        match self {
+            Probe::Handshake(at) => {
+                let began = Instant::now();
+                let stream = TcpStream::connect_timeout(at, KNOCK_WAIT).ok()?;
+                let took = ms(began);
+                drop(stream);
+                Some(took)
+            }
+            Probe::Request(site) => {
+                let began = Instant::now();
+                let mut answer = site.get(&server::down(0)).ok()?;
+                let took = ms(began);
+                let worked = server::worked(&answer.headers("Server-Timing"));
+                // To its end, or the connection is not used again.
+                while answer.read(&mut [0; 256]).ok()? > 0 {}
+                // Its clock is not this one, and it rounds.
+                Some(if worked < took { took - worked } else { took })
+            }
+        }
+    }
+}
+
+/// The middle one of `took`, and the mean difference from one to the next.
+fn latency(took: &[f64]) -> Option<Latency> {
+    let steps = took.windows(2).map(|two| (two[1] - two[0]).abs());
+    Some(Latency {
+        ms: middle(took)?,
+        jitter: steps.sum::<f64>() / (took.len().max(2) - 1) as f64,
+    })
+}
+
+fn middle(of: &[f64]) -> Option<f64> {
+    let mut sorted = of.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    sorted.get(sorted.len() / 2).copied()
+}
+
+/// What the threads of one way share.
+#[derive(Default)]
+struct Shared {
+    moved: AtomicU64,
+    over: AtomicBool,
+    fail: Mutex<Option<Fail>>,
+    loaded: Mutex<Vec<f64>>,
+}
+
+/// Moves bytes one way. `tick` hears the speed right now and how much of the time is over.
+fn flow(
+    site: &Site,
+    way: Way,
+    times: Times,
+    probe: &Probe,
+    stop: &AtomicBool,
+    mut tick: impl FnMut(f64, f32),
+) -> Result<Speed, Fail> {
+    let shared = Arc::new(Shared::default());
+    let began = Instant::now();
+    let mut threads: Vec<_> = (0..times.lines)
+        .map(|_| {
+            let (site, shared) = (site.clone(), shared.clone());
+            thread::spawn(move || line(&site, way, &shared))
+        })
+        .collect();
+    let mut samples = Samples::default();
+    let ended = loop {
+        thread::sleep(times.tick);
+        let (at, moved) = (began.elapsed(), shared.moved.load(Relaxed));
+        samples.0.push((at, moved));
+        if stop.load(Relaxed) {
+            break Err(Fail::Stopped);
+        }
+        if threads[..times.lines].iter().all(|t| t.is_finished()) {
+            let fail = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
+            break Err(fail.unwrap_or(Fail::Unreachable));
+        }
+        if at >= times.flow || (at >= times.flow / 2 && moved >= times.plenty) {
+            break Ok(());
+        }
+        if at >= times.warm && threads.len() == times.lines {
+            let (probe, shared) = (probe.clone(), shared.clone());
+            threads.push(thread::spawn(move || {
+                while !shared.over.load(Relaxed) {
+                    let took = probe.knock();
+                    let mut loaded = shared.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+                    loaded.extend(took);
+                    drop(loaded);
+                    thread::sleep(BETWEEN_LOADED);
+                }
+            }));
+        }
+        let part = at.as_secs_f32() / times.flow.as_secs_f32();
+        tick(samples.live(), part.min(1.0));
+    };
+    shared.over.store(true, Relaxed);
+    let by = Instant::now() + TO_END;
+    while threads.iter().any(|t| !t.is_finished()) && Instant::now() < by {
+        thread::sleep(Duration::from_millis(5));
+    }
+    ended?;
+    let mbps = samples.steady(times.warm).filter(|mbps| *mbps > 0.0);
+    let Some(mbps) = mbps else {
+        let fail = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
+        return Err(fail.unwrap_or(Fail::Unreachable));
+    };
+    let loaded = shared.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+    let loaded = middle(&loaded);
+    Ok(Speed { mbps, loaded })
+}
+
+/// One connection: request after request until it is over.
+fn line(site: &Site, way: Way, shared: &Shared) {
+    let mut chunk = vec![0; CHUNK];
+    let (mut size, mut failed) = (UP.0, 0);
+    if way == Way::Up {
+        noise(&mut chunk);
+    }
+    let count = |bytes: u64| {
+        shared.moved.fetch_add(bytes, Relaxed);
+        !shared.over.load(Relaxed)
+    };
+    while !shared.over.load(Relaxed) {
+        let began = Instant::now();
+        let done = match way {
+            Way::Down => take(site, &mut chunk, count),
+            Way::Up => {
+                let sent = |bytes| count(u64::from(bytes));
+                site.post(&server::up(size), size, &chunk, sent).map(drop)
+            }
+        };
+        match done {
+            Ok(()) => {
+                failed = 0;
+                if began.elapsed() < SOON {
+                    size = (size * 2).min(UP.1);
+                }
+            }
+            Err(fail) => {
+                let mut last = shared.fail.lock().unwrap_or_else(PoisonError::into_inner);
+                *last = Some(fail);
+                drop(last);
+                failed += 1;
+                if failed == TRIES {
+                    return;
+                }
+                thread::sleep(BEFORE_AGAIN);
+            }
+        }
+    }
+}
+
+fn take(site: &Site, into: &mut [u8], count: impl Fn(u64) -> bool) -> Result<(), Fail> {
+    let mut answer = site.get(&server::down(DOWN))?;
+    loop {
+        let came = answer.read(into)?;
+        if came == 0 || !count(came as u64) {
+            return Ok(());
+        }
+    }
+}
+
+/// Bytes that nothing on the way makes smaller.
+fn noise(bytes: &mut [u8]) {
+    let mut x = 0x2545_f491_4f6c_dd1d_u64;
+    for eight in bytes.chunks_mut(8) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        eight.copy_from_slice(&x.to_le_bytes()[..eight.len()]);
+    }
+}
+
+/// How many bytes had moved by when.
+#[derive(Default)]
+struct Samples(Vec<(Duration, u64)>);
+
+impl Samples {
+    /// From the first sample at `warm` or later to the last. A line so slow that only one is that late has none.
+    fn steady(&self, warm: Duration) -> Option<f64> {
+        self.since(self.0.iter().find(|(at, _)| *at >= warm)?)
+    }
+
+    fn live(&self) -> f64 {
+        let last = self.0.last().map_or(Duration::ZERO, |(at, _)| *at);
+        let start = &(Duration::ZERO, 0);
+        let mut before = self.0.iter().rev();
+        let from = before.find(|(at, _)| *at + LIVE <= last);
+        self.since(from.unwrap_or(start)).unwrap_or(0.0)
+    }
+
+    fn since(&self, (from, before): &(Duration, u64)) -> Option<f64> {
+        let (to, after) = self.0.last()?;
+        let seconds = to.saturating_sub(*from).as_secs_f64();
+        (seconds > 0.0).then(|| (after - before) as f64 * 8.0 / 1e6 / seconds)
+    }
+}
+
+#[cfg(test)]
+mod tests;

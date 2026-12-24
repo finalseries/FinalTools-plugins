@@ -1,0 +1,832 @@
+//! The panel. Everything is in sight at once, in a window that is no higher than FinalTools' own can be, and as high in
+//! every state: nothing moves while a test runs. It is one picture, and the dial in it is the button.
+
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+use ft_plugin_guest::core::protocol::{FromPlugin, PictureId, RequestId};
+use ft_plugin_guest::core::ui::{
+    Event, Kind, ListRow, Node, Picture, RowButton, Spot, TextStyle, Tree,
+};
+use ft_plugin_guest::Remote;
+
+use crate::dial::Shown;
+use crate::kept::{Kept, Past};
+use crate::measure::{Fail, Report, Speed, Stage};
+use crate::paint::{HIGH, MIDDLE, OUTER, PAST, WIDE};
+use crate::server;
+
+const COST: &str = "约 15 秒，几百 MB 流量";
+
+/// The one picture: each that is sent takes the place of the one before.
+const DIAL: PictureId = PictureId(1);
+
+/// Set, it ends the test it was made for.
+pub type Stop = Arc<AtomicBool>;
+
+/// What a person wants that the panel does not do itself.
+pub enum Wish {
+    Test(Stop),
+    /// The result of this row is to go to the clipboard, as this text.
+    Copy(usize, String),
+}
+
+/// What the panel is about when no test runs.
+enum Rest {
+    /// Nothing was begun: the last result, if there is one.
+    Opened,
+    Stopped,
+    Done,
+    /// What went wrong, and what can be done.
+    Failed(&'static str, String),
+}
+
+pub struct Panel {
+    remote: Remote,
+    /// Whether FinalTools keeps records.
+    keeps: bool,
+    saves: u32,
+    kept: Kept,
+    /// The test that runs.
+    running: Option<Stop>,
+    /// What it found so far, or the last one did.
+    report: Report,
+    rest: Rest,
+    /// The row whose result was to be copied just now, and whether it was.
+    copied: Option<(usize, bool)>,
+    /// The results before are shown.
+    past: bool,
+    /// To what draws the dials, which ends with the panel.
+    dial: Sender<Shown>,
+    /// The tests begun.
+    tests: u32,
+    closed: bool,
+}
+
+impl Panel {
+    pub fn new(remote: Remote, keeps: bool, kept: Kept, dial: Sender<Shown>) -> Panel {
+        Panel {
+            dial,
+            tests: 0,
+            closed: false,
+            remote,
+            keeps,
+            saves: 0,
+            kept,
+            running: None,
+            report: Report::default(),
+            rest: Rest::Opened,
+            copied: None,
+            past: false,
+        }
+    }
+
+    pub fn event(&mut self, event: Event) -> Option<Wish> {
+        let id = match &event {
+            Event::Clicked { id } | Event::SpotClicked { spot: id, .. } => id.as_str(),
+            // Enter does what the filled button says. Not with a text: one after the keyword comes with the Enter that
+            // opened the panel, and a test costs something.
+            Event::Entered { text } if text.is_empty() && self.past => "back",
+            Event::Entered { text } if text.is_empty() => "go",
+            Event::RowButton { row, .. } => {
+                let n = row.strip_prefix("past-")?.parse().ok()?;
+                return self.kept.past.get(n).map(|past| Wish::Copy(n, copy(past)));
+            }
+            _ => return None,
+        };
+        self.copied = None;
+        match id {
+            "go" => return self.go().map(Wish::Test),
+            "past" => self.past = true,
+            "back" => self.past = false,
+            "forget" => {
+                self.kept.past.clear();
+                self.past = false;
+                self.save();
+            }
+            _ => return None,
+        }
+        self.draw();
+        None
+    }
+
+    /// The result of row `n` is on the clipboard, or not.
+    pub fn copied(&mut self, n: usize, copied: bool) {
+        self.copied = Some((n, copied));
+        self.draw();
+    }
+
+    fn go(&mut self) -> Option<Stop> {
+        let begun = if let Some(stop) = self.running.take() {
+            stop.store(true, Relaxed);
+            self.rest = Rest::Stopped;
+            None
+        } else {
+            let stop = Stop::default();
+            self.running = Some(stop.clone());
+            self.report = Report::default();
+            self.tests += 1;
+            Some(stop)
+        };
+        self.draw();
+        begun
+    }
+
+    /// Ends the test: nobody sees it any more.
+    pub fn close(&mut self) {
+        self.closed = true;
+        if let Some(stop) = self.running.take() {
+            stop.store(true, Relaxed);
+        }
+    }
+
+    fn runs(&self, test: &Stop) -> bool {
+        self.running.as_ref().is_some_and(|r| Arc::ptr_eq(r, test))
+    }
+
+    /// `test` got this far. One that was stopped says nothing any more.
+    pub fn told(&mut self, test: &Stop, report: &Report) {
+        if self.runs(test) {
+            self.report = report.clone();
+            // The tree stays as it is: all of this is in the picture.
+            self.turn();
+        }
+    }
+
+    /// `test` is over, at this time.
+    pub fn ended(&mut self, test: &Stop, result: Result<Report, Fail>, at: String) {
+        if !self.runs(test) {
+            return;
+        }
+        self.running = None;
+        match result {
+            Ok(report) => {
+                self.rest = Rest::Done;
+                if let Some(down) = report.down {
+                    self.kept.add(Past {
+                        at,
+                        server: server(&report),
+                        down: down.mbps,
+                        up: report.up.map(|up| up.mbps),
+                        latency: report.latency.map(|l| l.ms),
+                        jitter: report.latency.map(|l| l.jitter),
+                    });
+                    self.save();
+                }
+                self.report = report;
+            }
+            Err(fail) => {
+                self.report = Report::default();
+                let (what, then) = match fail {
+                    Fail::Later(0) => ("测得太频繁了", "请过一会儿再测".into()),
+                    Fail::Later(seconds) => {
+                        let minutes = seconds.div_ceil(60);
+                        ("测得太频繁了", format!("{minutes} 分钟后才能再测"))
+                    }
+                    Fail::Refused(status) => {
+                        ("服务器拒绝了测速", format!("请过一会儿再试（{status}）"))
+                    }
+                    _ => ("连不上测速服务器", "请检查网络".into()),
+                };
+                self.rest = Rest::Failed(what, then);
+            }
+        }
+        self.draw();
+    }
+
+    fn save(&mut self) {
+        if self.keeps {
+            self.saves += 1;
+            self.remote.save(RequestId(self.saves), &self.kept.write());
+        }
+    }
+
+    pub fn draw(&self) {
+        self.turn();
+        self.remote.ui(self.tree());
+    }
+
+    /// The dials are told what to show. Their pictures come when they are drawn.
+    pub fn turn(&self) {
+        // Where Windows cannot draw, the results are still read in the list of them.
+        let _ = self.dial.send(self.shown());
+    }
+
+    /// A picture of the dial. Whether more are wanted.
+    pub fn picture(&self, png: &[u8]) -> bool {
+        if !self.closed {
+            self.remote
+                .send(&FromPlugin::Picture { picture: DIAL }, png);
+        }
+        !self.closed
+    }
+
+    fn shown(&self) -> Shown {
+        let none = Shown {
+            test: self.tests,
+            ..Shown::default()
+        };
+        let running = self.running.is_some();
+        let report = &self.report;
+        let loaded = |speed: Option<Speed>| speed.and_then(|s| s.loaded);
+        let note = match (loaded(report.down), loaded(report.up)) {
+            _ if running => String::new(),
+            (Some(down), Some(up)) => format!("忙时 ↓ {}　↑ {}", ms_text(down), ms_text(up)),
+            _ => COST.into(),
+        };
+        let (title, hint) = match &self.rest {
+            _ if running => ("测延迟", ""),
+            // The button says it all.
+            Rest::Opened => ("", ""),
+            Rest::Stopped => ("已停止", "这次没有记下来"),
+            Rest::Done if report.up.is_none() => ("上传没有测到", "可以再测一次"),
+            Rest::Done => ("", ""),
+            Rest::Failed(what, then) => (*what, then.as_str()),
+        };
+        let (title, hint) = (title.into(), hint.into());
+        let none = Shown {
+            can_past: !running && !self.kept.past.is_empty(),
+            note,
+            ..none
+        };
+        if let (Rest::Opened, false, Some(past)) = (&self.rest, running, self.kept.past.first()) {
+            // What it was is the first thing a person may want to know, and costs nothing.
+            return Shown {
+                before: true,
+                title,
+                hint,
+                down: Some(past.down),
+                up: past.up,
+                latency: past.latency,
+                jitter: past.jitter,
+                server: past.server.clone(),
+                ..none
+            };
+        }
+        let live = |stage| {
+            let now = running && report.stage == stage && report.live > 0.0;
+            now.then_some(report.live)
+        };
+        Shown {
+            title,
+            hint,
+            down: report.down.map(|s| s.mbps).or(live(Stage::Down)),
+            up: report.up.map(|s| s.mbps).or(live(Stage::Up)),
+            runs: running.then_some((report.stage, report.part)),
+            latency: report.latency.map(|l| l.ms),
+            jitter: report.latency.map(|l| l.jitter),
+            server: server(report),
+            ..none
+        }
+    }
+
+    /// What can be pressed in the picture: the whole dial, and the way to the results before when it is drawn.
+    fn spots(&self) -> Vec<Spot> {
+        let spot = |id: &str, [x, y, width, height]: [f32; 4], round| Spot {
+            id: id.into(),
+            x: x / WIDE,
+            y: y / HIGH,
+            width: width / WIDE,
+            height: height / HIGH,
+            round,
+        };
+        let around = 2.0 * OUTER;
+        let dial = [MIDDLE.x - OUTER, MIDDLE.y - OUTER, around, around];
+        let mut spots = vec![spot("go", dial, true)];
+        if self.shown().can_past {
+            spots.push(spot("past", PAST, false));
+        }
+        spots
+    }
+
+    fn tree(&self) -> Tree {
+        let button = |id: &str, label: &str, strong, enabled| {
+            let label = label.into();
+            let kind = Kind::Button {
+                label,
+                enabled,
+                strong,
+            };
+            node(id, kind)
+        };
+        let children = if self.past {
+            let rows = self.kept.past.iter().enumerate();
+            let rows = rows.map(|(n, past)| before(n, past, self.copied));
+            let rows = rows.collect();
+            let below = vec![
+                button("back", "返回", true, true),
+                // It stretches between the two.
+                text("space", "", TextStyle::Hint),
+                button("forget", "清空", false, true),
+            ];
+            vec![
+                node("past", Kind::List { rows }),
+                node("below", Kind::Row { children: below }),
+            ]
+        } else {
+            let dial = Kind::Picture {
+                picture: Picture::Sent { picture: DIAL },
+                caption: String::new(),
+                large: true,
+                spots: self.spots(),
+            };
+            vec![node("dial", dial)]
+        };
+        Tree {
+            root: node("root", Kind::Column { children }),
+        }
+    }
+}
+
+/// For somebody else to read.
+fn copy(past: &Past) -> String {
+    let up = past.up.map(|up| format!("，上传 {}", mbps_text(up)));
+    let latency = past.latency.map(|ms| format!("，延迟 {}", ms_text(ms)));
+    format!(
+        "下载 {}{}{}（{}，{}）",
+        mbps_text(past.down),
+        up.unwrap_or_default(),
+        latency.unwrap_or_default(),
+        past.server,
+        past.at
+    )
+}
+
+/// `Cloudflare 台北`, or the code of a city that has no name here.
+fn server(report: &Report) -> String {
+    match &report.place {
+        Some(place) => {
+            let city = server::city(place).unwrap_or(place);
+            format!("{} {city}", report.server)
+        }
+        None => report.server.clone(),
+    }
+}
+
+/// `↓ 244 Mbps　↑ 367 Mbps　延迟 5 ms`
+fn results(past: &Past) -> String {
+    let up = past.up.map_or("–".into(), mbps_text);
+    let latency = past.latency.map(|ms| format!("　延迟 {}", ms_text(ms)));
+    let latency = latency.unwrap_or_default();
+    format!("↓ {}　↑ {up}{latency}", mbps_text(past.down))
+}
+
+fn before(n: usize, past: &Past, copied: Option<(usize, bool)>) -> ListRow {
+    let label = match copied {
+        Some((row, true)) if row == n => "已复制",
+        Some((row, false)) if row == n => "没有复制成功",
+        _ => "复制",
+    };
+    ListRow {
+        id: format!("past-{n}"),
+        icon: None,
+        title: results(past),
+        subtitle: past.server.clone(),
+        right: past.at.clone(),
+        buttons: vec![RowButton {
+            id: "copy".into(),
+            label: label.into(),
+        }],
+    }
+}
+
+/// A speed's number and its unit.
+pub fn speed_digits(mbps: f64) -> (String, &'static str) {
+    if mbps >= 999.5 {
+        (digits(mbps / 1000.0), "Gbps")
+    } else {
+        (digits(mbps), "Mbps")
+    }
+}
+
+fn mbps_text(mbps: f64) -> String {
+    let (number, unit) = speed_digits(mbps);
+    format!("{number} {unit}")
+}
+
+/// Whole milliseconds, or that it is less than one.
+pub fn ms_text(ms: f64) -> String {
+    match ms {
+        ms if ms < 1.0 => "<1 ms".into(),
+        ms => format!("{ms:.0} ms"),
+    }
+}
+
+/// As many decimals as say something.
+fn digits(n: f64) -> String {
+    match n {
+        n if n >= 99.95 => format!("{n:.0}"),
+        n if n >= 9.995 => format!("{n:.1}"),
+        n => format!("{n:.2}"),
+    }
+}
+
+fn node(id: &str, kind: Kind) -> Node {
+    let id = id.into();
+    Node { id, kind }
+}
+
+fn text(id: &str, text: &str, style: TextStyle) -> Node {
+    let text = text.into();
+    node(id, Kind::Text { text, style })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::measure::Latency;
+    use ft_plugin_guest::{sent, Host};
+    use std::sync::mpsc::channel;
+
+    fn with(kept: Kept, keeps: bool) -> Panel {
+        Panel::new(Host::default().remote(), keeps, kept, channel().0)
+    }
+
+    fn panel() -> Panel {
+        with(Kept::default(), true)
+    }
+
+    fn act(panel: &mut Panel, id: &str) -> Option<Wish> {
+        let tree = panel.tree();
+        let spot: String = id.into();
+        if tree.has_spot("dial", id) {
+            let id = "dial".into();
+            return panel.event(Event::SpotClicked { id, spot });
+        }
+        assert!(tree.find(id).is_some(), "{id} cannot be pressed");
+        panel.event(Event::Clicked { id: spot })
+    }
+
+    /// What can be pressed in the picture.
+    fn pressable(panel: &Panel) -> Vec<String> {
+        let tree = panel.tree();
+        assert_eq!(tree.check(), Ok(()));
+        match tree.find("dial").map(|n| &n.kind) {
+            Some(Kind::Picture { spots, .. }) => spots.iter().map(|s| s.id.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Enter with nothing in the box, which is to begin a test.
+    fn begin(panel: &mut Panel) -> Stop {
+        let text = String::new();
+        match panel.event(Event::Entered { text }) {
+            Some(Wish::Test(test)) => test,
+            _ => panic!("no test"),
+        }
+    }
+
+    /// The labels of the buttons under the list, from left to right. None when the dial is shown.
+    fn can(panel: &Panel) -> Vec<String> {
+        let tree = panel.tree();
+        assert_eq!(tree.check(), Ok(()));
+        let Some(Kind::Row { children }) = tree.find("below").map(|n| &n.kind) else {
+            return Vec::new();
+        };
+        let label = |n: &Node| match &n.kind {
+            Kind::Button { label, .. } => Some(label.clone()),
+            _ => None,
+        };
+        children.iter().filter_map(label).collect()
+    }
+
+    fn report() -> Report {
+        let speed = |mbps, loaded| {
+            let loaded = Some(loaded);
+            Some(Speed { mbps, loaded })
+        };
+        Report {
+            stage: Stage::Over,
+            server: "Cloudflare".into(),
+            place: Some("TPE".into()),
+            latency: Some(Latency {
+                ms: 5.02,
+                jitter: 0.7,
+            }),
+            down: speed(271.3, 36.0),
+            up: speed(1234.0, 120.4),
+            live: 0.0,
+            part: 1.0,
+        }
+    }
+
+    fn past(at: &str) -> Past {
+        Past {
+            at: at.into(),
+            server: "Cloudflare 高雄".into(),
+            down: 244.0,
+            up: Some(367.0),
+            latency: Some(4.6),
+            jitter: Some(0.4),
+        }
+    }
+
+    fn saved() -> usize {
+        let is = |m: &(FromPlugin, _)| matches!(m.0, FromPlugin::Save { .. });
+        sent().iter().filter(|m| is(m)).count()
+    }
+
+    #[test]
+    fn it_opens_with_what_is_known_and_begins_nothing() {
+        let panel = panel();
+        let shown = panel.shown();
+        let known = [&shown.title, &shown.hint, &shown.note];
+        assert_eq!(
+            (known, shown.can_past),
+            (["", "", COST].map(String::from).each_ref(), false)
+        );
+        assert_eq!(shown.now(), None);
+        let kept = Kept {
+            past: vec![past("12-24 17:42")],
+        };
+        let mut panel = with(kept, true);
+        let shown = Shown {
+            before: true,
+            can_past: true,
+            note: COST.into(),
+            down: Some(244.0),
+            up: Some(367.0),
+            latency: Some(4.6),
+            jitter: Some(0.4),
+            server: "Cloudflare 高雄".into(),
+            ..Shown::default()
+        };
+        assert_eq!(panel.shown(), shown);
+        // Text after the keyword begins nothing: a test costs something.
+        let text = "x".into();
+        assert!(panel.event(Event::Entered { text }).is_none());
+        assert!(panel.running.is_none());
+    }
+
+    #[test]
+    fn the_whole_dial_is_the_button_and_the_results_before_are_one_when_they_are_drawn() {
+        let mut panel = panel();
+        assert_eq!(pressable(&panel), ["go"]);
+        let Some(Wish::Test(test)) = act(&mut panel, "go") else {
+            panic!("no test")
+        };
+        assert_eq!(pressable(&panel), ["go"]);
+        panel.ended(&test, Ok(report()), "12-24 17:30".into());
+        assert_eq!(pressable(&panel), ["go", "past"]);
+        // Not while a test runs: the picture does not have it then.
+        begin(&mut panel);
+        assert_eq!(pressable(&panel), ["go"]);
+        let spots = panel.spots();
+        let (go, wide, high) = (&spots[0], WIDE, HIGH);
+        assert!(go.round && (go.width * wide - go.height * high).abs() < 0.01);
+        assert!(((go.x + go.width / 2.0) * wide - MIDDLE.x).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_test_is_shown_as_it_goes_and_remembered() {
+        let mut panel = panel();
+        let test = begin(&mut panel);
+        assert_eq!(panel.shown().title, "测延迟");
+        let half = Report {
+            stage: Stage::Down,
+            down: None,
+            up: None,
+            live: 80.0,
+            part: 0.4,
+            ..report()
+        };
+        sent();
+        panel.told(&test, &half);
+        // The tree is not sent again for every number.
+        assert!(sent().is_empty());
+        let shown = Shown {
+            title: "测延迟".into(),
+            down: Some(80.0),
+            runs: Some((Stage::Down, 0.4)),
+            latency: Some(5.02),
+            jitter: Some(0.7),
+            server: "Cloudflare 台北".into(),
+            test: 1,
+            ..Shown::default()
+        };
+        assert_eq!(panel.shown(), shown);
+        assert_eq!(shown.now(), Some(80.0));
+        let up = Report {
+            stage: Stage::Up,
+            down: report().down,
+            live: 90.0,
+            ..half
+        };
+        panel.told(&test, &up);
+        assert_eq!(panel.shown().down, Some(271.3));
+        assert_eq!(panel.shown().now(), Some(90.0));
+        panel.ended(&test, Ok(report()), "12-24 17:30".into());
+        assert_eq!(saved(), 1);
+        let shown = panel.shown();
+        assert_eq!((shown.title.as_str(), shown.runs), ("", None));
+        assert_eq!((shown.down, shown.up), (Some(271.3), Some(1234.0)));
+        assert_eq!(shown.note, "忙时 ↓ 36 ms　↑ 120 ms");
+        assert!(panel.shown().can_past);
+        assert!(!test.load(Relaxed));
+    }
+
+    #[test]
+    fn the_results_before_are_a_list_and_can_be_forgotten() {
+        let kept = Kept {
+            past: vec![past("12-24 17:42"), past("12-23 09:00")],
+        };
+        let mut panel = with(kept, true);
+        act(&mut panel, "past");
+        assert_eq!(can(&panel), ["返回", "清空"]);
+        match panel.tree().find("past").map(|n| &n.kind) {
+            Some(Kind::List { rows }) => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].title, "↓ 244 Mbps　↑ 367 Mbps　延迟 5 ms");
+                assert_eq!(rows[1].right, "12-23 09:00");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Enter goes back from here, and begins nothing.
+        let text = String::new();
+        assert!(panel.event(Event::Entered { text }).is_none());
+        assert!(!panel.past);
+        act(&mut panel, "past");
+        saved();
+        act(&mut panel, "forget");
+        assert_eq!(
+            (saved(), panel.past, panel.shown().can_past),
+            (1, false, false)
+        );
+        assert_eq!(panel.shown().down, None);
+    }
+
+    #[test]
+    fn a_result_is_copied_as_a_sentence() {
+        let kept = Kept {
+            past: vec![past("12-24 18:00"), past("12-24 17:42")],
+        };
+        let mut panel = with(kept, true);
+        act(&mut panel, "past");
+        let press = |panel: &mut Panel, row: &str| {
+            let (list, row, button) = ("past".into(), row.into(), "copy".into());
+            panel.event(Event::RowButton { list, row, button })
+        };
+        let Some(Wish::Copy(1, text)) = press(&mut panel, "past-1") else {
+            panic!("nothing to copy")
+        };
+        assert_eq!(
+            text,
+            "下载 244 Mbps，上传 367 Mbps，延迟 5 ms（Cloudflare 高雄，12-24 17:42）"
+        );
+        assert!(press(&mut panel, "past-2").is_none());
+        let labels = |panel: &Panel| match panel.tree().find("past").map(|n| &n.kind) {
+            Some(Kind::List { rows }) => rows.iter().map(|r| r.buttons[0].label.clone()).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(labels(&panel), ["复制", "复制"]);
+        panel.copied(1, true);
+        assert_eq!(labels(&panel), ["复制", "已复制"]);
+        panel.copied(0, false);
+        assert_eq!(labels(&panel), ["没有复制成功", "复制"]);
+        act(&mut panel, "back");
+        act(&mut panel, "past");
+        assert_eq!(labels(&panel), ["复制", "复制"]);
+    }
+
+    #[test]
+    fn a_stopped_test_says_nothing_any_more() {
+        let mut panel = panel();
+        let first = begin(&mut panel);
+        assert!(act(&mut panel, "go").is_none());
+        assert!(first.load(Relaxed));
+        assert_eq!(panel.shown().title, "已停止");
+        let second = begin(&mut panel);
+        panel.told(&first, &report());
+        panel.ended(&first, Ok(report()), String::new());
+        assert_eq!(panel.shown().title, "测延迟");
+        assert!(panel.kept.past.is_empty());
+        panel.close();
+        assert!(second.load(Relaxed));
+    }
+
+    #[test]
+    fn what_went_wrong_is_said() {
+        let mut panel = panel();
+        let mut after = |result| {
+            let test = begin(&mut panel);
+            panel.ended(&test, result, "12-24 17:30".into());
+            let Shown { title, hint, .. } = panel.shown();
+            (title, hint)
+        };
+        let wrong = |what: &str, then: &str| (what.to_string(), then.to_string());
+        assert_eq!(
+            after(Err(Fail::Refused(403))),
+            wrong("服务器拒绝了测速", "请过一会儿再试（403）")
+        );
+        assert_eq!(
+            after(Err(Fail::Later(3403))),
+            wrong("测得太频繁了", "57 分钟后才能再测")
+        );
+        assert_eq!(
+            after(Err(Fail::Unreachable)),
+            wrong("连不上测速服务器", "请检查网络")
+        );
+        // The speed down is worth remembering without the one up.
+        let one = Report {
+            up: None,
+            ..report()
+        };
+        assert_eq!(after(Ok(one)), wrong("上传没有测到", "可以再测一次"));
+        assert_eq!(panel.kept.past.len(), 1);
+    }
+
+    #[test]
+    fn a_host_that_keeps_no_records_is_sent_none() {
+        let mut panel = with(Kept::default(), false);
+        let test = begin(&mut panel);
+        panel.ended(&test, Ok(report()), String::new());
+        assert_eq!(saved(), 0);
+    }
+
+    #[test]
+    fn numbers_have_the_decimals_that_say_something() {
+        let texts = [0.0, 2.714, 9.996, 27.14, 99.96, 271.4, 999.4].map(mbps_text);
+        let wanted = ["0.00", "2.71", "10.0", "27.1", "100", "271", "999"];
+        assert_eq!(texts, wanted.map(|n| format!("{n} Mbps")));
+        assert_eq!(mbps_text(999.6), "1.00 Gbps");
+        let texts = [0.3, 4.6, 36.0, 120.4].map(ms_text);
+        assert_eq!(texts, ["<1 ms", "5 ms", "36 ms", "120 ms"]);
+    }
+
+    #[test]
+    fn a_closed_panel_wants_no_more_pictures() {
+        let mut panel = panel();
+        sent();
+        assert!(panel.picture(b"png") && sent().len() == 1);
+        panel.close();
+        assert!(!panel.picture(b"png") && sent().is_empty());
+    }
+
+    /// The panel as it is now, with its picture. The needle stands where it is to be.
+    fn seen(panel: &Panel) -> Vec<(FromPlugin, Vec<u8>)> {
+        sent();
+        let (dial, shown) = channel();
+        dial.send(panel.shown()).unwrap();
+        let first = |png: &[u8]| {
+            panel.picture(png);
+            false
+        };
+        crate::dial::work(&shown, first).unwrap();
+        panel.draw();
+        sent()
+    }
+
+    /// For the store (`tools/shots.ps1`): made-up results.
+    #[test]
+    #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+    fn store_shots() {
+        let Some(mut shots) = ft_plugin_run::shots::Shots::of("netspeed") else {
+            return;
+        };
+        let before = |at: &str, down, up, ms| Past {
+            down,
+            up: Some(up),
+            latency: Some(ms),
+            server: "Cloudflare 香港".into(),
+            ..past(at)
+        };
+        let kept = Kept {
+            past: vec![
+                before("12-23 21:06", 268.0, 351.0, 5.0),
+                before("12-21 08:40", 254.0, 348.0, 4.0),
+                before("12-18 22:15", 96.4, 187.0, 11.0),
+            ],
+        };
+        let mut panel = with(kept, true);
+        let test = begin(&mut panel);
+        let half = Report {
+            stage: Stage::Down,
+            down: None,
+            up: None,
+            place: Some("HKG".into()),
+            live: 286.0,
+            part: 0.6,
+            ..report()
+        };
+        panel.told(&test, &half);
+        shots.take(seen(&panel));
+        shots.save("running", "");
+        let speed = |mbps, loaded| {
+            let loaded = Some(loaded);
+            Some(Speed { mbps, loaded })
+        };
+        let done = Report {
+            down: speed(293.0, 24.0),
+            up: speed(364.0, 38.0),
+            place: Some("HKG".into()),
+            ..report()
+        };
+        panel.ended(&test, Ok(done), "12-24 19:30".into());
+        shots.take(seen(&panel));
+        shots.save("done", "");
+        act(&mut panel, "past");
+        shots.take(seen(&panel));
+        shots.save("past", "");
+    }
+}

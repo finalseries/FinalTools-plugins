@@ -1965,6 +1965,7 @@ impl ImageGen {
                     picture: Picture::Sent { picture },
                     caption: short(&e.origin.prompt, 160),
                     large: true,
+                    spots: Vec::new(),
                 },
             });
         }
