@@ -222,6 +222,8 @@ impl Panel {
         if text != self.text {
             self.text = text.into();
             self.read();
+            // Enter was for what was there before.
+            self.entered = false;
         }
         self.draw();
     }
@@ -237,7 +239,8 @@ impl Panel {
     /// Does what is typed, to the one it is for.
     fn enter(&mut self) {
         let Some(does) = self.typed.does else { return };
-        let Some(target) = self.target() else { return };
+        let target = self.target().filter(|t| !t.has(does));
+        let Some(target) = target else { return };
         let id = target.id;
         match does {
             Does::To(_) | Does::By(_) => self.put(id, target.after(does)),
@@ -246,24 +249,24 @@ impl Panel {
         self.typed.does = None;
     }
 
-    /// What is typed is for the first of the programs that are shown, or for the device when it names none.
+    /// What is typed is for the first of the programs that are shown, on whichever page, or for the device when it names none.
     fn target(&self) -> Option<Target<'_>> {
         let device = showing(&self.found, self.chosen.as_deref(), self.missing)?;
-        let (id, name, percent, muted) = if self.typed.name.is_empty() {
-            (device.id, &device.name, device.percent, device.muted)
+        let (id, name, percent) = if self.typed.name.is_empty() {
+            (device.id, &device.name, device.percent)
         } else {
             let places = self.places.get(&device.id)?;
             // One that gives no answer now is still the one that is meant, and not the next.
-            let first = places.iter().find(|p| fits(p, &self.typed.name))?;
-            let first = Some(first).filter(|p| p.known)?;
-            (first.id, &first.name, first.percent?, first.muted)
+            let page = Page::of(places, &self.typed.name, self.page);
+            let first = page.programs.first().filter(|p| p.known)?;
+            (first.id, &first.name, first.percent?)
         };
         let at = self.puts.get(&id).map_or(percent, |put| put.value);
         Some(Target {
             id,
             name,
             at,
-            muted,
+            muted: self.is_muted(id),
         })
     }
 
@@ -281,7 +284,13 @@ impl Panel {
                 self.entered = matches!(self.found, Found::NotYet);
                 self.enter();
             }
-            Event::Clicked { id } if id == "enter" => self.enter(),
+            Event::Clicked { id } if id.starts_with("enter.") => {
+                // The button says for what and to what: it is gone when that is another now, and the press with it.
+                let now = self.typed.does.zip(self.target());
+                if now.is_some_and(|(does, target)| target.button(does) == id) {
+                    self.enter();
+                }
+            }
             Event::Clicked { id } if id == "page.next" => self.page += 1,
             Event::Clicked { id } if id == "page.back" => {
                 self.page = self.page.saturating_sub(1);
@@ -469,6 +478,16 @@ impl Target<'_> {
         }
     }
 
+    /// The id of the button that does it.
+    fn button(&self, does: Does) -> String {
+        let to = match does {
+            Does::Muted(true) => "mute".into(),
+            Does::Muted(false) => "unmute".into(),
+            _ => self.after(does).to_string(),
+        };
+        format!("enter.{}.{to}", self.id)
+    }
+
     /// Whether it is so already.
     fn has(&self, does: Does) -> bool {
         let silent = self.muted && self.at > 0;
@@ -493,8 +512,31 @@ fn showing<'a>(found: &'a Found, chosen: Option<&str>, missing: bool) -> Option<
     chosen.or_else(default).or_else(only)
 }
 
-fn fits(program: &Program, name: &str) -> bool {
-    program.name.to_lowercase().contains(name)
+/// The programs that are shown together, of `count` that fit what is typed.
+struct Page<'a> {
+    programs: Vec<&'a Program>,
+    /// Of how many pages it is which one, from 0.
+    at: usize,
+    pages: usize,
+    count: usize,
+}
+
+impl<'a> Page<'a> {
+    /// Page `at` of those with this `name`, or the last one there is.
+    fn of(places: &'a [Program], name: &str, at: usize) -> Page<'a> {
+        let fits = |p: &&Program| typed::plain(&p.name).contains(name);
+        let found: Vec<&Program> = places.iter().filter(fits).collect();
+        let count = found.len();
+        let pages = count.div_ceil(MAX_PROGRAMS).max(1);
+        let at = at.min(pages - 1);
+        let programs = found.into_iter().skip(at * MAX_PROGRAMS);
+        Page {
+            programs: programs.take(MAX_PROGRAMS).collect(),
+            at,
+            pages,
+            count,
+        }
+    }
 }
 
 /// What Enter does, with a button that does it too; or that there is nothing to do.
@@ -521,7 +563,7 @@ fn enter(does: Does, target: &Target) -> Node {
         enabled: true,
         strong: true,
     };
-    let children = vec![hint("says", &says), node("enter", button)];
+    let children = vec![hint("says", &says), node(&target.button(does), button)];
     node("typed", Kind::Row { children })
 }
 
@@ -581,10 +623,9 @@ fn programs(
     puts: &HashMap<u32, Put>,
     pictures: &mut Pictures,
 ) {
-    let found: Vec<&Program> = places.iter().filter(|p| fits(p, filter)).collect();
-    let pages = found.len().div_ceil(MAX_PROGRAMS).max(1);
-    *page = (*page).min(pages - 1);
-    for p in found.iter().skip(*page * MAX_PROGRAMS).take(MAX_PROGRAMS) {
+    let shown = Page::of(places, filter, *page);
+    *page = shown.at;
+    for p in &shown.programs {
         let muted = p.known.then_some(p.muted);
         let plays = if p.known && p.playing { " ♪" } else { "" };
         let name = fitting(&p.name, apart(puts, p.id, p.percent), plays);
@@ -592,15 +633,15 @@ fn programs(
         let head = [pictures.of(p.id, &p.icon), name];
         lines.push(line(puts, p.id, head, p.percent, muted));
     }
-    if found.is_empty() && !whole {
+    if shown.count == 0 && !whole {
         lines.push(hint("none", "有应用读取不到，正在重试…"));
     } else if places.is_empty() {
         lines.push(hint("none", "没有应用在这个设备上播放声音"));
-    } else if found.is_empty() {
+    } else if shown.count == 0 {
         lines.push(hint("none", "没有匹配的应用"));
-    } else if pages > 1 {
-        let of = format!("共 {} 个应用", found.len());
-        lines.push(turner(*page, pages, &of));
+    } else if shown.pages > 1 {
+        let of = format!("共 {} 个应用", shown.count);
+        lines.push(turner(shown.at, shown.pages, &of));
     }
 }
 
@@ -1336,16 +1377,25 @@ mod tests {
             drawn().unwrap()[0].clone()
         };
         for (text, line) in [
-            ("80", "按 Enter 调整「扬声器」：60% → 80% [设为 80%! enter]"),
-            ("-100", "按 Enter 调整「扬声器」：60% → 0% [设为 0%! enter]"),
-            ("静音", "按 Enter 静音「扬声器」 [静音! enter]"),
+            (
+                "80",
+                "按 Enter 调整「扬声器」：60% → 80% [设为 80%! enter.1.80]",
+            ),
+            (
+                "-100",
+                "按 Enter 调整「扬声器」：60% → 0% [设为 0%! enter.1.0]",
+            ),
+            ("静音", "按 Enter 静音「扬声器」 [静音! enter.1.mute]"),
             ("恢复", "「扬声器」已经有声音"),
             ("60", "「扬声器」已经是 60%"),
-            ("mus 恢复", "按 Enter 恢复「Music」的声音 [恢复! enter]"),
+            (
+                "mus 恢复",
+                "按 Enter 恢复「Music」的声音 [恢复! enter.5.unmute]",
+            ),
             // It is muted, and is to be heard.
             (
                 "mus 80",
-                "按 Enter 调整「Music」：80% → 80% [设为 80%! enter]",
+                "按 Enter 调整「Music」：80% → 80% [设为 80%! enter.5.80]",
             ),
             ("nothing 80", "没有匹配的应用"),
         ] {
@@ -1355,13 +1405,13 @@ mod tests {
         assert_eq!(rx.try_iter().count(), 0);
         // Its button does the same.
         says(&mut p, "mute");
-        p.event(clicked("enter"));
+        p.event(clicked("enter.1.mute"));
         assert_eq!(
             rx.try_iter().collect::<Vec<_>>(),
             [set(1, Change::Muted(true), 4)]
         );
         assert_eq!(drawn().unwrap()[0], "扬声器 60% [静音 mute.1]");
-        p.event(clicked("enter"));
+        p.event(clicked("enter.1.mute"));
         assert_eq!(rx.try_iter().count(), 0);
 
         // It gives no answer, and no other is meant.
@@ -1370,6 +1420,77 @@ mod tests {
         found(&mut p, Some(now), 4);
         drawn();
         assert_eq!(says(&mut p, "web 5"), "web 40% off [稍候 wait.4 off]");
+    }
+
+    #[test]
+    fn only_what_the_person_saw_and_confirmed_is_done() {
+        let entered = |text: &str| Event::Entered { text: text.into() };
+        let set = |id, change, number| Order::Set { id, change, number };
+        let asked = |rx: &Receiver<Order>| rx.try_iter().collect::<Vec<_>>();
+        // Enter, and then something else typed before anything is known.
+        let (mut p, rx) = panel();
+        p.event(entered("web 30"));
+        p.typed("100");
+        found(&mut p, Some(speakers(40)), 0);
+        assert_eq!(asked(&rx), []);
+
+        // The program is gone, or its volume another, when the press comes.
+        let mut now = speakers(40);
+        now[0].programs.push(program(9, "web too", 40, false));
+        found(&mut p, Some(now.clone()), 0);
+        p.typed("web +10");
+        now[0].programs[2].percent = Some(60);
+        found(&mut p, Some(now.clone()), 0);
+        p.event(clicked("enter.4.50"));
+        now[0].programs.remove(2);
+        found(&mut p, Some(now), 0);
+        p.event(clicked("enter.4.70"));
+        assert_eq!(asked(&rx), []);
+        p.event(clicked("enter.9.50"));
+        assert_eq!(asked(&rx), [set(9, Change::Percent(50), 1)]);
+
+        // Where it is said to be so already nothing is done.
+        let (mut p, rx) = panel();
+        found(&mut p, Some(speakers(100)), 0);
+        p.event(entered("web +10"));
+        assert_eq!(drawn().unwrap()[0], "「web」已经是 100%");
+        assert_eq!(asked(&rx), []);
+        // But not by how it was before a wish that is on its way.
+        p.event(entered("web 静音"));
+        p.event(entered("web 恢复"));
+        let muted = |to, number| set(4, Change::Muted(to), number);
+        assert_eq!(asked(&rx), [muted(true, 1), muted(false, 2)]);
+    }
+
+    #[test]
+    fn what_is_typed_is_for_the_page_that_is_shown() {
+        let (mut p, rx) = panel();
+        let count = MAX_PROGRAMS as u32 + 1;
+        let programs = (10..10 + count).map(|id| program(id, "ＡＢＣ—1", 1, true));
+        let many = vec![device(1, "扬声器", true, programs.collect())];
+        found(&mut p, Some(many), 0);
+        // However wide it is written.
+        for name in ["abc-1", "ＡＢＣ—1"] {
+            p.typed("");
+            p.typed(name);
+            assert!(drawn().unwrap()[0].starts_with("ＡＢＣ—1 ♪ 1%"), "{name}");
+        }
+        p.event(clicked("page.next"));
+        let last = 10 + MAX_PROGRAMS as u32;
+        p.typed("abc-1 30");
+        let shown = drawn().unwrap();
+        assert!(shown[0].ends_with(&format!("enter.{last}.30]")));
+        assert!(shown[1].ends_with(&format!("mute.{last}]")));
+        p.event(Event::Entered {
+            text: "abc-1 30".into(),
+        });
+        let change = Change::Percent(30);
+        let set = Order::Set {
+            id: last,
+            change,
+            number: 1,
+        };
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [set]);
     }
 
     #[test]

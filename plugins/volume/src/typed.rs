@@ -12,27 +12,32 @@ pub enum Does {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Typed {
-    /// In lower case; empty for the device.
+    /// As [`plain`] has it; empty for the device.
     pub name: String,
     pub does: Option<Does>,
 }
 
 pub fn read(text: &str) -> Typed {
-    let text: String = text.chars().map(narrow).collect();
-    let text = text.trim().to_lowercase();
+    let text = plain(text);
+    let text = text.trim();
     let (name, last) = match text.rsplit_once(char::is_whitespace) {
         Some((name, last)) => (name.trim_end(), last),
-        None => ("", text.as_str()),
+        None => ("", text),
     };
     let does = does(last);
     // A sign alone is the beginning of a number.
     let name = if does.is_some() || matches!(last, "+" | "-") {
         name
     } else {
-        &text
+        text
     };
     let name = name.into();
     Typed { name, does }
+}
+
+/// A text as names are compared: neither capital letters nor how wide it is written make a difference.
+pub fn plain(text: &str) -> String {
+    text.chars().map(narrow).collect::<String>().to_lowercase()
 }
 
 fn does(word: &str) -> Option<Does> {
