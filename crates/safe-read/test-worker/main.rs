@@ -151,7 +151,8 @@ mod naughty {
                     std::process::abort()
                 }
                 "huge" => {
-                    let size = std::hint::black_box(1_usize << 36);
+                    let size = usize::try_from(1_u64 << 36).unwrap_or(usize::MAX / 4);
+                    let size = std::hint::black_box(size);
                     out.part(&vec![1; size][..1], 1, None);
                 }
                 "grow" => {

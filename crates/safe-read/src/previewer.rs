@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::process::{read_frame, write_frame};
@@ -63,8 +64,53 @@ enum Told {
 }
 
 enum Heard {
-    Said(Said, Vec<u8>),
+    Said(Said, Payload),
     Gone,
+}
+
+/// What a worker may have said that nobody has taken yet, in bytes. After that it waits.
+const UNHEARD: usize = 8 << 20;
+
+/// The bytes that are on their way from one worker to the [`Session`].
+#[derive(Default)]
+struct Way {
+    bytes: Mutex<usize>,
+    less: Condvar,
+}
+
+/// Counted as on its way until it is dropped.
+struct Payload {
+    bytes: Vec<u8>,
+    way: Arc<Way>,
+}
+
+impl Payload {
+    /// Waits until there is room. One that is too long for that alone comes when nothing else is on its way.
+    fn new(bytes: &[u8], way: &Arc<Way>) -> Payload {
+        let on = way.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = |on: &mut usize| *on > 0 && *on + bytes.len() > UNHEARD;
+        let mut on = way
+            .less
+            .wait_while(on, full)
+            .unwrap_or_else(PoisonError::into_inner);
+        *on += bytes.len();
+        Payload {
+            bytes: bytes.to_vec(),
+            way: way.clone(),
+        }
+    }
+}
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        let mut on = self
+            .way
+            .bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *on -= self.bytes.len();
+        self.way.less.notify_all();
+    }
 }
 
 /// One preview: at most one file at a time. Dropping it ends everything it started.
@@ -265,7 +311,7 @@ impl<S: FnMut(View)> Driver<S> {
             return Vec::new();
         };
         match (heard, self.unsaid.take()) {
-            (Heard::Said(said, payload), _) => self.session.said(run, said, &payload, now),
+            (Heard::Said(said, payload), _) => self.session.said(run, said, &payload.bytes, now),
             (Heard::Gone, Some(frame)) => {
                 (self.worker, self.order) = (None, Some((run, frame)));
                 Vec::new()
@@ -370,14 +416,14 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
             }
         }
     };
-    let tell = tell.clone();
+    let (tell, way) = (tell.clone(), Arc::default());
     let hear = move || {
         while let Ok(Some(frame)) = read_frame(&mut output) {
             // What it says counts no more than what a file says: one word that is none, and it is done.
             let Ok((said, payload)) = wire::decode::<Said>(&frame) else {
                 break;
             };
-            let heard = Heard::Said(said, payload.to_vec());
+            let heard = Heard::Said(said, Payload::new(payload, &way));
             if tell.send(Told::Worker(number, heard)).is_err() {
                 return;
             }
@@ -394,4 +440,26 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
     thread("worker-writer").spawn(write)?;
     thread("worker-reader").spawn(hear)?;
     Ok(worker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_nobody_takes_does_not_pile_up() {
+        let way = Arc::default();
+        let part = vec![0; 3 << 20];
+        let held = [Payload::new(&part, &way), Payload::new(&part, &way)];
+        let (went, goes) = channel();
+        let on = way.clone();
+        std::thread::spawn(move || went.send(Payload::new(&part, &on)));
+        assert!(goes.recv_timeout(Duration::from_millis(100)).is_err());
+        drop(held);
+        let last = goes.recv_timeout(Duration::from_secs(5)).unwrap();
+        // One that is longer than all there may be is not stuck for good.
+        drop(last);
+        drop(Payload::new(&vec![0; UNHEARD + 1], &way));
+        assert_eq!(*way.bytes.lock().unwrap(), 0);
+    }
 }

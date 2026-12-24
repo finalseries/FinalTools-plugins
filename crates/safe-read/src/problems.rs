@@ -115,9 +115,8 @@ mod tests {
 
     #[test]
     fn the_oldest_goes_first() {
-        let folder =
-            std::env::temp_dir().join(format!("safe-read-problems-{}", std::process::id()));
-        let log = Log::new(&folder);
+        let folder = crate::testing::Folder::new();
+        let log = Log::new(folder.0.join("problems"));
         let long = |n: u64| format!("{n}{}\n", " ".repeat(8_000));
         let count = MAX_BYTES / 8_000 * 2;
         for n in 0..count {
@@ -137,6 +136,5 @@ mod tests {
         assert!(kept.len() > 100);
         assert!(kept.windows(2).all(|w| w[1] == w[0] + 1));
         assert_eq!(kept.last(), Some(&(count - 1)));
-        fs::remove_dir_all(&folder).unwrap();
     }
 }

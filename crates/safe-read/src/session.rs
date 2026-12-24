@@ -41,7 +41,8 @@ pub(crate) enum Effect {
     Start {
         run: u64,
         path: OsString,
-        fetch: bool,
+        /// Bring this one here first.
+        fetch: Option<Mark>,
     },
     Watch {
         run: u64,
@@ -109,19 +110,21 @@ impl Session {
 
     pub fn select(&mut self, choice: u64, chosen: Selected, now: Instant) -> Vec<Effect> {
         (self.choice, self.chosen) = (choice, Some(chosen));
-        self.begin(false, now)
+        self.begin(None, now)
     }
 
     /// Looks at the same file again, as it is now. With `fetch` its content is brought here first. The person said so of
-    /// what they saw, which was `choice`: if there is another one by now, it was not meant.
+    /// what they saw, which was `choice`: if there is another one by now, it was not meant. Nor is another file that took its
+    /// name, so what was found goes along; as long as nothing was, there is only to look.
     pub fn again(&mut self, choice: u64, fetch: bool, now: Instant) -> Vec<Effect> {
         if choice != self.choice {
             return Vec::new();
         }
-        self.begin(fetch, now)
+        let seen = self.found.as_ref().map(|(_, mark)| *mark);
+        self.begin(seen.filter(|_| fetch), now)
     }
 
-    fn begin(&mut self, fetch: bool, now: Instant) -> Vec<Effect> {
+    fn begin(&mut self, fetch: Option<Mark>, now: Instant) -> Vec<Effect> {
         let Some(chosen) = self.chosen.clone() else {
             return Vec::new();
         };
@@ -510,8 +513,17 @@ mod tests {
         assert_eq!(test.session.again(old, true, test.now), []);
         let new = test.session.view.choice;
         let effects = test.session.again(new, true, test.now);
-        let fetches = |e: &Effect| matches!(e, Effect::Start { fetch: true, .. });
-        assert!(effects.iter().any(fetches));
+        let fetches = |e: &Effect| matches!(e, Effect::Start { fetch: Some(_), .. });
+        assert!(!effects.iter().any(fetches), "nothing was seen of it yet");
+        let mark = Mark {
+            size: 7,
+            ..Mark::default()
+        };
+        test.say(Said::Found(mark));
+        test.say(Said::End(End::Online));
+        let effects = test.session.again(new, true, test.now);
+        let this = |e: &Effect| matches!(e, Effect::Start { fetch, .. } if *fetch == Some(mark));
+        assert!(effects.iter().any(this));
         // It is the same choice still.
         assert_eq!(test.session.view.choice, new);
     }
@@ -628,7 +640,7 @@ mod tests {
         assert!(!view.changed && !view.gone);
         test.session.close();
         assert_eq!(test.session.due(), None);
-        assert_eq!(test.session.begin(false, now), [], "nothing is chosen");
+        assert_eq!(test.session.begin(None, now), [], "nothing is chosen");
     }
 
     #[test]
@@ -636,7 +648,7 @@ mod tests {
         let mut test = Test::found(false);
         test.say(Said::End(End::Online));
         assert_eq!(test.why(), Some(Why::Online));
-        test.session.begin(true, test.now);
+        test.session.begin(Some(Mark::default()), test.now);
         test.say(Said::Waiting);
         test.say(Said::Fetching);
         assert_eq!(test.session.view.state, State::Fetching);
@@ -645,7 +657,7 @@ mod tests {
         assert_eq!(test.session.view.state, State::Loading);
         assert!(!test.pass(8.0).is_empty(), "the clock runs again");
         // One that breaks meanwhile.
-        test.session.begin(true, test.now);
+        test.session.begin(Some(Mark::default()), test.now);
         test.say(Said::Fetching);
         test.session.broke(test.session.run, test.now);
         assert_eq!(test.why(), failed(Reason::DownloadFailed));

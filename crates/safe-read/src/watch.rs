@@ -47,10 +47,22 @@ impl Drop for Watch {
     }
 }
 
+/// Of a file that is not to be opened: by what its folder says. Where that is not the same it may still be the same file,
+/// but nobody can tell, and to look again costs the person nothing.
+fn by_entry(entry: &win::Entry, mark: &Mark) -> Look {
+    let same =
+        (entry.size, entry.created, entry.modified) == (mark.size, mark.created, mark.modified);
+    if same {
+        Look::Same
+    } else {
+        Look::Changed
+    }
+}
+
 fn look(path: &std::ffi::OsStr, mark: &Mark) -> Look {
     // Opened for its attributes alone, which fetches nothing, but where the folder says that it would.
     match win::entry(path) {
-        Ok(entry) if entry.attributes & win::RECALL_ON_OPEN != 0 => return Look::Same,
+        Ok(entry) if entry.attributes & win::RECALL_ON_OPEN != 0 => return by_entry(&entry, mark),
         Ok(_) | Err(5) => {}
         Err(_) => return Look::Gone,
     }
@@ -69,5 +81,37 @@ fn look(path: &std::ffi::OsStr, mark: &Mark) -> Look {
         // Locked, or not for this person any more: it is there, and more is not known.
         Err(5 | 32) => Look::Same,
         Err(_) => Look::Gone,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_file_that_would_be_fetched_is_not_taken_for_the_one_shown() {
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a");
+        std::fs::write(&path, b"one").unwrap();
+        let path = path.as_os_str();
+        let facts = win::facts(&win::open_facts(path).unwrap(), false).unwrap();
+        let mark = Mark {
+            size: facts.size,
+            created: facts.created,
+            modified: facts.modified,
+            ..Mark::default()
+        };
+        let entry = win::entry(path).unwrap();
+        assert_eq!(by_entry(&entry, &mark), Look::Same);
+        for other in [
+            Mark { size: 4, ..mark },
+            Mark { created: 1, ..mark },
+            Mark {
+                modified: 1,
+                ..mark
+            },
+        ] {
+            assert_eq!(by_entry(&entry, &other), Look::Changed);
+        }
     }
 }

@@ -101,9 +101,24 @@ pub struct Entry {
     pub attributes: u32,
     /// Of its reparse point, if it has one.
     pub tag: u32,
+    /// These may be late, for a file that is open to be written.
+    pub size: u64,
+    pub created: u64,
+    pub modified: u64,
 }
 
 impl Entry {
+    /// Where no more than this is known.
+    pub const fn of(attributes: u32, tag: u32) -> Entry {
+        Entry {
+            attributes,
+            tag,
+            size: 0,
+            created: 0,
+            modified: 0,
+        }
+    }
+
     pub fn is_folder(self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
     }
@@ -156,7 +171,13 @@ pub fn entry(path: &OsStr) -> Result<Entry, u32> {
     let attributes = found.dwFileAttributes;
     let has_tag = attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
     let tag = if has_tag { found.dwReserved0 } else { 0 };
-    Ok(Entry { attributes, tag })
+    Ok(Entry {
+        attributes,
+        tag,
+        size: join(found.nFileSizeHigh, found.nFileSizeLow),
+        created: time(found.ftCreationTime),
+        modified: time(found.ftLastWriteTime),
+    })
 }
 
 /// Opens what is at `path` itself, a link as a link, for its attributes only.
@@ -230,7 +251,6 @@ pub fn facts(file: &OwnedHandle, network: bool) -> Result<Facts, u32> {
         } else {
             (short != 0).then_some((about.dwVolumeSerialNumber.into(), short.into()))
         };
-        let time = |t: FILETIME| join(t.dwHighDateTime, t.dwLowDateTime);
         Ok(Facts {
             id,
             size: join(about.nFileSizeHigh, about.nFileSizeLow),
@@ -240,6 +260,10 @@ pub fn facts(file: &OwnedHandle, network: bool) -> Result<Facts, u32> {
             going: standard.DeletePending != 0,
         })
     }
+}
+
+fn time(t: FILETIME) -> u64 {
+    join(t.dwHighDateTime, t.dwLowDateTime)
 }
 
 fn join(high: u32, low: u32) -> u64 {
@@ -782,7 +806,8 @@ mod tests {
     /// Without the oplock everything still reads, and others are in each other's way: nothing else would tell.
     #[test]
     fn a_file_here_is_read_with_an_oplock_on_it() {
-        let path = std::env::temp_dir().join(format!("safe-read-oplock-{}", std::process::id()));
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a");
         std::fs::write(&path, b"0123456789").unwrap();
         for guarded in [true, false] {
             let file = open_to_read(path.as_os_str(), true, guarded, false).unwrap();
@@ -795,18 +820,18 @@ mod tests {
         // Wanted before anything was read: what is at hand is taken, or it is let go. It never hangs.
         let file = open_to_read(path.as_os_str(), true, true, false).unwrap();
         let other = path.with_extension("new");
-        let (from, to) = (path.clone(), other.clone());
+        let (from, to) = (path.clone(), other);
         let rename = std::thread::spawn(move || std::fs::rename(from, to));
         std::thread::sleep(Duration::from_millis(100));
         let _ = file.read(0, &mut [0; 4], None).unwrap();
         drop(file);
         rename.join().unwrap().unwrap();
-        std::fs::remove_file(other).unwrap();
     }
 
     #[test]
     fn a_disk_that_leaves_waits_for_the_file() {
-        let path = std::env::temp_dir().join(format!("safe-read-departure-{}", std::process::id()));
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a");
         std::fs::write(&path, b"0123456789").unwrap();
         let file = open_to_read(path.as_os_str(), true, false, false).unwrap();
         let departure = Departure::hear(&file).expect("Windows tells of it");
@@ -849,6 +874,5 @@ mod tests {
         says(CM_NOTIFY_ACTION_DEVICEQUERYREMOVEFAILED);
         assert!(departure.hold());
         drop(departure);
-        std::fs::remove_file(path).unwrap();
     }
 }

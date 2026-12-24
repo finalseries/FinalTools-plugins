@@ -100,10 +100,14 @@ fn by_brand(head: &[u8]) -> Option<Format> {
         b"avif" | b"avis" => Some(Format::Avif),
         _ => None,
     };
-    let length = u32::from_be_bytes(*head.first_chunk()?);
+    // A length of 1 says that the length is the eight bytes after the letters.
+    let (length, at) = match u32::from_be_bytes(*head.first_chunk()?) {
+        1 => (u64::from_be_bytes(*head.get(8..)?.first_chunk()?), 16),
+        length => (length.into(), 8),
+    };
     let end = head.len().min(usize::try_from(length).unwrap_or(HEAD));
-    let main = head.get(8..12).filter(|_| end >= 12);
-    let others = head.get(16..end).unwrap_or_default().as_chunks::<4>().0;
+    let main = head.get(at..at + 4).filter(|_| end >= at + 4);
+    let others = head.get(at + 8..end).unwrap_or_default().as_chunks::<4>().0;
     main.and_then(of)
         .or_else(|| others.iter().find_map(|brand| of(brand)))
 }
@@ -119,6 +123,28 @@ mod tests {
         head.extend([0; 4]);
         others.iter().for_each(|b| head.extend(*b));
         head
+    }
+
+    #[test]
+    fn a_long_length_moves_the_brands() {
+        let of = |length: u64, main: &[u8; 4], other: &[u8; 4]| {
+            let mut head = b"\0\0\0\x01ftyp".to_vec();
+            head.extend(length.to_be_bytes());
+            head.extend(main);
+            head.extend([0; 4]);
+            head.extend(other);
+            head
+        };
+        assert_eq!(by_head(&of(28, b"heic", b"mif1"), None), Some(Format::Heic));
+        assert_eq!(by_head(&of(28, b"mif1", b"avif"), None), Some(Format::Avif));
+        // It ends before the brand.
+        assert_eq!(by_head(&of(24, b"mif1", b"avif"), None), None);
+        assert_eq!(by_head(&of(16, b"heic", b"mif1"), None), None);
+        let whole = of(u64::MAX, b"mif1", b"avif");
+        assert_eq!(by_head(&whole, None), Some(Format::Avif));
+        for n in 0..whole.len() {
+            assert_eq!(by_head(&whole[..n], None), None, "{n}");
+        }
     }
 
     #[test]

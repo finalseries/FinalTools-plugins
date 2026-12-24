@@ -21,6 +21,8 @@ pub mod reason;
 mod session;
 pub mod source;
 pub mod survey;
+#[cfg(test)]
+mod testing;
 mod view;
 mod watch;
 #[allow(unsafe_code)]

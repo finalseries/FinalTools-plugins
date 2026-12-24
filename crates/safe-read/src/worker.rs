@@ -148,8 +148,8 @@ impl Out<'_> {
 /// To the worker. The path is the frame's payload: a name need not be Unicode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Order {
-    /// Fetch the file first, if it is online only.
-    pub fetch: bool,
+    /// Fetch the file first, if it is online only and still this one.
+    pub fetch: Option<Mark>,
 }
 
 pub(crate) fn path_to_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
@@ -271,10 +271,15 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     std::process::exit(0)
 }
 
-fn preview(path: &std::ffi::OsStr, fetch: bool, decoders: &[&dyn Decoder], pipe: &Pipe) -> End {
+fn preview(
+    path: &std::ffi::OsStr,
+    fetch: Option<Mark>,
+    decoders: &[&dyn Decoder],
+    pipe: &Pipe,
+) -> End {
     pipe.say(&Said::Waiting);
-    if fetch {
-        if let Err(end) = fetch_all(path, pipe) {
+    if let Some(seen) = fetch {
+        if let Err(end) = fetch_all(path, &seen, pipe) {
             return end;
         }
     }
@@ -448,17 +453,32 @@ fn by_kind(
     shown
 }
 
-/// Has the file fetched, by reading all of it: whoever keeps it online brings each piece as it is asked for.
-fn fetch_all(path: &std::ffi::OsStr, pipe: &Pipe) -> Result<(), End> {
+/// Has the file fetched, by reading all of it: whoever keeps it online brings each piece as it is asked for. The person
+/// agreed to the one they had `seen`: of another one they are asked anew.
+fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End> {
     match survey(path, false) {
-        Err(Stop::Online(file)) => found(&file, pipe),
+        Err(Stop::Online(file)) => {
+            found(&file, pipe);
+            if Mark::of(&file) != *seen {
+                return Err(End::Online);
+            }
+        }
         // It is here already, or there is something else about it.
         _ => return Ok(()),
+    }
+    let file = survey(path, true);
+    // What reads it notices another file from here on. One that is not opened before it is agreed to has no number until now,
+    // and was compared by what its folder says.
+    if file
+        .as_ref()
+        .is_ok_and(|f| seen.id.is_some() && Mark::of(f) != *seen)
+    {
+        return Err(End::Online);
     }
     pipe.say(&Said::Fetching);
     let failed = End::Failed(Reason::DownloadFailed);
     let fetched = || {
-        let file = survey(path, true).ok()?;
+        let file = file.ok()?;
         let (mut source, mut at) = (Source::new(file, true).ok()?, 0);
         let mut into = vec![0; 1 << 20];
         loop {

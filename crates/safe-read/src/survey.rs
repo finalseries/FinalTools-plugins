@@ -78,7 +78,14 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
     }
     // Before it is opened: some are fetched by that alone.
     if entry.attributes & win::RECALL_ON_OPEN != 0 && !fetch {
-        let (network, facts) = (is_network(&at), Facts::default());
+        let network = is_network(&at);
+        let facts = Facts {
+            size: entry.size,
+            created: entry.created,
+            modified: entry.modified,
+            attributes: entry.attributes,
+            ..Facts::default()
+        };
         return Err(Stop::Online(Box::new(Surveyed {
             at,
             facts,
@@ -161,7 +168,7 @@ impl Disk for Windows {
                 let file = win::open_facts(&path)?;
                 let attributes = win::facts(&file, false)?.attributes;
                 let tag = win::tag(&file);
-                Ok(Entry { attributes, tag })
+                Ok(Entry::of(attributes, tag))
             }
             entry => entry,
         }
@@ -210,10 +217,7 @@ pub(crate) fn follow(
 
 /// Looks at each folder on the way and at the file: the file's entry, or how many names lead to the first link.
 fn first_link(disk: &impl Disk, to: &Location) -> Result<Result<Entry, usize>, Stop> {
-    let mut entry = Entry {
-        attributes: win::DIRECTORY,
-        tag: 0,
-    };
+    let mut entry = Entry::of(win::DIRECTORY, 0);
     for count in 1..=to.names().len() {
         if !entry.is_folder() {
             return Err(Stop::Failed(Reason::NotFound));
@@ -265,14 +269,8 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    const LINK: Entry = Entry {
-        attributes: 0x400,
-        tag: 0xA000_000C,
-    };
-    const FILE: Entry = Entry {
-        attributes: 0x80,
-        tag: 0,
-    };
+    const LINK: Entry = Entry::of(0x400, 0xA000_000C);
+    const FILE: Entry = Entry::of(0x80, 0);
 
     /// Files and links by path; every other path is a folder. Remembers what it was asked for.
     #[derive(Default)]
@@ -293,10 +291,7 @@ mod tests {
             } else if path.contains('.') {
                 Err(2)
             } else {
-                Ok(Entry {
-                    attributes: win::DIRECTORY,
-                    tag: 0,
-                })
+                Ok(Entry::of(win::DIRECTORY, 0))
             }
         }
 

@@ -184,9 +184,14 @@ fn everything(path: &Path) -> (Vec<u8>, u64, u64, u64, u32, Option<Vec<u8>>) {
 fn a_file_is_afterwards_as_it_was_before() {
     let folder = Folder::new("same");
     let preview = Preview::new();
+    let probe = format!("{}:Zone.Identifier", folder.file("probe", b"").display());
+    let marks = fs::write(probe, b"").is_ok();
+    if !marks {
+        cannot("a file on this disk has no mark of the web");
+    }
     for (format, bytes) in samples() {
         let mut shown = Vec::new();
-        for marked in [false, true] {
+        for marked in [false, true].into_iter().filter(|marked| marks || !marked) {
             let name = format!("{marked}.{}", format.extensions()[0]);
             let path = folder.file(&name, &bytes);
             if marked {
@@ -211,7 +216,11 @@ fn a_file_is_afterwards_as_it_was_before() {
             }
             shown.push(view);
         }
-        assert_eq!(shown[0], shown[1], "the mark of the web changes nothing");
+        assert_eq!(
+            shown.first(),
+            shown.last(),
+            "the mark of the web changes nothing"
+        );
     }
 }
 
@@ -408,8 +417,10 @@ fn a_log_that_grows_shows_what_there_was() {
     let preview = Preview::new();
     let path = folder.file("a.log", "line\n".repeat(1_000));
     let mut log = fs::File::options().append(true).open(&path).unwrap();
+    // Until the test is done with it, however long that takes.
+    let (done, is_done) = std::sync::mpsc::channel::<()>();
     let writer = std::thread::spawn(move || {
-        for _ in 0..40 {
+        while is_done.try_recv().is_err() {
             std::io::Write::write_all(&mut log, b"more\n").unwrap();
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -419,6 +430,7 @@ fn a_log_that_grows_shows_what_there_was() {
     for (_, view) in preview.during(Duration::from_secs(2)) {
         assert!(content(&view) == shown);
     }
+    done.send(()).unwrap();
     writer.join().unwrap();
 }
 
@@ -477,10 +489,10 @@ fn a_file_the_person_may_not_read_or_that_is_not_there_says_so() {
         let view = preview.show(&path);
         assert!(icacls(&["/remove:d", &user]));
         assert_eq!(failed(&view), Reason::NoPermission);
+        assert_eq!(content(&preview.reload()), png(100, 1));
     } else {
         cannot("rights cannot be taken away here");
     }
-    assert_eq!(content(&preview.reload()), png(100, 1));
     for missing in ["none.png", r"none\a.png"] {
         assert_eq!(
             failed(&preview.show(folder.path(missing))),
@@ -500,9 +512,15 @@ fn paths_of_any_length_and_names_of_any_kind_are_read() {
     let folder = Folder::new("names");
     let preview = Preview::new();
     let base = folder.0.as_os_str().encode_wide().count();
-    for length in [259, 260, 261, 1_000, 5_000] {
+    for length in [259_usize, 260, 261, 1_000, 5_000] {
         let mut path = long(&folder.0);
-        let mut left = length - base;
+        // `\\f.png` at least.
+        let Some(mut left) = length.checked_sub(base).filter(|left| *left >= 6) else {
+            cannot(&format!(
+                "this folder's path is too long for one of {length}"
+            ));
+            continue;
+        };
         while left > 200 {
             path.push("d".repeat(99));
             left -= 100;

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, Run};
-use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -19,16 +19,25 @@ use windows::Win32::System::Threading::{
 const SOON: Duration = Duration::from_secs(10);
 const NAME: &str = "preview-plugin.exe";
 
-fn birth(id: u32) -> Option<u64> {
+/// When a process began.
+///
+/// # Safety
+/// The handle is open, and may ask.
+unsafe fn born(process: HANDLE) -> Option<u64> {
     let [mut born, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: as the caller says; the times outlive the call.
+    unsafe { GetProcessTimes(process, &mut born, &mut ended, &mut kernel, &mut user) }.ok()?;
+    Some(u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime))
+}
+
+fn birth(id: u32) -> Option<u64> {
     // SAFETY: the handle is closed.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).ok()?;
-        let got = GetProcessTimes(process, &mut born, &mut ended, &mut kernel, &mut user);
+        let born = born(process);
         let _ = CloseHandle(process);
-        got.ok()?;
+        born
     }
-    Some(u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime))
 }
 
 /// A process, by its number and when it began: the number alone is given again.
@@ -77,10 +86,12 @@ fn preview_of(plugin: Process) -> (Process, Vec<Process>) {
     (previews[0], started_by(previews[0]))
 }
 
-fn end((id, _): Process) {
-    // SAFETY: the handle is closed. The process is one of this test's.
+fn end((id, began): Process) {
+    let rights = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+    // SAFETY: the handle is closed. As long as it is open the number is this process's, and that is the one that is meant.
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE, false, id).unwrap();
+        let process = OpenProcess(rights, false, id).unwrap();
+        assert_eq!(born(process), Some(began), "it ended before");
         TerminateProcess(process, 9).unwrap();
         let _ = CloseHandle(process);
     }
@@ -192,13 +203,20 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     tree(&mut run, |t| read(t, 9));
 
     // The preview breaks: that is said, and the next file is shown by a new one.
-    until("one waits for the next file", SOON, || {
-        !preview_of(plugin).1.is_empty()
-    });
-    let (preview, readers) = preview_of(plugin);
+    let by = Instant::now() + SOON;
+    let (preview, readers) = loop {
+        let (preview, readers) = preview_of(plugin);
+        if !readers.is_empty() {
+            break (preview, readers);
+        }
+        assert!(Instant::now() < by, "one waits for the next file");
+        std::thread::sleep(Duration::from_millis(10));
+    };
     end(preview);
     tree(&mut run, |t| says(t, "says").contains("意外结束"));
-    until("its readers end with it", SOON, || gone(&readers));
+    until("its readers end with it", SOON, || {
+        gone(&readers) && started_by(preview).is_empty()
+    });
     drop_file(&mut run, &small);
     tree(&mut run, |t| read(t, 5));
 

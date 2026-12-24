@@ -3,7 +3,8 @@
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -122,7 +123,9 @@ pub(crate) struct Preview {
 
 struct Running {
     process: Child,
-    input: ChildStdin,
+    /// To the thread that writes to it: one that does not listen keeps that thread waiting, and nobody else. Its input ends
+    /// when this is dropped.
+    input: Sender<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -154,11 +157,8 @@ impl Preview {
     pub fn tell(&mut self, order: &Order, problems: &Path) {
         let frame = wire::encode(order, &[]);
         if lock(&self.panel).alive {
-            let sent = self
-                .running
-                .as_mut()
-                .is_some_and(|r| write_frame(&mut r.input, &frame).is_ok());
-            if sent {
+            if let Some(running) = &self.running {
+                let _ = running.input.send(frame);
                 return;
             }
         }
@@ -166,12 +166,11 @@ impl Preview {
             return;
         }
         self.close_process();
-        let started = self.start(problems).and_then(|mut running| {
-            write_frame(&mut running.input, &frame)?;
-            Ok(running)
-        });
-        match started {
-            Ok(running) => self.running = Some(running),
+        match self.start(problems) {
+            Ok(running) => {
+                let _ = running.input.send(frame);
+                self.running = Some(running);
+            }
             Err(_) => lock(&self.panel).say("预览没有启动，请再试一次"),
         }
     }
@@ -187,7 +186,16 @@ impl Preview {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         let pipes = process.stdin.take().zip(process.stdout.take());
-        let (input, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+        let (mut pipe, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+        let (input, orders) = channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            // One that is gone is heard of by the thread below.
+            while let Ok(frame) = orders.recv() {
+                if write_frame(&mut pipe, &frame).is_err() {
+                    return;
+                }
+            }
+        });
         let number = {
             let mut panel = lock(&self.panel);
             panel.process += 1;
