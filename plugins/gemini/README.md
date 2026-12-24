@@ -57,7 +57,7 @@ Gemini 桌面版没有给别的程序用的接口。插件用 Windows 的无障�
 | Grok 4.7（`grok-4.7`，默认） | US$2 / 6 |
 | Grok 4.3（`grok-4.3`） | US$1.25 / 2.50 |
 
-- 密钥在这里建立：[Gemini](https://aistudio.google.com/apikey)、[Claude](https://platform.claude.com/settings/keys)、[OpenAI](https://platform.openai.com/api-keys)、[xAI](https://console.x.ai)。填错家的密钥不会送出去；输入框里整段是一个密钥（已经填过的，或开头认得出的）时，按 Enter 不会当成问题发出去。
+- 密钥在这里建立：[Gemini](https://aistudio.google.com/apikey)、[Claude](https://platform.claude.com/settings/keys)、[OpenAI](https://platform.openai.com/api-keys)、[xAI](https://console.x.ai)。填错家的密钥不会送出去；输入框里整段是一个密钥（已经填过的；没填过的要开头认得出，并且至少 20 个字符）时，按 Enter 不会当成问题发出去。
 - 回答不会联网搜索，不能附图片和文件。回答写完才一次显示，最多等 5 分钟；「不等了」（Ctrl+D）只是不再等，那一家可能仍会算用量。
 
 ## 要知道的事

@@ -465,6 +465,26 @@ fn a_key_is_said_to_be_kept_when_it_is() {
 }
 
 #[test]
+fn an_earlier_save_that_went_well_counts_when_the_last_did_not() {
+    let (a, b) = (key(Who::Claude), "sk-ant-another0");
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    act(&mut panel, "settings");
+    let mut fill = |key: &str| {
+        let (id, value) = ("key".into(), key.into());
+        event(&mut panel, Event::Submitted { id, value });
+        saves()[0].0
+    };
+    let (first, last) = (fill(b), fill(a));
+    let mut answer = |request, outcome| {
+        panel.hear(ToPlugin::Saved { request, outcome }, &[]);
+        reads(&panel, "key_there")
+    };
+    // The host has b by then, and a is chosen.
+    assert!(answer(first, SaveOutcome::Saved).ends_with("已填入"));
+    assert!(answer(last, SaveOutcome::Failed).ends_with("没有保存"));
+}
+
+#[test]
 fn a_question_is_answered_and_gone_on_with() {
     for who in Who::ALL {
         let mut panel = open(&desk(), Some(&here(who)));

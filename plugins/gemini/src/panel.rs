@@ -81,8 +81,8 @@ pub struct Panel {
     saved: Kept,
     /// What it is known to have.
     stored: Kept,
-    /// The save that has it.
-    saving: Option<RequestId>,
+    /// The saves the host has not answered yet, the oldest first, and what is in each.
+    saving: Vec<(RequestId, Kept)>,
     /// The host has a record that may be written over.
     keeps: bool,
     next: u32,
@@ -136,7 +136,7 @@ impl Panel {
             saved: kept.clone(),
             stored: kept.clone(),
             kept,
-            saving: None,
+            saving: Vec::new(),
             keeps,
             next: 0,
             setting: false,
@@ -187,17 +187,7 @@ impl Panel {
             ToPlugin::Input { text } => self.write(text),
             ToPlugin::Event { event } => question = self.event(event),
             ToPlugin::Http { request, outcome } => self.answered(request, outcome, payload),
-            // What became of one before it does not matter: the last has everything.
-            ToPlugin::Saved { request, outcome } if self.saving == Some(request) => {
-                self.saving = None;
-                if outcome == SaveOutcome::Saved {
-                    self.stored = self.saved.clone();
-                } else {
-                    self.keeps = false;
-                    let text = "没有保存成功：下次打开时要重新填密钥和选择";
-                    self.remote.notify(text, Level::Warning);
-                }
-            }
+            ToPlugin::Saved { request, outcome } => self.was_saved(request, outcome),
             _ => {}
         }
         if self.sees(self.who()) {
@@ -363,8 +353,28 @@ impl Panel {
         }
         let request = RequestId(self.number());
         self.remote.save(request, &self.kept.record());
-        self.saving = Some(request);
+        self.saving.push((request, self.kept.clone()));
         self.saved = self.kept.clone();
+    }
+
+    fn was_saved(&mut self, request: RequestId, outcome: SaveOutcome) {
+        let Some(at) = self.saving.iter().position(|(r, _)| *r == request) else {
+            return;
+        };
+        if outcome == SaveOutcome::Saved {
+            // Those before it are written over by now.
+            let (_, kept) = self.saving.remove(at);
+            self.saving.drain(..at);
+            self.stored = kept;
+            return;
+        }
+        self.saving.remove(at);
+        // What became of one before the last does not matter to the person: the last has everything.
+        if at == self.saving.len() {
+            self.keeps = false;
+            let text = "没有保存成功：下次打开时要重新填密钥和选择";
+            self.remote.notify(text, Level::Warning);
+        }
     }
 
     // The question.
