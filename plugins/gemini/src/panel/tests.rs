@@ -315,3 +315,29 @@ fn what_was_chosen_is_there_the_next_time() {
     };
     assert_eq!(open(&desk(), Some(&gone)).kept.model, MODELS[0].id);
 }
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    use ft_plugin_run::shots::Shots;
+    let Some(mut shots) = Shots::of("gemini") else {
+        return;
+    };
+    let typed = "天空为什么是蓝的";
+    let mut panel = open(&desk(), None);
+    panel.hear(ToPlugin::Input { text: typed.into() }, &[]);
+    shots.take(sent());
+    shots.save("app", typed);
+
+    let mut panel = open(&desk(), Some(&api()));
+    enter(&mut panel, typed);
+    let (request, ..) = asked().remove(0);
+    let answer = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
+        - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
+        傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。";
+    reply(&mut panel, request, answer);
+    let next = "那为什么不是紫色";
+    panel.hear(ToPlugin::Input { text: next.into() }, &[]);
+    shots.take(sent());
+    shots.save("answer", next);
+}

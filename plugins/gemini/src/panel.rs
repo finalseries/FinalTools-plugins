@@ -439,9 +439,9 @@ impl Panel {
         }
         self.trouble_part(children);
         let hint = if self.installed {
-            "打好问题按 Enter：在 Gemini 桌面版开一个新对话并发送。用的是你在那里登录的账号，算 Gemini 应用的用量。"
+            "按 Enter 在 Gemini 桌面版开新对话并发送，用你在那里登录的账号和用量。"
         } else {
-            "没找到 Gemini 桌面版。按 Enter 会复制问题并打开网页版，到那里按 Ctrl+V 贴上，再按 Enter。"
+            "没找到 Gemini 桌面版。按 Enter 复制问题并打开网页版，在那里按 Ctrl+V 和 Enter。"
         };
         children.push(text("hint", hint, TextStyle::Hint));
     }
