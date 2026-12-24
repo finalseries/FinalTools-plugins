@@ -1,0 +1,1149 @@
+//! One window: the bars, the document in the middle, and what happens to its file.
+
+mod bars;
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpdoc::{DocumentSource, EditorSurface, EditorView};
+use gpdoc_plugin::prelude::*;
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, px, rems, App, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable,
+    KeyDownEvent, PathPromptOptions, ScrollDelta, ScrollEvent, SharedString, Subscription, Task,
+    Window,
+};
+
+use crate::app::{self, Shared};
+use crate::file::{self, hash, File, Kind, SaveError};
+use crate::md::{self, Source};
+use crate::plain::{Changed, Place, PlainView};
+use crate::store::{Body, Draft};
+use crate::text::Code;
+use crate::{nodes, rich, theme};
+
+/// Longer Markdown files open as source, which is as quick for any length.
+const LONG: usize = 512 << 10;
+/// How long after a change it is kept as a draft.
+const DRAFT: Duration = Duration::from_secs(5);
+
+/// What a window begins with.
+pub enum Begin {
+    Start,
+    File(PathBuf),
+    New(Kind),
+    /// A draft and where it is kept.
+    Draft(PathBuf, Draft),
+}
+
+enum Page {
+    Start,
+    Rich {
+        view: Entity<EditorView>,
+        /// The file as it was read: what is not changed is written as it was there.
+        source: Box<Source>,
+    },
+    Plain(Entity<PlainView>),
+}
+
+/// What a box below the buttons is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum For {
+    Find,
+    Link,
+    Language,
+}
+
+/// What an answer to a question does.
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    Nothing,
+    Save,
+    SaveAs,
+    /// Writes over what another program wrote.
+    Over,
+    /// Writes over a file that is in the chosen place.
+    Replace,
+    Utf8,
+    Discard,
+}
+
+/// A place to save to, and what was there when it was chosen ([`file::seen`]).
+type Target = (PathBuf, Option<u64>);
+
+/// How to save, with what the person has agreed to so far.
+#[derive(Default)]
+struct Order {
+    /// Another place than the file's own.
+    to: Option<Target>,
+    /// Over what another program wrote.
+    over: bool,
+    utf8: bool,
+}
+
+struct Question {
+    text: String,
+    detail: String,
+    /// The first is for Enter, the last for Escape.
+    answers: Vec<(&'static str, Then)>,
+}
+
+pub struct Desk {
+    focus: FocusHandle,
+    page: Page,
+    file: File,
+    kind: Kind,
+    /// The revision that is in the file, and the text of it.
+    clean: Option<u64>,
+    saved: u64,
+    status: SharedString,
+    /// It is something that went wrong.
+    alarm: bool,
+    question: Option<Question>,
+    /// The save the question is about.
+    asked: Order,
+    /// Closes once it is saved.
+    closing: bool,
+    entry: Option<(For, Entity<PlainView>)>,
+    zoom: f32,
+    /// Where the draft is kept, and whether one is.
+    place: PathBuf,
+    kept: bool,
+    keeping: Option<Task<()>>,
+    seen: u64,
+    watch: Vec<Subscription>,
+    /// For the page a window begins with.
+    recent: Vec<PathBuf>,
+    drafts: Vec<(PathBuf, Draft)>,
+}
+
+impl Desk {
+    pub fn new(begin: Begin, window: &mut Window, cx: &mut Context<Self>) -> Desk {
+        let focus = cx.focus_handle();
+        let me = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let may = me.update(cx, |desk, cx| desk.may_close(window, cx));
+            may.unwrap_or(true)
+        });
+        let active = cx.observe_window_activation(window, |desk, window, cx| {
+            if window.is_window_active() {
+                desk.look(window, cx);
+            }
+        });
+        let store = &cx.global::<Shared>().store;
+        let mut desk = Desk {
+            focus,
+            page: Page::Start,
+            file: File::new(Kind::Markdown),
+            kind: Kind::Markdown,
+            clean: None,
+            saved: hash(b""),
+            status: SharedString::default(),
+            alarm: false,
+            question: None,
+            asked: Order::default(),
+            closing: false,
+            entry: None,
+            zoom: store.zoom(),
+            place: store.place(),
+            kept: false,
+            keeping: None,
+            seen: 0,
+            watch: vec![active],
+            recent: Vec::new(),
+            drafts: Vec::new(),
+        };
+        desk.begin(begin, window, cx);
+        desk
+    }
+
+    fn begin(&mut self, begin: Begin, window: &mut Window, cx: &mut Context<Self>) {
+        match begin {
+            Begin::Start => self.home(cx),
+            Begin::File(path) => {
+                if !self.load(&path, window, cx) {
+                    self.home(cx);
+                }
+            }
+            Begin::New(kind) => {
+                self.file = File::new(kind);
+                self.kind = kind;
+                self.show("", kind == Kind::Markdown, true, window, cx);
+            }
+            Begin::Draft(place, draft) => self.resume(&place, draft, window, cx),
+        }
+        self.focus_page(window, cx);
+    }
+
+    fn home(&mut self, cx: &mut Context<Self>) {
+        let store = &cx.global::<Shared>().store;
+        self.recent = store.recent();
+        self.drafts = store.left();
+        cx.notify();
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.file.path.as_deref()
+    }
+
+    fn say(&mut self, what: impl Into<SharedString>) {
+        self.status = what.into();
+        self.alarm = false;
+    }
+
+    fn warn(&mut self, what: impl Into<SharedString>) {
+        self.status = what.into();
+        self.alarm = true;
+    }
+
+    fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.page {
+            Page::Start => window.focus(&self.focus, cx),
+            Page::Rich { view, .. } => view.update(cx, |v, cx| v.focus_in(window, cx)),
+            Page::Plain(view) => {
+                let focus = view.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+        }
+    }
+
+    fn revision(&self, cx: &App) -> u64 {
+        match &self.page {
+            Page::Start => 0,
+            Page::Rich { view, .. } => view.read(cx).editor().revision(),
+            Page::Plain(view) => view.read(cx).buffer.revision(),
+        }
+    }
+
+    fn dirty(&self, cx: &App) -> bool {
+        !matches!(self.page, Page::Start) && self.clean != Some(self.revision(cx))
+    }
+
+    /// As [`Desk::dirty`], but typed and taken back it is no change.
+    fn differs(&self, cx: &App) -> bool {
+        let same = |text: &str| hash(text.as_bytes()) == self.saved;
+        self.dirty(cx) && !self.text(cx).is_ok_and(|(text, _)| same(&text))
+    }
+
+    /// The document as it would be in the file, and the beginnings of the paragraphs that lose a mark there.
+    fn text(&self, cx: &App) -> Result<(String, Vec<String>), String> {
+        match &self.page {
+            Page::Start => Ok(Default::default()),
+            Page::Plain(view) => Ok((view.read(cx).buffer.text(), Vec::new())),
+            Page::Rich { view, source } => {
+                let blocks = view.read(cx).editor().document().blocks();
+                let done = md::write(source, nodes::from_nodes(blocks)).map_err(|e| e.0)?;
+                Ok((done.text, done.lost))
+            }
+        }
+    }
+
+    /// Puts a text on the screen. `clean` says that it is what the file has.
+    fn show(
+        &mut self,
+        text: &str,
+        rich: bool,
+        clean: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry = None;
+        if !rich || !self.show_rich(text, None, window, cx) {
+            let mono = self.kind == Kind::Markdown;
+            let (zoom, locked) = (self.zoom, self.file.locked.is_some());
+            let view = cx.new(|cx| {
+                let mut view = PlainView::new(text, mono, cx);
+                view.locked = locked;
+                view.set_zoom(zoom, cx);
+                view
+            });
+            let watch = cx.subscribe_in(&view, window, |desk, _, _: &Changed, window, cx| {
+                desk.touched(window, cx);
+            });
+            self.watch.truncate(1);
+            self.watch.push(watch);
+            self.page = Page::Plain(view);
+        }
+        self.seen = self.revision(cx);
+        self.clean = clean.then_some(self.seen);
+        if clean {
+            self.saved = hash(text.as_bytes());
+        }
+        self.name(window, cx);
+        cx.notify();
+    }
+
+    /// Lays a text out as a document. `tree` is one that Markdown could not say. False when the document would not have
+    /// all that the text says.
+    fn show_rich(
+        &mut self,
+        text: &str,
+        tree: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let source = Source::new(text);
+        let folder = self.path().and_then(Path::parent);
+        let mut blocks = nodes::to_nodes(&source.blocks, folder);
+        if blocks.last().is_none_or(|n| &*n.kind != "paragraph") {
+            // A place to go on after a table or a block of code.
+            blocks.push(Node::textblock("paragraph", ""));
+        }
+        let begin = tree.map_or(DocumentSource::Blocks(blocks), DocumentSource::Json);
+        let Ok(view) = rich::open(begin, cx) else {
+            return false;
+        };
+        if tree.is_none() {
+            let shown = nodes::from_nodes(view.read(cx).editor().document().blocks());
+            if md::canon(shown) != md::canon(source.blocks.clone()) {
+                return false;
+            }
+        }
+        let watch = cx.observe_in(&view, window, |desk, _, window, cx| {
+            if desk.seen != desk.revision(cx) {
+                desk.touched(window, cx);
+            }
+            // The buttons show what the caret is in.
+            cx.notify();
+        });
+        self.watch.truncate(1);
+        self.watch.push(watch);
+        let source = Box::new(source);
+        self.page = Page::Rich { view, source };
+        true
+    }
+
+    /// Reads a file. False when it cannot be.
+    fn load(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (file, text) = match File::open(path) {
+            Ok(read) => read,
+            Err(why) => {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.warn(format!("“{name}”{why}"));
+                cx.notify();
+                return false;
+            }
+        };
+        self.kind = Kind::of(path);
+        self.say(file.locked.map_or(String::new(), |why| {
+            format!("{why}，只能查看，可以另存一份")
+        }));
+        let rich = self.kind == Kind::Markdown && file.locked.is_none();
+        let long = text.len() > LONG;
+        self.file = file;
+        self.show(&text, rich && !long, true, window, cx);
+        if rich && matches!(self.page, Page::Plain(_)) {
+            let why = if long {
+                "文件很长"
+            } else {
+                "有排版视图显示不全的写法"
+            };
+            self.say(format!("{why}，用源码打开"));
+        }
+        cx.global::<Shared>().store.opened(path);
+        true
+    }
+
+    fn resume(&mut self, place: &Path, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.kind = draft.kind;
+        self.file = match &draft.path {
+            Some(path) => File::resume(path, draft.known, draft.kind),
+            None => File::new(draft.kind),
+        };
+        let shown = match &draft.body {
+            Body::Text(text) => {
+                let rich = self.kind == Kind::Markdown && text.len() <= LONG;
+                self.show(text, rich, false, window, cx);
+                true
+            }
+            Body::Tree(tree) => {
+                let text = self.path().and_then(|p| Some(File::open(p).ok()?.1));
+                let text = text.unwrap_or_default();
+                let shown = self.show_rich(&text, Some(tree), window, cx);
+                self.seen = self.revision(cx);
+                self.clean = None;
+                self.name(window, cx);
+                shown
+            }
+        };
+        if !shown {
+            self.warn("这份草稿打不开");
+            return self.home(cx);
+        }
+        self.saved = 0;
+        self.say("恢复了没有保存的修改，还没有写进文件");
+        self.keep(cx);
+        if self.kept {
+            let _ = std::fs::remove_file(place);
+        }
+    }
+
+    /// The name in the title bar.
+    fn name(&self, window: &mut Window, cx: &App) {
+        let title = match self.page {
+            Page::Start => "文件编辑器".into(),
+            _ => {
+                let mark = if self.dirty(cx) { "● " } else { "" };
+                format!("{mark}{} - 文件编辑器", self.file.name())
+            }
+        };
+        window.set_window_title(&title);
+    }
+
+    /// Something was typed.
+    fn touched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.seen = self.revision(cx);
+        if !self.alarm {
+            self.status = SharedString::default();
+        }
+        self.name(window, cx);
+        if self.keeping.is_none() {
+            self.keeping = Some(cx.spawn(async move |desk, cx| {
+                cx.background_executor().timer(DRAFT).await;
+                let _ = desk.update(cx, |desk, cx| {
+                    desk.keeping = None;
+                    desk.keep(cx);
+                });
+            }));
+        }
+        cx.notify();
+    }
+
+    /// Keeps what is not saved as a draft.
+    pub fn keep(&mut self, cx: &mut Context<Self>) {
+        if !self.dirty(cx) {
+            return self.unkeep();
+        }
+        let body = match self.text(cx) {
+            Ok((text, _)) if hash(text.as_bytes()) == self.saved => return self.unkeep(),
+            Ok((text, _)) => Body::Text(text),
+            Err(_) => match &self.page {
+                Page::Rich { view, .. } => {
+                    let root = view.read(cx).editor().document().root().to_json();
+                    Body::Tree(root.to_string())
+                }
+                _ => return,
+            },
+        };
+        let draft = Draft {
+            path: self.file.path.clone(),
+            known: self.file.known(),
+            kind: self.kind,
+            body,
+        };
+        if cx.global::<Shared>().store.keep(&self.place, &draft) {
+            self.kept = true;
+        }
+    }
+
+    fn unkeep(&mut self) {
+        if std::mem::take(&mut self.kept) {
+            let _ = std::fs::remove_file(&self.place);
+        }
+    }
+
+    /// Looks whether another program wrote the file.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.page, Page::Start) || !self.file.changed() {
+            return;
+        }
+        if self.differs(cx) {
+            self.warn("别的程序改了这个文件；保存时会先问您");
+            return cx.notify();
+        }
+        let source = matches!(self.page, Page::Plain(_)) && self.kind == Kind::Markdown;
+        let Some(path) = self.file.path.clone() else {
+            return;
+        };
+        if self.load(&path, window, cx) {
+            if source && matches!(self.page, Page::Rich { .. }) {
+                self.turn(window, cx);
+            }
+            self.say("别的程序改了这个文件，已重新读取");
+            self.focus_page(window, cx);
+        }
+    }
+
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.write(Order::default(), window, cx);
+    }
+
+    fn write(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.page, Page::Start) {
+            return;
+        }
+        let (text, lost) = match self.text(cx) {
+            Ok(text) => text,
+            Err(where_) => {
+                self.closing = false;
+                self.warn(format!(
+                    "没有保存：Markdown 写不出“{where_}”这一段现在的样子，请改一下它再保存"
+                ));
+                return cx.notify();
+            }
+        };
+        let backups = cx.global::<Shared>().store.backups();
+        let code = self.file.form.code;
+        if order.utf8 {
+            self.file.form.code = Code::Utf8;
+        }
+        let done = match &order.to {
+            Some((to, there)) => self.file.save_as(to, *there, &text, &backups),
+            None => self.file.save(&text, &backups, order.over),
+        };
+        if done.is_err() {
+            self.file.form.code = code;
+        }
+        match done {
+            Ok(()) => self.wrote(&text, &lost, window, cx),
+            Err(SaveError::NeedsPath) => self.ask_place(order.utf8, window, cx),
+            Err(SaveError::Changed) if order.to.is_some() => self.ask_over(order, window, cx),
+            Err(SaveError::Changed) => {
+                self.asked = order;
+                self.ask(
+                    format!("“{}”刚被别的程序改过", self.file.name()),
+                    "覆盖会丢掉那边的修改。那一份会先留在备份文件夹里。",
+                    vec![
+                        ("另存一份", Then::SaveAs),
+                        ("覆盖", Then::Over),
+                        ("取消", Then::Nothing),
+                    ],
+                    window,
+                    cx,
+                );
+            }
+            Err(SaveError::Unknown(c)) => {
+                self.asked = order;
+                self.ask(
+                    format!("这个文件的编码写不了“{c}”"),
+                    "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
+                    vec![("用 UTF-8 保存", Then::Utf8), ("取消", Then::Nothing)],
+                    window,
+                    cx,
+                );
+            }
+            Err(SaveError::Failed(why)) => {
+                self.closing = false;
+                self.warn(why);
+            }
+        }
+        cx.notify();
+    }
+
+    fn wrote(&mut self, text: &str, lost: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        self.clean = Some(self.revision(cx));
+        self.saved = hash(text.as_bytes());
+        self.unkeep();
+        match lost {
+            [] => self.say("已保存"),
+            [one, ..] => self.warn(format!(
+                "已保存。“{one}”等 {} 处有格式在 Markdown 里写不出来，文件里没有它",
+                lost.len()
+            )),
+        }
+        if let Page::Plain(view) = &self.page {
+            view.update(cx, |v, _| v.locked = false);
+        }
+        if let Some(path) = &self.file.path {
+            cx.global::<Shared>().store.opened(path);
+        }
+        self.name(window, cx);
+        if self.closing {
+            window.remove_window();
+        }
+    }
+
+    /// Asks for a place in the system's own window, and saves there.
+    fn ask_place(&mut self, utf8: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let end = match self.kind {
+            Kind::Markdown => "md",
+            Kind::Text => "txt",
+        };
+        let (folder, name) = match self.path() {
+            Some(path) => (path.parent().unwrap_or(path).to_owned(), self.file.name()),
+            None => {
+                let home = std::env::var_os("USERPROFILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_default();
+                (home.join("Documents"), format!("未命名.{end}"))
+            }
+        };
+        let path = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn_in(window, async move |desk, cx| {
+            let path = path.await;
+            let _ = desk.update_in(cx, |desk, window, cx| match path {
+                Ok(Ok(Some(mut path))) => {
+                    // The system asked about the name as it was typed.
+                    let mut other = false;
+                    if path.extension().is_none() {
+                        path.set_extension(end);
+                        other = path.exists();
+                    }
+                    if app::with_file(&path, cx)
+                        .is_some_and(|w| w.window_id() != window.window_handle().window_id())
+                    {
+                        desk.closing = false;
+                        desk.warn("这个文件正在另一个窗口里打开，没有保存");
+                        return cx.notify();
+                    }
+                    if other {
+                        let order = Order {
+                            to: Some((path, None)),
+                            over: false,
+                            utf8,
+                        };
+                        return desk.ask_over(order, window, cx);
+                    }
+                    let there = file::seen(&path);
+                    let order = Order {
+                        to: Some((path, there)),
+                        over: false,
+                        utf8,
+                    };
+                    desk.write(order, window, cx);
+                }
+                _ => desk.closing = false,
+            });
+        })
+        .detach();
+    }
+
+    /// Asks whether a file goes that the person has not said so of yet.
+    fn ask_over(&mut self, mut order: Order, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, there)) = &mut order.to else {
+            return;
+        };
+        *there = file::seen(path);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("“{name}”已经存在");
+        self.asked = order;
+        self.ask(
+            text,
+            "覆盖后，原来的那一份会留在备份文件夹里。",
+            vec![
+                ("换个名字", Then::SaveAs),
+                ("覆盖", Then::Replace),
+                ("取消", Then::Nothing),
+            ],
+            window,
+            cx,
+        );
+    }
+
+    fn ask(
+        &mut self,
+        text: String,
+        detail: &str,
+        answers: Vec<(&'static str, Then)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.question = Some(Question {
+            text,
+            detail: detail.into(),
+            answers,
+        });
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn answer(&mut self, then: Then, window: &mut Window, cx: &mut Context<Self>) {
+        self.question = None;
+        self.focus_page(window, cx);
+        cx.notify();
+        let mut order = std::mem::take(&mut self.asked);
+        match then {
+            Then::Nothing => self.closing = false,
+            Then::Save => self.save(window, cx),
+            Then::SaveAs => self.ask_place(order.utf8, window, cx),
+            Then::Over => {
+                order.over = true;
+                self.write(order, window, cx);
+            }
+            Then::Replace => self.write(order, window, cx),
+            Then::Utf8 => {
+                order.utf8 = true;
+                self.write(order, window, cx);
+            }
+            Then::Discard => {
+                self.unkeep();
+                // The timer would write it again.
+                self.keeping = None;
+                self.clean = Some(self.revision(cx));
+                window.remove_window();
+            }
+        }
+    }
+
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.differs(cx) {
+            self.unkeep();
+            self.keeping = None;
+            return true;
+        }
+        self.closing = true;
+        self.ask(
+            format!("要保存对“{}”的修改吗？", self.file.name()),
+            "",
+            vec![
+                ("保存", Then::Save),
+                ("不保存", Then::Discard),
+                ("取消", Then::Nothing),
+            ],
+            window,
+            cx,
+        );
+        false
+    }
+
+    /// Opens something: here when there is nothing here yet, else in another window.
+    fn open(&mut self, begin: Begin, window: &mut Window, cx: &mut Context<Self>) {
+        if let Begin::File(path) = &begin {
+            if self.path() == Some(path) {
+                return;
+            }
+            if let Some(other) = app::with_file(path, cx) {
+                let _ = other.update(cx, |_, window, _| window.activate_window());
+                return;
+            }
+        }
+        let empty = self.path().is_none() && !self.dirty(cx);
+        if empty {
+            self.begin(begin, window, cx);
+        } else {
+            app::open(begin, cx);
+        }
+    }
+
+    fn ask_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |desk, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = desk.update_in(cx, |desk, window, cx| desk.open_all(paths, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn open_all(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths.into_iter().take(20) {
+            self.open(Begin::File(path), window, cx);
+        }
+    }
+
+    /// From the document to its source, or back.
+    fn turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.locked.is_some() {
+            return;
+        }
+        let clean = !self.dirty(cx);
+        let text = match self.text(cx) {
+            Ok((text, _)) => text,
+            Err(where_) => {
+                self.warn(format!(
+                    "Markdown 写不出“{where_}”这一段现在的样子，请先改一下它"
+                ));
+                return cx.notify();
+            }
+        };
+        let saved = self.saved;
+        match &self.page {
+            Page::Start => return,
+            Page::Rich { view, .. } => {
+                // The caret goes to the beginning of the same block.
+                let editor = view.read(cx).editor();
+                let at = editor.selection().bounds(editor.document()).start;
+                let nth = editor.document().resolve(at).map_or(0, |at| at.index(0));
+                let before = &editor.document().blocks()[..nth];
+                let nth = md::canon(nodes::from_nodes(before)).len();
+                let spans = Source::new(&text).blocks;
+                let at = spans.get(nth).map_or(text.len(), |b| b.span.0.start);
+                self.show(&text, false, clean, window, cx);
+                if let Page::Plain(view) = &self.page {
+                    let line = text[..at].matches('\n').count();
+                    view.update(cx, |v, cx| v.go_to(Place { line, at: 0 }, cx));
+                }
+            }
+            Page::Plain(view) => {
+                let caret = view.read(cx).buffer.caret;
+                let lines = text.split_inclusive('\n').take(caret.line);
+                let at = lines.map(str::len).sum::<usize>() + caret.at;
+                self.show(&text, true, clean, window, cx);
+                let Page::Rich { view, source } = &self.page else {
+                    self.warn("有排版视图显示不全的写法，只能看源码");
+                    return self.focus_page(window, cx);
+                };
+                let nth = source
+                    .blocks
+                    .iter()
+                    .take_while(|b| b.span.0.end <= at)
+                    .count();
+                view.update(cx, |v, cx| {
+                    let blocks = v.editor().document().blocks();
+                    let start: usize = blocks.iter().take(nth).map(Node::size).sum();
+                    // Into the first place for text there.
+                    let to = (start..start + 8).find_map(|at| {
+                        let at = DocPos(at);
+                        let place = v.editor().document().resolve(at).ok()?;
+                        place.parent().inline_content().then_some(at)
+                    });
+                    if let Some(to) = to {
+                        let _ = v.select_document(Selection::caret(to), window, cx);
+                    }
+                });
+            }
+        }
+        self.saved = saved;
+        self.focus_page(window, cx);
+    }
+
+    /// Runs a command of the document's.
+    fn run(&mut self, command: impl Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Page::Rich { view, .. } = &self.page {
+            view.update(cx, |v, cx| {
+                let _ = v.run(command, window, cx);
+                v.focus_in(window, cx);
+            });
+        }
+    }
+
+    fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_page(window, cx);
+        match &self.page {
+            Page::Start => {}
+            Page::Rich { .. } => rich::press(if redo { "Redo" } else { "Undo" }, window, cx),
+            Page::Plain(view) => {
+                view.update(cx, |v, cx| if redo { v.redo(cx) } else { v.undo(cx) })
+            }
+        }
+    }
+
+    fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let zoom = ((zoom * 10.).round() / 10.).clamp(0.5, 3.);
+        if zoom == self.zoom {
+            return;
+        }
+        self.zoom = zoom;
+        cx.global::<Shared>().store.set_zoom(zoom);
+        if let Page::Plain(view) = &self.page {
+            view.update(cx, |v, cx| v.set_zoom(zoom, cx));
+        }
+        cx.notify();
+    }
+
+    /// FinalTools went dark or light.
+    pub fn retint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        app::dress(window);
+        match &self.page {
+            Page::Start => {}
+            // The colours of words are part of how they were laid out.
+            Page::Rich { view, .. } => view.update(cx, |_, cx| cx.notify()),
+            Page::Plain(view) => view.update(cx, |v, cx| v.redraw(cx)),
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    /// Opens the box for one of its uses.
+    fn enter(&mut self, what: For, window: &mut Window, cx: &mut Context<Self>) {
+        let text = match (&self.page, what) {
+            (Page::Start, _) => return,
+            (Page::Rich { view, .. }, For::Find) => {
+                let editor = view.read(cx).editor();
+                let range = editor.selection().bounds(editor.document());
+                let root = editor.document().root();
+                let text = root.text_between(range.start.0, range.end.0, "\n", "");
+                text.unwrap_or_default()
+            }
+            (Page::Plain(view), For::Find) => view.read(cx).buffer.selected(),
+            (Page::Rich { view, .. }, For::Link) => {
+                rich::link_at(view.read(cx).editor()).unwrap_or_default()
+            }
+            (Page::Rich { view, .. }, For::Language) => {
+                let editor = view.read(cx).editor();
+                match rich::attr_around(editor, "codeBlock", "language") {
+                    Some((_, language)) => language,
+                    None => return,
+                }
+            }
+            (Page::Plain(_), _) => return,
+        };
+        let text = if text.contains('\n') { "" } else { &text };
+        let field = cx.new(|cx| PlainView::field(text, cx));
+        let focus = field.focus_handle(cx);
+        window.focus(&focus, cx);
+        if what == For::Find {
+            // What is found is marked while it is typed.
+            let watch = cx.subscribe(&field, |desk, field, _: &Changed, cx| {
+                let what = field.read(cx).buffer.text().to_lowercase();
+                desk.mark(what, cx);
+            });
+            self.watch.truncate(2);
+            self.watch.push(watch);
+            self.mark(text.to_lowercase(), cx);
+        }
+        self.entry = Some((what, field));
+        cx.notify();
+    }
+
+    fn mark(&mut self, what: String, cx: &mut Context<Self>) {
+        if let Page::Plain(view) = &self.page {
+            view.update(cx, |v, cx| {
+                v.finding = what;
+                cx.notify();
+            });
+        }
+    }
+
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.entry.take().is_some() {
+            self.mark(String::new(), cx);
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// Enter in the box, with or without Shift.
+    fn entered(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((what, field)) = self.entry.clone() else {
+            return;
+        };
+        let text = field.read(cx).buffer.text();
+        if what == For::Find {
+            return self.find(&text.to_lowercase(), !back, window, cx);
+        }
+        let Page::Rich { view, .. } = &self.page else {
+            return;
+        };
+        let text = text.trim().to_owned();
+        let done = view.update(cx, |v, cx| match what {
+            For::Link => link(v, text, window, cx),
+            _ => {
+                let editor = v.editor();
+                let Some((at, _)) = rich::attr_around(editor, "codeBlock", "language") else {
+                    return true;
+                };
+                let language = if text.is_empty() {
+                    Value::Null
+                } else {
+                    text.into()
+                };
+                let mut tx = editor.transaction();
+                tx.push(Step::set_node_attribute(at, "language", language));
+                v.apply_node_view(tx, window, cx).is_ok()
+            }
+        });
+        if done {
+            self.leave(window, cx);
+        } else {
+            self.warn("这个地址不能做链接");
+            cx.notify();
+        }
+    }
+
+    fn find(&mut self, what: &str, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if what.is_empty() {
+            return;
+        }
+        let found = match &self.page {
+            Page::Start => return,
+            Page::Plain(view) => view.update(cx, |v, cx| {
+                v.finding = what.into();
+                v.find(forward, cx)
+            }),
+            Page::Rich { view, .. } => view.update(cx, |v, cx| {
+                let hit = rich::find(v.editor(), what, forward);
+                hit.is_some_and(|hit| v.select_document(hit, window, cx).is_ok())
+            }),
+        };
+        if found {
+            self.say("");
+        } else {
+            self.warn("没有找到");
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let (ctrl, shift) = (k.modifiers.control, k.modifiers.shift);
+        let key = k.key.as_str();
+        if let Some(question) = &self.question {
+            let then = match key {
+                "enter" => question.answers.first(),
+                "escape" => question.answers.last(),
+                _ => None,
+            };
+            if let Some((_, then)) = then.copied() {
+                self.answer(then, window, cx);
+            }
+            return cx.stop_propagation();
+        }
+        if k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        if let Some((what, field)) = &self.entry {
+            let within = field.focus_handle(cx).is_focused(window) && !field.read(cx).composing();
+            match key {
+                "enter" if within => self.entered(shift, window, cx),
+                "escape" if within || *what == For::Find => self.leave(window, cx),
+                "f3" => self.entered(shift, window, cx),
+                _ if ctrl => return self.shortcut(key, shift, window, cx),
+                _ => return,
+            }
+            return cx.stop_propagation();
+        }
+        if ctrl {
+            self.shortcut(key, shift, window, cx);
+        }
+    }
+
+    fn shortcut(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match (key, shift) {
+            ("s", false) => self.save(window, cx),
+            ("s", true) if !matches!(self.page, Page::Start) => self.ask_place(false, window, cx),
+            ("o", false) => self.ask_file(window, cx),
+            ("n", false) => self.open(Begin::New(Kind::Markdown), window, cx),
+            ("n", true) => self.open(Begin::New(Kind::Text), window, cx),
+            ("f", false) => self.enter(For::Find, window, cx),
+            ("k", false) => self.enter(For::Link, window, cx),
+            ("/", false) if self.kind == Kind::Markdown => self.turn(window, cx),
+            ("w", false) => {
+                if self.may_close(window, cx) {
+                    window.remove_window();
+                }
+            }
+            ("=" | "+", _) => self.set_zoom(self.zoom + 0.1, cx),
+            ("-", false) => self.set_zoom(self.zoom - 0.1, cx),
+            ("0", false) => self.set_zoom(1., cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Rich { view, .. } = &self.page else {
+            return;
+        };
+        let view = view.clone();
+        let copied = view.update(cx, |v, cx| rich::copy(v, cx));
+        if copied && cut {
+            rich::press("Backspace", window, cx);
+        }
+    }
+
+    fn body(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match &self.page {
+            Page::Start => self.start_page(cx).into_any_element(),
+            Page::Plain(view) => div()
+                .size_full()
+                .pt(px(10.))
+                .child(view.clone())
+                .into_any_element(),
+            Page::Rich { view, .. } => EditorSurface::new(view)
+                .layout(|page| {
+                    let page = page
+                        .max_w(rems(48.))
+                        .px(rems(2.2))
+                        .pt(rems(1.6))
+                        .pb(rems(8.));
+                    div().w_full().flex().justify_center().child(page)
+                })
+                .into_any_element(),
+        }
+    }
+}
+
+/// Makes the selection a link, or puts the address in where nothing is selected. No address takes the link away.
+fn link(
+    view: &mut EditorView,
+    to: String,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> bool {
+    use gpdoc_plugin_link::{Set, Unset};
+    if to.is_empty() {
+        let _ = view.run(Unset, window, cx);
+        return true;
+    }
+    let editor = view.editor();
+    let range = editor.selection().bounds(editor.document());
+    if !range.is_empty() || rich::link_at(editor).is_some() {
+        if range.is_empty() {
+            rich::select_link(view, window, cx);
+        }
+        return matches!(
+            view.run(Set::new(to), window, cx),
+            Ok(CommandOutcome::Applied(_))
+        );
+    }
+    let end = DocPos(range.start.0 + to.encode_utf16().count());
+    let mark = Mark::new("link", [("href".into(), Value::String(to.clone()))].into());
+    let marks = vec![mark];
+    let mut tx = editor.transaction();
+    tx.push(Edit::ReplaceInline {
+        range,
+        nodes: vec![TextRun { text: to, marks }.into()],
+    });
+    tx.select(Selection::caret(end));
+    view.apply_node_view(tx, window, cx).is_ok()
+}
+
+impl Render for Desk {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The document is measured in these, the bars are not.
+        window.set_rem_size(px(16. * self.zoom));
+        let me = cx.weak_entity();
+        // Before the document takes the wheel for itself.
+        let wheel = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &ScrollEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture || !e.modifiers.control {
+                        return;
+                    }
+                    let y = match e.delta {
+                        ScrollDelta::Pixels(p) => f32::from(p.y),
+                        ScrollDelta::Lines(l) => l.y,
+                    };
+                    cx.stop_propagation();
+                    let step = if y > 0. { 0.1 } else { -0.1 };
+                    let _ = me.update(cx, |desk, cx| desk.set_zoom(desk.zoom + step, cx));
+                });
+            },
+        );
+        let body = self.body(cx);
+        div()
+            .id("desk")
+            .track_focus(&self.focus)
+            .key_context("desk")
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(theme::paper())
+            .text_color(theme::text())
+            .font_family("Microsoft YaHei UI")
+            .text_size(rems(1.))
+            .line_height(gpui::relative(1.7))
+            .capture_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|d, _: &rich::Copy, window, cx| d.copy(false, window, cx)))
+            .on_action(cx.listener(|d, _: &rich::Cut, window, cx| d.copy(true, window, cx)))
+            .on_drop(cx.listener(|desk, paths: &ExternalPaths, window, cx| {
+                desk.open_all(paths.paths().to_vec(), window, cx);
+            }))
+            .children(self.tools(cx))
+            .children(self.entry_bar(cx))
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .children(self.status_bar(cx))
+            .child(wheel.absolute().size_0())
+            .children(self.question_box(cx))
+    }
+}
