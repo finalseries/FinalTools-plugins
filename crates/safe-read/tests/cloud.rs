@@ -397,7 +397,9 @@ fn a_folder_with_files_that_are_online_is_counted_and_nothing_comes() {
         online.folder.file(r"box\here", "12345");
         // File Explorer has listed the folder in which somebody chooses. Of its own process Windows asks nothing.
         let mut other = std::process::Command::new("cmd");
-        let done = other.args(["/c", "dir"]).arg(&online.folder.0).output();
+        // As it is without what whoever sits here has set for it.
+        other.env_remove("DIRCMD").args(["/d", "/c", "dir"]);
+        let done = other.arg(&online.folder.0).output();
         assert!(done.unwrap().status.success());
         let before = *online.cloud.lists.lock().unwrap();
         assert_eq!(before, u32::from(unlisted));
