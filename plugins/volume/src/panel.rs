@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use ft_plugin_guest::core::protocol::{FromPlugin, PictureId};
 use ft_plugin_guest::core::ui::{
@@ -63,15 +64,23 @@ pub struct Panel {
 
 /// The pictures asked for in this panel, each once, by the numbers FinalTools gets them with.
 struct Pictures {
+    remote: Remote,
+    /// Those made before.
+    kept: HashMap<Icon, Arc<[u8]>>,
     ids: HashMap<Icon, u32>,
     ask: Sender<(u32, Icon)>,
 }
 
 impl Pictures {
-    /// Its place is there from the start, so that nothing moves when it comes.
+    /// One made before is sent here, ahead of the tree that shows it. Of any other the place is there from the start, so that
+    /// nothing moves when it comes.
     fn of(&mut self, id: u32, icon: &Icon) -> Node {
         let next = self.ids.len() as u32 + 1;
         let picture = *self.ids.entry(icon.clone()).or_insert_with(|| {
+            if let Some(png) = self.kept.get(icon) {
+                let picture = PictureId(next);
+                self.remote.send(&FromPlugin::Picture { picture }, png);
+            }
             let _ = self.ask.send((next, icon.clone()));
             next
         });
@@ -102,9 +111,20 @@ struct Put {
 }
 
 impl Panel {
-    /// `ask` is told each picture that is needed, for [`Panel::picture`].
-    pub fn new(remote: Remote, orders: Sender<Order>, ask: Sender<(u32, Icon)>) -> Panel {
+    /// `ask` is told each picture that is needed, for [`Panel::picture`]; also one that is `kept`, which may be too old.
+    pub fn new(
+        remote: Remote,
+        orders: Sender<Order>,
+        ask: Sender<(u32, Icon)>,
+        kept: HashMap<Icon, Arc<[u8]>>,
+    ) -> Panel {
         Panel {
+            pictures: Pictures {
+                remote: remote.clone(),
+                kept,
+                ids: HashMap::new(),
+                ask,
+            },
             remote,
             orders,
             found: Found::NotYet,
@@ -120,10 +140,6 @@ impl Panel {
             failed: Vec::new(),
             wished: HashMap::new(),
             last: 0,
-            pictures: Pictures {
-                ids: HashMap::new(),
-                ask,
-            },
             drawn: None,
             closed: false,
         }
@@ -797,7 +813,10 @@ mod tests {
 
     fn panel() -> (Panel, Receiver<Order>) {
         let (tx, rx) = channel();
-        (Panel::new(Host::default().remote(), tx, channel().0), rx)
+        (
+            Panel::new(Host::default().remote(), tx, channel().0, HashMap::new()),
+            rx,
+        )
     }
 
     fn found(p: &mut Panel, devices: Option<Vec<Device>>, through: u64) {
@@ -1533,7 +1552,7 @@ mod tests {
     #[test]
     fn each_picture_is_asked_for_once() {
         let (ask, asked) = channel();
-        let mut p = Panel::new(Host::default().remote(), channel().0, ask);
+        let mut p = Panel::new(Host::default().remote(), channel().0, ask, HashMap::new());
         let mut now = speakers(40);
         now[0].programs[0].icon = Icon::Shell("web".into());
         found(&mut p, Some(now.clone()), 0);
@@ -1560,6 +1579,27 @@ mod tests {
         assert_eq!(sent(), [(FromPlugin::Picture { picture }, b"png".to_vec())]);
         p.close();
         assert!(!p.picture(web, b"png") && sent().is_empty());
+    }
+
+    #[test]
+    fn a_picture_that_is_kept_comes_before_the_tree() {
+        let (ask, asked) = channel();
+        let mut now = speakers(40);
+        now[0].programs[0].icon = Icon::Shell("web".into());
+        let kept = HashMap::from([(Icon::Shell("web".into()), Arc::from(*b"kept"))]);
+        let mut p = Panel::new(Host::default().remote(), channel().0, ask, kept);
+        found(&mut p, Some(now), 0);
+        let out = sent();
+        let (FromPlugin::Picture { picture }, png) = &out[0] else {
+            panic!("{out:?}")
+        };
+        assert_eq!((png.as_slice(), out.len()), (&b"kept"[..], 2));
+        let picture = Picture::Sent { picture: *picture };
+        let FromPlugin::Ui { tree } = &out[1].0 else {
+            panic!("{out:?}")
+        };
+        assert_eq!(tree.find("icon.2").unwrap().kind, Kind::Icon { picture });
+        assert_eq!(asked.try_iter().count(), 4, "it may be too old");
     }
 
     #[test]
@@ -1716,7 +1756,7 @@ mod tests {
             return;
         };
         let (ask, asked) = channel();
-        let mut p = Panel::new(Host::default().remote(), channel().0, ask);
+        let mut p = Panel::new(Host::default().remote(), channel().0, ask, HashMap::new());
         let all = [
             ("music", program(3, "音乐", 65, true)),
             ("game", program(4, "游戏", 40, true)),
