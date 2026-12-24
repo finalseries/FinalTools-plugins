@@ -483,6 +483,20 @@ mod tests {
         assert_eq!(at_home("100 usd j", "CNY").2, "JPY JEP JMD JOD");
     }
 
+    /// The units in `plugin.json`, a number of which FinalTools gives the plug-in without its keyword.
+    #[test]
+    fn an_amount_that_opens_the_panel_is_read() {
+        let manifest = include_str!("../plugin.json");
+        let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        for unit in manifest["amounts"].as_array().unwrap() {
+            let unit = unit.as_str().unwrap();
+            for text in [format!("100 {unit}"), format!("{unit}100")] {
+                let (amount, from, _) = at_home(&text, "USD");
+                assert_eq!((amount, from.len()), (Some(100.0), 3), "{text}");
+            }
+        }
+    }
+
     #[test]
     fn yuan_and_its_sign_are_the_persons_own() {
         assert_eq!(at_home("100元", "TWD").1, "TWD");
