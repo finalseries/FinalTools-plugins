@@ -17,6 +17,8 @@ pub enum Typed {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
     pub amount: Option<f64>,
+    /// The amount ends in a comma's digits that are not three yet: `1,5` on the way to `1,500`.
+    pub unfinished: bool,
     /// Several for an unfinished word, none when it was not said.
     pub from: Vec<Money>,
     pub to: Vec<Money>,
@@ -26,6 +28,8 @@ pub struct Asked {
 const MAX_TYPED: usize = 200;
 /// Larger ones have digits that are not kept.
 const MAX_AMOUNT: f64 = 1e15;
+/// Smaller ones, but for 0, are too long to be read.
+const MIN_AMOUNT: f64 = 1e-8;
 /// How many currencies an unfinished word stands for at most.
 const MAX_GUESSES: usize = 6;
 
@@ -56,11 +60,18 @@ pub fn read(text: &str, home: Money) -> Typed {
             if asked.amount.is_some() {
                 return unclear(at);
             }
-            let mut sum = Sum { text: &text, at };
+            let mut sum = Sum {
+                text: &text,
+                at,
+                unfinished: false,
+            };
             match sum.whole() {
-                Some(n) if (0.0..=MAX_AMOUNT).contains(&n) => asked.amount = Some(n),
+                Some(n) if n == 0.0 || (MIN_AMOUNT..=MAX_AMOUNT).contains(&n) => {
+                    asked.amount = Some(n);
+                }
                 _ => return unclear(at),
             }
+            asked.unfinished = sum.unfinished;
             at = sum.at;
             continue;
         }
@@ -185,12 +196,16 @@ fn becomes(word: &str) -> Vec<Money> {
     CURRENCIES.iter().filter(may).take(MAX_GUESSES).collect()
 }
 
-fn starts_number(rest: &[char]) -> bool {
-    let number = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_digit() || *c == '(');
-    match rest.first() {
-        Some('.') => rest.get(1).is_some_and(char::is_ascii_digit),
-        Some('-') => number(rest.get(1)),
-        first => number(first),
+/// With any signs before it, so that a negative one is never taken for a positive one.
+fn starts_number(mut rest: &[char]) -> bool {
+    while let ['-', after @ ..] = rest {
+        let spaces = after.iter().take_while(|c| c.is_whitespace()).count();
+        rest = &after[spaces..];
+    }
+    match rest {
+        ['.', next, ..] => next.is_ascii_digit(),
+        [first, ..] => first.is_ascii_digit() || *first == '(',
+        [] => false,
     }
 }
 
@@ -198,6 +213,7 @@ fn starts_number(rest: &[char]) -> bool {
 struct Sum<'a> {
     text: &'a [char],
     at: usize,
+    unfinished: bool,
 }
 
 impl Sum<'_> {
@@ -244,7 +260,7 @@ impl Sum<'_> {
     fn part(&mut self) -> Option<f64> {
         match self.text.get(self.at)? {
             '-' => {
-                self.at += 1;
+                self.at = self.past_space(self.at + 1);
                 self.part().map(|n| -n)
             }
             '(' => {
@@ -303,12 +319,14 @@ impl Sum<'_> {
         let written: String = rest[..length].iter().collect();
         let whole = written.split('.').next().unwrap_or_default();
         // A comma stands before three digits, though the last of them may be still to come. `1,5` is not 15.
+        let ended = ended || written.contains('.');
         let mut groups = whole.split(',').skip(1).peekable();
         while let Some(group) = groups.next() {
             let to_come = groups.peek().is_none() && !ended && group.len() < 3;
             if group.len() != 3 && !to_come {
                 return None;
             }
+            self.unfinished |= to_come;
         }
         if written
             .rsplit_once('.')
@@ -498,6 +516,25 @@ mod tests {
     }
 
     #[test]
+    fn a_comma_with_digits_to_come_leaves_the_amount_unfinished() {
+        for (text, unfinished) in [
+            ("$1", false),
+            ("$1,", false),
+            ("$1,2", true),
+            ("$1,29", true),
+            ("$1,299", false),
+            ("$1,299,5", true),
+            ("$1,299.5", false),
+            ("$100+1,5", true),
+        ] {
+            match read(text, by_code("CNY").unwrap()) {
+                Typed::Asked(a) => assert_eq!(a.unfinished, unfinished, "{text:?}"),
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn yuan_and_its_sign_are_the_persons_own() {
         assert_eq!(at_home("100元", "TWD").1, "TWD");
         assert_eq!(at_home("100元", "USD").1, "CNY");
@@ -516,6 +553,11 @@ mod tests {
             ("100 qqq", "qqq"),
             ("100 usd 20", "20"),
             ("1,5 usd", "1,5 usd"),
+            ("$1,23.45", "1,23.45"),
+            ("-.5 usd", "-.5 usd"),
+            ("- 5 usd", "- 5 usd"),
+            ("usd -.5", "-.5"),
+            ("0.000000001 usd", "0.000000001 usd"),
             ("1.2.3 usd", "1.2.3 usd"),
             ("1.5,000 usd", "1.5,000 usd"),
             ("5千3万 usd", "5千3万 usd"),

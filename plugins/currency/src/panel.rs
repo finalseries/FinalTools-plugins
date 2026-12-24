@@ -21,6 +21,7 @@ const MAX_COMMON: usize = 20;
 const MIN_COMMON: usize = 2;
 
 const EXAMPLES: &str = "打金额和货币就会换算，例如 100 usd、1.5万日元、100 usd jpy";
+const UNFINISHED: &str = "逗号后面要有三位数字，写完才能复制";
 
 /// What the panel needs of the computer.
 pub trait Desktop {
@@ -85,6 +86,8 @@ pub struct Panel {
     /// The common currencies are shown to be put in order, not what was typed.
     sorting: bool,
     pairs: Vec<Pair>,
+    /// More of the amount is to come, so that nothing is copied yet.
+    unfinished: bool,
     /// Whether each of the pairs has another currency to go from, not to.
     is_from: bool,
     drawn: Option<Tree>,
@@ -105,6 +108,7 @@ impl Panel {
             text: String::new(),
             sorting: false,
             pairs: Vec::new(),
+            unfinished: false,
             is_from: false,
             drawn: None,
         }
@@ -246,7 +250,7 @@ impl Panel {
     }
 
     fn copy(&self, at: usize) {
-        let Some(pair) = self.pairs.get(at) else {
+        let Some(pair) = self.pairs.get(at).filter(|_| !self.unfinished) else {
             return;
         };
         let result = pair.comes_to();
@@ -359,6 +363,7 @@ impl Panel {
     fn answer(&mut self) -> Tree {
         let typed = read(&self.text, self.common[0]);
         let mut lines = Vec::new();
+        self.unfinished = matches!(&typed, Typed::Asked(asked) if asked.unfinished);
         match &typed {
             Typed::Nothing => self.convert(&Asked::default()),
             Typed::Asked(asked) => self.convert(asked),
@@ -366,7 +371,11 @@ impl Panel {
         }
         if let Some(first) = self.pairs.first() {
             lines.push(text("answer", TextStyle::Title, &first.sentence()));
-            lines.push(text("rate", TextStyle::Hint, &first.at_rate()));
+            let rate = match self.unfinished {
+                true => UNFINISHED.into(),
+                false => first.at_rate(),
+            };
+            lines.push(text("rate", TextStyle::Hint, &rate));
             let rows: Vec<ListRow> = self.pairs[1..].iter().map(|p| self.row(p)).collect();
             if !rows.is_empty() {
                 lines.push(node("others", Kind::List { rows }));
@@ -386,22 +395,29 @@ impl Panel {
         }
         lines.push(self.state());
 
-        // The first is what Enter does: nothing, as long as there is no answer and no lack of rates.
+        // The first is what Enter does: nothing, as long as what was typed is not clear and there are rates.
+        let fetch = Action {
+            enabled: self.asked.is_none(),
+            ..action("fetch", "更新汇率", "ctrl+r")
+        };
+        let sort = action("sort", "调整常用货币", "ctrl+e");
         let mut actions = Vec::new();
         if let Some(first) = self.pairs.first() {
             let label = format!("复制 {}", grouped(&first.comes_to()));
-            actions.push(action("copy", &label, ""));
+            actions.push(Action {
+                enabled: !self.unfinished,
+                ..action("copy", &label, "")
+            });
             if let Some(new) = self.new_one() {
                 let label = format!("把{}加入常用货币", new.name);
                 actions.push(action("add", &label, "ctrl+d"));
             }
-            actions.push(action("sort", "调整常用货币", "ctrl+e"));
+            actions.extend([sort, fetch]);
+        } else if self.rates.is_none() || !matches!(typed, Typed::Unclear(_)) {
+            // There may be no rate of the person's own currency: newer rates or another currency help.
+            actions.extend([fetch, sort]);
         }
-        if self.rates.is_none() || !actions.is_empty() {
-            actions.push(Action {
-                enabled: self.asked.is_none(),
-                ..action("fetch", "更新汇率", "ctrl+r")
-            });
+        if !actions.is_empty() {
             lines.push(node("actions", Kind::Actions { actions }));
         }
         column(lines)

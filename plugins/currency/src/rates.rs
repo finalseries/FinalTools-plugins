@@ -152,6 +152,9 @@ pub fn short(number: f64, digits: i32) -> String {
 
 /// What was typed, or came of it, as it is.
 pub fn exact(amount: f64) -> String {
+    if amount < 1.0 {
+        return short(amount, 12);
+    }
     trimmed(format!("{amount:.8}"))
 }
 
@@ -287,6 +290,8 @@ pub mod tests {
         }
         assert_eq!(exact(0.1 + 0.2), "0.3");
         assert_eq!(exact(1200.0), "1200");
+        assert_eq!(exact(0.000000015), "0.000000015");
+        assert_eq!(exact(0.0), "0");
         for (number, written) in [
             ("1", "1"),
             ("999.50", "999.50"),

@@ -229,6 +229,41 @@ fn what_is_unclear_is_named_and_nothing_is_copied() {
 }
 
 #[test]
+fn an_unfinished_amount_is_not_copied() {
+    let fake = Fake::default();
+    let mut panel = ready(&fake);
+    look();
+    let tree = typed(&mut panel, "$1,5");
+    assert_eq!(said(&tree, "rate"), UNFINISHED);
+    let (_, actions) = tree.actions().unwrap();
+    assert!(
+        actions[0].id == "copy" && !actions[0].enabled,
+        "Enter does nothing"
+    );
+    assert!(act(&mut panel, "copy").notices.is_empty());
+    let (list, row) = ("others".into(), rows(&tree, "others")[0].id.clone());
+    panel.event(Event::RowClicked { list, row });
+    assert!(look().notices.is_empty() && fake.copied.borrow().is_empty());
+    let tree = typed(&mut panel, "$1,500");
+    assert!(tree.actions().unwrap().1[0].enabled);
+}
+
+#[test]
+fn without_a_rate_of_the_own_currency_there_is_a_way_on() {
+    let mut panel = new(&Fake::default());
+    panel.open(None, true);
+    let mut all: serde_json::Value = serde_json::from_slice(&rates()).unwrap();
+    all.as_array_mut().unwrap().retain(|r| r["quote"] != "CNY");
+    let asked = look().asked[0].0;
+    panel.answered(asked, &OK, all.to_string().as_bytes());
+    let tree = look().tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "没有这种货币的汇率");
+    assert_eq!(labels(&tree), ["更新汇率", "调整常用货币"]);
+    let tree = act(&mut panel, "sort").tree.unwrap();
+    assert_eq!(rows(&tree, "common")[0].id, "CNY");
+}
+
+#[test]
 fn the_first_currency_is_the_regions_until_another_is_put_there() {
     let fake = Fake {
         region: Some("THB"),
