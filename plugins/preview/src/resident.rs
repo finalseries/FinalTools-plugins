@@ -450,7 +450,13 @@ mod tests {
         fn new() -> Test {
             let named = |n| format!("preview-resident-{}-{n}", std::process::id());
             let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-            let folder = folders.find(|f| std::fs::create_dir(f).is_ok()).unwrap();
+            let folder = folders
+                .find(|f| match std::fs::create_dir(f) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                    Err(e) => panic!("{}: {e}", f.display()),
+                })
+                .unwrap();
             let mut resident = Resident::new(folder.clone(), channel().0);
             let (running, orders) = Running::deaf();
             resident.running = Some(running);

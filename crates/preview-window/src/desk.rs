@@ -219,11 +219,9 @@ impl Desk {
     fn begin(&mut self, id: Id, subject: Subject, since: Instant) -> Vec<Effect> {
         let load = self.number();
         let skipped = self.rules.skips(&subject);
-        let likings = self.rules.likings.clone();
         let Some(window) = self.windows.get_mut(&id) else {
             return Vec::new();
         };
-        window.likings = likings;
         let chosen = selected(&subject, skipped);
         let next = Next {
             subject,
@@ -316,11 +314,7 @@ impl Desk {
         }
         // What is set changed since: it is another card now, or none.
         let subject = front.subject.clone();
-        let effects = self.begin(id, subject, now);
-        if let Some(window) = self.windows.get_mut(&id) {
-            window.sizes = false;
-        }
-        effects
+        self.begin(id, subject, now)
     }
 
     /// Has the content of what is seen brought here, and shows it.
@@ -384,7 +378,8 @@ impl Desk {
             return Vec::new();
         }
         let next = window.next.take();
-        next.map_or_else(Vec::new, |next| turn(id, window, next, view))
+        let likings = &self.rules.likings;
+        next.map_or_else(Vec::new, |next| turn(id, window, next, view, likings))
     }
 
     /// Time went by.
@@ -398,8 +393,12 @@ impl Desk {
             {
                 if let Some(next) = window.next.take() {
                     let view = loading(&next.subject);
-                    effects.extend(turn(id, window, next, view));
+                    effects.extend(turn(id, window, next, view, &self.rules.likings));
                 }
+            }
+            if window.next.is_some() {
+                // What is seen stays until there is something of that.
+                continue;
             }
             if let Some(front) = &mut window.front {
                 if front.held.is_some_and(|since| now > since + PATIENCE) {
@@ -415,16 +414,17 @@ impl Desk {
 
     pub fn due(&self) -> Option<Instant> {
         let since = self.windows.values().flat_map(|w| {
-            let held = w.front.as_ref().and_then(|f| f.held);
-            [w.next.as_ref().map(|n| n.since), held]
+            let held = || w.front.as_ref().and_then(|f| f.held);
+            w.next.as_ref().map(|n| n.since).or_else(held)
         });
-        let first = since.flatten().min();
+        let first = since.min();
         first.map(|since| since + PATIENCE + Duration::from_millis(1))
     }
 }
 
-/// From what was seen in the window to the next.
-fn turn(id: Id, window: &mut Window, next: Next, view: View) -> Vec<Effect> {
+/// From what was seen in the window to the next, as it is liked by now.
+fn turn(id: Id, window: &mut Window, next: Next, view: View, likings: &Likings) -> Vec<Effect> {
+    window.likings.clone_from(likings);
     let run = window.front.as_ref().map_or(0, |f| f.run) + 1;
     let same = window
         .front

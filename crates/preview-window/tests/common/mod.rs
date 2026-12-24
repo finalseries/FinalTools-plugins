@@ -101,7 +101,12 @@ impl Stage {
             unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let named = |n| format!("preview-window-{}-{n}", std::process::id());
         let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-        let folder = folders.find(|f| std::fs::create_dir(f).is_ok()).unwrap();
+        let made = |f: &PathBuf| match std::fs::create_dir(f) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("{}: {e}", f.display()),
+        };
+        let folder = folders.find(made).unwrap();
         let (say, said) = channel();
         let (give, given) = channel();
         let thread = std::thread::spawn(move || {

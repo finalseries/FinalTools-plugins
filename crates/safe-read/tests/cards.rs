@@ -149,6 +149,7 @@ fn how_a_folder_wants_to_look_is_not_looked_for() {
 #[test]
 fn what_may_not_be_listed_is_counted_as_that() {
     let folder = Folder::new("closed");
+    as_everybody();
     let preview = Preview::new();
     let closed = folder.path("closed");
     fs::create_dir(&closed).unwrap();
@@ -307,15 +308,13 @@ fn a_shortcut_says_where_it_leads_and_nobody_goes_there() {
     let preview = Preview::new();
     let far = r"\\no-such-computer.invalid\share\a b.exe";
     // As Windows itself writes them.
-    let script = format!(
-        "$s=New-Object -ComObject WScript.Shell;\
-         $a=$s.CreateShortcut('{0}\\near.lnk');$a.TargetPath=\"$env:windir\\notepad.exe\";\
-         $a.Arguments='/p  \"x y\"';$a.Save();\
-         $a=$s.CreateShortcut('{0}\\none.lnk');$a.TargetPath='C:\\no such\\file.txt';$a.Save()",
-        folder.0.display()
-    );
+    let script = r#"$s=New-Object -ComObject WScript.Shell;
+         $a=$s.CreateShortcut("$env:SHORTCUTS\near.lnk");$a.TargetPath="$env:windir\notepad.exe";
+         $a.Arguments='/p  "x y"';$a.Save();
+         $a=$s.CreateShortcut("$env:SHORTCUTS\none.lnk");$a.TargetPath='C:\no such\file.txt';$a.Save()"#;
     let done = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-Command", &script])
+        .env("SHORTCUTS", &folder.0)
+        .args(["-NoProfile", "-Command", script])
         .output()
         .unwrap();
     assert!(done.status.success(), "{done:?}");

@@ -26,13 +26,13 @@ fn reading(selected: &[&str]) -> Reading {
 }
 
 fn shown(name: &str, total: u32) -> Vec<Effect> {
-    vec![Effect::Show(Item::test(name), total, None)]
+    vec![Effect::Show(Item::test(name), total, None, 1)]
 }
 
 /// Of a Space. When it came has a test of its own.
 fn timeless(mut effects: Vec<Effect>) -> Vec<Effect> {
     for effect in &mut effects {
-        if let Effect::Show(_, _, pressed) = effect {
+        if let Effect::Show(_, _, pressed, _) = effect {
             assert!(pressed.take().is_some());
         }
     }
@@ -139,7 +139,7 @@ fn it_says_when_the_space_came_and_that_none_did() {
     let said = desk
         .machine
         .read(press.unwrap(), Some(reading(&["a"])), now);
-    assert_eq!(said, [Effect::Show(Item::test("a"), 1, Some(at))]);
+    assert_eq!(said, [Effect::Show(Item::test("a"), 1, Some(at), 1)]);
     assert_eq!(desk.change(&reading(&["b"])), shown("b", 1));
 }
 
@@ -503,8 +503,9 @@ fn another_window_is_followed_once_it_is_asked_there() {
         source: Source { window: 2, tab: 7 },
         ..reading(selected)
     };
-    assert_eq!(desk.strike(Key::Space, &second(&["a"])), shown("a", 1));
-    assert_eq!(desk.change(&second(&["b"])), shown("b", 1));
+    let shown = |name| [Effect::Show(Item::test(name), 1, None, 2)];
+    assert_eq!(desk.strike(Key::Space, &second(&["a"])), shown("a"));
+    assert_eq!(desk.change(&second(&["b"])), shown("b"));
     assert_eq!(desk.change(&reading(&["c"])), []);
     assert_eq!(desk.strike(Key::Space, &second(&["b"])), [Effect::Close]);
 }

@@ -1,9 +1,10 @@
 //! Whoever asks File Explorer, on a thread of its own: it may not answer. A call that takes too long is given up, and where
 //! even that does not help the thread is left alone and another one asks from then on.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::before::List;
@@ -61,8 +62,48 @@ pub struct Reader<W: Way> {
     stuck: Arc<AtomicU32>,
 }
 
+/// What is to be asked yet. Of all but presses only the last of a kind is of interest, so it never gets long.
+#[derive(Default)]
+struct Queue {
+    asks: VecDeque<(Ask, Instant)>,
+    /// Before anything else is asked.
+    forget: bool,
+}
+
+impl Queue {
+    /// Whether there is one more now, and not another one in the place of one.
+    fn add(&mut self, ask: Ask, now: Instant) -> bool {
+        let kind = std::mem::discriminant(&ask);
+        let old = |a: &&mut (Ask, Instant)| std::mem::discriminant(&a.0) == kind;
+        match (ask, self.asks.iter_mut().find(old)) {
+            (Ask::Forget, _) => self.forget = true,
+            (Ask::Press(..), _) | (_, None) => {
+                self.asks.push_back((ask, now));
+                return true;
+            }
+            (_, Some(old)) => *old = (ask, now),
+        }
+        false
+    }
+
+    /// A press goes first: somebody waits for it.
+    fn next(&mut self) -> Option<(Ask, Instant)> {
+        let press = |a: &(Ask, Instant)| matches!(a.0, Ask::Press(..));
+        let at = self.asks.iter().position(press).unwrap_or(0);
+        self.asks.remove(at)
+    }
+}
+
+type Shared = Arc<Mutex<Queue>>;
+
+fn locked(queue: &Shared) -> MutexGuard<'_, Queue> {
+    queue.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 struct Asker {
-    ask: Sender<Ask>,
+    queue: Shared,
+    /// Once for each that is in it.
+    more: Sender<()>,
     done: Receiver<()>,
     /// Its number for Windows, once it runs.
     thread: Arc<AtomicU32>,
@@ -100,7 +141,10 @@ impl<W: Way> Reader<W> {
         let Some(asker) = &mut self.asker else {
             return;
         };
-        if asker.ask.send(ask).is_ok() {
+        if !locked(&asker.queue).add(ask, now) {
+            return;
+        }
+        if asker.more.send(()).is_ok() {
             if asker.open == 0 {
                 asker.since = now;
             }
@@ -163,16 +207,31 @@ impl<W: Way> Reader<W> {
     }
 
     fn start(&self, now: Instant) -> Option<Asker> {
-        let (ask, asked) = channel();
+        let (more, any) = channel();
         let (tell, done) = channel();
+        let queue = Shared::default();
+        let asked = queue.clone();
         let (thread, left) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(HERE)));
         let (way, answer) = (self.way.clone(), self.answer.clone());
         let (number, leave, stuck) = (thread.clone(), left.clone(), self.stuck.clone());
         let run = move || {
             number.store(crate::win::thread(), Ordering::Release);
             let mut explorer = way.open();
-            while let Ok(ask) = asked.recv() {
-                let said = put(&mut explorer, ask);
+            while let Ok(()) = any.recv() {
+                let (forget, next) = {
+                    let mut queue = locked(&asked);
+                    (std::mem::take(&mut queue.forget), queue.next())
+                };
+                if forget {
+                    explorer.forget();
+                }
+                let said = next.and_then(|(ask, since)| match ask {
+                    // Whoever pressed it does not wait any more, and the next one does.
+                    Ask::Press(number, _) if since.elapsed() >= PATIENCE => {
+                        Some(Said::Press(number, None))
+                    }
+                    ask => put(&mut explorer, ask),
+                });
                 if leave.load(Ordering::Acquire) == LEFT {
                     break;
                 }
@@ -190,7 +249,8 @@ impl<W: Way> Reader<W> {
         let name = std::thread::Builder::new().name("explorer-reader".into());
         name.spawn(run).ok()?;
         Some(Asker {
-            ask,
+            queue,
+            more,
             done,
             thread,
             open: 0,
@@ -209,10 +269,8 @@ fn put(explorer: &mut impl Explorer, ask: Ask) -> Option<Said> {
         Ask::InputMethod(letter, window) => {
             Said::InputMethod(letter, explorer.has_input_method(window))
         }
-        Ask::Forget => {
-            explorer.forget();
-            return None;
-        }
+        // Not in the queue.
+        Ask::Forget => return None,
     })
 }
 
@@ -222,6 +280,30 @@ mod tests {
     use std::sync::{Condvar, Mutex, PoisonError};
 
     const LIST: List = List { window: 1, view: 2 };
+
+    #[test]
+    fn a_press_is_next_and_of_the_rest_only_the_last() {
+        let (mut queue, now) = (Queue::default(), Instant::now());
+        let source = Source { window: 1, tab: 2 };
+        for n in 0..100 {
+            let new = n == 0;
+            assert_eq!(queue.add(Ask::Ahead(n, LIST), now), new);
+            assert_eq!(queue.add(Ask::Look(n, source), now), new);
+            assert_eq!(queue.add(Ask::InputMethod(n, 1), now), new);
+            assert!(!queue.add(Ask::Forget, now));
+        }
+        assert!(queue.add(Ask::Press(1, LIST), now) && queue.add(Ask::Press(2, LIST), now));
+        assert!(queue.forget);
+        let all: Vec<_> = std::iter::from_fn(|| queue.next()).map(|a| a.0).collect();
+        let last = [
+            Ask::Press(1, LIST),
+            Ask::Press(2, LIST),
+            Ask::Ahead(99, LIST),
+            Ask::Look(99, source),
+            Ask::InputMethod(99, 1),
+        ];
+        assert_eq!(all, last);
+    }
 
     /// One that hangs for as long as it is told to, whatever is taken back.
     #[derive(Clone, Default)]

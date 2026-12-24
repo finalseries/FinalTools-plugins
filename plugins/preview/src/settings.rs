@@ -51,7 +51,8 @@ impl Settings {
     /// `written` is as the person wrote it. Says why not, if so.
     pub fn add(&mut self, written: &str) -> Result<(), String> {
         let name = written.trim();
-        let name = name.strip_prefix('.').unwrap_or(name).to_lowercase();
+        let name = name.strip_prefix('.').unwrap_or(name).trim();
+        let name = name.to_lowercase();
         let forbidden = |c: char| c.is_control() || r#"\/:*?"<>|"#.contains(c);
         if name.is_empty() {
             return Err("请输入扩展名，例如 mp4".into());
@@ -169,8 +170,12 @@ impl Store {
             }
             std::fs::rename(&self.file, &to).ok()?;
             let (now, damaged) = (Settings::default(), Some(name));
-            // So that it is told also if this process ends before anybody asks.
-            let _ = write(&self.file, &now, damaged.as_ref());
+            // So that it is told also if this process ends before anybody asks. Without that it is as it was, for the next
+            // time; and if not even that can be, it is told now at least.
+            let written = write(&self.file, &now, damaged.as_ref());
+            if written.is_err() && std::fs::rename(&to, &self.file).is_ok() {
+                return None;
+            }
             return Some((now, damaged));
         }
         None
@@ -205,8 +210,10 @@ impl Store {
         }
         let mut new = self.now.clone();
         how(&mut new)?;
-        write(&self.file, &new, damaged.as_ref())
-            .map_err(|e| format!("设置没有保存（错误 {}）", e.raw_os_error().unwrap_or(0)))?;
+        write(&self.file, &new, damaged.as_ref()).map_err(|e| match e.raw_os_error() {
+            Some(code) => format!("设置没有保存（错误 {code}）"),
+            None => "设置太多，没有保存".into(),
+        })?;
         (self.now, self.damaged) = (new, damaged);
         Ok(())
     }
@@ -229,6 +236,10 @@ fn read(file: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn understand(text: &[u8]) -> Option<(Settings, Option<String>)> {
+    // Not all of it was read.
+    if text.len() as u64 > LONGEST {
+        return None;
+    }
     let written: Written = serde_json::from_slice(text).ok()?;
     let mut settings = Settings {
         on: written.enabled,
@@ -255,6 +266,10 @@ fn write(file: &Path, settings: &Settings, damaged: Option<&String>) -> io::Resu
         damaged: damaged.cloned(),
     };
     let text = serde_json::to_vec_pretty(&written)?;
+    if text.len() as u64 > LONGEST {
+        // It could not be read again.
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
     let new = file.with_extension("json.new");
     let done = File::create(&new)
         .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
@@ -277,7 +292,15 @@ mod tests {
         fn new() -> Folder {
             let named = |n| format!("preview-settings-{}-{n}", std::process::id());
             let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-            Folder(folders.find(|f| std::fs::create_dir(f).is_ok()).unwrap())
+            Folder(
+                folders
+                    .find(|f| match std::fs::create_dir(f) {
+                        Ok(()) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                        Err(e) => panic!("{}: {e}", f.display()),
+                    })
+                    .unwrap(),
+            )
         }
 
         fn with(text: &str) -> Folder {
@@ -397,12 +420,51 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_one_that_cannot_be_told_of_later_stays_where_it_is() {
+        let folder = Folder::with("{");
+        std::fs::create_dir(folder.0.join("settings.json.new")).unwrap();
+        let mut store = Store::open(&folder.0);
+        assert_eq!(store.trouble(), Some(Trouble::Unread));
+        assert_eq!(std::fs::read_to_string(folder.file()).unwrap(), "{");
+        assert!(store.change(|s| s.add("zip")).is_err());
+        std::fs::remove_dir(folder.0.join("settings.json.new")).unwrap();
+        store.look();
+        assert!(matches!(store.trouble(), Some(Trouble::Damaged(_))));
+    }
+
+    #[test]
+    fn one_that_is_too_long_is_neither_taken_for_whole_nor_written() {
+        let text = r#"{"version":1,"enabled":false,"hold":true,"skip":["mp4"]}"#;
+        let long = format!("{text}{}more", " ".repeat(LONGEST as usize));
+        let folder = Folder::with(&long);
+        let store = Store::open(&folder.0);
+        assert!(matches!(store.trouble(), Some(Trouble::Damaged(_))));
+        assert_eq!(folder.names().len(), 2, "the whole of it is kept");
+
+        // As it is written here it is longer than it was.
+        let likings: Vec<_> = (0..90_000).map(|n| format!("\"{n:06}\":1")).collect();
+        let text = format!(
+            "{},\"likings\":{{{}}}}}",
+            &text[..text.len() - 1],
+            likings.join(",")
+        );
+        assert!(text.len() < LONGEST as usize);
+        let folder = Folder::with(&text);
+        let mut store = Store::open(&folder.0);
+        assert_eq!((store.trouble(), store.now().on), (None, false));
+        assert!(store.change(|s| s.add("zip")).is_err());
+        assert_eq!(store.now().skip, ["mp4"]);
+        assert_eq!(std::fs::read_to_string(folder.file()).unwrap(), text);
+    }
+
+    #[test]
     fn an_extension_is_taken_or_the_reason_is_told() {
         let mut settings = Settings::default();
         for (written, kept) in [
             ("MP4", "mp4"),
             (".zip", "zip"),
             (" .Ä ", "ä"),
+            (". mp3", "mp3"),
             ("c++", "c++"),
         ] {
             settings.add(written).unwrap();
@@ -410,7 +472,7 @@ mod tests {
         }
         let long = "长".repeat(LONG + 1);
         for refused in [
-            "", " ", ".", "zip", ".ZIP", "a/b", "a\tb", "..gz", "tar.gz", &long,
+            "", " ", ".", ". ", "zip", ".ZIP", ". mp4", "a/b", "a\tb", "..gz", "tar.gz", &long,
         ] {
             let before = settings.clone();
             assert!(settings.add(refused).is_err(), "{refused:?}");

@@ -20,6 +20,22 @@ pub struct Words {
     client: IUIAutomation,
     all: Arc<Mutex<Vec<String>>>,
     process: Child,
+    /// Dialogs that were there before, which are somebody else's.
+    others: Vec<HWND>,
+}
+
+/// In which Windows asks for a program.
+fn dialogs() -> Vec<HWND> {
+    let mut all = Vec::new();
+    // SAFETY: only asks.
+    unsafe {
+        let class = windows::core::w!("Open With");
+        while let Ok(next) = FindWindowExW(None, all.last().copied(), class, None) {
+            all.push(next);
+        }
+        all.retain(|w| IsWindowVisible(*w).as_bool());
+    }
+    all
 }
 
 impl Words {
@@ -47,6 +63,7 @@ impl Words {
             client,
             all,
             process,
+            others: dialogs(),
         }
     }
 
@@ -111,14 +128,12 @@ impl Words {
         lines
     }
 
-    /// The one in which Windows asks for a program.
+    /// The one in which Windows asks for a program, since this hears. More than one cannot be told apart.
     pub fn dialog(&self) -> Option<HWND> {
-        // SAFETY: only asks.
-        let found = unsafe { FindWindowExW(None, None, windows::core::w!("Open With"), None) };
-        // SAFETY: only asks.
-        found
-            .ok()
-            .filter(|w| unsafe { IsWindowVisible(*w) }.as_bool())
+        let mut all = dialogs();
+        all.retain(|w| !self.others.contains(w));
+        assert!(all.len() < 2, "somebody else opens one too");
+        all.pop()
     }
 
     /// Picks the program of the tests, for this once.
@@ -174,14 +189,19 @@ pub struct Held;
 
 impl Held {
     pub fn new() -> Held {
+        Held::by(None).expect("another program has the clipboard")
+    }
+
+    /// Whoever writes to it needs a window.
+    fn by(window: Option<HWND>) -> Option<Held> {
         for _ in 0..50 {
             // SAFETY: it is closed again.
-            if unsafe { OpenClipboard(None) }.is_ok() {
-                return Held;
+            if unsafe { OpenClipboard(window) }.is_ok() {
+                return Some(Held);
             }
             nap(20);
         }
-        panic!("another program has the clipboard");
+        None
     }
 }
 
@@ -214,16 +234,45 @@ pub fn clipboard() -> Option<String> {
     }
 }
 
-pub fn put_on_clipboard(text: &str) {
-    let _held = Held::new();
+/// What was on the clipboard, which is there again once this is dropped, whatever became of the test.
+pub struct Kept(pub String);
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        // No panic: there may be one already.
+        if let Err(error) = put_on_clipboard(&self.0) {
+            println!("  THE CLIPBOARD IS NOT AS IT WAS: {error}");
+        }
+    }
+}
+
+fn put_on_clipboard(text: &str) -> windows::core::Result<()> {
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: the memory is as long as the text, and Windows' from then on.
+    // SAFETY: the window is this thread's and outlives the clipboard being open. The memory is as long as the text, and
+    // Windows' once it has taken it.
     unsafe {
-        let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2).unwrap();
-        let to = GlobalLock(memory).cast::<u16>();
-        std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
-        let _ = GlobalUnlock(memory);
-        EmptyClipboard().unwrap();
-        SetClipboardData(TEXT, Some(HANDLE(memory.0))).unwrap();
+        let (class, at) = (windows::core::w!("STATIC"), WINDOW_EX_STYLE(0));
+        let none = WINDOW_STYLE(0);
+        let owner = Some(HWND_MESSAGE);
+        let window = CreateWindowExW(at, class, None, none, 0, 0, 0, 0, owner, None, None, None)?;
+        let put = || {
+            // First, for once it is empty there is no way back.
+            let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2)?;
+            let to = GlobalLock(memory).cast::<u16>();
+            std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
+            let _ = GlobalUnlock(memory);
+            let held = Held::by(Some(window)).ok_or(windows::core::Error::from(E_ACCESSDENIED));
+            let done = held.and_then(|_held| {
+                EmptyClipboard()?;
+                SetClipboardData(TEXT, Some(HANDLE(memory.0)))
+            });
+            if done.is_err() {
+                let _ = GlobalFree(Some(memory));
+            }
+            done.map(|_| ())
+        };
+        let done = put();
+        let _ = DestroyWindow(window);
+        done
     }
 }

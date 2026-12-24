@@ -241,6 +241,14 @@ impl Pane {
                 Some(module.into()),
                 Some(Rc::into_raw(pane.clone()).cast()),
             )?;
+            /// Takes down what is there of it, if not all can be made.
+            struct Unfinished<'a>(&'a Pane);
+            impl Drop for Unfinished<'_> {
+                fn drop(&mut self) {
+                    self.0.end();
+                }
+            }
+            let unfinished = Unfinished(&pane);
             pane.dpi.set(GetDpiForWindow(window));
             // Nothing here moves for show.
             set(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
@@ -282,6 +290,7 @@ impl Pane {
             // Windows asks how much of it is its frame only when that may have changed.
             let how = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
             let _ = SetWindowPos(window, None, 0, 0, 0, 0, how);
+            std::mem::forget(unfinished);
         }
         pane.dress();
         Ok(pane)
@@ -436,6 +445,7 @@ impl Pane {
                 Button::Reload => text.reload,
                 Button::Copy => text.copy,
                 Button::Open | Button::With => text.open,
+                Button::Most => !self.is_full(),
                 _ => true,
             };
             if !there && focus == window {
@@ -722,8 +732,9 @@ impl Pane {
                 };
                 if GetWindowPlacement(window, &mut how).is_ok() {
                     let at = system::rect(how.rcNormalPosition);
-                    let work = system::screen_at(at.middle()).work;
-                    how.rcNormalPosition = to_rect(place::inside(at, work));
+                    let screen = system::screen_at(at.middle());
+                    let to = place::inside_as_kept(at, screen.all, screen.work);
+                    how.rcNormalPosition = to_rect(to);
                     let _ = SetWindowPlacement(window, &how);
                 }
                 return;
@@ -790,9 +801,6 @@ impl Pane {
             let _ = SetWindowPos(window, None, at.x, at.y, at.w, at.h, how);
         }
         system::mark_full(self.window(), full);
-        let most = self.button(Button::Most);
-        // SAFETY: as above.
-        let _ = unsafe { ShowWindow(most, if full { SW_HIDE } else { SW_SHOWNA }) };
         self.label();
         self.arrange();
         self.redraw();
@@ -1154,7 +1162,7 @@ impl Pane {
         match message {
             WM_NCCALCSIZE if w.0 != 0 => {
                 // SAFETY: for this message it points to such a structure.
-                unsafe { self.calculate(l, &mut *(l.0 as *mut NCCALCSIZE_PARAMS)) };
+                unsafe { self.calculate(l) };
                 DONE
             }
             WM_NCHITTEST => Some(LRESULT(self.hit(w, l) as isize)),
@@ -1284,24 +1292,25 @@ impl Pane {
     /// The inside goes up to the upper edge; the other three are as Windows has them.
     ///
     /// # Safety
-    /// `l` is what came with `WM_NCCALCSIZE`, and `how` what it points to.
-    unsafe fn calculate(&self, l: LPARAM, how: &mut NCCALCSIZE_PARAMS) {
+    /// `l` is what came with `WM_NCCALCSIZE`.
+    unsafe fn calculate(&self, l: LPARAM) {
         let window = self.window.get();
         if self.is_full() {
             return;
         }
-        let top = how.rgrc[0].top;
-        // SAFETY: as the caller says.
+        // SAFETY: as the caller says. Windows writes to it too, so nothing here has it for itself meanwhile.
         unsafe {
+            let inside = &raw mut (*(l.0 as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+            let top = (*inside).top;
             DefWindowProcW(window, WM_NCCALCSIZE, WPARAM(1), l);
-            how.rgrc[0].top = top;
+            (*inside).top = top;
             if IsZoomed(window).as_bool() {
                 // Windows makes it larger than the screen by its edges.
-                how.rgrc[0].top += self.frame(self.dpi.get()).h;
+                (*inside).top += self.frame(self.dpi.get()).h;
                 let screen = system::screen_of(self.window());
                 if screen.work == screen.all {
                     // A taskbar that hides comes only if there is some of the screen left.
-                    how.rgrc[0].bottom -= 2;
+                    (*inside).bottom -= 2;
                 }
             }
         }

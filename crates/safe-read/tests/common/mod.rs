@@ -208,6 +208,28 @@ pub fn junction(link: &Path, target: &Path) {
     assert!(done.unwrap().status.success());
 }
 
+/// Without the right to list whatever there is, as for a backup, which an administrator's shell may have turned on. The
+/// workers started from here on have what this process has.
+pub fn as_everybody() {
+    use windows::Win32::Foundation::*;
+    use windows::Win32::Security::*;
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = HANDLE::default();
+    // SAFETY: the structures outlive the calls, and the token is closed once.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token).unwrap();
+        let mut none = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..TOKEN_PRIVILEGES::default()
+        };
+        LookupPrivilegeValueW(None, SE_BACKUP_NAME, &mut none.Privileges[0].Luid).unwrap();
+        // One that it does not have is no error.
+        let done = AdjustTokenPrivileges(token, false, Some(&none), 0, None, None);
+        let _ = CloseHandle(token);
+        done.unwrap();
+    }
+}
+
 /// What needs something this computer does not have. It must not go unseen where everything is there.
 pub fn cannot(what: &str) {
     assert!(std::env::var_os("CI").is_none(), "{what}");

@@ -111,7 +111,7 @@ enum Phase {
     Waiting(Instant, Duration),
     Fetching,
     /// The card is there, and the worker goes on with what else belongs on it, since the first of these. It was heard of at
-    /// the second: a count that goes on is heard of all the time.
+    /// the second: a count that goes on is heard of all the time, and until it ends only the count tells of the disk.
     Telling(Instant, Instant),
     /// The content is there; its file was heard of then.
     Watching(Instant),
@@ -234,8 +234,11 @@ impl Session {
         if !self.reads(run) {
             return Vec::new();
         }
+        let beside = self.counts() && matches!(said, Said::Kind(_) | Said::Icon(_));
         if let Phase::Telling(_, heard) = &mut self.phase {
-            *heard = now;
+            if !beside {
+                *heard = now;
+            }
             return self.told(said, payload);
         }
         match said {
@@ -334,11 +337,24 @@ impl Session {
 
     /// Nothing more is told: what is missing will be. `why` is why, for a count that is not at its end.
     fn finish(&mut self, why: Halt) -> Vec<Effect> {
+        let before = match &self.view.state {
+            State::Card(card) => Some(card.clone()),
+            _ => None,
+        };
+        self.complete(why);
+        let is_same = match (&self.view.state, &before) {
+            (State::Card(card), Some(before)) => card == before,
+            _ => true,
+        };
+        let shown = (!is_same).then(|| self.show());
+        shown.into_iter().chain([Effect::Stop]).collect()
+    }
+
+    fn complete(&mut self, why: Halt) {
         self.phase = Phase::Idle;
         let State::Card(card) = &mut self.view.state else {
-            return vec![Effect::Stop];
+            return;
         };
-        let before = card.clone();
         card.kind.end();
         match &mut card.about {
             About::Folder(Tree::Counted(_, state @ Counting::Going)) => {
@@ -348,12 +364,6 @@ impl Session {
             About::Bin(bin) => bin.end(),
             _ => {}
         }
-        let changed = *card != before;
-        let mut effects = vec![Effect::Stop];
-        if changed {
-            effects.insert(0, self.show());
-        }
-        effects
     }
 
     fn counts(&self) -> bool {
@@ -487,7 +497,7 @@ impl Session {
             return self.content_ended(Some(Partial { shown, total, why }), false, now);
         }
         self.no_content(reason);
-        self.finish(Halt::Broken);
+        self.complete(Halt::Broken);
         vec![self.show(), Effect::Stop, self.log(reason)]
     }
 
@@ -1038,6 +1048,14 @@ mod tests {
         let effects = test.pass(0.2);
         assert!(matches!(effects[..], [Effect::Show(_), Effect::Stop]));
         assert_eq!(test.tree(), (count, Counting::Stopped(Halt::Silence)));
+        // Its icon does not come from that disk.
+        let mut test = Test::folder();
+        test.count(12);
+        test.pass(7.0);
+        test.say(Said::Kind(Some("文件夹".into())));
+        assert_eq!(test.card().kind, Fact::Is("文件夹".into()));
+        test.pass(1.1);
+        assert_eq!(test.tree().1, Counting::Stopped(Halt::Silence));
     }
 
     #[test]

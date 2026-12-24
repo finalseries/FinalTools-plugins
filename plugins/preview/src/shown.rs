@@ -96,12 +96,14 @@ fn encode(order: &Order) -> Vec<u8> {
                 beside.extend(text.encode_wide());
                 beside.len() - before
             };
-            let path = subject.path.as_deref().map(&mut add);
+            let path = subject.path.as_deref();
+            let path = path.filter(|_| subject.what != What::Other);
+            let path = path.map(&mut add);
             let name = add(&subject.name);
             beside.extend(&subject.id);
             Told::Show {
                 folder: subject.what == What::Folder,
-                path: path.filter(|_| subject.what != What::Other),
+                path,
                 name,
                 title: subject.title.clone(),
                 size: subject.size,
@@ -388,6 +390,33 @@ mod tests {
             };
             assert_eq!(same, subject);
         }
+        // What is on no disk has no path, whatever is said.
+        let subject = Subject {
+            what: What::Other,
+            path: Some(r"C:\a".into()),
+            name: "名称".into(),
+            title: "标题".into(),
+            size: None,
+            modified: None,
+            id: vec![0x3A, 0x3B],
+        };
+        let order = Order::Show {
+            subject: subject.clone(),
+            total: 1,
+            window: 0,
+            spot: None,
+            pressed: None,
+        };
+        let Order::Show { subject: same, .. } = there(&order) else {
+            panic!("{order:?}");
+        };
+        assert_eq!(
+            same,
+            Subject {
+                path: None,
+                ..subject
+            }
+        );
     }
 
     #[test]

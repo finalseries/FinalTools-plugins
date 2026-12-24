@@ -117,6 +117,26 @@ pub fn inside(at: Rect, work: Rect) -> Rect {
     }
 }
 
+/// The same of a place as Windows keeps it for a window that is minimised: from the corner of the screen without the
+/// taskbar, as if that were the corner of the screen.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement>
+pub fn inside_as_kept(at: Rect, all: Rect, work: Rect) -> Rect {
+    let (x, y) = (work.x - all.x, work.y - all.y);
+    let to = inside(
+        Rect {
+            x: at.x + x,
+            y: at.y + y,
+            ..at
+        },
+        work,
+    );
+    Rect {
+        x: to.x - x,
+        y: to.y - y,
+        ..to
+    }
+}
+
 /// Where it was dropped, or as near to that as leaves some of its top for the mouse.
 pub fn reachable(at: Rect, work: Rect, dpi: u32) -> Rect {
     let grip = units(GRIP, dpi).min(at.w);
@@ -206,6 +226,30 @@ mod tests {
         assert_eq!(within(at(10, 8_000), at(344, 574)), at(1, 574));
         assert_eq!(within(at(300, 200), at(344, 574)), at(300, 200));
         assert_eq!(within(at(688, 100), at(344, 574)), at(344, 50));
+    }
+
+    #[test]
+    fn a_minimised_one_at_the_edge_stays_there() {
+        // The taskbar is above, and 48 high.
+        let work = Rect {
+            y: 48,
+            h: 864,
+            ..HD
+        };
+        let edge = Rect {
+            x: 0,
+            y: 0,
+            w: 400,
+            h: 300,
+        };
+        assert_eq!(inside_as_kept(edge, HD, work), edge);
+        let low = Rect {
+            y: 864 - 300,
+            ..edge
+        };
+        assert_eq!(inside_as_kept(low, HD, work), low);
+        let out = Rect { y: 700, ..edge };
+        assert_eq!(inside_as_kept(out, HD, work), low);
     }
 
     #[test]

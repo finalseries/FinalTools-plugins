@@ -475,15 +475,24 @@ fn when_the_scale_changes_it_is_as_sharp_and_all_there() {
     stage.show(&moved, 1);
     until("a second", ms(2_000), || stage.windows().len() == 2);
     let all: Vec<i32> = all.split(',').map(|s| s.parse().unwrap()).collect();
-    for scale in all {
+    let set = |scale: i32| {
         let mut words = how.split(' ');
         let mut command = std::process::Command::new(words.next().unwrap());
-        assert!(command
-            .args(words)
-            .arg(scale.to_string())
-            .status()
-            .unwrap()
-            .success());
+        let done = command.args(words).arg(scale.to_string()).status();
+        done.is_ok_and(|done| done.success())
+    };
+    /// As it was, whatever becomes of the test.
+    struct Back<F: Fn(i32) -> bool>(F, i32);
+    impl<F: Fn(i32) -> bool> Drop for Back<F> {
+        fn drop(&mut self) {
+            if !(self.0)(self.1) {
+                println!("  THE SCALE IS NOT AS IT WAS");
+            }
+        }
+    }
+    let _back = Back(set, *all.last().unwrap());
+    for scale in all {
+        assert!(set(scale));
         let is_so = |window| {
             let close = rect(stage.button(window, "关闭"));
             close.right - close.left == 36 * scale / 100
@@ -512,46 +521,65 @@ fn when_the_scale_changes_it_is_as_sharp_and_all_there() {
     }
 }
 
-/// How numbers are written, until it is dropped.
-struct Thousands(Vec<u16>);
+/// How numbers are written, until it is dropped: one part of that.
+struct Written(u32, Option<Vec<u16>>);
 
-impl Thousands {
-    fn set(to: &[u16]) {
+impl Written {
+    fn set(what: u32, to: &[u16]) -> windows::core::Result<()> {
         // SAFETY: the text ends with a 0 and outlives the call, and so do the others.
         unsafe {
             use windows::core::{w, PCWSTR};
             use windows::Win32::Globalization::*;
             let user = GetUserDefaultLCID();
-            SetLocaleInfoW(user, LOCALE_STHOUSAND, PCWSTR(to.as_ptr())).unwrap();
+            SetLocaleInfoW(user, what, PCWSTR(to.as_ptr()))?;
             let what = LPARAM(w!("intl").as_ptr() as isize);
             let (how, none) = (SMTO_ABORTIFHUNG, WPARAM(0));
             SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, none, what, how, 200, None);
         }
+        Ok(())
     }
 
-    fn new(to: char) -> Thousands {
-        let mut before = vec![0; 8];
+    fn new(what: u32, to: &str) -> Written {
+        let to: Vec<u16> = to.encode_utf16().chain([0]).collect();
+        let mut before = vec![0; 16];
         // SAFETY: no more is written than there is room for.
         unsafe {
             use windows::Win32::Globalization::*;
-            let length = GetLocaleInfoEx(None, LOCALE_STHOUSAND, Some(&mut before));
+            let length = GetLocaleInfoEx(None, what, Some(&mut before));
             assert!(length > 0);
             before.truncate(length as usize);
         }
-        Thousands::set(&[to as u16, 0]);
-        Thousands(before)
+        if before == to {
+            return Written(what, None);
+        }
+        let written = Written(what, Some(before));
+        Written::set(what, &to).unwrap();
+        written
     }
 }
 
-impl Drop for Thousands {
+impl Drop for Written {
     fn drop(&mut self) {
-        Thousands::set(&self.0);
+        let Some(before) = &self.1 else {
+            return;
+        };
+        if let Err(error) = Written::set(self.0, before) {
+            println!("  NUMBERS ARE NOT WRITTEN AS THEY WERE: {error}");
+        }
     }
 }
 
 #[test]
 #[ignore = "takes the screen, and changes how all programs write numbers for a second"]
 fn numbers_are_written_as_they_are_set_and_at_once() {
+    use windows::Win32::Globalization::{LOCALE_SDECIMAL, LOCALE_SGROUPING, LOCALE_STHOUSAND};
+    // Whatever is set here.
+    let _usual = [
+        (LOCALE_SDECIMAL, "."),
+        (LOCALE_SGROUPING, "3;0"),
+        (LOCALE_STHOUSAND, ","),
+    ]
+    .map(|(what, to)| Written::new(what, to));
     let stage = Stage::new();
     let folder = stage.at("box");
     std::fs::create_dir(&folder).unwrap();
@@ -560,7 +588,7 @@ fn numbers_are_written_as_they_are_set_and_at_once() {
     let window = stage.one();
     stage.sees(window, &["总大小：1.5 KB（1,536 字节）"], ms(2_000));
     {
-        let _other = Thousands::new('\'');
+        let _other = Written::new(LOCALE_STHOUSAND, "'");
         stage.sees(window, &["总大小：1.5 KB（1'536 字节）"], ms(1_000));
     }
     stage.sees(window, &["总大小：1.5 KB（1,536 字节）"], ms(1_000));

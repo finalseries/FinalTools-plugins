@@ -350,6 +350,27 @@ fn a_skipped_kind_counts_at_once_but_for_what_is_pinned() {
 }
 
 #[test]
+fn what_is_read_again_stays_while_another_is_on_its_way() {
+    let (mut test, one) = Test::open("a");
+    let load = test.load("a");
+    test.reload(one);
+    test.said(load, loading(&file("a")));
+    test.now += ms(100);
+    test.follow("b");
+    test.now += ms(51);
+    let effects = test.desk.tick(test.now);
+    assert_eq!(test.act(effects), NONE);
+    assert_eq!(test.front(one), ("a", &content("a")));
+    // And nobody is woken for it.
+    assert_eq!(test.desk.due(), Some(test.now + ms(100)));
+    // Without the other its time is up.
+    test.pin(one);
+    let effects = test.desk.tick(test.now);
+    assert_eq!(test.act(effects), [one]);
+    assert_eq!(test.front(one), ("a", &State::Loading));
+}
+
+#[test]
 fn what_is_liked_is_of_the_window_and_of_those_after() {
     let (mut test, one) = Test::open("a");
     test.pin(one);
@@ -363,6 +384,9 @@ fn what_is_liked_is_of_the_window_and_of_those_after() {
     // Of another thing, and that takes nothing back.
     test.desk.like(two, "lines", 0);
     test.follow("c");
+    // What is seen until there is something of the other is as it was, also if it is kept then.
+    assert_eq!(likes(&test, two), Likings::from([("lines".into(), 0)]));
+    test.reads("c");
     let both = Likings::from([("lines".into(), 0), ("wrap".into(), 1)]);
     assert_eq!(likes(&test, two), both);
     assert_eq!(test.desk.rules().likings, both);

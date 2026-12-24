@@ -381,11 +381,12 @@ impl Looks {
         let pipe = pipe.clone();
         std::thread::spawn(move || {
             let mut known = None;
-            let first = match asked.recv_timeout(LATE) {
-                Err(RecvTimeoutError::Timeout) => late.or_else(|| asked.recv().ok()),
-                first => first.ok(),
+            // Whoever asks is told when it is done, and nobody asked for `late`.
+            let (mut next, mut is_asked) = match (asked.recv_timeout(LATE), late) {
+                (Err(RecvTimeoutError::Timeout), Some(late)) => (Some(late), false),
+                (Err(RecvTimeoutError::Timeout), None) => (asked.recv().ok(), true),
+                (first, _) => (first.ok(), true),
             };
-            let mut next = first;
             while let Some(kind) = next {
                 if known.as_ref() != Some(&kind) {
                     if known.is_none() {
@@ -398,7 +399,9 @@ impl Looks {
                     pipe.say(&Said::Kind(word));
                     known = Some(kind);
                 }
-                let _ = tell.send(());
+                if std::mem::replace(&mut is_asked, true) {
+                    let _ = tell.send(());
+                }
                 next = asked.recv().ok();
             }
         });
@@ -814,6 +817,36 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whoever_asks_late_waits_for_what_was_asked() {
+        let named = format!("safe-read-looks-{}", std::process::id());
+        let path = std::env::temp_dir().join(named);
+        let kinds = || {
+            let bytes = std::fs::read(&path).unwrap();
+            let mut from = &bytes[..];
+            let mut kinds = Vec::new();
+            while let Ok(Some(frame)) = read_frame(&mut from) {
+                if let Ok((Said::Kind(kind), _)) = wire::decode::<Said>(&frame) {
+                    kinds.push(kind);
+                }
+            }
+            kinds
+        };
+        let pipe = Pipe(Mutex::new(std::fs::File::create_new(&path).unwrap()));
+        let looks = Looks::start(&Arc::new(pipe), Some(Kind::File(Some("txt".into()))));
+        // By its name first, for the disk took its time.
+        let by = std::time::Instant::now() + Duration::from_secs(20);
+        while kinds().is_empty() {
+            assert!(std::time::Instant::now() < by);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        looks.show(Kind::Folder);
+        let said = kinds();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_ne!(said[0], said[1]);
+    }
 
     #[test]
     fn only_a_file_that_had_no_number_may_get_one_by_being_opened() {

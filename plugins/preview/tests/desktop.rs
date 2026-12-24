@@ -45,7 +45,13 @@ impl Folder {
     fn new(files: &[(&str, &str)]) -> Folder {
         let named = |n| format!("preview-desk-{}-{n}", std::process::id());
         let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-        let path = folders.find(|f| std::fs::create_dir(f).is_ok()).unwrap();
+        let path = folders
+            .find(|f| match std::fs::create_dir(f) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", f.display()),
+            })
+            .unwrap();
         for (name, text) in files {
             std::fs::write(path.join(name), text).unwrap();
         }

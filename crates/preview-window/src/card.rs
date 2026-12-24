@@ -393,8 +393,13 @@ fn path(target: &str) -> String {
         .is_some_and(|s| s.eq_ignore_ascii_case("file:"));
     let path = if scheme { &target[5..] } else { target };
     let path = path.replace('/', r"\");
-    // `file:///C:/a` is this computer's.
-    match path.strip_prefix(r"\\\") {
+    // `file:///C:/a` is this computer's, and so is `file://localhost/C:/a`.
+    let own = [r"\\\", r"\\localhost\"].into_iter().find_map(|own| {
+        let is_own = path.get(..own.len())?.eq_ignore_ascii_case(own);
+        let here = &path[own.len()..];
+        (is_own && (own.len() == 3 || here.get(1..2) == Some(":"))).then_some(here)
+    });
+    match own {
         Some(here) if scheme => here.into(),
         _ => path,
     }
@@ -705,6 +710,9 @@ mod tests {
             (r"\\?\UNC\server\share\a.txt", true, false),
             (r"\\?\C:\a.txt", false, false),
             ("file://server/share/a.exe", true, true),
+            ("file://localhost/C:/a.txt", false, false),
+            ("FILE://LocalHost/c:/a.txt", false, false),
+            ("file://localhost.example/C:/a.txt", true, false),
             ("FILE:///C:/a.bat", false, true),
             (r"file:\\server\a.txt", true, false),
             (r"file:C:\a.txt", false, false),

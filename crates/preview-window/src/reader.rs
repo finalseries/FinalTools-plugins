@@ -141,11 +141,15 @@ impl IRawElementProviderFragmentRoot_Impl for Content_Impl {
         let is_in = |at: &UiaRect| {
             (at.left..at.left + at.width).contains(&x) && (at.top..at.top + at.height).contains(&y)
         };
+        if !is_in(&self.0.on_screen(self.0.inside())) {
+            return none();
+        }
         let found = {
             let all = self.0.all();
             all.iter().position(|(_, at)| is_in(&self.0.on_screen(*at)))
         };
-        found.map_or_else(none, |n| self.line(n))
+        // Between the lines there is only the whole of it.
+        found.map_or_else(|| Ok(Content(self.0.clone()).into()), |n| self.line(n))
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {

@@ -9,12 +9,17 @@ pub fn shorten(name: &str, room: i32, width: impl Fn(&str) -> i32) -> String {
     let chars: Vec<char> = name.chars().collect();
     let extension = chars.iter().rposition(|&c| c == '.').filter(|&at| at > 0);
     let extension = extension.map_or(0, |at| chars.len() - at);
-    // Some of what is before the extension stays too, as long as it is a short one.
-    let end = if extension <= 16 { extension + 3 } else { 16 }.min(chars.len());
     let with = |begin: usize, end: usize| -> String {
         let (begin, end) = (chars[..begin].iter(), chars[chars.len() - end..].iter());
         begin.chain(['…'].iter()).chain(end).collect()
     };
+    // Some of what is before the extension stays too, as long as it is a short one. A long one is whole if there is room.
+    let end = match extension {
+        ..=16 => extension + 3,
+        _ if width(&with(0, extension)) <= room => extension,
+        _ => 16,
+    };
+    let end = end.min(chars.len());
     let (mut fits, mut not) = (0, chars.len() - end + 1);
     while fits + 1 < not {
         let half = (fits + not) / 2;
@@ -47,6 +52,10 @@ mod tests {
             assert!(short.ends_with(".exe") && short.contains('…'));
         }
         assert_eq!(shorten(&long, 3, width), "…xe");
+        let long = "abcdefghij.settingcontent-ms";
+        assert_eq!(shorten(long, 20, width), "a….settingcontent-ms");
+        assert_eq!(shorten(long, 19, width), "….settingcontent-ms");
+        assert_eq!(shorten(long, 18, width), "a…ettingcontent-ms");
         let all = format!("a.{}", "x".repeat(300));
         assert_eq!(width(&shorten(&all, 40, width)), 40);
         assert_eq!(width(&shorten(&"x".repeat(300), 40, width)), 40);

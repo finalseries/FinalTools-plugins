@@ -17,7 +17,7 @@ use safe_read::{Action, Config, Previewer, State, View, Why};
 use windows::core::w;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::{
-    CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
@@ -117,10 +117,31 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
 }
 
+/// This thread has an apartment until it is dropped.
+struct Apartment;
+
+impl Apartment {
+    fn new() -> windows::core::Result<Apartment> {
+        let how = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE;
+        // SAFETY: undone below, on the same thread.
+        unsafe { CoInitializeEx(None, how) }.ok()?;
+        Ok(Apartment)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: the counterpart of the one above.
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// The windows of this process. All of it stays on the thread it was made on.
 pub struct Windows {
     hub: HWND,
     hook: HWINEVENTHOOK,
+    /// Goes after all that needs it.
+    _apartment: Apartment,
 }
 
 const SOON: Duration = Duration::from_millis(10);
@@ -142,10 +163,10 @@ const NOTCH: f32 = 72.0;
 impl Windows {
     pub fn new(setup: Setup) -> io::Result<(Windows, Remote)> {
         let failed = |e: windows::core::Error| io::Error::from_raw_os_error(e.code().0);
+        let apartment = Apartment::new().map_err(failed)?;
         // SAFETY: the class and its name are there as long as the process, and the window is this thread's.
         let (hub, hook) = unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             pane::register().map_err(failed)?;
             let name = w!("FinalTools.Preview.Hub");
             let module: HINSTANCE = GetModuleHandleW(None).map_err(failed)?.into();
@@ -183,13 +204,19 @@ impl Windows {
             );
             (hub, hook)
         };
+        // From here on it is taken down again, whatever fails.
+        let windows = Windows {
+            hub,
+            hook,
+            _apartment: apartment,
+        };
         let number = hub.0 as isize;
         pane::set_hub(number);
         let (words, heard) = channel();
         let remote = Remote { words, hub: number };
         let app = App::new(setup, remote.clone(), heard)?;
         APP.with(|a| *a.borrow_mut() = Some(app));
-        Ok((Windows { hub, hook }, remote))
+        Ok((windows, remote))
     }
 
     /// Until [`Remote::end`], or until nothing can be drawn, which is an error.
@@ -330,6 +357,8 @@ struct App {
     enter: Option<(Id, Focus, Option<Button>)>,
     /// When something could not be drawn last.
     lost: Option<Instant>,
+    /// Whether there was a window when all was done last: a key may close one before the rest is.
+    had: bool,
 }
 
 impl App {
@@ -359,12 +388,13 @@ impl App {
             opening: None,
             enter: None,
             lost: None,
+            had: false,
         })
     }
 
     fn turn(&mut self) {
         let before = self.orders;
-        let had = self.desk.windows().next().is_some();
+        let had = self.had || self.desk.windows().next().is_some();
         loop {
             let words: Vec<Word> = self.heard.try_iter().collect();
             let mut some = !words.is_empty();
@@ -383,6 +413,7 @@ impl App {
         if !has && (had || self.orders != before) {
             (self.setup.said)(Said::Empty(self.orders));
         }
+        self.had = has;
         self.set_timer();
     }
 

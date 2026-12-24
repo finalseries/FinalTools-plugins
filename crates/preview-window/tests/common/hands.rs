@@ -102,15 +102,22 @@ pub fn keys(keys: &[VIRTUAL_KEY]) {
 
 /// For so long, as a keyboard repeats it.
 pub fn hold(key: VIRTUAL_KEY, limit: Duration) {
-    guard();
+    /// Whatever becomes of the test, it does not stay down.
+    struct Down(VIRTUAL_KEY);
+    impl Drop for Down {
+        fn drop(&mut self) {
+            up(self.0);
+        }
+    }
     let by = Instant::now() + limit;
-    send(key, false);
+    down(key);
+    let _down = Down(key);
     nap(300);
     while Instant::now() < by {
-        send(key, false);
+        // Another window may have come to the front since.
+        down(key);
         nap(33);
     }
-    send(key, true);
 }
 
 /// Clicks there, and puts the pointer back where it was.

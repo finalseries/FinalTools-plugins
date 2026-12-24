@@ -9,7 +9,7 @@
 //! No other program that shows files on Space may run.
 #![cfg(windows)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Once;
@@ -76,8 +76,13 @@ fn tabs() -> Vec<Tab> {
             let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
             let view = browser.QueryActiveShellView()?;
             let mut tab = view.GetWindow()?;
-            while GetAncestor(tab, GA_PARENT) != window {
-                tab = GetAncestor(tab, GA_PARENT);
+            loop {
+                match GetAncestor(tab, GA_PARENT) {
+                    // It was closed meanwhile.
+                    parent if parent.is_invalid() => return Err(E_FAIL.into()),
+                    parent if parent == window => break,
+                    parent => tab = parent,
+                }
             }
             Ok(Tab {
                 page,
@@ -97,6 +102,24 @@ fn tabs() -> Vec<Tab> {
 }
 
 impl Tab {
+    /// Whether it shows this folder.
+    fn is_of(&self, folder: &Path) -> bool {
+        // SAFETY: as in `tabs`. The name is freed once it is read.
+        let shown = unsafe {
+            let of = |list: &IFolderView2| -> windows::core::Result<String> {
+                let item: IShellItem = list.GetFolder()?;
+                let name = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+                let path = name.to_string();
+                CoTaskMemFree(Some(name.0.cast()));
+                Ok(path?)
+            };
+            of(&self.list)
+        };
+        shown.is_ok_and(|shown| {
+            Path::new(&shown.to_lowercase()) == Path::new(&folder.to_string_lossy().to_lowercase())
+        })
+    }
+
     /// Selects the one of this number and nothing else, and has the focus in the list.
     fn select(&self, n: i32) {
         let how = [
@@ -254,7 +277,11 @@ impl Desk {
         }
         let folder = (0..)
             .map(|n| std::env::temp_dir().join(format!("trigger-desk-{}-{n}", std::process::id())))
-            .find(|f| std::fs::create_dir(f).is_ok())
+            .find(|f| match std::fs::create_dir(f) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", f.display()),
+            })
             .unwrap();
         let file = |name: &str| std::fs::write(folder.join(name), name).unwrap();
         for name in ["a", "a/sub", "b", "c", "d", "bare"] {
@@ -288,7 +315,8 @@ impl Desk {
 
     fn open(&mut self, name: &str) -> Tab {
         let before: Vec<_> = tabs().iter().map(|t| t.window).collect();
-        let path = HSTRING::from(self.folder.join(name).as_path());
+        let folder = self.folder.join(name);
+        let path = HSTRING::from(folder.as_path());
         // SAFETY: strings that outlive the call.
         unsafe {
             ShellExecuteW(
@@ -300,7 +328,8 @@ impl Desk {
                 SW_SHOWNORMAL,
             )
         };
-        let new = |t: &Tab| !before.contains(&t.window);
+        // Somebody else may open one too.
+        let new = |t: &Tab| !before.contains(&t.window) && t.is_of(&folder);
         until("a window opens", ms(10_000), || tabs().iter().any(new));
         let tab = tabs().into_iter().find(new).unwrap();
         self.mine.push(tab.window);
@@ -352,8 +381,10 @@ impl Desk {
             "somebody uses the keyboard"
         );
         let front = front();
-        let mine =
-            self.mine.contains(&front) || self.mine.iter().any(|w| process(*w) == process(front));
+        // Or one that belongs to it. Not any of the same process: that may have windows of whoever sits here.
+        // SAFETY: only asks.
+        let owner = unsafe { GetAncestor(front, GA_ROOTOWNER) };
+        let mine = self.mine.contains(&front) || self.mine.contains(&owner);
         assert!(mine, "another window is in front: {}", class(front));
     }
 
@@ -798,7 +829,7 @@ fn with_other_keys_and_the_mouse_down_nothing_happens() {
     let mut desk = Desk::new();
     let tab = desk.showing();
     for with in [VK_CONTROL, VK_SHIFT] {
-        desk.keys(&[with, VK_ESCAPE][..1]);
+        desk.press(with);
         desk.keys(&[with, VK_SPACE]);
         nap(100);
     }
@@ -943,7 +974,7 @@ fn places_and_tabs_are_followed() {
     nap(800);
     drop(pad);
     for tab in tabs() {
-        if !before.contains(&tab.window) {
+        if !before.contains(&tab.window) && tab.is_of(&desk.folder.join("a")) {
             desk.mine.push(tab.window);
         }
     }
@@ -1042,6 +1073,35 @@ fn threads(process: u32) -> Vec<HANDLE> {
     found
 }
 
+/// Threads that stand still. They go on when this is dropped, whatever became of the test.
+struct Hung(Vec<(HANDLE, bool)>);
+
+impl Hung {
+    fn new(threads: Vec<HANDLE>) -> Hung {
+        let mut hung = Hung(Vec::with_capacity(threads.len()));
+        for thread in threads {
+            // SAFETY: open until this is dropped.
+            let stands = unsafe { SuspendThread(thread) } != u32::MAX;
+            hung.0.push((thread, stands));
+        }
+        hung
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        for (thread, stands) in &self.0 {
+            // SAFETY: open until here.
+            unsafe {
+                if *stands {
+                    ResumeThread(*thread);
+                }
+                let _ = CloseHandle(*thread);
+            }
+        }
+    }
+}
+
 #[test]
 #[ignore = "takes the keyboard and the screen"]
 fn one_that_hangs_is_given_up_and_nothing_comes_of_it_later() {
@@ -1052,20 +1112,10 @@ fn one_that_hangs_is_given_up_and_nothing_comes_of_it_later() {
     // SAFETY: only asks.
     let shell = process(unsafe { GetShellWindow() });
     assert_ne!(its, shell, "the desktop would hang too");
-    let threads = threads(its);
-    for thread in &threads {
-        // SAFETY: open, and let go on below.
-        unsafe { SuspendThread(*thread) };
-    }
+    let hung = Hung::new(threads(its));
     desk.press(VK_SPACE);
     let said = desk.acts.recv_timeout(ms(3_000));
-    for thread in threads {
-        // SAFETY: open until here.
-        unsafe {
-            ResumeThread(thread);
-            let _ = CloseHandle(thread);
-        }
-    }
+    drop(hung);
     assert_eq!(said, Err(RecvTimeoutError::Timeout));
     nap(500);
     desk.nothing("it is too late");

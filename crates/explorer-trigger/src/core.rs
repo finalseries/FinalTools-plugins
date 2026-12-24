@@ -594,10 +594,11 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             match effect {
                 Effect::Read(press, list) => self.reader.ask(Ask::Press(press, list), now),
                 Effect::Look(look, source) => self.reader.ask(Ask::Look(look, source), now),
-                Effect::Show(item, total, pressed) => {
+                Effect::Show(item, total, pressed, window) => {
                     let ago = pressed.map(|at| now.saturating_duration_since(at).as_millis());
                     let from = From {
-                        window: self.machine.source().map_or(0, |s| s.window),
+                        // The machine may be further already, and follow none.
+                        window,
                         pressed: ago.map(|ago| win::tick().wrapping_sub(ago as u32)),
                     };
                     (self.act)(Act::Show(item, total, from));

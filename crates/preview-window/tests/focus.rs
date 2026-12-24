@@ -332,10 +332,14 @@ fn the_keys_go_round_and_a_held_one_counts_once() {
     stage.sees(window, &["b.txt"], ms(2_000));
     assert_eq!(title(focused()), "置顶：已关闭");
     // The one with the focus goes: what is left has it.
-    while !title(focused()).starts_with("打开（") {
+    for _ in 0..=count {
+        if title(focused()).starts_with("打开（") {
+            break;
+        }
         keys(&[VK_TAB]);
         nap(40);
     }
+    assert!(title(focused()).starts_with("打开（"));
     let program = stage.file("photo.jpg.bat", "@exit");
     stage.follow(&program, 1);
     stage.sees(window, &["photo.jpg.bat"], ms(2_000));
@@ -353,35 +357,44 @@ fn the_keys_go_round_and_a_held_one_counts_once() {
 }
 
 /// Files of a kind that only this test knows, which are opened with a window of its own.
-struct Kind;
+struct Kind {
+    /// Its extension, and what Windows calls it.
+    name: String,
+}
 
 impl Kind {
-    const KEY: &str = r"HKCU\Software\Classes\.previewwindowtest";
+    fn keys(name: &str) -> [String; 2] {
+        ["", "."].map(|dot| format!(r"HKCU\Software\Classes\{dot}{name}"))
+    }
 
-    fn reg(arguments: &[&str]) {
-        assert!(Command::new("reg")
-            .args(arguments)
-            .output()
-            .unwrap()
-            .status
-            .success());
+    fn reg(arguments: &[&str]) -> bool {
+        let done = Command::new("reg").args(arguments).output();
+        done.unwrap().status.success()
     }
 
     fn new() -> Kind {
+        let named = |n| format!("previewwindowtest{}x{n}", std::process::id());
+        // One that nobody has: it is deleted when the test ends.
+        let is_free = |name: &String| Kind::keys(name).iter().all(|k| !Kind::reg(&["query", k]));
+        let kind = Kind {
+            name: (0..100).map(named).find(is_free).unwrap(),
+        };
         let command = format!("\"{WORKER}\" --other \"opened {}\"", std::process::id());
-        let key = format!(r"{}\shell\open\command", Kind::KEY);
-        Kind::reg(&["add", Kind::KEY, "/ve", "/d", "previewwindowtest", "/f"]);
-        let class = r"HKCU\Software\Classes\previewwindowtest\shell\open\command";
-        Kind::reg(&["add", class, "/ve", "/d", &command, "/f"]);
-        Kind::reg(&["add", &key, "/ve", "/d", &command, "/f"]);
-        Kind
+        let [class, extension] = Kind::keys(&kind.name);
+        let add =
+            |key: &str, what: &str| assert!(Kind::reg(&["add", key, "/ve", "/d", what, "/f"]));
+        add(&extension, &kind.name);
+        for key in [class, extension] {
+            add(&format!(r"{key}\shell\open\command"), &command);
+        }
+        kind
     }
 }
 
 impl Drop for Kind {
     fn drop(&mut self) {
-        for key in [Kind::KEY, r"HKCU\Software\Classes\previewwindowtest"] {
-            let _ = Command::new("reg").args(["delete", key, "/f"]).output();
+        for key in Kind::keys(&self.name) {
+            let _ = Command::new("reg").args(["delete", &key, "/f"]).output();
         }
     }
 }
@@ -394,6 +407,7 @@ fn the_path_is_copied_or_it_is_said_that_it_is_not() {
         println!("there is something else than text on it, which would be lost");
         return;
     };
+    let kept = Kept(before.clone());
     let words = Words::hear();
     let file = stage.file("复制 me.txt", "a");
     stage.show(&file, 1);
@@ -402,7 +416,8 @@ fn the_path_is_copied_or_it_is_said_that_it_is_not() {
     stage.press(window, "复制路径");
     words.until("已复制路径");
     assert_eq!(clipboard().as_deref(), file.to_str());
-    put_on_clipboard(&before);
+    drop(kept);
+    assert_eq!(clipboard().as_ref(), Some(&before));
     // Another program has it.
     let held = Held::new();
     stage.press(window, "复制路径");
@@ -489,9 +504,10 @@ fn a_screen_reader_goes_through_a_card_line_by_line() {
 #[ignore = "takes the keyboard and the mouse"]
 fn enter_opens_it_once_and_the_program_has_the_focus() {
     let mut stage = Stage::new();
-    let _kind = Kind::new();
+    let kind = Kind::new();
+    let name = format!("doc.{}", kind.name);
     let source = source(&mut stage);
-    let file = stage.file("doc.previewwindowtest", "a");
+    let file = stage.file(&name, "a");
     let opened = format!("opened {}", std::process::id());
     let close = || {
         let mut count = 0;
@@ -507,7 +523,7 @@ fn enter_opens_it_once_and_the_program_has_the_focus() {
         to_front(source.window);
         stage.show(&file, 1);
         let window = stage.one();
-        stage.sees(window, &["doc.previewwindowtest"], ms(2_000));
+        stage.sees(window, &[&name], ms(2_000));
         if pin {
             stage.press(window, "固定");
         }
@@ -537,16 +553,17 @@ fn enter_opens_it_once_and_the_program_has_the_focus() {
 #[ignore = "takes the keyboard and the mouse"]
 fn who_picks_a_program_gets_it_and_who_does_not_keeps_the_preview() {
     let mut stage = Stage::new();
-    let _kind = Kind::new();
+    let kind = Kind::new();
+    let name = format!("doc.{}", kind.name);
     let source = source(&mut stage);
-    let file = stage.file("doc.previewwindowtest", "a");
+    let file = stage.file(&name, "a");
     let opened = format!("opened {}", std::process::id());
     let words = Words::hear();
     for picks in [false, true] {
         to_front(source.window);
         stage.show(&file, 1);
         let window = stage.one();
-        stage.sees(window, &["doc.previewwindowtest"], ms(2_000));
+        stage.sees(window, &[&name], ms(2_000));
         let (x, y) = middle(window);
         click(x, y);
         in_front(window);

@@ -74,6 +74,7 @@ fn link(file: &[u8], words: &impl Words) -> Option<Link> {
     const HAS_ARGUMENTS: u32 = 1 << 5;
     const IS_UNICODE: u32 = 1 << 7;
     const FORCE_NO_LINK_INFO: u32 = 1 << 8;
+    const HAS_ENVIRONMENT: u32 = 1 << 9;
     if long(file, 0)? != 0x4C || file.get(4..20)? != CLASS {
         return None;
     }
@@ -90,7 +91,7 @@ fn link(file: &[u8], words: &impl Words) -> Option<Link> {
         let size = long(file, at)? as usize;
         let info = file.get(at..)?.get(..size).filter(|_| size >= 0x1C)?;
         if !has(FORCE_NO_LINK_INFO) {
-            targets.extend(place(info, words));
+            targets.extend(places(info, words));
         }
         at += size;
     }
@@ -116,17 +117,30 @@ fn link(file: &[u8], words: &impl Words) -> Option<Link> {
             _ => {}
         }
     }
-    targets.extend(environment(file.get(at..)?, words));
+    let environment = environment(file.get(at..)?, words);
+    if has(HAS_ENVIRONMENT) && environment.is_none() {
+        // It says that there is another target, which is missing.
+        return None;
+    }
+    targets.extend(environment);
     if targets.iter().all(String::is_empty) {
         targets.extend(relative);
     }
     Some(Link { targets, arguments })
 }
 
-/// The path of a `LinkInfo`.
-fn place(info: &[u8], words: &impl Words) -> Option<String> {
+/// The paths of a `LinkInfo`: on this computer, and on another one. It may have both.
+fn places(info: &[u8], words: &impl Words) -> Vec<String> {
+    let flags = long(info, 8).unwrap_or(0);
+    let there = [false, true].into_iter();
+    let there = there.filter(|&is_far| flags & if is_far { 2 } else { 1 } != 0);
+    there
+        .filter_map(|is_far| place(info, is_far, words))
+        .collect()
+}
+
+fn place(info: &[u8], is_far: bool, words: &impl Words) -> Option<String> {
     let header = long(info, 4)?;
-    let flags = long(info, 8)?;
     let old = |at: u32| words.old(until_zero(info.get(at as usize..)?)).into();
     let new = |at: u32| Some(wide(until_wide_zero(info.get(at as usize..)?)));
     let is_new = header >= 0x24;
@@ -137,10 +151,9 @@ fn place(info: &[u8], words: &impl Words) -> Option<String> {
         }
     };
     let end = text(24, 32).unwrap_or_default();
-    // On this computer; or on another one.
-    let begin = if flags & 1 != 0 {
+    let begin = if !is_far {
         text(16, 28)?
-    } else if flags & 2 != 0 {
+    } else {
         let share = info.get(long(info, 20)? as usize..)?;
         let name = long(share, 8)?;
         let wide_name = (name > 0x14).then(|| long(share, 20)).flatten();
@@ -148,8 +161,6 @@ fn place(info: &[u8], words: &impl Words) -> Option<String> {
             Some(at) => wide(until_wide_zero(share.get(at as usize..)?)),
             None => words.old(until_zero(share.get(name as usize..)?)),
         }
-    } else {
-        return None;
     };
     let needs = !begin.is_empty() && !end.is_empty() && !begin.ends_with('\\');
     Some(format!("{begin}{}{end}", if needs { "\\" } else { "" }))
@@ -308,6 +319,16 @@ mod tests {
 
         fn info(&self) -> Vec<u8> {
             let (flags, body, places) = match (self.local, self.share) {
+                // The end of both is the same, and nothing for the one here.
+                (Some(path), Some((share, rest))) => {
+                    let mut net = vec![0; 0x14];
+                    net[8] = 0x14;
+                    net.extend(with_zero(share));
+                    let far = 0x1C + path.len() as u32 + 1;
+                    let end = far + net.len() as u32;
+                    let body = [with_zero(path), net, with_zero(rest)].concat();
+                    (3, body, [0, 0x1C, far, end])
+                }
                 (Some(path), _) => {
                     let body = [with_zero(path), vec![0]].concat();
                     let end = 0x1C + path.len() as u32 + 1;
@@ -388,12 +409,40 @@ mod tests {
         assert_eq!(link.aim(), at(&[r"C:\WINDOWS\a.exe"], None));
         let link = of(r"C:\good.txt", r"\\server\bad.exe");
         assert_eq!(link.aim(), at(&[r"C:\good.txt", r"\\server\bad.exe"], None));
+        let link = Make {
+            local: Some(r"D:\shared"),
+            share: Some((r"\\server\share", r"x\y.txt")),
+            ..Make::default()
+        };
+        let both = [r"D:\shared\x\y.txt", r"\\server\share\x\y.txt"];
+        assert_eq!(link.aim(), at(&both, None));
         // Windows is told to take no notice of the first.
         let link = Make {
             flags: 0x100,
             ..of(r"C:\good.txt", r"\\server\bad.exe")
         };
         assert_eq!(link.aim(), at(&[r"\\server\bad.exe"], None));
+    }
+
+    #[test]
+    fn a_target_that_is_said_to_be_there_and_is_not_is_no_nameless_one() {
+        let link = Make {
+            ids: true,
+            environment: Some(r"%WINDIR%\a.exe"),
+            ..Make::default()
+        };
+        let file = link.file();
+        assert_eq!(link.aim(), at(&[r"%WINDIR%\a.exe"], None));
+        for cut in [5, 100, 700, 0x314 + 4] {
+            let aim = read(&file[..file.len() - cut], true, &Test);
+            assert_eq!(aim, Aim::Damaged, "{cut}");
+        }
+        let none = Make {
+            ids: true,
+            flags: 0x200,
+            ..Make::default()
+        };
+        assert_eq!(none.aim(), Aim::Damaged);
     }
 
     #[test]

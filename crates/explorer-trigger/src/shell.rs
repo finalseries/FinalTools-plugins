@@ -7,7 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::os::windows::ffi::OsStringExt;
 
 use windows::core::{Interface, PWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Foundation::{E_FAIL, HWND, LPARAM, PROPERTYKEY, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
 use windows::Win32::System::Com::*;
@@ -154,7 +154,7 @@ impl Shell {
                     place = hasher.finish() | 1;
                 }
             }
-            let selected = folder.ItemCount(SVGIO_SELECTION).unwrap_or(0);
+            let selected = folder.ItemCount(SVGIO_SELECTION)?;
             // By the index, which is the order they are seen in, sorted and grouped as they are.
             // The list of the desktop looks for one after the index that is given, the others from there on.
             let index = folder.GetSelectedItem(-1).ok().filter(|&index| index >= 0);
@@ -166,7 +166,10 @@ impl Shell {
                     }
                     Some(first)
                 }
-                _ => None,
+                _ if selected == 0 => None,
+                // It may be on its way from one to another. Not known is not "nothing".
+                Ok(_) => return Err(E_FAIL.into()),
+                Err(error) => return Err(error),
             };
             Ok(Reading {
                 source: tab.source,
