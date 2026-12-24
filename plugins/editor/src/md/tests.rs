@@ -98,12 +98,64 @@ fn a_list_keeps_its_numbers_and_its_depth() {
         say(&mut items(inner)[1].blocks[0], "z");
     });
     assert_eq!(new, text.replace('y', "z"));
+    // Numbers that skip some are how the person wrote them.
+    let odd = "1. a\n3. b\n5. c\n";
+    let new = changed(odd, |b| say(&mut items(&mut b[0])[0].blocks[0], "x"));
+    assert_eq!(new, odd.replace('a', "x"));
+    let new = changed(odd, |b| {
+        let item = items(&mut b[0])[2].clone();
+        items(&mut b[0]).push(item);
+    });
+    assert_eq!(new, format!("{odd}6. c\n"));
     let ones = "1. a\n1. b\n";
     let new = changed(ones, |b| drop(items(&mut b[0]).remove(0)));
     assert_eq!(new, "1. b\n");
     let task = "- [ ] a **b**\n- [x] c\n- [ ]\n";
     let new = changed(task, |b| items(&mut b[0])[0].checked = Some(true));
     assert_eq!(new, task.replacen("[ ]", "[x]", 1));
+}
+
+#[test]
+fn a_definition_many_use_can_go() {
+    let mut text = String::from("[a]: http://x\n");
+    for i in 0..30 {
+        text += &format!("\n*{i}* [a]\n\n* * *\n");
+    }
+    let new = changed(&text, |b| drop(b.remove(0)));
+    // The rules between them are as they were.
+    let want = text[text.find('*').unwrap()..].replace("[a]", "[a](http://x)");
+    assert_eq!(new, want);
+}
+
+#[test]
+fn a_fence_and_marks_end_where_they_should() {
+    let code = "~~~ ~lang\na\n~~~\n";
+    let new = changed(code, |b| {
+        let Kind::Code { text, .. } = &mut b[0].kind else {
+            panic!()
+        };
+        *text = "b".into();
+    });
+    assert_eq!(new, "~~~ ~lang\nb\n~~~\n");
+    let bold = Marks {
+        bold: true,
+        ..Marks::default()
+    };
+    let new = changed("x\n", |b| {
+        *runs(&mut b[0]) = vec![Inline::text("C:\\a\\", bold)]
+    });
+    assert_eq!(new, "**C:\\a\\\\**\n");
+    let link = Marks {
+        link: Some(Link {
+            href: "u".into(),
+            title: String::new(),
+        }),
+        ..Marks::default()
+    };
+    let new = changed("x\n", |b| {
+        *runs(&mut b[0]) = vec![Inline::text("C:\\", link)]
+    });
+    assert_eq!(new, "[C:\\\\](u)\n");
 }
 
 #[test]

@@ -26,10 +26,15 @@ struct Laid {
     tabs: Vec<(usize, usize)>,
 }
 
+/// Where a byte of the text is when every tab before it is spaces.
+fn shown(tabs: &[(usize, usize)], at: usize) -> usize {
+    let before = tabs.iter().take_while(|t| t.0 < at);
+    at + before.map(|t| t.1 - 1).sum::<usize>()
+}
+
 impl Laid {
     fn shown(&self, at: usize) -> usize {
-        let before = self.tabs.iter().take_while(|t| t.0 < at);
-        at + before.map(|t| t.1 - 1).sum::<usize>()
+        shown(&self.tabs, at)
     }
 
     fn real(&self, shown: usize) -> usize {
@@ -207,9 +212,6 @@ impl PlainView {
                 let mut wide = String::with_capacity(text.len() + 16);
                 let mut column = 0;
                 for (at, c) in text.char_indices() {
-                    if at == own.start {
-                        own = wide.len()..wide.len() + own.len();
-                    }
                     if c == '\t' {
                         let n = TAB - column % TAB;
                         tabs.push((at, n));
@@ -221,6 +223,7 @@ impl PlainView {
                     }
                 }
                 text = wide;
+                own = shown(&tabs, own.start)..shown(&tabs, own.end);
             }
             let run = |len, underline| TextRun {
                 len,
@@ -323,9 +326,9 @@ impl PlainView {
         while line > 0 {
             line -= 1;
             let height = self.height(line, window);
-            if height >= below || line < self.top.0 {
-                let last = (line, (height - below).max(0.));
-                if line >= self.top.0 && last < self.top {
+            if height >= below {
+                let last = (line, height - below);
+                if last < self.top {
                     self.top = last;
                 }
                 return;
@@ -752,13 +755,12 @@ impl EntityInputHandler for PlainView {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let start = self.buffer.selection().start;
-        let composing = std::mem::take(&mut self.composing);
-        let (x, mut y) = self.spot(start, window);
-        self.composing = composing;
+        // Where what is composed begins, in the line as it is shown with it.
+        let row = self.row();
+        let (x, mut y) = self.lay(start.line, window).spot(start.at, row);
         for line in self.top.0..start.line {
             y += self.height(line, window);
         }
-        let row = self.row();
         let at = point(px(x + self.pad()), px(y - self.top.1)) + self.bounds.origin;
         // The list of candidates is put half way down: twice the height is the bottom of the line.
         Some(Bounds::new(at, size(px(1.), px(row * 2.))))
@@ -802,5 +804,49 @@ impl Render for PlainView {
             )
             .on_scroll(cx.listener(Self::wheel))
             .child(page.size_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn composing_after_a_tab(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("\tx", false, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            v.go_to(Place { line: 0, at: 1 }, cx);
+            v.replace_and_mark_text_in_range(None, "abcd", None, window, cx);
+            // The input method may ask before the line is drawn again.
+            let bounds = v.bounds;
+            assert!(v.bounds_for_range(0..0, bounds, window, cx).is_some());
+            assert_eq!(v.laid[&0].line.text.as_ref(), "    abcdx");
+            assert_eq!(v.laid[&0].tabs, [(0, 4)]);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, cx| {
+            v.replace_text_in_range(None, "字", window, cx);
+            assert_eq!(v.buffer.text(), "\t字x");
+        });
+    }
+
+    #[gpui::test]
+    fn the_last_line_stays_at_the_bottom(cx: &mut TestAppContext) {
+        let text = vec!["a"; 500].join("\n");
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(&text, false, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |v, window, _| {
+            let screen = f32::from(v.bounds.size.height);
+            assert!(screen > 100.);
+            for by in [1e6, 40., 40.] {
+                v.scroll(by, window);
+                let above = (500 - v.top.0) as f32 * v.row() - v.top.1;
+                assert!((above - (screen - 16.)).abs() < 1., "{:?}", v.top);
+            }
+            v.scroll(-1e6, window);
+            assert_eq!(v.top, (0, 0.));
+        });
     }
 }

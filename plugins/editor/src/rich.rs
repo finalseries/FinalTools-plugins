@@ -759,9 +759,15 @@ pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<Selection> {
             let text = node
                 .text_between(0, size, "", "\u{fffc}")
                 .unwrap_or_default();
-            let units = |at: usize| text[..at].encode_utf16().count();
+            // The hits come in order, so every word is counted once.
+            let (mut bytes, mut units) = (0, start);
+            let mut place = |to: usize| {
+                units += text[bytes..to].encode_utf16().count();
+                bytes = to;
+                units
+            };
             for hit in crate::plain::found(&text, what) {
-                out.push((start + units(hit.start), start + units(hit.end)));
+                out.push((place(hit.start), place(hit.end)));
             }
             return;
         }

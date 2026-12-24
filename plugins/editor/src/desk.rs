@@ -64,6 +64,8 @@ enum Then {
     SaveAs,
     /// Writes over what another program wrote.
     Over,
+    /// Goes on with what was asked about: writes over the file that is there, or in UTF-8.
+    Replace,
     Utf8,
     Discard,
 }
@@ -87,6 +89,8 @@ pub struct Desk {
     /// It is something that went wrong.
     alarm: bool,
     question: Option<Question>,
+    /// Where the save the question is about was to go, and whether it may write over another program's change.
+    asked: (Option<PathBuf>, bool),
     /// Closes once it is saved.
     closing: bool,
     entry: Option<(For, Entity<PlainView>)>,
@@ -126,6 +130,7 @@ impl Desk {
             status: SharedString::default(),
             alarm: false,
             question: None,
+            asked: (None, false),
             closing: false,
             entry: None,
             zoom: store.zoom(),
@@ -395,10 +400,11 @@ impl Desk {
 
     /// Keeps what is not saved as a draft.
     pub fn keep(&mut self, cx: &mut Context<Self>) {
-        if !self.differs(cx) {
+        if !self.dirty(cx) {
             return self.unkeep();
         }
         let body = match self.text(cx) {
+            Ok((text, _)) if hash(text.as_bytes()) == self.saved => return self.unkeep(),
             Ok((text, _)) => Body::Text(text),
             Err(_) => match &self.page {
                 Page::Rich { view, .. } => {
@@ -439,7 +445,7 @@ impl Desk {
             return;
         };
         if self.load(&path, window, cx) {
-            if source {
+            if source && matches!(self.page, Page::Rich { .. }) {
                 self.turn(window, cx);
             }
             self.say("别的程序改了这个文件，已重新读取");
@@ -490,13 +496,16 @@ impl Desk {
                 window,
                 cx,
             ),
-            Err(SaveError::Unknown(c)) => self.ask(
-                format!("这个文件的编码写不了“{c}”"),
-                "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
-                vec![("用 UTF-8 保存", Then::Utf8), ("取消", Then::Nothing)],
-                window,
-                cx,
-            ),
+            Err(SaveError::Unknown(c)) => {
+                self.asked = (to.map(Path::to_owned), over);
+                self.ask(
+                    format!("这个文件的编码写不了“{c}”"),
+                    "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
+                    vec![("用 UTF-8 保存", Then::Utf8), ("取消", Then::Nothing)],
+                    window,
+                    cx,
+                );
+            }
             Err(SaveError::Failed(why)) => {
                 self.closing = false;
                 self.warn(why);
@@ -548,8 +557,11 @@ impl Desk {
             let path = path.await;
             let _ = desk.update_in(cx, |desk, window, cx| match path {
                 Ok(Ok(Some(mut path))) => {
+                    // The system asked about the name as it was typed.
+                    let mut other = false;
                     if path.extension().is_none() {
                         path.set_extension(end);
+                        other = path.exists();
                     }
                     if app::with_file(&path, cx)
                         .is_some_and(|w| w.window_id() != window.window_handle().window_id())
@@ -557,6 +569,22 @@ impl Desk {
                         desk.closing = false;
                         desk.warn("这个文件正在另一个窗口里打开，没有保存");
                         return cx.notify();
+                    }
+                    if other {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let text = format!("“{name}”已经存在");
+                        desk.asked = (Some(path), false);
+                        return desk.ask(
+                            text,
+                            "覆盖后，原来的那一份会留在备份文件夹里。",
+                            vec![
+                                ("换个名字", Then::SaveAs),
+                                ("覆盖", Then::Replace),
+                                ("取消", Then::Nothing),
+                            ],
+                            window,
+                            cx,
+                        );
                     }
                     desk.write(Some(&path), false, window, cx);
                 }
@@ -592,9 +620,17 @@ impl Desk {
             Then::Save => self.save(window, cx),
             Then::SaveAs => self.ask_place(window, cx),
             Then::Over => self.write(None, true, window, cx),
+            Then::Replace => {
+                let (to, over) = std::mem::take(&mut self.asked);
+                self.write(to.as_deref(), over, window, cx);
+            }
             Then::Utf8 => {
-                self.file.form.code = Code::Utf8;
-                self.save(window, cx);
+                let (to, over) = std::mem::take(&mut self.asked);
+                let old = std::mem::replace(&mut self.file.form.code, Code::Utf8);
+                self.write(to.as_deref(), over, window, cx);
+                if self.dirty(cx) {
+                    self.file.form.code = old;
+                }
             }
             Then::Discard => {
                 self.unkeep();
@@ -669,6 +705,9 @@ impl Desk {
 
     /// From the document to its source, or back.
     fn turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file.locked.is_some() {
+            return;
+        }
         let clean = !self.dirty(cx);
         let text = match self.text(cx) {
             Ok((text, _)) => text,

@@ -3,6 +3,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::LazyLock;
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
@@ -32,6 +34,13 @@ pub enum Body {
     /// The screen's own tree, for one that could not be written as Markdown.
     Tree(String),
 }
+
+/// What the names of this program's drafts begin with. Windows gives the number of a process again, so it has the time too.
+static OWN: LazyLock<String> = LazyLock::new(|| {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let now = now.map_or(0, |d| d.as_millis());
+    format!("{now}-{}-", std::process::id())
+});
 
 impl Store {
     pub fn new(folder: &Path) -> Store {
@@ -97,9 +106,13 @@ impl Store {
     /// A place for one window's draft.
     pub fn place(&self) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        self.drafts()
-            .join(format!("{}-{n}.json", std::process::id()))
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let place = self.drafts().join(format!("{}{n}.json", *OWN));
+            if !place.exists() {
+                return place;
+            }
+        }
     }
 
     pub fn keep(&self, place: &Path, draft: &Draft) -> bool {
@@ -120,13 +133,12 @@ impl Store {
 
     /// The drafts earlier programs left.
     pub fn left(&self) -> Vec<(PathBuf, Draft)> {
-        let own = format!("{}-", std::process::id());
         let files = fs::read_dir(self.drafts()).into_iter().flatten().flatten();
         let mut all: Vec<_> = files
             .filter(|f| {
                 let name = f.file_name();
                 let name = name.to_string_lossy();
-                name.ends_with(".json") && !name.starts_with(&own)
+                name.ends_with(".json") && !name.starts_with(&*OWN)
             })
             .filter_map(|f| Some((f.path(), draft(&fs::read(f.path()).ok()?)?)))
             .collect();
@@ -181,7 +193,9 @@ mod tests {
         };
         assert!(store.keep(&store.place(), &draft));
         assert_eq!(store.left(), vec![], "its own are not left over");
-        assert!(store.keep(&folder.join("drafts").join("0-0.json"), &draft));
+        // One of an earlier program that had the same number.
+        let earlier = format!("0-{}-0.json", std::process::id());
+        assert!(store.keep(&folder.join("drafts").join(earlier), &draft));
         fs::write(folder.join("drafts").join("0-1.json"), b"{").unwrap();
         assert_eq!(store.left().len(), 1);
         assert_eq!(store.left()[0].1, draft);

@@ -324,25 +324,27 @@ impl Buffer {
 
 /// The next beginning of a word in a text, or the one before. `from` itself when there is none.
 pub fn word(text: &str, from: usize, forward: bool) -> usize {
+    // A character as it is seen, with all that is set on it.
+    let kind = |seen: &str| seen.chars().next().map_or(Class::Other, class);
     if forward {
-        let mut rest = text[from..].char_indices().peekable();
-        let Some(first) = rest.peek().map(|(_, c)| class(*c)) else {
+        let mut rest = text[from..].grapheme_indices(true).peekable();
+        let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
             return from;
         };
         while rest
-            .next_if(|(_, c)| class(*c) == first && first != Class::Space)
+            .next_if(|(_, c)| kind(c) == first && first != Class::Space)
             .is_some()
         {}
-        while rest.next_if(|(_, c)| class(*c) == Class::Space).is_some() {}
+        while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
         return rest.peek().map_or(text.len(), |(i, _)| from + i);
     }
-    let mut rest = text[..from].char_indices().rev().peekable();
-    while rest.next_if(|(_, c)| class(*c) == Class::Space).is_some() {}
-    let Some(first) = rest.peek().map(|(_, c)| class(*c)) else {
+    let mut rest = text[..from].grapheme_indices(true).rev().peekable();
+    while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
+    let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
         return 0;
     };
     let mut at = 0;
-    while let Some((i, _)) = rest.next_if(|(_, c)| class(*c) == first) {
+    while let Some((i, _)) = rest.next_if(|(_, c)| kind(c) == first) {
         at = i;
     }
     at
@@ -353,15 +355,34 @@ pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
     if what.is_empty() {
         return Vec::new();
     }
-    if line.is_ascii() || line.to_lowercase().len() == line.len() {
-        let low = line.to_lowercase();
+    if line.is_ascii() {
+        let low = line.to_ascii_lowercase();
         let all = low.match_indices(what).map(|(i, m)| i..i + m.len());
-        return all
-            .filter(|r| line.is_char_boundary(r.start) && line.is_char_boundary(r.end))
-            .collect();
+        return all.collect();
     }
-    let all = line.match_indices(what).map(|(i, m)| i..i + m.len());
-    all.collect()
+    // A sigma at the end of a word has a small letter of its own.
+    let one = |c: char| if c == 'ς' { 'σ' } else { c };
+    let what: String = what.chars().map(one).collect();
+    let small = |c: char| c.to_lowercase().map(one);
+    let low: String = line.chars().flat_map(small).collect();
+    if !low.contains(&what) {
+        return Vec::new();
+    }
+    // Small letters may be longer: where each character begins in `low`, and where in the line.
+    let mut begins = Vec::with_capacity(line.len());
+    let mut at = 0;
+    for (i, c) in line.char_indices() {
+        begins.push((at, i));
+        at += small(c).map(char::len_utf8).sum::<usize>();
+    }
+    begins.push((at, line.len()));
+    let real = |at: usize| {
+        let found = begins.binary_search_by_key(&at, |b| b.0);
+        found.ok().map(|i| begins[i].1)
+    };
+    let all = low.match_indices(&*what);
+    all.filter_map(|(i, m)| Some(real(i)?..real(i + m.len())?))
+        .collect()
 }
 
 #[cfg(test)]
@@ -434,6 +455,17 @@ mod tests {
         let word = b.lines()[0].find("let").unwrap();
         assert_eq!(b.word(at(0, word + 3), false), at(0, word));
         assert_eq!(b.word(at(0, word), true), at(0, word + 6));
+    }
+
+    #[test]
+    fn letters_that_are_longer_when_small_and_marks_on_letters() {
+        assert_eq!(found("İ ABC ẞabc", "abc"), [3..6, 10..13]);
+        assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
+        assert!(found("İ", "i").is_empty());
+        // An accent that is a character of its own stays on its letter.
+        let text = "e\u{301}te\u{301} x";
+        assert_eq!(word(text, 0, true), text.len() - 1);
+        assert_eq!(word(text, text.len() - 2, false), 0);
     }
 
     #[test]

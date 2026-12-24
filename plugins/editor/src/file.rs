@@ -165,12 +165,13 @@ impl File {
         let Some(path) = self.path.clone().filter(|_| self.locked.is_none()) else {
             return Err(SaveError::NeedsPath);
         };
-        if !over && self.changed() {
-            return Err(SaveError::Changed);
-        }
         // Where a link leads, or the link would be replaced by a file.
         let path = fs::canonicalize(&path).unwrap_or(path);
-        let before = fs::read(&path).ok();
+        let before = held(&path)?;
+        // By what it holds: its time may be what it was.
+        if !over && before.as_deref().is_some_and(|b| hash(b) != self.hash) {
+            return Err(SaveError::Changed);
+        }
         let bytes = text::write(text, &self.form, before.as_deref()).map_err(SaveError::Unknown)?;
         if before.as_deref() == Some(&bytes) {
             self.note(&path, &bytes);
@@ -187,10 +188,11 @@ impl File {
 
     pub fn save_as(&mut self, to: &Path, text: &str, backups: &Path) -> Result<(), SaveError> {
         let bytes = text::write(text, &self.form, None).map_err(SaveError::Unknown)?;
-        if let Ok(before) = fs::read(to) {
-            backup(to, &before, backups).map_err(failed("留不下备份，没有保存"))?;
+        let place = fs::canonicalize(to).unwrap_or(to.into());
+        if let Some(before) = held(&place)? {
+            backup(&place, &before, backups).map_err(failed("留不下备份，没有保存"))?;
         }
-        replace(to, &bytes)?;
+        replace(&place, &bytes)?;
         self.path = Some(to.into());
         self.locked = None;
         self.form.mixed = false;
@@ -202,6 +204,15 @@ impl File {
     fn note(&mut self, path: &Path, bytes: &[u8]) {
         self.stamp = stamp(path);
         self.hash = hash(bytes);
+    }
+}
+
+/// What a file holds that is about to be written over; none when there is no file. One that cannot be read is left alone.
+fn held(path: &Path) -> Result<Option<Vec<u8>>, SaveError> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(failed("读不了原来的文件，没有保存")(e)),
     }
 }
 
@@ -228,11 +239,8 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
     if fs::metadata(path).is_ok_and(|m| m.permissions().readonly()) {
         return Err(SaveError::Failed("这个文件是只读的，可以另存一份".into()));
     }
-    let mut name = OsString::from(path.file_name().unwrap_or_default());
-    name.push(format!(".{}.tmp", std::process::id()));
-    let temp = path.with_file_name(name);
+    let (mut file, temp) = beside(path).map_err(failed(what))?;
     let done = (|| {
-        let mut file = fs::File::create(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -245,6 +253,20 @@ pub fn replace(path: &Path, bytes: &[u8]) -> Result<(), SaveError> {
         let _ = fs::remove_file(&temp);
     }
     done.map_err(failed(what))
+}
+
+/// A new file next to `path`. One that is there already is somebody's.
+fn beside(path: &Path) -> std::io::Result<(fs::File, PathBuf)> {
+    let mut n = 0;
+    loop {
+        let mut name = OsString::from(path.file_name().unwrap_or_default());
+        name.push(format!(".{}-{n}.tmp", std::process::id()));
+        let temp = path.with_file_name(name);
+        match fs::File::create_new(&temp) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && n < 100 => n += 1,
+            made => return Ok((made?, temp)),
+        }
+    }
 }
 
 /// `temp` becomes `path`, which keeps who may read it, its tags and its streams.
@@ -341,6 +363,14 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"mine");
         assert_eq!(folder.count("backups"), 1);
         assert!(!file.changed());
+        // As long and as old as it was.
+        let old = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "your").unwrap();
+        let there = fs::File::options().write(true).open(&path).unwrap();
+        there.set_modified(old).unwrap();
+        drop(there);
+        assert_eq!(file.save("more", &backups, false), Err(SaveError::Changed));
+        assert_eq!(fs::read(&path).unwrap(), b"your");
         // Gone, there is nothing to write over.
         fs::remove_file(&path).unwrap();
         file.save("again", &backups, false).unwrap();
@@ -350,6 +380,24 @@ mod tests {
         let mut other = File::resume(&path, 7, Kind::Text);
         assert_eq!(other.save("x", &backups, false), Err(SaveError::Changed));
         assert_eq!(fs::read(&path).unwrap(), b"again");
+    }
+
+    #[test]
+    fn only_its_own_files_are_touched() {
+        let folder = Folder::new("beside");
+        let (path, backups) = (folder.0.join("a.txt"), folder.0.join("backups"));
+        fs::write(&path, "old").unwrap();
+        let theirs = folder.0.join(format!("a.txt.{}-0.tmp", std::process::id()));
+        fs::write(&theirs, "theirs").unwrap();
+        let (mut file, _) = File::open(&path).unwrap();
+        file.save("new", &backups, false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+        assert_eq!(folder.count(""), 3);
+        // What cannot be read has no backup, so it is not written over.
+        let no = file.save_as(&backups, "x", &backups);
+        assert!(matches!(no, Err(SaveError::Failed(_))), "{no:?}");
+        assert_eq!(file.path.as_deref(), Some(&*path));
     }
 
     #[test]

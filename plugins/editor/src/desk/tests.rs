@@ -274,6 +274,59 @@ fn a_character_the_file_cannot_have(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn saved_elsewhere_the_old_file_stays(cx: &mut TestAppContext) {
+    let folder = Folder::new("elsewhere");
+    let path = folder.0.join("a.txt");
+    let old = encoding_rs::BIG5.encode("這是中文檔案的內容").0;
+    fs::write(&path, &old).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    cx.simulate_input("😀");
+    // The question about the encoding goes on to the place that was chosen.
+    let to = folder.0.join("b.txt");
+    cx.simulate_keystrokes("ctrl-shift-s");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    assert_eq!(fs::read(&path).unwrap(), *old);
+    assert_eq!(fs::read_to_string(&to).unwrap(), "😀這是中文檔案的內容");
+    // The end of the name was added here, so the system did not ask about this one.
+    let there = folder.file("c.txt", "theirs");
+    cx.simulate_keystrokes("ctrl-shift-s");
+    cx.simulate_new_path_selection(|_| Some(there.with_extension("")));
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&there).unwrap(), "theirs");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(d.question.as_ref().unwrap().text.contains("已经存在"));
+        d.answer(Then::Replace, window, cx);
+    });
+    assert_eq!(fs::read_to_string(&there).unwrap(), "😀這是中文檔案的內容");
+}
+
+#[gpui::test]
+fn source_stays_source(cx: &mut TestAppContext) {
+    let folder = Folder::new("stays");
+    // Long, and written by another program meanwhile.
+    let long = "字\n\n".repeat(LONG / 4);
+    let path = folder.file("a.md", &long);
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    fs::write(&path, format!("{long}x\n")).unwrap();
+    desk.update_in(cx, |d, window, cx| {
+        d.look(window, cx);
+        assert!(matches!(d.page, Page::Plain(_)));
+        assert!(d.text(cx).unwrap().0.ends_with("x\n"));
+    });
+    // A few bytes that are no text: only to be looked at.
+    let bytes = ["\u{feff}# 标题\n".as_bytes(), &[0xFF]].concat();
+    let path = folder.0.join("b.md");
+    fs::write(&path, bytes).unwrap();
+    desk.update_in(cx, |d, window, cx| assert!(d.load(&path, window, cx)));
+    cx.simulate_keystrokes("ctrl-/");
+    desk.update(cx, |d, _| {
+        assert!(d.file.locked.is_some() && matches!(d.page, Page::Plain(_)))
+    });
+}
+
+#[gpui::test]
 fn a_new_file_gets_a_place(cx: &mut TestAppContext) {
     let folder = Folder::new("new");
     let (desk, cx) = folder.open(Begin::Start, cx);

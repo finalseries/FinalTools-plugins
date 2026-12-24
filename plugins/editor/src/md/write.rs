@@ -48,7 +48,8 @@ pub fn write(source: &Source, now: Vec<Block>) -> Result<Written, Unwritable> {
     let mut afresh = vec![false; now.len()];
     // What stands next to a changed block may now be read together with it. It is then written anew as well.
     let mut links = source.links.clone();
-    for _ in 0..8 {
+    // Every turn writes at least one more of them anew, or it is the last.
+    loop {
         let mut writer = Writer {
             source,
             links: &links,
@@ -71,40 +72,68 @@ pub fn write(source: &Source, now: Vec<Block>) -> Result<Written, Unwritable> {
             },
         );
         let whole = Source::new(&text);
+        let count: usize = pieces.iter().map(|p| p.says.len()).sum();
+        // As many blocks of the same kinds: each stands by itself, and all that are wrong are known at once.
+        let mut aligned = count == whole.blocks.len();
         let mut read = whole.blocks.iter();
-        let wrong = pieces.iter().position(|piece| {
+        let mut wrong = Vec::new();
+        for (i, piece) in pieces.iter().enumerate() {
             // With another definition a link in a kept block now leads elsewhere, which is meant. One without its
             // definition is no link any more, which is not.
             let alone = (whole.links != source.links
                 && parse(&piece.text, &source.links) == piece.says)
                 .then(|| parse(&piece.text, &whole.links.with(&source.links)));
             let says = alone.as_ref().unwrap_or(&piece.says);
-            !says.iter().all(|b| read.next() == Some(b))
-        });
-        let wrong = match wrong {
-            None if read.next().is_none() => {
+            let mut right = true;
+            for block in says {
+                let there = read.next();
+                right &= there == Some(block);
+                aligned &= there.is_some_and(|there| {
+                    std::mem::discriminant(&there.kind) == std::mem::discriminant(&block.kind)
+                });
+            }
+            if !right {
+                wrong.push(i);
+            }
+        }
+        if wrong.is_empty() {
+            if read.next().is_none() {
                 return Ok(Written {
                     text,
                     lost: writer.lost,
-                })
+                });
             }
-            wrong => wrong.unwrap_or(pieces.len().saturating_sub(1)),
-        };
+            wrong.push(pieces.len().saturating_sub(1));
+        }
+        if !aligned {
+            // After the first the others are only out of step.
+            wrong.truncate(1);
+        }
         #[cfg(test)]
         if std::env::var("FT_SHOW").is_ok() {
             println!(
-                "wrong at {wrong}:\n{text}\n=> {:?}\n",
-                whole.blocks.get(wrong)
+                "wrong at {wrong:?}:\n{text}\n=> {:?}\n",
+                whole.blocks.get(wrong[0])
             );
         }
-        let around = wrong.saturating_sub(1)..(wrong + 2).min(now.len());
-        if afresh[around.clone()].iter().all(|a| *a) {
-            return Err(Unwritable(now.get(wrong).map_or(String::new(), beginning)));
+        let mut more = false;
+        for &wrong in &wrong {
+            let around = wrong.saturating_sub(1)..(wrong + 2).min(now.len());
+            // One that only lost its link needs no other.
+            let around = if aligned && !afresh.get(wrong).is_none_or(|a| *a) {
+                wrong..wrong + 1
+            } else {
+                around
+            };
+            more |= afresh[around.clone()].contains(&false);
+            afresh[around].fill(true);
         }
-        afresh[around].fill(true);
+        if !more {
+            let first = now.get(wrong[0]);
+            return Err(Unwritable(first.map_or(String::new(), beginning)));
+        }
         links = whole.links;
     }
-    Err(Unwritable(String::new()))
 }
 
 /// The first words of a block, for a message.
@@ -161,28 +190,28 @@ fn blank_line(prefix: &str) -> String {
     format!("\n{}\n{prefix}", prefix.trim_end())
 }
 
-/// Which old block a changed one was, by its place between those that stayed.
-fn before<'o, T>(
-    old: &'o [T],
+/// Which old block a changed one was, by its place between those that stayed, and whether it is one of these.
+fn before<T>(
+    old: &[T],
     new: usize,
     pairs: &[(usize, usize)],
-    alike: impl Fn(&'o T, usize) -> bool,
-) -> Vec<Option<(&'o T, bool)>> {
+    alike: impl Fn(&T, usize) -> bool,
+) -> Vec<Option<(usize, bool)>> {
     let mut out = vec![None; new];
     let (mut a, mut b) = (0, 0);
     for &(x, y) in pairs.iter().chain([&(old.len(), new)]) {
         let same_number = x - a == y - b;
         for (i, slot) in out.iter_mut().enumerate().take(y).skip(b) {
             if same_number {
-                let one = &old[a + (i - b)];
-                *slot = alike(one, i).then_some((one, false));
+                let at = a + (i - b);
+                *slot = alike(&old[at], i).then_some((at, false));
             } else if let Some(at) = (a..x).find(|&at| alike(&old[at], i)) {
-                *slot = Some((&old[at], false));
+                *slot = Some((at, false));
                 a = at + 1;
             }
         }
         if x < old.len() && y < new {
-            out[y] = Some((&old[x], true));
+            out[y] = Some((x, true));
         }
         (a, b) = (x + 1, y + 1);
     }
@@ -238,16 +267,13 @@ impl<'a> Writer<'a> {
         });
         let mut out: Vec<Piece> = Vec::new();
         for (i, block) in now.iter().enumerate() {
-            let hint = was[i].map(|(old, _)| old);
+            let hint = was[i].map(|(at, _)| &old[at]);
             let anew = afresh.get(i).copied().unwrap_or(false);
             let mut same = was[i].is_some_and(|(_, same)| same) && how.reuse && !anew;
             let last = i.checked_sub(1).map(|i| &now[i].kind);
             let next_to_it = |i: usize| {
-                let (Some((a, _)), Some((b, _))) = (was[i - 1], was[i]) else {
-                    return None;
-                };
-                let at = old.iter().position(|o| std::ptr::eq(o, a))?;
-                std::ptr::eq(old.get(at + 1)?, b).then_some((a, b))
+                let (a, b) = (was[i - 1]?.0, was[i]?.0);
+                (a + 1 == b).then(|| (&old[a], &old[b]))
             };
             let beside = anew || i > 0 && afresh.get(i - 1).copied().unwrap_or(false);
             let neighbours = if i > 0 && !beside {
@@ -439,10 +465,12 @@ impl<'a> Writer<'a> {
                     let fence = sign
                         .to_string()
                         .repeat(own.max(3).max(inside.unwrap_or(0) + 1));
+                    // Or it would be a longer fence.
+                    let space = if info.starts_with(sign) { " " } else { "" };
                     let whole = if text.is_empty() {
-                        format!("{fence}{info}\n{fence}")
+                        format!("{fence}{space}{info}\n{fence}")
                     } else {
-                        format!("{fence}{info}\n{text}\n{fence}")
+                        format!("{fence}{space}{info}\n{text}\n{fence}")
                     };
                     put(&whole, prefix, &mut out);
                 }
@@ -541,16 +569,17 @@ impl<'a> Writer<'a> {
 
         let pairs = matches(old_items, &list.items);
         let hints = before(old_items, list.items.len(), &pairs, |_, _| true);
+        // Items that are where they were keep their numbers, whatever these are.
+        let begins_as_it_did = was.is_some_and(|w| w.start == list.start);
+        let mut last = None;
         let mut out = String::new();
         let mut says = Vec::new();
         for (i, item) in list.items.iter().enumerate() {
-            let hint = hints[i];
+            let hint = hints[i].map(|(at, same)| (&old_items[at], same));
             if i > 0 {
-                let kept = match (hints[i - 1], hint) {
-                    (Some((a, _)), Some((b, _))) => {
-                        let at = old_items.iter().position(|o| std::ptr::eq(o, a));
-                        let next = at.and_then(|at| old_items.get(at + 1));
-                        next.filter(|n| std::ptr::eq(*n, b)).map(|b| (a, b))
+                let kept = match (hints[i - 1], hints[i]) {
+                    (Some((a, _)), Some((b, _))) if a + 1 == b => {
+                        Some((&old_items[a], &old_items[b]))
                     }
                     _ => None,
                 };
@@ -563,10 +592,15 @@ impl<'a> Writer<'a> {
                     }
                 }
             }
-            let mark = match list.start {
-                Some(start) => format!("{}{sign}", start + step * i as u64),
-                None => sign.to_string(),
+            let stays = hints[i].filter(|(at, _)| *at == i && begins_as_it_did && own);
+            let mark = match (list.start, stays) {
+                (Some(_), Some((at, _))) => self.slice(&old_items[at].mark).to_owned(),
+                (Some(start), None) => {
+                    format!("{}{sign}", last.map_or(start, |n: u64| n + step))
+                }
+                (None, _) => sign.to_string(),
             };
+            last = mark[..mark.len() - 1].parse().ok();
             let same_width = |old: &Item| old.mark.0.len() == mark.len();
             if let Some((old, true)) = hint {
                 if how.reuse && own && same_width(old) {
@@ -661,11 +695,9 @@ impl<'a> Writer<'a> {
                 out.push_str(prefix);
             }
             // The header has the spelling of a header only in its own place.
-            let kept = hints[i].filter(|(old, same)| {
-                *same && (i == 0) == old_rows.first().is_some_and(|f| std::ptr::eq(f, *old))
-            });
+            let kept = hints[i].filter(|(old, same)| *same && (i == 0) == (*old == 0));
             if let Some((old, _)) = kept {
-                out.push_str(self.slice(&old.span));
+                out.push_str(self.slice(&old_rows[old].span));
                 says.push(row.clone());
             } else {
                 let mut cells = Vec::new();

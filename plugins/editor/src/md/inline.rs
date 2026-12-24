@@ -380,7 +380,8 @@ fn render(pieces: &[Piece], level: u8, habits: &Habits, place: Place, env: Env) 
         match &piece.unit {
             Unit::Text(text) => {
                 let next = pieces.get(i + 1);
-                escape(text, level, place, next.is_none(), &mut out);
+                let last = next.is_none() && open.is_empty();
+                escape(text, level, place, last, &mut out);
             }
             Unit::Code(text) => out.push_str(&code(text, place)),
             Unit::Break => out.push_str(if habits.backslash { "\\\n" } else { "  \n" }),
@@ -456,6 +457,11 @@ fn written_link(link: &Link, inner: &[Inline], level: u8, habits: &Habits, env: 
             escaped = c == '\\' && !escaped;
             shown.push(c);
         }
+    }
+    // One at the end would take the bracket.
+    let before = shown.trim_end_matches('\\').len();
+    if (shown.len() - before) % 2 == 1 {
+        shown.push('\\');
     }
     format!("[{shown}]{}", target(&link.href, &link.title))
 }

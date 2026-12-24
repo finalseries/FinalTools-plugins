@@ -1,6 +1,6 @@
 //! The bytes of a text file to text and back: its encoding and the ends of its lines are kept.
 
-use encoding_rs::{Encoding, BIG5, GB18030};
+use encoding_rs::{Encoding, BIG5, GB18030, GBK};
 
 use crate::md::matches;
 
@@ -23,6 +23,7 @@ impl Code {
             Code::Utf16Le => "UTF-16 LE",
             Code::Utf16Be => "UTF-16 BE",
             Code::Old(code) if code == BIG5 => "Big5",
+            Code::Old(code) if code == GB18030 => "GB18030",
             Code::Old(_) => "GBK",
         }
     }
@@ -113,6 +114,12 @@ pub fn write(text: &str, form: &Form, before: Option<&[u8]>) -> Result<Vec<u8>, 
         for (a, b) in matches(&old, &new) {
             if let Some(end) = ends.get(a) {
                 own[b] = *end;
+            }
+        }
+        // Two ends around an empty line must not become one.
+        for i in 1..new.len().saturating_sub(1) {
+            if new[i].is_empty() && (own[i - 1], own[i]) == (End::Cr, End::Lf) {
+                own[i] = End::CrLf;
             }
         }
         let mut out = String::with_capacity(text.len());
@@ -219,7 +226,12 @@ fn decode(bytes: &[u8], old: [&'static Encoding; 2]) -> Option<(Code, String)> {
     };
     for code in old {
         if let Some(text) = code.decode_without_bom_handling_and_without_replacement(bytes) {
-            return Some((Code::Old(code), text.into()));
+            // Read they are the same. Written, only the larger one has all characters, which others may not know.
+            let small = code == GB18030 && {
+                let (same, _, missing) = GBK.encode(&text);
+                !missing && *same == *bytes
+            };
+            return Some((Code::Old(if small { GBK } else { code }), text.into()));
         }
     }
     // Text with a few bad bytes is still worth a look; anything else is not text.
@@ -227,7 +239,8 @@ fn decode(bytes: &[u8], old: [&'static Encoding; 2]) -> Option<(Code, String)> {
     let bad = text
         .chars()
         .filter(|c| *c == '\u{FFFD}' || c.is_control() && !c.is_whitespace());
-    (bad.count() * 50 < text.chars().count()).then(|| (Code::Old(old[0]), text.into()))
+    let code = if old[0] == GB18030 { GBK } else { old[0] };
+    (bad.count() * 50 < text.chars().count()).then(|| (Code::Old(code), text.into()))
 }
 
 fn encode(text: &str, code: Code) -> Result<Vec<u8>, char> {
@@ -278,9 +291,15 @@ mod tests {
         }
         for old in [[BIG5, GB18030], [GB18030, BIG5]] {
             assert_eq!(decode(&big5, old).unwrap().0, Code::Old(BIG5));
-            assert_eq!(decode(&gbk, old).unwrap().0, Code::Old(GB18030));
+            assert_eq!(decode(&gbk, old).unwrap().0, Code::Old(GBK));
         }
-        assert_eq!(read(&gbk).unwrap().form.end, End::CrLf);
+        let text = read(&gbk).unwrap();
+        assert_eq!(text.form.end, End::CrLf);
+        assert_eq!(write("字😀", &text.form, Some(&gbk)), Err('😀'));
+        let large = GB18030.encode("简体中文的一段文字，够长😀").0;
+        let text = read(&large).unwrap();
+        assert_eq!((text.form.code, text.damaged), (Code::Old(GB18030), false));
+        assert_eq!(write(&text.text, &text.form, None).unwrap(), *large);
     }
 
     #[test]
@@ -293,6 +312,11 @@ mod tests {
             write(&new, &text.form, Some(bytes)).unwrap(),
             b"a\nb\r\nx\r\nc\r\nd\n\r\n"
         );
+        // An empty line between the two halves of an end.
+        let bytes = b"a\rb\nc\n";
+        let text = read(bytes).unwrap();
+        let new = write("a\n\nc\n", &text.form, Some(bytes)).unwrap();
+        assert_eq!(read(&new).unwrap().text, "a\n\nc\n", "{new:?}");
     }
 
     #[test]

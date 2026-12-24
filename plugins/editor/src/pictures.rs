@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use gpui::{AssetSource, SharedString};
 
@@ -18,14 +18,10 @@ pub fn name(folder: &Path, address: &str) -> Option<String> {
     let address = address.split(['?', '#']).next()?;
     let address = address.strip_prefix("file:///").unwrap_or(address);
     let bytes = percent(address);
-    let path = Path::new(&bytes);
-    // A path to another computer would send it the name of the person who opens the file.
-    // Windows takes `/` and `\` for the same, also in the two such a path begins with.
-    let plain = bytes.replace('\\', "/");
-    if plain.starts_with("//") || plain.starts_with("/??/") || plain.contains("://") {
+    let path = folder.join(&bytes);
+    if bytes.contains("://") || !local(Path::new(&bytes)) || !local(&path) {
         return None;
     }
-    let path = folder.join(path);
     let end = path.extension()?.to_str()?.to_ascii_lowercase();
     if !["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"].contains(&&*end) {
         return None;
@@ -37,6 +33,16 @@ pub fn name(folder: &Path, address: &str) -> Option<String> {
     // The document's view takes a name with a colon for an address.
     let path = path.to_str()?.replace(':', "|");
     Some(format!("{MARK}{path}"))
+}
+
+/// Whether a path stays on this computer. Another one would be sent the name of the person who opens the file.
+fn local(path: &Path) -> bool {
+    if let Some(Component::Prefix(p)) = path.components().next() {
+        return matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+    }
+    // Windows takes `/` and `\` for the same, also in the two a path to another computer begins with.
+    let plain = path.to_string_lossy().replace('\\', "/");
+    !plain.starts_with("//") && !plain.starts_with("/??/")
 }
 
 /// `%20` and its like to the characters they stand for.
@@ -63,8 +69,7 @@ impl AssetSource for Pictures {
             return Ok(None);
         };
         let path = PathBuf::from(path.replace('|', ":"));
-        let network = matches!(path.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_)));
-        if network {
+        if !local(&path) {
             return Ok(None);
         }
         Ok(Some(Cow::Owned(fs::read(path)?)))
@@ -105,6 +110,9 @@ mod tests {
         ] {
             assert_eq!(name(&folder, no), None, "{no}");
         }
+        // A document on another computer: its pictures are there as well.
+        assert!(local(&folder) && !local(Path::new("\\\\server\\share\\a.png")));
+        assert_eq!(name(Path::new("\\\\localhost\\none"), "a.png"), None);
         fs::remove_dir_all(folder).unwrap();
     }
 }
