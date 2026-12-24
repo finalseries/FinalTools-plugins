@@ -42,7 +42,7 @@ const FILLERS: [&str; 6] = ["多少", "几", "的", "钱", "约", "汇率"];
 
 /// `home` is the person's own currency: 元 and ¥ are written for more than one.
 pub fn read(text: &str, home: Money) -> Typed {
-    let text: Vec<char> = plain(text).chars().collect();
+    let text = closed_up(plain(text).chars().collect());
     if text.len() > MAX_TYPED {
         return Typed::Unclear(String::new());
     }
@@ -76,7 +76,7 @@ pub fn read(text: &str, home: Money) -> Typed {
             at = sum.at;
             continue;
         }
-        if c == '-' && takes_away(rest, asked == Asked::default()) {
+        if c == '-' && takes_away(rest, asked == Asked::default(), home) {
             return unclear(at);
         }
         if c.is_whitespace() || ",;:?!/+-*×÷、。".contains(c) {
@@ -121,6 +121,28 @@ pub fn read(text: &str, home: Money) -> Typed {
         asked.from = vec![home];
     }
     Typed::Asked(asked)
+}
+
+/// `1 000 000` is written with spaces in many countries: without them.
+fn closed_up(text: Vec<char>) -> Vec<char> {
+    let digits = |at: usize| text[at..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        let length = digits(at);
+        let within = out.last().is_some_and(|c| ".,".contains(*c));
+        let end = at + length.max(1);
+        out.extend(&text[at..end]);
+        at = end;
+        if within || !(1..=3).contains(&length) {
+            continue;
+        }
+        while text.get(at).is_some_and(|c| c.is_whitespace()) && digits(at + 1) == 3 {
+            out.extend(&text[at + 1..at + 4]);
+            at += 4;
+        }
+    }
+    out
 }
 
 enum Word {
@@ -215,13 +237,13 @@ fn starts_number(mut rest: &[char]) -> bool {
 
 /// Whether the `-` here makes the amount a negative one, though a currency stands between them: `-$100`. It is nothing but a
 /// line between two currencies in `usd-jpy`.
-fn takes_away(rest: &[char], first: bool) -> bool {
+fn takes_away(rest: &[char], first: bool, home: Money) -> bool {
     let line = |c: &&char| **c == '-' || c.is_whitespace();
     let after = &rest[rest.iter().take_while(line).count()..];
     if first {
         return !after.is_empty();
     }
-    let sign = |c: &char| !c.is_alphanumeric() && !c.is_whitespace() && *c != '>';
+    let sign = |c: &char| !c.is_alphanumeric() && named(&c.to_string(), home).is_some();
     let word = after.iter().take_while(|c| c.is_alphabetic()).count();
     let mut after = after[word..].iter();
     after.next().is_some_and(sign) && after.next().is_some_and(char::is_ascii_digit)
@@ -481,6 +503,9 @@ mod tests {
             ("100+20 usd", 120.0, "USD", ""),
             ("(100 + 20) * 2 / 3 美元", 80.0, "USD", ""),
             ("100-20.5usd", 79.5, "USD", ""),
+            ("1 000 usd", 1000.0, "USD", ""),
+            ("usd 1 000 000.5", 1_000_000.5, "USD", ""),
+            ("2 000+1 500 usd", 3500.0, "USD", ""),
             ("0 usd", 0.0, "USD", ""),
             ("0.1+0.2-0.3 usd", 0.0, "USD", ""),
             ("0.3-0.1-0.2 usd", 0.0, "USD", ""),
@@ -492,6 +517,9 @@ mod tests {
             ("1/3*3 usd", 1.0, "USD", ""),
             ("0.0000000000000001*10000000000000000 usd", 1.0, "USD", ""),
             ("usd-jpy 100", 100.0, "USD", "JPY"),
+            ("usd-jpy:100", 100.0, "USD", "JPY"),
+            ("usd-jpy,100", 100.0, "USD", "JPY"),
+            ("usd-jpy=100", 100.0, "USD", "JPY"),
             ("100 jpy -> $", 100.0, "JPY", "USD"),
             ("0.1*3-0.3 usd", 0.0, "USD", ""),
             (".5 usd", 0.5, "USD", ""),
@@ -593,9 +621,14 @@ mod tests {
             ("--hk$100", "--hk$100"),
             ("jpy -$100", "-$100"),
             ("jpy -hk$100", "-hk$100"),
+            ("usd -¥100", "-¥100"),
+            ("usd -€100", "-€100"),
             ("0.000000001 usd", "0.000000001 usd"),
             ("0.000000002-0.000000001", "0.000000002-0.000000001"),
             ("1.2.3 usd", "1.2.3 usd"),
+            ("10 00 usd", "00 usd"),
+            ("1000 000 usd", "000 usd"),
+            ("1.5 000 usd", "000 usd"),
             ("1.5,000 usd", "1.5,000 usd"),
             ("5千3万 usd", "5千3万 usd"),
             ("1/0 usd", "1/0 usd"),

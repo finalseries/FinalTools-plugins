@@ -37,6 +37,20 @@ $gallery = Join-Path $FinalTools 'target\debug\examples\glass_gallery.exe'
 Add-Type -AssemblyName System.Drawing
 Add-Type 'using System; using System.Runtime.InteropServices; public class Dpi { [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr v); }'
 [void][Dpi]::SetProcessDpiAwarenessContext([IntPtr](-4))
+Add-Type 'using System; using System.Runtime.InteropServices; public class Seen {
+    [StructLayout(LayoutKind.Sequential)] struct At { public int X, Y; }
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(At at);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    // Whether nothing but this process is to be seen there. A window that is gone or behind another one leaves gaps.
+    public static bool Only(int process, int left, int top, int width, int height) {
+        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) {
+            uint owner;
+            GetWindowThreadProcessId(WindowFromPoint(new At { X = left + width * (2 * x + 1) / 32, Y = top + height * (2 * y + 1) / 32 }), out owner);
+            if (owner != process) return false;
+        }
+        return true;
+    }
+}'
 foreach ($panel in Get-ChildItem $out -Filter '*.json' | Where-Object { $ids -contains $_.Name.Split('-')[0] }) {
     $said = Join-Path $out "$($panel.BaseName).txt"
     $run = Start-Process $gallery "shown $Look `"tree=$($panel.FullName)`" 20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
@@ -48,10 +62,12 @@ foreach ($panel in Get-ChildItem $out -Filter '*.json' | Where-Object { $ids -co
         Start-Sleep -Milliseconds 1800
         $picture = New-Object System.Drawing.Bitmap $at[2], $at[3]
         $canvas = [System.Drawing.Graphics]::FromImage($picture)
+        # Only the window itself is to be in the picture, never what somebody has open behind it or over it.
+        $alone = [Seen]::Only($run.Id, $at[0], $at[1], $at[2], $at[3])
         $canvas.CopyFromScreen($at[0], $at[1], 0, 0, $picture.Size)
-        # Without the window that is what was behind it: somebody's desktop.
-        $run.Refresh()
-        if ($run.HasExited) { throw "$($panel.Name): the window was gone before its picture was taken" }
+        if (!$alone -or ![Seen]::Only($run.Id, $at[0], $at[1], $at[2], $at[3])) {
+            throw "$($panel.Name): its window was gone or covered while its picture was taken"
+        }
         $picture.Save((Join-Path $out "$($panel.BaseName).png"))
         $canvas.Dispose()
         $picture.Dispose()
