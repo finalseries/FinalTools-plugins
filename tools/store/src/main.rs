@@ -1045,12 +1045,16 @@ mod tests {
     }
 
     /// The store data of this repository's own plug-ins is whole and about the versions they are at.
+    /// One that is not for people yet (`UNRELEASED`, as in tools/pack.sh) has none.
     #[test]
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         let mut seen = 0;
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
+            if folder.join("UNRELEASED").exists() {
+                continue;
+            }
             let id = folder.file_name().unwrap().to_str().unwrap().to_string();
             let s = Scratch::new(&format!("own-{id}"));
             std::fs::write(s.path("p.exe"), PROGRAM).unwrap();

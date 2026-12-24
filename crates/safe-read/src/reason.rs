@@ -1,0 +1,193 @@
+//! Why a file does not show, as the person is told it. What Windows said is never among it.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reason {
+    InUse,
+    NoPermission,
+    NotFound,
+    /// The disk, the device or the network went away, or was not there from the start.
+    Disconnected,
+    /// Damaged, or not of the format it says.
+    Damaged,
+    TooLarge {
+        size: u64,
+        limit: Limit,
+    },
+    Unreadable,
+    /// Nothing came for too long.
+    TimedOut,
+    DownloadFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Limit {
+    /// Of the file itself.
+    Bytes(u64),
+    /// Of the memory that showing it takes.
+    Memory(u64),
+}
+
+impl Reason {
+    pub fn text(self) -> String {
+        match self {
+            Reason::InUse => "文件正由其他程序使用",
+            Reason::NoPermission => "没有权限读取这个文件",
+            Reason::NotFound => "找不到这个文件",
+            Reason::Disconnected => "设备或网络已断开",
+            Reason::Damaged => "文件已损坏，或内容与类型不符",
+            Reason::TooLarge { size, limit } => return too_large(size, limit),
+            Reason::Unreadable => "无法读取这个文件",
+            Reason::TimedOut => "等待超时，一直没有收到数据",
+            Reason::DownloadFailed => "下载没有完成",
+        }
+        .into()
+    }
+
+    /// Its word in the problem log.
+    pub fn code(self) -> &'static str {
+        match self {
+            Reason::InUse => "in-use",
+            Reason::NoPermission => "no-permission",
+            Reason::NotFound => "not-found",
+            Reason::Disconnected => "disconnected",
+            Reason::Damaged => "damaged",
+            Reason::TooLarge { .. } => "too-large",
+            Reason::Unreadable => "unreadable",
+            Reason::TimedOut => "timed-out",
+            Reason::DownloadFailed => "download-failed",
+        }
+    }
+
+    /// What an error of Windows' comes to.
+    /// <https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes>
+    pub(crate) fn of(error: u32) -> Reason {
+        match error {
+            // SHARING_VIOLATION, LOCK_VIOLATION, USER_MAPPED_FILE
+            32 | 33 | 1224 => Reason::InUse,
+            // ACCESS_DENIED, NETWORK_ACCESS_DENIED, LOGON_FAILURE, FILE_ENCRYPTED… (6000 to 6002)
+            5 | 65 | 1314 | 1326..=1331 | 6000..=6002 => Reason::NoPermission,
+            // FILE_NOT_FOUND, PATH_NOT_FOUND, DIRECTORY, DELETE_PENDING, CANT_RESOLVE_FILENAME (links in a
+            // circle)
+            2 | 3 | 267 | 303 | 1921 => Reason::NotFound,
+            // INVALID_DRIVE, NOT_READY, REM_NOT_LIST, BAD_NETPATH, DEV_NOT_EXIST, ADAP_HDW_ERR, UNEXP_NET_ERR,
+            // NETNAME_DELETED, BAD_NET_NAME, SEM_TIMEOUT, OPERATION_ABORTED by the device, FILE_INVALID, NO_SUCH_DEVICE…
+            15
+            | 21
+            | 51
+            | 53..=59
+            | 64
+            | 67
+            | 121
+            | 433
+            | 995
+            | 1006
+            | 1110
+            | 1112
+            | 1167
+            | 2404 => Reason::Disconnected,
+            // CONNECTION_UNAVAIL, NO_NET_OR_BAD_PATH, NETWORK_UNREACHABLE and its kind, NO_LOGON_SERVERS
+            1201 | 1203 | 1222 | 1225 | 1231..=1236 | 1311 => Reason::Disconnected,
+            _ => Reason::Unreadable,
+        }
+    }
+}
+
+fn too_large(size: u64, limit: Limit) -> String {
+    let size = self::size(size);
+    match limit {
+        Limit::Bytes(limit) => format!("文件太大：{size}，上限 {}", self::size(limit)),
+        Limit::Memory(limit) => format!(
+            "文件太大：{size}，显示它需要的内存超过上限 {}",
+            self::size(limit)
+        ),
+    }
+}
+
+/// A number of bytes as people read it.
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} 字节");
+    }
+    let mut n = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while n >= 1023.95 && unit < UNITS.len() - 1 {
+        n /= 1024.0;
+        unit += 1;
+    }
+    let n = format!("{n:.1}");
+    format!("{} {}", n.trim_end_matches(".0"), UNITS[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) const ALL: [Reason; 10] = [
+        Reason::InUse,
+        Reason::NoPermission,
+        Reason::NotFound,
+        Reason::Disconnected,
+        Reason::Damaged,
+        Reason::TooLarge {
+            size: 3 << 30,
+            limit: Limit::Bytes(64 << 20),
+        },
+        Reason::TooLarge {
+            size: 5_000,
+            limit: Limit::Memory(256 << 20),
+        },
+        Reason::Unreadable,
+        Reason::TimedOut,
+        Reason::DownloadFailed,
+    ];
+
+    #[test]
+    fn the_person_reads_words_and_no_code() {
+        for reason in ALL {
+            let text = reason.text();
+            assert!(!text.is_empty() && !text.contains("0x"), "{text}");
+            let latin = text.replace("GB", "").replace("MB", "").replace("KB", "");
+            assert!(!latin.contains(|c: char| c.is_ascii_alphabetic()), "{text}");
+        }
+        assert_eq!(ALL[5].text(), "文件太大：3 GB，上限 64 MB");
+    }
+
+    #[test]
+    fn errors_are_told_apart() {
+        for (error, reason) in [
+            (32, Reason::InUse),
+            (33, Reason::InUse),
+            (5, Reason::NoPermission),
+            (2, Reason::NotFound),
+            (3, Reason::NotFound),
+            (1921, Reason::NotFound),
+            (21, Reason::Disconnected),
+            (53, Reason::Disconnected),
+            (64, Reason::Disconnected),
+            (1167, Reason::Disconnected),
+            // Stopped by the virus scanner, a bad sector, and what nobody thought of.
+            (225, Reason::Unreadable),
+            (23, Reason::Unreadable),
+            (u32::MAX, Reason::Unreadable),
+        ] {
+            assert_eq!(Reason::of(error), reason, "{error}");
+        }
+    }
+
+    #[test]
+    fn sizes_read_well() {
+        for (bytes, text) in [
+            (0, "0 字节"),
+            (1023, "1023 字节"),
+            (1024, "1 KB"),
+            (1536, "1.5 KB"),
+            ((1 << 20) - 1, "1 MB"),
+            (20 << 30, "20 GB"),
+        ] {
+            assert_eq!(size(bytes), text);
+        }
+    }
+}

@@ -1,0 +1,30 @@
+[package]
+name = "preview"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "文件预览, the FinalTools plug-in: shows a file without opening the program it belongs to. So far it only reads."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `preview.exe`.
+[[bin]]
+name = "preview-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+safe-read = { path = "../../crates/safe-read", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+]

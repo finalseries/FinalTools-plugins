@@ -1,0 +1,36 @@
+//! Reading a file the person chose to look at. The file stays as it is and stays everybody else's: it is held only while a
+//! piece of it is on its way, and let go at once when another program wants it. Nothing is fetched from anywhere the person
+//! did not ask for, and what goes wrong with a file ends with the process that read it.
+//!
+//! Three sides, in up to three processes:
+//!
+//! - [`worker`]: a process for one file. It looks at the file without opening it ([`survey`]), reads it ([`source`]), tells
+//!   what it is ([`kind`]) and hands it to a [`worker::Decoder`].
+//! - [`Previewer`]: where the preview is shown. It starts the workers, ends the ones that are late, grew too large or are
+//!   not wanted any more, and says what to show ([`View`]). None of its calls waits.
+//! - [`problems`]: what went wrong, without a word on which file.
+
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+pub mod kind;
+pub mod location;
+mod previewer;
+pub mod problems;
+pub mod reason;
+mod session;
+pub mod source;
+pub mod survey;
+#[cfg(test)]
+mod testing;
+mod view;
+mod watch;
+#[allow(unsafe_code)]
+mod win;
+pub mod worker;
+
+pub use previewer::{Config, Previewer};
+pub use reason::Reason;
+pub use session::Selected;
+pub use view::{Action, Card, Content, Partial, State, View, Why};
+pub use win::quiet;

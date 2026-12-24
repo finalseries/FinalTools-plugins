@@ -1,0 +1,24 @@
+{
+  "version": "0.1.0",
+  "released": "2026-12-24",
+  "summary": "打一句话，在 Gemini 开一个新对话",
+  "features": [
+    "打「? 问题」按 Enter，在 Gemini 桌面版开新对话并发送",
+    "用你在 Gemini 桌面版登录的账号，不用密钥",
+    "没装桌面版时，复制问题并打开网页版",
+    "也可以用自己的 Gemini API 密钥，直接在面板里看回答、接着追问",
+    "没发成功时会写明原因，问题还在输入框里"
+  ],
+  "changes": [
+    "第一个版本"
+  ],
+  "needs": "Gemini 桌面版（已登录），或者自己的 Gemini API 密钥",
+  "network": "问题会发给 Google；插件自己只在用 API 时连 generativelanguage.googleapis.com",
+  "running": "关掉面板就结束",
+  "cost": "插件免费；用 API 时按 Google 的免费额度或价格算",
+  "note": "不是 Google 的产品。用 API 的免费额度时，Google 会用你的问题和回答改进产品",
+  "shots": [
+    { "file": "app.png", "title": "按 Enter 就开一个新对话" },
+    { "file": "answer.png", "title": "也可以直接在面板里回答" }
+  ]
+}
