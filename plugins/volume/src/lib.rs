@@ -1,4 +1,5 @@
-//! 音量, a FinalTools plug-in: a slider and a 静音 button for the playback device and for each program that uses it.
+//! 音量, a FinalTools plug-in: a slider and a 静音 button for the playback device and for each program that uses it, with its
+//! picture.
 //!
 //! One thread owns every audio object and lives as long as the panel ([`mixer::work`] over [`core_audio`]). It does what
 //! the person asked, and tells the [`panel::Panel`] what it found whenever Windows says that something changed; the panel
@@ -9,10 +10,14 @@
 
 pub mod mixer;
 pub mod panel;
+pub mod typed;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod core_audio;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod icons;
 
 #[cfg(windows)]
 pub use plugin::Volume;
@@ -26,9 +31,9 @@ mod plugin {
     use ft_plugin_guest::core::protocol::ToPlugin;
     use ft_plugin_guest::{Host, Plugin};
 
-    use crate::core_audio;
     use crate::mixer::Order;
     use crate::panel::Panel;
+    use crate::{core_audio, icons};
 
     /// How long `Open` waits for the first look at the volumes, so that the first tree is the real one.
     const FIRST: Duration = Duration::from_millis(100);
@@ -76,7 +81,8 @@ mod plugin {
         fn open(&mut self, host: &Host) {
             self.close();
             let (orders, taken) = channel();
-            let panel = Panel::new(host.remote(), orders.clone());
+            let (ask, asked) = channel();
+            let panel = Panel::new(host.remote(), orders.clone(), ask);
             let open = Open {
                 panel: Arc::new(Mutex::new(panel)),
                 orders: orders.clone(),
@@ -98,6 +104,16 @@ mod plugin {
                     panel.last()
                 });
             });
+            // It ends by itself: with the panel, which it does not keep, or when that is closed.
+            let shown = Arc::downgrade(&open.panel);
+            std::thread::spawn(move || {
+                icons::work(&asked, |id, png| {
+                    shown.upgrade().is_some_and(|panel| {
+                        let panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
+                        panel.picture(id, png)
+                    })
+                });
+            });
             let _ = first.recv_timeout(FIRST);
             open.panel().draw();
             self.open = Some(open);
@@ -117,7 +133,7 @@ mod plugin {
             match (message, &self.open) {
                 (ToPlugin::Open { .. }, _) => self.open(host),
                 (ToPlugin::Close, _) => self.close(),
-                (ToPlugin::Input { text }, Some(open)) => open.panel().filter(&text),
+                (ToPlugin::Input { text }, Some(open)) => open.panel().typed(&text),
                 (ToPlugin::Event { event }, Some(open)) => open.panel().event(event),
                 _ => {}
             }

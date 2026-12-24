@@ -27,12 +27,39 @@ pub enum Owner {
     Unknown(String),
 }
 
+/// Where Windows has the picture of a program or a device, on this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Icon {
+    /// What the shell calls it: the path of a program, or a packaged app.
+    Shell(String),
+    /// One of those in a file: `<path>,<number>`.
+    In(String),
+}
+
+impl Icon {
+    /// What Windows' own mixer shows for the system's sounds.
+    pub fn system() -> Icon {
+        Icon::In(r"%SystemRoot%\System32\AudioSrv.dll,-203".into())
+    }
+
+    /// The one Windows has for a device, or a loudspeaker.
+    pub fn device(named: Option<String>) -> Icon {
+        Icon::In(named.unwrap_or_else(|| r"%SystemRoot%\System32\mmres.dll,-3010".into()))
+    }
+
+    /// That of a program that has none.
+    pub fn none() -> Icon {
+        Icon::In(r"%SystemRoot%\System32\imageres.dll,-15".into())
+    }
+}
+
 /// A session as Windows has it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
     pub owner: Owner,
     /// Of its program; empty when there is none.
     pub name: String,
+    pub icon: Icon,
     /// From 0 to 1, of the device's.
     pub volume: f32,
     pub muted: bool,
@@ -46,6 +73,7 @@ pub struct Session {
 pub struct Output {
     pub id: String,
     pub name: String,
+    pub icon: Icon,
     pub default: bool,
     pub volume: f32,
     pub muted: bool,
@@ -75,6 +103,7 @@ pub struct Device {
     /// Windows' identifier, which is the same when the device is plugged in again.
     pub output: String,
     pub name: String,
+    pub icon: Icon,
     pub default: bool,
     pub percent: i32,
     pub muted: bool,
@@ -87,6 +116,7 @@ pub struct Device {
 pub struct Program {
     pub id: u32,
     pub name: String,
+    pub icon: Icon,
     /// The loudest of its sessions. None when not all of them are known.
     pub percent: Option<i32>,
     /// All of its sessions are.
@@ -183,6 +213,7 @@ impl Numbers {
                     } else {
                         named(&s.name, "未知应用")
                     },
+                    icon: s.icon,
                     percent,
                     muted: s.muted,
                     playing: s.playing,
@@ -198,6 +229,7 @@ impl Numbers {
             }),
             output: output.id,
             name: named(&output.name, "未知设备"),
+            icon: output.icon,
             default: output.default,
             percent: percent(output.volume),
             muted: output.muted,
@@ -637,6 +669,7 @@ mod tests {
         Session {
             owner,
             name: name.into(),
+            icon: Icon::none(),
             volume,
             muted,
             playing,
@@ -652,6 +685,7 @@ mod tests {
         Output {
             id: id.into(),
             name: id.into(),
+            icon: Icon::device(None),
             default: id == "a",
             volume: 0.6,
             muted: false,

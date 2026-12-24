@@ -14,11 +14,13 @@ use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{
+    PKEY_DeviceClass_IconPath, PKEY_Device_FriendlyName,
+};
 use windows::Win32::Foundation::{
     CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE,
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, E_FAIL,
-    HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
+    ERROR_SUCCESS, E_FAIL, HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -36,6 +38,9 @@ use windows::Win32::Storage::FileSystem::{
     FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetFileVersionInfoSizeW,
     GetFileVersionInfoW, VerQueryValueW, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
 };
+use windows::Win32::Storage::Packaging::Appx::{
+    GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
@@ -47,7 +52,10 @@ use windows_core::{
     implement, Interface, Ref, Result, BOOL, GUID, HRESULT, HSTRING, PCWSTR, PWSTR,
 };
 
-use crate::mixer::{self, Device, Done, Key, Listing, Marks, Mixer, Order, Output, Owner, Session};
+use crate::icons::expanded;
+use crate::mixer::{
+    self, Device, Done, Icon, Key, Listing, Marks, Mixer, Order, Output, Owner, Session,
+};
 
 /// The whole of the thread: until `orders` says `Stop`. `to` is the other end of `orders`, for what Windows tells.
 pub fn work(
@@ -386,6 +394,7 @@ fn instance(session: &IAudioSessionControl2) -> Option<String> {
 struct Listened {
     id: String,
     name: String,
+    icon: Icon,
     default: bool,
     volume: IAudioEndpointVolume,
     sessions: Vec<Heard>,
@@ -402,6 +411,7 @@ struct Heard {
     volume: Option<ISimpleAudioVolume>,
     owner: Owner,
     name: String,
+    icon: Icon,
     /// None when Windows did not take it: this session tells nothing, and is still read and set.
     ear: Option<IAudioSessionEvents>,
 }
@@ -414,6 +424,7 @@ impl Listened {
             let named = name.is_ok();
             let mut listened = Listened {
                 name: name.unwrap_or_default(),
+                icon: Icon::device(icon_of(device)),
                 default: default == Some(id.as_str()),
                 id,
                 volume: device.Activate(CLSCTX_ALL, None)?,
@@ -472,6 +483,7 @@ impl Listened {
             self.heard &= hears && told;
             self.sessions.push(Heard {
                 name,
+                icon: whose.icon,
                 owner: whose.owner,
                 volume: control.cast().ok(),
                 control,
@@ -514,6 +526,7 @@ impl Listened {
         let output = Output {
             id: self.id.clone(),
             name: self.name.clone(),
+            icon: self.icon.clone(),
             default: self.default,
             volume,
             muted: muted.as_bool(),
@@ -545,6 +558,7 @@ impl Heard {
             Ok(Some(Session {
                 owner: self.owner.clone(),
                 name: self.name.clone(),
+                icon: self.icon.clone(),
                 volume: volume.GetMasterVolume()?,
                 muted: volume.GetMute()?.as_bool(),
                 playing: state == AudioSessionStateActive,
@@ -558,6 +572,7 @@ impl Heard {
         Session {
             owner: self.owner.clone(),
             name: self.name.clone(),
+            icon: self.icon.clone(),
             volume: 0.0,
             muted: false,
             playing: false,
@@ -808,10 +823,11 @@ fn forget(owners: &mut HashMap<String, Owned>, device: &str, there: &HashSet<Str
     });
 }
 
-/// Whose a session is, and what its file says of the program's name. Neither changes while the session lives.
+/// Whose a session is, what its file says of the program's name, and its picture. None changes while the session lives.
 #[derive(Clone)]
 struct Whose {
     owner: Owner,
+    icon: Icon,
     described: Option<String>,
     file: Option<String>,
 }
@@ -819,9 +835,10 @@ struct Whose {
 impl Whose {
     /// `instance` is Windows' identifier of this very session. None when Windows may tell it if it is asked again.
     fn of(session: &IAudioSessionControl2, instance: &str) -> Option<Whose> {
-        let nameless = |owner| {
+        let nameless = |owner, icon| {
             Some(Whose {
                 owner,
+                icon,
                 described: None,
                 file: None,
             })
@@ -831,17 +848,22 @@ impl Whose {
             // An error tells neither.
             let system = session.IsSystemSoundsSession();
             if system == S_OK {
-                return nameless(Owner::System);
+                return nameless(Owner::System, Icon::system());
             }
             system.ok().ok()?;
-            let Some(path) = maker(session).and_then(program_of).ok()? else {
+            let Some(Running { path, app }) = maker(session).and_then(program_of).ok()? else {
                 let id = text(session.GetSessionIdentifier().ok()?);
                 let id = if id.is_empty() { instance.into() } else { id };
-                return nameless(Owner::Unknown(id));
+                return nameless(Owner::Unknown(id), Icon::none());
             };
             let file = Path::new(&path).file_stem();
             Some(Whose {
                 owner: Owner::Program(file_of(&path).ok()?),
+                icon: match app {
+                    Some(app) => Icon::Shell(format!(r"shell:AppsFolder\{app}")),
+                    None if is_local(&path) => Icon::Shell(path.clone()),
+                    None => Icon::none(),
+                },
                 described: description(&path),
                 file: file.map(|f| f.to_string_lossy().into_owned()),
             })
@@ -941,15 +963,21 @@ fn has_no_ids(e: &windows_core::Error) -> bool {
     .any(|no| no.to_hresult() == e.code())
 }
 
-/// The path of a running program. None for one that this may not ask, and for one that is no more.
-fn program_of(process: u32) -> Result<Option<String>> {
+struct Running {
+    path: String,
+    /// What Windows calls the app, when it came in a package: its program's own picture may be another then, or none.
+    app: Option<String>,
+}
+
+/// A running program. None for one that this may not ask, and for one that is no more.
+fn program_of(process: u32) -> Result<Option<Running>> {
     if process == 0 {
         return Ok(None);
     }
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
     // SAFETY: the buffer is as long as said and lives through the call; the handle is closed here, once.
-    unsafe {
+    let app = unsafe {
         let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) {
             Ok(handle) => handle,
             Err(e) => {
@@ -964,15 +992,34 @@ fn program_of(process: u32) -> Result<Option<String>> {
             PWSTR(path.as_mut_ptr()),
             &mut length,
         );
+        let app = app_of(handle);
         let _ = CloseHandle(handle);
         match named {
             // It is over, or it is the system's own.
             Err(e) if e.code() == ERROR_GEN_FAILURE.to_hresult() => return Ok(None),
             named => named?,
         }
-    }
+        app
+    };
     let path = path.get(..length as usize).unwrap_or_default();
-    Ok(Some(String::from_utf16_lossy(path)))
+    let path = String::from_utf16_lossy(path);
+    Ok(Some(Running { path, app }))
+}
+
+/// None for a program that came in no package.
+///
+/// # Safety
+///
+/// `process` is the handle of a process that may be asked for its name.
+unsafe fn app_of(process: HANDLE) -> Option<String> {
+    let mut app = [0u16; APPLICATION_USER_MODEL_ID_MAX_LENGTH as usize];
+    let mut length = app.len() as u32;
+    // SAFETY: by the condition above; the buffer is as long as said and lives through the call.
+    let told =
+        unsafe { GetApplicationUserModelId(process, &mut length, Some(PWSTR(app.as_mut_ptr()))) };
+    // With the zero at its end.
+    let app = app.get(..(length as usize).checked_sub(1)?)?;
+    (told == ERROR_SUCCESS).then(|| String::from_utf16_lossy(app))
 }
 
 /// Whether the file is on a drive of this computer. Reading another would go over the network, which the plug-in does not do,
@@ -1055,6 +1102,17 @@ fn value(block: &[u32], name: &str) -> Option<Vec<u16>> {
             .map(|i| unsafe { at.cast::<u16>().add(i).read_unaligned() })
             .collect(),
     )
+}
+
+/// Where Windows has the picture of a device. None when it says nothing, or not of this computer.
+fn icon_of(device: &IMMDevice) -> Option<String> {
+    // SAFETY: calls on live objects of this thread; the value frees itself.
+    let place = unsafe {
+        let store = device.OpenPropertyStore(STGM_READ).ok()?;
+        store.GetValue(&PKEY_DeviceClass_IconPath).ok()?
+    };
+    let place = expanded(&place.to_string());
+    is_local(&place).then_some(place)
 }
 
 fn friendly_name(device: &IMMDevice) -> Result<String> {
@@ -1169,6 +1227,7 @@ mod tests {
     fn a_name_that_was_not_told_is_asked_for_again() {
         let whose = |described: Option<&str>| Whose {
             owner: Owner::Program("app".into()),
+            icon: Icon::none(),
             described: described.map(String::from),
             file: Some("app".into()),
         };
@@ -1205,12 +1264,18 @@ mod tests {
 
     #[test]
     fn a_program_has_a_path_and_a_name() {
-        let path = program_of(std::process::id()).unwrap().unwrap();
+        let path = program_of(std::process::id()).unwrap().unwrap().path;
         assert!(path.ends_with(".exe"), "{path}");
+        // The test program came in no package.
+        assert!(program_of(std::process::id())
+            .unwrap()
+            .unwrap()
+            .app
+            .is_none());
         // None, the system's own, and one that is not: numbers are multiples of four.
         for process in [0, 4, 7] {
             let told = program_of(process).unwrap();
-            assert!(told.is_none_or(|p| process == 4 && !p.is_empty()));
+            assert!(told.is_none_or(|p| process == 4 && !p.path.is_empty()));
         }
         // One that is over and still known to Windows, for as long as someone holds it.
         let mut over = std::process::Command::new(system(r"System32\where.exe"))
@@ -1219,7 +1284,7 @@ mod tests {
             .spawn()
             .unwrap();
         over.wait().unwrap();
-        assert_eq!(program_of(over.id()).unwrap(), None);
+        assert!(program_of(over.id()).unwrap().is_none());
         assert!(description(&system("explorer.exe")).is_some_and(|n| !n.is_empty()));
         // A test program has no version information.
         assert_eq!(
@@ -1289,7 +1354,7 @@ mod tests {
     fn what_is_set_is_heard_and_read_back() {
         let _com = Com::enter();
         let playing = play();
-        let path = program_of(std::process::id()).unwrap().unwrap();
+        let path = program_of(std::process::id()).unwrap().unwrap().path;
         let me = Owner::Program(file_of(&path).unwrap());
         let (to, orders) = channel();
         let marks = Arc::new(Marks::new(to));

@@ -7,10 +7,20 @@ use ft_plugin_guest::core::ui::{Kind, Node, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 
-fn newest(tree: &mut Tree, actions: Vec<Action>) {
-    for action in actions {
-        if let Action::Ui(newer) = action {
-            *tree = newer;
+struct Shown {
+    tree: Tree,
+    /// How many pictures came.
+    pictures: usize,
+}
+
+impl Shown {
+    fn take(&mut self, actions: Vec<Action>) {
+        for action in actions {
+            match action {
+                Action::Ui(newer) => self.tree = newer,
+                Action::Picture(_) => self.pictures += 1,
+                _ => {}
+            }
         }
     }
 }
@@ -20,21 +30,21 @@ fn has(tree: &Tree, id: &str) -> bool {
 }
 
 /// Types `text` until the panel is as `done` says: what the plug-in's own thread sends comes when it comes.
-fn typed(run: &mut Run, tree: &mut Tree, text: &str, done: impl Fn(&Tree) -> bool) {
+fn typed(run: &mut Run, shown: &mut Shown, text: &str, done: impl Fn(&Shown) -> bool) {
     let by = Instant::now() + Duration::from_secs(10);
     loop {
-        newest(tree, run.tell(|h| h.input(text)));
-        if done(tree) {
+        shown.take(run.tell(|h| h.input(text)));
+        if done(shown) {
             return;
         }
-        assert!(Instant::now() < by, "{tree:?}");
+        assert!(Instant::now() < by, "{:?}", shown.tree);
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn looked(tree: &Tree) -> bool {
+fn looked(shown: &Shown) -> bool {
     let reading = |n: &Node| matches!(&n.kind, Kind::Text { text, .. } if text.starts_with("正在"));
-    !tree.find("state").is_some_and(reading)
+    !shown.tree.find("state").is_some_and(reading)
 }
 
 /// With playback devices or without one (GitHub's machines): it shows its panel, hears what is typed, is opened again,
@@ -48,11 +58,15 @@ fn it_opens_and_ends() {
     let Some(Action::Ui(first)) = actions.last() else {
         panic!("{actions:?}")
     };
-    let mut tree = first.clone();
-    typed(&mut run, &mut tree, "", looked);
-    if has(&tree, "under-device") {
-        typed(&mut run, &mut tree, "no program is called this", |t| {
-            has(t, "none") || has(t, "state")
+    let tree = first.clone();
+    let mut shown = Shown { tree, pictures: 0 };
+    typed(&mut run, &mut shown, "", looked);
+    if has(&shown.tree, "under-device") {
+        // The device has one at least.
+        typed(&mut run, &mut shown, "", |s| s.pictures > 0);
+        println!("first picture after {} ms", began.elapsed().as_millis());
+        typed(&mut run, &mut shown, "no program is called this", |s| {
+            has(&s.tree, "none") || has(&s.tree, "state")
         });
     }
     for _ in 0..20 {
