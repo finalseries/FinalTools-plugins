@@ -289,6 +289,22 @@ fn saved_elsewhere_the_old_file_stays(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     assert_eq!(fs::read(&path).unwrap(), *old);
     assert_eq!(fs::read_to_string(&to).unwrap(), "😀這是中文檔案的內容");
+    // One that came while the question was there.
+    cx.simulate_input("😀");
+    desk.update(cx, |d, _| d.file.form.code = Code::Old(encoding_rs::BIG5));
+    let late = folder.0.join("d.txt");
+    cx.simulate_keystrokes("ctrl-shift-s");
+    cx.simulate_new_path_selection(|_| Some(late.clone()));
+    cx.run_until_parked();
+    fs::write(&late, "late").unwrap();
+    cx.simulate_keystrokes("enter");
+    assert_eq!(fs::read_to_string(&late).unwrap(), "late");
+    desk.update(cx, |d, _| {
+        assert!(d.question.as_ref().unwrap().text.contains("已经存在"))
+    });
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| d.file.form.code = Code::Utf8);
+    cx.simulate_keystrokes("backspace");
     // The end of the name was added here, so the system did not ask about this one.
     let there = folder.file("c.txt", "theirs");
     cx.simulate_keystrokes("ctrl-shift-s");

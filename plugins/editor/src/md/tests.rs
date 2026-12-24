@@ -107,6 +107,12 @@ fn a_list_keeps_its_numbers_and_its_depth() {
         items(&mut b[0]).push(item);
     });
     assert_eq!(new, format!("{odd}6. c\n"));
+    let high = "1. a\n999999999. b\n";
+    let new = changed(high, |b| {
+        let item = items(&mut b[0])[0].clone();
+        items(&mut b[0]).push(item);
+    });
+    assert_eq!(new, format!("{high}999999999. a\n"));
     let ones = "1. a\n1. b\n";
     let new = changed(ones, |b| drop(items(&mut b[0]).remove(0)));
     assert_eq!(new, "1. b\n");

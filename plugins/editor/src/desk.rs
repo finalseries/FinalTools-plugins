@@ -17,7 +17,7 @@ use gpui::{
 };
 
 use crate::app::{self, Shared};
-use crate::file::{hash, File, Kind, SaveError};
+use crate::file::{self, hash, File, Kind, SaveError};
 use crate::md::{self, Source};
 use crate::plain::{Changed, Place, PlainView};
 use crate::store::{Body, Draft};
@@ -70,6 +70,9 @@ enum Then {
     Discard,
 }
 
+/// A place to save to, and what was there when it was chosen ([`file::seen`]).
+type Target = (PathBuf, Option<u64>);
+
 struct Question {
     text: String,
     detail: String,
@@ -90,7 +93,7 @@ pub struct Desk {
     alarm: bool,
     question: Option<Question>,
     /// Where the save the question is about was to go, and whether it may write over another program's change.
-    asked: (Option<PathBuf>, bool),
+    asked: (Option<Target>, bool),
     /// Closes once it is saved.
     closing: bool,
     entry: Option<(For, Entity<PlainView>)>,
@@ -459,7 +462,7 @@ impl Desk {
 
     fn write(
         &mut self,
-        to: Option<&Path>,
+        to: Option<Target>,
         over: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -478,13 +481,16 @@ impl Desk {
             }
         };
         let backups = cx.global::<Shared>().store.backups();
-        let done = match to {
-            Some(to) => self.file.save_as(to, &text, &backups),
+        let done = match &to {
+            Some((to, there)) => self.file.save_as(to, *there, &text, &backups),
             None => self.file.save(&text, &backups, over),
         };
         match done {
             Ok(()) => self.wrote(&text, &lost, window, cx),
             Err(SaveError::NeedsPath) => self.ask_place(window, cx),
+            Err(SaveError::Changed) if to.is_some() => {
+                self.ask_over(to.unwrap_or_default().0, window, cx)
+            }
             Err(SaveError::Changed) => self.ask(
                 format!("“{}”刚被别的程序改过", self.file.name()),
                 "覆盖会丢掉那边的修改。那一份会先留在备份文件夹里。",
@@ -497,7 +503,7 @@ impl Desk {
                 cx,
             ),
             Err(SaveError::Unknown(c)) => {
-                self.asked = (to.map(Path::to_owned), over);
+                self.asked = (to, over);
                 self.ask(
                     format!("这个文件的编码写不了“{c}”"),
                     "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
@@ -563,6 +569,7 @@ impl Desk {
                         path.set_extension(end);
                         other = path.exists();
                     }
+                    let there = file::seen(&path);
                     if app::with_file(&path, cx)
                         .is_some_and(|w| w.window_id() != window.window_handle().window_id())
                     {
@@ -571,27 +578,33 @@ impl Desk {
                         return cx.notify();
                     }
                     if other {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let text = format!("“{name}”已经存在");
-                        desk.asked = (Some(path), false);
-                        return desk.ask(
-                            text,
-                            "覆盖后，原来的那一份会留在备份文件夹里。",
-                            vec![
-                                ("换个名字", Then::SaveAs),
-                                ("覆盖", Then::Replace),
-                                ("取消", Then::Nothing),
-                            ],
-                            window,
-                            cx,
-                        );
+                        return desk.ask_over(path, window, cx);
                     }
-                    desk.write(Some(&path), false, window, cx);
+                    desk.write(Some((path, there)), false, window, cx);
                 }
                 _ => desk.closing = false,
             });
         })
         .detach();
+    }
+
+    /// Asks whether a file goes that the person has not said so of yet.
+    fn ask_over(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let text = format!("“{name}”已经存在");
+        let there = file::seen(&path);
+        self.asked = (Some((path, there)), false);
+        self.ask(
+            text,
+            "覆盖后，原来的那一份会留在备份文件夹里。",
+            vec![
+                ("换个名字", Then::SaveAs),
+                ("覆盖", Then::Replace),
+                ("取消", Then::Nothing),
+            ],
+            window,
+            cx,
+        );
     }
 
     fn ask(
@@ -622,12 +635,12 @@ impl Desk {
             Then::Over => self.write(None, true, window, cx),
             Then::Replace => {
                 let (to, over) = std::mem::take(&mut self.asked);
-                self.write(to.as_deref(), over, window, cx);
+                self.write(to, over, window, cx);
             }
             Then::Utf8 => {
                 let (to, over) = std::mem::take(&mut self.asked);
                 let old = std::mem::replace(&mut self.file.form.code, Code::Utf8);
-                self.write(to.as_deref(), over, window, cx);
+                self.write(to, over, window, cx);
                 if self.dirty(cx) {
                     self.file.form.code = old;
                 }

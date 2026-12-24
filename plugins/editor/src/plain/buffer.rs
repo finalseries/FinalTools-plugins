@@ -380,9 +380,20 @@ pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
         let found = begins.binary_search_by_key(&at, |b| b.0);
         found.ok().map(|i| begins[i].1)
     };
-    let all = low.match_indices(&*what);
-    all.filter_map(|(i, m)| Some(real(i)?..real(i + m.len())?))
-        .collect()
+    let mut all = Vec::new();
+    let mut from = 0;
+    while let Some(i) = low[from..].find(&what) {
+        let (start, end) = (from + i, from + i + what.len());
+        from = match (real(start), real(end)) {
+            (Some(a), Some(b)) => {
+                all.push(a..b);
+                end
+            }
+            // It ends within a character. The next one may begin a place that does not.
+            _ => begins[begins.partition_point(|b| b.0 <= start)].0,
+        };
+    }
+    all
 }
 
 #[cfg(test)]
@@ -462,6 +473,7 @@ mod tests {
         assert_eq!(found("İ ABC ẞabc", "abc"), [3..6, 10..13]);
         assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
         assert!(found("İ", "i").is_empty());
+        assert_eq!(found("İİi İi", &"İi".to_lowercase()), [2..5, 6..9]);
         // An accent that is a character of its own stays on its letter.
         let text = "e\u{301}te\u{301} x";
         assert_eq!(word(text, 0, true), text.len() - 1);

@@ -186,10 +186,21 @@ impl File {
         Ok(())
     }
 
-    pub fn save_as(&mut self, to: &Path, text: &str, backups: &Path) -> Result<(), SaveError> {
+    /// Writes it to another place. `there` is what [`seen`] said of that when the person chose it.
+    pub fn save_as(
+        &mut self,
+        to: &Path,
+        there: Option<u64>,
+        text: &str,
+        backups: &Path,
+    ) -> Result<(), SaveError> {
         let bytes = text::write(text, &self.form, None).map_err(SaveError::Unknown)?;
         let place = fs::canonicalize(to).unwrap_or(to.into());
-        if let Some(before) = held(&place)? {
+        let before = held(&place)?;
+        if before.is_some() && before.as_deref().map(hash) != there {
+            return Err(SaveError::Changed);
+        }
+        if let Some(before) = before {
             backup(&place, &before, backups).map_err(failed("留不下备份，没有保存"))?;
         }
         replace(&place, &bytes)?;
@@ -205,6 +216,11 @@ impl File {
         self.stamp = stamp(path);
         self.hash = hash(bytes);
     }
+}
+
+/// What a file holds now, to know it again; none when there is no file.
+pub fn seen(path: &Path) -> Option<u64> {
+    fs::read(path).ok().map(|bytes| hash(&bytes))
 }
 
 /// What a file holds that is about to be written over; none when there is no file. One that cannot be read is left alone.
@@ -395,9 +411,15 @@ mod tests {
         assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
         assert_eq!(folder.count(""), 3);
         // What cannot be read has no backup, so it is not written over.
-        let no = file.save_as(&backups, "x", &backups);
+        let no = file.save_as(&backups, None, "x", &backups);
         assert!(matches!(no, Err(SaveError::Failed(_))), "{no:?}");
         assert_eq!(file.path.as_deref(), Some(&*path));
+        // Nor is one that came after the place was chosen.
+        let no = file.save_as(&theirs, None, "x", &backups);
+        assert_eq!(no, Err(SaveError::Changed));
+        assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+        file.save_as(&theirs, seen(&theirs), "x", &backups).unwrap();
+        assert_eq!(fs::read(&theirs).unwrap(), b"x");
     }
 
     #[test]

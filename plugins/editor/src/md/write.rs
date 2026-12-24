@@ -572,6 +572,8 @@ impl<'a> Writer<'a> {
         // Items that are where they were keep their numbers, whatever these are.
         let begins_as_it_did = was.is_some_and(|w| w.start == list.start);
         let mut last = None;
+        // A longer number is no mark. The first alone counts, so the others may be the same.
+        let next = |n: u64| if n + step > 999_999_999 { n } else { n + step };
         let mut out = String::new();
         let mut says = Vec::new();
         for (i, item) in list.items.iter().enumerate() {
@@ -596,7 +598,7 @@ impl<'a> Writer<'a> {
             let mark = match (list.start, stays) {
                 (Some(_), Some((at, _))) => self.slice(&old_items[at].mark).to_owned(),
                 (Some(start), None) => {
-                    format!("{}{sign}", last.map_or(start, |n: u64| n + step))
+                    format!("{}{sign}", last.map_or(start, next))
                 }
                 (None, _) => sign.to_string(),
             };
