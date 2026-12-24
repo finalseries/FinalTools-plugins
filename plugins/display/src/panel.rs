@@ -849,18 +849,22 @@ impl Panel {
             // Where it is stands above, where there are several.
             let model = screen.model.as_deref();
             let model = model.map(|m| maker::beside(screen.logo, m));
-            let called = match self.alias(one).or(model) {
+            let alias = self.alias(one);
+            let called = match alias.or(model) {
                 Some(name) => name.to_string(),
                 None => self.title(one),
             };
             head.push(title("name", &called));
+            // Not 重命名: the monitor and Windows keep their own name for it.
             if can_name {
-                head.push(button("alias", "重命名"));
+                let what = alias.map_or("设置别名", |_| "修改别名");
+                head.push(button("alias", what));
             }
         }
         lines.push(row("title", head));
-        // Its model, where the person's name has taken the place of it.
-        let model = self.alias(one).and(screen.model.clone());
+        // What it really is, where the person's name has taken the place of it.
+        let model = self.alias(one).and(screen.model.as_ref());
+        let model = model.map(|m| format!("型号：{m}"));
         let about = model.into_iter().chain(spec(screen));
         for (at, text) in about.filter(|t| !t.is_empty()).enumerate() {
             lines.push(hint(&format!("spec.{at}"), &text));
@@ -886,7 +890,7 @@ impl Panel {
             lines.push(node("under", Kind::Divider));
         }
         lines.push(foot(match (draft.is_some(), blinks) {
-            (true, _) => "按 Enter 保存，留空就显示型号",
+            (true, _) => "只在这里显示，不改 Windows 里的名称；留空就显示型号",
             (_, true) => "切换 HDR 或刷新率时，画面会黑一下",
             _ => "",
         }));
@@ -1638,7 +1642,7 @@ mod tests {
                 "刷新率 [60 Hz] [100 Hz] (144 Hz)",
                 "切换 HDR 或刷新率时，画面会黑一下 [返回]",
             ];
-            let mut page = vec![others.to_string(), format!("{name} [重命名]")];
+            let mut page = vec![others.to_string(), format!("{name} [设置别名]")];
             page.extend(rest.map(String::from));
             page
         };
@@ -1670,7 +1674,10 @@ mod tests {
         t.click("alias");
         let shown = drawn().unwrap();
         assert_eq!(shown[1], "<> [保存!] [取消]");
-        assert_eq!(shown[6], "按 Enter 保存，留空就显示型号 [返回]");
+        assert_eq!(
+            shown[6],
+            "只在这里显示，不改 Windows 里的名称；留空就显示型号 [返回]"
+        );
         t.write("书");
         t.write("书桌屏 ");
         // Enter in the input box does nothing meanwhile.
@@ -1680,7 +1687,7 @@ mod tests {
         t.panel.event(Event::Submitted { id, value });
         let mut out = sent();
         let shown = lines(out.pop().unwrap().0).unwrap();
-        let named = ["(书桌屏) [右1]", "书桌屏 [重命名]", "s0"];
+        let named = ["(书桌屏) [右1]", "书桌屏 [修改别名]", "型号：s0"];
         assert_eq!(shown[..3], named);
         let (save, record) = out.pop().unwrap();
         let request = RequestId(1);
@@ -1738,7 +1745,7 @@ mod tests {
         t.click("back");
         assert_eq!(drawn().unwrap()[0], "<书桌> [保存!] [取消]");
         t.click("save");
-        assert_eq!(drawn().unwrap()[0], "书桌 [重命名]");
+        assert_eq!(drawn().unwrap()[0], "书桌 [修改别名]");
     }
 
     #[test]
