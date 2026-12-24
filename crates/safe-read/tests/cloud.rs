@@ -8,16 +8,14 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::*;
 use safe_read::facts::{About, Count, Counting, Fact, Tree};
 use safe_read::{Action, Reason, State, Why};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{
-    ERROR_NOT_FOUND, NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS,
-};
+use windows::Win32::Foundation::{NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES,
@@ -121,35 +119,13 @@ unsafe fn give(info: &CF_CALLBACK_INFO, status: NTSTATUS, bytes: &[u8], offset: 
     let _ = unsafe { CfExecute(&operation, &mut parameters) };
 }
 
-/// Where there was no such folder yet, Windows begins with it at the first, and may not find what a second one needs at the
-/// same moment.
-fn register(
-    root: &HSTRING,
-    registration: &CF_SYNC_REGISTRATION,
-    policies: &CF_SYNC_POLICIES,
-) -> windows::core::Result<()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap();
-    let by = Instant::now() + Duration::from_secs(5);
-    loop {
-        // SAFETY: every string and structure outlives the call.
-        let done =
-            unsafe { CfRegisterSyncRoot(root, registration, policies, CF_REGISTER_FLAG_NONE) };
-        match done {
-            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() && Instant::now() < by => {
-                println!("not registered yet: {e}");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            done => return done,
-        }
-    }
-}
-
 /// A folder whose files are online.
 struct Online {
     folder: Folder,
     cloud: Arc<Cloud>,
     key: CF_CONNECTION_KEY,
+    /// There is one at a time: Windows refuses some of what belongs to the first one of a computer while another one comes.
+    _alone: Option<MutexGuard<'static, ()>>,
 }
 
 impl Online {
@@ -161,6 +137,28 @@ impl Online {
         files: &[(&str, Way)],
         lists: CF_POPULATION_POLICY_PRIMARY,
     ) -> windows::core::Result<Online> {
+        static ALONE: Mutex<()> = Mutex::new(());
+        // Nothing is wrong with it after a test that failed.
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let by = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Online::make(files, lists) {
+                Err(e) if Instant::now() < by => println!("once more, for {e}"),
+                made => {
+                    let mut online = made?;
+                    online._alone = Some(alone);
+                    return Ok(online);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn make(
+        files: &[(&str, Way)],
+        lists: CF_POPULATION_POLICY_PRIMARY,
+    ) -> windows::core::Result<Online> {
+        let at = |step: &'static str| move |e: &windows::core::Error| println!("{step}: {e}");
         let folder = Folder::new("cloud");
         for parent in files
             .iter()
@@ -202,23 +200,30 @@ impl Online {
                 Callback: None,
             },
         ];
-        register(&root, &registration, &policies)?;
         // SAFETY: every string and structure outlives its call; the cloud outlives the connection (`drop`).
         let key = unsafe {
+            CfRegisterSyncRoot(&root, &registration, &policies, CF_REGISTER_FLAG_NONE)
+                .inspect_err(at("registered"))?;
             CfConnectSyncRoot(
                 &root,
                 table.as_ptr(),
                 Some(Arc::as_ptr(&cloud).cast::<c_void>()),
                 CF_CONNECT_FLAG_NONE,
             )
+            .inspect_err(at("connected"))
             .inspect_err(|_| {
                 let _ = CfUnregisterSyncRoot(&root);
             })?
         };
         // From here on it is disconnected whatever fails.
-        let online = Online { folder, cloud, key };
+        let online = Online {
+            folder,
+            cloud,
+            key,
+            _alone: None,
+        };
         for (name, _) in files {
-            online.place(name)?;
+            online.place(name).inspect_err(at("placed"))?;
         }
         Ok(online)
     }
