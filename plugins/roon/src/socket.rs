@@ -50,7 +50,8 @@ pub fn connect(to: SocketAddr) -> Result<(Sender, Receiver)> {
     stream.write_all(request.as_bytes())?;
     let mut answers = BufReader::new(stream.try_clone()?);
     upgraded(&mut answers, &key)?;
-    stream.set_read_timeout(None)?;
+    // On the handle that reads: on Windows each handle of a socket has a timeout of its own, which a clone takes along.
+    answers.get_ref().set_read_timeout(None)?;
     let sender = Sender {
         stream: Arc::new(Mutex::new(stream)),
     };
@@ -340,6 +341,21 @@ mod tests {
         let (_sender, mut receiver) = connect(at).unwrap();
         assert_eq!(receiver.message().unwrap(), b"abcd");
         assert!(receiver.message().is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_says_nothing_for_a_while_is_waited_for() {
+        let (listener, at) = listener();
+        let server = std::thread::spawn(move || {
+            let mut client = server::agree(&listener);
+            // Longer than any part of the server's agreement may take. A Roon Server is silent for just as long between
+            // two pings.
+            std::thread::sleep(WAIT + Duration::from_millis(500));
+            client.send(b"late");
+        });
+        let (_sender, mut receiver) = connect(at).unwrap();
+        assert_eq!(receiver.message().unwrap(), b"late");
         server.join().unwrap();
     }
 
