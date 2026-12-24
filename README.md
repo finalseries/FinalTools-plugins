@@ -30,6 +30,7 @@ testdata/            生成的测试图片与生成脚本
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 | [音量](plugins/volume/) | 分别调整播放设备和每个应用的音量，一键静音 |
 | [显示器亮度](plugins/display/) | 调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕；多个显示器可以一起调亮或调暗 |
+| [浏览历史](plugins/history/) | 一次搜索所有浏览器的历史记录，用默认浏览器打开；只读取，不联网 |
 
 ## 上架要求
 
