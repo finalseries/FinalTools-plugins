@@ -127,9 +127,7 @@ impl Panel {
                 wanted.push((number(browser), exe));
             }
         }
-        if !choices(&pages).iter().any(|c| c.id == self.from) {
-            self.from = ALL.into();
-        }
+        self.from = still(&self.from, &pages);
         self.pages = Some(pages);
         self.draw();
         wanted
@@ -263,7 +261,7 @@ impl Panel {
         if !pages.sources.is_empty() {
             let from = Kind::Select {
                 label: String::new(),
-                options: choices(pages),
+                options: choices(pages, &self.from),
                 chosen: self.from.clone(),
                 placeholder: String::new(),
                 enabled: true,
@@ -352,8 +350,27 @@ fn midnight(desktop: &dyn Desktop, now: i64) -> i64 {
     within
 }
 
-/// All browsers, each of them, and each profile of one that has several.
-fn choices(pages: &Pages) -> Vec<RowButton> {
+/// What was chosen, as long as it is there. The last profile of a browser is not among the choices: it is the browser then.
+fn still(from: &str, pages: &Pages) -> String {
+    if pages.sources.iter().any(|s| browser(s) == from) {
+        return from.into();
+    }
+    match pages.sources.iter().find(|s| profile(s) == from) {
+        Some(s) if several(pages, s) => from.into(),
+        Some(s) => browser(s),
+        None => ALL.into(),
+    }
+}
+
+/// Whether the browser has more than this profile.
+fn several(pages: &Pages, source: &Source) -> bool {
+    let own = pages.sources.iter().filter(|s| s.browser == source.browser);
+    own.count() > 1
+}
+
+/// All browsers, each of them, and each profile of one that has several. With more than there is room for, `chosen` is still
+/// one of them.
+fn choices(pages: &Pages, chosen: &str) -> Vec<RowButton> {
     let mut choices = vec![option(ALL, "全部浏览器")];
     for source in &pages.sources {
         let id = browser(source);
@@ -361,14 +378,14 @@ fn choices(pages: &Pages) -> Vec<RowButton> {
             continue;
         }
         choices.push(option(&id, source.browser.name));
-        let own: Vec<&Source> = pages
-            .sources
-            .iter()
-            .filter(|s| s.browser == source.browser)
-            .collect();
-        if own.len() > 1 {
-            choices.extend(own.iter().map(|s| option(&profile(s), &label(pages, s))));
+        if several(pages, source) {
+            let own = pages.sources.iter().filter(|s| s.browser == source.browser);
+            choices.extend(own.map(|s| option(&profile(s), &label(pages, s))));
         }
+    }
+    let place = choices.iter().position(|c| c.id == chosen);
+    if let Some(at) = place.filter(|at| *at >= MAX_SELECT) {
+        choices.swap(MAX_SELECT - 1, at);
     }
     choices.truncate(MAX_SELECT);
     choices
@@ -376,14 +393,10 @@ fn choices(pages: &Pages) -> Vec<RowButton> {
 
 /// With the profile's name when the browser has several.
 fn label(pages: &Pages, source: &Source) -> String {
-    let several = pages
-        .sources
-        .iter()
-        .filter(|s| s.browser == source.browser)
-        .count()
-        > 1;
     match clean(&source.profile) {
-        name if several && !name.is_empty() => format!("{} · {name}", source.browser.name),
+        name if several(pages, source) && !name.is_empty() => {
+            format!("{} · {name}", source.browser.name)
+        }
         _ => source.browser.name.into(),
     }
 }
@@ -671,6 +684,41 @@ mod tests {
             Some(vec![visit("https://a/", "A", NOW)]),
         )]));
         assert_eq!(titles(&tree()), ["A"]);
+    }
+
+    #[test]
+    fn the_profile_chosen_stays_while_it_is_there() {
+        let of = |profiles: &[String]| {
+            let one = |name: &String| {
+                let visits = vec![visit(&format!("https://{name}/"), name, NOW)];
+                (source("Chrome", name), Some(visits))
+            };
+            let edge = (
+                source("Edge", ""),
+                Some(vec![visit("https://e/", "E", NOW)]),
+            );
+            Pages::new(profiles.iter().map(one).chain([edge]).collect())
+        };
+        let (mut panel, _asked, _) = open();
+        let names: Vec<String> = (0..MAX_SELECT + 5).map(|n| format!("p{n}")).collect();
+        let last = names.last().unwrap();
+        panel.loaded(of(&names[MAX_SELECT..]));
+        panel.event(chosen("from", &profile(&source("Chrome", last))));
+        assert_eq!(titles(&tree()), [last.as_str()]);
+        // More profiles than there is room for: it is one of those shown. `tree` checks that what is chosen can be.
+        panel.loaded(of(&names));
+        assert_eq!(titles(&tree()), [last.as_str()]);
+        assert_eq!(tree_options(&mut panel).len(), MAX_SELECT);
+        // The only one left: the browser stands for it, and not every browser.
+        panel.loaded(of(std::slice::from_ref(last)));
+        assert_eq!(titles(&tree()), [last.as_str()]);
+        assert_eq!(panel.from, browser(&source("Chrome", "")));
+        // None left.
+        panel.loaded(of(&[]));
+        assert_eq!(
+            (titles(&tree()), panel.from.as_str()),
+            (vec!["E".into()], ALL)
+        );
     }
 
     fn tree_options(panel: &mut Panel) -> Vec<String> {
