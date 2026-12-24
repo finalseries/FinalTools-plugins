@@ -1,0 +1,1084 @@
+//! All the windows, on one thread: hears what is asked for, what the readers say and what the person does, asks the [`Desk`]
+//! what is to be seen, and has the [`Pane`]s show it.
+//!
+//! Windows calls the procedures of the windows also from loops of its own, as while a window is moved. So nothing is done in
+//! them: they write down what happened, and the hub, a window that nobody sees, has it done one after another.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use safe_read::location::{visible, Location};
+use safe_read::{Action, Config, Previewer, State, View};
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::{
+    CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::body::{self, Did, Make, Motion};
+use crate::canvas::Tools;
+use crate::desk::{Desk, Effect, Front, Id, Load, Rules, Subject, Window, MOST};
+use crate::keys::{self, Does, Focus, Key, Layers};
+use crate::kinds::Kind;
+use crate::look::Look;
+use crate::open::{self, Came, How};
+use crate::pane::{self, Button, Event, Pane, Text, WAKE};
+use crate::place;
+use crate::system::{self, Screen};
+
+/// To the windows.
+#[derive(Clone, Debug)]
+pub enum Order {
+    /// What is set, from now on.
+    Rules(Rules),
+    /// Shows this in the preview that follows the selection.
+    Show {
+        subject: Subject,
+        /// How many are selected.
+        total: u32,
+        /// The window it is selected in; 0 if it is in none.
+        window: isize,
+        /// Where its icon is, on the desktop.
+        spot: Option<(i32, i32)>,
+        /// When the person asked for a preview, as `GetTickCount` counts. Without it none is opened.
+        pressed: Option<u32>,
+    },
+    Total(u32),
+    /// Closes the preview that follows the selection.
+    Close,
+}
+
+/// From them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// None follows the selection any more: the person closed it, or pinned it.
+    Left,
+    /// There are none, after so many orders.
+    Empty(u64),
+    /// The person likes this of a format so from now on.
+    Like(String, i64),
+}
+
+pub struct Setup {
+    /// How a file is read.
+    pub config: Config,
+    pub make: Make,
+    /// The program that calls [`open::run`], and the argument it is started with to do so.
+    pub opener: PathBuf,
+    pub open: &'static str,
+    pub said: Box<dyn FnMut(Said)>,
+}
+
+enum Word {
+    Order(Order),
+    View(Load, View),
+    Opened(Id, How, Came),
+    End,
+}
+
+/// To the thread with the windows, from any other.
+#[derive(Clone)]
+pub struct Remote {
+    words: Sender<Word>,
+    hub: isize,
+}
+
+impl Remote {
+    pub fn tell(&self, order: Order) {
+        self.send(Word::Order(order));
+    }
+
+    /// Closes all, and [`Windows::run`] returns.
+    pub fn end(&self) {
+        self.send(Word::End);
+    }
+
+    fn send(&self, word: Word) {
+        // Nobody hears it after the end.
+        let _ = self.words.send(word);
+        pane::wake(self.hub);
+    }
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+/// The windows of this process. All of it stays on the thread it was made on.
+pub struct Windows {
+    hub: HWND,
+    hook: HWINEVENTHOOK,
+}
+
+const SOON: Duration = Duration::from_millis(10);
+/// So long after Windows says that another window is in front, the one in front may be the one before still.
+const SETTLED: Duration = Duration::from_millis(500);
+/// Screens come and go one after another when a cable is pulled.
+const SCREENS: Duration = Duration::from_millis(400);
+/// How long a word is seen on the last line.
+const WORD: Duration = Duration::from_secs(4);
+/// Only what is seen so long is read aloud.
+const ALOUD: Duration = Duration::from_millis(300);
+/// How long a program may take to come to the front, before the preview it was opened from goes; and until it is taken for
+/// not the one that was picked.
+const COMES: Duration = Duration::from_secs(1);
+const PICKED: Duration = Duration::from_secs(5);
+/// Of one notch of the wheel, in units.
+const NOTCH: f32 = 72.0;
+
+impl Windows {
+    pub fn new(setup: Setup) -> io::Result<(Windows, Remote)> {
+        let failed = |e: windows::core::Error| io::Error::from_raw_os_error(e.code().0);
+        // SAFETY: the class and its name are there as long as the process, and the window is this thread's.
+        let (hub, hook) = unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            pane::register().map_err(failed)?;
+            let name = w!("FinalTools.Preview.Hub");
+            let module: HINSTANCE = GetModuleHandleW(None).map_err(failed)?.into();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(hub_procedure),
+                hInstance: module,
+                lpszClassName: name,
+                ..WNDCLASSW::default()
+            };
+            RegisterClassW(&class);
+            // Not one for messages only: those hear nothing of the screens and the colours.
+            let hub = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                name,
+                None,
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(module),
+                None,
+            );
+            let hub = hub.map_err(failed)?;
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(another_in_front),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            (hub, hook)
+        };
+        let number = hub.0 as isize;
+        pane::set_hub(number);
+        let (words, heard) = channel();
+        let remote = Remote { words, hub: number };
+        let app = App::new(setup, remote.clone(), heard)?;
+        APP.with(|a| *a.borrow_mut() = Some(app));
+        Ok((Windows { hub, hook }, remote))
+    }
+
+    /// Until [`Remote::end`], or until nothing can be drawn, which is an error.
+    pub fn run(self) -> io::Result<()> {
+        let mut message = MSG::default();
+        // SAFETY: the structure outlives the calls.
+        unsafe {
+            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                if !key(&message) {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        if message.wParam.0 == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other("nothing can be drawn"))
+        }
+    }
+}
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        // What is in it is let go of while the thread is as it was.
+        let app = APP.with(|a| a.borrow_mut().take());
+        drop(app);
+        // SAFETY: both are this thread's.
+        unsafe {
+            let _ = UnhookWinEvent(self.hook);
+            let _ = DestroyWindow(self.hub);
+        }
+    }
+}
+
+extern "system" fn hub_procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        WAKE | WM_TIMER => turn(),
+        WM_DISPLAYCHANGE => pane::told(Event::Screens),
+        WM_SETTINGCHANGE => {
+            pane::told(Event::Screens);
+            pane::told(Event::Look);
+        }
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => pane::told(Event::Look),
+        _ => {}
+    }
+    // SAFETY: as it came.
+    unsafe { DefWindowProcW(window, message, w, l) }
+}
+
+extern "system" fn another_in_front(
+    _: HWINEVENTHOOK,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    pane::told(Event::Front);
+}
+
+/// Does all there is to do. Not while it is at it: what comes meanwhile is done after that.
+fn turn() {
+    APP.with(|app| {
+        if let Ok(mut app) = app.try_borrow_mut() {
+            if let Some(app) = app.as_mut() {
+                app.turn();
+            }
+        }
+    });
+}
+
+/// Whether this message was a key for a preview, and is done.
+fn key(message: &MSG) -> bool {
+    if ![WM_KEYDOWN, WM_KEYUP].contains(&message.message) {
+        return false;
+    }
+    APP.with(|app| {
+        let mut app = app.try_borrow_mut();
+        let app = app.as_mut().ok().and_then(|app| app.as_mut());
+        app.is_some_and(|app| {
+            let done = app.key(message);
+            app.turn();
+            done
+        })
+    })
+}
+
+/// One window, and what of it is not in the window itself.
+struct Open {
+    pane: Rc<Pane>,
+    /// Not so long as there is nothing to be seen in it.
+    seen: bool,
+    /// What its body was made of.
+    made: Option<(u64, View)>,
+    /// Until when a word is seen on its last line.
+    word: Option<Instant>,
+    /// When it is read aloud, and what was last.
+    aloud: Option<Instant>,
+    was: String,
+}
+
+/// A file is being opened, from this window.
+struct Opening {
+    from: Id,
+    how: How,
+    /// Not while Windows still opens it: from when on the program may come to the front, and what was pressed last then.
+    done: Option<(Instant, u32)>,
+}
+
+struct App {
+    setup: Setup,
+    remote: Remote,
+    heard: Receiver<Word>,
+    desk: Desk,
+    /// Not before there is something to be seen.
+    tools: Option<Rc<Tools>>,
+    look: Look,
+    open: BTreeMap<Id, Open>,
+    loads: HashMap<Load, (Previewer, u64)>,
+    /// Waits for the readers to end, so that nobody else does.
+    ends: Sender<Previewer>,
+    orders: u64,
+    /// The window that the selection is in, if it is in one.
+    source: isize,
+    spot: Option<(i32, i32)>,
+    /// The window in front, and the last one that was no preview.
+    front: isize,
+    previous: isize,
+    /// Until when to look once more which one is in front.
+    watch: Option<Instant>,
+    screens: Option<Instant>,
+    opening: Option<Opening>,
+    /// Where Enter went down.
+    enter: Option<(Id, Focus, Option<Button>)>,
+    /// When something could not be drawn last.
+    lost: Option<Instant>,
+}
+
+impl App {
+    fn new(setup: Setup, remote: Remote, heard: Receiver<Word>) -> io::Result<App> {
+        let (ends, ended) = channel::<Previewer>();
+        std::thread::Builder::new()
+            .name("ends".into())
+            .spawn(move || ended.into_iter().for_each(drop))?;
+        let front = system::front();
+        Ok(App {
+            setup,
+            remote,
+            heard,
+            desk: Desk::default(),
+            tools: None,
+            look: system::look(),
+            open: BTreeMap::new(),
+            loads: HashMap::new(),
+            ends,
+            orders: 0,
+            source: 0,
+            spot: None,
+            front,
+            previous: front,
+            watch: None,
+            screens: None,
+            opening: None,
+            enter: None,
+            lost: None,
+        })
+    }
+
+    fn turn(&mut self) {
+        let before = self.orders;
+        let had = self.desk.windows().next().is_some();
+        loop {
+            let words: Vec<Word> = self.heard.try_iter().collect();
+            let mut some = !words.is_empty();
+            self.words(words);
+            while let Some(event) = pane::next() {
+                some = true;
+                self.event(event);
+            }
+            if !some {
+                break;
+            }
+        }
+        self.time(Instant::now());
+        let has = self.desk.windows().next().is_some();
+        // Also when there was none before: whoever ends this process may have waited for this order.
+        if !has && (had || self.orders != before) {
+            (self.setup.said)(Said::Empty(self.orders));
+        }
+        self.set_timer();
+    }
+
+    fn words(&mut self, words: Vec<Word>) {
+        // Of several files on the way, only the last one is looked at.
+        let is_other = |w: &Word| matches!(w, Word::Order(Order::Show { .. } | Order::Close));
+        let last = words.iter().rposition(is_other);
+        for (n, word) in words.into_iter().enumerate() {
+            match word {
+                Word::Order(order) => {
+                    self.orders += 1;
+                    let passes = matches!(order, Order::Show { pressed: None, .. });
+                    if !passes || last.is_none_or(|last| n >= last) {
+                        self.order(order);
+                    }
+                }
+                Word::View(load, view) => {
+                    let effects = self.desk.seen(load, view, Instant::now());
+                    self.act(effects);
+                }
+                Word::Opened(id, how, came) => self.opened(id, how, came),
+                // SAFETY: only asks.
+                Word::End => unsafe { PostQuitMessage(0) },
+            }
+        }
+    }
+
+    fn order(&mut self, order: Order) {
+        let now = Instant::now();
+        let effects = match order {
+            Order::Rules(rules) => self.desk.set(rules, now),
+            Order::Show {
+                subject,
+                total,
+                window,
+                spot,
+                pressed,
+            } => {
+                (self.source, self.spot) = (window, spot);
+                let pressed = pressed.and_then(|tick| now.checked_sub(system::since(tick)));
+                let active = self.desk.active().and_then(|id| self.open.get(&id));
+                if pressed.is_some()
+                    && active.is_some_and(|o| system::is_elsewhere(o.pane.window()))
+                {
+                    // It stays where it was opened, so there has to be one here.
+                    let effects = self.desk.close_active();
+                    self.act(effects);
+                }
+                let effects = self.desk.show(subject, total, pressed, now);
+                self.act(effects);
+                // Made while the file is read, so that it is there as soon as there is something in it.
+                if let Some(id) = self.desk.active() {
+                    self.make(id);
+                }
+                return;
+            }
+            Order::Total(total) => self.desk.total(total),
+            Order::Close => self.desk.close_active(),
+        };
+        self.act(effects);
+    }
+
+    fn act(&mut self, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Start(load, chosen) => {
+                    let to = self.remote.clone();
+                    let show = move |view| to.send(Word::View(load, view));
+                    match Previewer::start(self.setup.config.clone(), show) {
+                        Ok(previewer) => {
+                            let choice = previewer.select(chosen);
+                            self.loads.insert(load, (previewer, choice));
+                        }
+                        // No thread can be made, so there is nothing to be done here.
+                        // SAFETY: only asks.
+                        Err(_) => unsafe { PostQuitMessage(1) },
+                    }
+                }
+                Effect::Again(load, fetch) => {
+                    if let Some((previewer, choice)) = self.loads.get(&load) {
+                        if fetch {
+                            previewer.fetch(*choice);
+                        } else {
+                            previewer.reload(*choice);
+                        }
+                    }
+                }
+                Effect::End(load) => {
+                    if let Some((previewer, _)) = self.loads.remove(&load) {
+                        previewer.close();
+                        let _ = self.ends.send(previewer);
+                    }
+                }
+                Effect::Draw(id) => self.draw(id),
+                Effect::Gone(id) => self.gone(id),
+                Effect::Left => (self.setup.said)(Said::Left),
+                // Said when all is done.
+                Effect::Empty => {}
+            }
+        }
+    }
+
+    fn gone(&mut self, id: Id) {
+        let Some(open) = self.open.remove(&id) else {
+            return;
+        };
+        let opening = self.opening.as_ref().filter(|o| o.from == id);
+        // What was opened is to have the focus, even if it has not come yet.
+        let opened = opening.is_some_and(|o| o.done.is_some());
+        if opening.is_some() {
+            self.opening = None;
+        }
+        if open.pane.is_front() && !opened && system::is_ready(self.previous) {
+            system::bring(self.previous);
+        }
+        open.pane.end();
+    }
+
+    // ---- what is seen ----
+
+    /// Where a new window is to be.
+    fn here(&self) -> Screen {
+        match self.spot {
+            Some(spot) => system::screen_at(spot),
+            None if self.source != 0 => system::screen_of(self.source),
+            None => system::screen_of(self.front),
+        }
+    }
+
+    /// Makes the window, unless it is there. Nobody sees it yet.
+    fn make(&mut self, id: Id) {
+        let made = || -> windows::core::Result<(Rc<Tools>, Option<Rc<Pane>>)> {
+            let tools = match &self.tools {
+                Some(tools) => tools.clone(),
+                None => Tools::new()?,
+            };
+            if self.open.contains_key(&id) {
+                return Ok((tools, None));
+            }
+            let pane = Pane::new(id, self.look, self.here())?;
+            pane.prepare(&tools);
+            Ok((tools, Some(pane)))
+        };
+        let Ok((tools, pane)) = made() else {
+            // SAFETY: only asks.
+            return unsafe { PostQuitMessage(1) };
+        };
+        self.tools = Some(tools);
+        if let Some(pane) = pane {
+            let open = Open {
+                pane,
+                seen: false,
+                made: None,
+                word: None,
+                aloud: None,
+                was: String::new(),
+            };
+            self.open.insert(id, open);
+        }
+    }
+
+    fn draw(&mut self, id: Id) {
+        self.make(id);
+        let Some(window) = self.desk.window(id) else {
+            return;
+        };
+        let Some(front) = &window.front else {
+            return;
+        };
+        let (Some(open), Some(tools)) = (self.open.get_mut(&id), &self.tools) else {
+            return;
+        };
+        let is_new = !std::mem::replace(&mut open.seen, true);
+        let pane = open.pane.clone();
+        let made = open.made.as_ref().filter(|(run, _)| *run == front.run);
+        let kept = match (made.map(|(_, view)| &view.state), &front.view.state) {
+            (Some(State::Content(_)), State::Content(content)) => {
+                pane.with_body(|body| body.more(content));
+                true
+            }
+            (Some(before), now) => before == now,
+            (None, _) => false,
+        };
+        let make = &self.setup.make;
+        let body = (!kept).then(|| body::of(&front.view, &front.subject, make, &window.likings));
+        if open.made.as_ref().is_some_and(|(run, _)| *run != front.run) {
+            // What was said was about what was seen then.
+            open.word = None;
+            pane.say(None);
+        }
+        open.made = Some((front.run, front.view.clone()));
+        open.aloud = Some(Instant::now() + ALOUD);
+        pane.show(text(window, front, self.desk.is_full()), body);
+        let is_content = matches!(front.view.state, State::Content(_));
+        let sizes = window.sizes;
+        if is_new {
+            let screen = self.here();
+            let size = pane.wanted(screen, tools);
+            // First there: Windows gives it the scale of that screen.
+            pane.put(place::around(screen.work.middle(), size, screen.work));
+        } else if is_content && sizes && !pane.is_theirs() {
+            let screen = pane.screen();
+            let size = pane.wanted(screen, tools);
+            pane.put(place::around(pane.rect().middle(), size, screen.work));
+        }
+        if is_content {
+            self.desk.sized(id);
+        }
+        if is_new {
+            pane.appear();
+        }
+    }
+
+    /// Something on the last line, for a while.
+    fn say(&mut self, id: Id, says: &str) {
+        if let Some(open) = self.open.get_mut(&id) {
+            open.word = Some(Instant::now() + WORD);
+            open.pane.say(Some(says.into()));
+            open.pane.announce(says);
+        }
+    }
+
+    // ---- what the person does ----
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Press(id, button) => self.press(id, button),
+            Event::Close(id) => self.close(id),
+            Event::Moving(id, moves) => {
+                if let Some(open) = self.open.get(&id).filter(|_| !moves) {
+                    open.pane.left();
+                }
+            }
+            Event::Wheel(id, notches) => {
+                self.body(id, |body| body.scrolled(-notches * NOTCH));
+            }
+            Event::Lost => {
+                let now = Instant::now();
+                let again = self
+                    .lost
+                    .is_some_and(|at| now < at + Duration::from_secs(1));
+                self.lost = Some(now);
+                self.tools = Tools::new().ok();
+                let Some(tools) = self.tools.clone().filter(|_| !again) else {
+                    // SAFETY: only asks.
+                    return unsafe { PostQuitMessage(1) };
+                };
+                for open in self.open.values() {
+                    open.pane.lose_canvas();
+                    open.pane.prepare(&tools);
+                    open.pane.redraw_content();
+                }
+            }
+            Event::Front => {
+                self.watch = Some(Instant::now() + SETTLED);
+                self.in_front();
+            }
+            Event::Screens => self.screens = Some(Instant::now() + SCREENS),
+            Event::Look => {
+                let look = system::look();
+                if std::mem::replace(&mut self.look, look) != look {
+                    for open in self.open.values() {
+                        open.pane.set_look(look);
+                    }
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, id: Id) {
+        let effects = self.desk.close(id, Instant::now());
+        self.act(effects);
+    }
+
+    fn body(&mut self, id: Id, how: impl FnOnce(&mut dyn body::Body) -> Did) {
+        let Some(open) = self.open.get(&id) else {
+            return;
+        };
+        match open.pane.with_body(how).unwrap_or(Did::Nothing) {
+            Did::Nothing => {}
+            Did::Redraw => open.pane.redraw_content(),
+            Did::Like(what, how) => {
+                open.pane.redraw_content();
+                self.desk.like(id, &what, how);
+                (self.setup.said)(Said::Like(what, how));
+            }
+        }
+    }
+
+    fn press(&mut self, id: Id, button: Button) {
+        let now = Instant::now();
+        let Some(pane) = self.open.get(&id).map(|o| o.pane.clone()) else {
+            return;
+        };
+        match button {
+            Button::Act => {
+                let front = self.desk.window(id).and_then(|w| w.front.as_ref());
+                let effects = match front.and_then(|f| f.view.action()) {
+                    Some((Action::Fetch, _)) => self.desk.fetch(id),
+                    Some((Action::Reload, _)) => self.desk.reload(id, now),
+                    None => return,
+                };
+                self.act(effects);
+            }
+            Button::Pin => match self.desk.pin(id) {
+                Some(effects) => self.act(effects),
+                None => {
+                    self.say(id, &format!("最多固定 {MOST} 个，请先关闭一个固定的预览"));
+                }
+            },
+            Button::Top => pane.turn_top(),
+            Button::Full => pane.set_full(!pane.is_full()),
+            Button::Reload => {
+                let effects = self.desk.reload(id, now);
+                self.act(effects);
+            }
+            Button::Copy => {
+                let front = self.desk.window(id).and_then(|w| w.front.as_ref());
+                if let Some(path) = front.and_then(|f| f.subject.path.clone()) {
+                    let says = if system::copy(pane.window(), &path) {
+                        "已复制路径"
+                    } else {
+                        "没有复制成功：剪贴板正被其他程序使用"
+                    };
+                    self.say(id, says);
+                }
+            }
+            Button::Open => self.open_file(id, How::Open),
+            Button::With => self.open_file(id, How::With),
+            Button::Least => pane.make_least(),
+            Button::Most => pane.turn_most(),
+            Button::Close => self.close(id),
+        }
+    }
+
+    /// Whether the key is done with.
+    fn key(&mut self, message: &MSG) -> bool {
+        // SAFETY: only asks.
+        let root = unsafe { GetAncestor(message.hwnd, GA_ROOT) }.0 as isize;
+        let found = self.open.iter().find(|(_, o)| o.pane.window() == root);
+        let Some((&id, open)) = found else {
+            return false;
+        };
+        let pane = open.pane.clone();
+        let Some(focus) = pane.focus() else {
+            return false;
+        };
+        let code = VIRTUAL_KEY(message.wParam.0 as u16);
+        let place = (id, focus, pane.focused_button());
+        if message.message == WM_KEYUP {
+            if code != VK_RETURN || self.enter.take() != Some(place) {
+                return false;
+            }
+            return self.does(id, &pane, keys::entered(focus));
+        }
+        // SAFETY: only asks.
+        let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
+        if held(VK_CONTROL) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
+            return false;
+        }
+        let again = message.lParam.0 & (1 << 30) != 0;
+        let key = match code {
+            VK_SPACE => Key::Space,
+            VK_RETURN => Key::Enter,
+            VK_ESCAPE => Key::Esc,
+            VK_F5 => Key::F5,
+            VK_F11 => Key::F11,
+            VK_TAB => Key::Tab,
+            _ => return focus == Focus::Content && self.moves(id, code),
+        };
+        if key == Key::Enter && !again {
+            self.enter = Some(place);
+        }
+        let layers = Layers {
+            own: pane.with_body(|b| b.layer()).unwrap_or(false),
+            full: pane.is_full(),
+        };
+        let does = keys::down(key, focus, layers, again, held(VK_SHIFT));
+        self.does(id, &pane, does)
+    }
+
+    fn does(&mut self, id: Id, pane: &Pane, does: Does) -> bool {
+        match does {
+            Does::Close => self.close(id),
+            Does::Open => self.open_file(id, How::Open),
+            Does::Press => {
+                if let Some(button) = pane.focused_button() {
+                    self.press(id, button);
+                }
+            }
+            Does::CloseLayer => {
+                pane.with_body(|b| b.close_layer());
+                pane.redraw_content();
+            }
+            Does::LeaveFull => pane.set_full(false),
+            Does::TurnFull => pane.set_full(!pane.is_full()),
+            Does::Reload => self.press(id, Button::Reload),
+            Does::Next | Does::Before => {
+                if let Some(open) = self.open.get_mut(&id) {
+                    // What the button does is said there now.
+                    open.word = None;
+                    pane.say(None);
+                }
+                pane.focus_next(does == Does::Before);
+            }
+            Does::Theirs => return false,
+            Does::Nothing => {}
+        }
+        true
+    }
+
+    fn moves(&mut self, id: Id, code: VIRTUAL_KEY) -> bool {
+        let motion = match code {
+            VK_UP => Motion::Up,
+            VK_DOWN => Motion::Down,
+            VK_LEFT => Motion::Left,
+            VK_RIGHT => Motion::Right,
+            VK_PRIOR => Motion::PageUp,
+            VK_NEXT => Motion::PageDown,
+            VK_HOME => Motion::Home,
+            VK_END => Motion::End,
+            _ => return false,
+        };
+        self.body(id, |body| body.moved(motion));
+        true
+    }
+
+    // ---- opening ----
+
+    fn open_file(&mut self, id: Id, how: How) {
+        let front = self.desk.window(id).and_then(|w| w.front.as_ref());
+        let Some(subject) = front.map(|f| f.subject.clone()) else {
+            return;
+        };
+        match open::may(&subject) {
+            Kind::Program => return self.say(id, "预览不会直接执行这种文件"),
+            Kind::Odd => {
+                return self.say(id, "这个文件名会被当成另一个文件，请在文件资源管理器里打开")
+            }
+            Kind::Plain if !has_place(&subject) => {
+                return self.say(id, "没有打开：不知道这个文件在哪里")
+            }
+            Kind::Plain => {}
+        }
+        // One at a time: whoever presses once more meanwhile means the same.
+        if self.opening.as_ref().is_some_and(|o| o.done.is_none()) {
+            return;
+        }
+        self.opening = Some(Opening {
+            from: id,
+            how,
+            done: None,
+        });
+        system::let_others_come();
+        let (program, argument) = (self.setup.opener.clone(), self.setup.open);
+        let to = self.remote.clone();
+        let opens = move || {
+            let came = open::open(&program, argument, how, &subject);
+            to.send(Word::Opened(id, how, came));
+        };
+        if std::thread::Builder::new().spawn(opens).is_err() {
+            self.opened(id, how, Came::Failed);
+        }
+    }
+
+    fn opened(&mut self, id: Id, how: How, came: Came) {
+        let Some(opening) = self.opening.as_mut().filter(|o| o.from == id) else {
+            return;
+        };
+        match (how, came) {
+            (_, Came::Program) => self.say(id, "预览不会直接执行这种文件"),
+            // The dialog says so also when nothing was picked.
+            (_, Came::Done) => {
+                opening.done = Some((Instant::now(), system::last_input()));
+                return;
+            }
+            (How::Open, Came::Failed) => {
+                self.say(id, "没有打开：找不到文件，或没有可以打开它的程序");
+            }
+            (How::With, Came::Failed) => self.say(id, "没有打开：无法选择程序"),
+        }
+        self.opening = None;
+        self.leave();
+    }
+
+    /// Whether what was opened has come, or does not come any more.
+    fn opens(&mut self, now: Instant) {
+        let Some(opening) = &self.opening else {
+            return;
+        };
+        let Some((since, input)) = opening.done else {
+            return;
+        };
+        let front = system::front();
+        let is_ours = self.open.values().any(|o| o.pane.window() == front);
+        let came = front != 0 && !is_ours;
+        let (id, how) = (opening.from, opening.how);
+        let is_active = self.desk.active() == Some(id);
+        let done = match how {
+            How::Open => came || now >= since + COMES,
+            // Without anybody touching anything, only what was picked comes to the front.
+            How::With => came && !system::is_passage(front) && front != self.source,
+        };
+        if done && is_active && (how == How::Open || system::last_input() == input) {
+            // With the opening still there: the focus is not taken back.
+            self.close(id);
+            self.opening = None;
+        } else if done || now >= since + PICKED || system::last_input() != input {
+            self.opening = None;
+            self.leave();
+        }
+    }
+
+    // ---- which window is in front ----
+
+    fn in_front(&mut self) {
+        let front = system::front();
+        if front == 0 || front == std::mem::replace(&mut self.front, front) {
+            return;
+        }
+        let ours = self.open.iter().find(|(_, o)| o.pane.window() == front);
+        let ours = ours.map(|(id, _)| *id);
+        if ours.is_none() {
+            if system::is_passage(front) {
+                return;
+            }
+            self.previous = front;
+        }
+        let active = self.desk.active();
+        if ours.is_some() && ours == active {
+            return;
+        }
+        if let Some(open) = active.and_then(|id| self.open.get(&id)) {
+            let screen = open.pane.screen();
+            if open.pane.is_full() && system::screen_of(front).all == screen.all {
+                open.pane.set_full(false);
+            }
+        }
+        self.leave();
+    }
+
+    /// Whoever goes on in File Explorer sees the preview still. Windows may put the one there after it says that it is in
+    /// front.
+    fn over_source(&self) {
+        let active = self.desk.active().and_then(|id| self.open.get(&id));
+        let Some(open) = active.filter(|o| o.seen && self.source != 0) else {
+            return;
+        };
+        let (window, front) = (open.pane.window(), self.front);
+        if front != window
+            && system::is_part_of(front, self.source)
+            && !system::is_above(window, front)
+        {
+            open.pane.raise();
+        }
+    }
+
+    /// Closes the preview that follows if the person went elsewhere and wants that.
+    fn leave(&mut self) {
+        let Some(id) = self.desk.active() else {
+            return;
+        };
+        let front = self.front;
+        let is_it = self.open.get(&id).is_none_or(|o| o.pane.window() == front);
+        let stays = !self.desk.rules().leave
+            || self.source == 0
+            || self.opening.is_some()
+            || is_it
+            || system::is_passage(front)
+            || system::is_part_of(front, self.source);
+        if !stays {
+            self.close(id);
+        }
+    }
+
+    // ---- the clock ----
+
+    fn time(&mut self, now: Instant) {
+        let effects = self.desk.tick(now);
+        self.act(effects);
+        if self.watch.is_some() {
+            self.in_front();
+            self.over_source();
+            self.watch = self.watch.filter(|until| now < *until);
+        }
+        self.opens(now);
+        if self.screens.is_some_and(|at| now >= at) {
+            self.screens = None;
+            for open in self.open.values() {
+                let pane = &open.pane;
+                if pane.is_full() && pane.rect() != pane.screen().all {
+                    pane.set_full(false);
+                }
+                if !pane.is_full() {
+                    pane.settle();
+                }
+            }
+        }
+        let mut ticks = Vec::new();
+        for (&id, open) in &mut self.open {
+            if open.word.is_some_and(|until| now >= until) {
+                open.word = None;
+                open.pane.say(None);
+            }
+            if open.aloud.is_some_and(|at| now >= at) {
+                open.aloud = None;
+                let says = open.pane.says();
+                if open.was != says {
+                    open.pane.announce(&says);
+                    open.was = says;
+                }
+            }
+            let due = open.pane.with_body(|b| b.due()).flatten();
+            if due.is_some_and(|due| now >= due) {
+                ticks.push(id);
+            }
+        }
+        for id in ticks {
+            self.body(id, |body| body.tick(now));
+        }
+    }
+
+    fn set_timer(&mut self) {
+        let now = Instant::now();
+        let mut due = vec![self.desk.due(), self.screens];
+        let watches = self.watch.is_some();
+        let opens = self.opening.as_ref().is_some_and(|o| o.done.is_some());
+        due.push((watches || opens).then(|| now + SOON));
+        for open in self.open.values() {
+            due.extend([open.word, open.aloud]);
+            due.push(open.pane.with_body(|b| b.due()).flatten());
+        }
+        let hub = Some(system::window(self.remote.hub));
+        // SAFETY: the window is this thread's.
+        unsafe {
+            match due.into_iter().flatten().min() {
+                Some(due) => {
+                    let wait = due.saturating_duration_since(now).as_millis() as u32;
+                    SetTimer(hub, 1, wait.max(1), None);
+                }
+                None => {
+                    let _ = KillTimer(hub, 1);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for App {
+    /// All at once, and none is given the focus.
+    fn drop(&mut self) {
+        for open in self.open.values() {
+            open.pane.end();
+        }
+    }
+}
+
+/// When it is now, as [`Order::Show`] counts.
+pub fn tick() -> u32 {
+    system::tick()
+}
+
+fn has_place(subject: &Subject) -> bool {
+    subject.path.is_some() || !subject.id.is_empty()
+}
+
+/// All that is written around the content.
+fn text(window: &Window, front: &Front, is_full: bool) -> Text {
+    let (subject, view) = (&front.subject, &front.view);
+    let mut notes = view.notes();
+    // The content says it.
+    match &view.state {
+        State::Card(card) => {
+            let why = card.why.text();
+            notes.retain(|n| *n != why);
+        }
+        State::Loading | State::Fetching => notes.clear(),
+        State::Content(_) => {}
+    }
+    if window.total > 1 {
+        let total = format!("已选取 {} 个项目，这是第一个", window.total);
+        notes.insert(0, total);
+    }
+    let path = match &subject.path {
+        Some(path) => Location::parse(path).map_or_else(
+            || visible(&path.to_string_lossy()),
+            |location| visible(&location.shown()),
+        ),
+        None => visible(&subject.title),
+    };
+    Text {
+        name: view.name.clone(),
+        path,
+        notes,
+        act: view.action().map(|(_, says)| says),
+        pinned: window.pinned,
+        full: is_full,
+        reload: true,
+        copy: subject.path.is_some(),
+        open: has_place(subject) && open::may(subject) == Kind::Plain,
+    }
+}

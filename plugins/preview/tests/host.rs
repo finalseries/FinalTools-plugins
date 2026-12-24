@@ -1,11 +1,14 @@
-//! The release program run by FinalTools' own host (`ft-plugin-run`): its three processes, when each is there, and what is
-//! left of them.
+//! The release program run by FinalTools' own host (`ft-plugin-run`): its processes, when each is there, and what is left of
+//! them.
 #![cfg(windows)]
+
+mod common;
 
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::{press, shows, until, windows, SOON};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, Run};
@@ -16,7 +19,6 @@ use windows::Win32::System::Threading::{
     PROCESS_TERMINATE,
 };
 
-const SOON: Duration = Duration::from_secs(10);
 const NAME: &str = "preview-plugin.exe";
 
 /// When a process began.
@@ -79,11 +81,10 @@ fn gone(processes: &[Process]) -> bool {
     !all().iter().any(|(p, ..)| processes.contains(p))
 }
 
-/// The preview that `plugin` started, and its readers.
-fn preview_of(plugin: Process) -> (Process, Vec<Process>) {
-    let previews = started_by(plugin);
-    assert_eq!(previews.len(), 1, "{previews:?}");
-    (previews[0], started_by(previews[0]))
+/// The process with the windows that `plugin` started, as soon as it is there.
+fn preview_of(plugin: Process) -> Process {
+    until("a preview", SOON, || started_by(plugin).len() == 1);
+    started_by(plugin)[0]
 }
 
 fn end((id, began): Process) {
@@ -94,14 +95,6 @@ fn end((id, began): Process) {
         assert_eq!(born(process), Some(began), "it ended before");
         TerminateProcess(process, 9).unwrap();
         let _ = CloseHandle(process);
-    }
-}
-
-fn until(what: &str, limit: Duration, done: impl Fn() -> bool) {
-    let by = Instant::now() + limit;
-    while !done() {
-        assert!(Instant::now() < by, "{what}");
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -141,21 +134,8 @@ fn tree(run: &mut Run, enough: impl Fn(&Tree) -> bool) -> Tree {
     }
 }
 
-/// The button that looks at the file again.
-fn retry(tree: &Tree) -> Option<String> {
-    let Kind::Column { children } = &tree.root.kind else {
-        return None;
-    };
-    let mut ids = children.iter().map(|n| &n.id);
-    ids.find(|id| id.starts_with("reload.")).cloned()
-}
-
-fn read(tree: &Tree, bytes: usize) -> bool {
-    says(tree, "content") == format!("已读取 {bytes} 字节")
-}
-
 #[test]
-fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
+fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let exe = build("preview");
     let here = (std::process::id(), birth(std::process::id()).unwrap());
     // One that is not there yet: it is removed with what is in it.
@@ -209,11 +189,13 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     off(&mut run);
     let began = Instant::now();
     drop_file(&mut run, &large);
-    tree(&mut run, |t| read(t, 3_000_000));
+    let (preview, _) = preview_of(plugin);
+    let window = shows(preview, &["private-large.png", "已读取 3000000 字节"]);
     println!("the first file after {:?}", began.elapsed());
     let began = Instant::now();
     drop_file(&mut run, &small);
-    tree(&mut run, |t| read(t, 5));
+    let read = ["private-small.txt", "已读取 5 字节"];
+    assert_eq!(shows(preview, &read), window, "in the same one");
     println!("the next one after {:?}", began.elapsed());
 
     let alone = |path: &Path| {
@@ -222,36 +204,35 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     };
     let held = alone(&locked).unwrap();
     drop_file(&mut run, &locked);
-    let view = tree(&mut run, |t| retry(t).is_some());
-    println!("{}", says(&view, "note0"));
+    shows(preview, &["private-locked.png", "其他程序使用"]);
     drop(held);
-    let id = retry(&view).unwrap();
-    run.tell(|h| h.event(Event::Clicked { id }));
-    tree(&mut run, |t| read(t, 9));
+    press(window, "重试");
+    shows(preview, &["private-locked.png", "已读取 9 字节"]);
+    // One that is pinned stays as it is, and the next is in another.
+    press(window, "固定");
+    shows(preview, &["private-locked.png", "已固定"]);
+    drop_file(&mut run, &small);
+    assert_ne!(shows(preview, &read), window);
 
     // The preview breaks: that is said, and the next file is shown by a new one.
-    let by = Instant::now() + SOON;
-    let (preview, readers) = loop {
-        let (preview, readers) = preview_of(plugin);
-        if !readers.is_empty() {
-            break (preview, readers);
-        }
-        assert!(Instant::now() < by, "one waits for the next file");
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let preview = preview_of(plugin);
     end(preview);
-    tree(&mut run, |t| says(t, "says").contains("意外结束"));
-    until("its readers end with it", SOON, || {
-        gone(&readers) && started_by(preview).is_empty()
+    tree(&mut run, |t| says(t, "broken").contains("意外结束"));
+    until("all it started ends with it", SOON, || {
+        started_by(preview).is_empty()
     });
     drop_file(&mut run, &small);
-    tree(&mut run, |t| read(t, 5));
+    let preview = preview_of(plugin);
+    let window = shows(preview.0, &read);
 
-    // Closed, all but the plug-in is gone within two seconds, and the files are free.
-    let (preview, mut left) = preview_of(plugin);
-    left.push(preview);
+    // It outlives the panel. Closed, all but the plug-in is gone within two seconds, and the files are free.
     run.tell(|h| h.close());
-    until("closed", Duration::from_secs(2), || gone(&left));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(windows(preview.0), [window]);
+    press(window, "关闭");
+    until("closed", Duration::from_secs(2), || {
+        gone(&[preview]) && started_by(preview).is_empty()
+    });
     assert!(!gone(&[plugin]));
     for path in [&large, &small, &locked] {
         alone(path).unwrap();
@@ -282,25 +263,27 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     assert!(left.contains(r#""enabled": false"#));
     assert!(left.contains("png") && !left.contains("private"), "{left}");
 
-    // It is told to end with a preview open.
+    // It is told to end with two windows open.
     run.tell(|h| h.open(Some(Record::Empty)));
     drop_file(&mut run, &large);
-    tree(&mut run, |t| read(t, 3_000_000));
-    let (preview, mut left) = preview_of(plugin);
-    left.extend([plugin, preview]);
+    let preview = preview_of(plugin);
+    let window = shows(preview.0, &["已读取 3000000 字节"]);
+    press(window, "固定");
+    drop_file(&mut run, &small);
+    shows(preview.0, &read);
+    assert_eq!(windows(preview.0).len(), 2);
     run.quit();
-    until("nobody is left", SOON, || gone(&left));
+    until("nobody is left", SOON, || gone(&[plugin, preview]));
 
     // The plug-in itself breaks.
     let (mut run, _) = Run::open(&exe, Record::Empty);
     off(&mut run);
     drop_file(&mut run, &large);
-    tree(&mut run, |t| read(t, 3_000_000));
     let plugin = started_by(here)[0];
-    let (preview, mut left) = preview_of(plugin);
-    left.push(preview);
+    let preview = preview_of(plugin);
+    shows(preview.0, &["已读取 3000000 字节"]);
     end(plugin);
-    until("they end with it", SOON, || gone(&left));
+    until("they end with it", SOON, || gone(&[preview]));
     drop(run);
     std::fs::remove_dir_all(&folder).unwrap();
 }

@@ -8,6 +8,7 @@ use std::os::windows::ffi::OsStringExt;
 
 use windows::core::{Interface, PWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, PROPERTYKEY, WPARAM};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Storage::EnhancedStorage::{PKEY_DateModified, PKEY_Size};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::SystemServices::{
@@ -15,6 +16,9 @@ use windows::Win32::System::SystemServices::{
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::Ime::{ImmGetDefaultIMEWnd, IME_CMODE_NATIVE};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
@@ -155,7 +159,13 @@ impl Shell {
             // The list of the desktop looks for one after the index that is given, the others from there on.
             let index = folder.GetSelectedItem(-1).ok().filter(|&index| index >= 0);
             let first = match index.map_or_else(|| folder.GetSelectedItem(0), Ok) {
-                Ok(index) if index >= 0 && selected > 0 => Some(item(&folder.GetItem(index)?)?),
+                Ok(index) if index >= 0 && selected > 0 => {
+                    let mut first = item(&folder.GetItem(index)?)?;
+                    if tab.page.is_none() {
+                        first.spot = spot(&folder, index, view);
+                    }
+                    Some(first)
+                }
                 _ => None,
             };
             Ok(Reading {
@@ -302,7 +312,27 @@ unsafe fn item(item: &IShellItem) -> Said<Item> {
             size,
             modified,
             id,
+            spot: None,
         })
+    }
+}
+
+/// Where on the screen an item of this list is.
+///
+/// # Safety
+/// On a thread that may call it.
+unsafe fn spot(folder: &IFolderView2, index: i32, view: isize) -> Option<(i32, i32)> {
+    // SAFETY: as the caller says; the id is freed, as it is this process's.
+    unsafe {
+        let id = folder.Item(index).ok()?;
+        let at = folder.GetItemPosition(id);
+        CoTaskMemFree(Some(id.cast_const().cast()));
+        let mut at = at.ok()?;
+        // In the dots of the screen, whatever this process takes for one.
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let done = ClientToScreen(HWND(view as _), &mut at).as_bool();
+        SetThreadDpiAwarenessContext(before);
+        done.then_some((at.x, at.y))
     }
 }
 

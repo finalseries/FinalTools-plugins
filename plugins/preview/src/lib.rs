@@ -1,12 +1,13 @@
-//! 文件预览, in three roles that are three processes of the one program:
+//! 文件预览, in four roles that are four processes of the one program:
 //!
 //! - the plug-in ([`Preview`]), which stays with FinalTools, hears Space in File Explorer (`explorer_trigger`) and holds
 //!   nothing of any file;
-//! - the preview itself ([`show`]), which lives from the first file to the close, so that all it took goes with it;
-//! - a reader for each file (`safe_read::worker`), which may crash or hang on it.
+//! - the windows ([`show`], `preview_window`), which live from the first file to the last close, so that all they took goes
+//!   with them;
+//! - a reader for each file (`safe_read::worker`), which may crash or hang on it;
+//! - one that opens a file with the program it belongs to, and ends ([`open`]).
 //!
-//! There is no window and no decoder yet. In place of the one is the plug-in's panel, which says what a window would, and in
-//! place of the other [`Count`], which reads a file and says how much that was.
+//! There is no decoder yet. In its place is [`Count`], which reads a file and says how much that was.
 
 #![cfg(windows)]
 #![forbid(unsafe_code)]
@@ -25,9 +26,9 @@ use ft_plugin_guest::{Host, Plugin};
 
 pub use count::Count;
 use resident::Word;
-pub use shown::{show, READ, SHOW};
+pub use shown::{open, show, OPEN, READ, SHOW};
 
-/// The preview has a second to end by itself.
+/// The windows have a second to end by themselves.
 const LAST: Duration = Duration::from_secs(3);
 
 pub struct Preview {

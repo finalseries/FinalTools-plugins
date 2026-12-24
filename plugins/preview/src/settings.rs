@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use safe_read::location::extension;
+use preview_window::desk::Likings;
 use serde::{Deserialize, Serialize};
 
 const NAME: &str = "settings.json";
@@ -27,8 +27,12 @@ pub(crate) struct Settings {
     pub on: bool,
     /// Whether a Space that is held shows the preview only so long.
     pub hold: bool,
+    /// Whether the preview goes when the person goes elsewhere.
+    pub leave: bool,
     /// Extensions of files that are not shown: lower case, without the dot.
     pub skip: Vec<String>,
+    /// What was liked last of each format.
+    pub likings: Likings,
 }
 
 impl Default for Settings {
@@ -36,7 +40,9 @@ impl Default for Settings {
         Settings {
             on: true,
             hold: true,
+            leave: false,
             skip: Vec::new(),
+            likings: Likings::new(),
         }
     }
 }
@@ -73,11 +79,6 @@ impl Settings {
         self.skip.push(name);
         Ok(())
     }
-
-    /// Whether a file of this name is not to be shown.
-    pub fn skips(&self, name: &std::ffi::OsStr) -> bool {
-        !self.skip.is_empty() && extension(name).is_some_and(|e| self.skip.contains(&e))
-    }
 }
 
 /// As it is in the file.
@@ -87,7 +88,12 @@ struct Written {
     version: u32,
     enabled: bool,
     hold: bool,
+    /// Not in a file of an earlier version.
+    #[serde(default)]
+    leave: bool,
     skip: Vec<String>,
+    #[serde(default)]
+    likings: Likings,
     /// The name of the file with what was damaged, until the person has seen that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     damaged: Option<String>,
@@ -227,7 +233,9 @@ fn understand(text: &[u8]) -> Option<(Settings, Option<String>)> {
     let mut settings = Settings {
         on: written.enabled,
         hold: written.hold,
+        leave: written.leave,
         skip: Vec::new(),
+        likings: written.likings,
     };
     for skip in &written.skip {
         settings.add(skip).ok()?;
@@ -241,7 +249,9 @@ fn write(file: &Path, settings: &Settings, damaged: Option<&String>) -> io::Resu
         version: VERSION,
         enabled: settings.on,
         hold: settings.hold,
+        leave: settings.leave,
         skip: settings.skip.clone(),
+        likings: settings.likings.clone(),
         damaged: damaged.cloned(),
     };
     let text = serde_json::to_vec_pretty(&written)?;
@@ -258,7 +268,6 @@ fn write(file: &Path, settings: &Settings, damaged: Option<&String>) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
     use std::os::windows::fs::OpenOptionsExt;
 
     /// A folder of the test's own, removed with it.
@@ -305,7 +314,8 @@ mod tests {
         assert!(folder.names().is_empty(), "nothing was set");
         store
             .change(|s| {
-                (s.on, s.hold) = (false, false);
+                (s.on, s.hold, s.leave) = (false, false, true);
+                s.likings.insert("text.wrap".into(), 0);
                 s.add(".MP4")
             })
             .unwrap();
@@ -313,6 +323,11 @@ mod tests {
         assert_eq!(again.now(), store.now());
         assert_eq!(again.now().skip, ["mp4"]);
         assert_eq!(folder.names(), [NAME]);
+        let earlier = r#"{"version":1,"enabled":false,"hold":true,"skip":["mp4"]}"#;
+        std::fs::write(folder.file(), earlier).unwrap();
+        let store = Store::open(&folder.0);
+        assert_eq!((store.now().on, store.trouble()), (false, None));
+        assert!(!store.now().leave);
     }
 
     #[test]
@@ -407,19 +422,5 @@ mod tests {
         }
         assert_eq!(settings.skip.len(), 200);
         assert!(settings.add("one-more").unwrap_err().contains("200"));
-    }
-
-    #[test]
-    fn only_what_is_after_the_last_dot_counts() {
-        let mut settings = Settings::default();
-        assert!(!settings.skips(OsStr::new("a.mp4")));
-        settings.add("mp4").unwrap();
-        settings.add(".zip").unwrap();
-        for name in ["a.mp4", "A.MP4", "b.tar.zip", "视频.mp4"] {
-            assert!(settings.skips(OsStr::new(name)), "{name}");
-        }
-        for name in [".zip", "c.", "mp4", "zip", "a.mp4.txt", ".mp4", "a.mp"] {
-            assert!(!settings.skips(OsStr::new(name)), "{name}");
-        }
     }
 }

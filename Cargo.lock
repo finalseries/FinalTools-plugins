@@ -425,10 +425,21 @@ dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "preview-window",
  "safe-read",
  "serde",
  "serde_json",
  "windows",
+]
+
+[[package]]
+name = "preview-window"
+version = "0.1.0"
+dependencies = [
+ "safe-read",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

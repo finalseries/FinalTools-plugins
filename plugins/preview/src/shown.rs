@@ -1,22 +1,28 @@
-//! The process the preview is in: what is said to it and what it says back, from both sides.
+//! The process the windows are in: what is said to it and what it says back, from both sides.
 
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
 use ft_plugin_guest::core::wire;
-use safe_read::{Action, Config, Previewer, Selected, State, View};
+use preview_window::desk::{Likings, Rules, Subject, What};
+use preview_window::{Order, Remote, Setup, Windows};
+use safe_read::Config;
 use serde::{Deserialize, Serialize};
 
-/// The argument the program is started with to be this process, before the folder for the problems; and to be a reader.
+use crate::count::Counted;
+
+/// The argument the program is started with to be this process, before the folder for the problems; to be a reader; and to
+/// open a file with the program it belongs to.
 pub const SHOW: &str = "--show";
 pub const READ: &str = "--read";
+pub const OPEN: &str = "--open";
 
 /// How long the process has to end by itself once it is told to.
 const LAST: Duration = Duration::from_secs(1);
@@ -24,116 +30,193 @@ const LAST: Duration = Duration::from_secs(1);
 /// Orders the process may be behind with. One that is behind with more does not listen, and another takes its place.
 const WAITING: usize = 16;
 
-/// To the process. The path of a [`Order::File`] goes along beside it as Windows has it, which need not be text.
+/// An [`Order`] on its way. The path, the name and File Explorer's own name go along beside [`Told::Show`] as Windows has
+/// them, which need not be text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Order {
-    File,
-    /// Something that is no file of a disk.
-    Item {
-        name: String,
+enum Told {
+    Rules {
+        skip: Vec<String>,
+        leave: bool,
+        likings: Likings,
+    },
+    Show {
+        folder: bool,
+        /// How long the path and the name are; without a path it is on no disk.
+        path: Option<usize>,
+        name: usize,
+        title: String,
         size: Option<u64>,
         modified: Option<u64>,
+        total: u32,
+        window: i64,
+        spot: Option<(i32, i32)>,
+        pressed: Option<u32>,
     },
-    /// A file of a kind that is not to be shown, by its name.
-    Skipped(String),
-    /// What was seen of this choice, once more as it is now.
-    Reload(u64),
-    /// Have the file of this choice brought here.
-    Fetch(u64),
+    Total(u32),
+    Close,
 }
 
-/// From it: what is to be seen now.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Seen {
-    pub choice: u64,
-    pub name: String,
-    pub notes: Vec<String>,
-    /// How many bytes were read, when there is content.
-    pub content: Option<String>,
-    pub size: Option<u64>,
-    /// The button there is: whether it fetches the file, and what it says.
-    pub button: Option<(bool, String)>,
+/// From it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Said {
+    /// None follows the selection any more: the person closed it, or pinned it.
+    Left,
+    /// There is no window, after so many orders.
+    Empty(u64),
+    /// The person likes this of a format so from now on.
+    Like(String, i64),
 }
 
-impl Seen {
-    fn of(view: &View) -> Seen {
-        let (content, size) = match &view.state {
-            State::Content(content) => {
-                let last = content.parts.last();
-                (last.map(|p| String::from_utf8_lossy(p).into_owned()), None)
-            }
-            State::Card(card) => (None, card.size),
-            State::Loading | State::Fetching => (None, None),
-        };
-        let button = view.action();
-        Seen {
-            choice: view.choice,
-            name: view.name.clone(),
-            notes: view.notes(),
-            content,
-            size,
-            button: button.map(|(action, says)| (action == Action::Fetch, says.into())),
+impl From<preview_window::Said> for Said {
+    fn from(said: preview_window::Said) -> Said {
+        match said {
+            preview_window::Said::Left => Said::Left,
+            preview_window::Said::Empty(orders) => Said::Empty(orders),
+            preview_window::Said::Like(what, how) => Said::Like(what, how),
         }
     }
+}
+
+fn encode(order: &Order) -> Vec<u8> {
+    let mut beside: Vec<u16> = Vec::new();
+    let told = match order {
+        Order::Rules(rules) => Told::Rules {
+            skip: rules.skip.clone(),
+            leave: rules.leave,
+            likings: rules.likings.clone(),
+        },
+        Order::Show {
+            subject,
+            total,
+            window,
+            spot,
+            pressed,
+        } => {
+            let mut add = |text: &OsStr| {
+                let before = beside.len();
+                beside.extend(text.encode_wide());
+                beside.len() - before
+            };
+            let path = subject.path.as_deref().map(&mut add);
+            let name = add(&subject.name);
+            beside.extend(&subject.id);
+            Told::Show {
+                folder: subject.what == What::Folder,
+                path: path.filter(|_| subject.what != What::Other),
+                name,
+                title: subject.title.clone(),
+                size: subject.size,
+                modified: subject.modified,
+                total: *total,
+                window: *window as i64,
+                spot: *spot,
+                pressed: *pressed,
+            }
+        }
+        Order::Total(total) => Told::Total(*total),
+        Order::Close => Told::Close,
+    };
+    let beside: Vec<u8> = beside.into_iter().flat_map(u16::to_le_bytes).collect();
+    wire::encode(&told, &beside)
+}
+
+/// None if nobody of this program has said it.
+fn decode(frame: &[u8]) -> Option<Order> {
+    let (told, beside) = wire::decode::<Told>(frame).ok()?;
+    Some(match told {
+        Told::Rules {
+            skip,
+            leave,
+            likings,
+        } => Order::Rules(Rules {
+            skip,
+            leave,
+            likings,
+        }),
+        Told::Show {
+            folder,
+            path,
+            name,
+            title,
+            size,
+            modified,
+            total,
+            window,
+            spot,
+            pressed,
+        } => {
+            let units = beside.as_chunks::<2>().0.iter();
+            let units: Vec<u16> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
+            let (first, rest) = units.split_at_checked(path.unwrap_or(0))?;
+            let (name, id) = rest.split_at_checked(name)?;
+            let subject = Subject {
+                what: match (path, folder) {
+                    (None, _) => What::Other,
+                    (_, true) => What::Folder,
+                    (_, false) => What::File,
+                },
+                path: path.map(|_| OsString::from_wide(first)),
+                name: OsString::from_wide(name),
+                title,
+                size,
+                modified,
+                id: id.to_vec(),
+            };
+            Order::Show {
+                subject,
+                total,
+                window: window as isize,
+                spot,
+                pressed,
+            }
+        }
+        Told::Total(total) => Order::Total(total),
+        Told::Close => Order::Close,
+    })
 }
 
 /// The whole of that process's `main`. It ends when it is not listened to any more, and all it started with it.
 pub fn show(problems: Option<PathBuf>) -> ! {
     safe_read::quiet();
-    let _ = serve(problems, &mut io::stdin(), io::stdout());
-    std::process::exit(0)
+    let shown = serve(problems);
+    std::process::exit(shown.is_err().into())
 }
 
-fn serve(
-    problems: Option<PathBuf>,
-    from: &mut impl Read,
-    mut to: impl Write + Send + 'static,
-) -> io::Result<()> {
-    let mut config = Config::new(std::env::current_exe()?);
+/// The whole of the `main` of the process that opens a file.
+pub fn open(arguments: &[OsString]) -> ! {
+    safe_read::quiet();
+    preview_window::open::run(arguments)
+}
+
+fn serve(problems: Option<PathBuf>) -> io::Result<()> {
+    let program = std::env::current_exe()?;
+    let mut config = Config::new(&program);
     config.arguments = vec![READ.into()];
     config.problems = problems;
-    let previewer = Previewer::start(config, move |view| {
-        let _ = write_frame(&mut to, &wire::encode(&Seen::of(&view), &[]));
+    // Each file has readers of its own, so there is no next one to wait for.
+    config.ahead = false;
+    let mut to = io::stdout();
+    let (windows, remote) = Windows::new(Setup {
+        config,
+        make: Box::new(|content, _| Box::new(Counted::of(content))),
+        opener: program,
+        open: OPEN,
+        said: Box::new(move |said| {
+            let _ = write_frame(&mut to, &wire::encode(&Said::from(said), &[]));
+        }),
     })?;
-    while let Some(frame) = read_frame(from)? {
-        let Ok((order, path)) = wire::decode::<Order>(&frame) else {
+    std::thread::spawn(move || listen(&mut io::stdin(), &remote));
+    windows.run()
+}
+
+fn listen(from: &mut impl Read, remote: &Remote) {
+    while let Ok(Some(frame)) = read_frame(from) {
+        let Some(order) = decode(&frame) else {
             break;
         };
-        match order {
-            Order::File => {
-                previewer.select(Selected::File(path_of(path).into()));
-            }
-            Order::Item {
-                name,
-                size,
-                modified,
-            } => {
-                previewer.select(Selected::Item {
-                    name,
-                    size,
-                    modified,
-                });
-            }
-            Order::Skipped(name) => {
-                previewer.select(Selected::Skipped(name));
-            }
-            Order::Reload(choice) => previewer.reload(choice),
-            Order::Fetch(choice) => previewer.fetch(choice),
-        }
+        remote.tell(order);
     }
-    Ok(())
-}
-
-/// The order to show the file of this path.
-pub(crate) fn file(path: &OsStr) -> Vec<u8> {
-    let path: Vec<u8> = path.encode_wide().flat_map(u16::to_le_bytes).collect();
-    wire::encode(&Order::File, &path)
-}
-
-fn path_of(bytes: &[u8]) -> OsString {
-    let units = bytes.as_chunks::<2>().0.iter();
-    let units: Vec<u16> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
-    OsString::from_wide(&units)
+    remote.end();
 }
 
 /// The process, from the plug-in's side.
@@ -142,13 +225,15 @@ pub(crate) struct Running {
     /// To the thread that writes to it: one that does not listen keeps that thread waiting, and nobody else. Its input ends
     /// when this is dropped.
     input: SyncSender<Vec<u8>>,
+    /// How many orders it was given.
+    orders: u64,
 }
 
 impl Running {
     /// `heard` is told what it says, on a thread of its own, and nothing when it is gone.
     pub fn start(
         problems: &Path,
-        mut heard: impl FnMut(Option<Seen>) + Send + 'static,
+        mut heard: impl FnMut(Option<Said>) + Send + 'static,
     ) -> io::Result<Running> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut process = Command::new(std::env::current_exe()?)
@@ -172,25 +257,35 @@ impl Running {
         });
         std::thread::spawn(move || {
             while let Ok(Some(frame)) = read_frame(&mut output) {
-                let Ok((seen, _)) = wire::decode::<Seen>(&frame) else {
+                let Ok((said, _)) = wire::decode::<Said>(&frame) else {
                     break;
                 };
-                heard(Some(seen));
+                heard(Some(said));
             }
             heard(None);
         });
-        Ok(Running { process, input })
-    }
-
-    /// Gives it back if the process does not listen.
-    pub fn tell(&self, frame: Vec<u8>) -> Result<(), Vec<u8>> {
-        self.input.try_send(frame).map_err(|e| match e {
-            TrySendError::Full(frame) | TrySendError::Disconnected(frame) => frame,
+        Ok(Running {
+            process,
+            input,
+            orders: 0,
         })
     }
 
+    /// False if the process does not listen.
+    pub fn tell(&mut self, order: &Order) -> bool {
+        self.orders += 1;
+        self.input.try_send(encode(order)).is_ok()
+    }
+
+    /// Whether there is nothing more to come from it, when it says that there is no window after so many orders.
+    pub fn is_done(&self, orders: u64) -> bool {
+        self.orders == orders
+    }
+
     pub fn end(self) {
-        let Running { mut process, input } = self;
+        let Running {
+            mut process, input, ..
+        } = self;
         // That it is not spoken to any more is the word to end.
         drop(input);
         let since = Instant::now();
@@ -206,7 +301,7 @@ impl Running {
 
     /// One that never listens, with room for one order.
     #[cfg(test)]
-    pub fn deaf() -> (Running, std::sync::mpsc::Receiver<Vec<u8>>) {
+    pub fn deaf() -> (Running, Deaf) {
         let (input, orders) = sync_channel(1);
         // Any program will do: nobody hears from it here.
         let process = Command::new("cmd")
@@ -215,71 +310,101 @@ impl Running {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        (Running { process, input }, orders)
+        let running = Running {
+            process,
+            input,
+            orders: 0,
+        };
+        (running, Deaf(orders))
+    }
+}
+
+/// What was said to one that does not listen.
+#[cfg(test)]
+pub(crate) struct Deaf(std::sync::mpsc::Receiver<Vec<u8>>);
+
+#[cfg(test)]
+impl Deaf {
+    pub fn next(&self) -> Option<Order> {
+        decode(&self.0.try_recv().ok()?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    fn view(state: State) -> View {
-        View {
-            choice: 3,
-            name: "a.png".into(),
-            state,
-            actual: None,
-            changed: false,
-            gone: false,
-        }
+    fn there(order: &Order) -> Order {
+        decode(&encode(order)).unwrap()
     }
 
     #[test]
-    fn what_is_seen_says_what_the_view_does() {
-        let content = safe_read::Content {
-            parts: vec![Arc::from(&b"5"[..]), Arc::from(&b"9"[..])],
-            coming: false,
-            partial: None,
+    fn orders_cross_as_they_are() {
+        let rules = Rules {
+            skip: vec!["mp4".into(), "文".into()],
+            leave: true,
+            likings: [("text.wrap".to_string(), -1)].into(),
         };
-        let seen = Seen::of(&view(State::Content(content)));
-        assert_eq!((seen.choice, seen.content.as_deref()), (3, Some("9")));
-        assert_eq!((seen.button, seen.notes.len()), (None, 0));
+        let Order::Rules(same) = there(&Order::Rules(rules.clone())) else {
+            panic!("the rules");
+        };
+        assert_eq!(same, rules);
+        assert!(matches!(there(&Order::Total(7)), Order::Total(7)));
+        assert!(matches!(there(&Order::Close), Order::Close));
 
-        let card = |why| {
-            State::Card(safe_read::Card {
-                why,
-                size: Some(7),
-                modified: None,
-            })
-        };
-        let seen = Seen::of(&view(card(safe_read::Why::Online)));
-        assert_eq!(seen.button, Some((true, "下载并预览".into())));
-        assert_eq!((seen.size, seen.content), (Some(7), None));
-        let seen = Seen::of(&view(card(safe_read::Why::Failed(
-            safe_read::Reason::InUse,
-        ))));
-        assert_eq!(seen.button, Some((false, "重试".into())));
-    }
-
-    #[test]
-    fn words_cross_as_they_are() {
-        let item = Order::Item {
-            name: "x".into(),
-            size: Some(3),
-            modified: None,
-        };
-        let skipped = Order::Skipped("a.mp4".into());
-        for order in [item, skipped, Order::Reload(1), Order::Fetch(2)] {
-            let frame = wire::encode(&order, &[]);
-            assert_eq!(wire::decode::<Order>(&frame).unwrap().0, order);
-        }
         // Half of a character stands there alone: Windows takes that for a name.
         let odd = OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD83D, 0x61]);
-        for path in [OsString::from(r"C:\图片\a b.png"), odd] {
-            let frame = file(&path);
-            let (order, payload) = wire::decode::<Order>(&frame).unwrap();
-            assert_eq!((order, path_of(payload)), (Order::File, path));
+        for (what, path) in [
+            (What::File, Some(OsString::from(r"C:\图片\a b.png"))),
+            (What::File, Some(odd.clone())),
+            (What::Folder, Some(r"D:\".into())),
+            (What::Other, None),
+        ] {
+            let subject = Subject {
+                what,
+                path,
+                name: odd.clone(),
+                title: "标题".into(),
+                size: Some(3),
+                modified: None,
+                id: vec![0x3A, 0xD83D],
+            };
+            let order = Order::Show {
+                subject: subject.clone(),
+                total: 2,
+                window: -5,
+                spot: Some((-3, 4)),
+                pressed: Some(u32::MAX),
+            };
+            let Order::Show {
+                subject: same,
+                total: 2,
+                window: -5,
+                spot: Some((-3, 4)),
+                pressed: Some(u32::MAX),
+            } = there(&order)
+            else {
+                panic!("{order:?}");
+            };
+            assert_eq!(same, subject);
         }
+    }
+
+    #[test]
+    fn what_nobody_here_says_is_no_order() {
+        let short = Told::Show {
+            folder: false,
+            path: Some(9),
+            name: usize::MAX,
+            title: String::new(),
+            size: None,
+            modified: None,
+            total: 1,
+            window: 0,
+            spot: None,
+            pressed: None,
+        };
+        assert!(decode(&wire::encode(&short, &[0; 20])).is_none());
+        assert!(decode(b"").is_none());
     }
 }

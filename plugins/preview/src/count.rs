@@ -1,7 +1,10 @@
 //! Until there are decoders: reads files of every format to the end, and shows how many bytes that was.
 
+use preview_window::body::{Area, Body, Words};
+use preview_window::{Painter, Style};
 use safe_read::kind::Format;
 use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+use safe_read::Content;
 
 /// No file is read further.
 const LIMIT: u64 = 256 << 20;
@@ -42,5 +45,35 @@ impl Decoder for Count {
         } else {
             Extent::Whole
         })
+    }
+}
+
+/// How much was read, in the middle of the window.
+pub(crate) struct Counted(Words);
+
+impl Counted {
+    pub fn of(content: &Content) -> Counted {
+        let read = content.parts.last();
+        let read = read.map(|p| String::from_utf8_lossy(p).into_owned());
+        let says = format!("已读取 {} 字节", read.unwrap_or_default());
+        Counted(Words::new(vec![(Style::Plain, says)]))
+    }
+}
+
+impl Body for Counted {
+    fn height(&self, to: &Painter, width: f32) -> Option<f32> {
+        self.0.height(to, width)
+    }
+
+    fn draw(&self, to: &Painter, area: Area) {
+        self.0.draw(to, area);
+    }
+
+    fn says(&self) -> String {
+        self.0.says()
+    }
+
+    fn more(&mut self, content: &Content) {
+        *self = Counted::of(content);
     }
 }

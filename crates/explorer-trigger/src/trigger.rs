@@ -11,11 +11,21 @@ use crate::reader::Reader;
 use crate::shell::Real;
 use crate::win::{Ear, Waker};
 
+/// Where an item to be shown comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct From {
+    /// The window of File Explorer, or the desktop's.
+    pub window: isize,
+    /// When Space was pressed for it, as `GetTickCount` counts. None if nobody pressed it: the preview that is open follows
+    /// the selection, and one that was closed meanwhile is not to open again.
+    pub pressed: Option<u32>,
+}
+
 /// What to do with the preview.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
     /// Show this in place of what is shown; so many are selected in all.
-    Show(Item, u32),
+    Show(Item, u32, From),
     /// What is shown stays; so many are selected now.
     Total(u32),
     Close,

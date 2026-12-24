@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use crate::before::{since, Before, Focus, List, Meant, Tick};
 use crate::machine::{Effect, Key, Machine, Options, Reading, Up, GIVE_UP};
 use crate::reader::{Ask, Reader, Said, Way};
-use crate::trigger::Act;
+use crate::trigger::{Act, From};
 use crate::typing::Typing;
 use crate::win::{self, Ear, Event, Heard, Hooks};
 
@@ -594,8 +594,13 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             match effect {
                 Effect::Read(press, list) => self.reader.ask(Ask::Press(press, list), now),
                 Effect::Look(look, source) => self.reader.ask(Ask::Look(look, source), now),
-                Effect::Show(item, total) => {
-                    (self.act)(Act::Show(item, total));
+                Effect::Show(item, total, pressed) => {
+                    let ago = pressed.map(|at| now.saturating_duration_since(at).as_millis());
+                    let from = From {
+                        window: self.machine.source().map_or(0, |s| s.window),
+                        pressed: ago.map(|ago| win::tick().wrapping_sub(ago as u32)),
+                    };
+                    (self.act)(Act::Show(item, total, from));
                     self.listen_to();
                 }
                 Effect::Total(total) => (self.act)(Act::Total(total)),

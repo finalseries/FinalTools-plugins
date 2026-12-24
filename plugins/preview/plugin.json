@@ -4,7 +4,7 @@
   "name": "文件预览",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "开发中，还不能显示内容：只安全地读取选中的文件，报告读到了多少。不联网，不保存看过的文件。",
+  "description": "开发中，还不能显示内容：在文件资源管理器里按空白键打开预览窗口，安全地读取选中的文件，报告读到了多少。不联网，不保存看过的文件。",
   "keywords": ["预览", "preview", "yulan"],
   "entry": "preview.exe",
   "background": true

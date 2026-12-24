@@ -1,34 +1,21 @@
-//! What the panel shows: the settings, and in place of the window there is not yet, what became of the last file.
+//! What the panel shows: the settings, and a place to drop a file on.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use ft_plugin_guest::core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Tree};
 
 use crate::settings::{Settings, Trouble};
-use crate::shown::{Order, Seen};
 
 /// Switches, buttons and fields, by their ids.
 pub const ON: &str = "on";
 pub const HOLD: &str = "hold";
+pub const LEAVE: &str = "leave";
 pub const RETRY: &str = "retry";
 pub const UNDERSTOOD: &str = "understood";
 pub const LOOK: &str = "look";
 pub const EXTENSION: &str = "extension";
 pub const ADD: &str = "add";
 pub const SKIP: &str = "skip";
-const RELOAD: &str = "reload";
-const FETCH: &str = "fetch";
-/// Longer names are cut: the panel refuses a text that is too long as a whole.
-const LONG: usize = 300;
-
-/// What became of the last file.
-#[derive(Debug, Default)]
-pub(crate) enum Shown {
-    #[default]
-    Nothing,
-    Seen(Seen),
-    Says(&'static str),
-}
 
 pub(crate) struct Look<'a> {
     pub settings: &'a Settings,
@@ -38,23 +25,8 @@ pub(crate) struct Look<'a> {
     /// What is in the field for another extension, and why the last one was not taken or a setting not kept.
     pub draft: &'a str,
     pub refused: Option<&'a str>,
-    pub shown: &'a Shown,
-    /// How many are selected.
-    pub total: u32,
-    /// The number of the process that shows it.
-    pub process: u64,
-}
-
-/// What was meant by a press on button `id`: something about what the process of that number showed.
-pub fn pressed(id: &str) -> Option<(u64, Order)> {
-    let mut parts = id.split('.');
-    let does = parts.next()?;
-    let (process, choice) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-    match does {
-        RELOAD => Some((process, Order::Reload(choice))),
-        FETCH => Some((process, Order::Fetch(choice))),
-        _ => None,
-    }
+    /// Why there is no preview any more, if nobody closed it.
+    pub broken: Option<&'a str>,
 }
 
 /// The id of an extension's row: the panel may show one that is gone by now, so its place in the list will not do.
@@ -94,12 +66,25 @@ pub(crate) fn of(look: &Look) -> Tree {
         settings.hold,
         settings.on,
     ));
-    let limits = "在文件资源管理器或桌面选取文件，按空白键预览，再按一次关闭。\
+    let leaves = "离开时关闭：切换到其他窗口时关闭预览，固定的除外";
+    all.push(toggle(LEAVE, leaves, settings.leave, settings.on));
+    let limits = "在文件资源管理器或桌面选取文件，按空白键预览，再按一次关闭。固定的预览会一直留着，直到把它关闭。\
         以管理员身份运行的窗口里没有作用。要在关闭这个面板后继续使用，请保持「在后台运行」开启。";
     all.push(text("limits", limits, TextStyle::Hint));
 
     all.push(node("line1", Kind::Divider));
-    shown(look, &mut all);
+    if let Some(broken) = look.broken {
+        all.push(text("broken", broken, TextStyle::Body));
+    }
+    let drop_zone = Kind::DropZone {
+        label: "也可以把要预览的文件拖到这里".into(),
+        accept: Vec::new(),
+        multiple: false,
+        slim: true,
+    };
+    all.push(node("file", drop_zone));
+    let so_far = "开发中：还不能显示文件的内容，预览窗口里只写读取了多少字节";
+    all.push(text("so_far", so_far, TextStyle::Hint));
 
     all.push(node("line2", Kind::Divider));
     all.push(text("skips", "略过的类型", TextStyle::Title));
@@ -136,47 +121,6 @@ pub(crate) fn of(look: &Look) -> Tree {
     }
 }
 
-/// `process` is in the id of a button, and the choice: the panel may show one file a moment longer when another is chosen
-/// already, and what is pressed is meant for the one that is seen.
-fn shown(look: &Look, all: &mut Vec<Node>) {
-    let drop_zone = Kind::DropZone {
-        label: "也可以把要预览的文件拖到这里".into(),
-        accept: Vec::new(),
-        multiple: false,
-        slim: true,
-    };
-    all.push(node("file", drop_zone));
-    let seen = match look.shown {
-        Shown::Seen(seen) => seen,
-        Shown::Nothing => {
-            let says = "开发中：只读取文件并在这里报告结果，还没有预览窗口";
-            return all.push(text("says", says, TextStyle::Hint));
-        }
-        Shown::Says(says) => return all.push(text("says", says, TextStyle::Hint)),
-    };
-    all.push(text("name", &seen.name, TextStyle::Title));
-    if look.total > 1 {
-        let total = format!("已选取 {} 个项目，这是第一个", look.total);
-        all.push(text("total", &total, TextStyle::Body));
-    }
-    if let Some(read) = &seen.content {
-        let read = format!("已读取 {read} 字节");
-        all.push(text("content", &read, TextStyle::Body));
-    }
-    for (n, note) in seen.notes.iter().enumerate() {
-        all.push(text(&format!("note{n}"), note, TextStyle::Body));
-    }
-    if let Some(size) = seen.size {
-        let size = format!("大小：{size} 字节");
-        all.push(text("size", &size, TextStyle::Hint));
-    }
-    if let Some((fetches, label)) = &seen.button {
-        let does = if *fetches { FETCH } else { RELOAD };
-        let id = format!("{does}.{}.{}", look.process, seen.choice);
-        all.push(button(&id, label));
-    }
-}
-
 fn toggle(id: &str, label: &str, on: bool, enabled: bool) -> Node {
     let kind = Kind::Toggle {
         label: label.into(),
@@ -197,11 +141,7 @@ fn button(id: &str, label: &str) -> Node {
 }
 
 fn text(id: &str, text: &str, style: TextStyle) -> Node {
-    let mut text = text.to_string();
-    if let Some((at, _)) = text.char_indices().nth(LONG) {
-        text.truncate(at);
-        text.push('…');
-    }
+    let text = text.into();
     node(id, Kind::Text { text, style })
 }
 
@@ -218,14 +158,6 @@ mod tests {
 
     #[test]
     fn every_panel_is_one_the_host_takes() {
-        let seen = Shown::Seen(Seen {
-            choice: u64::MAX,
-            name: "长".repeat(40_000),
-            notes: vec!["a".into(), "b".repeat(9_000)],
-            content: Some("12".into()),
-            size: Some(5),
-            button: Some((true, "下载并预览".into())),
-        });
         let mut full = Settings::default();
         for n in 0..200 {
             full.add(&format!("{n:长>32}")).unwrap();
@@ -237,30 +169,17 @@ mod tests {
                 Some(Trouble::Unread),
                 Some(Trouble::Damaged("a".into())),
             ] {
-                for shown in [&Shown::Nothing, &Shown::Says("x"), &seen] {
-                    let tree = of(&Look {
-                        settings,
-                        trouble: trouble.clone(),
-                        works: false,
-                        draft: "mp",
-                        refused: Some("x"),
-                        shown,
-                        total: 5_000,
-                        process: u64::MAX,
-                    });
-                    assert_eq!(tree.check(), Ok(()));
-                    assert!(tree.find(RETRY).is_some());
-                }
+                let tree = of(&Look {
+                    settings,
+                    trouble: trouble.clone(),
+                    works: false,
+                    draft: "mp",
+                    refused: Some("x"),
+                    broken: Some("x"),
+                });
+                assert_eq!(tree.check(), Ok(()));
+                assert!(tree.find(RETRY).is_some());
             }
-        }
-    }
-
-    #[test]
-    fn a_button_is_about_what_was_seen_with_it() {
-        assert_eq!(pressed("fetch.2.7"), Some((2, Order::Fetch(7))));
-        assert_eq!(pressed("reload.1.3"), Some((1, Order::Reload(3))));
-        for id in ["fetch", "fetch.1", "file.1.2", "fetch.a.1", "", ON, LOOK] {
-            assert_eq!(pressed(id), None, "{id}");
         }
     }
 }

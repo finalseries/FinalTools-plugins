@@ -26,7 +26,17 @@ fn reading(selected: &[&str]) -> Reading {
 }
 
 fn shown(name: &str, total: u32) -> Vec<Effect> {
-    vec![Effect::Show(Item::test(name), total)]
+    vec![Effect::Show(Item::test(name), total, None)]
+}
+
+/// Of a Space. When it came has a test of its own.
+fn timeless(mut effects: Vec<Effect>) -> Vec<Effect> {
+    for effect in &mut effects {
+        if let Effect::Show(_, _, pressed) = effect {
+            assert!(pressed.take().is_some());
+        }
+    }
+    effects
 }
 
 /// A machine, the clock, and a list that is always in front and answers at once unless told otherwise.
@@ -68,7 +78,7 @@ impl Desk {
         };
         let mut effects = self.machine.meant(press, true, None, now);
         effects.extend(self.machine.read(press, Some(said.clone()), now));
-        effects
+        timeless(effects)
     }
 
     fn up(&mut self, key: Key) -> Vec<Effect> {
@@ -117,6 +127,20 @@ impl Desk {
         }
         all.into_iter().map(|e| e.1).collect()
     }
+}
+
+#[test]
+fn it_says_when_the_space_came_and_that_none_did() {
+    let mut desk = Desk::new();
+    let (press, at) = (desk.down(Key::Space), desk.now());
+    desk.at += 70;
+    let now = desk.now();
+    desk.machine.meant(press.unwrap(), true, None, now);
+    let said = desk
+        .machine
+        .read(press.unwrap(), Some(reading(&["a"])), now);
+    assert_eq!(said, [Effect::Show(Item::test("a"), 1, Some(at))]);
+    assert_eq!(desk.change(&reading(&["b"])), shown("b", 1));
 }
 
 #[test]
@@ -239,7 +263,7 @@ fn what_comes_too_late_is_not_shown() {
                 effects.extend(desk.machine.meant(press, true, None, now));
             }
             let expected = if opens { shown("a", 1) } else { vec![] };
-            assert_eq!(effects, expected, "{after} {meant_first}");
+            assert_eq!(timeless(effects), expected, "{after} {meant_first}");
         }
     }
     // Though what was selected before is known.
@@ -313,7 +337,7 @@ fn what_was_selected_when_the_key_came_counts() {
     let after = reading(&["a", "b"]);
     let mut effects = desk.machine.read(press, Some(after.clone()), now);
     effects.extend(desk.machine.meant(press, true, Some(reading(&["b"])), now));
-    assert_eq!(effects, shown("b", 1));
+    assert_eq!(timeless(effects), shown("b", 1));
     let followed = desk.pass(400, &after);
     assert!(followed[0].0 <= 20);
     assert_eq!(followed[0].1, shown("a", 2)[0]);

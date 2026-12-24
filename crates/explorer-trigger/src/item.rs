@@ -26,6 +26,8 @@ pub struct Item {
     pub modified: Option<u64>,
     /// What only this item has: File Explorer's own name for it.
     pub id: Vec<u16>,
+    /// Where on the screen its icon is. Said of one on the desktop, which is on every screen.
+    pub spot: Option<(i32, i32)>,
 }
 
 #[cfg(test)]
@@ -39,6 +41,7 @@ impl Item {
             size: None,
             modified: None,
             id: name.encode_utf16().collect(),
+            spot: None,
         }
     }
 }

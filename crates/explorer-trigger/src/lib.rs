@@ -27,4 +27,4 @@ mod win;
 
 pub use item::{Item, What};
 pub use machine::Options;
-pub use trigger::{Act, Trigger};
+pub use trigger::{Act, From, Trigger};

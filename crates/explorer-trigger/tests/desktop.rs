@@ -417,7 +417,7 @@ impl Desk {
 
     fn shows(&self, name: &str, total: u32, limit: Duration) {
         let (act, after) = self.next(limit).expect(name);
-        let Act::Show(item, all) = &act else {
+        let Act::Show(item, all, _) = &act else {
             panic!("{act:?} for {name}");
         };
         assert_eq!((item.name.to_str(), *all), (Some(name), total));
@@ -657,7 +657,7 @@ fn keys_open_follow_and_close() {
     }
     send(VK_DOWN, true);
     let mut last = None;
-    while let Ok(Act::Show(item, _)) = desk.acts.recv_timeout(FOLLOWS) {
+    while let Ok(Act::Show(item, ..)) = desk.acts.recv_timeout(FOLLOWS) {
         last = Some(item);
     }
     let last = last.expect("it follows");
@@ -767,7 +767,7 @@ fn renaming_and_typing_are_left_alone() {
     while let Ok(act) = desk.acts.recv_timeout(ms(250)) {
         last = Some(act);
     }
-    let Some(Act::Show(item, 1)) = last else {
+    let Some(Act::Show(item, 1, _)) = last else {
         panic!("{last:?}");
     };
     assert_eq!(item.name, "b one.txt");
@@ -1306,7 +1306,7 @@ fn the_desktop_is_a_list_too() {
     nap(900);
     let _ = tab;
     // What the person has there is nobody's business.
-    let (Some((Act::Show(_, 1), after)), Some((Act::Close, _))) = (said, closed) else {
+    let (Some((Act::Show(_, 1, _), after)), Some((Act::Close, _))) = (said, closed) else {
         panic!("it does not open and close");
     };
     println!("  after {after:?}");

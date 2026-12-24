@@ -1,0 +1,286 @@
+//! How large a window is and where. Lengths are in the dots of the screen, but for those that are said to be in units: one
+//! is a dot at 100 %.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// The least a window can be, in units.
+pub const LEAST: Size = Size { w: 360, h: 240 };
+/// That of content without a size of its own, in units.
+pub const PLAIN: Size = Size { w: 960, h: 640 };
+/// As much of a window stays where the mouse gets hold of it, in units.
+const GRIP: i32 = 48;
+
+pub fn units(n: i32, dpi: u32) -> i32 {
+    ((i64::from(n) * i64::from(dpi) + 48) / 96) as i32
+}
+
+impl Rect {
+    pub fn size(self) -> Size {
+        Size {
+            w: self.w,
+            h: self.h,
+        }
+    }
+
+    pub fn middle(self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+}
+
+/// The least and the most a window may be here.
+fn bounds(work: Rect, dpi: u32) -> (Size, Size) {
+    let least = Size {
+        w: units(LEAST.w, dpi).min(work.w),
+        h: units(LEAST.h, dpi).min(work.h),
+    };
+    let most = Size {
+        w: (work.w * 3 / 4).max(least.w),
+        h: (work.h * 3 / 4).max(least.h),
+    };
+    (least, most)
+}
+
+/// For content without a size of its own: `size` if that may be.
+pub fn plain(size: Size, work: Rect, dpi: u32) -> Size {
+    let (least, most) = bounds(work, dpi);
+    Size {
+        w: size.w.clamp(least.w, most.w),
+        h: size.h.clamp(least.h, most.h),
+    }
+}
+
+/// For content of this size, with `around` it what else is in the window. It is made smaller if need be, and never larger.
+pub fn fit(content: Size, around: Size, work: Rect, dpi: u32) -> Size {
+    let (_, most) = bounds(work, dpi);
+    let content = within(
+        content,
+        Size {
+            w: (most.w - around.w).max(1),
+            h: (most.h - around.h).max(1),
+        },
+    );
+    let size = Size {
+        w: content.w + around.w,
+        h: content.h + around.h,
+    };
+    plain(size, work, dpi)
+}
+
+/// `size` as it is seen in `room`: whole, not larger than it is, and as wide for its height as it is.
+pub fn within(size: Size, room: Size) -> Size {
+    let (w, h) = (i64::from(size.w.max(1)), i64::from(size.h.max(1)));
+    let (rw, rh) = (i64::from(room.w.max(1)), i64::from(room.h.max(1)));
+    let (w, h) = if w <= rw && h <= rh {
+        (w, h)
+    } else if w * rh >= h * rw {
+        (rw, (h * rw + w / 2) / w)
+    } else {
+        ((w * rh + h / 2) / h, rh)
+    };
+    Size {
+        w: w.max(1) as i32,
+        h: h.max(1) as i32,
+    }
+}
+
+/// With its middle there, but not over the edge.
+pub fn around(middle: (i32, i32), size: Size, work: Rect) -> Rect {
+    let at = Rect {
+        x: middle.0 - size.w / 2,
+        y: middle.1 - size.h / 2,
+        w: size.w,
+        h: size.h,
+    };
+    inside(at, work)
+}
+
+/// The whole of it on the screen, smaller if there is no room.
+pub fn inside(at: Rect, work: Rect) -> Rect {
+    let (w, h) = (at.w.min(work.w), at.h.min(work.h));
+    Rect {
+        x: at.x.clamp(work.x, work.x + work.w - w),
+        y: at.y.clamp(work.y, work.y + work.h - h),
+        w,
+        h,
+    }
+}
+
+/// Where it was dropped, or as near to that as leaves some of its top for the mouse.
+pub fn reachable(at: Rect, work: Rect, dpi: u32) -> Rect {
+    let grip = units(GRIP, dpi).min(at.w);
+    Rect {
+        x: at.x.clamp(work.x + grip - at.w, work.x + work.w - grip),
+        y: at.y.clamp(work.y, (work.y + work.h - grip).max(work.y)),
+        ..at
+    }
+}
+
+/// How the parts of a window share its inside, from the top: the name, the buttons, what there is to say, the content, and
+/// one line about where the file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub name: Rect,
+    pub tools: Rect,
+    pub notes: Rect,
+    pub content: Rect,
+    pub status: Rect,
+}
+
+/// In units.
+pub const BUTTON: i32 = 36;
+const NAME: i32 = 36;
+const TOOLS: i32 = 40;
+const NOTE: i32 = 22;
+const STATUS: i32 = 26;
+
+/// The height of all but the content, in dots.
+pub fn chrome(notes: i32, action: bool, dpi: u32) -> i32 {
+    units(NAME, dpi) + units(TOOLS, dpi) + noted(notes, action, dpi) + units(STATUS, dpi)
+}
+
+fn noted(notes: i32, action: bool, dpi: u32) -> i32 {
+    let text = if notes > 0 { notes * NOTE + 8 } else { 0 };
+    units(text.max(if action { TOOLS } else { 0 }), dpi)
+}
+
+pub fn layout(inside: Size, notes: i32, action: bool, dpi: u32) -> Layout {
+    let (name, tools, status) = (units(NAME, dpi), units(TOOLS, dpi), units(STATUS, dpi));
+    // The content has some room however much there is to say.
+    let free = (inside.h - name - tools - status).max(0);
+    let noted = noted(notes, action, dpi).min(free * 2 / 3);
+    let row = |y, h| Rect {
+        x: 0,
+        y,
+        w: inside.w,
+        h,
+    };
+    Layout {
+        name: row(0, name),
+        tools: row(name, tools),
+        notes: row(name + tools, noted),
+        content: row(name + tools + noted, free - noted),
+        status: row(name + tools + free, status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HD: Rect = Rect {
+        x: 0,
+        y: 0,
+        w: 1707,
+        h: 912,
+    };
+    const FRAME: Size = Size { w: 16, h: 110 };
+
+    fn at(w: i32, h: i32) -> Size {
+        Size { w, h }
+    }
+
+    #[test]
+    fn content_with_a_size_gets_a_window_of_it() {
+        assert_eq!(fit(at(800, 500), FRAME, HD, 96), at(816, 610), "as it is");
+        let wide = fit(at(8_000, 1_000), FRAME, HD, 96);
+        assert_eq!(wide.w, 1_280);
+        assert_eq!(wide.h, 268);
+        let tall = fit(at(4_000, 6_000), FRAME, HD, 96);
+        assert_eq!(tall.h, 684);
+        assert_eq!(tall.w, 16 + (4_000 * 574 + 3_000) / 6_000);
+        assert_eq!(fit(at(3, 3), FRAME, HD, 96), LEAST);
+        // Nothing of it is out of shape, or missing.
+        assert_eq!(fit(at(10, 8_000), FRAME, HD, 96), at(360, 684));
+        assert_eq!(within(at(10, 8_000), at(344, 574)), at(1, 574));
+        assert_eq!(within(at(300, 200), at(344, 574)), at(300, 200));
+        assert_eq!(within(at(688, 100), at(344, 574)), at(344, 50));
+    }
+
+    #[test]
+    fn no_window_is_over_three_quarters_but_the_least_there_is() {
+        let screens = [(1_707, 912), (3_840, 2_112), (400, 280), (300, 200)];
+        for (w, h) in screens {
+            for dpi in [96, 144, 192] {
+                let work = Rect {
+                    x: -50,
+                    y: 30,
+                    w,
+                    h,
+                };
+                let least = at(units(360, dpi).min(w), units(240, dpi).min(h));
+                for content in [at(1, 1), at(500, 9_000), at(9_000, 500), at(700, 500)] {
+                    let size = fit(content, FRAME, work, dpi);
+                    assert!(size.w >= least.w && size.h >= least.h);
+                    assert!(size.w <= (w * 3 / 4).max(least.w));
+                    assert!(size.h <= (h * 3 / 4).max(least.h));
+                    let first = around(work.middle(), size, work);
+                    assert_eq!(inside(first, work), first);
+                }
+            }
+        }
+        assert_eq!(plain(PLAIN, HD, 96), at(960, 640));
+        let small = Rect {
+            w: 400,
+            h: 280,
+            ..HD
+        };
+        assert_eq!(plain(PLAIN, small, 96), LEAST);
+    }
+
+    #[test]
+    fn the_middle_stays_unless_that_is_over_the_edge() {
+        let one = around((800, 400), at(400, 300), HD);
+        assert_eq!(one.middle(), (800, 400));
+        assert_eq!(around(one.middle(), at(700, 500), HD).middle(), (800, 400));
+        let edge = around((1_600, 850), at(700, 500), HD);
+        assert_eq!((edge.x, edge.y), (1_007, 412));
+        let large = Rect {
+            x: 9_000,
+            y: -900,
+            w: 5_000,
+            h: 5_000,
+        };
+        assert_eq!(inside(large, HD), HD);
+    }
+
+    #[test]
+    fn some_of_it_can_be_taken_hold_of() {
+        let far = |x, y| Rect {
+            x,
+            y,
+            w: 600,
+            h: 400,
+        };
+        assert_eq!(reachable(far(-500, 800), HD, 96), far(-500, 800));
+        assert_eq!(reachable(far(-900, 950), HD, 96), far(-552, 864));
+        assert_eq!(reachable(far(3_000, -80), HD, 96), far(1_659, 0));
+    }
+
+    #[test]
+    fn the_least_window_has_its_name_and_some_content() {
+        for dpi in [96, 120, 144, 192] {
+            let inside = at(units(LEAST.w - 16, dpi), units(LEAST.h - 8, dpi));
+            for notes in 0..6 {
+                let all = layout(inside, notes, notes % 2 == 0, dpi);
+                assert_eq!(all.name.h, units(36, dpi));
+                assert!(all.content.h >= units(40, dpi), "{notes}");
+                assert_eq!(all.status.y + all.status.h, inside.h);
+                assert_eq!(all.content.y + all.content.h, all.status.y);
+            }
+            // Seven buttons and the two that are always there.
+            assert!(inside.w >= units(7 * BUTTON, dpi));
+        }
+    }
+}

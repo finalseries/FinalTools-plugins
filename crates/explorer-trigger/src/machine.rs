@@ -84,7 +84,8 @@ pub enum Effect {
     Read(u64, List),
     /// Ask what is selected in this window now, for the look of that number.
     Look(u64, Source),
-    Show(Item, u32),
+    /// The item, how many are selected, and when the Space for it came. None if there was none: the selection changed.
+    Show(Item, u32, Option<Instant>),
     /// The same item, and so many selected in all.
     Total(u32),
     Close,
@@ -416,7 +417,7 @@ impl Machine {
         let before = std::mem::replace(&mut active.selected, selected);
         if active.item.id != item.id {
             active.item = item.clone();
-            vec![Effect::Show(item, selected)]
+            vec![Effect::Show(item, selected, None)]
         } else if before != selected {
             vec![Effect::Total(selected)]
         } else {
@@ -500,7 +501,7 @@ impl Machine {
         // The selection may be another one since the key.
         self.looking = None;
         self.next = Some(now);
-        vec![Effect::Show(item, selected)]
+        vec![Effect::Show(item, selected, Some(press.at))]
     }
 }
 

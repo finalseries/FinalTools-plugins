@@ -1,18 +1,19 @@
-//! The part that stays: hears what the trigger, the panel and the preview say, one after another on a thread of its own, and
-//! has the preview show it. FinalTools never waits for it.
+//! The part that stays: hears what the trigger, the panel and the windows say, one after another on a thread of its own, and
+//! has the windows show it. FinalTools never waits for it.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use explorer_trigger::{Act, Item, Options, Trigger, What};
+use explorer_trigger::{Act, From, Item, Options, Trigger, What};
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::ui::Event;
-use ft_plugin_guest::core::wire;
 use ft_plugin_guest::Remote;
+use preview_window::desk::{self, Rules, Subject};
+use preview_window::Order;
 
-use crate::panel::{self, Look, Shown};
+use crate::panel::{self, Look};
 use crate::settings::{Store, Trouble};
-use crate::shown::{self, Order, Running, Seen};
+use crate::shown::{Running, Said};
 
 /// Characters the field for an extension keeps. More are refused all the same.
 const DRAFT: usize = 64;
@@ -24,12 +25,12 @@ pub(crate) enum Word {
     Open(Remote, Sender<()>),
     Event(Event),
     Close,
-    /// What the preview of this number says; None when it is gone.
-    Preview(u64, Option<Seen>),
+    /// What the process of this number with the windows says; None when it is gone.
+    Said(u64, Option<Said>),
     Act(Act),
     /// The trigger of this number ended by itself.
     Broke(u64),
-    /// Everything is to end. Answered when the preview has.
+    /// Everything is to end. Answered when the windows have.
     End(Sender<()>),
 }
 
@@ -39,6 +40,7 @@ pub(crate) fn start(data: PathBuf) -> Sender<Word> {
     let to = words.clone();
     std::thread::spawn(move || {
         let mut resident = Resident::new(data, to);
+        resident.apply();
         resident.listen();
         resident.run(&heard);
     });
@@ -60,13 +62,12 @@ struct Resident {
     draft: String,
     refused: Option<String>,
     running: Option<Running>,
-    /// Counts the previews: only the last one is heard.
+    /// Counts the processes with the windows: only the last one is heard.
     process: u64,
-    shown: Shown,
-    /// What File Explorer has selected and the preview shows. None when it shows a file dropped on the panel.
-    item: Option<Item>,
-    skipped: bool,
-    total: u32,
+    /// What the windows go by.
+    rules: Rules,
+    /// The windows are gone though nobody closed them, for this reason.
+    broken: Option<&'static str>,
 }
 
 impl Resident {
@@ -84,10 +85,8 @@ impl Resident {
             refused: None,
             running: None,
             process: 0,
-            shown: Shown::Nothing,
-            item: None,
-            skipped: false,
-            total: 0,
+            rules: Rules::default(),
+            broken: None,
         }
     }
 
@@ -116,22 +115,14 @@ impl Resident {
                 let _ = done.send(());
                 return;
             }
-            Word::Close => {
-                self.panel = None;
-                // One of File Explorer's stays: it has nothing to do with the panel.
-                if self.item.is_none() {
-                    self.close();
-                }
-            }
+            // The windows have nothing to do with the panel.
+            Word::Close => self.panel = None,
             Word::Event(event) => self.event(event),
-            Word::Preview(number, said) => {
+            Word::Said(number, said) => {
                 if number != self.process {
                     return;
                 }
-                match said {
-                    Some(seen) => self.shown = Shown::Seen(seen),
-                    None => self.broke("预览意外结束了，请重新选择文件"),
-                }
+                self.said(said);
             }
             Word::Act(act) => self.act(act),
             Word::Broke(number) => {
@@ -139,8 +130,9 @@ impl Resident {
                     return;
                 }
                 (self.trigger, self.works) = (None, false);
-                if self.item.is_some() {
-                    self.close();
+                // Nothing says any more what the preview is to follow.
+                if let Some(running) = &mut self.running {
+                    running.tell(&Order::Close);
                 }
             }
             Word::End(_) => {}
@@ -158,9 +150,7 @@ impl Resident {
             works: self.works,
             draft: &self.draft,
             refused: self.refused.as_deref(),
-            shown: &self.shown,
-            total: self.total,
-            process: self.process,
+            broken: self.broken,
         }));
     }
 
@@ -187,15 +177,24 @@ impl Resident {
                 if let Some(trigger) = &self.trigger {
                     trigger.forget();
                 }
-                (self.item, self.skipped, self.total) = (None, false, 0);
-                let item = Order::Item {
-                    name: file.name,
-                    size: Some(file.size),
-                    modified: None,
-                };
-                self.show(match file.path {
-                    Some(path) => shown::file(path.as_ref()),
-                    None => wire::encode(&item, &[]),
+                let name = file.name.clone();
+                self.show(&Order::Show {
+                    subject: Subject {
+                        what: match file.path {
+                            Some(_) => desk::What::File,
+                            None => desk::What::Other,
+                        },
+                        path: file.path.map(Into::into),
+                        name: name.into(),
+                        title: file.name,
+                        size: Some(file.size),
+                        modified: None,
+                        id: Vec::new(),
+                    },
+                    total: 1,
+                    window: 0,
+                    spot: None,
+                    pressed: Some(preview_window::tick()),
                 });
             }
             Event::Clicked { id } => self.click(&id),
@@ -203,6 +202,7 @@ impl Resident {
                 match id.as_str() {
                     panel::ON => s.on = on,
                     panel::HOLD => s.hold = on,
+                    panel::LEAVE => s.leave = on,
                     _ => {}
                 }
                 Ok(())
@@ -229,14 +229,7 @@ impl Resident {
                 Some(trigger) => trigger.retry(),
                 None => self.listen(),
             },
-            _ => {
-                if let Some((process, order)) = panel::pressed(id) {
-                    // One of a process before this one says nothing about what this one shows.
-                    if process == self.process {
-                        self.press(&order);
-                    }
-                }
-            }
+            _ => {}
         }
     }
 
@@ -271,12 +264,19 @@ impl Resident {
         if let Some(trigger) = &self.trigger {
             trigger.set(options);
         }
-        if self
-            .item
-            .as_ref()
-            .is_some_and(|i| self.skips(i) != self.skipped)
-        {
-            self.show_item();
+        let settings = self.store.now();
+        let rules = Rules {
+            skip: settings.skip.clone(),
+            leave: settings.leave,
+            likings: settings.likings.clone(),
+        };
+        if self.rules == rules {
+            return;
+        }
+        self.rules = rules;
+        let order = Order::Rules(self.rules.clone());
+        if self.running.as_mut().is_some_and(|r| !r.tell(&order)) {
+            self.broke("预览没有响应，请重新选择文件");
         }
     }
 
@@ -304,90 +304,90 @@ impl Resident {
     fn act(&mut self, act: Act) {
         match act {
             Act::Works(works) => self.works = works,
-            Act::Show(item, total) => {
-                (self.item, self.total) = (Some(item), total);
-                self.show_item();
-            }
-            // What was said of an item before a file was dropped on the panel.
-            _ if self.item.is_none() => {}
-            Act::Total(total) => self.total = total,
-            Act::Close => self.close(),
+            Act::Show(item, total, From { window, pressed }) => self.show(&Order::Show {
+                spot: item.spot,
+                subject: subject(item),
+                total,
+                window,
+                pressed,
+            }),
+            Act::Total(total) => self.go_on(&Order::Total(total)),
+            Act::Close => self.go_on(&Order::Close),
         }
     }
 
-    fn skips(&self, item: &Item) -> bool {
-        item.what == What::File && self.store.now().skips(&item.name)
-    }
-
-    fn show_item(&mut self) {
-        let Some(item) = self.item.take() else {
+    /// In the windows there are, or in one that is opened for it.
+    fn show(&mut self, order: &Order) {
+        if self.running.as_mut().is_some_and(|r| r.tell(order)) {
+            self.broken = None;
             return;
-        };
-        self.skipped = self.skips(&item);
-        self.show(match &item.path {
-            Some(_) if self.skipped => {
-                let name = item.name.to_string_lossy().into_owned();
-                wire::encode(&Order::Skipped(name), &[])
+        }
+        // Of a process that does not listen, or of none: only who asks for a preview gets one.
+        let asked = matches!(
+            order,
+            Order::Show {
+                pressed: Some(_),
+                ..
             }
-            Some(path) => shown::file(path),
-            None => {
-                let order = Order::Item {
-                    name: item.title.clone(),
-                    size: item.size,
-                    modified: item.modified,
-                };
-                wire::encode(&order, &[])
-            }
-        });
-        self.item = Some(item);
-    }
-
-    /// In the preview there is, or one that is started for it.
-    fn show(&mut self, mut frame: Vec<u8>) {
-        if let Some(running) = &self.running {
-            frame = match running.tell(frame) {
-                Ok(()) => return,
-                Err(frame) => frame,
-            };
+        );
+        if !asked {
+            return self.go_on(order);
         }
         self.end();
         let (number, words) = (self.process, self.words.clone());
         let heard = move |said| {
-            let _ = words.send(Word::Preview(number, said));
+            let _ = words.send(Word::Said(number, said));
         };
         match Running::start(&self.data.join("problems"), heard) {
-            Ok(running) => {
-                let _ = running.tell(frame);
-                self.running = Some(running);
+            Ok(mut running) => {
+                running.tell(&Order::Rules(self.rules.clone()));
+                running.tell(order);
+                (self.running, self.broken) = (Some(running), None);
             }
             Err(_) => self.broke("预览没有启动，请再试一次"),
         }
     }
 
-    /// A button of what is shown.
-    fn press(&mut self, order: &Order) {
-        let Some(running) = &self.running else {
-            return;
-        };
-        if running.tell(wire::encode(order, &[])).is_err() {
-            // Another one would not know what the button is about.
-            self.broke("预览没有响应，请重新选择文件");
+    /// About a preview that is there. If none is, that is not what the trigger thinks.
+    fn go_on(&mut self, order: &Order) {
+        match &mut self.running {
+            Some(running) => {
+                if !running.tell(order) {
+                    self.broke("预览没有响应，请重新选择文件");
+                }
+            }
+            None => self.forget_it(),
         }
     }
 
-    /// There is no preview, though nobody closed it. The next Space opens one.
-    fn broke(&mut self, says: &'static str) {
-        self.close();
-        self.shown = Shown::Says(says);
+    fn said(&mut self, said: Option<Said>) {
+        match said {
+            Some(Said::Left) => self.forget_it(),
+            Some(Said::Empty(orders)) => {
+                if self.running.as_ref().is_some_and(|r| r.is_done(orders)) {
+                    self.end();
+                }
+            }
+            Some(Said::Like(what, how)) => self.set(|s| {
+                s.likings.insert(what, how);
+                Ok(())
+            }),
+            None => self.broke("预览意外结束了，请重新选择文件"),
+        }
+    }
+
+    /// The trigger is to know that there is no preview that follows the selection. The next Space opens one.
+    fn forget_it(&self) {
         if let Some(trigger) = &self.trigger {
             trigger.forget();
         }
     }
 
-    fn close(&mut self) {
+    /// The windows are gone, though nobody closed them.
+    fn broke(&mut self, says: &'static str) {
         self.end();
-        (self.item, self.skipped, self.total) = (None, false, 0);
-        self.shown = Shown::Nothing;
+        self.broken = Some(says);
+        self.forget_it();
     }
 
     /// Ends the process, and nobody waits for that.
@@ -400,6 +400,23 @@ impl Resident {
     fn forget(&mut self) -> Option<Running> {
         self.process += 1;
         self.running.take()
+    }
+}
+
+/// What the trigger found, as the windows know it.
+fn subject(item: Item) -> Subject {
+    Subject {
+        what: match item.what {
+            What::File => desk::What::File,
+            What::Folder => desk::What::Folder,
+            What::Other => desk::What::Other,
+        },
+        path: item.path,
+        name: item.name,
+        title: item.title,
+        size: item.size,
+        modified: item.modified,
+        id: item.id,
     }
 }
 
@@ -419,11 +436,13 @@ mod tests {
     use ft_plugin_guest::core::ui::{DroppedFile, Kind, Tree};
     use ft_plugin_guest::sent;
 
+    use crate::shown::Deaf;
+
     struct Test {
         resident: Resident,
         folder: PathBuf,
-        /// What the preview is told.
-        orders: Receiver<Vec<u8>>,
+        /// What the windows are told.
+        orders: Deaf,
     }
 
     impl Test {
@@ -463,14 +482,14 @@ mod tests {
             self.event(Event::Submitted { id, value })
         }
 
-        fn show(&mut self, item: Item, total: u32) -> Order {
-            self.resident.hear(Word::Act(Act::Show(item, total)));
-            self.order().unwrap()
+        fn show(&mut self, item: Item, pressed: Option<u32>) {
+            let from = From { window: 7, pressed };
+            self.resident.hear(Word::Act(Act::Show(item, 3, from)));
         }
 
-        fn order(&self) -> Option<Order> {
-            let frame = self.orders.try_recv().ok()?;
-            Some(wire::decode::<Order>(&frame).unwrap().0)
+        fn said(&mut self, said: Option<Said>) {
+            let number = self.resident.process;
+            self.resident.hear(Word::Said(number, said));
         }
     }
 
@@ -509,43 +528,37 @@ mod tests {
             title: format!("title of {name}"),
             size: None,
             modified: None,
+            spot: None,
             id: name.encode_utf16().collect(),
         }
     }
 
     #[test]
-    fn a_skipped_kind_is_a_card_from_when_it_is_set_until_it_is_not() {
+    fn what_is_set_is_told_to_the_windows_at_once() {
         let mut test = Test::new();
         test.open();
-        assert_eq!(test.show(item(What::File, "a.MP4"), 1), Order::File);
         test.write(".mp4");
-        assert_eq!(test.order(), Some(Order::Skipped("a.MP4".into())));
-        test.write("zip");
-        assert_eq!(test.order(), None, "that has nothing to do with it");
-        // Not a folder of such a name, nor what is on no disk.
-        assert_eq!(test.show(item(What::Folder, "d.zip"), 1), Order::File);
-        let other = Order::Item {
-            name: "title of x.zip".into(),
-            size: None,
-            modified: None,
+        let Some(Order::Rules(rules)) = test.orders.next() else {
+            panic!("the rules");
         };
-        assert_eq!(test.show(item(What::Other, "x.zip"), 1), other);
-        let skipped = Order::Skipped("b.tar.zip".into());
-        assert_eq!(test.show(item(What::File, "b.tar.zip"), 1), skipped);
-        let remove = |extension: &str| Event::RowButton {
+        assert_eq!((rules.skip, rules.leave), (vec!["mp4".to_string()], false));
+        let id = panel::LEAVE.to_string();
+        test.event(Event::Switched { id, on: true });
+        assert!(matches!(test.orders.next(), Some(Order::Rules(r)) if r.leave));
+        test.said(Some(Said::Like("text.wrap".into(), 1)));
+        assert!(matches!(test.orders.next(), Some(Order::Rules(r)) if r.likings["text.wrap"] == 1));
+        let kept = Store::open(&test.folder);
+        assert_eq!(kept.now(), test.resident.store.now());
+        let remove = || Event::RowButton {
             list: panel::SKIP.into(),
-            row: panel::row(extension),
+            row: panel::row("mp4"),
             button: "remove".into(),
         };
-        let left = test.event(remove("zip"));
-        assert_eq!(test.order(), Some(Order::File));
-        let Some(Kind::List { rows }) = left.find(panel::SKIP).map(|n| &n.kind) else {
-            panic!("the list");
-        };
-        assert_eq!(rows.len(), 1);
+        assert!(test.event(remove()).find(panel::SKIP).is_none());
+        test.orders.next();
         // Once more, on a panel that was not drawn anew yet.
-        test.event(remove("zip"));
-        assert_eq!(test.resident.store.now().skip, ["mp4"]);
+        test.event(remove());
+        assert_eq!(test.resident.store.now().skip.len(), 0);
     }
 
     #[test]
@@ -569,23 +582,20 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_from_file_explorer_outlives_the_panel_and_a_dropped_one_does_not() {
+    fn the_process_ends_with_its_last_window_and_not_with_the_panel() {
         let mut test = Test::new();
         test.open();
-        test.show(item(What::File, "a.txt"), 3);
-        let number = test.resident.process;
-        let seen = Seen {
-            name: "a.txt".into(),
-            ..Seen::default()
+        let name = std::ffi::OsString::from("a.txt");
+        test.show(item(What::File, "a.txt"), Some(5));
+        let Some(Order::Show {
+            subject, window: 7, ..
+        }) = test.orders.next()
+        else {
+            panic!("the file");
         };
-        test.resident.hear(Word::Preview(number, Some(seen)));
-        assert!(says(&tree(), "total").contains('3'));
-        test.resident.hear(Word::Act(Act::Total(4)));
-        assert!(says(&tree(), "total").contains('4'));
-        assert_eq!(test.order(), None, "it is not shown again");
+        assert_eq!((subject.name, subject.what), (name, desk::What::File));
         test.resident.hear(Word::Close);
         assert!(test.resident.running.is_some());
-        assert_eq!(says(&test.open(), "name"), "a.txt", "it is there still");
 
         let file = DroppedFile {
             file: FileId(1),
@@ -594,35 +604,47 @@ mod tests {
             path: None,
         };
         let (id, files) = ("file".into(), vec![file]);
-        let dropped = test.event(Event::Dropped { id, files });
-        assert_eq!(says(&dropped, "total"), "");
-        assert!(matches!(
-            test.order(),
-            Some(Order::Item { size: Some(5), .. })
-        ));
-        // Said before the trigger knew of it.
-        test.resident.hear(Word::Act(Act::Close));
+        test.resident
+            .hear(Word::Event(Event::Dropped { id, files }));
+        let Some(Order::Show {
+            subject,
+            window: 0,
+            pressed: Some(_),
+            ..
+        }) = test.orders.next()
+        else {
+            panic!("the dropped file");
+        };
+        assert_eq!((subject.what, subject.size), (desk::What::Other, Some(5)));
+        // Said before it was told of the last one.
+        test.said(Some(Said::Empty(1)));
         assert!(test.resident.running.is_some());
-        test.resident.hear(Word::Close);
+        test.said(Some(Said::Empty(2)));
+        assert!(test.resident.running.is_none());
+        assert_eq!(test.resident.broken, None);
+        // Nobody asked for a new one.
+        test.show(item(What::File, "a.txt"), None);
+        test.resident.hear(Word::Act(Act::Total(4)));
         assert!(test.resident.running.is_none());
     }
 
     #[test]
-    fn a_preview_that_does_not_listen_is_ended_and_its_buttons_with_it() {
+    fn windows_that_do_not_listen_are_ended_and_it_is_told() {
         let mut test = Test::new();
         test.open();
+        test.show(item(What::File, "a.txt"), Some(5));
         let number = test.resident.process;
-        let button = format!("reload.{number}.1");
-        test.click(&button);
-        assert!(test.resident.running.is_some(), "it was told");
-        let after = test.click(&button);
+        test.show(item(What::File, "b.txt"), None);
         assert!(test.resident.running.is_none());
-        assert!(says(&after, "says").contains("没有响应"));
+        assert!(says(&tree(), "broken").contains("没有响应"));
         // What it still says is not heard.
-        test.resident
-            .hear(Word::Preview(number, Some(Seen::default())));
+        test.resident.hear(Word::Said(number, Some(Said::Left)));
         assert!(sent().is_empty());
-        assert!(says(&test.click(&button), "says").contains("没有响应"));
+
+        let mut test = Test::new();
+        test.open();
+        test.said(None);
+        assert!(says(&tree(), "broken").contains("意外结束"));
     }
 
     #[test]
