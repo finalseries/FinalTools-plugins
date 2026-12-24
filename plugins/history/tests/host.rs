@@ -25,10 +25,12 @@ fn rows(tree: &Tree) -> &[ListRow] {
     }
 }
 
+/// How many pages were found, and no more than that of them.
 fn state(tree: &Tree) -> String {
-    match tree.find("state").map(|n| &n.kind) {
-        Some(Kind::Text { text, .. }) => text.clone(),
-        other => panic!("{other:?}"),
+    match (rows(tree), tree.find("state").map(|n| &n.kind)) {
+        ([], Some(Kind::Text { text, .. })) => text.clone(),
+        ([.., last], _) if last.id == "more" => last.title.clone(),
+        (rows, _) => format!("{} rows", rows.len()),
     }
 }
 
@@ -66,8 +68,8 @@ fn it_finds_a_page_opens_again_and_ends() {
     fs::write(&file, b"").unwrap();
     let running = Database::open(file.to_str().unwrap(), true).unwrap();
     for sql in [
-        "CREATE TABLE urls (url, title, last_visit_time INTEGER, hidden INTEGER)",
-        "INSERT INTO urls VALUES ('https://a.b/', '第一页', 13400000000000000, 0), ('https://c.d/', '第二页', 13400000001000000, 0)",
+        "CREATE TABLE urls (url, title, last_visit_time INTEGER, hidden INTEGER, visit_count INTEGER)",
+        "INSERT INTO urls VALUES ('https://a.b/', '第一页', 13400000000000000, 0, 1), ('https://c.d/', '第二页', 13400000001000000, 0, 1)",
         "PRAGMA locking_mode = EXCLUSIVE",
         "BEGIN EXCLUSIVE",
     ] {
