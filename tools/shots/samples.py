@@ -104,6 +104,14 @@ def web() -> Image.Image:
     return p
 
 
+def compass() -> Image.Image:
+    p, d = tile("#ffb257", "#ec6a2c")
+    d.ellipse(at(0.22, 0.22, 0.78, 0.78), outline="white", width=int(0.045 * BIG))
+    d.polygon(at(0.65, 0.35, 0.556, 0.556, 0.444, 0.444), fill="white")
+    d.polygon(at(0.35, 0.65, 0.556, 0.556, 0.444, 0.444), fill="#ffd9b0")
+    return p
+
+
 def talk() -> Image.Image:
     p, d = tile("#4ed08c", "#149a62")
     d.rounded_rectangle(at(0.2, 0.26, 0.8, 0.66), radius=0.14 * BIG, fill="white")
@@ -135,5 +143,5 @@ def speaker() -> Image.Image:
 
 for number, cover in enumerate([night, dawn, rings, paper], 1):
     cover().resize((360, 360), Image.LANCZOS).save(os.path.join(HERE, f"cover-{number}.jpg"), quality=90)
-for name in [music, web, talk, game, speaker]:
+for name in [music, web, compass, talk, game, speaker]:
     name().resize((64, 64), Image.LANCZOS).save(os.path.join(HERE, f"app-{name.__name__}.png"), optimize=True)

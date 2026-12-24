@@ -107,14 +107,24 @@ fn is_hash(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// `YYYY-MM-DD`, a month and a day there can be.
-fn is_day(s: &str) -> bool {
+/// `YYYY-MM-DD`, a day there is in the calendar.
+pub(crate) fn is_day(s: &str) -> bool {
     let b = s.as_bytes();
     let number = |from: usize, to: usize| s.get(from..to).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
     b.len() == 10
         && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
-        && (1..=12).contains(&number(5, 7))
-        && (1..=31).contains(&number(8, 10))
+        && (1..=days_in(number(0, 4), number(5, 7))).contains(&number(8, 10))
+}
+
+/// None in what is no month.
+fn days_in(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
@@ -164,8 +174,11 @@ mod tests {
         assert_eq!(of(&|p| p.features = vec![String::new()]), off("features"));
         assert_eq!(of(&|p| p.changes = vec![" x".into()]), off("changes"));
         assert_eq!(of(&|p| p.note = "x".repeat(MAX_LINE + 1)), off("note"));
-        for day in ["2026-13-01", "2026-12-32", "2026-12-0", "2026/12/01", "+026-12-01", "二026-1-1"] {
+        for day in ["2026-13-01", "2026-12-32", "2026-12-0", "2026-00-01", "2026-12-00", "2026-04-31", "2026-02-29", "2100-02-29", "2026/12/01", "+026-12-01", "二026-1-1"] {
             assert_eq!(of(&|p| p.released = day.into()), off("released"), "{day}");
+        }
+        for day in ["2026-04-30", "2026-12-31", "2028-02-29", "2000-02-29"] {
+            assert_eq!(of(&|p| p.released = day.into()), Ok(()), "{day}");
         }
         assert_eq!(of(&|p| p.icon = Some(Image { url: "https://b.example/roon.png".into(), ..image() })), off("icon"));
         assert_eq!(of(&|p| p.icon = Some(Image { url: "https://a.example/roon.jpg".into(), ..image() })), off("icon"));

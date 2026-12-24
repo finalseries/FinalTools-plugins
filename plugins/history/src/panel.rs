@@ -801,4 +801,80 @@ mod tests {
         panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(Vec::new()))]));
         assert_eq!(says(&tree(), "state"), "历史记录是空的");
     }
+
+    /// The days of the store's pictures: the 100th day of [`Fake`] is one in December.
+    struct December;
+
+    impl Desktop for December {
+        fn open(&self, _: &str) -> bool {
+            true
+        }
+
+        fn copy(&self, _: &str) -> bool {
+            true
+        }
+
+        fn now(&self) -> i64 {
+            NOW
+        }
+
+        fn local(&self, time: i64) -> Local {
+            let of = Fake::default().local(time);
+            Local {
+                month: 12,
+                day: of.day - 80,
+                ..of
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+    fn store_shots() {
+        use ft_plugin_run::shots::{sample, Shots};
+        let Some(mut shots) = Shots::of("history") else {
+            return;
+        };
+        let (ask, _asked) = channel();
+        let mut panel = Panel::new(Host::default().remote(), Box::new(December), ask);
+        let page = |address: &str, title: &str, minutes: i64| {
+            visit(&format!("https://{address}"), title, NOW - minutes * 60)
+        };
+        let first = vec![
+            page("trails.example/beginner", "三条适合新手的徒步路线", 4),
+            page(
+                "kitchen.example/tomato-eggs",
+                "番茄炒蛋：先炒蛋还是先炒番茄",
+                52,
+            ),
+            page(
+                "weather.example/weekend",
+                "周末天气：周六晴，周日有小雨",
+                1300,
+            ),
+            page(
+                "trails.example/shoes",
+                "徒步鞋怎么选：尺码、鞋底和防水",
+                1420,
+            ),
+            page("library.example/new", "市图书馆本月新书", 3 * 1440),
+        ];
+        let second = vec![
+            page("notes.example/packing", "一日徒步要带什么：清单", 21),
+            page("trains.example/timetable", "山线列车时刻表", 95),
+            page("photos.example/ridge", "在山脊上拍日出", 2 * 1440 + 300),
+        ];
+        let wanted = panel.loaded(Pages::new(vec![
+            (source("Chrome", ""), Some(first)),
+            (source("Firefox", ""), Some(second)),
+        ]));
+        for ((number, _), icon) in wanted.iter().zip(["app-web.png", "app-compass.png"]) {
+            panel.picture(*number, &sample(icon));
+        }
+        shots.take(sent());
+        shots.save("recent", "");
+        panel.typed("徒步");
+        shots.take(sent());
+        shots.save("search", "徒步");
+    }
 }
