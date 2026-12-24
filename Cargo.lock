@@ -207,6 +207,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gemini"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
