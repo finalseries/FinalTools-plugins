@@ -124,7 +124,7 @@ struct Online {
     folder: Folder,
     cloud: Arc<Cloud>,
     key: CF_CONNECTION_KEY,
-    /// There is one at a time: Windows refuses some of what belongs to the first one of a computer while another one comes.
+    /// There is one at a time: with two at once a computer that had none before once did not find what it needed.
     _alone: Option<MutexGuard<'static, ()>>,
 }
 
@@ -140,18 +140,9 @@ impl Online {
         static ALONE: Mutex<()> = Mutex::new(());
         // Nothing is wrong with it after a test that failed.
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let by = Instant::now() + Duration::from_secs(5);
-        loop {
-            match Online::make(files, lists) {
-                Err(e) if Instant::now() < by => println!("once more, for {e}"),
-                made => {
-                    let mut online = made?;
-                    online._alone = Some(alone);
-                    return Ok(online);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(200));
-        }
+        let mut online = Online::make(files, lists)?;
+        online._alone = Some(alone);
+        Ok(online)
     }
 
     fn make(
@@ -240,8 +231,10 @@ impl Online {
         attributes: FILE_FLAGS_AND_ATTRIBUTES,
         size: usize,
     ) -> windows::core::Result<()> {
-        let root = HSTRING::from(self.folder.0.as_path());
-        let wide = HSTRING::from(name);
+        // The name alone, and where it is by itself: not every Windows takes a path for a name.
+        let path = self.folder.path(name);
+        let parent = HSTRING::from(path.parent().unwrap());
+        let wide = HSTRING::from(path.file_name().unwrap());
         let mut file = CF_PLACEHOLDER_CREATE_INFO {
             RelativeFileName: PCWSTR(wide.as_ptr()),
             FileIdentity: name.as_ptr().cast(),
@@ -258,7 +251,7 @@ impl Online {
             FileAttributes: attributes.0,
         };
         // SAFETY: as above.
-        unsafe { CfCreatePlaceholders(&root, &mut [file], CF_CREATE_FLAG_NONE, None)? };
+        unsafe { CfCreatePlaceholders(&parent, &mut [file], CF_CREATE_FLAG_NONE, None)? };
         Ok(())
     }
 
