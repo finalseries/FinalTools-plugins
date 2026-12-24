@@ -9,6 +9,27 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    match arguments
+        .next()
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+    {
+        // Never reads what it is told.
+        Some("deaf") => loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        },
+        // Ends at once, and leaves a byte in this file to be counted by.
+        Some("frail") => {
+            let log = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(arguments.next().unwrap());
+            std::io::Write::write_all(&mut log.unwrap(), b"1").unwrap();
+            return;
+        }
+        _ => {}
+    }
     safe_read::worker::run(&[&bytes::Bytes, &text::Text, &naughty::Naughty])
 }
 
@@ -108,7 +129,8 @@ mod naughty {
 
         fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
             let head = String::from_utf8_lossy(input.head()).into_owned();
-            match head.trim() {
+            // More may follow the word, to be found again where it should not be.
+            match head.split_whitespace().next().unwrap_or_default() {
                 "abort" => std::process::abort(),
                 "panic" => panic!("with something private in it: {head}"),
                 "wild" => {

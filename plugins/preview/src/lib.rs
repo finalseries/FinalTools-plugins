@@ -43,23 +43,21 @@ impl Plugin for Preview {
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         match message {
             ToPlugin::Open { .. } => self.process.open(host.remote()),
-            ToPlugin::Event { event } => {
-                let order = match event {
-                    Event::Dropped { files, .. } => files.into_iter().next().map(|file| {
-                        let (name, size) = (file.name, file.size);
-                        match file.path {
-                            Some(path) => Order::File(path),
-                            None => Order::Item { name, size },
-                        }
-                    }),
-                    Event::Clicked { id } if id == panel::RELOAD => Some(Order::Reload),
-                    Event::Clicked { id } if id == panel::FETCH => Some(Order::Fetch),
-                    _ => None,
-                };
-                if let Some(order) = order {
+            ToPlugin::Event {
+                event: Event::Dropped { files, .. },
+            } => {
+                if let Some(file) = files.into_iter().next() {
+                    let (name, size) = (file.name, file.size);
+                    let order = match file.path {
+                        Some(path) => Order::File(path),
+                        None => Order::Item { name, size },
+                    };
                     self.process.tell(&order, &problems(host.data_dir()));
                 }
             }
+            ToPlugin::Event {
+                event: Event::Clicked { id },
+            } => self.process.press(&id, &problems(host.data_dir())),
             ToPlugin::Close => self.process.close(),
             _ => {}
         }

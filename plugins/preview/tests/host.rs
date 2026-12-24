@@ -31,9 +31,12 @@ fn birth(id: u32) -> Option<u64> {
     Some(u64::from(born.dwHighDateTime) << 32 | u64::from(born.dwLowDateTime))
 }
 
-/// The plug-in's processes that began after `since`, the first one first. Only this test runs the program.
-fn processes(since: u64) -> Vec<u32> {
-    let mut found = Vec::new();
+/// A process, by its number and when it began: the number alone is given again.
+type Process = (u32, u64);
+
+/// Those there are, each with the number of the one that started it.
+fn all() -> Vec<(Process, u32, String)> {
+    let mut all = Vec::new();
     // SAFETY: the structure says how long it is, and the snapshot is closed.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
@@ -44,19 +47,37 @@ fn processes(since: u64) -> Vec<u32> {
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
             let name = entry.szExeFile.split(|&c| c == 0).next().unwrap();
-            if String::from_utf16_lossy(name) == NAME {
-                found.extend(birth(entry.th32ProcessID).map(|at| (at, entry.th32ProcessID)));
+            let id = entry.th32ProcessID;
+            if let Some(began) = birth(id) {
+                let name = String::from_utf16_lossy(name);
+                all.push(((id, began), entry.th32ParentProcessID, name));
             }
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
     }
-    found.retain(|(at, _)| *at >= since);
-    found.sort_unstable();
-    found.into_iter().map(|(_, id)| id).collect()
+    all
 }
 
-fn end(id: u32) {
+/// The plug-in's processes that `parent` started, and no other of that name on the computer.
+fn started_by(parent: Process) -> Vec<Process> {
+    let mut found = all();
+    found.retain(|((_, began), of, name)| *of == parent.0 && *began >= parent.1 && name == NAME);
+    found.into_iter().map(|(process, ..)| process).collect()
+}
+
+fn gone(processes: &[Process]) -> bool {
+    !all().iter().any(|(p, ..)| processes.contains(p))
+}
+
+/// The preview that `plugin` started, and its readers.
+fn preview_of(plugin: Process) -> (Process, Vec<Process>) {
+    let previews = started_by(plugin);
+    assert_eq!(previews.len(), 1, "{previews:?}");
+    (previews[0], started_by(previews[0]))
+}
+
+fn end((id, _): Process) {
     // SAFETY: the handle is closed. The process is one of this test's.
     unsafe {
         let process = OpenProcess(PROCESS_TERMINATE, false, id).unwrap();
@@ -98,6 +119,15 @@ fn tree(run: &mut Run, enough: impl Fn(&Tree) -> bool) -> Tree {
     }
 }
 
+/// The button that looks at the file again.
+fn retry(tree: &Tree) -> Option<String> {
+    let Kind::Column { children } = &tree.root.kind else {
+        return None;
+    };
+    let mut ids = children.iter().map(|n| &n.id);
+    ids.find(|id| id.starts_with("reload.")).cloned()
+}
+
 fn read(tree: &Tree, bytes: usize) -> bool {
     says(tree, "content") == format!("已读取 {bytes} 字节")
 }
@@ -105,9 +135,12 @@ fn read(tree: &Tree, bytes: usize) -> bool {
 #[test]
 fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     let exe = build("preview");
-    let here = birth(std::process::id()).unwrap();
-    let folder = std::env::temp_dir().join(format!("preview-host-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let here = (std::process::id(), birth(std::process::id()).unwrap());
+    // One that is not there yet: it is removed with what is in it.
+    let folder = (0..)
+        .map(|n| std::env::temp_dir().join(format!("preview-host-{}-{n}", std::process::id())))
+        .find(|folder| std::fs::create_dir(folder).is_ok())
+        .unwrap();
     let file = |name: &str, bytes: &[u8]| {
         let path = folder.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -123,7 +156,10 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     let mut data = PathBuf::new();
     let mut run = Run::start(&exe, |at| data = at.into());
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(processes(here).len(), 1);
+    let plugins = started_by(here);
+    assert_eq!(plugins.len(), 1);
+    let plugin = plugins[0];
+    assert_eq!(started_by(plugin), []);
     let memory = run.memory();
     println!("at rest {} KB", memory >> 10);
     assert!(memory < 10 << 20);
@@ -144,27 +180,28 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     };
     let held = alone(&locked).unwrap();
     drop_file(&mut run, &locked);
-    let view = tree(&mut run, |t| t.find("reload").is_some());
+    let view = tree(&mut run, |t| retry(t).is_some());
     println!("{}", says(&view, "note0"));
     drop(held);
-    let press = |id: &str| Event::Clicked { id: id.into() };
-    run.tell(|h| h.event(press("reload")));
+    let id = retry(&view).unwrap();
+    run.tell(|h| h.event(Event::Clicked { id }));
     tree(&mut run, |t| read(t, 9));
 
     // The preview breaks: that is said, and the next file is shown by a new one.
-    end(processes(here)[1]);
+    let (preview, readers) = preview_of(plugin);
+    assert!(!readers.is_empty(), "one waits for the next file");
+    end(preview);
     tree(&mut run, |t| says(t, "says").contains("意外结束"));
-    until("its reader ends with it", SOON, || {
-        processes(here).len() == 1
-    });
+    until("its readers end with it", SOON, || gone(&readers));
     drop_file(&mut run, &small);
     tree(&mut run, |t| read(t, 5));
 
     // Closed, all but the plug-in is gone within two seconds, and the files are free.
+    let (preview, mut left) = preview_of(plugin);
+    left.push(preview);
     run.tell(|h| h.close());
-    until("closed", Duration::from_secs(2), || {
-        processes(here).len() == 1
-    });
+    until("closed", Duration::from_secs(2), || gone(&left));
+    assert!(!gone(&[plugin]));
     for path in [&large, &small, &locked] {
         alone(path).unwrap();
     }
@@ -188,15 +225,20 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     run.tell(|h| h.open(Some(Record::Empty)));
     drop_file(&mut run, &large);
     tree(&mut run, |t| read(t, 3_000_000));
+    let (preview, mut left) = preview_of(plugin);
+    left.extend([plugin, preview]);
     run.quit();
-    until("nobody is left", SOON, || processes(here).is_empty());
+    until("nobody is left", SOON, || gone(&left));
 
     // The plug-in itself breaks.
     let (mut run, _) = Run::open(&exe, Record::Empty);
     drop_file(&mut run, &large);
     tree(&mut run, |t| read(t, 3_000_000));
-    end(processes(here)[0]);
-    until("they end with it", SOON, || processes(here).is_empty());
+    let plugin = started_by(here)[0];
+    let (preview, mut left) = preview_of(plugin);
+    left.push(preview);
+    end(plugin);
+    until("they end with it", SOON, || gone(&left));
     drop(run);
     std::fs::remove_dir_all(&folder).unwrap();
 }

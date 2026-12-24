@@ -2,10 +2,10 @@
 
 use ft_plugin_guest::core::ui::{Kind, Node, TextStyle, Tree};
 
-use crate::shown::Seen;
+use crate::shown::{Order, Seen};
 
-pub const RELOAD: &str = "reload";
-pub const FETCH: &str = "fetch";
+const RELOAD: &str = "reload";
+const FETCH: &str = "fetch";
 /// Longer names are cut: the panel refuses a text that is too long as a whole.
 const LONG: usize = 300;
 
@@ -15,7 +15,21 @@ pub fn empty(says: Option<&str>) -> Tree {
     column(vec![drop_zone(), text("says", says, TextStyle::Hint)])
 }
 
-pub fn of(seen: &Seen) -> Tree {
+/// What was meant by a press on button `id`: something about what the process of that number showed.
+pub fn pressed(id: &str) -> Option<(u64, Order)> {
+    let mut parts = id.split('.');
+    let does = parts.next()?;
+    let (process, choice) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    match does {
+        RELOAD => Some((process, Order::Reload(choice))),
+        FETCH => Some((process, Order::Fetch(choice))),
+        _ => None,
+    }
+}
+
+/// `process` is the number of the one that says so. A button has it and the choice in its id: the panel may show one file
+/// a moment longer when another is chosen already, and what is pressed is meant for the one that is seen.
+pub fn of(seen: &Seen, process: u64) -> Tree {
     let mut children = vec![drop_zone(), text("name", &seen.name, TextStyle::Title)];
     if let Some(read) = &seen.content {
         let read = format!("已读取 {read} 字节");
@@ -34,7 +48,8 @@ pub fn of(seen: &Seen) -> Tree {
             enabled: true,
             strong: false,
         };
-        children.push(node(if *fetches { FETCH } else { RELOAD }, kind));
+        let does = if *fetches { FETCH } else { RELOAD };
+        children.push(node(&format!("{does}.{process}.{}", seen.choice), kind));
     }
     column(children)
 }
@@ -78,16 +93,25 @@ mod tests {
     #[test]
     fn every_panel_is_one_the_host_takes() {
         let seen = Seen {
+            choice: u64::MAX,
             name: "长".repeat(40_000),
             notes: vec!["a".into(), "b".repeat(9_000)],
             content: Some("12".into()),
             size: Some(5),
             button: Some((true, "下载并预览".into())),
         };
-        for tree in [empty(None), empty(Some("x")), of(&seen)] {
+        for tree in [empty(None), empty(Some("x")), of(&seen, u64::MAX)] {
             assert_eq!(tree.check(), Ok(()));
         }
-        assert!(of(&seen).find(FETCH).is_some());
-        assert!(of(&seen).find(RELOAD).is_none());
+        assert!(of(&seen, 2).find("fetch.2.18446744073709551615").is_some());
+    }
+
+    #[test]
+    fn a_button_is_about_what_was_seen_with_it() {
+        assert_eq!(pressed("fetch.2.7"), Some((2, Order::Fetch(7))));
+        assert_eq!(pressed("reload.1.3"), Some((1, Order::Reload(3))));
+        for id in ["fetch", "fetch.1", "file.1.2", "fetch.a.1", ""] {
+            assert_eq!(pressed(id), None, "{id}");
+        }
     }
 }

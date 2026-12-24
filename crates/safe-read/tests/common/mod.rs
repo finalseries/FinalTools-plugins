@@ -1,6 +1,7 @@
 //! What the tests share: a folder, a previewer with the tests' own worker, and what it showed.
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -19,10 +20,16 @@ impl Folder {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let base =
             std::env::var_os("SAFE_READ_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
-        let folder = base.join(format!("safe-read-{name}-{}-{number}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
-        Folder(folder)
+        loop {
+            let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+            let folder = base.join(format!("safe-read-{name}-{}-{number}", std::process::id()));
+            match std::fs::create_dir(&folder) {
+                Ok(()) => return Folder(folder),
+                // Left by another process that had this one's number: not this one's to remove.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("{}: {e}", folder.display()),
+            }
+        }
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -58,6 +65,7 @@ pub fn png(size: usize, fill: u8) -> Vec<u8> {
 pub struct Preview {
     pub previewer: Previewer,
     views: Receiver<(Instant, View)>,
+    choice: Cell<u64>,
 }
 
 pub fn config() -> Config {
@@ -75,12 +83,25 @@ impl Preview {
             let _ = tell.send((Instant::now(), view));
         };
         let previewer = Previewer::start(config, show).unwrap();
-        Preview { previewer, views }
+        let choice = Cell::new(0);
+        Preview {
+            previewer,
+            views,
+            choice,
+        }
     }
 
     pub fn select(&self, path: impl AsRef<Path>) {
-        self.previewer
-            .select(Selected::File(path.as_ref().to_path_buf()));
+        let file = Selected::File(path.as_ref().to_path_buf());
+        self.choice.set(self.previewer.select(file));
+    }
+
+    pub fn fetch(&self) {
+        self.previewer.fetch(self.choice.get());
+    }
+
+    pub fn again(&self) {
+        self.previewer.reload(self.choice.get());
     }
 
     /// The next view that is as `enough` says.
@@ -113,7 +134,7 @@ impl Preview {
     }
 
     pub fn reload(&self) -> View {
-        self.previewer.reload();
+        self.again();
         self.until(SOON, settled)
     }
 }

@@ -5,7 +5,8 @@
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -52,8 +53,8 @@ impl Config {
 }
 
 enum Told {
-    Select(Selected),
-    Begin { fetch: bool },
+    Select(u64, Selected),
+    Again { choice: u64, fetch: bool },
     Close,
     End,
     Started(io::Result<Worker>),
@@ -69,6 +70,7 @@ enum Heard {
 /// One preview: at most one file at a time. Dropping it ends everything it started.
 pub struct Previewer {
     tell: Sender<Told>,
+    choices: AtomicU64,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -81,22 +83,30 @@ impl Previewer {
             .name("previewer".into())
             .spawn(move || Driver::new(config, to, show).run(&told))?;
         let thread = Some(thread);
-        Ok(Previewer { tell, thread })
+        Ok(Previewer {
+            tell,
+            choices: AtomicU64::new(0),
+            thread,
+        })
     }
 
-    /// Shows this in place of what was shown.
-    pub fn select(&self, chosen: Selected) {
-        let _ = self.tell.send(Told::Select(chosen));
+    /// Shows this in place of what was shown. Its number is in every [`View`] of it.
+    pub fn select(&self, chosen: Selected) -> u64 {
+        let choice = self.choices.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.tell.send(Told::Select(choice, chosen));
+        choice
     }
 
-    /// The same once more, as it is now.
-    pub fn reload(&self) {
-        let _ = self.tell.send(Told::Begin { fetch: false });
+    /// The same once more, as it is now. Nothing if `choice` is not what is shown any more.
+    pub fn reload(&self, choice: u64) {
+        let fetch = false;
+        let _ = self.tell.send(Told::Again { choice, fetch });
     }
 
-    /// Has the file that is online only brought here, and shows it.
-    pub fn fetch(&self) {
-        let _ = self.tell.send(Told::Begin { fetch: true });
+    /// Has the file that is online only brought here, and shows it. Only that one: the person agreed to no other.
+    pub fn fetch(&self, choice: u64) {
+        let fetch = true;
+        let _ = self.tell.send(Told::Again { choice, fetch });
     }
 
     /// Nothing is shown any more, and nothing kept.
@@ -118,7 +128,8 @@ struct Worker {
     number: u64,
     process: Child,
     job: Job,
-    input: ChildStdin,
+    /// To the thread that writes to it: one that does not read keeps that thread waiting, and nobody else.
+    input: Sender<Vec<u8>>,
 }
 
 impl Drop for Worker {
@@ -137,6 +148,10 @@ struct Driver<S> {
     /// At work for run `.0` of the session's.
     worker: Option<(u64, Worker)>,
     spare: Option<Worker>,
+    /// Whether to keep a spare one. Not after one that ended by itself, until the next file.
+    ahead: bool,
+    /// What a spare one was told to do and has not answered: if it had ended by then, another one is to do it.
+    unsaid: Option<Vec<u8>>,
     /// What the worker that starts now is for, if it is for a file already.
     order: Option<(u64, Vec<u8>)>,
     starting: bool,
@@ -155,6 +170,8 @@ impl<S: FnMut(View)> Driver<S> {
             show,
             worker: None,
             spare: None,
+            ahead: false,
+            unsaid: None,
             order: None,
             starting: false,
             workers: 0,
@@ -173,7 +190,7 @@ impl<S: FnMut(View)> Driver<S> {
             };
             // Of several files chosen meanwhile only the last is looked at, and nothing said of those before it.
             let mut all: Vec<Told> = first.into_iter().chain(told.try_iter()).collect();
-            let is_choice = |t: &Told| matches!(t, Told::Select(_) | Told::Close | Told::End);
+            let is_choice = |t: &Told| matches!(t, Told::Select(..) | Told::Close | Told::End);
             if let Some(last) = all.iter().rposition(is_choice) {
                 let mut at = 0..;
                 all.retain(|t| at.next() >= Some(last) || matches!(t, Told::Started(_)));
@@ -190,7 +207,7 @@ impl<S: FnMut(View)> Driver<S> {
             }
             let effects = self.session.tick(Instant::now());
             self.act(effects);
-            let ahead = self.open && self.config.ahead && self.spare.is_none();
+            let ahead = self.open && self.ahead && self.spare.is_none();
             if (ahead || self.order.is_some()) && !self.starting {
                 self.start();
             }
@@ -215,11 +232,11 @@ impl<S: FnMut(View)> Driver<S> {
     fn take(&mut self, told: Told) -> bool {
         let now = Instant::now();
         let effects = match told {
-            Told::Select(chosen) => {
-                self.open = true;
-                self.session.select(chosen, now)
+            Told::Select(choice, chosen) => {
+                (self.open, self.ahead) = (true, self.config.ahead);
+                self.session.select(choice, chosen, now)
             }
-            Told::Begin { fetch } => self.session.begin(fetch, now),
+            Told::Again { choice, fetch } => self.session.again(choice, fetch, now),
             Told::Close => {
                 self.open = false;
                 self.spare = None;
@@ -230,34 +247,47 @@ impl<S: FnMut(View)> Driver<S> {
                 self.starting = false;
                 self.started(worker, now)
             }
-            Told::Worker(number, heard) => match (&self.worker, heard) {
-                (Some((run, worker)), Heard::Said(said, payload)) if worker.number == number => {
-                    self.session.said(*run, said, &payload, now)
-                }
-                (Some((run, worker)), Heard::Gone) if worker.number == number => {
-                    self.session.broke(*run, now)
-                }
-                (_, Heard::Gone) if self.spare.as_ref().is_some_and(|w| w.number == number) => {
-                    self.spare = None;
-                    Vec::new()
-                }
-                _ => Vec::new(),
-            },
+            Told::Worker(number, heard) => self.heard(number, heard, now),
             Told::Looked(run, look) => self.session.looked(run, look, now),
         };
         self.act(effects);
         true
     }
 
+    fn heard(&mut self, number: u64, heard: Heard, now: Instant) -> Vec<Effect> {
+        if self.spare.as_ref().is_some_and(|w| w.number == number) {
+            // It has nothing to say yet, so it is gone, and the next one may be as soon.
+            (self.spare, self.ahead) = (None, false);
+            return Vec::new();
+        }
+        let of = |(_, worker): &&(u64, Worker)| worker.number == number;
+        let Some(&(run, _)) = self.worker.as_ref().filter(of) else {
+            return Vec::new();
+        };
+        match (heard, self.unsaid.take()) {
+            (Heard::Said(said, payload), _) => self.session.said(run, said, &payload, now),
+            (Heard::Gone, Some(frame)) => {
+                (self.worker, self.order) = (None, Some((run, frame)));
+                Vec::new()
+            }
+            (Heard::Gone, None) => self.session.broke(run, now),
+        }
+    }
+
     fn act(&mut self, effects: Vec<Effect>) {
         for effect in effects {
             match effect {
                 Effect::Show(view) => (self.show)(view),
-                Effect::Stop => (self.worker, self.order) = (None, None),
+                Effect::Stop => {
+                    (self.worker, self.order, self.unsaid) = (None, None, None);
+                }
                 Effect::Start { run, path, fetch } => {
                     let frame = wire::encode(&Order { fetch }, &path_to_bytes(&path));
                     match self.spare.take() {
-                        Some(worker) => self.order(worker, run, frame),
+                        Some(worker) => {
+                            let _ = worker.input.send(frame.clone());
+                            (self.worker, self.unsaid) = (Some((run, worker)), Some(frame));
+                        }
                         None => self.order = Some((run, frame)),
                     }
                 }
@@ -278,27 +308,17 @@ impl<S: FnMut(View)> Driver<S> {
         }
     }
 
-    /// Has `worker` read a file. One that was ended meanwhile does not take it, and another one is started.
-    fn order(&mut self, mut worker: Worker, run: u64, frame: Vec<u8>) {
-        match write_frame(&mut worker.input, &frame) {
-            Ok(()) => self.worker = Some((run, worker)),
-            Err(_) => self.order = Some((run, frame)),
-        }
-    }
-
     fn started(&mut self, worker: io::Result<Worker>, now: Instant) -> Vec<Effect> {
         match (worker, self.order.take()) {
-            (Ok(mut worker), Some((run, frame))) => {
-                if write_frame(&mut worker.input, &frame).is_err() {
-                    return self.session.broke(run, now);
-                }
+            (Ok(worker), Some((run, frame))) => {
+                let _ = worker.input.send(frame);
                 self.worker = Some((run, worker));
             }
             (Err(_), Some((run, _))) => return self.session.broke(run, now),
-            (Ok(worker), None) if self.open && self.config.ahead => self.spare = Some(worker),
-            // Closed since. One that cannot be started is tried again for the next file.
+            (Ok(worker), None) if self.open && self.ahead => self.spare = Some(worker),
+            // Closed since.
             (Ok(_), None) => {}
-            (Err(_), None) => self.config.ahead = false,
+            (Err(_), None) => self.ahead = false,
         }
         Vec::new()
     }
@@ -339,7 +359,17 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
         let _ = process.kill();
     })?;
     let pipes = process.stdin.take().zip(process.stdout.take());
-    let (input, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+    let (mut pipe, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+    let (input, orders) = channel::<Vec<u8>>();
+    let gone = tell.clone();
+    let write = move || {
+        // The pipe is open until the worker is dropped: it ends when that closes.
+        while let Ok(frame) = orders.recv() {
+            if write_frame(&mut pipe, &frame).is_err() {
+                let _ = gone.send(Told::Worker(number, Heard::Gone));
+            }
+        }
+    };
     let tell = tell.clone();
     let hear = move || {
         while let Ok(Some(frame)) = read_frame(&mut output) {
@@ -360,7 +390,8 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
         job,
         input,
     };
-    let thread = std::thread::Builder::new().name("worker-reader".into());
-    thread.spawn(hear)?;
+    let thread = |name: &str| std::thread::Builder::new().name(name.into());
+    thread("worker-writer").spawn(write)?;
+    thread("worker-reader").spawn(hear)?;
     Ok(worker)
 }

@@ -147,14 +147,20 @@ fn what_is_too_large_is_cut_or_refused_and_says_so() {
     // 20 GB of nothing, of which the beginning is read.
     let path = folder.path("huge.unknown");
     let file = fs::File::create(&path).unwrap();
-    std::process::Command::new("fsutil")
+    let sparse = std::process::Command::new("fsutil")
         .args(["sparse", "setflag"])
         .arg(&path)
-        .output()
-        .unwrap();
-    if file.set_len(20 << 30).is_ok() {
+        .output();
+    if sparse.is_ok_and(|said| said.status.success()) {
+        file.set_len(20 << 30).unwrap();
         assert_eq!(why(&preview.show(&path)), Why::Unsupported(None));
+    } else {
+        cannot("this disk would keep 20 GB of nothing");
     }
+    drop(file);
+    // Windows lacks what it takes to show this format, but it is none of its files: that is what is said.
+    let view = preview.show(folder.file("noise.avif", b"\0\x01\x02 nothing"));
+    assert_eq!(failed(&view), Reason::Damaged);
     let view = preview.show(folder.file("empty.png", b""));
     assert_eq!(why(&view), Why::Empty);
 }
@@ -199,7 +205,7 @@ fn a_file_is_afterwards_as_it_was_before() {
             #[allow(clippy::permissions_set_readonly_false)]
             writable.set_readonly(false);
             fs::set_permissions(&path, writable).unwrap();
-            view.name.clear();
+            (view.name, view.choice) = (String::new(), 0);
             if let State::Card(card) = &mut view.state {
                 card.modified = None;
             }

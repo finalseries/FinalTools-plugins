@@ -139,8 +139,13 @@ impl Online {
                 table.as_ptr(),
                 Some(Arc::as_ptr(&cloud).cast::<c_void>()),
                 CF_CONNECT_FLAG_NONE,
-            )?
+            )
+            .inspect_err(|_| {
+                let _ = CfUnregisterSyncRoot(&root);
+            })?
         };
+        // From here on it is disconnected whatever fails.
+        let online = Online { folder, cloud, key };
         for (name, _) in files {
             let wide = HSTRING::from(*name);
             let mut file = CF_PLACEHOLDER_CREATE_INFO {
@@ -161,7 +166,7 @@ impl Online {
             // SAFETY: as above.
             unsafe { CfCreatePlaceholders(&root, &mut [file], CF_CREATE_FLAG_NONE, None)? };
         }
-        Ok(Online { folder, cloud, key })
+        Ok(online)
     }
 
     fn asked(&self, name: &str) -> u64 {
@@ -237,7 +242,7 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
 
     for name in ["a.png", "part.png"] {
         preview.show(path(name));
-        preview.previewer.fetch();
+        preview.fetch();
         preview.until(SOON, |v| v.state == State::Fetching);
         let view = preview.until(SOON, settled);
         println!(
@@ -254,7 +259,7 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
     }
 
     preview.show(path("fails.png"));
-    preview.previewer.fetch();
+    preview.fetch();
     let view = preview.until(SOON, settled);
     assert_eq!(failed(&view), Reason::DownloadFailed);
     assert_eq!(view.action(), Some((Action::Fetch, "重试")));
@@ -262,7 +267,7 @@ fn a_file_that_is_online_comes_when_the_person_asks_and_not_before() {
 
     // Longer than anything else may take, and left for another file.
     preview.show(path("waits.png"));
-    preview.previewer.fetch();
+    preview.fetch();
     preview.until(SOON, |v| v.state == State::Fetching);
     let quiet = preview.during(Duration::from_secs(11));
     assert!(quiet.is_empty(), "{quiet:?}");

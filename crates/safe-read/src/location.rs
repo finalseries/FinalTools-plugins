@@ -35,9 +35,10 @@ impl Location {
         let (nt, ask) = (starts(&wide, r"\??\"), starts(&wide, r"\\?\"));
         let (root, rest) = if nt || ask {
             let rest = &wide[4..];
-            match rest.get(..4) {
-                Some(unc) if text(unc)?.eq_ignore_ascii_case(r"UNC\") => share(&rest[4..])?,
-                _ => drive(rest).or_else(|| volume(rest))?,
+            if starts_unc(rest) {
+                share(&rest[4..])?
+            } else {
+                drive(rest).or_else(|| volume(rest))?
             }
         } else if starts(&wide, r"\\") {
             share(&wide[2..])?
@@ -155,6 +156,14 @@ fn starts(wide: &[u16], with: &str) -> bool {
     wide.len() >= with.len() && with.encode_utf16().eq(wide[..with.len()].iter().copied())
 }
 
+/// In units, for what stands there may be half of a character.
+fn starts_unc(wide: &[u16]) -> bool {
+    let is = |(&unit, byte): (&u16, &u8)| {
+        u8::try_from(unit).is_ok_and(|unit| unit.eq_ignore_ascii_case(byte))
+    };
+    wide.len() >= 4 && wide.iter().zip(br"UNC\").all(is)
+}
+
 fn text(wide: &[u16]) -> Option<String> {
     String::from_utf16(wide).ok()
 }
@@ -253,6 +262,8 @@ mod tests {
             (r"C:\a\b.txt", r"\\?\C:\a\b.txt"),
             (r"c:\", r"\\?\C:\"),
             (r"\\?\C:\a \b.", r"\\?\C:\a \b."),
+            // The first name begins with a character of two units, of which four from there on hold one.
+            (r"\\?\C:\😀.png", r"\\?\C:\😀.png"),
             (r"\??\C:\CON", r"\\?\C:\CON"),
             (r"\\server\share\a", r"\\?\UNC\server\share\a"),
             (r"\\server\share", r"\\?\UNC\server\share\"),

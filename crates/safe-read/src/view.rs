@@ -7,6 +7,8 @@ use crate::reason::Reason;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
+    /// What [`crate::Previewer::select`] gave for it. What the person does about this view is done to that choice.
+    pub choice: u64,
     /// The name of what was chosen, with nothing hidden in it.
     pub name: String,
     pub state: State,
@@ -166,6 +168,7 @@ mod tests {
 
     fn view(state: State) -> View {
         View {
+            choice: 1,
             name: "a".into(),
             state,
             actual: None,

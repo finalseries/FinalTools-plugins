@@ -64,6 +64,8 @@ pub(crate) struct Session {
     /// The most memory the worker and what it made may take together.
     budget: u64,
     chosen: Option<Selected>,
+    /// The number of that choice.
+    choice: u64,
     run: u64,
     phase: Phase,
     view: View,
@@ -93,6 +95,7 @@ impl Session {
         Session {
             budget,
             chosen: None,
+            choice: 0,
             run: 0,
             phase: Phase::Idle,
             view: loading(String::new()),
@@ -104,13 +107,21 @@ impl Session {
         }
     }
 
-    pub fn select(&mut self, chosen: Selected, now: Instant) -> Vec<Effect> {
-        self.chosen = Some(chosen);
+    pub fn select(&mut self, choice: u64, chosen: Selected, now: Instant) -> Vec<Effect> {
+        (self.choice, self.chosen) = (choice, Some(chosen));
         self.begin(false, now)
     }
 
-    /// Looks at the same file again, as it is now. With `fetch` its content is brought here first.
-    pub fn begin(&mut self, fetch: bool, now: Instant) -> Vec<Effect> {
+    /// Looks at the same file again, as it is now. With `fetch` its content is brought here first. The person said so of
+    /// what they saw, which was `choice`: if there is another one by now, it was not meant.
+    pub fn again(&mut self, choice: u64, fetch: bool, now: Instant) -> Vec<Effect> {
+        if choice != self.choice {
+            return Vec::new();
+        }
+        self.begin(fetch, now)
+    }
+
+    fn begin(&mut self, fetch: bool, now: Instant) -> Vec<Effect> {
         let Some(chosen) = self.chosen.clone() else {
             return Vec::new();
         };
@@ -118,6 +129,7 @@ impl Session {
         *self = Session {
             run,
             chosen: self.chosen.take(),
+            choice: self.choice,
             ..Session::new(self.budget)
         };
         let mut effects = vec![];
@@ -142,6 +154,7 @@ impl Session {
                 effects.push(Effect::Start { run, path, fetch });
             }
         }
+        self.view.choice = self.choice;
         // What is seen changes first, whatever the rest takes.
         effects.splice(0..0, [self.show(), Effect::Stop, Effect::Unwatch]);
         effects
@@ -203,7 +216,11 @@ impl Session {
                 self.format = format;
             }
             Said::Part { shown, total } => {
-                self.held += payload.len() as u64;
+                let held = self.held + payload.len() as u64;
+                if held > self.budget {
+                    return self.too_much(now);
+                }
+                self.held = held;
                 (self.shown, self.total) = (shown, total);
                 let content = self.content();
                 content.parts.push(Arc::from(payload));
@@ -329,6 +346,10 @@ impl Session {
         if !self.reads(run) || memory + self.held <= self.budget {
             return Vec::new();
         }
+        self.too_much(now)
+    }
+
+    fn too_much(&mut self, now: Instant) -> Vec<Effect> {
         let limit = Limit::Memory(self.budget);
         let size = self.found.as_ref().map_or(0, |(_, mark)| mark.size);
         self.failed(Reason::TooLarge { size, limit }, now)
@@ -382,6 +403,7 @@ impl Session {
 
 fn loading(name: String) -> View {
     View {
+        choice: 0,
         name,
         state: State::Loading,
         actual: None,
@@ -419,7 +441,9 @@ mod tests {
         }
 
         fn choose(&mut self, path: &str) -> Vec<Effect> {
-            self.session.select(Selected::File(path.into()), self.now)
+            let choice = self.session.choice + 1;
+            let file = Selected::File(path.into());
+            self.session.select(choice, file, self.now)
         }
 
         fn found(network: bool) -> Test {
@@ -476,6 +500,39 @@ mod tests {
         assert!(matches!(&effects[0], Effect::Show(v) if v.state == State::Loading));
         assert_eq!(kinds.len(), 4);
         assert!(matches!(&effects[3], Effect::Start { run: 1, .. }));
+    }
+
+    #[test]
+    fn what_is_said_of_one_file_is_not_done_to_the_next() {
+        let mut test = Test::select(PATH);
+        let old = test.session.view.choice;
+        test.choose(r"\\?\C:\a\other.jpg");
+        assert_eq!(test.session.again(old, true, test.now), []);
+        let new = test.session.view.choice;
+        let effects = test.session.again(new, true, test.now);
+        let fetches = |e: &Effect| matches!(e, Effect::Start { fetch: true, .. });
+        assert!(effects.iter().any(fetches));
+        // It is the same choice still.
+        assert_eq!(test.session.view.choice, new);
+    }
+
+    #[test]
+    fn content_over_the_budget_is_not_kept_however_fast_it_comes() {
+        let mut test = Test::found(false);
+        for _ in 0..250 {
+            test.part();
+        }
+        assert_eq!(test.partial(), None);
+        let effects = test.part();
+        assert!(effects.contains(&Effect::Stop));
+        let why = test.partial().and_then(|p| p.why);
+        assert!(matches!(why, Some(Reason::TooLarge { .. })), "{why:?}");
+        test.say(Said::End(End::Whole { changed: false }));
+        let State::Content(content) = &test.session.view.state else {
+            panic!()
+        };
+        assert_eq!(content.parts.len(), 250);
+        assert!(content.partial.is_some());
     }
 
     #[test]
@@ -563,7 +620,12 @@ mod tests {
         assert_eq!(test.session.broke(old, now), []);
         assert_eq!(test.session.looked(old, Look::Gone, now), []);
         assert_eq!(test.session.uses(old, u64::MAX / 2, now), []);
-        assert_eq!(test.session.view, loading("c.png".into()));
+        let view = &test.session.view;
+        assert_eq!(
+            (view.name.as_str(), &view.state),
+            ("c.png", &State::Loading)
+        );
+        assert!(!view.changed && !view.gone);
         test.session.close();
         assert_eq!(test.session.due(), None);
         assert_eq!(test.session.begin(false, now), [], "nothing is chosen");
@@ -660,7 +722,7 @@ mod tests {
             size: Some(5),
             modified: None,
         };
-        let effects = test.session.select(item, test.now);
+        let effects = test.session.select(1, item, test.now);
         assert!(!effects.iter().any(|e| matches!(e, Effect::Start { .. })));
         assert_eq!(test.why(), Some(Why::NoFile));
         assert_eq!(test.session.view.name, "photo[U+202E]gpj.exe");

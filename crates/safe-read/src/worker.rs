@@ -409,6 +409,14 @@ fn by_kind(
             };
             decoders.iter().find(takes)
         });
+        // It does not begin as files of that format do, so it is none, and not one that Windows lacks something for. Without
+        // that the decoder is not asked.
+        let of = extension.and_then(Format::of_extension);
+        if let (Some(decoder), Some(format)) = (named, of) {
+            if decoder.formats().contains(&format) && !decoder.has_support(format) {
+                return Err(Problem::Damaged);
+            }
+        }
         return match named.or_else(|| text(input)) {
             Some(decoder) => decoder.show(input, out).map(Ok),
             None => Ok(Err(End::Unsupported)),

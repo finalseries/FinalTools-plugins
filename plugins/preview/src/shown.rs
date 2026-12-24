@@ -31,13 +31,16 @@ pub(crate) enum Order {
         name: String,
         size: u64,
     },
-    Reload,
-    Fetch,
+    /// What was seen of this choice, once more as it is now.
+    Reload(u64),
+    /// Have the file of this choice brought here.
+    Fetch(u64),
 }
 
 /// From it: what is to be seen now.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Seen {
+    pub choice: u64,
     pub name: String,
     pub notes: Vec<String>,
     /// How many bytes were read, when there is content.
@@ -59,6 +62,7 @@ impl Seen {
         };
         let button = view.action();
         Seen {
+            choice: view.choice,
             name: view.name.clone(),
             notes: view.notes(),
             content,
@@ -91,14 +95,19 @@ fn serve(
             break;
         };
         match order {
-            Order::File(path) => previewer.select(Selected::File(path.into())),
-            Order::Item { name, size } => previewer.select(Selected::Item {
-                name,
-                size: Some(size),
-                modified: None,
-            }),
-            Order::Reload => previewer.reload(),
-            Order::Fetch => previewer.fetch(),
+            Order::File(path) => {
+                previewer.select(Selected::File(path.into()));
+            }
+            Order::Item { name, size } => {
+                let (size, modified) = (Some(size), None);
+                previewer.select(Selected::Item {
+                    name,
+                    size,
+                    modified,
+                });
+            }
+            Order::Reload(choice) => previewer.reload(choice),
+            Order::Fetch(choice) => previewer.fetch(choice),
         }
     }
     Ok(())
@@ -130,6 +139,15 @@ impl Preview {
     pub fn open(&mut self, remote: Remote) {
         remote.ui(panel::empty(None));
         lock(&self.panel).remote = Some(remote);
+    }
+
+    /// The button `id` was pressed. One of a process before this one says nothing about what this one shows.
+    pub fn press(&mut self, id: &str, problems: &Path) {
+        if let Some((process, order)) = panel::pressed(id) {
+            if process == lock(&self.panel).process {
+                self.tell(&order, problems);
+            }
+        }
     }
 
     /// Starts the process if there is none. One that broke is not started again before something is chosen.
@@ -187,7 +205,7 @@ impl Preview {
                     return;
                 }
                 if let Some(remote) = &panel.remote {
-                    remote.ui(panel::of(&seen));
+                    remote.ui(panel::of(&seen, number));
                 }
             }
             let mut panel = lock(&panel);
@@ -262,6 +280,7 @@ mod tests {
 
     fn view(state: State) -> View {
         View {
+            choice: 3,
             name: "a.png".into(),
             state,
             actual: None,
@@ -278,7 +297,7 @@ mod tests {
             partial: None,
         };
         let seen = Seen::of(&view(State::Content(content)));
-        assert_eq!(seen.content.as_deref(), Some("9"));
+        assert_eq!((seen.choice, seen.content.as_deref()), (3, Some("9")));
         assert_eq!((seen.button, seen.notes.len()), (None, 0));
 
         let card = |why| {
@@ -305,8 +324,8 @@ mod tests {
                 name: "x".into(),
                 size: 3,
             },
-            Order::Reload,
-            Order::Fetch,
+            Order::Reload(1),
+            Order::Fetch(2),
         ] {
             let frame = wire::encode(&order, &[]);
             assert_eq!(wire::decode::<Order>(&frame).unwrap().0, order);

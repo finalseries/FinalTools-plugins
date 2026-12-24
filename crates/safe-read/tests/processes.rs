@@ -137,7 +137,7 @@ fn a_disk_that_does_not_answer_holds_up_nobody() {
     assert_eq!(failed(&view), Reason::TimedOut);
     assert!((7_900..9_500).contains(&took.as_millis()), "{took:?}");
     // Left while it waits: at once, for another file or none.
-    preview.previewer.reload();
+    preview.again();
     std::thread::sleep(Duration::from_millis(300));
     let began = Instant::now();
     assert_eq!(content(&preview.show(&good)), png(100, 2));
@@ -222,7 +222,17 @@ fn nothing_private_is_left_behind() {
         .enumerate()
     {
         let path = folder.file(&name(n, extension), format!("{extension} {word}"));
-        preview.show(path);
+        let view = preview.show(path);
+        // They break as they are meant to: a panic says the word, and the others end with it in their memory.
+        match (extension, &view.state) {
+            ("panic" | "abort", _) => assert_eq!(failed(&view), Reason::Unreadable),
+            ("leave", State::Content(content)) => {
+                let why = content.partial.and_then(|p| p.why);
+                assert_eq!(why, Some(Reason::Unreadable));
+            }
+            ("leave", _) => panic!("{:?}", brief(&view)),
+            _ => {}
+        }
     }
     for n in 0..50 {
         preview.show(folder.path(&name(n, "missing")));
@@ -237,4 +247,44 @@ fn nothing_private_is_left_behind() {
         lines += text.lines().count();
     }
     assert!(lines >= 50, "{lines}");
+}
+
+/// What it is told is longer than a pipe holds, and it does not take it.
+#[test]
+fn a_worker_that_does_not_listen_keeps_nobody_waiting() {
+    for ahead in [true, false] {
+        let mut config = config();
+        (config.arguments, config.ahead) = (vec!["deaf".into()], ahead);
+        let preview = Preview::with(config);
+        let long = format!(r"\\?\C:\{}a.png", r"none\".repeat(6_000));
+        preview.select(&long);
+        // The second one is told to a spare worker, if there is one.
+        std::thread::sleep(Duration::from_millis(500));
+        for path in [&long, r"C:\none\last.png"] {
+            let began = Instant::now();
+            preview.select(path);
+            preview.until(SOON, |v| v.name == *path.rsplit('\\').next().unwrap());
+            assert!(began.elapsed() < Duration::from_millis(200));
+        }
+        let began = Instant::now();
+        drop(preview);
+        assert!(began.elapsed() < Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_worker_that_always_ends_is_not_started_over_and_over() {
+    let folder = Folder::new("frail");
+    let log = folder.path("log");
+    let mut config = config();
+    config.arguments = vec!["frail".into(), log.to_str().unwrap().into()];
+    let preview = Preview::with(config);
+    let good = folder.file("good.png", png(100, 1));
+    for _ in 0..3 {
+        assert_eq!(failed(&preview.show(&good)), Reason::Unreadable);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let started = fs::metadata(&log).unwrap().len();
+    // For each file the one that reads it, one more to wait, and one in place of a spare that had ended.
+    assert!((3..=9).contains(&started), "{started}");
 }
