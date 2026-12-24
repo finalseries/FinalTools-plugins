@@ -29,8 +29,9 @@ pub struct Page {
 struct Last {
     source: usize,
     time: i64,
-    /// What the page was called there, if anything. One profile is not to show or find what another one saw.
-    title: Option<Arc<Title>>,
+    /// What the page was called there last, if anything, and when that was: a later visit may have had no title. One profile
+    /// is not to show or find what another one saw.
+    title: Option<(i64, Arc<Title>)>,
 }
 
 struct Title {
@@ -100,8 +101,9 @@ impl Pages {
             let Some(last) = visits().min_by_key(order).filter(|v| v.time >= since) else {
                 continue;
             };
-            let titled = visits().filter(|v| v.title.is_some()).min_by_key(order);
-            let title = titled.and_then(|v| v.title.as_deref());
+            let titles = visits().filter_map(|v| Some((v.source, v.title.as_ref()?)));
+            let title = titles.min_by_key(|(source, (time, _))| (Reverse(*time), *source));
+            let title = title.map(|(_, (_, title))| title);
             let named = |w: &String| title.is_some_and(|t| t.searched.contains(w));
             if words.iter().all(|w| named(w) || page.address.contains(w)) {
                 let front = &page.address[..page.tail];
@@ -123,24 +125,22 @@ impl Pages {
 impl Page {
     fn visited(&mut self, source: usize, title: String, time: i64) {
         // Browsers that took over a history call the page the same: that is kept once.
-        let same = self
-            .visits
-            .iter()
-            .filter_map(|v| v.title.as_ref())
-            .find(|t| t.shown == title);
+        let titles = || self.visits.iter().filter_map(|v| v.title.as_ref());
+        let same = titles().find(|(_, t)| t.shown == title);
         let title = (!title.trim().is_empty()).then(|| {
-            same.cloned().unwrap_or_else(|| {
+            let title = same.map(|(_, t)| t.clone()).unwrap_or_else(|| {
                 let searched = title.to_lowercase();
                 let shown = title;
                 Arc::new(Title { shown, searched })
-            })
+            });
+            (time, title)
         });
         match self.visits.last_mut().filter(|v| v.source == source) {
             // Firefox may have an address twice.
             Some(last) => {
-                let newer = time > last.time;
                 last.time = time.max(last.time);
-                if title.is_some() && (newer || last.title.is_none()) {
+                let older = |(at, _): &(i64, _)| *at < time;
+                if title.is_some() && last.title.as_ref().is_none_or(older) {
                     last.title = title;
                 }
             }
@@ -289,6 +289,29 @@ pub mod tests {
         let pages = Pages::new(vec![(source("Firefox", ""), Some(twice))]);
         let found = pages.find("", 0, |_| true);
         assert_eq!((found.len(), found[0].title, found[0].time), (1, "new", 20));
+    }
+
+    #[test]
+    fn a_title_is_as_old_as_the_visit_that_had_it() {
+        let old = || visit("https://a/", "old", 10);
+        let untitled = || visit("https://a/", "", 30);
+        for twice in [vec![old(), untitled()], vec![untitled(), old()]] {
+            let pages = Pages::new(vec![
+                (source("Firefox", ""), Some(twice)),
+                (
+                    source("Chrome", ""),
+                    Some(vec![visit("https://a/", "new", 20)]),
+                ),
+            ]);
+            let found = pages.find("", 0, |_| true);
+            assert_eq!(
+                (found[0].title, found[0].source, found[0].time),
+                ("new", 0, 30)
+            );
+            assert!(pages.find("old", 0, |_| true).is_empty());
+            let found = pages.find("old", 0, |s| s.browser.name == "Firefox");
+            assert_eq!((found[0].title, found[0].time), ("old", 30));
+        }
     }
 
     #[test]
