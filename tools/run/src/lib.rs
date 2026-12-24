@@ -46,7 +46,7 @@ pub struct Run {
     host: Host,
     woken: Receiver<()>,
     // After the host, which works in it.
-    _folder: Folder,
+    folder: Folder,
 }
 
 struct Folder(PathBuf);
@@ -103,7 +103,7 @@ impl Run {
         Run {
             host,
             woken,
-            _folder: folder,
+            folder,
         }
     }
 
@@ -142,7 +142,12 @@ impl Run {
     }
 
     /// Tells it to end, which it is to do by itself and in time.
-    pub fn quit(mut self) {
+    pub fn quit(self) {
+        self.quit_and(|_| ());
+    }
+
+    /// As [`Run::quit`], with a look at the plug-in's own folder when it is gone.
+    pub fn quit_and(mut self, look: impl FnOnce(&Path)) {
         let ender = self.host.ender();
         self.host.quit();
         loop {
@@ -155,6 +160,7 @@ impl Run {
         // The host ends one that is late with exit code 1. The clock would not tell: the whole computer may stand still for
         // longer than the plug-in has.
         assert_eq!(ender.exit_code(), Some(0), "it had to be ended");
+        look(&self.folder.0);
     }
 
     fn next(&mut self) -> Step {

@@ -1,0 +1,291 @@
+//! A person at a window that is not on the screen.
+
+use std::fs;
+
+use gpui::{ClipboardItem, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::store::Store;
+
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Folder {
+        let folder = format!("ft-editor-desk-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        Folder(folder)
+    }
+
+    fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn open<'a>(
+        &self,
+        begin: Begin,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Desk>, &'a mut VisualTestContext) {
+        cx.update(|cx| Shared::set(Store::new(&self.0.join("data")), cx));
+        let (desk, cx) = cx.add_window_view(|window, cx| Desk::new(begin, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (desk, cx)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> String {
+    desk.update(cx, |d, cx| d.text(cx).unwrap().0)
+}
+
+fn paste(text: &str, cx: &mut VisualTestContext) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+    cx.simulate_keystrokes("ctrl-v");
+}
+
+#[gpui::test]
+fn typing_and_saving_changes_only_that_place(cx: &mut TestAppContext) {
+    let folder = Folder::new("type");
+    let old = "标题\r\n===\r\n\r\n*  一项\r\n*  两项\r\n\r\n| a|b |\r\n|--|--|\r\n| 1|2 |\r\n";
+    let path = folder.file("a.md", old);
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    desk.update(cx, |d, cx| {
+        assert!(!d.dirty(cx) && matches!(d.page, Page::Rich { .. }))
+    });
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("好");
+    desk.update(cx, |d, cx| assert!(d.dirty(cx)));
+    cx.simulate_keystrokes("ctrl-s");
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        old.replacen("标题", "标题好", 1)
+    );
+    desk.update(cx, |d, cx| {
+        assert!(!d.dirty(cx) && d.status == "已保存");
+        assert_eq!(
+            fs::read_dir(cx.global::<Shared>().store.backups())
+                .unwrap()
+                .count(),
+            1
+        );
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(cx.update(|_, cx| desk.read(cx).dirty(cx)));
+    cx.simulate_keystrokes("ctrl-s");
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+}
+
+#[gpui::test]
+fn the_keys_of_the_document(cx: &mut TestAppContext) {
+    let folder = Folder::new("keys");
+    let (desk, cx) = folder.open(Begin::New(Kind::Markdown), cx);
+    cx.simulate_input("one two");
+    cx.simulate_keystrokes("ctrl-left shift-end ctrl-b end enter");
+    assert_eq!(text(&desk, cx), "one **two**\n");
+    cx.simulate_input("three four");
+    cx.simulate_keystrokes("ctrl-backspace");
+    assert_eq!(text(&desk, cx), "one **two**\n\nthree\n");
+    cx.simulate_keystrokes("ctrl-home ctrl-delete");
+    assert_eq!(text(&desk, cx), "**two**\n\nthree\n");
+    cx.simulate_keystrokes("ctrl-end enter");
+    cx.simulate_input("``` code");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.simulate_input("after");
+    assert_eq!(
+        text(&desk, cx),
+        "**two**\n\nthree\n\n```\ncode\n```\n\nafter\n"
+    );
+}
+
+#[gpui::test]
+fn markdown_is_pasted_as_what_it_says(cx: &mut TestAppContext) {
+    let folder = Folder::new("paste");
+    let (desk, cx) = folder.open(Begin::New(Kind::Markdown), cx);
+    let table = "# 题\r\n\r\n- 甲\r\n- **乙**\r\n\r\n| a | b |\r\n| --- | --- |\r\n| 1 | 2 |";
+    paste(table, cx);
+    let whole = format!("{}\n", table.replace("\r\n", "\n"));
+    assert_eq!(text(&desk, cx), whole);
+    // Copied here it is the same again, and others get the words.
+    cx.simulate_keystrokes("ctrl-a ctrl-c");
+    let item = cx.read_from_clipboard().unwrap();
+    assert!(
+        !item.text().unwrap().contains(['*', '|', '#']),
+        "{:?}",
+        item.text()
+    );
+    cx.simulate_keystrokes("ctrl-x");
+    assert_eq!(text(&desk, cx), "#\n", "the block the caret is left in");
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(text(&desk, cx), whole);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    // In the middle of words.
+    paste("和**粗**的", cx);
+    cx.simulate_keystrokes("ctrl-home");
+    paste("前", cx);
+    assert!(
+        text(&desk, cx).contains("和**粗**的"),
+        "{}",
+        text(&desk, cx)
+    );
+}
+
+#[gpui::test]
+fn closing_asks_and_another_programs_change_is_not_lost(cx: &mut TestAppContext) {
+    let folder = Folder::new("close");
+    let path = folder.file("a.txt", "one");
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    cx.simulate_input("x");
+    assert!(!cx.simulate_close());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert!(d.question.is_none() && !d.closing));
+    // The keys belong to the document again.
+    cx.simulate_input("y");
+    assert_eq!(text(&desk, cx), "xyone");
+    fs::write(&path, "other").unwrap();
+    cx.simulate_keystrokes("ctrl-s");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "other");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(d
+            .question
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("刚被别的程序改过"));
+        d.answer(Then::Over, window, cx);
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "xyone");
+    // Changed and changed back is not a change.
+    cx.simulate_input("z");
+    cx.simulate_keystrokes("backspace");
+    desk.update_in(cx, |d, window, cx| assert!(d.may_close(window, cx)));
+    // Without changes here, a change there is read.
+    fs::write(&path, "once more").unwrap();
+    desk.update_in(cx, |d, window, cx| d.look(window, cx));
+    assert_eq!(text(&desk, cx), "once more");
+}
+
+#[gpui::test]
+fn what_was_not_saved_comes_back(cx: &mut TestAppContext) {
+    let folder = Folder::new("draft");
+    let path = folder.file("a.md", "- 一\n\n尾\n");
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    cx.simulate_input("新");
+    let place = desk.update(cx, |d, cx| {
+        d.keep(cx);
+        d.place.clone()
+    });
+    // As the next program finds it.
+    let left = place.with_file_name("0-0.json");
+    fs::rename(&place, &left).unwrap();
+    let (at, draft) = desk.update(cx, |_, cx| cx.global::<Shared>().store.left().remove(0));
+    assert_eq!(at, left);
+    desk.update_in(cx, |d, window, cx| {
+        d.begin(Begin::Draft(at, draft), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!left.exists() && place.exists(), "it is kept again, once");
+    assert_eq!(text(&desk, cx), "- 新一\n\n尾\n");
+    cx.simulate_keystrokes("ctrl-s");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "- 新一\n\n尾\n");
+    assert!(!place.exists());
+}
+
+#[gpui::test]
+fn source_and_back(cx: &mut TestAppContext) {
+    let folder = Folder::new("turn");
+    let path = folder.file("a.md", "# 一\n\n二\n\n* 三\n* 四\n");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    cx.simulate_keystrokes("down ctrl-/");
+    cx.simulate_input("**x** ");
+    desk.update(cx, |d, _| assert!(matches!(d.page, Page::Plain(_))));
+    assert_eq!(text(&desk, cx), "# 一\n\n**x** 二\n\n* 三\n* 四\n");
+    cx.simulate_keystrokes("ctrl-/");
+    cx.simulate_input("y");
+    assert_eq!(text(&desk, cx), "# 一\n\n**yx** 二\n\n* 三\n* 四\n");
+    desk.update(cx, |d, cx| assert!(d.dirty(cx)));
+}
+
+#[gpui::test]
+fn finding_and_links(cx: &mut TestAppContext) {
+    let folder = Folder::new("find");
+    let path = folder.file(
+        "a.md",
+        "| 甲 | Word |\n| --- | --- |\n| 乙 | word |\n\nwords\n",
+    );
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("word");
+    cx.simulate_keystrokes("enter enter escape");
+    cx.simulate_input("字");
+    assert!(
+        text(&desk, cx).contains("字 ") && !text(&desk, cx).contains(" word "),
+        "{}",
+        text(&desk, cx)
+    );
+    cx.simulate_keystrokes("ctrl-f");
+    paste("words", cx);
+    cx.simulate_keystrokes("enter escape ctrl-k");
+    cx.simulate_input("https://a.b/");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        text(&desk, cx).ends_with("\n[words](https://a.b/)\n"),
+        "{}",
+        text(&desk, cx)
+    );
+    // Another address for all of it, from within; then none.
+    cx.simulate_keystrokes("left right ctrl-k ctrl-a");
+    cx.simulate_input("c.md");
+    cx.simulate_keystrokes("enter");
+    assert!(
+        text(&desk, cx).ends_with("\n[words](c.md)\n"),
+        "{}",
+        text(&desk, cx)
+    );
+    cx.simulate_keystrokes("left right ctrl-k ctrl-a backspace enter");
+    assert!(
+        text(&desk, cx).ends_with("\nwords\n"),
+        "{}",
+        text(&desk, cx)
+    );
+}
+
+#[gpui::test]
+fn a_character_the_file_cannot_have(cx: &mut TestAppContext) {
+    let folder = Folder::new("code");
+    let path = folder.0.join("a.txt");
+    fs::write(&path, encoding_rs::BIG5.encode("這是中文檔案的內容").0).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    assert_eq!(text(&desk, cx), "這是中文檔案的內容");
+    cx.simulate_input("😀");
+    cx.simulate_keystrokes("ctrl-s");
+    desk.update(cx, |d, _| assert!(d.question.is_some()));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "😀這是中文檔案的內容");
+}
+
+#[gpui::test]
+fn a_new_file_gets_a_place(cx: &mut TestAppContext) {
+    let folder = Folder::new("new");
+    let (desk, cx) = folder.open(Begin::Start, cx);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("a");
+    cx.simulate_keystrokes("ctrl-s");
+    let to = folder.0.join("名字");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(to.with_extension("md")).unwrap(), "a\n");
+    desk.update(cx, |d, cx| {
+        assert!(!d.dirty(cx));
+        assert_eq!(cx.global::<Shared>().store.recent().len(), 1);
+    });
+}
