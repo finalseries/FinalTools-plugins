@@ -39,6 +39,17 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
         "url": "https://github.com/finalseries/FinalTools-plugins/releases/download/tinyimg-v0.2.0/tinyimg-0.2.0.zip",
         "size": 863117,
         "sha256": "02c03cd5…"
+      },
+      "page": {
+        "summary": "把 PNG、JPG、WebP 压小，画面几乎不变",
+        "features": ["……"],
+        "changes": ["……"],
+        "released": "2026-12-24",
+        "needs": "……", "network": "……", "running": "……", "cost": "……", "note": "……",
+        "icon": { "url": "……/tinyimg-v0.2.0/icon.png", "size": 36061, "sha256": "628636b8…" },
+        "shots": [
+          { "title": "拖进来就压好", "url": "……/store-index/tinyimg-done-66af1ffd5873.png", "size": 499115, "sha256": "66af1ffd…" }
+        ]
       }
     }
   ]
@@ -48,6 +59,33 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 - `generated` 是 Unix 秒整数。
 - `id`、`name`、`version`、`author`、`description`（可省）、`keywords`、`panel`（省略即 `true`）、`background`（省略即 `false`）的规则同 `plugin.json`（`ft_plugin_core::manifest`），而且**必须和包内 `plugin.json` 逐字相等**，否则 FinalTools 拒装。`api` 是该 `plugin.json` 的 `api`。`id` 不可重复。未知字段忽略。
 - `package.url` 与 `icon` 必须是 `https://github.com/finalseries/FinalTools-plugins/releases/download/<tag>/<file>`，恰好两段，每段 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头，没有查询串或片段。`size` 1 字节到 64 MiB；`sha256` 是 zip 的 SHA-256，64 位小写十六进制。
+
+- `page` 是商店页面上要显示的内容，可省，规则见 `vendor/ft-plugin-store/page.rs`。它不影响装什么、跑什么：不合规则时 FinalTools 只略过这一段，插件照样列出；FinalTools 0.8.1 和更早的版本不认识它，会忽略。图标至多 1 MiB，截图至多 2 MiB，大小和 SHA-256 不符就不显示。
+
+## 商店页面的内容
+
+每个插件的 `store/store.json` 是它在商店里的一句话介绍、功能、更新内容和截图，`ft-store index` 照它填 `page`：
+
+| 栏位 | |
+| --- | --- |
+| `version` | 这份内容写的是哪一版。必须等于 `plugin.json` 的版本，否则做不出索引：发新版时要一起改 `changes` 和 `released` |
+| `released` | 日期，`2026-12-24` 这样写 |
+| `summary` | 列表里的一句话，至多 40 字 |
+| `features`、`changes` | 能做什么、这一版改了什么。各至多 8 条，每条至多 100 字 |
+| `needs`、`network`、`running`、`cost`、`note` | 需要什么、会连到哪里、关掉面板之后、费用、其他要说的。可省，每条至多 100 字 |
+| `shots` | 至多 5 张，`{ "file", "title" }`：`store/` 里完整的 PNG（至多 2 MiB，每边至多 4096 像素）和至多 24 字的标题 |
+
+截图放在 Release `store-index` 上，文件名带内容的 SHA-256 前 12 位，所以换了图就是另一个文件，旧索引指的那张不会变。
+
+### 拍截图
+
+截图是真的面板加虚构的内容，不会拍到任何人的文件、应用或音乐：每个插件的 `store_shots` 测试把面板带到要拍的样子，FinalTools 的窗口照画出来。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools <FinalTools 的 checkout> [-Only <id>] [-Look dark]
+```
+
+每张会在屏幕左上方出现两三秒，不抢焦点；这时不要让别的窗口盖住它。结果在 `target/shots`，看过之后把要用的复制成 `plugins/<id>/store/<名字>.png`。用到的封面和应用图标由 `tools/shots/samples.py` 画出；`made-*.jpg` 是为本仓库用生图模型做的。
 
 ## index.json.sig
 
@@ -66,13 +104,14 @@ base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名�
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1            # 看 main 编出了什么，不改动任何东西
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Packages  # 新版本各建一个 Release：<id>-v<version>
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Index     # 生成索引、签名，替换 Release store-index 的两个资产
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Index     # 上传截图，生成索引、签名，替换 Release store-index 的两个资产
 ```
 
 - 插件有图标时（`icon.png` 放在插件文件夹里，`plugin.json` 的 `icon` 写它的名字），包里的那个图标也附在同一个 Release 上，索引的 `icon` 指的就是它。
 - 索引与签名必须成对：上传后会下载回来比对，任何一步失败就把原来那一对放回去。
 - 版本已有 Release 的插件不重发，索引用的是那个 Release 里的包。要发新版本，先改 `plugin.json` 和 `Cargo.toml` 的版本。
 - 索引是整个商店的，每次都包含所有插件。
+- `-Index` 用的 `store/` 是 `main` 那次提交里的，不是本机的文件。截图先上传，索引后换，所以索引不会指到还没有的图。
 - `-Packages` 与 `-Index` 分开，因为改接口版本时顺序是：插件包、FinalTools、索引。索引先换的话，还没更新的用户会看到装不了的版本。
 - `-Index -SkipSign` 只生成索引，不签名也不上传。
 
@@ -83,8 +122,10 @@ tools/pack.sh                                            # dist/packages/<id>-<v
 cargo run -p ft-store -- verify dist/packages/*.zip      # 照安装器的规则检查
 ```
 
+`tools/pack.sh` 也会用这些包生成 `dist/index.json` 和 `dist/images`，`store.json` 有问题在这里就会报错。
+
 `ft-store` 读包用的就是 FinalTools 安装器那个文件（`vendor/ft-plugin-store/zip.rs`），所以这里过的包安装器就收，这里拒的安装器也拒。索引的 1 MiB 上限量的是实际写出的字节（带缩进和结尾换行）。
 
 ## 工具的依赖
 
-`ft-store` 不进任何插件：`serde`、`serde_json`、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。
+`ft-store` 不进任何插件：`serde`、`serde_json`、`sha2`、`miniz_oxide`（安装器那份读取器用它解压）、`png`（发布前把每张截图完整解码一遍）、`zip`（关默认特性，只开 `deflate-flate2`）和 `flate2`（纯 Rust 后端，`zip` 的 deflate 走它）。许可证都在 `deny.toml` 的允许清单内。

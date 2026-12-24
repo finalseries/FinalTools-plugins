@@ -1,13 +1,13 @@
 # Source
 
 Copied unchanged by `tools/vendor.sh` from FinalTools (<https://github.com/finalseries/FinalTools>), commit
-`364a75b1582b65f99b574d7ceceb2b163d354dbb` (2026-12-24):
+`cb26a223c425374e6b2abaebdfd27d736ad58919` (2026-12-24):
 
 - `crates/ft-plugin-core`: `Cargo.toml` and `src/`.
 - `crates/ft-plugin-guest`: `Cargo.toml` and `src/`.
 - `crates/ft-plugin-host`: `Cargo.toml` and `src/`.
 - `crates/ft-win-common`: `Cargo.toml` and `src/`.
-- `crates/ft-plugin-store/src/zip.rs`, for `ft-store`.
+- `crates/ft-plugin-store/src/zip.rs` and `page.rs`, for `ft-store`.
 
 A plug-in depends on `ft-plugin-guest`, and through it on `ft-plugin-core`. `ft-plugin-host` and `ft-win-common` run the
 plug-ins in tests; nothing that ships has them in it.

@@ -41,7 +41,7 @@ pub struct Failed(pub i32);
 pub struct Database(*mut c_void);
 
 impl Database {
-    /// By its `file:` address, to read or, where a log is still to be worked in, to write too.
+    /// By its `file:` address or its path, to read or, where a log is still to be worked in, to write too.
     pub fn open(uri: &str, write: bool) -> Result<Database, Failed> {
         let uri = CString::new(uri).map_err(|_| Failed(-1))?;
         let way = if write { OPEN_READWRITE } else { OPEN_READONLY };

@@ -12,11 +12,13 @@
 ## 仓库布局
 
 ```
-plugins/<id>/        每个插件一个 crate：plugin.json、src/、README.md
+plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
+plugins/<id>/store/  它在商店里的介绍（store.json）与截图
 crates/              插件之间共用的库（tinyimg-core：纯 Rust 图片压缩）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
-tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行
+tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板
+tools/shots.ps1      拍商店截图；tools/shots/samples 是截图里的封面与图标
 tools/pack.sh        编译并打包所有插件；tools/publish.ps1 发布 CI 编出的包（所有者用）
 testdata/            生成的测试图片与生成脚本
 ```

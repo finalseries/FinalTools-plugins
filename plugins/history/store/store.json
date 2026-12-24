@@ -1,0 +1,23 @@
+{
+  "version": "0.1.0",
+  "released": "2026-12-24",
+  "summary": "一次搜索所有浏览器的历史记录",
+  "features": [
+    "支持 Chrome、Edge、Firefox、Brave、Vivaldi、Opera、夸克等，浏览器开着也能读",
+    "打几个字就找到，标题和网址都会搜",
+    "同一个网页在几个浏览器里看过，也只有一行",
+    "可以只看某个浏览器、某个配置文件，或最近几天",
+    "按 Enter 用默认浏览器打开，也可以复制链接"
+  ],
+  "changes": [
+    "第一个版本"
+  ],
+  "network": "不联网；只读取，不更改浏览器的记录",
+  "running": "关掉面板就结束",
+  "cost": "免费",
+  "note": "能找到多久以前的由浏览器决定，Chrome 大约保留 90 天",
+  "shots": [
+    { "file": "recent.png", "title": "最近看过的在最前面" },
+    { "file": "search.png", "title": "打几个字就找到" }
+  ]
+}

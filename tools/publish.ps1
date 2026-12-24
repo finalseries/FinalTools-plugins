@@ -8,6 +8,8 @@
 # No package from this machine is taken. Each comes from CI's run for main's newest commit or, when its version was
 # released before, from that Release; and GitHub must have signed that this repository's workflow built it from main.
 #
+# What the store's pages say and their screenshots (plugins/<id>/store) come from that same commit, not from the files here.
+#
 # The private key is read with one `op read`; it is never written to disk or printed. The public key it derives is compared
 # with FinalTools' own before anything is signed. -SkipSign makes the index and stops: nothing is signed or uploaded.
 [CmdletBinding()]
@@ -97,6 +99,20 @@ function Publish-Index([string]$json, [string]$work) {
   }
 }
 
+# Puts the screenshots the index names in the store's Release, before the index does. Their names hold their hashes, so
+# those there already stay, and nothing the index from before names is replaced.
+function Publish-Images([string]$folder, [string]$work) {
+  $there = (Get-Releases)[$IndexTag]
+  if (-not $there -or $there.draft) { throw "there is no published Release $IndexTag to put the screenshots in" }
+  foreach ($image in Get-ChildItem $folder -Filter *.png) {
+    if ($there.assets -notcontains $image.Name) {
+      Invoke-Checked "uploading $($image.Name)" { gh release upload $IndexTag $image.FullName -R $Repo } | Out-Null
+    }
+    Invoke-Checked "looking at $($image.Name)" { gh release download $IndexTag -R $Repo -p $image.Name -D "$work\shown" } | Out-Null
+    Assert-Same $image.FullName "$work\shown\$($image.Name)" "the $($image.Name) in the store is not the one the index names; delete it there and run again"
+  }
+}
+
 # The 64-byte r||s signature of $bytes, ECDSA P-256 over SHA-256, in base64.
 function Get-Signature([byte[]]$bytes) {
   Write-Host '== op read (one call; approve it in 1Password)'
@@ -167,9 +183,15 @@ if ($Index) {
   $json = "$work\index.json"
   $zips = @(Get-ChildItem "$work\released" -Filter *.zip | ForEach-Object { $_.FullName })
   Push-Location $root
-  try { Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json $zips } | Write-Host } finally { Pop-Location }
+  try {
+    Invoke-Checked 'fetching main' { git fetch -q "https://github.com/$Repo.git" $main } | Out-Null
+    Invoke-Checked "reading the store's pages of main" { git archive --format=zip -o "$work\pages.zip" $main plugins } | Out-Null
+    Expand-Archive "$work\pages.zip" "$work\pages"
+    Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json --store "$work\pages\plugins" --images "$work\images" $zips } | Write-Host
+  } finally { Pop-Location }
   if ($SkipSign) { Write-Host "not signed: $json"; return }
   [IO.File]::WriteAllText("$json.sig", "$(Get-Signature ([IO.File]::ReadAllBytes($json)))`n")
+  Publish-Images "$work\images" $work
   Publish-Index $json $work
   Write-Host 'the store has the new index'
 }
