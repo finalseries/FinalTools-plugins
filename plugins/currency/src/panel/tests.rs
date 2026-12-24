@@ -395,30 +395,23 @@ fn rates_are_fetched_when_old_and_from_the_next_source_when_one_fails() {
     assert!(look().saved.is_empty(), "the host keeps nothing");
 }
 
-/// With `FT_PANELS`, a folder: the panels as they look at some moments, for FinalTools' own window to draw.
 #[test]
-#[ignore = "writes panels to look at"]
-fn panels_to_look_at() {
-    let folder = std::path::PathBuf::from(std::env::var_os("FT_PANELS").expect("a folder"));
-    let mut panel = ready(&Fake::default());
-    look();
-    let write = |name: &str, typed: &str, tree: Tree| {
-        let all = json!({ "chip": "汇率换算", "typed": typed, "tree": tree, "pictures": [] });
-        std::fs::write(
-            folder.join(format!("currency-{name}.json")),
-            all.to_string(),
-        )
-        .unwrap();
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    let Some(mut shots) = ft_plugin_run::shots::Shots::of("currency") else {
+        return;
     };
-    for (name, text) in [
-        ("usd", "100 usd"),
-        ("pair", "1.5万日元换人民币"),
-        ("amount", "250"),
-        ("half", "100 澳"),
-        ("unclear", "100 香蕉"),
-    ] {
-        write(name, text, typed(&mut panel, text));
+    let mut panel = ready(&Fake::default());
+    for (name, text) in [("amount", "100 usd"), ("today", "")] {
+        panel.typed(text);
+        shots.take(sent());
+        shots.save(name, text);
     }
-    write("empty", "", typed(&mut panel, ""));
-    write("sort", "", act(&mut panel, "sort").tree.unwrap());
+    panel.typed("");
+    panel.event(Event::Acted {
+        id: "actions".into(),
+        action: "sort".into(),
+    });
+    shots.take(sent());
+    shots.save("common", "");
 }
