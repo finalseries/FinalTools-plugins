@@ -40,6 +40,15 @@ struct Entry {
     /// The program's own, and not what stands for one that has none.
     own: bool,
     png: Arc<[u8]>,
+    /// What this panel did with it since it was read or written.
+    since: Since,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Since {
+    Nothing,
+    Asked,
+    Made,
 }
 
 #[derive(Default)]
@@ -68,6 +77,9 @@ impl Kept {
             return false;
         };
         kept.asked = now();
+        if kept.since == Since::Nothing {
+            kept.since = Since::Asked;
+        }
         let told = kept.own && stamp.is_some();
         // One from the future is of a clock that was wrong.
         let age = kept.asked.checked_sub(kept.made);
@@ -86,6 +98,7 @@ impl Kept {
             asked: made,
             own,
             png: png.into(),
+            since: Since::Made,
         });
         before.is_none_or(|b| *b.png != *png)
     }
@@ -130,22 +143,24 @@ fn alone(new: &Path) -> Option<File> {
     })
 }
 
-/// What two know, those asked for last at the end.
+/// What is `there` with what a panel did, those asked for last at the end. What it only read is not its to say: it may be
+/// older than what is there.
 fn together(there: &[Entry], own: &[Entry], now: u64) -> Vec<Entry> {
     // What is later than now is of a clock that was wrong, and comes before everything else.
     let real = |time: u64| if time > now { 0 } else { time };
     let mut all = there.to_vec();
-    for e in own {
+    for e in own.iter().filter(|e| e.since != Since::Nothing) {
         let Some(same) = all.iter_mut().find(|t| t.icon == e.icon) else {
             all.push(e.clone());
             continue;
         };
         let asked = real(same.asked).max(real(e.asked));
-        if real(e.made) > real(same.made) {
+        if e.since == Since::Made && real(e.made) > real(same.made) {
             *same = e.clone();
         }
         same.asked = asked;
     }
+    all.iter_mut().for_each(|e| e.since = Since::Nothing);
     all.sort_by_key(|e| real(e.asked));
     all.drain(..all.len().saturating_sub(MAX_KEPT));
     all
@@ -210,6 +225,7 @@ fn parse(file: &[u8]) -> Option<Vec<Entry>> {
             asked,
             own: own != 0,
             png: part(&mut rest)?.into(),
+            since: Since::Nothing,
         });
     }
     Some(all)
@@ -422,6 +438,38 @@ pub mod tests {
         let mut kept = Kept::read(&folder.0);
         assert!(kept.is_current(&shell("app"), None));
         assert_eq!(*kept.pictures()[&shell("app")], *b"new");
+    }
+
+    #[test]
+    fn what_a_panel_only_read_replaces_nothing() {
+        let picture = |name: &str, time: u64, png: &[u8]| {
+            let mut kept = Kept::default();
+            kept.put(shell(name), None, true, png);
+            let mut one = kept.all.remove(0);
+            (one.made, one.asked) = (time, time);
+            one
+        };
+        let read = |e: Entry| Entry {
+            since: Since::Nothing,
+            ..e
+        };
+        // Made at 105, and again at 101 once the clock was set back. The panel that read the first writes at 106.
+        let there = [read(picture("app", 101, b"new"))];
+        let old = picture("app", 105, b"old");
+        for since in [Since::Nothing, Since::Asked] {
+            let own = [
+                Entry {
+                    since,
+                    ..old.clone()
+                },
+                picture("other", 106, b"x"),
+            ];
+            let all = together(&there, &own, 106);
+            assert_eq!(all.len(), 2);
+            let app = all.iter().find(|e| e.icon == shell("app")).unwrap();
+            assert_eq!((app.made, &*app.png), (101, &b"new"[..]));
+        }
+        assert_eq!(together(&[], &[read(old)], 106).len(), 0);
     }
 
     #[test]
