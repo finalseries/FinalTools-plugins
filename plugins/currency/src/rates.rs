@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
+use crate::history::is_day;
 use crate::money::{by_code, Currency};
 use crate::typed::Money;
 
@@ -98,6 +99,11 @@ impl Rates {
         self.of.get(of.code).map(|(_, day)| day.as_str())
     }
 
+    /// The day of the rate between two: that of the older one.
+    pub fn pair_day(&self, from: Money, to: Money) -> Option<&str> {
+        self.day(from).min(self.day(to))
+    }
+
     pub fn newest(&self) -> &str {
         self.of.get("USD").map_or("", |(_, day)| day)
     }
@@ -120,14 +126,6 @@ impl Rates {
         let at = kept["at"].as_i64()?;
         of.contains_key("USD").then_some(Rates { source, at, of })
     }
-}
-
-fn is_day(text: &str) -> bool {
-    let shape = |(i, b): (usize, u8)| match i {
-        4 | 7 => b == b'-',
-        _ => b.is_ascii_digit(),
-    };
-    text.len() == 10 && text.bytes().enumerate().all(shape)
 }
 
 /// An amount as a price is written, to be read by a program: `1299.50`. One too small for that has its first digits.

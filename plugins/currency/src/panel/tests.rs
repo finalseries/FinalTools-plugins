@@ -54,6 +54,7 @@ struct Sent {
     notices: Vec<String>,
     asked: Vec<(RequestId, String)>,
     saved: Vec<Vec<u8>>,
+    pictures: Vec<u32>,
 }
 
 fn look() -> Sent {
@@ -65,10 +66,60 @@ fn look() -> Sent {
             FromPlugin::Notify { text, .. } => all.notices.push(text),
             FromPlugin::Http { request, url, .. } => all.asked.push((request, url)),
             FromPlugin::Save { .. } => all.saved.push(payload),
+            FromPlugin::Picture { picture } => {
+                assert!(payload.starts_with(b"\x89PNG"));
+                all.pictures.push(picture.0);
+            }
             other => panic!("{other:?}"),
         }
     }
     all
+}
+
+/// What the host makes of it, as in `wanted_height` of its `plugin_panel.rs`.
+fn height(tree: &Tree) -> f32 {
+    fn of(node: &Node) -> f32 {
+        match &node.kind {
+            Kind::Column { children } => {
+                let all = children.iter().map(of).filter(|h| *h > 0.0);
+                all.map(|h| h + 8.0).sum::<f32>() - 8.0
+            }
+            Kind::Row { children } => children.iter().map(of).fold(0.0, f32::max),
+            Kind::Text { style, .. } => match style {
+                TextStyle::Body => 20.0,
+                TextStyle::Title => 24.0,
+                TextStyle::Hint => 17.0,
+            },
+            Kind::Icon { .. } => 24.0,
+            Kind::Button { .. } | Kind::Choice { .. } | Kind::Select { .. } => 28.0,
+            Kind::List { rows } => rows.len().clamp(1, 6) as f32 * 44.0 + 2.0,
+            Kind::Picture { .. } => 160.0 + 17.0,
+            Kind::Progress { .. } => 6.0,
+            Kind::Actions { .. } => 0.0,
+            other => panic!("{other:?}"),
+        }
+    }
+    24.0 + of(&tree.root) + tree.actions().map_or(0.0, |_| 44.0)
+}
+/// The most the host gives a panel before it scrolls.
+const ROOM: f32 = 352.0;
+
+/// Rates of 30 days, up to the one of today.
+fn past() -> Vec<u8> {
+    let mut all = Vec::new();
+    for day in 0..30 {
+        let date = match day {
+            0..=5 => format!("2026-11-{}", day + 25),
+            _ => format!("2026-12-{:02}", day - 5),
+        };
+        let wave = (f64::from(day) * 0.55).sin() * 0.012 + f64::from(day - 29) * 0.0009;
+        let rates = [("CNY", 6.6973), ("JPY", 161.82), ("EUR", 0.93563)];
+        for (at, (code, rate)) in rates.into_iter().enumerate() {
+            let rate = rate * (1.0 - wave * (at as f64 + 1.0));
+            all.push(json!({ "date": date, "base": "USD", "quote": code, "rate": rate }));
+        }
+    }
+    Value::from(all).to_string().into_bytes()
 }
 
 fn said(tree: &Tree, id: &str) -> String {
@@ -136,7 +187,10 @@ fn the_answer_comes_first_and_enter_copies_it() {
     look();
     let tree = typed(&mut panel, "100 usd");
     assert_eq!(said(&tree, "answer"), "100 美元 = 669.73 人民币");
-    assert_eq!(said(&tree, "rate"), "1 美元 = 6.6973 人民币");
+    assert_eq!(
+        said(&tree, "rate"),
+        "1 美元 = 6.6973 人民币 · 2026-12-24 参考汇率，银行和刷卡的价格会不同"
+    );
     assert_eq!(
         titles(&tree),
         [
@@ -149,10 +203,16 @@ fn the_answer_comes_first_and_enter_copies_it() {
     );
     assert_eq!(rows(&tree, "others")[0].subtitle, "1 美元 = 0.93563 欧元");
     assert_eq!(
-        said(&tree, "state"),
-        "2026-12-24 参考汇率 · Frankfurter · 银行和刷卡的价格会不同"
+        labels(&tree),
+        [
+            "复制 669.73",
+            "对调两种货币",
+            "看走势",
+            "调整常用货币",
+            "更新汇率"
+        ]
     );
-    assert_eq!(labels(&tree), ["复制 669.73", "调整常用货币", "更新汇率"]);
+    assert!(height(&tree) <= ROOM, "{}", height(&tree));
     assert_eq!(act(&mut panel, "copy").notices, ["已复制 669.73（人民币）"]);
 
     panel.event(Event::RowClicked {
@@ -185,11 +245,16 @@ fn what_is_not_said_is_filled_in() {
     assert_eq!(said(&tree, "answer"), "1 美元 = 6.6973 人民币");
     assert_eq!(
         said(&tree, "rate"),
-        "1 人民币 = 0.14931 美元",
-        "the other way round"
+        format!("1 人民币 = 0.14931 美元 · {TRY} · 2026-12-24 参考汇率")
     );
+    assert!(height(&tree) <= ROOM, "{}", height(&tree));
     assert_eq!(titles(&tree)[0], "1 欧元 = 7.1581 人民币");
-    assert_eq!(said(&tree, "examples"), EXAMPLES);
+    let tree = typed(&mut panel, "1 usd");
+    let rate = said(&tree, "rate");
+    assert!(
+        rate.starts_with("1 人民币 = 0.14931 美元 · "),
+        "the other way round: {rate}"
+    );
 
     let tree = typed(&mut panel, "100");
     assert_eq!(said(&tree, "answer"), "100 美元 = 669.73 人民币");
@@ -198,7 +263,6 @@ fn what_is_not_said_is_filled_in() {
         ["100 欧元 = 715.81 人民币", "100 日元 = 4.14 人民币"]
     );
     assert_eq!(rows(&tree, "others")[1].right, "JPY");
-    assert_eq!(said(&tree, "examples"), "");
 
     let tree = typed(&mut panel, "100 人民币");
     assert_eq!(said(&tree, "answer"), "100 人民币 = 14.93 美元");
@@ -264,8 +328,9 @@ fn the_day_of_the_answer_is_told_from_the_days_of_the_rows() {
     panel.answered(asked, &OK, all.to_string().as_bytes());
     look();
     let mut day = |text| {
-        let state = said(&typed(&mut panel, text), "state");
-        state.split(" 参考汇率").next().unwrap().to_string()
+        let state = said(&typed(&mut panel, text), "rate");
+        let day = state.split_once(" · ").unwrap().1;
+        day.split(" 参考汇率").next().unwrap().to_string()
     };
     assert_eq!(day("100 usd"), "2026-12-24（下面最早 2026-12-23）");
     assert_eq!(day("100 usd eur"), "2026-12-24");
@@ -333,7 +398,7 @@ fn the_first_currency_is_the_regions_until_another_is_put_there() {
 
     // One that is typed is added, and all of it is there the next time.
     assert_eq!(
-        labels(&typed(&mut panel, "5 泰铢"))[1],
+        labels(&typed(&mut panel, "5 泰铢"))[3],
         "把泰铢加入常用货币"
     );
     let sent = act(&mut panel, "add");
@@ -399,8 +464,8 @@ fn rates_are_fetched_when_old_and_from_the_next_source_when_one_fails() {
     fake.now.set(OLD);
     panel.open(Some(&sent.saved[0]), true);
     let mut sent = look();
-    let state = said(&sent.tree.unwrap(), "state");
-    assert_eq!(state, "正在更新，先用 2026-12-24 的参考汇率");
+    let state = said(&sent.tree.unwrap(), "rate");
+    assert!(state.ends_with(" · 正在更新，先用 2026-12-24 的参考汇率"));
     panel.answered(sent.asked.remove(0).0, &HttpOutcome::Unreachable, &[]);
     // The next source is a day behind: what there is stays.
     let old = body(&[], "2026-12-23");
@@ -424,6 +489,224 @@ fn rates_are_fetched_when_old_and_from_the_next_source_when_one_fails() {
     assert!(look().saved.is_empty(), "the host keeps nothing");
 }
 
+fn click(panel: &mut Panel, id: &str) -> Tree {
+    panel.event(Event::Clicked { id: id.into() });
+    look().tree.expect("a tree")
+}
+
+fn choose(panel: &mut Panel, id: &str, option: &str) -> Sent {
+    let (id, option) = (id.into(), option.into());
+    panel.event(Event::Chosen { id, option });
+    look()
+}
+
+#[test]
+fn it_is_turned_round_until_something_else_is_typed() {
+    let mut panel = ready(&Fake::default());
+    typed(&mut panel, "100 usd");
+    let tree = click(&mut panel, "turn");
+    assert_eq!(said(&tree, "answer"), "100 人民币 = 14.93 美元");
+    let codes = |tree: &Tree| -> Vec<String> {
+        rows(tree, "others").iter().map(|r| r.id.clone()).collect()
+    };
+    assert_eq!(codes(&tree), ["EUR", "JPY", "HKD", "GBP", "TWD"]);
+    let tree = act(&mut panel, "turn").tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 669.73 人民币");
+    click(&mut panel, "turn");
+    let tree = typed(&mut panel, "200 usd");
+    assert_eq!(said(&tree, "answer"), "200 美元 = 1,339.46 人民币");
+
+    typed(&mut panel, "100");
+    let tree = click(&mut panel, "turn");
+    assert_eq!(said(&tree, "answer"), "100 人民币 = 14.93 美元");
+    assert_eq!(titles(&tree)[1], "2,416 日元");
+    typed(&mut panel, "100 usd jpy");
+    let tree = click(&mut panel, "turn");
+    assert_eq!(said(&tree, "answer"), "100 日元 = 0.618 美元");
+}
+
+#[test]
+fn one_answer_alone_has_the_rates_of_the_past() {
+    let fake = Fake::default();
+    let mut panel = ready(&fake);
+    typed(&mut panel, "100 usd");
+    look();
+    panel.typed("100 usd jpy");
+    let mut sent = look();
+    let tree = sent.tree.unwrap();
+    assert_eq!(said(&tree, "trend"), "正在取得走势…");
+    let (request, url) = sent.asked.remove(0);
+    assert!(!url.contains("JPY"), "it is told to nobody: {url}");
+    panel.answered(request, &OK, &past());
+    let sent = look();
+    assert_eq!(
+        (sent.pictures.as_slice(), sent.saved.len()),
+        (&[CHART.0][..], 1)
+    );
+    let tree = sent.tree.unwrap();
+    assert!(
+        said(&tree, "trend").contains(" · 最低 "),
+        "{}",
+        said(&tree, "trend")
+    );
+    match tree.find("chart").map(|n| &n.kind) {
+        Some(Kind::Picture { caption, .. }) => {
+            assert!(caption.starts_with("2026-11-25 到 2026-12-24 · 每日参考汇率 · "));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(height(&tree) <= ROOM, "{}", height(&tree));
+    panel.typed("200 usd jpy");
+    let sent = look();
+    assert!(
+        sent.pictures.is_empty() && sent.asked.is_empty(),
+        "the same line"
+    );
+
+    // The first of a list, and back to it.
+    let tree = typed(&mut panel, "100 usd");
+    let all = rows(&tree, "others");
+    assert!(all.iter().all(|r| r.buttons.is_empty()), "a row is to copy");
+    panel.event(Event::Clicked { id: "trend".into() });
+    let sent = look();
+    assert_eq!(sent.pictures, [CHART.0]);
+    let tree = sent.tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 669.73 人民币");
+    assert!(titles(&tree).is_empty());
+    let tree = click(&mut panel, "turn");
+    assert_eq!(said(&tree, "answer"), "100 人民币 = 14.93 美元");
+    assert!(tree.find("chart").is_some() && height(&tree) <= ROOM);
+    let tree = act(&mut panel, "back").tree.unwrap();
+    assert_eq!(titles(&tree).len(), 5);
+    let tree = act(&mut panel, "trend").tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 669.73 人民币");
+    typed(&mut panel, "");
+    let tree = click(&mut panel, "trend");
+    assert!(!said(&tree, "rate").contains(TRY), "it was understood");
+
+    // Another span is fetched when it is chosen, and asked for once when there is no answer.
+    let mut sent = choose(&mut panel, "span", "year");
+    let (request, url) = sent.asked.remove(0);
+    assert!(url.ends_with("&group=week"));
+    panel.answered(request, &HttpOutcome::Unreachable, &[]);
+    let sent = look();
+    assert!(sent.asked.is_empty());
+    let tree = sent.tree.unwrap();
+    assert_eq!(said(&tree, "trend"), "没能取得走势，按 Ctrl+R 再试");
+    assert_eq!(act(&mut panel, "fetch").asked.len(), 2);
+
+    let kept = choose(&mut panel, "span", "month").saved.remove(0);
+    let mut next = new(&fake);
+    next.open(Some(&kept), true);
+    next.typed("100 usd jpy");
+    let sent = look();
+    assert!(sent.asked.is_empty() && sent.tree.unwrap().find("chart").is_some());
+    let tree = typed(&mut next, "100 usd thb");
+    assert_eq!(said(&tree, "trend"), "这两种货币没有过去的汇率");
+}
+
+#[test]
+fn a_span_that_failed_is_not_the_one_looked_at_by_now() {
+    let mut panel = ready(&Fake::default());
+    look();
+    panel.typed("100 usd jpy");
+    let (month, _) = look().asked.remove(0);
+    let sent = choose(&mut panel, "span", "quarter");
+    assert!(sent.asked.is_empty(), "one at a time");
+    assert_eq!(said(&sent.tree.unwrap(), "trend"), "正在取得走势…");
+    panel.answered(month, &HttpOutcome::Unreachable, &[]);
+    let mut sent = look();
+    assert!(sent.tree.is_none(), "it says the same");
+    let (quarter, url) = sent.asked.remove(0);
+    assert!(!url.contains("group"));
+
+    // No line can be made of days that are all later than today's rates.
+    let later = String::from_utf8(past()).unwrap().replace("2026-", "2027-");
+    panel.answered(quarter, &OK, later.as_bytes());
+    let tree = look().tree.unwrap();
+    assert_eq!(said(&tree, "trend"), "这两种货币没有过去的汇率");
+    assert!(tree.find("chart").is_none());
+}
+
+#[test]
+fn where_a_rate_stands_is_said_and_no_more() {
+    let says = |rates: &[f64]| standing(rates, rates.iter().sum::<f64>() / rates.len() as f64);
+    assert_eq!(
+        says(&[1.0, 1.0, 1.3]),
+        "接近最高，比平均高 18.2% · 最低 1，最高 1.3"
+    );
+    assert_eq!(
+        says(&[2.0, 2.0, 1.0]),
+        "接近最低，比平均低 40.0% · 最低 1，最高 2"
+    );
+    assert_eq!(says(&[1.0, 3.0, 2.0]), "和平均差不多 · 最低 1，最高 3");
+    assert_eq!(says(&[7.8, 7.801, 7.8]), "几乎没变 · 最低 7.8，最高 7.801");
+    assert_eq!(says(&[5.0, 5.0]), "几乎没变 · 最低 5，最高 5");
+}
+
+#[test]
+fn every_row_has_a_flag_and_the_host_gets_no_more_pictures_than_it_takes() {
+    let mut panel = new(&Fake::default());
+    panel.open(None, true);
+    let request = look().asked.remove(0).0;
+    panel.answered(request, &OK, &rates());
+    let sent = look();
+    assert_eq!(sent.pictures.len(), 7, "each once");
+    let tree = sent.tree.unwrap();
+    assert!(tree.find("from").is_some() && tree.find("to").is_some());
+    assert!(rows(&tree, "others").iter().all(|r| r.icon.is_some()));
+    assert!(act(&mut panel, "sort").pictures.is_empty());
+
+    let mut places = std::collections::BTreeSet::new();
+    for all in CURRENCIES.chunks(9) {
+        let codes: Vec<&str> = all.iter().map(|c| c.code).collect();
+        panel.typed(&format!("1 {}", codes.join(" ")));
+        let sent = look();
+        places.extend(sent.pictures);
+        // What is in the place of each row is its own flag.
+        for row in rows(&sent.tree.unwrap(), "others") {
+            let Some(Picture::Sent { picture }) = row.icon else {
+                panic!("{row:?}");
+            };
+            assert_eq!(panel.flags[picture.0 as usize].code, row.id);
+        }
+    }
+    assert!(
+        places.iter().all(|p| *p < FLAG_PLACES as u32),
+        "taken in turns"
+    );
+    let every: Vec<&str> = CURRENCIES[..45].iter().map(|c| c.code).collect();
+    panel.typed(&every.join(" "));
+    look().tree.unwrap().check().unwrap();
+    panel.close();
+    panel.open(None, true);
+    assert!(panel.flags.len() <= 8, "the host has none of them any more");
+}
+
+#[test]
+fn a_currency_is_added_where_the_others_are() {
+    let mut panel = ready(&Fake::default());
+    look();
+    let tree = act(&mut panel, "sort").tree.unwrap();
+    match tree.find("more").map(|n| &n.kind) {
+        Some(Kind::Select { options, .. }) => {
+            assert_eq!(options.len(), CURRENCIES.len() - 7);
+            assert_eq!(options[0].label, "KRW 韩元");
+        }
+        other => panic!("{other:?}"),
+    }
+    let sent = choose(&mut panel, "more", "KRW");
+    assert_eq!(sent.notices, ["韩元已加入常用货币"]);
+    assert_eq!(sent.saved.len(), 1);
+    assert_eq!(rows(&sent.tree.unwrap(), "common")[7].id, "KRW");
+    assert!(choose(&mut panel, "more", "KRW").saved.is_empty());
+    for money in &CURRENCIES {
+        choose(&mut panel, "more", money.code);
+    }
+    assert_eq!(panel.common.len(), MAX_COMMON);
+    panel.sorted().check().unwrap();
+}
+
 #[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
 fn store_shots() {
@@ -431,16 +714,22 @@ fn store_shots() {
         return;
     };
     let mut panel = ready(&Fake::default());
-    for (name, text) in [("amount", "100 usd"), ("today", "")] {
-        panel.typed(text);
+    let mut shoot = |name: &str, text: &str| {
         shots.take(sent());
         shots.save(name, text);
+    };
+    for (name, text) in [("amount", "100 usd"), ("today", "")] {
+        panel.typed(text);
+        shoot(name, text);
     }
+    panel.typed("5万日元换人民币");
+    let (request, _) = panel.asked_past.expect("it asks for the past");
+    panel.answered(RequestId(request.0), &OK, &past());
+    shoot("trend", "5万日元换人民币");
     panel.typed("");
     panel.event(Event::Acted {
         id: "actions".into(),
         action: "sort".into(),
     });
-    shots.take(sent());
-    shots.save("common", "");
+    shoot("common", "");
 }

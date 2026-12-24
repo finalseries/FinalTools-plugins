@@ -2,9 +2,9 @@
   "api": 2,
   "id": "currency",
   "name": "汇率换算",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "FinalTools",
-  "description": "打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制。认得「1.5万日元」「$99」「100 usd jpy」「(100+20) 欧元」，支持 150 多种货币。用的是每日参考汇率，不是银行或刷卡的成交价。会连到 Frankfurter 下载整张汇率表，金额只在本机计算；断网时用上次的汇率。",
+  "description": "打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制；只看一种货币时还有近 30 天、90 天和 1 年的走势。认得「1.5万日元」「$99」「100 usd jpy」「(100+20) 欧元」，支持 150 多种货币。用的是每日参考汇率，不是银行或刷卡的成交价。会连到 Frankfurter 下载整张汇率表，金额只在本机计算；断网时用上次的汇率。",
   "keywords": ["汇率", "hl", "fx", "currency"],
   "amounts": [
     "usd", "cny", "rmb", "eur", "jpy", "hkd", "gbp", "twd", "ntd", "krw", "aud", "sgd", "chf", "thb", "myr", "vnd", "idr", "inr", "nzd", "rub", "aed", "sek", "nok", "dkk", "brl", "mxn", "zar", "pln",

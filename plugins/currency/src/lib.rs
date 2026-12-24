@@ -6,7 +6,10 @@
 
 #![deny(unsafe_code)]
 
+mod chart;
 mod exact;
+mod flags;
+mod history;
 pub mod money;
 pub mod panel;
 pub mod rates;
