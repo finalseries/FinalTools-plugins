@@ -64,9 +64,8 @@ pub struct Panel {
     /// What is in the input box.
     text: String,
     kept: Kept,
-    /// What the host has.
+    /// What the host was last given.
     saved: Kept,
-    saving: Option<RequestId>,
     /// The host has a record that may be written over.
     keeps: bool,
     next: u32,
@@ -116,7 +115,6 @@ impl Panel {
             saved: kept.clone(),
             draft: kept.key.is_empty().then(String::new),
             kept,
-            saving: None,
             keeps,
             next: 0,
             sending: None,
@@ -141,13 +139,10 @@ impl Panel {
             ToPlugin::Input { text } => self.write(text),
             ToPlugin::Event { event } => question = self.event(event),
             ToPlugin::Http { request, outcome } => self.answered(request, outcome, payload),
-            ToPlugin::Saved { request, outcome } if self.saving == Some(request) => {
-                self.saving = None;
-                if outcome != SaveOutcome::Saved {
-                    self.keeps = false;
-                    let text = "没有保存成功：下次打开时要重新填密钥和选择";
-                    self.remote.notify(text, Level::Warning);
-                }
+            ToPlugin::Saved { outcome, .. } if self.keeps && outcome != SaveOutcome::Saved => {
+                self.keeps = false;
+                let text = "没有保存成功：下次打开时要重新填密钥和选择";
+                self.remote.notify(text, Level::Warning);
             }
             _ => {}
         }
@@ -236,14 +231,15 @@ impl Panel {
         }
     }
 
+    /// At once, though the one before may not be answered yet: the panel can be closed at any moment, and the host saves
+    /// them in order.
     fn save(&mut self) {
-        if !self.keeps || self.saving.is_some() || self.kept == self.saved {
+        if !self.keeps || self.kept == self.saved {
             return;
         }
         let request = RequestId(self.number());
         let record = serde_json::to_vec(&self.kept).unwrap_or_default();
         self.remote.save(request, &record);
-        self.saving = Some(request);
         self.saved = self.kept.clone();
     }
 

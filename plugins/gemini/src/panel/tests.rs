@@ -204,7 +204,7 @@ fn a_key_is_checked_kept_and_not_shown() {
     event(&mut panel, key(" AIza-abcdefgh "));
     assert!(!has(&panel, "key") && !has(&panel, "trouble"));
     assert!(!format!("{:?}", panel.tree()).contains("AIza"));
-    // The first save is on its way, so the key waits for it.
+    // None waits for the answer to the one before: the panel may be closed by then.
     let saves = |sent: Vec<(FromPlugin, Vec<u8>)>| -> Vec<(RequestId, Kept)> {
         let save = |(m, body): (FromPlugin, Vec<u8>)| match m {
             FromPlugin::Save { request } => Some((request, serde_json::from_slice(&body).unwrap())),
@@ -212,19 +212,28 @@ fn a_key_is_checked_kept_and_not_shown() {
         };
         sent.into_iter().filter_map(save).collect()
     };
-    let request = panel.saving.unwrap();
-    let saved = |request| ToPlugin::Saved {
-        request,
-        outcome: SaveOutcome::Saved,
-    };
-    panel.hear(saved(request), &[]);
-    assert_eq!(saves(sent()).pop().unwrap().1, api());
-
+    let first = saves(sent());
+    assert_eq!(first.last().unwrap().1, api());
     click(&mut panel, "change_key");
     click(&mut panel, "forget_key");
-    let request = panel.saving.unwrap();
-    panel.hear(saved(request), &[]);
     assert_eq!(saves(sent()).pop().unwrap().1.key, "");
+
+    let request = first[0].0;
+    let saved = |outcome| ToPlugin::Saved { request, outcome };
+    panel.hear(saved(SaveOutcome::Saved), &[]);
+    event(&mut panel, key("AIza-abcdefgh"));
+    assert_eq!(saves(sent()).len(), 1);
+    // One that failed is told once, and nothing is saved after it.
+    for told in [1, 0] {
+        panel.hear(saved(SaveOutcome::Failed), &[]);
+        let notes = sent();
+        let notes = notes
+            .iter()
+            .filter(|(m, _)| matches!(m, FromPlugin::Notify { .. }));
+        assert_eq!(notes.count(), told);
+    }
+    click(&mut panel, "forget_key");
+    assert!(saves(sent()).is_empty());
 }
 
 #[test]

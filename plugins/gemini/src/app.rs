@@ -76,7 +76,8 @@ pub trait Gemini {
     fn start(&mut self);
     /// Writes in the box that the last look found.
     fn write(&mut self, text: &str);
-    /// Presses a button of the last look.
+    /// Presses a button of the last look. False only when the app was asked nothing: a press it did not answer may have
+    /// counted.
     fn press(&mut self, button: &Button) -> bool;
     /// Waits a moment. The time since the first.
     fn pause(&mut self) -> Duration;
@@ -107,32 +108,54 @@ pub enum Why {
     Unsure,
 }
 
-/// The send button in the languages it is likely to be in, for when more than it is new.
-const SEND: [&str; 5] = [
-    "Send message",
+/// What the send button's name has in it, in lower case. Nothing else tells it apart: its class is that of most others.
+const SEND: [&str; 20] = [
+    "send", // Also German.
     "发送",
-    "傳送訊息",
-    "メッセージを送信",
-    "메시지 보내기",
+    "傳送",
+    "送信",
+    "보내기",
+    "enviar",
+    "envoyer",
+    "invia",
+    "verzenden",
+    "отправить",
+    "надіслати",
+    "wyślij",
+    "gönder",
+    "kirim",
+    "gửi",
+    "ส่ง",
+    "भेजें",
+    "إرسال",
+    "שליחה",
+    "skicka",
 ];
 
-/// The button that is there now that something is written, whatever the language: it was not there before.
+/// The button that is there now that something is written, and says that it sends. Others come as well, such as the one
+/// that makes the box larger; a page in a language that is not known here has none.
 fn send_button<'a>(before: &[Button], now: &'a [Button]) -> Option<&'a Button> {
-    let new = |b: &&Button| b.enabled && !before.iter().any(|a| a.id == b.id);
-    let mut found = now.iter().filter(new);
+    let sends = |b: &&Button| {
+        let name = b.name.to_lowercase();
+        b.enabled
+            && !before.iter().any(|a| a.id == b.id)
+            && SEND.iter().any(|word| name.contains(word))
+    };
+    let mut found = now.iter().filter(sends);
     match (found.next(), found.next()) {
         (one, None) => one,
-        _ => now.iter().filter(new).find(|b| SEND.contains(&&*b.name)),
+        _ => None,
     }
 }
 
-/// The page may write a space in its own way.
+/// The page may write a space and the end of a line in its own way, but has as many of them.
 fn same(a: &str, b: &str) -> bool {
-    let words = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).collect() };
-    words(a) == words(b)
+    let plain = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ");
+    plain(a) == plain(b)
 }
 
-/// Looks until `enough`: the look that was, or none after `limit`.
+/// Looks until `enough`: the look that was, or none after `limit`. A look takes a while, so `going` is asked after it
+/// as well: nothing is done on one that is not wanted any more.
 fn until(
     g: &mut impl Gemini,
     limit: Duration,
@@ -144,8 +167,12 @@ fn until(
         if !going() {
             return Err(Why::Stopped);
         }
-        if let Some(look) = g.look().filter(|l| enough(l)) {
-            return Ok(Some(look));
+        let look = g.look().filter(|l| enough(l));
+        if !going() {
+            return Err(Why::Stopped);
+        }
+        if look.is_some() {
+            return Ok(look);
         }
         if g.pause() - began > limit {
             return Ok(None);
@@ -213,9 +240,6 @@ pub fn send(
         });
     };
     let button = send_button(&before.buttons, &taken.buttons).ok_or(Why::NoButton)?;
-    if !step(Step::Writing) {
-        return Err(Why::Stopped);
-    }
     if !g.press(button) {
         return Err(Why::NoButton);
     }
@@ -227,6 +251,9 @@ pub fn send(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use super::*;
 
     const QUESTION: &str = "天空 为什么是蓝的";
@@ -245,6 +272,11 @@ mod tests {
         /// What is new once something is written.
         shows: Vec<Button>,
         sends: bool,
+        /// Whether it can be asked to press at all.
+        presses: bool,
+        looks: Rc<Cell<u32>>,
+        /// How many looks there had been at each thing that was done to the page.
+        did: Vec<u32>,
         pressed: Vec<String>,
         started: u32,
         time: Duration,
@@ -271,8 +303,11 @@ mod tests {
             starts: 1,
             types: "",
             takes: true,
-            shows: vec![button(3, "Verzenden")],
+            shows: vec![button(3, "Bericht verzenden")],
             sends: true,
+            presses: true,
+            looks: Rc::default(),
+            did: vec![],
             pressed: vec![],
             started: 0,
             time: Duration::ZERO,
@@ -285,6 +320,7 @@ mod tests {
         }
 
         fn look(&mut self) -> Option<Look> {
+            self.looks.set(self.looks.get() + 1);
             if self.loading > 0 {
                 self.loading -= 1;
                 return None;
@@ -293,6 +329,7 @@ mod tests {
         }
 
         fn start(&mut self) {
+            self.did.push(self.looks.get());
             self.started += 1;
             if self.starts == self.started {
                 self.page.place = Place::New;
@@ -303,6 +340,7 @@ mod tests {
         }
 
         fn write(&mut self, text: &str) {
+            self.did.push(self.looks.get());
             if self.takes {
                 self.page.draft = Some(text.replace(' ', "\u{a0}"));
                 self.page.buttons.append(&mut self.shows);
@@ -310,6 +348,10 @@ mod tests {
         }
 
         fn press(&mut self, button: &Button) -> bool {
+            if !self.presses {
+                return false;
+            }
+            self.did.push(self.looks.get());
             self.pressed.push(button.name.clone());
             if self.sends {
                 self.page.place = Place::Chat;
@@ -332,7 +374,10 @@ mod tests {
     fn a_question_goes_to_a_new_chat() {
         let mut app = app(Place::Chat, "");
         assert_eq!(ask(&mut app), Ok(()));
-        assert_eq!((app.started, app.pressed), (1, vec!["Verzenden".into()]));
+        assert_eq!(
+            (app.started, app.pressed),
+            (1, vec!["Bericht verzenden".into()])
+        );
     }
 
     #[test]
@@ -395,11 +440,20 @@ mod tests {
         bare.shows = vec![];
         assert_eq!(ask(&mut bare), Err(Why::NoButton));
 
+        // One alone is not it for that.
+        let mut other = app(Place::New, "");
+        other.shows = vec![button(3, "使用全螢幕輸入模式")];
+        assert_eq!(ask(&mut other), Err(Why::NoButton));
+
         let mut two = app(Place::New, "");
-        two.shows = vec![button(3, "a"), button(4, "b")];
+        two.shows = vec![button(3, "Send a"), button(4, "Send b")];
         assert_eq!(ask(&mut two), Err(Why::NoButton));
 
-        for app in [none, silent, stuck, deaf, bare, two] {
+        let mut gone = app(Place::New, "");
+        gone.presses = false;
+        assert_eq!(ask(&mut gone), Err(Why::NoButton));
+
+        for app in [none, silent, stuck, deaf, bare, other, two, gone] {
             assert!(app.pressed.is_empty());
         }
     }
@@ -410,6 +464,29 @@ mod tests {
         app.shows = vec![button(3, "提示"), button(4, "傳送訊息")];
         assert_eq!(ask(&mut app), Ok(()));
         assert_eq!(app.pressed, ["傳送訊息"]);
+    }
+
+    #[test]
+    fn what_is_in_the_box_has_every_space_of_the_question() {
+        assert!(same("a\u{a0} b\r\n  c", "a  b\n  c"));
+        for other in ["ab\n  c", "a b\n  c", "a  b   c", "a  b\nc"] {
+            assert!(!same(other, "a  b\n  c"), "{other:?}");
+        }
+    }
+
+    /// The person stops it while the page is looked at, whichever look that is.
+    #[test]
+    fn nothing_is_done_after_it_was_stopped() {
+        let mut whole = app(Place::Chat, "");
+        assert_eq!(ask(&mut whole), Ok(()));
+        assert_eq!(whole.did.len(), 3, "the link, the box and the button");
+        for stop in 1..=whole.did[2] {
+            let mut app = app(Place::Chat, "");
+            let looks = app.looks.clone();
+            let done = send(&mut app, QUESTION, |_| looks.get() < stop);
+            assert_eq!(done, Err(Why::Stopped), "in look {stop}");
+            assert!(app.did.iter().all(|at| *at < stop), "{:?}", app.did);
+        }
     }
 
     #[test]

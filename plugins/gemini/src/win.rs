@@ -184,10 +184,10 @@ fn is_the_apps(window: HWND) -> bool {
 struct Com;
 
 impl Com {
-    fn new() -> Com {
-        // SAFETY: undone once, by `drop`, on the same thread, since this never leaves it.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Com
+    fn new() -> Result<Com> {
+        // SAFETY: undone once, by `drop`, on the same thread, since this never leaves it; and only when it was done.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        Ok(Com)
     }
 }
 
@@ -221,7 +221,7 @@ struct Page {
 
 impl App {
     pub fn new() -> Result<App> {
-        let com = Com::new();
+        let com = Com::new()?;
         // SAFETY: COM is there for as long as what is made here.
         unsafe {
             let automation: IUIAutomation2 =
@@ -359,12 +359,13 @@ fn string(text: &BSTR) -> String {
     String::from_utf16_lossy(text)
 }
 
+/// Whether the app was asked to press it. An answer that did not come in time does not say that it was not pressed.
 fn invoke(element: &IUIAutomationElement) -> bool {
     // SAFETY: calls of COM objects that are held.
     unsafe {
         element
             .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-            .and_then(|p| p.Invoke())
+            .map(|pattern| pattern.Invoke())
             .is_ok()
     }
 }

@@ -81,7 +81,9 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
 #[ignore = "sends a question to the Gemini app"]
 fn a_question_reaches_the_app() {
     let exe = build("gemini");
-    let (mut run, _) = Run::open(&exe, Record::Empty);
+    let (mut run, actions) = Run::open(&exe, Record::Empty);
+    let send = tree(&actions).find("send").is_some();
+    assert!(send, "without the app it would go to the browser");
     let began = Instant::now();
     let question = "测试：请只回复“收到”";
     run.tell(|h| h.input(question));
@@ -89,8 +91,11 @@ fn a_question_reaches_the_app() {
         text: question.into(),
     };
     run.tell(|h| h.event(entered));
+    // The panel closes for the browser as well, but there is nothing to stop then.
+    let mut sending = false;
     let done = run.wait(Duration::from_secs(60), |action| {
         if let Action::Ui(tree) = action {
+            sending |= tree.find("state").is_some();
             for id in ["state", "failed"] {
                 if let Some(Kind::Text { text, .. }) = tree.find(id).map(|n| &n.kind) {
                     println!("{} ms: {text}", began.elapsed().as_millis());
@@ -100,7 +105,7 @@ fn a_question_reaches_the_app() {
         let failed = matches!(action, Action::Ui(tree) if tree.find("failed").is_some());
         failed || matches!(action, Action::Close)
     });
-    assert_eq!(done, Action::Close);
+    assert_eq!((done, sending), (Action::Close, true));
     println!("sent after {} ms", began.elapsed().as_millis());
     run.quit();
 }
