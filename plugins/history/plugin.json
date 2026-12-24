@@ -1,0 +1,11 @@
+{
+  "api": 2,
+  "id": "history",
+  "name": "浏览历史",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "一次搜索所有浏览器的历史记录：Chrome、Edge、Brave、Vivaldi、Opera、Firefox、夸克、ego lite 等，浏览器开着也能读。只读取，不更改记录，不联网。",
+  "keywords": ["历史", "浏览记录", "history", "ls"],
+  "entry": "history.exe",
+  "icon": "icon.png"
+}
