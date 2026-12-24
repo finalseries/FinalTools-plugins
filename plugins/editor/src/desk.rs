@@ -64,7 +64,7 @@ enum Then {
     SaveAs,
     /// Writes over what another program wrote.
     Over,
-    /// Goes on with what was asked about: writes over the file that is there, or in UTF-8.
+    /// Writes over a file that is in the chosen place.
     Replace,
     Utf8,
     Discard,
@@ -72,6 +72,16 @@ enum Then {
 
 /// A place to save to, and what was there when it was chosen ([`file::seen`]).
 type Target = (PathBuf, Option<u64>);
+
+/// How to save, with what the person has agreed to so far.
+#[derive(Default)]
+struct Order {
+    /// Another place than the file's own.
+    to: Option<Target>,
+    /// Over what another program wrote.
+    over: bool,
+    utf8: bool,
+}
 
 struct Question {
     text: String,
@@ -92,8 +102,8 @@ pub struct Desk {
     /// It is something that went wrong.
     alarm: bool,
     question: Option<Question>,
-    /// Where the save the question is about was to go, and whether it may write over another program's change.
-    asked: (Option<Target>, bool),
+    /// The save the question is about.
+    asked: Order,
     /// Closes once it is saved.
     closing: bool,
     entry: Option<(For, Entity<PlainView>)>,
@@ -133,7 +143,7 @@ impl Desk {
             status: SharedString::default(),
             alarm: false,
             question: None,
-            asked: (None, false),
+            asked: Order::default(),
             closing: false,
             entry: None,
             zoom: store.zoom(),
@@ -457,16 +467,10 @@ impl Desk {
     }
 
     pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.write(None, false, window, cx);
+        self.write(Order::default(), window, cx);
     }
 
-    fn write(
-        &mut self,
-        to: Option<Target>,
-        over: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn write(&mut self, order: Order, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.page, Page::Start) {
             return;
         }
@@ -481,29 +485,37 @@ impl Desk {
             }
         };
         let backups = cx.global::<Shared>().store.backups();
-        let done = match &to {
+        let code = self.file.form.code;
+        if order.utf8 {
+            self.file.form.code = Code::Utf8;
+        }
+        let done = match &order.to {
             Some((to, there)) => self.file.save_as(to, *there, &text, &backups),
-            None => self.file.save(&text, &backups, over),
+            None => self.file.save(&text, &backups, order.over),
         };
+        if done.is_err() {
+            self.file.form.code = code;
+        }
         match done {
             Ok(()) => self.wrote(&text, &lost, window, cx),
-            Err(SaveError::NeedsPath) => self.ask_place(window, cx),
-            Err(SaveError::Changed) if to.is_some() => {
-                self.ask_over(to.unwrap_or_default().0, window, cx)
+            Err(SaveError::NeedsPath) => self.ask_place(order.utf8, window, cx),
+            Err(SaveError::Changed) if order.to.is_some() => self.ask_over(order, window, cx),
+            Err(SaveError::Changed) => {
+                self.asked = order;
+                self.ask(
+                    format!("“{}”刚被别的程序改过", self.file.name()),
+                    "覆盖会丢掉那边的修改。那一份会先留在备份文件夹里。",
+                    vec![
+                        ("另存一份", Then::SaveAs),
+                        ("覆盖", Then::Over),
+                        ("取消", Then::Nothing),
+                    ],
+                    window,
+                    cx,
+                );
             }
-            Err(SaveError::Changed) => self.ask(
-                format!("“{}”刚被别的程序改过", self.file.name()),
-                "覆盖会丢掉那边的修改。那一份会先留在备份文件夹里。",
-                vec![
-                    ("另存一份", Then::SaveAs),
-                    ("覆盖", Then::Over),
-                    ("取消", Then::Nothing),
-                ],
-                window,
-                cx,
-            ),
             Err(SaveError::Unknown(c)) => {
-                self.asked = (to, over);
+                self.asked = order;
                 self.ask(
                     format!("这个文件的编码写不了“{c}”"),
                     "改用 UTF-8 保存就能写，现在的程序几乎都认得它。",
@@ -544,7 +556,7 @@ impl Desk {
     }
 
     /// Asks for a place in the system's own window, and saves there.
-    fn ask_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_place(&mut self, utf8: bool, window: &mut Window, cx: &mut Context<Self>) {
         let end = match self.kind {
             Kind::Markdown => "md",
             Kind::Text => "txt",
@@ -569,7 +581,6 @@ impl Desk {
                         path.set_extension(end);
                         other = path.exists();
                     }
-                    let there = file::seen(&path);
                     if app::with_file(&path, cx)
                         .is_some_and(|w| w.window_id() != window.window_handle().window_id())
                     {
@@ -578,9 +589,20 @@ impl Desk {
                         return cx.notify();
                     }
                     if other {
-                        return desk.ask_over(path, window, cx);
+                        let order = Order {
+                            to: Some((path, None)),
+                            over: false,
+                            utf8,
+                        };
+                        return desk.ask_over(order, window, cx);
                     }
-                    desk.write(Some((path, there)), false, window, cx);
+                    let there = file::seen(&path);
+                    let order = Order {
+                        to: Some((path, there)),
+                        over: false,
+                        utf8,
+                    };
+                    desk.write(order, window, cx);
                 }
                 _ => desk.closing = false,
             });
@@ -589,11 +611,14 @@ impl Desk {
     }
 
     /// Asks whether a file goes that the person has not said so of yet.
-    fn ask_over(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_over(&mut self, mut order: Order, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, there)) = &mut order.to else {
+            return;
+        };
+        *there = file::seen(path);
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let text = format!("“{name}”已经存在");
-        let there = file::seen(&path);
-        self.asked = (Some((path, there)), false);
+        self.asked = order;
         self.ask(
             text,
             "覆盖后，原来的那一份会留在备份文件夹里。",
@@ -628,22 +653,19 @@ impl Desk {
         self.question = None;
         self.focus_page(window, cx);
         cx.notify();
+        let mut order = std::mem::take(&mut self.asked);
         match then {
             Then::Nothing => self.closing = false,
             Then::Save => self.save(window, cx),
-            Then::SaveAs => self.ask_place(window, cx),
-            Then::Over => self.write(None, true, window, cx),
-            Then::Replace => {
-                let (to, over) = std::mem::take(&mut self.asked);
-                self.write(to, over, window, cx);
+            Then::SaveAs => self.ask_place(order.utf8, window, cx),
+            Then::Over => {
+                order.over = true;
+                self.write(order, window, cx);
             }
+            Then::Replace => self.write(order, window, cx),
             Then::Utf8 => {
-                let (to, over) = std::mem::take(&mut self.asked);
-                let old = std::mem::replace(&mut self.file.form.code, Code::Utf8);
-                self.write(to, over, window, cx);
-                if self.dirty(cx) {
-                    self.file.form.code = old;
-                }
+                order.utf8 = true;
+                self.write(order, window, cx);
             }
             Then::Discard => {
                 self.unkeep();
@@ -986,7 +1008,7 @@ impl Desk {
     fn shortcut(&mut self, key: &str, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         match (key, shift) {
             ("s", false) => self.save(window, cx),
-            ("s", true) if !matches!(self.page, Page::Start) => self.ask_place(window, cx),
+            ("s", true) if !matches!(self.page, Page::Start) => self.ask_place(false, window, cx),
             ("o", false) => self.ask_file(window, cx),
             ("n", false) => self.open(Begin::New(Kind::Markdown), window, cx),
             ("n", true) => self.open(Begin::New(Kind::Text), window, cx),

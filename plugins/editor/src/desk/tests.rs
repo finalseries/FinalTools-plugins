@@ -302,8 +302,13 @@ fn saved_elsewhere_the_old_file_stays(cx: &mut TestAppContext) {
     desk.update(cx, |d, _| {
         assert!(d.question.as_ref().unwrap().text.contains("已经存在"))
     });
-    cx.simulate_keystrokes("escape");
-    desk.update(cx, |d, _| d.file.form.code = Code::Utf8);
+    // UTF-8 was agreed to and is not asked about again.
+    desk.update_in(cx, |d, window, cx| {
+        assert_eq!(d.file.form.code, Code::Old(encoding_rs::BIG5));
+        d.answer(Then::Replace, window, cx);
+        assert!(d.question.is_none() && d.file.form.code == Code::Utf8);
+    });
+    assert_eq!(fs::read_to_string(&late).unwrap(), "😀😀這是中文檔案的內容");
     cx.simulate_keystrokes("backspace");
     // The end of the name was added here, so the system did not ask about this one.
     let there = folder.file("c.txt", "theirs");

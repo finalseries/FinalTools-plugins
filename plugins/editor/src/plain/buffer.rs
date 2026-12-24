@@ -380,18 +380,32 @@ pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
         let found = begins.binary_search_by_key(&at, |b| b.0);
         found.ok().map(|i| begins[i].1)
     };
+    // Knuth, Morris and Pratt: a place that ends within a character may have the beginning of one that does not, and no
+    // byte is looked at again for that. `back` is how much of `what` still fits when the byte after a part does not.
+    let what = what.as_bytes();
+    let step = |back: &[usize], mut fits: usize, byte: u8| {
+        while fits > 0 && what[fits] != byte {
+            fits = back[fits - 1];
+        }
+        fits + usize::from(what[fits] == byte)
+    };
+    let mut back = vec![0; what.len()];
+    for i in 1..what.len() {
+        back[i] = step(&back, back[i - 1], what[i]);
+    }
     let mut all = Vec::new();
-    let mut from = 0;
-    while let Some(i) = low[from..].find(&what) {
-        let (start, end) = (from + i, from + i + what.len());
-        from = match (real(start), real(end)) {
-            (Some(a), Some(b)) => {
-                all.push(a..b);
-                end
-            }
-            // It ends within a character. The next one may begin a place that does not.
-            _ => begins[begins.partition_point(|b| b.0 <= start)].0,
-        };
+    let mut fits = 0;
+    for (i, byte) in low.bytes().enumerate() {
+        fits = step(&back, fits, byte);
+        if fits == what.len() {
+            let place = (real(i + 1 - fits), real(i + 1));
+            fits = if let (Some(from), Some(to)) = place {
+                all.push(from..to);
+                0
+            } else {
+                back[fits - 1]
+            };
+        }
     }
     all
 }
@@ -474,6 +488,10 @@ mod tests {
         assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
         assert!(found("İ", "i").is_empty());
         assert_eq!(found("İİi İi", &"İi".to_lowercase()), [2..5, 6..9]);
+        let half = "İ".repeat(100_000);
+        let what = format!("{half}i").to_lowercase();
+        let line = format!("{half}{half}i");
+        assert_eq!(found(&line, &what), vec![half.len()..line.len()]);
         // An accent that is a character of its own stays on its letter.
         let text = "e\u{301}te\u{301} x";
         assert_eq!(word(text, 0, true), text.len() - 1);
