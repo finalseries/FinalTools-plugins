@@ -1,0 +1,23 @@
+{
+  "version": "0.3.1",
+  "released": "2026-12-24",
+  "summary": "打一句话就画一张，自动存进「下载」",
+  "features": [
+    "用你自己的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）",
+    "按一次画一张，可以连按，同时最多画 8 张",
+    "拖入最多 4 张参考图，也可以拿生成的图继续改",
+    "六种以上的形状，画质和清晰度可以选",
+    "记住最近 50 张的提示词和设置，随时拿回来用"
+  ],
+  "changes": [
+    "有自己的图标了"
+  ],
+  "needs": "ChatGPT 订阅、OpenAI 密钥或已开通付费的 Gemini 密钥",
+  "network": "提示词和参考图会发给你选的那一家",
+  "running": "关掉面板就结束",
+  "cost": "订阅算进用量；密钥按那一家的价格收费",
+  "shots": [
+    { "file": "made.png", "title": "打一句话画一张图" },
+    { "file": "reference.png", "title": "拿一张图继续改" }
+  ]
+}

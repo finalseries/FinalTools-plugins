@@ -1,0 +1,928 @@
+//! The panel: the pages with what is typed in them, the last visited first, and under them which browser and which time they
+//! are from. The list comes right after the input box, so that one press of Down is in it.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+
+use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
+use ft_plugin_guest::core::ui::{
+    Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
+};
+use ft_plugin_guest::Remote;
+
+use crate::browsers::{Source, BROWSERS};
+use crate::pages::{shown, Hit, Pages};
+
+/// Rows at once. Who does not find it among them types another word.
+const MAX_ROWS: usize = 200;
+/// Characters of a title or an address: more than a row has room for.
+const MAX_TEXT: usize = 200;
+/// What was read longer ago than this, in seconds, is read again when the person types.
+const OLD: i64 = 30;
+const DAY: i64 = 86_400;
+/// Pages have their times in parts of a second this small.
+const MICROS: i64 = 1_000_000;
+
+/// A moment where the person is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Local {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+}
+
+impl Local {
+    fn date(&self) -> (u16, u16, u16) {
+        (self.year, self.month, self.day)
+    }
+}
+
+/// What the panel needs of the computer. Times are in seconds since 1970.
+pub trait Desktop: Send {
+    /// Opens a page in the person's default browser.
+    fn open(&self, url: &str) -> bool;
+    fn copy(&self, text: &str) -> bool;
+    fn now(&self) -> i64;
+    fn local(&self, time: i64) -> Local;
+}
+
+pub struct Panel {
+    remote: Remote,
+    desktop: Box<dyn Desktop>,
+    /// Asks for the histories to be read, for [`Panel::loaded`].
+    ask: Sender<()>,
+    pages: Option<Pages>,
+    /// When they were asked for last, until they come.
+    asked: Option<i64>,
+    read_at: i64,
+    text: String,
+    /// The ids of what is chosen.
+    from: String,
+    when: &'static str,
+    /// The addresses of the pages in the list, by their rows' ids.
+    rows: Vec<(String, String)>,
+    /// The browsers whose picture was asked for.
+    pictured: Vec<usize>,
+    drawn: Option<Tree>,
+    closed: bool,
+}
+
+const ALL: &str = "all";
+/// The times to choose from, with their ids.
+const WHEN: [(&str, &str); 4] = [
+    (ALL, "全部时间"),
+    ("today", "今天"),
+    ("week", "7 天内"),
+    ("month", "30 天内"),
+];
+
+impl Panel {
+    pub fn new(remote: Remote, desktop: Box<dyn Desktop>, ask: Sender<()>) -> Panel {
+        let mut panel = Panel {
+            remote,
+            desktop,
+            ask,
+            pages: None,
+            asked: None,
+            read_at: 0,
+            text: String::new(),
+            from: ALL.into(),
+            when: ALL,
+            rows: Vec::new(),
+            pictured: Vec::new(),
+            drawn: None,
+            closed: false,
+        };
+        panel.read();
+        panel
+    }
+
+    /// Nothing is drawn from here on: the next tree would be the next panel's.
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    fn read(&mut self) {
+        if self.asked.is_none() {
+            self.asked = Some(self.desktop.now());
+            let _ = self.ask.send(());
+        }
+    }
+
+    /// The histories as they were read. Gives the programs whose pictures are needed, for [`Panel::picture`].
+    pub fn loaded(&mut self, pages: Pages) -> Vec<(u32, PathBuf)> {
+        self.read_at = self.asked.take().unwrap_or_default();
+        let mut wanted = Vec::new();
+        for source in &pages.sources {
+            let browser = place(source);
+            if let Some(exe) = source
+                .exe
+                .clone()
+                .filter(|_| !self.pictured.contains(&browser))
+            {
+                self.pictured.push(browser);
+                wanted.push((number(browser), exe));
+            }
+        }
+        self.from = still(&self.from, &pages);
+        self.pages = Some(pages);
+        self.draw();
+        wanted
+    }
+
+    /// A picture that was asked for. False once the panel is closed.
+    pub fn picture(&self, number: u32, png: &[u8]) -> bool {
+        if !self.closed {
+            let picture = PictureId(number);
+            self.remote.send(&FromPlugin::Picture { picture }, png);
+        }
+        !self.closed
+    }
+
+    pub fn typed(&mut self, text: &str) {
+        self.text = text.into();
+        if self.desktop.now() - self.read_at > OLD {
+            self.read();
+        }
+        self.draw();
+    }
+
+    pub fn event(&mut self, event: Event) {
+        match event {
+            Event::Acted { action, .. } if action == "open" => {
+                if let Some((_, url)) = self.rows.first() {
+                    self.open(url);
+                }
+            }
+            Event::Acted { action, .. } if action == "read" => self.read(),
+            Event::RowClicked { row, .. } => {
+                if let Some(url) = self.row(&row) {
+                    self.open(url);
+                }
+            }
+            Event::RowButton { row, .. } => {
+                if let Some(url) = self.row(&row) {
+                    if self.desktop.copy(url) {
+                        self.remote.notify("已复制链接", Level::Info);
+                    } else {
+                        self.remote.notify("没能复制链接，请再试一次", Level::Error);
+                    }
+                }
+            }
+            Event::Chosen { id, option } if id == "from" => self.from = option,
+            Event::Chosen { id, option } if id == "when" => {
+                let when = WHEN.iter().find(|(id, _)| *id == option);
+                self.when = when.map_or(ALL, |(id, _)| id);
+            }
+            // `Entered` comes only as the panel opens with text after the keyword. The person has not seen yet what that
+            // finds, so nothing is opened.
+            _ => {}
+        }
+        self.draw();
+    }
+
+    fn row(&self, id: &str) -> Option<&str> {
+        let row = self.rows.iter().find(|(row, _)| row == id)?;
+        Some(&row.1)
+    }
+
+    fn open(&self, url: &str) {
+        if self.desktop.open(url) {
+            // The input window would stay over the browser.
+            self.remote.close();
+        } else {
+            self.remote.notify("没能打开默认浏览器", Level::Error);
+        }
+    }
+
+    pub fn draw(&mut self) {
+        if self.closed {
+            return;
+        }
+        let tree = self.tree();
+        if self.drawn.as_ref() != Some(&tree) {
+            self.remote.ui(tree.clone());
+            self.drawn = Some(tree);
+        }
+    }
+
+    fn tree(&mut self) -> Tree {
+        let Some(pages) = &self.pages else {
+            let children = vec![hint("state", "正在读取浏览器的历史记录…")];
+            return Tree {
+                root: node("all", Kind::Column { children }),
+            };
+        };
+        let now = self.desktop.now();
+        let today = self.desktop.local(now);
+        let midnight = midnight(&*self.desktop, now);
+        let since = match self.when {
+            "today" => midnight,
+            "week" => now - 7 * DAY,
+            "month" => now - 30 * DAY,
+            _ => i64::MIN,
+        };
+        let from = self.from.as_str();
+        let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
+        let found = pages.find(&self.text, since.saturating_mul(MICROS), counts);
+        let yesterday = self.desktop.local(midnight - 1);
+
+        let state = match found.len() {
+            _ if pages.sources.is_empty() => "没有找到浏览器的历史记录".to_string(),
+            0 if pages.count() == 0 => "历史记录是空的".to_string(),
+            0 => "没有符合的网页".to_string(),
+            n if n > MAX_ROWS => format!("{n} 个网页，显示前 {MAX_ROWS} 个"),
+            n => format!("{n} 个网页"),
+        };
+        let mut lines = vec![hint("state", &state)];
+        let row = |hit: &Hit| ListRow {
+            id: row_id(&hit.page.url),
+            icon: icon(&pages.sources[hit.source]),
+            ..about(
+                hit,
+                &self.desktop.local(hit.time.div_euclid(MICROS)),
+                &today,
+                &yesterday,
+            )
+        };
+        let hits = &found[..found.len().min(MAX_ROWS)];
+        let rows: Vec<ListRow> = hits.iter().map(row).collect();
+        let kept = rows.iter().zip(hits);
+        self.rows = kept
+            .map(|(row, hit)| (row.id.clone(), hit.page.url.clone()))
+            .collect();
+        let any = !rows.is_empty();
+        if any {
+            lines.push(node("pages", Kind::List { rows }));
+        }
+        if !pages.sources.is_empty() {
+            let from = Kind::Select {
+                label: String::new(),
+                options: choices(pages, &self.from),
+                chosen: self.from.clone(),
+                placeholder: String::new(),
+                enabled: true,
+            };
+            let when = Kind::Choice {
+                label: String::new(),
+                options: WHEN.iter().map(|(id, label)| option(id, label)).collect(),
+                chosen: self.when.into(),
+                enabled: true,
+            };
+            let children = vec![node("from", from), node("when", when)];
+            lines.push(node("filter", Kind::Row { children }));
+        }
+        if !pages.failed.is_empty() {
+            let failed = pages
+                .failed
+                .iter()
+                .map(|s| label(pages, &pages.sources[*s]));
+            let failed: Vec<String> = failed.collect();
+            lines.push(hint("failed", &format!("读取不到：{}", failed.join("、"))));
+        }
+        let action = |id: &str, label: &str, shortcut: &str, enabled| Action {
+            id: id.into(),
+            label: label.into(),
+            shortcut: shortcut.into(),
+            enabled,
+            danger: false,
+        };
+        let actions = vec![
+            action("open", "打开第一个", "", any),
+            action("read", "重新读取", "ctrl+r", true),
+        ];
+        lines.push(node("actions", Kind::Actions { actions }));
+        Tree {
+            root: node("all", Kind::Column { children: lines }),
+        }
+    }
+}
+
+/// A row, but for its id and its icon.
+fn about(hit: &Hit, at: &Local, today: &Local, yesterday: &Local) -> ListRow {
+    let address = clean(&shown(&hit.page.url));
+    let title = clean(hit.title);
+    let (title, subtitle) = if title.is_empty() {
+        (address, String::new())
+    } else {
+        (title, address)
+    };
+    ListRow {
+        id: String::new(),
+        icon: None,
+        title,
+        subtitle,
+        right: when(at, today, yesterday),
+        buttons: vec![option("copy", "复制链接")],
+    }
+}
+
+fn when(at: &Local, today: &Local, yesterday: &Local) -> String {
+    let clock = format!("{:02}:{:02}", at.hour, at.minute);
+    if at.date() == today.date() {
+        format!("今天 {clock}")
+    } else if at.date() == yesterday.date() {
+        format!("昨天 {clock}")
+    } else if at.year == today.year {
+        format!("{}月{}日 {clock}", at.month, at.day)
+    } else {
+        format!("{}年{}月{}日", at.year, at.month, at.day)
+    }
+}
+
+/// When the person's day began that `now` is in. It is looked for by the date: when the clocks change, the time of day is not
+/// how long ago that was.
+fn midnight(desktop: &dyn Desktop, now: i64) -> i64 {
+    let today = desktop.local(now).date();
+    // No day is longer than 25 hours.
+    let (mut before, mut within) = (now - 26 * 3600, now);
+    while within - before > 1 {
+        let middle = before + (within - before) / 2;
+        if desktop.local(middle).date() == today {
+            within = middle;
+        } else {
+            before = middle;
+        }
+    }
+    within
+}
+
+/// What was chosen, as long as it is there. The last profile of a browser is not among the choices: it is the browser then.
+fn still(from: &str, pages: &Pages) -> String {
+    if pages.sources.iter().any(|s| browser(s) == from) {
+        return from.into();
+    }
+    match pages.sources.iter().find(|s| profile(s) == from) {
+        Some(s) if several(pages, s) => from.into(),
+        Some(s) => browser(s),
+        None => ALL.into(),
+    }
+}
+
+/// Whether the browser has more than this profile.
+fn several(pages: &Pages, source: &Source) -> bool {
+    let own = pages.sources.iter().filter(|s| s.browser == source.browser);
+    own.count() > 1
+}
+
+/// All browsers, each of them, and each profile of one that has several. With more than there is room for, `chosen` is still
+/// one of them.
+fn choices(pages: &Pages, chosen: &str) -> Vec<RowButton> {
+    let mut choices = vec![option(ALL, "全部浏览器")];
+    for source in &pages.sources {
+        let id = browser(source);
+        if choices.iter().any(|c| c.id == id) {
+            continue;
+        }
+        choices.push(option(&id, source.browser.name));
+        if several(pages, source) {
+            let own = pages.sources.iter().filter(|s| s.browser == source.browser);
+            choices.extend(own.map(|s| option(&profile(s), &label(pages, s))));
+        }
+    }
+    let place = choices.iter().position(|c| c.id == chosen);
+    if let Some(at) = place.filter(|at| *at >= MAX_SELECT) {
+        choices.swap(MAX_SELECT - 1, at);
+    }
+    choices.truncate(MAX_SELECT);
+    choices
+}
+
+/// With the profile's name when the browser has several.
+fn label(pages: &Pages, source: &Source) -> String {
+    match clean(&source.profile) {
+        name if several(pages, source) && !name.is_empty() => {
+            format!("{} · {name}", source.browser.name)
+        }
+        _ => source.browser.name.into(),
+    }
+}
+
+fn place(source: &Source) -> usize {
+    let place = BROWSERS.iter().position(|b| b == source.browser);
+    place.unwrap_or_default()
+}
+
+/// The number of a browser's picture.
+fn number(browser: usize) -> u32 {
+    browser as u32 + 1
+}
+
+fn icon(source: &Source) -> Option<Picture> {
+    let picture = PictureId(number(place(source)));
+    source.exe.is_some().then_some(Picture::Sent { picture })
+}
+
+fn browser(source: &Source) -> String {
+    format!("browser.{}", place(source))
+}
+
+fn profile(source: &Source) -> String {
+    format!("profile.{:016x}", hash(&source.file))
+}
+
+/// The same for a page however the list changes, so that the row the person is on stays theirs.
+fn row_id(url: &str) -> String {
+    format!("page.{:016x}", hash(url))
+}
+
+fn hash(of: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    of.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// In one line and of a length FinalTools takes, whatever a page calls itself.
+fn clean(text: &str) -> String {
+    let space = |c: char| c.is_whitespace() || c.is_control();
+    let words = text.split(space).filter(|w| !w.is_empty());
+    let line = words.collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MAX_TEXT) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+fn option(id: &str, label: &str) -> RowButton {
+    RowButton {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+
+fn node(id: &str, kind: Kind) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+    }
+}
+
+fn hint(id: &str, text: &str) -> Node {
+    let (text, style) = (text.into(), TextStyle::Hint);
+    node(id, Kind::Text { text, style })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::{Arc, Mutex};
+
+    use crate::pages::tests::source;
+    use crate::read::Visit;
+    use ft_plugin_guest::{sent, Host};
+
+    fn visit(url: &str, title: &str, second: i64) -> Visit {
+        crate::pages::tests::visit(url, title, second * MICROS)
+    }
+
+    /// Noon of the 100th day, in a year of days alone.
+    const NOW: i64 = 100 * DAY + DAY / 2;
+
+    #[derive(Clone, Default)]
+    struct Fake {
+        did: Arc<Mutex<Vec<String>>>,
+        broken: bool,
+        later: Arc<Mutex<i64>>,
+        /// How far the clocks were put on, in the second hour of the 100th day.
+        clocks: i64,
+    }
+
+    impl Fake {
+        fn note(&self, what: String) -> bool {
+            self.did.lock().unwrap().push(what);
+            !self.broken
+        }
+
+        fn did(&self) -> Vec<String> {
+            std::mem::take(&mut self.did.lock().unwrap())
+        }
+    }
+
+    impl Desktop for Fake {
+        fn open(&self, url: &str) -> bool {
+            self.note(format!("open {url}"))
+        }
+
+        fn copy(&self, text: &str) -> bool {
+            self.note(format!("copy {text}"))
+        }
+
+        fn now(&self) -> i64 {
+            NOW + *self.later.lock().unwrap()
+        }
+
+        fn local(&self, time: i64) -> Local {
+            let changed = time >= 100 * DAY + 2 * 3600;
+            let time = time + if changed { self.clocks } else { 0 };
+            Local {
+                year: 2026,
+                month: 1,
+                day: time.div_euclid(DAY) as u16,
+                hour: (time.rem_euclid(DAY) / 3600) as u16,
+                minute: (time.rem_euclid(3600) / 60) as u16,
+            }
+        }
+    }
+
+    fn pages() -> Pages {
+        Pages::new(vec![
+            (
+                source("Chrome", "工作"),
+                Some(vec![
+                    visit("https://a.b/new", "New\nline\u{7}", NOW - 60),
+                    visit("https://a.b/yesterday", "", NOW - DAY),
+                    visit("https://a.b/old", "Old", NOW - 40 * DAY),
+                ]),
+            ),
+            (
+                source("Chrome", "家"),
+                Some(vec![visit("https://home/", "Home", NOW - 3 * DAY)]),
+            ),
+            (source("Edge", "x"), None),
+        ])
+    }
+
+    fn panel(fake: &Fake) -> (Panel, Receiver<()>) {
+        let (ask, asked) = channel();
+        let panel = Panel::new(Host::default().remote(), Box::new(fake.clone()), ask);
+        (panel, asked)
+    }
+
+    fn open() -> (Panel, Receiver<()>, Fake) {
+        let fake = Fake::default();
+        let (mut panel, asked) = panel(&fake);
+        asked.try_recv().unwrap();
+        panel.loaded(pages());
+        (panel, asked, fake)
+    }
+
+    fn tree() -> Tree {
+        let mut trees = sent().into_iter().filter_map(|(message, _)| match message {
+            FromPlugin::Ui { tree } => Some(tree),
+            _ => None,
+        });
+        let tree = trees.next_back().expect("a tree");
+        tree.check().unwrap();
+        tree
+    }
+
+    fn rows(tree: &Tree) -> Vec<ListRow> {
+        match tree.find("pages").map(|n| &n.kind) {
+            Some(Kind::List { rows }) => rows.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn titles(tree: &Tree) -> Vec<String> {
+        rows(tree).into_iter().map(|r| r.title).collect()
+    }
+
+    fn says(tree: &Tree, id: &str) -> String {
+        match tree.find(id).map(|n| &n.kind) {
+            Some(Kind::Text { text, .. }) => text.clone(),
+            _ => String::new(),
+        }
+    }
+
+    fn chosen(id: &str, option: &str) -> Event {
+        Event::Chosen {
+            id: id.into(),
+            option: option.into(),
+        }
+    }
+
+    fn acted(action: &str) -> Event {
+        Event::Acted {
+            id: "actions".into(),
+            action: action.into(),
+        }
+    }
+
+    #[test]
+    fn the_last_visited_come_first_with_when_that_was() {
+        let (_panel, _asked, _) = open();
+        let tree = tree();
+        assert_eq!(titles(&tree), ["New line", "a.b/yesterday", "Home", "Old"]);
+        let right: Vec<String> = rows(&tree).into_iter().map(|r| r.right).collect();
+        assert_eq!(
+            right,
+            ["今天 11:59", "昨天 12:00", "1月97日 12:00", "1月60日 12:00"]
+        );
+        assert_eq!(rows(&tree)[1].subtitle, "");
+        assert_eq!(says(&tree, "failed"), "读取不到：Edge");
+        let mut long_ago = Local {
+            year: 2025,
+            month: 2,
+            day: 3,
+            ..Local::default()
+        };
+        assert_eq!(
+            when(&long_ago, &Local::default(), &Local::default()),
+            "2025年2月3日"
+        );
+        long_ago.year = 0;
+        assert_eq!(
+            when(&long_ago, &Local::default(), &Local::default()),
+            "2月3日 00:00"
+        );
+    }
+
+    #[test]
+    fn today_begins_at_midnight_when_the_clocks_change_too() {
+        for clocks in [3600, 0, -3600] {
+            let fake = Fake {
+                clocks,
+                ..Fake::default()
+            };
+            let (mut panel, _asked) = panel(&fake);
+            let day = 100 * DAY;
+            let visits = vec![
+                visit("https://a/", "first", day),
+                visit("https://b/", "last", day - 1),
+            ];
+            panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+            let all = rows(&tree()).into_iter().map(|r| r.right);
+            assert_eq!(all.collect::<Vec<_>>(), ["今天 00:00", "昨天 23:59"]);
+            panel.event(chosen("when", "today"));
+            assert_eq!(titles(&tree()), ["first"], "{clocks}");
+        }
+    }
+
+    #[test]
+    fn a_time_and_a_profile_are_chosen() {
+        let (mut panel, _asked, _) = open();
+        panel.event(chosen("when", "today"));
+        assert_eq!(titles(&tree()), ["New line"]);
+        panel.event(chosen("when", "week"));
+        assert_eq!(titles(&tree()).len(), 3);
+        let now = tree_options(&mut panel);
+        assert_eq!(
+            now,
+            [
+                "全部浏览器",
+                "Chrome",
+                "Chrome · 工作",
+                "Chrome · 家",
+                "Edge"
+            ]
+        );
+        panel.event(chosen("from", &profile(&source("Chrome", "家"))));
+        assert_eq!(titles(&tree()), ["Home"]);
+        panel.event(chosen("from", &browser(&source("Edge", "x"))));
+        let shown = tree();
+        assert_eq!(
+            (titles(&shown).len(), says(&shown, "state").as_str()),
+            (0, "没有符合的网页")
+        );
+        // Read again without that browser, there is nothing to choose any more.
+        panel.loaded(Pages::new(vec![(
+            source("Chrome", "工作"),
+            Some(vec![visit("https://a/", "A", NOW)]),
+        )]));
+        assert_eq!(titles(&tree()), ["A"]);
+    }
+
+    #[test]
+    fn the_profile_chosen_stays_while_it_is_there() {
+        let of = |profiles: &[String]| {
+            let one = |name: &String| {
+                let visits = vec![visit(&format!("https://{name}/"), name, NOW)];
+                (source("Chrome", name), Some(visits))
+            };
+            let edge = (
+                source("Edge", ""),
+                Some(vec![visit("https://e/", "E", NOW)]),
+            );
+            Pages::new(profiles.iter().map(one).chain([edge]).collect())
+        };
+        let (mut panel, _asked, _) = open();
+        let names: Vec<String> = (0..MAX_SELECT + 5).map(|n| format!("p{n}")).collect();
+        let last = names.last().unwrap();
+        panel.loaded(of(&names[MAX_SELECT..]));
+        panel.event(chosen("from", &profile(&source("Chrome", last))));
+        assert_eq!(titles(&tree()), [last.as_str()]);
+        // More profiles than there is room for: it is one of those shown. `tree` checks that what is chosen can be.
+        panel.loaded(of(&names));
+        assert_eq!(titles(&tree()), [last.as_str()]);
+        assert_eq!(tree_options(&mut panel).len(), MAX_SELECT);
+        // The only one left: the browser stands for it, and not every browser.
+        panel.loaded(of(std::slice::from_ref(last)));
+        assert_eq!(titles(&tree()), [last.as_str()]);
+        assert_eq!(panel.from, browser(&source("Chrome", "")));
+        // None left.
+        panel.loaded(of(&[]));
+        assert_eq!(
+            (titles(&tree()), panel.from.as_str()),
+            (vec!["E".into()], ALL)
+        );
+    }
+
+    fn tree_options(panel: &mut Panel) -> Vec<String> {
+        match panel.tree().find("from").map(|n| &n.kind) {
+            Some(Kind::Select { options, .. }) => options.iter().map(|o| o.label.clone()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_page_opens_and_the_panel_closes() {
+        let (mut panel, _asked, fake) = open();
+        let tree = tree();
+        panel.event(acted("open"));
+        assert_eq!(fake.did(), ["open https://a.b/new"]);
+        assert!(sent().contains(&(FromPlugin::Close, vec![])));
+        let (list, row) = ("pages".to_string(), rows(&tree)[2].id.clone());
+        panel.event(Event::RowClicked {
+            list: list.clone(),
+            row: row.clone(),
+        });
+        assert_eq!(fake.did(), ["open https://home/"]);
+        sent();
+        panel.event(Event::RowButton {
+            list,
+            row,
+            button: "copy".into(),
+        });
+        assert_eq!(fake.did(), ["copy https://home/"]);
+        assert!(!sent().contains(&(FromPlugin::Close, vec![])));
+    }
+
+    #[test]
+    fn a_browser_that_does_not_start_is_said_and_the_panel_stays() {
+        let fake = Fake {
+            broken: true,
+            ..Fake::default()
+        };
+        let (mut panel, _asked) = panel(&fake);
+        panel.loaded(pages());
+        sent();
+        panel.event(acted("open"));
+        assert!(matches!(
+            &sent()[..],
+            [(
+                FromPlugin::Notify {
+                    level: Level::Error,
+                    ..
+                },
+                _
+            )]
+        ));
+    }
+
+    #[test]
+    fn the_enter_that_opened_the_panel_opens_no_page() {
+        let (mut panel, _asked, fake) = open();
+        panel.typed("home");
+        panel.event(Event::Entered {
+            text: "home".into(),
+        });
+        assert_eq!(titles(&tree()), ["Home"]);
+        assert!(fake.did().is_empty());
+    }
+
+    #[test]
+    fn what_was_typed_before_the_pages_came_is_looked_for_then() {
+        let fake = Fake::default();
+        let (mut panel, asked) = panel(&fake);
+        panel.typed("home");
+        assert!(says(&tree(), "state").starts_with("正在读取"));
+        panel.event(acted("open"));
+        assert!(fake.did().is_empty());
+        panel.loaded(pages());
+        assert_eq!(titles(&tree()), ["Home"]);
+        assert_eq!(asked.try_iter().count(), 1, "they are asked for once");
+    }
+
+    #[test]
+    fn what_is_old_is_read_again_when_the_person_types() {
+        let (mut panel, asked, fake) = open();
+        panel.typed("a");
+        assert_eq!(asked.try_iter().count(), 0);
+        *fake.later.lock().unwrap() = OLD + 1;
+        panel.typed("ab");
+        panel.typed("abc");
+        assert_eq!(asked.try_iter().count(), 1);
+        panel.loaded(pages());
+        panel.typed("ab");
+        assert_eq!(asked.try_iter().count(), 0);
+        panel.event(acted("read"));
+        assert_eq!(asked.try_iter().count(), 1);
+    }
+
+    #[test]
+    fn each_browser_s_picture_is_asked_for_once() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let wanted = panel.loaded(pages());
+        let chrome = number(place(&source("Chrome", "")));
+        assert_eq!(wanted[0], (chrome, r"C:\Chrome.exe".into()));
+        assert_eq!(wanted.len(), 2);
+        assert!(panel.loaded(pages()).is_empty());
+        panel.close();
+        assert!(!panel.picture(chrome, b"png"));
+    }
+
+    #[test]
+    fn a_full_list_is_one_that_finaltools_takes() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let long = "长\u{202e}\"".repeat(3000);
+        let many = (0..1000)
+            .map(|n| visit(&format!("https://a/{n}?{long}"), &long, n))
+            .collect();
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(many))]));
+        let tree = tree();
+        assert_eq!(rows(&tree).len(), MAX_ROWS);
+        assert_eq!(says(&tree, "state"), "1000 个网页，显示前 200 个");
+    }
+
+    #[test]
+    fn without_a_browser_or_a_page_it_says_so() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        panel.loaded(Pages::default());
+        assert_eq!(says(&tree(), "state"), "没有找到浏览器的历史记录");
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(Vec::new()))]));
+        assert_eq!(says(&tree(), "state"), "历史记录是空的");
+    }
+
+    /// The days of the store's pictures: the 100th day of [`Fake`] is one in December.
+    struct December;
+
+    impl Desktop for December {
+        fn open(&self, _: &str) -> bool {
+            true
+        }
+
+        fn copy(&self, _: &str) -> bool {
+            true
+        }
+
+        fn now(&self) -> i64 {
+            NOW
+        }
+
+        fn local(&self, time: i64) -> Local {
+            let of = Fake::default().local(time);
+            Local {
+                month: 12,
+                day: of.day - 80,
+                ..of
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+    fn store_shots() {
+        use ft_plugin_run::shots::{sample, Shots};
+        let Some(mut shots) = Shots::of("history") else {
+            return;
+        };
+        let (ask, _asked) = channel();
+        let mut panel = Panel::new(Host::default().remote(), Box::new(December), ask);
+        let page = |address: &str, title: &str, minutes: i64| {
+            visit(&format!("https://{address}"), title, NOW - minutes * 60)
+        };
+        let first = vec![
+            page("trails.example/beginner", "三条适合新手的徒步路线", 4),
+            page(
+                "kitchen.example/tomato-eggs",
+                "番茄炒蛋：先炒蛋还是先炒番茄",
+                52,
+            ),
+            page(
+                "weather.example/weekend",
+                "周末天气：周六晴，周日有小雨",
+                1300,
+            ),
+            page(
+                "trails.example/shoes",
+                "徒步鞋怎么选：尺码、鞋底和防水",
+                1420,
+            ),
+            page("library.example/new", "市图书馆本月新书", 3 * 1440),
+        ];
+        let second = vec![
+            page("notes.example/packing", "一日徒步要带什么：清单", 21),
+            page("trains.example/timetable", "山线列车时刻表", 95),
+            page("photos.example/ridge", "在山脊上拍日出", 2 * 1440 + 300),
+        ];
+        let wanted = panel.loaded(Pages::new(vec![
+            (source("Chrome", ""), Some(first)),
+            (source("Firefox", ""), Some(second)),
+        ]));
+        for ((number, _), icon) in wanted.iter().zip(["app-web.png", "app-compass.png"]) {
+            panel.picture(*number, &sample(icon));
+        }
+        shots.take(sent());
+        shots.save("recent", "");
+        panel.typed("徒步");
+        shots.take(sent());
+        shots.save("search", "徒步");
+    }
+}

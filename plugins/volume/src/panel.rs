@@ -1707,4 +1707,47 @@ mod tests {
         found(&mut p, Some(some), 0);
         assert_eq!(drawn().unwrap()[..1], ["没有匹配的应用"]);
     }
+
+    #[test]
+    #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+    fn store_shots() {
+        use ft_plugin_run::shots::{sample, Shots};
+        let Some(mut shots) = Shots::of("volume") else {
+            return;
+        };
+        let (ask, asked) = channel();
+        let mut p = Panel::new(Host::default().remote(), channel().0, ask);
+        let all = [
+            ("music", program(3, "音乐", 65, true)),
+            ("game", program(4, "游戏", 40, true)),
+            ("talk", program(5, "语音通话", 90, true)),
+            ("web", program(6, "浏览器", 30, false)),
+        ];
+        let icon = |name: &str| Icon::Shell(format!("app-{name}.png"));
+        let programs = all.map(|(name, program)| Program {
+            icon: icon(name),
+            ..program
+        });
+        let mut devices = vec![
+            device(1, "扬声器", true, programs.into()),
+            device(2, "耳机", false, vec![]),
+        ];
+        for device in &mut devices {
+            device.icon = icon("speaker");
+        }
+        let mut shoot = |p: &mut Panel, name, typed| {
+            for (id, icon) in asked.try_iter() {
+                let Icon::Shell(file) = icon else { panic!() };
+                p.picture(id, &sample(&file));
+            }
+            shots.take(sent());
+            shots.save(name, typed);
+        };
+        found(&mut p, Some(devices.clone()), 0);
+        shoot(&mut p, "programs", "");
+        devices[0].programs[1].muted = true;
+        found(&mut p, Some(devices), 0);
+        p.typed("音乐 80");
+        shoot(&mut p, "typed", "音乐 80");
+    }
 }

@@ -2,9 +2,10 @@
   "api": 2,
   "id": "volume",
   "name": "音量",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "FinalTools",
   "description": "分别调整播放设备和每个应用的音量，一键静音。不联网，不录音，不读取正在播放的内容。",
   "keywords": ["音量", "volume", "yl"],
-  "entry": "volume.exe"
+  "entry": "volume.exe",
+  "icon": "icon.png"
 }

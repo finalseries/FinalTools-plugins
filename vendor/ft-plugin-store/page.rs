@@ -1,0 +1,191 @@
+//! What the store's page of a plug-in shows besides its manifest: one line about it, what it does, what is new, its icon
+//! and its screenshots. An entry of `index.json` may carry it as `page`; the index's signature covers it, and each
+//! picture's SHA-256 with it. It is for reading alone: nothing here decides what is installed or what runs, so an entry
+//! whose page is off its shape is listed without one, and stays installable.
+//!
+//! This file stands alone: the plug-in repository's `ft-store` builds pages with a copy of it, so both sides hold one
+//! rule set.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub const MAX_SUMMARY: usize = 40;
+/// Any other line.
+pub const MAX_LINE: usize = 100;
+pub const MAX_LINES: usize = 8;
+pub const MAX_SHOTS: usize = 5;
+pub const MAX_SHOT_TITLE: usize = 24;
+/// The largest file of an icon and of a screenshot.
+pub const MAX_ICON: u64 = 1 << 20;
+pub const MAX_SHOT: u64 = 2 << 20;
+
+/// The page as written.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page {
+    /// The one line under the name.
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
+    /// What the listed version changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<String>,
+    /// The day the listed version came out, `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub released: String,
+    /// What it needs besides FinalTools.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub needs: String,
+    /// What it connects to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub network: String,
+    /// Whether it goes on when its panel is closed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub running: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cost: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Image>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shots: Vec<Shot>,
+}
+
+/// A `.png` beside the packages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Image {
+    pub url: String,
+    pub size: u64,
+    /// 64 lower-case hexadecimal digits.
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shot {
+    pub title: String,
+    #[serde(flatten)]
+    pub image: Image,
+}
+
+/// The part of a page that is off, by its name in the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal(pub &'static str);
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "the page's {} is missing, too long, or off its shape", self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl Page {
+    /// The first rule the page breaks. `asset` tells whether an address is a file on the plug-in repository's releases.
+    pub fn check(&self, asset: &dyn Fn(&str) -> bool) -> Result<(), Refusal> {
+        let rule = |holds: bool, part: &'static str| if holds { Ok(()) } else { Err(Refusal(part)) };
+        let lines = |lines: &[String]| lines.len() <= MAX_LINES && lines.iter().all(|l| is_line(l, MAX_LINE, true));
+        let image = |i: &Image, max: u64| asset(&i.url) && i.url.ends_with(".png") && (1..=max).contains(&i.size) && is_hash(&i.sha256);
+        rule(is_line(&self.summary, MAX_SUMMARY, true), "summary")?;
+        rule(lines(&self.features), "features")?;
+        rule(lines(&self.changes), "changes")?;
+        rule(self.released.is_empty() || is_day(&self.released), "released")?;
+        for (text, part) in [(&self.needs, "needs"), (&self.network, "network"), (&self.running, "running"), (&self.cost, "cost"), (&self.note, "note")] {
+            rule(is_line(text, MAX_LINE, false), part)?;
+        }
+        rule(self.icon.as_ref().is_none_or(|i| image(i, MAX_ICON)), "icon")?;
+        rule(self.shots.len() <= MAX_SHOTS && self.shots.iter().all(|s| is_line(&s.title, MAX_SHOT_TITLE, true) && image(&s.image, MAX_SHOT)), "shots")
+    }
+}
+
+fn is_line(s: &str, max: usize, required: bool) -> bool {
+    let n = s.chars().count();
+    (!required || n > 0) && n <= max && !s.chars().any(char::is_control) && s.trim() == s
+}
+
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `YYYY-MM-DD`, a day there is in the calendar.
+pub(crate) fn is_day(s: &str) -> bool {
+    let b = s.as_bytes();
+    let number = |from: usize, to: usize| s.get(from..to).and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() })
+        && (1..=days_in(number(0, 4), number(5, 7))).contains(&number(8, 10))
+}
+
+/// None in what is no month.
+fn days_in(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image() -> Image {
+        Image { url: "https://a.example/roon.png".into(), size: 1000, sha256: "0a".repeat(32) }
+    }
+
+    fn page() -> Page {
+        Page {
+            summary: "不打开 Roon，也能播歌".into(),
+            features: vec!["看正在播放的歌曲".into()],
+            changes: vec!["加了全局快捷键".into()],
+            released: "2026-12-20".into(),
+            needs: "Roon Server".into(),
+            icon: Some(image()),
+            shots: vec![Shot { title: "正在播放".into(), image: image() }],
+            ..Page::default()
+        }
+    }
+
+    #[test]
+    fn a_page_reads_back_as_it_was_written() {
+        let text = serde_json::to_string(&page()).unwrap();
+        assert!(!text.contains("cost"), "what is not said is not written");
+        assert_eq!(serde_json::from_str::<Page>(&text).unwrap(), page());
+        let least: Page = serde_json::from_str(r#"{"summary":"一句话","later":1}"#).unwrap();
+        assert_eq!(least, Page { summary: "一句话".into(), ..Page::default() });
+        assert_eq!(least.check(&|_| true), Ok(()));
+    }
+
+    #[test]
+    fn each_part_is_held_to_its_rule() {
+        let of = |f: &dyn Fn(&mut Page)| {
+            let mut p = page();
+            f(&mut p);
+            p.check(&|url| url.starts_with("https://a.example/"))
+        };
+        let off = |part| Err(Refusal(part));
+        assert_eq!(of(&|_| {}), Ok(()));
+        assert_eq!(of(&|p| p.summary.clear()), off("summary"));
+        assert_eq!(of(&|p| p.summary = "长".repeat(MAX_SUMMARY + 1)), off("summary"));
+        assert_eq!(of(&|p| p.summary = "两\n行".into()), off("summary"));
+        assert_eq!(of(&|p| p.features = vec!["x".into(); MAX_LINES + 1]), off("features"));
+        assert_eq!(of(&|p| p.features = vec![String::new()]), off("features"));
+        assert_eq!(of(&|p| p.changes = vec![" x".into()]), off("changes"));
+        assert_eq!(of(&|p| p.note = "x".repeat(MAX_LINE + 1)), off("note"));
+        for day in ["2026-13-01", "2026-12-32", "2026-12-0", "2026-00-01", "2026-12-00", "2026-04-31", "2026-02-29", "2100-02-29", "2026/12/01", "+026-12-01", "二026-1-1"] {
+            assert_eq!(of(&|p| p.released = day.into()), off("released"), "{day}");
+        }
+        for day in ["2026-04-30", "2026-12-31", "2028-02-29", "2000-02-29"] {
+            assert_eq!(of(&|p| p.released = day.into()), Ok(()), "{day}");
+        }
+        assert_eq!(of(&|p| p.icon = Some(Image { url: "https://b.example/roon.png".into(), ..image() })), off("icon"));
+        assert_eq!(of(&|p| p.icon = Some(Image { url: "https://a.example/roon.jpg".into(), ..image() })), off("icon"));
+        assert_eq!(of(&|p| p.icon = Some(Image { size: MAX_ICON + 1, ..image() })), off("icon"));
+        assert_eq!(of(&|p| p.icon = Some(Image { sha256: "0A".repeat(32), ..image() })), off("icon"));
+        assert_eq!(of(&|p| p.shots[0].image.size = 0), off("shots"));
+        assert_eq!(of(&|p| p.shots[0].title.clear()), off("shots"));
+        assert_eq!(of(&|p| p.shots = vec![p.shots[0].clone(); MAX_SHOTS + 1]), off("shots"));
+    }
+}
