@@ -450,9 +450,19 @@ impl Panel {
             };
             return text("state", TextStyle::Hint, state);
         };
-        let shown = self.pairs.iter().flat_map(|p| [p.from, p.to]);
-        let oldest = shown.filter_map(|c| rates.day(c)).min();
-        let day = oldest.unwrap_or(rates.newest());
+        // A rate is as old as the older of the two it comes of. The answer's is said first, and then where a row's is not it.
+        let of = |p: &Pair| rates.day(p.from).min(rates.day(p.to));
+        let first = self.pairs.first().and_then(of);
+        let first = first.unwrap_or(rates.newest());
+        let days = || self.pairs.iter().filter_map(of);
+        let day = match (days().min(), days().max()) {
+            (Some(from), Some(to)) if from != first && to != first => {
+                format!("{first}（下面的从 {from} 到 {to}）")
+            }
+            (Some(other), _) if other != first => format!("{first}（下面最早 {other}）"),
+            (_, Some(other)) if other != first => format!("{first}（下面最新 {other}）"),
+            _ => first.into(),
+        };
         let source = rates.source.name();
         let state = if self.asked.is_some() {
             format!("正在更新，先用 {day} 的参考汇率")

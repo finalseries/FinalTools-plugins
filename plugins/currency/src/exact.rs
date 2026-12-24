@@ -7,16 +7,13 @@ pub struct Exact {
     under: i128,
 }
 
-/// Digits after the point that are kept. No amount has as many.
-const DECIMALS: usize = 15;
-
-/// None of these has an answer when there is none, or when it needs more digits than there are.
+/// None of these has an answer when there is none, or when it needs more digits than there are: none is ever left out.
 impl Exact {
     fn new(over: i128, under: i128) -> Option<Exact> {
         let by = divisor(over, under).checked_mul(under.signum())?;
         Some(Exact {
             over: over.checked_div(by)?,
-            under: under / by,
+            under: under.checked_div(by)?,
         })
     }
 
@@ -26,9 +23,9 @@ impl Exact {
         if part.contains('.') || (whole.is_empty() && part.is_empty()) {
             return None;
         }
-        let part = &part[..part.len().min(DECIMALS)];
+        let part = part.trim_end_matches('0');
         let over = format!("0{whole}{part}").parse().ok()?;
-        Exact::new(over, 10i128.pow(part.len() as u32))
+        Exact::new(over, 10i128.checked_pow(part.len() as u32)?)
     }
 
     pub fn plus(self, other: Exact) -> Option<Exact> {
@@ -102,13 +99,15 @@ mod tests {
     fn what_has_no_answer_has_none() {
         assert_eq!(Exact::from(1).over(0.into()), None);
         assert_eq!(Exact::from(0).over(0.into()), None);
-        for text in ["", ".", "1.2.3", &"9".repeat(60)] {
+        let long = format!("0.{}", "3".repeat(60));
+        for text in ["", ".", "1.2.3", &"9".repeat(60), &long] {
             assert_eq!(Exact::read(text), None, "{text:?}");
         }
-        assert_eq!(
-            read(&format!("0.{}", "3".repeat(60))).value(),
-            0.333333333333333
-        );
+        let least = Exact::new(i128::MIN, 1).unwrap();
+        assert_eq!(Exact::from(1).over(least), None);
+        assert_eq!(least.negative(), None);
+        assert_eq!(Exact::new(i128::MIN, i128::MIN), None);
+        assert_eq!(read(&format!("2.5{}", "0".repeat(60))).value(), 2.5);
         let huge = read(&"9".repeat(38));
         assert_eq!(huge.times(huge), None);
         assert_eq!(huge.plus(huge), None);

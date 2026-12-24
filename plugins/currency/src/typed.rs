@@ -76,6 +76,9 @@ pub fn read(text: &str, home: Money) -> Typed {
             at = sum.at;
             continue;
         }
+        if c == '-' && takes_away(rest, asked == Asked::default()) {
+            return unclear(at);
+        }
         if c.is_whitespace() || ",;:?!/+-*×÷、。".contains(c) {
             at += 1;
             continue;
@@ -208,6 +211,20 @@ fn starts_number(mut rest: &[char]) -> bool {
         [first, ..] => first.is_ascii_digit() || *first == '(',
         [] => false,
     }
+}
+
+/// Whether the `-` here makes the amount a negative one, though a currency stands between them: `-$100`. It is nothing but a
+/// line between two currencies in `usd-jpy`.
+fn takes_away(rest: &[char], first: bool) -> bool {
+    let line = |c: &&char| **c == '-' || c.is_whitespace();
+    let after = &rest[rest.iter().take_while(line).count()..];
+    if first {
+        return !after.is_empty();
+    }
+    let sign = |c: &char| !c.is_alphanumeric() && !c.is_whitespace() && *c != '>';
+    let word = after.iter().take_while(|c| c.is_alphabetic()).count();
+    let mut after = after[word..].iter();
+    after.next().is_some_and(sign) && after.next().is_some_and(char::is_ascii_digit)
 }
 
 /// A number, or a sum of some.
@@ -473,6 +490,9 @@ mod tests {
             ("100000000000000-100000000000000+0.25 usd", 0.25, "USD", ""),
             ("100000000000000.1-100000000000000 usd", 0.1, "USD", ""),
             ("1/3*3 usd", 1.0, "USD", ""),
+            ("0.0000000000000001*10000000000000000 usd", 1.0, "USD", ""),
+            ("usd-jpy 100", 100.0, "USD", "JPY"),
+            ("100 jpy -> $", 100.0, "JPY", "USD"),
             ("0.1*3-0.3 usd", 0.0, "USD", ""),
             (".5 usd", 0.5, "USD", ""),
         ] {
@@ -567,6 +587,12 @@ mod tests {
             ("-.5 usd", "-.5 usd"),
             ("- 5 usd", "- 5 usd"),
             ("usd -.5", "-.5"),
+            ("-$100", "-$100"),
+            ("- ¥ 100", "- ¥ 100"),
+            ("-usd 100", "-usd 100"),
+            ("--hk$100", "--hk$100"),
+            ("jpy -$100", "-$100"),
+            ("jpy -hk$100", "-hk$100"),
             ("0.000000001 usd", "0.000000001 usd"),
             ("0.000000002-0.000000001", "0.000000002-0.000000001"),
             ("1.2.3 usd", "1.2.3 usd"),

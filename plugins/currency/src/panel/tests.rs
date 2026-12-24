@@ -249,6 +249,35 @@ fn an_unfinished_amount_is_not_copied() {
 }
 
 #[test]
+fn the_day_of_the_answer_is_told_from_the_days_of_the_rows() {
+    let mut panel = new(&Fake::default());
+    panel.open(None, true);
+    let mut all: serde_json::Value = serde_json::from_slice(&rates()).unwrap();
+    for rate in all.as_array_mut().unwrap() {
+        match rate["quote"].as_str().unwrap() {
+            "JPY" => rate["date"] = "2026-12-23".into(),
+            "THB" => rate["date"] = "2026-12-20".into(),
+            _ => {}
+        }
+    }
+    let asked = look().asked[0].0;
+    panel.answered(asked, &OK, all.to_string().as_bytes());
+    look();
+    let mut day = |text| {
+        let state = said(&typed(&mut panel, text), "state");
+        state.split(" 参考汇率").next().unwrap().to_string()
+    };
+    assert_eq!(day("100 usd"), "2026-12-24（下面最早 2026-12-23）");
+    assert_eq!(day("100 usd eur"), "2026-12-24");
+    assert_eq!(day("100 usd jpy"), "2026-12-23");
+    assert_eq!(day("100 usd jpy eur"), "2026-12-23（下面最新 2026-12-24）");
+    assert_eq!(
+        day("100 usd jpy thb eur"),
+        "2026-12-23（下面的从 2026-12-20 到 2026-12-24）"
+    );
+}
+
+#[test]
 fn without_a_rate_of_the_own_currency_there_is_a_way_on() {
     let mut panel = new(&Fake::default());
     panel.open(None, true);

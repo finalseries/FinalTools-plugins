@@ -49,6 +49,9 @@ foreach ($panel in Get-ChildItem $out -Filter '*.json' | Where-Object { $ids -co
         $picture = New-Object System.Drawing.Bitmap $at[2], $at[3]
         $canvas = [System.Drawing.Graphics]::FromImage($picture)
         $canvas.CopyFromScreen($at[0], $at[1], 0, 0, $picture.Size)
+        # Without the window that is what was behind it: somebody's desktop.
+        $run.Refresh()
+        if ($run.HasExited) { throw "$($panel.Name): the window was gone before its picture was taken" }
         $picture.Save((Join-Path $out "$($panel.BaseName).png"))
         $canvas.Dispose()
         $picture.Dispose()
