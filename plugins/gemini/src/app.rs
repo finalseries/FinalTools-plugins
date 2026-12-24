@@ -110,7 +110,7 @@ pub enum Why {
 
 /// The send button's whole name, as the page may have it in each language. Nothing else tells it apart: its class is that
 /// of most others, and one that merely speaks of sending, such as "Send feedback", is not it.
-const SEND: [&str; 24] = [
+const SEND: &[&str] = &[
     "Send message",
     "Send",
     "发送",
@@ -133,8 +133,29 @@ const SEND: [&str; 24] = [
     "Invia messaggio",
     "Invia",
     "Bericht verzenden",
+    "Verzenden",
     "Отправить сообщение",
     "Отправить",
+    "Надіслати повідомлення",
+    "Надіслати",
+    "Wyślij wiadomość",
+    "Wyślij",
+    "Mesaj gönder",
+    "Gönder",
+    "Kirim pesan",
+    "Kirim",
+    "Gửi tin nhắn",
+    "Gửi",
+    "ส่งข้อความ",
+    "ส่ง",
+    "मैसेज भेजें",
+    "भेजें",
+    "إرسال رسالة",
+    "إرسال",
+    "שליחת הודעה",
+    "שליחה",
+    "Skicka meddelande",
+    "Skicka",
 ];
 
 /// The button that is there now that something is written, and says that it sends. Others come as well, such as the one
@@ -469,6 +490,28 @@ mod tests {
         app.shows = vec![button(3, "提示"), button(4, "傳送訊息")];
         assert_eq!(ask(&mut app), Ok(()));
         assert_eq!(app.pressed, ["傳送訊息"]);
+    }
+
+    #[test]
+    fn the_send_button_is_known_by_its_whole_name() {
+        for name in [
+            "傳送訊息",
+            "发送",
+            "Send message",
+            "Wyślij",
+            "Gönder",
+            "Skicka",
+        ] {
+            let mut known = app(Place::New, "");
+            known.shows = vec![button(3, "Expand"), button(4, name)];
+            assert_eq!(ask(&mut known), Ok(()), "{name}");
+            assert_eq!(known.pressed, [name]);
+        }
+        for name in ["Send feedback", "不发送", ""] {
+            let mut other = app(Place::New, "");
+            other.shows = vec![button(3, name)];
+            assert_eq!(ask(&mut other), Err(Why::NoButton), "{name}");
+        }
     }
 
     #[test]
