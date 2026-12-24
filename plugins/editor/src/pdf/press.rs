@@ -183,7 +183,7 @@ fn draw<'a>(page: &'a Page<'a>, cache: &RenderCache<'a>, shot: Shot) -> Vec<u8> 
     };
     context.render_with(&mut pixels, &mut Resources::default(), settings);
     let mut out = pixels.data_as_u8_slice().to_vec();
-    for pixel in out.chunks_exact_mut(4) {
+    for pixel in out.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
     }

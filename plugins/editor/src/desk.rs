@@ -90,6 +90,8 @@ enum Then {
     Discard,
     /// Puts words over the ones of a PDF that could not be changed.
     Cover,
+    /// Throws this one of the drafts away.
+    Drop(usize),
 }
 
 /// A place to save to, and what was there when it was chosen ([`file::seen`]).
@@ -385,15 +387,12 @@ impl Desk {
         cx.notify();
     }
 
-    fn show_pdf(
-        &mut self,
-        paper: Paper,
-        clean: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn show_pdf(&mut self, paper: Paper, clean: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.entry = None;
-        let panel = cx.global::<Shared>().store.on("pages") && paper.leaves().len() > 1;
+        // A narrow window is for the page itself.
+        let panel = cx.global::<Shared>().store.on("pages")
+            && paper.leaves().len() > 1
+            && window.viewport_size().width >= px(840.);
         let view = cx.new(|cx| {
             let mut view = PdfView::new(paper, cx);
             view.panel = panel;
@@ -421,7 +420,7 @@ impl Desk {
                 desk.ask(
                     why.0.clone(),
                     "可以在原处盖一块底色，再写上新的字。看上去是改好了，但原来的字还在文件里，能被搜到或复制出来。",
-                    vec![("盖住再写", Then::Cover), ("取消", Then::Nothing)],
+                    vec![("盖住再写", Then::Cover), ("回去改", Then::Nothing)],
                     window,
                     cx,
                 );
@@ -789,6 +788,7 @@ impl Desk {
         if order.utf8 {
             self.file.form.code = Code::Utf8;
         }
+        let locked = self.file.locked;
         let done = match &order.to {
             Some((to, there)) => self.file.save_as(to, *there, whole, &backups),
             None => self.file.save(whole, &backups, order.over),
@@ -800,6 +800,9 @@ impl Desk {
             Ok(()) => {
                 if let Whole::Text(text) = whole {
                     self.saved = hash(text.as_bytes());
+                } else {
+                    // Another place does not make it one that can be changed.
+                    self.file.locked = locked;
                 }
                 self.wrote(&lost, window, cx)
             }
@@ -963,13 +966,20 @@ impl Desk {
             Then::Nothing => {
                 self.closing = false;
                 if let Page::Pdf(view) = &self.page {
-                    view.update(cx, |v, _| v.uncover());
+                    let view = view.clone();
+                    view.update(cx, |v, cx| v.uncover(window, cx));
                 }
             }
             Then::Cover => {
                 if let Page::Pdf(view) = &self.page {
                     view.update(cx, |v, cx| v.cover(cx));
                 }
+            }
+            Then::Drop(nth) => {
+                if let Some((place, _)) = self.drafts.get(nth) {
+                    Store::unkeep(place);
+                }
+                self.home(cx);
             }
             Then::Save => self.save(window, cx),
             Then::SaveAs => self.ask_place(order.utf8, window, cx),
@@ -1180,7 +1190,10 @@ impl Desk {
             });
             return cx.notify();
         }
-        self.set_zoom(up.map_or(1., |up| self.zoom + if up { 0.1 } else { -0.1 }), cx);
+        self.set_zoom(
+            up.map_or(1., |up| self.zoom + if up { 0.1 } else { -0.1 }),
+            cx,
+        );
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -1590,9 +1603,13 @@ impl Desk {
         if k.modifiers.alt || k.modifiers.platform {
             return;
         }
-        if key == "escape" && self.menu.take().is_some() {
-            self.focus_page(window, cx);
-            cx.notify();
+        if self.menu.is_some() {
+            // The document behind a menu gets no keys.
+            if key == "escape" {
+                self.menu = None;
+                self.focus_page(window, cx);
+                cx.notify();
+            }
             return cx.stop_propagation();
         }
         if let Some(Entry {
@@ -1795,7 +1812,7 @@ impl Render for Desk {
                 desk.dropped(paths.paths().to_vec(), window, cx);
             }))
             .children(self.tools(window, cx))
-            .children(self.entry_bar(cx))
+            .children(self.entry_bar(window, cx))
             .child(div().flex_1().min_h_0().w_full().child(body))
             .children(self.status_bar(cx))
             .child(wheel.absolute().size_0())

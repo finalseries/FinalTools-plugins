@@ -134,7 +134,10 @@ impl Paper {
                 continue;
             };
             let flags = dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
-            let kind = dict.get(b"Subtype").and_then(Object::as_name).unwrap_or(b"");
+            let kind = dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .unwrap_or(b"");
             let kind = match kind {
                 b"Link" | b"Widget" | b"Popup" | b"PrinterMark" | b"TrapNet" | b"" => continue,
                 b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly" => Kind::Mark,
@@ -153,7 +156,9 @@ impl Paper {
                 .get(b"QuadPoints")
                 .and_then(Object::as_array)
                 .map(|all| {
-                    all.chunks_exact(8)
+                    all.as_chunks::<8>()
+                        .0
+                        .iter()
                         .filter_map(|q| {
                             let q: [f64; 8] = numbers(&self.doc, &Object::Array(q.to_vec()))?;
                             let p = |i| view * Point::new(q[i], q[i + 1]);
@@ -176,7 +181,9 @@ impl Paper {
 
     fn look(&self, dict: &Dictionary) -> Option<Look> {
         let text = dict.get_deref(b"Contents", &self.doc).ok()?.as_str().ok()?;
-        let text = fonts::text_of(text).replace("\r\n", "\n").replace('\r', "\n");
+        let text = fonts::text_of(text)
+            .replace("\r\n", "\n")
+            .replace('\r', "\n");
         let mut look = Look {
             text,
             size: 12.,
@@ -215,7 +222,10 @@ impl Paper {
         note.set("M", now());
         let id = self.add(note);
         if let Some(mut note) = self.dict(id).cloned() {
-            note.set("NM", Object::string_literal(format!("ft-{}-{}", id.0, self.leaves()[page].rev)));
+            note.set(
+                "NM",
+                Object::string_literal(format!("ft-{}-{}", id.0, self.leaves()[page].rev)),
+            );
             self.put(id, note);
         }
         let mut notes = self.raw(page);
@@ -347,7 +357,11 @@ impl Paper {
         note.set("Contents", fonts::text(&look.text));
         note.set(
             "DA",
-            Object::string_literal(format!("{}/Helv {:.2} Tf", color(look.color, "rg"), look.size)),
+            Object::string_literal(format!(
+                "{}/Helv {:.2} Tf",
+                color(look.color, "rg"),
+                look.size
+            )),
         );
         note.set("BS", border);
         note.set("AP", looks);
@@ -368,7 +382,13 @@ impl Paper {
     }
 
     /// Writes other words where a note has some.
-    pub fn rewrite(&mut self, page: usize, nth: usize, at: Point, look: &Look) -> Result<(), String> {
+    pub fn rewrite(
+        &mut self,
+        page: usize,
+        nth: usize,
+        at: Point,
+        look: &Look,
+    ) -> Result<(), String> {
         self.change(page, |p| {
             let notes = p.raw(page);
             let old = notes.get(nth).and_then(|n| p.note_of(n)).cloned();
@@ -389,7 +409,10 @@ impl Paper {
     /// What a note looked like is not needed any more.
     fn forget_face(&mut self, note: &Dictionary) {
         let looks = self.dict_in(note, b"AP").cloned();
-        match looks.as_ref().map(|l| l.get(b"N").and_then(Object::as_reference)) {
+        match looks
+            .as_ref()
+            .map(|l| l.get(b"N").and_then(Object::as_reference))
+        {
             Some(Ok(id)) => self.drop(id),
             Some(Err(_)) => self.erase(),
             None => {}
@@ -427,7 +450,14 @@ impl Paper {
         dict.set("BitsPerComponent", 8);
         let parts = (kind == "jpeg").then(|| jpeg_parts(&bytes)).flatten();
         if let Some(parts @ (1 | 3)) = parts {
-            dict.set("ColorSpace", name(if parts == 1 { "DeviceGray" } else { "DeviceRGB" }));
+            dict.set(
+                "ColorSpace",
+                name(if parts == 1 {
+                    "DeviceGray"
+                } else {
+                    "DeviceRGB"
+                }),
+            );
             dict.set("Filter", name("DCTDecode"));
             return Some(self.add_stream(dict, bytes));
         }
@@ -468,7 +498,14 @@ impl Paper {
             if same {
                 let view = p.leaves()[page].view;
                 let on = view.inverse() * Affine::translate(by) * view;
-                for key in [&b"Rect"[..], b"QuadPoints", b"L", b"Vertices", b"CL", b"InkList"] {
+                for key in [
+                    &b"Rect"[..],
+                    b"QuadPoints",
+                    b"L",
+                    b"Vertices",
+                    b"CL",
+                    b"InkList",
+                ] {
                     if let Ok(value) = dict.get_deref(key, &p.doc).cloned() {
                         dict.set(key, moved(p, &value, on));
                     }
@@ -493,11 +530,15 @@ impl Paper {
                     let id = *id;
                     // The window that says more about it, and answers to it.
                     notes.retain(|n| {
-                        let of = p.note_of(n).filter(|d| is(d, b"Subtype", b"Popup") || d.has(b"IRT"));
+                        let of = p
+                            .note_of(n)
+                            .filter(|d| is(d, b"Subtype", b"Popup") || d.has(b"IRT"));
                         !of.is_some_and(|d| {
-                            [&b"Parent"[..], b"IRT"]
-                                .iter()
-                                .any(|k| d.get(k).and_then(Object::as_reference).is_ok_and(|r| r == id))
+                            [&b"Parent"[..], b"IRT"].iter().any(|k| {
+                                d.get(k)
+                                    .and_then(Object::as_reference)
+                                    .is_ok_and(|r| r == id)
+                            })
                         })
                     });
                     p.drop(id);
@@ -516,7 +557,7 @@ fn moved(p: &Paper, value: &Object, on: Affine) -> Object {
     if list.iter().any(|v| v.as_array().is_ok()) {
         return Object::Array(list.iter().map(|v| moved(p, v, on)).collect());
     }
-    let all = list.chunks_exact(2).flat_map(|pair| {
+    let all = list.as_chunks::<2>().0.iter().flat_map(|pair| {
         let [x, y] = numbers(&p.doc, &Object::Array(pair.to_vec())).unwrap_or_default();
         let to = on * Point::new(x, y);
         [to.x, to.y]
@@ -540,7 +581,9 @@ fn jpeg_parts(bytes: &[u8]) -> Option<u8> {
         }
         match head[1] {
             0xFF => at += 1,
-            0xC0..=0xCF if !matches!(head[1], 0xC4 | 0xC8 | 0xCC) => return bytes.get(at + 9).copied(),
+            0xC0..=0xCF if !matches!(head[1], 0xC4 | 0xC8 | 0xCC) => {
+                return bytes.get(at + 9).copied()
+            }
             0x01 | 0xD0..=0xD9 => at += 2,
             _ => at += 2 + usize::from(u16::from_be_bytes([head[2], head[3]])),
         }

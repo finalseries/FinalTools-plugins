@@ -17,18 +17,21 @@ impl Desk {
         act: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + 'static,
     ) -> Stateful<Div> {
         self.button(words, tip, false, cx, act)
+            .h(px(26.))
             .px(px(8.))
+            .border_1()
+            .border_color(theme::line())
             .child(words)
     }
 
-    pub(super) fn entry_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn entry_bar(&self, window: &Window, cx: &mut Context<Self>) -> Option<Div> {
         let Entry {
             what,
             field,
             with,
             nth,
         } = self.entry.as_ref()?;
-        let boxed = |field: &Entity<PlainView>, most: f32| {
+        let boxed = |field: &Entity<PlainView>, most: f32, cx: &App| {
             div()
                 .flex_1()
                 .min_w(px(60.))
@@ -37,7 +40,11 @@ impl Desk {
                 .overflow_hidden()
                 .rounded(px(5.))
                 .border_1()
-                .border_color(theme::line())
+                .border_color(if field.focus_handle(cx).is_focused(window) {
+                    theme::accent()
+                } else {
+                    theme::line()
+                })
                 .child(field.clone())
         };
         let name = |name: &'static str| {
@@ -64,7 +71,7 @@ impl Desk {
                 });
                 let bar = bar
                     .child(name("查找"))
-                    .child(boxed(field, 260.))
+                    .child(boxed(field, 260., cx))
                     .child(up.child(icon(icons::UP)))
                     .child(down.child(icon(icons::DOWN)))
                     .child(
@@ -78,7 +85,7 @@ impl Desk {
                 match with {
                     Some(with) => bar
                         .child(name("替换为"))
-                        .child(boxed(with, 260.))
+                        .child(boxed(with, 260., cx))
                         .child(self.words("替换", "Enter", cx, |d, w, cx| d.replace(false, w, cx)))
                         .child(self.words("全部替换", "Ctrl+Enter", cx, |d, w, cx| {
                             d.replace(true, w, cx)
@@ -98,7 +105,7 @@ impl Desk {
                 } else {
                     "代码语言"
                 };
-                let bar = bar.child(name(words)).child(boxed(field, 460.));
+                let bar = bar.child(name(words)).child(boxed(field, 460., cx));
                 bar.child(self.words("确定", "Enter", cx, |d, w, cx| d.entered(false, w, cx)))
             }
         };
@@ -157,9 +164,7 @@ impl Desk {
             return Some(bar);
         }
         let step = |id: &'static str, data, up, cx: &mut Context<Self>| {
-            let button = self.button(id, "", false, cx, move |d, _, cx| {
-                d.step_zoom(Some(up), cx)
-            });
+            let button = self.button(id, "", false, cx, move |d, _, cx| d.step_zoom(Some(up), cx));
             let picture = icon(data).size(px(13.)).text_color(theme::faint());
             button.h(px(20.)).min_w(px(20.)).child(picture)
         };
@@ -300,7 +305,7 @@ impl Desk {
             .children(new);
         let drafts = self.drafts.iter().enumerate().map(|(i, (place, draft))| {
             let name = draft.path.as_deref().map_or("未命名".into(), short);
-            let (one, two) = (place.clone(), place.clone());
+            let (one, lost) = (place.clone(), name.clone());
             let kind = draft.kind;
             let draft = draft.clone();
             row(("draft", i))
@@ -313,9 +318,14 @@ impl Desk {
                         "不要这份修改了",
                         false,
                         cx,
-                        move |d, _, cx| {
-                            Store::unkeep(&two);
-                            d.home(cx);
+                        move |d, w, cx| {
+                            d.ask(
+                                format!("丢弃“{lost}”没保存的修改？"),
+                                "丢掉就找不回来了。",
+                                vec![("丢弃", Then::Drop(i)), ("取消", Then::Nothing)],
+                                w,
+                                cx,
+                            );
                         },
                     )
                     .px(px(10.))
@@ -368,6 +378,7 @@ impl Desk {
         });
         let recent: Vec<_> = recent.collect();
         let backups = cx.global::<Shared>().store.backups();
+        let empty = drafts.is_empty() && recent.is_empty();
         let page = div()
             .w_full()
             .max_w(px(680.))
@@ -418,7 +429,8 @@ impl Desk {
             .overflow_y_scroll()
             .flex()
             .justify_center()
-            .items_start()
+            .when(empty, |d| d.items_center())
+            .when(!empty, |d| d.items_start())
             .child(page)
     }
 }

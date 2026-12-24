@@ -264,8 +264,8 @@ mod tests {
         fs::write(folder.join("drafts").join("0-1.json"), b"{").unwrap();
         assert_eq!(store.left().len(), 1);
         assert_eq!(store.left()[0].1, draft);
-        // One that is no text has a file of its own.
-        let place = folder.join("drafts").join("0-2.json");
+        // One that is no text has a file of its own. This one is the last by its name, whatever the number above is.
+        let place = folder.join("drafts").join("1-2.json");
         let word = Draft {
             kind: Kind::Word,
             body: Body::Bytes(Rc::from(&b"PK"[..])),

@@ -589,11 +589,14 @@ pub struct Lists {
 fn level(e: &El) -> Level {
     let font = |e: &El| e.find("w:rPr")?.find("w:rFonts")?.attr("w:ascii");
     let mut text = e.val("w:lvlText").unwrap_or_default();
+    let mut look = e.find("w:rPr").cloned().unwrap_or(El::new("w:rPr"));
     let format = e.val("w:numFmt").unwrap_or("decimal".into());
     if format == "bullet" {
         let font = font(e).unwrap_or_default();
         let show = |c: char| glyph(&font, c as u32).unwrap_or('•');
         text = text.chars().map(show).collect();
+        // Fonts of symbols do not have it by the number it has elsewhere.
+        look.remove("w:rFonts");
     }
     Level {
         start: e
@@ -603,7 +606,7 @@ fn level(e: &El) -> Level {
         format,
         text,
         props: e.find("w:pPr").cloned().into_iter().collect(),
-        look: e.find("w:rPr").cloned().unwrap_or(El::new("w:rPr")),
+        look,
         part: e.val("w:suff").unwrap_or("tab".into()),
     }
 }
@@ -675,7 +678,7 @@ impl Counter {
         let counts = self.at.entry(*kind).or_default();
         // A list that says where it begins does so the first time it comes.
         if self.begun.insert(id) && !other.is_empty() {
-            for (level, _) in other.iter() {
+            for level in other.keys() {
                 counts[*level] = None;
             }
         }

@@ -169,6 +169,7 @@ pub struct Tree {
 
 impl What {
     /// How many places it takes: characters, or one for a thing.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         match self {
             What::Text(text) => text.chars().count(),
@@ -186,6 +187,7 @@ impl Par {
         }
     }
 
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.items.iter().map(|i| i.what.len()).sum()
     }

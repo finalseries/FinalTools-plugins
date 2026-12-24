@@ -508,18 +508,25 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
     let view = pdf(&desk, cx);
     let place = |words: &str, cx: &mut VisualTestContext| {
-        view.update(cx, |v, _| v.place_of(0, words)).expect("the words are there")
+        view.update(cx, |v, _| v.place_of(0, words))
+            .expect("the words are there")
     };
     let click = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
         cx.simulate_click(at, Modifiers::default());
         cx.run_until_parked();
     };
     let count = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.paper.notes(0).len());
-    desk.update(cx, |d, cx| assert!(!d.dirty(cx) && d.free(cx) && !d.replaces(cx)));
+    desk.update(cx, |d, cx| {
+        assert!(!d.dirty(cx) && d.free(cx) && !d.replaces(cx))
+    });
 
     // Text is chosen with the mouse and marked.
     let at = place("wide", cx);
-    cx.simulate_mouse_down(at.origin + gpui::point(px(1.), px(3.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_down(
+        at.origin + gpui::point(px(1.), px(3.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
     cx.simulate_mouse_move(at.center(), MouseButton::Left, Modifiers::default());
     let end = gpui::point(at.right() - px(1.), at.center().y);
     cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
@@ -537,7 +544,27 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     cx.simulate_input("s");
     cx.simulate_keystrokes("enter");
     assert!(!view.update(cx, |v, _| v.typing()));
-    assert!(view.update(cx, |v, _| says(&v.paper, 0)).contains("Hello wide worlds"));
+    assert!(view
+        .update(cx, |v, _| says(&v.paper, 0))
+        .contains("Hello wide worlds"));
+
+    // Words that would go past the edge do not go in, and are not lost.
+    let at = place("wide", cx).center();
+    click(at, cx);
+    cx.simulate_keystrokes("end");
+    let long = " and on".repeat(20);
+    cx.simulate_input(&long);
+    cx.simulate_keystrokes("ctrl-s");
+    let asked = |cx: &mut VisualTestContext| desk.update(cx, |d, _| d.question.is_some());
+    assert!(asked(cx) && !fs::read(&path).unwrap().is_empty());
+    assert!(!view.update(cx, |v, _| says(&v.paper, 0)).contains("and on"));
+    cx.simulate_keystrokes("escape");
+    assert!(!asked(cx) && view.update(cx, |v, _| v.typing()));
+    cx.simulate_keystrokes("enter");
+    assert!(asked(cx), "the same words again");
+    cx.simulate_keystrokes("escape escape");
+    assert!(!asked(cx) && !view.update(cx, |v, _| v.typing()));
+    desk.update(cx, |d, cx| assert!(d.dirty(cx)));
 
     // Words are written, and what is typed is saved without more ado.
     view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
@@ -555,7 +582,9 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("ctrl-z");
     }
     assert_eq!(count(cx), 0);
-    assert!(view.update(cx, |v, _| says(&v.paper, 0)).contains("Hello wide world\n"));
+    assert!(view
+        .update(cx, |v, _| says(&v.paper, 0))
+        .contains("Hello wide world\n"));
     cx.simulate_keystrokes("ctrl-shift-z");
     assert_eq!(count(cx), 1);
 
@@ -568,7 +597,9 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     fs::rename(&place, &left).unwrap();
     fs::rename(place.with_extension("bin"), left.with_extension("bin")).unwrap();
     let (at, draft) = desk.update(cx, |_, cx| cx.global::<Shared>().store.left().remove(0));
-    desk.update_in(cx, |d, window, cx| d.begin(Begin::Draft(at, draft), window, cx));
+    desk.update_in(cx, |d, window, cx| {
+        d.begin(Begin::Draft(at, draft), window, cx)
+    });
     let view = pdf(&desk, cx);
     assert_eq!(view.update(cx, |v, _| v.paper.notes(0).len()), 1);
     desk.update(cx, |d, cx| assert!(d.dirty(cx)));
@@ -580,7 +611,10 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("enter");
         std::thread::sleep(Duration::from_millis(20));
         cx.run_until_parked();
-        if desk.update(cx, |d, _| d.entry.as_ref().and_then(|e| e.nth)).is_some_and(|n| n.1 == 2) {
+        if desk
+            .update(cx, |d, _| d.entry.as_ref().and_then(|e| e.nth))
+            .is_some_and(|n| n.1 == 2)
+        {
             return;
         }
     }

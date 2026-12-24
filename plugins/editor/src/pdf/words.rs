@@ -56,6 +56,11 @@ struct Show {
     unit: Vec2,
 }
 
+/// Where a part that is read aloud or copied as something else begins and ends.
+type Aloud = (Range<usize>, Range<usize>);
+/// Which operator is written anew, what it draws then, and where it ends.
+type Written = (usize, Vec<Spelt>, f64);
+
 /// A page that is being changed: what it is drawn with, and its letters with the operators they are from.
 pub struct Plan {
     bytes: Vec<u8>,
@@ -63,7 +68,7 @@ pub struct Plan {
     /// How many letters each of them draws.
     counts: Vec<usize>,
     /// Places of what says how a part is read aloud or copied, which would say what was there before.
-    aloud: Vec<(Range<usize>, Range<usize>)>,
+    aloud: Vec<Aloud>,
     pub text: Text,
 }
 
@@ -89,7 +94,7 @@ struct State {
 }
 
 /// Finds the operators that draw text.
-fn shows(bytes: &[u8], view: Affine) -> (Vec<Show>, Vec<(Range<usize>, Range<usize>)>) {
+fn shows(bytes: &[u8], view: Affine) -> (Vec<Show>, Vec<Aloud>) {
     let mut now = State {
         ctm: view,
         font: Vec::new(),
@@ -127,7 +132,9 @@ fn shows(bytes: &[u8], view: Affine) -> (Vec<Show>, Vec<(Range<usize>, Range<usi
             b"Tw" => now.words = one.unwrap_or(now.words),
             b"Tz" => now.scale = one.map_or(now.scale, |n| n / 100.),
             b"BDC" => {
-                let says = bytes[op.span.clone()].windows(10).any(|w| w == b"ActualText");
+                let says = bytes[op.span.clone()]
+                    .windows(10)
+                    .any(|w| w == b"ActualText");
                 open.push(says.then_some(op.span));
             }
             b"BMC" => open.push(None),
@@ -276,7 +283,10 @@ impl Paper {
         let from = self.inherited(self.leaves()[page].id, b"Resources")?;
         let from = self.doc.dereference(&from).ok()?.1.as_dict().ok()?;
         let font = self.dict_in(self.dict_in(from, b"Font")?, name)?;
-        let called = font.get_deref(b"BaseFont", &self.doc).ok().and_then(|n| n.as_name().ok());
+        let called = font
+            .get_deref(b"BaseFont", &self.doc)
+            .ok()
+            .and_then(|n| n.as_name().ok());
         let called = String::from_utf8_lossy(called.unwrap_or_default()).into_owned();
         let below = font.get_deref(b"DescendantFonts", &self.doc).ok();
         let below = below.and_then(|b| b.as_array().ok()?.first());
@@ -298,27 +308,10 @@ impl Paper {
         if here.upright {
             return Err("竖排的字不能直接改".into());
         }
-        // Further apart than this it is another column.
-        let joined = |a: usize, b: usize| {
-            let (a, b) = (&letters[a], &letters[b]);
-            let gap = b.along() - a.along() - a.wide / 1000. * a.size;
-            a.line == b.line && b.by.is_some() && a.by.is_some() && gap.abs() < 1.6 * a.size.max(b.size)
-        };
-        let (mut from, mut to) = (at, at + 1);
-        while from > 0 && joined(from - 1, from) {
-            from -= 1;
-        }
-        while to < letters.len() && joined(to - 1, to) {
-            to += 1;
-        }
-        // Spaces at the ends are of no use to anybody.
-        let empty = |i: usize| letters[i].text.trim().is_empty();
-        while to > at + 1 && empty(to - 1) {
-            to -= 1;
-        }
-        while from < at && empty(from) {
-            from += 1;
-        }
+        let std::ops::Range {
+            start: from,
+            end: to,
+        } = plan.text.piece(at, |l| l.by.is_some());
         if letters[from..to].iter().any(|l| l.text.is_empty()) {
             return Err("这一行的字认不出是什么，不能直接改".into());
         }
@@ -328,7 +321,10 @@ impl Paper {
         let rect = plan.text.boxes(from..to);
         Ok(Piece {
             letters: from..to,
-            rect: rect.into_iter().reduce(|a, b| a.union(b)).unwrap_or(here.rect),
+            rect: rect
+                .into_iter()
+                .reduce(|a, b| a.union(b))
+                .unwrap_or(here.rect),
             text: plan.text.words(from..to),
             size: here.size,
             color: here.color,
@@ -337,7 +333,13 @@ impl Paper {
     }
 
     /// Writes another text where a piece is.
-    pub fn retype(&mut self, page: usize, plan: &Plan, piece: &Piece, new: &str) -> Result<(), String> {
+    pub fn retype(
+        &mut self,
+        page: usize,
+        plan: &Plan,
+        piece: &Piece,
+        new: &str,
+    ) -> Result<(), String> {
         if new == piece.text {
             return Ok(());
         }
@@ -356,7 +358,10 @@ impl Paper {
                 })
                 .collect();
             for (from, to) in &plan.aloud {
-                if parts.iter().any(|(at, _)| from.end <= at.start && at.end <= to.start) {
+                if parts
+                    .iter()
+                    .any(|(at, _)| from.end <= at.start && at.end <= to.start)
+                {
                     let name = tokens::read(&plan.bytes[from.clone()]);
                     let tag = match name.first().and_then(|o| o.given.first()) {
                         Some(Value::Name(tag)) => tag.clone(),
@@ -382,7 +387,9 @@ impl Paper {
         let from = from.and_then(|r| self.doc.dereference(&r).ok()?.1.as_dict().ok().cloned());
         let mut from = from.unwrap_or_default();
         let mut fonts = self.dict_in(&from, b"Font").cloned().unwrap_or_default();
-        let name = (0..).map(|n| format!("FT{n}")).find(|n| !fonts.has(n.as_bytes()));
+        let name = (0..)
+            .map(|n| format!("FT{n}"))
+            .find(|n| !fonts.has(n.as_bytes()));
         let name = name.ok_or(NO)?;
         fonts.set(name.clone(), font);
         from.set("Font", fonts);
@@ -398,7 +405,11 @@ impl Paper {
             let here = dict.get(b"Pg").ok()?.as_reference().ok()? == id;
             (here && (dict.has(b"ActualText") || dict.has(b"Alt")) && dict.has(b"S")).then_some(())
         };
-        let all = self.doc.objects.iter().filter(|(_, o)| of_page(o).is_some());
+        let all = self
+            .doc
+            .objects
+            .iter()
+            .filter(|(_, o)| of_page(o).is_some());
         let all: Vec<_> = all.map(|(id, _)| *id).collect();
         for id in all {
             if let Some(mut dict) = self.dict(id).cloned() {
@@ -418,7 +429,7 @@ impl Paper {
         plan: &Plan,
         piece: &Piece,
         new: &str,
-    ) -> Result<(Vec<(usize, Vec<Spelt>, f64)>, Set), String> {
+    ) -> Result<(Vec<Written>, Set), String> {
         let letters = &plan.text.letters;
         let mut items: Vec<(Item, &str)> = Vec::new();
         for i in piece.letters.clone() {
@@ -488,7 +499,11 @@ impl Paper {
             if let Some((bytes, i)) = like.and_then(|i| Some((own(*i)?, *i))) {
                 let on = show.advance(&letters[i]);
                 wide += on;
-                spelt.push(Spelt::Own { bytes, to: None, on });
+                spelt.push(Spelt::Own {
+                    bytes,
+                    to: None,
+                    on,
+                });
                 continue;
             }
             if c == ' ' {
@@ -496,7 +511,10 @@ impl Paper {
                 spelt.push(Spelt::Gap(250.));
                 continue;
             }
-            for run in set.runs(c.encode_utf8(&mut [0; 4])).map_err(|c| format!("没有字体写得出“{c}”"))? {
+            for run in set
+                .runs(c.encode_utf8(&mut [0; 4]))
+                .map_err(|c| format!("没有字体写得出“{c}”"))?
+            {
                 wide += run.wide * 1000.;
                 match spelt.last_mut() {
                     Some(Spelt::Other(last)) if last.font == run.font => {
@@ -527,9 +545,14 @@ impl Paper {
         for op in ops {
             let nth = op as usize;
             let show = plan.shows.get(nth).ok_or(NO)?;
-            let mine: Vec<usize> = (0..letters.len()).filter(|i| letters[*i].by.is_some_and(|b| b.0 == op)).collect();
+            let mine: Vec<usize> = (0..letters.len())
+                .filter(|i| letters[*i].by.is_some_and(|b| b.0 == op))
+                .collect();
             let codes = plan.codes(nth).ok_or(NO)?;
-            if codes.len() != mine.len() || show.unit.hypot() < 1e-6 || show.unit.dot(way) < 0.99 * show.unit.hypot() {
+            if codes.len() != mine.len()
+                || show.unit.hypot() < 1e-6
+                || show.unit.dot(way) < 0.99 * show.unit.hypot()
+            {
                 return Err(NO.into());
             }
             let mut line = Vec::new();
@@ -568,7 +591,11 @@ impl Paper {
                 let last = mine[mine.len() - 1];
                 let trail = show.parts.iter().rev().take_while(|p| p.moves());
                 let trail: f64 = trail.map(Part::back).sum();
-                out.push((nth, line, to(at(last)) + show.advance(&letters[last]) - trail));
+                out.push((
+                    nth,
+                    line,
+                    to(at(last)) + show.advance(&letters[last]) - trail,
+                ));
             }
         }
         Ok((out, set))
@@ -593,7 +620,12 @@ impl Show {
     /// How far on the next letter begins.
     fn advance(&self, l: &Letter) -> f64 {
         let space = self.word_space(l);
-        l.wide + if self.size == 0. { 0. } else { (self.letters + space) * 1000. / self.size }
+        l.wide
+            + if self.size == 0. {
+                0.
+            } else {
+                (self.letters + space) * 1000. / self.size
+            }
     }
 
     fn word_space(&self, l: &Letter) -> f64 {
@@ -658,7 +690,9 @@ impl Show {
                     pen += on;
                 }
                 Spelt::Other(run) => {
-                    let Some(name) = names.get(&run.font) else { continue };
+                    let Some(name) = names.get(&run.font) else {
+                        continue;
+                    };
                     if open {
                         flush(&mut out, &mut text);
                         out += "]TJ ";
@@ -702,7 +736,7 @@ impl Plan {
             .copied()
             .collect();
         let count = self.counts[nth];
-        if count == 0 || all.len() % count != 0 || !matches!(all.len() / count, 1 | 2) {
+        if count == 0 || !all.len().is_multiple_of(count) || !matches!(all.len() / count, 1 | 2) {
             return None;
         }
         Some(all.chunks(all.len() / count).map(<[u8]>::to_vec).collect())
@@ -738,9 +772,16 @@ fn unmoved(plan: &Plan, piece: &Piece, now: &Text, new: &str) -> Result<(), Stri
         && same(&old[..piece.letters.start], &now.letters[..range.start])
         && same(&old[piece.letters.end..], &now.letters[range.end..])
         && bare(&now.words(range)) == bare(new);
-    if ok {
-        Ok(())
-    } else {
-        Err(NO.into())
+    if !ok {
+        return Err(NO.into());
     }
+    let cut = |all: &[Letter]| {
+        all.iter()
+            .filter(|l| l.cut && !l.text.trim().is_empty())
+            .count()
+    };
+    if cut(&now.letters) > cut(old) {
+        return Err("改后太长了，超出版面的字会看不见".into());
+    }
+    Ok(())
 }

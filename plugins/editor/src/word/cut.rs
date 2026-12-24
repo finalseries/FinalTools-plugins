@@ -534,10 +534,10 @@ pub fn slice(blocks: &[Rc<Block>], a: (&[usize], usize), b: (&[usize], usize)) -
         return Vec::new();
     };
     let mut out = Vec::new();
-    for k in i..=j.min(blocks.len().saturating_sub(1)) {
+    for (k, block) in blocks.iter().enumerate().take(j + 1).skip(i) {
         let from = (k == i).then_some((in_a, a.1));
         let to = (k == j).then_some((in_b, b.1));
-        match &*blocks[k] {
+        match &**block {
             Block::Par(par) => {
                 let mut par = par.clone();
                 par.src = None;

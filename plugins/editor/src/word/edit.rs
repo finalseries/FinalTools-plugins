@@ -1283,10 +1283,12 @@ impl Editor {
                 .find(|w| matches!(w.kind, Within::Link { .. }));
             match (link, &mut found) {
                 (Some(link), Some((old, _, end))) if Rc::ptr_eq(link, old) => *end = seen + len,
-                (Some(link), _) if len > 0 && seen <= at && at <= seen + len => {
-                    if found.is_none() || at > seen {
-                        found = Some((link.clone(), seen, seen + len));
-                    }
+                (Some(link), old)
+                    if len > 0
+                        && at <= seen + len
+                        && (at > seen || at == seen && old.is_none()) =>
+                {
+                    found = Some((link.clone(), seen, seen + len));
                 }
                 _ => {}
             }

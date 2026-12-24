@@ -49,6 +49,16 @@ colors! {
     found 0xffd54a66 0xb8901f66
 }
 
+/// What was found, on paper: that is light in the dark, too.
+pub fn marked() -> Hsla {
+    rgba(0xffc80080).into()
+}
+
+/// The one of them that is looked at.
+pub fn hit() -> Hsla {
+    rgba(0xff7a0073).into()
+}
+
 pub fn caret() -> Hsla {
     if dark() {
         rgb(0xf2f4f7).into()

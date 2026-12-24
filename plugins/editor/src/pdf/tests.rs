@@ -69,14 +69,19 @@ fn again(paper: &Paper) -> Paper {
 
 impl super::PdfView {
     /// Where words are in the window.
-    pub(crate) fn place_of(&mut self, page: usize, words: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+    pub(crate) fn place_of(
+        &mut self,
+        page: usize,
+        words: &str,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
         let text = self.text(page);
         let (from, to) = *text.index().find(&words.to_lowercase()).first()?;
         Some(self.boxed(page, text.boxes(from..to)[0]))
     }
 }
 
-pub(crate) const HELLO: &str = "BT /F1 12 Tf 50 200 Td (Hello wide world) Tj 0 -20 Td [(Se) -20 (cond) -300 (line)] TJ ET \
+pub(crate) const HELLO: &str =
+    "BT /F1 12 Tf 50 200 Td (Hello wide world) Tj 0 -20 Td [(Se) -20 (cond) -300 (line)] TJ ET \
     BT /F1 10 Tf 2 Tc 1 0 0 1 50 100 Tm (Third) Tj (and more) Tj ET";
 
 #[test]
@@ -84,7 +89,10 @@ fn letters_lines_and_what_is_found() {
     let paper = Paper::open(sample(&[HELLO], 0)).unwrap();
     assert!(paper.locked.is_none());
     let text = text(&paper, 0);
-    assert_eq!(says(&paper, 0), "Hello wide world\nSecond line\nThirdand more");
+    assert_eq!(
+        says(&paper, 0),
+        "Hello wide world\nSecond line\nThirdand more"
+    );
     assert_eq!(text.lines.len(), 3);
     let l = &text.letters[0];
     assert!((l.origin - Point::new(50., 100.)).hypot() < 0.01 && l.size == 12.);
@@ -133,7 +141,9 @@ fn notes_are_put_moved_and_taken_away() {
 
         let mut paper = paper;
         paper.place(0, 2, Rect::new(10., 10., 50., 30.)).unwrap();
-        paper.place(0, 0, notes[0].rect + Vec2::new(5., 6.)).unwrap();
+        paper
+            .place(0, 0, notes[0].rect + Vec2::new(5., 6.))
+            .unwrap();
         let narrow = Rect::new(30., 40., 80., 90.);
         paper.place(0, 1, narrow).unwrap();
         let after = paper.notes(0);
@@ -200,7 +210,9 @@ fn pages_are_turned_moved_removed_and_added() {
     let bytes = sample(&all, 0);
     let mut paper = Paper::open(bytes.clone()).unwrap();
     let order = |p: &Paper| -> String {
-        (0..p.leaves().len()).map(|n| says(p, n).trim_start_matches("Page ").to_owned()).collect()
+        (0..p.leaves().len())
+            .map(|n| says(p, n).trim_start_matches("Page ").to_owned())
+            .collect()
     };
     paper.turn(1, 1).unwrap();
     assert_eq!(paper.leaves()[1].size, (300., 400.));
@@ -215,12 +227,17 @@ fn pages_are_turned_moved_removed_and_added() {
     assert_eq!(left.leaves()[0].size, (400., 300.));
     let secret = |p: &Paper| {
         let has = |o: &Object| {
-            let text = o.as_stream().map(|s| s.get_plain_content().unwrap_or(s.content.clone()));
+            let text = o
+                .as_stream()
+                .map(|s| s.get_plain_content().unwrap_or(s.content.clone()));
             text.is_ok_and(|t| t.windows(6).any(|w| w == b"Page 2"))
         };
         p.objects().values().any(has)
     };
-    assert!(secret(&paper) && !secret(&left), "a page that was removed is gone");
+    assert!(
+        secret(&paper) && !secret(&left),
+        "a page that was removed is gone"
+    );
     let other = sample(&["BT /F1 12 Tf 50 200 Td (Page 9) Tj ET"], 270);
     assert_eq!(paper.insert(1, &other).unwrap(), 1);
     assert_eq!(order(&again(&paper)), "4931");
@@ -231,14 +248,23 @@ fn pages_are_turned_moved_removed_and_added() {
     }
     assert!(paper.remove(0).is_err());
     while paper.back(false).is_some() {}
-    assert_eq!((order(&paper), paper.write().unwrap()), ("1234".into(), bytes));
+    assert_eq!(
+        (order(&paper), paper.write().unwrap()),
+        ("1234".into(), bytes)
+    );
     while paper.back(true).is_some() {}
     assert_eq!(order(&paper), "1");
 }
 
 fn retype(paper: &mut Paper, find: &str, new: &str) -> Result<(), String> {
     let plan = paper.plan(0)?;
-    let at = plan.text.index().find(&find.to_lowercase()).first().ok_or("not found")?.0;
+    let at = plan
+        .text
+        .index()
+        .find(&find.to_lowercase())
+        .first()
+        .ok_or("not found")?
+        .0;
     let piece = paper.piece(0, &plan, at)?;
     let new = piece.text.replacen(find, new, 1);
     paper.retype(0, &plan, &piece, &new)
@@ -250,7 +276,10 @@ fn text_is_changed_where_it_is() {
     let mut paper = Paper::open(bytes).unwrap();
     let before = text(&paper, 0);
     retype(&mut paper, "wide", "wild and old").unwrap();
-    assert_eq!(says(&paper, 0), "Hello wild and old world\nSecond line\nThirdand more");
+    assert_eq!(
+        says(&paper, 0),
+        "Hello wild and old world\nSecond line\nThirdand more"
+    );
     let after = text(&paper, 0);
     // The space between two letters is as it was.
     let gap = |t: &Text, find: &str| {
@@ -261,9 +290,15 @@ fn text_is_changed_where_it_is() {
     assert!((gap(&before, "wor") - gap(&after, "wor")).abs() < 0.01);
     // A letter the page does not have in this font.
     retype(&mut paper, "Second", "第2个").unwrap();
-    assert_eq!(says(&paper, 0), "Hello wild and old world\n第2个 line\nThirdand more");
+    assert_eq!(
+        says(&paper, 0),
+        "Hello wild and old world\n第2个 line\nThirdand more"
+    );
     retype(&mut paper, "and more", "x").unwrap();
-    assert_eq!(says(&paper, 0), "Hello wild and old world\n第2个 line\nThirdx");
+    assert_eq!(
+        says(&paper, 0),
+        "Hello wild and old world\n第2个 line\nThirdx"
+    );
     retype(&mut paper, "Hello ", "").unwrap();
     retype(&mut paper, "world", "world!").unwrap();
     let left = again(&paper);
@@ -276,7 +311,10 @@ fn text_is_changed_where_it_is() {
     for _ in 0..5 {
         paper.back(false);
     }
-    assert_eq!(says(&paper, 0), "Hello wide world\nSecond line\nThirdand more");
+    assert_eq!(
+        says(&paper, 0),
+        "Hello wide world\nSecond line\nThirdand more"
+    );
 }
 
 #[test]
@@ -310,7 +348,10 @@ fn real_files_survive() {
         };
         let opened = began.elapsed();
         let pages = paper.leaves().len();
-        println!("{called}: {pages} pages, {:?}, opened in {opened:?}", paper.locked);
+        println!(
+            "{called}: {pages} pages, {:?}, opened in {opened:?}",
+            paper.locked
+        );
         assert_eq!(paper.write().unwrap(), bytes);
         if paper.locked.is_some() {
             continue;
@@ -321,10 +362,15 @@ fn real_files_survive() {
                 text: "批注 note".into(),
                 ..Look::default()
             };
-            paper.write_words(n, Point::new(20., 20.), &look).unwrap_or_else(|e| panic!("{called} {n}: {e}"));
+            paper
+                .write_words(n, Point::new(20., 20.), &look)
+                .unwrap_or_else(|e| panic!("{called} {n}: {e}"));
         }
         let made = paper.write().unwrap_or_else(|e| panic!("{called}: {e}"));
-        assert!(made.starts_with(&bytes) || called.starts_with("damaged"), "{called}");
+        assert!(
+            made.starts_with(&bytes) || called.starts_with("damaged"),
+            "{called}"
+        );
         let made = Paper::open(made).unwrap();
         assert!(made.locked.is_none(), "{called}");
         for (n, text) in before.iter().enumerate() {
@@ -337,10 +383,17 @@ fn real_files_survive() {
             let Ok(plan) = paper.plan(n) else { continue };
             for line in (0..plan.text.lines.len()).step_by(10) {
                 let Ok(plan) = paper.plan(n) else { break };
-                let Some(&(at, _)) = plan.text.lines.get(line) else { break };
-                let Ok(piece) = paper.piece(n, &plan, at) else { continue };
+                let Some(&(at, _)) = plan.text.lines.get(line) else {
+                    break;
+                };
+                let Ok(piece) = paper.piece(n, &plan, at) else {
+                    continue;
+                };
                 tried += 1;
-                let mid = piece.text.char_indices().nth(piece.text.chars().count() / 2);
+                let mid = piece
+                    .text
+                    .char_indices()
+                    .nth(piece.text.chars().count() / 2);
                 let mid = mid.map_or(0, |m| m.0);
                 let new = format!("{}改e{}", &piece.text[..mid], &piece.text[mid..]);
                 match paper.retype(n, &plan, &piece, &new) {
@@ -354,7 +407,12 @@ fn real_files_survive() {
             paper.shift(0, paper.leaves().len()).unwrap();
         }
         let made = paper.write().unwrap_or_else(|e| panic!("{called}: {e}"));
-        println!("  {} -> {} bytes, {:?}", bytes.len(), made.len(), began.elapsed());
+        println!(
+            "  {} -> {} bytes, {:?}",
+            bytes.len(),
+            made.len(),
+            began.elapsed()
+        );
         let made = Paper::open(made).unwrap();
         for n in 0..made.leaves().len() {
             assert_eq!(says(&made, n), says(&paper, n), "{called} {n}");
@@ -365,4 +423,3 @@ fn real_files_survive() {
     println!("{done} of {tried} lines were changed");
     assert!(done * 10 >= tried * 8);
 }
-

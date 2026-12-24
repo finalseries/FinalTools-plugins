@@ -2,7 +2,7 @@
 
 use gpui::{svg, AnyElement, AnyView, Div, ElementId, Stateful};
 
-use super::menus::Menu;
+use super::menus::{font_name, Menu};
 use super::*;
 use crate::icons;
 use crate::word::styles::Align;
@@ -198,7 +198,9 @@ impl Desk {
                 let line = div().w(px(1.)).h(px(16.)).mx(px(4.)).flex_none();
                 return line.bg(theme::line()).into_any_element();
             }
-            Does::Menu(menu) => self.menu.as_ref().is_some_and(|m| m.0 == *menu),
+            Does::Menu(menu) => self
+                .menu
+                .is_some_and(|m| m.0 == *menu || (m.0, *menu) == (Menu::Draw, Menu::Sign)),
             Does::Act(_) => false,
         };
         let does = tool.does.clone();
@@ -345,7 +347,9 @@ impl Desk {
         );
         let mut all = vec![find.on(finding)];
         if let Page::Pdf(view) = &self.page {
-            let panel = Tool::new(icons::PANEL, "页面", "Ctrl+\\", |d, _, cx| d.toggle_pages(cx));
+            let panel = Tool::new(icons::PANEL, "页面", "Ctrl+\\", |d, _, cx| {
+                d.toggle_pages(cx)
+            });
             all.push(panel.on(view.read(cx).panel));
         }
         if self.kind == Kind::Markdown && self.file.locked.is_none() {
@@ -472,9 +476,9 @@ fn markdown(editor: &gpdoc_plugin::prelude::Editor) -> Vec<Tool> {
     }));
     if !here.has("table") {
         let rule = gpdoc_plugin_horizontal_rule::Set;
-        all.push(run(icons::RULE, "分隔线", "空行输入“---”", rule));
+        all.push(run(icons::MINUS, "分隔线", "空行输入“---”", rule));
         let code = gpdoc_plugin_code_block::Toggle(Language::Keep);
-        all.push(run(icons::SOURCE, "代码块", "行首输入“``` ”", code));
+        all.push(run(icons::CODE_BLOCK, "代码块", "行首输入“``` ”", code));
     }
     all
 }
@@ -492,11 +496,13 @@ fn pdf(view: &PdfView) -> Vec<Tool> {
             }
         });
         one.face = Face::Both(icon, words);
-        one.on(view.tool == tool)
+        one.on(view.at_work() == tool)
     };
     let mut look = tool(icons::LOOK, "选择", "", "V", Use::Look);
     look.face = Face::Icon(icons::LOOK);
-    let mut picture = Tool::new(icons::PICTURE, "放一张图片", "", |d, w, cx| d.ask_picture(w, cx));
+    let mut picture = Tool::new(icons::PICTURE, "放一张图片", "", |d, w, cx| {
+        d.ask_picture(w, cx)
+    });
     picture.face = Face::Both(icons::PICTURE, "图片");
     vec![
         Tool::gap(),
@@ -532,12 +538,12 @@ fn word(view: &WordView) -> Vec<Tool> {
     vec![
         Tool::gap(),
         Tool::menu(
-            Face::Words(here.style.clone().into(), 88.),
+            Face::Words(here.style.clone().into(), 80.),
             "样式",
             Menu::Style,
         ),
         Tool::menu(
-            Face::Words(here.look.east.clone().into(), 112.),
+            Face::Words(font_name(&here.look.east).to_owned().into(), 100.),
             "字体",
             Menu::Font,
         ),

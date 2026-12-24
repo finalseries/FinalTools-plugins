@@ -149,6 +149,8 @@ pub enum Chosen {
     Note(Kind, Option<Look>),
     /// Words that are being typed.
     Typing(Look),
+    /// Words of the page that are being changed.
+    Changing,
 }
 
 pub(super) fn tuple(p: gpui::Point<Pixels>) -> (f32, f32) {
@@ -162,7 +164,10 @@ impl PdfView {
         let press = Press::new(paper.file(), move |done| sender.send(done));
         let task = cx.spawn(async move |view, cx| loop {
             let done = mail.next().await;
-            if view.update(cx, |v: &mut PdfView, cx| v.came(done, cx)).is_err() {
+            if view
+                .update(cx, |v: &mut PdfView, cx| v.came(done, cx))
+                .is_err()
+            {
                 return;
             }
         });
@@ -208,7 +213,12 @@ impl PdfView {
         self.paper.locked.is_some()
     }
 
-    pub(super) fn tell(&self, what: impl std::convert::Into<SharedString>, alarm: bool, cx: &mut Context<Self>) {
+    pub(super) fn tell(
+        &self,
+        what: impl std::convert::Into<SharedString>,
+        alarm: bool,
+        cx: &mut Context<Self>,
+    ) {
         let what = what.into();
         cx.emit(Told { what, alarm });
     }
@@ -254,7 +264,12 @@ impl PdfView {
         if let Some(zoom) = self.zoom {
             return zoom * 96. / 72.;
         }
-        let widest = self.paper.leaves().iter().map(|l| l.size.0).fold(1., f64::max) as f32;
+        let widest = self
+            .paper
+            .leaves()
+            .iter()
+            .map(|l| l.size.0)
+            .fold(1., f64::max) as f32;
         let room = f32::from(self.bounds.size.width) - 2. * super::sheet::EDGE;
         // A small page is not blown up.
         (room / widest).clamp(0.1, 96. / 72. * 1.25)
@@ -269,7 +284,10 @@ impl PdfView {
         let (w, h) = tuple(self.bounds.bottom_right());
         let (x, y) = tuple(self.bounds.origin);
         let middle = gpui::point(px((x + w) / 2.), px((y + h) / 2.));
-        let at = self.mouse.filter(|m| self.bounds.contains(m)).unwrap_or(middle);
+        let at = self
+            .mouse
+            .filter(|m| self.bounds.contains(m))
+            .unwrap_or(middle);
         if let Some(spot) = self.spot(at) {
             self.anchor = Some((spot, tuple(at)));
         }
@@ -290,7 +308,8 @@ impl PdfView {
         self.tops.push(y - super::sheet::GAP + super::sheet::EDGE);
         if let Some(((page, p), (x, y))) = self.anchor.take() {
             let page = page.min(self.paper.leaves().len() - 1);
-            self.scroll.1 = self.tops[page] + p.y as f32 * scale - (y - f32::from(self.bounds.top()));
+            self.scroll.1 =
+                self.tops[page] + p.y as f32 * scale - (y - f32::from(self.bounds.top()));
             let (wide, _) = self.across();
             let left = (wide - self.paper.leaves()[page].size.0 as f32 * scale) / 2.;
             self.scroll.0 = left + p.x as f32 * scale - (x - f32::from(self.bounds.left()));
@@ -301,7 +320,12 @@ impl PdfView {
     /// How wide all of it is, and whether that is more than there is room for.
     fn across(&self) -> (f32, bool) {
         let room = f32::from(self.bounds.size.width);
-        let widest = self.paper.leaves().iter().map(|l| l.size.0).fold(1., f64::max) as f32;
+        let widest = self
+            .paper
+            .leaves()
+            .iter()
+            .map(|l| l.size.0)
+            .fold(1., f64::max) as f32;
         let wide = widest * self.scale() + 2. * super::sheet::EDGE;
         (wide.max(room), wide > room + 1.)
     }
@@ -392,7 +416,10 @@ impl PdfView {
         let (x, y, ..) = self.frame(page);
         let s = self.scale();
         let at = gpui::point(px(x + r.x0 as f32 * s), px(y + r.y0 as f32 * s));
-        Bounds::new(at, gpui::size(px(r.width() as f32 * s), px(r.height() as f32 * s)))
+        Bounds::new(
+            at,
+            gpui::size(px(r.width() as f32 * s), px(r.height() as f32 * s)),
+        )
     }
 
     // ---- what is on the pages ----
@@ -417,7 +444,11 @@ impl PdfView {
         if let Some(notes) = self.notes.get(&rev) {
             return notes.clone();
         }
-        let notes = if self.locked() { Vec::new() } else { self.paper.notes(page) };
+        let notes = if self.locked() {
+            Vec::new()
+        } else {
+            self.paper.notes(page)
+        };
         let notes = Rc::new(notes);
         self.notes.insert(rev, notes.clone());
         notes
@@ -473,18 +504,24 @@ impl PdfView {
     /// What is chosen, and the box around it in the window.
     pub fn chosen(&mut self) -> Option<(Chosen, Bounds<Pixels>)> {
         if let Some(typing) = &self.typing {
-            if matches!(typing.into, Into::Piece(_)) {
-                return None;
+            if let Into::Piece(piece) = &typing.into {
+                return Some((Chosen::Changing, self.boxed(typing.page, piece.1.rect)));
             }
             let row = typing.look.size * LINE;
             let area = Rect::from_origin_size(typing.at, (60., row));
-            return Some((Chosen::Typing(typing.look.clone()), self.boxed(typing.page, area)));
+            return Some((
+                Chosen::Typing(typing.look.clone()),
+                self.boxed(typing.page, area),
+            ));
         }
         if !matches!(self.drag, Drag::No) {
             return None;
         }
         if let Some((page, note)) = self.note() {
-            return Some((Chosen::Note(note.kind, note.look), self.boxed(page, note.rect)));
+            return Some((
+                Chosen::Note(note.kind, note.look),
+                self.boxed(page, note.rect),
+            ));
         }
         let (a, b) = self.sel.filter(|s| s.0 != s.1)?;
         let page = b.0;
@@ -563,7 +600,9 @@ impl PdfView {
             }
             return;
         }
-        let Some((a, b)) = self.sel.take() else { return };
+        let Some((a, b)) = self.sel.take() else {
+            return;
+        };
         for page in a.0.min(b.0)..=a.0.max(b.0) {
             self.sel = Some((a, b));
             let text = self.text(page);
@@ -603,14 +642,24 @@ impl PdfView {
         if let Some((page, note)) = self.note() {
             if let Some(mut look) = note.look {
                 change(&mut look);
-                let done = self.paper.rewrite(page, note.nth, note.rect.origin(), &look);
+                let done = self
+                    .paper
+                    .rewrite(page, note.nth, note.rect.origin(), &look);
                 self.done(done, cx);
             }
         }
     }
 
     /// Begins to type words.
-    fn type_in(&mut self, page: usize, at: Point, look: Look, into: Into, window: &mut Window, cx: &mut Context<Self>) {
+    fn type_in(
+        &mut self,
+        page: usize,
+        at: Point,
+        look: Look,
+        into: Into,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let single = matches!(into, Into::Piece(_));
         let face = self.face(page, at, &look, single);
         let field = cx.new(|cx| PlainView::over(&look.text, face, single, cx));
@@ -627,6 +676,9 @@ impl PdfView {
             field,
         });
         self.sel = None;
+        if !single {
+            self.tell("点别处或按 Esc 完成", false, cx);
+        }
         cx.emit(Moved);
         cx.notify();
     }
@@ -648,7 +700,11 @@ impl PdfView {
     }
 
     /// The box words are typed in: where it is and what it hides.
-    pub(super) fn typed(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<(Bounds<Pixels>, Option<gpui::Hsla>)> {
+    pub(super) fn typed(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Bounds<Pixels>, Option<gpui::Hsla>)> {
         let typing = self.typing.as_ref()?;
         let single = matches!(typing.into, Into::Piece(_));
         let face = self.face(typing.page, typing.at, &typing.look, single);
@@ -661,7 +717,7 @@ impl PdfView {
         let s = self.scale();
         let pad = (PAD as f32) * s;
         let mut area = self.boxed(page, Rect::from_origin_size(at, (0., 0.)));
-        area.origin = area.origin + gpui::point(px(pad), px(pad));
+        area.origin += gpui::point(px(pad), px(pad));
         area.size = gpui::size(px((wide + 6. * s).max(12. * s)), px(high));
         let mut behind = typing.look.fill.map(paint);
         if let Into::Piece(piece) = &typing.into {
@@ -676,7 +732,9 @@ impl PdfView {
     fn ground(&self, page: usize, near: Rect) -> gpui::Rgba {
         let leaf = &self.paper.leaves()[page];
         let at = Point::new(near.x0 - 1.5, near.y0 - 0.5);
-        self.shots.color(leaf.rev, at).unwrap_or(gpui::rgb(0xffffff))
+        self.shots
+            .color(leaf.rev, at)
+            .unwrap_or(gpui::rgb(0xffffff))
     }
 
     /// Whether something is being typed.
@@ -715,7 +773,10 @@ impl PdfView {
                 }
             }
             Into::Note(nth) => {
-                let same = self.notes(page).iter().any(|n| n.nth == nth && n.look.as_ref() == Some(&look));
+                let same = self
+                    .notes(page)
+                    .iter()
+                    .any(|n| n.nth == nth && n.look.as_ref() == Some(&look));
                 if !same {
                     let done = if empty {
                         self.paper.unnote(page, nth)
@@ -761,10 +822,19 @@ impl PdfView {
         };
         let mut look = look;
         let mut set = super::fonts::Set::new(look.style);
-        let own = super::notes::lines(&mut set, &Look { wide: None, ..look.clone() }).1;
+        let own = super::notes::lines(
+            &mut set,
+            &Look {
+                wide: None,
+                ..look.clone()
+            },
+        )
+        .1;
         look.wide = look.wide.map(|w| w.max(own + 0.5));
         let y = piece.rect.center().y - row / 2. - PAD;
-        let done = self.paper.write_words(page, Point::new(piece.rect.x0 - PAD, y), &look);
+        let done = self
+            .paper
+            .write_words(page, Point::new(piece.rect.x0 - PAD, y), &look);
         if let Some(nth) = self.done(done, cx) {
             self.chosen = Some((page, nth));
         }
@@ -775,8 +845,27 @@ impl PdfView {
         self.covering.is_some()
     }
 
-    pub fn uncover(&mut self) {
-        self.covering = None;
+    /// Goes on typing what did not go in.
+    pub fn uncover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((page, piece, text)) = self.covering.take() {
+            self.retype(page, |_| Some(piece.letters.start), Some(text), window, cx);
+        }
+    }
+
+    /// Leaves the words of the page as they were.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.typing = None;
+        self.hint(cx);
+        cx.emit(Moved);
+        cx.notify();
+    }
+
+    /// The tool that is at work: words are written after it was put away.
+    pub fn at_work(&self) -> Tool {
+        match &self.typing {
+            Some(typing) if !matches!(typing.into, Into::Piece(_)) => Tool::Write,
+            _ => self.tool,
+        }
     }
 
     /// Takes a picture in the hand, to be put where the mouse goes. `sign` is one of a signature.
@@ -786,7 +875,11 @@ impl PdfView {
         };
         let (w, h) = (f64::from(image.width()), f64::from(image.height()));
         let page = self.paper.leaves()[self.here].size;
-        let most = if sign { 130f64.min(page.0 * 0.4) } else { page.0 * 0.6 };
+        let most = if sign {
+            130f64.min(page.0 * 0.4)
+        } else {
+            page.0 * 0.6
+        };
         let shrink = (most / (w * 0.75)).min(page.1 * 0.6 / (h * 0.75));
         let shrink = if sign { shrink } else { shrink.min(1.) };
         // What follows the mouse need not be as fine as what is put down.
@@ -832,7 +925,11 @@ impl PdfView {
         let here = self.here;
         let done = self.paper.remove(here);
         if self.done(done, cx).is_some() {
-            self.tell(format!("已删除第 {} 页，Ctrl+Z 可以撤销", here + 1), false, cx);
+            self.tell(
+                format!("已删除第 {} 页，Ctrl+Z 可以撤销", here + 1),
+                false,
+                cx,
+            );
         }
     }
 
@@ -860,11 +957,18 @@ impl PdfView {
 
     /// Whether all pages were read for what is looked for.
     fn all_read(&self) -> bool {
-        self.paper.leaves().iter().all(|l| self.indexes.contains_key(&l.rev))
+        self.paper
+            .leaves()
+            .iter()
+            .all(|l| self.indexes.contains_key(&l.rev))
     }
 
     pub(super) fn look_for(&mut self) {
-        let key = (self.finding.clone(), self.paper.revision(), self.indexes.len());
+        let key = (
+            self.finding.clone(),
+            self.paper.revision(),
+            self.indexes.len(),
+        );
         if self.hit_key == key {
             return;
         }
@@ -894,11 +998,16 @@ impl PdfView {
         if hits.is_empty() {
             return Some(None);
         }
-        let from = self.sel.map_or((self.here, 0), |(a, b)| if on { a.max(b) } else { a.min(b) });
+        let from = self.sel.map_or(
+            (self.here, 0),
+            |(a, b)| if on { a.max(b) } else { a.min(b) },
+        );
         let nth = if on {
             hits.iter().position(|h| (h.0, h.1) >= from).unwrap_or(0)
         } else {
-            hits.iter().rposition(|h| (h.0, h.2) <= from).unwrap_or(hits.len() - 1)
+            hits.iter()
+                .rposition(|h| (h.0, h.2) <= from)
+                .unwrap_or(hits.len() - 1)
         };
         let (page, a, b) = hits[nth];
         self.sel = Some(((page, a), (page, b)));
@@ -950,7 +1059,9 @@ impl PdfView {
     fn corner_at(&mut self, p: gpui::Point<Pixels>) -> Option<Point> {
         let (page, note) = self.note()?;
         let near = |c: &Point| {
-            let c = self.boxed(page, Rect::from_origin_size(*c, (0., 0.))).origin;
+            let c = self
+                .boxed(page, Rect::from_origin_size(*c, (0., 0.)))
+                .origin;
             let (dx, dy) = tuple(c - p);
             dx.abs() < 8. && dy.abs() < 8.
         };
@@ -966,7 +1077,11 @@ impl PdfView {
         if let Some((y, len)) = self.bar() {
             if e.position.x > self.bounds.right() - px(14.) {
                 let at = f32::from(e.position.y - self.bounds.top());
-                let grip = if (y..y + len).contains(&at) { at - y } else { len / 2. };
+                let grip = if (y..y + len).contains(&at) {
+                    at - y
+                } else {
+                    len / 2.
+                };
                 self.drag = Drag::Bar(grip);
                 return self.pull(at - grip, cx);
             }
@@ -999,14 +1114,19 @@ impl PdfView {
                     return self.set_tool(Tool::Look, cx);
                 }
                 let look = self.look.clone();
-                let at = Point::new((p.x - PAD).max(0.), (p.y - PAD - look.size * LINE / 2.).max(0.));
+                let at = Point::new(
+                    (p.x - PAD).max(0.),
+                    (p.y - PAD - look.size * LINE / 2.).max(0.),
+                );
                 self.type_in(page, at, look, Into::New, window, cx);
                 self.tool = Tool::Look;
             }
-            Tool::Retype if on => self.retype_at(page, p, window, cx),
+            Tool::Retype if on => self.retype(page, |t| t.near(p), None, window, cx),
             Tool::Write | Tool::Retype => {}
             Tool::Look | Tool::Mark => {
-                let note = self.note_at(page, p).filter(|_| self.tool == Tool::Look && on);
+                let note = self
+                    .note_at(page, p)
+                    .filter(|_| self.tool == Tool::Look && on);
                 if let Some(note) = note {
                     self.sel = None;
                     self.chosen = Some((page, note.nth));
@@ -1022,12 +1142,18 @@ impl PdfView {
                 let text = self.text(page);
                 let at = text.at(p);
                 if e.click_count >= 2 {
-                    let letter = text.under(p).unwrap_or(at.min(text.letters.len().max(1) - 1));
+                    let letter = text
+                        .under(p)
+                        .unwrap_or(at.min(text.letters.len().max(1) - 1));
                     let (a, b) = match e.click_count {
                         2 => text.word(letter),
                         _ => {
                             let line = text.letters.get(letter).map_or(0, |l| l.line as usize);
-                            let line = if text.lines.is_empty() { 0..0 } else { text.line(line) };
+                            let line = if text.lines.is_empty() {
+                                0..0
+                            } else {
+                                text.line(line)
+                            };
                             (line.start, line.end)
                         }
                     };
@@ -1037,7 +1163,10 @@ impl PdfView {
                     }
                     return;
                 }
-                let from = self.sel.filter(|_| e.modifiers.shift).map_or((page, at), |s| s.0);
+                let from = self
+                    .sel
+                    .filter(|_| e.modifiers.shift)
+                    .map_or((page, at), |s| s.0);
                 self.sel = Some((from, (page, at)));
                 self.drag = Drag::Select;
             }
@@ -1048,25 +1177,35 @@ impl PdfView {
     fn retouch(&mut self, page: usize, note: Note, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(look) = note.look {
             self.chosen = Some((page, note.nth));
-            self.type_in(page, note.rect.origin(), look, Into::Note(note.nth), window, cx);
+            self.type_in(
+                page,
+                note.rect.origin(),
+                look,
+                Into::Note(note.nth),
+                window,
+                cx,
+            );
         }
     }
 
-    /// Types on in words of the page itself.
-    fn retype_at(&mut self, page: usize, p: Point, window: &mut Window, cx: &mut Context<Self>) {
+    /// Types on in words of the page itself: those `near` finds. `text` is what they were to be when that did not work.
+    fn retype(
+        &mut self,
+        page: usize,
+        near: impl FnOnce(&Text) -> Option<usize>,
+        text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let made = self.paper.plan(page).and_then(|plan| {
-            let near = plan.text.under(p).or_else(|| {
-                let line = plan.text.lines.iter().position(|l| l.1.inflate(2., 2.).contains(p))?;
-                Some(plan.text.at(p).clamp(plan.text.line(line).start, plan.text.line(line).end - 1))
-            });
-            let near = near.ok_or("这里没有字")?;
+            let near = near(&plan.text).ok_or("这里没有字")?;
             let piece = self.paper.piece(page, &plan, near)?;
             Ok((plan, piece))
         });
         match made {
             Ok((plan, piece)) => {
                 let look = Look {
-                    text: piece.text.clone(),
+                    text: text.unwrap_or_else(|| piece.text.clone()),
                     size: piece.size,
                     color: piece.color,
                     fill: None,
@@ -1075,7 +1214,14 @@ impl PdfView {
                 };
                 let y = piece.rect.center().y - piece.size * LINE / 2. - PAD;
                 let at = Point::new(piece.rect.x0 - PAD, y);
-                self.type_in(page, at, look, Into::Piece(Box::new((plan, piece))), window, cx);
+                self.type_in(
+                    page,
+                    at,
+                    look,
+                    Into::Piece(Box::new((plan, piece))),
+                    window,
+                    cx,
+                );
                 self.tell("Enter 确定，Esc 取消", false, cx);
             }
             Err(why) => self.tell(why, true, cx),
@@ -1171,7 +1317,8 @@ impl PdfView {
         match std::mem::replace(&mut self.drag, Drag::No) {
             Drag::Move(..) | Drag::Size(..) => {
                 if let (Some((page, was, to)), Some((_, nth))) = (dragged, self.chosen) {
-                    let far = (to.origin() - was.origin()).hypot() + (to.size() - was.size()).to_vec2().hypot();
+                    let far = (to.origin() - was.origin()).hypot()
+                        + (to.size() - was.size()).to_vec2().hypot();
                     if far * f64::from(self.scale()) > 2. {
                         let done = self.paper.place(page, nth, to);
                         self.done(done, cx);
@@ -1211,7 +1358,12 @@ impl PdfView {
 
     // ---- the pages beside ----
 
-    pub(super) fn panel_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn panel_down(
+        &mut self,
+        e: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settle(cx);
         window.focus(&self.focus, cx);
         if let Some(page) = self.thumb_at(e.position) {
@@ -1233,7 +1385,12 @@ impl PdfView {
         cx.notify();
     }
 
-    pub(super) fn panel_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn panel_move(
+        &mut self,
+        e: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Drag::Page(from, _) = self.drag {
             if e.pressed_button != Some(MouseButton::Left) {
                 self.drag = Drag::No;
@@ -1269,10 +1426,7 @@ impl PdfView {
             }
             let piece = matches!(typing.into, Into::Piece(_));
             match key {
-                "escape" if piece => {
-                    self.typing = None;
-                    self.hint(cx);
-                }
+                "escape" if piece => self.cancel(cx),
                 "escape" => self.settle(cx),
                 "enter" if piece || ctrl => self.settle(cx),
                 _ => return,
@@ -1406,7 +1560,9 @@ impl PdfView {
             let middle = note.rect.center();
             return match note.kind {
                 Kind::Words => CursorStyle::ResizeLeftRight,
-                _ if (corner.x < middle.x) == (corner.y < middle.y) => CursorStyle::ResizeUpLeftDownRight,
+                _ if (corner.x < middle.x) == (corner.y < middle.y) => {
+                    CursorStyle::ResizeUpLeftDownRight
+                }
                 _ => CursorStyle::ResizeUpRightDownLeft,
             };
         }
@@ -1417,7 +1573,10 @@ impl PdfView {
             return CursorStyle::PointingHand;
         }
         let rev = self.paper.leaves()[page].rev;
-        let over = self.texts.get(&rev).is_some_and(|t| t.lines.iter().any(|l| l.1.contains(p)));
+        let over = self
+            .texts
+            .get(&rev)
+            .is_some_and(|t| t.lines.iter().any(|l| l.1.contains(p)));
         if over {
             CursorStyle::IBeam
         } else {
@@ -1458,25 +1617,28 @@ impl Render for PdfView {
         );
         self.lay();
         let origin = self.bounds.origin;
-        let field = self.typed(window, cx).zip(self.typing.as_ref()).map(|((at, behind), typing)| {
-            div()
-                .absolute()
-                .left(at.left() - origin.x)
-                .top(at.top() - origin.y)
-                .w(at.size.width)
-                .h(at.size.height)
-                .when_some(behind, |d, color| d.bg(color))
-                .child(typing.field.clone())
-                .child(
+        let field =
+            self.typed(window, cx)
+                .zip(self.typing.as_ref())
+                .map(|((at, behind), typing)| {
                     div()
                         .absolute()
-                        .inset(px(-3.))
-                        .border_1()
-                        .border_color(theme::button())
-                        .rounded(px(2.)),
-                )
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        });
+                        .left(at.left() - origin.x)
+                        .top(at.top() - origin.y)
+                        .w(at.size.width)
+                        .h(at.size.height)
+                        .when_some(behind, |d, color| d.bg(color))
+                        .child(typing.field.clone())
+                        .child(
+                            div()
+                                .absolute()
+                                .inset(px(-2.))
+                                .border_1()
+                                .border_color(theme::button())
+                                .rounded(px(2.)),
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                });
         let cursor = self.cursor();
         let sheets = div()
             .id("pages")
@@ -1490,11 +1652,14 @@ impl Render for PdfView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(|v, _, _, cx| v.mouse_up(cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|v, _, _, cx| {
-                if !matches!(v.drag, Drag::No | Drag::Page(..)) {
-                    v.mouse_up(cx);
-                }
-            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    if !matches!(v.drag, Drag::No | Drag::Page(..)) {
+                        v.mouse_up(cx);
+                    }
+                }),
+            )
             .on_scroll(cx.listener(Self::wheel))
             .child(page.size_full())
             .children(field);

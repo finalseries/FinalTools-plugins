@@ -21,27 +21,160 @@ const fn one(
     shown: &'static str,
     files: [&'static str; 4],
 ) -> Family {
-    Family { names, shown, files }
+    Family {
+        names,
+        shown,
+        files,
+    }
 }
 
 const FAMILIES: &[Family] = &[
-    one(&["microsoftyahei", "msyh", "微软雅黑"], "Microsoft YaHei", ["msyh.ttc", "msyhbd.ttc", "", ""]),
-    one(&["simsun", "nsimsun", "宋体", "songti", "stsong", "sourcehanserif", "notoserifcjk", "fzshusong"], "SimSun", ["simsun.ttc", "", "", ""]),
-    one(&["simhei", "黑体", "heiti", "stheiti", "sourcehansans", "notosanscjk", "pingfang"], "SimHei", ["simhei.ttf", "", "", ""]),
-    one(&["fangsong", "仿宋", "stfangsong", "fzfangsong"], "FangSong", ["simfang.ttf", "", "", ""]),
-    one(&["kaiti", "楷体", "stkaiti", "fzkai"], "KaiTi", ["simkai.ttf", "", "", ""]),
-    one(&["dengxian", "等线"], "DengXian", ["Deng.ttf", "Dengb.ttf", "", ""]),
-    one(&["microsoftjhenghei", "msjh"], "Microsoft JhengHei", ["msjh.ttc", "msjhbd.ttc", "", ""]),
-    one(&["arial", "helvetica", "liberationsans", "nimbussans"], "Arial", ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"]),
-    one(&["timesnewroman", "times", "liberationserif", "nimbusrom", "cmr", "lmroman", "sfrm"], "Times New Roman", ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"]),
-    one(&["couriernew", "courier", "liberationmono", "nimbusmono", "cmtt"], "Courier New", ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"]),
-    one(&["calibri", "carlito"], "Calibri", ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"]),
-    one(&["cambria"], "Cambria", ["cambria.ttc", "cambriab.ttf", "cambriai.ttf", "cambriaz.ttf"]),
-    one(&["segoeui"], "Segoe UI", ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"]),
-    one(&["georgia"], "Georgia", ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"]),
-    one(&["verdana", "dejavusans"], "Verdana", ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"]),
-    one(&["tahoma"], "Tahoma", ["tahoma.ttf", "tahomabd.ttf", "", ""]),
-    one(&["consolas"], "Consolas", ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"]),
+    one(
+        &["microsoftyahei", "msyh", "微软雅黑"],
+        "Microsoft YaHei",
+        ["msyh.ttc", "msyhbd.ttc", "", ""],
+    ),
+    one(
+        &[
+            "simsun",
+            "nsimsun",
+            "宋体",
+            "songti",
+            "stsong",
+            "sourcehanserif",
+            "notoserifcjk",
+            "fzshusong",
+        ],
+        "SimSun",
+        ["simsun.ttc", "", "", ""],
+    ),
+    one(
+        &[
+            "simhei",
+            "黑体",
+            "heiti",
+            "stheiti",
+            "sourcehansans",
+            "notosanscjk",
+            "pingfang",
+        ],
+        "SimHei",
+        ["simhei.ttf", "", "", ""],
+    ),
+    one(
+        &["fangsong", "仿宋", "stfangsong", "fzfangsong"],
+        "FangSong",
+        ["simfang.ttf", "", "", ""],
+    ),
+    one(
+        &["kaiti", "楷体", "stkaiti", "fzkai"],
+        "KaiTi",
+        ["simkai.ttf", "", "", ""],
+    ),
+    one(
+        &["dengxian", "等线"],
+        "DengXian",
+        ["Deng.ttf", "Dengb.ttf", "", ""],
+    ),
+    one(
+        &["microsoftjhenghei", "msjh"],
+        "Microsoft JhengHei",
+        ["msjh.ttc", "msjhbd.ttc", "", ""],
+    ),
+    one(
+        &["arial", "helvetica", "liberationsans", "nimbussans"],
+        "Arial",
+        ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
+    ),
+    one(
+        &[
+            "timesnewroman",
+            "times",
+            "liberationserif",
+            "nimbusrom",
+            "cmr",
+            "lmroman",
+            "sfrm",
+        ],
+        "Times New Roman",
+        ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"],
+    ),
+    one(
+        &[
+            "couriernew",
+            "courier",
+            "liberationmono",
+            "nimbusmono",
+            "cmtt",
+        ],
+        "Courier New",
+        ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"],
+    ),
+    one(
+        &["calibri", "carlito"],
+        "Calibri",
+        [
+            "calibri.ttf",
+            "calibrib.ttf",
+            "calibrii.ttf",
+            "calibriz.ttf",
+        ],
+    ),
+    one(
+        &["cambria"],
+        "Cambria",
+        [
+            "cambria.ttc",
+            "cambriab.ttf",
+            "cambriai.ttf",
+            "cambriaz.ttf",
+        ],
+    ),
+    one(
+        &["segoeui"],
+        "Segoe UI",
+        [
+            "segoeui.ttf",
+            "segoeuib.ttf",
+            "segoeuii.ttf",
+            "segoeuiz.ttf",
+        ],
+    ),
+    one(
+        &["georgia"],
+        "Georgia",
+        [
+            "georgia.ttf",
+            "georgiab.ttf",
+            "georgiai.ttf",
+            "georgiaz.ttf",
+        ],
+    ),
+    one(
+        &["verdana", "dejavusans"],
+        "Verdana",
+        [
+            "verdana.ttf",
+            "verdanab.ttf",
+            "verdanai.ttf",
+            "verdanaz.ttf",
+        ],
+    ),
+    one(
+        &["tahoma"],
+        "Tahoma",
+        ["tahoma.ttf", "tahomabd.ttf", "", ""],
+    ),
+    one(
+        &["consolas"],
+        "Consolas",
+        [
+            "consola.ttf",
+            "consolab.ttf",
+            "consolai.ttf",
+            "consolaz.ttf",
+        ],
+    ),
     // For what those do not have.
     one(&[], "Malgun Gothic", ["malgun.ttf", "malgunbd.ttf", "", ""]),
     one(&[], "Segoe UI Symbol", ["seguisym.ttf", "", "", ""]),
@@ -83,7 +216,11 @@ impl Style {
         let family = known.map_or_else(
             || match flags {
                 _ if has(&["mono", "code", "typewriter"]) || flags & 1 != 0 => COURIER,
-                _ if has(&["serif", "roman", "song", "ming"]) && !has(&["sans"]) || flags & 2 != 0 => TIMES,
+                _ if has(&["serif", "roman", "song", "ming"]) && !has(&["sans"])
+                    || flags & 2 != 0 =>
+                {
+                    TIMES
+                }
                 _ => ARIAL,
             },
             |k| k.0,
@@ -122,8 +259,13 @@ impl Loaded {
         let files = &FAMILIES[family].files;
         // Without one of its own the plain one is taken, or the bold one.
         let order = [nth, nth & 1, 0];
-        let (n, file) = order.iter().map(|n| (*n, files[*n])).find(|f| !f.1.is_empty())?;
-        let data = folders().iter().find_map(|f| std::fs::read(f.join(file)).ok())?;
+        let (n, file) = order
+            .iter()
+            .map(|n| (*n, files[*n]))
+            .find(|f| !f.1.is_empty())?;
+        let data = folders()
+            .iter()
+            .find_map(|f| std::fs::read(f.join(file)).ok())?;
         let face = Face::parse(&data, 0).ok()?;
         // Some may not be put into other files.
         let may = face.permissions() != Some(ttf_parser::Permissions::Restricted)
@@ -162,7 +304,12 @@ impl Set {
         let mut order = vec![style.family];
         let more = if serif { [SONG, YAHEI] } else { [YAHEI, SONG] };
         order.extend(more);
-        order.extend([ARIAL, FAMILIES.len() - 3, FAMILIES.len() - 2, FAMILIES.len() - 1]);
+        order.extend([
+            ARIAL,
+            FAMILIES.len() - 3,
+            FAMILIES.len() - 2,
+            FAMILIES.len() - 1,
+        ]);
         Set {
             style,
             order,
@@ -249,7 +396,9 @@ impl Set {
 
     /// Whether a font of the set has to be slanted by drawing it so.
     pub fn flat(&self, font: usize) -> bool {
-        self.loaded.get(&font).is_some_and(|l| l.as_ref().is_some_and(|l| l.flat))
+        self.loaded
+            .get(&font)
+            .is_some_and(|l| l.as_ref().is_some_and(|l| l.flat))
     }
 
     /// Puts the fonts into a file: by which of the set they are.
@@ -274,16 +423,20 @@ impl Loaded {
     fn embed(&self, paper: &mut Paper) -> Option<ObjectId> {
         let face = Face::parse(&self.data, 0).ok()?;
         let small = subsetter::subset(&self.data, 0, &self.used).ok()?;
-        let called = face.names().into_iter().find(|n| n.name_id == name_id::POST_SCRIPT_NAME);
+        let called = face
+            .names()
+            .into_iter()
+            .find(|n| n.name_id == name_id::POST_SCRIPT_NAME);
         let called = called.and_then(|n| n.to_string()).unwrap_or("Font".into());
         // Six letters that tell this part of the font from others.
-        let mut mark = self.letters.values().fold(17u32, |h, l| {
-            h.wrapping_mul(31).wrapping_add(l.0 as u32)
-        });
+        let mut mark = self
+            .letters
+            .values()
+            .fold(17u32, |h, l| h.wrapping_mul(31).wrapping_add(l.0 as u32));
         let tag: String = (0..6)
             .map(|_| {
                 let c = (b'A' + (mark % 26) as u8) as char;
-                mark = mark / 26 ^ mark.rotate_left(11);
+                mark = (mark / 26) ^ mark.rotate_left(11);
                 c
             })
             .collect();
@@ -304,7 +457,10 @@ impl Loaded {
         about.set("ItalicAngle", face.italic_angle());
         about.set("Ascent", of(face.ascender()));
         about.set("Descent", of(face.descender()));
-        about.set("CapHeight", of(face.capital_height().unwrap_or(face.ascender())));
+        about.set(
+            "CapHeight",
+            of(face.capital_height().unwrap_or(face.ascender())),
+        );
         about.set("StemV", if face.is_bold() { 140 } else { 80 });
         about.set("FontFile2", file);
         let about = paper.add(about);
@@ -338,7 +494,11 @@ impl Loaded {
         for part in all.chunks(100) {
             map += &format!("{} beginbfchar\n", part.len());
             for (glyph, (c, _)) in part {
-                let units = c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("{u:04X}")).collect::<String>();
+                let units = c
+                    .encode_utf16(&mut [0; 2])
+                    .iter()
+                    .map(|u| format!("{u:04X}"))
+                    .collect::<String>();
                 map += &format!("<{glyph:04X}> <{units}>\n");
             }
             map += "endbfchar\n";
@@ -363,12 +523,20 @@ pub fn text(text: &str) -> Object {
         return Object::string_literal(text);
     }
     let units = text.encode_utf16().flat_map(u16::to_be_bytes);
-    Object::String([0xFE, 0xFF].into_iter().chain(units).collect(), StringFormat::Hexadecimal)
+    Object::String(
+        [0xFE, 0xFF].into_iter().chain(units).collect(),
+        StringFormat::Hexadecimal,
+    )
 }
 
 pub fn text_of(bytes: &[u8]) -> String {
     if let [0xFE, 0xFF, rest @ ..] = bytes {
-        let units: Vec<_> = rest.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+        let units: Vec<_> = rest
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u16::from_be_bytes(*b))
+            .collect();
         return String::from_utf16_lossy(&units);
     }
     if let [0xEF, 0xBB, 0xBF, rest @ ..] = bytes {

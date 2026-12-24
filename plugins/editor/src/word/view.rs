@@ -855,10 +855,15 @@ impl WordView {
                     }
                 };
                 for &(a, b) in hits.into_iter().flatten() {
-                    mark(place(a), place(b), 0., theme::found());
+                    mark(place(a), place(b), 0., theme::marked());
                 }
                 if let Some((a, b)) = chosen {
-                    mark(a, b, if many { 5. } else { 0. }, theme::selection());
+                    let color = if hits.is_some() {
+                        theme::hit()
+                    } else {
+                        theme::selection()
+                    };
+                    mark(a, b, if many { 5. } else { 0. }, color);
                 }
                 for s in &l.shots {
                     shots.push((s.rel.clone(), rect(p.x + s.x, y + l.base - s.h, s.w, s.h)));
@@ -949,6 +954,11 @@ impl WordView {
     }
 
     /// Where the buttons of the table around the caret go: over its left corner, as far as that is on the screen.
+    pub fn wide(&self) -> f32 {
+        self.bounds.size.width.into()
+    }
+
+    /// Where the buttons of the table go that the caret is in.
     pub fn table_corner(&self) -> Option<(f32, f32)> {
         if self.locked || self.laid.is_none() {
             return None;

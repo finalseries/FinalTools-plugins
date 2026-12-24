@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, outline, point, px, rgb, size, AnyElement, BorderStyle, Bounds,
-    ContentMask, Context, MouseButton, Pixels, RenderImage, ScrollDelta, ScrollEvent, TextAlign,
-    TextRun, Window,
+    canvas, div, fill, outline, point, px, rgb, size, AnyElement, BorderStyle, Bounds, ContentMask,
+    Context, MouseButton, Pixels, RenderImage, ScrollDelta, ScrollEvent, TextAlign, TextRun,
+    Window,
 };
 use hayro::kurbo::{Point, Rect};
 use image::{Frame, RgbaImage};
@@ -143,8 +143,16 @@ impl PdfView {
                 let a = a.min(all - 1);
                 (a, b.clamp(a + 1, all) - a)
             };
-            let x = part(f32::from(self.bounds.left()) - frame.0, self.bounds.size.width.into(), w);
-            let y = part(f32::from(self.bounds.top()) - frame.1, self.bounds.size.height.into(), h);
+            let x = part(
+                f32::from(self.bounds.left()) - frame.0,
+                self.bounds.size.width.into(),
+                w,
+            );
+            let y = part(
+                f32::from(self.bounds.top()) - frame.1,
+                self.bounds.size.height.into(),
+                h,
+            );
             area = (x.0, y.0, x.1, y.1);
         }
         Shot {
@@ -162,7 +170,9 @@ impl PdfView {
             .collect();
         if fit.is_empty() {
             // As it was before it was changed, until the new one comes.
-            let old = (0..self.shots.all.len()).rev().filter(|i| self.shots.all[*i].id == id);
+            let old = (0..self.shots.all.len())
+                .rev()
+                .filter(|i| self.shots.all[*i].id == id);
             fit = old.take(1).collect();
         }
         let good = |k: &Kept| (k.shot == shot, k.shot.scale.abs_diff(shot.scale));
@@ -190,7 +200,12 @@ impl PdfView {
         }
     }
 
-    pub(super) fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn paint(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let first = self.bounds.size.width == px(0.);
         let moved = self.bounds != bounds;
         self.bounds = bounds;
@@ -198,12 +213,14 @@ impl PdfView {
         if moved {
             // What is typed is placed before this is drawn.
             let me = cx.entity();
-            cx.defer(move |cx| me.update(cx, |_, cx| {
-                cx.notify();
-                if first {
-                    cx.emit(Moved);
-                }
-            }));
+            cx.defer(move |cx| {
+                me.update(cx, |_, cx| {
+                    cx.notify();
+                    if first {
+                        cx.emit(Moved);
+                    }
+                })
+            });
         }
         self.look_for();
         self.shots.now += 1;
@@ -213,7 +230,9 @@ impl PdfView {
         let (top, bottom) = (self.scroll.1, self.scroll.1 + f32::from(bounds.size.height));
         let from = self.tops.partition_point(|t| *t <= top).max(1) - 1;
         let count = self.paper.leaves().len();
-        let to = self.tops[..count].partition_point(|t| *t < bottom).max(from + 1);
+        let to = self.tops[..count]
+            .partition_point(|t| *t < bottom)
+            .max(from + 1);
         let mut jobs = Vec::new();
         for page in from..to {
             let leaf = self.paper.leaves()[page].clone();
@@ -280,7 +299,9 @@ impl PdfView {
         let hits = self.hits.clone();
         let from = hits.partition_point(|h| h.0 < page);
         let to = hits.partition_point(|h| h.0 <= page);
-        let any = self.sel.is_some_and(|(a, b)| (a.0.min(b.0)..=a.0.max(b.0)).contains(&page));
+        let any = self
+            .sel
+            .is_some_and(|(a, b)| (a.0.min(b.0)..=a.0.max(b.0)).contains(&page));
         if from == to && !any {
             return;
         }
@@ -288,12 +309,17 @@ impl PdfView {
         let count = text.letters.len();
         for (_, a, b) in &hits[from..to] {
             for part in text.boxes((*a).min(count)..(*b).min(count)) {
-                window.paint_quad(fill(self.boxed(page, part), theme::found()));
+                window.paint_quad(fill(self.boxed(page, part), theme::marked()));
             }
         }
         for part in text.boxes(self.chosen_on(page, count)) {
-            let blue = gpui::Hsla::from(rgb(0x3b82f6)).opacity(0.3);
-            window.paint_quad(fill(self.boxed(page, part), blue));
+            // The one of all that were found.
+            let color = if self.finding.is_empty() {
+                gpui::Hsla::from(rgb(0x3b82f6)).opacity(0.3)
+            } else {
+                theme::hit()
+            };
+            window.paint_quad(fill(self.boxed(page, part), color));
         }
     }
 
@@ -301,11 +327,14 @@ impl PdfView {
     fn paint_chosen(&mut self, window: &mut Window) {
         let blue = theme::button();
         if self.tool == Tool::Retype && self.typing.is_none() {
-            let spot = self.mouse.filter(|m| self.bounds.contains(m)).and_then(|m| self.spot(m));
+            let spot = self
+                .mouse
+                .filter(|m| self.bounds.contains(m))
+                .and_then(|m| self.spot(m));
             if let Some((page, p)) = spot {
                 let text = self.text(page);
-                let line = text.lines.iter().find(|l| l.1.inflate(1., 1.).contains(p));
-                if let Some((_, rect)) = line {
+                let piece = text.near(p).map(|at| text.boxes(text.piece(at, |_| true)));
+                for rect in piece.into_iter().flatten().take(1) {
                     let at = self.boxed(page, rect.inflate(2., 1.));
                     window.paint_quad(fill(at, blue.opacity(0.08)));
                     window.paint_quad(outline(at, blue.opacity(0.7), BorderStyle::Solid));
@@ -344,7 +373,9 @@ impl PdfView {
         let mut note = note.clone();
         note.rect = now;
         for corner in Self::corners(&note) {
-            let c = self.boxed(page, Rect::from_origin_size(corner, (0., 0.))).origin;
+            let c = self
+                .boxed(page, Rect::from_origin_size(corner, (0., 0.)))
+                .origin;
             let dot = Bounds::new(c - point(px(4.5), px(4.5)), size(px(9.), px(9.)));
             window.paint_quad(fill(dot, rgb(0xffffff)).corner_radii(px(2.)));
             window.paint_quad(outline(dot, blue, BorderStyle::Solid).corner_radii(px(2.)));
@@ -459,7 +490,11 @@ impl PdfView {
                 self.paint_page(id, shot, at, window);
             });
             let own = page == here;
-            let (color, wide) = if own { (theme::button(), 2.) } else { (theme::line(), 1.) };
+            let (color, wide) = if own {
+                (theme::button(), 2.)
+            } else {
+                (theme::line(), 1.)
+            };
             let around = if own { at.dilate(px(2.)) } else { at };
             let frame = outline(around, color, BorderStyle::Solid).border_widths(px(wide));
             window.paint_quad(frame);
@@ -472,10 +507,21 @@ impl PdfView {
                 underline: None,
                 strikethrough: None,
             };
-            let line = window.text_system().shape_line(words.into(), px(12.), &[run], None);
-            let y = f32::from(bounds.top()) + page as f32 * self.cell() - self.panel_scroll + self.thumb_high + 14.;
+            let line = window
+                .text_system()
+                .shape_line(words.into(), px(12.), &[run], None);
+            let y = f32::from(bounds.top()) + page as f32 * self.cell() - self.panel_scroll
+                + self.thumb_high
+                + 14.;
             let x = f32::from(bounds.left()) + (PANEL - f32::from(line.width)) / 2.;
-            let _ = line.paint(point(px(x), px(y)), px(18.), TextAlign::Left, None, window, cx);
+            let _ = line.paint(
+                point(px(x), px(y)),
+                px(18.),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
         if let Drag::Page(from, Some(to)) = self.drag {
             let y = f32::from(bounds.top()) + to as f32 * self.cell() - self.panel_scroll + 1.;
@@ -499,10 +545,18 @@ impl PdfView {
         );
         type Act = fn(&mut PdfView, &mut Context<PdfView>);
         let all: [(&'static str, &'static str, Act); 4] = [
-            (icons::TURN_LEFT, "这一页向左转", |v, cx| v.turn(-1, cx)),
-            (icons::TURN_RIGHT, "这一页向右转", |v, cx| v.turn(1, cx)),
+            (icons::TURN_LEFT, "这一页向左转", |v, cx| {
+                v.turn(-1, cx)
+            }),
+            (icons::TURN_RIGHT, "这一页向右转", |v, cx| {
+                v.turn(1, cx)
+            }),
+            (
+                icons::PLUS,
+                "在这一页后面插入另一个 PDF",
+                |_, cx| cx.emit(Insert),
+            ),
             (icons::DELETE, "删除这一页", |v, cx| v.remove_page(cx)),
-            (icons::PLUS, "在这一页后面插入另一个 PDF", |_, cx| cx.emit(Insert)),
         ];
         let free = !self.locked();
         let buttons = all.into_iter().filter(|_| free).map(|(data, words, act)| {
@@ -520,7 +574,8 @@ impl PdfView {
                     act(v, cx);
                     cx.notify();
                 }))
-                .child(icon(data))
+                .when(data == icons::DELETE, |d| d.ml(px(8.)))
+                .child(icon(data).when(data == icons::DELETE, |i| i.text_color(theme::danger())))
         });
         let head = div()
             .h(px(HEAD))
@@ -566,4 +621,3 @@ impl PdfView {
 pub struct Insert;
 
 impl gpui::EventEmitter<Insert> for PdfView {}
-

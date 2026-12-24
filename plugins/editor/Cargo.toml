@@ -1,11 +1,11 @@
 [package]
 name = "editor"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "文件编辑器, the FinalTools plug-in: a small editor for Markdown and text files."
+description = "文件编辑器, the FinalTools plug-in: a small editor for Word, PDF, Markdown and text files."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `editor.exe`.
 [[bin]]

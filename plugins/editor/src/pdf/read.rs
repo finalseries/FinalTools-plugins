@@ -8,7 +8,7 @@ use hayro::hayro_interpret::{
 };
 use hayro::hayro_syntax::object::Dict;
 use hayro::hayro_syntax::page::Page;
-use hayro::kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use hayro::kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 
 /// What [`super::words`] marks an operator with, to know which letters are its.
 pub const MARK: &[u8] = b"FinalToolsShow";
@@ -31,6 +31,8 @@ pub struct Letter {
     pub color: [f64; 3],
     pub hidden: bool,
     pub upright: bool,
+    /// Part of it is where the page shows nothing: past its edge, or past that of the frame it is in.
+    pub cut: bool,
     /// There is a gap before it, as wide as a space.
     pub gap: bool,
     pub line: u32,
@@ -52,6 +54,8 @@ pub struct Text {
 }
 
 struct Reader {
+    /// The frames that are open, each within the one before; the first is the page.
+    frames: Vec<Rect>,
     letters: Vec<Letter>,
     marks: Vec<Option<u32>>,
     count: u32,
@@ -61,7 +65,10 @@ struct Reader {
 
 impl<'a> Device<'a> for Reader {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        let last = self.frames.last().copied().unwrap_or(Rect::ZERO);
+        self.frames.push(last.intersect(clip.path.bounding_box()));
+    }
     fn push_transparency_group(
         &mut self,
         _: f32,
@@ -72,7 +79,9 @@ impl<'a> Device<'a> for Reader {
     ) {
     }
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
-    fn pop_clip(&mut self) {}
+    fn pop_clip(&mut self) {
+        self.frames.pop();
+    }
     fn pop_transparency_group(&mut self) {}
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
@@ -116,6 +125,10 @@ impl<'a> Device<'a> for Reader {
             let rect = to.transform_rect_bbox(Rect::new(0., -200., shown, 850.));
             let way = if upright { -up } else { x };
             let way = way / way.hypot().max(1e-9);
+            // Half as high as a small letter, at both its ends.
+            let ends = [Point::new(shown * 0.1, 250.), Point::new(shown * 0.9, 250.)];
+            let frame = self.frames.last().copied().unwrap_or(Rect::ZERO);
+            let cut = !upright && ends.iter().any(|e| !frame.contains(to * *e));
             let n = self.count;
             self.count += 1;
             self.letters.push(Letter {
@@ -130,6 +143,7 @@ impl<'a> Device<'a> for Reader {
                 color,
                 hidden: matches!(mode, DrawMode::Invisible),
                 upright,
+                cut,
                 gap: false,
                 line: 0,
             });
@@ -166,6 +180,7 @@ impl Text {
         let view = Affine::new(page.initial_transform(true).as_coeffs());
         let mut context = Context::new(view, area, cache, page.xref(), settings);
         let mut reader = Reader {
+            frames: vec![area],
             letters: Vec::new(),
             marks: Vec::new(),
             count: 0,
@@ -195,7 +210,8 @@ impl Text {
             let to = b.origin - a.origin;
             let on = to.dot(a.way) - a.wide / 1000. * a.size;
             let off = to.cross(a.way).abs();
-            let same = a.way.dot(b.way) > 0.99 && off < 0.6 * a.size.max(b.size) && on > -1.5 * a.size;
+            let same =
+                a.way.dot(b.way) > 0.99 && off < 0.6 * a.size.max(b.size) && on > -1.5 * a.size;
             if same {
                 b.line = line;
                 let rect = &mut self.lines[line as usize].1;
@@ -249,6 +265,53 @@ impl Text {
             }
         }
         range.end
+    }
+
+    /// The letter of the line at a point, or of the nearest one where the point is between lines.
+    pub fn near(&self, p: Point) -> Option<usize> {
+        if let Some(at) = self.under(p) {
+            return Some(at);
+        }
+        let away = |rect: &Rect| (rect.y0 - p.y).max(p.y - rect.y1).max(0.);
+        let lines = self.lines.iter().enumerate();
+        let beside = lines.filter(|(_, (_, rect))| {
+            let most = (rect.width().min(rect.height()) * 0.6).max(3.);
+            (rect.x0 - 3. ..=rect.x1 + 3.).contains(&p.x) && away(rect) < most
+        });
+        let (nth, _) = beside.min_by(|a, b| away(&a.1 .1).total_cmp(&away(&b.1 .1)))?;
+        let line = self.line(nth);
+        let of = |i: &usize| {
+            let rect = self.letters[*i].rect;
+            (rect.x0 - p.x).max(p.x - rect.x1).max(0.) + away(&rect)
+        };
+        line.min_by(|a, b| of(a).total_cmp(&of(b)))
+    }
+
+    /// The letters around one that are read as one piece: those of its line that no wide gap parts, as between columns.
+    /// Only letters that `may` are in it.
+    pub fn piece(&self, at: usize, may: impl Fn(&Letter) -> bool) -> std::ops::Range<usize> {
+        let letters = &self.letters;
+        let joined = |a: usize, b: usize| {
+            let (a, b) = (&letters[a], &letters[b]);
+            let gap = b.along() - a.along() - a.wide / 1000. * a.size;
+            a.line == b.line && may(a) && may(b) && gap.abs() < 1.6 * a.size.max(b.size)
+        };
+        let (mut from, mut to) = (at, at + 1);
+        while from > 0 && joined(from - 1, from) {
+            from -= 1;
+        }
+        while to < letters.len() && joined(to - 1, to) {
+            to += 1;
+        }
+        // Spaces at the ends are of no use to anybody.
+        let empty = |i: usize| letters[i].text.trim().is_empty();
+        while to > at + 1 && empty(to - 1) {
+            to -= 1;
+        }
+        while from < at && empty(from) {
+            from += 1;
+        }
+        from..to
     }
 
     /// The letter under a point.

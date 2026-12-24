@@ -254,8 +254,8 @@ pub fn escape(text: &str) -> String {
 /// The length of a comment, an instruction or CDATA that `rest` begins with.
 fn special_end(rest: &str) -> Option<usize> {
     for (begin, end) in [("<!--", "-->"), ("<![CDATA[", "]]>"), ("<?", "?>")] {
-        if rest.starts_with(begin) {
-            return Some(begin.len() + rest[begin.len()..].find(end)? + end.len());
+        if let Some(rest) = rest.strip_prefix(begin) {
+            return Some(begin.len() + rest.find(end)? + end.len());
         }
     }
     None

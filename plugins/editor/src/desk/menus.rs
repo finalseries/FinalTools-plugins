@@ -55,6 +55,12 @@ const FONTS: &[(&str, &str)] = &[
     ("Calibri", "Calibri"),
     ("Consolas", "Consolas"),
 ];
+/// What a font is called in Chinese, however a file calls it.
+pub(super) fn font_name(name: &str) -> &str {
+    let known = FONTS.iter().find(|f| f.1.eq_ignore_ascii_case(name));
+    known.map_or(name, |f| f.0)
+}
+
 /// Rows and columns of a new table at most.
 const TABLE: (usize, usize) = (8, 8);
 
@@ -400,16 +406,18 @@ impl Desk {
             }
         }
         let count = first.len();
-        let rest = known.into_iter().filter(|k| !first.contains(k));
+        let there = |k: &String| first.iter().any(|f| font_name(f) == font_name(k));
+        let rest = known.iter().filter(|k| !there(k)).cloned();
         let all: Vec<String> = first.iter().cloned().chain(rest).collect();
         let mut out = Vec::new();
         for (i, name) in all.into_iter().enumerate() {
             if i == count {
                 out.push(line());
             }
-            let on = now == name;
+            let on = font_name(now) == font_name(&name);
             let font = name.clone();
-            let row = self.choice(("font", i), name, on, cx, move |d, _, cx| {
+            let shown = font_name(&name).to_owned();
+            let row = self.choice(("font", i), shown, on, cx, move |d, _, cx| {
                 d.word(cx, |e| e.font(&font))
             });
             out.push(row.h(px(26.)).into_any_element());
@@ -515,12 +523,18 @@ impl Desk {
                 d.focus_page(w, cx);
             });
             let button = button.h(px(24.)).px(px(6.)).text_size(px(12.));
+            let button = button.when(i == 6, |d| d.ml(px(8.)).text_color(theme::danger()));
             out.push(button.child(name).into_any_element());
         }
+        // All of it is seen, however far to the right the table is.
+        let x = x.min(view.read(cx).wide() - STRIP).max(4.);
         let strip = floating().left(px(x)).top(px(y.max(4.))).children(out);
         Some(strip.into_any_element())
     }
 }
+
+/// How wide the buttons of a table are.
+const STRIP: f32 = 350.;
 
 /// Buttons over the document.
 pub(super) fn floating() -> Div {

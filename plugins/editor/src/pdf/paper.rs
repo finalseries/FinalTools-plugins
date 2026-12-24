@@ -73,7 +73,9 @@ fn name(name: &str) -> Object {
 }
 
 pub(super) fn is(dict: &Dictionary, key: &[u8], what: &[u8]) -> bool {
-    dict.get(key).and_then(Object::as_name).is_ok_and(|n| n == what)
+    dict.get(key)
+        .and_then(Object::as_name)
+        .is_ok_and(|n| n == what)
 }
 
 pub(super) fn numbers<const N: usize>(doc: &Document, object: &Object) -> Option<[f64; N]> {
@@ -232,11 +234,19 @@ impl Paper {
 
     /// Takes the last change back, or makes it again. Gives the page it was on.
     pub fn back(&mut self, redo: bool) -> Option<usize> {
-        let from = if redo { &mut self.undone } else { &mut self.done };
+        let from = if redo {
+            &mut self.undone
+        } else {
+            &mut self.done
+        };
         let mut step = from.pop()?;
         self.swap(&mut step);
         let page = step.page.min(self.leaves.len() - 1);
-        let to = if redo { &mut self.done } else { &mut self.undone };
+        let to = if redo {
+            &mut self.done
+        } else {
+            &mut self.undone
+        };
         to.push(step);
         Some(page)
     }
@@ -283,7 +293,11 @@ impl Paper {
         }
     }
 
-    pub(super) fn dict_in<'a>(&'a self, dict: &'a Dictionary, key: &[u8]) -> Option<&'a Dictionary> {
+    pub(super) fn dict_in<'a>(
+        &'a self,
+        dict: &'a Dictionary,
+        key: &[u8],
+    ) -> Option<&'a Dictionary> {
         let object = dict.get_deref(key, &self.doc).ok()?;
         match object {
             Object::Dictionary(dict) => Some(dict),
@@ -353,7 +367,10 @@ impl Paper {
     pub(super) fn leaf(&mut self, id: ObjectId) -> Result<Leaf, String> {
         let bytes = self.alone(id)?;
         let pdf = Pdf::new(Arc::new(bytes)).map_err(|_| "这一页改完就读不出来了，没有改")?;
-        let page = pdf.pages().first().ok_or("这一页改完就读不出来了，没有改")?;
+        let page = pdf
+            .pages()
+            .first()
+            .ok_or("这一页改完就读不出来了，没有改")?;
         let (w, h) = page.render_dimensions();
         let view = Affine::new(page.initial_transform(true).as_coeffs());
         Ok(Leaf {
@@ -380,7 +397,14 @@ impl Paper {
                 page.set(key, value);
             }
         }
-        for key in [&b"Parent"[..], b"Thumb", b"PieceInfo", b"B", b"AA", b"Metadata"] {
+        for key in [
+            &b"Parent"[..],
+            b"Thumb",
+            b"PieceInfo",
+            b"B",
+            b"AA",
+            b"Metadata",
+        ] {
             page.remove(key);
         }
         let mut wanted = Vec::new();
@@ -389,7 +413,12 @@ impl Paper {
         }
         let mut catalog = Dictionary::new();
         // Which layers are shown.
-        if let Some(layers) = self.doc.catalog().ok().and_then(|c| c.get(b"OCProperties").ok()) {
+        if let Some(layers) = self
+            .doc
+            .catalog()
+            .ok()
+            .and_then(|c| c.get(b"OCProperties").ok())
+        {
             catalog.set("OCProperties", layers.clone());
             references(layers, &mut |r| wanted.push(r));
         }
@@ -407,7 +436,10 @@ impl Paper {
                 _ => None,
             };
             if let Some(dict) = dict {
-                if [&b"Page"[..], b"Pages", b"Catalog"].iter().any(|t| is(dict, b"Type", t)) {
+                if [&b"Page"[..], b"Pages", b"Catalog"]
+                    .iter()
+                    .any(|t| is(dict, b"Type", t))
+                {
                     continue;
                 }
                 // What leads from a note to other pages.
@@ -444,11 +476,7 @@ impl Paper {
             return Ok(self.bytes.to_vec());
         }
         let erased = self.done.iter().any(|s| s.erased) || self.doc.xref_recovery.is_some();
-        let bytes = if erased {
-            self.whole()
-        } else {
-            self.more()
-        };
+        let bytes = if erased { self.whole() } else { self.more() };
         let bytes = bytes.map_err(|e| format!("写不出来，没有保存：{e}"))?;
         self.check(bytes)
     }
@@ -461,7 +489,12 @@ impl Paper {
         before.reference_table = self.doc.reference_table.clone();
         before.xref_start = self.doc.xref_start;
         let mut out = IncrementalDocument::create_from(self.bytes.to_vec(), before);
-        let ids: BTreeSet<_> = self.done.iter().flat_map(|s| &s.objects).map(|o| o.0).collect();
+        let ids: BTreeSet<_> = self
+            .done
+            .iter()
+            .flat_map(|s| &s.objects)
+            .map(|o| o.0)
+            .collect();
         for id in ids {
             if let Some(object) = self.doc.objects.get(&id) {
                 out.new_document.objects.insert(id, object.clone());
@@ -563,14 +596,23 @@ impl Paper {
 
     /// Puts all pages below one node, each with what it had from those above it, so that they can be put in any order.
     pub(super) fn flatten(&mut self) -> Result<ObjectId, String> {
-        let root = self.doc.catalog().ok().and_then(|c| c.get(b"Pages").ok()?.as_reference().ok());
+        let root = self
+            .doc
+            .catalog()
+            .ok()
+            .and_then(|c| c.get(b"Pages").ok()?.as_reference().ok());
         let root = root.ok_or("文件的结构有损坏")?;
         // What only the pages may have from now on.
-        let bare = self.dict(root).is_some_and(|d| INHERITED.iter().all(|k| !d.has(k.as_bytes())));
-        let flat = bare && self.leaves.iter().all(|l| {
-            let up = self.dict(l.id).and_then(|d| d.get(b"Parent").ok()?.as_reference().ok());
-            up == Some(root)
-        });
+        let bare = self
+            .dict(root)
+            .is_some_and(|d| INHERITED.iter().all(|k| !d.has(k.as_bytes())));
+        let flat = bare
+            && self.leaves.iter().all(|l| {
+                let up = self
+                    .dict(l.id)
+                    .and_then(|d| d.get(b"Parent").ok()?.as_reference().ok());
+                up == Some(root)
+            });
         if !flat {
             for nth in 0..self.leaves.len() {
                 self.under(self.leaves[nth].id, root);
@@ -596,7 +638,11 @@ impl Paper {
 
     /// Writes down which pages there are.
     pub(super) fn arrange(&mut self, root: ObjectId) {
-        let kids: Vec<_> = self.leaves.iter().map(|l| Object::Reference(l.id)).collect();
+        let kids: Vec<_> = self
+            .leaves
+            .iter()
+            .map(|l| Object::Reference(l.id))
+            .collect();
         if let Some(mut dict) = self.dict(root).cloned() {
             dict.set("Count", kids.len() as i64);
             dict.set("Kids", kids);

@@ -56,7 +56,9 @@ impl Ink {
         let pen = Stroke::new(f64::from(PEN * fine));
         context.set_stroke(pen.with_caps(Cap::Round).with_join(Join::Round));
         for points in &self.lines {
-            let Some(first) = points.first() else { continue };
+            let Some(first) = points.first() else {
+                continue;
+            };
             let mut path = BezPath::new();
             path.move_to(at(*first));
             if points.len() == 1 {
@@ -76,7 +78,10 @@ impl Ink {
 
     fn add(&mut self, at: Point<Pixels>) {
         let p = at - self.bounds.origin;
-        let p = (f32::from(p.x).clamp(0., PAD.0), f32::from(p.y).clamp(0., PAD.1));
+        let p = (
+            f32::from(p.x).clamp(0., PAD.0),
+            f32::from(p.y).clamp(0., PAD.1),
+        );
         if let Some(line) = self.lines.last_mut() {
             let far = |q: &(f32, f32)| (p.0 - q.0).abs() + (p.1 - q.1).abs() > 1.5;
             if line.last().is_none_or(far) {
@@ -89,7 +94,9 @@ impl Ink {
         self.bounds = bounds;
         for points in &self.lines {
             let at = |p: (f32, f32)| bounds.origin + point(px(p.0), px(p.1));
-            let Some(first) = points.first() else { continue };
+            let Some(first) = points.first() else {
+                continue;
+            };
             let mut path = PathBuilder::stroke(px(PEN));
             path.move_to(at(*first));
             smooth(points, |by, to| match by {
@@ -119,7 +126,10 @@ impl Desk {
             .enumerate()
             .map(|(i, path)| {
                 let (one, two) = (path.clone(), path.clone());
-                let picture = img(path).max_w_full().max_h(px(48.)).object_fit(gpui::ObjectFit::Contain);
+                let picture = img(path)
+                    .max_w_full()
+                    .max_h(px(48.))
+                    .object_fit(gpui::ObjectFit::Contain);
                 // Ink is black, so it is on paper in the dark, too.
                 let card = div()
                     .id(("signature", i))
@@ -142,9 +152,15 @@ impl Desk {
                         cx.notify();
                     }))
                     .child(picture);
-                let gone = self.button(("no signature", i), "不再保留", false, cx, move |_, _, _| {
-                    let _ = std::fs::remove_file(&two);
-                });
+                let gone = self.button(
+                    ("no signature", i),
+                    "不再保留",
+                    false,
+                    cx,
+                    move |_, _, _| {
+                        let _ = std::fs::remove_file(&two);
+                    },
+                );
                 let gone = gone.child(icon(icons::CLOSE).size(px(13.)));
                 let row = div().flex().items_center().gap(px(2.)).pb(px(5.));
                 row.child(card).child(gone).into_any_element()
@@ -154,10 +170,16 @@ impl Desk {
             all.push(line());
         }
         let x = self.menu.map_or(8., |m| m.1);
-        let draw = self.choice("draw", "手写一个签名…", false, cx, move |d, _, _| {
-            d.ink = Ink::default();
-            d.menu = Some((Menu::Draw, x));
-        });
+        let draw = self.choice(
+            "draw",
+            "手写一个签名…",
+            false,
+            cx,
+            move |d, _, _| {
+                d.ink = Ink::default();
+                d.menu = Some((Menu::Draw, x));
+            },
+        );
         all.push(draw.child(icon(icons::DRAW)).into_any_element());
         let read = self.choice("read", "用签名的图片…", false, cx, |d, w, cx| {
             d.ask_signature(w, cx)
@@ -205,6 +227,8 @@ impl Desk {
             .w(px(PAD.0))
             .h(px(PAD.1))
             .rounded(px(6.))
+            .border_1()
+            .border_color(theme::line())
             .bg(gpui::white())
             .cursor(gpui::CursorStyle::Crosshair)
             .on_mouse_down(
@@ -222,8 +246,14 @@ impl Desk {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|d, _, _, _| d.ink.down = false))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|d, _, _, _| d.ink.down = false))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|d, _, _, _| d.ink.down = false),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|d, _, _, _| d.ink.down = false),
+            )
             // The line one writes on.
             .child(
                 div()
@@ -236,7 +266,11 @@ impl Desk {
             )
             .child(paper.absolute().inset_0());
         let empty = self.ink.lines.is_empty();
-        let hint = if empty { "按住鼠标在上面写" } else { "" };
+        let hint = if empty {
+            "按住鼠标在上面写"
+        } else {
+            ""
+        };
         let clear = self.button("clear", "", false, cx, |d, _, _| d.ink.lines.clear());
         let done = self.button("sign", "", !empty, cx, |d, w, cx| {
             let Some(png) = d.ink.png() else { return };
@@ -250,7 +284,13 @@ impl Desk {
             .items_center()
             .gap(px(6.))
             .pt(px(6.))
-            .child(div().flex_1().px(px(6.)).text_color(theme::faint()).child(hint))
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(6.))
+                    .text_color(theme::faint())
+                    .child(hint),
+            )
             .child(clear.px(px(12.)).child("重写"))
             .child(
                 done.px(px(14.))
@@ -258,7 +298,21 @@ impl Desk {
                     .text_color(gpui::white())
                     .child("用这个签名"),
             );
-        vec![paper.into_any_element(), below.into_any_element()]
+        let close = self.button("no pad", "", false, cx, |d, w, cx| {
+            d.menu = None;
+            d.focus_page(w, cx);
+        });
+        let above = div()
+            .flex()
+            .items_center()
+            .pb(px(4.))
+            .child(div().flex_1().px(px(6.)).child("手写签名"))
+            .child(close.child(icon(icons::CLOSE)));
+        vec![
+            above.into_any_element(),
+            paper.into_any_element(),
+            below.into_any_element(),
+        ]
     }
 
     /// The buttons beside what is chosen on a page.
@@ -270,7 +324,9 @@ impl Desk {
         // What was found is chosen, too, but nobody wants buttons there.
         let finding = self.entry.is_some();
         let (chosen, at, room, free) = view.update(cx, |v, _| {
-            let (chosen, at) = v.chosen().filter(|c| !finding || !matches!(c.0, Chosen::Text))?;
+            let (chosen, at) = v
+                .chosen()
+                .filter(|c| !finding || !matches!(c.0, Chosen::Text))?;
             let room = v.room();
             Some((chosen, at, room, !v.locked()))
         })?;
@@ -292,7 +348,12 @@ impl Desk {
         };
         let words = |id: &'static str, words: &'static str, act: Act, cx: &mut Context<Self>| {
             let button = self.button(id, "", false, cx, on(act));
-            button.h(px(24.)).px(px(7.)).text_size(px(12.)).child(words).into_any_element()
+            button
+                .h(px(24.))
+                .px(px(7.))
+                .text_size(px(12.))
+                .child(words)
+                .into_any_element()
         };
         let markers = |now: Option<[f64; 3]>, cx: &mut Context<Self>| -> Vec<AnyElement> {
             let dots = MARKERS.iter().enumerate().map(|(i, &color)| {
@@ -314,30 +375,45 @@ impl Desk {
                 all.push(part());
             }
             Chosen::Note(_, Some(look)) | Chosen::Typing(look) => {
-                let step = |id: &'static str, face: &'static str, by: f64, cx: &mut Context<Self>| {
-                    let act: Act = Rc::new(move |v, cx| {
-                        v.restyle(|l| l.size = (l.size + by * (l.size / 14.).ceil()).clamp(5., 200.), cx)
-                    });
-                    self.button(id, "", false, cx, on(act))
-                        .h(px(24.))
-                        .min_w(px(24.))
-                        .child(icon(face).size(px(14.)))
-                        .into_any_element()
-                };
+                let step =
+                    |id: &'static str, face: &'static str, by: f64, cx: &mut Context<Self>| {
+                        let act: Act = Rc::new(move |v, cx| {
+                            v.restyle(
+                                |l| l.size = (l.size + by * (l.size / 14.).ceil()).clamp(5., 200.),
+                                cx,
+                            )
+                        });
+                        self.button(id, "", false, cx, on(act))
+                            .h(px(24.))
+                            .min_w(px(24.))
+                            .child(icon(face).size(px(14.)))
+                            .into_any_element()
+                    };
                 all.push(step("less", icons::MINUS, -1., cx));
-                let size = div().min_w(px(22.)).text_center().child(format!("{:.0}", look.size));
+                let size = div()
+                    .min_w(px(22.))
+                    .text_center()
+                    .child(format!("{:.0}", look.size));
                 all.push(size.into_any_element());
                 all.push(step("more", icons::PLUS, 1., cx));
                 all.push(part());
                 let dots = INKS.iter().enumerate().map(|(i, &ink)| {
                     let color = [ink >> 16, ink >> 8 & 255, ink & 255].map(|c| f64::from(c) / 255.);
-                    let same = look.color.iter().zip(color).all(|(a, b)| (a - b).abs() < 0.01);
+                    let same = look
+                        .color
+                        .iter()
+                        .zip(color)
+                        .all(|(a, b)| (a - b).abs() < 0.01);
                     let act = on(Rc::new(move |v, cx| v.restyle(|l| l.color = color, cx)));
                     self.round(("ink", i), shade(color), same, cx, act)
                 });
                 let dots: Vec<_> = dots.collect();
                 all.extend(dots);
                 all.push(part());
+            }
+            Chosen::Changing => {
+                all.push(words("done", "确定", Rc::new(|v, cx| v.settle(cx)), cx));
+                all.push(words("cancel", "取消", Rc::new(|v, cx| v.cancel(cx)), cx));
             }
             Chosen::Note(..) => {}
         }
@@ -349,10 +425,15 @@ impl Desk {
         }
         // Above it where there is room, else below; the bounds are those of the window.
         let up = f32::from(at.top() - room.top());
-        let y = if up > 44. { up - 40. } else { f32::from(at.bottom() - room.top()) + 8. };
+        let y = if up > 44. {
+            up - 40.
+        } else {
+            f32::from(at.bottom() - room.top()) + 8.
+        };
         let y = y.min(f32::from(room.size.height) - 40.);
         let beside = view.read(cx).beside();
-        let x = f32::from(at.left() - room.left()).clamp(6., (f32::from(room.size.width) - 260.).max(6.));
+        let x = f32::from(at.left() - room.left())
+            .clamp(6., (f32::from(room.size.width) - 260.).max(6.));
         let strip = floating().left(px(x + beside)).top(px(y)).children(all);
         Some(strip.into_any_element())
     }
@@ -388,9 +469,15 @@ mod tests {
     fn what_was_written_becomes_a_picture() {
         let mut ink = Ink::default();
         assert!(ink.png().is_none());
-        ink.lines.push((0..40).map(|i| (50. + i as f32 * 2., 60. + (i % 7) as f32 * 3.)).collect());
+        ink.lines.push(
+            (0..40)
+                .map(|i| (50. + i as f32 * 2., 60. + (i % 7) as f32 * 3.))
+                .collect(),
+        );
         ink.lines.push(vec![(60., 100.)]);
-        let png = image::load_from_memory(&ink.png().unwrap()).unwrap().to_rgba8();
+        let png = image::load_from_memory(&ink.png().unwrap())
+            .unwrap()
+            .to_rgba8();
         assert!(png.width() > 300 && png.height() > 150);
         let ink = png.pixels().filter(|p| p.0[3] > 200).count();
         assert!(ink > 1000 && ink < png.pixels().len() / 2);

@@ -753,3 +753,13 @@ fn real_files_are_written_as_they_were() {
     }
     println!("{seen} files");
 }
+
+#[test]
+fn a_bullet_of_a_font_of_symbols_is_drawn_with_another() {
+    let kinds = "<w:numbering><w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"bullet\"/>\
+        <w:lvlText w:val=\"\u{F0B7}\"/><w:rPr><w:rFonts w:ascii=\"Symbol\"/><w:b/></w:rPr></w:lvl></w:abstractNum>\
+        <w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num></w:numbering>";
+    let lists = super::styles::Lists::read(Some(kinds));
+    let look = &lists.level((1, 0)).unwrap().look;
+    assert!(look.find("w:rFonts").is_none() && look.find("w:b").is_some());
+}
