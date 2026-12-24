@@ -108,38 +108,40 @@ pub enum Why {
     Unsure,
 }
 
-/// What the send button's name has in it, in lower case. Nothing else tells it apart: its class is that of most others.
-const SEND: [&str; 20] = [
-    "send", // Also German.
+/// The send button's whole name, as the page may have it in each language. Nothing else tells it apart: its class is that
+/// of most others, and one that merely speaks of sending, such as "Send feedback", is not it.
+const SEND: [&str; 24] = [
+    "Send message",
+    "Send",
     "发送",
+    "发送消息",
+    "傳送訊息",
     "傳送",
+    "メッセージを送信",
+    "プロンプトを送信",
     "送信",
+    "메시지 보내기",
     "보내기",
-    "enviar",
-    "envoyer",
-    "invia",
-    "verzenden",
-    "отправить",
-    "надіслати",
-    "wyślij",
-    "gönder",
-    "kirim",
-    "gửi",
-    "ส่ง",
-    "भेजें",
-    "إرسال",
-    "שליחה",
-    "skicka",
+    "Nachricht senden",
+    "Senden",
+    "Envoyer le message",
+    "Envoyer un message",
+    "Envoyer",
+    "Enviar mensaje",
+    "Enviar mensagem",
+    "Enviar",
+    "Invia messaggio",
+    "Invia",
+    "Bericht verzenden",
+    "Отправить сообщение",
+    "Отправить",
 ];
 
 /// The button that is there now that something is written, and says that it sends. Others come as well, such as the one
 /// that makes the box larger; a page in a language that is not known here has none.
 fn send_button<'a>(before: &[Button], now: &'a [Button]) -> Option<&'a Button> {
     let sends = |b: &&Button| {
-        let name = b.name.to_lowercase();
-        b.enabled
-            && !before.iter().any(|a| a.id == b.id)
-            && SEND.iter().any(|word| name.contains(word))
+        b.enabled && SEND.contains(&b.name.trim()) && !before.iter().any(|a| a.id == b.id)
     };
     let mut found = now.iter().filter(sends);
     match (found.next(), found.next()) {
@@ -240,6 +242,9 @@ pub fn send(
         });
     };
     let button = send_button(&before.buttons, &taken.buttons).ok_or(Why::NoButton)?;
+    if !step(Step::Writing) {
+        return Err(Why::Stopped);
+    }
     if !g.press(button) {
         return Err(Why::NoButton);
     }
@@ -442,11 +447,11 @@ mod tests {
 
         // One alone is not it for that.
         let mut other = app(Place::New, "");
-        other.shows = vec![button(3, "使用全螢幕輸入模式")];
+        other.shows = vec![button(3, "使用全螢幕輸入模式"), button(4, "Send feedback")];
         assert_eq!(ask(&mut other), Err(Why::NoButton));
 
         let mut two = app(Place::New, "");
-        two.shows = vec![button(3, "Send a"), button(4, "Send b")];
+        two.shows = vec![button(3, "Send"), button(4, "Send message")];
         assert_eq!(ask(&mut two), Err(Why::NoButton));
 
         let mut gone = app(Place::New, "");
@@ -487,6 +492,21 @@ mod tests {
             assert_eq!(done, Err(Why::Stopped), "in look {stop}");
             assert!(app.did.iter().all(|at| *at < stop), "{:?}", app.did);
         }
+
+        // And between the last look and the press.
+        let mut asked = 0;
+        let all = |_| {
+            asked += 1;
+            true
+        };
+        assert_eq!(send(&mut app(Place::Chat, ""), QUESTION, all), Ok(()));
+        let (mut app, mut n) = (app(Place::Chat, ""), 0);
+        // The last two are the one before the press and `Sent`.
+        let done = send(&mut app, QUESTION, |_| {
+            n += 1;
+            n < asked - 1
+        });
+        assert_eq!((done, app.pressed.len()), (Err(Why::Stopped), 0));
     }
 
     #[test]

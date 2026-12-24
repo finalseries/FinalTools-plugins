@@ -191,6 +191,7 @@ fn a_key_is_checked_kept_and_not_shown() {
         option: option.into(),
     };
     event(&mut panel, to("api"));
+    let before = panel.saving.unwrap();
     enter(&mut panel, "a");
     assert!(asked().is_empty() && has(&panel, "trouble"));
     let key = |value: &str| Event::Submitted {
@@ -212,26 +213,24 @@ fn a_key_is_checked_kept_and_not_shown() {
         };
         sent.into_iter().filter_map(save).collect()
     };
-    let first = saves(sent());
-    assert_eq!(first.last().unwrap().1, api());
+    let with = saves(sent()).pop().unwrap();
+    assert_eq!(with.1, api());
+    let answer = |panel: &mut Panel, request, outcome| {
+        panel.hear(ToPlugin::Saved { request, outcome }, &[]);
+        let all = sent();
+        let note = |(m, _): &&(FromPlugin, Vec<u8>)| matches!(m, FromPlugin::Notify { .. });
+        all.iter().filter(note).count()
+    };
+    // The first failed, but the key was kept after it, and can be taken away again.
+    assert_eq!(answer(&mut panel, before, SaveOutcome::Failed), 0);
+    assert_eq!(answer(&mut panel, with.0, SaveOutcome::Saved), 0);
     click(&mut panel, "change_key");
     click(&mut panel, "forget_key");
-    assert_eq!(saves(sent()).pop().unwrap().1.key, "");
-
-    let request = first[0].0;
-    let saved = |outcome| ToPlugin::Saved { request, outcome };
-    panel.hear(saved(SaveOutcome::Saved), &[]);
+    let gone = saves(sent()).pop().unwrap();
+    assert_eq!(gone.1.key, "");
+    // Once the last one failed the person is told, and nothing is saved after it.
+    assert_eq!(answer(&mut panel, gone.0, SaveOutcome::Failed), 1);
     event(&mut panel, key("AIza-abcdefgh"));
-    assert_eq!(saves(sent()).len(), 1);
-    // One that failed is told once, and nothing is saved after it.
-    for told in [1, 0] {
-        panel.hear(saved(SaveOutcome::Failed), &[]);
-        let notes = sent();
-        let notes = notes
-            .iter()
-            .filter(|(m, _)| matches!(m, FromPlugin::Notify { .. }));
-        assert_eq!(notes.count(), told);
-    }
     click(&mut panel, "forget_key");
     assert!(saves(sent()).is_empty());
 }

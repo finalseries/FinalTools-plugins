@@ -54,4 +54,4 @@ cargo test -p gemini --test host -- --ignored --nocapture     # 真的往本机�
 
 `src/app.rs` 是发送的步骤和什么时候停手，`src/win.rs` 是 UI Automation、剪贴板和打开网址，全部 `unsafe` 代码都在这个文件里；`src/api.rs` 是 Google 的接口，`src/answer.rs` 把回答排成面板能显示的样子，`src/panel.rs` 是面板。
 
-Gemini 改版后先看 `win.rs` 的 `look_at`：输入框认的是 `ql-editor`（空的时候有 `ql-blank`），「新对话」认的是 `side-nav-sparkle-button` 或指向 `gemini.google.com` 首页的链接，发送按钮是写进字之后多出来的按钮里，名称有「发送」的那一个（`app.rs` 的 `SEND` 列了二十种语言的说法；它的 class 和别的按钮一样，认不出来）。
+Gemini 改版后先看 `win.rs` 的 `look_at`：输入框认的是 `ql-editor`（空的时候有 `ql-blank`），「新对话」认的是 `side-nav-sparkle-button` 或指向 `gemini.google.com` 首页的链接，发送按钮是写进字之后多出来的按钮里，名称就是「发送」的那一个（各种语言的完整名称列在 `app.rs` 的 `SEND`；它的 class 和别的按钮一样，认不出来）。

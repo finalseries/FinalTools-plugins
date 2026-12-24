@@ -66,6 +66,8 @@ pub struct Panel {
     kept: Kept,
     /// What the host was last given.
     saved: Kept,
+    /// The save that has it.
+    saving: Option<RequestId>,
     /// The host has a record that may be written over.
     keeps: bool,
     next: u32,
@@ -115,6 +117,7 @@ impl Panel {
             saved: kept.clone(),
             draft: kept.key.is_empty().then(String::new),
             kept,
+            saving: None,
             keeps,
             next: 0,
             sending: None,
@@ -139,10 +142,14 @@ impl Panel {
             ToPlugin::Input { text } => self.write(text),
             ToPlugin::Event { event } => question = self.event(event),
             ToPlugin::Http { request, outcome } => self.answered(request, outcome, payload),
-            ToPlugin::Saved { outcome, .. } if self.keeps && outcome != SaveOutcome::Saved => {
-                self.keeps = false;
-                let text = "没有保存成功：下次打开时要重新填密钥和选择";
-                self.remote.notify(text, Level::Warning);
+            // What became of one before it does not matter: the last has everything.
+            ToPlugin::Saved { request, outcome } if self.saving == Some(request) => {
+                self.saving = None;
+                if outcome != SaveOutcome::Saved {
+                    self.keeps = false;
+                    let text = "没有保存成功：下次打开时要重新填密钥和选择";
+                    self.remote.notify(text, Level::Warning);
+                }
             }
             _ => {}
         }
@@ -240,6 +247,7 @@ impl Panel {
         let request = RequestId(self.number());
         let record = serde_json::to_vec(&self.kept).unwrap_or_default();
         self.remote.save(request, &record);
+        self.saving = Some(request);
         self.saved = self.kept.clone();
     }
 
