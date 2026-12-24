@@ -15,7 +15,9 @@ use common::*;
 use safe_read::facts::{About, Count, Counting, Fact, Tree};
 use safe_read::{Action, Reason, State, Why};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS};
+use windows::Win32::Foundation::{
+    ERROR_NOT_FOUND, NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS,
+};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES,
@@ -119,6 +121,30 @@ unsafe fn give(info: &CF_CALLBACK_INFO, status: NTSTATUS, bytes: &[u8], offset: 
     let _ = unsafe { CfExecute(&operation, &mut parameters) };
 }
 
+/// Where there was no such folder yet, Windows begins with it at the first, and may not find what a second one needs at the
+/// same moment.
+fn register(
+    root: &HSTRING,
+    registration: &CF_SYNC_REGISTRATION,
+    policies: &CF_SYNC_POLICIES,
+) -> windows::core::Result<()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let by = Instant::now() + Duration::from_secs(5);
+    loop {
+        // SAFETY: every string and structure outlives the call.
+        let done =
+            unsafe { CfRegisterSyncRoot(root, registration, policies, CF_REGISTER_FLAG_NONE) };
+        match done {
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() && Instant::now() < by => {
+                println!("not registered yet: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// A folder whose files are online.
 struct Online {
     folder: Folder,
@@ -176,9 +202,9 @@ impl Online {
                 Callback: None,
             },
         ];
+        register(&root, &registration, &policies)?;
         // SAFETY: every string and structure outlives its call; the cloud outlives the connection (`drop`).
         let key = unsafe {
-            CfRegisterSyncRoot(&root, &registration, &policies, CF_REGISTER_FLAG_NONE)?;
             CfConnectSyncRoot(
                 &root,
                 table.as_ptr(),

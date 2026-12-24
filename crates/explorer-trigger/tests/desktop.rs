@@ -10,7 +10,7 @@
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -275,7 +275,9 @@ impl Desk {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let folder = (0..)
+        // Never one of the same name again: File Explorer remembers how the last one was sorted.
+        static FOLDERS: AtomicU32 = AtomicU32::new(0);
+        let folder = std::iter::repeat_with(|| FOLDERS.fetch_add(1, Ordering::Relaxed))
             .map(|n| std::env::temp_dir().join(format!("trigger-desk-{}-{n}", std::process::id())))
             .find(|f| match std::fs::create_dir(f) {
                 Ok(()) => true,
