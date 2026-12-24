@@ -139,7 +139,11 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     // One that is not there yet: it is removed with what is in it.
     let folder = (0..)
         .map(|n| std::env::temp_dir().join(format!("preview-host-{}-{n}", std::process::id())))
-        .find(|folder| std::fs::create_dir(folder).is_ok())
+        .find(|folder| match std::fs::create_dir(folder) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("{}: {e}", folder.display()),
+        })
         .unwrap();
     let file = |name: &str, bytes: &[u8]| {
         let path = folder.join(name);
@@ -188,8 +192,10 @@ fn it_reads_what_is_dropped_and_leaves_nobody_and_nothing() {
     tree(&mut run, |t| read(t, 9));
 
     // The preview breaks: that is said, and the next file is shown by a new one.
+    until("one waits for the next file", SOON, || {
+        !preview_of(plugin).1.is_empty()
+    });
     let (preview, readers) = preview_of(plugin);
-    assert!(!readers.is_empty(), "one waits for the next file");
     end(preview);
     tree(&mut run, |t| says(t, "says").contains("意外结束"));
     until("its readers end with it", SOON, || gone(&readers));

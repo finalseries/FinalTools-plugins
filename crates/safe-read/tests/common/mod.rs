@@ -20,6 +20,7 @@ impl Folder {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let base =
             std::env::var_os("SAFE_READ_TEST_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        std::fs::create_dir_all(&base).unwrap();
         loop {
             let number = NUMBER.fetch_add(1, Ordering::Relaxed);
             let folder = base.join(format!("safe-read-{name}-{}-{number}", std::process::id()));

@@ -409,8 +409,9 @@ fn by_kind(
             };
             decoders.iter().find(takes)
         });
-        // It does not begin as files of that format do, so it is none, and not one that Windows lacks something for. Without
-        // that the decoder is not asked.
+        // Every file of the formats Windows may lack something for begins as `by_head` knows. This one does not, whatever its
+        // extension says: its content is not what it should be, and to blame Windows would be wrong. `End::NoSupport` is for
+        // files that are of the format. The decoder is not asked, since it could not tell.
         let of = extension.and_then(Format::of_extension);
         if let (Some(decoder), Some(format)) = (named, of) {
             if decoder.formats().contains(&format) && !decoder.has_support(format) {

@@ -10,7 +10,7 @@ use std::os::windows::io::AsRawHandle;
 use std::time::{Duration, Instant};
 
 use common::*;
-use safe_read::{Action, Reason, State};
+use safe_read::{Action, Reason, Selected, State};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::IO::{DeviceIoControl, OVERLAPPED};
@@ -257,14 +257,14 @@ fn a_worker_that_does_not_listen_keeps_nobody_waiting() {
         (config.arguments, config.ahead) = (vec!["deaf".into()], ahead);
         let preview = Preview::with(config);
         let long = format!(r"\\?\C:\{}a.png", r"none\".repeat(6_000));
-        preview.select(&long);
-        // The second one is told to a spare worker, if there is one.
-        std::thread::sleep(Duration::from_millis(500));
-        for path in [&long, r"C:\none\last.png"] {
+        let file = |path: &str| Selected::File(path.into());
+        for path in [&long, &long, r"C:\none\last.png"] {
             let began = Instant::now();
-            preview.select(path);
-            preview.until(SOON, |v| v.name == *path.rsplit('\\').next().unwrap());
+            let choice = preview.previewer.select(file(path));
+            preview.until(SOON, |v| v.choice == choice);
             assert!(began.elapsed() < Duration::from_millis(200));
+            // By then it was told to a worker, and from the second one on to a spare one, if there is one.
+            std::thread::sleep(Duration::from_millis(500));
         }
         let began = Instant::now();
         drop(preview);
