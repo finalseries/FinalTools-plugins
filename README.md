@@ -32,6 +32,7 @@ testdata/            生成的测试图片与生成脚本
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 | [音量](plugins/volume/) | 分别调整播放设备和每个应用的音量，一键静音 |
 | [问 Gemini](plugins/gemini/) | 打一句话按 Enter，在 Gemini 桌面版开新对话并发送；也可以用你自己的 Gemini API 密钥，直接在面板里看回答、接着追问 |
+| [网速测试](plugins/netspeed/) | 测下载、上传速度和延迟，约 15 秒；连接 Cloudflare 的测速服务器，按了才开始 |
 | [显示器亮度](plugins/display/) | 调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕；多个显示器可以一起调亮或调暗 |
 | [浏览历史](plugins/history/) | 一次搜索所有浏览器的历史记录，用默认浏览器打开；只读取，不联网 |
 | [汇率换算](plugins/currency/) | 打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制；每日参考汇率，金额只在本机计算 |
