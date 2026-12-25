@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -839,6 +839,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]
@@ -921,10 +922,11 @@ dependencies = [
 
 [[package]]
 name = "display"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "shown-pictures",
  "windows 0.101.0",
 ]
 
@@ -962,7 +964,7 @@ dependencies = [
 
 [[package]]
 name = "editor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -1471,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "gemini"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2273,11 +2275,12 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "serde_json",
+ "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]
@@ -2538,7 +2541,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2546,6 +2549,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "serde_json",
+ "shown-pictures",
 ]
 
 [[package]]
@@ -4386,6 +4390,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "shown-pictures"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+]
+
+[[package]]
 name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5207,10 +5218,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volume"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]

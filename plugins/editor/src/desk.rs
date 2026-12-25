@@ -1,6 +1,7 @@
 //! One window: the bars, the document in the middle, and what happens to its file.
 
 mod bars;
+mod export;
 mod menus;
 mod signing;
 #[cfg(test)]
@@ -59,6 +60,12 @@ enum Page {
 
 const OTHER: &str = "文件已经重新打开过，没有放进去，请再选一次";
 const NO_PICTURE: &str = "这不是能放进来的图片";
+
+/// Where a file that is nowhere yet is offered a place.
+fn documents() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    home.unwrap_or_default().join("Documents")
+}
 
 /// What a box below the buttons is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -903,12 +910,7 @@ impl Desk {
         let end = self.kind.end();
         let (folder, name) = match self.path() {
             Some(path) => (path.parent().unwrap_or(path).to_owned(), self.file.name()),
-            None => {
-                let home = std::env::var_os("USERPROFILE")
-                    .map(PathBuf::from)
-                    .unwrap_or_default();
-                (home.join("Documents"), format!("未命名.{end}"))
-            }
+            None => (documents(), format!("未命名.{end}")),
         };
         let path = cx.prompt_for_new_path(&folder, Some(&name));
         cx.spawn_in(window, async move |desk, cx| {

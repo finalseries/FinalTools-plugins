@@ -218,11 +218,23 @@ fn enter_sends_to_the_gemini_app_and_the_panel_goes() {
 }
 
 #[test]
-fn a_question_the_panel_is_opened_with_goes_at_once() {
-    let mut panel = open(&desk(), None);
-    write(&mut panel, "a");
-    let entered = Event::Entered { text: "a".into() };
-    assert_eq!(event(&mut panel, entered).unwrap().text, "a");
+fn a_question_the_panel_is_opened_with_waits_for_the_choice_of_whom_to_ask() {
+    let desk = desk();
+    let mut panel = open(&desk, None);
+    let entered = |panel: &mut Panel| {
+        write(panel, "a");
+        event(panel, Event::Entered { text: "a".into() })
+    };
+    assert_eq!(entered(&mut panel), None);
+    assert!(can(&panel, "ask") && can(&panel, "next") && !has(&panel, "busy"));
+    choose(&mut panel, "who", "grok");
+    assert!(desk.did().is_empty());
+    act(&mut panel, "ask");
+    assert_eq!(desk.did(), ["open https://grok.com/?q=a"]);
+    // And Enter alone sends it to the one that was there.
+    let mut panel = open(&desk, None);
+    entered(&mut panel);
+    assert_eq!(act(&mut panel, "ask").unwrap().text, "a");
 }
 
 #[test]

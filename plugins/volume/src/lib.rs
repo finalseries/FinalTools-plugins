@@ -112,7 +112,7 @@ mod plugin {
             std::thread::spawn(move || {
                 icons::work(&asked, kept, |id, png| {
                     shown.upgrade().is_some_and(|panel| {
-                        let panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
+                        let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                         panel.picture(id, png)
                     })
                 });
