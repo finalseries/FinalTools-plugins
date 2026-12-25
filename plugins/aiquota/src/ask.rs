@@ -615,7 +615,9 @@ fn codex_cards(answer: &Value) -> (Vec<Card>, bool) {
         all.resize(count.min(MOST_CARDS) as usize, Card::default());
     }
     let few = all.len() < MOST_CARDS as usize;
-    let listed = cards["credits"].is_array() && few && all.iter().all(|c| c.id.is_some());
+    let told = cards["availableCount"].as_u64();
+    let each = told.is_none_or(|told| told == all.len() as u64);
+    let listed = cards["credits"].is_array() && few && each && all.iter().all(|c| c.id.is_some());
     (all, listed)
 }
 
@@ -743,6 +745,9 @@ mod tests {
         }
         let said = json!({"rateLimitResetCredits": {"availableCount": 0, "credits": []}});
         assert_eq!(codex_cards(&said), (vec![], true));
+        let one = json!([{"id": "a", "status": "available"}]);
+        let said = json!({"rateLimitResetCredits": {"availableCount": 2, "credits": one}});
+        assert_eq!(codex_cards(&said), (vec![card(Some("a"), None)], false));
         let said = json!({"rateLimitResetCredits": {"credits": [{"status": "available"}]}});
         assert_eq!(codex_cards(&said), (vec![card(None, None)], false));
 

@@ -23,6 +23,7 @@ pub struct Kept {
     pub unwanted: BTreeSet<Account>,
     pub said: BTreeMap<Account, Reading>,
     /// Uses of a card of which nobody knows yet what came of them.
+    #[serde(rename = "uses")]
     pub pending: Vec<Pending>,
     pub remind: Remind,
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -109,11 +109,24 @@ impl State {
         self.accounts().into_iter().filter(on).collect()
     }
 
-    /// Turns off what there is no room for: first what nothing is known of, so not what the person sees.
-    fn fit(&mut self) -> bool {
+    /// What was kept could be read after all, or is begun anew.
+    fn begin(&mut self, kept: Kept) {
+        (self.kept, self.unread) = (kept, false);
+        // Not everything that was said is in it.
+        self.now.values_mut().for_each(|of| of.tried = None);
+        // A use that was asked for before may be: the person is to be told that first.
+        if matches!(self.view, View::Card(_)) {
+            self.view = View::Dials;
+        }
+    }
+
+    /// Turns off what there is no room for: first what was not among `before`, which the person sees, then what was not
+    /// heard of for the longest time.
+    fn fit(&mut self, before: &[Account]) -> bool {
         let mut on = self.shown();
         let over = on.len().saturating_sub(MAX_GAUGES);
-        on.sort_by_key(|a| (self.kept.said.contains_key(a), std::cmp::Reverse(*a)));
+        let heard = |a: &Account| self.kept.said.get(a).map(|r| r.at);
+        on.sort_by_key(|a| (before.contains(a), heard(a), std::cmp::Reverse(*a)));
         self.kept.off.extend(on.into_iter().take(over));
         over > 0
     }
@@ -173,21 +186,23 @@ impl Hub {
         }
     }
 
-    /// Which programs are there now.
-    fn find(&self, state: &mut State) {
-        let missing = ALL.map(|service| self.world.find(service).is_none());
+    /// The programs that are there now, in the order of [`ALL`].
+    fn find(&self, state: &mut State) -> [Option<PathBuf>; ALL.len()] {
+        let programs = ALL.map(|service| self.world.find(service));
+        let before = state.shown();
         for account in state.accounts() {
             let of = state.now.entry(account).or_default();
-            of.missing = missing[account.service as usize];
+            of.missing = programs[account.service as usize].is_none();
             match of.failure {
                 _ if of.missing => of.failure = Some(Failure::Missing),
                 Some(Failure::Missing) => of.failure = None,
                 _ => {}
             }
         }
-        if state.fit() {
+        if state.fit(&before) {
             self.save(state);
         }
+        programs
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -240,15 +255,15 @@ impl Hub {
         if state.unread {
             // Another program may have had it open.
             if let Some(kept) = self.store.read() {
-                (state.kept, state.unread) = (kept, false);
+                state.begin(kept);
             }
         }
         self.sweep(state);
-        self.find(state);
+        let programs = self.find(state);
         let now = self.world.now();
         for account in state.shown() {
             let of = state.now.entry(account).or_default();
-            let program = self.world.find(account.service);
+            let program = programs[account.service as usize].clone();
             let Some(program) = program.filter(|_| !of.busy) else {
                 continue;
             };
@@ -300,18 +315,20 @@ impl Hub {
                 cards,
                 listed,
             }) => {
+                // A card that is not there any more can be asked about no more. Only who it is now tells whose these are.
+                kept.pending.retain(|p| {
+                    let theirs = p.service == account.service && Some(&p.mail) == mail.as_ref();
+                    let gone = match &p.card {
+                        Some(_) => cards.iter().all(|c| c.id != p.card),
+                        None => cards.is_empty(),
+                    };
+                    !(theirs && listed && gone || p.expires.is_some_and(|e| e <= at))
+                });
                 let old = kept.said.remove(&account);
                 let mail = match mail {
                     Some(mail) => (Some(mail), at),
                     None => old.map_or((None, 0), |old| (old.mail, old.mail_at)),
                 };
-                // A card that is not there any more can be asked about no more.
-                kept.pending.retain(|p| {
-                    let theirs = p.service == account.service && Some(&p.mail) == mail.0.as_ref();
-                    let listed = listed && p.card.is_some();
-                    let gone = listed && cards.iter().all(|c| c.id != p.card);
-                    !(theirs && (gone || p.expires.is_some_and(|e| e <= at)))
-                });
                 if let View::Card(using) = view {
                     let unsure = using.outcome == Some(Outcome::Unsure);
                     let asks = using.asked && using.outcome.is_none();
@@ -372,7 +389,7 @@ impl Hub {
                 "again" => self.ask(&mut state, true),
                 "restart" if state.unread => {
                     if let Some(kept) = self.store.restart(self.world.now()) {
-                        (state.kept, state.unread) = (kept, false);
+                        state.begin(kept);
                         self.ask(&mut state, false);
                     }
                 }
@@ -1291,11 +1308,34 @@ mod tests {
         };
         assert_eq!(look(counted).dials()[0].title, "没有收到确认");
         assert_eq!(pending().len(), 1);
+        // Nor does what is somebody's nobody knows.
+        let nobody = Said {
+            mail: None,
+            ..with_card(24.0, &[("d", DAY)])
+        };
+        assert_eq!(look(nobody).dials()[0].title, "没有收到确认");
         let gone = look(with_card(24.0, &[("d", DAY)]));
         assert_eq!(gone.dials()[0].title, "这张重置卡不在了");
         press(&hub, CODEX, "use");
         settled(&hub);
         assert_eq!((lock(&world.used).len(), pending().len()), (2, 0));
+
+        // One without a name is gone when there is none.
+        press(&hub, CODEX, "back");
+        let counted = Said {
+            cards: vec![Card::default()],
+            listed: false,
+            ..with_card(24.0, &[])
+        };
+        look(counted);
+        press(&hub, CODEX, "card");
+        *lock(&world.outcomes) = vec![Outcome::Unsure];
+        press(&hub, CODEX, "use");
+        settled(&hub);
+        assert_eq!(pending().len(), 1);
+        let gone = look(with_card(24.0, &[]));
+        assert_eq!(gone.dials()[0].title, "这张重置卡不在了");
+        assert_eq!(pending().len(), 0);
 
         // Claude's are used on its page.
         let cards = with_card(50.0, &[("b", DAY)]);
@@ -1306,7 +1346,45 @@ mod tests {
         press(&hub, CLAUDE, "use");
         settled(&hub);
         assert_eq!(*lock(&world.browsed), [super::CLAUDE]);
-        assert_eq!(lock(&world.used).len(), 2);
+        assert_eq!(lock(&world.used).len(), 3);
+    }
+
+    #[test]
+    fn a_use_that_was_asked_for_is_not_forgotten_while_nothing_can_be_read() {
+        let folder = Folder::new();
+        let world = world(&[(CODEX, Ok(with_card(24.0, &[("a", DAY)])))]);
+        let store = Store::new(folder.0.clone());
+        let before = Pending {
+            key: "the-key".into(),
+            service: Service::ChatGpt,
+            mail: "a@example.com".into(),
+            card: Some("a".into()),
+            expires: Some(NOW + DAY),
+        };
+        store.write(&Kept {
+            pending: vec![before.clone()],
+            ..Kept::default()
+        });
+        let file = folder.0.join("kept.json");
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let hub = hub(&folder, &world);
+        hub.open();
+        settled(&hub);
+        press(&hub, CODEX, "card");
+        assert_eq!(settled(&hub).dials()[0].title, "使用 1 张重置卡？");
+        std::fs::write(&file, good).unwrap();
+        hub.look(false);
+        settled(&hub);
+        press(&hub, CODEX, "use");
+        settled(&hub);
+        assert_eq!(*lock(&world.used), []);
+        press(&hub, CODEX, "card");
+        assert_eq!(settled(&hub).dials()[0].title, "再确认一次？");
+        *lock(&world.outcomes) = vec![Outcome::Reset];
+        press(&hub, CODEX, "use");
+        settled(&hub);
+        assert_eq!(*lock(&world.used), [before]);
     }
 
     #[test]
@@ -1438,6 +1516,18 @@ mod tests {
         switch("agy-4", false);
         assert_eq!(switch("grok", true).gauges.len(), 5);
         assert_eq!(asked(&world), [GROK]);
+
+        // One is taken from the computer, its place is given away, and it is back: what is seen stays.
+        let gone = lock(&world.says).remove(&CLAUDE).unwrap();
+        click(&hub, "again");
+        assert_eq!(switch("agy-5", true).gauges.len(), 5);
+        lock(&world.says).insert(CLAUDE, gone);
+        asked(&world);
+        click(&hub, "again");
+        let five = [GROK, GEMINI, SECOND, gemini(3), gemini(5)];
+        assert_eq!(asked(&world), five);
+        let off = [CLAUDE, CODEX, gemini(4)];
+        assert_eq!(store.read().unwrap().off, off.into());
     }
 
     #[test]
