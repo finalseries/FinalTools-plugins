@@ -356,6 +356,23 @@ fn a_text_is_seen_as_the_person_wants_it() {
     let same = stage.show(&stage.file("right.py", &mixed));
     nap(200);
     same.keep("right-code");
+    // What it begins with is at the right of all the spaces.
+    let far = format!("{}{}", "שלום עולם".repeat(4), " ".repeat(3_000));
+    let far = stage.show(&stage.file("far.txt", far));
+    far.press("自动换行：开");
+    far.press("行号：开");
+    let text = |look: &Look| {
+        let back = look.dots[look.dots.len() / 2 + 40];
+        let differs = |dot: Dot| dot.iter().zip(back).any(|(a, b)| a.abs_diff(b) > 90);
+        look.count(20..look.size.0 - 20, differs)
+    };
+    assert_eq!(text(&far.look(far.content)), 0);
+    far.wheel(WM_MOUSEHWHEEL, 250, false);
+    far.wheel(WM_MOUSEHWHEEL, 250, false);
+    far.keep("far");
+    assert!(text(&far.look(far.content)) > 200);
+    far.press("自动换行：关");
+    far.press("行号：关");
     let patch = "--- a\n+++ b\n@@ -1 +1 @@\n-old\n+new\n same\n";
     let patch = stage.show(&stage.file("a.diff", patch));
     nap(200);

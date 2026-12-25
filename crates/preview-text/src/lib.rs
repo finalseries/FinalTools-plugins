@@ -19,5 +19,6 @@ pub mod kind;
 mod lex;
 mod line;
 mod page;
+mod side;
 
 pub use decoder::{Text, LIMIT};

@@ -371,20 +371,26 @@ pub(super) fn markdown(at: &mut At) {
     }
 }
 
-/// Where in a line, that begins at `first`, there are some of these signs together, and past the next that are as many.
+/// Where in a line, that begins at `first`, there are some of these signs together, and past the next that are as many. The
+/// first of them may be written with a `\\` before it, and then it may be the others that count.
 fn runs(line: &[u8], first: usize) -> Vec<(usize, Option<usize>)> {
     let mut runs = Vec::new();
-    let mut open = HashMap::new();
-    let mut n = 0;
-    while let Some(next) = memchr::memchr(b'`', &line[n..]) {
-        let start = n + next;
-        n = start + line[start..].iter().take_while(|b| **b == b'`').count();
-        if let Some(before) = open.insert(n - start, runs.len()) {
-            let before: &mut (_, Option<usize>) = &mut runs[before];
-            before.1 = Some(first + n);
+    // For so many, where the next ones end, from the end on.
+    let mut next = HashMap::new();
+    let mut n = line.len();
+    while let Some(last) = memchr::memrchr(b'`', &line[..n]) {
+        let end = last + 1;
+        let before = line[..end].iter().rev().take_while(|b| **b == b'`');
+        let long = before.count();
+        n = end - long;
+        let closed = |long: usize| next.get(&long).copied();
+        if long > 1 && line[..n].ends_with(b"\\") {
+            runs.push((first + n + 1, closed(long - 1)));
         }
-        runs.push((first + start, None));
+        runs.push((first + n, closed(long)));
+        next.insert(long, first + end);
     }
+    runs.reverse();
     runs
 }
 

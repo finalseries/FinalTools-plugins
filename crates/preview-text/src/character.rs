@@ -2,7 +2,8 @@
 //! order than they are in, is written out.
 
 use unicode_segmentation::UnicodeSegmentation;
-use windows::Win32::Globalization::*;
+
+use crate::side::goes_right;
 
 /// A character has no more codes than this. Whatever goes on is the next one, or one of them could be a whole file.
 const CODES: usize = 32;
@@ -125,25 +126,6 @@ pub(crate) fn is_from_right(c: char) -> bool {
 /// <https://www.unicode.org/reports/tr9/#The_Paragraph_Level>
 pub(crate) fn begins_right(line: &str) -> bool {
     line.chars().find_map(goes_right).unwrap_or(false)
-}
-
-/// Whether it has those around it go from the right, or from the left, if either.
-/// <https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-getstringtypew>
-#[allow(unsafe_code)]
-fn goes_right(c: char) -> Option<bool> {
-    // Windows says nothing of what takes two units; there, letters are what counts.
-    let mut units = [0; 2];
-    let [unit] = *c.encode_utf16(&mut units) else {
-        return c.is_alphabetic().then(|| is_from_right(c));
-    };
-    let mut class = [0];
-    // SAFETY: it is told of one unit, and writes one number for each.
-    let said = unsafe { GetStringTypeW(CT_CTYPE2, &[unit], class.as_mut_ptr()) };
-    match (said.is_ok(), u32::from(class[0])) {
-        (true, C2_LEFTTORIGHT) => Some(false),
-        (true, C2_RIGHTTOLEFT) => Some(true),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

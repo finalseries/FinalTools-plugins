@@ -386,6 +386,9 @@ fn a_script_is_one_by_its_type_and_ends_with_its_tag() {
         " TYPE='application/javascript'",
         " type = \"text/javascript; a\"",
         " src='a'",
+        " type=module\u{C}defer",
+        " type=text/javascript1.5",
+        " type=text/jscript",
     ] {
         assert!(has(&format!("<script{kind}>const a</script>")), "{kind}");
     }
@@ -413,6 +416,9 @@ fn a_pattern_may_be_first_in_a_string() {
 fn code_in_a_line_ends_with_as_many_signs() {
     check("md", "a `b ``c` d`` e", &["t`b ``c`"]);
     check("md", "``a ` b`` `c", &["t``a ` b``"]);
+    check("md", r"a \``b`", &["t`b`"]);
+    check("md", r"\`a` `b\`", &["t` `"]);
+    check("md", r"`a\` b \\`c`", &[r"t`a\`", "t`c`"]);
 }
 
 /// Nothing in a file has it take more than so many times as long as another of its size.

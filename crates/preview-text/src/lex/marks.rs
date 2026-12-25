@@ -112,7 +112,10 @@ fn value<'a>(at: &At<'a>) -> &'a str {
     let end = match rest.as_bytes().first() {
         Some(b'"') => rest[1..].find('"').map(|n| 1..n + 1),
         Some(b'\'') => rest[1..].find('\'').map(|n| 1..n + 1),
-        _ => rest.find([' ', '\t', '\r', '\n', '>']).map(|n| 0..n),
+        _ => {
+            let ends = |c: char| c.is_ascii_whitespace() || c == '>';
+            rest.find(ends).map(|n| 0..n)
+        }
     };
     end.map_or("", |range| &rest[range])
 }
@@ -122,16 +125,31 @@ fn value<'a>(at: &At<'a>) -> &'a str {
 fn is_script(kind: &str) -> bool {
     let kind = kind.split(';').next().unwrap_or_default().trim();
     let kind = kind.to_ascii_lowercase();
-    let of = |place: &str| {
-        let name = kind.strip_prefix(place)?.strip_prefix('/')?;
-        Some(name.strip_prefix("x-").unwrap_or(name))
-    };
-    let name = of("text").or_else(|| of("application"));
-    matches!(kind.as_str(), "" | "module")
-        || matches!(
-            name,
-            Some("javascript" | "ecmascript" | "babel" | "jsx" | "typescript")
-        )
+    // The last of them are what others turn into one.
+    const SCRIPTS: [&str; 21] = [
+        "",
+        "module",
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+        "text/babel",
+        "text/jsx",
+        "text/typescript",
+    ];
+    SCRIPTS.contains(&kind.as_str())
 }
 
 /// Where the tag comes that ends it.

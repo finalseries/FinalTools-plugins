@@ -89,10 +89,12 @@ impl Painter<'_> {
             // SAFETY: as in `clusters`; `about` outlives the call.
             unsafe {
                 layout.GetMetrics(&mut about)?;
+                let mut wide = about.width;
                 if !code.wraps {
                     // What begins at the right begins at the right of that.
                     let whole = about.widthIncludingTrailingWhitespace.ceil();
                     layout.SetMaxWidth(code.room.max(whole))?;
+                    wide = whole;
                 }
                 let mut count = about.lineCount;
                 let mut all = vec![DWRITE_LINE_METRICS::default(); count as usize];
@@ -101,7 +103,7 @@ impl Painter<'_> {
                 let long = all.iter().map(|row| long.take(row.length as usize));
                 Ok(Rows {
                     long: long.collect(),
-                    wide: about.width,
+                    wide,
                     laid: Some(Laid(layout.clone())),
                 })
             }
