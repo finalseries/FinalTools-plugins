@@ -119,11 +119,12 @@ impl Panel {
             remote.notify("之前的设置已损坏，密钥要重新填", Level::Warning);
         }
         let apps = Who::ALL.map(|who| desktop.installed(who));
-        let kept = kept.unwrap_or_else(|| {
+        let mut kept = kept.unwrap_or_else(|| {
             // Whoever's app is here is who the person uses.
             let first = Who::ALL.into_iter().zip(apps).find(|(_, app)| *app);
             Kept::new(first.map(|(who, _)| who).unwrap_or_default())
         });
+        kept.who = kept.first.unwrap_or(kept.who);
         let talks = Who::ALL.map(|who| Talk {
             draft: kept.of(who).key.is_empty().then(String::new),
             ..Talk::default()
@@ -247,6 +248,9 @@ impl Panel {
                 }
                 _ => {}
             },
+            Event::Switched { id, on } if id == "first" => {
+                self.kept.first = on.then_some(self.who());
+            }
             // An answer may have any link in it.
             Event::LinkClicked { link, .. } if link.starts_with("https://") => {
                 self.desktop.browse(&link);

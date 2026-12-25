@@ -242,7 +242,7 @@ impl Panel {
             children.push(node(
                 "model",
                 Kind::Select {
-                    label: "模型".into(),
+                    label: "默认模型".into(),
                     options: options.map(|m| option(m.id, &m.label())).collect(),
                     chosen: model.id.into(),
                     placeholder: String::new(),
@@ -255,6 +255,15 @@ impl Panel {
             children.push(text("price", &price, TextStyle::Hint));
             children.push(text("data", who.data_use(), TextStyle::Hint));
         }
+        children.push(node(
+            "first",
+            Kind::Toggle {
+                label: format!("每次打开都先问 {}（都不开就是上次用的那一家）", who.name()),
+                on: self.kept.first == Some(who),
+                check: false,
+                enabled: true,
+            },
+        ));
         vec![action("back", "返回提问", "", true)]
     }
 

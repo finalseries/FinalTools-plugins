@@ -29,6 +29,9 @@ pub struct Own {
 pub struct Kept {
     v: u32,
     pub who: Who,
+    /// Who is chosen whenever the panel opens; none for the one it was left at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Who>,
     gemini: Own,
     claude: Own,
     chatgpt: Own,
@@ -52,6 +55,7 @@ impl Kept {
         Kept {
             v: VERSION,
             who,
+            first: None,
             gemini: own(Who::Gemini),
             claude: own(Who::Claude),
             chatgpt: own(Who::ChatGpt),

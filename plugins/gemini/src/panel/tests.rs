@@ -701,6 +701,39 @@ fn what_was_chosen_is_there_the_next_time() {
     assert!(saves().is_empty(), "nothing changed");
 }
 
+#[test]
+fn the_one_to_begin_with_can_be_set() {
+    let switch = |panel: &mut Panel, on| {
+        let id = "first".into();
+        event(panel, Event::Switched { id, on });
+    };
+    let is_on = |panel: &Panel| match panel.tree().find("first").map(|n| n.kind.clone()) {
+        Some(Kind::Toggle { on, .. }) => on,
+        other => panic!("{other:?}"),
+    };
+    let mut panel = open(&desk(), None);
+    act(&mut panel, "settings");
+    choose(&mut panel, "who", "chatgpt");
+    assert!(!is_on(&panel));
+    switch(&mut panel, true);
+    assert!(is_on(&panel));
+    // Another is asked now, and it is still the first the next time.
+    act(&mut panel, "next");
+    assert!(panel.who() == Who::Grok && !is_on(&panel));
+    let last = saves().remove(0).1;
+    let mut panel = open(&desk(), Some(&last));
+    assert_eq!(panel.who(), Who::ChatGpt);
+    // One takes the place of the other, and with none it is the last that was asked.
+    act(&mut panel, "settings");
+    choose(&mut panel, "who", "claude");
+    switch(&mut panel, true);
+    assert_eq!(panel.kept.first, Some(Who::Claude));
+    switch(&mut panel, false);
+    choose(&mut panel, "who", "grok");
+    let last = saves().remove(0).1;
+    assert_eq!(open(&desk(), Some(&last)).who(), Who::Grok);
+}
+
 const TYPED: &str = "天空为什么是蓝的";
 const ANSWER: &str = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
     - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
