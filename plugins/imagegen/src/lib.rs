@@ -336,6 +336,8 @@ impl Plugin for ImageGen {
                 host.close();
                 return;
             }
+            // For a plug-in whose manifest has `app`.
+            ToPlugin::App { .. } | ToPlugin::Tool { .. } => return,
         }
         self.save(host);
         let tree = self.tree();

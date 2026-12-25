@@ -21,6 +21,7 @@ pub(crate) struct Link {
     out: Mutex<File>,
     data_dir: PathBuf,
     dark: AtomicBool,
+    gauges: bool,
     quitting: Arc<AtomicBool>,
 }
 
@@ -51,6 +52,10 @@ impl Link {
 
     pub(crate) fn dark(&self) -> bool {
         self.dark.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn takes_gauges(&self) -> bool {
+        self.gauges
     }
 
     pub(crate) fn quitting(&self) -> bool {
@@ -95,9 +100,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -118,6 +123,7 @@ pub fn run<P: Plugin>() -> ! {
     let mut host = Host { remote: Remote { way: Way::Process(link.clone()) } };
     let say = |message: FromProcess| link.send(&wire::encode(&message, &[]));
     say(FromProcess::Ready { api: API });
+    plugin.started(&mut host);
     for frame in rx {
         let message = wire::decode::<ToProcess>(&frame);
         if !matches!(message, Ok((ToProcess::Quit, _))) {
@@ -128,6 +134,7 @@ pub fn run<P: Plugin>() -> ! {
                 link.dark.store(dark, Ordering::Relaxed);
                 plugin.theme(dark, &mut host);
             }
+            Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);
                 // `exit` drops nothing, and what the plug-in holds may write on its way out.

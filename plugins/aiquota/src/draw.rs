@@ -1,0 +1,678 @@
+//! The rings in the input row, and the panel.
+
+use ft_plugin_guest::core::protocol::{
+    Gauge, Glow, GlowLook, Level, PictureId, Ring, MAX_GAUGES, MAX_GAUGE_TEXT,
+};
+use ft_plugin_guest::core::ui::{
+    Dial, DialButton, DialLine, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_DIAL_LINES,
+};
+
+use crate::ask::Outcome;
+use crate::hub::{State, Using, View, MOST};
+use crate::kept::{Remind, DAYS};
+use crate::service::{Account, Card, Failure, Limit, Reading, Service, ALL};
+
+/// What is older than this is shown with its time.
+const OLD: u64 = 30 * 60;
+const HOUR: u64 = 60 * 60;
+
+/// Reads the clock on the wall: year, month, day, hour, minute.
+pub type Clock<'a> = &'a dyn Fn(u64) -> Option<[u16; 5]>;
+
+fn level(left: u8) -> Level {
+    match left {
+        50.. => Level::Info,
+        20.. => Level::Warning,
+        _ => Level::Error,
+    }
+}
+
+/// Days since a day long ago, for the distance between two.
+fn day([year, month, day, ..]: [u16; 5]) -> i64 {
+    // The year begins in March, so that the odd day is its last.
+    let (y, m) = (i64::from(year), i64::from(month));
+    let (y, m) = if m < 3 { (y - 1, m + 9) } else { (y, m - 3) };
+    365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + i64::from(day)
+}
+
+/// `unix` as a person says it at `now`: 今天 18:00, 周三 2:00, 1 月 9 日.
+fn when(unix: u64, now: u64, clock: Clock) -> Option<String> {
+    let (then, today) = (clock(unix)?, clock(now)?);
+    let [_, month, date, hour, minute] = then;
+    let time = format!("{hour}:{minute:02}");
+    Some(match day(then) - day(today) {
+        0 => format!("今天 {time}"),
+        1 => format!("明天 {time}"),
+        -1 => format!("昨天 {time}"),
+        2..=6 => {
+            // The first of March of the year 0 was a Wednesday.
+            let names = ["二", "三", "四", "五", "六", "日", "一"];
+            format!("周{} {time}", names[day(then).rem_euclid(7) as usize])
+        }
+        _ => format!("{month} 月 {date} 日"),
+    })
+}
+
+/// The longest limit outside, the shortest inside.
+fn rings(limits: &[&Limit]) -> Vec<Ring> {
+    let ring = |l: &&Limit| Ring {
+        value: l.left,
+        level: level(l.left),
+    };
+    let inner = limits.last().filter(|_| limits.len() > 1);
+    limits.first().into_iter().chain(inner).map(ring).collect()
+}
+
+/// How a card asks to be seen in its last days, and how long it has.
+fn glow(card: &Card, remind: Remind, now: u64, clock: Clock) -> (Option<Glow>, String) {
+    let Some(expires) = card.expires else {
+        return (None, String::new());
+    };
+    let left = expires.saturating_sub(now);
+    let days = left.div_ceil(24 * HOUR);
+    let words = match days {
+        0 | 1 if left < HOUR => format!("还剩 {} 分钟", left.div_ceil(60)),
+        0 | 1 => format!("还剩 {} 小时", left / HOUR),
+        _ if days <= u64::from(remind.days.max(3)) => format!("还剩 {days} 天"),
+        _ => match clock(expires) {
+            Some([_, month, date, ..]) => format!("{month} 月 {date} 日到期"),
+            None => String::new(),
+        },
+    };
+    let soon = remind.days > 0 && days <= u64::from(remind.days);
+    let glow = soon.then(|| Glow {
+        // Red on the last day, orange on the one before, yellow until then.
+        step: 4_u64.saturating_sub(days).clamp(1, 3) as u8,
+        // On the last day the hours the words say.
+        left: if days <= 1 {
+            (left / HOUR).max(1)
+        } else {
+            left.div_ceil(HOUR)
+        } as u16,
+        of: u16::from(remind.days) * 24,
+        look: remind.look,
+    });
+    (glow, words)
+}
+
+/// The first character of the address, for an account of a service that has another, or its number if that says nothing.
+fn badge(state: &State, account: Account, shown: &[Account]) -> String {
+    let same = || shown.iter().filter(|a| a.service == account.service);
+    if same().count() < 2 {
+        return String::new();
+    }
+    let first = |a: &Account| {
+        let mail = state.kept.said.get(a)?.mail.as_ref()?;
+        mail.chars().next().map(|c| c.to_ascii_uppercase())
+    };
+    match first(&account) {
+        Some(c) if same().filter(|a| first(a) == Some(c)).count() == 1 => c.into(),
+        _ => (account.number % 100).to_string(),
+    }
+}
+
+/// The rings of an account in the input row and what they say.
+pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
+    let of = state.now(account);
+    let reading = state.kept.said.get(&account);
+    let limits = reading.map_or(Vec::new(), |r| r.limits(now));
+    let name = account.service.name();
+    let mut words = match (&limits[..], of.failure) {
+        ([], Some(failure)) if !of.busy => failure.words(account.service),
+        ([], _) => format!("{name} 正在查询……"),
+        (limits, _) => {
+            let each = limits.iter().map(|l| format!("{}剩 {}%", l.name(), l.left));
+            format!("{name} {}", each.collect::<Vec<_>>().join("，"))
+        }
+    };
+    let (mut glows, mut more) = (None, None);
+    if let Some(card) = reading.and_then(|r| r.cards(now).first().copied()) {
+        let (glow, left) = glow(card, state.kept.remind, now, clock);
+        (glows, more) = (glow, glow.map(|_| format!("重置卡{left}")));
+    }
+    let old = reading.filter(|r| !limits.is_empty() && now.saturating_sub(r.at) > OLD);
+    let old = old.and_then(|r| when(r.at, now, clock));
+    let resets = || when(limits.first()?.resets?, now, clock);
+    let more = more.or_else(|| match &old {
+        Some(at) => Some(format!("{at} 查到")),
+        None => resets().map(|at| format!("{at} 重置")),
+    });
+    // The address last: it is what may have no room.
+    let mail = reading.and_then(|r| r.mail.clone());
+    for more in more.into_iter().chain(mail) {
+        words.push_str(" · ");
+        words.push_str(&more);
+    }
+    if words.chars().count() > MAX_GAUGE_TEXT {
+        words = words.chars().take(MAX_GAUGE_TEXT - 1).collect();
+        words.push('…');
+    }
+    Gauge {
+        rings: rings(&limits),
+        text: words,
+        badge: badge(state, account, &state.shown()),
+        glow: glows,
+        ..Gauge::default()
+    }
+}
+
+/// What the logo of `service` is sent under.
+pub fn logo(service: Service, dark: bool) -> u32 {
+    2 * service as u32 + u32::from(dark)
+}
+
+fn icon(service: Service, dark: bool) -> Picture {
+    let picture = PictureId(logo(service, dark));
+    Picture::Sent { picture }
+}
+
+fn node(id: impl Into<String>, kind: Kind) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+    }
+}
+
+fn text(id: impl Into<String>, text: impl Into<String>, style: TextStyle) -> Node {
+    let text = text.into();
+    node(id, Kind::Text { text, style })
+}
+
+fn button(id: impl Into<String>, label: impl Into<String>, enabled: bool) -> Node {
+    let label = label.into();
+    let strong = false;
+    node(
+        id,
+        Kind::Button {
+            label,
+            enabled,
+            strong,
+        },
+    )
+}
+
+fn press(id: &str, label: impl Into<String>, enabled: bool) -> DialButton {
+    DialButton {
+        id: id.into(),
+        label: label.into(),
+        enabled,
+        strong: false,
+        glow: None,
+    }
+}
+
+pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
+    let children = match &state.view {
+        View::Dials => dials(state, now, dark, clock),
+        View::Edit { more } => edit(state, *more, dark),
+        View::Remind => remind(state.kept.remind, now, dark, clock),
+        View::Card(using) => {
+            let dial = card(state, using, now, dark, clock);
+            vec![node("dials", Kind::Dials { dials: vec![dial] })]
+        }
+    };
+    Tree {
+        root: node("root", Kind::Column { children }),
+    }
+}
+
+fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
+    let shown = state.shown();
+    let mut all = Vec::new();
+    if shown.is_empty() {
+        let none = "没有可以显示的账号";
+        let advice =
+            "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。";
+        all.push(text("none", none, TextStyle::Body));
+        all.push(text("advice", advice, TextStyle::Hint));
+    } else {
+        // Characters of an address on one line, where so many cards stand side by side.
+        let room = match shown.len() {
+            0..=3 => 28,
+            4 => 20,
+            _ => 15,
+        };
+        let mail = |a: &Account| Some(state.kept.said.get(a)?.mail.as_ref()?.chars().count());
+        let longest = shown.iter().filter_map(mail).max();
+        let (mails, narrow) = (longest.is_some(), longest > Some(room));
+        let one = |a: &Account| {
+            let mut dial = dial(state, *a, now, dark, clock);
+            if narrow {
+                dial.subtitle = dial.subtitle.replacen('@', "\n@", 1);
+            }
+            // So that the numbers stand on one line.
+            if mails && dial.subtitle.is_empty() {
+                dial.subtitle = if narrow { " \n " } else { " " }.into();
+            }
+            dial
+        };
+        let dials = shown.iter().map(one).collect();
+        all.push(node("dials", Kind::Dials { dials }));
+    }
+    let busy = shown.iter().any(|a| state.now(*a).busy);
+    let failed = shown.iter().find_map(|a| {
+        let known = state.kept.said.get(a)?;
+        let failure = state.now(*a).failure?;
+        (!known.limits(now).is_empty()).then(|| failure.words(a.service))
+    });
+    let last = shown.iter().filter_map(|a| state.kept.said.get(a));
+    let last = last.map(|r| r.at).max();
+    let words = match (busy, failed, last) {
+        _ if state.unread => "读不了保存的设置，改动不会保存".into(),
+        (true, ..) => "正在查询……".into(),
+        (_, Some(failed), _) => failed,
+        (_, _, Some(at)) if now.saturating_sub(at) < 60 => "刚刚更新".into(),
+        (_, _, Some(at)) => when(at, now, clock).map_or(String::new(), |at| format!("{at} 更新")),
+        _ => String::new(),
+    };
+    let mut children = vec![
+        text("when", words, TextStyle::Hint),
+        button("again", "更新", !busy),
+        button("edit", "编辑", true),
+    ];
+    if state.unread {
+        children.insert(1, button("restart", "重新设置", true));
+    }
+    all.push(node("foot", Kind::Row { children }));
+    all
+}
+
+/// One account on the panel.
+fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> Dial {
+    let (service, of) = (account.service, state.now(account));
+    let reading = state.kept.said.get(&account);
+    let limits = reading.map_or(Vec::new(), |r| r.limits(now));
+    let mut dial = Dial {
+        id: account.to_string(),
+        icon: Some(icon(service, dark)),
+        rings: rings(&limits),
+        title: service.name().into(),
+        subtitle: reading.and_then(|r| r.mail.clone()).unwrap_or_default(),
+        ..Dial::default()
+    };
+    let Some((first, rest)) = limits.split_first() else {
+        (dial.label, dial.note) = match of.failure.filter(|_| !of.busy) {
+            None | Some(Failure::Missing) => ("正在查询……".into(), String::new()),
+            Some(Failure::SignedOut) if account.added() => {
+                let signing = state.signing.is_some();
+                dial.buttons = vec![press("sign", "重新登录", !signing)];
+                ("登录过期了".into(), String::new())
+            }
+            Some(Failure::SignedOut) => {
+                let how = format!("在终端运行 {}\n登录后按「更新」", service.command());
+                ("没有登录".into(), how)
+            }
+            Some(Failure::Silent) => ("没有回应".into(), "请稍后再试".into()),
+            Some(Failure::Unknown) => {
+                let how = format!("在终端运行 {}\n看是不是最新版", service.command());
+                ("没有查到".into(), how)
+            }
+        };
+        return dial;
+    };
+    // The long limit is the number, always; the rest is under it.
+    dial.value = first.left.to_string();
+    dial.unit = "%".into();
+    dial.level = level(first.left);
+    dial.label = format!("{}剩余", first.name());
+    let old = reading.filter(|r| now.saturating_sub(r.at) > OLD && !of.busy);
+    dial.pale = old.is_some();
+    let resets = first.resets.and_then(|r| when(r, now, clock));
+    dial.note = match old.and_then(|r| when(r.at, now, clock)) {
+        Some(at) => format!("{at} 的数据"),
+        None => resets.map_or(String::new(), |r| format!("{r} 重置")),
+    };
+    let line = |l: &&Limit| DialLine {
+        left: l.name(),
+        right: format!("{}%", l.left),
+        level: if l.left < 20 {
+            Level::Error
+        } else {
+            Level::Info
+        },
+    };
+    dial.lines = rest.iter().take(MAX_DIAL_LINES).map(line).collect();
+    let cards = reading.map_or(Vec::new(), |r| r.cards(now));
+    if let Some(card) = cards.first() {
+        let (glow, left) = glow(card, state.kept.remind, now, clock);
+        // Claude's are used on its page.
+        let away = if service == Service::Claude {
+            " ↗"
+        } else {
+            ""
+        };
+        let label = format!("重置卡 ×{}{away}", cards.len());
+        // Not where nobody knows whose it is, unless it is used elsewhere.
+        let known = service == Service::Claude || !dial.subtitle.is_empty();
+        dial.buttons = vec![DialButton {
+            glow,
+            ..press("card", label, known)
+        }];
+        dial.foot = left;
+    }
+    dial
+}
+
+/// What a card would do, that it is being used, or what came of it. The dial is the one the person pressed, so that its
+/// rings go on from where they were.
+fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dial {
+    let (account, outcome) = (using.account, using.outcome);
+    let none = Reading::default();
+    let reading = state.kept.said.get(&account).unwrap_or(&none);
+    let (limits, cards) = (reading.limits(now), reading.cards(now));
+    let (name, program) = (account.service.name(), account.service.program());
+    let whose = format!("{name} · {}", using.pending.mail);
+    let first = limits.first();
+    let left = first.map(|l| format!("{}额度现在还剩 {}%。\n", l.name(), l.left));
+    let left = left.unwrap_or_default();
+    let busy = state.spending == Some(account);
+    let again = using.asked && !busy;
+    // This time it was not. The time before nobody knows.
+    let unused = if state.kept.pending.contains(&using.pending) {
+        "上次有没有用掉重置卡，还是不知道"
+    } else {
+        "重置卡没有用掉"
+    };
+    let (title, note) = match outcome {
+        None if again => (
+            "再确认一次？",
+            format!("上次没有收到 {program} 的确认，不知道有没有用掉。\n再按一次只会确认同一张，不会多用一张。"),
+        ),
+        None => {
+            let fills = match first {
+                Some(l) => format!("{}额度会从 {}% 恢复到 100%，", l.name(), l.left),
+                None => "这个账号的额度会恢复到 100%，".into(),
+            };
+            let count = cards.len();
+            let this = if count > 1 { "这张" } else { "" };
+            let expires = using.pending.expires.and_then(|e| when(e, now, clock));
+            let expires = expires.map_or(String::new(), |e| format!("，{this}{e} 到期"));
+            let note = format!("{fills}\n每周重置的时间也会跟着改变。\n用掉后不能撤回。你有 {count} 张{expires}。");
+            ("使用 1 张重置卡？", note)
+        }
+        Some(Outcome::Reset | Outcome::Already) => (
+            "已经重置",
+            format!("{left}重置卡还有 {} 张。", cards.len()),
+        ),
+        Some(Outcome::Nothing) => (
+            "现在用不了",
+            format!("{program} 说没有需要重置的额度。\n重置卡没有用掉，额度少一些之后再试。"),
+        ),
+        Some(Outcome::NoCard) => (
+            "没有可用的重置卡",
+            "可能已经用掉，或者到期了。".into(),
+        ),
+        Some(Outcome::Gone) => (
+            "这张重置卡不在了",
+            format!("可能已经用掉，或者到期了。\n{left}重置卡还有 {} 张。", cards.len()),
+        ),
+        Some(Outcome::Elsewhere) => (
+            "账号换了",
+            format!("{program} 现在登录的是另一个账号。\n{unused}，请回去看新的账号。"),
+        ),
+        Some(Outcome::Unsent) => (
+            "这次没有问成",
+            format!("没有问到 {program}，或者没法保存这次的记录。\n{unused}，请稍后再试。"),
+        ),
+        Some(Outcome::Unsure) => (
+            "没有收到确认",
+            format!("不知道 {program} 有没有用掉这张重置卡。\n再按一次只会确认同一张，不会多用一张。"),
+        ),
+    };
+    let strong = |label: &str, enabled| DialButton {
+        strong: true,
+        ..press("use", label, enabled)
+    };
+    let buttons = match outcome {
+        None if busy => vec![press("back", "取消", false), strong("正在使用……", false)],
+        None if again => vec![press("back", "取消", true), strong("再确认一次", true)],
+        None => vec![press("back", "取消", true), strong("使用重置卡", true)],
+        Some(Outcome::Unsure) => vec![press("back", "返回", true), strong("再确认一次", true)],
+        Some(_) => vec![press("back", "完成", true)],
+    };
+    Dial {
+        id: account.to_string(),
+        icon: Some(icon(account.service, dark)),
+        rings: rings(&limits),
+        title: title.into(),
+        subtitle: whose,
+        note,
+        buttons,
+        ..Dial::default()
+    }
+}
+
+/// Accounts the page has room for: a panel has so many parts. More than [`MOST`] are there only if somebody wrote them in.
+const ROWS: usize = 100;
+
+/// Which accounts have rings, and more of them.
+fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
+    let mut all = Vec::new();
+    let full = state.shown().len() >= MAX_GAUGES;
+    for account in state.accounts().into_iter().take(ROWS) {
+        let service = account.service;
+        let missing = state.now(account).missing;
+        let on = !missing && !state.kept.off.contains(&account);
+        let mail = state.kept.said.get(&account).and_then(|r| r.mail.clone());
+        let hint = match mail {
+            _ if missing => format!("没有找到 {}，装好并登录后就会出现", service.program()),
+            Some(mail) => mail,
+            None => format!("账号由 {} 登录", service.program()),
+        };
+        let id = |what: &str| format!("{what}.{account}");
+        let words = vec![
+            text(id("name"), service.name(), TextStyle::Body),
+            text(id("whose"), hint, TextStyle::Hint),
+        ];
+        let logo = Kind::Icon {
+            picture: icon(service, dark),
+        };
+        let mut children = vec![
+            node(id("logo"), logo),
+            node(id("words"), Kind::Column { children: words }),
+            // A text takes what is left of the row: the switches stand at its end.
+            text(id("room"), "", TextStyle::Hint),
+        ];
+        if account.added() {
+            let sure = state.removing == Some(account);
+            let label = if sure { "确定移除" } else { "移除" };
+            children.push(button(id("remove"), label, true));
+        }
+        let switch = Kind::Toggle {
+            label: String::new(),
+            on,
+            check: false,
+            // One more than there is room for is not to be had.
+            enabled: !missing && (on || !full),
+        };
+        children.push(node(account.to_string(), switch));
+        all.push(node(id("row"), Kind::Row { children }));
+        all.push(node(id("line"), Kind::Divider));
+    }
+    let there = |s: &Service| s.takes_more() && !state.now(Account::first(*s)).missing;
+    let there: Vec<_> = ALL.into_iter().filter(there).collect();
+    let signing = state.signing.as_ref().map(|s| s.account.service);
+    let words = match signing {
+        Some(Service::Gemini) => "请在打开的窗口和浏览器里登录，关掉窗口就是取消".into(),
+        Some(_) => "请在浏览器里登录要添加的账号……".into(),
+        None if more => "添加哪一家的账号？".into(),
+        None if !state.note.is_empty() => state.note.clone(),
+        None => format!("最多同时显示 {MAX_GAUGES} 个"),
+    };
+    let mut children = vec![text("note", words, TextStyle::Hint)];
+    match signing {
+        Some(Service::Gemini) => {}
+        Some(_) => children.push(button("stop", "取消登录", true)),
+        None if more => {
+            let one = |s: &Service| button(format!("new.{}", s.command()), s.name(), true);
+            children.extend(there.iter().map(one));
+            children.push(button("less", "取消", true));
+        }
+        None if !there.is_empty() && state.kept.added.len() < MOST => {
+            children.push(button("add", "添加账号", true))
+        }
+        None => {}
+    }
+    if !more && signing.is_none() {
+        children.push(button("remind", "到期提醒", true));
+    }
+    if !more || signing.is_some() {
+        children.push(button("done", "完成", true));
+    }
+    all.push(node("foot", Kind::Row { children }));
+    all
+}
+
+/// The looks there are to choose from, as each is sent and called.
+pub const LOOKS: [(GlowLook, &str, &str); 5] = [
+    (GlowLook::Stripes, "stripes", "警戒线"),
+    (GlowLook::Crumble, "crumble", "消散"),
+    (GlowLook::Dust, "dust", "星尘"),
+    (GlowLook::Count, "count", "倒计时"),
+    (GlowLook::Fuse, "fuse", "引线"),
+];
+
+/// When a card begins to ask to be seen and how, with what that is on each of its days.
+fn remind(remind: Remind, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
+    let Remind { days, look } = remind;
+    let choice = |id: &str, label: &str, options, chosen: String, enabled| {
+        let label = label.into();
+        let kind = Kind::Choice {
+            label,
+            options,
+            chosen,
+            enabled,
+            arrows: false,
+        };
+        node(id, kind)
+    };
+    let option = |id: String, label: String| RowButton { id, label };
+    let day = |d: &u8| {
+        let label = match d {
+            0 => "不提醒".into(),
+            d => format!("{d} 天"),
+        };
+        option(d.to_string(), label)
+    };
+    let looks = LOOKS.iter();
+    let chosen = looks.clone().find(|l| l.0 == look).map_or("", |l| l.1);
+    let looks = looks.map(|(_, id, name)| option((*id).into(), (*name).into()));
+    let mut all = vec![
+        text(
+            "what",
+            "重置卡到期前多久开始提醒，用什么样子",
+            TextStyle::Hint,
+        ),
+        choice(
+            "days",
+            "提前",
+            DAYS.iter().map(day).collect(),
+            days.to_string(),
+            true,
+        ),
+        choice("look", "样子", looks.collect(), chosen.into(), days > 0),
+    ];
+    // The first day it is seen, the one before the last, and the last.
+    let mut each = vec![days, 2, 1];
+    each.retain(|d| (1..=days).contains(d));
+    each.dedup();
+    let example = |d: u8| {
+        // Some of the last day is gone.
+        let left = if d == 1 { 19 } else { u64::from(d) * 24 };
+        let expires = Some(now + left * HOUR);
+        let (glow, words) = glow(&Card { id: None, expires }, remind, now, clock);
+        Dial {
+            id: format!("example-{d}"),
+            icon: Some(icon(Service::ChatGpt, dark)),
+            rings: vec![Ring {
+                value: 64,
+                level: level(64),
+            }],
+            title: if d == 1 {
+                "最后一天".into()
+            } else {
+                format!("还剩 {d} 天")
+            },
+            buttons: vec![DialButton {
+                glow,
+                ..press("example", "重置卡 ×1", true)
+            }],
+            foot: if d == 1 { words } else { " ".into() },
+            ..Dial::default()
+        }
+    };
+    if each.is_empty() {
+        let words = "卡片上还是会写什么时候到期。";
+        all.push(text("none", words, TextStyle::Hint));
+    } else {
+        let dials = each.into_iter().map(example).collect();
+        all.push(node("dials", Kind::Dials { dials }));
+    }
+    let children = vec![
+        text("note", "以上是示范", TextStyle::Hint),
+        button("edit", "完成", true),
+    ];
+    all.push(node("foot", Kind::Row { children }));
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ask::Ask;
+    use crate::testing::World;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_time_is_said_as_a_person_does() {
+        let world = Arc::new(World::default());
+        let clock = |unix| world.local(unix);
+        // Friday, 2026-12-25, 12:00.
+        let now = 1_798_200_000_u64;
+        let said = |after: i64| when(now.checked_add_signed(after).unwrap(), now, &clock).unwrap();
+        let day = 86_400;
+        assert_eq!(said(6 * 3_600 + 300), "今天 18:05");
+        assert_eq!(said(12 * 3_600), "明天 0:00");
+        assert_eq!(said(2 * day), "周日 12:00");
+        assert_eq!(said(5 * day), "周三 12:00");
+        assert_eq!(said(6 * day), "周四 12:00");
+        assert_eq!(said(7 * day), "1 月 1 日");
+        assert_eq!(said(-day), "昨天 12:00");
+        assert_eq!(said(-2 * day), "12 月 23 日");
+        assert_eq!(when(now, now, &|_| None), None);
+    }
+
+    #[test]
+    fn a_card_is_louder_every_day_of_its_last_ones() {
+        let world = Arc::new(World::default());
+        let clock = |unix| world.local(unix);
+        let now = 1_798_200_000_u64;
+        let look = GlowLook::Fuse;
+        let at = |days, left: u64| {
+            let expires = Some(now + left);
+            let card = Card { id: None, expires };
+            let (glow, words) = glow(&card, Remind { days, look }, now, &clock);
+            assert!(glow.is_none_or(|g| g.fits() && g.look == look));
+            (glow.map(|g| (g.step, g.left, g.of)), words)
+        };
+        let is = |glow, words: &str| (glow, words.to_string());
+        assert_eq!(at(3, 9 * 24 * HOUR), is(None, "1 月 3 日到期"));
+        assert_eq!(at(3, 72 * HOUR + 1), is(None, "12 月 28 日到期"));
+        assert_eq!(at(3, 72 * HOUR), is(Some((1, 72, 72)), "还剩 3 天"));
+        assert_eq!(at(3, 48 * HOUR + 1), is(Some((1, 49, 72)), "还剩 3 天"));
+        assert_eq!(at(3, 48 * HOUR), is(Some((2, 48, 72)), "还剩 2 天"));
+        assert_eq!(at(3, 24 * HOUR), is(Some((3, 24, 72)), "还剩 24 小时"));
+        assert_eq!(at(3, 20 * HOUR + 59), is(Some((3, 20, 72)), "还剩 20 小时"));
+        assert_eq!(at(3, HOUR), is(Some((3, 1, 72)), "还剩 1 小时"));
+        assert_eq!(at(3, HOUR - 1), is(Some((3, 1, 72)), "还剩 60 分钟"));
+        assert_eq!(at(3, 1), is(Some((3, 1, 72)), "还剩 1 分钟"));
+        // As early as the person wants, or not at all.
+        assert_eq!(at(7, 168 * HOUR), is(Some((1, 168, 168)), "还剩 7 天"));
+        assert_eq!(at(7, 168 * HOUR + 1), is(None, "1 月 1 日到期"));
+        assert_eq!(at(1, 25 * HOUR), is(None, "还剩 2 天"));
+        assert_eq!(at(1, 24 * HOUR), is(Some((3, 24, 24)), "还剩 24 小时"));
+        assert_eq!(at(0, HOUR), is(None, "还剩 1 小时"));
+        let none = glow(&Card::default(), Remind::default(), now, &clock);
+        assert_eq!(none, (None, String::new()));
+    }
+}

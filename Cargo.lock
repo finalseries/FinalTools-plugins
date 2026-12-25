@@ -78,6 +78,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiquota"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
+ "time",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

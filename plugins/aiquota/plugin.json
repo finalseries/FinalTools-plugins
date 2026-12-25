@@ -1,0 +1,13 @@
+{
+  "api": 2,
+  "id": "aiquota",
+  "name": "AI 额度",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "在输入栏直接看到 Claude、ChatGPT、Grok、Gemini 订阅还剩多少额度，不用点开。可以看多个账号，重置卡快到期会提醒，ChatGPT 的能直接使用。由你电脑上已登录的 Claude Code、Codex、Grok、Antigravity 命令行程序查询，插件不读取你的登录信息。在后台运行，但只在打开输入栏、数据超过 5 分钟时才查。不是这些公司的官方产品。",
+  "keywords": ["额度", "aiquota", "用量", "ed"],
+  "entry": "aiquota.exe",
+  "background": true,
+  "gauges": true,
+  "icon": "icon.png"
+}

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ft_plugin_core::protocol::{FileId, Header, Level, Method, PictureId, RequestId};
+use ft_plugin_core::protocol::{FileId, Gauge, Header, Level, Method, PictureId, RequestId};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::url::Url;
 
@@ -17,8 +17,8 @@ pub enum Record {
     Failed,
 }
 
-/// What the program does for the plug-in, in order. It answers `Read`, `Write`, `Http` and `Save` with the request's
-/// number.
+/// What the program does for the plug-in, in order. It answers `Read`, `Write`, `Http`, `Save` and `Tool` with the
+/// request's number.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// Draw this tree.
@@ -34,12 +34,20 @@ pub enum Action {
     Http { request: RequestId, method: Method, url: String, target: Url, headers: Vec<Header>, body: Vec<u8>, wait: Duration, after: Duration },
     /// Keep `bytes` as the plug-in's record, or forget the record when there are none, and answer `request`.
     Save { request: RequestId, bytes: Vec<u8> },
+    /// Call `tool` of the plug-in's service with `arguments`, the text of a JSON object, and answer `request`. The name is one
+    /// of a tool; whether it is among those in the manifest is the program's to see, as is whose sign-in it goes with.
+    Tool { request: RequestId, tool: String, arguments: String },
+    /// Show where the plug-in's service is connected. At most one for each event.
+    Connect,
     /// A picture arrived or changed.
     Picture(PictureId),
     /// 打开所在文件夹: open the folder of the file at `path`, one this plug-in wrote, with the file selected
     /// (`SHOpenFolderAndSelectItems`); never the file itself. At most one for each event.
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
+    /// Show these at the end of the input row, each with the bytes of its icon, in place of those before. With a panel open
+    /// or not.
+    Gauges(Vec<(Gauge, Vec<u8>)>),
     /// The plug-in is done with its panel: close it.
     Close,
 }

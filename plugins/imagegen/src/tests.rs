@@ -185,6 +185,7 @@ fn open(record: RecordOutcome, payload: &[u8]) -> (ImageGen, Sent) {
         ToPlugin::Open {
             api: 1,
             record: Some(record),
+            app: None,
         },
         payload,
     );
@@ -350,6 +351,7 @@ fn an_older_host_is_told_of_and_asked_for_nothing() {
         ToPlugin::Open {
             api: 1,
             record: None,
+            app: None,
         },
         &[],
     );
