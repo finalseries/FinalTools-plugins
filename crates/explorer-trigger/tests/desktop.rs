@@ -131,6 +131,11 @@ impl Tab {
 
     /// Selects the one of this number and nothing else, and has the focus in the list.
     fn select(&self, n: i32) {
+        self.try_select(n).unwrap();
+        nap(250);
+    }
+
+    fn try_select(&self, n: i32) -> windows::core::Result<()> {
         let how = [
             SVSI_SELECT,
             SVSI_FOCUSED,
@@ -140,10 +145,9 @@ impl Tab {
         let how = how.into_iter().fold(0, |all, one| all | one.0);
         // SAFETY: as in `tabs`.
         unsafe {
-            self.list.SelectItem(n, how as u32).unwrap();
-            self.view.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32).unwrap();
+            self.list.SelectItem(n, how as u32)?;
+            self.view.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32)
         }
-        nap(250);
     }
 
     fn add(&self, n: i32) {
@@ -426,18 +430,17 @@ impl Desk {
             self.in_field();
             self.press(VK_BACK);
         }
-        for _ in 0..8 {
-            if focused_class() == LIST {
-                break;
+        let by = Instant::now() + ms(5_000);
+        while focused_class() != LIST {
+            assert!(Instant::now() < by, "the list has the focus again");
+            if is_field() {
+                // Not while the menu is open; then once more.
+                let _ = tab.try_select(1);
+            } else {
+                self.press(VK_ESCAPE);
             }
-            self.press(VK_ESCAPE);
-            nap(20);
-            if !is_field() {
-                continue;
-            }
-            tab.select(1);
+            nap(100);
         }
-        assert_eq!(focused_class(), LIST);
     }
 
     /// The tab that is seen.
@@ -547,7 +550,10 @@ impl Desk {
     }
 
     fn shows(&self, name: &str, total: u32, limit: Duration) {
-        let (act, after) = self.next(limit).expect(name);
+        let Some((act, after)) = self.next(limit) else {
+            let (front, focus) = (class(front()), focused_class());
+            panic!("nothing for {name}: {front} is in front, {focus} has the focus");
+        };
         let Act::Show(item, all, _) = &act else {
             panic!("{act:?} for {name}");
         };
