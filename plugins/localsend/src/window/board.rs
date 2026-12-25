@@ -97,7 +97,7 @@ pub struct BoardView {
     was_at: f32,
     moved: Option<Instant>,
     /// The bar is held, so far below its upper end.
-    grip: Option<f32>,
+    pub grip: Option<f32>,
     _fades: Task<()>,
     _heard: Vec<Subscription>,
     _arriving: Task<()>,
@@ -256,6 +256,9 @@ impl BoardView {
             let _ = window.drop_image(image);
         }
         self.picks = picks;
+        if self.picks.len() <= TILES {
+            self.grip = None;
+        }
         if was != self.picks.is_empty() && self.page == Page::Main {
             self.home(window, cx);
         }
@@ -293,6 +296,7 @@ impl BoardView {
     fn turn(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.rename(cx);
         self.page = page;
+        self.grip = None;
         match page {
             Page::Main => self.home(window, cx),
             Page::Settings => window.focus(&self.focus, cx),
@@ -967,9 +971,8 @@ impl BoardView {
             over.push(shade(0., false));
         }
         over.push(bar.into_any_element());
-        if held {
-            over.push(self.pulling(cx).into_any_element());
-        }
+        // Always: a quick press is over before the next frame.
+        over.push(self.pulling(cx).into_any_element());
         over
     }
 
@@ -991,7 +994,7 @@ impl BoardView {
         cx.notify();
     }
 
-    /// Hears the pointer wherever it is while it holds the bar.
+    /// Hears the pointer wherever it is, for while it holds the bar.
     fn pulling(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (moves, ends) = (cx.entity().downgrade(), cx.entity().downgrade());
         canvas(
@@ -1007,8 +1010,8 @@ impl BoardView {
                         });
                     }
                 });
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
-                    if phase.capture() {
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && e.button == MouseButton::Left {
                         let _ = ends.update(cx, |view, cx| view.let_go(cx));
                     }
                 });
@@ -1018,10 +1021,11 @@ impl BoardView {
     }
 
     fn let_go(&mut self, cx: &mut Context<Self>) {
-        self.grip = None;
-        // From now on it fades.
-        self.was_at = f32::MIN;
-        cx.notify();
+        if self.grip.take().is_some() {
+            // From now on it fades.
+            self.was_at = f32::MIN;
+            cx.notify();
+        }
     }
 
     /// The circle of a device, and around it how far it is.

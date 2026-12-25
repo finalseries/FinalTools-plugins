@@ -225,6 +225,36 @@ fn a_long_list_has_a_bar(cx: &mut TestAppContext) {
     cx.simulate_mouse_up(point(px(100.), px(82.)), left, none);
     cx.simulate_mouse_move(point(px(100.), px(400.)), None, none);
     assert_eq!(at(cx).0, 0.);
+    // A press that is over before the next frame does not hold it.
+    let on_it = point(x, px(top + see / 2.));
+    cx.update(|window, cx| {
+        let down = gpui::MouseDownEvent {
+            button: left,
+            position: on_it,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+        let up = gpui::MouseUpEvent {
+            button: left,
+            position: on_it,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+    });
+    assert_eq!(view.update(cx, |v, _| v.grip), None);
+    assert!((at(cx).0 - most / 2.).abs() < 1., "{:?}", at(cx));
+    // Nor do files that went while it was held.
+    cx.simulate_mouse_down(on_it, left, none);
+    assert!(view.update(cx, |v, _| v.grip).is_some());
+    view.update_in(cx, |v, window, cx| {
+        v.chosen(Arc::new(vec![pick(1)]), window, cx)
+    });
+    assert_eq!(view.update(cx, |v, _| v.grip), None);
+    let many = Arc::new((0..100).map(pick).collect());
+    view.update_in(cx, |v, window, cx| v.chosen(many, window, cx));
+    cx.simulate_mouse_up(on_it, left, none);
     // Nothing was carried to the device meanwhile.
     assert_eq!(said(&heard), []);
     // Fewer files than were scrolled past.
