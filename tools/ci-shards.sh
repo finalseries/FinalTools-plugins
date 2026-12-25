@@ -7,6 +7,7 @@
 #   tools/ci-shards.sh                 every shard and its crates: <shard>: <crate> <crate>...
 #   tools/ci-shards.sh <shard>         the crates of that shard, as `-p <crate>` arguments for cargo
 #   tools/ci-shards.sh --plugins <shard>  the plug-ins among them, for tools/pack.sh
+#   tools/ci-shards.sh --shard-of <crate>  the shard a crate is in
 #   tools/ci-shards.sh --check         that the workflow's matrix lists these shards, and every crate has one
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -68,6 +69,9 @@ case "${1:-}" in
             exit 1
         fi
         for shard in "${SHARDS[@]}"; do echo "$shard:${crates_of[$shard]}"; done
+        ;;
+    --shard-of)
+        shard_of "${2:?a crate}"
         ;;
     --plugins)
         shard=${2:?a shard}
