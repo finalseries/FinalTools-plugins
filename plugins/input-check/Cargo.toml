@@ -1,0 +1,42 @@
+[package]
+name = "input-check"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "键鼠手柄检测, the FinalTools plug-in: a quick look at whether a keyboard, a mouse and a gamepad work."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `input-check.exe`.
+[[bin]]
+name = "input-check-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+# What GPUI takes a picture in, for the shadows (`src/svg.rs`). The same as its own, and no format of a file.
+image = { version = "0.25", default-features = false }
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# Windows that are not on the screen, for `src/view/tests.rs`.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
