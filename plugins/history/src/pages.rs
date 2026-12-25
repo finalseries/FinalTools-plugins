@@ -3,6 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use crate::browsers::Source;
@@ -24,11 +25,14 @@ pub struct Page {
     address: String,
     /// Where in `address` the part begins that is for the server, after `?` or `#`.
     tail: usize,
+    /// The same for addresses that differ only in what does not change the page ([`essence`]).
+    essence: u64,
 }
 
 struct Last {
     source: usize,
     time: i64,
+    count: u32,
     /// What the page was called there last, if anything, and when that was: a later visit may have had no title. One profile
     /// is not to show or find what another one saw.
     title: Option<(i64, Arc<Title>)>,
@@ -61,18 +65,25 @@ impl Pages {
                 all.failed.push(source);
                 continue;
             };
-            for Visit { url, title, time } in visits {
+            for visit in visits {
+                let Visit {
+                    url,
+                    title,
+                    time,
+                    count,
+                } = visit;
                 let at = *places.entry(url).or_insert_with_key(|url| {
                     let (address, tail) = searched(url);
                     all.pages.push(Page {
                         url: url.clone(),
+                        essence: essence(url),
                         visits: Vec::new(),
                         tail: address.len(),
                         address: address + &tail,
                     });
                     all.pages.len() - 1
                 });
-                all.pages[at].visited(source, title, time);
+                all.pages[at].visited(source, title, time, count);
             }
         }
         all
@@ -82,10 +93,17 @@ impl Pages {
         self.pages.len()
     }
 
-    /// The pages with every word of `text`, visited since `since` (as [`Hit::time`]) in a source that `counts`, the last visited first. After
-    /// them those where a word is only in the part of the address for the server: often that is a long key with every short
-    /// word in it somewhere.
-    pub fn find(&self, text: &str, since: i64, counts: impl Fn(&Source) -> bool) -> Vec<Hit<'_>> {
+    /// The pages with every word of `text`, visited since `since` (as [`Hit::time`], and so is `now`) in a source that `counts`.
+    /// Without a word the last visited is first. With words the likeliest is ([`likely`]), and after all of them come those
+    /// where a word is only in the part of the address for the server: often that is a long key with every short word in it
+    /// somewhere. Several with the same title and in [`essence`] the same address are one, as it was visited last.
+    pub fn find(
+        &self,
+        text: &str,
+        since: i64,
+        now: i64,
+        counts: impl Fn(&Source) -> bool,
+    ) -> Vec<Hit<'_>> {
         let words: Vec<String> = text
             .split_whitespace()
             .map(|w| {
@@ -95,7 +113,7 @@ impl Pages {
             .filter(|w| !w.is_empty())
             .collect();
         let counts: Vec<bool> = self.sources.iter().map(counts).collect();
-        let mut found: Vec<(bool, Hit)> = Vec::new();
+        let mut found: Vec<(bool, f64, Hit)> = Vec::new();
         for page in &self.pages {
             let visits = || page.visits.iter().filter(|v| counts[v.source]);
             // Of two at the same moment the first source.
@@ -116,16 +134,106 @@ impl Pages {
                     source: last.source,
                     time: last.time,
                 };
-                found.push((far, hit));
+                let searched = title.map_or("", |t| &t.searched);
+                let count = visits().map(|v| v.count).max().unwrap_or(0);
+                let likely = likely(&words, searched, front, count, now - last.time);
+                found.push((far, likely, hit));
             }
         }
-        found.sort_by_key(|(far, hit)| (*far, Reverse(hit.time)));
-        found.into_iter().map(|(_, hit)| hit).collect()
+        let mut found = together(found);
+        found.sort_by(|(far, likely, hit), (far_b, likely_b, hit_b)| {
+            let order = far.cmp(far_b).then(likely_b.total_cmp(likely));
+            order.then(hit_b.time.cmp(&hit.time))
+        });
+        found.into_iter().map(|(_, _, hit)| hit).collect()
     }
 }
 
+/// Makes one of those that are the same page: the last visited, as likely as the likeliest of them. Without a title nothing
+/// says that they are the same.
+fn together(found: Vec<(bool, f64, Hit)>) -> Vec<(bool, f64, Hit)> {
+    let mut places: HashMap<(u64, &str), usize> = HashMap::new();
+    let mut all: Vec<(bool, f64, Hit)> = Vec::with_capacity(found.len());
+    for (far, likely, hit) in found {
+        if hit.title.trim().is_empty() {
+            all.push((far, likely, hit));
+            continue;
+        }
+        let at = *places
+            .entry((hit.page.essence, hit.title))
+            .or_insert(all.len());
+        let Some((far_too, likely_too, last)) = all.get_mut(at) else {
+            all.push((far, likely, hit));
+            continue;
+        };
+        *far_too &= far;
+        *likely_too = likely_too.max(likely);
+        if hit.time > last.time {
+            *last = hit;
+        }
+    }
+    all
+}
+
+/// How likely a page is the one the words are for: how well they fit, how often it was visited and how long ago. All the
+/// same without words. `front` is the address without what is for the server.
+fn likely(words: &[String], title: &str, front: &str, count: u32, ago: i64) -> f64 {
+    if words.is_empty() {
+        return 0.0;
+    }
+    let host = &front[..front.find('/').unwrap_or(front.len())];
+    let fits = |word: &String| {
+        let site = |at: usize| at == 0 || host[..at].ends_with('.');
+        let named = host.match_indices(word.as_str()).any(|(at, _)| site(at));
+        if named || front.starts_with(word) || title.starts_with(word) {
+            3.0
+        } else if title.contains(word) {
+            // Hardly less: a Chinese title has its words anywhere.
+            2.5
+        } else {
+            1.0
+        }
+    };
+    let fit = words.iter().map(fits).sum::<f64>() / words.len() as f64;
+    const DAY: f64 = 86_400e6;
+    let days = ago.max(0) as f64 / DAY;
+    // A page of today is worth twice one of two days ago; the tenth visit adds less than the second.
+    fit * (1.0 + f64::from(count.max(1)).ln()) / (1.0 + days / 2.0)
+}
+
+/// What is left of an address without what does not change the page: `https:` or `http:`, `www.`, the last `/`, where the
+/// reader came from, and the place on the page. Some pages keep in that place which one of them it is, after `#/` or `#!`.
+/// The rest is as it was written, since only in the name of the site capital letters are the same as small ones.
+fn essence(url: &str) -> u64 {
+    let url = bare(url);
+    let (url, place) = url.split_at(url.find('#').unwrap_or(url.len()));
+    let (page, query) = url.split_once('?').unwrap_or((url, ""));
+    let (site, path) = page.split_at(page.find('/').unwrap_or(page.len()));
+    let site = site.to_ascii_lowercase();
+    let from = |name: &str| {
+        const OTHERS: [&str; 6] = [
+            "fbclid",
+            "gclid",
+            "msclkid",
+            "spm",
+            "spm_id_from",
+            "vd_source",
+        ];
+        name.starts_with("utm_") || OTHERS.contains(&name)
+    };
+    let kept = query.split('&');
+    let kept = kept.filter(|p| !p.is_empty() && !from(p.split('=').next().unwrap_or(p)));
+    let routed = place.starts_with("#/") || place.starts_with("#!");
+    let mut hasher = DefaultHasher::new();
+    site.strip_prefix("www.").unwrap_or(&site).hash(&mut hasher);
+    path.trim_end_matches('/').hash(&mut hasher);
+    kept.for_each(|p| p.hash(&mut hasher));
+    if routed { place } else { "" }.hash(&mut hasher);
+    hasher.finish()
+}
+
 impl Page {
-    fn visited(&mut self, source: usize, title: String, time: i64) {
+    fn visited(&mut self, source: usize, title: String, time: i64, count: u32) {
         // Browsers that took over a history call the page the same: that is kept once.
         let titles = || self.visits.iter().filter_map(|v| v.title.as_ref());
         let same = titles().find(|(_, t)| t.shown == title);
@@ -141,6 +249,7 @@ impl Page {
             // Firefox may have an address twice.
             Some(last) => {
                 last.time = time.max(last.time);
+                last.count = count.max(last.count);
                 let older = |(at, _): &(i64, _)| *at < time;
                 if title.is_some() && last.title.as_ref().is_none_or(older) {
                     last.title = title;
@@ -149,6 +258,7 @@ impl Page {
             None => self.visits.push(Last {
                 source,
                 time,
+                count,
                 title,
             }),
         }
@@ -158,6 +268,7 @@ impl Page {
 /// An address as a person reads it: no `https://`, and words instead of `%E4%BD%A0`.
 pub fn shown(url: &str) -> String {
     let (address, tail) = parts(url);
+    let address = address.strip_prefix("www.").unwrap_or(address);
     let address = decoded(address) + &decoded(tail);
     let length = address.trim_end_matches('/').len();
     address[..length].to_string()
@@ -224,11 +335,12 @@ pub mod tests {
             url: url.into(),
             title: title.into(),
             time,
+            count: 1,
         }
     }
 
     fn found<'a>(pages: &'a Pages, text: &str) -> Vec<&'a str> {
-        let hits = pages.find(text, 0, |_| true);
+        let hits = pages.find(text, 0, 0, |_| true);
         hits.iter().map(|h| h.page.url.as_str()).collect()
     }
 
@@ -252,7 +364,7 @@ pub mod tests {
             ),
         ]);
         assert_eq!((pages.count(), &pages.failed), (2, &vec![1]));
-        let all = pages.find("", 0, |_| true);
+        let all = pages.find("", 0, 0, |_| true);
         let about = |h: &Hit| (h.title.to_string(), h.source, h.time);
         assert_eq!(about(&all[0]), ("new".into(), 2, 30));
         assert_eq!(
@@ -260,10 +372,13 @@ pub mod tests {
             ("b".into(), 0, 20),
             "a title that is there, in the first of the two"
         );
-        let chrome = pages.find("", 0, |s| s.browser.name == "Chrome");
+        let chrome = pages.find("", 0, 0, |s| s.browser.name == "Chrome");
         assert_eq!(chrome.iter().map(|h| h.time).collect::<Vec<_>>(), [20, 10]);
-        assert_eq!(pages.find("", 25, |_| true).len(), 1);
-        assert_eq!(pages.find("", 25, |s| s.browser.name == "Chrome").len(), 0);
+        assert_eq!(pages.find("", 25, 0, |_| true).len(), 1);
+        assert_eq!(
+            pages.find("", 25, 0, |s| s.browser.name == "Chrome").len(),
+            0
+        );
     }
 
     #[test]
@@ -280,7 +395,7 @@ pub mod tests {
             (source("Edge", ""), Some(vec![visit("https://a/", "", 30)])),
         ]);
         let titles = |text: &str, profile: &str| -> Vec<String> {
-            let hits = pages.find(text, 0, |s| s.profile == profile);
+            let hits = pages.find(text, 0, 0, |s| s.profile == profile);
             hits.iter().map(|h| h.title.to_string()).collect()
         };
         assert_eq!(titles("", "work"), ["Report"]);
@@ -288,7 +403,7 @@ pub mod tests {
         assert_eq!(titles("secret", "work"), [""; 0]);
         assert_eq!(titles("secret", "home"), ["Secret"]);
         assert_eq!(titles("", ""), [""]);
-        let all = pages.find("", 0, |_| true);
+        let all = pages.find("", 0, 0, |_| true);
         assert_eq!((all[0].title, all[0].source), ("Secret", 2));
     }
 
@@ -299,7 +414,7 @@ pub mod tests {
             visit("https://a/", "old", 10),
         ];
         let pages = Pages::new(vec![(source("Firefox", ""), Some(twice))]);
-        let found = pages.find("", 0, |_| true);
+        let found = pages.find("", 0, 0, |_| true);
         assert_eq!((found.len(), found[0].title, found[0].time), (1, "new", 20));
     }
 
@@ -315,13 +430,13 @@ pub mod tests {
                     Some(vec![visit("https://a/", "new", 20)]),
                 ),
             ]);
-            let found = pages.find("", 0, |_| true);
+            let found = pages.find("", 0, 0, |_| true);
             assert_eq!(
                 (found[0].title, found[0].source, found[0].time),
                 ("new", 0, 30)
             );
-            assert!(pages.find("old", 0, |_| true).is_empty());
-            let found = pages.find("old", 0, |s| s.browser.name == "Firefox");
+            assert!(pages.find("old", 0, 0, |_| true).is_empty());
+            let found = pages.find("old", 0, 0, |s| s.browser.name == "Firefox");
             assert_eq!((found[0].title, found[0].time), ("old", 30));
         }
     }
@@ -366,9 +481,119 @@ pub mod tests {
         assert_eq!(found(&pages, "https://").len(), 4);
     }
 
+    const DAY: i64 = 86_400_000_000;
+
+    #[test]
+    fn the_likeliest_page_comes_first() {
+        let often = |url: &str, title: &str, time: i64, count: u32| Visit {
+            count,
+            ..visit(url, title, time)
+        };
+        let now = 100 * DAY;
+        let pages = Pages::new(vec![(
+            source("Chrome", ""),
+            Some(vec![
+                often("https://github.com/", "GitHub", now - DAY / 2, 200),
+                often("https://github.com/a/b", "a/b", now - 1000, 1),
+                often("https://blog/", "Moving off GitHub", now - 10, 1),
+                often("https://x/github-tips", "Tips", now, 1),
+                often("https://notgithub.com/", "", now - 5, 1),
+                often("https://github.com/old", "Old", now - 90 * DAY, 9),
+            ]),
+        )]);
+        let urls = |text: &str| -> Vec<&str> {
+            let hits = pages.find(text, 0, now, |_| true);
+            hits.iter().map(|h| h.page.url.as_str()).collect()
+        };
+        assert_eq!(
+            urls("github"),
+            [
+                "https://github.com/",
+                "https://github.com/a/b",
+                "https://blog/",
+                "https://x/github-tips",
+                "https://notgithub.com/",
+                "https://github.com/old",
+            ]
+        );
+        assert_eq!(urls("")[0], "https://x/github-tips", "only by time");
+        let pages = Pages::new(vec![(
+            source("Chrome", ""),
+            Some(vec![
+                visit("https://a/", "徒步鞋怎么选", now - DAY),
+                visit("https://b/", "三条徒步路线", now),
+            ]),
+        )]);
+        let hits = pages.find("徒步", 0, now, |_| true);
+        assert_eq!(hits[0].page.url, "https://b/", "the one of a moment ago");
+    }
+
+    #[test]
+    fn a_page_with_several_addresses_is_there_once() {
+        let shown = |visits: Vec<Visit>| {
+            let pages = Pages::new(vec![(source("Chrome", ""), Some(visits))]);
+            let hits = pages.find("", 0, 0, |_| true);
+            hits.iter().map(|h| h.page.url.clone()).collect::<Vec<_>>()
+        };
+        let same = [
+            "https://www.a.b/c/?id=1&utm_source=x",
+            "http://A.b/c?id=1",
+            "https://a.b/c?fbclid=y&id=1&spm_id_from=1.2&vd_source=z#part",
+        ];
+        let visits = |urls: &[&str], title: &str| {
+            let one = |(n, url): (usize, &&str)| visit(url, title, 99 - n as i64);
+            urls.iter().enumerate().map(one).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(visits(&same, "Page")), same[..1]);
+        assert_eq!(shown(visits(&same, "")), same, "nothing says so");
+        let others = [
+            "https://a.b/c?id=1",
+            "https://a.b/c?id=2",
+            "https://a.b/c",
+            "https://a.b/#/one",
+            "https://a.b/#/two",
+            "https://x.a.b/c",
+            "https://a.b/C",
+            "https://a.b/c?id=a",
+            "https://a.b/c?id=A",
+            "https://a.b/c?q=%23one",
+            "https://a.b/c?q=%23two",
+            "https://a.b/c?q=x%26id=1",
+            "https://a.b/c?q=x&id=1",
+        ];
+        assert_eq!(shown(visits(&others, "Page")), others);
+        let mut two = visits(&same[..2], "Page");
+        two[1].title = "Another".into();
+        assert_eq!(shown(two).len(), 2);
+    }
+
+    #[test]
+    fn of_one_page_the_last_visit_is_shown_however_often_it_was_visited_before() {
+        let now = 100 * DAY;
+        let often = Visit {
+            count: 100,
+            ..visit("https://a/?utm_source=x", "Page", now - DAY)
+        };
+        let pages = Pages::new(vec![
+            (source("Chrome", ""), Some(vec![often])),
+            (
+                source("Edge", ""),
+                Some(vec![
+                    visit("https://a/", "Page", now),
+                    visit("https://b/", "Page of today", now),
+                ]),
+            ),
+        ]);
+        let hits = pages.find("page", 0, now, |_| true);
+        let shown = hits.iter().map(|h| (h.page.url.as_str(), h.source, h.time));
+        // And it is as likely as it was before.
+        assert!(shown.eq([("https://a/", 1, now), ("https://b/", 1, now)]));
+    }
+
     #[test]
     fn an_address_is_shown_as_a_person_reads_it() {
         assert_eq!(shown("https://a.b/"), "a.b");
+        assert_eq!(shown("https://www.a.b/www.c"), "a.b/www.c");
         assert_eq!(shown("http://a.b/%E4%BD%A0?q=%E5%A5%BD#x"), "a.b/你?q=好#x");
         assert_eq!(shown("file:///C:/a%20b.pdf"), "C:/a b.pdf");
         assert_eq!(shown("https://a/%"), "a/%");

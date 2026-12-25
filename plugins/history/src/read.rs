@@ -22,6 +22,8 @@ pub struct Visit {
     pub url: String,
     pub title: String,
     pub time: i64,
+    /// How many times it was visited.
+    pub count: u32,
 }
 
 /// Pages taken from one history, the newest: a bound on the memory, which hardly any history comes to.
@@ -127,11 +129,11 @@ fn pages(engine: Engine, db: &Database) -> Result<Vec<Visit>, Failed> {
     // Hidden ones are what a page brought along: frames, and the stops on the way to another.
     let sql = match engine {
         Engine::Chromium => {
-            "SELECT url, title, last_visit_time FROM urls \
+            "SELECT url, title, last_visit_time, visit_count FROM urls \
              WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time DESC"
         }
         Engine::Firefox => {
-            "SELECT url, title, last_visit_date FROM moz_places \
+            "SELECT url, title, last_visit_date, visit_count FROM moz_places \
              WHERE hidden = 0 AND last_visit_date > 0 ORDER BY last_visit_date DESC"
         }
     };
@@ -142,6 +144,7 @@ fn pages(engine: Engine, db: &Database) -> Result<Vec<Visit>, Failed> {
             pages.push(Visit {
                 title: row.text(1),
                 time: since_1970(engine, row.number(2)),
+                count: row.number(3).try_into().unwrap_or(0),
                 url,
             });
         }
@@ -210,9 +213,9 @@ mod tests {
     use crate::testing::Folder;
 
     const CHROMIUM: &str =
-        "CREATE TABLE urls (url, title, last_visit_time INTEGER, hidden INTEGER DEFAULT 0)";
+        "CREATE TABLE urls (url, title, last_visit_time INTEGER, hidden INTEGER DEFAULT 0, visit_count INTEGER DEFAULT 1)";
     const FIREFOX: &str =
-        "CREATE TABLE moz_places (url, title, last_visit_date INTEGER, hidden INTEGER DEFAULT 0)";
+        "CREATE TABLE moz_places (url, title, last_visit_date INTEGER, hidden INTEGER DEFAULT 0, visit_count INTEGER DEFAULT 1)";
 
     fn make(file: &Path, sql: &[&str]) -> Database {
         fs::write(file, b"").unwrap();
@@ -223,11 +226,12 @@ mod tests {
         db
     }
 
-    fn visit(url: &str, title: &str, time: i64) -> Visit {
+    fn visit(url: &str, title: &str, time: i64, count: u32) -> Visit {
         Visit {
             url: url.into(),
             title: title.into(),
             time,
+            count,
         }
     }
 
@@ -240,7 +244,7 @@ mod tests {
             &file,
             &[
                 CHROMIUM,
-                "INSERT INTO urls VALUES ('https://a.b/', '一', 13442574218457473, 0), ('https://frame/', '', 13442574218457473, 1), ('chrome://settings/', '', 13442574218457473, 0), ('https://never/', '', 0, 0), ('https://no.title/', NULL, 11644473600000000, 0)",
+                "INSERT INTO urls VALUES ('https://a.b/', '一', 13442574218457473, 0, 7), ('https://frame/', '', 13442574218457473, 1, 1), ('chrome://settings/', '', 13442574218457473, 0, 1), ('https://never/', '', 0, 0, 1), ('https://no.title/', NULL, 11644473600000000, 0, NULL)",
                 "PRAGMA locking_mode = EXCLUSIVE",
                 "BEGIN EXCLUSIVE",
             ],
@@ -252,8 +256,8 @@ mod tests {
         let own = folder.path().join("own");
         let read = read(Engine::Chromium, &file, &own, &|| true).unwrap();
         let pages = [
-            visit("https://a.b/", "一", 1_798_100_618_457_473),
-            visit("https://no.title/", "", 0),
+            visit("https://a.b/", "一", 1_798_100_618_457_473, 7),
+            visit("https://no.title/", "", 0, 0),
         ];
         assert_eq!(read, pages);
         assert!(!own.exists());
@@ -271,7 +275,7 @@ mod tests {
                 "PRAGMA journal_mode = WAL",
                 "PRAGMA wal_autocheckpoint = 0",
                 FIREFOX,
-                "INSERT INTO moz_places VALUES ('https://a.b/', 'A', 1700000000123456, 0), ('https://unvisited/', 'B', NULL, 0)",
+                "INSERT INTO moz_places VALUES ('https://a.b/', 'A', 1700000000123456, 0, 3), ('https://unvisited/', 'B', NULL, 0, 0)",
             ],
         );
         assert!(has_log(&file));
@@ -283,7 +287,10 @@ mod tests {
         });
         assert_eq!((given_up, own.exists()), (Err(GIVEN_UP), false));
         let pages = read(Engine::Firefox, &file, &own, &|| true).unwrap();
-        assert_eq!(pages, [visit("https://a.b/", "A", 1_700_000_000_123_456)]);
+        assert_eq!(
+            pages,
+            [visit("https://a.b/", "A", 1_700_000_000_123_456, 3)]
+        );
         assert!(!own.exists());
         drop(db);
         // Closed, the log is gone and the database alone has it all.

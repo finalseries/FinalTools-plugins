@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod kept;
 pub mod mixer;
 pub mod panel;
 pub mod typed;
@@ -31,6 +32,7 @@ mod plugin {
     use ft_plugin_guest::core::protocol::ToPlugin;
     use ft_plugin_guest::{Host, Plugin};
 
+    use crate::kept::Kept;
     use crate::mixer::Order;
     use crate::panel::Panel;
     use crate::{core_audio, icons};
@@ -82,7 +84,8 @@ mod plugin {
             self.close();
             let (orders, taken) = channel();
             let (ask, asked) = channel();
-            let panel = Panel::new(host.remote(), orders.clone(), ask);
+            let kept = Kept::read(host.data_dir());
+            let panel = Panel::new(host.remote(), orders.clone(), ask, kept.pictures());
             let open = Open {
                 panel: Arc::new(Mutex::new(panel)),
                 orders: orders.clone(),
@@ -107,7 +110,7 @@ mod plugin {
             // It ends by itself: with the panel, which it does not keep, or when that is closed.
             let shown = Arc::downgrade(&open.panel);
             std::thread::spawn(move || {
-                icons::work(&asked, |id, png| {
+                icons::work(&asked, kept, |id, png| {
                     shown.upgrade().is_some_and(|panel| {
                         let panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                         panel.picture(id, png)
