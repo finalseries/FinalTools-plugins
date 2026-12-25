@@ -1,0 +1,201 @@
+//! What a person takes for one character, and how it is seen: what would not be seen, or would have the others seen in another
+//! order than they are in, is written out.
+
+use unicode_segmentation::UnicodeSegmentation;
+
+/// A character has no more codes than this. Whatever goes on is the next one, or one of them could be a whole file.
+const CODES: usize = 32;
+
+/// The characters of a text, one by one.
+#[derive(Clone, Debug)]
+pub(crate) struct Characters<'a>(pub &'a str);
+
+impl<'a> Iterator for Characters<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let mut codes = self.0.chars();
+        let first = codes.next()?;
+        let long = if stands_alone(first) && codes.next().is_none_or(stands_alone) {
+            first.len_utf8()
+        } else {
+            let end = self.0.char_indices().nth(CODES).map(|(at, _)| at);
+            let some = &self.0[..end.unwrap_or(self.0.len())];
+            some.graphemes(true).next().map_or(some.len(), str::len)
+        };
+        let (one, rest) = self.0.split_at(long);
+        self.0 = rest;
+        Some(one)
+    }
+}
+
+/// Between two of these there is always the end of a character. Not all of them are here, only most of what is written.
+/// <https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundary_Rules>
+fn stands_alone(c: char) -> bool {
+    matches!(c, ' '..='~' | '\t' | 'À'..='ʯ' | 'А'..='я' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '、'..='】'
+        | '㐀'..='䶿' | '一'..='鿿' | '가'..='힣' | '！'..='～' | '\u{FFFD}')
+}
+
+/// Writes down one of [`Characters`] as it is to be seen, all in one line. Whether something in it was written out.
+pub(crate) fn show(character: &str, to: &mut String) -> bool {
+    let first = character.chars().next().unwrap_or_default();
+    if stands_alone(first) && character.len() == first.len_utf8() {
+        to.push(first);
+        return false;
+    }
+    let is_flag = first == '\u{1F3F4}' && character.ends_with('\u{E007F}');
+    let mut written = false;
+    let mut before = None;
+    let mut codes = character.chars().peekable();
+    while let Some(c) = codes.next() {
+        let is_needed = match c {
+            '\t' => true,
+            '\u{200C}' | '\u{200D}' => {
+                let joins = before.is_some_and(|b| !is_joiner(b));
+                // As in the pictures that are made of several.
+                let between = c == '\u{200D}' && codes.peek().is_some_and(|c| !follows(*c));
+                joins && (between || has_forms(first))
+            }
+            _ if selects(c) => before.is_some_and(|b| !selects(b)),
+            '\u{E0020}'..='\u{E007F}' => is_flag,
+            _ => !is_hidden(c),
+        };
+        before = Some(c);
+        written |= !is_needed;
+        match c {
+            _ if is_needed => to.push(c),
+            // Unicode has a sign for each.
+            '\0'..='\x1F' => to.extend(char::from_u32(0x2400 + u32::from(c))),
+            '\x7F' => to.push('␡'),
+            _ => to.push_str(&format!("[U+{:04X}]", u32::from(c))),
+        }
+    }
+    written
+}
+
+fn is_joiner(c: char) -> bool {
+    matches!(c, '\u{200C}' | '\u{200D}')
+}
+
+/// Which of the forms of the character before it is meant.
+fn selects(c: char) -> bool {
+    matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+/// Belongs to what is before it, so that nothing is joined to it.
+fn follows(c: char) -> bool {
+    is_joiner(c) || selects(c) || is_hidden(c)
+}
+
+/// Its letters look different next to each other, which is what the joiners are for there.
+fn has_forms(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0600..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x18AF | 0xFB50..=0xFDFF | 0xFE70..=0xFEFE
+        | 0x10A00..=0x11FFF | 0x1E900..=0x1E95F)
+}
+
+/// Nothing is seen of it, or it only does something to the others.
+/// <https://www.unicode.org/reports/tr55/>
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || turns(c)
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{180E}' | '\u{200B}' | '\u{2028}' | '\u{2029}'
+            | '\u{2060}'..='\u{2064}' | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E00FF}')
+}
+
+/// Has others go the other way.
+fn turns(c: char) -> bool {
+    matches!(c, '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Is written from the right to the left.
+pub(crate) fn is_from_right(c: char) -> bool {
+    // Most of what is written comes before all of it.
+    c >= '\u{590}'
+        && !turns(c)
+        && matches!(u32::from(c),
+            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF)
+}
+
+/// Whether the first letter of a line that goes one way goes from the right.
+/// <https://www.unicode.org/reports/tr9/#The_Paragraph_Level>
+pub(crate) fn begins_right(line: &str) -> bool {
+    let mut letters = line.chars().filter(|c| c.is_alphabetic());
+    letters.next().is_some_and(is_from_right)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(text: &str) -> String {
+        let mut to = String::new();
+        let mut written = false;
+        for one in Characters(text) {
+            written |= show(one, &mut to);
+        }
+        assert_eq!(written, to != text, "{text:?}");
+        to
+    }
+
+    #[test]
+    fn the_quick_way_finds_the_same_characters() {
+        let texts = [
+            "a中\tかé가힣",
+            "e\u{301}x 👨‍👩‍👧 🇹🇼🇯🇵 a\u{200D}b",
+            "가\u{11A8}각 か\u{3099} नमस्ते क्‍ष \u{600}1",
+            "\r\n\0\x7F「」、\u{3000}\u{3001}\u{302A}",
+        ];
+        for text in texts {
+            let all: Vec<_> = Characters(text).collect();
+            let theirs: Vec<_> = text.graphemes(true).collect();
+            assert_eq!(all, theirs);
+        }
+        for c in '\0'..=char::MAX {
+            if stands_alone(c) {
+                let next = format!("{c}{c}a{c}中{c}");
+                assert_eq!(next.graphemes(true).count(), 6, "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_character_is_endless() {
+        let text = format!("a{}b", "\u{301}".repeat(70));
+        let all: Vec<_> = Characters(&text).map(|c| c.chars().count()).collect();
+        assert_eq!(all, [32, 32, 7, 1]);
+    }
+
+    #[test]
+    fn what_is_hidden_is_written_out() {
+        assert_eq!(shown("a\0\x1B\x7F\x0Bb\tc"), "a␀␛␡␋b\tc");
+        assert_eq!(shown("\u{85}\u{2028}"), "[U+0085][U+2028]");
+        assert_eq!(shown("a\u{202E}b\u{2066}c"), "a[U+202E]b[U+2066]c");
+        assert_eq!(shown("x\u{200B}y\u{FEFF}z"), "x[U+200B]y[U+FEFF]z");
+        assert_eq!(shown("a\u{200D}b\u{200C}c"), "a[U+200D]b[U+200C]c");
+        assert_eq!(shown("\u{FE0F}a\u{E0041}"), "[U+FE0F]a[U+E0041]");
+        // More of them than anybody needs.
+        assert_eq!(shown("👩\u{200D}\u{200D}👩"), "👩[U+200D][U+200D]👩");
+    }
+
+    #[test]
+    fn what_makes_a_character_stays() {
+        for text in [
+            "👨‍👩‍👧‍👦 👩🏽‍💻 ❤️‍🔥 1️⃣",
+            "🏴󠁧󠁢󠁥󠁮󠁧󠁿",
+            "می‌خواهم ه‍",
+            "क्‍ष क्‌ष क्‍",
+            "葛󠄀",
+            "e\u{301}",
+        ] {
+            assert_eq!(shown(text), text);
+        }
+    }
+
+    #[test]
+    fn a_line_goes_as_its_first_letter_does() {
+        assert!(begins_right("12 (שלום) abc") && begins_right("\u{202A}مرحبا"));
+        assert!(!begins_right("a שלום") && !begins_right("123") && !begins_right("中م"));
+    }
+}
