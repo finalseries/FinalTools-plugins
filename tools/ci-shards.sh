@@ -40,11 +40,19 @@ while read -r name manifest; do
     case "$manifest" in
         */plugins/"$name"/Cargo.toml) plugins_of[$shard]+=" $name" ;;
     esac
-done < <(members | sed 's#\\#/#g')
+done < <(members | tr -d '\r' | sed 's#\\#/#g')
 
 for shard in "${SHARDS[@]}"; do
     if [[ -z "${crates_of[$shard]:-}" ]]; then
         echo "shard '$shard' has no crate; cargo would test everything in it" >&2
+        exit 1
+    fi
+done
+# Every plug-in is packed by its shard: a manifest path this script failed to read would leave it out quietly.
+for manifest in plugins/*/Cargo.toml; do
+    id=$(basename "$(dirname "$manifest")")
+    if [[ ! " ${plugins_of[*]} " == *" $id "* ]]; then
+        echo "plug-in $id is in no shard's list of plug-ins to pack" >&2
         exit 1
     fi
 done
