@@ -3,3 +3,5 @@
 *.jpg binary
 *.jpeg binary
 *.webp binary
+*.heic binary
+*.avif binary
