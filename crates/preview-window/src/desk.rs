@@ -89,7 +89,8 @@ pub enum Effect {
 pub struct Front {
     pub subject: Subject,
     pub view: View,
-    load: Load,
+    /// The same as long as that file is only read again.
+    pub(crate) load: Load,
     skipped: bool,
     /// Counts the times that the file was read from its beginning.
     pub run: u64,

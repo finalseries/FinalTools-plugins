@@ -266,6 +266,7 @@ fn contrasted() -> Look {
         on_on,
         mark: text,
         dark: u32::from(back.0) + u32::from(back.1) + u32::from(back.2) < 384,
+        contrast: true,
     }
 }
 

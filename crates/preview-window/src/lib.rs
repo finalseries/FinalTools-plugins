@@ -12,6 +12,8 @@ pub mod body;
 #[allow(unsafe_code)]
 mod canvas;
 mod card;
+#[allow(unsafe_code)]
+mod code;
 pub mod desk;
 pub mod keys;
 pub mod kinds;
@@ -30,3 +32,4 @@ mod system;
 
 pub use app::{tick, Order, Remote, Said, Setup, Windows};
 pub use canvas::{Painter, Style};
+pub use code::{Cluster, Code, Rows};
