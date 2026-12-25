@@ -57,7 +57,12 @@ fn list(list: &List, before: &str, out: &mut String) {
         write(&item.blocks, &inner, &mut own);
         *out += before;
         *out += &mark;
-        *out += own.strip_prefix(&*inner).unwrap_or("\n");
+        // Without it, the first line is an empty one: of code, or because the item has nothing.
+        *out += match own.strip_prefix(&*inner) {
+            Some(own) => own,
+            None if own.is_empty() => "\n",
+            None => &own,
+        };
     }
 }
 

@@ -16,6 +16,9 @@ const POINT: f64 = 0.75;
 /// A line of a table or a border, at most this high, may lie on the cut itself.
 const THIN: f32 = 11.;
 
+/// Less room than this on a page is none.
+const LEAST: f32 = 40.;
+
 /// The paper and the margins above and below, in pixels.
 struct Page {
     size: (f32, f32),
@@ -35,11 +38,15 @@ impl Page {
             of("w:pgMar", "w:top", 1440),
             of("w:pgMar", "w:bottom", 1440),
         );
+        // Margins that leave no room for a line are made smaller.
+        let fit = match high - top - bottom < LEAST {
+            true => high * 0.75 / (top + bottom),
+            false => 1.,
+        };
         Page {
             size: (wide, high),
-            top,
-            // Margins that leave nothing are not kept.
-            room: (high - top - bottom).max(high / 4.),
+            top: top * fit,
+            room: high - (top + bottom) * fit,
         }
     }
 }
@@ -52,6 +59,13 @@ struct Row {
     keep: bool,
     /// Where its paragraph begins.
     begins: f32,
+}
+
+impl Row {
+    /// Whether it is on both sides of this height.
+    fn over(&self, y: f32) -> bool {
+        self.top < y - 0.5 && self.bottom > y + 0.5
+    }
 }
 
 fn rows(sheet: &Sheet) -> Vec<Row> {
@@ -71,8 +85,8 @@ fn rows(sheet: &Sheet) -> Vec<Row> {
     all
 }
 
-/// Where the document itself says that a page begins.
-fn turns(editor: &Editor, sheet: &Sheet) -> Vec<f32> {
+/// Where the document itself says that a page begins, and whether that page has an odd or an even number.
+fn turns(editor: &Editor, sheet: &Sheet) -> Vec<(f32, Option<usize>)> {
     let mut out = Vec::new();
     // Each section says how it begins, at its own end.
     let of = |p: &ParBox| cut::par(editor.blocks(), &p.path)?.section().cloned();
@@ -82,7 +96,7 @@ fn turns(editor: &Editor, sheet: &Sheet) -> Vec<f32> {
     for p in &sheet.pars {
         let lines = &p.par.lines;
         if p.par.set.page_before && p.path.len() == 1 {
-            out.push(p.y + lines.first().map_or(0., |l| l.y));
+            out.push((p.y + lines.first().map_or(0., |l| l.y), None));
         }
         for &turn in &p.par.shown.turns {
             let Some(at) = lines.iter().position(|l| l.start >= turn) else {
@@ -91,22 +105,26 @@ fn turns(editor: &Editor, sheet: &Sheet) -> Vec<f32> {
             let l = &lines[at];
             // The end of a paragraph that has nothing after the break stays with it.
             let empty = at + 1 == lines.len() && l.start == l.end;
-            out.push(p.y + l.y + if empty { l.h } else { 0. });
+            out.push((p.y + l.y + if empty { l.h } else { 0. }, None));
         }
         if of(p).is_some() {
             nth += 1;
             let how = sections[nth].val("w:type");
-            if how.as_deref() != Some("continuous") {
-                out.push(p.y + p.par.h);
-            }
+            let number = match how.as_deref() {
+                Some("continuous") => continue,
+                Some("oddPage") => Some(1),
+                Some("evenPage") => Some(0),
+                _ => None,
+            };
+            out.push((p.y + p.par.h, number));
         }
     }
-    out.sort_by(f32::total_cmp);
+    out.sort_by(|a, b| a.0.total_cmp(&b.0));
     out
 }
 
-/// Where each page begins on the sheet.
-fn cuts(sheet: &Sheet, page: &Page, turns: &[f32]) -> Vec<f32> {
+/// Where each page begins on the sheet. An empty page begins where the one after it does.
+fn cuts(sheet: &Sheet, page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> {
     let rows = rows(sheet);
     let last = rows.iter().map(|r| r.bottom).fold(0., f32::max);
     let mut out = vec![page.top];
@@ -139,19 +157,27 @@ fn cuts(sheet: &Sheet, page: &Page, turns: &[f32]) -> Vec<f32> {
             let edges = sheet.cells.iter().map(|c| c.at.y);
             let above = edges.filter(|y| *y > cut - 12. && *y < cut && *y > from + 0.5);
             let edge = above.fold(cut, f32::min);
-            if !rows[first..]
-                .iter()
-                .any(|r| r.bottom > edge + 0.5 && r.top < edge - 0.5)
-            {
+            if !rows[first..].iter().any(|r| r.over(edge)) {
                 cut = edge;
             }
         }
-        let turn = turns.iter().find(|t| **t > from + 0.5 && **t < last - 0.5);
+        let turn = turns.iter().find(|t| t.0 > from + 0.5 && t.0 < last - 0.5);
         if let Some(turn) = turn {
-            cut = cut.min(*turn);
+            cut = cut.min(turn.0);
         }
         if cut.is_infinite() {
             return out;
+        }
+        // The lines of cells beside each other end at different heights. None is cut through but one that is higher than
+        // a page, and begins it.
+        let whole = |r: &&Row| r.top > from + 0.5;
+        while let Some(r) = rows[first..].iter().filter(whole).find(|r| r.over(cut)) {
+            cut = r.top;
+        }
+        let number = turns.iter().filter(|t| (t.0 - cut).abs() < 0.5);
+        let number = number.filter_map(|t| t.1).next_back();
+        if number.is_some_and(|n| (out.len() + 1) % 2 != n) {
+            out.push(cut);
         }
         out.push(cut);
         from = cut;
@@ -267,6 +293,10 @@ fn parts(r: &Rect, cuts: &[f32], see: &mut impl FnMut(usize, f32, f32)) {
         // Above the first line and below the last there is no other page.
         let from = if n == 0 { f32::MIN } else { *from };
         let to = cuts.get(n + 1).copied().unwrap_or(f32::MAX);
+        if from == to {
+            // An empty page.
+            continue;
+        }
         if r.h <= THIN && r.w > r.h {
             let middle = r.y + r.h / 2.;
             // On the cut itself it is the edge of both pages.

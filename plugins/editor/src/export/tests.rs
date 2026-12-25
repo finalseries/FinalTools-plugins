@@ -125,7 +125,7 @@ fn a_page_shows_what_is_said_and_runs_nothing() {
         "<h1>标题 <em>one</em></h1>",
         "<strong>粗的</strong>",
         "<a href=\"https://a.b/c?d=1&amp;e=2\">链接</a>",
-        "<br>\n第二行</p>",
+        "<br>第二行</p>",
         "<ol start=\"3\">",
         "checked disabled> 做完",
         "if a &lt; b {}",
@@ -141,6 +141,15 @@ fn a_page_shows_what_is_said_and_runs_nothing() {
     assert!(!page.contains("<script"), "{page}");
     assert!(!page.contains("href=\"javascript"), "{page}");
     assert!(!page.contains("<img"), "{page}");
+    // No link within a link, and one end of a line for one.
+    let page = html::make(
+        &blocks("[![x](https://a.b/t.png)](https://c.d)\n"),
+        "x",
+        &|_| None,
+    );
+    assert!(page.contains("<a href=\"https://c.d\">[x]</a>"), "{page}");
+    let page = html::make(&of_text("a\n  b"), "x", &|_| None);
+    assert!(page.contains("<p class=\"kept\">a<br>  b</p>"), "{page}");
 }
 
 #[test]
@@ -157,6 +166,17 @@ fn plain_text_has_the_words_and_the_marks_of_lists() {
         assert!(text.contains(part), "{part}\n————\n{text}");
     }
     assert_eq!(plain::make(&[]), "");
+    let code = |text: &str| {
+        let info = String::new();
+        let text = text.into();
+        Block::new(md::Kind::Code { info, text })
+    };
+    let mut all = blocks("- a\n- b\n");
+    if let md::Kind::List(list) = &mut all[0].kind {
+        list.items[0].blocks = vec![code("\nx\ny")];
+        list.items[1].blocks.clear();
+    }
+    assert_eq!(plain::make(&all), "- \n  x\n  y\n-\n");
 }
 
 #[test]
@@ -228,6 +248,17 @@ fn names_get_the_end_they_need() {
     assert_eq!(of("a.htm", Format::Html), ("a.htm".into(), false));
 }
 
+/// The lowest that anything is, in points.
+fn lowest(things: &[Thing]) -> f64 {
+    let low = things.iter().map(|t| match t {
+        Thing::Words { base, .. } => *base,
+        Thing::Fill { area, .. } | Thing::Picture { area, .. } | Thing::Link { area, .. } => {
+            area.y1
+        }
+    });
+    low.fold(0., f64::max)
+}
+
 /// The words of each page.
 fn said_on(drawn: &Drawn) -> Vec<String> {
     let of = |things: &Vec<Thing>| {
@@ -295,6 +326,82 @@ fn a_heading_goes_with_what_is_below_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn sections_begin_on_the_side_they_say(cx: &mut TestAppContext) {
+    let section = |kind: &str| {
+        format!("<w:p><w:pPr><w:sectPr><w:type w:val=\"{kind}\"/></w:sectPr></w:pPr><w:r><w:t>s</w:t></w:r></w:p>")
+    };
+    // Each says how it begins itself.
+    let all = [
+        section("nextPage"),
+        section("oddPage"),
+        section("oddPage"),
+        section("evenPage"),
+        par("", "e"),
+    ];
+    let drawn = on_pages(&all.concat(), cx);
+    assert_eq!(said_on(&drawn), ["s", "", "s", "", "s", "s", "e"]);
+    assert!(drawn.pages[1].is_empty() && drawn.pages[3].is_empty());
+}
+
+#[gpui::test]
+fn margins_are_kept_and_nothing_is_off_the_paper(cx: &mut TestAppContext) {
+    // Little room, and none.
+    for (top, bottom) in [(7200, 450), (9000, 9000)] {
+        let page = format!("<w:sectPr><w:pgSz w:w=\"9000\" w:h=\"9000\"/><w:pgMar w:top=\"{top}\" w:bottom=\"{bottom}\" w:left=\"900\" w:right=\"900\"/></w:sectPr>");
+        let all: String = (0..9).map(|_| par("", "x")).collect();
+        let whole = word_of(&all);
+        let bytes = whole.write().unwrap();
+        let pack = Pack::open(bytes.into()).unwrap();
+        let mut parts = Parts::new();
+        let main = Now {
+            pack: &pack,
+            parts: &mut parts,
+        }
+        .text(&pack.main)
+        .unwrap();
+        let (from, to) = (
+            main.rfind("<w:sectPr").unwrap(),
+            main.rfind("</w:sectPr>").unwrap() + 11,
+        );
+        let main = format!("{}{page}{}", &main[..from], &main[to..]);
+        parts.insert(pack.main.clone(), main.into_bytes().into());
+        let editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+        let window = cx.add_empty_window();
+        let drawn = window.update(|window, _| print::pages(&editor, window));
+        assert_eq!(said_on(&drawn).concat(), "x".repeat(9));
+        for things in &drawn.pages {
+            assert!(lowest(things) <= drawn.size.1, "{}", lowest(things));
+        }
+    }
+}
+
+#[gpui::test]
+fn cells_beside_each_other_are_not_cut_through(cx: &mut TestAppContext) {
+    let cell = |size: u32, lines: usize| {
+        let par =
+            format!("<w:p><w:r><w:rPr><w:sz w:val=\"{size}\"/></w:rPr><w:t>x</w:t></w:r></w:p>");
+        format!(
+            "<w:tc><w:tcPr><w:tcW w:w=\"4000\" w:type=\"dxa\"/></w:tcPr>{}</w:tc>",
+            par.repeat(lines)
+        )
+    };
+    for size in [30, 37, 50, 71] {
+        let all = format!("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/>", cell(21, 90), cell(size, 40));
+        let drawn = on_pages(&all, cx);
+        assert!(drawn.pages.len() > 1);
+        assert_eq!(said_on(&drawn).concat().len(), 130);
+        for things in &drawn.pages {
+            // Within the margins, with all of its cell behind it.
+            assert!(
+                lowest(things) <= 842. - 72. + 1.,
+                "{size}: {}",
+                lowest(things)
+            );
+        }
+    }
+}
+
+#[gpui::test]
 fn a_document_as_a_pdf(cx: &mut TestAppContext) {
     let bytes = docx::make(&blocks(SAMPLE), &red).unwrap();
     let cx = cx.add_empty_window();
@@ -354,6 +461,13 @@ fn pictures_go_beside_and_nothing_is_left_when_it_fails() {
     assert!(write(&done, &to, None, &backups).is_err());
     assert_eq!(fs::read_to_string(&to).unwrap(), text);
     assert!(!folder.join("我的 (1).files-3").exists());
+    // Somebody else made the folder since its name was chosen: what they put in stays.
+    let theirs = folder.join(&done.beside.as_ref().unwrap().0);
+    fs::create_dir(&theirs).unwrap();
+    fs::write(theirs.join("1.png"), "theirs").unwrap();
+    let there = crate::file::seen(&to);
+    assert!(write(&done, &to, there, &backups).is_err());
+    assert_eq!(fs::read_to_string(theirs.join("1.png")).unwrap(), "theirs");
     let _ = fs::remove_dir_all(&folder);
 }
 

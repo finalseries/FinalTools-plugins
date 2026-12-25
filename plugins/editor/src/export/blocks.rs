@@ -292,11 +292,8 @@ impl Reader<'_> {
                 continue;
             }
             let link = item.within.iter().find_map(|w| match &w.kind {
-                Within::Link { rel, anchor } => {
-                    let to = rel.as_ref().and_then(|r| self.editor.address(r));
-                    // A place in the same document has no name in the other file.
-                    to.filter(|_| anchor.as_ref().is_none_or(|a| a.is_empty()) || rel.is_some())
-                }
+                // A place in the same document has no name in the other file.
+                Within::Link { rel, .. } => self.editor.address(rel.as_ref()?),
                 _ => None,
             });
             let marks = Marks {

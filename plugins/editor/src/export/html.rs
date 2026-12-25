@@ -138,10 +138,11 @@ fn words(runs: &[Inline], images: Images) -> String {
         }
         let inside = match &run.what {
             What::Text(text) => escape(text),
-            What::Break => "<br>\n".into(),
-            What::Raw(text) if text == "<br>" => "<br>\n".into(),
+            // With no end of a line after it, which a paragraph that keeps its spaces would show as well.
+            What::Break => "<br>".into(),
+            What::Raw(text) if text == "<br>" => "<br>".into(),
             What::Raw(text) => format!("<code>{}</code>", escape(text)),
-            What::Image { src, alt, title } => image(src, alt, title, images),
+            What::Image { src, alt, title } => image(src, alt, title, link.is_some(), images),
         };
         let tags = [
             (marks.bold, "strong"),
@@ -157,14 +158,15 @@ fn words(runs: &[Inline], images: Images) -> String {
     out + if link.is_some() { "</a>" } else { "" }
 }
 
-fn image(src: &str, alt: &str, title: &str, images: Images) -> String {
+/// `linked` is one that leads somewhere already: a link has none in it.
+fn image(src: &str, alt: &str, title: &str, linked: bool, images: Images) -> String {
     let ready = images(src).and_then(|bytes| photo::ready(&bytes));
     let Some((bytes, kind, (w, _))) = ready else {
         // Where it is on the network can be gone to; the page does not fetch it by itself.
         let words = if alt.is_empty() { "图片" } else { alt };
         let words = format!("[{}]", escape(words));
         let there = src.starts_with("http://") || src.starts_with("https://");
-        return match there {
+        return match there && !linked {
             true => format!("<a href=\"{}\">{words}</a>", escape(src)),
             false => words,
         };

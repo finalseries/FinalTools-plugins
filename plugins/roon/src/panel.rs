@@ -184,7 +184,10 @@ impl Panel {
                     };
                     self.order(Order::Keep(output.clone()));
                     self.chosen = Some(output);
-                    self.close_side();
+                    // Hotkeys that are being typed stay.
+                    if !matches!(self.side, Some(Side::Keys { .. })) {
+                        self.close_side();
+                    }
                     self.want_cover();
                     return self.draw();
                 }
@@ -295,7 +298,6 @@ impl Panel {
             Event::Entered { text } => {
                 self.search.typed = clean(&text);
                 self.search.waits = true;
-                self.search_if_waiting();
             }
             Event::Chosen { id, option } if id == "zone-choice" => self.choose_zone(&option),
             Event::Changed { id, value } => self.type_keys(&id, value),
@@ -327,6 +329,7 @@ impl Panel {
             }
             _ => {}
         }
+        self.search_if_waiting();
         self.want_cover();
         self.draw();
     }
@@ -370,7 +373,6 @@ impl Panel {
             self.order(Order::Keep(output.clone()));
             self.chosen = Some(output);
             self.moving = None;
-            self.search_if_waiting();
         }
     }
 
@@ -444,8 +446,10 @@ impl Panel {
     }
 
     /// What the panel was opened with is searched for as soon as there is a zone to play it in.
+    /// Not while hotkeys are being typed, which would be gone: then it is once that page is closed.
     fn search_if_waiting(&mut self) {
-        if self.search.waits && self.shown().is_some() {
+        let typing = matches!(self.side, Some(Side::Keys { .. }));
+        if self.search.waits && !typing && self.shown().is_some() {
             self.search();
         }
     }
@@ -1047,6 +1051,16 @@ mod tests {
         t.ordered();
         entered(&mut t, "周");
         assert_eq!(t.ordered(), [search("o1", "周")]);
+        // What is typed for the hotkeys meanwhile is not lost: it is searched for after that.
+        let mut t = test(None);
+        entered(&mut t, "周");
+        t.click("keys");
+        let one = json!({"zones": [zone(1, "playing", "A", 30)]});
+        t.told("Subscribed", one);
+        assert!(matches!(t.panel.side, Some(Side::Keys { .. })));
+        assert!(t.panel.search.found.is_none());
+        t.ordered();
+        assert_eq!(t.click("close-side"), [search("o1", "周")]);
     }
 
     #[test]

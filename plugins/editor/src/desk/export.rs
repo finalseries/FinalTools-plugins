@@ -141,6 +141,8 @@ impl Desk {
             // The system asked about the name as it was typed.
             return Err(format!("“{name}”已经存在，没有导出，请换个名字"));
         }
+        // From here on nobody may put another file there, which the person would not have been asked about.
+        let there = if other { None } else { file::seen(&to) };
         let folder = self.path().and_then(Path::parent);
         let taken = match &self.page {
             Page::Start => return Err("没有打开的文档".into()),
@@ -159,7 +161,6 @@ impl Desk {
                 export::text(blocks, folder, format, &to)
             }
         };
-        let there = file::seen(&to);
         let backups = cx.global::<Shared>().store.backups();
         Ok((taken, to, there, backups))
     }

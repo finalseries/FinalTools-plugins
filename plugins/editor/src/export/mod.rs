@@ -13,6 +13,7 @@ mod tests;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use gpui::{AssetSource, Window};
@@ -279,13 +280,16 @@ pub fn write(made: &Made, to: &Path, there: Option<u64>, backups: &Path) -> Resu
     let folder = match &made.beside {
         Some((name, files)) => {
             let folder = to.with_file_name(name);
-            let done = fs::create_dir(&folder).and_then(|()| {
-                let mut all = files.iter();
-                all.try_for_each(|(name, bytes)| fs::write(folder.join(name), bytes))
-            });
-            if let Err(e) = done {
-                forget(&folder, files);
-                return Err(format!("图片写不进去，没有导出：{e}"));
+            let failed = |e: std::io::Error| format!("图片写不进去，没有导出：{e}");
+            // One that somebody else made since its name was chosen is not touched.
+            fs::create_dir(&folder).map_err(failed)?;
+            for (n, (name, bytes)) in files.iter().enumerate() {
+                let new = fs::File::create_new(folder.join(name));
+                let made = new.is_ok();
+                if let Err(e) = new.and_then(|mut file| file.write_all(bytes)) {
+                    forget(&folder, &files[..n + usize::from(made)]);
+                    return Err(failed(e));
+                }
             }
             Some((folder, files))
         }
