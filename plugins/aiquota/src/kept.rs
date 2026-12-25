@@ -22,7 +22,8 @@ pub struct Kept {
     /// Accounts whose folder is to go: the sign-in was not finished yet, or the account was taken away.
     pub unwanted: BTreeSet<Account>,
     pub said: BTreeMap<Account, Reading>,
-    /// Uses of a card of which nobody knows yet what came of them.
+    /// Uses of a card of which nobody knows yet what came of them. Not by the name `pending`: before the first release that
+    /// was something else, which is passed over, so that the rest of such a file can be read.
     #[serde(rename = "uses")]
     pub pending: Vec<Pending>,
     pub remind: Remind,
@@ -125,6 +126,28 @@ impl Store {
         match std::fs::remove_dir_all(self.of(account)) {
             Ok(()) => true,
             Err(e) => e.kind() == ErrorKind::NotFound,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::Folder;
+
+    #[test]
+    fn a_file_from_before_the_first_release_is_read() {
+        let folder = Folder::new();
+        let store = Store::new(folder.0.clone());
+        for pending in ["{}", r#"{"codex":{"key":"k","card":"c","mail":null}}"#] {
+            let kept =
+                format!(r#"{{"off":["grok"],"added":["agy-2"],"said":{{}},"pending":{pending}}}"#);
+            std::fs::write(folder.0.join(NAME), kept).unwrap();
+            let kept = store.read().unwrap();
+            assert_eq!((kept.off.len(), kept.added.len()), (1, 1));
+            assert_eq!(kept.pending, []);
+            assert!(store.write(&kept));
+            assert_eq!(store.read(), Some(kept));
         }
     }
 }
