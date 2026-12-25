@@ -1,0 +1,50 @@
+[package]
+name = "localsend"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "LocalSend 互传, the FinalTools plug-in: files and text to and from the phones and computers of the local network that speak the LocalSend protocol."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `localsend.exe`.
+[[bin]]
+name = "localsend-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# What the devices say to each other and the kept settings are JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The devices speak TLS with certificates of their own making, on both sides. Windows' own TLS takes such a one for a server
+# only from the person's certificate store, which this is not to write to.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+# A certificate's and a file's SHA-256, and numbers nobody can guess. rustls has it already.
+ring = "0.17"
+# A port shared with LocalSend's own program, and a way out through each network: `std` has neither.
+socket2 = "0.6"
+# When a file was changed last. rcgen has it already.
+time = { version = "0.3", features = ["formatting", "parsing"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
