@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "文件预览, the FinalTools plug-in: shows a file without opening the program it belongs to. So far it shows pictures, and of all others what is known of them."
+description = "文件预览, the FinalTools plug-in: shows a file without opening the program it belongs to. So far it shows pictures, text and code, and of all others what is known of them."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `preview.exe`.
 [[bin]]
@@ -16,6 +16,7 @@ path = "src/main.rs"
 explorer-trigger = { path = "../../crates/explorer-trigger", version = "0.1.0" }
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 preview-image = { path = "../../crates/preview-image", version = "0.1.0" }
+preview-text = { path = "../../crates/preview-text", version = "0.1.0" }
 preview-window = { path = "../../crates/preview-window", version = "0.1.0" }
 safe-read = { path = "../../crates/safe-read", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }

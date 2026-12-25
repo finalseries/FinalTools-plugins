@@ -206,7 +206,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     println!("the first file after {:?}", began.elapsed());
     let began = Instant::now();
     drop_file(&mut run, &small);
-    let read = ["private-small.txt", "大小：5 字节"];
+    let read = ["private-small.txt", "共 1 行。编码 UTF-8"];
     assert_eq!(shows(preview, &read), window, "in the same one");
     println!("the next one after {:?}", began.elapsed());
     let began = Instant::now();
