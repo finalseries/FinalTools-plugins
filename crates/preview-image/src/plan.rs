@@ -8,7 +8,7 @@ use crate::part::{FULL, SIDE, WIDEST};
 /// with that no more than what showing one file may take in all.
 const ROOM: u64 = 248 << 20;
 /// Of the file itself.
-const BYTES: u64 = 400 << 20;
+pub const BYTES: u64 = 400 << 20;
 /// Of any picture.
 const DOTS: u64 = 256_000_000;
 /// What is handed over of one that is too large to be shown as it is: more than a copy may have.

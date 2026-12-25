@@ -402,6 +402,12 @@ fn what_is_behind_the_dots_counts_too() {
         has_corners(&seen, dots.size);
         assert_eq!(seen.content().partial, None);
     }
+    // What looks like a piece within another is none.
+    let within = [&few[..], &much].concat().repeat(3);
+    let all = [before, &piece(b"teSt", &within), &notes, end].concat();
+    let seen = see(folder.file("a.png", all));
+    has_corners(&seen, dots.size);
+    assert_eq!(seen.content().partial, None);
     // All dots are there, and the last piece is not whole.
     let gif = make::gif(&dots, 1, false);
     let more = make::gif(&dots, 2, false);

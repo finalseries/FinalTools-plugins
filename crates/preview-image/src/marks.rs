@@ -9,7 +9,7 @@ use safe_read::worker::Input;
 
 use crate::color::Described;
 use crate::file::File;
-use crate::plan::Costs;
+use crate::plan::{Costs, BYTES};
 use crate::turn::{noted, Order, Turn};
 
 #[derive(Debug)]
@@ -151,15 +151,18 @@ pub fn png(input: &mut Input) -> Result<Marks, Fault> {
             return Err(fault);
         }
     }
-    let rest = rest(input)?;
-    marks.is_cut = !rest.ends;
-    if marks.turn == Turn::NONE {
-        marks.turn = rest.notes.as_deref().map_or(Turn::NONE, noted);
+    // One that is larger is not shown.
+    if input.size() <= BYTES {
+        let rest = rest(input)?;
+        marks.is_cut = !rest.ends;
+        if marks.turn == Turn::NONE {
+            marks.turn = rest.notes.as_deref().map_or(Turn::NONE, noted);
+        }
     }
     Ok(marks)
 }
 
-/// What a PNG has beside its dots, behind them.
+/// What a PNG has behind its dots.
 #[derive(Default)]
 struct Rest {
     /// It goes on to the last piece, and that is whole.
@@ -167,68 +170,46 @@ struct Rest {
     notes: Option<Vec<u8>>,
 }
 
-const LAST: &[u8] = b"\0\0\0\0IEND\xAE\x42\x60\x82";
-
-/// Goes from piece to piece, each of which says how long it is.
+/// Goes from piece to piece: only the one before says where the next begins.
 fn rest(input: &mut Input) -> Result<Rest, Fault> {
     /// More than notes are.
-    const NOTES: usize = 1 << 20;
+    const NOTES: u64 = 1 << 20;
     let mut found = Rest::default();
-    let mut from = 8;
-    let mut is_behind = false;
-    // Each may be read from far away.
-    for _ in 0..1_024 {
-        let head = at(input, from, LAST.len())?;
-        let (Some(length), Some(kind)) = (head.first_chunk(), head.get(4..8)) else {
-            return Ok(found);
-        };
-        let length = u32::from_be_bytes(*length);
-        // With what it is checked with.
-        let whole = u64::from(length) + 12;
-        match kind {
-            b"IEND" => {
-                found.ends = head == LAST;
-                return Ok(found);
-            }
-            b"IDAT" => {
-                is_behind = true;
-                // Mostly many of one length follow each other. The last of them is found as in a dictionary.
-                let mut same = |n: u64| -> Result<bool, Fault> {
-                    Ok(at(input, from.saturating_add(whole.saturating_mul(n)), 8)? == head[..8])
-                };
-                let (mut last, mut by) = (0, 1);
-                while same(last + by)? {
-                    last += by;
-                    by *= 2;
+    let (mut file, failed) = File::new(input);
+    let mut look = || -> std::io::Result<()> {
+        file.seek(SeekFrom::Start(8))?;
+        let mut is_behind = false;
+        loop {
+            let mut head = [0; 8];
+            file.read_exact(&mut head)?;
+            let [a, b, c, d, kind @ ..] = head;
+            let mut left = u64::from(u32::from_be_bytes([a, b, c, d]));
+            match &kind {
+                b"IEND" => {
+                    let mut check = [0; 4];
+                    file.read_exact(&mut check)?;
+                    found.ends = left == 0 && check == [0xAE, 0x42, 0x60, 0x82];
+                    return Ok(());
                 }
-                while by > 1 {
-                    by /= 2;
-                    if same(last + by)? {
-                        last += by;
-                    }
+                b"IDAT" => is_behind = true,
+                b"eXIf" if is_behind && found.notes.is_none() => {
+                    let mut notes = Vec::new();
+                    let read = (&mut file).take(left.min(NOTES)).read_to_end(&mut notes)?;
+                    left -= read as u64;
+                    found.notes = Some(notes);
                 }
-                from += whole * last;
+                _ => {}
             }
-            b"eXIf" if is_behind && found.notes.is_none() => {
-                found.notes = Some(at(input, from + 8, NOTES.min(length as usize))?);
-            }
-            _ => {}
+            // And what it is checked with.
+            file.seek_relative(left as i64 + 4)?;
         }
-        from += whole;
+    };
+    let ended = look();
+    match (ended, failed.why()) {
+        (Err(_), safe_read::worker::Problem::Reading(fault)) => Err(fault),
+        // Where it stops, so does the file.
+        _ => Ok(found),
     }
-    // Too many to go on. Mostly it is all right, and there is nothing after the last.
-    const TAIL: u64 = 1 << 16;
-    let tail = at(input, input.size().saturating_sub(TAIL), TAIL as usize)?;
-    found.ends = tail.windows(LAST.len()).rev().any(|w| w == LAST);
-    if found.notes.is_none() {
-        let mut places = tail.windows(8).enumerate().rev();
-        let place = places.find(|(_, w)| w[4..] == *b"eXIf").map(|(n, _)| n);
-        found.notes = place.and_then(|n| {
-            let length = u32::from_be_bytes(*tail[n..].first_chunk()?) as usize;
-            Some(tail[n + 8..].get(..length)?.to_vec())
-        });
-    }
-    Ok(found)
 }
 
 fn described(info: &png::Info) -> Described {
@@ -404,8 +385,9 @@ fn shown_colours(meta: &[u8]) -> Described {
     match of(&[main]) {
         // It may be put together of others, which say it then.
         Described::Nothing => {
-            let parts = within(meta, b"iref").map_or(Vec::new(), |inside| parts(inside, main));
-            of(&parts)
+            let parts = within(meta, b"iref").map(|inside| parts(inside, main));
+            let parts = parts.filter(|parts| !parts.is_empty());
+            parts.map_or(Described::Nothing, |parts| of(&parts))
         }
         found => found,
     }
