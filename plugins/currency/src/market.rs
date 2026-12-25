@@ -169,20 +169,23 @@ impl Prices {
     pub fn from_json(kept: &Value) -> Option<Prices> {
         let source = kept["source"].as_str()?;
         let source = Market::ALL.into_iter().find(|s| s.name() == source)?;
+        let at = kept["at"].as_i64()?;
         let mut of = BTreeMap::new();
         for (code, kept) in kept["usd"].as_object()? {
-            let week = kept[2].as_array()?.iter().map(Value::as_f64);
+            // Without the time it is from, a week is of no use. The price is.
+            let week_at = kept[3].as_i64();
+            let week = kept[2].as_array().filter(|_| week_at.is_some());
+            let week = week.into_iter().flatten().map(Value::as_f64);
             let coin = Coin {
                 price: kept[0].as_f64().filter(good)?,
                 change: kept[1].as_f64(),
                 week: hours(week),
-                week_at: kept[3].as_i64()?,
+                week_at: week_at.unwrap_or(at),
             };
             if let Some(money) = by_code(code).filter(|m| m.is_coin()) {
                 of.insert(money.code, coin);
             }
         }
-        let at = kept["at"].as_i64()?;
         (!of.is_empty()).then_some(Prices { source, at, of })
     }
 }
@@ -248,6 +251,16 @@ pub mod tests {
             }
         }
         assert_eq!(Prices::from_json(&json!({})), None);
+    }
+
+    #[test]
+    fn a_price_that_was_kept_without_the_time_of_its_week_is_still_one() {
+        let kept =
+            json!({ "source": "CoinGecko", "at": 7, "usd": { "BTC": [5.0, 1.5, [4.0, 5.0]] } });
+        let prices = Prices::from_json(&kept).unwrap();
+        let coin = prices.coin(money("BTC")).unwrap();
+        assert_eq!((coin.price, coin.change, coin.week_at), (5.0, Some(1.5), 7));
+        assert!(coin.week.is_empty());
     }
 
     #[test]

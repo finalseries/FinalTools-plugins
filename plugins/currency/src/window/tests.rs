@@ -362,7 +362,36 @@ fn the_input_method_changes_what_it_says_and_nothing_before_it_is_done(cx: &mut 
     put(cx, None, "");
     assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 0..3));
 
+    // Nor when it changes a part of the word, or takes it elsewhere, on the way.
+    let part = |cx: &mut VisualTestContext, range: Range<usize>, text: &str| {
+        with(cx, &|f, w, cx| {
+            f.replace_and_mark_text_in_range(Some(range.clone()), text, None, w, cx)
+        });
+    };
+    let seen = |cx: &mut VisualTestContext| {
+        let all =
+            cx.update(|w, cx| field.update(cx, |f, cx| f.text_for_range(0..99, &mut None, w, cx)));
+        all.unwrap()
+    };
+    compose(cx, "ri");
+    part(cx, 1..2, "en");
+    assert_eq!(
+        (seen(cx).as_str(), boxed(&board, cx).as_str()),
+        ("ren", "100")
+    );
+    put(cx, None, "");
+    assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 0..3));
+    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
     cx.simulate_keystrokes("end");
+    compose(cx, "ri");
+    part(cx, 0..1, "x");
+    assert_eq!(
+        (seen(cx).as_str(), boxed(&board, cx).as_str()),
+        ("x00", "100")
+    );
+    put(cx, None, "");
+    assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 3..3));
+
     compose(cx, "riyuan");
     put(cx, None, "日元");
     compose(cx, "");

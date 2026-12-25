@@ -19,6 +19,7 @@ pub const MIN_COMMON: usize = 2;
 const CHOSEN: &str = "chosen.json";
 const FETCHED: &str = "fetched.json";
 const ASK: &str = "ask.txt";
+const TAKEN: &str = "ask.taken.txt";
 /// Longer than anything that is typed.
 const MAX_ASK: usize = 1000;
 
@@ -153,12 +154,12 @@ impl Folder {
     }
 
     pub fn take_ask(&self) -> Option<(String, bool)> {
-        // The panel may put another one there at any time, which is not to go with this one.
-        let taken = self.0.join(format!("{ASK}.{}.taken", std::process::id()));
-        fs::rename(self.0.join(ASK), &taken).ok()?;
-        let ask = fs::read_to_string(&taken);
-        let _ = fs::remove_file(taken);
-        let ask = ask.ok()?;
+        // The panel may put another one there at any time, which is not to go with this one. One that could not be read the
+        // last time is still there, until there is a newer one.
+        let taken = self.0.join(TAKEN);
+        let _ = fs::rename(self.0.join(ASK), &taken);
+        let ask = fs::read_to_string(&taken).ok()?;
+        fs::remove_file(taken).ok()?;
         let (theme, text) = ask.split_once('\n')?;
         Some((text.into(), theme == "dark"))
     }
@@ -240,6 +241,26 @@ pub mod tests {
     }
 
     #[test]
+    fn a_question_that_cannot_be_read_yet_is_there_the_next_time() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = Temporary::new();
+        folder.0.put_ask("1", false);
+        fs::rename(folder.0.path().join(ASK), folder.0.path().join(TAKEN)).unwrap();
+        let mut alone = fs::OpenOptions::new();
+        let alone = alone.read(true).share_mode(0);
+        let held = alone.open(folder.0.path().join(TAKEN)).unwrap();
+        assert_eq!(folder.0.take_ask(), None);
+        drop(held);
+        assert_eq!(folder.0.take_ask(), Some(("1".into(), false)));
+
+        folder.0.put_ask("2", false);
+        fs::rename(folder.0.path().join(ASK), folder.0.path().join(TAKEN)).unwrap();
+        folder.0.put_ask("3", true);
+        assert_eq!(folder.0.take_ask(), Some(("3".into(), true)), "the newer");
+        assert_eq!(folder.0.take_ask(), None);
+    }
+
+    #[test]
     fn a_question_is_taken_once() {
         let folder = Temporary::new();
         assert!(folder.0.put_ask("1.5万日元", true));
@@ -247,22 +268,21 @@ pub mod tests {
         assert_eq!(folder.0.take_ask(), None);
         assert_eq!(fs::read_dir(folder.0.path()).unwrap().count(), 0);
         // None is lost, however the two are at it.
-        std::thread::scope(|s| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let late = || std::time::Instant::now() > end;
+        let last = std::thread::scope(|s| {
             s.spawn(|| {
                 for n in 0..300 {
-                    while !folder.0.put_ask(&n.to_string(), false) {}
+                    while !folder.0.put_ask(&n.to_string(), false) && !late() {}
                 }
             });
-            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
             let mut last = None;
-            while last.as_deref() != Some("299") {
-                assert!(
-                    std::time::Instant::now() < end,
-                    "the last was lost: {last:?}"
-                );
+            while last.as_deref() != Some("299") && !late() {
                 last = folder.0.take_ask().map(|(text, _)| text).or(last);
             }
+            last
         });
+        assert_eq!(last.as_deref(), Some("299"));
         let nowhere = Folder::new(Path::new("Z:\\no such folder"));
         assert!(!nowhere.put_ask("1", false) && nowhere.take_ask().is_none());
     }

@@ -99,23 +99,59 @@ impl Field {
         (shown, start..start + self.composing.len())
     }
 
-    /// Makes `range` of what is to be seen the one that is typed over. The input method names it, in UTF-16. Without a name
-    /// it is what is composed, or else what is selected.
-    fn over(&mut self, range: Option<Range<usize>>) {
+    /// What the input method composes from here on, in place of `range` of what is to be seen, which it names in UTF-16.
+    /// The text and the selection stay, to be there again when nothing comes of it.
+    fn compose(&mut self, range: Option<Range<usize>>, text: &str) {
         let (shown, composed) = self.shown();
-        let range = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
+        let composing = !self.composing.is_empty();
+        let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
+        match named {
+            // A part of the word alone.
+            Some(r) if composing && r.start >= composed.start && r.end <= composed.end => {
+                let part = r.start - composed.start..r.end - composed.start;
+                self.composing.replace_range(part, text);
+                return;
+            }
+            // Another place, as it is in the text without the word.
+            Some(r) if composing => {
+                let own = |at: usize| match at {
+                    at if at <= composed.start => at,
+                    at if at >= composed.end => at - composed.end + self.replaced.end,
+                    _ => self.replaced.end,
+                };
+                self.replaced = own(r.start)..own(r.end);
+            }
+            Some(r) => self.replaced = r,
+            None if composing => {}
+            None => self.replaced = self.selection(),
+        }
+        self.composing = text.into();
+    }
+
+    /// The word is done: `text` is in place of `range` of what is to be seen, or else of what is composed or selected.
+    fn done(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
+        let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
         self.composing.clear();
-        (self.anchor, self.caret) = match range {
-            // The rest of what is composed stays.
-            Some(range) if composing && range != composed => {
+        let mut other = false;
+        match range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start))) {
+            // The rest of the word stays.
+            Some(r) if composing && r != composed => {
+                other = self.text != shown;
                 self.text = shown;
-                (range.start, range.end)
+                (self.anchor, self.caret) = (r.start, r.end);
             }
-            Some(range) if !composing => (range.start, range.end),
-            _ if composing => (self.replaced.start, self.replaced.end),
-            _ => return,
-        };
+            Some(r) if !composing => (self.anchor, self.caret) = (r.start, r.end),
+            _ if composing => {
+                (self.anchor, self.caret) = (self.replaced.start, self.replaced.end);
+            }
+            _ => {}
+        }
+        // Nothing in place of nothing is no change by itself.
+        if other && text.is_empty() && self.selection().is_empty() {
+            cx.emit(Said::Changed);
+        }
+        self.put(text, cx);
     }
 
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
@@ -398,8 +434,7 @@ impl EntityInputHandler for Field {
             // It was given up: all is as it was.
             self.composing.clear();
         } else {
-            self.over(range);
-            self.put(text, cx);
+            self.done(range, text, cx);
         }
         cx.notify();
     }
@@ -412,13 +447,7 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if range.is_some() {
-            self.over(range);
-        }
-        if self.composing.is_empty() {
-            self.replaced = self.selection();
-        }
-        self.composing = text.into();
+        self.compose(range, text);
         cx.notify();
     }
 
