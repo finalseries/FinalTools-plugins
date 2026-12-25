@@ -1,0 +1,27 @@
+[package]
+name = "preview-text"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Plain text and code, for the preview: whether a file is text, in which encoding, and what it says."
+
+[lib]
+doctest = false
+
+# The process that reads, for the tests. Nothing that ships has it in it.
+[[bin]]
+name = "preview-text-test-worker"
+path = "test-worker/main.rs"
+test = false
+
+[dependencies]
+encoding_rs = "0.8"
+safe-read = { path = "../safe-read", version = "0.1.0" }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Globalization",
+]
