@@ -36,6 +36,8 @@ pub struct Library {
     pub part: usize,
     /// So many songs come before the kinds.
     pub direct: usize,
+    /// So many headers come before what was found of a kind.
+    pub headers: usize,
     /// The kinds do not open.
     pub shut: bool,
     /// An album has its songs and nothing else.
@@ -86,6 +88,7 @@ impl Library {
             done: Vec::new(),
             part: usize::MAX,
             direct: 0,
+            headers: 0,
             shut: false,
             plain: false,
         }
@@ -165,13 +168,13 @@ impl Library {
                 "Results"
             };
             (!items.is_empty()).then(|| {
-                list(
-                    name,
-                    &format!("{} {word}", items.len()),
-                    None,
-                    "list",
-                    items,
-                )
+                let count = format!("{} {word}", items.len());
+                let header = |_| Item {
+                    hint: "header",
+                    ..act("Header", name)
+                };
+                let items = (0..self.headers).map(header).chain(items).collect();
+                list(name, &count, None, "list", items)
             })
         };
         let songs = self.songs.iter().filter(|s| has(s.0) || has(s.1));

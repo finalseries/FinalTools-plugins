@@ -49,22 +49,22 @@ impl Covers {
         self.drawn += 1;
     }
 
-    /// A small one, and whether it has to be asked for.
-    pub fn small(&mut self, key: &str) -> (Option<Arc<RenderImage>>, bool) {
+    /// A small one, or the number to ask for it with.
+    pub fn small(&mut self, key: &str) -> (Option<Arc<RenderImage>>, Option<u64>) {
         let now = self.drawn;
         match self.small.get_mut(key) {
             Some((at, small)) => {
                 *at = now;
                 match small {
-                    Small::Here(picture) => (Some(picture.clone()), false),
-                    _ => (None, false),
+                    Small::Here(picture) => (Some(picture.clone()), None),
+                    _ => (None, None),
                 }
             }
             None => {
                 self.asks += 1;
                 self.small
                     .insert(key.into(), (now, Small::Asked(self.asks)));
-                (None, true)
+                (None, Some(self.asks))
             }
         }
     }
@@ -77,12 +77,9 @@ impl Covers {
         }
     }
 
-    /// The request for a small one that is not answered yet.
-    pub fn asked(&self, key: &str) -> Option<u64> {
-        match self.small.get(key) {
-            Some((_, Small::Asked(ask))) => Some(*ask),
-            _ => None,
-        }
+    /// Whether the small one is still waited for by request `ask`.
+    pub fn asked(&self, key: &str, ask: u64) -> bool {
+        matches!(self.small.get(key), Some((_, Small::Asked(a))) if *a == ask)
     }
 
     /// What request `ask` brought. The ones that give way for it are given back, to be let go of by the window.
@@ -92,7 +89,7 @@ impl Covers {
         ask: u64,
         picture: Option<Arc<RenderImage>>,
     ) -> Vec<Arc<RenderImage>> {
-        if self.asked(&key) != Some(ask) {
+        if !self.asked(&key, ask) {
             return Vec::new();
         }
         let small = picture.map_or(Small::None, Small::Here);
@@ -121,20 +118,19 @@ impl Covers {
         self.large.as_ref()
     }
 
-    /// This is the one of what plays, or there is none. Whether it has to be asked for.
-    pub fn want(&mut self, key: Option<&str>) -> bool {
+    /// This is the one of what plays, or there is none. The number to ask for it with, unless it was asked for.
+    pub fn want(&mut self, key: Option<&str>) -> Option<u64> {
         if self.wanted.as_ref().map(|w| w.0.as_str()) == key {
-            return false;
+            return None;
         }
         self.asks += 1;
         self.wanted = key.map(|k| (k.into(), self.asks));
-        key.is_some()
+        key.map(|_| self.asks)
     }
 
-    /// The request for the large one, if it is this one.
-    pub fn wanted(&self, key: &str) -> Option<u64> {
-        let wanted = self.wanted.as_ref().filter(|w| w.0 == key);
-        wanted.map(|w| w.1)
+    /// Whether the large one is the one of request `ask`.
+    pub fn wanted(&self, ask: u64) -> bool {
+        self.wanted.as_ref().is_some_and(|w| w.1 == ask)
     }
 
     /// Shows this one from now on. The pictures of the one before are given back as in [`Self::came`].
@@ -275,14 +271,12 @@ mod tests {
     fn each_is_asked_for_once_and_the_oldest_give_way() {
         let mut covers = Covers::default();
         let picture = || Some(drawn(plain([1, 2, 3])));
-        assert!(covers.small("a").1);
-        assert!(!covers.small("a").1);
+        assert!(covers.small("a").1.is_some());
+        assert!(covers.small("a").1.is_none());
         // The connection broke before it came.
         covers.lost();
-        assert!(covers.small("a").1);
         let come = |covers: &mut Covers, key: &str, picture| {
-            covers.small(key);
-            let ask = covers.asked(key).unwrap();
+            let ask = covers.small(key).1.unwrap();
             covers.came(key.into(), ask, picture)
         };
         come(&mut covers, "a", picture());
@@ -290,38 +284,38 @@ mod tests {
         assert!(covers.small("a").0.is_some());
         come(&mut covers, "b", None);
         let (none, ask) = covers.small("b");
-        assert!(none.is_none() && !ask);
+        assert!(none.is_none() && ask.is_none());
         for n in 0..MOST - 2 {
             covers.next_frame();
             assert!(come(&mut covers, &n.to_string(), picture()).is_empty());
         }
         covers.small("b");
         assert_eq!(come(&mut covers, "c", picture()).len(), 1);
-        assert!(covers.small("a").1);
+        assert!(covers.small("a").1.is_some());
     }
 
     #[test]
     fn what_an_earlier_request_brought_is_not_taken() {
         let mut covers = Covers::default();
-        covers.small("a");
-        let first = covers.asked("a").unwrap();
+        let first = covers.small("a").1.unwrap();
         covers.lost();
-        covers.small("a");
-        let second = covers.asked("a").unwrap();
+        let second = covers.small("a").1.unwrap();
         covers.came("a".into(), first, None);
-        assert_eq!(covers.asked("a"), Some(second), "it is still waited for");
+        assert!(covers.asked("a", second), "it is still waited for");
         covers.came("a".into(), second, Some(drawn(plain([1, 2, 3]))));
         covers.came("a".into(), first, None);
         assert!(covers.small("a").0.is_some());
-        // The large one too.
-        assert!(covers.want(Some("a")) && !covers.want(Some("a")));
-        let first = covers.wanted("a");
+        // The large one too: to another song and back again.
+        let first = covers.want(Some("a")).unwrap();
+        assert!(covers.want(Some("a")).is_none());
+        assert!(covers.want(Some("b")).is_some());
+        let last = covers.want(Some("a")).unwrap();
+        assert!(!covers.wanted(first) && covers.wanted(last));
         covers.lost();
-        assert!(covers.wanted("a").is_none() && covers.want(Some("a")));
-        assert_ne!(covers.wanted("a"), first);
+        assert!(!covers.wanted(last) && covers.want(Some("a")).is_some());
         let photo = include_bytes!("../../../../testdata/photo.jpg");
         assert!(covers.show(large("a".into(), photo)).is_empty());
-        assert!(!covers.want(None));
+        assert!(covers.want(None).is_none());
         assert_eq!(covers.show(None).len(), 2, "both are let go of");
     }
 }

@@ -32,7 +32,7 @@ use crate::finder::{Act, Entry, Finder, Section, Told};
 use crate::kept::Look;
 use crate::keys::Press;
 use crate::link::{Order, Side};
-use crate::player::{Player, View};
+use crate::player::{Picture, Player, View};
 use crate::queue::Queued;
 use crate::zones::Again;
 use crate::{lock, Bell, Running};
@@ -74,7 +74,7 @@ enum Held {
 }
 
 /// Something in the list that can be chosen with the keys.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Row {
     Queued(u64, u64),
     Entry(Box<Entry>),
@@ -225,17 +225,19 @@ impl Board {
             self.losses = losses;
             self.covers.lost();
         }
-        for (key, side, picture) in pictures {
-            self.read(key, side, picture, window, cx);
+        for picture in pictures {
+            self.read(picture, window, cx);
         }
         match wanted {
             None => {
                 self.covers.want(None);
                 let_go_of(self.covers.show(None), window);
             }
-            Some((key, true)) if self.covers.want(Some(&key)) => {
-                let side = Side::Large;
-                self.player().order(Order::Picture { key, side });
+            Some((key, true)) => {
+                if let Some(ask) = self.covers.want(Some(&key)) {
+                    let side = Side::Large;
+                    self.player().order(Order::Picture { key, side, ask });
+                }
             }
             Some(_) => {}
         }
@@ -252,27 +254,18 @@ impl Board {
     /// A cover came: it is made what is drawn, on another thread.
     fn read(
         &mut self,
-        key: String,
-        side: Side,
-        picture: Option<Vec<u8>>,
+        (key, side, ask, picture): Picture,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let executor = cx.background_executor().clone();
-        // Another may be asked for until it is a picture.
-        let ask = match side {
-            Side::Large => self.covers.wanted(&key),
-            Side::Small => self.covers.asked(&key),
-        };
-        let Some(ask) = ask else { return };
         cx.spawn_in(window, async move |board, cx| match side {
             Side::Large => {
-                let of = key.clone();
-                let large = async move { covers::large(of, &picture?) };
+                let large = async move { covers::large(key, &picture?) };
                 let large = executor.spawn(large).await;
                 let _ = board.update_in(cx, |board, window, cx| {
                     // A song later, it is the wrong one.
-                    if board.covers.wanted(&key) == Some(ask) {
+                    if board.covers.wanted(ask) {
                         let_go_of(board.covers.show(large), window);
                         cx.notify();
                     }
@@ -581,7 +574,7 @@ impl Board {
         let mods = k.modifiers;
         let plain = !(mods.control || mods.alt || mods.shift || mods.platform);
         let keys = self.player().keys().map(|k| k.0.clone());
-        let Some(mut keys) = keys else { return };
+        let Some(keys) = keys else { return };
         let new = match k.key.as_str() {
             "escape" if plain => {
                 (self.setting, self.wrong) = (None, None);
@@ -602,8 +595,7 @@ impl Board {
             self.wrong = Some("这个已经用在别的操作上了");
             return cx.notify();
         }
-        keys.set(press, new);
-        self.player().order(Order::Keys(keys));
+        self.player().set_key(press, new);
         (self.setting, self.wrong) = (None, None);
         self.focus(window, cx);
         cx.notify();
@@ -726,9 +718,9 @@ impl Board {
             return self.covers.there(key);
         }
         let (picture, ask) = self.covers.small(key);
-        if ask {
+        if let Some(ask) = ask {
             let (key, side) = (key.clone(), Side::Small);
-            self.player().order(Order::Picture { key, side });
+            self.player().order(Order::Picture { key, side, ask });
         }
         picture
     }

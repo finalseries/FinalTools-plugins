@@ -237,6 +237,36 @@ fn what_plays_next_is_chosen_by_its_button_or_by_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_was_chosen_stays_chosen_when_the_next_song_begins(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let queue = |ids: &[u64]| {
+        let items: Vec<Value> = ids.iter().map(|n| json!({"queue_item_id": n})).collect();
+        let items = Some(crate::queue::items(&json!({"items": items})));
+        News::Queue { ask: 1, items }
+    };
+    t.news(queue(&[7, 8, 9, 10]), &board, cx);
+    cx.simulate_keystrokes("down down");
+    t.news(queue(&[8, 9, 10]), &board, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(t.ordered(), [play_from(9)]);
+    // It is what plays now, and no row any more.
+    t.news(queue(&[9, 10]), &board, cx);
+    assert!(board.update(cx, |b, _| b.chosen.is_none()));
+}
+
+#[gpui::test]
+fn all_of_the_best_matches_can_be_seen(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let songs: Vec<_> = (0..6).map(|_| ("月", "A", "B", 1, "1")).collect();
+    *lock(&t.library) = Library::new(&songs);
+    lock(&t.library).direct = 6;
+    search("月", &board, cx);
+    click("all-0", cx);
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    board.update(cx, |b, _| assert_eq!(b.rows.len(), 6));
+}
+
+#[gpui::test]
 fn both_scripts_are_searched_and_a_song_is_played(cx: &mut TestAppContext) {
     let (t, board, cx) = playing(cx);
     search("周杰伦", &board, cx);
@@ -314,25 +344,20 @@ fn what_was_typed_before_there_is_a_zone_is_searched_for_then(cx: &mut TestAppCo
 #[gpui::test]
 fn a_volume_goes_one_step_or_as_far_as_it_is_pulled(cx: &mut TestAppContext) {
     let (mut t, board, cx) = playing(cx);
-    let volume = |to: f64, ask| {
-        let output = "o1".into();
-        Order::Volume { output, to, ask }
-    };
-    let asks = |orders: &[Order]| match orders {
-        [Order::Volume { to, ask, .. }] => (*to, *ask),
+    let sent = |t: &Test| match &t.ordered()[..] {
+        [Order::Volume { output, to, .. }] if output == "o1" => *to,
         other => panic!("{other:?}"),
     };
     // A click far to the right is no loud surprise.
     let far = along("volume", 0.95, cx);
     cx.simulate_click(far, Modifiers::none());
-    let (to, ask) = asks(&t.ordered());
-    assert_eq!(volume(to, ask), volume(31., ask));
+    assert_eq!(sent(&t), 31.);
     let first = |value| json!([zone(1, "playing", "歌", value)]);
     t.zones(first(31), &board, cx);
     let (from, to) = (along("volume", 0.31, cx), along("volume", 0.1, cx));
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    assert_eq!(asks(&t.ordered()).0, 10.);
+    assert_eq!(sent(&t), 10.);
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
     t.zones(first(10), &board, cx);
     t.ordered();
@@ -343,7 +368,7 @@ fn a_volume_goes_one_step_or_as_far_as_it_is_pulled(cx: &mut TestAppContext) {
     };
     cx.simulate_mouse_move(from, None, Modifiers::none());
     cx.simulate_event(wheel(1.));
-    assert_eq!(asks(&t.ordered()).0, 11.);
+    assert_eq!(sent(&t), 11.);
     click("mute", cx);
     let (output, on) = ("o1".into(), true);
     assert_eq!(t.ordered(), [Order::Mute { output, on }]);

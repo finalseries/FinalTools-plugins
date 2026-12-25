@@ -119,6 +119,8 @@ pub enum Order {
     Picture {
         key: String,
         side: Side,
+        /// Comes back with the answer.
+        ask: u64,
     },
     /// Remember the zone of this output.
     Keep(String),
@@ -156,6 +158,7 @@ pub enum News {
     Picture {
         key: String,
         side: Side,
+        ask: u64,
         picture: Option<Vec<u8>>,
     },
     /// What an [`Order::Queue`] is about, each time it is another. None when there is no telling.
@@ -269,7 +272,7 @@ enum Asked {
     Action,
     Volume(u64),
     Call(Sender<Value>),
-    Picture(String, Side),
+    Picture(String, Side, u64),
     /// The subscription with this key.
     Queue(u64),
     Moved(u64),
@@ -623,13 +626,18 @@ impl<W: Way> Link<W> {
                 self.way.tell(News::Lost);
                 return Some(End::Later);
             }
-            Asked::Picture(key, side) => {
+            Asked::Picture(key, side, ask) => {
                 let picture = match &message.body {
                     Body::Bytes(picture) if good => Some(picture.clone()),
                     _ => None,
                 };
-                let (key, side) = (key.clone(), *side);
-                self.way.tell(News::Picture { key, side, picture });
+                let (key, side, ask) = (key.clone(), *side, *ask);
+                self.way.tell(News::Picture {
+                    key,
+                    side,
+                    ask,
+                    picture,
+                });
             }
             // Nobody may wait for it any more.
             Asked::Call(answer) if good => drop(answer.send(message.json().clone())),
@@ -832,9 +840,9 @@ impl Talk {
                     Asked::Action,
                 )
             }
-            Order::Picture { key, side } => {
+            Order::Picture { key, side, ask } => {
                 let body = image(&key, side.pixels());
-                (IMAGE, "get_image", body, Asked::Picture(key, side))
+                (IMAGE, "get_image", body, Asked::Picture(key, side, ask))
             }
             other => return Some(other),
         };
@@ -1318,6 +1326,7 @@ mod tests {
                 run.order(Order::Picture {
                     key: key.clone(),
                     side,
+                    ask: 7,
                 });
                 let request = guest.asked("com.roonlabs.image:1/get_image");
                 let asked = request.json();
@@ -1330,7 +1339,12 @@ mod tests {
                     None => guest.complete(&request, name, None),
                 }
                 let picture = picture.clone();
-                run.news(News::Picture { key, side, picture });
+                run.news(News::Picture {
+                    key,
+                    side,
+                    ask: 7,
+                    picture,
+                });
             }
         }
         run.stop(guest);

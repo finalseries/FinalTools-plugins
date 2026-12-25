@@ -36,7 +36,7 @@ impl Board {
             let live = player.live().is_some();
             (player.view().clone(), live, player.shown().is_some())
         };
-        self.rows.clear();
+        let before = std::mem::take(&mut self.rows);
         let lost = matches!(view, View::Lost(_)) && shown;
         let searches = self.waits.is_some() || self.finder.found().is_some();
         let body = if self.keys {
@@ -50,9 +50,14 @@ impl Board {
         } else {
             self.queue(live, cx)
         };
-        if self.chosen.is_some_and(|n| n >= self.rows.len()) {
-            self.chosen = None;
-        }
+        // What was chosen, wherever it is by now, and not what took its place.
+        self.chosen = self.chosen.and_then(|n| {
+            let row = before.get(n)?;
+            match self.rows.get(n) == Some(row) {
+                true => Some(n),
+                false => self.rows.iter().position(|r| r == row),
+            }
+        });
         let whole = self.keys || shown;
         div()
             .relative()
@@ -485,9 +490,9 @@ impl Board {
             let tint = self.tint();
             let all = section.clone();
             let all = cx.listener(move |board, _: &ClickEvent, _, cx| board.open_all(&all, cx));
-            let head = heading(kind(section.kind)).child(div().flex_1()).when(
-                more && live && section.kind.is_some(),
-                |d| {
+            let head = heading(kind(section.kind))
+                .child(div().flex_1())
+                .when(more && live, |d| {
                     d.child(
                         div()
                             .id(("all", at))
@@ -501,8 +506,7 @@ impl Board {
                             .on_click(all)
                             .child("全部"),
                     )
-                },
-            );
+                });
             lines.push(head.mx(px(-12.)).into_any_element());
             for entry in section.entries.iter().take(FEW) {
                 let n = self.rows.len();
@@ -533,7 +537,7 @@ impl Board {
         });
         let back = button("back", icons::back, (30., 18.), "返回", Some(back));
         let head = match &opened.of {
-            None => titled(kind(Some(opened.kind)), back),
+            None => titled(kind(opened.kind), back),
             Some(of) => {
                 let picture = self.small(of.image.as_ref());
                 let (whole, mixed) = (of.clone(), of.clone());

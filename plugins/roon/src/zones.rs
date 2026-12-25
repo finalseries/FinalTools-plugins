@@ -212,8 +212,11 @@ impl Volume {
     pub fn at(&self, part: f64) -> Option<f64> {
         let (least, most) = self.range().filter(|_| !self.blind())?;
         let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
-        let steps = (part.clamp(0.0, 1.0) * (most - least) / step + NEAR).floor();
-        Some(least + steps * step)
+        let all = (most - least) / step;
+        let steps = part.clamp(0.0, 1.0) * all;
+        // The pointer's place has the few digits of an `f32`.
+        let steps = steps + NEAR + steps * 4.0 * f64::from(f32::EPSILON);
+        Some(least + steps.min(all + NEAR).floor() * step)
     }
 
     /// Louder, towards `to`, and by no more than `most` of all there is; by one step at the least. None when that is over a
@@ -493,6 +496,14 @@ mod tests {
         let value = Some(-10.0);
         let over = Volume { value, ..db };
         assert_eq!((over.part(), over.towards(0.0, 0.05)), (Some(1.0), None));
+        // Where the pointer is on a bar is not told as exactly.
+        for most in [100.0, 1000.0] {
+            let volume = volume("number", 0.0, most, 0.0, 1.0);
+            for n in 0..=most as u32 {
+                let part = f64::from(n as f32 / most as f32);
+                assert_eq!(volume.at(part), Some(f64::from(n)));
+            }
+        }
         // Steps larger than what is allowed at once.
         let coarse = volume("number", 0.0, 10.0, 3.0, 1.0);
         assert_eq!(coarse.towards(9.0, 0.05), Some(4.0));

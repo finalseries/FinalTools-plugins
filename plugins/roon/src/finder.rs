@@ -105,7 +105,7 @@ pub struct Found {
 pub struct Opened {
     /// What it is the list of; None for all of a kind.
     pub of: Option<Entry>,
-    pub kind: Kind,
+    pub kind: Option<Kind>,
     pub entries: Arc<Vec<Entry>>,
     pub busy: bool,
     pub failed: bool,
@@ -290,7 +290,7 @@ impl Finder {
                 kind: None,
                 entries: tops,
                 more: false,
-                ways: vec![],
+                ways: vec![way(vec![])],
             };
             self.change(number, |s| s.found[n].push(top));
         }
@@ -300,8 +300,20 @@ impl Finder {
             let way = way(vec![group.into()]);
             // Let go after each, for what the person wants meanwhile.
             let mut walk = walk();
-            let page = match walk.go(&way).and_then(|()| walk.load(0, FIRST)) {
-                Ok(page) => page,
+            let mut read = || {
+                walk.go(&way)?;
+                let mut page = walk.load(0, FIRST)?;
+                loop {
+                    let entries = entries(&page.items, kind, &way);
+                    match page.next.filter(|n| *n < MOST) {
+                        // There may be only headers so far.
+                        Some(next) if entries.is_empty() => page = walk.load(next, FIRST)?,
+                        _ => return Ok((entries, page.next.is_some())),
+                    }
+                }
+            };
+            let (entries, more) = match read() {
+                Ok(read) => read,
                 Err(Stop::Off) => return Err(Stop::Off),
                 // The others may work.
                 Err(_) => continue,
@@ -310,8 +322,8 @@ impl Finder {
             good = true;
             let section = Section {
                 kind: Some(kind),
-                more: page.next.is_some(),
-                entries: entries(&page.items, kind, &way),
+                more,
+                entries,
                 ways: vec![way],
             };
             if !section.entries.is_empty() {
@@ -332,16 +344,15 @@ impl Finder {
             _ => Kind::Other,
         };
         let ways = vec![entry.way.clone()];
-        self.open_ways(Some(entry.clone()), kind, ways, output);
+        self.open_ways(Some(entry.clone()), Some(kind), ways, output);
     }
 
     /// Opens all there is of a section.
     pub fn open_all(&self, section: &Section, output: &str) {
-        let kind = section.kind.unwrap_or(Kind::Other);
-        self.open_ways(None, kind, section.ways.clone(), output);
+        self.open_ways(None, section.kind, section.ways.clone(), output);
     }
 
-    fn open_ways(&self, of: Option<Entry>, kind: Kind, ways: Vec<Way>, output: &str) {
+    fn open_ways(&self, of: Option<Entry>, kind: Option<Kind>, ways: Vec<Way>, output: &str) {
         let number = {
             let mut state = lock(&self.state);
             state.number += 1;
@@ -357,6 +368,7 @@ impl Finder {
             number
         };
         let (finder, output) = (self.clone(), output.to_string());
+        let kind = kind.unwrap_or(Kind::Other);
         std::thread::spawn(move || finder.read(number, kind, ways, &output));
     }
 
@@ -533,8 +545,9 @@ impl Walk<'_> {
         Ok(())
     }
 
-    /// A part of the list that is open.
+    /// A part of the list that is open, and nothing of what comes after [`MOST`].
     fn load(&mut self, from: usize, count: usize) -> Result<Page, Stop> {
+        let count = count.min(MOST.saturating_sub(from));
         let body = browse::load(&self.session, self.place.level, from, count);
         browse::page(&self.call("load", body)?, from).ok_or(Stop::Failed)
     }
@@ -598,8 +611,23 @@ impl Walk<'_> {
     fn act(&mut self, way: &Way, act: Act) -> Result<(), Stop> {
         self.go(way)?;
         for _ in 0..DEEPEST {
-            let page = self.load(0, PART)?;
-            if let Some(item) = page.items.iter().find(|i| i.act == Some(act)) {
+            let mut page = self.load(0, PART)?;
+            let mut on = page.only().cloned();
+            let found = loop {
+                if let Some(item) = page.items.iter().find(|i| i.act == Some(act)) {
+                    break Some(item.clone());
+                }
+                if let Some(whole) = page.items.iter().find(|i| i.whole) {
+                    // This is a list of music, and all of it need not be read.
+                    on = Some(whole.clone());
+                    break None;
+                }
+                match page.next.filter(|n| *n < MOST) {
+                    Some(next) => page = self.load(next, PART)?,
+                    None => break None,
+                }
+            };
+            if let Some(item) = found {
                 let key = item.key.as_ref().ok_or(Stop::Failed)?;
                 let done = self.step(browse::open(&self.session, self.output, key))?;
                 return match done {
@@ -607,17 +635,18 @@ impl Walk<'_> {
                     _ => Ok(()),
                 };
             }
-            let on = page.items.iter().find(|i| i.whole).or(page.only());
             let Some(on) = on else { break };
-            self.enter(on)?;
+            self.enter(&on)?;
         }
         Err(Stop::Said("Roon 不能对它这样做".into()))
     }
 }
 
-/// Those that can be opened or played. What does something at once has no place among music.
+/// Those that can be opened or played. What does something at once has no place among music, and the kinds that a search
+/// leads to are sections of their own.
 fn entries(items: &[Item], kind: Kind, list: &Way) -> Vec<Entry> {
-    let music = |i: &&Item| i.key.is_some() && !i.whole && !i.does;
+    let top = list.steps.is_empty();
+    let music = |i: &&Item| i.key.is_some() && !i.whole && !i.does && !(top && i.group.is_some());
     let music = items.iter().filter(music);
     music.map(|i| entry(i, kind, list)).collect()
 }
@@ -944,10 +973,39 @@ pub mod tests {
         let found = search(&finder, "歌");
         let first = &found.sections[0];
         assert_eq!((first.kind, first.entries.len()), (None, 150));
+        // They can be seen all, without the kinds.
+        finder.open_all(first, "o1");
+        let all = list(&finder);
+        assert_eq!((all.kind, all.entries.len()), (None, 150));
+        finder.back();
         finder.open_all(&found.sections[1], "o1");
         let all = list(&finder).entries;
         assert_eq!(all.len(), 150);
         assert!((0..150).all(|n| all[n].title == name(n)));
+    }
+
+    #[test]
+    fn what_comes_later_in_a_list_is_found_too() {
+        let (finder, library) = with(&SONGS);
+        (lock(&library).part, lock(&library).headers) = (2, 5);
+        let found = search(&finder, "月光");
+        assert_eq!(of(&found, Kind::Track)[..], ["月光码头"]);
+        assert!(found.sections[0].more);
+        // It is the third thing that can be done with it.
+        let song = &found.sections[0].entries[0];
+        act(&finder, song, Act::Queue);
+        assert_eq!(lock(&library).done, ["Queue: 月光码头"]);
+    }
+
+    #[test]
+    fn a_list_has_an_end_that_is_not_passed() {
+        let name = |n: usize| -> &'static str { Box::leak(format!("歌 {n}").into_boxed_str()) };
+        let songs: Vec<Song> = (0..600).map(|n| (name(n), "A", "B", 1, "1")).collect();
+        let (finder, library) = with(&songs);
+        lock(&library).part = 40;
+        let found = search(&finder, "歌");
+        finder.open_all(&found.sections[0], "o1");
+        assert_eq!(list(&finder).entries.len(), MOST);
     }
 
     #[test]

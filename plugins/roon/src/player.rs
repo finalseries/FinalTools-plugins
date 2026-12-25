@@ -41,6 +41,8 @@ pub struct Player {
     queue: Option<Queue>,
     /// The hotkeys, and those of them that another program has. None until they are told.
     keys: Option<(Keys, Vec<Press>)>,
+    /// How often they were set and it was not told yet what became of it.
+    sets: usize,
     look: Look,
     /// The song that is shown, with its zone, and how many there were: the bar of one is not the next one's.
     song: (Option<Song>, u64),
@@ -56,7 +58,8 @@ pub struct Player {
 }
 
 type Song = (String, Lines, Option<f64>);
-pub type Picture = (String, Side, Option<Vec<u8>>);
+/// With the number it was asked for with.
+pub type Picture = (String, Side, u64, Option<Vec<u8>>);
 
 /// A volume that was sent.
 struct Aim {
@@ -128,6 +131,7 @@ impl Player {
             moving: None,
             queue: None,
             keys: None,
+            sets: 0,
             look: Look::default(),
             song: (None, 0),
             place: (0, 0.0, None),
@@ -189,7 +193,12 @@ impl Player {
                     queue.items = items.map_or(Items::None, |i| Items::Told(i.into()));
                 }
             }
-            News::Picture { key, side, picture } => self.pictures.push((key, side, picture)),
+            News::Picture {
+                key,
+                side,
+                ask,
+                picture,
+            } => self.pictures.push((key, side, ask, picture)),
             News::Moved { ask } => {
                 if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) {
                     self.order(Order::Keep(output.clone()));
@@ -197,7 +206,11 @@ impl Player {
                 }
             }
             News::Keys { keys, taken, kept } => {
-                self.keys = Some((keys, taken));
+                // Each time they are set is answered. One that was set since is newer than what is told here.
+                self.sets -= usize::from(kept.is_some()).min(self.sets);
+                if self.sets == 0 {
+                    self.keys = Some((keys, taken));
+                }
                 if kept == Some(false) {
                     self.say("快捷键没有保存好，请再设置一次");
                 }
@@ -286,6 +299,18 @@ impl Player {
 
     pub fn keys(&self) -> Option<&(Keys, Vec<Press>)> {
         self.keys.as_ref()
+    }
+
+    /// Another one for `press`, and none when it is empty. It is shown at once, and what is set next goes on from it.
+    pub fn set_key(&mut self, press: Press, combo: String) {
+        let Some((keys, taken)) = &mut self.keys else {
+            return;
+        };
+        keys.set(press, combo);
+        taken.retain(|p| *p != press);
+        let keys = keys.clone();
+        self.sets += 1;
+        self.order(Order::Keys(keys));
     }
 
     pub fn look(&self) -> Look {
@@ -406,11 +431,13 @@ impl Player {
         }
     }
 
+    /// An output of the zone, as long as it is one. It may play in another by the time it is pressed.
+    fn own(&self, output: &str) -> Option<&Output> {
+        self.live()?.outputs.iter().find(|o| o.id == output)
+    }
+
     fn volume(&self, output: &str) -> Option<&Volume> {
-        let View::Zones(zones) = &self.view else {
-            return None;
-        };
-        zones.output(output)?.volume.as_ref()
+        self.own(output)?.volume.as_ref()
     }
 
     /// Whether a volume is on its way there.
@@ -467,7 +494,10 @@ impl Player {
             self.held = None;
             return;
         };
-        let Some(value) = volume.value else { return };
+        let Some(value) = volume.value else {
+            self.held = None;
+            return;
+        };
         if self.waits(&held.output) {
             return;
         }
@@ -550,13 +580,11 @@ impl Player {
         }
     }
 
-    /// An output of the zone goes to sleep, or wakes up. It may play in another one by now.
+    /// An output of the zone goes to sleep, or wakes up.
     pub fn sleep(&self, output: &str, on: bool) {
-        if let Some(zone) = self.live() {
-            if zone.outputs.iter().any(|o| o.id == output) {
-                let output = output.into();
-                self.order(Order::Sleep { output, on });
-            }
+        if self.own(output).is_some() {
+            let output = output.into();
+            self.order(Order::Sleep { output, on });
         }
     }
 
@@ -907,16 +935,70 @@ mod tests {
     }
 
     #[test]
-    fn only_an_output_of_the_zone_is_put_to_sleep() {
+    fn only_the_outputs_of_the_zone_are_changed() {
         let mut t = test(Some("o1"));
         let two = json!([zone(1, "playing", "A", 1), zone(2, "playing", "B", 2)]);
         t.told("Subscribed", json!({"zones": two}));
         t.ordered();
         t.player.sleep("o2", true);
-        assert_eq!(t.ordered(), []);
+        t.player.nudge("o2", true);
+        t.player.hold("o2", 0.0);
+        assert_eq!((t.ordered(), t.player.holds()), (vec![], false));
         t.player.sleep("o1", true);
         let (output, on) = ("o1".into(), true);
         assert_eq!(t.ordered(), [Order::Sleep { output, on }]);
+        // One that is held goes to the other zone, or does not say any more where it is.
+        fn both() -> Value {
+            let mut one = zone(1, "playing", "A", 1);
+            let other = zone(2, "playing", "A", 50)["outputs"][0].clone();
+            one["outputs"].as_array_mut().unwrap().push(other);
+            one
+        }
+        let moved = |t: &mut Test| {
+            let two = json!([zone(1, "playing", "A", 1), zone(2, "playing", "A", 50)]);
+            t.told("Subscribed", json!({"zones": two}));
+        };
+        let silent = |t: &mut Test| {
+            let mut told = both();
+            told["outputs"][1]["volume"]["value"] = Value::Null;
+            t.told("Subscribed", json!({"zones": [told]}));
+        };
+        for change in [moved as fn(&mut Test), silent] {
+            t.told("Subscribed", json!({"zones": [both()]}));
+            t.player.hold("o2", 0.9);
+            assert!(t.player.holds());
+            change(&mut t);
+            assert!(!t.player.holds());
+        }
+    }
+
+    #[test]
+    fn hotkeys_that_are_set_quickly_are_all_kept() {
+        let mut t = test(None);
+        t.player.set_key(Press::Play, "A".into());
+        assert_eq!(t.ordered(), [], "none are known yet");
+        let told = |keys: &Keys, kept| News::Keys {
+            keys: keys.clone(),
+            taken: vec![],
+            kept,
+        };
+        t.player.news(told(&Keys::default(), None));
+        t.player.set_key(Press::Play, "A".into());
+        t.player.set_key(Press::Next, "B".into());
+        let first = Keys {
+            play: "A".into(),
+            ..Keys::default()
+        };
+        let both = Keys {
+            next: "B".into(),
+            ..first.clone()
+        };
+        let orders = [first.clone(), both.clone()].map(Order::Keys);
+        assert_eq!(t.ordered(), orders);
+        for keys in [first, both.clone()] {
+            t.player.news(told(&keys, Some(true)));
+            assert_eq!(t.player.keys().unwrap().0, both);
+        }
     }
 
     #[test]

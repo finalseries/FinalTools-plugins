@@ -99,9 +99,28 @@ impl Server {
     /// Something of the first zone is another now.
     fn change(&mut self, how: impl FnOnce(&mut Value)) {
         how(&mut self.zones[0]);
+        self.changed(0);
+    }
+
+    fn changed(&mut self, zone: usize) {
         if let Some(told) = &self.told {
-            let changed = json!({"zones_changed": [self.zones[0]]});
+            let changed = json!({"zones_changed": [self.zones[zone]]});
             self.guest.go_on(told, "Changed", changed);
+        }
+    }
+
+    /// The same of the volume of the output that `body` names.
+    fn change_volume(&mut self, body: &Value, name: &str, to: Value) {
+        for zone in 0..self.zones.as_array().map_or(0, Vec::len) {
+            let outputs = self.zones[zone]["outputs"].as_array_mut();
+            let output = outputs
+                .into_iter()
+                .flatten()
+                .find(|o| o["output_id"] == body["output_id"]);
+            if let Some(output) = output {
+                output["volume"][name] = to;
+                return self.changed(zone);
+            }
         }
     }
 
@@ -150,12 +169,12 @@ impl Server {
                 }
                 "change_volume" => {
                     done(self);
-                    self.change(|z| z["outputs"][0]["volume"]["value"] = body["value"].clone());
+                    self.change_volume(&body, "value", body["value"].clone());
                 }
                 "mute" => {
                     done(self);
                     let muted = json!(body["how"] == "mute");
-                    self.change(|z| z["outputs"][0]["volume"]["is_muted"] = muted);
+                    self.change_volume(&body, "is_muted", muted);
                 }
                 "change_settings" => {
                     done(self);
