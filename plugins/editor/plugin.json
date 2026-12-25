@@ -5,7 +5,7 @@
   "version": "0.2.0",
   "author": "FinalTools",
   "description": "轻巧的文件编辑器：改 Word、PDF、Markdown 和 .txt 等文本文件。PDF 能改原有的字、高亮、加字、签名、调整页面。没改过的内容原样保留；不联网。",
-  "keywords": ["编辑", "编辑器", "editor", "word", "docx", "pdf", "markdown", "md", "txt", "bj"],
+  "keywords": ["编辑", "editor", "word", "pdf", "markdown", "md", "txt", "bj"],
   "entry": "editor.exe",
   "icon": "icon.png",
   "panel": false
