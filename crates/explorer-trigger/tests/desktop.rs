@@ -1158,7 +1158,11 @@ fn threads(process: u32) -> Vec<HANDLE> {
         let mut more = Thread32First(all, &mut entry).is_ok();
         while more {
             if entry.th32OwnerProcessID == process {
-                found.extend(OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID));
+                found.extend(OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    false,
+                    entry.th32ThreadID,
+                ));
             }
             more = Thread32Next(all, &mut entry).is_ok();
         }
@@ -1217,6 +1221,144 @@ fn one_that_hangs_is_given_up_and_nothing_comes_of_it_later() {
     nap(300);
     desk.press(VK_SPACE);
     desk.shows("alpha.txt", 1, AT_ONCE);
+}
+
+/// File Explorer takes its time to come to the front, and no window is there meanwhile.
+#[test]
+#[ignore = "takes the keyboard and the screen"]
+fn a_space_waits_for_a_window_that_is_on_its_way() {
+    let mut desk = Desk::new();
+    let other = desk.open("b");
+    let tab = desk.open("a");
+    let its = process(tab.window);
+    // SAFETY: only asks.
+    let shell = process(unsafe { GetShellWindow() });
+    assert!(
+        its != shell && its != process(other.window),
+        "they would hang too"
+    );
+    let _pad = Pad::new();
+    tab.select(1);
+    // It stands still for so long, and `then` is done while nothing is in front.
+    let coming = |hangs: u64, then: &dyn Fn()| {
+        to_front(other.window);
+        until("the other one", ms(3_000), || front() == other.window);
+        nap(400);
+        while desk.acts.try_recv().is_ok() {}
+        desk.guard();
+        let hung = Hung::new(threads(its));
+        let began = Instant::now();
+        to_front(tab.window);
+        until("nothing is in front", ms(200), || front().is_invalid());
+        then();
+        nap(hangs.saturating_sub(began.elapsed().as_millis() as u64));
+        assert!(
+            front().is_invalid(),
+            "it is the time in between that counts"
+        );
+        drop(hung);
+    };
+    let space = || {
+        send(VK_SPACE, false);
+        nap(40);
+        send(VK_SPACE, true);
+    };
+    let tap = |key| {
+        send(key, false);
+        send(key, true);
+    };
+    for hangs in [100, 300, 500] {
+        coming(hangs, &space);
+        desk.shows("alpha.txt", 1, AT_ONCE);
+        desk.press(VK_SPACE);
+        desk.closes(AT_ONCE);
+    }
+
+    coming(1_000, &space);
+    desk.nothing("it is too late");
+    for key in [VK_SHIFT, VK_CONTROL, VK_ESCAPE] {
+        coming(300, &|| {
+            space();
+            nap(40);
+            tap(key);
+        });
+        desk.nothing("another key came after it");
+    }
+    for after in [0, 40] {
+        coming(300, &|| {
+            point(100, 100);
+            nap(40);
+            send(VK_SPACE, false);
+            nap(after);
+            mouse(MOUSEEVENTF_MIDDLEDOWN);
+            // Nobody is quicker than that.
+            nap(30);
+            mouse(MOUSEEVENTF_MIDDLEUP);
+            send(VK_SPACE, true);
+        });
+        desk.nothing("a click came after it");
+    }
+    coming(300, &|| {
+        send(VK_SHIFT, false);
+        space();
+        send(VK_SHIFT, true);
+    });
+    desk.nothing("another key was down");
+    coming(300, &|| {
+        tap(VK_B);
+        nap(100);
+        space();
+    });
+    desk.nothing("somebody types");
+
+    // The focus goes back to where it was in the window, which is a field.
+    to_front(tab.window);
+    until("it is in front", ms(3_000), || front() == tab.window);
+    desk.keys(&[VK_MENU, VK_D]);
+    desk.in_field();
+    coming(300, &space);
+    desk.nothing("a field has the focus");
+}
+
+/// The computer is so busy that the keys are heard only long after they were typed.
+#[test]
+#[ignore = "takes the keyboard and the screen"]
+fn a_letter_counts_however_late_it_is_heard() {
+    let mut desk = Desk::new();
+    let tab = desk.open("a");
+    tab.select(1);
+    for (first, opens) in [(VK_B, false), (VK_HOME, true)] {
+        nap(1_500);
+        desk.guard();
+        input_method_off();
+        let ears = threads(std::process::id()).into_iter();
+        let (ears, others): (Vec<_>, _) = ears.partition(|t| name(*t) == "explorer-trigger");
+        drop(Hung(others.into_iter().map(|t| (t, false)).collect()));
+        assert_eq!(ears.len(), 1);
+        let hung = Hung::new(ears);
+        send(first, false);
+        send(first, true);
+        nap(400);
+        send(VK_SPACE, false);
+        send(VK_SPACE, true);
+        nap(500);
+        drop(hung);
+        if opens {
+            desk.shows("sub", 1, AT_ONCE);
+        } else {
+            desk.nothing("it is one letter more");
+        }
+    }
+}
+
+fn name(thread: HANDLE) -> String {
+    // SAFETY: the handle is open, and the name is given back.
+    unsafe {
+        let name = GetThreadDescription(thread).unwrap();
+        let text = name.to_string().unwrap();
+        LocalFree(Some(HLOCAL(name.0.cast())));
+        text
+    }
 }
 
 #[test]

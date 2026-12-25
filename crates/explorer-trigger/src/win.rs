@@ -30,6 +30,15 @@ use crate::machine::{Source, Standing};
 const VIEW: &str = "SHELLDLL_DefView";
 /// Where Windows writes what an input method makes of the keys, for a window that does not do so itself, as a list.
 const COMPOSITION: &str = "MSCTFIME Composition";
+/// What they are among the devices of a desktop.
+const MOUSE: u16 = 2;
+const KEYBOARD: u16 = 6;
+/// Any button of the mouse.
+const DOWN: u32 = RI_MOUSE_BUTTON_1_DOWN
+    | RI_MOUSE_BUTTON_2_DOWN
+    | RI_MOUSE_BUTTON_3_DOWN
+    | RI_MOUSE_BUTTON_4_DOWN
+    | RI_MOUSE_BUTTON_5_DOWN;
 /// For whoever wakes this thread.
 const WAKE: u32 = WM_APP;
 
@@ -41,6 +50,8 @@ pub enum Heard {
         down: bool,
         at: Tick,
     },
+    /// A button of the mouse went down, while [`Ear::clicks`] is on.
+    Click,
     Event {
         event: Event,
         window: isize,
@@ -160,9 +171,24 @@ impl Ear {
     /// Has a copy of every key come here from now on, whichever window it is for; or no more.
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice>
     pub fn keys(&self, on: bool) -> io::Result<()> {
+        self.device(KEYBOARD, on)
+    }
+
+    /// The same of the mouse. Only for as long as it matters: every move of it comes along. There is one of these for the whole
+    /// process, and one that is another window's is left alone.
+    pub fn clicks(&self, on: bool) -> io::Result<()> {
+        match hears(MOUSE)? {
+            Some(window) if window == self.window => self.device(MOUSE, on),
+            Some(_) if on => Err(io::ErrorKind::ResourceBusy.into()),
+            None if on => self.device(MOUSE, on),
+            _ => Ok(()),
+        }
+    }
+
+    fn device(&self, usage: u16, on: bool) -> io::Result<()> {
         let device = RAWINPUTDEVICE {
             usUsagePage: 1,
-            usUsage: 6,
+            usUsage: usage,
             dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
             hwndTarget: if on { self.window } else { HWND::default() },
         };
@@ -173,15 +199,7 @@ impl Ear {
 
     /// Whether they still do.
     pub fn has_keys(&self) -> bool {
-        let mut devices = [RAWINPUTDEVICE::default(); 4];
-        let mut count = devices.len() as u32;
-        let size = size_of::<RAWINPUTDEVICE>() as u32;
-        // SAFETY: no more are written than there is room for.
-        let found =
-            unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
-        // More than there is room for is an error, all bits set.
-        let found = devices.get(..found as usize).unwrap_or_default();
-        found.iter().any(|d| d.hwndTarget == self.window)
+        hears(KEYBOARD).is_ok_and(|w| w == Some(self.window))
     }
 
     /// Waits, at most so long, and gives what was heard until then.
@@ -196,7 +214,7 @@ impl Ear {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 if message.message == WM_INPUT {
-                    key(message.lParam, message.time);
+                    input(message.lParam, message.time);
                 }
                 DispatchMessageW(&message);
             }
@@ -205,8 +223,28 @@ impl Ear {
     }
 }
 
+/// Which window of this process has the copies of that, if one has.
+fn hears(usage: u16) -> io::Result<Option<HWND>> {
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    let mut count = 0;
+    // SAFETY: only asks how many there are.
+    unsafe { GetRegisteredRawInputDevices(None, &mut count, size) };
+    // There may be more by the time they are asked for.
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize + 8];
+    count = devices.len() as u32;
+    // SAFETY: no more are written than there is room for.
+    let found =
+        unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
+    // An error is all bits set, which is more than there is room for.
+    let found = devices.get(..found as usize);
+    let mut found = found.ok_or_else(io::Error::last_os_error)?.iter();
+    let its = found.find(|d| d.usUsagePage == 1 && d.usUsage == usage);
+    Ok(its.map(|d| d.hwndTarget))
+}
+
 impl Drop for Ear {
     fn drop(&mut self) {
+        let _ = self.clicks(false);
         let _ = self.keys(false);
         // SAFETY: all are this one's own, made on this thread, and not used after this.
         unsafe {
@@ -220,9 +258,9 @@ impl Drop for Ear {
     }
 }
 
-/// Which key it is, if it is one. What the program in front has it for is not known here, so it is told to nobody but
-/// [`crate::core`], which drops it unless a list has the focus.
-unsafe fn key(input: LPARAM, at: Tick) {
+/// Which key it is, if it is one, or that it is a click. What the program in front has it for is not known here, so it is told
+/// to nobody but [`crate::core`], which drops it unless a list has the focus.
+unsafe fn input(input: LPARAM, at: Tick) {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let head = size_of::<RAWINPUTHEADER>() as u32;
@@ -237,7 +275,18 @@ unsafe fn key(input: LPARAM, at: Tick) {
             head,
         )
     };
-    if read == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+    if read == u32::MAX {
+        return;
+    }
+    if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        // SAFETY: the type says that it is a mouse's, and all of its buttons are in either form.
+        let buttons = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+        if u32::from(buttons) & DOWN != 0 {
+            hear(Heard::Click);
+        }
+        return;
+    }
+    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
     }
     // SAFETY: the type says that it is a keyboard's.
@@ -349,6 +398,25 @@ pub struct Now {
     pub focus: Focus,
     /// A menu is open, or something is dragged: whatever has the focus, the keys are for that.
     pub busy: bool,
+    /// Only that a window has the mouse is why: no menu is open and no button is down.
+    pub captured: bool,
+}
+
+/// When somebody last did anything with the keyboard or the mouse.
+pub fn last_input() -> Option<Tick> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the size is the structure's.
+    let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
+    known.then_some(last.dwTime)
+}
+
+/// Whether any button of the mouse is down.
+pub fn is_button_down() -> bool {
+    let all = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+    all.into_iter().any(is_down)
 }
 
 pub fn foreground() -> isize {
@@ -371,12 +439,15 @@ pub fn now() -> Now {
         }
         let menu = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
         let pressed = [VK_LBUTTON, VK_RBUTTON].into_iter().any(is_down);
+        let captured = !state.hwndCapture.is_invalid();
+        let other = state.flags.0 & menu.0 != 0 || pressed;
         Now {
             window: window.0 as isize,
             // None if it is not known, which is in no list.
             focused: state.hwndFocus.0 as isize,
             focus: focus(state.hwndFocus.0 as isize),
-            busy: state.flags.0 & menu.0 != 0 || !state.hwndCapture.is_invalid() || pressed,
+            busy: other || captured,
+            captured: captured && !other,
         }
     }
 }
@@ -573,4 +644,22 @@ pub fn is_page(window: isize) -> bool {
 /// Whether this window is the desktop's.
 pub fn is_desktop(window: isize) -> bool {
     ["Progman", "WorkerW"].contains(&class(self::window(window)).as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mouse_of_another_window_is_left_alone() {
+        let (one, other) = (Ear::new().unwrap(), Ear::new().unwrap());
+        one.clicks(true).unwrap();
+        assert!(other.clicks(true).is_err());
+        other.clicks(false).unwrap();
+        drop(other);
+        assert_eq!(hears(MOUSE).unwrap(), Some(one.window));
+        one.clicks(false).unwrap();
+        one.clicks(false).unwrap();
+        assert_eq!(hears(MOUSE).unwrap(), None);
+    }
 }
