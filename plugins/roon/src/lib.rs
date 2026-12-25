@@ -1,10 +1,10 @@
 //! Roon 播放器, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
 //! volumes, without Roon's own program open.
 //!
-//! One thread speaks with the server as long as the panel is open ([`link::Link`]) and tells the [`panel::Panel`] what it
-//! heard; the panel draws itself and hands back what the person wants. Without a panel there are only the hotkeys the
-//! person set ([`away`]). It speaks with nothing but Roon Servers: the ones
-//! that answer on the local network ([`sood`]) or the one at the address the person typed.
+//! It has a window of its own ([`app`], [`window`]). One thread speaks with the server as long as that is open
+//! ([`link::Link`]) and tells the [`player::Player`] what it heard, which the window draws and hands back what the person
+//! wants. Without a window there are only the hotkeys the person set ([`away`]). It speaks with nothing but Roon Servers:
+//! the ones that answer on the local network ([`sood`]) or the one at the address the person typed.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -16,19 +16,22 @@ extern crate self as roon;
 #[path = "../tests/core/mod.rs"]
 mod core;
 
+pub mod app;
 pub mod away;
 pub mod browse;
+mod chinese;
+pub mod finder;
 pub mod kept;
 pub mod keys;
 pub mod link;
 pub mod moo;
-pub mod panel;
+pub mod player;
 pub mod queue;
 pub mod socket;
 pub mod sood;
-mod thumbs;
 #[allow(unsafe_code)]
 mod win;
+pub mod window;
 pub mod zones;
 
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -40,20 +43,24 @@ use std::time::Duration;
 use ft_plugin_guest::core::protocol::{RecordOutcome, RequestId, ToPlugin};
 use ft_plugin_guest::{Host, Plugin, Remote};
 
+use app::Ask;
 use away::{Hotkeys, Say, Times};
 use kept::{Kept, Store};
 use keys::{Keys, Press};
 use link::{Input, Link, News, Order, Patience, Way};
-use panel::Panel;
+use player::Player;
 use sood::Server;
 
-/// How long `Open` waits for the server used last, so that the first tree is mostly the real one.
-const FIRST: Duration = Duration::from_millis(150);
 /// How long the end waits for what the person pressed last; FinalTools gives two seconds.
 const LAST: Duration = Duration::from_millis(500);
+/// And for the window to go.
+const DRAWN: Duration = Duration::from_millis(1200);
 /// How long servers have to answer: the one used last, and any.
 const FOR_ONE: Duration = Duration::from_millis(1500);
 const FOR_ALL: Duration = Duration::from_millis(800);
+
+/// Tells that there is something else to show.
+pub type Bell = Arc<dyn Fn() + Send + Sync>;
 
 /// Another number each time. Good for telling questions apart and for a WebSocket's masks, not for a secret.
 pub(crate) fn random() -> u128 {
@@ -75,13 +82,14 @@ fn find(wanted: Option<&str>) -> Vec<Server> {
     found
 }
 
-/// The record, or what a hotkey saved after it: without a panel the record cannot be.
+/// The record, or what a hotkey saved after it: without a window the record cannot be.
 fn newest(store: &Store, record: Kept) -> Kept {
     let away = store.read().filter(|away| away.saved > record.saved);
     away.unwrap_or(record)
 }
 
-pub struct Roon {
+/// All of it but the window.
+pub struct Engine {
     open: Option<Open>,
     store: Store,
     hotkeys: Arc<Mutex<Hotkeys>>,
@@ -89,16 +97,7 @@ pub struct Roon {
     away: Sender<Say>,
 }
 
-impl Default for Roon {
-    /// Made once, when the process starts, which is with FinalTools: the hotkeys work from here on, and nothing else tells
-    /// that it is time for it. FinalTools has it work in the plug-in's own folder.
-    fn default() -> Roon {
-        let folder = std::env::current_dir().unwrap_or_default();
-        Roon::new(folder, Times::default())
-    }
-}
-
-impl Drop for Roon {
+impl Drop for Engine {
     fn drop(&mut self) {
         self.close();
         let _ = self.away.send(Say::End);
@@ -106,26 +105,34 @@ impl Drop for Roon {
 }
 
 struct Open {
-    panel: Arc<Mutex<Panel>>,
-    orders: Sender<Input>,
+    running: Running,
     /// Closed when the thread has ended; and once more, for the hotkeys.
     over: Receiver<()>,
     gone: Receiver<()>,
 }
 
-impl Open {
-    fn panel(&self) -> MutexGuard<'_, Panel> {
-        lock(&self.panel)
-    }
+/// What the window is for, while it is open.
+#[derive(Clone)]
+pub struct Running {
+    pub player: Arc<Mutex<Player>>,
+    pub orders: Sender<Input>,
 }
 
-fn lock(panel: &Mutex<Panel>) -> MutexGuard<'_, Panel> {
-    panel.lock().unwrap_or_else(PoisonError::into_inner)
+/// What FinalTools hands over when the plug-in is chosen.
+pub struct Begin {
+    pub kept: Kept,
+    /// Whether the host keeps records.
+    pub keeps: bool,
+    pub remote: Remote,
+}
+
+pub(crate) fn lock<T>(own: &Mutex<T>) -> MutexGuard<'_, T> {
+    own.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The thread's way out.
 struct Out {
-    panel: Arc<Mutex<Panel>>,
+    player: Arc<Mutex<Player>>,
     remote: Remote,
     /// Whether the host keeps records.
     keeps: bool,
@@ -133,24 +140,18 @@ struct Out {
     store: Store,
     hotkeys: Arc<Mutex<Hotkeys>>,
     away: Sender<Say>,
-    /// Told when there is more to show than that it looks.
-    first: Sender<()>,
 }
 
 impl Way for Out {
     fn tell(&mut self, news: News) {
-        let first = !matches!(news, News::Looking | News::Keys { .. });
         // The hotkeys may have waited for one of these.
         let known = matches!(
             news,
             News::Zones(_) | News::Found { .. } | News::Waiting { .. } | News::Refused(_)
         );
-        lock(&self.panel).news(news);
+        lock(&self.player).news(news);
         if known {
             let _ = self.away.send(Say::Told);
-        }
-        if first {
-            let _ = self.first.send(());
         }
     }
 
@@ -172,16 +173,16 @@ impl Way for Out {
     }
 }
 
-impl Roon {
+impl Engine {
     /// Works in this folder.
-    pub fn new(folder: PathBuf, times: Times) -> Roon {
+    pub fn new(folder: PathBuf, times: Times) -> Engine {
         let store = Store::new(folder);
         let away = away::start(store.clone(), times);
         let mut hotkeys = Hotkeys::new(away.clone());
         if let Some(kept) = store.read() {
             hotkeys.set(&kept.keys);
         }
-        Roon {
+        Engine {
             open: None,
             store,
             hotkeys: Arc::new(Mutex::new(hotkeys)),
@@ -189,30 +190,33 @@ impl Roon {
         }
     }
 
-    fn open(&mut self, record: Option<RecordOutcome>, payload: &[u8], host: &Host) {
-        self.close();
-        let kept = match record {
-            Some(RecordOutcome::Data { .. }) => Kept::read(payload),
-            _ => Kept::default(),
-        };
-        let (first, shown) = channel();
+    /// Connects, unless it is open already.
+    pub fn open(&mut self, begin: Begin, bell: Bell) -> Running {
+        if let Some(open) = &self.open {
+            return open.running.clone();
+        }
+        let Begin {
+            kept,
+            keeps,
+            remote,
+        } = begin;
         let ((alive, over), (alive_too, gone)) = (channel::<()>(), channel::<()>());
         let alive = (alive, alive_too);
         let (orders, inputs) = channel();
-        let panel = Panel::new(host.remote(), orders.clone());
-        let panel = Arc::new(Mutex::new(panel));
+        let mut player = Player::new(orders.clone(), bell);
+        player.looks(newest(&self.store, kept.clone()).look);
+        let player = Arc::new(Mutex::new(player));
         let out = Out {
-            panel: panel.clone(),
-            remote: host.remote(),
-            keeps: record.is_some(),
+            player: player.clone(),
+            remote: remote.clone(),
+            keeps,
             saved: 0,
             store: self.store.clone(),
             hotkeys: self.hotkeys.clone(),
             away: self.away.clone(),
-            first,
         };
         let (free, freed) = channel();
-        let opened = Say::Opened(panel.clone(), host.remote(), free);
+        let opened = Say::Opened(player.clone(), remote, free);
         let _ = self.away.send(opened);
         let (store, back) = (self.store.clone(), orders.clone());
         std::thread::spawn(move || {
@@ -220,47 +224,75 @@ impl Roon {
             // The connection before this one may have saved something on its way out.
             let _ = freed.recv();
             let kept = newest(&store, kept);
-            lock(&out.panel).choose(kept.output.clone());
+            lock(&out.player).choose(kept.output.clone());
             Link::new(out, Patience::default(), kept, back, inputs).work();
         });
-        let _ = shown.recv_timeout(FIRST);
-        lock(&panel).draw();
+        let running = Running { player, orders };
         self.open = Some(Open {
-            panel,
-            orders,
+            running: running.clone(),
             over,
             gone,
         });
+        running
     }
 
-    fn close(&mut self) -> Option<Receiver<()>> {
+    /// Leaves the server. The other end is dropped once it did.
+    pub fn close(&mut self) -> Option<Receiver<()>> {
         let open = self.open.take()?;
-        open.panel().close();
+        lock(&open.running.player).close();
         let _ = self.away.send(Say::Closed(open.gone));
-        let _ = open.orders.send(Input::Order(Order::Stop));
+        let _ = open.running.orders.send(Input::Order(Order::Stop));
         Some(open.over)
+    }
+}
+
+/// What FinalTools talks to, on a thread of its own.
+pub struct Roon(Arc<Mutex<Engine>>);
+
+impl Default for Roon {
+    /// Made once, when the process starts, which is with FinalTools: the hotkeys work from here on, and nothing else tells
+    /// that it is time for it. FinalTools has it work in the plug-in's own folder.
+    fn default() -> Roon {
+        let folder = std::env::current_dir().unwrap_or_default();
+        Roon(Arc::new(Mutex::new(Engine::new(folder, Times::default()))))
     }
 }
 
 impl Plugin for Roon {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
-        match (message, &self.open) {
-            (ToPlugin::Open { record, .. }, _) => self.open(record, payload, host),
-            (ToPlugin::Close, _) => {
-                if let Some(over) = self.close() {
-                    let _ = over.recv_timeout(LAST);
-                }
+        match message {
+            // A `close` comes before another `open`: the window stays.
+            ToPlugin::Open { record, .. } => {
+                let kept = match record {
+                    Some(RecordOutcome::Data { .. }) => Kept::read(payload),
+                    _ => Kept::default(),
+                };
+                let begin = Begin {
+                    kept,
+                    keeps: record.is_some(),
+                    remote: host.remote(),
+                };
+                app::ask(Ask::Show(self.0.clone(), Box::new(begin), host.dark()));
             }
-            (ToPlugin::Event { event }, Some(open)) => open.panel().event(event),
-            (ToPlugin::Input { text }, Some(open)) => open.panel().input(&text),
+            // What was typed after the keyword.
+            ToPlugin::Input { text } => app::ask(Ask::Search(text)),
             _ => {}
         }
     }
 
+    fn theme(&mut self, dark: bool, _: &mut Host) {
+        app::ask(Ask::Theme(dark));
+    }
+
     fn quit(&mut self, _: &mut Host) {
-        if let Some(over) = self.close() {
+        let over = lock(&self.0).close();
+        // With the window open the end may never come: see [`app`].
+        let (done, bare) = channel();
+        app::ask(Ask::End(done));
+        if let Some(over) = over {
             let _ = over.recv_timeout(LAST);
         }
+        let _ = bare.recv_timeout(DRAWN);
     }
 }
 
@@ -269,7 +301,7 @@ mod tests {
     use super::*;
     use crate::core::{zone, Core, Guest, ID, TOKEN};
     use ft_plugin_guest::core::protocol::FromPlugin;
-    use ft_plugin_guest::{deliver, sent};
+    use ft_plugin_guest::sent;
     use serde_json::json;
     use std::time::Instant;
 
@@ -300,6 +332,7 @@ mod tests {
             output: None,
             keys,
             saved: 5,
+            ..Kept::default()
         }
     }
 
@@ -323,29 +356,45 @@ mod tests {
         (text("zone_or_output_id"), text("control"))
     }
 
-    /// Waits until the panel shows a zone.
-    fn until_shown() {
+    fn begin(kept: Option<Kept>) -> Begin {
+        Begin {
+            keeps: kept.is_some(),
+            kept: kept.unwrap_or_default(),
+            remote: Host::default().remote(),
+        }
+    }
+
+    fn open(roon: &mut Engine, kept: Option<Kept>) -> Running {
+        roon.open(begin(kept), Arc::new(|| ()))
+    }
+
+    /// Closes it and waits for the end.
+    fn close(roon: &mut Engine) {
+        let _ = roon.close().unwrap().recv_timeout(LAST);
+    }
+
+    /// Waits until there is a zone to show.
+    fn until_shown(running: &Running) {
         let by = Instant::now() + Duration::from_secs(10);
-        let shows = |m: &(FromPlugin, _)| matches!(&m.0, FromPlugin::Ui { tree } if tree.find("transport").is_some());
-        while !sent().iter().any(shows) {
+        while lock(&running.player).live().is_none() {
             assert!(Instant::now() < by);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
 
-    fn say(roon: &Roon, press: Press) {
+    fn say(roon: &Engine, press: Press) {
         roon.away.send(Say::Press(press, Instant::now())).unwrap();
     }
 
     #[test]
-    fn a_hotkey_works_without_a_panel_and_leaves_again() {
+    fn a_hotkey_works_without_a_window_and_leaves_again() {
         let (folder, core) = (Folder::new(), Core::new());
         Store::new(folder.0.clone()).write(&kept(&core, keys()));
         let times = Times {
             idle: Duration::from_millis(1500),
             ..Times::default()
         };
-        let roon = Roon::new(folder.0.clone(), times);
+        let roon = Engine::new(folder.0.clone(), times);
         let press = |press| say(&roon, press);
         for _ in 0..2 {
             // The second one while it is on its way does not take the first one back.
@@ -358,13 +407,13 @@ mod tests {
             // It leaves, and comes back for the next press.
             assert_eq!(guest.next(), None);
         }
-        // What the server gave anew is not lost, though there was no panel to save the record.
+        // What the server gave anew is not lost, though there was no window to save the record.
         let newer = Store::new(folder.0.clone()).read().unwrap();
         assert_eq!(newer.saved, 7);
     }
 
     #[test]
-    fn with_a_panel_a_hotkey_is_the_panels() {
+    fn with_a_window_a_hotkey_is_the_players() {
         let (folder, core) = (Folder::new(), Core::new());
         let kept = Kept {
             output: Some("o2".into()),
@@ -372,34 +421,30 @@ mod tests {
         };
         let store = Store::new(folder.0.clone());
         store.write(&kept);
-        let mut roon = Roon::new(folder.0.clone(), Times::default());
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
         say(&roon, Press::Play);
         let (mut away, _) = core.listener(zones());
         assert_eq!(controlled(&mut away).1, "playpause");
-        // The panel connects once that one has left. Its record is the older one.
+        // The window's connects once that one has left. Its record is the older one.
         let old = Kept {
             shown: Some("o1".into()),
             output: Some("o1".into()),
             saved: 1,
             ..kept.clone()
         };
-        let record = old.write();
-        let size = record.len() as u64;
-        let (api, data) = (2, Some(RecordOutcome::Data { size }));
-        let open = ToPlugin::Open { api, record: data };
         let server = std::thread::spawn(move || {
             assert_eq!(away.next(), None);
             let (mut guest, _) = core.listener(zones());
-            guest.asked("com.roonlabs.image:1/get_image");
+            guest.asked("com.roonlabs.transport:2/subscribe_queue");
             let done = controlled(&mut guest);
             assert_eq!(guest.next(), None);
             (done, core)
         });
-        deliver(&mut roon, open, &record);
-        until_shown();
+        let running = open(&mut roon, Some(old));
+        until_shown(&running);
         say(&roon, Press::Play);
         std::thread::sleep(Duration::from_millis(200));
-        deliver(&mut roon, ToPlugin::Close, &[]);
+        close(&mut roon);
         let (done, core) = server.join().unwrap();
         assert_eq!(done, ("z2".into(), "playpause".into()));
         // And without one again.
@@ -409,14 +454,14 @@ mod tests {
     }
 
     #[test]
-    fn a_press_that_waits_when_a_panel_opens_is_done_by_the_panel() {
+    fn a_press_that_waits_when_the_window_opens_is_done_by_the_player() {
         let (folder, core) = (Folder::new(), Core::new());
         let kept = Kept {
             output: Some("o2".into()),
             ..kept(&core, keys())
         };
         Store::new(folder.0.clone()).write(&kept);
-        let mut roon = Roon::new(folder.0.clone(), Times::default());
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
         say(&roon, Press::Previous);
         // The server says nothing more for now.
         let (mut away, _) = core.guest();
@@ -424,67 +469,66 @@ mod tests {
         let server = std::thread::spawn(move || {
             assert_eq!(away.next(), None);
             let (mut guest, register) = core.guest();
-            // Another press comes after it, whether or not the panel has its zones by then.
+            // Another press comes after it, whether or not the player has its zones by then.
             let press = Say::Press(Press::Play, Instant::now());
             again.send(press).unwrap();
             guest.registered(&register);
             let asked = guest.asked("com.roonlabs.transport:2/subscribe_zones");
             guest.go_on(&asked, "Subscribed", json!({"zones": zones()}));
-            guest.asked("com.roonlabs.image:1/get_image");
+            guest.asked("com.roonlabs.transport:2/subscribe_queue");
             let done = [controlled(&mut guest), controlled(&mut guest)];
             all.send(()).unwrap();
             assert_eq!(guest.next(), None);
             done
         });
-        let (api, record) = (2, None);
-        deliver(&mut roon, ToPlugin::Open { api, record }, &[]);
+        open(&mut roon, None);
         is_all.recv_timeout(Duration::from_secs(20)).unwrap();
-        deliver(&mut roon, ToPlugin::Close, &[]);
+        close(&mut roon);
         let done = ["previous", "playpause"].map(|what| ("z2".into(), what.into()));
         assert_eq!(server.join().unwrap(), done);
     }
 
     #[test]
-    fn a_panel_shows_what_was_chosen_in_the_one_just_before() {
+    fn a_window_shows_what_was_chosen_in_the_one_just_before() {
         let (folder, core) = (Folder::new(), Core::new());
         let kept = Kept {
             output: Some("o1".into()),
             ..kept(&core, keys())
         };
         Store::new(folder.0.clone()).write(&kept);
-        let mut roon = Roon::new(folder.0.clone(), Times::default());
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
         let server = std::thread::spawn(move || {
             let (mut guest, _) = core.listener(zones());
             while guest.next().is_some() {}
             let (mut guest, _) = core.listener(zones());
-            guest.asked("com.roonlabs.image:1/get_image").json()["image_key"].clone()
+            let queue = guest.asked("com.roonlabs.transport:2/subscribe_queue");
+            queue.json()["zone_or_output_id"].clone()
         });
-        let open = || ToPlugin::Open {
-            api: 2,
-            record: None,
-        };
-        deliver(&mut roon, open(), &[]);
-        until_shown();
-        let orders = &roon.open.as_ref().unwrap().orders;
+        let running = open(&mut roon, None);
+        until_shown(&running);
+        // Chosen once more it is the same.
+        let again = open(&mut roon, None);
+        assert!(Arc::ptr_eq(&running.player, &again.player));
         for output in ["o1", "o2"].into_iter().cycle().take(20) {
             let order = Order::Keep(output.into());
-            orders.send(Input::Order(order)).unwrap();
+            running.orders.send(Input::Order(order)).unwrap();
         }
-        deliver(&mut roon, open(), &[]);
-        assert_eq!(server.join().unwrap(), "cover of B");
+        roon.close();
+        open(&mut roon, None);
+        assert_eq!(server.join().unwrap(), "z2");
     }
 
     #[test]
-    fn a_hotkey_while_the_panel_goes_waits_for_its_connection_to_end() {
+    fn a_hotkey_while_the_window_goes_waits_for_its_connection_to_end() {
         let (folder, core) = (Folder::new(), Core::new());
         Store::new(folder.0.clone()).write(&kept(&core, keys()));
-        let roon = Roon::new(folder.0.clone(), Times::default());
+        let roon = Engine::new(folder.0.clone(), Times::default());
         let (tx, _orders) = channel();
-        let mut panel = Panel::new(Host::default().remote(), tx);
-        panel.close();
-        let panel = Arc::new(Mutex::new(panel));
+        let mut player = Player::new(tx, Arc::new(|| ()));
+        player.close();
+        let player = Arc::new(Mutex::new(player));
         let (free, freed) = channel();
-        let opened = Say::Opened(panel, Host::default().remote(), free);
+        let opened = Say::Opened(player, Host::default().remote(), free);
         roon.away.send(opened).unwrap();
         assert!(freed.recv().is_err());
         // Its connection is still there after it was closed.
@@ -511,9 +555,8 @@ mod tests {
             press: Duration::from_millis(400),
             ..Times::default()
         };
-        let mut roon = Roon::new(folder.0.clone(), times);
-        // One panel, so that there is a way to say something.
-        let (api, record) = (2, None);
+        let mut roon = Engine::new(folder.0.clone(), times);
+        // One window, so that there is a way to say something.
         let server = std::thread::spawn(move || {
             let (mut guest, _) = core.listener(zones());
             while guest.next().is_some() {}
@@ -523,9 +566,9 @@ mod tests {
             let (mut guest, _) = core.listener(zones());
             guest.asked("com.roonlabs.transport:2/control").json()["control"].clone()
         });
-        deliver(&mut roon, ToPlugin::Open { api, record }, &[]);
-        until_shown();
-        deliver(&mut roon, ToPlugin::Close, &[]);
+        let running = open(&mut roon, None);
+        until_shown(&running);
+        close(&mut roon);
         sent();
         let press = |press| say(&roon, press);
         press(Press::Previous);

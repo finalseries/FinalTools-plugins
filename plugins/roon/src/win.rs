@@ -1,22 +1,30 @@
-//! What is asked of Windows itself: hotkeys, a file that only this Windows account can read, and a sound.
+//! What is asked of Windows itself: hotkeys, a file that only this Windows account can read, a sound, and what GPUI does
+//! not do for a window.
 
 use std::sync::mpsc::channel;
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HLOCAL, LPARAM, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, LPARAM, WPARAM};
+use windows::Win32::Globalization::{
+    LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
+};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+    RegisterHotKey, UnregisterHotKey, VkKeyScanW, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, PeekMessageW, PostThreadMessageW, MB_ICONWARNING, MSG, PM_NOREMOVE, WM_HOTKEY,
-    WM_QUIT, WM_USER,
+    CreateIconFromResourceEx, GetMessageW, PeekMessageW, PostThreadMessageW, SendMessageW,
+    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
+    MB_ICONWARNING, MSG, PM_NOREMOVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    WM_HOTKEY, WM_QUIT, WM_SETICON, WM_USER,
 };
 
 use crate::keys::{Combo, Press};
@@ -127,6 +135,98 @@ fn crypt(
 pub fn beep() {
     // SAFETY: no pointers.
     let _ = unsafe { MessageBeep(MB_ICONWARNING) };
+}
+
+/// `text` in simplified Chinese characters or in traditional ones, as Windows knows them: one for each. As it is when that
+/// cannot be done.
+pub fn in_script(text: &str, simplified: bool) -> String {
+    let from: Vec<u16> = text.encode_utf16().collect();
+    // One for one: it does not get longer.
+    let mut to = vec![0; from.len()];
+    let script = if simplified {
+        LCMAP_SIMPLIFIED_CHINESE
+    } else {
+        LCMAP_TRADITIONAL_CHINESE
+    };
+    if from.is_empty() {
+        return String::new();
+    }
+    // SAFETY: both live through the call, which is told their lengths. The rest is reserved.
+    let length = unsafe {
+        LCMapStringEx(
+            w!("zh-CN"),
+            script,
+            &from,
+            Some(&mut to),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    let made = usize::try_from(length).ok().filter(|l| *l > 0);
+    made.and_then(|l| String::from_utf16(&to[..l]).ok())
+        .unwrap_or_else(|| text.into())
+}
+
+/// The digit whose key writes `sign` with Shift on this keyboard.
+pub fn digit(sign: char) -> Option<char> {
+    let sign = u16::try_from(u32::from(sign)).ok()?;
+    // SAFETY: no pointers.
+    let [key, held] = unsafe { VkKeyScanW(sign) }.to_le_bytes();
+    (held == 1 && key.is_ascii_digit()).then_some(key.into())
+}
+
+fn handle_of(window: &gpui::Window) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
+        _ => None,
+    }
+}
+
+/// The icon of all windows there will be: one that is made for each would stay behind. Zero when Windows made none.
+fn icon() -> isize {
+    static ICON: OnceLock<isize> = OnceLock::new();
+    *ICON.get_or_init(|| {
+        let png = include_bytes!("../icon.png");
+        // SAFETY: the picture outlives the call that reads it.
+        let icon =
+            unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) };
+        icon.map_or(0, |i| i.0 as isize)
+    })
+}
+
+/// The window's icon, and an edge as dark as the rest: the system's own setting may be another than FinalTools'.
+pub fn dress(window: &gpui::Window, dark: bool) {
+    let Some(hwnd) = handle_of(window) else {
+        return;
+    };
+    let dark = i32::from(dark);
+    // SAFETY: the window is this thread's and lives; the number outlives the call that reads it. The icon stays until the
+    // process ends.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&raw const dark).cast(),
+            size_of_val(&dark) as u32,
+        );
+        for which in [ICON_BIG, ICON_SMALL] {
+            let icon = LPARAM(icon());
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
+        }
+    }
+}
+
+/// Puts the window in front of all others, for as long as it is `on`.
+pub fn front(window: &gpui::Window, on: bool) {
+    let Some(hwnd) = handle_of(window) else {
+        return;
+    };
+    let after = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    // SAFETY: the window is this thread's and lives.
+    let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
 }
 
 #[cfg(test)]

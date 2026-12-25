@@ -15,6 +15,8 @@ const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 const ROOM: i32 = 8306;
 /// How far a level of a list is indented.
 const STEP: i32 = 420;
+/// The margin of a cell at its left and at its right.
+const SIDE: i32 = 108;
 const FIXED: &str =
     "<w:rFonts w:ascii=\"Consolas\" w:eastAsia=\"Microsoft YaHei\" w:hAnsi=\"Consolas\"/>";
 
@@ -25,6 +27,16 @@ struct At {
     /// How many lists are around it.
     level: usize,
     quote: bool,
+    /// How wide the cell of a table is that it is in.
+    cell: Option<i32>,
+}
+
+impl At {
+    /// How wide a thing here can be.
+    fn room(&self) -> i32 {
+        let room = || (ROOM - self.indent).max(ROOM / 4);
+        self.cell.unwrap_or_else(room)
+    }
 }
 
 struct Writer<'a> {
@@ -206,34 +218,44 @@ impl Writer<'_> {
             };
             let runs = self.runs(first, inner, false);
             let after = "<w:spacing w:after=\"40\"/>";
-            match item.checked {
-                Some(done) => {
-                    let mark = if done { "☑" } else { "☐" };
+            let number = format!(
+                "<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{id}\"/></w:numPr>{after}"
+            );
+            let mark = item.checked.map(|done| if done { "☑" } else { "☐" });
+            match mark {
+                // A box stands where the dot would, and after a number: the items below it count on.
+                Some(mark) if list.start.is_none() => {
                     let mark = format!("<w:r><w:t>{mark}</w:t><w:tab/></w:r>{runs}");
                     self.par(after, &indent, "", &mark);
                 }
-                None => {
-                    let number = format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{id}\"/></w:numPr>{after}");
-                    self.par(&number, &indent, "", &runs);
+                Some(mark) => {
+                    let mark =
+                        format!("<w:r><w:t xml:space=\"preserve\">{mark} </w:t></w:r>{runs}");
+                    self.par(&number, &indent, "", &mark);
                 }
+                None => self.par(&number, &indent, "", &runs),
             }
             self.blocks(rest, inner);
         }
     }
 
     fn table(&mut self, table: &crate::md::Table, wide: usize, at: At) {
-        let room = (ROOM - at.indent).max(ROOM / 4);
-        let each = room / wide as i32;
+        let each = at.room() / wide as i32;
         let sides = ["top", "left", "bottom", "right", "insideH", "insideV"];
         let line = |side| {
             format!("<w:{side} w:val=\"single\" w:sz=\"4\" w:space=\"0\" w:color=\"A6A6A6\"/>")
         };
         let lines = sides.map(line).concat();
-        self.out += &format!("<w:tbl><w:tblPr><w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblInd w:w=\"{}\" w:type=\"dxa\"/><w:tblBorders>{lines}</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"40\" w:type=\"dxa\"/><w:left w:w=\"108\" w:type=\"dxa\"/><w:bottom w:w=\"40\" w:type=\"dxa\"/><w:right w:w=\"108\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>{}</w:tblGrid>",
+        self.out += &format!("<w:tbl><w:tblPr><w:tblW w:w=\"{}\" w:type=\"dxa\"/><w:tblInd w:w=\"{}\" w:type=\"dxa\"/><w:tblBorders>{lines}</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:top w:w=\"40\" w:type=\"dxa\"/><w:left w:w=\"{SIDE}\" w:type=\"dxa\"/><w:bottom w:w=\"40\" w:type=\"dxa\"/><w:right w:w=\"{SIDE}\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>{}</w:tblGrid>",
             each * wide as i32,
             at.indent,
             format!("<w:gridCol w:w=\"{each}\"/>").repeat(wide)
         );
+        // Between the margins of its cell, which the table has at each side.
+        let inner = At {
+            cell: Some((each - 2 * SIDE).max(1)),
+            ..At::default()
+        };
         for (n, row) in table.rows.iter().enumerate() {
             self.out += if n == 0 {
                 "<w:tr><w:trPr><w:tblHeader/></w:trPr>"
@@ -242,7 +264,7 @@ impl Writer<'_> {
             };
             for c in 0..wide {
                 let cell = row.cells.get(c).map_or(&[][..], |c| c);
-                let runs = self.runs(cell, At::default(), n == 0);
+                let runs = self.runs(cell, inner, n == 0);
                 self.out += &format!("<w:tc><w:tcPr><w:tcW w:w=\"{each}\" w:type=\"dxa\"/>");
                 if n == 0 {
                     self.out += "<w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F2F2F2\"/>";
@@ -299,10 +321,7 @@ impl Writer<'_> {
         let rel = self.now.picture(&bytes, end)?;
         // A pixel is 9525 of these, and a twentieth of a point 635. No wider than the text, and no higher than a page.
         let (w, h) = (i64::from(w) * 9525, i64::from(h) * 9525);
-        let most = (
-            i64::from((ROOM - at.indent).max(ROOM / 4)) * 635,
-            13_000 * 635,
-        );
+        let most = (i64::from(at.room()) * 635, 13_000 * 635);
         let fit = (most.0 as f64 / w as f64)
             .min(most.1 as f64 / h as f64)
             .min(1.);

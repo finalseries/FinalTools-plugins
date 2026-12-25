@@ -1,4 +1,4 @@
-//! The hotkeys that work while no panel is open: what each does, and which keys the person gave it.
+//! The hotkeys that work while no window is open: what each does, and which keys the person gave it.
 
 use std::fmt;
 

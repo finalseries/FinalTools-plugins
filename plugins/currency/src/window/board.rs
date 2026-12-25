@@ -12,8 +12,8 @@ use gpui::{
     ImageFormat, KeyDownEvent, MouseMoveEvent, Pixels, ScrollHandle, SharedString, Stateful,
     Subscription, Task, Window,
 };
+use line_field::{Field, Said};
 
-use super::field::{Field, Said};
 use super::{line, theme};
 use crate::beside::Listening;
 use crate::book::{change, Ask, Book, Trend};
@@ -103,8 +103,8 @@ impl Board {
     ) -> Board {
         let chosen = folder.chosen().unwrap_or(Chosen::new(own));
         let book = Book::from_json(&folder.fetched());
-        let amount = cx.new(|cx| Field::new("100", "1", 26., cx));
-        let search = cx.new(|cx| Field::new("", "搜索货币或加密货币", 13., cx));
+        let amount = cx.new(|cx| Field::new("100", "1", 26., theme::field, cx));
+        let search = cx.new(|cx| Field::new("", "搜索货币或加密货币", 13., theme::field, cx));
         let kept = vec![
             cx.subscribe_in(&amount, window, Self::amount_said),
             cx.subscribe_in(&search, window, Self::search_said),
@@ -332,7 +332,7 @@ impl Board {
                 window.focus(&focus, cx);
             }
             Said::Lines => self.say(LINES, true, cx),
-            Said::Escape => {}
+            Said::Escape | Said::Space => {}
         }
         cx.notify();
     }
@@ -361,7 +361,7 @@ impl Board {
                 self.say(LINES, true, cx);
                 false
             }
-            Said::Up | Said::Down => false,
+            Said::Up | Said::Down | Said::Space => false,
         };
         if done {
             if *said != Said::Tab {

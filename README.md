@@ -14,7 +14,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
 plugins/<id>/store/  它在商店里的介绍（store.json）与截图
-crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；own-window：有面板又有自己窗口的插件共用的部分）
+crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板
@@ -28,7 +28,7 @@ testdata/            生成的测试图片与生成脚本
 | 插件 | 说明 |
 | --- | --- |
 | [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图，按一次画一张，可以连按；可以拖入参考图，也可以拿生成的图继续改 |
-| [Roon 播放器](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；可以设全局快捷键，不打开面板就暂停和切歌；需要局域网里有 Roon Server |
+| [Roon 播放器](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；可以设全局快捷键，不打开窗口就暂停和切歌；需要局域网里有 Roon Server |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 | [音量](plugins/volume/) | 分别调整播放设备和每个应用的音量，一键静音 |
 | [问 AI](plugins/gemini/) | 打一句话，选好问谁，发给 Gemini、Claude、ChatGPT 或 Grok 的新对话；也可以用你自己的 API 密钥，直接在面板里看回答、接着追问 |

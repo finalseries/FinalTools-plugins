@@ -1,7 +1,6 @@
 //! The window: the same as the panel in a process of its own, with more room, that stays until it is closed.
 
 mod board;
-mod field;
 mod line;
 #[cfg(test)]
 mod tests;

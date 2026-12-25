@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 fn main() {
-    ft_plugin_guest::run::<roon::Roon>()
+    roon::app::run()
 }
 
 #[cfg(not(windows))]

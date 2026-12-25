@@ -1,0 +1,551 @@
+//! A person at a window that is not on the screen, with a player that notes what it is asked, and a library to search.
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::Instant;
+
+use gpui::{point, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
+use serde_json::{json, Value};
+
+use super::*;
+use crate::core::library::Library;
+use crate::core::zone;
+use crate::finder::tests::SONGS;
+use crate::keys::Keys;
+use crate::link::{Input, News};
+use crate::sood::Server;
+use crate::zones::Zones;
+
+struct Test {
+    player: Arc<Mutex<Player>>,
+    inputs: Sender<Input>,
+    orders: Receiver<Order>,
+    library: Arc<Mutex<Library>>,
+    zones: Zones,
+}
+
+/// Asks the test's own thread, and no server.
+const MARK: &str = "mark";
+
+impl Test {
+    /// What the server says, and then the window draws.
+    fn news(&self, news: News, board: &Entity<Board>, cx: &mut VisualTestContext) {
+        lock(&self.player).news(news);
+        changed(board, cx);
+    }
+
+    fn zones(&mut self, zones: Value, board: &Entity<Board>, cx: &mut VisualTestContext) {
+        self.zones.hear("Subscribed", &json!({"zones": zones}));
+        self.news(News::Zones(self.zones.clone()), board, cx);
+    }
+
+    /// What it was asked since, but for what every window asks.
+    fn ordered(&self) -> Vec<Order> {
+        // The orders come by way of a thread, which answers this after all that was sent before.
+        let (answer, answered) = channel();
+        let mark = Input::Call {
+            method: MARK,
+            body: Value::Null,
+            answer,
+        };
+        self.inputs.send(mark).unwrap();
+        answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let quiet = |o: &Order| {
+            matches!(
+                o,
+                Order::Picture { .. } | Order::Queue { .. } | Order::Shown(_) | Order::Look(_)
+            )
+        };
+        self.orders.try_iter().filter(|o| !quiet(o)).collect()
+    }
+
+    fn done(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.library).done)
+    }
+}
+
+fn changed(board: &Entity<Board>, cx: &mut VisualTestContext) {
+    board.update_in(cx, Board::changed);
+    cx.run_until_parked();
+}
+
+/// Draws until it is as `is` says: a search has threads of its own.
+fn until(board: &Entity<Board>, cx: &mut VisualTestContext, is: impl Fn(&mut Board) -> bool) {
+    let by = Instant::now() + Duration::from_secs(10);
+    while !board.update(cx, |b, _| is(b)) {
+        assert!(Instant::now() < by);
+        std::thread::sleep(Duration::from_millis(5));
+        changed(board, cx);
+    }
+    changed(board, cx);
+}
+
+fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
+    let (to, inputs) = channel::<Input>();
+    let (say, orders) = channel();
+    let library = Arc::new(Mutex::new(Library::new(&SONGS)));
+    let own = library.clone();
+    std::thread::spawn(move || {
+        for input in inputs {
+            match input {
+                Input::Call { method, answer, .. } if method == MARK => {
+                    let _ = answer.send(Value::Null);
+                }
+                Input::Call {
+                    method,
+                    body,
+                    answer,
+                } => {
+                    if let Some(body) = lock(&own).answer(method, &body) {
+                        let _ = answer.send(body);
+                    }
+                }
+                Input::Order(order) => {
+                    let _ = say.send(order);
+                }
+                _ => {}
+            }
+        }
+    });
+    let player = Player::new(to.clone(), Arc::new(|| ()));
+    let player = Arc::new(Mutex::new(player));
+    let running = Running {
+        player: player.clone(),
+        orders: to.clone(),
+    };
+    let (board, cx) = cx.add_window_view(|window, cx| {
+        Board::new(running, Arc::new(|| ()), Rc::default(), window, cx)
+    });
+    cx.simulate_resize(size(px(WIDE), px(HIGH)));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let zones = Zones::default();
+    let test = Test {
+        player,
+        inputs: to,
+        orders,
+        library,
+        zones,
+    };
+    (test, board, cx)
+}
+
+/// With two zones, the first of them playing, and a queue of three.
+fn playing(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
+    let (mut t, board, cx) = open(cx);
+    let mut first = zone(1, "playing", "歌", 30);
+    first["is_seek_allowed"] = json!(true);
+    first["is_next_allowed"] = json!(true);
+    first["queue_items_remaining"] = json!(3);
+    first["outputs"][0]["can_group_with_output_ids"] = json!(["o1", "o2"]);
+    t.zones(json!([first, zone(2, "paused", "B", 40)]), &board, cx);
+    let items: Vec<Value> = (7..10).map(|n| json!({"queue_item_id": n})).collect();
+    let items = Some(crate::queue::items(&json!({"items": items})));
+    t.news(News::Queue { ask: 1, items }, &board, cx);
+    assert_eq!(t.ordered(), []);
+    (t, board, cx)
+}
+
+fn at(id: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+    let bounds = cx.debug_bounds(id);
+    bounds.unwrap_or_else(|| panic!("no {id}"))
+}
+
+fn click(id: &'static str, cx: &mut VisualTestContext) {
+    let at = at(id, cx).center();
+    // As a pointer comes: what is there only while it is on a row is there then.
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// Presses a button that is there only while the pointer is on the row.
+fn click_in(row: &'static str, id: &'static str, cx: &mut VisualTestContext) {
+    let title = at(row, cx).origin + point(px(70.), px(20.));
+    cx.simulate_mouse_move(title, None, Modifiers::none());
+    cx.run_until_parked();
+    click(id, cx);
+}
+
+/// The place this far along a bar.
+fn along(id: &'static str, part: f32, cx: &mut VisualTestContext) -> Point<Pixels> {
+    let bar = at(id, cx);
+    point(bar.left() + bar.size.width * part, bar.center().y)
+}
+
+fn type_in(text: &str, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(text);
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+}
+
+fn search(text: &str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    type_in(text, cx);
+    until(board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+}
+
+fn control(what: &'static str) -> Order {
+    let zone = "z1".into();
+    Order::Control { zone, what }
+}
+
+fn play_from(item: u64) -> Order {
+    let zone = "z1".into();
+    Order::PlayFrom { zone, item }
+}
+
+#[gpui::test]
+fn it_plays_pauses_and_skips(cx: &mut TestAppContext) {
+    let (t, _board, cx) = playing(cx);
+    click("main", cx);
+    click("previous", cx);
+    click("next", cx);
+    let three = [control("pause"), control("previous"), control("next")];
+    assert_eq!(t.ordered(), three);
+    cx.simulate_keystrokes("space ctrl-p enter ctrl-b ctrl-n");
+    let keys = ["pause", "pause", "pause", "previous", "next"].map(control);
+    assert_eq!(t.ordered(), keys);
+}
+
+#[gpui::test]
+fn a_space_in_a_search_is_a_space(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    cx.simulate_input("a");
+    cx.simulate_keystrokes("space");
+    cx.simulate_input("b");
+    let text = board.update(cx, |b, cx| b.search.read(cx).text().to_string());
+    assert_eq!((text.as_str(), t.ordered()), ("a b", vec![]));
+}
+
+#[gpui::test]
+fn what_plays_next_is_chosen_by_its_button_or_by_keys(cx: &mut TestAppContext) {
+    let (t, _board, cx) = playing(cx);
+    // What plays is not in the list.
+    assert!(cx.debug_bounds("row-1").is_some() && cx.debug_bounds("row-2").is_none());
+    click_in("row-1", "play-from-1", cx);
+    assert_eq!(t.ordered(), [play_from(9)]);
+    let title = at("row-0", cx).origin + point(px(70.), px(20.));
+    cx.simulate_click(title, Modifiers::none());
+    assert_eq!(t.ordered(), [], "only the button plays");
+    cx.simulate_keystrokes("down enter up enter");
+    assert_eq!(t.ordered(), [play_from(8), control("pause")]);
+    // What was chosen is not what is typed then.
+    cx.simulate_keystrokes("down");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn what_was_chosen_stays_chosen_when_the_next_song_begins(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let queue = |ids: &[u64]| {
+        let items: Vec<Value> = ids.iter().map(|n| json!({"queue_item_id": n})).collect();
+        let items = Some(crate::queue::items(&json!({"items": items})));
+        News::Queue { ask: 1, items }
+    };
+    t.news(queue(&[7, 8, 9, 10]), &board, cx);
+    cx.simulate_keystrokes("down down");
+    t.news(queue(&[8, 9, 10]), &board, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(t.ordered(), [play_from(9)]);
+    // It is what plays now, and no row any more.
+    t.news(queue(&[9, 10]), &board, cx);
+    assert!(board.update(cx, |b, _| b.chosen.is_none()));
+}
+
+#[gpui::test]
+fn all_of_the_best_matches_can_be_seen(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let songs: Vec<_> = (0..6).map(|_| ("月", "A", "B", 1, "1")).collect();
+    *lock(&t.library) = Library::new(&songs);
+    lock(&t.library).direct = 6;
+    search("月", &board, cx);
+    click("all-0", cx);
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    board.update(cx, |b, _| assert_eq!(b.rows.len(), 6));
+}
+
+#[gpui::test]
+fn both_scripts_are_searched_and_a_song_is_played(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    search("周杰伦", &board, cx);
+    let titles = board.update(cx, |b, _| {
+        let title = |r: &Row| match r {
+            Row::Entry(entry) => entry.title.clone(),
+            Row::Queued(..) => panic!(),
+        };
+        b.rows.iter().map(title).collect::<Vec<_>>()
+    });
+    for title in ["晴天", "夜曲", "周杰伦", "周杰倫"] {
+        assert!(titles.iter().any(|t| t == title), "{title} in {titles:?}");
+    }
+    click_in("row-0", "play-0", cx);
+    until(&board, cx, |b| b.toast.is_some() || !b.finder.acting());
+    assert_eq!(t.done(), [format!("Play Now: {}", titles[0])]);
+    click_in("row-0", "play-next", cx);
+    until(&board, cx, |b| b.toast.is_some());
+    assert!(cx.debug_bounds("toast").is_some());
+    assert!(t.done()[0].starts_with("Add Next: "));
+    cx.executor().advance_clock(SAID);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("toast").is_none());
+    assert_eq!(t.ordered(), [], "nothing else was pressed");
+}
+
+#[gpui::test]
+fn an_album_opens_and_escape_goes_back_one_at_a_time(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    search("叶惠美", &board, cx);
+    // An album, which the keys open too.
+    cx.simulate_keystrokes("down enter");
+    let songs = |b: &mut Board| b.finder.opened().is_some_and(|o| !o.busy);
+    until(&board, cx, songs);
+    board.update(cx, |b, _| assert_eq!(b.rows.len(), 2));
+    cx.simulate_keystrokes("down down enter");
+    until(&board, cx, |b| !b.finder.acting());
+    assert_eq!(t.done(), ["Play Now: 东风破"]);
+    click_in("row-0", "entry-more", cx);
+    assert!(cx.debug_bounds("similar").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("similar").is_none());
+    assert!(board.update(cx, |b, _| b.finder.opened().is_some()));
+    cx.simulate_keystrokes("escape");
+    assert!(board.update(cx, |b, _| b.finder.opened().is_none()));
+    click("row-0", cx);
+    until(&board, cx, songs);
+    click("back", cx);
+    cx.simulate_keystrokes("escape");
+    let left = board.update(cx, |b, cx| {
+        (b.finder.found().is_none(), b.search.read(cx).text().len())
+    });
+    assert_eq!(left, (true, 0));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn what_was_typed_before_there_is_a_zone_is_searched_for_then(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = open(cx);
+    board.update_in(cx, |b, window, cx| b.enter("月光", window, cx));
+    changed(&board, cx);
+    assert!(lock(&t.library).searched.is_empty());
+    let two = json!([zone(1, "paused", "A", 1), zone(2, "paused", "B", 1)]);
+    t.zones(two, &board, cx);
+    assert!(lock(&t.library).searched.is_empty());
+    click("plain-1", cx);
+    until(&board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+    assert_eq!(lock(&t.library).searched, ["月光"]);
+    assert_eq!(t.ordered(), [Order::Keep("o2".into())]);
+}
+
+#[gpui::test]
+fn a_volume_goes_one_step_or_as_far_as_it_is_pulled(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = playing(cx);
+    let sent = |t: &Test| match &t.ordered()[..] {
+        [Order::Volume { output, to, .. }] if output == "o1" => *to,
+        other => panic!("{other:?}"),
+    };
+    // A click far to the right is no loud surprise.
+    let far = along("volume", 0.95, cx);
+    cx.simulate_click(far, Modifiers::none());
+    assert_eq!(sent(&t), 31.);
+    let first = |value| json!([zone(1, "playing", "歌", value)]);
+    t.zones(first(31), &board, cx);
+    let (from, to) = (along("volume", 0.31, cx), along("volume", 0.1, cx));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(sent(&t), 10.);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    t.zones(first(10), &board, cx);
+    t.ordered();
+    let wheel = |by: f32| ScrollEvent {
+        position: from,
+        delta: ScrollDelta::Lines(point(0., by)),
+        ..Default::default()
+    };
+    cx.simulate_mouse_move(from, None, Modifiers::none());
+    cx.simulate_event(wheel(1.));
+    assert_eq!(sent(&t), 11.);
+    click("mute", cx);
+    let (output, on) = ("o1".into(), true);
+    assert_eq!(t.ordered(), [Order::Mute { output, on }]);
+}
+
+#[gpui::test]
+fn the_song_goes_to_where_its_bar_is_let_go(cx: &mut TestAppContext) {
+    let (t, _board, cx) = playing(cx);
+    let (from, to) = (along("song", 0.1, cx), along("song", 0.5, cx));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(t.ordered(), []);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    let Some(Order::Seek { to, .. }) = t.ordered().pop() else {
+        panic!()
+    };
+    assert!((99..=101).contains(&to), "{to}");
+}
+
+#[gpui::test]
+fn it_is_chosen_where_to_play(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = playing(cx);
+    click("devices", cx);
+    click("join-0", cx);
+    let both = vec!["o1".to_string(), "o2".into()];
+    assert_eq!(t.ordered(), [Order::Group(both)]);
+    click("move-0", cx);
+    let moved = t.ordered();
+    assert!(
+        matches!(&moved[..], [Order::Transfer { from, to, .. }] if from == "o1" && to == "o2"),
+        "{moved:?}"
+    );
+    assert!(cx.debug_bounds("zone-0").is_none(), "it is done");
+    click("devices", cx);
+    let name = at("zone-0", cx).center();
+    cx.simulate_click(name, Modifiers::none());
+    assert_eq!(t.ordered(), [Order::Keep("o2".into())]);
+    // Two of them play the same.
+    let mut group = zone(1, "playing", "歌", 30);
+    let other = zone(2, "playing", "歌", 40)["outputs"][0].clone();
+    group["outputs"].as_array_mut().unwrap().push(other);
+    t.zones(json!([group]), &board, cx);
+    click("devices", cx);
+    click("part-1", cx);
+    assert_eq!(t.ordered()[0], Order::Ungroup("o2".into()));
+    // A press beside it closes it, and does nothing else.
+    let beside = at("more", cx).center();
+    cx.simulate_click(beside, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("part-1").is_none() && cx.debug_bounds("keys").is_none());
+    assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn hotkeys_are_set_by_pressing_them(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let keys = |keys: Keys| News::Keys {
+        keys,
+        taken: vec![],
+        kept: None,
+    };
+    t.news(keys(Keys::default()), &board, cx);
+    click("more", cx);
+    click("keys", cx);
+    click("key-play", cx);
+    let wrong = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.wrong.is_some());
+    for no in ["p", "ctrl-p", "ctrl-alt-;"] {
+        cx.simulate_keystrokes(no);
+        assert!(wrong(cx), "{no}");
+    }
+    assert_eq!(t.ordered(), [], "and nothing is played or paused");
+    cx.simulate_keystrokes("ctrl-alt-p");
+    let set = Keys {
+        play: "Ctrl+Alt+P".into(),
+        ..Keys::default()
+    };
+    assert_eq!(t.ordered(), [Order::Keys(set.clone())]);
+    t.news(keys(set), &board, cx);
+    click("key-next", cx);
+    cx.simulate_keystrokes("ctrl-alt-p");
+    assert!(wrong(cx), "one is for one");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(t.ordered(), []);
+    click("key-play", cx);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(t.ordered(), [Order::Keys(Keys::default())]);
+    // Without the list nobody sees what the keys are for.
+    click("key-play", cx);
+    cx.simulate_resize(size(px(SMALL), px(HIGH)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("backspace space");
+    assert_eq!(t.ordered(), [control("pause")]);
+    cx.simulate_resize(size(px(WIDE), px(HIGH)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    assert!(!board.update(cx, |b, _| b.keys));
+}
+
+#[test]
+fn keys_are_written_as_they_are_kept() {
+    let held = |control, alt, shift| Modifiers {
+        control,
+        alt,
+        shift,
+        ..Modifiers::none()
+    };
+    let write = |mods: Modifiers, key: &str| over::combo(&mods, key).ok();
+    let both = held(true, true, false);
+    for (key, written) in [
+        ("pageup", "Ctrl+Alt+PageUp"),
+        ("space", "Ctrl+Alt+Space"),
+        ("f13", "Ctrl+Alt+F13"),
+        ("5", "Ctrl+Alt+5"),
+    ] {
+        assert_eq!(write(both, key).as_deref(), Some(written));
+    }
+    // A letter with Shift is a letter, and a digit with it comes as a sign.
+    let shift = held(true, false, true);
+    assert_eq!(write(shift, "a").as_deref(), Some("Ctrl+Shift+A"));
+    assert_eq!(write(held(true, false, false), "a"), None);
+    if let Some(digit) = crate::win::digit('%') {
+        let one = write(held(true, false, false), "%");
+        assert_eq!(one, Some(format!("Ctrl+Shift+{digit}")));
+    }
+}
+
+#[gpui::test]
+fn without_the_list_the_keys_are_for_what_plays(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    cx.simulate_resize(size(px(SMALL), px(HIGH)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("row-0").is_none());
+    assert!(lock(&t.player).look().small);
+    cx.simulate_keystrokes("space enter");
+    assert_eq!(t.ordered(), [control("pause"), control("pause")]);
+    click("main", cx);
+    assert_eq!(t.ordered(), [control("pause")]);
+    cx.simulate_resize(size(px(WIDE), px(HIGH)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("row-0").is_some());
+    assert!(!lock(&t.player).look().small);
+    cx.simulate_input("x");
+    let text = board.update(cx, |b, cx| b.search.read(cx).text().to_string());
+    assert_eq!(text, "x");
+}
+
+#[gpui::test]
+fn a_server_is_chosen_or_its_address_typed(cx: &mut TestAppContext) {
+    let (t, board, cx) = open(cx);
+    let server = Server {
+        id: "a".into(),
+        name: "书房".into(),
+        at: ([192, 168, 1, 10], 9330).into(),
+    };
+    let found = |servers: Vec<Server>| News::Found {
+        servers,
+        failed: None,
+    };
+    t.news(found(vec![server.clone()]), &board, cx);
+    click("plain-0", cx);
+    assert_eq!(t.ordered(), [Order::Choose(server)]);
+    t.news(found(vec![]), &board, cx);
+    cx.simulate_input("192.168.1.9");
+    cx.simulate_keystrokes("enter");
+    let address = || Order::Address("192.168.1.9".into());
+    assert_eq!(t.ordered(), [address()]);
+    click("connect", cx);
+    assert_eq!(t.ordered(), [address()]);
+}
+
+#[gpui::test]
+fn without_the_server_nothing_can_be_pressed(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    t.news(News::Lost, &board, cx);
+    for id in ["main", "next"] {
+        click(id, cx);
+    }
+    cx.simulate_keystrokes("space ctrl-n down enter");
+    assert_eq!(t.ordered(), []);
+}

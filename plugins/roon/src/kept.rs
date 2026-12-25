@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 use crate::keys::Keys;
 use crate::win;
 
+/// How the window is.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct Look {
+    /// Only what plays, without the list beside it.
+    pub small: bool,
+    /// In front of all other windows.
+    pub front: bool,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Kept {
@@ -26,6 +36,7 @@ pub struct Kept {
     /// An output of the zone that was shown last, chosen or not: the hotkeys are for it.
     pub shown: Option<String>,
     pub keys: Keys,
+    pub look: Look,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
 }
@@ -41,8 +52,8 @@ impl Kept {
     }
 }
 
-/// The same in a file of the plug-in's folder: FinalTools hands the record over with a panel, and a hotkey works without
-/// one. Encrypted for the Windows account, as the record is. It is there only while there are hotkeys.
+/// The same in a file of the plug-in's folder: FinalTools hands the record over when it is chosen, and a hotkey works without
+/// that. Encrypted for the Windows account, as the record is. It is there only while there are hotkeys.
 #[derive(Clone)]
 pub struct Store {
     file: PathBuf,
@@ -111,6 +122,10 @@ mod tests {
             keys: Keys {
                 play: "Ctrl+Alt+P".into(),
                 ..Keys::default()
+            },
+            look: Look {
+                small: true,
+                front: false,
             },
             saved: 3,
         };

@@ -8,7 +8,7 @@ use crate::pdf::Written;
 use crate::word::breaks::ideograph;
 use crate::word::edit::{grid, merge, Merge};
 use crate::word::model::{self, Within};
-use crate::word::styles::{self, Look};
+use crate::word::styles::{self, Look, Marker};
 use crate::word::Editor;
 
 fn text(text: impl Into<String>, marks: Marks) -> Inline {
@@ -164,7 +164,7 @@ pub fn of_pages(pages: &[Vec<Written>]) -> Vec<Block> {
 
 struct Reader<'a> {
     editor: &'a Editor,
-    markers: HashMap<Vec<usize>, String>,
+    markers: HashMap<Vec<usize>, Marker>,
 }
 
 /// One paragraph of a list, before it is known which others are in it.
@@ -252,9 +252,7 @@ impl Reader<'_> {
             return Ok(Some(Block::new(Kind::Heading(level, runs))));
         }
         if let (Some((_, level)), Some(marker)) = (set.list, self.markers.get(path)) {
-            let digits: String = marker.chars().filter(char::is_ascii_digit).collect();
-            let bullet = !marker.chars().any(char::is_alphanumeric);
-            let number = (!bullet).then(|| digits.parse().unwrap_or(1));
+            let number = marker.number.map(|n| n.max(0) as u64);
             return Err(Listed {
                 level,
                 number,
@@ -311,7 +309,12 @@ impl Reader<'_> {
                 model::What::Text(text) => What::Text(text.clone()),
                 model::What::Tab => What::Text("\t".into()),
                 model::What::Break(e) if e.attr("w:type").is_some_and(|t| t != "textWrapping") => {
-                    continue
+                    // A new page or column is a new line where there are no pages, unless there is one already.
+                    match out.last() {
+                        None => continue,
+                        Some(r) if r.what == What::Break => continue,
+                        Some(_) => What::Break,
+                    }
                 }
                 model::What::Break(_) => What::Break,
                 model::What::Object(object) => match &object.picture {
@@ -374,26 +377,58 @@ impl Reader<'_> {
 }
 
 /// All that a cell says in one paragraph: that is what a cell has in Markdown.
-fn one(blocks: &[Block]) -> Vec<Inline> {
-    let mut out: Vec<Inline> = Vec::new();
-    let mut add = |runs: Vec<Inline>| {
-        if !out.is_empty() && !runs.is_empty() {
-            let (what, marks) = (What::Break, Marks::default());
-            out.push(Inline { what, marks });
-        }
-        out.extend(runs);
+pub fn one(blocks: &[Block]) -> Vec<Inline> {
+    let end = Inline {
+        what: What::Break,
+        marks: Marks::default(),
     };
+    lines(blocks).join(&end)
+}
+
+/// What blocks say, with the marks of lists before their items. None of the lines is empty.
+fn lines(blocks: &[Block]) -> Vec<Vec<Inline>> {
+    let plain = |words: &str| text(words, Marks::default());
+    let mut out: Vec<Vec<Inline>> = Vec::new();
     for block in blocks {
         match &block.kind {
-            Kind::Paragraph(runs) | Kind::Heading(_, runs) => add(runs.clone()),
+            Kind::Paragraph(runs) | Kind::Heading(_, runs) => out.push(runs.clone()),
             Kind::Rule => {}
-            _ => {
-                let all = super::plain::make(std::slice::from_ref(block));
-                let lines = all.lines().filter(|l| !l.trim().is_empty());
-                lines.for_each(|l| add(vec![text(l.trim(), Marks::default())]));
+            Kind::Code { text, .. } | Kind::Raw(text) => {
+                let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+                out.extend(lines.map(|l| vec![plain(l)]));
+            }
+            Kind::Quote(inner) => out.extend(lines(inner)),
+            Kind::List(list) => {
+                for (n, item) in list.items.iter().enumerate() {
+                    let mark = match list.start {
+                        Some(start) => format!("{}. ", start.saturating_add(n as u64)),
+                        None => "- ".into(),
+                    };
+                    let mut all = lines(&item.blocks);
+                    match all.first_mut() {
+                        Some(first) => first.insert(0, plain(&mark)),
+                        None => all.push(vec![plain(mark.trim_end())]),
+                    }
+                    out.extend(all);
+                }
+            }
+            Kind::Table(table) => {
+                for row in &table.rows {
+                    if row.cells.iter().all(Vec::is_empty) {
+                        continue;
+                    }
+                    let mut line = row.cells.join(&plain("\t"));
+                    for run in &mut line {
+                        if run.what == What::Break {
+                            *run = plain(" ");
+                        }
+                    }
+                    out.push(line);
+                }
             }
         }
     }
+    out.retain(|line| !line.is_empty());
     out
 }
 

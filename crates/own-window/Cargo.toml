@@ -5,10 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "For a plug-in that has a panel and a window of its own beside it: how the two find each other, a text box, the colours and the title bar."
+description = "For a plug-in that has a panel and a window of its own beside it: how the two find each other, the colours and the title bar."
 
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# For the colours of its text box.
+line-field = { path = "../line-field", version = "0.1.0" }
 # The same as 文件编辑器's and 汇率换算's.
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 raw-window-handle = "0.6"

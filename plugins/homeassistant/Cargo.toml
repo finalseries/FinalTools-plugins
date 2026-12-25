@@ -16,6 +16,7 @@ path = "src/main.rs"
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 # The window beside the panel, by itself.
 own-window = { path = "../../crates/own-window", version = "0.0.0" }
+line-field = { path = "../../crates/line-field", version = "0.1.0" }
 shown-pictures = { path = "../../crates/shown-pictures", version = "0.1.0" }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
