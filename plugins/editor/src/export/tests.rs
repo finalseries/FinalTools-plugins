@@ -343,31 +343,34 @@ fn sections_begin_on_the_side_they_say(cx: &mut TestAppContext) {
     assert!(drawn.pages[1].is_empty() && drawn.pages[3].is_empty());
 }
 
+/// On paper of 600 by 600 pixels with these margins above and below, in twentieths of a point.
+fn on_paper(inside: &str, (top, bottom): (u32, u32), cx: &mut TestAppContext) -> Drawn {
+    let page = format!("<w:sectPr><w:pgSz w:w=\"9000\" w:h=\"9000\"/><w:pgMar w:top=\"{top}\" w:bottom=\"{bottom}\" w:left=\"900\" w:right=\"900\"/></w:sectPr>");
+    let pack = Pack::open(word_of(inside).write().unwrap().into()).unwrap();
+    let mut parts = Parts::new();
+    let main = Now {
+        pack: &pack,
+        parts: &mut parts,
+    };
+    let main = main.text(&pack.main).unwrap();
+    let (from, to) = (main.rfind("<w:sectPr"), main.rfind("</w:sectPr>"));
+    let main = format!(
+        "{}{page}{}",
+        &main[..from.unwrap()],
+        &main[to.unwrap() + 11..]
+    );
+    parts.insert(pack.main.clone(), main.into_bytes().into());
+    let editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+    let window = cx.add_empty_window();
+    window.update(|window, _| print::pages(&editor, window))
+}
+
 #[gpui::test]
 fn margins_are_kept_and_nothing_is_off_the_paper(cx: &mut TestAppContext) {
     // Little room, and none.
-    for (top, bottom) in [(7200, 450), (9000, 9000)] {
-        let page = format!("<w:sectPr><w:pgSz w:w=\"9000\" w:h=\"9000\"/><w:pgMar w:top=\"{top}\" w:bottom=\"{bottom}\" w:left=\"900\" w:right=\"900\"/></w:sectPr>");
+    for margins in [(7200, 450), (9000, 9000)] {
         let all: String = (0..9).map(|_| par("", "x")).collect();
-        let whole = word_of(&all);
-        let bytes = whole.write().unwrap();
-        let pack = Pack::open(bytes.into()).unwrap();
-        let mut parts = Parts::new();
-        let main = Now {
-            pack: &pack,
-            parts: &mut parts,
-        }
-        .text(&pack.main)
-        .unwrap();
-        let (from, to) = (
-            main.rfind("<w:sectPr").unwrap(),
-            main.rfind("</w:sectPr>").unwrap() + 11,
-        );
-        let main = format!("{}{page}{}", &main[..from], &main[to..]);
-        parts.insert(pack.main.clone(), main.into_bytes().into());
-        let editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
-        let window = cx.add_empty_window();
-        let drawn = window.update(|window, _| print::pages(&editor, window));
+        let drawn = on_paper(&all, margins, cx);
         assert_eq!(said_on(&drawn).concat(), "x".repeat(9));
         for things in &drawn.pages {
             assert!(lowest(things) <= drawn.size.1, "{}", lowest(things));
@@ -375,28 +378,44 @@ fn margins_are_kept_and_nothing_is_off_the_paper(cx: &mut TestAppContext) {
     }
 }
 
-#[gpui::test]
-fn cells_beside_each_other_are_not_cut_through(cx: &mut TestAppContext) {
-    let cell = |size: u32, lines: usize| {
-        let par =
-            format!("<w:p><w:r><w:rPr><w:sz w:val=\"{size}\"/></w:rPr><w:t>x</w:t></w:r></w:p>");
-        format!(
-            "<w:tc><w:tcPr><w:tcW w:w=\"4000\" w:type=\"dxa\"/></w:tcPr>{}</w:tc>",
-            par.repeat(lines)
-        )
+/// A row of two cells with a colour, each with lines of one height, in twentieths of a point.
+fn beside(cells: [(u32, usize); 2]) -> String {
+    let cell = |(high, lines): (u32, usize)| {
+        let par = format!("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"{high}\" w:lineRule=\"exact\"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>");
+        format!("<w:tc><w:tcPr><w:tcW w:w=\"3000\" w:type=\"dxa\"/><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"EEEEEE\"/></w:tcPr>{}</w:tc>", par.repeat(lines))
     };
-    for size in [30, 37, 50, 71] {
-        let all = format!("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"4000\"/><w:gridCol w:w=\"4000\"/></w:tblGrid><w:tr>{}{}</w:tr></w:tbl><w:p/>", cell(21, 90), cell(size, 40));
-        let drawn = on_pages(&all, cx);
-        assert!(drawn.pages.len() > 1);
-        assert_eq!(said_on(&drawn).concat().len(), 130);
+    let cells = cells.map(cell).concat();
+    format!("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"3000\"/><w:gridCol w:w=\"3000\"/></w:tblGrid><w:tr>{cells}</w:tr></w:tbl><w:p/>")
+}
+
+#[gpui::test]
+fn cells_beside_each_other_go_on_with_their_colour(cx: &mut TestAppContext) {
+    // Lines of 40 and of 45 pixels, on pages with room for 100 and a little: two of each on a page.
+    let drawn = on_paper(&beside([(600, 4), (675, 4)]), (3600, 3825), cx);
+    let count = |page: &Vec<Thing>| {
+        let words = |t: &&Thing| matches!(t, Thing::Words { .. });
+        page.iter().filter(words).count()
+    };
+    let counts: Vec<_> = drawn.pages.iter().map(count).filter(|n| *n > 0).collect();
+    assert_eq!(counts, [4, 4]);
+    // Any heights: each line is there once, on the paper within its margins, and on the colour of its cell.
+    for high in [310, 400, 555, 900] {
+        let drawn = on_paper(&beside([(285, 60), (high, 30)]), (1500, 1500), cx);
+        assert_eq!(said_on(&drawn).concat().len(), 90);
+        assert!(drawn.pages.len() <= 5, "{high}: {}", drawn.pages.len());
         for things in &drawn.pages {
-            // Within the margins, with all of its cell behind it.
-            assert!(
-                lowest(things) <= 842. - 72. + 1.,
-                "{size}: {}",
-                lowest(things)
-            );
+            assert!(lowest(things) <= 450. - 75. + 1., "{high}");
+            for thing in things {
+                let Thing::Words { base, letters, .. } = thing else {
+                    continue;
+                };
+                let behind = |t: &Thing| {
+                    matches!(t, Thing::Fill { area, .. } if area.height() > 9.
+                        && (area.x0..area.x1).contains(&letters[0].1)
+                        && (area.y0..=area.y1).contains(base))
+                };
+                assert!(things.iter().any(behind), "{high}: {base}");
+            }
         }
     }
 }

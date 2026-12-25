@@ -129,21 +129,19 @@ fn cuts(sheet: &Sheet, page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> 
     let last = rows.iter().map(|r| r.bottom).fold(0., f32::max);
     let mut out = vec![page.top];
     let mut from = page.top;
-    // All before it are on pages already.
-    let mut first = 0;
     loop {
         let end = from + page.room;
-        while rows.get(first).is_some_and(|r| r.bottom <= from) {
-            first += 1;
-        }
-        let over = rows[first..].iter().filter(|r| r.bottom > end + 0.5);
-        let over = over.map(|r| r.top).fold(f32::INFINITY, f32::min);
-        let mut cut = match over {
-            over if over.is_infinite() => over,
+        // What begins above it is on a page already.
+        let first = rows.partition_point(|r| r.top < from - 0.5);
+        // The lines of cells beside each other end at different heights: those that do not fit go on, from where the
+        // first of them begins, and the ones beside it that do fit stay ([`ends`]).
+        let over = || rows[first..].iter().filter(|r| r.bottom > end + 0.5);
+        let next = over().map(|r| r.top).filter(|top| *top > from + 0.5);
+        let mut cut = next.fold(f32::INFINITY, f32::min);
+        if cut.is_infinite() && over().next().is_some() {
             // Higher than a page: it cannot be helped.
-            over if over <= from + 0.5 => end,
-            over => over,
-        };
+            cut = end;
+        }
         if cut.is_finite() {
             // A heading does not stand alone at the end of a page.
             for _ in 0..4 {
@@ -168,12 +166,6 @@ fn cuts(sheet: &Sheet, page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> 
         if cut.is_infinite() {
             return out;
         }
-        // The lines of cells beside each other end at different heights. None is cut through but one that is higher than
-        // a page, and begins it.
-        let whole = |r: &&Row| r.top > from + 0.5;
-        while let Some(r) = rows[first..].iter().filter(whole).find(|r| r.over(cut)) {
-            cut = r.top;
-        }
         let number = turns.iter().filter(|t| (t.0 - cut).abs() < 0.5);
         let number = number.filter_map(|t| t.1).next_back();
         if number.is_some_and(|n| (out.len() + 1) % 2 != n) {
@@ -182,6 +174,23 @@ fn cuts(sheet: &Sheet, page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> 
         out.push(cut);
         from = cut;
     }
+}
+
+/// Where each page ends on the sheet: a line that begins above the next page is all on this one, and the colour behind it
+/// goes as far. The last has no end.
+fn ends(sheet: &Sheet, page: &Page, cuts: &[f32]) -> Vec<f32> {
+    let mut out: Vec<f32> = cuts[1..].to_vec();
+    out.push(f32::MAX);
+    for r in rows(sheet) {
+        let n = on(cuts, r.top);
+        out[n] = out[n].max(r.bottom.min(cuts[n] + page.room));
+    }
+    out
+}
+
+/// Which page a line is on that begins here.
+fn on(cuts: &[f32], y: f32) -> usize {
+    cuts.partition_point(|c| *c <= y + 0.5).max(1) - 1
 }
 
 /// Lays the document out and cuts it into pages.
@@ -198,15 +207,15 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
         pages: cuts.iter().map(|_| Vec::new()).collect(),
         pictures: Vec::new(),
     };
-    // Which page a line is on that begins here.
-    let on = |y: f32| cuts.partition_point(|c| *c <= y + 0.5).max(1) - 1;
+    let ends = ends(&sheet, &page, &cuts);
+    let on = |y: f32| on(&cuts, y);
     let down = |n: usize| page.top - cuts[n];
     let area = |x: f32, y: f32, w: f32, h: f32| {
         let [x, y, w, h] = [x, y, w, h].map(|n| f64::from(n) * POINT);
         Area::new(x, y, x + w, y + h)
     };
     for r in &sheet.rects {
-        parts(r, &cuts, &mut |n, y, h| {
+        parts(r, &cuts, &ends, &mut |n, y, h| {
             let area = area(r.x, y + down(n), r.w, h);
             let color = r.color;
             out.pages[n].push(Thing::Fill { area, color });
@@ -288,15 +297,16 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
 }
 
 /// The parts of a colour that are on pages: which one, from where on the sheet, and how high.
-fn parts(r: &Rect, cuts: &[f32], see: &mut impl FnMut(usize, f32, f32)) {
+fn parts(r: &Rect, cuts: &[f32], ends: &[f32], see: &mut impl FnMut(usize, f32, f32)) {
     for (n, from) in cuts.iter().enumerate() {
         // Above the first line and below the last there is no other page.
         let from = if n == 0 { f32::MIN } else { *from };
-        let to = cuts.get(n + 1).copied().unwrap_or(f32::MAX);
-        if from == to {
+        let next = cuts.get(n + 1).copied().unwrap_or(f32::MAX);
+        if from == next {
             // An empty page.
             continue;
         }
+        let to = ends[n];
         if r.h <= THIN && r.w > r.h {
             let middle = r.y + r.h / 2.;
             // On the cut itself it is the edge of both pages.
@@ -306,7 +316,7 @@ fn parts(r: &Rect, cuts: &[f32], see: &mut impl FnMut(usize, f32, f32)) {
             continue;
         }
         let (a, b) = (r.y.max(from), (r.y + r.h).min(to));
-        if b > a {
+        if b > a && r.y < next {
             see(n, a, b - a);
         }
     }
