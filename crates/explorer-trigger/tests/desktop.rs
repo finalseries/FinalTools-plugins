@@ -1256,6 +1256,7 @@ fn a_space_waits_for_a_window_that_is_on_its_way() {
     };
     let space = || {
         send(VK_SPACE, false);
+        nap(40);
         send(VK_SPACE, true);
     };
     let tap = |key| {

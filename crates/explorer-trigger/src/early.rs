@@ -40,7 +40,9 @@ pub struct Early {
     pub tick: Tick,
     /// When to look next.
     pub look: Instant,
-    /// The one that came to the front.
+    /// The one that was said to come to the front.
+    said: isize,
+    /// The one that came.
     window: isize,
     list: Option<(List, Instant)>,
 }
@@ -52,9 +54,18 @@ impl Early {
             at,
             tick,
             look,
+            said: 0,
             window: 0,
             list: None,
         }
+    }
+
+    /// Windows says that this one comes to the front. Whether it is the first: with two, the key may be either's.
+    pub fn comes(&mut self, window: isize) -> bool {
+        if self.said == 0 {
+            self.said = window;
+        }
+        self.said == window
     }
 
     pub fn see(&mut self, seen: Seen, now: Instant) -> Verdict {
@@ -64,7 +75,9 @@ impl Early {
         if seen.window == 0 && self.window == 0 {
             return Verdict::Wait;
         }
-        let another = self.window != 0 && self.window != seen.window;
+        let is_another = |w: isize| w != 0 && w != seen.window;
+        // None is in front yet, or none is any more.
+        let another = is_another(self.window) || is_another(self.said);
         if another || !seen.explorer || seen.busy {
             return Verdict::Nothing;
         }
@@ -161,6 +174,22 @@ mod tests {
         ] {
             assert_eq!(last(looks), Verdict::Nothing, "{looks:?}");
         }
+    }
+
+    #[test]
+    fn it_is_for_nothing_when_two_windows_are_said_to_come() {
+        let at = Instant::now();
+        let after = |ms| at + Duration::from_millis(ms);
+        let mut early = Early::new(1, at, 0, at);
+        assert!(early.comes(1) && early.comes(1));
+        assert_eq!(early.see(NOBODY, after(5)), Verdict::Wait);
+        assert_eq!(early.see(THERE, after(10)), Verdict::Wait);
+        assert!(!early.comes(7));
+
+        // The second is there before anybody looked.
+        let mut early = Early::new(1, at, 0, at);
+        assert!(early.comes(7));
+        assert_eq!(early.see(THERE, after(10)), Verdict::Nothing);
     }
 
     #[test]

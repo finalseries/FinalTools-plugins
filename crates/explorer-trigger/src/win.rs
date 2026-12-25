@@ -174,9 +174,14 @@ impl Ear {
         self.device(KEYBOARD, on)
     }
 
-    /// The same of the mouse. Only for as long as it matters: every move of it comes along.
+    /// The same of the mouse. Only for as long as it matters: every move of it comes along. There is one of these for the whole
+    /// process, and one that is another window's is left alone.
     pub fn clicks(&self, on: bool) -> io::Result<()> {
-        self.device(MOUSE, on)
+        match hears(MOUSE)? {
+            Some(window) if window != self.window => Err(io::ErrorKind::ResourceBusy.into()),
+            None if !on => Ok(()),
+            _ => self.device(MOUSE, on),
+        }
     }
 
     fn device(&self, usage: u16, on: bool) -> io::Result<()> {
@@ -193,16 +198,7 @@ impl Ear {
 
     /// Whether they still do.
     pub fn has_keys(&self) -> bool {
-        let mut devices = [RAWINPUTDEVICE::default(); 4];
-        let mut count = devices.len() as u32;
-        let size = size_of::<RAWINPUTDEVICE>() as u32;
-        // SAFETY: no more are written than there is room for.
-        let found =
-            unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
-        // More than there is room for is an error, all bits set.
-        let found = devices.get(..found as usize).unwrap_or_default();
-        let mine = |d: &RAWINPUTDEVICE| d.usUsage == KEYBOARD && d.hwndTarget == self.window;
-        found.iter().any(mine)
+        hears(KEYBOARD).is_ok_and(|w| w == Some(self.window))
     }
 
     /// Waits, at most so long, and gives what was heard until then.
@@ -224,6 +220,21 @@ impl Ear {
         }
         HEARD.with(RefCell::take)
     }
+}
+
+/// Which window of this process has the copies of that, if one has.
+fn hears(usage: u16) -> io::Result<Option<HWND>> {
+    let mut devices = [RAWINPUTDEVICE::default(); 16];
+    let mut count = devices.len() as u32;
+    let size = size_of::<RAWINPUTDEVICE>() as u32;
+    // SAFETY: no more are written than there is room for.
+    let found =
+        unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
+    // More than there is room for is an error, all bits set.
+    let found = devices.get(..found as usize);
+    let mut found = found.ok_or_else(io::Error::last_os_error)?.iter();
+    let its = found.find(|d| d.usUsagePage == 1 && d.usUsage == usage);
+    Ok(its.map(|d| d.hwndTarget))
 }
 
 impl Drop for Ear {
@@ -384,6 +395,17 @@ pub struct Now {
     pub busy: bool,
     /// Only that a window has the mouse is why: no menu is open and no button is down.
     pub captured: bool,
+}
+
+/// When somebody last did anything with the keyboard or the mouse.
+pub fn last_input() -> Option<Tick> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the size is the structure's.
+    let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
+    known.then_some(last.dwTime)
 }
 
 pub fn foreground() -> isize {
@@ -611,4 +633,22 @@ pub fn is_page(window: isize) -> bool {
 /// Whether this window is the desktop's.
 pub fn is_desktop(window: isize) -> bool {
     ["Progman", "WorkerW"].contains(&class(self::window(window)).as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mouse_of_another_window_is_left_alone() {
+        let (one, other) = (Ear::new().unwrap(), Ear::new().unwrap());
+        one.clicks(true).unwrap();
+        assert!(other.clicks(true).is_err());
+        assert!(other.clicks(false).is_err());
+        drop(other);
+        assert_eq!(hears(MOUSE).unwrap(), Some(one.window));
+        one.clicks(false).unwrap();
+        one.clicks(false).unwrap();
+        assert_eq!(hears(MOUSE).unwrap(), None);
+    }
 }

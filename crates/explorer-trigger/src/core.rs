@@ -328,7 +328,8 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
 
     fn event(&mut self, event: Event, window: isize, at: Tick) {
         if event == Event::Foreground {
-            if self.is_after_early(at) && win::explorer(window).is_none() {
+            let first = self.early.as_mut().is_none_or(|e| e.comes(window));
+            if !first || (self.is_after_early(at) && win::explorer(window).is_none()) {
                 self.not_early();
             }
             let now = Instant::now();
@@ -494,10 +495,25 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         if self.ear.clicks(true).is_err() {
             return false;
         }
-        let (press, effects) = self.machine.press(Key::Space, None, at);
-        self.do_all(effects);
-        self.early = press.map(|press| Early::new(press, at, tick, Instant::now()));
-        self.early.is_some()
+        // Nor of one that came after the key and before they are heard.
+        let missed = win::last_input().is_none_or(|last| since(tick, last) > 0);
+        let press = if missed {
+            None
+        } else {
+            let (press, effects) = self.machine.press(Key::Space, None, at);
+            self.do_all(effects);
+            press
+        };
+        let Some(press) = press else {
+            let _ = self.ear.clicks(false);
+            return false;
+        };
+        let mut early = Early::new(press, at, tick, Instant::now());
+        if let Some(coming) = &self.coming {
+            early.comes(coming.window);
+        }
+        self.early = Some(early);
+        true
     }
 
     /// Whether something that was told happened after a Space that waits.
