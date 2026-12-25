@@ -483,7 +483,7 @@ impl Paper {
         })
     }
 
-    fn picture(&mut self, bytes: &[u8]) -> Option<ObjectId> {
+    pub(super) fn picture(&mut self, bytes: &[u8]) -> Option<ObjectId> {
         let (bytes, kind, (w, h)) = photo::ready(bytes)?;
         let mut dict = Dictionary::new();
         dict.set("Type", name("XObject"));

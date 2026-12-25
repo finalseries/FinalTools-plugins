@@ -6,11 +6,12 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 
-use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
+use ft_plugin_guest::core::protocol::{Level, PictureId};
 use ft_plugin_guest::core::ui::{
     Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
+use shown_pictures::Pictures;
 
 use crate::browsers::{Source, BROWSERS};
 use crate::pages::{shown, Hit, Pages};
@@ -71,6 +72,7 @@ pub struct Panel {
     rows: Vec<(String, String)>,
     /// The browsers whose picture was asked for.
     pictured: Vec<usize>,
+    pictures: Pictures,
     drawn: Option<Tree>,
     closed: bool,
 }
@@ -99,6 +101,7 @@ impl Panel {
             filter: false,
             rows: Vec::new(),
             pictured: Vec::new(),
+            pictures: Pictures::default(),
             drawn: None,
             closed: false,
         };
@@ -140,10 +143,9 @@ impl Panel {
     }
 
     /// A picture that was asked for. False once the panel is closed.
-    pub fn picture(&self, number: u32, png: &[u8]) -> bool {
+    pub fn picture(&mut self, number: u32, png: &[u8]) -> bool {
         if !self.closed {
-            let picture = PictureId(number);
-            self.remote.send(&FromPlugin::Picture { picture }, png);
+            self.pictures.put(&self.remote, PictureId(number), png);
         }
         !self.closed
     }
@@ -243,7 +245,7 @@ impl Panel {
         }
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
+            self.pictures.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
@@ -587,6 +589,7 @@ fn hint(id: &str, text: &str) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_plugin_guest::core::protocol::FromPlugin;
     use std::sync::mpsc::{channel, Receiver};
     use std::sync::{Arc, Mutex};
 
@@ -1051,6 +1054,17 @@ mod tests {
         assert_eq!(wanted[0], (chrome, r"C:\Chrome.exe".into()));
         assert_eq!(wanted.len(), 2);
         assert!(panel.loaded(pages()).is_empty());
+        // FinalTools lets go of it once no page is shown.
+        for (number, _) in &wanted {
+            assert!(panel.picture(*number, b"png"));
+        }
+        let mut screen = shown_pictures::Screen::default();
+        for (text, some) in [("", true), ("nothing has this", false), ("", true)] {
+            panel.typed(text);
+            screen.take(&sent());
+            assert!(screen.blank().is_empty());
+            assert_eq!(screen.pictures().count() > 0, some);
+        }
         panel.close();
         assert!(!panel.picture(chrome, b"png"));
     }

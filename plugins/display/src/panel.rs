@@ -14,9 +14,10 @@ use std::collections::HashSet;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::protocol::{FromPlugin, Level as Weight, PictureId, RequestId};
+use ft_plugin_guest::core::protocol::{Level as Weight, PictureId, RequestId};
 use ft_plugin_guest::core::ui::{Event, Kind, Node, Picture, TextStyle, Tree};
 use ft_plugin_guest::Remote;
+use shown_pictures::Pictures;
 
 use crate::desk::{News, Order, Screen};
 use crate::maker;
@@ -53,8 +54,9 @@ pub struct Panel {
     trial: Option<Trial>,
     /// Refresh rates that were asked for and not heard of yet.
     rates_out: u32,
-    /// The logos the host has, by their number.
+    /// The logos that are in `pictures` for this theme, by their number.
     sent: HashSet<u32>,
+    pictures: Pictures,
     /// The number of the last record sent.
     saves: u32,
     /// The slider the pointer holds.
@@ -181,6 +183,7 @@ impl Panel {
             trial: None,
             rates_out: 0,
             sent: HashSet::new(),
+            pictures: Pictures::default(),
             saves: 0,
             held: None,
             last: 0,
@@ -718,7 +721,7 @@ impl Panel {
         self.logos();
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
+            self.pictures.show(&self.remote, tree.clone());
             // Where the field is not shown, as during a trial, it begins the next time with what was written.
             if let View::One { name: Some(it), .. } = &mut self.view {
                 let field = tree.find("alias").map(|n| &n.kind);
@@ -730,7 +733,7 @@ impl Panel {
         }
     }
 
-    /// The host gets each logo once, before the first tree that shows it.
+    /// Each logo is there before the first tree that shows it.
     fn logos(&mut self) {
         if !self.live {
             return;
@@ -740,7 +743,7 @@ impl Panel {
             if self.sent.insert(logo) {
                 let picture = PictureId(logo);
                 let bytes = maker::picture(logo, self.dark());
-                self.remote.send(&FromPlugin::Picture { picture }, bytes);
+                self.pictures.put(&self.remote, picture, bytes);
             }
         }
     }

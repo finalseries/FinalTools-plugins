@@ -18,7 +18,7 @@ use common::reader::*;
 use common::*;
 use preview_window::desk::Rules;
 use preview_window::Said;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -393,6 +393,11 @@ impl Kind {
 
 impl Drop for Kind {
     fn drop(&mut self) {
+        // What it opened does not stay, whatever became of the test.
+        if let Some(opened) = find(&format!("opened {}", std::process::id())) {
+            // SAFETY: the window is one this test had opened.
+            let _ = unsafe { PostMessageW(Some(opened), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
         for key in Kind::keys(&self.name) {
             let _ = Command::new("reg").args(["delete", &key, "/f"]).output();
         }
@@ -417,6 +422,8 @@ fn the_path_is_copied_or_it_is_said_that_it_is_not() {
     stage.show(&file, 1);
     let window = stage.one();
     stage.sees(window, &["复制 me.txt"], ms(2_000));
+    // As one who hears what it is presses it: what a window says the moment it is there may reach nobody.
+    words.until("复制 me.txt");
     stage.press(window, "复制路径");
     words.until("已复制路径");
     assert_eq!(clipboard().as_deref(), file.to_str());

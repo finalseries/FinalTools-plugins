@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::body::{self, Did, Make, Motion};
 use crate::canvas::Tools;
 use crate::card::brief;
-use crate::desk::{Desk, Effect, Front, Id, Load, Rules, Subject, Window, MOST};
+use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, FIRST, MOST};
 use crate::keys::{self, Does, Focus, Key, Layers};
 use crate::kinds::Kind;
 use crate::look::Look;
@@ -309,6 +309,8 @@ fn key(message: &MSG) -> bool {
 /// One window, and what of it is not in the window itself.
 struct Open {
     pane: Rc<Pane>,
+    /// There and drawn, whether anybody sees it or not.
+    stands: bool,
     /// Not so long as there is nothing to be seen in it.
     seen: bool,
     /// What its body was made of.
@@ -408,6 +410,8 @@ impl App {
             }
         }
         self.time(Instant::now());
+        // Only now: what was read already is drawn instead.
+        self.stand();
         let has = self.desk.windows().next().is_some();
         // Also when there was none before: whoever ends this process may have waited for this order.
         if !has && (had || self.orders != before) {
@@ -565,6 +569,7 @@ impl App {
         if let Some(pane) = pane {
             let open = Open {
                 pane,
+                stands: false,
                 seen: false,
                 made: None,
                 word: None,
@@ -573,6 +578,31 @@ impl App {
                 read: None,
             };
             self.open.insert(id, open);
+        }
+    }
+
+    /// Has the windows that nobody sees yet stand with the word that the file is read in them. Once the time for that has
+    /// come there is none left to make them ready.
+    fn stand(&mut self) {
+        let Some(tools) = &self.tools else {
+            return;
+        };
+        let screen = self.here();
+        for (&id, open) in self.open.iter_mut().filter(|(_, open)| !open.stands) {
+            let (Some(window), Some((subject, view))) =
+                (self.desk.window(id), self.desk.awaited(id))
+            else {
+                continue;
+            };
+            let body = body::of(&view, subject, &self.setup.make, &window.likings);
+            let around = text(window, subject, &view, self.desk.is_full());
+            open.pane.show(around, Some(body));
+            let size = open.pane.wanted(screen, tools);
+            // First there: Windows gives it the scale of that screen.
+            let at = place::around(screen.work.middle(), size, screen.work);
+            open.pane.put(at);
+            open.pane.stand();
+            (open.stands, open.made) = (true, Some((FIRST, view)));
         }
     }
 
@@ -588,6 +618,7 @@ impl App {
             return;
         };
         let is_new = !std::mem::replace(&mut open.seen, true);
+        let stood = std::mem::replace(&mut open.stands, true);
         let pane = open.pane.clone();
         let made = open.made.as_ref().filter(|(run, _)| *run == front.run);
         let mut was_complete = false;
@@ -615,7 +646,8 @@ impl App {
         }
         open.made = Some((front.run, front.view.clone()));
         let is_card = matches!(front.view.state, State::Card(_));
-        pane.show(text(window, front, self.desk.is_full()), body);
+        let around = text(window, &front.subject, &front.view, self.desk.is_full());
+        pane.show(around, body);
         // How far a count is, is not read aloud all the time: what it comes to is.
         let is_complete = pane.with_body(|b| b.is_complete()).unwrap_or(true);
         if !(kept && is_card) || is_complete && !was_complete {
@@ -628,6 +660,9 @@ impl App {
             let size = pane.wanted(screen, tools);
             // First there: Windows gives it the scale of that screen.
             pane.put(place::around(screen.work.middle(), size, screen.work));
+            if !stood {
+                pane.stand();
+            }
         } else if is_content && sizes && !pane.is_theirs() {
             let screen = pane.screen();
             let size = pane.wanted(screen, tools);
@@ -1123,8 +1158,7 @@ fn has_place(subject: &Subject) -> bool {
 }
 
 /// All that is written around the content.
-fn text(window: &Window, front: &Front, is_full: bool) -> Text {
-    let (subject, view) = (&front.subject, &front.view);
+fn text(window: &Window, subject: &Subject, view: &View, is_full: bool) -> Text {
     let mut notes = view.notes();
     // The content says it.
     match &view.state {

@@ -10,6 +10,8 @@ use crate::word::styles::{Align, HIGHLIGHTS};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Menu {
+    /// The kinds of file the document can become.
+    Export,
     Style,
     Font,
     Size,
@@ -164,6 +166,7 @@ impl Desk {
         };
         let here = here.unwrap_or_default();
         match menu {
+            Menu::Export => (220., self.formats(cx)),
             Menu::Style => (190., self.styles(&here.style, cx)),
             Menu::Font => (210., self.fonts(&here.look.east, window, cx)),
             Menu::Size => {

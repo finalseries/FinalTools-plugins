@@ -2,7 +2,7 @@
   "api": 2,
   "id": "display",
   "name": "显示器亮度",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "author": "FinalTools",
   "description": "调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕。多个显示器可以一起调。不联网，不需要驱动。",
   "keywords": ["显示器", "亮度", "display", "brightness", "ld"],

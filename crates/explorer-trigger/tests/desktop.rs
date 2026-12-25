@@ -67,7 +67,22 @@ struct Tab {
 }
 
 fn tabs() -> Vec<Tab> {
-    let of = |windows: &IShellWindows, n: i32| -> windows::core::Result<Tab> {
+    let with_list = |(page, window, tab, view): (_, _, _, IShellView)| {
+        let list = view.cast().ok()?;
+        Some(Tab {
+            page,
+            window,
+            tab,
+            view,
+            list,
+        })
+    };
+    seats().into_iter().filter_map(with_list).collect()
+}
+
+/// Every tab, also one that shows no list of files: what goes from place to place in it, its window, itself, and its view.
+fn seats() -> Vec<(IWebBrowser2, HWND, HWND, IShellView)> {
+    let of = |windows: &IShellWindows, n: i32| -> windows::core::Result<_> {
         // SAFETY: on the thread that made them.
         unsafe {
             let page: IWebBrowser2 = windows.Item(&VARIANT::from(n))?.cast()?;
@@ -84,13 +99,7 @@ fn tabs() -> Vec<Tab> {
                     parent => tab = parent,
                 }
             }
-            Ok(Tab {
-                page,
-                window,
-                tab,
-                list: view.cast()?,
-                view,
-            })
+            Ok((page, window, tab, view))
         }
     };
     // SAFETY: as above.
@@ -122,6 +131,11 @@ impl Tab {
 
     /// Selects the one of this number and nothing else, and has the focus in the list.
     fn select(&self, n: i32) {
+        self.try_select(n).unwrap();
+        nap(250);
+    }
+
+    fn try_select(&self, n: i32) -> windows::core::Result<()> {
         let how = [
             SVSI_SELECT,
             SVSI_FOCUSED,
@@ -131,10 +145,9 @@ impl Tab {
         let how = how.into_iter().fold(0, |all, one| all | one.0);
         // SAFETY: as in `tabs`.
         unsafe {
-            self.list.SelectItem(n, how as u32).unwrap();
-            self.view.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32).unwrap();
+            self.list.SelectItem(n, how as u32)?;
+            self.view.UIActivate(SVUIA_ACTIVATE_FOCUS.0 as u32)
         }
-        nap(250);
     }
 
     fn add(&self, n: i32) {
@@ -181,6 +194,12 @@ fn to_front(window: HWND) {
     }
 }
 
+fn seen_tab(window: HWND) -> HWND {
+    // SAFETY: only asks.
+    let seen = unsafe { FindWindowExW(Some(window), None, w!("ShellTabWindowClass"), None) };
+    seen.unwrap()
+}
+
 fn process(window: HWND) -> u32 {
     let mut process = 0;
     // SAFETY: writes the one number.
@@ -203,6 +222,20 @@ fn focused_class() -> String {
     // SAFETY: the structure says its size.
     let _ = unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(front(), None), &mut state) };
     class(state.hwndFocus)
+}
+
+/// What has the focus while it is in a list of files.
+const LIST: &str = "DirectUIHWND";
+
+/// Whether the focus is where text is written.
+fn is_field() -> bool {
+    // SAFETY: on the thread that made it.
+    let kind = unsafe {
+        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).unwrap();
+        let focused = automation.GetFocusedElement();
+        focused.and_then(|f| f.CurrentControlType())
+    };
+    kind.is_ok_and(|kind| kind == UIA_EditControlTypeId)
 }
 
 /// In the window that has the focus, which is one a test opened.
@@ -344,11 +377,75 @@ impl Desk {
         tab
     }
 
+    /// Another tab in this window, of this folder. Not by the field for it: there some computers open a menu by themselves,
+    /// which takes the keys.
+    fn add_tab(&self, window: HWND, name: &str) -> Tab {
+        let before = seen_tab(window);
+        self.keys(&[VK_CONTROL, VK_T]);
+        let folder = self.folder.join(name);
+        let new = || {
+            let tab = seen_tab(window);
+            let mut all = seats().into_iter();
+            all.find(|s| s.1 == window && s.2 == tab && tab != before)
+        };
+        until("a new tab", ms(5_000), || new().is_some());
+        // It goes to its first place yet.
+        nap(1_000);
+        let to = VARIANT::from(windows::core::BSTR::from(folder.to_str().unwrap()));
+        let no = VARIANT::default();
+        let no = Some(&raw const no);
+        // SAFETY: as in `tabs`.
+        unsafe { new().unwrap().0.Navigate2(&to, no, no, no, no).unwrap() };
+        let is_there = || {
+            let tab = seen_tab(window);
+            tabs().iter().any(|t| t.tab == tab && t.is_of(&folder))
+        };
+        until("it shows the folder", ms(5_000), is_there);
+        nap(900);
+        self.tab(window)
+    }
+
+    /// Until the field has the focus. Some computers open a menu there by themselves, over and over, and a Space in that
+    /// pastes whatever whoever sits here has copied.
+    fn in_field(&self) {
+        let by = Instant::now() + ms(5_000);
+        while !is_field() {
+            assert!(Instant::now() < by, "no field has the focus");
+            if focused_class() != LIST {
+                self.press(VK_ESCAPE);
+            }
+            nap(40);
+        }
+    }
+
+    /// Writes in a field of the window, takes it back, and goes back to the list.
+    fn write_in_field(&self, tab: &Tab, text: &str) {
+        self.in_field();
+        input_method_off();
+        for unit in text.encode_utf16() {
+            self.in_field();
+            self.unit(unit);
+        }
+        for _ in text.encode_utf16() {
+            self.in_field();
+            self.press(VK_BACK);
+        }
+        let by = Instant::now() + ms(5_000);
+        while focused_class() != LIST {
+            assert!(Instant::now() < by, "the list has the focus again");
+            if is_field() {
+                // Not while the menu is open; then once more.
+                let _ = tab.try_select(1);
+            } else {
+                self.press(VK_ESCAPE);
+            }
+            nap(100);
+        }
+    }
+
     /// The tab that is seen.
     fn tab(&self, window: HWND) -> Tab {
-        // SAFETY: only asks.
-        let seen = unsafe { FindWindowExW(Some(window), None, w!("ShellTabWindowClass"), None) };
-        let seen = seen.unwrap();
+        let seen = seen_tab(window);
         let mut all = tabs().into_iter();
         all.find(|t| t.window == window && t.tab == seen).unwrap()
     }
@@ -423,19 +520,23 @@ impl Desk {
         self.guard();
         input_method_off();
         for unit in text.encode_utf16() {
-            self.guard();
-            if unit == 0x20 {
-                self.press(VK_SPACE);
-            } else {
-                for up in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
-                    input(KEYBDINPUT {
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | up,
-                        ..KEYBDINPUT::default()
-                    });
-                }
-            }
+            self.unit(unit);
             nap(25);
+        }
+    }
+
+    fn unit(&self, unit: u16) {
+        self.guard();
+        if unit == 0x20 {
+            self.press(VK_SPACE);
+            return;
+        }
+        for up in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
+            input(KEYBDINPUT {
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | up,
+                ..KEYBDINPUT::default()
+            });
         }
     }
 
@@ -449,7 +550,10 @@ impl Desk {
     }
 
     fn shows(&self, name: &str, total: u32, limit: Duration) {
-        let (act, after) = self.next(limit).expect(name);
+        let Some((act, after)) = self.next(limit) else {
+            let (front, focus) = (class(front()), focused_class());
+            panic!("nothing for {name}: {front} is in front, {focus} has the focus");
+        };
         let Act::Show(item, all, _) = &act else {
             panic!("{act:?} for {name}");
         };
@@ -783,12 +887,9 @@ fn renaming_and_typing_are_left_alone() {
     for field in [[VK_MENU, VK_D], [VK_CONTROL, VK_F]] {
         desk.keys(&field);
         nap(500);
-        desk.write("x y");
-        desk.press(VK_ESCAPE);
-        nap(300);
-        desk.press(VK_ESCAPE);
+        // Spaces alone are not looked for, which would lead away from the folder.
+        desk.write_in_field(&tab, "  ");
         desk.nothing("a field in the window");
-        tab.select(1);
     }
 
     // Looking for a file by its name.
@@ -898,15 +999,7 @@ fn places_and_tabs_are_followed() {
     let window = tab.window;
     let mut others = Vec::new();
     for name in ["b", "c"] {
-        desk.keys(&[VK_CONTROL, VK_T]);
-        nap(1_300);
-        desk.keys(&[VK_MENU, VK_D]);
-        nap(400);
-        desk.write(desk.folder.join(name).to_str().unwrap());
-        nap(200);
-        desk.press(VK_RETURN);
-        nap(1_200);
-        others.push(desk.tab(window));
+        others.push(desk.add_tab(window, name));
     }
     others[1].nothing();
     desk.keys(&[VK_CONTROL, VK_2]);
@@ -948,8 +1041,7 @@ fn places_and_tabs_are_followed() {
     mouse(MOUSEEVENTF_MIDDLEUP);
     until("it is closed", ms(2_000), || tabs_of() < there);
     desk.nothing("a tab that is not seen");
-    desk.keys(&[VK_CONTROL, VK_T]);
-    nap(1_300);
+    desk.add_tab(window, "c");
     desk.keys(&[VK_CONTROL, VK_1]);
     nap(500);
     while desk.acts.try_recv().is_ok() {}
