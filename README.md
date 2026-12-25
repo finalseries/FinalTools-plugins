@@ -14,7 +14,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
 plugins/<id>/store/  它在商店里的介绍（store.json）与截图
-crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口）
+crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板
@@ -31,11 +31,11 @@ testdata/            生成的测试图片与生成脚本
 | [Roon 播放器](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；可以设全局快捷键，不打开面板就暂停和切歌；需要局域网里有 Roon Server |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 | [音量](plugins/volume/) | 分别调整播放设备和每个应用的音量，一键静音 |
-| [问 AI](plugins/gemini/) | 打一句话按 Enter，发给 Gemini、Claude、ChatGPT 或 Grok 的新对话；也可以用你自己的 API 密钥，直接在面板里看回答、接着追问 |
+| [问 AI](plugins/gemini/) | 打一句话，选好问谁，发给 Gemini、Claude、ChatGPT 或 Grok 的新对话；也可以用你自己的 API 密钥，直接在面板里看回答、接着追问 |
 | [显示器亮度](plugins/display/) | 调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕；多个显示器可以一起调亮或调暗 |
 | [浏览历史](plugins/history/) | 一次搜索所有浏览器的历史记录，用默认浏览器打开；只读取，不联网 |
 | [汇率换算](plugins/currency/) | 打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制，也能看走势和加密货币；可以换成自己的大窗口；每日参考汇率，金额只在本机计算 |
-| [文件编辑器](plugins/editor/) | 改 Word、PDF、Markdown 和 .txt 等文本文件；PDF 能改原有的字、高亮、加字、签名、调整页面；没改过的内容原样保留，不联网；有自己的窗口 |
+| [文件编辑器](plugins/editor/) | 改 Word、PDF、Markdown 和 .txt 等文本文件；PDF 能改原有的字、高亮、加字、签名、调整页面；可以导出成 Word、PDF、Markdown、网页或纯文本；没改过的内容原样保留，不联网；有自己的窗口 |
 
 ## 上架要求
 

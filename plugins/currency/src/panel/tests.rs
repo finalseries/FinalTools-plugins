@@ -961,6 +961,31 @@ fn every_row_has_a_flag_and_the_host_gets_no_more_pictures_than_it_takes() {
     );
 }
 
+/// FinalTools lets go of the pictures that a tree does not show, and `1b` is no question yet.
+#[test]
+fn no_flag_is_blank_after_a_word_that_was_not_understood() {
+    let mut panel = ready(&Fake::default());
+    panel.typed("1 btc");
+    answer_all(&mut panel);
+    // From an empty panel on, with all that is asked for at hand.
+    panel.close();
+    look();
+    let mut screen = shown_pictures::Screen::default();
+    panel.open(None);
+    let mut count = |text: &str| {
+        panel.typed(text);
+        screen.take(&sent());
+        assert!(screen.blank().is_empty(), "{text}: {:?}", screen.blank());
+        screen.pictures().count()
+    };
+    let (all, few) = (count("1btc"), count("1b"));
+    assert!(few < all, "some are let go of on the way");
+    for text in ["1bt", "1btc", "1b", "1btc", "", "1btc"] {
+        count(text);
+    }
+    assert_eq!(count("1btc"), all);
+}
+
 #[test]
 fn a_currency_is_added_where_the_others_are() {
     let mut panel = ready(&Fake::default());

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use ft_plugin_guest::core::protocol::{FromPlugin, PictureId};
+use ft_plugin_guest::core::protocol::PictureId;
 use ft_plugin_guest::core::ui::{
     Event, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_SELECT,
 };
@@ -68,18 +68,18 @@ struct Pictures {
     /// Those made before.
     kept: HashMap<Icon, Arc<[u8]>>,
     ids: HashMap<Icon, u32>,
+    shown: shown_pictures::Pictures,
     ask: Sender<(u32, Icon)>,
 }
 
 impl Pictures {
-    /// One made before is sent here, ahead of the tree that shows it. Of any other the place is there from the start, so that
+    /// One made before goes out with the tree that shows it. Of any other the place is there from the start, so that
     /// nothing moves when it comes.
     fn of(&mut self, id: u32, icon: &Icon) -> Node {
         let next = self.ids.len() as u32 + 1;
         let picture = *self.ids.entry(icon.clone()).or_insert_with(|| {
             if let Some(png) = self.kept.get(icon) {
-                let picture = PictureId(next);
-                self.remote.send(&FromPlugin::Picture { picture }, png);
+                self.shown.put(&self.remote, PictureId(next), png.clone());
             }
             let _ = self.ask.send((next, icon.clone()));
             next
@@ -123,6 +123,7 @@ impl Panel {
                 remote: remote.clone(),
                 kept,
                 ids: HashMap::new(),
+                shown: Default::default(),
                 ask,
             },
             remote,
@@ -155,10 +156,10 @@ impl Panel {
     }
 
     /// A picture that was asked for. False once the panel is closed: its number would be another's in the next one.
-    pub fn picture(&self, id: u32, png: &[u8]) -> bool {
+    pub fn picture(&mut self, id: u32, png: &[u8]) -> bool {
         if !self.closed {
-            let picture = PictureId(id);
-            self.remote.send(&FromPlugin::Picture { picture }, png);
+            let shown = &mut self.pictures.shown;
+            shown.put(&self.remote, PictureId(id), png);
         }
         !self.closed
     }
@@ -379,7 +380,7 @@ impl Panel {
         }
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
+            self.pictures.shown.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
@@ -771,6 +772,7 @@ fn line(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_plugin_guest::core::protocol::FromPlugin;
     use ft_plugin_guest::{sent, Host};
     use std::sync::mpsc::{channel, Receiver};
 

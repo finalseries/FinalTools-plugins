@@ -3,7 +3,8 @@
 //! top, which says how the question was read, too. Enter copies it. Under it is whether that is much or little these days,
 //! and then the same amount in everything else in common use, currencies and coins: one that is clicked is the answer.
 //!
-//! All of it is to be seen at once. The host gives a large panel 528 of height; the tests hold what is shown to that. A
+//! All of it is to be seen at once. The host gives a large panel 592 of height, and gave it 528 at first; the tests hold what is
+//! shown to the smaller. A
 //! host from before large panels scrolls it.
 //!
 //! The person may rather have a window that stays: then the panel only opens that.
@@ -18,6 +19,7 @@ use ft_plugin_guest::core::ui::{
     Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree,
 };
 use ft_plugin_guest::Remote;
+use shown_pictures::Pictures;
 
 use crate::book::{change, Ask, Book, NoTrend};
 use crate::chart;
@@ -156,12 +158,11 @@ pub struct Panel {
     unfinished: bool,
     /// Whether each of the pairs has another currency to go from, not to.
     is_from: bool,
-    /// Which currency's flag the host has in each place.
+    pictures: Pictures,
+    /// Which currency's flag is in each place.
     flags: Vec<Money>,
-    /// The rates the host has a picture of.
+    /// The rates there is a picture of.
     charted: Vec<f64>,
-    /// How many of [`SIGNS`] the host has.
-    signed: usize,
     drawn: Option<Tree>,
 }
 
@@ -186,9 +187,9 @@ impl Panel {
             coins: false,
             unfinished: false,
             is_from: false,
+            pictures: Pictures::default(),
             flags: Vec::new(),
             charted: Vec::new(),
-            signed: 0,
             drawn: None,
         }
     }
@@ -215,9 +216,12 @@ impl Panel {
         (self.instead, self.back) = (None, None);
         self.asked.clear();
         // The host begins without pictures.
+        self.pictures = Pictures::default();
         self.flags.clear();
         self.charted.clear();
-        self.signed = 0;
+        for (picture, png) in SIGNS {
+            self.pictures.put(&self.remote, picture, png);
+        }
         self.drawn = None;
         self.leaving = None;
         if self.chosen.window {
@@ -433,8 +437,8 @@ impl Panel {
         self.remote.notify(&text, Level::Info);
     }
 
-    /// The picture of a currency's flag, which the host has before the tree that shows it. `all` are all in that tree.
-    fn send_flags(&mut self, all: impl Iterator<Item = Money>) {
+    /// Gives each of the currencies of the next tree, which are `all`, a place with its flag.
+    fn place_flags(&mut self, all: impl Iterator<Item = Money>) {
         let mut shown = Vec::new();
         for money in all {
             if !shown.contains(&money) && shown.len() < FLAG_PLACES {
@@ -458,7 +462,7 @@ impl Panel {
             };
             if let Some(png) = flag(money) {
                 let picture = PictureId(place as u32);
-                self.remote.send(&FromPlugin::Picture { picture }, png);
+                self.pictures.put(&self.remote, picture, png);
             }
         }
     }
@@ -481,7 +485,7 @@ impl Panel {
             self.answer()
         };
         if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
+            self.pictures.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
@@ -610,7 +614,7 @@ impl Panel {
             }
         }
         let shown: Vec<Money> = self.pairs.iter().flat_map(|p| [p.from, p.to]).collect();
-        self.send_flags(shown.into_iter());
+        self.place_flags(shown.into_iter());
         if let Some(first) = self.pairs.first().copied() {
             lines.push(self.headline(&first));
             // Nothing was asked yet, so there is room to say how to.
@@ -712,8 +716,7 @@ impl Panel {
                 let rates = trend.rates();
                 if self.charted != rates {
                     if let Some(png) = chart::draw(&rates, trend.mean) {
-                        let picture = CHART;
-                        self.remote.send(&FromPlugin::Picture { picture }, &png);
+                        self.pictures.put(&self.remote, CHART, png);
                     }
                     self.charted = rates;
                 }
@@ -734,7 +737,7 @@ impl Panel {
 
     /// The other pairs, a line of them after the other. Where the last line has room there is the way to more, so that the
     /// lists are of one height; it is among the actions, too.
-    fn others(&mut self) -> Option<Node> {
+    fn others(&self) -> Option<Node> {
         if self.pairs.len() < 2 {
             return None;
         }
@@ -744,10 +747,6 @@ impl Panel {
             (MORE, "加一种货币", "或加密货币"),
             (ORDER_ROW, "调整顺序", "哪种放最前"),
         ];
-        for (picture, png) in SIGNS.into_iter().take(room).skip(self.signed) {
-            self.remote.send(&FromPlugin::Picture { picture }, png);
-            self.signed += 1;
-        }
         for ((id, title, subtitle), (picture, _)) in ways.into_iter().zip(SIGNS).take(room) {
             cells.push(ListRow {
                 id: id.into(),
@@ -804,7 +803,7 @@ impl Panel {
 
     fn sorted(&mut self) -> Tree {
         let common = self.chosen.common.clone();
-        self.send_flags(common.iter().copied());
+        self.place_flags(common.iter().copied());
         let some_to_spare = common.len() > MIN_COMMON;
         let row = |(i, c): (usize, &Money)| {
             let mut buttons = Vec::new();
