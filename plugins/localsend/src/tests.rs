@@ -591,6 +591,8 @@ fn before_the_first_use_it_is_not_there() {
 }
 
 /// Whether FinalTools was told that all is over, since the last time.
+/// Only by this test: `sent` is `thread_local!`, and a `Remote` keeps the queue of the test that made it, on whatever
+/// thread it is used.
 fn at_rest() -> bool {
     let sent = sent().into_iter();
     sent.filter(|(m, _)| matches!(m, FromPlugin::Close)).count() > 0
@@ -808,8 +810,8 @@ fn plain() -> (u16, Asked) {
     let port = listener.local_addr().unwrap().port();
     let asked = Asked::default();
     let told = asked.clone();
-    let answer = move |tcp| -> std::io::Result<()> {
-        let mut wire = BufReader::new(Conn::Plain(tcp));
+    let answer = move |tcp: std::net::TcpStream| -> std::io::Result<()> {
+        let mut wire = BufReader::new(Conn::Plain(tcp.into()));
         while let Some(head) = Head::read(&mut wire)? {
             let length = head.length()?;
             let body = Body::new(&mut wire, length).all(1 << 20)?;

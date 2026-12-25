@@ -156,7 +156,7 @@ impl Server {
                 std::thread::spawn(move || {
                     let _one = one;
                     if let (Ok(tls), Ok(from)) = (ServerConnection::new(config), tcp.peer_addr()) {
-                        let conn = Conn::Server(Box::new(StreamOwned::new(tls, tcp)));
+                        let conn = Conn::Server(Box::new(StreamOwned::new(tls, tcp.into())));
                         let wire = BufReader::with_capacity(16 << 10, conn);
                         let _ = Visit {
                             hub,
@@ -274,7 +274,7 @@ impl Visit {
             tls.conn.send_close_notify();
             tls.flush()?;
         }
-        let mut tcp = conn.tcp();
+        let mut tcp = conn.tcp().clone();
         tcp.shutdown(std::net::Shutdown::Write)?;
         tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
         let (by, mut waste) = (Instant::now() + Duration::from_secs(2), vec![0; PIECE]);
