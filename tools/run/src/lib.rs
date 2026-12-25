@@ -61,8 +61,6 @@ fn is_cargos_setting(name: &str) -> bool {
         || name == "CARGO_PRIMARY_PACKAGE"
         || name == "CARGO_TARGET_TMPDIR"
         || name == "CARGO_MAKEFLAGS"
-        || name == "CARGO_ENCODED_RUSTFLAGS"
-        || name == "CARGO_CFG_TARGET_ARCH"
         || name.starts_with("CARGO_CFG_"))
 }
 
