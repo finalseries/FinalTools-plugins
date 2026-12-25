@@ -146,7 +146,7 @@ jobs:
           persist-credentials: false
       - id: list
         run: |
-          plugins=$(tools/pack.sh --list | jq -R -s -c 'split("\n") | map(select(. != ""))')
+          plugins=$(tools/pack.sh --list | jq -R -s -c 'split("\n") | map(select(. != ""))' | tr -d '\r')
           echo "$plugins"
           [[ "$plugins" != "[]" ]]
           echo "plugins=$plugins" >> "$GITHUB_OUTPUT"
