@@ -110,8 +110,11 @@ jobs:
       # The release programs of the shard's plug-ins, which plugins/*/tests/host.rs builds (into target/plugins, where
       # the pack finds them too): started now, so that their link-time optimization, one thread for minutes, runs
       # while the tests compile on the other cores. The host tests wait for cargo's lock on target/plugins and find
-      # them built; if this build fails, theirs fails the same way, with the error.
+      # them built; if this build fails, theirs fails the same way, with the error. Only in the editor's shard: its
+      # program is the one that takes minutes, and the other shards' tests, which watch files with seconds to spare,
+      # are left the machine to themselves.
       - name: Start building the release programs
+        if: matrix.shard == 'editor'
         run: |
           plugins=$(tools/ci-shards.sh --plugins "$SHARD")
           if [[ -z "$plugins" ]]; then echo "No plug-in in this shard."; exit 0; fi
