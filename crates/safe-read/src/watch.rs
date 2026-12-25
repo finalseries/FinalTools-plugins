@@ -36,8 +36,12 @@ impl Watch {
             .spawn(move || loop {
                 // Woken before it is time, for the end or for nothing: Windows is early by a little now and then.
                 let time = Instant::now() + every;
-                while !over.load(Ordering::Acquire) && Instant::now() < time {
-                    std::thread::park_timeout(time - Instant::now());
+                loop {
+                    let left = time.saturating_duration_since(Instant::now());
+                    if over.load(Ordering::Acquire) || left.is_zero() {
+                        break;
+                    }
+                    std::thread::park_timeout(left);
                 }
                 // Ended meanwhile: not one look more, nor a word.
                 if over.load(Ordering::Acquire) {
