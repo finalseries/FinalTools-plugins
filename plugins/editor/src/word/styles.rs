@@ -936,6 +936,17 @@ mod tests {
         assert_eq!(lists.free(), (1, 3));
     }
 
+    /// The example of ECMA-376 part 1, 17.9.26: "the numbering of the fourth paragraph becomes "2", because it is
+    /// incremented based on the new reset value". Were each `w:num` counted for itself, it would be 3.
+    #[test]
+    fn lists_of_one_kind_go_on_from_each_other() {
+        let text = r#"<w:numbering><w:abstractNum w:abstractNumId="4"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1"/></w:lvl></w:abstractNum><w:num w:numId="5"><w:abstractNumId w:val="4"/></w:num><w:num w:numId="6"><w:abstractNumId w:val="4"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="1"/></w:lvlOverride></w:num></w:numbering>"#;
+        let lists = Lists::read(Some(text));
+        let mut counter = Counter::default();
+        let all = [5, 5, 6, 5].map(|id| counter.next(&lists, (id, 0)).unwrap());
+        assert_eq!(all, ["1", "2", "1", "2"]);
+    }
+
     #[test]
     fn a_level_that_counts_on() {
         let level = |n: usize, more: &str| {

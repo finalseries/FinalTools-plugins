@@ -568,9 +568,13 @@ fn two_forms_keep_their_fonts_and_what_they_work_out() {
     let made = |font: &str| {
         with(&[HELLO], |doc, pages| {
             let mut field = note("Widget", dict([("FT", name("Tx")), ("T", said("a"))]));
-            field.set("DA", said("0 g /F1 9 Tf"));
+            // Several may have one text for their look, and a note that is no field has a font of its own.
+            let look = doc.add_object(said("0 g /F1 9 Tf"));
+            field.set("DA", look);
             let field = doc.add_object(field);
-            on_page(doc, pages[0], "Annots", list([field.into()]));
+            let words = note("FreeText", dict([("DA", look.into())]));
+            let words = doc.add_object(words);
+            on_page(doc, pages[0], "Annots", list([field.into(), words.into()]));
             let own = dict([("Type", name("Font")), ("BaseFont", name(font))]);
             let same = dict([("Type", name("Font")), ("BaseFont", name("Same"))]);
             let fonts = dict([("F1", own.into()), ("F2", same.into())]);
@@ -600,7 +604,8 @@ fn two_forms_keep_their_fonts_and_what_they_work_out() {
     assert_eq!(fonts.len(), 3, "the same one is not there twice");
     let looks = all(b"Fields").into_iter().map(|f| {
         let field = doc.dereference(&f).unwrap().1.as_dict().unwrap();
-        let look = super::tokens::read(field.get(b"DA").unwrap().as_str().unwrap());
+        let look = field.get_deref(b"DA", &doc).unwrap().as_str().unwrap();
+        let look = super::tokens::read(look);
         assert_eq!((&*look[0].name, look[1].numbers()), (&b"g"[..], Some([9.])));
         let super::tokens::Value::Name(font) = &look[1].given[0] else {
             panic!("{look:?}")
@@ -609,6 +614,13 @@ fn two_forms_keep_their_fonts_and_what_they_work_out() {
         font.get(b"BaseFont").unwrap().clone()
     });
     assert_eq!(looks.collect::<Vec<_>>(), [name("One"), name("Two")]);
+    for page in doc.page_iter() {
+        let page = doc.get_dictionary(page).unwrap();
+        let words = &page.get_deref(b"Annots", &doc).unwrap().as_array().unwrap()[1];
+        let words = doc.dereference(words).unwrap().1.as_dict().unwrap();
+        let look = words.get_deref(b"DA", &doc).unwrap().as_str().unwrap();
+        assert_eq!(look, b"0 g /F1 9 Tf");
+    }
 }
 
 #[test]

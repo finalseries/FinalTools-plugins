@@ -852,6 +852,14 @@ fn a_field_that_shows_nothing_yet_stays() {
             assert!(new.contains(&run(left)) && new.contains(&other), "{new}");
         }
     }
+    // One that shows another one only.
+    for (from, to, left) in [(1, 2, "字后"), (1, 3, "字"), (0, 2, "后")] {
+        let text = run("字") + &field(&field(&run("3"))) + &run("后");
+        let mut editor = open(&format!("<w:p>{text}</w:p>"));
+        at(&mut editor, &[0], from, to);
+        editor.delete(true, false);
+        assert_eq!(body(&editor).replace("</w:t></w:r><w:r><w:t>", ""), p(left));
+    }
     // One that showed nothing before stays, whatever goes beside it.
     let mut editor = open(&format!(
         "<w:p>{}{}{}</w:p>",

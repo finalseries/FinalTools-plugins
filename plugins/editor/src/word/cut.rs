@@ -313,6 +313,8 @@ impl Par {
         let gone: Vec<bool> = (begin..=end).map(|k| !other(&k)).collect();
         let mut gone = std::iter::repeat_n(false, begin).chain(gone);
         self.items.retain(|_| !gone.next().unwrap_or(false));
+        // It may have been all that another one around it showed.
+        self.hollow(begin);
     }
 
     /// Takes the fields away that show nothing since something was taken out: those of these marks ([`emptied`]).
@@ -402,7 +404,7 @@ pub fn emptied(gone: &[Item]) -> Vec<Rc<Mark>> {
             _ => {}
         }
     }
-    let shows = open.into_iter().filter(|o| words > o.1);
+    let shows = open.into_iter().rev().filter(|o| words > o.1);
     out.extend(shows.filter_map(|o| o.0.cloned()));
     out
 }

@@ -1,6 +1,6 @@
 //! Turning, taking away, moving and adding pages.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
@@ -130,7 +130,7 @@ impl Paper {
             all.and_then(|a| a.as_array().ok().cloned())
                 .unwrap_or_default()
         };
-        let Some(form) = form else {
+        let Some(mut form) = form else {
             return Ok(Vec::new());
         };
         if form.has(b"XFA") {
@@ -194,12 +194,29 @@ impl Paper {
             with.set(key.clone(), mine);
         }
         own.set("DR", with);
-        let mut form = Object::Dictionary(form);
-        rename(&mut form, &fonts);
-        other.objects.values_mut().for_each(|o| rename(o, &fonts));
-        let Object::Dictionary(form) = form else {
-            return Ok(Vec::new());
+        // Only what the form and its fields say: other notes have fonts of their own. The text may be one several share.
+        let look = |doc: &Document, dict: &Dictionary| {
+            let look = dict.get_deref(b"DA", doc).ok()?.as_str().ok()?;
+            Some(Object::string_literal(renamed(look, &fonts)))
         };
+        if let Some(look) = look(other, &form) {
+            form.set("DA", look);
+        }
+        let mut open = fields.clone();
+        let mut seen = HashSet::new();
+        while let Some(field) = open.pop() {
+            let id = field.as_reference().ok().filter(|id| seen.insert(*id));
+            let Some((id, dict)) = id.and_then(|id| Some((id, other.get_dictionary(id).ok()?)))
+            else {
+                continue;
+            };
+            open.extend(list(other, dict, b"Kids"));
+            if let Some(look) = look(other, dict) {
+                if let Ok(dict) = other.get_dictionary_mut(id) {
+                    dict.set("DA", look);
+                }
+            }
+        }
         let called = |doc: &Document, field: &Object| {
             let field = doc.dereference(field).ok()?.1.as_dict().ok()?;
             let name = field.get_deref(b"T", doc).ok()?.as_str().ok()?;
@@ -254,38 +271,20 @@ impl Paper {
     }
 }
 
-/// Gives fonts other names where the look of a field says them.
-fn rename(object: &mut Object, fonts: &BTreeMap<Vec<u8>, Vec<u8>>) {
-    if fonts.is_empty() {
-        return;
-    }
-    match object {
-        Object::Array(list) => list.iter_mut().for_each(|o| rename(o, fonts)),
-        Object::Stream(stream) => stream.dict.iter_mut().for_each(|(_, o)| rename(o, fonts)),
-        Object::Dictionary(dict) => {
-            for (key, value) in dict.iter_mut() {
-                match value {
-                    Object::String(look, _) if key == b"DA" => {
-                        let read = tokens::read(look);
-                        let set = read.iter().rev().filter(|o| o.name == b"Tf");
-                        for op in set {
-                            let Some(tokens::Value::Name(name)) = op.given.first() else {
-                                continue;
-                            };
-                            if let Some(new) = fonts.get(name) {
-                                let size = op.numbers::<1>().map_or(0., |n| n[0]);
-                                let name = String::from_utf8_lossy(&escaped(new)).into_owned();
-                                let new = format!("/{name} {size} Tf");
-                                look.splice(op.span.clone(), new.into_bytes());
-                            }
-                        }
-                    }
-                    value => rename(value, fonts),
-                }
-            }
+/// What a field's look says, with other names for some fonts.
+fn renamed(look: &[u8], fonts: &BTreeMap<Vec<u8>, Vec<u8>>) -> Vec<u8> {
+    let mut out = look.to_vec();
+    for op in tokens::read(look).iter().rev().filter(|o| o.name == b"Tf") {
+        let Some(tokens::Value::Name(name)) = op.given.first() else {
+            continue;
+        };
+        if let Some(new) = fonts.get(name) {
+            let size = op.numbers::<1>().map_or(0., |n| n[0]);
+            let new = [&b"/"[..], &escaped(new), format!(" {size} Tf").as_bytes()].concat();
+            out.splice(op.span.clone(), new);
         }
-        _ => {}
     }
+    out
 }
 
 type Places = BTreeMap<Vec<u8>, Object>;
