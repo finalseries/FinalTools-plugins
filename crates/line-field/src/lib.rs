@@ -6,14 +6,21 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, point, px, size, App, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ShapedLine,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ShapedLine,
     SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 
-use super::theme;
-
 /// More than anybody types here, and than is read.
 const MOST: usize = 200;
+
+/// What it is drawn with. Asked for each time it is drawn, so that another theme needs nothing more.
+#[derive(Clone, Copy, Debug)]
+pub struct Colors {
+    pub text: Hsla,
+    pub hint: Hsla,
+    pub selection: Hsla,
+    pub caret: Hsla,
+}
 
 /// What a field says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +31,8 @@ pub enum Said {
     Down,
     Escape,
     Tab,
+    /// A space for a box with nothing in it, which does not take it.
+    Space,
     /// What was to be pasted has more than one line. Nothing is changed.
     Lines,
 }
@@ -34,6 +43,9 @@ pub struct Field {
     /// Shown while there is no text.
     hint: SharedString,
     size: f32,
+    colors: fn() -> Colors,
+    /// See [`Said::Space`].
+    spaceless: bool,
     /// Where the selection began and where the caret is, in bytes. The same when nothing is selected.
     anchor: usize,
     caret: usize,
@@ -50,12 +62,20 @@ pub struct Field {
 impl EventEmitter<Said> for Field {}
 
 impl Field {
-    pub fn new(text: &str, hint: &'static str, size: f32, cx: &mut Context<Self>) -> Field {
+    pub fn new(
+        text: &str,
+        hint: &'static str,
+        size: f32,
+        colors: fn() -> Colors,
+        cx: &mut Context<Self>,
+    ) -> Field {
         Field {
             focus: cx.focus_handle(),
             text: text.into(),
             hint: hint.into(),
             size,
+            colors,
+            spaceless: false,
             anchor: 0,
             caret: text.len(),
             composing: String::new(),
@@ -67,6 +87,12 @@ impl Field {
         }
     }
 
+    /// A space that would be the first is said and not taken.
+    pub fn spaceless(mut self) -> Field {
+        self.spaceless = true;
+        self
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -76,6 +102,11 @@ impl Field {
         self.text = text.into();
         self.composing.clear();
         self.select_all(cx);
+    }
+
+    /// Whether the input method has a word that is not done.
+    pub fn composes(&self) -> bool {
+        !self.composing.is_empty()
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -216,6 +247,7 @@ impl Field {
             (false, "down") => cx.emit(Said::Down),
             (false, "escape") => cx.emit(Said::Escape),
             (false, "tab") => cx.emit(Said::Tab),
+            (false, "space") if self.text.is_empty() && self.spaceless => cx.emit(Said::Space),
             (false, "left") if !shift && !selection.is_empty() => {
                 self.go(selection.start, false, cx);
             }
@@ -291,6 +323,7 @@ impl Field {
 
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
+        let colors = (self.colors)();
         let style = window.text_style();
         let (shown, composed) = self.shown();
         let empty = shown.is_empty();
@@ -304,15 +337,15 @@ impl Field {
         };
         let under = UnderlineStyle {
             thickness: px(1.),
-            color: Some(theme::text()),
+            color: Some(colors.text),
             wavy: false,
         };
         let runs = match empty {
-            true => vec![run(self.hint.len(), theme::faint(), None)],
+            true => vec![run(self.hint.len(), colors.hint, None)],
             false => vec![
-                run(composed.start, theme::text(), None),
-                run(composed.len(), theme::text(), Some(under)),
-                run(shown.len() - composed.end, theme::text(), None),
+                run(composed.start, colors.text, None),
+                run(composed.len(), colors.text, Some(under)),
+                run(shown.len() - composed.end, colors.text, None),
             ],
         };
         let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
@@ -343,7 +376,7 @@ impl Field {
         if focused && !selection.is_empty() && self.composing.is_empty() {
             let (from, to) = (place(selection.start), place(selection.end));
             let part = Bounds::new(point(left + px(from), top), size(px(to - from), tall));
-            window.paint_quad(fill(part, theme::selection()));
+            window.paint_quad(fill(part, colors.selection));
         }
         let height = bounds.size.height;
         let _ = self.laid.paint(
@@ -356,7 +389,7 @@ impl Field {
         );
         if focused {
             let at = point(left + px(caret), top);
-            window.paint_quad(fill(Bounds::new(at, size(px(1.5), tall)), theme::text()));
+            window.paint_quad(fill(Bounds::new(at, size(px(1.5), tall)), colors.caret));
         }
     }
 }

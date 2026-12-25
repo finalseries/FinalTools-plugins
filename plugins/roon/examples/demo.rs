@@ -1,0 +1,237 @@
+//! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
+//! is played: `cargo run -p roon --example demo -- [light|dark] [state] [search]`. The state is one of `playing`, `paused`,
+//! `nothing`, `group`, `radio`, `choose`, `waiting`.
+
+#[path = "../tests/core/mod.rs"]
+mod core;
+
+use core::library::{Library, Song};
+use core::{Core, Guest, ID, TOKEN};
+use ft_plugin_run::shots::sample;
+use roon::app::run_alone;
+use roon::away::Times;
+use roon::kept::Kept;
+use roon::moo::Message;
+use roon::{Begin, Engine};
+use serde_json::{json, Value};
+
+const SONGS: [Song; 10] = [
+    ("月光码头", "林夜", "潮汐以后", 254, "1"),
+    ("潮汐以后", "林夜", "潮汐以后", 231, "1"),
+    ("橙色海面", "南岸乐队", "日落电台", 198, "2"),
+    ("绿洲", "陈默 / 弦乐四重奏", "同心圆", 312, "3"),
+    ("三个形状", "白纸合奏团", "纸上建筑", 276, "4"),
+    ("末班渡轮", "林夜", "潮汐以后", 243, "1"),
+    ("潮汐表", "南岸乐队", "日落电台", 222, "2"),
+    ("海闊天空的下午", "陳默", "在潮汐之間", 178, "3"),
+    ("海阔天空", "白纸合奏团", "纸上建筑", 308, "4"),
+    ("同心圆", "陈默 / 弦乐四重奏", "同心圆", 380, "3"),
+];
+
+fn lines(song: &Song) -> Value {
+    json!({"line1": song.0, "line2": song.1, "line3": song.2})
+}
+
+fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
+    let volume = json!({
+        "type": "number", "min": 0, "max": 100, "value": 42 - 6 * n, "step": 1, "is_muted": false,
+    });
+    let mut zone = json!({
+        "zone_id": format!("z{n}"), "display_name": name, "state": state,
+        "is_previous_allowed": song.is_some(), "is_next_allowed": song.is_some(), "is_pause_allowed": state == "playing",
+        "is_play_allowed": song.is_some() && state != "playing", "is_seek_allowed": song.is_some(),
+        "queue_items_remaining": if song.is_some() { SONGS.len() } else { 0 },
+        "settings": {"shuffle": false, "loop": "disabled", "auto_radio": true},
+        "outputs": [{
+            "output_id": format!("o{n}"), "display_name": format!("{name}音箱"), "volume": volume,
+            "can_group_with_output_ids": ["o0", "o1", "o2"],
+        }],
+    });
+    if let Some(song) = song.map(|s| &SONGS[s]) {
+        zone["now_playing"] = json!({
+            "seek_position": 97, "length": song.3, "image_key": song.4, "three_line": lines(song),
+        });
+    }
+    zone
+}
+
+fn zones(state: &str) -> Value {
+    let others = |first: Value| {
+        json!([
+            first,
+            zone(1, "厨房", "stopped", None),
+            zone(3, "书房", "playing", Some(3))
+        ])
+    };
+    match state {
+        "paused" => others(zone(0, "客厅", "paused", Some(0))),
+        "nothing" => others(zone(0, "客厅", "stopped", None)),
+        "choose" => json!([
+            zone(0, "客厅", "paused", Some(0)),
+            zone(1, "厨房", "stopped", None),
+            zone(3, "书房", "paused", Some(3))
+        ]),
+        "group" => {
+            let mut group = zone(0, "客厅", "playing", Some(0));
+            group["display_name"] = json!("客厅 + 1");
+            let other = zone(2, "卧室", "playing", None)["outputs"][0].clone();
+            group["outputs"].as_array_mut().unwrap().push(other);
+            others(group)
+        }
+        "radio" => {
+            let mut radio = zone(0, "客厅", "playing", Some(2));
+            radio["now_playing"]["length"] = Value::Null;
+            (radio["is_pause_allowed"], radio["is_seek_allowed"]) = (json!(false), json!(false));
+            others(radio)
+        }
+        _ => others(zone(0, "客厅", "playing", Some(0))),
+    }
+}
+
+struct Server {
+    guest: Guest,
+    library: Library,
+    zones: Value,
+    told: Option<Message>,
+}
+
+impl Server {
+    /// Something of the first zone is another now.
+    fn change(&mut self, how: impl FnOnce(&mut Value)) {
+        how(&mut self.zones[0]);
+        self.changed(0);
+    }
+
+    fn changed(&mut self, zone: usize) {
+        if let Some(told) = &self.told {
+            let changed = json!({"zones_changed": [self.zones[zone]]});
+            self.guest.go_on(told, "Changed", changed);
+        }
+    }
+
+    /// The same of the volume of the output that `body` names.
+    fn change_volume(&mut self, body: &Value, name: &str, to: Value) {
+        for zone in 0..self.zones.as_array().map_or(0, Vec::len) {
+            let outputs = self.zones[zone]["outputs"].as_array_mut();
+            let output = outputs
+                .into_iter()
+                .flatten()
+                .find(|o| o["output_id"] == body["output_id"]);
+            if let Some(output) = output {
+                output["volume"][name] = to;
+                return self.changed(zone);
+            }
+        }
+    }
+
+    fn work(&mut self) {
+        while let Some(request) = self.guest.next() {
+            let body = request.json().clone();
+            let done = |s: &mut Server| s.guest.complete(&request, "Success", None);
+            match request.name.rsplit('/').next().unwrap_or_default() {
+                "subscribe_zones" => {
+                    let zones = json!({"zones": self.zones});
+                    self.guest.go_on(&request, "Subscribed", zones);
+                    self.told = Some(request);
+                }
+                "subscribe_queue" => {
+                    let item = |(n, s): (usize, &Song)| json!({"queue_item_id": n, "length": s.3, "image_key": s.4, "three_line": lines(s)});
+                    let empty = self.zones[0].get("now_playing").is_none();
+                    let few = if empty { 0 } else { SONGS.len() };
+                    let items: Vec<Value> = SONGS.iter().take(few).enumerate().map(item).collect();
+                    self.guest
+                        .go_on(&request, "Subscribed", json!({"items": items}));
+                }
+                "get_image" => {
+                    let key = body["image_key"].as_str().unwrap_or_default();
+                    self.guest
+                        .picture(&request, &sample(&format!("cover-{key}.jpg")));
+                }
+                method @ ("browse" | "load") => match self.library.answer(method, &body) {
+                    Some(answer) => self.guest.complete(&request, "Success", Some(answer)),
+                    None => self.guest.complete(&request, "InvalidItemKey", None),
+                },
+                "control" => {
+                    done(self);
+                    let what = body["control"].clone();
+                    self.change(|zone| {
+                        let plays = zone["state"] != "playing" && what != "stop";
+                        if what != "next" && what != "previous" {
+                            zone["state"] = json!(if plays { "playing" } else { "paused" });
+                            zone["is_pause_allowed"] = json!(plays);
+                            zone["is_play_allowed"] = json!(!plays);
+                        }
+                    });
+                }
+                "seek" => {
+                    done(self);
+                    self.change(|z| z["now_playing"]["seek_position"] = body["seconds"].clone());
+                }
+                "change_volume" => {
+                    done(self);
+                    self.change_volume(&body, "value", body["value"].clone());
+                }
+                "mute" => {
+                    done(self);
+                    let muted = json!(body["how"] == "mute");
+                    self.change_volume(&body, "is_muted", muted);
+                }
+                "change_settings" => {
+                    done(self);
+                    self.change(|zone| {
+                        for name in ["shuffle", "loop", "auto_radio"] {
+                            if let Some(to) = body.get(name) {
+                                zone["settings"][name] = to.clone();
+                            }
+                        }
+                    });
+                }
+                _ => done(self),
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let arg = |n: usize| args.get(n).map(String::as_str);
+    let (dark, state) = (
+        arg(0) == Some("dark"),
+        arg(1).unwrap_or("playing").to_string(),
+    );
+    let core = Core::new();
+    let mut kept = Kept {
+        server: Some(ID.into()),
+        at: Some(core.at()),
+        tokens: [(ID.into(), TOKEN.into())].into(),
+        output: (state != "choose").then(|| "o0".into()),
+        ..Kept::default()
+    };
+    if state == "waiting" {
+        kept.tokens.clear();
+    }
+    std::thread::spawn(move || loop {
+        let (mut guest, register) = core.guest();
+        if state == "waiting" {
+            while guest.next().is_some() {}
+            continue;
+        }
+        guest.registered(&register);
+        let mut server = Server {
+            guest,
+            library: Library::new(&SONGS),
+            zones: zones(&state),
+            told: None,
+        };
+        server.work();
+    });
+    let folder = std::env::temp_dir().join("roon-demo");
+    std::fs::create_dir_all(&folder).unwrap();
+    let begin = Begin {
+        kept,
+        keeps: false,
+        remote: ft_plugin_guest::Host::default().remote(),
+    };
+    let engine = Engine::new(folder, Times::default());
+    run_alone(engine, begin, dark, arg(2).map(Into::into));
+}
