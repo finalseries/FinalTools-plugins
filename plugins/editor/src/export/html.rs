@@ -1,0 +1,235 @@
+//! Blocks as a web page that is one file: its pictures are in it, and it fetches nothing.
+//!
+//! Source that is shown here as it is, such as HTML in Markdown, is shown so on the page as well. It is never run.
+
+use super::blocks::flat;
+use super::Images;
+use crate::md::{Align, Block, Inline, Kind, List, What};
+use crate::photo;
+use crate::word::xml::escape;
+
+const STYLE: &str = "body{max-width:46em;margin:2.5em auto;padding:0 1.25em;font:16px/1.75 \"Microsoft YaHei\",\"PingFang SC\",\"Noto Sans SC\",sans-serif;color:#1f1f1f;background:#fff}\
+h1,h2,h3,h4,h5,h6{line-height:1.35;margin:1.6em 0 .6em}\
+img{max-width:100%;height:auto}\
+pre{padding:.9em 1.1em;background:#f5f5f5;border-radius:6px;overflow:auto;line-height:1.5}\
+code{font-family:Consolas,\"Courier New\",monospace;font-size:.92em}\
+:not(pre)>code{padding:.1em .3em;background:#f0f0f0;border-radius:4px}\
+blockquote{margin:1em 0;padding:0 1em;border-left:4px solid #d9d9d9;color:#595959}\
+table{border-collapse:collapse;margin:1em 0}\
+th,td{padding:.35em .7em;border:1px solid #bfbfbf;vertical-align:top}\
+th{background:#f5f5f5}\
+hr{border:0;border-top:1px solid #d9d9d9;margin:2em 0}\
+li.task{list-style:none;margin-left:-1.4em}\
+.kept{white-space:pre-wrap}\
+a{color:#0563c1}";
+
+pub fn make(blocks: &[Block], title: &str, images: Images) -> String {
+    let mut body = String::new();
+    write(blocks, images, false, &mut body);
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+        escape(title)
+    )
+}
+
+/// `tight` is within an item of a list that has one paragraph.
+fn write(blocks: &[Block], images: Images, tight: bool, out: &mut String) {
+    for block in blocks {
+        match &block.kind {
+            Kind::Paragraph(runs) if tight => *out += &words(runs, images),
+            Kind::Paragraph(runs) => {
+                // Spaces at the beginning of a line of text are meant.
+                let kept = runs.iter().any(
+                    |r| matches!(&r.what, What::Text(t) if t.starts_with([' ', '\t']) || t.contains("  ") || t.contains('\t')),
+                );
+                let class = if kept { " class=\"kept\"" } else { "" };
+                *out += &format!("<p{class}>{}</p>", words(runs, images));
+            }
+            Kind::Heading(level, runs) => {
+                let n = (*level).clamp(1, 6);
+                *out += &format!("<h{n}>{}</h{n}>", words(runs, images));
+            }
+            Kind::Code { text, .. } => {
+                *out += &format!("<pre><code>{}</code></pre>", escape(text));
+            }
+            Kind::Raw(text) => *out += &format!("<pre><code>{}</code></pre>", escape(text)),
+            Kind::Rule => *out += "<hr>",
+            Kind::Quote(blocks) => {
+                *out += "<blockquote>\n";
+                write(blocks, images, false, out);
+                *out += "</blockquote>";
+            }
+            Kind::List(all) => list(all, images, out),
+            Kind::Table(table) => {
+                *out += "<table>\n";
+                for (n, row) in table.rows.iter().enumerate() {
+                    let tag = if n == 0 { "th" } else { "td" };
+                    *out += "<tr>";
+                    for (c, cell) in row.cells.iter().enumerate() {
+                        let align = match table.align.get(c) {
+                            Some(Align::Center) => " style=\"text-align:center\"",
+                            Some(Align::Right) => " style=\"text-align:right\"",
+                            Some(Align::Left) => " style=\"text-align:left\"",
+                            _ => "",
+                        };
+                        *out += &format!("<{tag}{align}>{}</{tag}>", words(cell, images));
+                    }
+                    *out += "</tr>\n";
+                }
+                *out += "</table>";
+            }
+        }
+        out.push('\n');
+    }
+}
+
+fn list(list: &List, images: Images, out: &mut String) {
+    let (open, close) = match list.start {
+        None => ("<ul>".into(), "</ul>"),
+        Some(1) => ("<ol>".into(), "</ol>"),
+        Some(n) => (format!("<ol start=\"{n}\">"), "</ol>"),
+    };
+    *out += &format!("{open}\n");
+    for item in &list.items {
+        *out += match item.checked {
+            None => "<li>",
+            Some(true) => "<li class=\"task\"><input type=\"checkbox\" checked disabled> ",
+            Some(false) => "<li class=\"task\"><input type=\"checkbox\" disabled> ",
+        };
+        let plain = |b: &&Block| matches!(b.kind, Kind::Paragraph(_));
+        let tight = item.blocks.iter().filter(plain).count() < 2;
+        write(&item.blocks, images, tight, out);
+        *out += "</li>\n";
+    }
+    *out += close;
+}
+
+/// An address a click may lead to. Others could do something on the page.
+pub fn safe(href: &str) -> bool {
+    let low: String = href
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take_while(|c| !matches!(c, '/' | '?' | '#'))
+        .collect::<String>()
+        .to_lowercase();
+    match low.split_once(':') {
+        None => true,
+        Some((scheme, _)) => matches!(scheme, "http" | "https" | "mailto" | "tel" | "file"),
+    }
+}
+
+fn words(runs: &[Inline], images: Images) -> String {
+    let runs = flat(runs);
+    let mut out = String::new();
+    let mut link = None;
+    for run in &runs {
+        let marks = &run.marks;
+        let now = marks.link.as_ref().filter(|l| safe(&l.href));
+        if now != link {
+            out += if link.is_some() { "</a>" } else { "" };
+            if let Some(l) = now {
+                out += &format!("<a href=\"{}\"", escape(&l.href));
+                if !l.title.is_empty() {
+                    out += &format!(" title=\"{}\"", escape(&l.title));
+                }
+                out.push('>');
+            }
+            link = now;
+        }
+        let inside = match &run.what {
+            What::Text(text) => escape(text),
+            What::Break => "<br>\n".into(),
+            What::Raw(text) if text == "<br>" => "<br>\n".into(),
+            What::Raw(text) => format!("<code>{}</code>", escape(text)),
+            What::Image { src, alt, title } => image(src, alt, title, images),
+        };
+        let tags = [
+            (marks.bold, "strong"),
+            (marks.italic, "em"),
+            (marks.strike, "del"),
+            (marks.code, "code"),
+        ];
+        let on = tags.iter().filter(|t| t.0).map(|t| t.1);
+        let open: String = on.clone().map(|t| format!("<{t}>")).collect();
+        let close: String = on.rev().map(|t| format!("</{t}>")).collect();
+        out += &format!("{open}{inside}{close}");
+    }
+    out + if link.is_some() { "</a>" } else { "" }
+}
+
+fn image(src: &str, alt: &str, title: &str, images: Images) -> String {
+    let ready = images(src).and_then(|bytes| photo::ready(&bytes));
+    let Some((bytes, kind, (w, _))) = ready else {
+        // Where it is on the network can be gone to; the page does not fetch it by itself.
+        let words = if alt.is_empty() { "图片" } else { alt };
+        let words = format!("[{}]", escape(words));
+        let there = src.starts_with("http://") || src.starts_with("https://");
+        return match there {
+            true => format!("<a href=\"{}\">{words}</a>", escape(src)),
+            false => words,
+        };
+    };
+    let title = match title {
+        "" => String::new(),
+        title => format!(" title=\"{}\"", escape(title)),
+    };
+    format!(
+        "<img src=\"data:image/{kind};base64,{}\" alt=\"{}\"{title} width=\"{w}\">",
+        base64(&bytes),
+        escape(alt)
+    )
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const ALL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for part in bytes.chunks(3) {
+        let of = |i: usize| u32::from(part.get(i).copied().unwrap_or(0));
+        let all = of(0) << 16 | of(1) << 8 | of(2);
+        for i in 0..4 {
+            let sign = ALL[(all >> (18 - 6 * i) & 63) as usize];
+            out.push(if i <= part.len() { sign.into() } else { '=' });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_as_letters() {
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"M", "TQ=="),
+            (b"Ma", "TWE="),
+            (b"Man", "TWFu"),
+            (b"\xff\xfe\xfd\xfc", "//79/A=="),
+        ] {
+            assert_eq!(base64(bytes), text);
+        }
+    }
+
+    #[test]
+    fn addresses_that_do_something_are_none() {
+        for ok in [
+            "https://a.b/c:d",
+            "a/b.html",
+            "#x",
+            "mailto:a@b.c",
+            "图.md",
+            "?a:b",
+        ] {
+            assert!(safe(ok), "{ok}");
+        }
+        for no in [
+            "javascript:alert(1)",
+            " JAVA\tscript:x",
+            "data:text/html,x",
+            "vbscript:x",
+        ] {
+            assert!(!safe(no), "{no}");
+        }
+    }
+}

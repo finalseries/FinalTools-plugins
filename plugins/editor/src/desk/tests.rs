@@ -858,3 +858,95 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     }
     panic!("not found");
 }
+
+/// Chooses a kind of file and a place for it.
+fn export(desk: &Entity<Desk>, end: &str, to: &Path, cx: &mut VisualTestContext) -> String {
+    let formats = crate::export::Format::from(desk.update(cx, |d, _| d.kind));
+    let format = *formats.iter().find(|f| f.end() == end).unwrap();
+    desk.update_in(cx, |d, window, cx| d.export(format, window, cx));
+    cx.run_until_parked();
+    cx.simulate_new_path_selection(|_| Some(to.to_owned()));
+    cx.run_until_parked();
+    desk.update(cx, |d, _| d.status.to_string())
+}
+
+#[gpui::test]
+fn the_document_becomes_another_file_and_stays_itself(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = Folder::new("export");
+    let path = folder.file("a.md", "# 题\n\n**粗**\n");
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("目");
+    for end in ["docx", "pdf", "html", "txt"] {
+        let to = folder.0.join(format!("b.{end}"));
+        assert_eq!(export(&desk, end, &to, cx), format!("已导出 b.{end}"));
+        let bytes = fs::read(&to).unwrap();
+        // What is not saved yet is in it.
+        match end {
+            "docx" => {
+                let editor = Editor::open(bytes.into()).unwrap();
+                assert_eq!(editor.text().trim_end(), "题目\n粗");
+            }
+            "pdf" => {
+                let said = crate::pdf::tests::says(&Paper::open(bytes).unwrap(), 0);
+                assert!(said.contains("题目"), "{said}");
+            }
+            "html" => assert!(String::from_utf8(bytes).unwrap().contains("<h1>题目</h1>")),
+            _ => assert_eq!(String::from_utf8(bytes).unwrap(), "题目\r\n\r\n粗\r\n"),
+        }
+    }
+    desk.update(cx, |d, cx| {
+        assert!(d.dirty(cx) && d.path() == Some(&*path));
+        assert_eq!(cx.global::<Shared>().store.recent().len(), 1);
+    });
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# 题\n\n**粗**\n");
+}
+
+#[gpui::test]
+fn an_export_takes_no_other_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let folder = Folder::new("export-over");
+    let path = folder.file("a.html", "字\n");
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    // Its own place.
+    assert!(export(&desk, "html", &path, cx).contains("正在编辑"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "字\n");
+    // One that is there under the name with the right end, which the person was not asked about.
+    let other = folder.file("b.pdf", "old");
+    assert!(export(&desk, "pdf", &folder.0.join("b"), cx).contains("已经存在"));
+    assert_eq!(fs::read_to_string(&other).unwrap(), "old");
+    // One the system did ask about. It is kept with the backups.
+    assert_eq!(export(&desk, "pdf", &other, cx), "已导出 b.pdf");
+    assert!(fs::read(&other).unwrap().starts_with(b"%PDF"));
+    desk.update(cx, |_, cx| {
+        let backups = cx.global::<Shared>().store.backups();
+        let mut kept = fs::read_dir(backups).unwrap();
+        assert_eq!(
+            fs::read(kept.next().unwrap().unwrap().path()).unwrap(),
+            b"old"
+        );
+    });
+}
+
+#[gpui::test]
+fn words_of_a_pdf_and_a_word_file_come_out(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, HELLO};
+    cx.executor().allow_parking();
+    let folder = Folder::new("export-pdf");
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, sample(&[HELLO], 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let to = folder.0.join("a.docx");
+    let said = export(&desk, "docx", &to, cx);
+    assert!(said.starts_with("已导出 a.docx。只有文字"), "{said}");
+    desk.update_in(cx, |d, window, cx| {
+        d.begin(Begin::File(to.clone()), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(!words(&desk, cx).is_empty());
+    let to = folder.0.join("c.md");
+    assert_eq!(export(&desk, "md", &to, cx), "已导出 c.md");
+    let text = fs::read_to_string(&to).unwrap();
+    assert_eq!(text.trim(), words(&desk, cx).replace('\n', "\n\n"));
+}

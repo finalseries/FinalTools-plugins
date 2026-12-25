@@ -6,6 +6,7 @@ pub mod edit;
 pub mod layout;
 pub mod model;
 pub mod pack;
+pub mod print;
 pub mod styles;
 #[cfg(test)]
 mod tests;

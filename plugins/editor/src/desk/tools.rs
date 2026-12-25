@@ -94,7 +94,7 @@ impl Tool {
         }
     }
 
-    fn menu(face: Face, name: &'static str, menu: Menu) -> Tool {
+    pub(super) fn menu(face: Face, name: &'static str, menu: Menu) -> Tool {
         Tool {
             face,
             name,
@@ -304,6 +304,7 @@ impl Desk {
                 d.ask_file(w, cx)
             }),
             Tool::new(icons::SAVE, "保存", "Ctrl+S", |d, w, cx| d.save(w, cx)),
+            Desk::export_tool(),
         ];
         if self.free(cx) {
             all.extend([

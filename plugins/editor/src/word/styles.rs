@@ -186,6 +186,8 @@ pub struct Set {
     pub grid: bool,
     pub contextual: bool,
     pub page_before: bool,
+    /// On the same page as what comes next.
+    pub keep: bool,
     pub tabs: Vec<(i32, Stop)>,
     pub top: Option<(u32, u32)>,
     pub bottom: Option<(u32, u32)>,
@@ -548,6 +550,7 @@ fn lay(set: &mut Set, props: &El) {
     on("w:snapToGrid", &mut set.grid);
     on("w:contextualSpacing", &mut set.contextual);
     on("w:pageBreakBefore", &mut set.page_before);
+    on("w:keepNext", &mut set.keep);
     if let Some(tabs) = props.find("w:tabs") {
         for e in tabs.els() {
             let Some(at) = e.number("w:pos") else {

@@ -1,0 +1,449 @@
+use std::path::Path;
+
+use gpui::{AppContext as _, TestAppContext};
+
+use super::*;
+use crate::pdf::tests::{says, HELLO};
+use crate::pdf::{Area, Paper, Thing};
+use crate::word::pack::{self, Now, Pack, Parts};
+use crate::word::xml::escape;
+
+/// A picture of one colour.
+fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    let image = image::RgbImage::from_pixel(w, h, image::Rgb([200, 40, 40]));
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    bytes.into_inner()
+}
+
+const SAMPLE: &str = "# 标题 *one*
+
+一段**粗的**、*斜的*、~~划掉~~和 `code`，还有[链接](https://a.b/c?d=1&e=2)。\\
+第二行
+
+## 二级
+
+- 甲
+- 乙
+  1. 里面一
+  2. 里面二
+- 丙
+
+3. 从三开始
+4. 四
+
+- [x] 做完
+- [ ] 没做
+
+> 引用 <b>&
+
+```rust
+fn a() {
+\tif a < b {}
+}
+```
+
+| 名 | 数 | 中 |
+| :-- | --: | :-: |
+| a | 1 | **b** |
+| 只有一格 |
+
+---
+
+![红](a.png) 完
+";
+
+fn blocks(text: &str) -> Vec<Block> {
+    Source::new(text).blocks
+}
+
+fn red(src: &str) -> Option<Vec<u8>> {
+    (src == "a.png").then(|| png(4, 2))
+}
+
+fn markdown(blocks: Vec<Block>) -> String {
+    md::write(&Source::new(""), blocks).unwrap().text
+}
+
+fn made(next: Result<Next, String>) -> Made {
+    match next.unwrap() {
+        Next::Made(made) => made,
+        Next::Lay(_) => panic!("it has to be laid out"),
+    }
+}
+
+/// A Word file with this in it.
+fn word_of(inside: &str) -> Editor {
+    let pack = Pack::open(pack::new().into()).unwrap();
+    let mut parts = Parts::new();
+    let main = Now {
+        pack: &pack,
+        parts: &mut parts,
+    };
+    let main = main.text(&pack.main).unwrap();
+    let main = main.replacen("<w:p/>", inside, 1).into_bytes();
+    parts.insert(pack.main.clone(), main.into());
+    Editor::open(pack.write(&parts).unwrap().into()).unwrap()
+}
+
+fn par(props: &str, text: &str) -> String {
+    let text = escape(text);
+    format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+#[test]
+fn markdown_to_word_and_back() {
+    let bytes = docx::make(&blocks(SAMPLE), &red).unwrap();
+    let editor = Editor::open(bytes.into()).unwrap();
+    let back = markdown(of_word(&editor));
+    // What Word has no word for comes back as what it looks like.
+    let same = [
+        "# 标题 *one*\n",
+        "一段**粗的**、*斜的*、~~划掉~~和 `code`，还有[链接](https://a.b/c?d=1&e=2)。",
+        "第二行\n",
+        "## 二级\n",
+        "- 甲\n- 乙\n  1. 里面一\n  2. 里面二\n- 丙\n",
+        "3. 从三开始\n4. 四\n",
+        "☑",
+        "引用 ",
+        "fn a() {\n\tif a < b {}\n}\n```\n",
+        "| 名 | 数 | 中 |",
+        "只有一格",
+        "---\n",
+        "![图片](",
+    ];
+    for part in same {
+        assert!(back.contains(part), "{part}\n————\n{back}");
+    }
+}
+
+#[test]
+fn a_page_shows_what_is_said_and_runs_nothing() {
+    let page = html::make(&blocks(SAMPLE), "a<b", &red);
+    for part in [
+        "<title>a&lt;b</title>",
+        "<h1>标题 <em>one</em></h1>",
+        "<strong>粗的</strong>",
+        "<a href=\"https://a.b/c?d=1&amp;e=2\">链接</a>",
+        "<br>\n第二行</p>",
+        "<ol start=\"3\">",
+        "checked disabled> 做完",
+        "if a &lt; b {}",
+        "<td style=\"text-align:right\">1</td>",
+        "<th style=\"text-align:center\">中</th>",
+        "<img src=\"data:image/png;base64,",
+        "alt=\"红\" width=\"4\"",
+    ] {
+        assert!(page.contains(part), "{part}\n————\n{page}");
+    }
+    let bad = "<script>alert(1)</script>\n\n[x](javascript:alert%281%29) ![](https://a.b/t.png)\n";
+    let page = html::make(&blocks(bad), "x", &|_| None);
+    assert!(!page.contains("<script"), "{page}");
+    assert!(!page.contains("href=\"javascript"), "{page}");
+    assert!(!page.contains("<img"), "{page}");
+}
+
+#[test]
+fn plain_text_has_the_words_and_the_marks_of_lists() {
+    let text = plain::make(&blocks(SAMPLE));
+    for part in [
+        "标题 one\n\n一段粗的、斜的、划掉和 code，还有链接（https://a.b/c?d=1&e=2）。\n第二行\n",
+        "- 甲\n- 乙\n  1. 里面一\n  2. 里面二\n- 丙\n",
+        "3. 从三开始\n4. 四\n",
+        "[x] 做完\n[ ] 没做\n",
+        "名\t数\t中\na\t1\tb\n",
+        "[红] 完\n",
+    ] {
+        assert!(text.contains(part), "{part}\n————\n{text}");
+    }
+    assert_eq!(plain::make(&[]), "");
+}
+
+#[test]
+fn lines_of_a_source_are_put_together() {
+    let say = |text: &str| plain::make(&blocks::shown(blocks(text)));
+    assert_eq!(say("中文\n接着\n"), "中文接着\n");
+    assert_eq!(say("one\ntwo\n"), "one two\n");
+    assert_eq!(say("---\na: 1\n---\n\n<!-- x -->\n\n字\n"), "字\n");
+    let two = of_text("甲\r\n  乙\r\n\r\n\r\n丙");
+    assert_eq!(plain::make(&two), "甲\n  乙\n\n丙\n");
+}
+
+#[test]
+fn lines_of_a_page_that_go_on() {
+    let line = |text: &str, y: f64, wide: f64| Written {
+        text: text.into(),
+        area: Area::new(50., y, 50. + wide, y + 12.),
+        size: 12.,
+    };
+    let pages = [
+        vec![
+            line("第一行一直写到边", 0., 400.),
+            line("上，到这里", 16., 90.),
+            line("another line that", 32., 395.),
+        ],
+        vec![line("goes on", 0., 60.), line("新的", 60., 40.)],
+    ];
+    let text = plain::make(&of_pages(&pages));
+    let whole = "第一行一直写到边上，到这里\n\nanother line that goes on\n\n新的\n";
+    // The short last page has its own right edge.
+    assert!(
+        whole.starts_with(text.split("\n\n新").next().unwrap()),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_scan_says_so_and_words_come_out() {
+    assert!(read(&[vec![]], Format::Word).is_err());
+    let paper = Paper::open(crate::pdf::tests::sample(&[HELLO, HELLO], 0)).unwrap();
+    let words = Words::of(&paper);
+    let text = made(Taken::Pages(words, Format::Text).make());
+    let said = String::from_utf8(text.bytes).unwrap();
+    let first = says(&paper, 0);
+    let first = first.split_whitespace().next().unwrap();
+    assert_eq!(
+        said.matches(first).count(),
+        2 * says(&paper, 0).matches(first).count()
+    );
+    assert!(text.lacks.is_some());
+    let words = Words::of(&paper);
+    let word = made(Taken::Pages(words, Format::Word).make());
+    let editor = Editor::open(word.bytes.into()).unwrap();
+    assert!(editor.text().contains(first));
+}
+
+#[test]
+fn names_get_the_end_they_need() {
+    let of = |name: &str, format| {
+        let (path, other) = place(Path::new("C:/x").join(name), format);
+        (
+            path.file_name().unwrap().to_str().unwrap().to_owned(),
+            other,
+        )
+    };
+    assert_eq!(of("a.PDF", Format::Pdf), ("a.PDF".into(), false));
+    assert_eq!(of("a", Format::Pdf), ("a.pdf".into(), true));
+    assert_eq!(of("a.md", Format::Word), ("a.md.docx".into(), true));
+    assert_eq!(of("a.htm", Format::Html), ("a.htm".into(), false));
+}
+
+/// The words of each page.
+fn said_on(drawn: &Drawn) -> Vec<String> {
+    let of = |things: &Vec<Thing>| {
+        let words = things.iter().filter_map(|t| match t {
+            Thing::Words { letters, .. } => Some(letters.iter().map(|l| l.0)),
+            _ => None,
+        });
+        words.flatten().collect()
+    };
+    drawn.pages.iter().map(of).collect()
+}
+
+fn on_pages(inside: &str, cx: &mut TestAppContext) -> Drawn {
+    let editor = word_of(inside);
+    let cx = cx.add_empty_window();
+    cx.update(|window, _| print::pages(&editor, window))
+}
+
+#[gpui::test]
+fn pages_are_cut_between_lines(cx: &mut TestAppContext) {
+    let all: String = (0..200).map(|n| par("", &format!("<{n}>"))).collect();
+    let drawn = on_pages(&all, cx);
+    assert!(drawn.pages.len() > 2, "{}", drawn.pages.len());
+    let said = said_on(&drawn).concat();
+    let want: String = (0..200).map(|n| format!("<{n}>")).collect();
+    assert_eq!(said, want, "every line once and in its order");
+    // A4 with an inch above and below.
+    for things in &drawn.pages {
+        for thing in things {
+            if let Thing::Words { base, .. } = thing {
+                assert!((72. ..842. - 72. + 1.).contains(base), "{base}");
+            }
+        }
+    }
+}
+
+#[gpui::test]
+fn pages_begin_where_the_document_says(cx: &mut TestAppContext) {
+    let brk = "<w:p><w:r><w:t>b</w:t><w:br w:type=\"page\"/><w:t>c</w:t></w:r></w:p>";
+    let alone = "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>";
+    let all = [
+        par("", "a"),
+        brk.into(),
+        par("<w:pageBreakBefore/>", "d"),
+        par("", "e"),
+        alone.into(),
+        par("", "f"),
+    ];
+    let drawn = on_pages(&all.concat(), cx);
+    assert_eq!(said_on(&drawn), ["ab", "c", "de", "f"]);
+}
+
+#[gpui::test]
+fn a_heading_goes_with_what_is_below_it(cx: &mut TestAppContext) {
+    // Wherever the end of the page comes, a heading is not the last thing on it.
+    for n in 20..60 {
+        let mut all: String = (0..n).map(|_| par("", "x")).collect();
+        all += &par("<w:pStyle w:val=\"Heading1\"/>", "H");
+        all += &(0..9).map(|_| par("", "y")).collect::<String>();
+        let drawn = on_pages(&all, cx);
+        for page in said_on(&drawn) {
+            assert!(!page.ends_with('H'), "{n}: {page}");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_document_as_a_pdf(cx: &mut TestAppContext) {
+    let bytes = docx::make(&blocks(SAMPLE), &red).unwrap();
+    let cx = cx.add_empty_window();
+    let drawn = cx.update(|window, _| lay(bytes, window).unwrap());
+    let made = made(drawn.make());
+    let paper = Paper::open(made.bytes).unwrap();
+    assert_eq!(paper.leaves().len(), 1);
+    let said: String = says(&paper, 0).split_whitespace().collect();
+    for part in ["标题one", "粗的", "里面二", "fna(){", "只有一格"] {
+        assert!(said.contains(part), "{part}\n————\n{said}");
+    }
+}
+
+#[gpui::test]
+fn a_table_longer_than_a_page_and_an_empty_file(cx: &mut TestAppContext) {
+    let rows: String = (0..120).map(|n| format!("| {n}; | b |\n")).collect();
+    let bytes = docx::make(&blocks(&format!("| a | b |\n| - | - |\n{rows}")), &red).unwrap();
+    let editor = Editor::open(bytes.into()).unwrap();
+    let drawn = cx.add_empty_window();
+    let drawn = drawn.update(|window, _| print::pages(&editor, window));
+    assert!(drawn.pages.len() > 1);
+    let said = said_on(&drawn).concat();
+    assert!((0..120).all(|n| said.contains(&format!("{n};"))));
+    let none = on_pages("<w:p/>", cx);
+    assert_eq!(none.pages.len(), 1);
+    assert!(none.write().unwrap().1.is_empty());
+}
+
+#[test]
+fn pictures_go_beside_and_nothing_is_left_when_it_fails() {
+    let folder = std::env::temp_dir().join(format!("ft-editor-apart-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(folder.join("我的 (1).files")).unwrap();
+    let to = folder.join("我的 (1).md");
+    let text = "![红](a.png) ![还是](a.png) ![没有](b.png)\n";
+    let done = made(said(blocks(text), &red, Format::Markdown, &to));
+    let backups = folder.join("backups");
+    write(&done, &to, None, &backups).unwrap();
+    let text = fs::read_to_string(&to).unwrap();
+    assert!(
+        text.contains("[没有]") || text.contains("\\[没有"),
+        "{text}"
+    );
+    // It leads to the picture, for this program as well.
+    let md::Kind::Paragraph(runs) = &blocks(&text)[0].kind else {
+        panic!("{text}")
+    };
+    let src = runs.iter().find_map(|r| match &r.what {
+        crate::md::What::Image { src, .. } => Some(src.clone()),
+        _ => None,
+    });
+    assert!(pictures::name(&folder, &src.unwrap()).is_some(), "{text}");
+    assert!(folder.join("我的 (1).files-2/1.png").exists());
+    assert!(!folder.join("我的 (1).files-2/2.png").exists());
+    // Somebody else wrote there since it was chosen.
+    let done = made(said(blocks("![红](a.png)\n"), &red, Format::Markdown, &to));
+    assert!(write(&done, &to, None, &backups).is_err());
+    assert_eq!(fs::read_to_string(&to).unwrap(), text);
+    assert!(!folder.join("我的 (1).files-3").exists());
+    let _ = fs::remove_dir_all(&folder);
+}
+
+/// The first pages of a PDF as pictures beside it.
+fn draw(bytes: &[u8], out: &Path, name: &str) {
+    let pdf = hayro::hayro_syntax::Pdf::new(std::sync::Arc::new(bytes.to_vec())).unwrap();
+    println!("{} pages, {} KB", pdf.pages().len(), bytes.len() >> 10);
+    for (n, page) in pdf.pages().iter().take(5).enumerate() {
+        let how = hayro::PixmapSettings {
+            x_scale: 1.5,
+            y_scale: 1.5,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        };
+        let cache = hayro::RenderCache::new();
+        let picture = hayro::render(page, &cache, &Default::default(), &Default::default(), &how);
+        let png = picture.into_png().unwrap();
+        fs::write(out.join(format!("{name}-{}.png", n + 1)), png).unwrap();
+    }
+}
+
+/// With the fonts of this computer, which the other tests do not have.
+#[test]
+#[ignore = "exports the files in the folder FT_EXPORT to the folder out in it"]
+fn files_named() {
+    let folder = PathBuf::from(std::env::var_os("FT_EXPORT").expect("a folder"));
+    let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
+    let app = gpui::Application::with_platform(std::rc::Rc::new(platform));
+    app.run(move |cx| {
+        let options = gpui::WindowOptions {
+            show: false,
+            focus: false,
+            ..Default::default()
+        };
+        let made = cx.open_window(options, move |window, cx| {
+            let out = folder.join("out");
+            fs::create_dir_all(&out).unwrap();
+            for file in fs::read_dir(&folder).unwrap() {
+                let path = file.unwrap().path();
+                if path.is_dir() || path.extension().is_some_and(|e| e == "png") {
+                    continue;
+                }
+                let kind = Kind::of(&path);
+                for &format in Format::from(kind) {
+                    let name = path.file_name().unwrap().to_str().unwrap();
+                    let to = out.join(format!("{name}.{}", format.end()));
+                    let bytes = fs::read(&path).unwrap();
+                    let start = std::time::Instant::now();
+                    let mut taken = match kind {
+                        Kind::Word => {
+                            word(&Editor::open(bytes.into()).unwrap(), format, &to, window)
+                        }
+                        Kind::Pdf => Taken::Pages(Words::of(&Paper::open(bytes).unwrap()), format),
+                        kind => {
+                            let all = String::from_utf8(bytes).unwrap();
+                            let all = match kind {
+                                Kind::Markdown => blocks(&all),
+                                _ => of_text(&all),
+                            };
+                            text(all, Some(&folder), format, &to)
+                        }
+                    };
+                    let mut held = start.elapsed();
+                    let done = loop {
+                        match taken.make() {
+                            Ok(Next::Lay(bytes)) => {
+                                let start = std::time::Instant::now();
+                                taken = lay(bytes, window).unwrap();
+                                held += start.elapsed();
+                            }
+                            Ok(Next::Made(made)) => break Ok(made),
+                            Err(why) => break Err(why),
+                        }
+                    };
+                    let whole = start.elapsed();
+                    let done = done.and_then(|made| {
+                        let (there, backups) = (crate::file::seen(&to), out.join("backups"));
+                        write(&made, &to, there, &backups).map(|()| made.lacks)
+                    });
+                    if format == Format::Pdf && done.is_ok() {
+                        draw(&fs::read(&to).unwrap(), &out, name);
+                    }
+                    println!("{name} {format:?}: {done:?}, window {held:?} of {whole:?}");
+                }
+            }
+            cx.new(|_| gpui::Empty)
+        });
+        cx.spawn(async move |cx| {
+            made.await.unwrap();
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
