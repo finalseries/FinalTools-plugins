@@ -840,15 +840,11 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
- "gpui",
- "gpui_platform_windows",
- "line-field",
  "png 0.18.1",
- "raw-window-handle",
  "serde",
  "serde_json",
  "shown-pictures",
@@ -2851,7 +2847,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
