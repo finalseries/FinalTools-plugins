@@ -107,10 +107,12 @@ fn double(sample: &[u8], encoding: Encoding) -> i32 {
             Some(b'0'..=b'9') if encoding == Encoding::GB18030 => 4,
             _ => 2,
         };
-        let Some(bytes) = sample.get(at..at + long) else {
-            // Cut off by the end.
+        let rest = &sample[at..];
+        let bytes = &rest[..rest.len().min(long)];
+        // Cut off by the end, unless nothing that follows could make it a character.
+        if bytes.len() < long && !encoding.decode(bytes, true).broken {
             break;
-        };
+        }
         let Some(c) = character(bytes, encoding.0) else {
             score += BROKEN;
             // ASCII is there still.
@@ -332,6 +334,21 @@ mod tests {
         // "€中"
         let euro = guess(b"\x80\xD6\xD0", false, Encoding::GB18030);
         assert_eq!(euro, Encoding::GB18030);
+        // What is cut off at the end is only nothing against an encoding that has characters that begin so.
+        let of_cut = |bytes: &[u8], system| guess(bytes, true, system).name();
+        assert_eq!(of_cut(b"costs 5 \x80", Encoding::BIG5), "Windows-1252");
+        assert_eq!(of_cut(b"costs 5 \x80", Encoding::EUC_KR), "Windows-1252");
+        assert_eq!(of_cut(b"\xB0", Encoding::BIG5), "Big5");
+        assert_eq!(of_cut(b"\x81\x30\x81", Encoding::GB18030), "GB18030");
+        for (system, end) in [
+            (Encoding::BIG5, &b"\x80"[..]),
+            (Encoding::EUC_KR, b"\xFF"),
+            (Encoding::SHIFT_JIS, b"\xFD"),
+            (Encoding::GB18030, b"\xFF"),
+            (Encoding::GB18030, b"\x81\x30\n"),
+        ] {
+            assert!(double(end, system) <= BROKEN, "{end:X?} {}", system.name());
+        }
         // Unless they mean nothing there.
         let degrees = guess(b"25 \xB0\n", false, Encoding::BIG5);
         assert_eq!(degrees, Encoding::WINDOWS_1252);
