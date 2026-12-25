@@ -283,6 +283,11 @@ impl Running {
         self.input.try_send(encode(order)).is_ok()
     }
 
+    /// Whether it has not ended.
+    pub fn is_there(&mut self) -> bool {
+        matches!(self.process.try_wait(), Ok(None))
+    }
+
     /// Whether there is nothing more to come from it, when it says that there is no window after so many orders.
     pub fn is_done(&self, orders: u64) -> bool {
         self.orders == orders
@@ -293,14 +298,32 @@ impl Running {
         Leaving(self.process, Instant::now())
     }
 
-    /// The program of the tests has no windows: this one takes some orders, and says nothing.
+    /// The program of the tests has no windows: this one takes the orders, says nothing, and is there until it is dismissed.
     #[cfg(test)]
     pub fn start(_: &Path, _: impl FnMut(Option<Said>) + Send + 'static) -> io::Result<Running> {
-        let (mut running, _) = Running::deaf();
-        let (input, orders) = sync_channel(WAITING);
-        std::mem::forget(orders);
-        running.input = input;
-        Ok(running)
+        // It waits for a line that never comes.
+        let mut process = Command::new("cmd")
+            .args(["/c", "set /p line="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        let pipe = process.stdin.take();
+        let (input, orders) = sync_channel::<Vec<u8>>(WAITING);
+        std::thread::spawn(move || {
+            let _pipe = pipe;
+            while orders.recv().is_ok() {}
+        });
+        Ok(Running {
+            process,
+            input,
+            orders: 0,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn kill(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
     }
 
     /// One that never listens, with room for one order.

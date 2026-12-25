@@ -43,9 +43,13 @@ pub fn is_seen(window: HWND) -> bool {
     let mut how = 0_u32;
     // SAFETY: only asks, and writes the one number.
     unsafe {
+        // First this: it is cloaked before it is shown, so what is shown by now has its cloak, if it is to have one.
+        if !IsWindowVisible(window).as_bool() {
+            return false;
+        }
         let to = (&raw mut how).cast();
         let asked = DwmGetWindowAttribute(window, DWMWA_CLOAKED, to, size_of::<u32>() as u32);
-        IsWindowVisible(window).as_bool() && !(asked.is_ok() && how & DWM_CLOAKED_APP != 0)
+        !(asked.is_ok() && how & DWM_CLOAKED_APP != 0)
     }
 }
 

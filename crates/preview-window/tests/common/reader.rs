@@ -158,6 +158,10 @@ impl Words {
         let text = |b: windows::core::Result<windows::core::BSTR>| {
             b.map(|b| String::from_utf16_lossy(&b)).unwrap_or_default()
         };
+        let is_it = |name: &str| {
+            let more = name.strip_prefix("preview-window-test-worker");
+            more.is_some_and(|m| m.is_empty() || m.starts_with(['，', ',']))
+        };
         // SAFETY: the dialog is one this test had opened.
         unsafe {
             let of = self.client.ElementFromHandle(dialog).unwrap();
@@ -171,7 +175,7 @@ impl Words {
                     .collect();
                 let program = all.iter().position(|e| {
                     e.CurrentControlType() == Ok(UIA_ListItemControlTypeId)
-                        && text(e.CurrentName()).starts_with("preview-window-test-worker")
+                        && is_it(&text(e.CurrentName()))
                 });
                 if let Some(program) = program {
                     break (all, program);
@@ -188,10 +192,10 @@ impl Words {
                 .unwrap();
             program.Select().unwrap();
             nap(300);
-            let is_it = |e: &&IUIAutomationElement| {
+            let is_once = |e: &&IUIAutomationElement| {
                 text(e.CurrentAutomationId()) == "OpenWith_SingleButton"
             };
-            let once = all.iter().find(is_it);
+            let once = all.iter().find(is_once);
             let once: IUIAutomationInvokePattern = once
                 .expect("for this once")
                 .GetCurrentPatternAs(UIA_InvokePatternId)

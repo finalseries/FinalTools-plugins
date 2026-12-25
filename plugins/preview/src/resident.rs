@@ -348,7 +348,10 @@ impl Resident {
             return self.go_on(order);
         }
         self.dismiss();
-        match self.spare.take().map_or_else(|| self.start(), Ok) {
+        // One that has just gone, which is not heard of yet, would show nothing.
+        let spare = self.spare.take();
+        let spare = spare.and_then(|(n, mut spare)| spare.is_there().then_some((n, spare)));
+        match spare.map_or_else(|| self.start(), Ok) {
             Ok((number, mut running)) => {
                 running.tell(&Order::Rules(self.rules.clone()));
                 running.tell(order);
@@ -704,6 +707,16 @@ mod tests {
         assert_eq!((waits(&test), test.resident.broken), (None, None));
         test.show(item(What::File, "a.txt"), Some(5));
         assert!(test.resident.running.is_some());
+
+        // Nor is one used that is gone and was not heard of yet.
+        test.said(Some(Said::Empty(2)));
+        let gone = waits(&test).unwrap();
+        test.resident.spare.as_mut().unwrap().1.kill();
+        test.show(item(What::File, "a.txt"), Some(5));
+        assert_ne!(test.resident.process, gone);
+        test.resident.hear(Word::Said(gone, None));
+        assert!(test.resident.running.as_mut().unwrap().is_there());
+        assert_eq!(test.resident.broken, None);
 
         // Without Space nobody needs one.
         test.said(Some(Said::Empty(2)));
