@@ -3609,6 +3609,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview-text"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "safe-read",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "preview-window"
 version = "0.1.0"
 dependencies = [

@@ -70,8 +70,12 @@ pub struct Preview {
     choice: Cell<u64>,
 }
 
+/// With the worker of this crate. The tests of another one that use this have a worker of their own.
 pub fn config() -> Config {
-    Config::new(env!("CARGO_BIN_EXE_safe-read-test-worker"))
+    let Some(worker) = option_env!("CARGO_BIN_EXE_safe-read-test-worker") else {
+        panic!("it is only there for the tests of safe-read");
+    };
+    Config::new(worker)
 }
 
 impl Preview {

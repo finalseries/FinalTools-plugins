@@ -103,7 +103,7 @@ mod text {
             &["txt", "log"]
         }
 
-        fn is_text(&self, head: &[u8]) -> bool {
+        fn is_text(&self, head: &[u8], _: Option<&str>) -> bool {
             !head.contains(&0) && std::str::from_utf8(head).is_ok()
         }
 
