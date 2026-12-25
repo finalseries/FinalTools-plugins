@@ -560,7 +560,7 @@ impl Entity {
                 let unit = self.text("unit_of_measurement");
                 let value = match (state.parse::<f64>(), self.precision) {
                     (Ok(value), Some(digits)) => format!("{value:.digits$}"),
-                    (Ok(value), None) if !unit.is_empty() => short(value),
+                    (Ok(value), None) if !unit.is_empty() => read(value, state),
                     _ => match state {
                         "on" => "开".into(),
                         "off" => "关".into(),
@@ -629,6 +629,22 @@ pub fn short(number: f64) -> String {
     let text = format!("{number:.2}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     if text == "-0" { "0" } else { text }.into()
+}
+
+/// What a sensor reads, to four digits that count and two after the point at least: a small number is not to be none.
+fn read(number: f64, state: &str) -> String {
+    let digits = 3. - number.abs().log10().floor();
+    let digits = if digits.is_finite() {
+        digits.clamp(2., 12.) as usize
+    } else {
+        2
+    };
+    let text = format!("{number:.digits$}");
+    match text.trim_end_matches('0').trim_end_matches('.') {
+        "0" | "-0" if number != 0. => state.into(),
+        "-0" => "0".into(),
+        text => text.into(),
+    }
 }
 
 /// A moment as Home Assistant writes it, by the clock of this computer.
@@ -811,9 +827,8 @@ impl Home {
     }
 
     fn describe(&self, entity: &mut Entity) {
-        let Some(listed) = self.listed.get(&entity.id) else {
-            return;
-        };
+        // One that is in the list no more has nothing left of what the list said.
+        let listed = self.listed.get(&entity.id).cloned().unwrap_or_default();
         let device = || self.devices.get(listed.device.as_ref()?).cloned();
         let area = listed.area.clone().or_else(device);
         entity.area = area.filter(|a| self.areas.iter().any(|own| own.id == *a));
@@ -1123,6 +1138,42 @@ pub mod tests {
                 json!({"unit_of_measurement": "°C"}),
                 "24.5 °C",
             ),
+            (
+                "sensor.a",
+                "0.001",
+                json!({"unit_of_measurement": "A"}),
+                "0.001 A",
+            ),
+            (
+                "sensor.a",
+                "-0.012345",
+                json!({"unit_of_measurement": "A"}),
+                "-0.01235 A",
+            ),
+            (
+                "sensor.a",
+                "1e-20",
+                json!({"unit_of_measurement": "A"}),
+                "1e-20 A",
+            ),
+            (
+                "sensor.a",
+                "0.0",
+                json!({"unit_of_measurement": "A"}),
+                "0 A",
+            ),
+            (
+                "sensor.a",
+                "21.400000000000002",
+                json!({"unit_of_measurement": "°C"}),
+                "21.4 °C",
+            ),
+            (
+                "sensor.a",
+                "1234.5678",
+                json!({"unit_of_measurement": "kWh"}),
+                "1234.57 kWh",
+            ),
             ("sensor.a", "52", json!({"unit_of_measurement": "%"}), "52%"),
             ("sensor.a", "007", json!({}), "007"),
             ("sensor.a", "unknown", json!({}), "未知"),
@@ -1223,6 +1274,19 @@ pub mod tests {
             .unwrap()
             .attributes
             .contains_key("effect_list"));
+    }
+
+    #[test]
+    fn what_the_list_names_no_more_is_in_no_area_and_not_aside() {
+        let mut home = house();
+        home.list(&json!({"entities": []}));
+        for id in ["sensor.warm", "sensor.signal"] {
+            let one = home.get(id).unwrap();
+            assert_eq!(
+                (home.area_of(one), one.aside, one.precision),
+                ("", false, None)
+            );
+        }
     }
 
     #[test]

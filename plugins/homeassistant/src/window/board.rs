@@ -32,7 +32,7 @@ const TICK: Duration = Duration::from_secs(60);
 const SAID: Duration = Duration::from_secs(8);
 /// A house says many things at once, which are drawn together.
 const TOGETHER: Duration = Duration::from_millis(30);
-/// A key that is held down is no second press.
+/// A second press comes no sooner.
 const TWICE: Duration = Duration::from_millis(600);
 /// Cards at once. More are in the table of all, which draws only what is to be seen.
 const MOST_CARDS: usize = 200;
@@ -172,6 +172,7 @@ impl Board {
         self.link = Some(Rc::new(link));
         self.account = Some(account);
         self.at = None;
+        self.drop_open();
         self._told = cx.spawn(async move |board, cx| loop {
             bell.rung().await;
             cx.background_executor().timer(TOGETHER).await;
@@ -181,6 +182,12 @@ impl Board {
         });
         self.focus(window, cx);
         cx.notify();
+    }
+
+    /// What was begun with a house is over with it: another one may have a door of the same name.
+    fn drop_open(&mut self) {
+        self.sure = None;
+        self.drag = None;
     }
 
     /// Something is new in the view.
@@ -196,6 +203,7 @@ impl Board {
             }
         }
         if self.signed_out() {
+            self.drop_open();
             // Who is at it already is not disturbed.
             if self.sign_in.wrong.is_none() && self.sign_in.waits.is_none() {
                 self.sign_in.wrong = Some(Trouble::SignedOut.says().into());
@@ -204,6 +212,7 @@ impl Board {
                     let field = &self.sign_in.address;
                     field.update(cx, |f, cx| f.set(&address, cx));
                 }
+                self.look(cx);
             }
         }
         cx.notify();
@@ -299,7 +308,7 @@ impl Board {
             return;
         };
         if since.elapsed() < TWICE {
-            self.sure = Some((sure, since));
+            self.sure = Some((sure, Instant::now()));
             return;
         }
         match sure {
@@ -318,6 +327,7 @@ impl Board {
             return;
         }
         self.link = None;
+        self.drop_open();
         self.said = None;
         self._told = Task::ready(());
         if let Some(account) = self.account.take() {
@@ -362,7 +372,8 @@ impl Board {
                 let words = self.words(cx);
                 let first = self.link.as_ref().and_then(|l| {
                     let view = l.view();
-                    let found = view.home.find(&words, &self.chosen.favorites, false);
+                    let now = self.now(&view.home);
+                    let found = self.found(&view.home, &now, &words);
                     found.first().map(|e| e.id.clone())
                 });
                 if let Some(id) = first {
@@ -605,6 +616,14 @@ impl Board {
                 all
             }
         }
+    }
+
+    /// What is meant by the words there, of which Enter takes the first. Without words it is nothing.
+    fn found<'a>(&self, home: &'a Home, now: &At, words: &str) -> Vec<&'a home::Entity> {
+        let all = *now == At::All;
+        let mut found = home.find(words, &self.chosen.favorites, all && self.aside);
+        found.retain(|e| !all || self.kind.is_none_or(|k| k == e.kind()));
+        found
     }
 
     fn head(&self, view: &View, now: &At, words: &str, cx: &mut Context<Self>) -> Div {
@@ -930,14 +949,7 @@ impl Board {
         let head = self.head(&view, &now, &words, cx);
         let mut found = match words.as_str() {
             "" => self.within(&view.home, &now),
-            words => {
-                let aside = now == At::All && self.aside;
-                let mut found = view.home.find(words, &self.chosen.favorites, aside);
-                if now == At::All {
-                    found.retain(|e| self.kind.is_none_or(|k| k == e.kind()));
-                }
-                found
-            }
+            words => self.found(&view.home, &now, words),
         };
         let press = found.first().filter(|_| !words.is_empty());
         let press = press.and_then(|e| Some((e.press()?.label, e.name())));
@@ -1131,7 +1143,11 @@ impl Render for Board {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|board, _: &MouseUpEvent, _, cx| board.let_go(cx)),
+                cx.listener(|board, e: &MouseUpEvent, _, cx| {
+                    // It may be let go where no move was told of.
+                    board.pull(e.position.x, cx);
+                    board.let_go(cx);
+                }),
             )
             .child(inside)
     }

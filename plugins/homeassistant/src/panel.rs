@@ -24,7 +24,7 @@ use crate::win::simplified;
 const MAX_ROWS: usize = 100;
 /// Characters of a name: more than a row has room for.
 const MAX_NAME: usize = 120;
-/// A key that is held down is no second press.
+/// A second press comes no sooner. FinalTools tells of a key that is held down once.
 const TWICE: Duration = Duration::from_millis(600);
 
 /// What the panel needs of the computer.
@@ -41,7 +41,7 @@ enum Page {
     List,
     /// Of an entity, all that can be done with it.
     One(String),
-    /// Asks whether it is to be done, since then.
+    /// Asks whether it is to be done, since then or the last press that came too soon.
     Sure(Call, Instant),
 }
 
@@ -56,8 +56,10 @@ pub struct Panel {
     /// The panel was opened by Enter with a text: it is to be done once it is known what is meant.
     entered: bool,
     page: Page,
-    /// What is shown with nothing typed: an area, or one of [`FAVORITES`], [`STARTED`] and [`SENSORS`].
+    /// What is shown with nothing typed: an area by [`AREA`] and its own id, or one of [`FAVORITES`], [`STARTED`] and [`SENSORS`].
     from: Option<String>,
+    /// The ids of the areas as they were drawn last, which is what the person chose from.
+    areas: Vec<String>,
     said: Option<Said>,
     /// The window is on its way, and the panel goes when it is there. True inside when the person would rather stay.
     leaving: Option<Arc<AtomicBool>>,
@@ -90,6 +92,7 @@ impl Panel {
             entered: false,
             page: Page::List,
             from: None,
+            areas: Vec::new(),
             said: None,
             leaving: None,
             pictures: HashSet::new(),
@@ -97,9 +100,11 @@ impl Panel {
             drawn: None,
             closed: false,
         };
-        if panel.chosen.window {
-            panel.leave();
-        } else if let Some(account) = panel.account.clone() {
+        // Without the window there is still the panel.
+        if panel.chosen.window && panel.leave() {
+            return panel;
+        }
+        if let Some(account) = panel.account.clone() {
             panel.link = Some(panel.desktop.link(account));
         }
         panel
@@ -174,16 +179,19 @@ impl Panel {
         }
     }
 
-    fn leave(&mut self) {
+    /// Whether the window is on its way.
+    fn leave(&mut self) -> bool {
         self.folder.put_ask(&self.text, self.remote.dark());
         let stay = Arc::new(AtomicBool::new(false));
         let remote = self.remote.clone();
-        if self.desktop.leave(&self.folder, remote, stay.clone()) {
+        let leaves = self.desktop.leave(&self.folder, remote, stay.clone());
+        if leaves {
             self.leaving = Some(stay);
         } else {
             let text = "没能打开大窗口，请再试一次";
             self.remote.notify(text, Level::Error);
         }
+        leaves
     }
 
     fn choose(&mut self, how: impl FnOnce(&mut Chosen)) {
@@ -218,7 +226,11 @@ impl Panel {
                     self.act_on(&id, &button);
                 }
             }
-            Event::Chosen { id, option } if id == "from" => self.from = Some(option),
+            Event::Chosen { id, option } if id == "from" => {
+                let at = option.strip_prefix(AREA).and_then(|at| at.parse().ok());
+                let area = at.and_then(|at: usize| self.areas.get(at));
+                self.from = Some(area.map_or(option, |id| format!("{AREA}{id}")));
+            }
             Event::Chosen { id, option } if id == "mode" => {
                 if let Page::One(id) = &self.page {
                     let id = id.clone();
@@ -302,8 +314,10 @@ impl Panel {
             }
             "press" => self.act_on_page("press"),
             "sure" => {
-                if let Page::Sure(call, since) = &self.page {
-                    if since.elapsed() > TWICE {
+                if let Page::Sure(call, since) = &mut self.page {
+                    if since.elapsed() <= TWICE {
+                        *since = Instant::now();
+                    } else {
                         let call = Call {
                             careful: false,
                             ..call.clone()
@@ -327,12 +341,11 @@ impl Panel {
             }
             "window" => {
                 // Who has to sign in yet has not chosen between the two.
-                if self.account.is_some() {
+                if self.leave() && self.account.is_some() {
                     self.choose(|c| c.window = true);
                 }
-                self.leave();
             }
-            "sign-in" => self.leave(),
+            "sign-in" => drop(self.leave()),
             "panel" => {
                 if let Some(stay) = self.leaving.take() {
                     stay.store(true, Ordering::Relaxed);
@@ -478,6 +491,7 @@ impl Panel {
         let words = self.text.trim().to_owned();
         let shown: Vec<&Entity> = if words.is_empty() {
             let (options, chosen) = self.places(home);
+            self.areas = home.areas.iter().map(|a| a.id.clone()).collect();
             let shown = self.within(home, &chosen);
             if shown.is_empty() && chosen == FAVORITES {
                 let hint = "还没有收藏。点一个设备的「更多」，就能收藏它";
@@ -557,15 +571,20 @@ impl Panel {
         all.push(option(NOWHERE, "没有区域"));
         all.push(option(STARTED, "场景、脚本和自动化"));
         all.push(option(SENSORS, "传感器"));
-        let known = self
-            .from
-            .as_ref()
-            .filter(|f| all.iter().any(|o| o.id == **f));
+        // An area is the same one wherever it is in the list by now.
+        let known = self.from.as_ref().and_then(|f| match f.strip_prefix(AREA) {
+            Some(id) => {
+                let at = home.areas.iter().position(|a| a.id == id)?;
+                Some(format!("{AREA}{at}"))
+            }
+            None => Some(f.clone()),
+        });
+        let known = known.filter(|f| all.iter().any(|o| o.id == *f));
         let usual = || match self.chosen.favorites.iter().any(|f| home.get(f).is_some()) {
             false if !home.areas.is_empty() => format!("{AREA}0"),
             _ => FAVORITES.into(),
         };
-        let chosen = known.cloned().unwrap_or_else(usual);
+        let chosen = known.unwrap_or_else(usual);
         (all, chosen)
     }
 

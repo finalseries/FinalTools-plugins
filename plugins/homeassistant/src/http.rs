@@ -57,10 +57,12 @@ fn answer(from: &mut impl BufRead) -> Result<(u16, Vec<u8>), Trouble> {
     if length.is_some_and(|l| l > MAX_BODY) {
         return Err(Trouble::Other);
     }
-    from.take(length.unwrap_or(MAX_BODY))
+    // Without a length one byte more tells that it is too long.
+    from.take(length.unwrap_or(MAX_BODY + 1))
         .read_to_end(&mut body)?;
     match length {
         Some(length) if length != body.len() as u64 => Err(Trouble::Lost),
+        None if body.len() as u64 > MAX_BODY => Err(Trouble::Other),
         _ => Ok((status, body)),
     }
 }
@@ -180,6 +182,10 @@ mod tests {
         assert_eq!(read("SSH-2.0-x\r\n\r\n"), Err(Trouble::Other));
         let long = "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n";
         assert_eq!(read(long), Err(Trouble::Other));
+        let endless =
+            |more| "HTTP/1.1 200 OK\r\n\r\n".to_owned() + &"x".repeat(MAX_BODY as usize + more);
+        assert!(read(&endless(0)).is_ok());
+        assert_eq!(read(&endless(1)), Err(Trouble::Other));
         let odd = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n";
         assert!(read(odd).is_err());
     }

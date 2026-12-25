@@ -92,8 +92,18 @@ impl Receiver {
         came
     }
 
-    /// The next message. An error is the end of the connection.
-    pub fn message(&mut self) -> Result<Vec<u8>> {
+    /// The next message, which is on its way.
+    pub fn awaited(&mut self) -> Result<Vec<u8>> {
+        loop {
+            if let Some(message) = self.message()? {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// The next message; none when what came was only a sign of life, after which there may be nothing for a long time.
+    /// An error is the end of the connection.
+    pub fn message(&mut self) -> Result<Option<Vec<u8>>> {
         let mut message: Option<Vec<u8>> = None;
         loop {
             let so_far = message.as_ref().map_or(0, Vec::len);
@@ -102,15 +112,18 @@ impl Receiver {
                 (PING, _) => self.sender.frame(PONG, &data)?,
                 (PONG, _) => {}
                 (CLOSE, _) => return Err(ErrorKind::ConnectionAborted.into()),
-                (TEXT | BINARY, None) if last => return Ok(data),
+                (TEXT | BINARY, None) if last => return Ok(Some(data)),
                 (TEXT | BINARY, None) => message = Some(data),
                 (CONTINUED, Some(begun)) => {
                     begun.extend(data);
                     if last {
-                        return Ok(message.unwrap_or_default());
+                        return Ok(message);
                     }
                 }
                 _ => return Err(broken("a frame out of turn")),
+            }
+            if message.is_none() {
+                return Ok(None);
             }
         }
     }

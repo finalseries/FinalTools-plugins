@@ -39,6 +39,8 @@ pub struct State {
     pub refuses: Option<String>,
     /// Calls get no answer.
     pub mute: bool,
+    /// Refuses to tell its states.
+    pub secretive: bool,
     /// Says nothing more on the connections there are, as one whose cable was pulled.
     pub deaf: bool,
     /// The connections that listen, with the number of their subscription.
@@ -105,6 +107,13 @@ impl House {
             let message = json!({"id": id, "type": "event", "event": event});
             say(stream, &message).is_ok()
         });
+    }
+
+    /// The sign of life of the WebSocket itself, as Home Assistant sends it every minute.
+    pub fn ping(&self) {
+        for (stream, _) in &mut self.state().listeners {
+            stream.write_all(&frame(9, b"", None)).unwrap();
+        }
     }
 
     /// Ends every connection, as a restart does.
@@ -230,7 +239,7 @@ impl House {
                 "config/device_registry/list" => good(state.devices.clone()),
                 "config/area_registry/list" => good(state.areas.clone()),
                 "subscribe_events" => good(Value::Null),
-                "subscribe_entities" => {
+                "subscribe_entities" if !state.secretive => {
                     good(Value::Null);
                     let all = state.states.iter().map(|(id, s)| {
                         (

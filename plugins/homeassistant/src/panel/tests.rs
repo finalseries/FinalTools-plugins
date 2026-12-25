@@ -8,11 +8,12 @@ use crate::house::House;
 use crate::kept::tests::Temporary;
 use crate::link::tests::{furnished, quick, until};
 
-struct Fake;
+/// Whether the window can be started.
+struct Fake(bool);
 
 impl Desktop for Fake {
     fn leave(&self, _: &Folder, _: Remote, _: Arc<AtomicBool>) -> bool {
-        true
+        self.0
     }
     fn tell(&self, _: &Folder) {}
     fn browse(&self, _: &str) -> bool {
@@ -45,7 +46,7 @@ impl Test {
             json!({"friendly_name": "台灯", "brightness": 255, "supported_color_modes": ["brightness"]}),
         );
         let remote = ft_plugin_guest::Host::default().remote();
-        let panel = Panel::new(remote, Box::new(Fake), folder.0.clone());
+        let panel = Panel::new(remote, Box::new(Fake(true)), folder.0.clone());
         let mut test = Test {
             panel,
             house,
@@ -132,6 +133,14 @@ fn a_lock_is_opened_by_two_presses_and_not_by_a_key_held_down() {
     t.act("sure");
     t.done();
     assert_eq!(t.calls(), [""; 0], "at once is no second press");
+    // Pressed again and again for longer than that it is none either.
+    let end = Instant::now() + TWICE * 2;
+    while Instant::now() < end {
+        t.act("sure");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    t.done();
+    assert_eq!(t.calls(), [""; 0]);
     std::thread::sleep(TWICE);
     t.act("sure");
     t.done();
@@ -220,6 +229,45 @@ fn favourites_are_first_and_kept() {
 }
 
 #[test]
+fn an_area_stays_the_chosen_one_when_the_others_change() {
+    let mut t = Test::new();
+    let area = |id: &str| json!({"area_id": id, "name": id});
+    let have = |t: &mut Test, ids: &[&str]| {
+        t.house.state().areas = ids.iter().map(|id| area(id)).collect();
+        t.house.tell(json!({"event_type": "area_registry_updated"}));
+        let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        t.wait(|v| v.home.areas.iter().map(|a| &a.id).eq(&ids));
+    };
+    have(&mut t, &["bath", "living", "attic"]);
+    t.panel.event(Event::Chosen {
+        id: "from".into(),
+        option: "area-1".into(),
+    });
+    assert_eq!(t.panel.rows.len(), 1);
+    have(&mut t, &["living", "attic"]);
+    assert!(t.seen().contains(r#""chosen":"area-0""#));
+    assert_eq!(t.panel.rows.len(), 1);
+    have(&mut t, &["attic"]);
+    assert_eq!(t.panel.rows.len(), 0, "it is gone, and the first is there");
+}
+
+#[test]
+fn without_the_window_there_is_the_panel() {
+    let (house, folder) = (furnished(), Temporary::new());
+    folder.0.keep_account(&house.account());
+    folder.0.keep_chosen(&Chosen {
+        window: true,
+        ..Chosen::default()
+    });
+    let remote = ft_plugin_guest::Host::default().remote();
+    let mut panel = Panel::new(remote, Box::new(Fake(false)), folder.0.clone());
+    until(panel.link.as_ref().unwrap(), |v| v.known);
+    panel.act("panel");
+    panel.act("window");
+    assert!(panel.link.is_some() && !folder.0.chosen().window);
+}
+
+#[test]
 fn a_sentence_goes_to_assist_and_a_refusal_is_shown() {
     let mut t = Test::new();
     t.panel.typed("把灯都关了");
@@ -238,7 +286,7 @@ fn a_sentence_goes_to_assist_and_a_refusal_is_shown() {
 fn who_is_not_signed_in_is_led_to_the_window() {
     let folder = Temporary::new();
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, Box::new(Fake), folder.0.clone());
+    let mut panel = Panel::new(remote, Box::new(Fake(true)), folder.0.clone());
     panel.draw();
     let has = |panel: &Panel, text: &str| {
         let tree = panel.drawn.as_ref().unwrap();
@@ -281,7 +329,7 @@ fn store_shots() {
     let (house, folder) = (crate::house::furnished(), Temporary::new());
     folder.0.keep_account(&house.account());
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, Box::new(Fake), folder.0.clone());
+    let mut panel = Panel::new(remote, Box::new(Fake(true)), folder.0.clone());
     until(panel.link.as_ref().unwrap(), |v| {
         v.known && v.home.areas.len() == 4
     });

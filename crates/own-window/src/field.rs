@@ -102,6 +102,7 @@ impl Field {
     /// What the input method composes from here on, in place of `range` of what is to be seen, which it names in UTF-16.
     /// The text and the selection stay, to be there again when nothing comes of it.
     fn compose(&mut self, range: Option<Range<usize>>, text: &str) {
+        let text = &*allowed(text, usize::MAX);
         let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
         let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
@@ -132,11 +133,21 @@ impl Field {
 
     /// The word is done: `text` is in place of `range` of what is to be seen, or else of what is composed or selected.
     fn done(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
-        let (shown, composed) = self.shown();
+        let (mut shown, mut composed) = self.shown();
+        let mut named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
         let composing = !self.composing.is_empty();
+        if composing {
+            // No more of the word may stay than there is room for.
+            self.composing = allowed(&self.composing, self.room(&self.replaced));
+            let old = composed.end;
+            composed.end = composed.start + self.composing.len();
+            shown.replace_range(composed.end..old, "");
+            let new = |at| cut_out(at, composed.end, old);
+            named = named.map(|r| new(r.start)..new(r.end));
+        }
         self.composing.clear();
         let mut other = false;
-        match range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start))) {
+        match named {
             // The rest of the word stays.
             Some(r) if composing && r != composed => {
                 other = self.text != shown;
@@ -150,10 +161,15 @@ impl Field {
             _ => {}
         }
         // Nothing in place of nothing is no change by itself.
-        if other && text.is_empty() && self.selection().is_empty() {
+        if !self.put(text, cx) && other {
             cx.emit(Said::Changed);
         }
-        self.put(text, cx);
+    }
+
+    /// How many characters there may be in place of `range`.
+    fn room(&self, range: &Range<usize>) -> usize {
+        let rest = self.text.chars().count() - self.text[range.clone()].chars().count();
+        MOST.saturating_sub(rest)
     }
 
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
@@ -164,21 +180,17 @@ impl Field {
         cx.notify();
     }
 
-    fn put(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Whether it changed anything, which is told then.
+    fn put(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let range = self.selection();
-        let room = MOST.saturating_sub(self.text.chars().count());
-        let room = room + self.text[range.clone()].chars().count();
-        let text: String = text
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(room)
-            .collect();
+        let text = allowed(text, self.room(&range));
         if text.is_empty() && range.is_empty() {
-            return;
+            return false;
         }
         self.text.replace_range(range.clone(), &text);
         self.go(range.start + text.len(), false, cx);
         cx.emit(Said::Changed);
+        true
     }
 
     fn before(&self, at: usize) -> usize {
@@ -211,6 +223,8 @@ impl Field {
         let selection = self.selection();
         let end = self.text.len();
         match (ctrl, k.key.as_str()) {
+            // Held down it is one press: what asks for a second one is not to be answered by it.
+            (false, "enter") if e.is_held => {}
             (false, "enter") => cx.emit(Said::Enter),
             (false, "up") => cx.emit(Said::Up),
             (false, "down") => cx.emit(Said::Down),
@@ -235,20 +249,20 @@ impl Field {
                         (_, true) => end,
                     };
                 }
-                self.put("", cx);
+                let _ = self.put("", cx);
             }
             (true, "a") => self.select_all(cx),
             (true, "c") if !selection.is_empty() => self.copy(cx),
             (true, "x") if !selection.is_empty() => {
                 self.copy(cx);
-                self.put("", cx);
+                let _ = self.put("", cx);
             }
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     // Lines put together would be another number.
                     match text.trim() {
                         text if text.contains(char::is_control) => cx.emit(Said::Lines),
-                        text => self.put(text, cx),
+                        text => drop(self.put(text, cx)),
                     }
                 }
             }
@@ -333,8 +347,7 @@ impl Field {
             false => composed.end,
         });
         let room = f32::from(bounds.size.width) - 2.;
-        let most = (f32::from(self.laid.width) - room).max(0.);
-        self.shift = self.shift.min(most).clamp((caret - room).max(0.), caret);
+        self.shift = shifted(self.shift, caret, f32::from(self.laid.width), room);
         let left = bounds.left() - px(self.shift);
         let tall = px(self.size * 1.3);
         let top = bounds.top() + (bounds.size.height - tall) / 2.;
@@ -358,6 +371,29 @@ impl Field {
             let at = point(left + px(caret), top);
             window.paint_quad(fill(Bounds::new(at, size(px(1.5), tall)), theme::text()));
         }
+    }
+}
+
+/// How much of a line `wide` is to be left of a box with this much room, so that the caret is to be seen.
+fn shifted(shift: f32, caret: f32, wide: f32, room: f32) -> f32 {
+    // A box may have no width at all while the window is laid out.
+    let room = room.max(0.);
+    let most = (wide - room).max(0.);
+    shift.min(most).clamp((caret - room).max(0.), caret)
+}
+
+/// What a line may have of `text`: at most `room` characters.
+fn allowed(text: &str, room: usize) -> String {
+    let plain = text.chars().filter(|c| !c.is_control());
+    plain.take(room).collect()
+}
+
+/// Where a place is when what is before `old` was cut to end at `new`.
+fn cut_out(at: usize, new: usize, old: usize) -> usize {
+    if at >= old {
+        at - old + new
+    } else {
+        at.min(new)
     }
 }
 
@@ -509,5 +545,23 @@ impl Render for Field {
                 cx.listener(|f, _, _, _| f.selecting = false),
             )
             .child(line.size_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_is_in_sight_whatever_the_width() {
+        for (shift, caret, wide, room, is) in [
+            (0., 0., 0., -2., 0.),
+            (9., 30., 30., -2., 30.),
+            (0., 80., 100., 50., 30.),
+            (90., 80., 100., 50., 50.),
+            (9., 5., 20., 50., 0.),
+        ] {
+            assert_eq!(shifted(shift, caret, wide, room), is, "{caret} in {room}");
+        }
     }
 }

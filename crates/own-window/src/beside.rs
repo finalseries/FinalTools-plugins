@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
@@ -96,31 +97,39 @@ pub fn listen(place: &Place, each: impl Fn() + Send + 'static) -> Option<Listeni
         return None;
     }
     let gone = Arc::new(AtomicBool::new(false));
-    let own = Listening {
-        event: event.clone(),
-        gone: gone.clone(),
-    };
-    std::thread::spawn(move || loop {
+    let (own, over) = (event.clone(), gone.clone());
+    let thread = std::thread::spawn(move || loop {
         // SAFETY: the thread keeps the handle open.
-        unsafe { WaitForSingleObject(event.0, INFINITE) };
-        if gone.load(Ordering::Relaxed) {
+        unsafe { WaitForSingleObject(own.0, INFINITE) };
+        if over.load(Ordering::Relaxed) {
             return;
         }
         each();
     });
-    Some(own)
+    Some(Listening {
+        event,
+        gone,
+        thread: Some(thread),
+    })
 }
 
 pub struct Listening {
     event: Arc<Handle>,
     gone: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for Listening {
     fn drop(&mut self) {
         self.gone.store(true, Ordering::Relaxed);
         // SAFETY: the handle is open. The thread lets go of it then.
-        let _ = unsafe { SetEvent(self.event.0) };
+        let told = unsafe { SetEvent(self.event.0) }.is_ok();
+        // As long as the thread has the event, who looks for a window finds one. `each` may be what drops this.
+        let thread = self.thread.take();
+        let thread = thread.filter(|t| told && t.thread().id() != std::thread::current().id());
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -144,8 +153,11 @@ pub fn leave(place: &Place, remote: Remote, stay: Arc<AtomicBool>) -> bool {
         std::thread::sleep(TYPED);
         if !stay.load(Ordering::Relaxed) {
             // What was typed came after it was told the last time.
-            tell(&place);
-            remote.close();
+            if tell(&place) {
+                remote.close();
+            } else {
+                remote.notify("大窗口又关上了，可以先用小面板", Level::Error);
+            }
         }
     });
     true
@@ -240,6 +252,14 @@ mod tests {
         drop(own);
         assert!(rx.recv_timeout(long).is_err(), "its thread is over");
         assert!(!tell(&place));
+    }
+
+    #[test]
+    fn a_window_that_is_closed_is_gone_at_once() {
+        let place = new();
+        for _ in 0..200 {
+            drop(listen(&place, || ()).expect("the one before is gone"));
+        }
     }
 
     #[test]

@@ -250,7 +250,7 @@ fn a_slider_is_set_where_it_is_let_go(cx: &mut TestAppContext) {
     cx.simulate_mouse_move(at(0.5), MouseButton::Left, Modifiers::none());
     assert!(services(&house).is_empty(), "not on the way");
     let outside = point(at(0.25).x, track.bottom() + px(90.));
-    cx.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+    // The last move was before that.
     cx.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
     done(&board, cx);
     let data = house.state().calls[0]["service_data"].clone();
@@ -276,6 +276,17 @@ fn a_lock_is_opened_by_two_presses(cx: &mut TestAppContext) {
         board.update(cx, |b, _| b.sure.is_some()),
         "one key held down"
     );
+    let held = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    };
+    board.update(cx, |b, _| b.sure.as_mut().unwrap().1 = long_ago());
+    cx.simulate_event(held);
+    assert!(
+        board.update(cx, |b, _| b.sure.is_some()),
+        "however long it is held"
+    );
     cx.simulate_keystrokes("escape");
     assert!(board.update(cx, |b, _| b.sure.is_none()));
     click("press-lock.door", cx);
@@ -284,6 +295,50 @@ fn a_lock_is_opened_by_two_presses(cx: &mut TestAppContext) {
     click("sure", cx);
     done(&board, cx);
     assert_eq!(services(&house), [r#""unlock" "lock.door""#]);
+}
+
+#[gpui::test]
+fn enter_takes_the_first_of_what_is_shown(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (house, folder) = at_home();
+    house.set("switch.lamp", "off", json!({"friendly_name": "台灯插座"}));
+    let (board, cx) = Fake::default().open(&folder, cx);
+    ready(&board, cx);
+    board.update(cx, |b, cx| {
+        b.go(At::All, cx);
+        b.kind = Some(crate::home::Kind::Switch);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("台灯");
+    board.update(cx, |b, _| assert_eq!(b.rows, ["switch.lamp"]));
+    cx.simulate_keystrokes("enter");
+    done(&board, cx);
+    assert_eq!(services(&house), [r#""turn_on" "switch.lamp""#]);
+}
+
+#[gpui::test]
+fn a_line_is_no_longer_than_it_may_be(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    cx.executor().allow_parking();
+    let folder = Temporary::new();
+    let (board, cx) = Fake::default().open(&folder, cx);
+    let field = board.update(cx, |b, _| b.search.clone());
+    let text = |f: &own_window::field::Field| f.text().to_owned();
+    let full = "a".repeat(199);
+    field.update_in(cx, |f, w, cx| {
+        f.set(&full, cx);
+        f.replace_text_in_range(Some(199..199), "", w, cx);
+        f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
+        // Only the last character of the word is replaced.
+        f.replace_text_in_range(Some(200..201), "们", w, cx);
+        assert_eq!(text(f), format!("{full}你"));
+        // With room for it all is there.
+        f.set("ab", cx);
+        f.replace_text_in_range(Some(1..1), "", w, cx);
+        f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
+        f.replace_text_in_range(Some(2..3), "们", w, cx);
+        assert_eq!(text(f), "a你们b");
+    });
 }
 
 #[gpui::test]
@@ -316,12 +371,17 @@ fn a_sign_in_that_is_over_asks_for_another(cx: &mut TestAppContext) {
     let (house, folder) = at_home();
     let (board, cx) = Fake::default().open(&folder, cx);
     ready(&board, cx);
+    cx.simulate_input("大门");
+    cx.simulate_keystrokes("enter");
+    assert!(board.update(cx, |b, _| b.sure.is_some()));
     house.state().signed_out = true;
     house.hang_up();
     let over = crate::link::Status::Not(crate::net::Trouble::SignedOut);
     wait(&board, cx, |v| v.status == over);
     board.update(cx, |b, cx| {
         assert!(b.signed_out() && b.sign_in.wrong.is_some());
+        assert!(b.sign_in.seen.is_some(), "it looked around");
+        assert!(b.sure.is_none(), "the next house may have such a door");
         let address = house.address.to_string();
         assert_eq!(b.sign_in.address.read(cx).text(), address);
     });

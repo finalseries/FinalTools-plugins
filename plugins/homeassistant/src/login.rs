@@ -64,7 +64,7 @@ impl From<Trouble> for Failed {
 /// The version of the Home Assistant there, which greets everybody with it.
 pub fn greeting(address: &Address) -> Result<String, Trouble> {
     let (sender, mut receiver) = socket::connect(address)?;
-    let said = receiver.message()?;
+    let said = receiver.awaited()?;
     sender.close();
     let said: Value = serde_json::from_slice(&said).map_err(|_| Trouble::Other)?;
     match (said["type"].as_str(), said["ha_version"].as_str()) {
@@ -340,7 +340,11 @@ pub fn sign_out(account: &Account) -> Result<(), Trouble> {
     };
     // The path of its own is a newer one; this one is known to all.
     let form = [("token", token.as_str()), ("action", "revoke")];
-    ask(&account.address, "/auth/token", Some(&form)).map(|_| ())
+    match ask(&account.address, "/auth/token", Some(&form))?.0 {
+        200..=299 => Ok(()),
+        500.. => Err(Trouble::Silent),
+        _ => Err(Trouble::Other),
+    }
 }
 
 #[cfg(test)]
@@ -445,6 +449,12 @@ pub mod tests {
         account.key = Key::Made(MADE.into());
         assert_eq!(token(&account).unwrap(), MADE);
         assert_eq!(sign_out(&account), Ok(()));
+        // And who it could not tell of the end is not said to be signed out there.
+        assert_eq!(sign_out(&house.account()), Err(Trouble::Silent));
+        house.state().broken = Some(403);
+        assert_eq!(sign_out(&house.account()), Err(Trouble::Other));
+        house.state().broken = None;
+        assert_eq!(sign_out(&house.account()), Ok(()));
     }
 
     #[test]

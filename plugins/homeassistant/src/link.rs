@@ -44,26 +44,26 @@ pub struct View {
     pub busy: Vec<String>,
     pub thinking: bool,
     said: Vec<Said>,
-    /// What was just set, until the entity says how it is now: a slider is not to jump back meanwhile.
+    /// What was just set and when, until the entity says how it is now: a slider is not to jump back meanwhile.
     set: Vec<(String, What, i32, Instant)>,
 }
-
-/// How long what was set counts without a word of the entity.
-const SET: Duration = Duration::from_secs(4);
 
 impl View {
     /// What can be set of an entity, as the person left it.
     pub fn dials(&self, entity: &Entity) -> Vec<Dial> {
         let mut dials = entity.dials();
         for dial in &mut dials {
-            let own = |s: &&(String, What, i32, Instant)| {
-                s.0 == entity.id && s.1 == dial.what && s.3.elapsed() < SET
-            };
+            let own = |s: &&(String, What, i32, Instant)| s.0 == entity.id && s.1 == dial.what;
             if let Some((.., value, _)) = self.set.iter().find(own) {
                 dial.value = *value;
             }
         }
         dials
+    }
+
+    /// It was not set: the slider is back where the entity is, unless it was set again since.
+    fn unset(&mut self, when: Option<Instant>) {
+        self.set.retain(|s| Some(s.3) != when);
     }
 
     /// What there is to tell, once.
@@ -82,6 +82,8 @@ pub struct Patience {
     pub asked: Duration,
     /// For the answer to that.
     pub pong: Duration,
+    /// How long what was set counts without a word of the entity.
+    pub set: Duration,
     /// Before it tries again: the first time, and at most.
     pub again: Duration,
     pub most: Duration,
@@ -94,6 +96,7 @@ impl Default for Patience {
             quiet: Duration::from_secs(30),
             asked: Duration::from_secs(2),
             pong: Duration::from_secs(6),
+            set: Duration::from_secs(4),
             again: Duration::from_secs(1),
             most: Duration::from_secs(30),
         }
@@ -104,8 +107,11 @@ enum Asked {
     Lists,
     Devices,
     Areas,
-    Call(Call),
+    /// With when it was set, if it is a slider's.
+    Call(Call, Option<Instant>),
     Assist,
+    /// Without which there is no house to be seen.
+    Entities,
     /// Of which only a refusal would matter.
     Listen,
 }
@@ -165,13 +171,21 @@ impl Shared {
         view.thinking = false;
         for asked in line.open.values() {
             match asked {
-                Asked::Call(call) => view.busy.push(call.entity.clone()),
+                Asked::Call(call, _) => view.busy.push(call.entity.clone()),
                 Asked::Assist => view.thinking = true,
                 _ => {}
             }
         }
         drop((view, line));
         (self.wake)();
+    }
+
+    /// What was set so long ago counts no more, whether or not anything else happens.
+    fn unset_old(&self, wait: Duration) {
+        let is_old = |s: &(String, What, i32, Instant)| s.3.elapsed() >= wait;
+        if held(&self.view).set.iter().any(is_old) {
+            self.change(|view| view.set.retain(|s| !is_old(s)));
+        }
     }
 
     fn sleep(&self, wait: Duration) {
@@ -235,17 +249,22 @@ impl Link {
 
     /// Has it done. Whether it was, the state of the entity tells.
     pub fn call(&self, call: Call) {
+        self.order(call, None);
+    }
+
+    fn order(&self, call: Call, set: Option<Instant>) {
         let more = json!({
             "domain": call.domain,
             "service": call.service,
             "service_data": call.data,
             "target": {"entity_id": call.entity},
         });
-        self.ask("call_service", more, Asked::Call(call));
+        self.ask("call_service", more, Asked::Call(call, set));
     }
 
     /// Sets what an entity can be set to.
     pub fn dial(&self, entity: &str, what: What, value: i32) {
+        let now = Instant::now();
         let call = {
             let mut view = self.view();
             let found = view.home.get(entity);
@@ -253,10 +272,10 @@ impl Link {
                 return;
             };
             view.set.retain(|s| s.0 != entity || s.1 != what);
-            view.set.push((entity.into(), what, value, Instant::now()));
+            view.set.push((entity.into(), what, value, now));
             call
         };
-        self.call(call);
+        self.order(call, Some(now));
     }
 
     /// Gives a sentence to Assist.
@@ -266,6 +285,10 @@ impl Link {
     }
 
     fn ask(&self, kind: &str, more: Value, asked: Asked) {
+        let set = match &asked {
+            Asked::Call(_, set) => *set,
+            _ => None,
+        };
         let sent = {
             let mut line = held(&self.shared.line);
             let sent = line.ask(kind, more, asked);
@@ -278,6 +301,7 @@ impl Link {
             if !sent {
                 let why = "没有连上 Home Assistant，没有执行";
                 view.said.push(Said::Wrong(why.into()));
+                view.unset(set);
             }
         });
         if !sent {
@@ -323,11 +347,12 @@ fn work(shared: &Shared, account: &Account, patience: Patience) {
             line.since = None;
             let open = std::mem::take(&mut line.open);
             open.into_values()
-                .filter(|a| matches!(a, Asked::Call(_) | Asked::Assist))
+                .filter(|a| matches!(a, Asked::Call(..) | Asked::Assist))
                 .count()
         };
         shared.change(|view| {
             view.status = Status::Not(trouble);
+            view.set.clear();
             if lost > 0 {
                 let why = "连接断了，不知道有没有执行，看看设备的状态";
                 view.said.push(Said::Wrong(why.into()));
@@ -352,21 +377,20 @@ fn visit(shared: &Shared, account: &Account, patience: Patience) -> (bool, Troub
     (ready, trouble.err().unwrap_or(Trouble::Lost))
 }
 
-fn read(receiver: &mut Receiver) -> Result<Value, Trouble> {
-    let message = receiver.message()?;
-    serde_json::from_slice(&message).map_err(|_| Trouble::Other)
+fn read(message: &[u8]) -> Result<Value, Trouble> {
+    serde_json::from_slice(message).map_err(|_| Trouble::Other)
 }
 
 /// A connection on which Home Assistant knows who it is.
 fn open(account: &Account) -> Result<(Sender, Receiver), Trouble> {
     let token = login::token(account)?;
     let (sender, mut receiver) = socket::connect(&account.address)?;
-    if read(&mut receiver)?["type"] != "auth_required" {
+    if read(&receiver.awaited()?)?["type"] != "auth_required" {
         return Err(Trouble::Other);
     }
     let auth = json!({"type": "auth", "access_token": token});
     sender.send(&auth.to_string())?;
-    match read(&mut receiver)?["type"].as_str() {
+    match read(&receiver.awaited()?)?["type"].as_str() {
         Some("auth_ok") => Ok((sender, receiver)),
         Some("auth_invalid") => Err(Trouble::SignedOut),
         _ => Err(Trouble::Other),
@@ -393,7 +417,7 @@ fn enter(shared: &Shared, account: &Account) -> Result<Receiver, Trouble> {
         let more = json!({"event_type": event});
         line.ask("subscribe_events", more, Asked::Listen);
     }
-    line.ask("subscribe_entities", json!({}), Asked::Listen);
+    line.ask("subscribe_entities", json!({}), Asked::Entities);
     drop(line);
     if shared.is_over() {
         sender.close();
@@ -440,6 +464,7 @@ fn listen(
         if shared.is_over() {
             return Ok(());
         }
+        shared.unset_old(patience.set);
         match receiver.waits(patience.look) {
             Ok(true) => {}
             Ok(false) => {
@@ -459,9 +484,11 @@ fn listen(
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
         }
-        let message = read(receiver)?;
+        let message = receiver.message()?;
         heard = Instant::now();
         pinged = None;
+        let Some(message) = message else { continue };
+        let message = read(&message)?;
         let id = message["id"].as_u64().unwrap_or_default();
         match message["type"].as_str() {
             Some("event") => {
@@ -490,12 +517,15 @@ fn listen(
                 let asked = {
                     let mut line = held(&shared.line);
                     let asked = line.open.remove(&id);
-                    let is_open = |a: &Asked| matches!(a, Asked::Call(_) | Asked::Assist);
+                    let is_open = |a: &Asked| matches!(a, Asked::Call(..) | Asked::Assist);
                     if !line.open.values().any(is_open) {
                         line.since = None;
                     }
                     asked
                 };
+                if matches!(asked, Some(Asked::Entities)) && message["success"] != true {
+                    return Err(Trouble::Lost);
+                }
                 if let Some(asked) = asked {
                     answered(shared, asked, &message);
                 }
@@ -518,8 +548,9 @@ fn answered(shared: &Shared, asked: Asked, message: &Value) {
         Asked::Lists if good => shared.change(|v| v.home.list(result)),
         Asked::Devices if good => shared.change(|v| v.home.place(result)),
         Asked::Areas if good => shared.change(|v| v.home.divide(result)),
-        Asked::Call(call) => shared.change(|view| {
+        Asked::Call(call, set) => shared.change(|view| {
             if !good {
+                view.unset(set);
                 let name = view
                     .home
                     .get(&call.entity)
@@ -538,7 +569,7 @@ fn answered(shared: &Shared, asked: Asked, message: &Value) {
                 });
         }),
         // Without a list all is there, only not in its place.
-        Asked::Lists | Asked::Devices | Asked::Areas | Asked::Listen => {}
+        Asked::Lists | Asked::Devices | Asked::Areas | Asked::Entities | Asked::Listen => {}
     }
 }
 
@@ -556,6 +587,7 @@ pub mod tests {
             quiet: Duration::from_millis(300),
             asked: Duration::from_millis(100),
             pong: Duration::from_millis(200),
+            set: Duration::from_secs(4),
             again: Duration::from_millis(30),
             most: Duration::from_millis(60),
         }
@@ -671,6 +703,55 @@ pub mod tests {
         // One that says nothing more at all is gone.
         house.state().deaf = true;
         until(&link, |_| house.state().connections == 2);
+    }
+
+    #[test]
+    fn a_sign_of_life_is_no_message_to_wait_for_more_of() {
+        let house = furnished();
+        let link = link(&house);
+        until(&link, |v| v.known);
+        // Nothing comes after it, and it is found out as soon as without it.
+        house.state().deaf = true;
+        house.ping();
+        let start = Instant::now();
+        until(&link, |_| house.state().connections == 2);
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_house_that_does_not_tell_its_states_is_asked_again() {
+        let house = furnished();
+        house.state().secretive = true;
+        let link = link(&house);
+        until(&link, |v| v.status == Status::Not(Trouble::Lost));
+        house.state().secretive = false;
+        until(&link, |v| v.status == Status::Ready);
+    }
+
+    #[test]
+    fn a_slider_goes_back_when_it_was_not_set() {
+        let house = furnished();
+        let can = json!({"brightness": 255, "supported_color_modes": ["brightness"]});
+        house.set("light.main", "on", can);
+        let set = Duration::from_millis(300);
+        let link = Link::new(house.account(), Patience { set, ..quick() }, || ());
+        let value = |v: &View| v.dials(v.home.get("light.main").unwrap())[0].value;
+        until(&link, |v| v.known);
+        house.state().refuses = Some("Not today".into());
+        link.dial("light.main", What::Brightness, 30);
+        until(&link, |v| !v.said.is_empty());
+        assert_eq!(value(&link.view()), 100, "it was refused");
+        // It is done, and the light never says so.
+        link.dial("light.main", What::Brightness, 40);
+        assert_eq!(value(&link.view()), 40);
+        until(&link, |v| value(v) == 100);
+        // The first of two is refused, which says nothing of the second.
+        house.state().refuses = Some("Not today".into());
+        link.view().take_said();
+        link.dial("light.main", What::Brightness, 50);
+        link.dial("light.main", What::Brightness, 60);
+        until(&link, |v| !v.said.is_empty());
+        assert_eq!(value(&link.view()), 60);
     }
 
     #[test]
