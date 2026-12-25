@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId, MAX_NOTICE};
+use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_NOTICE};
 use ft_plugin_guest::core::ui::{
     is_id, Action, Event, Kind as Ui, ListRow, Node, Picture, RowButton, TextStyle, Tree,
     MAX_ROW_BUTTONS, MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
+use shown_pictures::Pictures;
 
 use crate::home::{Call, Entity, Home, Kind, What};
 use crate::icons;
@@ -24,7 +25,7 @@ use crate::win::simplified;
 const MAX_ROWS: usize = 100;
 /// Characters of a name: more than a row has room for.
 const MAX_NAME: usize = 120;
-/// A second press comes no sooner. FinalTools tells of a key that is held down once.
+/// A second press comes no sooner.
 const TWICE: Duration = Duration::from_millis(600);
 
 /// What the panel needs of the computer.
@@ -34,6 +35,8 @@ pub trait Desktop: Send {
     /// Tells the window, if it is there, that there is something for it.
     fn tell(&self, folder: &Folder);
     fn browse(&self, address: &str) -> bool;
+    /// True inside once Enter is not held down.
+    fn let_go(&self) -> Arc<AtomicBool>;
     fn link(&self, account: Account) -> Link;
 }
 
@@ -41,8 +44,9 @@ enum Page {
     List,
     /// Of an entity, all that can be done with it.
     One(String),
-    /// Asks whether it is to be done, since then or the last press that came too soon.
-    Sure(Call, Instant),
+    /// Asks whether it is to be done, since then or the last press that came too soon. Only once the key that asked
+    /// was let go of can it be pressed again.
+    Sure(Call, Instant, Arc<AtomicBool>),
 }
 
 pub struct Panel {
@@ -63,7 +67,9 @@ pub struct Panel {
     said: Option<Said>,
     /// The window is on its way, and the panel goes when it is there. True inside when the person would rather stay.
     leaving: Option<Arc<AtomicBool>>,
-    pictures: HashSet<usize>,
+    pictures: Pictures,
+    /// Which of the icons are among them.
+    icons: HashSet<usize>,
     /// The entities of the rows, by the rows' ids.
     rows: Vec<(String, String)>,
     drawn: Option<Tree>,
@@ -95,7 +101,8 @@ impl Panel {
             areas: Vec::new(),
             said: None,
             leaving: None,
-            pictures: HashSet::new(),
+            pictures: Pictures::default(),
+            icons: HashSet::new(),
             rows: Vec::new(),
             drawn: None,
             closed: false,
@@ -164,7 +171,7 @@ impl Panel {
     fn call(&mut self, call: Call) {
         self.said = None;
         if call.careful {
-            self.page = Page::Sure(call, Instant::now());
+            self.page = Page::Sure(call, Instant::now(), self.desktop.let_go());
         } else if let Some(link) = &self.link {
             link.call(call);
         }
@@ -314,8 +321,8 @@ impl Panel {
             }
             "press" => self.act_on_page("press"),
             "sure" => {
-                if let Page::Sure(call, since) = &mut self.page {
-                    if since.elapsed() <= TWICE {
+                if let Page::Sure(call, since, let_go) = &mut self.page {
+                    if since.elapsed() <= TWICE || !let_go.load(Ordering::Relaxed) {
                         *since = Instant::now();
                     } else {
                         let call = Call {
@@ -373,17 +380,17 @@ impl Panel {
         }
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
-            self.remote.ui(tree.clone());
+            self.pictures.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
 
-    /// The number of a picture, which FinalTools is given the first time.
+    /// The number of an icon, which FinalTools is given with the tree.
     fn picture(&mut self, name: &str) -> Picture {
         let (at, icon) = icons::named(name);
         let picture = PictureId(at as u32);
-        if self.pictures.insert(at) {
-            self.remote.send(&FromPlugin::Picture { picture }, icon.png);
+        if self.icons.insert(at) {
+            self.pictures.put(&self.remote, picture, icon.png);
         }
         Picture::Sent { picture }
     }
@@ -453,7 +460,7 @@ impl Panel {
             return column(all);
         }
         match &self.page {
-            Page::Sure(call, _) => {
+            Page::Sure(call, ..) => {
                 let name = view
                     .home
                     .get(&call.entity)

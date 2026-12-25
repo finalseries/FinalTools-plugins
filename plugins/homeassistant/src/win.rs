@@ -4,7 +4,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::net::Ipv4Addr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use windows::core::{w, HSTRING, PCWSTR, PSTR, PWSTR};
@@ -14,6 +15,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::NetworkManagement::Dns::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RETURN};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -205,6 +207,23 @@ pub fn clock(at: i64) -> Option<String> {
         ..
     } = here;
     Some(format!("{month:02}-{day:02} {hour:02}:{minute:02}"))
+}
+
+/// True inside as soon as Enter is not held down, as long as anybody still wants to know.
+pub fn let_go() -> Arc<AtomicBool> {
+    let up = Arc::new(AtomicBool::new(false));
+    let own = up.clone();
+    std::thread::spawn(move || {
+        // SAFETY: takes no pointer. The sign says whether the key is down.
+        while unsafe { GetAsyncKeyState(VK_RETURN.0.into()) } < 0 {
+            if Arc::strong_count(&own) == 1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        own.store(true, Ordering::Relaxed);
+    });
+    up
 }
 
 /// Opens an address in the person's browser. Only what is one: Windows would open a file or a program just as well.

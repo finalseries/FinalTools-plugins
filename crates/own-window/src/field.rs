@@ -133,26 +133,12 @@ impl Field {
 
     /// The word is done: `text` is in place of `range` of what is to be seen, or else of what is composed or selected.
     fn done(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
-        let (mut shown, mut composed) = self.shown();
-        let mut named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
+        let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
-        if composing {
-            // No more of the word may stay than there is room for.
-            self.composing = allowed(&self.composing, self.room(&self.replaced));
-            let old = composed.end;
-            composed.end = composed.start + self.composing.len();
-            shown.replace_range(composed.end..old, "");
-            let new = |at| cut_out(at, composed.end, old);
-            named = named.map(|r| new(r.start)..new(r.end));
-        }
         self.composing.clear();
-        let mut other = false;
-        match named {
-            // The rest of the word stays.
+        match range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start))) {
             Some(r) if composing && r != composed => {
-                other = self.text != shown;
-                self.text = shown;
-                (self.anchor, self.caret) = (r.start, r.end);
+                return self.part(&shown, composed, r, text, cx)
             }
             Some(r) if !composing => (self.anchor, self.caret) = (r.start, r.end),
             _ if composing => {
@@ -160,8 +146,47 @@ impl Field {
             }
             _ => {}
         }
-        // Nothing in place of nothing is no change by itself.
-        if !self.put(text, cx) && other {
+        self.put(text, cx);
+    }
+
+    /// A part of the word is done, or something beside it: `text` is in place of `range`, and the rest of the word stays, as
+    /// much of it as there is room for. The word is `composed` in `shown`.
+    fn part(
+        &mut self,
+        shown: &str,
+        composed: Range<usize>,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = allowed(text, usize::MAX);
+        let count = |text: &str| text.chars().count();
+        let all = count(shown) - count(&shown[range.clone()]) + count(&text);
+        let mut over = all.saturating_sub(MOST);
+        let mut fit = |part: &str| {
+            let has = count(part);
+            let stays = has.saturating_sub(over);
+            over -= has - stays;
+            part.chars().take(stays).collect::<String>()
+        };
+        // What is left of the word before the range and after it. What was there before the word is never cut.
+        let first = composed.start.min(range.start)..composed.end.min(range.start);
+        let last = composed.start.max(range.end)..composed.end.max(range.end);
+        let after = fit(&shown[last.clone()]);
+        let text = fit(&text);
+        let before = fit(&shown[first.clone()]);
+        let before = [
+            &shown[..first.start],
+            &before,
+            &shown[first.end..range.start],
+        ]
+        .concat();
+        let after = [&shown[range.end..last.start], &after, &shown[last.end..]].concat();
+        let new = [&*before, &text, &after].concat();
+        let changed = self.text != new;
+        self.text = new;
+        self.go(before.len() + text.len(), false, cx);
+        if changed {
             cx.emit(Said::Changed);
         }
     }
@@ -180,17 +205,15 @@ impl Field {
         cx.notify();
     }
 
-    /// Whether it changed anything, which is told then.
-    fn put(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+    fn put(&mut self, text: &str, cx: &mut Context<Self>) {
         let range = self.selection();
         let text = allowed(text, self.room(&range));
         if text.is_empty() && range.is_empty() {
-            return false;
+            return;
         }
         self.text.replace_range(range.clone(), &text);
         self.go(range.start + text.len(), false, cx);
         cx.emit(Said::Changed);
-        true
     }
 
     fn before(&self, at: usize) -> usize {
@@ -249,20 +272,20 @@ impl Field {
                         (_, true) => end,
                     };
                 }
-                let _ = self.put("", cx);
+                self.put("", cx);
             }
             (true, "a") => self.select_all(cx),
             (true, "c") if !selection.is_empty() => self.copy(cx),
             (true, "x") if !selection.is_empty() => {
                 self.copy(cx);
-                let _ = self.put("", cx);
+                self.put("", cx);
             }
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     // Lines put together would be another number.
                     match text.trim() {
                         text if text.contains(char::is_control) => cx.emit(Said::Lines),
-                        text => drop(self.put(text, cx)),
+                        text => self.put(text, cx),
                     }
                 }
             }
@@ -386,15 +409,6 @@ fn shifted(shift: f32, caret: f32, wide: f32, room: f32) -> f32 {
 fn allowed(text: &str, room: usize) -> String {
     let plain = text.chars().filter(|c| !c.is_control());
     plain.take(room).collect()
-}
-
-/// Where a place is when what is before `old` was cut to end at `new`.
-fn cut_out(at: usize, new: usize, old: usize) -> usize {
-    if at >= old {
-        at - old + new
-    } else {
-        at.min(new)
-    }
 }
 
 /// Where the input method's place in a text, in UTF-16, is in bytes.

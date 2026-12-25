@@ -45,6 +45,10 @@ impl Desktop for Windows {
         win::browse(address)
     }
 
+    fn let_go(&self) -> Arc<AtomicBool> {
+        win::let_go()
+    }
+
     fn link(&self, account: Account) -> Link {
         let wake = self.wake.clone();
         Link::new(account, Patience::default(), move || {

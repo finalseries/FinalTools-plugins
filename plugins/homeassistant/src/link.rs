@@ -485,9 +485,10 @@ fn listen(
             Err(e) => return Err(e.into()),
         }
         let message = receiver.message()?;
+        // Whoever answers for Home Assistant may still give signs of life when it itself does not.
+        let Some(message) = message else { continue };
         heard = Instant::now();
         pinged = None;
-        let Some(message) = message else { continue };
         let message = read(&message)?;
         let id = message["id"].as_u64().unwrap_or_default();
         match message["type"].as_str() {

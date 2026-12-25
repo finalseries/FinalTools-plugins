@@ -8,16 +8,27 @@ use crate::house::House;
 use crate::kept::tests::Temporary;
 use crate::link::tests::{furnished, quick, until};
 
-/// Whether the window can be started.
-struct Fake(bool);
+struct Fake {
+    /// Whether the window can be started.
+    opens: bool,
+    let_go: Arc<AtomicBool>,
+}
+
+fn fake(opens: bool) -> Box<Fake> {
+    let let_go = Arc::new(AtomicBool::new(true));
+    Box::new(Fake { opens, let_go })
+}
 
 impl Desktop for Fake {
     fn leave(&self, _: &Folder, _: Remote, _: Arc<AtomicBool>) -> bool {
-        self.0
+        self.opens
     }
     fn tell(&self, _: &Folder) {}
     fn browse(&self, _: &str) -> bool {
         true
+    }
+    fn let_go(&self) -> Arc<AtomicBool> {
+        self.let_go.clone()
     }
     fn link(&self, account: Account) -> Link {
         Link::new(account, quick(), || ())
@@ -26,6 +37,7 @@ impl Desktop for Fake {
 
 struct Test {
     panel: Panel,
+    let_go: Arc<AtomicBool>,
     house: House,
     folder: Temporary,
 }
@@ -46,9 +58,12 @@ impl Test {
             json!({"friendly_name": "台灯", "brightness": 255, "supported_color_modes": ["brightness"]}),
         );
         let remote = ft_plugin_guest::Host::default().remote();
-        let panel = Panel::new(remote, Box::new(Fake(true)), folder.0.clone());
+        let desktop = fake(true);
+        let let_go = desktop.let_go.clone();
+        let panel = Panel::new(remote, desktop, folder.0.clone());
         let mut test = Test {
             panel,
+            let_go,
             house,
             folder,
         };
@@ -127,6 +142,7 @@ fn enter_that_opens_the_panel_does_only_what_is_surely_meant() {
 #[test]
 fn a_lock_is_opened_by_two_presses_and_not_by_a_key_held_down() {
     let mut t = Test::new();
+    t.let_go.store(false, Ordering::Relaxed);
     t.panel.typed("大门");
     t.act("first");
     assert!(t.seen().contains("要开锁「大门」吗？"));
@@ -140,7 +156,12 @@ fn a_lock_is_opened_by_two_presses_and_not_by_a_key_held_down() {
         std::thread::sleep(Duration::from_millis(30));
     }
     t.done();
+    // However long the keyboard takes to repeat a key.
+    std::thread::sleep(TWICE);
+    t.act("sure");
+    t.done();
     assert_eq!(t.calls(), [""; 0]);
+    t.let_go.store(true, Ordering::Relaxed);
     std::thread::sleep(TWICE);
     t.act("sure");
     t.done();
@@ -260,11 +281,28 @@ fn without_the_window_there_is_the_panel() {
         ..Chosen::default()
     });
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, Box::new(Fake(false)), folder.0.clone());
+    let mut panel = Panel::new(remote, fake(false), folder.0.clone());
     until(panel.link.as_ref().unwrap(), |v| v.known);
     panel.act("panel");
     panel.act("window");
     assert!(panel.link.is_some() && !folder.0.chosen().window);
+}
+
+/// FinalTools lets go of the pictures that a tree does not show.
+#[test]
+fn no_icon_is_blank_after_a_word_that_found_nothing() {
+    let mut t = Test::new();
+    let mut screen = shown_pictures::Screen::default();
+    screen.take(&sent());
+    let mut count = |text: &str| {
+        t.panel.typed(text);
+        screen.take(&sent());
+        assert!(screen.blank().is_empty(), "{text}");
+        screen.pictures().count()
+    };
+    let (all, few) = (count("灯"), count("灯灯灯"));
+    assert!(few < all, "some are let go of on the way");
+    assert_eq!(count("灯"), all);
 }
 
 #[test]
@@ -286,7 +324,7 @@ fn a_sentence_goes_to_assist_and_a_refusal_is_shown() {
 fn who_is_not_signed_in_is_led_to_the_window() {
     let folder = Temporary::new();
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, Box::new(Fake(true)), folder.0.clone());
+    let mut panel = Panel::new(remote, fake(true), folder.0.clone());
     panel.draw();
     let has = |panel: &Panel, text: &str| {
         let tree = panel.drawn.as_ref().unwrap();
@@ -329,7 +367,7 @@ fn store_shots() {
     let (house, folder) = (crate::house::furnished(), Temporary::new());
     folder.0.keep_account(&house.account());
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, Box::new(Fake(true)), folder.0.clone());
+    let mut panel = Panel::new(remote, fake(true), folder.0.clone());
     until(panel.link.as_ref().unwrap(), |v| {
         v.known && v.home.areas.len() == 4
     });
