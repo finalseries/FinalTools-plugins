@@ -51,7 +51,7 @@ done
 # Every plug-in is packed by its shard: a manifest path this script failed to read would leave it out quietly.
 for manifest in plugins/*/Cargo.toml; do
     id=$(basename "$(dirname "$manifest")")
-    if [[ ! " ${plugins_of[*]} " == *" $id "* ]]; then
+    if [[ ! " ${plugins_of[*]:-} " == *" $id "* ]]; then
         echo "plug-in $id is in no shard's list of plug-ins to pack" >&2
         exit 1
     fi
