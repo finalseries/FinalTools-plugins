@@ -1,0 +1,25 @@
+{
+  "version": "0.1.0",
+  "released": "2026-12-25",
+  "summary": "和手机、电脑互传文件和文字，不用登录",
+  "features": [
+    "把文件拖进来，按一台设备就发过去，文件夹也行",
+    "在输入框里打字，直接把文字发到手机",
+    "对方装免费的 LocalSend 就行，iPhone、Android、Mac、Windows、Linux 都有",
+    "收文件前先问你，也可以让信任的设备直接发来",
+    "默认加密传输；对方关掉了加密时，会标明「未加密」",
+    "只在局域网里传，不经过互联网"
+  ],
+  "changes": [
+    "第一个版本"
+  ],
+  "needs": "对方的设备上有 LocalSend，而且在同一个局域网里",
+  "network": "只连接局域网里的设备",
+  "running": "会一直在后台运行，等别的设备发来；可以关掉",
+  "cost": "免费",
+  "note": "兼容 LocalSend 协议，不是 LocalSend 官方产品",
+  "shots": [
+    { "file": "send.png", "title": "拖进来，按一台设备" },
+    { "file": "moving.png", "title": "看进度，随时取消" }
+  ]
+}
