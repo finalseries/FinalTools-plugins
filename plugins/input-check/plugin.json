@@ -1,0 +1,12 @@
+{
+  "api": 2,
+  "id": "input-check",
+  "name": "键鼠手柄检测",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "快速检查键盘、鼠标和手柄：每个键有没有反应、会不会按一次出两次，鼠标和手柄的回报率，摇杆会不会漂移，扳机、震动和电量。只在窗口最前面时检测，不记录内容，不联网。",
+  "keywords": ["键盘", "鼠标", "手柄", "检测", "gamepad", "keyboard", "mouse", "sb"],
+  "entry": "input-check.exe",
+  "icon": "icon.png",
+  "panel": false
+}
