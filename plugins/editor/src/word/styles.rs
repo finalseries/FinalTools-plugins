@@ -672,6 +672,7 @@ impl Lists {
         other.get(&at).or_else(|| self.kinds.get(kind)?.get(at))
     }
 
+    /// Whether a list has a mark before each paragraph and no number.
     pub fn bullet(&self, id: i32) -> bool {
         self.level((id, 0)).is_some_and(|l| l.format == "bullet")
     }
