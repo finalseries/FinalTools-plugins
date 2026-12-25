@@ -378,6 +378,15 @@ fn note(kind: &str, more: Dictionary) -> Dictionary {
 #[test]
 fn notes_of_other_programs_keep_what_is_not_known_here() {
     let bytes = with(&[HELLO], |doc, pages| {
+        let mut face = |called: &str| {
+            let font = dict([("Type", name("Font")), ("BaseFont", name(called))]);
+            let with = dict([("Font", dict([("F", font.into())]).into())]);
+            let mut face = Stream::new(dict([("Resources", with.into())]), Vec::new());
+            face.dict
+                .set("BBox", list([0, 0, 100, 40].map(Object::Integer)));
+            dict([("N", doc.add_object(face).into())])
+        };
+        let (known, odd) = (face("Helvetica-Bold"), face("Curlz"));
         let far = doc.add_object(list([20, 20, 5, 5].map(Object::Integer)));
         let frame = dict([("W", 1.into())]);
         let notes = [
@@ -386,6 +395,8 @@ fn notes_of_other_programs_keep_what_is_not_known_here() {
             note("FreeText", dict([("CL", far.into())])),
             note("FreeText", dict([("BS", frame.into())])),
             note("FreeText", dict([("Q", 1.into())])),
+            note("FreeText", dict([("AP", known.into())])),
+            note("FreeText", dict([("AP", odd.into())])),
             note("FreeText", Dictionary::new()),
             note("Ink", dict([("InkList", list([far.into()]))])),
         ];
@@ -395,11 +406,21 @@ fn notes_of_other_programs_keep_what_is_not_known_here() {
     let mut paper = Paper::open(bytes).unwrap();
     let notes = paper.notes(0);
     let own: Vec<_> = notes.iter().map(|n| (n.nth, n.look.is_some())).collect();
-    let words: Vec<_> = own.into_iter().filter(|n| n.0 < 6).collect();
+    let words: Vec<_> = own.into_iter().filter(|n| n.0 < 8).collect();
     assert_eq!(
         words,
-        [(1, false), (2, false), (3, false), (4, false), (5, true)]
+        [
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, false),
+            (5, true),
+            (6, false),
+            (7, false)
+        ]
     );
+    let look = notes.iter().find(|n| n.nth == 5).unwrap().look.as_ref();
+    assert!(look.unwrap().style.bold);
     // It goes elsewhere with its line, but gets no other size.
     let area = notes.iter().find(|n| n.nth == 2).unwrap().rect;
     let wider = Rect::new(area.x0, area.y0, area.x1 + 30., area.y1);
@@ -408,10 +429,10 @@ fn notes_of_other_programs_keep_what_is_not_known_here() {
     let real = |all: [f64; 4]| list(all.map(Object::Real));
     assert!(any(&paper, b"CL", &real([30., 20., 15., 5.])));
     // Lists that are objects of their own go along.
-    if let Some(ink) = notes.iter().find(|n| n.nth == 6) {
-        paper.place(0, 6, ink.rect + Vec2::new(10., 0.)).unwrap();
-        assert!(any(&paper, b"InkList", &list([real([30., 20., 15., 5.])])));
-    }
+    let ink = notes.iter().find(|n| n.nth == 8).expect("a drawing");
+    paper.place(0, 8, ink.rect + Vec2::new(10., 0.)).unwrap();
+    let there = list([real([30., 20., 15., 5.])]);
+    assert!(any(&paper, b"InkList", &there));
 }
 
 #[test]
@@ -480,26 +501,6 @@ fn what_others_still_need_is_not_taken_away() {
     assert!(has(&paper, shared) && has(&paper, alone) && has(&paper, a));
 }
 
-#[test]
-fn a_draft_leaves_nothing_behind() {
-    let mut paper = Paper::open(sample(&[HELLO, HELLO], 0)).unwrap();
-    paper.turn(1, 1).unwrap();
-    paper.turn(1, 1).unwrap();
-    paper.back(false);
-    let (before, now) = (paper.write().unwrap(), paper.revision());
-    let draft = paper.preview(|p| p.remove(0)).unwrap();
-    assert_eq!(Paper::open(draft).unwrap().leaves().len(), 1);
-    assert!(paper.preview(|_| Err("no".into())).is_err());
-    assert_eq!((paper.leaves().len(), paper.revision()), (2, now));
-    assert!(
-        paper.can(true),
-        "what was taken back can still be made again"
-    );
-    let after = paper.write().unwrap();
-    assert_eq!(Paper::open(before).unwrap().leaves()[1].size, (300., 400.));
-    assert_eq!(Paper::open(after).unwrap().leaves()[1].size, (300., 400.));
-}
-
 /// A form with a field on the first page.
 fn form(doc: &mut Document, page: lopdf::ObjectId, called: &str, more: Dictionary) {
     let mut field = note("Widget", more);
@@ -563,6 +564,77 @@ fn forms_go_and_come_with_their_pages() {
 }
 
 #[test]
+fn two_forms_keep_their_fonts_and_what_they_work_out() {
+    let made = |font: &str| {
+        with(&[HELLO], |doc, pages| {
+            let mut field = note("Widget", dict([("FT", name("Tx")), ("T", said("a"))]));
+            field.set("DA", said("0 g /F1 9 Tf"));
+            let field = doc.add_object(field);
+            on_page(doc, pages[0], "Annots", list([field.into()]));
+            let own = dict([("Type", name("Font")), ("BaseFont", name(font))]);
+            let same = dict([("Type", name("Font")), ("BaseFont", name("Same"))]);
+            let fonts = dict([("F1", own.into()), ("F2", same.into())]);
+            let form = dict([
+                ("Fields", list([field.into()])),
+                ("CO", list([field.into()])),
+                ("DR", dict([("Font", fonts.into())]).into()),
+            ]);
+            in_root(doc, "AcroForm", form);
+        })
+    };
+    let mut paper = Paper::open(made("One")).unwrap();
+    paper.insert(1, &made("Two")).unwrap();
+    let doc = Document::load_mem(&paper.write().unwrap()).unwrap();
+    let form = doc.catalog().unwrap().get_deref(b"AcroForm", &doc).unwrap();
+    let form = form.as_dict().unwrap();
+    let all = |key: &[u8]| {
+        form.get_deref(key, &doc)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    assert_eq!((all(b"CO").len(), all(b"CO")), (2, all(b"Fields")));
+    let fonts = form.get_deref(b"DR", &doc).unwrap().as_dict().unwrap();
+    let fonts = fonts.get_deref(b"Font", &doc).unwrap().as_dict().unwrap();
+    assert_eq!(fonts.len(), 3, "the same one is not there twice");
+    let looks = all(b"Fields").into_iter().map(|f| {
+        let field = doc.dereference(&f).unwrap().1.as_dict().unwrap();
+        let look = super::tokens::read(field.get(b"DA").unwrap().as_str().unwrap());
+        assert_eq!((&*look[0].name, look[1].numbers()), (&b"g"[..], Some([9.])));
+        let super::tokens::Value::Name(font) = &look[1].given[0] else {
+            panic!("{look:?}")
+        };
+        let font = fonts.get(font).unwrap().as_dict().unwrap();
+        font.get(b"BaseFont").unwrap().clone()
+    });
+    assert_eq!(looks.collect::<Vec<_>>(), [name("One"), name("Two")]);
+}
+
+#[test]
+fn an_older_sort_of_form_is_not_lost() {
+    let made = |old: bool| {
+        with(&[HELLO], |doc, pages| {
+            form(doc, pages[0], "One", Dictionary::new());
+            let id = doc.catalog().unwrap().get(b"AcroForm").unwrap();
+            let id = id.as_reference().unwrap();
+            if old {
+                doc.get_dictionary_mut(id).unwrap().set("XFA", said("data"));
+            }
+        })
+    };
+    for (to, from) in [(true, false), (false, true)] {
+        let mut paper = Paper::open(made(to)).unwrap();
+        let why = paper.insert(0, &made(from)).unwrap_err();
+        assert!(why.contains("XFA") && paper.leaves().len() == 1, "{why}");
+    }
+    // Pages without a form do it no harm.
+    let mut paper = Paper::open(made(true)).unwrap();
+    paper.insert(0, &sample(&[HELLO], 0)).unwrap();
+    assert!(any(&again(&paper), b"XFA", &said("data")));
+}
+
+#[test]
 fn links_lead_where_they_led_in_the_other_file() {
     let other = with(&[HELLO, HELLO], |doc, pages| {
         let to = |n: usize| list([pages[n].into(), name("Fit")]);
@@ -571,7 +643,8 @@ fn links_lead_where_they_led_in_the_other_file() {
         let leaf = doc.add_object(dict([("Names", names)]));
         let tree = dict([("Dests", dict([("Kids", list([leaf.into()]))]).into())]);
         in_root(doc, "Names", tree);
-        in_root(doc, "Dests", dict([("old", to(0))]));
+        // One of each sort may have the same name.
+        in_root(doc, "Dests", dict([("old", to(0)), ("here", to(0))]));
         let links = [
             note("Link", dict([("A", go(said("here")).into())])),
             note("Link", dict([("Dest", name("old"))])),
@@ -667,7 +740,8 @@ fn what_is_read_aloud_is_changed_only_where_the_text_is() {
             part
         };
         let above = doc.add_object(part(Object::Null, "above", None));
-        let mark = dict([("Type", name("MCR")), ("MCID", 0.into())]);
+        let zero = doc.add_object(0);
+        let mark = dict([("Type", name("MCR")), ("MCID", zero.into())]);
         let parts = [
             part(mark.into(), "zero", Some(above)),
             part(list([1.into()]), "one", None),
@@ -695,7 +769,8 @@ fn what_is_read_aloud_is_changed_only_where_the_text_is() {
     let left = again(&paper);
     let all = ["zero", "above", "one", "three"].map(|w| has(&left, w));
     let (no, yes) = ((false, false), (true, true));
-    assert_eq!(all, [no, no, yes, yes]);
+    // What is said of all of a table is not the words of one of its cells.
+    assert_eq!(all, [no, (false, true), yes, yes]);
 
     // One that is named: the other part of that name keeps its words.
     retype(&mut paper, "Second", "Seconds").unwrap();
@@ -720,7 +795,7 @@ fn letters_that_look_the_same_are_copied_as_what_they_are() {
     // Each part of a font has a name of its own.
     let objects = paper.objects().values();
     let names = objects.filter_map(|o| o.as_dict().ok()?.get(b"FontName").ok()?.as_name().ok());
-    let names: Vec<_> = names.collect();
+    let names: Vec<_> = names.map(|n| &n[..6]).collect();
     let different: std::collections::HashSet<_> = names.iter().collect();
     assert!(names.len() > 2 && different.len() == names.len());
     let why = retype(&mut paper, "Third", "שלום").unwrap_err();

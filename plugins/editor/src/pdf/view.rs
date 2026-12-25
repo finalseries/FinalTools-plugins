@@ -12,6 +12,10 @@ use gpui::{
 };
 use hayro::kurbo::{Point, Rect, Size};
 
+use lopdf::ObjectId;
+use serde_json::{json, Value};
+
+use super::fonts::Style;
 use super::notes::{Kind, Look, Note, LINE, PAD};
 use super::paper::Paper;
 use super::press::Press;
@@ -806,41 +810,107 @@ impl PdfView {
         look
     }
 
-    /// The file as it would be with what is typed, which goes on.
-    pub fn draft(&mut self, cx: &App) -> Result<Vec<u8>, String> {
-        let over = |view: &Self, page, piece: &Piece, text: &str| {
-            let (at, look) = view.cover_look(page, piece, text.into());
-            (page, at, look)
+    /// What is being typed and not in the document yet, or did not go in, to go on with it after the program ended:
+    /// null when there is nothing.
+    pub fn pending(&self, cx: &App) -> Value {
+        let say = |page: usize, at: Point, text: &str, look: &Look| {
+            json!({
+                "page": page,
+                "at": [at.x, at.y],
+                "text": text,
+                "size": look.size,
+                "color": look.color,
+                "fill": look.fill,
+                "wide": look.wide,
+                "style": look.style.code(),
+            })
         };
-        if let Some((page, piece, text)) = &self.covering {
-            let (page, at, look) = over(self, *page, piece, text);
-            return self
-                .paper
-                .preview(|p| p.write_words(page, at, &look).map(|_| ()));
+        let piece = |page: usize, piece: &Piece, text: &str| {
+            let (at, look) = Self::over(piece);
+            let mut out = say(page, at, text, &look);
+            out["letter"] = json!(piece.letters.start);
+            out["old"] = json!(piece.text);
+            out
+        };
+        if let Some((page, old, text)) = &self.covering {
+            return piece(*page, old, text);
         }
-        let Some(typing) = &self.typing else {
-            return self.paper.write();
+        let Some(typing) = self.typing.as_ref().filter(|_| self.unsettled(cx)) else {
+            return Value::Null;
         };
-        let (page, at) = (typing.page, typing.at);
-        let look = self.typed_look(typing, cx);
-        let empty = look.text.trim().is_empty();
-        let instead = match &typing.into {
-            Into::Piece(piece) => Some(over(self, page, &piece.1, &look.text)),
-            _ => None,
-        };
-        self.paper.preview(|p| match &typing.into {
-            Into::New if empty => Ok(()),
-            Into::New => p.write_words(page, at, &look).map(|_| ()),
-            Into::Note(nth) if empty => p.unnote(page, *nth),
-            Into::Note(nth) => p.rewrite(page, *nth, at, &look),
-            Into::Piece(piece) => {
-                let done = p.retype(page, &piece.0, &piece.1, &look.text);
-                done.or_else(|why| {
-                    let (page, at, look) = instead.ok_or(why)?;
-                    p.write_words(page, at, &look).map(|_| ())
-                })
+        let text = typing.field.read(cx).buffer.text();
+        match &typing.into {
+            Into::New => say(typing.page, typing.at, &text, &typing.look),
+            Into::Note(nth) => {
+                let mut out = say(typing.page, typing.at, &text, &typing.look);
+                out["note"] = json!(nth);
+                out
             }
-        })
+            Into::Piece(old) => piece(typing.page, &old.1, &text),
+        }
+    }
+
+    /// Goes on with what [`PdfView::pending`] gave.
+    pub fn go_on(&mut self, was: &Value, window: &mut Window, cx: &mut Context<Self>) {
+        let numbers =
+            |v: &Value| -> Option<Vec<f64>> { v.as_array()?.iter().map(Value::as_f64).collect() };
+        let color = |v: &Value| <[f64; 3]>::try_from(numbers(v)?).ok();
+        let read = || {
+            let page = was["page"].as_u64()? as usize;
+            let [x, y] = numbers(&was["at"])?.try_into().ok()?;
+            let look = Look {
+                text: was["text"].as_str()?.into(),
+                size: was["size"].as_f64().filter(|s| (1. ..1000.).contains(s))?,
+                color: color(&was["color"])?,
+                fill: color(&was["fill"]),
+                wide: was["wide"].as_f64(),
+                style: Style::from_code(was["style"].as_str()?)?,
+            };
+            (page < self.paper.leaves().len()).then_some((page, Point::new(x, y), look))
+        };
+        let Some((page, at, look)) = read() else {
+            return;
+        };
+        // It is seen when the pages are there.
+        let seen = Some(((page, at), (60., 260.)));
+        if let (Some(letter), Some(old)) = (was["letter"].as_u64(), was["old"].as_str()) {
+            let letter = letter as usize;
+            self.retype(page, |_| Some(letter), Some(look.text.clone()), window, cx);
+            let same = |t: &Typing| matches!(&t.into, Into::Piece(p) if p.1.text == old);
+            if self.typing.as_ref().is_some_and(same) {
+                self.anchor = seen;
+                return;
+            }
+            self.typing = None;
+        }
+        let nth = was["note"].as_u64().map(|n| n as usize);
+        let note = self
+            .notes(page)
+            .iter()
+            .find(|n| Some(n.nth) == nth)
+            .cloned();
+        let old = note.and_then(|n| Some((n.nth, n.look?)));
+        let into = old.as_ref().map_or(Into::New, |o| Into::Note(o.0));
+        self.chosen = old.as_ref().map(|o| (page, o.0));
+        self.type_in(page, at, look, into, window, cx);
+        if let (Some(typing), Some((_, look))) = (&mut self.typing, old) {
+            typing.was = look;
+        }
+        self.anchor = seen;
+    }
+
+    /// Where the words of a piece are typed, and how they look.
+    fn over(piece: &Piece) -> (Point, Look) {
+        let look = Look {
+            text: piece.text.clone(),
+            size: piece.size,
+            color: piece.color,
+            fill: None,
+            wide: None,
+            style: piece.style,
+        };
+        let y = piece.rect.center().y - piece.size * LINE / 2. - PAD;
+        (Point::new(piece.rect.x0 - PAD, y), look)
     }
 
     /// Puts what is typed on the page.
@@ -1007,6 +1077,11 @@ impl PdfView {
         self.here
     }
 
+    /// The page that is looked at, wherever it goes.
+    pub fn here_id(&self) -> ObjectId {
+        self.paper.leaves()[self.here].id
+    }
+
     /// Ends what is being typed before pages change. False when it did not go in, and the person is asked about it:
     /// the page it is for has to stay where it is.
     fn settled(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1051,13 +1126,16 @@ impl PdfView {
         self.show(if to > from { to - 1 } else { to }, None);
     }
 
-    /// Puts the pages of another file after the one that is looked at.
-    pub fn insert(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    /// Puts the pages of another file after one of these.
+    pub fn insert(&mut self, after: ObjectId, bytes: &[u8], cx: &mut Context<Self>) {
         if !self.settled(cx) {
             return;
         }
         self.forget();
-        let at = self.here + 1;
+        let at = self.paper.leaves().iter().position(|l| l.id == after);
+        let Some(at) = at.map(|at| at + 1) else {
+            return self.tell("要插在后面的那一页已经不在了，没有插入", true, cx);
+        };
         let done = self.paper.insert(at, bytes);
         if let Some(count) = self.done(done, cx) {
             self.tell(format!("已插入 {count} 页"), false, cx);
@@ -1320,16 +1398,8 @@ impl PdfView {
         });
         match made {
             Ok((plan, piece)) => {
-                let look = Look {
-                    text: text.unwrap_or_else(|| piece.text.clone()),
-                    size: piece.size,
-                    color: piece.color,
-                    fill: None,
-                    wide: None,
-                    style: piece.style,
-                };
-                let y = piece.rect.center().y - piece.size * LINE / 2. - PAD;
-                let at = Point::new(piece.rect.x0 - PAD, y);
+                let (at, mut look) = Self::over(&piece);
+                look.text = text.unwrap_or(look.text);
                 self.type_in(
                     page,
                     at,

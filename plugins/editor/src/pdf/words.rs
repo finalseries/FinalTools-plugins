@@ -449,7 +449,7 @@ impl Paper {
                 Object::Integer(n) => (on(dict)? && marks.contains(n)).then_some(()),
                 // One within a drawing has a number of that.
                 Object::Dictionary(part) if !part.has(b"Stm") => {
-                    let n = part.get(b"MCID").ok()?.as_i64().ok()?;
+                    let n = part.get_deref(b"MCID", &self.doc).ok()?.as_i64().ok()?;
                     (on(part).or(on(dict))? && marks.contains(&n)).then_some(())
                 }
                 _ => None,
@@ -462,15 +462,16 @@ impl Paper {
         let all = self.doc.objects.iter().filter(|(_, o)| has(o).is_some());
         let all: Vec<_> = all.map(|(id, _)| *id).collect();
         let mut seen = std::collections::HashSet::new();
-        for id in all {
-            let mut next = Some(id);
-            while let Some(id) = next.take().filter(|id| seen.insert(*id)) {
+        for part in all {
+            let mut next = Some(part);
+            while let Some(id) = next.take().filter(|id| seen.insert((*id, *id == part))) {
                 let Some(mut dict) = self.dict(id).cloned() else {
                     break;
                 };
                 next = dict.get(b"P").and_then(Object::as_reference).ok();
                 let mut old = dict.remove(b"ActualText").is_some();
-                if !super::paper::is(&dict, b"S", b"Figure") {
+                // What is said about a table or a picture is not what its words say.
+                if id == part && !super::paper::is(&dict, b"S", b"Figure") {
                     old |= dict.remove(b"Alt").is_some();
                 }
                 if old {
@@ -805,7 +806,7 @@ impl Plan {
 }
 
 /// A name as it is written.
-fn escaped(name: &[u8]) -> Vec<u8> {
+pub(super) fn escaped(name: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     for b in name {
         if b.is_ascii_alphanumeric() || b"+-_.,".contains(b) {

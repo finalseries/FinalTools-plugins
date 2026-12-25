@@ -417,7 +417,7 @@ impl Styles {
         for props in &chain {
             self.wear(&mut look, props);
         }
-        // Bold words in a style that is bold are not. Among styles that are based on each other the last to say so
+        // Bold words in a style that is bold are not (ECMA-376 part 1, 17.7.3). Among styles that are based on each other the last to say so
         // counts, and what holds for the whole document is not turned (ECMA-376 part 1, 17.7.3).
         let whole = self.defaults.deep("w:rPr");
         let turn = |name: &str, old: bool, new: &mut bool| {
@@ -687,7 +687,8 @@ impl Lists {
 #[derive(Default)]
 pub struct Counter {
     /// By the kind of list. In Word lists of one `w:abstractNum` are one list with other looks, and go on from each other
-    /// unless one says where it begins.
+    /// unless one says where it begins. ECMA-376 part 1, 17.9.26 has an example: of the lists 5, 5, 6 and 5 of one kind,
+    /// where 6 begins at 1 again, the last one is the second and not the third.
     at: HashMap<i32, [Option<i32>; 9]>,
     begun: std::collections::HashSet<i32>,
 }

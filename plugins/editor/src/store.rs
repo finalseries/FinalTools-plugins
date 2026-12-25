@@ -27,6 +27,8 @@ pub struct Draft {
     pub known: u64,
     pub kind: Kind,
     pub body: Body,
+    /// What was being typed on a page and is not in the document yet ([`crate::pdf::PdfView::pending`]), or null.
+    pub typing: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -190,6 +192,7 @@ impl Store {
             "kind": draft.kind.end(),
             "tree": tree,
             "body": body,
+            "typing": draft.typing,
         });
         let done = done && replace(place, draft.to_string().as_bytes()).is_ok();
         for file in files(place) {
@@ -230,7 +233,9 @@ fn files(place: &Path) -> Vec<PathBuf> {
     let files = folder.into_iter().flatten().flatten().flatten();
     let of = |name: &str| {
         let rest = name.strip_prefix(&*stem);
-        rest.is_some_and(|r| r.starts_with('.') && r.ends_with(".bin"))
+        let number = rest.and_then(|r| r.strip_prefix('.')?.strip_suffix(".bin"));
+        rest == Some(".bin")
+            || number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     files
         .filter(|f| of(&f.file_name().to_string_lossy()))
@@ -258,6 +263,7 @@ fn draft(place: &Path) -> Option<Draft> {
     Some(Draft {
         path: file["path"].as_str().map(PathBuf::from),
         known: file["known"].as_u64()?,
+        typing: file["typing"].clone(),
         kind,
         body: if !kind.text() {
             whole.exists().then_some(Body::File(whole))?
@@ -293,6 +299,7 @@ mod tests {
             known: u64::MAX,
             kind: Kind::Markdown,
             body: Body::Text("字\n".into()),
+            typing: Value::Null,
         };
         assert!(store.keep(&store.place(), &draft));
         assert_eq!(store.left(), vec![], "its own are not left over");
@@ -307,6 +314,7 @@ mod tests {
         let word = Draft {
             kind: Kind::Word,
             body: Body::Bytes(Rc::from(&b"PK"[..])),
+            typing: json!({"text": "x"}),
             ..draft
         };
         assert!(store.keep(&place, &word));
@@ -315,6 +323,9 @@ mod tests {
             panic!("{left:?}")
         };
         assert_eq!(fs::read(whole).unwrap(), b"PK");
+        assert_eq!(left.1.typing["text"], "x");
+        let others = ["1-2.backup.bin", "1-2..bin"].map(|n| folder.join("drafts").join(n));
+        others.iter().for_each(|o| fs::write(o, b"x").unwrap());
         // One that cannot be kept leaves the last one as it was; the next takes its place.
         let lost = Draft {
             path: Some("C:\\other.pdf".into()),
@@ -338,6 +349,7 @@ mod tests {
             panic!("{left:?}")
         };
         assert_eq!((&left.0, fs::read(whole).unwrap()), (&other, b"PK2".into()));
+        assert!(others.iter().all(|o| o.exists()), "not its own");
         Store::unkeep(&other);
         assert!(!whole.exists());
         // As the version before kept it.

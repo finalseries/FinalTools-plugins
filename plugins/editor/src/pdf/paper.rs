@@ -318,32 +318,15 @@ impl Paper {
         }
     }
 
-    /// What the change that was made last would be, as a file. Nothing of it stays.
-    pub fn preview(
-        &mut self,
-        work: impl FnOnce(&mut Paper) -> Result<(), String>,
-    ) -> Result<Vec<u8>, String> {
-        let undone = std::mem::take(&mut self.undone);
-        let before = self.done.len();
-        let done = work(self);
-        let bytes = done.and_then(|()| self.write());
-        while self.done.len() > before {
-            if let Some(mut step) = self.done.pop() {
-                self.swap(&mut step);
-            }
-        }
-        self.undone = undone;
-        bytes
-    }
-
-    /// What the fonts in the file are called.
-    pub(super) fn font_names(&self) -> HashSet<&[u8]> {
+    /// What the parts of fonts in the file begin their names with.
+    pub(super) fn font_tags(&self) -> HashSet<&[u8]> {
         let names = self.doc.objects.values().filter_map(|o| {
             let dict = o.as_dict().ok()?;
-            let name = dict.get(b"FontName").or(dict.get(b"BaseFont")).ok()?;
-            name.as_name().ok()
+            let names = [&b"FontName"[..], b"BaseFont"].map(|k| dict.get_deref(k, &self.doc).ok());
+            Some(names.into_iter().flatten().filter_map(|n| n.as_name().ok()))
         });
-        names.collect()
+        let tags = names.flatten().filter(|n| n.get(6) == Some(&b'+'));
+        tags.map(|n| &n[..6]).collect()
     }
 
     /// Takes away an object nothing leads to any more, and those only it led to. Those of the file go when it is written.

@@ -77,8 +77,9 @@ type Hits = Option<(u64, String, HashMap<Vec<usize>, Vec<(usize, usize)>>)>;
 /// How a copy is known again on the clipboard.
 enum Sign {
     Name(String),
-    /// A picture alone, which other programs get as one.
-    Picture(Vec<u8>),
+    /// A picture alone, which other programs get as one, and the number the clipboard had then: another program may have
+    /// copied the same picture since.
+    Picture(Vec<u8>, u32),
 }
 
 impl Sign {
@@ -86,10 +87,32 @@ impl Sign {
         item.entries().iter().any(|e| match (self, e) {
             (Sign::Name(name), ClipboardEntry::String(s)) => s.metadata.as_ref() == Some(name),
             // What the clipboard gives back may have a few bytes more.
-            (Sign::Picture(bytes), ClipboardEntry::Image(i)) => i.bytes().starts_with(bytes),
+            (Sign::Picture(bytes, number), ClipboardEntry::Image(i)) => {
+                *number == copies() && i.bytes().starts_with(bytes)
+            }
             _ => false,
         })
     }
+}
+
+/// How often something was copied, by any program.
+fn copies() -> u32 {
+    // Safe: it only asks for a number.
+    #[cfg(windows)]
+    return unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    #[cfg(not(windows))]
+    return 0;
+}
+
+#[cfg(test)]
+#[test]
+fn the_same_picture_of_another_program_is_another_copy() {
+    let bytes = b"picture".to_vec();
+    let image = Image::from_bytes(gpui::ImageFormat::Png, bytes.clone());
+    let item = ClipboardItem::new_image(&image);
+    let now = copies();
+    assert!(Sign::Picture(bytes.clone(), now).on(&item));
+    assert!(!Sign::Picture(bytes, now.wrapping_sub(1)).on(&item));
 }
 
 /// A name no other copy has, of this program or of one before it.
@@ -458,7 +481,10 @@ impl WordView {
             })
             .flatten();
         let (item, sign) = match picture {
-            Some(image) => (ClipboardItem::new_image(&image), Sign::Picture(image.bytes)),
+            Some(image) => (
+                ClipboardItem::new_image(&image),
+                Sign::Picture(image.bytes, 0),
+            ),
             None => {
                 let (text, name) = (clip.text.replace('\n', "\r\n"), name());
                 let item = ClipboardItem::new_string_with_metadata(text, name.clone());
@@ -466,6 +492,10 @@ impl WordView {
             }
         };
         cx.write_to_clipboard(item);
+        let sign = match sign {
+            Sign::Picture(bytes, _) => Sign::Picture(bytes, copies()),
+            sign => sign,
+        };
         self.clip = Some((clip, sign));
         true
     }

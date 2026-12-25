@@ -491,10 +491,12 @@ impl Editor {
         let blocks = self.blocks_mut();
         let before = cut::par_mut(blocks, &a.path).map(|p| p.marks(a.at));
         cut::remove(blocks, (&a.path, a.at), (&b.path, b.at), &mut gone);
+        let emptied = cut::emptied(&gone);
         let left = cut::orphans(gone);
         if let Some(par) = cut::par_mut(blocks, &a.path) {
             if !left.is_empty() {
                 par.restore(a.at, left, &before.unwrap_or_default());
+                par.hollow_all(&emptied);
             }
             par.tidy();
         }

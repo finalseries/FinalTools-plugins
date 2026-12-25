@@ -525,57 +525,124 @@ fn a_draft_has_what_is_still_typed_on_a_pdf(cx: &mut TestAppContext) {
         cx.simulate_click(at, gpui::Modifiers::default());
         cx.run_until_parked();
     };
-    let kept = |cx: &mut VisualTestContext| -> Option<Paper> {
-        // As long as it takes until one is written.
+    // As long as it takes until one is written.
+    let kept = |cx: &mut VisualTestContext| {
         cx.executor().advance_clock(DRAFT * 2);
         cx.run_until_parked();
-        let place = desk.update(cx, |d, _| d.place.clone());
-        let json: serde_json::Value = serde_json::from_slice(&fs::read(&place).ok()?).unwrap();
-        let whole = place.with_file_name(json["file"].as_str().unwrap());
-        Some(Paper::open(fs::read(whole).unwrap()).unwrap())
+        desk.update(cx, |d, _| d.place.exists())
+    };
+    // The next program finds it. Nothing of what was typed is in the document yet.
+    let next = |cx: &mut VisualTestContext| {
+        desk.update_in(cx, |d, window, cx| {
+            let (at, draft) = left(d, cx);
+            let Body::File(whole) = &draft.body else {
+                panic!("{draft:?}")
+            };
+            let paper = Paper::open(fs::read(whole).unwrap()).unwrap();
+            assert!(says(&paper, 0).starts_with("Hello wide world\n"));
+            assert_eq!(paper.notes(0).len(), 0);
+            d.begin(Begin::Draft(at, draft), window, cx);
+        });
+        cx.run_until_parked();
+        let view = pdf(&desk, cx);
+        assert!(view.update(cx, |v, _| v.typing()));
+        view
     };
     let dirty = |cx: &mut VisualTestContext| desk.update(cx, |d, cx| d.dirty(cx));
 
     // New words, not finished.
     view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
     click("third", 60., cx);
-    assert!(!dirty(cx) && kept(cx).is_none());
+    assert!(!dirty(cx) && !kept(cx));
     cx.simulate_input("写到一半");
-    assert!(dirty(cx));
-    let paper = kept(cx).unwrap();
-    assert_eq!(paper.notes(0)[0].look.as_ref().unwrap().text, "写到一半");
+    assert!(dirty(cx) && kept(cx));
+    view.update(cx, |v, cx| v.cancel(cx));
+    assert!(!dirty(cx) && !kept(cx), "nothing is left of it");
+    view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
+    click("third", 60., cx);
+    // Also with a letter that cannot be written.
+    cx.simulate_input("写到一半ש");
+    assert!(kept(cx));
+    let view = next(cx);
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("了");
     view.update(cx, |v, cx| {
-        assert!(v.typing() && v.paper.notes(0).is_empty() && !v.paper.can(false));
-        v.cancel(cx);
+        v.settle(cx);
+        assert_eq!(
+            v.paper.notes(0)[0].look.as_ref().unwrap().text,
+            "写到一半了"
+        );
+        v.back(false, cx);
     });
-    assert!(!dirty(cx) && kept(cx).is_none(), "nothing is left of it");
 
-    // A line of the page, and one that does not go in.
-    for (more, gone_in) in [("s", true), (&*" and on".repeat(20), false)] {
+    // A line of the page, and one that does not go in, before and after the question about that.
+    let long = " and on".repeat(20);
+    for (more, asked) in [("s", false), (&*long, false), (&*long, true)] {
+        let view = pdf(&desk, cx);
         view.update(cx, |v, cx| v.set_tool(Tool::Retype, cx));
-        click("wide", 0., cx);
+        let at = view.update(cx, |v, _| v.place_of(0, "wide")).unwrap();
+        cx.simulate_click(at.center(), gpui::Modifiers::default());
         cx.simulate_keystrokes("end");
-        assert!(!dirty(cx));
         cx.simulate_input(more);
-        let paper = kept(cx).unwrap();
-        assert_eq!(says(&paper, 0).contains("worlds"), gone_in);
-        assert_eq!(paper.notes(0).len(), usize::from(!gone_in));
+        if asked {
+            // The pages stay until it is answered.
+            view.update(cx, |v, cx| v.turn(1, cx));
+            cx.run_until_parked();
+            view.update(cx, |v, _| {
+                assert!(v.refused() && v.paper.leaves()[0].size == (400., 300.))
+            });
+            desk.update(cx, |d, _| assert!(d.question.take().is_some()));
+        }
+        assert!(dirty(cx) && kept(cx));
+        let view = next(cx);
+        view.update(cx, |v, cx| v.settle(cx));
+        cx.run_until_parked();
         view.update(cx, |v, cx| {
-            assert!(says(&v.paper, 0).contains("Hello wide world\n"));
+            assert_eq!(says(&v.paper, 0).contains("worlds"), more == "s");
+            assert_eq!((v.refused(), v.paper.notes(0).len()), (more != "s", 0));
+            v.back(false, cx);
             v.cancel(cx);
         });
+        desk.update(cx, |d, _| d.question = None);
     }
+}
 
-    // While there is a question about it the pages stay, and it is in the draft as well.
-    click("wide", 0., cx);
-    cx.simulate_keystrokes("end");
-    cx.simulate_input(&" and on".repeat(20));
-    view.update(cx, |v, cx| v.turn(1, cx));
-    cx.run_until_parked();
-    view.update(cx, |v, _| {
-        assert!(v.refused() && v.paper.leaves()[0].size == (400., 300.))
+#[gpui::test]
+fn pages_come_where_they_were_asked_for(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says};
+    cx.executor().allow_parking();
+    let folder = Folder::new("insert");
+    let page = |n: &str| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");
+    let made = |all: &[&str]| {
+        let all: Vec<_> = all.iter().map(|n| page(n)).collect();
+        sample(&all.iter().map(|p| &**p).collect::<Vec<_>>(), 0)
+    };
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, made(&["1", "2", "3"])).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    let other = made(&["9"]);
+    view.update(cx, |v, cx| {
+        let first = v.here_id();
+        // The person goes on, and moves the page, while the other file is read.
+        v.show(2, None);
+        v.insert(first, &other, cx);
+        assert!(says(&v.paper, 1).contains('9'), "after the first");
+        v.show(0, None);
+        v.remove_page(cx);
+        v.insert(first, &other, cx);
+        assert_eq!(v.paper.leaves().len(), 3, "it is not there any more");
     });
-    assert_eq!(kept(cx).unwrap().notes(0).len(), 1);
+
+    // A picture that comes when the file was read again is for the one before.
+    let file = folder.0.join("p.png");
+    fs::write(&file, b"x").unwrap();
+    desk.update_in(cx, |d, window, cx| {
+        d.picture(&file, window, cx);
+        assert!(d.load(&path, window, cx));
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert_eq!(d.status, OTHER));
 }
 
 #[gpui::test]

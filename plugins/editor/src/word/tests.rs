@@ -838,6 +838,30 @@ fn a_field_that_shows_nothing_yet_stays() {
     at(&mut editor, &[0], 1, 2);
     editor.delete(true, false);
     assert_eq!(body(&editor), format!("<w:p>{}</w:p>", run("字")));
+    // Also when what is deleted begins or ends beside it.
+    let mark = "<w:bookmarkStart w:id=\"1\" w:name=\"a\"/>";
+    for shows in [run("3"), format!("{mark}{}", run("3"))] {
+        let other = shows.replace(&run("3"), "");
+        for (from, to, left) in [(1, 3, "字"), (0, 2, "后")] {
+            let text = format!("<w:p>{}{}{}</w:p>", run("字"), field(&shows), run("后"));
+            let mut editor = open(&text);
+            at(&mut editor, &[0], from, to);
+            editor.delete(true, false);
+            let new = body(&editor);
+            assert!(!new.contains("PAGE") && !new.contains("fldChar"), "{new}");
+            assert!(new.contains(&run(left)) && new.contains(&other), "{new}");
+        }
+    }
+    // One that showed nothing before stays, whatever goes beside it.
+    let mut editor = open(&format!(
+        "<w:p>{}{}{}</w:p>",
+        run("字"),
+        field(""),
+        run("后")
+    ));
+    at(&mut editor, &[0], 1, 2);
+    editor.delete(true, false);
+    assert!(body(&editor).contains("PAGE"));
 }
 
 #[test]

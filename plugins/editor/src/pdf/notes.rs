@@ -237,16 +237,13 @@ impl Paper {
             .dict_in(dict, b"AP")
             .and_then(|a| self.dict_in(a, b"N"));
         let with = face.and_then(|f| self.dict_in(f, b"Resources"));
-        let Some(all) = with.and_then(|r| self.dict_in(r, b"Font")) else {
-            return Some(Style::default());
-        };
-        let mut all = all.iter();
+        let mut all = with.and_then(|r| self.dict_in(r, b"Font"))?.iter();
         let (Some((_, font)), None) = (all.next(), all.next()) else {
             return None;
         };
         let font = self.doc.dereference(font).ok()?.1.as_dict().ok()?;
         let (called, flags) = self.about(font);
-        Some(Style::like(&called, flags))
+        Style::known(&called, flags)
     }
 
     fn set_notes(&mut self, page: usize, notes: Vec<Object>) -> Result<(), String> {

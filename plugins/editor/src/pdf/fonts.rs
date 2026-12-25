@@ -216,36 +216,43 @@ impl Style {
         })
     }
 
+    /// The same for a font that is known here by its name.
+    pub fn known(name: &str, flags: i64) -> Option<Style> {
+        named(&small(name)).map(|_| Style::like(name, flags))
+    }
+
     /// The one nearest to a font of a file. `flags` are those of its description.
     pub fn like(name: &str, flags: i64) -> Style {
-        let name = name.split_once('+').map_or(name, |n| n.1);
-        let small: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
-        let small = small.to_lowercase();
+        let small = small(name);
         let has = |all: &[&str]| all.iter().any(|w| small.contains(w));
-        let known = FAMILIES
-            .iter()
-            .enumerate()
-            .flat_map(|(i, f)| f.names.iter().map(move |n| (i, n)))
-            .filter(|(_, n)| small.starts_with(**n))
-            .max_by_key(|(_, n)| n.len());
-        let family = known.map_or_else(
-            || match flags {
-                _ if has(&["mono", "code", "typewriter"]) || flags & 1 != 0 => COURIER,
-                _ if has(&["serif", "roman", "song", "ming"]) && !has(&["sans"])
-                    || flags & 2 != 0 =>
-                {
-                    TIMES
-                }
-                _ => ARIAL,
-            },
-            |k| k.0,
-        );
+        let family = named(&small).unwrap_or_else(|| match flags {
+            _ if has(&["mono", "code", "typewriter"]) || flags & 1 != 0 => COURIER,
+            _ if has(&["serif", "roman", "song", "ming"]) && !has(&["sans"]) || flags & 2 != 0 => {
+                TIMES
+            }
+            _ => ARIAL,
+        });
         Style {
             family,
             bold: has(&["bold", "black", "heavy", "semibold"]) || flags & (1 << 18) != 0,
             slanted: has(&["italic", "oblique", "slanted", "cmti"]) || flags & 64 != 0,
         }
     }
+}
+
+/// The name of a font without what is not its letters.
+fn small(name: &str) -> String {
+    let name = name.split_once('+').map_or(name, |n| n.1);
+    let small: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    small.to_lowercase()
+}
+
+fn named(small: &str) -> Option<usize> {
+    let all = FAMILIES.iter().enumerate();
+    all.flat_map(|(i, f)| f.names.iter().map(move |n| (i, n)))
+        .filter(|(_, n)| small.starts_with(**n))
+        .max_by_key(|(_, n)| n.len())
+        .map(|k| k.0)
 }
 
 struct Loaded {
@@ -471,12 +478,13 @@ impl Loaded {
         file.set("Length1", small.len() as i64);
         let file = paper.add_stream(file, small);
         // Six letters that tell this part of the font from all others in the file.
-        let taken = paper.font_names();
-        let tagged = (file.0..).map(|n| {
+        let taken = paper.font_tags();
+        let mut tags = (file.0..).map(|n| {
             let letter = |i: u32| (b'A' + (n / 26u32.pow(i) % 26) as u8) as char;
-            format!("{}+{called}", (0..6).map(letter).collect::<String>())
+            (0..6).map(letter).collect::<String>()
         });
-        let called = tagged.into_iter().find(|c| !taken.contains(c.as_bytes()))?;
+        let tag = tags.find(|t| !taken.contains(t.as_bytes()))?;
+        let called = format!("{tag}+{called}");
         let bbox = face.global_bounding_box();
         let mut about = Dictionary::new();
         about.set("Type", name("FontDescriptor"));

@@ -54,6 +54,7 @@ features = [
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
     "Win32_UI_Input_Ime",
     "Win32_UI_WindowsAndMessaging",
 ]

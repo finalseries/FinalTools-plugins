@@ -147,20 +147,33 @@ impl Pack {
 /// The text of a part, which says it is in UTF-8: that is how it is written when it is changed.
 fn decode(bytes: Vec<u8>) -> Option<String> {
     let mut text = unicode(bytes)?;
-    if text.starts_with("<?xml") {
-        let end = text.find("?>")?;
-        if let Some(at) = text[..end].find("encoding") {
-            let value = text[at..end].find(['"', '\'']).map(|q| at + q + 1);
-            let value = value.and_then(|a| {
-                let len = text[a..end].find(['"', '\''])?;
-                Some(a..a + len)
-            });
-            if let Some(value) = value.filter(|v| !text[v.clone()].eq_ignore_ascii_case("utf-8")) {
-                text.replace_range(value, "UTF-8");
-            }
-        }
+    let value = declared(&text);
+    if let Some(value) = value.filter(|v| !text[v.clone()].eq_ignore_ascii_case("utf-8")) {
+        text.replace_range(value, "UTF-8");
     }
     Some(text)
+}
+
+/// Where the declaration at the beginning of a part says its encoding.
+fn declared(text: &str) -> Option<std::ops::Range<usize>> {
+    let blank = |c: char| c.is_ascii_whitespace();
+    // Not `<?xml-stylesheet`.
+    let inner = text
+        .strip_prefix("<?xml")
+        .filter(|r| r.starts_with(blank))?;
+    let mut rest = inner[..inner.find("?>")?].trim_start();
+    while !rest.is_empty() {
+        let (name, value) = rest.split_once('=')?;
+        let value = value.trim_start();
+        let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let (value, more) = value[1..].split_once(quote)?;
+        if name.trim() == "encoding" {
+            let at = value.as_ptr() as usize - text.as_ptr() as usize;
+            return Some(at..at + value.len());
+        }
+        rest = more.trim_start();
+    }
+    None
 }
 
 fn unicode(bytes: Vec<u8>) -> Option<String> {

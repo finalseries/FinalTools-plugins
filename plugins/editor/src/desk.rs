@@ -57,6 +57,7 @@ enum Page {
     Pdf(Entity<PdfView>),
 }
 
+const OTHER: &str = "文件已经重新打开过，没有放进去，请再选一次";
 const NO_PICTURE: &str = "这不是能放进来的图片";
 
 /// What a box below the buttons is for.
@@ -443,8 +444,21 @@ impl Desk {
         cx.notify();
     }
 
+    /// The view of a Word or PDF file, which is another one when the file is read again.
+    fn shown(&self) -> Option<gpui::EntityId> {
+        match &self.page {
+            Page::Word(view) => Some(view.entity_id()),
+            Page::Pdf(view) => Some(view.entity_id()),
+            _ => None,
+        }
+    }
+
     /// Asks for another PDF, whose pages come after the one that is looked at.
     fn ask_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Pdf(view) = &self.page else {
+            return;
+        };
+        let (view, after) = (view.clone(), view.read(cx).here_id());
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -461,12 +475,11 @@ impl Desk {
             let read = async move { File::load(&path).map(|f| f.1) };
             let read = cx.background_executor().spawn(read).await;
             let _ = desk.update(cx, |desk, cx| {
-                match (read, &desk.page) {
-                    (Ok(bytes), Page::Pdf(view)) => {
-                        view.update(cx, |v, cx| v.insert(&bytes, cx));
-                    }
-                    (Err(why), _) => desk.warn(format!("插入不了：{why}")),
-                    _ => {}
+                match read {
+                    // The person may have gone on meanwhile.
+                    Ok(_) if desk.shown() != Some(view.entity_id()) => desk.warn(OTHER),
+                    Ok(bytes) => view.update(cx, |v, cx| v.insert(after, &bytes, cx)),
+                    Err(why) => desk.warn(format!("插入不了：{why}")),
                 }
                 cx.notify();
             });
@@ -646,6 +659,9 @@ impl Desk {
             return self.home(cx);
         }
         self.saved = 0;
+        if let (Page::Pdf(view), false) = (&self.page, draft.typing.is_null()) {
+            view.update(cx, |v, cx| v.go_on(&draft.typing, window, cx));
+        }
         self.say("恢复了没有保存的修改，还没有写进文件");
         self.keep(cx);
         if self.kept {
@@ -713,15 +729,7 @@ impl Desk {
         if !self.dirty(cx) {
             return self.unkeep();
         }
-        let whole = match &self.page {
-            // With what is still being typed.
-            Page::Pdf(view) => view.update(cx, |v, cx| {
-                let bytes = v.draft(cx).or_else(|_| v.paper.write())?;
-                Ok((Body::Bytes(bytes.into()), Vec::new()))
-            }),
-            _ => self.whole(cx),
-        };
-        let body = match whole {
+        let body = match self.whole(cx) {
             Ok((Body::Text(text), _)) if hash(text.as_bytes()) == self.saved => {
                 return self.unkeep()
             }
@@ -734,7 +742,13 @@ impl Desk {
                 _ => return,
             },
         };
+        // Beside the file and not in it: the person has not said yet that it is to be there.
+        let typing = match &self.page {
+            Page::Pdf(view) => view.read(cx).pending(cx),
+            _ => Default::default(),
+        };
         let draft = Draft {
+            typing,
             path: self.file.path.clone(),
             known: self.file.known(),
             kind: self.kind,
@@ -1555,9 +1569,28 @@ impl Desk {
     fn picture(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let done = match &self.page {
             Page::Word(_) | Page::Pdf(_) => {
-                return self.read_picture(path.into(), window, cx, |desk, bytes, cx| {
+                let place = |desk: &Desk, cx: &App| match &desk.page {
+                    Page::Word(view) => {
+                        let editor = &view.read(cx).editor;
+                        Some((editor.revision(), editor.selection()))
+                    }
+                    _ => None,
+                };
+                let was = place(self, cx);
+                return self.read_picture(path.into(), window, cx, move |desk, bytes, cx| {
+                    let now = place(desk, cx);
                     let done = match &desk.page {
-                        Page::Word(view) => view.update(cx, |v, cx| v.insert_picture(&bytes, cx)),
+                        // Where the caret was has moved with what was typed since.
+                        Page::Word(_) if now.as_ref().map(|n| n.0) != was.as_ref().map(|w| w.0) => {
+                            return desk.warn("读图片时文档改过了，没有放进去，请再选一次");
+                        }
+                        Page::Word(view) => view.update(cx, |v, cx| {
+                            if let Some((_, (a, b))) = was {
+                                v.editor.go(a, false);
+                                v.editor.go(b, true);
+                            }
+                            v.insert_picture(&bytes, cx)
+                        }),
                         Page::Pdf(view) => view.update(cx, |v, cx| v.hold(&bytes, false, cx)),
                         _ => true,
                     };
@@ -1600,11 +1633,13 @@ impl Desk {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Desk, Vec<u8>, &mut Context<Desk>) + 'static,
     ) {
+        let view = self.shown();
         cx.spawn_in(window, async move |desk, cx| {
             let read = async move { crate::photo::load(&path) };
             let read = cx.background_executor().spawn(read).await;
             let _ = desk.update_in(cx, |desk, window, cx| {
                 match read {
+                    Ok(_) if desk.shown() != view => desk.warn(OTHER),
                     Ok(bytes) => then(desk, bytes, cx),
                     Err(why) => desk.warn(why),
                 }

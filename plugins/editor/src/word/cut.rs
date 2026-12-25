@@ -286,16 +286,42 @@ impl Par {
     /// Takes a field away that shows nothing since what was before the piece `at` is gone. One that never showed
     /// anything stays: Word has not worked it out yet.
     fn hollow(&mut self, at: usize) {
-        let is = |k: usize, kind: Pair| matches!(self.items.get(k).map(|i| &i.what), Some(What::Mark(m)) if m.kind == kind);
-        if at < 2 || !is(at - 1, Pair::FieldShows) || !is(at, Pair::FieldEnd) {
+        use Pair::{FieldBegin, FieldEnd, FieldPart, FieldShows};
+        // Marks of another sort may stand between those of the field. They stay.
+        let kind = |k: usize| match self.items.get(k).map(|i| &i.what) {
+            Some(What::Mark(m)) => match m.kind {
+                FieldBegin | FieldPart | FieldShows | FieldEnd => Some(Some(&m.kind)),
+                _ => Some(None),
+            },
+            _ => None,
+        };
+        let other = |k: &usize| kind(*k) == Some(None);
+        let Some(end) = (at..).find(|k| !other(k)) else {
             return;
-        }
-        let mut begin = at - 2;
-        while begin > 0 && is(begin, Pair::FieldPart) {
-            begin -= 1;
-        }
-        if is(begin, Pair::FieldBegin) {
-            self.items.drain(begin..=at);
+        };
+        let shows = (0..end).rev().find(|k| !other(k));
+        let Some(shows) = shows.filter(|k| kind(*k) == Some(Some(&FieldShows))) else {
+            return;
+        };
+        let begin = (0..shows)
+            .rev()
+            .find(|k| !other(k) && kind(*k) != Some(Some(&FieldPart)));
+        let begin = begin.filter(|k| kind(*k) == Some(Some(&FieldBegin)));
+        let (Some(begin), Some(Some(&FieldEnd))) = (begin, kind(end)) else {
+            return;
+        };
+        let gone: Vec<bool> = (begin..=end).map(|k| !other(&k)).collect();
+        let mut gone = std::iter::repeat_n(false, begin).chain(gone);
+        self.items.retain(|_| !gone.next().unwrap_or(false));
+    }
+
+    /// Takes the fields away that show nothing since something was taken out: those of these marks ([`emptied`]).
+    pub fn hollow_all(&mut self, marks: &[Rc<Mark>]) {
+        for mark in marks {
+            let is = |i: &Item| matches!(&i.what, What::Mark(m) if Rc::ptr_eq(m, mark));
+            if let Some(at) = self.items.iter().position(is) {
+                self.hollow(at + usize::from(mark.kind == Pair::FieldShows));
+            }
         }
     }
 
@@ -353,6 +379,32 @@ impl Par {
         });
         (look, within)
     }
+}
+
+/// The marks among pieces that were taken out where a field lost words it showed, while its other half was not there.
+pub fn emptied(gone: &[Item]) -> Vec<Rc<Mark>> {
+    let (mut out, mut open) = (Vec::new(), Vec::new());
+    let mut words = 0;
+    for item in gone {
+        words += item.what.len();
+        let What::Mark(mark) = &item.what else {
+            continue;
+        };
+        match mark.kind {
+            Pair::FieldBegin => open.push((None, 0)),
+            Pair::FieldShows => {
+                if let Some(last) = open.last_mut() {
+                    *last = (Some(mark), words);
+                }
+            }
+            // It began before all of this.
+            Pair::FieldEnd if open.pop().is_none() && words > 0 => out.push(mark.clone()),
+            _ => {}
+        }
+    }
+    let shows = open.into_iter().filter(|o| words > o.1);
+    out.extend(shows.filter_map(|o| o.0.cloned()));
+    out
 }
 
 /// Of the marks among pieces that were taken out, those that have to stay.

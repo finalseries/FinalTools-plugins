@@ -40,12 +40,12 @@ impl Op {
 
 /// All operators there are, but those only found within a picture.
 #[rustfmt::skip]
-const KNOWN: [&[u8]; 70] = [
+const KNOWN: [&[u8]; 71] = [
     b"b", b"B", b"b*", b"B*", b"BDC", b"BI", b"BMC", b"BT", b"BX", b"c", b"cm", b"CS", b"cs", b"d", b"d0", b"d1",
     b"Do", b"DP", b"EMC", b"ET", b"EX", b"f", b"F", b"f*", b"G", b"g", b"gs", b"h", b"i", b"j", b"J", b"K", b"k",
     b"l", b"m", b"M", b"MP", b"n", b"q", b"Q", b"re", b"RG", b"rg", b"ri", b"s", b"S", b"SC", b"sc", b"SCN",
     b"scn", b"sh", b"T*", b"Tc", b"Td", b"TD", b"Tf", b"Tj", b"TJ", b"TL", b"Tm", b"Tr", b"Ts", b"Tw", b"Tz",
-    b"v", b"w", b"W", b"W*", b"y", b"'",
+    b"v", b"w", b"W", b"W*", b"y", b"'", b"\"",
 ];
 
 struct Reader<'a> {
@@ -445,19 +445,31 @@ mod tests {
         let small = small.finish().unwrap();
         // Bytes that look like the end and operators after it.
         let trap = b"\x01 EI Q Q ";
-        let cases: [(&[u8], &[u8]); 5] = [
+        let cases: [(&[u8], &[u8]); 6] = [
             (b"/W 10 /H 1 /BPC 8 /CS /G", trap),
             (b"/W 80 /H 1 /IM true", trap),
             (b"/W 9 /H 9 /BPC 8 /CS /RGB /F /Fl", &small),
             (b"/W 9 /H 9 /F [/A85 /DCT]", b"ab EI Q Q ~>"),
             // Nothing tells how long this one is.
             (b"/W 9 /H 9 /F /DCT", b"\x01 EI abc EI (x) 5 Q"),
+            (b"/W 9 /H 9 /F /DCT", b"\x01"),
         ];
         for (about, data) in cases {
-            let bytes = [b"q BI ", about, b" ID ", data, b"\nEI Q 3 w"].concat();
+            let bytes = [
+                b"q BI ",
+                about,
+                b" ID ",
+                data,
+                b"\nEI BT 0 0 (abc) \" ET Q 3 w",
+            ]
+            .concat();
             let all = read(&bytes);
             let names: Vec<_> = all.iter().map(|o| &*o.name).collect();
-            assert_eq!(names, [&b"q"[..], b"BI", b"ID", b"Q", b"w"], "{about:?}");
+            assert_eq!(
+                names,
+                [&b"q"[..], b"BI", b"ID", b"BT", b"\"", b"ET", b"Q", b"w"],
+                "{about:?}"
+            );
         }
     }
 }

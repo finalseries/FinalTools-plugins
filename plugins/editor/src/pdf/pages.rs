@@ -6,6 +6,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::fonts;
 use super::paper::{is, references, signed, Paper, INHERITED};
+use super::tokens;
+use super::words::escaped;
 
 impl Paper {
     /// Turns a page by quarters, to the right.
@@ -86,7 +88,7 @@ impl Paper {
                 page.set("Parent", root);
                 from.push(*id);
             }
-            let form = p.join_form(&mut other);
+            let form = p.join_form(&mut other)?;
             let mut wanted = from;
             for object in &form {
                 references(object, &mut |r| wanted.push(r));
@@ -118,7 +120,7 @@ impl Paper {
 
 impl Paper {
     /// Makes the fields of another file's form some of this one's. Gives what they need besides themselves.
-    fn join_form(&mut self, other: &mut Document) -> Vec<Object> {
+    fn join_form(&mut self, other: &mut Document) -> Result<Vec<Object>, String> {
         let form = other.catalog().ok().and_then(|c| {
             let form = c.get_deref(b"AcroForm", other).ok()?;
             form.as_dict().ok().cloned()
@@ -128,35 +130,76 @@ impl Paper {
             all.and_then(|a| a.as_array().ok().cloned())
                 .unwrap_or_default()
         };
-        let Some(mut form) = form else {
-            return Vec::new();
+        let Some(form) = form else {
+            return Ok(Vec::new());
         };
+        if form.has(b"XFA") {
+            return Err("那个文件的表单是 XFA 的，插进来会丢掉里面的数据".into());
+        }
         let fields = list(other, &form, b"Fields");
         if fields.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let root = self.doc.trailer.get(b"Root");
         let root = root.and_then(Object::as_reference).ok();
         let catalog = root.and_then(|id| Some((id, self.dict(id)?.clone())));
-        let Some((root, mut catalog)) = catalog else {
-            return Vec::new();
-        };
+        let (root, mut catalog) = catalog.ok_or("文件的结构有损坏")?;
         let there = catalog.get(b"AcroForm").cloned().ok();
         let own = there.as_ref().and_then(|f| {
             let form = self.doc.dereference(f).ok()?.1;
             form.as_dict().ok().cloned()
         });
+        if own.as_ref().is_some_and(|f| f.has(b"XFA")) {
+            return Err("这个文件的表单是 XFA 的，插入别的表单会丢掉里面的数据".into());
+        }
         let own = own.filter(|f| !list(&self.doc, f, b"Fields").is_empty());
-        // The older way to fill a form says nothing of these pages.
-        form.remove(b"XFA");
         let Some(mut own) = own else {
             let form = Object::Dictionary(form);
             let id = self.add(form.clone());
             catalog.set("AcroForm", id);
             self.put(root, catalog);
-            return vec![form];
+            return Ok(vec![form]);
         };
-        own.remove(b"XFA");
+        // Fonts and the like the fields name. Where this form has another one of that name they get a new one.
+        let more = form.get_deref(b"DR", other).ok();
+        let more = more.and_then(|d| d.as_dict().ok().cloned());
+        let mut with = self.dict_in(&own, b"DR").cloned().unwrap_or_default();
+        let mut needed = Vec::new();
+        let mut fonts = BTreeMap::new();
+        for (key, value) in more.iter().flat_map(Dictionary::iter) {
+            let Ok((_, Object::Dictionary(value))) = other.dereference(value) else {
+                continue;
+            };
+            let mut mine = self.dict_in(&with, key).cloned().unwrap_or_default();
+            for (name, thing) in value.iter() {
+                let there = mine.get(name).and_then(|o| self.doc.dereference(o));
+                let new = other.dereference(thing);
+                // Those with parts of their own are never the same: the numbers of those differ.
+                if there.as_ref().ok().map(|o| o.1) == new.ok().map(|o| o.1) {
+                    continue;
+                }
+                let mut free = name.clone();
+                for n in 2.. {
+                    if !mine.has(&free) && (free == *name || !value.has(&free)) {
+                        break;
+                    }
+                    free = [name, format!("_{n}").as_bytes()].concat();
+                }
+                if free != *name && key == b"Font" {
+                    fonts.insert(name.clone(), free.clone());
+                }
+                needed.push(thing.clone());
+                mine.set(free, thing.clone());
+            }
+            with.set(key.clone(), mine);
+        }
+        own.set("DR", with);
+        let mut form = Object::Dictionary(form);
+        rename(&mut form, &fonts);
+        other.objects.values_mut().for_each(|o| rename(o, &fonts));
+        let Object::Dictionary(form) = form else {
+            return Ok(Vec::new());
+        };
         let called = |doc: &Document, field: &Object| {
             let field = doc.dereference(field).ok()?.1.as_dict().ok()?;
             let name = field.get_deref(b"T", doc).ok()?.as_str().ok()?;
@@ -164,7 +207,6 @@ impl Paper {
         };
         let mut all = list(&self.doc, &own, b"Fields");
         let mut names: Vec<String> = all.iter().filter_map(|f| called(&self.doc, f)).collect();
-        let look = form.get(b"DA").cloned().ok();
         for field in &fields {
             let name = called(other, field).unwrap_or_default();
             let free = std::iter::once(name.clone())
@@ -179,8 +221,11 @@ impl Paper {
                 if free != name {
                     dict.set("T", fonts::text(&free));
                 }
-                if let Some(look) = look.as_ref().filter(|_| !dict.has(b"DA")) {
-                    dict.set("DA", look.clone());
+                // What that form says for all of its fields.
+                for key in [&b"DA"[..], b"Q"] {
+                    if let (Ok(all), false) = (form.get(key), dict.has(key)) {
+                        dict.set(key, all.clone());
+                    }
                 }
             }
             names.push(free);
@@ -190,23 +235,13 @@ impl Paper {
         if matches!(form.get(b"NeedAppearances"), Ok(Object::Boolean(true))) {
             own.set("NeedAppearances", true);
         }
-        // Fonts and the like the fields name, where this form has no others of that name.
-        let more = form.get_deref(b"DR", other).ok();
-        let more = more.and_then(|d| d.as_dict().ok().cloned());
-        let mut with = self.dict_in(&own, b"DR").cloned().unwrap_or_default();
-        let mut needed = Vec::new();
-        for (key, value) in more.iter().flat_map(Dictionary::iter) {
-            let Ok((_, Object::Dictionary(value))) = other.dereference(value) else {
-                continue;
-            };
-            let mut mine = self.dict_in(&with, key).cloned().unwrap_or_default();
-            for (name, thing) in value.iter().filter(|v| !mine.has(v.0)).collect::<Vec<_>>() {
-                needed.push(thing.clone());
-                mine.set(name.clone(), thing.clone());
-            }
-            with.set(key.clone(), mine);
+        // In which order those are worked out that depend on others.
+        let order = list(other, &form, b"CO");
+        if !order.is_empty() {
+            let own_order = list(&self.doc, &own, b"CO");
+            own.set("CO", [own_order, order.clone()].concat());
+            needed.extend(order);
         }
-        own.set("DR", with);
         match there {
             Some(Object::Reference(id)) => self.put(id, own),
             _ => {
@@ -215,13 +250,51 @@ impl Paper {
             }
         }
         needed.extend(fields);
-        needed
+        Ok(needed)
     }
 }
 
+/// Gives fonts other names where the look of a field says them.
+fn rename(object: &mut Object, fonts: &BTreeMap<Vec<u8>, Vec<u8>>) {
+    if fonts.is_empty() {
+        return;
+    }
+    match object {
+        Object::Array(list) => list.iter_mut().for_each(|o| rename(o, fonts)),
+        Object::Stream(stream) => stream.dict.iter_mut().for_each(|(_, o)| rename(o, fonts)),
+        Object::Dictionary(dict) => {
+            for (key, value) in dict.iter_mut() {
+                match value {
+                    Object::String(look, _) if key == b"DA" => {
+                        let read = tokens::read(look);
+                        let set = read.iter().rev().filter(|o| o.name == b"Tf");
+                        for op in set {
+                            let Some(tokens::Value::Name(name)) = op.given.first() else {
+                                continue;
+                            };
+                            if let Some(new) = fonts.get(name) {
+                                let size = op.numbers::<1>().map_or(0., |n| n[0]);
+                                let name = String::from_utf8_lossy(&escaped(new)).into_owned();
+                                let new = format!("/{name} {size} Tf");
+                                look.splice(op.span.clone(), new.into_bytes());
+                            }
+                        }
+                    }
+                    value => rename(value, fonts),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+type Places = BTreeMap<Vec<u8>, Object>;
+
 /// Makes links that lead to a place by a name of the file's own lead there without it: the names stay behind.
 fn resolve(doc: &mut Document) {
-    let mut names: BTreeMap<Vec<u8>, Object> = BTreeMap::new();
+    // A name and a text that read the same are not.
+    let mut old_names: Places = BTreeMap::new();
+    let mut names: Places = BTreeMap::new();
     if let Ok(catalog) = doc.catalog() {
         let place = |to: &Object| {
             let to = doc.dereference(to).ok()?.1;
@@ -232,7 +305,7 @@ fn resolve(doc: &mut Document) {
             matches!(to, Object::Array(_)).then(|| to.clone())
         };
         if let Ok(Object::Dictionary(old)) = catalog.get_deref(b"Dests", doc) {
-            names.extend(old.iter().filter_map(|(k, v)| Some((k.clone(), place(v)?))));
+            old_names.extend(old.iter().filter_map(|(k, v)| Some((k.clone(), place(v)?))));
         }
         let tree = catalog.get_deref(b"Names", doc);
         let tree = tree.and_then(|n| n.as_dict()?.get_deref(b"Dests", doc));
@@ -258,28 +331,30 @@ fn resolve(doc: &mut Document) {
             }
         }
     }
-    fn lead(object: &mut Object, names: &BTreeMap<Vec<u8>, Object>) {
+    fn lead(object: &mut Object, all: [&Places; 2]) {
         match object {
-            Object::Array(list) => list.iter_mut().for_each(|o| lead(o, names)),
+            Object::Array(list) => list.iter_mut().for_each(|o| lead(o, all)),
             Object::Dictionary(dict) => {
                 let go = is(dict, b"S", b"GoTo");
                 for (key, may) in [(&b"Dest"[..], true), (b"D", go)] {
-                    let name = match dict.get(key) {
-                        Ok(Object::Name(name) | Object::String(name, _)) if may => name.clone(),
+                    let to = match dict.get(key) {
+                        Ok(Object::Name(name)) if may => all[0].get(name),
+                        Ok(Object::String(name, _)) if may => all[1].get(name),
                         _ => continue,
                     };
-                    match names.get(&name) {
+                    match to {
                         Some(to) => dict.set(key, to.clone()),
                         // Another place of this name would be a wrong one.
                         None => drop(dict.remove(key)),
                     }
                 }
-                dict.iter_mut().for_each(|(_, o)| lead(o, names));
+                dict.iter_mut().for_each(|(_, o)| lead(o, all));
             }
             _ => {}
         }
     }
-    doc.objects.values_mut().for_each(|o| lead(o, &names));
+    let all = [&old_names, &names];
+    doc.objects.values_mut().for_each(|o| lead(o, all));
 }
 
 fn above(doc: &Document, page: ObjectId, key: &[u8]) -> Option<Object> {
