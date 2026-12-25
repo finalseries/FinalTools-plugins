@@ -151,47 +151,84 @@ pub fn png(input: &mut Input) -> Result<Marks, Fault> {
             return Err(fault);
         }
     }
-    const TAIL: u64 = 1 << 16;
-    let tail = at(input, input.size().saturating_sub(TAIL), TAIL as usize)?;
-    // Mostly the last there is.
-    let ends = tail
-        .windows(12)
-        .rev()
-        .any(|w| w == b"\0\0\0\0IEND\xAE\x42\x60\x82");
-    marks.is_cut = !ends && !has_end(input)?;
+    let rest = rest(input)?;
+    marks.is_cut = !rest.ends;
     if marks.turn == Turn::NONE {
-        // The notes may also be after the dots.
-        let mut places = tail.windows(8).enumerate().rev();
-        let found = places.find(|(_, w)| w[4..] == *b"eXIf").map(|(n, _)| n);
-        let notes = found.and_then(|n| {
-            let length = u32::from_be_bytes(*tail[n..].first_chunk()?) as usize;
-            tail[n + 8..].get(..length)
-        });
-        marks.turn = notes.map_or(Turn::NONE, noted);
+        marks.turn = rest.notes.as_deref().map_or(Turn::NONE, noted);
     }
     Ok(marks)
 }
 
-/// Whether the pieces of a PNG go on to the last one.
-fn has_end(input: &mut Input) -> Result<bool, Fault> {
-    let (mut file, failed) = File::new(input);
-    let mut look = || -> std::io::Result<()> {
-        file.seek(SeekFrom::Start(8))?;
-        loop {
-            let mut head = [0; 8];
-            file.read_exact(&mut head)?;
-            if &head[4..] == b"IEND" {
-                return Ok(());
+/// What a PNG has beside its dots, behind them.
+#[derive(Default)]
+struct Rest {
+    /// It goes on to the last piece, and that is whole.
+    ends: bool,
+    notes: Option<Vec<u8>>,
+}
+
+const LAST: &[u8] = b"\0\0\0\0IEND\xAE\x42\x60\x82";
+
+/// Goes from piece to piece, each of which says how long it is.
+fn rest(input: &mut Input) -> Result<Rest, Fault> {
+    /// More than notes are.
+    const NOTES: usize = 1 << 20;
+    let mut found = Rest::default();
+    let mut from = 8;
+    let mut is_behind = false;
+    // Each may be read from far away.
+    for _ in 0..1_024 {
+        let head = at(input, from, LAST.len())?;
+        let (Some(length), Some(kind)) = (head.first_chunk(), head.get(4..8)) else {
+            return Ok(found);
+        };
+        let length = u32::from_be_bytes(*length);
+        // With what it is checked with.
+        let whole = u64::from(length) + 12;
+        match kind {
+            b"IEND" => {
+                found.ends = head == LAST;
+                return Ok(found);
             }
-            let [a, b, c, d, ..] = head;
-            // And what it is checked with.
-            file.seek_relative(i64::from(u32::from_be_bytes([a, b, c, d])) + 4)?;
+            b"IDAT" => {
+                is_behind = true;
+                // Mostly many of one length follow each other. The last of them is found as in a dictionary.
+                let mut same = |n: u64| -> Result<bool, Fault> {
+                    Ok(at(input, from.saturating_add(whole.saturating_mul(n)), 8)? == head[..8])
+                };
+                let (mut last, mut by) = (0, 1);
+                while same(last + by)? {
+                    last += by;
+                    by *= 2;
+                }
+                while by > 1 {
+                    by /= 2;
+                    if same(last + by)? {
+                        last += by;
+                    }
+                }
+                from += whole * last;
+            }
+            b"eXIf" if is_behind && found.notes.is_none() => {
+                found.notes = Some(at(input, from + 8, NOTES.min(length as usize))?);
+            }
+            _ => {}
         }
-    };
-    match (look(), failed.why()) {
-        (Err(_), safe_read::worker::Problem::Reading(fault)) => Err(fault),
-        (found, _) => Ok(found.is_ok()),
+        from += whole;
     }
+    // Too many to go on. Mostly it is all right, and there is nothing after the last.
+    const TAIL: u64 = 1 << 16;
+    let tail = at(input, input.size().saturating_sub(TAIL), TAIL as usize)?;
+    found.ends = tail.windows(LAST.len()).rev().any(|w| w == LAST);
+    if found.notes.is_none() {
+        let mut places = tail.windows(8).enumerate().rev();
+        let place = places.find(|(_, w)| w[4..] == *b"eXIf").map(|(n, _)| n);
+        found.notes = place.and_then(|n| {
+            let length = u32::from_be_bytes(*tail[n..].first_chunk()?) as usize;
+            Some(tail[n + 8..].get(..length)?.to_vec())
+        });
+    }
+    Ok(found)
 }
 
 fn described(info: &png::Info) -> Described {
@@ -280,9 +317,7 @@ pub fn heif(input: &mut Input, costs: Costs) -> Result<Marks, Fault> {
             let inside = length.saturating_sub(begin).min(MOST) as usize;
             let inside = at(input, from + begin, inside)?;
             // After its version.
-            let all = within(inside.get(4..).unwrap_or_default(), b"iprp");
-            let all = all.and_then(|all| within(all, b"ipco"));
-            found = all.map_or(found, colours);
+            found = shown_colours(inside.get(4..).unwrap_or_default());
             break;
         }
         match from.checked_add(length) {
@@ -329,10 +364,93 @@ fn within<'a>(all: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
         .map(|(_, inside)| inside)
 }
 
+/// Numbers, one after another.
+struct Numbers<'a>(&'a [u8]);
+
+impl Numbers<'_> {
+    fn next(&mut self, bytes: usize) -> Option<u32> {
+        let (number, rest) = self.0.split_at_checked(bytes)?;
+        self.0 = rest;
+        Some(number.iter().fold(0, |n, b| n << 8 | u32::from(*b)))
+    }
+
+    /// Of so many bytes, or of twice as many.
+    fn either(&mut self, wide: bool, bytes: usize) -> Option<u32> {
+        self.next(if wide { bytes * 2 } else { bytes })
+    }
+}
+
+/// Of the picture that is shown. A file has others too, as a small one of it, and what all of them are is in one list.
+fn shown_colours(meta: &[u8]) -> Described {
+    let Some(about) = within(meta, b"iprp") else {
+        return Described::Nothing;
+    };
+    let list: Vec<_> = within(about, b"ipco").map_or(Vec::new(), |all| pieces(all).collect());
+    let main = within(meta, b"pitm").and_then(|inside| {
+        let mut numbers = Numbers(inside);
+        let version = numbers.next(4)? >> 24;
+        numbers.either(version > 0, 2)
+    });
+    let Some(main) = main else {
+        return Described::Nothing;
+    };
+    let of = |items: &[u32]| {
+        let all = pieces(about).filter(|(kind, _)| kind == b"ipma");
+        let places = all.flat_map(|(_, inside)| belongs(inside, items));
+        // They are counted from 1 on.
+        let its = places.filter_map(|n| list.get((n as usize).checked_sub(1)?));
+        colours(its.copied())
+    };
+    match of(&[main]) {
+        // It may be put together of others, which say it then.
+        Described::Nothing => {
+            let parts = within(meta, b"iref").map_or(Vec::new(), |inside| parts(inside, main));
+            of(&parts)
+        }
+        found => found,
+    }
+}
+
+/// Which of the list are said of any of these.
+fn belongs(inside: &[u8], items: &[u32]) -> Vec<u32> {
+    let mut all = Vec::new();
+    let mut numbers = Numbers(inside);
+    let mut look = || -> Option<()> {
+        let how = numbers.next(4)?;
+        for _ in 0..numbers.next(4)? {
+            let is_one = items.contains(&numbers.either(how >> 24 > 0, 2)?);
+            for _ in 0..numbers.next(1)? {
+                // The first bit is whether whoever does not know it may show it.
+                let wide = how & 1 == 1;
+                let place = numbers.either(wide, 1)? & if wide { 0x7FFF } else { 0x7F };
+                if is_one {
+                    all.push(place);
+                }
+            }
+        }
+        None
+    };
+    let _ = look();
+    all
+}
+
+/// What that one is put together of.
+fn parts(inside: &[u8], main: u32) -> Vec<u32> {
+    let wide = inside.first().is_some_and(|version| *version > 0);
+    let all = pieces(inside.get(4..).unwrap_or_default()).filter(|(kind, _)| kind == b"dimg");
+    let its = all.filter_map(|(_, inside)| {
+        let mut numbers = Numbers(inside);
+        (numbers.either(wide, 2)? == main).then_some(())?;
+        let count = numbers.next(2)?;
+        Some((0..count).map_while(move |_| numbers.either(wide, 2)))
+    });
+    its.flatten().collect()
+}
+
 /// A profile says more than the numbers.
-fn colours(all: &[u8]) -> Described {
+fn colours<'a>(all: impl Iterator<Item = ([u8; 4], &'a [u8])>) -> Described {
     let mut found = Described::Nothing;
-    for (_, inside) in pieces(all).filter(|(kind, _)| kind == b"colr") {
+    for (_, inside) in all.filter(|(kind, _)| kind == b"colr") {
         match inside.split_at_checked(4) {
             Some((b"prof" | b"rICC", profile)) => return Described::Icc(profile.to_vec()),
             Some((b"nclx", [_, primaries, _, transfer, ..])) if found == Described::Nothing => {
@@ -452,6 +570,7 @@ mod tests {
             primaries: 9,
             transfer: 16,
         };
+        let colours = |all: &[u8]| colours(pieces(all));
         assert_eq!(colours(&[&other[..], &numbers].concat()), bright);
         assert_eq!(colours(&screen), Described::Nothing);
         let both = [&numbers[..], &other, &profile].concat();
@@ -463,6 +582,53 @@ mod tests {
         assert_eq!(colours(b"\0\0\0\x07colr"), Described::Nothing);
         assert_eq!(colours(b"\xFF\xFF\xFF\xFFcolrnclx\0\x09\0\x10"), bright);
         assert_eq!(colours(b"\0\0\0\0colr"), Described::Nothing);
+    }
+
+    #[test]
+    fn the_colours_are_those_of_the_picture_that_is_shown() {
+        let list = [
+            boxed(b"colr", b"profSMALL"),
+            boxed(b"ispe", &[0; 12]),
+            boxed(b"colr", b"nclx\0\x09\0\x10\0\x09\x80"),
+        ]
+        .concat();
+        let meta = |main: u8, wide: bool, parts: &[u8]| {
+            let belongs: &[u8] = if wide {
+                // 1: the size. 2: the small one's. 3: the numbers.
+                &[
+                    1, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1, 1, 0, 2, 0, 0, 0, 2, 1, 0x80, 1, 0, 0, 0,
+                    3, 2, 0, 2, 0x80, 3,
+                ]
+            } else {
+                &[
+                    0, 0, 0, 0, 0, 0, 0, 3, 0, 1, 1, 2, 0, 2, 1, 0x81, 0, 3, 2, 2, 0x83,
+                ]
+            };
+            let about = [boxed(b"ipco", &list), boxed(b"ipma", belongs)].concat();
+            let made = [&[0, main, 0, parts.len() as u8 / 2][..], parts].concat();
+            [
+                boxed(b"pitm", &[0, 0, 0, 0, 0, main]),
+                boxed(b"iref", &[&[0; 4][..], &boxed(b"dimg", &made)].concat()),
+                boxed(b"iprp", &about),
+            ]
+            .concat()
+        };
+        let bright = Described::Coded {
+            primaries: 9,
+            transfer: 16,
+        };
+        let small = Described::Icc(b"SMALL".to_vec());
+        for wide in [false, true] {
+            assert_eq!(shown_colours(&meta(1, wide, &[])), Described::Nothing);
+            assert_eq!(shown_colours(&meta(2, wide, &[])), small);
+            assert_eq!(shown_colours(&meta(3, wide, &[])), bright);
+            // Put together of the third.
+            assert_eq!(shown_colours(&meta(1, wide, &[0, 3])), bright);
+            let whole = meta(1, wide, &[0, 3]);
+            for n in 0..whole.len() {
+                shown_colours(&whole[..n]);
+            }
+        }
     }
 
     #[test]

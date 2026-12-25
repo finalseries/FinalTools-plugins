@@ -18,27 +18,33 @@ pub enum Dots {
     Rgb,
     Rgba,
     Gray,
+    /// And how much is seen of it.
+    GrayClear,
     Cmyk,
     /// These with 16 bits a colour.
     Rgb16,
     Rgba16,
     Gray16,
+    GrayClear16,
 }
 
 impl Dots {
     pub fn bytes(self) -> usize {
         match self {
             Dots::Gray => 1,
-            Dots::Gray16 => 2,
+            Dots::Gray16 | Dots::GrayClear => 2,
             Dots::Bgr | Dots::Rgb => 3,
-            Dots::Bgra | Dots::Rgba | Dots::Cmyk => 4,
+            Dots::Bgra | Dots::Rgba | Dots::Cmyk | Dots::GrayClear16 => 4,
             Dots::Rgb16 => 6,
             Dots::Rgba16 => 8,
         }
     }
 
     pub fn is_clear(self) -> bool {
-        matches!(self, Dots::Bgra | Dots::Rgba | Dots::Rgba16)
+        matches!(
+            self,
+            Dots::Bgra | Dots::Rgba | Dots::Rgba16 | Dots::GrayClear | Dots::GrayClear16
+        )
     }
 }
 
@@ -183,6 +189,7 @@ impl Paint {
             Dots::Rgb | Dots::Rgb16 => (Layout::Rgb, DataColorSpace::Rgb),
             Dots::Rgba | Dots::Rgba16 => (Layout::Rgba, DataColorSpace::Rgb),
             Dots::Gray | Dots::Gray16 => (Layout::Gray, DataColorSpace::Gray),
+            Dots::GrayClear | Dots::GrayClear16 => (Layout::GrayAlpha, DataColorSpace::Gray),
             Dots::Cmyk => (Layout::Rgba, DataColorSpace::Cmyk),
             Dots::Bgr | Dots::Bgra => return None,
         };
@@ -196,7 +203,11 @@ impl Paint {
         };
         let options = TransformOptions::default();
         let make = || {
-            if matches!(from, Dots::Rgb16 | Dots::Rgba16 | Dots::Gray16) {
+            let is_deep = matches!(
+                from,
+                Dots::Rgb16 | Dots::Rgba16 | Dots::Gray16 | Dots::GrayClear16
+            );
+            if is_deep {
                 let made = profile.create_transform_16bit(source, &to, target, options);
                 made.ok().map(How::Sixteen)
             } else {
@@ -254,6 +265,20 @@ impl Paint {
                 let from = shorts(row);
                 for (to, gray) in to.as_chunks_mut::<3>().0.iter_mut().zip(from) {
                     *to = [eight(gray); 3];
+                }
+            }
+            (How::Same, Dots::GrayClear) => {
+                let dots = row.as_chunks::<2>().0.iter();
+                for (to, [gray, seen]) in to.as_chunks_mut::<4>().0.iter_mut().zip(dots) {
+                    *to = [*gray, *gray, *gray, *seen];
+                }
+            }
+            (How::Same, Dots::GrayClear16) => {
+                let from = shorts(row);
+                let dots = from.as_chunks::<2>().0.iter();
+                for (to, dot) in to.as_chunks_mut::<4>().0.iter_mut().zip(dots) {
+                    let [gray, seen] = dot.map(eight);
+                    *to = [gray, gray, gray, seen];
                 }
             }
             // As much light as the four leave.

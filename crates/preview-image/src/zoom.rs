@@ -21,13 +21,15 @@ pub struct Zoom {
 
 impl Zoom {
     pub fn new(size: (u32, u32)) -> Zoom {
-        Zoom {
+        let mut zoom = Zoom {
             size: (size.0.into(), size.1.into()),
             room: (1.0, 1.0),
             scale: 1.0,
             at: (0.0, 0.0),
             fits: true,
-        }
+        };
+        zoom.fit();
+        zoom
     }
 
     pub fn scale(&self) -> f64 {
@@ -197,6 +199,13 @@ impl Zoom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_the_beginning_it_is_as_large_as_fits() {
+        let mut zoom = Zoom::new((6_000, 4_000));
+        zoom.set_room((1, 1));
+        assert_eq!((zoom.fits, zoom.whole()), (true, (1, 1)));
+    }
 
     fn zoom(size: (u32, u32), room: (u32, u32)) -> Zoom {
         let mut zoom = Zoom::new(size);

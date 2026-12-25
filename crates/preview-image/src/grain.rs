@@ -1,5 +1,36 @@
 //! Which dots of a row make a dot of another one that is longer or shorter: for both directions, the same way.
 
+/// All that one dot of a shorter row is made of: what it covers, that at the edges as far as it does.
+pub struct Cover {
+    pub first: u32,
+    pub last: u32,
+    begin: f64,
+    end: f64,
+}
+
+impl Cover {
+    /// Of dot `n` of a row that is `to` long, of one that is `from` long.
+    pub fn new(from: u32, to: u32, n: f64) -> Cover {
+        let step = f64::from(from) / f64::from(to);
+        let (begin, end) = (n * step, (n + 1.0) * step);
+        let most = from.saturating_sub(1);
+        let first = (begin as u32).min(most);
+        let last = ((end - 1e-6).ceil() - 1.0) as u32;
+        Cover {
+            first,
+            last: last.clamp(first, most),
+            begin,
+            end,
+        }
+    }
+
+    /// How much of it that dot is.
+    pub fn share(&self, m: u32) -> f32 {
+        let covered = self.end.min(f64::from(m) + 1.0) - self.begin.max(f64::from(m));
+        (covered / (self.end - self.begin)) as f32
+    }
+}
+
 /// For each dot of the new row, the ones it is made of and how much each counts. What counts adds up to 1.
 pub struct Axis {
     /// The first of them, and where its share is in `shares`.
@@ -36,19 +67,10 @@ impl Axis {
                     first as u32
                 }
             } else {
-                // All it covers, those at the edges as far as it does.
-                let (begin, end) = (n * step, (n + 1.0) * step);
-                let first = (begin as u32).min(last);
-                let mut m = first;
-                loop {
-                    let covered = end.min(f64::from(m) + 1.0) - begin.max(f64::from(m));
-                    axis.shares.push((covered / step) as f32);
-                    m += 1;
-                    if m > last || f64::from(m) + 1e-6 >= end {
-                        break;
-                    }
-                }
-                first
+                let cover = Cover::new(from, to, n);
+                let all = cover.first..=cover.last;
+                axis.shares.extend(all.map(|m| cover.share(m)));
+                cover.first
             };
             axis.spans.push((first, at));
         }

@@ -4,7 +4,9 @@
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,17 @@ struct Stage {
     folder: Folder,
     remote: Remote,
     thread: Option<JoinHandle<()>>,
+    /// One at a time: the windows of another would be found too. It goes last.
+    _alone: MutexGuard<'static, ()>,
+}
+
+/// Has the thread that looks at the memory end, also when the test does not hold.
+struct Done<'a>(&'a AtomicBool);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 fn nap(ms: u64) {
@@ -44,6 +57,8 @@ fn until(what: &str, done: impl Fn() -> bool) {
 
 impl Stage {
     fn new() -> Stage {
+        static ONE: Mutex<()> = Mutex::new(());
+        let alone = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let (give, given) = channel();
         let thread = std::thread::spawn(move || {
             let mut config = Config::new(WORKER);
@@ -65,6 +80,7 @@ impl Stage {
             folder: Folder::new(),
             remote: given.recv().unwrap(),
             thread: Some(thread),
+            _alone: alone,
         }
     }
 
@@ -540,11 +556,12 @@ fn no_picture_takes_more_memory_than_there_is_for_it() {
     }
     let small = make::png(&Dots::corners((64, 64)), Png::default());
     let small = stage.folder.file("small.png", small);
-    let most = std::sync::Mutex::new(0);
-    let done = std::sync::atomic::AtomicBool::new(false);
+    let most = Mutex::new(0);
+    let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _done = Done(&done);
         scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            while !done.load(Ordering::Relaxed) {
                 let now = memory();
                 let mut most = most.lock().unwrap();
                 *most = now.max(*most);
@@ -577,6 +594,5 @@ fn no_picture_takes_more_memory_than_there_is_for_it() {
             let is_known = std::env::var_os("PREVIEW_LOOK").is_some();
             assert!(is_known || showing.max(copying) <= 300_000_000, "{name}");
         }
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }

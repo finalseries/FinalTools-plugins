@@ -373,6 +373,90 @@ fn what_is_too_large_is_smaller_or_said_to_be() {
     assert!(shown.why().is_some() || shown.content().partial.is_some());
 }
 
+/// A piece of a PNG.
+fn piece(kind: &[u8; 4], inside: &[u8]) -> Vec<u8> {
+    let all = [&kind[..], inside].concat();
+    let length = (inside.len() as u32).to_be_bytes();
+    [&length[..], &all, &crc(&all).to_be_bytes()].concat()
+}
+
+#[test]
+fn what_is_behind_the_dots_counts_too() {
+    let folder = Folder::new();
+    let dots = Dots::corners((48, 32));
+    let png = make::png(&dots.stored(6), Png::default());
+    let (before, end) = png.split_at(png.len() - 12);
+    let notes = piece(b"eXIf", &make::notes(6));
+    // Much behind them, and dots in many pieces, of which some are of one length.
+    let much = piece(b"teSt", &vec![7; 200_000]);
+    let from = 8 + 25;
+    assert_eq!(&before[from + 4..][..4], b"IDAT");
+    let packed = &before[from + 8..before.len() - 4];
+    let few: Vec<u8> = packed.chunks(5).flat_map(|p| piece(b"IDAT", p)).collect();
+    for all in [
+        [before, &notes, &much, end].concat(),
+        [before, &much, &notes, end].concat(),
+        [&before[..from], &few, &much, &notes, &much, end].concat(),
+    ] {
+        let seen = see(folder.file("a.png", all));
+        has_corners(&seen, dots.size);
+        assert_eq!(seen.content().partial, None);
+    }
+    // All dots are there, and the last piece is not whole.
+    let gif = make::gif(&dots, 1, false);
+    let more = make::gif(&dots, 2, false);
+    for (name, all) in [
+        ("a.png", &png[..png.len() - 12]),
+        ("b.png", &png[..png.len() - 4]),
+        ("c.png", &png[..png.len() - 1]),
+        ("a.gif", &gif[..gif.len() - 1]),
+        ("b.gif", &more[..gif.len() + 5]),
+    ] {
+        let seen = see(folder.file(name, all));
+        let partial = seen.content().partial.expect(name);
+        assert_eq!(partial.why, Some(Reason::Damaged), "{name}");
+        assert!(seen.held().has_all(), "{name}");
+    }
+}
+
+#[test]
+fn a_profile_for_gray_is_also_for_gray_that_can_be_seen_through() {
+    let folder = Folder::new();
+    // As much light as the number says: on the screen that is a larger one.
+    let icc = moxcms::ColorProfile::new_gray_with_gamma(1.0);
+    let icc = icc.encode().unwrap();
+    for (depth, clear) in [(1, false), (1, true), (2, false), (2, true)] {
+        let mut info = png::Info::with_size(32, 32);
+        info.color_type = if clear {
+            png::ColorType::GrayscaleAlpha
+        } else {
+            png::ColorType::Grayscale
+        };
+        info.bit_depth = if depth == 1 {
+            png::BitDepth::Eight
+        } else {
+            png::BitDepth::Sixteen
+        };
+        info.icc_profile = Some(icc.as_slice().into());
+        let of = |seen: u8| {
+            let mut dot = vec![128; depth];
+            dot.extend(vec![seen; if clear { depth } else { 0 }]);
+            dot
+        };
+        let mut to = Vec::new();
+        let mut writer = png::Encoder::with_info(&mut to, info)
+            .unwrap()
+            .write_header()
+            .unwrap();
+        let row = [of(255).repeat(16), of(100).repeat(16)].concat();
+        writer.write_image_data(&row.repeat(32)).unwrap();
+        writer.finish().unwrap();
+        let seen = see(folder.file("gray.png", to));
+        seen.near(5, 5, [188, 188, 188, 255]);
+        seen.near(25, 5, [188, 188, 188, if clear { 100 } else { 255 }]);
+    }
+}
+
 /// <https://www.w3.org/TR/png-3/#D-CRCAppendix>
 fn crc(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |mut crc, byte| {

@@ -403,11 +403,14 @@ impl Pane {
             self.label();
         }
         self.name_content();
-        if !self.renew() && !changed {
-            self.redraw_content();
-        } else if changed {
+        if self.renew() {
+            return;
+        }
+        if changed {
             self.arrange();
             self.redraw();
+        } else {
+            self.redraw_content();
         }
     }
 

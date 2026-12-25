@@ -132,7 +132,12 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     if !there.contains(&true) {
         return Err(Problem::Damaged);
     }
-    let moves = is_all && matches!(decoder.next_frame_info(), Ok(Some(_)));
+    // What comes next may be another picture or the end, or neither.
+    let (moves, ends) = match is_all.then(|| decoder.next_frame_info()) {
+        Some(Ok(next)) => (next.is_some(), true),
+        Some(Err(_)) => (false, false),
+        None => (false, true),
+    };
     let profile = decoder.icc_profile().map(<[u8]>::to_vec);
     let described = profile.map_or(Described::Nothing, Described::Icc);
     let mut one = Vec::new();
@@ -171,7 +176,12 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         send.row(&row);
     }
     let any = send.end();
-    (any && is_all).then_some(()).ok_or(Problem::Damaged)
+    if let Problem::Reading(fault) = failed.why() {
+        return Err(fault.into());
+    }
+    (any && is_all && ends)
+        .then_some(())
+        .ok_or(Problem::Damaged)
 }
 
 /// <https://www.w3.org/TR/png-3/>
@@ -202,6 +212,8 @@ fn png(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         (png::ColorType::Grayscale, true) if is_gray => (1, Dots::Gray16),
         (png::ColorType::Grayscale, false) => (1, Dots::Rgb),
         (png::ColorType::Grayscale, true) => (1, Dots::Rgb16),
+        (png::ColorType::GrayscaleAlpha, false) if is_gray => (2, Dots::GrayClear),
+        (png::ColorType::GrayscaleAlpha, true) if is_gray => (2, Dots::GrayClear16),
         (png::ColorType::GrayscaleAlpha, false) => (2, Dots::Rgba),
         (png::ColorType::GrayscaleAlpha, true) => (2, Dots::Rgba16),
         (png::ColorType::Rgba, false) => (4, Dots::Rgba),

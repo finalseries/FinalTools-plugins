@@ -14,11 +14,12 @@ use common::make::{self, Dots, Png, BLUE, GREEN, RED, YELLOW};
 use common::{see, Folder, WORKER};
 use preview_image::copy::{finish, Came, Copier, MOST};
 use preview_image::held::Held;
-use windows::core::w;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_DIBV5};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// One test at a time.
 fn aside() -> MutexGuard<'static, ()> {
@@ -29,17 +30,35 @@ fn aside() -> MutexGuard<'static, ()> {
 }
 
 /// Open until it goes.
-struct Open;
+struct Open(Option<HWND>);
 
 impl Open {
     fn new() -> Open {
+        Open::of(None)
+    }
+
+    /// To put something there: that takes a window whose it is then.
+    fn own() -> Open {
+        let (class, name) = (w!("Static"), PCWSTR::null());
+        let (style, extended) = (WINDOW_STYLE(0), WINDOW_EX_STYLE(0));
+        let parent = Some(HWND_MESSAGE);
+        // SAFETY: one that nobody sees, which goes with this.
+        let window = unsafe {
+            CreateWindowExW(
+                extended, class, name, style, 0, 0, 0, 0, parent, None, None, None,
+            )
+        };
+        Open::of(Some(window.unwrap()))
+    }
+
+    fn of(window: Option<HWND>) -> Open {
         let by = Instant::now() + Duration::from_secs(2);
         // SAFETY: closed below.
-        while unsafe { OpenClipboard(None) }.is_err() {
+        while unsafe { OpenClipboard(window) }.is_err() {
             assert!(Instant::now() < by);
             std::thread::sleep(Duration::from_millis(5));
         }
-        Open
+        Open(window)
     }
 
     fn formats(&self) -> Vec<u32> {
@@ -80,8 +99,13 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        // SAFETY: it is open.
-        let _ = unsafe { CloseClipboard() };
+        // SAFETY: it is open, and the window is this thread's.
+        unsafe {
+            let _ = CloseClipboard();
+            if let Some(window) = self.0 {
+                let _ = DestroyWindow(window);
+            }
+        }
     }
 }
 
@@ -245,8 +269,7 @@ fn if_it_cannot_be_copied_what_was_there_is_there() {
     let seen = see(folder.file("a.png", make::png(&Dots::corners((40, 40)), Png::default())));
 
     // Another program has it open for longer than anybody waits.
-    let open = Open::new();
-    // Without a window nobody can put something there, so this one puts it there as nobody's.
+    let open = Open::own();
     open.put(TEXT, words);
     assert_eq!(copy(seen.held()), Came::Busy);
     drop(open);

@@ -356,7 +356,7 @@ unsafe fn picture(
             }
             let starved = file.starved.load(Ordering::Relaxed);
             for one in piece.chunks_exact(row) {
-                ends.row(one, dots.bytes(), starved, &mut send);
+                ends.row(one, dots.bytes(), starved, &mut |row| send.row(row));
             }
             is_all &= !starved;
             y += rows;
@@ -374,18 +374,21 @@ struct Ends {
 }
 
 impl Ends {
-    fn row(&mut self, row: &[u8], dot: usize, starved: bool, send: &mut Send) {
+    fn row(&mut self, row: &[u8], dot: usize, starved: bool, send: &mut dyn FnMut(&[u8])) {
         let is_plain = row[dot..] == row[..row.len() - dot];
-        if starved && is_plain && (self.count == 0 || self.row == row) {
+        let waits = starved && is_plain;
+        if !waits || self.row != row {
+            for _ in 0..std::mem::take(&mut self.count) {
+                send(&self.row);
+            }
+        }
+        if waits {
             self.row.clear();
             self.row.extend(row);
             self.count += 1;
-            return;
+        } else {
+            send(row);
         }
-        for _ in 0..std::mem::take(&mut self.count) {
-            send.row(&self.row);
-        }
-        send.row(row);
     }
 }
 
@@ -510,8 +513,11 @@ impl ISequentialStream_Impl for Stream_Impl {
         if into.is_null() {
             return STG_E_INVALIDPOINTER;
         }
-        // SAFETY: whoever calls has room for so many there.
-        let into = unsafe { std::slice::from_raw_parts_mut(into.cast::<u8>(), length as usize) };
+        // SAFETY: whoever calls has room for so many there. Nothing may have been written to it yet, so that is done first.
+        let into = unsafe {
+            into.cast::<u8>().write_bytes(0, length as usize);
+            std::slice::from_raw_parts_mut(into.cast::<u8>(), length as usize)
+        };
         let mut at = lock(&self.at);
         let got = match self.file.read(*at, into) {
             Ok(got) => got,
@@ -602,5 +608,26 @@ impl IStream_Impl for Stream_Impl {
             at: Mutex::new(at),
         }
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_that_windows_made_up_are_not_shown() {
+        let of = |rows: &[(&[u8], bool)]| {
+            let (mut ends, mut sent) = (Ends::default(), Vec::new());
+            for (row, starved) in rows {
+                ends.row(row, 1, *starved, &mut |row| sent.push(row.to_vec()));
+            }
+            sent.concat()
+        };
+        assert_eq!(of(&[(b"aa", false), (b"--", false)]), b"aa--");
+        assert_eq!(of(&[(b"ab", true), (b"--", true), (b"--", true)]), b"ab");
+        // One that is of one colour itself, right before them.
+        assert_eq!(of(&[(b"aa", true), (b"--", true), (b"--", true)]), b"aa");
+        assert_eq!(of(&[(b"--", true), (b"ab", true), (b"--", true)]), b"--ab");
     }
 }

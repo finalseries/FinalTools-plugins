@@ -324,8 +324,9 @@ mod tests {
     fn the_least_window_has_its_name_and_some_content() {
         for dpi in [96, 120, 144, 192] {
             let inside = at(units(LEAST.w - 16, dpi), units(LEAST.h - 8, dpi));
-            for notes in 0..12 {
-                let all = layout(inside, notes / 2, notes % 4 == 0, notes % 2 == 0, dpi);
+            for n in 0..24 {
+                let (notes, action, own) = (n / 4, n % 2 == 0, n / 2 % 2 == 0);
+                let all = layout(inside, notes, action, own, dpi);
                 assert_eq!(all.name.h, units(36, dpi));
                 assert!(all.content.h >= units(40, dpi), "{notes}");
                 assert_eq!(all.status.y + all.status.h, inside.h);

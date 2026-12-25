@@ -3,7 +3,7 @@
 use safe_read::worker::{Out, MAX_PART};
 
 use crate::color::Paint;
-use crate::grain::{dot, Axis};
+use crate::grain::{dot, Axis, Cover};
 use crate::part::{self, bytes_of, Sheet, HEAD};
 
 /// So many rows are handed over at a time, if they fit.
@@ -118,10 +118,13 @@ impl<'a, 'b> Send<'a, 'b> {
 struct Smaller {
     clear: bool,
     across: Axis,
-    down: Axis,
-    /// The next row that comes, and the next that is made.
+    /// How many rows there are, and how many are made of them.
+    rows: (u32, u32),
+    /// The next row that comes, and the next that is made. Only of that one it is known what it is made of: a high picture
+    /// has more rows than there is memory for.
     from: u32,
-    to: usize,
+    to: u32,
+    cover: Cover,
     sum: Vec<[f32; 4]>,
     row: Vec<u8>,
 }
@@ -131,9 +134,10 @@ impl Smaller {
         Smaller {
             clear,
             across: Axis::new(from.0, to.0, 0..to.0, false, false),
-            down: Axis::new(from.1, to.1, 0..to.1, false, false),
+            rows: (from.1, to.1),
             from: 0,
             to: 0,
+            cover: Cover::new(from.1, to.1, 0.0),
             sum: vec![[0.0; 4]; to.0 as usize],
             row: Vec::new(),
         }
@@ -141,16 +145,12 @@ impl Smaller {
 
     fn add(&mut self, row: &[u8], made: &mut dyn FnMut(&[u8])) {
         // One row may be in two of the new ones.
-        while self.to < self.down.len() {
-            let (first, shares) = self.down.at(self.to);
-            let last = first + shares.len() as u32 - 1;
-            if self.from < first {
-                break;
+        while self.to < self.rows.1 && self.from >= self.cover.first {
+            if self.from <= self.cover.last {
+                let share = self.cover.share(self.from);
+                self.across.add(row, self.clear, share, &mut self.sum);
             }
-            if let Some(share) = shares.get((self.from - first) as usize) {
-                self.across.add(row, self.clear, *share, &mut self.sum);
-            }
-            if self.from < last {
+            if self.from < self.cover.last {
                 break;
             }
             self.row.clear();
@@ -161,6 +161,7 @@ impl Smaller {
             made(&self.row);
             self.sum.fill([0.0; 4]);
             self.to += 1;
+            self.cover = Cover::new(self.rows.0, self.rows.1, self.to.into());
         }
         self.from += 1;
     }
@@ -169,6 +170,20 @@ impl Smaller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn however_high_it_is_only_one_row_is_kept() {
+        // With a number for each row that would be 800 MB.
+        let mut smaller = Smaller::new((1, 200_000_000), (1, 16_384), false);
+        let mut made = 0;
+        for _ in 0..100_000 {
+            smaller.add(&[9, 8, 7], &mut |row| {
+                assert_eq!(row, [9, 8, 7]);
+                made += 1;
+            });
+        }
+        assert_eq!(made, 100_000 / (200_000_000 / 16_384));
+    }
 
     #[test]
     fn smaller_row_by_row_is_as_if_made_at_once() {
