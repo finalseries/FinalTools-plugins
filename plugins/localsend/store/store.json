@@ -17,5 +17,9 @@
   "network": "只连接局域网里的设备",
   "running": "会一直在后台运行，等别的设备发来；可以关掉",
   "cost": "免费",
-  "note": "兼容 LocalSend 协议，不是 LocalSend 官方产品"
+  "note": "兼容 LocalSend 协议，不是 LocalSend 官方产品",
+  "shots": [
+    { "file": "send.png", "title": "拖进来，按一台设备" },
+    { "file": "moving.png", "title": "看进度，随时取消" }
+  ]
 }
