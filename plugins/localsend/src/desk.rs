@@ -1,0 +1,710 @@
+//! The window's side of the hub: what is chosen to be sent, what the person does there and at the cards, and the picture of
+//! it all ([`scene`]) that goes to the process with the windows.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::desktop::Picks;
+use crate::hub::{Cargo, Device, Hub, Item, Stage, State, Transfer};
+use crate::proto::{clean, MAX_FILES, PORT};
+use crate::scene::{
+    Act, Answer, Board, Card, Face, Friend, Look, Meeting, Peer, PeerState, Pick, Scene,
+};
+use crate::settings::folder;
+
+/// Transfers that may be on their way at once.
+const MOST: usize = 20;
+/// Folders inside each other that are looked into.
+const DEEPEST: usize = 24;
+/// Characters of a path.
+const PATH: usize = 120;
+/// Names in a question.
+const NAMED: usize = 3;
+/// Cards at once.
+const CARDS: usize = 5;
+/// How long a card stays that says that all went well.
+const NOTE: Duration = Duration::from_secs(10);
+
+/// One file or folder that was chosen, and the files it stands for.
+#[derive(Debug)]
+struct Picked {
+    pick: Pick,
+    items: Vec<Item>,
+}
+
+/// What only matters while the window is open.
+#[derive(Debug, Default)]
+pub struct Desk {
+    /// Which window it is.
+    id: u64,
+    raised: u64,
+    picked: Vec<Picked>,
+    picks: Picks,
+    words: String,
+    /// A text it opened with.
+    begun: (u64, String),
+    /// Another number for each other thing to be sent: what was sent before says nothing of this one.
+    pub batch: u64,
+    /// How many times folders are being read.
+    reading: usize,
+    meeting: Meeting,
+    note: Option<String>,
+}
+
+impl Desk {
+    /// What would be sent now: the files, or else the text.
+    fn cargo(&self) -> Option<Cargo> {
+        if !self.picked.is_empty() {
+            let items = self.picked.iter().flat_map(|p| p.items.iter().cloned());
+            return Some(Cargo::Files(Arc::new(items.collect())));
+        }
+        (!self.words.trim().is_empty()).then(|| Cargo::Text(self.words.as_str().into()))
+    }
+}
+
+/// Something at the corner of the screen.
+#[derive(Debug)]
+pub struct Note {
+    pub id: u64,
+    who: String,
+    look: Look,
+    secure: bool,
+    about: About,
+    until: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub enum About {
+    /// What the person says to it, once they do.
+    Question(Question, Option<Answer>),
+    Transfer(u64),
+    Text(Arc<str>),
+}
+
+/// What another device wants to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Question {
+    pub names: Vec<String>,
+    pub size: u64,
+}
+
+/// A path as a person reads it, its end rather than its beginning.
+fn path(path: &Path) -> String {
+    let whole = path.display().to_string();
+    let count = whole.chars().count();
+    if count <= PATH {
+        return clean(&whole, PATH);
+    }
+    let end: String = whole.chars().skip(count - PATH + 1).collect();
+    format!("…{}", clean(&end, PATH))
+}
+
+fn part(t: &Transfer) -> f32 {
+    let moved = t.moved.load(Ordering::Relaxed).min(t.total);
+    let part = match t.total {
+        0 => 1.,
+        total => (moved as f64 / total as f64).clamp(0., 1.),
+    };
+    // Less is not to be seen, and would be sent.
+    ((part * 1000.).floor() / 1000.) as f32
+}
+
+impl State {
+    /// The devices, and how it goes with what has this number.
+    pub fn peers(&self, batch: u64) -> Vec<Peer> {
+        let of = |d: &Device| Peer {
+            id: d.id,
+            name: d.alias.clone(),
+            model: d.model.clone(),
+            look: d.look,
+            secure: d.at.secure,
+            state: self.peer_state(d, batch),
+        };
+        self.devices.iter().map(of).collect()
+    }
+
+    fn peer_state(&self, device: &Device, batch: u64) -> PeerState {
+        let to = |t: &&Transfer| t.job.as_ref().is_some_and(|(d, _)| d.same(device));
+        let counts = |t: &&Transfer| !t.stage.over() || t.batch == batch;
+        // The newest are first.
+        let mut all = self.transfers.iter().filter(|t| t.out).filter(to);
+        let Some(t) = all.find(counts) else {
+            return PeerState::Idle;
+        };
+        let id = t.id;
+        match &t.stage {
+            Stage::Waiting => PeerState::Waiting(id),
+            Stage::Moving => PeerState::Moving {
+                id,
+                at: t.at_file,
+                part: part(t),
+            },
+            Stage::Pin(wrong) => PeerState::Pin { id, wrong: *wrong },
+            Stage::Done => PeerState::Done,
+            // The person knows.
+            Stage::Cancelled => PeerState::Idle,
+            Stage::Failed(why) => PeerState::Failed {
+                id,
+                short: match t.lost {
+                    0 if why == crate::hub::DECLINED => "没有接收 · 重试".into(),
+                    0 => "没有发送 · 重试".into(),
+                    lost => format!("{lost} 个失败 · 重试"),
+                },
+                why: why.clone(),
+            },
+        }
+    }
+
+    /// Whether another card finds room. A question and what comes always do: there is one at a time.
+    pub fn crowded(&self) -> bool {
+        let text = |n: &&Note| matches!(n.about, About::Text(_));
+        self.notes.iter().filter(text).count() >= CARDS - 2
+    }
+
+    pub fn put(&mut self, who: &str, look: Look, secure: bool, about: About) -> u64 {
+        let id = self.number();
+        self.notes.push(Note {
+            id,
+            who: who.into(),
+            look,
+            secure,
+            about,
+            until: None,
+        });
+        while self.notes.len() > CARDS {
+            let over = |n: &Note| match n.about {
+                About::Transfer(id) => {
+                    let mut all = self.transfers.iter();
+                    all.all(|t| t.id != id || t.stage.over())
+                }
+                _ => false,
+            };
+            let Some(old) = self.notes.iter().position(over) else {
+                break;
+            };
+            self.notes.remove(old);
+        }
+        id
+    }
+
+    pub fn note(&mut self, id: u64) -> Option<&mut Note> {
+        self.notes.iter_mut().find(|n| n.id == id)
+    }
+
+    /// The question's card says from now on how it goes with the transfer it became, or there is a new one for it.
+    pub fn follow(
+        &mut self,
+        card: Option<u64>,
+        transfer: u64,
+        who: &str,
+        look: Look,
+        secure: bool,
+    ) {
+        match card.and_then(|id| self.note(id)) {
+            Some(note) => note.about = About::Transfer(transfer),
+            None => _ = self.put(who, look, secure, About::Transfer(transfer)),
+        }
+    }
+
+    /// Takes away the cards that are over. When the next one is.
+    pub fn tidy(&mut self, now: Instant) -> Option<Instant> {
+        let transfers = &self.transfers;
+        self.notes.retain_mut(|note| {
+            if let About::Transfer(id) = note.about {
+                match transfers.iter().find(|t| t.id == id).map(|t| &t.stage) {
+                    None | Some(Stage::Cancelled) => return false,
+                    Some(Stage::Done) => _ = note.until.get_or_insert(now + NOTE),
+                    _ => {}
+                }
+            }
+            note.until.is_none_or(|until| until > now)
+        });
+        self.notes.iter().filter_map(|n| n.until).min()
+    }
+
+    pub fn picks(&self) -> Picks {
+        self.desk
+            .as_ref()
+            .map_or_else(Picks::default, |d| d.picks.clone())
+    }
+
+    fn picked(&mut self) {
+        let batch = self.number();
+        if let Some(desk) = &mut self.desk {
+            desk.batch = batch;
+            desk.picks = Picks {
+                count: batch,
+                all: Arc::new(desk.picked.iter().map(|p| p.pick.clone()).collect()),
+            };
+        }
+    }
+
+    fn card(&self, note: &Note) -> Option<Card> {
+        let face = match &note.about {
+            About::Question(q, None) => Face::Ask {
+                names: q.names.iter().take(NAMED).map(|n| clean(n, 40)).collect(),
+                count: q.names.len(),
+                size: q.size,
+            },
+            About::Question(_, Some(Answer::No)) => return None,
+            // It is about to become a transfer.
+            About::Question(q, Some(_)) => Face::Coming {
+                transfer: 0,
+                what: format!("{} 个文件", q.names.len()),
+                part: 0.,
+            },
+            About::Text(text) => Face::Text(text.to_string()),
+            About::Transfer(id) => {
+                let t = self.transfers.iter().find(|t| t.id == *id)?;
+                let (what, out, at) = (t.what.clone(), t.out, t.at.clone());
+                match &t.stage {
+                    Stage::Done => Face::Over { what, out, at },
+                    Stage::Failed(why) => Face::Broken {
+                        why: why.clone(),
+                        out,
+                        at,
+                    },
+                    Stage::Cancelled => return None,
+                    _ => Face::Coming {
+                        transfer: t.id,
+                        what,
+                        part: part(t),
+                    },
+                }
+            }
+        };
+        Some(Card {
+            id: note.id,
+            who: note.who.clone(),
+            look: note.look,
+            secure: note.secure,
+            face,
+        })
+    }
+}
+
+pub fn scene(state: &State) -> Scene {
+    let settings = &state.settings;
+    let board = state.desk.as_ref().map(|desk| Board {
+        raised: desk.raised,
+        alias: settings.alias.clone(),
+        receive: settings.receive,
+        folder: path(&folder(settings)),
+        usual: settings.folder.is_none(),
+        trusted: settings
+            .trusted
+            .iter()
+            .map(|t| Friend {
+                fingerprint: t.fingerprint.clone(),
+                alias: clean(&t.alias, 40),
+            })
+            .collect(),
+        peers: state.peers(desk.batch),
+        looking: state.looking(),
+        reading: desk.reading > 0,
+        deaf: state.deaf,
+        note: desk.note.clone(),
+        words: desk.begun.clone(),
+        meeting: desk.meeting.clone(),
+    });
+    Scene {
+        dark: state.dark,
+        board,
+        cards: state.notes.iter().filter_map(|n| state.card(n)).collect(),
+    }
+}
+
+/// What was found at the places a person chose.
+#[derive(Default)]
+struct Found {
+    picked: Vec<(PathBuf, String, bool, Vec<Item>)>,
+    count: usize,
+    /// There were more than can be sent.
+    more: bool,
+    /// Files and folders that could not be read, or are not gone into.
+    left: usize,
+}
+
+/// The files at these places, and those in the folders among them.
+fn collect(places: Vec<PathBuf>) -> Found {
+    fn add(path: &Path, name: String, deep: usize, items: &mut Vec<Item>, found: &mut Found) {
+        // Not what a link leads to: it may be a folder that this one is in.
+        let about = match path.symlink_metadata() {
+            Ok(about) if about.is_file() || (about.is_dir() && deep < DEEPEST) => about,
+            _ => return found.left += 1,
+        };
+        if about.is_file() {
+            if found.count >= MAX_FILES {
+                return found.more = true;
+            }
+            found.count += 1;
+            let (path, size) = (path.into(), about.len());
+            return items.push(Item { path, name, size });
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return found.left += 1;
+        };
+        let mut within: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => within.push(entry.path()),
+                Err(_) => found.left += 1,
+            }
+        }
+        within.sort();
+        for path in within {
+            if found.more {
+                break;
+            }
+            let own = path.file_name().unwrap_or_default().to_string_lossy();
+            add(&path, format!("{name}/{own}"), deep + 1, items, found);
+        }
+    }
+    let mut found = Found::default();
+    for path in places {
+        if found.more {
+            break;
+        }
+        // A drive has no name.
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        let name = name.unwrap_or_else(|| "磁盘".into());
+        let mut items = Vec::new();
+        let folder = path.is_dir();
+        add(&path, name.clone(), 0, &mut items, &mut found);
+        if !items.is_empty() {
+            found.picked.push((path, name, folder, items));
+        }
+    }
+    found
+}
+
+/// An address as a person types it, with a port or without.
+fn typed_address(text: &str) -> Option<(std::net::IpAddr, u16)> {
+    let text = text.trim().replace('：', ":").replace('。', ".");
+    if let Ok(at) = text.parse::<std::net::SocketAddrV4>() {
+        return Some(((*at.ip()).into(), at.port()));
+    }
+    Some((text.parse::<std::net::Ipv4Addr>().ok()?.into(), PORT))
+}
+
+impl Hub {
+    /// Opens the window, or brings it to the front. What is typed in the panel goes with the person, and what was sent of it.
+    pub fn open_window(self: &Arc<Hub>) {
+        self.change(|state| {
+            let raised = state.number();
+            let typed = state.view.typed.clone();
+            let batch = state.view.batch;
+            let desk = state.desk.get_or_insert_with(|| Desk {
+                id: raised,
+                batch,
+                ..Desk::default()
+            });
+            desk.raised = raised;
+            if !typed.trim().is_empty() {
+                desk.words.clone_from(&typed);
+                desk.begun = (raised, typed);
+                if desk.picked.is_empty() {
+                    desk.batch = batch;
+                }
+            }
+        });
+        self.tend();
+        self.look(false);
+    }
+
+    /// What the person did in the window or at a card. What needs a while goes to a thread.
+    pub fn act(self: &Arc<Hub>, act: Act) {
+        let quiet = matches!(act, Act::Up | Act::Dismiss(_) | Act::Answer(..));
+        if !quiet {
+            self.change(|state| {
+                if let Some(desk) = &mut state.desk {
+                    desk.note = None;
+                }
+            });
+        }
+        match act {
+            // What the panel was for is there now.
+            Act::Up => self.leave_panel(),
+            Act::Closed => {
+                self.change(|state| state.desk = None);
+                self.unwatched();
+            }
+            Act::Take(paths) => self.take(paths),
+            Act::Remove(id) => self.change(|state| {
+                if let Some(desk) = &mut state.desk {
+                    desk.picked.retain(|p| p.pick.id != id);
+                }
+                state.picked();
+            }),
+            Act::Clear => self.change(|state| {
+                if let Some(desk) = &mut state.desk {
+                    desk.picked.clear();
+                }
+                state.picked();
+            }),
+            Act::Words(words) => self.change(|state| {
+                let batch = state.number();
+                if let Some(desk) = &mut state.desk {
+                    desk.words = words;
+                    // Under files it waits, and what was sent of those still stands.
+                    if desk.picked.is_empty() {
+                        desk.batch = batch;
+                    }
+                }
+            }),
+            Act::Send(device) => {
+                let cargo = {
+                    let state = self.state();
+                    let desk = state.desk.as_ref();
+                    desk.and_then(|d| Some((d.cargo()?, d.batch)))
+                };
+                if let Some((cargo, batch)) = cargo {
+                    let sent = self.send_to(device, cargo, batch);
+                    self.say(sent.err());
+                }
+            }
+            Act::Cancel(id) => self.cancel(id),
+            Act::Again(id) => {
+                let again = self.again(id);
+                self.say(again.err());
+            }
+            Act::Pin(id, pin) => self.go_on(id, pin.trim()),
+            Act::Look => self.look(true),
+            Act::Meet(address) => self.meet_at(&address),
+            Act::Name(name) => self.change(|state| {
+                state.settings.name(&name);
+                self.store.keep(&state.settings);
+            }),
+            Act::Receive(on) => {
+                self.change(|state| {
+                    state.settings.receive = on;
+                    self.store.keep(&state.settings);
+                });
+                self.tend();
+            }
+            Act::Folder(folder) => self.change(|state| {
+                state.settings.folder = folder;
+                self.store.keep(&state.settings);
+            }),
+            Act::Forget(fingerprint) => self.change(|state| {
+                let trusted = &mut state.settings.trusted;
+                trusted.retain(|t| t.fingerprint != fingerprint);
+                self.store.keep(&state.settings);
+            }),
+            Act::Answer(id, answer) => self.change(|state| {
+                let Some(note) = state.note(id) else { return };
+                let secure = note.secure;
+                if let About::Question(_, said @ None) = &mut note.about {
+                    // One that has not shown who it is cannot be known again.
+                    *said = Some(match answer {
+                        Answer::Always if !secure => Answer::Yes,
+                        answer => answer,
+                    });
+                }
+            }),
+            Act::Dismiss(id) => self.change(|state| {
+                let question = |n: &Note| matches!(n.about, About::Question(..));
+                state.notes.retain(|n| n.id != id || question(n));
+            }),
+        }
+    }
+
+    fn say(&self, note: Option<String>) {
+        if note.is_some() {
+            self.change(|state| {
+                if let Some(desk) = &mut state.desk {
+                    desk.note = note;
+                }
+            });
+        }
+    }
+
+    /// The windows are gone, and nobody closed them: whatever they asked is answered with no.
+    pub fn front_gone(self: &Arc<Hub>) {
+        self.change(|state| {
+            state.desk = None;
+            state.notes.clear();
+        });
+        self.unwatched();
+    }
+
+    /// Asks over whatever is on the screen, until there is an answer or `gone` says that nobody waits for one. The answer,
+    /// and the card's number.
+    pub fn ask(
+        &self,
+        who: &str,
+        look: Look,
+        secure: bool,
+        question: Question,
+        gone: &mut dyn FnMut() -> bool,
+    ) -> (Answer, u64) {
+        let about = About::Question(question, None);
+        let id = self.change(|state| state.put(who, look, secure, about));
+        let answer = loop {
+            if gone() {
+                break Answer::No;
+            }
+            let mut state = self.wait(Duration::from_millis(100));
+            match state.note(id).map(|n| &n.about) {
+                Some(About::Question(_, None)) => {}
+                Some(About::Question(_, Some(answer))) => break *answer,
+                _ => break Answer::No,
+            }
+        };
+        if answer == Answer::No {
+            self.drop_note(id);
+        }
+        (answer, id)
+    }
+
+    pub fn drop_note(&self, id: u64) {
+        self.change(|state| state.notes.retain(|n| n.id != id));
+    }
+
+    /// Adds files, and folders with what is in them, to what is to be sent from this window.
+    fn take(self: &Arc<Hub>, places: Vec<PathBuf>) {
+        if places.is_empty() {
+            return;
+        }
+        let window = self.change(|state| {
+            let desk = state.desk.as_mut()?;
+            desk.reading += 1;
+            Some(desk.id)
+        });
+        let Some(window) = window else { return };
+        let hub = self.clone();
+        std::thread::spawn(move || {
+            let found = collect(places);
+            hub.change(|state| {
+                // Another window starts with nothing chosen.
+                if state.desk.as_ref().is_some_and(|d| d.id == window) {
+                    state.took(found);
+                }
+            });
+        });
+    }
+
+    fn meet_at(self: &Arc<Hub>, typed: &str) {
+        let meeting = |hub: &Hub, meeting| {
+            hub.change(|state| {
+                if let Some(desk) = &mut state.desk {
+                    desk.meeting = meeting;
+                }
+            });
+        };
+        let Some((ip, port)) = typed_address(typed) else {
+            let why = "这不是 IP 地址。它像 192.168.1.20，在对方的 LocalSend 里能看到。";
+            return meeting(self, Meeting::Failed(why.into()));
+        };
+        meeting(self, Meeting::Asking);
+        let hub = self.clone();
+        std::thread::spawn(move || {
+            let how = match hub.meet(ip, port) {
+                true => Meeting::Met(hub.state().number()),
+                false => Meeting::Failed(format!("{ip} 没有回应。请看对方有没有打开 LocalSend。")),
+            };
+            meeting(&hub, how);
+        });
+    }
+
+    /// Sends to the device with this number, or says why not.
+    pub fn send_to(self: &Arc<Hub>, id: u64, cargo: Cargo, batch: u64) -> Result<(), String> {
+        let device = {
+            let state = self.state();
+            state.room()?;
+            let device = state.devices.iter().find(|d| d.id == id).cloned();
+            device.ok_or("这台设备已经不在了，请重新搜索。")?
+        };
+        self.send(device, cargo, batch, None);
+        Ok(())
+    }
+
+    /// Goes on with this PIN.
+    fn go_on(self: &Arc<Hub>, id: u64, pin: &str) {
+        let job = {
+            let mut state = self.state();
+            let waits = |t: &&mut Transfer| matches!(t.stage, Stage::Pin(_));
+            let transfer = state.transfer(id).filter(waits);
+            transfer.and_then(|t| Some((t.job.clone()?, t.batch)))
+        };
+        if let Some(((device, cargo), batch)) = job.filter(|_| !pin.is_empty()) {
+            self.send(device, cargo, batch, Some((id, pin.into())));
+        }
+    }
+
+    /// Tries it once more, with what is still to be sent.
+    fn again(self: &Arc<Hub>, id: u64) -> Result<(), String> {
+        let found = {
+            let mut state = self.state();
+            state.room()?;
+            let over = |t: &&mut Transfer| t.stage.over();
+            let job = state.transfer(id).filter(over);
+            let job = job.and_then(|t| Some((t.job.clone()?, t.batch)));
+            job.map(|((device, cargo), batch)| {
+                // It may have another address by now.
+                let now = state.devices.iter().find(|d| d.same(&device)).cloned();
+                (now.unwrap_or(device), cargo, batch)
+            })
+        };
+        if let Some((device, cargo, batch)) = found {
+            self.change(|state| state.transfers.retain(|t| t.id != id));
+            self.send(device, cargo, batch, None);
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    /// Whether another transfer can begin now, or why not.
+    fn room(&self) -> Result<(), String> {
+        let count = self.transfers.iter().filter(|t| !t.stage.over()).count();
+        if count < MOST {
+            return Ok(());
+        }
+        Err(format!("同时最多传 {MOST} 项，等其中一项结束再发。"))
+    }
+
+    fn took(&mut self, found: Found) {
+        let Found {
+            picked,
+            mut more,
+            left,
+            ..
+        } = found;
+        let numbers: Vec<u64> = picked.iter().map(|_| self.number()).collect();
+        let Some(desk) = &mut self.desk else { return };
+        desk.reading = desk.reading.saturating_sub(1);
+        let all = desk.picked.iter().flat_map(|p| &p.items);
+        let mut had: HashSet<PathBuf> = all.map(|i| i.path.clone()).collect();
+        for ((path, name, folder, mut items), id) in picked.into_iter().zip(numbers) {
+            items.retain(|i| {
+                let new = !had.contains(&i.path);
+                more |= new && had.len() >= MAX_FILES;
+                new && had.len() < MAX_FILES && had.insert(i.path.clone())
+            });
+            if items.is_empty() {
+                continue;
+            }
+            let pick = Pick {
+                id,
+                path,
+                name: clean(&name, PATH),
+                size: items.iter().fold(0u64, |sum, i| sum.saturating_add(i.size)),
+                files: folder.then_some(items.len()),
+            };
+            desk.picked.push(Picked { pick, items });
+        }
+        let mut note = String::new();
+        if more {
+            note += &format!("一次最多发送 {MAX_FILES} 个文件，其余的没有加进来。");
+        }
+        if left > 0 {
+            note += &format!("有 {left} 项没有加进来：读不了，是链接，或者文件夹套得太深。");
+        }
+        desk.note = (!note.is_empty()).then_some(note);
+        self.picked();
+    }
+}

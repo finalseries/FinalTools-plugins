@@ -1,0 +1,350 @@
+//! The cards at the corner of the screen: who wants to send something, how far it is, and what came. They leave the keyboard
+//! where it is, and none of them says yes by itself or with Enter.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, ease_out_quint, px, relative, Animation, AnimationExt, AnyElement, ClipboardItem,
+    Context, FontWeight, Role, SharedString, Toggled, Window,
+};
+
+use super::parts::{button, disc, font, glyph, shadow, tap, Weight, TICK};
+use super::{native, theme, Say};
+use crate::proto::size;
+use crate::scene::{Act, Answer, Card, Face};
+use crate::win;
+
+/// A card, what is between it and the edge of the screen, and room for its shadow on the other sides.
+const CARD: f32 = 348.;
+const EDGE: f32 = 16.;
+const ROOM: f32 = 40.;
+const GAP: f32 = 10.;
+/// The window's size before the cards are known.
+pub const WIDE: f32 = ROOM + CARD + EDGE;
+pub const HIGH: f32 = 280.;
+/// How long a card says that its text was copied.
+const COPIED: Duration = Duration::from_millis(1200);
+
+pub struct Cards {
+    all: Vec<Card>,
+    say: Say,
+    /// Those on which the person agreed to be asked no more.
+    always: HashSet<u64>,
+    copied: HashSet<u64>,
+    /// The height of all of them, once drawn.
+    high: f32,
+}
+
+impl Cards {
+    pub fn new(all: Vec<Card>, say: Say) -> Cards {
+        Cards {
+            all,
+            say,
+            always: HashSet::new(),
+            copied: HashSet::new(),
+            high: 0.,
+        }
+    }
+
+    pub fn told(&mut self, all: Vec<Card>, cx: &mut Context<Self>) {
+        self.always.retain(|id| all.iter().any(|c| c.id == *id));
+        self.copied.retain(|id| all.iter().any(|c| c.id == *id));
+        self.all = all;
+        cx.notify();
+    }
+
+    /// The window is as large as what is in it.
+    fn measured(&mut self, high: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if (high - self.high).abs() < 0.5 {
+            return;
+        }
+        self.high = high;
+        let scale = window.scale_factor();
+        let points = |of: f32| (of * scale).round() as i32;
+        let (wide, high) = (points(WIDE), points(high + ROOM + EDGE));
+        if let Some(window) = native(window) {
+            // Windows says at once that it is another size, which is heard only when this is over.
+            cx.spawn(async move |_, _| win::corner(window, wide, high))
+                .detach();
+        }
+    }
+
+    fn copy(&mut self, id: u64, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
+        self.copied.insert(id);
+        cx.notify();
+        cx.spawn(async move |cards, cx| {
+            cx.background_executor().timer(COPIED).await;
+            let _ = cards.update(cx, |cards, _| (cards.say)(Act::Dismiss(id)));
+        })
+        .detach();
+    }
+
+    fn card(&self, card: &Card, cx: &mut Context<Self>) -> AnyElement {
+        let id = card.id;
+        let who: SharedString = format!("「{}」", card.who).into();
+        let (title, about): (SharedString, String) = match &card.face {
+            Face::Ask { count, size: s, .. } => (
+                card.who.clone().into(),
+                format!("想发送 {count} 个文件，{}", size(*s)),
+            ),
+            Face::Coming { what, part, .. } => (
+                card.who.clone().into(),
+                match part {
+                    0. => format!("正在接收{}", apart(what)),
+                    part => format!("正在接收{}，{:.0}%", apart(what), (part * 100.).floor()),
+                },
+            ),
+            Face::Over { what, out, .. } => match out {
+                true => (
+                    format!("已发送{}", apart(what)).into(),
+                    format!("发给{who}"),
+                ),
+                false => (
+                    format!("已收到{}", apart(what)).into(),
+                    format!("来自{who}"),
+                ),
+            },
+            Face::Broken { why, out, .. } => match out {
+                true => (format!("没有发给{who}").into(), why.clone()),
+                false => (format!("没有收完{who}发来的文件").into(), why.clone()),
+            },
+            Face::Text(_) => (card.who.clone().into(), "发来文字".into()),
+        };
+        let broken = matches!(card.face, Face::Broken { .. });
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(disc(card.look, 52., theme::fill2()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .line_height(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .line_clamp(2)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .text_size(px(13.))
+                            .line_height(px(18.))
+                            .text_color(if broken { theme::red() } else { theme::ink2() })
+                            .when(!card.secure, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(theme::amber())
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("未加密"),
+                                )
+                                .child(div().flex_none().child(" · "))
+                            })
+                            .child(div().min_w_0().line_clamp(3).child(about)),
+                    ),
+            );
+        let row = div().mt(px(16.)).flex().gap(px(8.));
+        let act = |act: Act| {
+            let say = self.say.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, _: &mut gpui::App| say(act.clone())
+        };
+        let close = |weight| {
+            button("close", "关闭", weight)
+                .flex_1()
+                .on_click(act(Act::Dismiss(id)))
+        };
+        let folder = |at: &std::path::Path| {
+            let at = at.to_path_buf();
+            button("folder", "打开文件夹", Weight::Strong)
+                .flex_1()
+                .on_click(cx.listener(move |cards, _, _, cx| {
+                    win::let_front();
+                    cx.reveal_path(&at);
+                    (cards.say)(Act::Dismiss(id));
+                }))
+        };
+        let body = div().child(head);
+        let body = match &card.face {
+            Face::Ask { names, count, .. } => {
+                let more = count - names.len().min(*count);
+                let mut text = names.join("、");
+                if more > 0 {
+                    text += &format!("，还有 {more} 个");
+                }
+                let on = self.always.contains(&id);
+                let yes = if on { Answer::Always } else { Answer::Yes };
+                body.child(
+                    div()
+                        .mt(px(14.))
+                        .text_size(px(13.))
+                        .line_height(px(20.))
+                        .text_color(theme::ink2())
+                        .line_clamp(3)
+                        .child(text),
+                )
+                // One that has not shown who it is cannot be known again.
+                .when(card.secure, |d| d.child(self.agree(id, on, cx)))
+                .child(
+                    row.child(
+                        button("no", "拒绝", Weight::Plain)
+                            .flex_1()
+                            .on_click(act(Act::Answer(id, Answer::No))),
+                    )
+                    .child(
+                        button("yes", "接收", Weight::Quiet)
+                            .flex_1()
+                            .on_click(act(Act::Answer(id, yes))),
+                    ),
+                )
+            }
+            Face::Coming { transfer, part, .. } => body
+                .child(
+                    div()
+                        .mt(px(16.))
+                        .h(px(5.))
+                        .rounded_full()
+                        .bg(theme::fill2())
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(theme::blue())
+                                .w(relative(part.clamp(0., 1.))),
+                        ),
+                )
+                .child(
+                    row.child(
+                        button("stop", "取消", Weight::Plain)
+                            .flex_1()
+                            .on_click(act(Act::Cancel(*transfer))),
+                    ),
+                ),
+            Face::Over { at, .. } | Face::Broken { at, .. } => body.child(
+                row.child(close(Weight::Plain))
+                    .children(at.as_deref().map(folder)),
+            ),
+            Face::Text(text) => {
+                let copied = self.copied.contains(&id);
+                let (label, text_) = (if copied { "已复制" } else { "复制" }, text.clone());
+                body.child(
+                    div()
+                        .id("text")
+                        .mt(px(14.))
+                        .max_h(px(138.))
+                        .overflow_y_scroll()
+                        .text_size(px(15.))
+                        .line_height(px(23.))
+                        .child(text.clone()),
+                )
+                .child(
+                    row.child(close(Weight::Plain)).child(
+                        button("copy", label, Weight::Strong)
+                            .flex_1()
+                            .on_click(cx.listener(move |cards, _, _, cx| {
+                                cards.copy(id, &text_, cx);
+                            })),
+                    ),
+                )
+            }
+        };
+        let body = body
+            .w(px(CARD))
+            .p(px(18.))
+            .rounded(px(20.))
+            .bg(theme::card())
+            .border_1()
+            .border_color(theme::line())
+            .shadow(vec![shadow(3., 10., 0.2)])
+            .text_color(theme::ink());
+        let slow = Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint());
+        div()
+            .id(("card", id))
+            .role(Role::AlertDialog)
+            .aria_label(card.who.clone())
+            .relative()
+            .child(body)
+            .with_animation(("in", id), slow, |d, part| {
+                d.left(px(28. * (1. - part))).opacity(part)
+            })
+            .into_any_element()
+    }
+
+    fn agree(&self, id: u64, on: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let words = "以后自动接收此设备的文件";
+        tap("always", words)
+            .role(Role::CheckBox)
+            .aria_toggled(if on { Toggled::True } else { Toggled::False })
+            .mt(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .rounded(px(5.))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .text_color(theme::ink2())
+            .child(
+                div()
+                    .size(px(16.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .map(|d| match on {
+                        true => d.bg(theme::button()).child(glyph(TICK, 11., gpui::white())),
+                        false => d.border_1().border_color(theme::ink3()),
+                    }),
+            )
+            .child(words)
+            .on_click(cx.listener(move |cards, _, _, cx| {
+                if !cards.always.remove(&id) {
+                    cards.always.insert(id);
+                }
+                cx.notify();
+            }))
+    }
+}
+
+/// Behind Chinese words: digits and Latin letters stand a little away from them.
+fn apart(what: &str) -> String {
+    let near = !what.starts_with(|c: char| c.is_ascii());
+    if near {
+        what.into()
+    } else {
+        format!(" {what}")
+    }
+}
+
+impl Render for Cards {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity();
+        let cards: Vec<_> = self.all.clone();
+        let cards: Vec<_> = cards.iter().map(|c| self.card(c, cx)).collect();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let high = f32::from(bounds.size.height);
+                me.update(cx, |cards, cx| cards.measured(high, window, cx));
+            },
+            |_, _, _, _| (),
+        );
+        div().size_full().font(font()).child(
+            div()
+                .absolute()
+                .right(px(EDGE))
+                .bottom(px(EDGE))
+                .w(px(CARD))
+                .flex()
+                .flex_col()
+                .gap(px(GAP))
+                .children(cards)
+                .child(measure.absolute().inset_0()),
+        )
+    }
+}

@@ -3,54 +3,34 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use windows::core::{w, Result, BOOL, HRESULT, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{
-    GlobalFree, LocalFree, HGLOBAL, HLOCAL, HWND, LPARAM, S_OK, WPARAM,
-};
+use windows::core::{Result, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, RECT, SIZE};
 use windows::Win32::Globalization::{NormalizationC, NormalizeString};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetObjectW, MonitorFromWindow, ReleaseDC,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP, MONITORINFO,
+    MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
-use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::UI::Controls::{
-    TaskDialogIndirect, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOG_BUTTON, TASKDIALOG_FLAGS,
-    TASKDIALOG_NOTIFICATIONS, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
-    TDF_NO_SET_FOREGROUND, TDF_SIZE_TO_CONTENT, TDM_CLICK_BUTTON, TDN_CREATED, TDN_TIMER,
-    TD_INFORMATION_ICON,
-};
-use windows::Win32::UI::HiDpi::{
-    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Downloads, FileOpenDialog, IFileOpenDialog, ILCreateFromPathW, ILFree,
-    SHGetKnownFolderPath, SHOpenFolderAndSelectItems, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+    FOLDERID_Downloads, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetKnownFolderPath,
+    KF_FLAG_DEFAULT, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowRect, SendMessageW, SetWindowPos,
-    HWND_TOPMOST, IDCANCEL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, CreateIconFromResourceEx, GetWindowLongPtrW, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWL_STYLE, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    LR_DEFAULTCOLOR, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    WM_GETICON, WM_SETICON, WS_CAPTION, WS_POPUP,
 };
-
-use crate::desktop::{Answer, Desktop, Question};
-use crate::proto::{clean, size};
-
-const TITLE: PCWSTR = w!("LocalSend 互传");
-/// Names in a question.
-const NAMED: usize = 5;
-/// Characters and lines of a message in its dialog, which does not scroll.
-const SHOWN: usize = 800;
-const LINES: usize = 20;
 
 /// Encrypts for this Windows account.
 pub fn seal(open: &[u8]) -> Option<Vec<u8>> {
@@ -118,304 +98,185 @@ pub fn composed(name: &str) -> String {
     }
 }
 
-/// Runs `work` on a thread with an apartment of its own, as the shell's objects want it, and sharp on every screen.
-fn on_a_thread<T: Send>(work: impl FnOnce() -> T + Send) -> Option<T> {
-    std::thread::scope(|scope| {
-        let thread = scope.spawn(|| {
-            // SAFETY: paired with `CoUninitialize` on the same thread, after everything made in between is gone.
-            let entered = unsafe {
-                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-                CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            };
-            let out = work();
-            if entered.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            out
-        });
-        thread.join().ok()
-    })
+/// Lets the process with the windows, or the Explorer it opens, come to the front.
+pub fn let_front() {
+    // SAFETY: takes no pointer.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
-/// An unseen window for a dialog to belong to. It is topmost, as the panel is, so that the dialog is not behind the panel;
-/// and it is this process's own, so that no window of FinalTools is left disabled when the plug-in ends.
-struct Owner(HWND);
-
-impl Owner {
-    fn new() -> Result<Owner> {
-        let style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
-        // SAFETY: plain calls; the class is the system's.
-        unsafe {
-            let mut at = Default::default();
-            // The dialog opens on the panel's screen.
-            let _ = GetWindowRect(GetForegroundWindow(), &mut at);
-            let (width, height) = (at.right - at.left, at.bottom - at.top);
-            let (class, look) = (w!("STATIC"), WS_POPUP);
-            CreateWindowExW(
-                style, class, TITLE, look, at.left, at.top, width, height, None, None, None, None,
-            )
-            .map(Owner)
-        }
-    }
+/// For a thread that asks for pictures, once.
+pub fn enter() {
+    // SAFETY: the thread has nothing of COM yet, and keeps it until it ends with the process.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 }
 
-impl Drop for Owner {
-    fn drop(&mut self) {
-        // SAFETY: made on this thread by `new`.
-        let _ = unsafe { DestroyWindow(self.0) };
-    }
+/// A picture of a file as the Explorer shows it.
+pub struct Shot {
+    /// Of what is in it, and not of its kind.
+    pub own: bool,
+    pub width: u32,
+    pub height: u32,
+    /// Blue, green, red and how much of it, from the top.
+    pub pixels: Vec<u8>,
 }
 
-fn choose(title: &str, folder: bool) -> Result<Vec<PathBuf>> {
-    let owner = Owner::new()?;
-    let kind = if folder {
-        FOS_PICKFOLDERS
-    } else {
-        FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST
-    };
-    // SAFETY: COM is there on this thread, and every string given lives through its call.
+/// As large as `size` on the longer side, or a little more. On a thread after [`enter`]; it may take a while.
+pub fn shot(path: &Path, size: i32) -> Option<Shot> {
+    let path = HSTRING::from(path);
+    // SAFETY: the path lives through the call, and each picture is this one's own and let go once.
     unsafe {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetTitle(&HSTRING::from(title))?;
-        dialog.SetOptions(dialog.GetOptions()? | kind | FOS_FORCEFILESYSTEM)?;
-        dialog.Show(Some(owner.0))?;
-        let chosen = dialog.GetResults()?;
-        let mut out = Vec::new();
-        for i in 0..chosen.GetCount()? {
-            let name = chosen.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
-            out.push(OsString::from_wide(name.as_wide()).into());
-            CoTaskMemFree(Some(name.0.cast()));
-        }
-        Ok(out)
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&path, None).ok()?;
+        let of = |how| item.GetImage(SIZE { cx: size, cy: size }, how).ok();
+        let own = of(SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK);
+        let is_own = own.is_some();
+        let picture = own.or_else(|| of(SIIGBF_ICONONLY))?;
+        let read = read(picture);
+        let _ = DeleteObject(picture.into());
+        let (width, height, pixels) = read?;
+        Some(Shot {
+            own: is_own,
+            width,
+            height,
+            pixels,
+        })
     }
-}
-
-/// A dialog's words.
-struct Words {
-    head: String,
-    text: String,
-    /// The first is what the person is asked to do, the second does nothing.
-    buttons: [&'static str; 2],
-    /// Something to tick.
-    check: Option<&'static str>,
-}
-
-const DO: i32 = 100;
-
-type Gone<'a> = &'a mut dyn FnMut() -> bool;
-
-/// Whether the first button was pressed, and whether the box was ticked.
-fn dialog(words: &Words, mut gone: Gone) -> Option<(bool, bool)> {
-    // SAFETY: no pointers.
-    let sharp = |context| unsafe { SetThreadDpiAwarenessContext(context) };
-    let before = sharp(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    let wide = |text: &str| HSTRING::from(text);
-    let (head, text) = (wide(&words.head), wide(&words.text));
-    let (first, second) = (wide(words.buttons[0]), wide(words.buttons[1]));
-    let check = words.check.map(wide);
-    let button = |id, text: &HSTRING| TASKDIALOG_BUTTON {
-        nButtonID: id,
-        pszButtonText: PCWSTR(text.as_ptr()),
-    };
-    let buttons = [button(DO, &first), button(IDCANCEL.0, &second)];
-    let flags: TASKDIALOG_FLAGS = TDF_ALLOW_DIALOG_CANCELLATION
-        | TDF_CALLBACK_TIMER
-        | TDF_NO_SET_FOREGROUND
-        | TDF_SIZE_TO_CONTENT;
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        dwFlags: flags,
-        pszWindowTitle: TITLE,
-        Anonymous1: TASKDIALOGCONFIG_0 {
-            pszMainIcon: TD_INFORMATION_ICON,
-        },
-        pszMainInstruction: PCWSTR(head.as_ptr()),
-        pszContent: PCWSTR(text.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        // It comes up while the person may be typing: that must not say yes.
-        nDefaultButton: IDCANCEL.0,
-        pszVerificationText: check
-            .as_ref()
-            .map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
-        pfCallback: Some(told),
-        lpCallbackData: (&raw mut gone) as isize,
-        ..Default::default()
-    };
-    let (mut pressed, mut ticked) = (0, BOOL(0));
-    // SAFETY: all that the configuration points to lives through the call, which returns when the dialog is closed.
-    let shown = unsafe { TaskDialogIndirect(&config, Some(&mut pressed), None, Some(&mut ticked)) };
-    sharp(before);
-    shown.ok()?;
-    Some((pressed == DO, ticked.as_bool()))
 }
 
 /// # Safety
-/// Windows calls it from within `TaskDialogIndirect`, with the pointer that `dialog` gave.
-unsafe extern "system" fn told(
-    window: HWND,
-    what: u32,
-    _: WPARAM,
-    _: LPARAM,
-    gone: isize,
-) -> HRESULT {
-    match TASKDIALOG_NOTIFICATIONS(what as i32) {
-        TDN_CREATED => {
-            // Over everything, the panel too, and without taking the keyboard from where it is.
-            let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, still);
-        }
-        TDN_TIMER => {
-            let gone = &mut *(gone as *mut Gone);
-            if gone() {
-                let (message, button) = (TDM_CLICK_BUTTON.0 as u32, WPARAM(IDCANCEL.0 as usize));
-                SendMessageW(window, message, Some(button), None);
-            }
-        }
-        _ => {}
+/// `picture` is a bitmap that nothing else uses meanwhile.
+unsafe fn read(picture: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
+    let mut about = BITMAP::default();
+    let size = size_of::<BITMAP>() as i32;
+    if GetObjectW(picture.into(), size, Some((&raw mut about).cast())) == 0 {
+        return None;
     }
-    S_OK
-}
-
-fn question(question: &Question) -> Words {
-    let Question { who, files, .. } = question;
-    let what = format!("{} 个文件", files.len());
-    let mut lines: Vec<String> = files.iter().take(NAMED).map(|n| clean(n, 60)).collect();
-    if files.len() > NAMED {
-        lines.push(format!("……还有 {} 个", files.len() - NAMED));
+    let (width, height) = (about.bmWidth, about.bmHeight.abs());
+    if !(1..=4096).contains(&width) || !(1..=4096).contains(&height) {
+        return None;
     }
-    lines.push(String::new());
-    lines.push(format!("地址：{}", question.ip));
-    Words {
-        head: format!("「{who}」想发送 {what}（{}）", size(question.size)),
-        text: lines.join("\n"),
-        buttons: ["接收", "拒绝"],
-        check: question
-            .known
-            .then_some("以后直接接收这台设备发来的文件，不再询问"),
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // From the top.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pixels = vec![0u8; 4 * width as usize * height as usize];
+    let screen = GetDC(None);
+    let to = Some(pixels.as_mut_ptr().cast());
+    let lines = GetDIBits(
+        screen,
+        picture,
+        0,
+        height as u32,
+        to,
+        &mut info,
+        DIB_RGB_COLORS,
+    );
+    ReleaseDC(None, screen);
+    if lines != height {
+        return None;
     }
-}
-
-fn message(who: &str, text: &str) -> Words {
-    let fit = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
-    let some = text.split_inclusive('\n').take(LINES).flat_map(str::chars);
-    let mut shown: String = some.filter(fit).take(SHOWN).collect();
-    if text.chars().count() > SHOWN || text.lines().count() > LINES {
-        shown.push_str("……\n\n（太长，这里没有显示完；复制的是全文）");
-    }
-    Words {
-        head: format!("「{who}」发来文字"),
-        text: shown,
-        buttons: ["复制", "关闭"],
-        check: None,
-    }
-}
-
-/// Memory the clipboard takes over; freed here when it did not.
-struct Block(HGLOBAL);
-
-impl Block {
-    fn of(text: &str) -> Option<Block> {
-        // Who reads it stops at the first NUL.
-        let text = text.replace('\0', "").replace("\r\n", "\n");
-        let text = text.replace('\n', "\r\n");
-        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
-        // SAFETY: the block is as long as what is written to it, and is locked while it is written.
-        unsafe {
-            let block = Block(GlobalAlloc(GMEM_MOVEABLE, 2 * wide.len()).ok()?);
-            let at = GlobalLock(block.0).cast::<u16>();
-            if at.is_null() {
-                return None;
-            }
-            at.copy_from_nonoverlapping(wide.as_ptr(), wide.len());
-            let _ = GlobalUnlock(block.0);
-            Some(block)
-        }
-    }
-}
-
-impl Drop for Block {
-    fn drop(&mut self) {
-        // SAFETY: it is still this one's: what the clipboard took is forgotten, not dropped.
-        let _ = unsafe { GlobalFree(Some(self.0)) };
-    }
-}
-
-fn copy(text: &str) -> Option<()> {
-    let block = Block::of(text)?;
-    let owner = Owner::new().ok()?;
-    for _ in 0..10 {
-        // SAFETY: opened and closed on this thread; the block is the clipboard's once it took it.
-        unsafe {
-            // Another program may have it open for a moment.
-            if OpenClipboard(Some(owner.0)).is_ok() {
-                let kind = u32::from(CF_UNICODETEXT.0);
-                let set = EmptyClipboard().and_then(|()| {
-                    SetClipboardData(kind, Some(windows::Win32::Foundation::HANDLE(block.0 .0)))
-                });
-                let _ = CloseClipboard();
-                return set.is_ok().then(|| std::mem::forget(block));
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    None
-}
-
-pub struct Windows;
-
-impl Desktop for Windows {
-    fn files(&self) -> Vec<PathBuf> {
-        on_a_thread(|| choose("选择要发送的文件", false).unwrap_or_default()).unwrap_or_default()
-    }
-
-    fn folder(&self, title: &str) -> Option<PathBuf> {
-        let chosen = on_a_thread(|| choose(title, true).unwrap_or_default());
-        chosen.unwrap_or_default().pop()
-    }
-
-    fn ask(&self, asked: &Question, gone: &mut dyn FnMut() -> bool) -> Answer {
-        // On this thread, whose connection `gone` looks at.
-        let answer = dialog(&question(asked), gone);
-        match answer {
-            Some((true, true)) => Answer::Always,
-            Some((true, false)) => Answer::Yes,
-            _ => Answer::No,
-        }
-    }
-
-    fn message(&self, who: &str, text: &str) -> bool {
-        let words = message(who, text);
-        dialog(&words, &mut || false).is_some_and(|(copy, _)| copy)
-    }
-
-    fn arrived(&self, who: &str, what: &str, gone: &mut dyn FnMut() -> bool) -> bool {
-        let words = Words {
-            head: format!("收到「{who}」发来的{what}"),
-            text: String::new(),
-            buttons: ["打开所在文件夹", "关闭"],
-            check: None,
-        };
-        dialog(&words, gone).is_some_and(|(open, _)| open)
-    }
-
-    fn copy(&self, text: &str) -> bool {
-        on_a_thread(|| copy(text)).flatten().is_some()
-    }
-
-    fn reveal(&self, path: &Path) {
-        let path = HSTRING::from(path);
-        on_a_thread(move || {
-            // SAFETY: the list is this thread's own, freed once after its use.
-            unsafe {
-                let item = ILCreateFromPathW(&path);
-                if !item.is_null() {
-                    let _ = SHOpenFolderAndSelectItems(item, None, 0);
-                    ILFree(Some(item));
+    // One without transparency says that all of it is.
+    let clear = pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 0);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        match pixel[3] {
+            _ if clear => pixel[3] = 255,
+            0 | 255 => {}
+            // The colours are given as much of as is seen; the window wants them whole.
+            some => {
+                for color in &mut pixel[..3] {
+                    *color = (u32::from(*color) * 255 / u32::from(some)).min(255) as u8;
                 }
             }
-        });
+        }
+    }
+    Some((width as u32, height as u32, pixels))
+}
+
+/// The frame Windows draws: its colours, its corners and the picture in the taskbar.
+pub fn dress(window: isize, dark: bool, round: bool) {
+    let window = HWND(window as _);
+    let set = |what: DWMWINDOWATTRIBUTE, value: i32| {
+        let size = size_of::<i32>() as u32;
+        // SAFETY: the window is this thread's, and the number outlives the call.
+        let _ = unsafe { DwmSetWindowAttribute(window, what, (&raw const value).cast(), size) };
+    };
+    set(DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+    let corner = if round {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, corner.0);
+    if !round {
+        // GPUI makes it without a style, which gives it a caption's frame: a line above the cards and a shadow around them.
+        // SAFETY: the window is this thread's.
+        unsafe {
+            let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+            let style = style & !WS_CAPTION.0 | WS_POPUP.0;
+            SetWindowLongPtrW(window, GWL_STYLE, style as isize);
+            let same = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+            let _ = SetWindowPos(window, None, 0, 0, 0, 0, same | SWP_FRAMECHANGED);
+        }
+        return;
+    }
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    // SAFETY: the window is this thread's, and the picture outlives the call that reads it. The icon is made once for a
+    // window and ends with the process.
+    unsafe {
+        let has = SendMessageW(window, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
+        if has.0 != 0 {
+            return;
+        }
+        let png = include_bytes!("../icon.png");
+        if let Ok(icon) = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) {
+            for which in [ICON_BIG, ICON_SMALL] {
+                let icon = LPARAM(icon.0 as isize);
+                SendMessageW(window, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
+            }
+        }
+    }
+}
+
+/// Ends this process, its windows with it. Not in the usual way: there the libraries that draw say goodbye to each other, and
+/// now and then wait for each other for ever, with the windows still on the screen. There is nothing to be kept.
+pub fn end() -> ! {
+    // SAFETY: it takes no pointers, and nothing comes after it.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::abort()
+}
+
+/// Puts a window at the lower right corner of the first screen, over all others, and leaves the keyboard where it is. The
+/// size is in the screen's own points.
+pub fn corner(window: isize, width: i32, height: i32) {
+    let window = HWND(window as _);
+    // SAFETY: the window is this thread's, and `about` says how long it is.
+    unsafe {
+        let mut about = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let screen = MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY);
+        if !GetMonitorInfoW(screen, &mut about).as_bool() {
+            return;
+        }
+        let RECT { right, bottom, .. } = about.rcWork;
+        let (x, y) = (right - width, bottom - height);
+        let _ = SetWindowPos(
+            window,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_NOACTIVATE,
+        );
     }
 }
 
@@ -445,53 +306,13 @@ mod tests {
     }
 
     #[test]
-    fn a_question_names_a_few_files_and_the_rest_by_number() {
-        let files: Vec<String> = (1..=7).map(|n| format!("{n}.jpg")).collect();
-        let mut asked = Question {
-            who: "iPhone".into(),
-            ip: "10.0.0.7".into(),
-            files,
-            size: 1536,
-            known: true,
-        };
-        let words = question(&asked);
-        assert_eq!(words.head, "「iPhone」想发送 7 个文件（1.5 KB）");
-        let text = "1.jpg\n2.jpg\n3.jpg\n4.jpg\n5.jpg\n……还有 2 个\n\n地址：10.0.0.7";
-        assert_eq!(words.text, text);
-        assert!(words.check.is_some());
-        asked.known = false;
-        assert!(question(&asked).check.is_none());
-        assert_eq!(message("A", "x\ny\0").text, "x\ny");
-        assert!(message("A", &"长".repeat(SHOWN + 1)).text.contains("全文"));
-    }
-
-    /// The dialog itself comes up for a moment and closes since nobody waits for it.
-    #[test]
-    fn a_long_message_is_cut_to_fit_the_screen() {
-        assert_eq!(message("a", "1\r\n2").text, "1\n2");
-        for long in ["\n".repeat(LINES + 1), "x".repeat(SHOWN + 1)] {
-            let text = message("a", &long).text;
-            assert!(text.ends_with("复制的是全文）"));
-            assert!(text.lines().count() <= LINES + 3 && text.chars().count() < SHOWN + 40);
-        }
-    }
-
-    #[test]
-    #[ignore = "opens a dialog on the screen"]
-    fn a_question_nobody_waits_for_closes_itself() {
-        let asked = Question {
-            who: "iPhone".into(),
-            ip: "10.0.0.7".into(),
-            files: vec!["照片.jpg".into(), "视频.mp4".into()],
-            size: 12_900_000,
-            known: true,
-        };
-        let mut looks = 0;
-        let answer = Windows.ask(&asked, &mut || {
-            looks += 1;
-            looks > 10
-        });
-        assert_eq!(answer, Answer::No);
-        assert!(looks > 10);
+    fn a_file_has_a_picture_and_none_has_none() {
+        enter();
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("icon.png");
+        let shot = shot(&icon, 64).unwrap();
+        let many = 4 * (shot.width * shot.height) as usize;
+        assert_eq!(shot.pixels.len(), many);
+        assert!(shot.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+        assert!(super::shot(&icon.join("none"), 64).is_none());
     }
 }
