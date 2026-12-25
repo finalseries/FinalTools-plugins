@@ -929,6 +929,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "explorer-trigger"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "exr"
 version = "1.74.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2999,11 +3006,24 @@ dependencies = [
 name = "preview"
 version = "0.1.0"
 dependencies = [
+ "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "preview-window",
  "safe-read",
  "serde",
+ "serde_json",
  "windows 0.101.0",
+]
+
+[[package]]
+name = "preview-window"
+version = "0.1.0"
+dependencies = [
+ "safe-read",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+ "windows-numerics 0.101.0",
 ]
 
 [[package]]

@@ -11,16 +11,19 @@ use std::time::Duration;
 use windows::core::{Error, HSTRING, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_OUTPUT_HANDLE};
 use windows::Win32::System::Diagnostics::Debug::{
     SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX,
 };
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::ErrorReporting::{
     WerSetFlags, WER_FAULT_REPORTING, WER_FAULT_REPORTING_FLAG_NOHEAP, WER_FAULT_REPORTING_NO_UI,
 };
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::JobObjects::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
@@ -29,6 +32,9 @@ use windows::Win32::System::Threading::{
     WaitForMultipleObjects, WaitForSingleObject, INFINITE, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+
+use crate::facts::{DriveKind, Space};
+use crate::shortcut::Words;
 
 /// Not in the bindings. Who opens like this asks for an oplock next, and is refused where that would take away another's.
 /// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew>
@@ -210,6 +216,129 @@ fn open(path: &OsStr, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<O
                     number(&error)
                 })
             }
+        }
+    }
+}
+
+/// Opens the folder at `path` to be listed, a link as a link: nobody goes through one that took its place.
+pub fn open_list(path: &[u16]) -> Result<OwnedHandle, u32> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+    let access = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0;
+    open(&OsString::from_wide(path), access, flags)
+}
+
+/// The next piece of an open folder's list, as `FILE_FULL_DIR_INFO`, up to the end of `into`. None at the end of the list.
+pub fn list<'a>(folder: &OwnedHandle, into: &'a mut [u64]) -> Result<Option<&'a [u8]>, u32> {
+    let bytes = size_of_val(into);
+    // What Windows does not write is not to be taken for a list.
+    into[0] = 0;
+    // SAFETY: no more is written than there is room for, and any bytes are bytes.
+    unsafe {
+        let to = into.as_mut_ptr().cast::<c_void>();
+        match GetFileInformationByHandleEx(raw(folder), FileFullDirectoryInfo, to, bytes as u32) {
+            Ok(()) => Ok(Some(std::slice::from_raw_parts(to.cast::<u8>(), bytes))),
+            Err(error) if number(&error) == ERROR_NO_MORE_FILES.0 => Ok(None),
+            Err(error) => Err(number(&error)),
+        }
+    }
+}
+
+/// All drives, by their letters.
+pub fn drives() -> Vec<char> {
+    // SAFETY: only asks.
+    let there = unsafe { GetLogicalDrives() };
+    (0..26)
+        .filter(|n| there & 1 << n != 0)
+        .map(|n| char::from(b'A' + n as u8))
+        .collect()
+}
+
+/// What kind of drive `root` is, by what Windows has on record: whatever is in it is not asked for.
+pub fn drive_kind(root: &str) -> DriveKind {
+    // SAFETY: the path is NUL terminated.
+    match unsafe { GetDriveTypeW(&HSTRING::from(root)) } {
+        2 => DriveKind::Removable,
+        4 => DriveKind::Network,
+        5 => DriveKind::Disc,
+        6 => DriveKind::Memory,
+        _ => DriveKind::Fixed,
+    }
+}
+
+/// How the disk at `root` is called, and what room there is on it. An error if there is none, or it is locked.
+pub fn space(root: &str) -> Result<Space, u32> {
+    let (mut label, mut system) = ([0; 261], [0; 261]);
+    let path = HSTRING::from(root);
+    let (mut available, mut allowed, mut free) = (0, 0, 0);
+    // SAFETY: the path is NUL terminated, and all that is written to outlives the calls.
+    unsafe {
+        GetVolumeInformationW(&path, Some(&mut label), None, None, None, Some(&mut system))
+            .map_err(|e| number(&e))?;
+        GetDiskFreeSpaceExW(
+            &path,
+            Some(&mut available),
+            Some(&mut allowed),
+            Some(&mut free),
+        )
+        .map_err(|e| number(&e))?;
+    }
+    let text = |t: &[u16]| {
+        let end = t.iter().position(|&c| c == 0).unwrap_or(t.len());
+        String::from_utf16_lossy(&t[..end])
+    };
+    let names = (text(&label), text(&system));
+    // With a quota Windows says there how large this person's part is, and not how large the disk is.
+    let disk = whole_disk(&path);
+    let limited = disk.is_none() && available < free;
+    Ok(Space::new(names, disk, (allowed, available), limited))
+}
+
+/// How large the disk is and what is left of it, whatever this person may use. None before the Windows that says so.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-disk_space_information>
+fn whole_disk(root: &HSTRING) -> Option<(u64, u64)> {
+    type Ask = unsafe extern "system" fn(PCWSTR, *mut DISK_SPACE_INFORMATION) -> i32;
+    let mut about = DISK_SPACE_INFORMATION::default();
+    // SAFETY: the function is there as long as the process, is of this kind, and fills the one structure.
+    let failed = unsafe {
+        let library = GetModuleHandleW(windows::core::w!("kernel32.dll")).ok()?;
+        let ask = GetProcAddress(library, windows::core::s!("GetDiskSpaceInformationW"))?;
+        let ask: Ask = std::mem::transmute(ask);
+        ask(PCWSTR(root.as_ptr()), &mut about) < 0
+    };
+    let unit = u64::from(about.SectorsPerAllocationUnit) * u64::from(about.BytesPerSector);
+    let bytes = |units: u64| units.checked_mul(unit);
+    let total = bytes(about.ActualTotalAllocationUnits)?;
+    let free = bytes(about.ActualAvailableAllocationUnits)?;
+    (!failed && total > 0).then_some((total, free))
+}
+
+/// What [`crate::shortcut`] does not know by itself.
+pub struct Language;
+
+impl Words for Language {
+    fn old(&self, bytes: &[u8]) -> String {
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let how = MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0);
+        // SAFETY: no more is written than there is room for.
+        let text = unsafe {
+            let length = MultiByteToWideChar(CP_ACP, how, bytes, None);
+            let mut text = vec![0; length.max(0) as usize];
+            MultiByteToWideChar(CP_ACP, how, bytes, Some(&mut text));
+            text
+        };
+        String::from_utf16_lossy(&text)
+    }
+
+    fn whole(&self, path: &str) -> String {
+        let path = HSTRING::from(path);
+        let mut whole = vec![0; 1 << 15];
+        // SAFETY: the text is NUL terminated, and no more is written than there is room for.
+        let length = unsafe { ExpandEnvironmentStringsW(&path, Some(&mut whole)) } as usize;
+        match whole.get(..length.saturating_sub(1)) {
+            Some(whole) if !whole.is_empty() => String::from_utf16_lossy(whole),
+            _ => path.to_string_lossy(),
         }
     }
 }

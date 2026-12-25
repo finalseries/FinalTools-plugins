@@ -33,10 +33,24 @@ pub enum Stop {
     Online(Box<Surveyed>),
     /// It is a link, and this is on another computer.
     Elsewhere(String),
-    Shortcut,
-    Folder,
-    Empty,
+    /// It names something else, and may be read for that.
+    Shortcut(Box<Surveyed>),
+    Folder(Place),
+    /// A disk as a whole.
+    Drive(Location),
+    Empty(Box<Surveyed>),
     Failed(Reason),
+}
+
+/// A folder, behind the link if a link was chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub at: Location,
+    pub modified: Option<u64>,
+    /// On another computer.
+    pub network: bool,
+    /// Its list is online only.
+    pub online: bool,
 }
 
 impl From<u32> for Stop {
@@ -60,21 +74,23 @@ pub(crate) fn why(at: &Location, error: u32) -> Reason {
 /// Looks at the file at `path`. With `fetch` one that is online only is as good as another.
 pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
     let chosen = Location::parse(path).ok_or(Stop::Failed(Reason::Unreadable))?;
+    if chosen.names().is_empty() {
+        // No folder has it in its list.
+        return Err(if chosen.is_share() {
+            Stop::Folder(place(chosen, Entry::of(win::DIRECTORY, 0)))
+        } else {
+            Stop::Drive(chosen)
+        });
+    }
     let mut entry = Windows
         .entry(&chosen)
         .map_err(|e| Stop::Failed(why(&chosen, e)))?;
-    if entry.is_folder() {
-        return Err(Stop::Folder);
-    }
     let mut at = chosen;
     if entry.is_link() {
         (at, entry) = behind(&at)?;
     }
     if entry.is_folder() {
-        return Err(Stop::Folder);
-    }
-    if at.extension().is_some_and(|e| SHORTCUTS.contains(&&*e)) {
-        return Err(Stop::Shortcut);
+        return Err(Stop::Folder(place(at, entry)));
     }
     // Before it is opened: some are fetched by that alone.
     if entry.attributes & win::RECALL_ON_OPEN != 0 && !fetch {
@@ -115,9 +131,35 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
         return Err(Stop::Online(Box::new(here)));
     }
     if facts.size == 0 {
-        return Err(Stop::Empty);
+        return Err(Stop::Empty(Box::new(here)));
+    }
+    if here
+        .at
+        .extension()
+        .is_some_and(|e| SHORTCUTS.contains(&&*e))
+    {
+        return Err(Stop::Shortcut(Box::new(here)));
     }
     Ok(here)
+}
+
+/// What is known of the folder at `at` without its list. One whose list is online is not opened.
+fn place(at: Location, entry: Entry) -> Place {
+    let opened = (!entry.is_online())
+        .then(|| win::open_facts(&at.path()).ok())
+        .flatten();
+    let network = is_network(&at)
+        || opened.as_ref().is_some_and(|folder| {
+            win::is_remote(folder) || true_location(folder).is_some_and(|at| at.is_share())
+        });
+    let facts = opened.and_then(|folder| win::facts(&folder, network).ok());
+    let modified = facts.map_or(entry.modified, |f| f.modified);
+    Place {
+        at,
+        modified: Some(modified).filter(|&m| m != 0),
+        network,
+        online: entry.is_online() || facts.is_some_and(|f| win::is_online(f.attributes)),
+    }
 }
 
 fn is_network(at: &Location) -> bool {

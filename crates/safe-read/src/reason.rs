@@ -45,6 +45,26 @@ impl Reason {
         .into()
     }
 
+    /// The same of a drive.
+    pub fn of_drive(self) -> &'static str {
+        match self {
+            Reason::NoPermission => "没有权限读取这个磁盘",
+            Reason::TimedOut => "等待超时，磁盘一直没有响应",
+            _ => "磁盘目前无法使用：可能没有放入媒体、已锁定，或已断开",
+        }
+    }
+
+    /// Said of a folder.
+    pub fn of_folder(self) -> &'static str {
+        match self {
+            Reason::NoPermission => "没有权限列出这个文件夹",
+            Reason::NotFound => "找不到这个文件夹",
+            Reason::Disconnected => "设备或网络已断开",
+            Reason::TimedOut => "等待超时，一直没有收到数据",
+            _ => "无法列出这个文件夹",
+        }
+    }
+
     /// Its word in the problem log.
     pub fn code(self) -> &'static str {
         match self {
@@ -151,6 +171,8 @@ mod tests {
             assert!(!text.is_empty() && !text.contains("0x"), "{text}");
             let latin = text.replace("GB", "").replace("MB", "").replace("KB", "");
             assert!(!latin.contains(|c: char| c.is_ascii_alphabetic()), "{text}");
+            assert!(reason.of_drive().contains("磁盘"));
+            assert!(!reason.of_folder().contains("文件") || reason.of_folder().contains("文件夹"));
         }
         assert_eq!(ALL[5].text(), "文件太大：3 GB，上限 64 MB");
     }

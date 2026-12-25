@@ -1,0 +1,32 @@
+//! The windows a preview is seen in: one that follows the selection, and up to six that are pinned.
+//!
+//! [`desk`] says what is to be seen in which of them, and [`place`], [`keys`], [`kinds`] and [`name`] the rest that can be
+//! said without Windows; `app` has it done, on the one thread that has all the windows. What a format looks like is up to a
+//! [`body::Body`].
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
+mod app;
+pub mod body;
+#[allow(unsafe_code)]
+mod canvas;
+mod card;
+pub mod desk;
+pub mod keys;
+pub mod kinds;
+pub mod look;
+pub mod name;
+#[allow(unsafe_code)]
+pub mod open;
+#[allow(unsafe_code)]
+mod pane;
+pub mod place;
+#[allow(unsafe_code)]
+mod reader;
+mod region;
+#[allow(unsafe_code)]
+mod system;
+
+pub use app::{tick, Order, Remote, Said, Setup, Windows};
+pub use canvas::{Painter, Style};
