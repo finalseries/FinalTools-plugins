@@ -119,7 +119,7 @@ impl Desk {
     }
 
     /// What the line below says of the document, at its right.
-    fn facts(&self, cx: &App) -> String {
+    pub(super) fn facts(&self, cx: &App) -> String {
         match &self.page {
             Page::Start => String::new(),
             Page::Word(view) => {

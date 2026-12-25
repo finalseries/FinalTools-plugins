@@ -54,8 +54,10 @@ pub struct Editor {
 pub struct Clip {
     pub text: String,
     blocks: Blocks,
-    /// Relations and lists are of one document.
+    /// Relations and lists are of one document, as it was then.
     of: u64,
+    parts: Rc<Parts>,
+    lists: Rc<Lists>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -487,11 +489,13 @@ impl Editor {
         }
         let mut gone = Vec::new();
         let blocks = self.blocks_mut();
+        let before = cut::par_mut(blocks, &a.path).map(|p| p.marks(a.at));
         cut::remove(blocks, (&a.path, a.at), (&b.path, b.at), &mut gone);
         let left = cut::orphans(gone);
         if let Some(par) = cut::par_mut(blocks, &a.path) {
-            let at = par.slot(a.at);
-            par.items.splice(at..at, left);
+            if !left.is_empty() {
+                par.restore(a.at, left, &before.unwrap_or_default());
+            }
             par.tidy();
         }
         self.caret = a.clone();
@@ -593,7 +597,11 @@ impl Editor {
             let next = style.and_then(|s| Some((s, s.next.as_deref()?)));
             match next {
                 Some((style, next)) if next != style.id => {
+                    let section = props.find("w:sectPr").cloned();
                     *props = El::new("w:pPr");
+                    if let Some(section) = section {
+                        props.put(section, PAR);
+                    }
                     if styles.default_par() != Some(next) {
                         props.put(El::new("w:pStyle").with("w:val", next), PAR);
                     }
@@ -708,8 +716,7 @@ impl Editor {
         let marks = self
             .par(&from.path)
             .is_some_and(|p| !p.items.is_empty() || p.section().is_some());
-        self.step();
-        let Some(all) = cut::siblings(self.blocks_mut(), &from.path) else {
+        let Some(all) = cut::among(&self.now.blocks, &from.path) else {
             return;
         };
         // A cell and the document end with a paragraph, and two tables without one between them are one to Word.
@@ -717,10 +724,12 @@ impl Editor {
         let before = i.checked_sub(1).and_then(|k| all.get(k));
         let needed = i + 1 >= all.len() || table(before) && table(all.get(i + 1));
         if needed || marks {
-            self.undo.pop();
             return;
         }
-        all.remove(i);
+        self.step();
+        if let Some(all) = cut::siblings(self.blocks_mut(), &from.path) {
+            all.remove(i);
+        }
         let mut to = to;
         if on && to.path.len() > last && to.path[..last] == from.path[..last] {
             to.path[last] -= 1;
@@ -740,7 +749,125 @@ impl Editor {
             text: self.selected_text(),
             blocks: cut::slice(&self.now.blocks, (&a.path, a.at), (&b.path, b.at)),
             of: self.id(),
+            parts: self.now.parts.clone(),
+            lists: self.lists.clone(),
         })
+    }
+
+    /// What was copied, ready to be in the document a second time: links and drawings of its own, and what they lead to
+    /// put back if that was undone in the meantime.
+    fn again(&mut self, clip: &Clip) -> Blocks {
+        let mut blocks = clip.blocks.clone();
+        let mut items = Vec::new();
+        blocks.iter().for_each(|b| cut::pieces(b, &mut items));
+        let picture = |i: &Item| match &i.what {
+            What::Object(o) => o.picture.as_ref().map(|p| (p.rel.clone(), true)),
+            _ => None,
+        };
+        let link = |i: &Item| {
+            i.within.iter().find_map(|w| match &w.kind {
+                Within::Link { rel, .. } => Some((rel.clone()?, false)),
+                _ => None,
+            })
+        };
+        let used = items.iter().flat_map(|i| [picture(i), link(i)]).flatten();
+        let other = !Rc::ptr_eq(&clip.parts, &self.now.parts);
+        // None is for what cannot be had any more.
+        let mut moved: HashMap<String, Option<String>> = HashMap::new();
+        for (rel, picture) in used.filter(|_| other) {
+            if moved.contains_key(&rel) {
+                continue;
+            }
+            let lead = |parts: &Parts| {
+                let to = pack::target(&self.pack, parts, &rel)?;
+                let bytes = picture.then(|| pack::bytes(&self.pack, parts, &to));
+                Some((to, bytes.flatten()))
+            };
+            let (old, new) = (lead(&clip.parts), lead(&self.now.parts));
+            let to = if old == new {
+                old.map(|_| rel.clone())
+            } else {
+                old.and_then(|(to, bytes)| match bytes {
+                    Some(bytes) => {
+                        let end = to.rsplit('.').next()?.to_owned();
+                        self.parts(|now| now.picture(&bytes, &end))
+                    }
+                    None => self.parts(|now| now.relate("hyperlink", &to, true)),
+                })
+            };
+            moved.insert(rel, to);
+        }
+        let drawn = |i: &Item| matches!(&i.what, What::Object(o) if o.xml.contains("docPr"));
+        let mut free = if items.iter().any(drawn) {
+            self.free_id()
+        } else {
+            0
+        };
+        let mut wraps: HashMap<*const Wrap, Option<Rc<Wrap>>> = HashMap::new();
+        let (styles, lists) = (self.styles.clone(), self.lists.clone());
+        cut::each_par(&mut blocks, &mut |par| {
+            if other {
+                let list = par.props.find("w:numPr").and_then(|n| n.find("w:numId"));
+                let list = list.and_then(|n| n.number("w:val")).filter(|n| *n != 0);
+                let lost = |id: i32| {
+                    lists.level((id, 0)).is_none() || lists.bullet(id) != clip.lists.bullet(id)
+                };
+                let style = par.props.val("w:pStyle");
+                let (list, style) = (
+                    list.is_some_and(lost),
+                    style.is_some_and(|s| styles.get(&s).is_none()),
+                );
+                let names = [(list, "w:numPr"), (style, "w:pStyle")];
+                for (_, name) in names.iter().filter(|n| n.0) {
+                    Rc::make_mut(&mut par.props).remove(name);
+                }
+            }
+            par.items.retain_mut(|item| {
+                let new = |wrap: &Rc<Wrap>| {
+                    let mut new = (**wrap).clone();
+                    if let Within::Link { rel: Some(rel), .. } = &mut new.kind {
+                        if let Some(to) = moved.get(rel) {
+                            let to = to.clone()?;
+                            let mut el = xml::element(&(new.open + &new.close), 0)?.0;
+                            el.set("r:id", &to);
+                            (new.open, *rel) = (String::new(), to);
+                            el.open(&mut new.open, false);
+                        }
+                    }
+                    Some(Rc::new(new))
+                };
+                item.within = std::mem::take(&mut item.within)
+                    .iter()
+                    .filter_map(|w| {
+                        let own = wraps.entry(Rc::as_ptr(w)).or_insert_with(|| new(w));
+                        own.clone()
+                    })
+                    .collect();
+                let What::Object(object) = &mut item.what else {
+                    return true;
+                };
+                let rel = object.picture.as_ref().map(|p| &p.rel);
+                let rel = rel.and_then(|r| Some((r.clone(), moved.get(r)?.clone())));
+                if matches!(rel, Some((_, None))) {
+                    return false;
+                }
+                let rel = rel.and_then(|(old, new)| Some((old, new?)));
+                if rel.is_none() && !object.xml.contains("docPr") {
+                    return true;
+                }
+                if let Some((mut el, _)) = xml::element(&object.xml, 0) {
+                    renumber(&mut el, &mut free, rel.as_ref());
+                    let mut new = (**object).clone();
+                    new.xml = el.xml();
+                    if let (Some(picture), Some((_, to))) = (&mut new.picture, rel) {
+                        picture.rel = to;
+                    }
+                    *object = Rc::new(new);
+                }
+                true
+            });
+        });
+        blocks
     }
 
     /// Which document this is, while the program runs.
@@ -755,11 +882,20 @@ impl Editor {
         self.step();
         self.take();
         let (path, at) = (self.caret.path.clone(), self.caret.at);
-        if let [one] = &clip.blocks[..] {
+        let blocks = self.again(clip);
+        if let [one] = &blocks[..] {
             if let Block::Par(new) = &**one {
                 if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
+                    // It is within what is on both sides, and there is no link in a link.
+                    let (_, around) = par.typed(at);
+                    let linked = around.iter().any(|w| matches!(w.kind, Within::Link { .. }));
+                    let items = new.items.iter().cloned().map(|mut item| {
+                        let own = item.within.drain(..).filter(|_| !linked);
+                        item.within = around.iter().cloned().chain(own).collect();
+                        item
+                    });
                     let slot = par.slot(at);
-                    par.items.splice(slot..slot, new.items.iter().cloned());
+                    par.items.splice(slot..slot, items.collect::<Vec<_>>());
                     par.tidy();
                 }
                 self.caret.at += new.len();
@@ -773,8 +909,8 @@ impl Editor {
         let Some(all) = cut::siblings(self.blocks_mut(), &path) else {
             return;
         };
-        all.splice(first..first, clip.blocks.iter().cloned());
-        let end = first + clip.blocks.len();
+        let end = first + blocks.len();
+        all.splice(first..first, blocks);
         // The last goes together with what was after the caret, the first with what was before it.
         let len = match &*all[end - 1] {
             Block::Par(par) => Some(par.len()),
@@ -1273,37 +1409,21 @@ impl Editor {
     pub fn link(&self) -> Option<((usize, usize), String)> {
         let par = self.par(&self.caret.path)?;
         let at = self.selection().0.at;
+        // Each link with where it begins and ends. With something else between them two are two.
+        let mut all: Vec<(Option<&Rc<Wrap>>, usize, usize)> = Vec::new();
         let mut seen = 0;
-        let mut found: Option<(Rc<Wrap>, usize, usize)> = None;
-        for item in &par.items {
-            let len = item.what.len();
-            let link = item
-                .within
-                .iter()
-                .find(|w| matches!(w.kind, Within::Link { .. }));
-            match (link, &mut found) {
-                (Some(link), Some((old, _, end))) if Rc::ptr_eq(link, old) => *end = seen + len,
-                (Some(link), old)
-                    if len > 0
-                        && at <= seen + len
-                        && (at > seen || at == seen && old.is_none()) =>
-                {
-                    found = Some((link.clone(), seen, seen + len));
-                }
-                _ => {}
+        for item in par.items.iter().filter(|i| i.what.len() > 0) {
+            let mut around = item.within.iter();
+            let link = around.find(|w| matches!(w.kind, Within::Link { .. }));
+            let end = seen + item.what.len();
+            match all.last_mut() {
+                Some(last) if last.0.map(Rc::as_ptr) == link.map(Rc::as_ptr) => last.2 = end,
+                _ => all.push((link, seen, end)),
             }
-            seen += len;
+            seen = end;
         }
-        let (wrap, a, b) = found?;
-        // The part before the caret of the same link.
-        let mut from = a;
-        let mut seen = 0;
-        for item in &par.items {
-            if item.within.iter().any(|w| Rc::ptr_eq(w, &wrap)) {
-                from = from.min(seen);
-            }
-            seen += item.what.len();
-        }
+        let mut links = all.into_iter().filter_map(|(l, a, b)| Some((l?, a, b)));
+        let (wrap, from, b) = links.find(|(_, a, b)| (*a..=*b).contains(&at))?;
         let Within::Link { rel, anchor } = &wrap.kind else {
             return None;
         };
@@ -1619,6 +1739,18 @@ impl Editor {
                 for (r, places) in place.iter().enumerate() {
                     let row = Rc::make_mut(&mut table.rows[r]);
                     row.src = None;
+                    let ends = places.last().map_or(0, |p| p.0 + p.1);
+                    let (before, after) = (pad(row, BEFORE), pad(row, AFTER));
+                    // Where the row has no cells it gets none.
+                    if edge < before {
+                        set_pad(row, BEFORE, before + 1);
+                        continue;
+                    } else if edge > ends {
+                        if after > 0 {
+                            set_pad(row, AFTER, after + 1);
+                        }
+                        continue;
+                    }
                     let inside = places.iter().position(|(a, n)| *a < edge && edge < a + n);
                     if let Some(k) = inside {
                         let cell = Rc::make_mut(&mut row.cells[k]);
@@ -1712,16 +1844,43 @@ impl Editor {
                     Rc::make_mut(&mut below.props).put(kind, CELL);
                 }
             }
-            table.rows.remove(r);
+            // What stands between the rows stays there.
+            let mut lead = Rc::unwrap_or_clone(table.rows.remove(r)).lead;
+            match table.rows.get_mut(r) {
+                Some(next) if !lead.is_empty() => {
+                    let next = Rc::make_mut(next);
+                    lead.push_str(&next.lead);
+                    next.lead = lead;
+                }
+                Some(_) => {}
+                None => table.tail.insert_str(0, &lead),
+            }
         } else {
             let end = first + span;
             for (r, places) in place.iter().enumerate() {
                 let row = Rc::make_mut(&mut table.rows[r]);
                 row.src = None;
+                let over = |a: usize, n: usize| end.min(a + n).saturating_sub(first.max(a));
+                let ends = places.last().map_or(0, |p| p.0 + p.1);
+                for (name, a) in [(BEFORE, 0), (AFTER, ends)] {
+                    let n = pad(row, name);
+                    if over(a, n) > 0 {
+                        set_pad(row, name, n - over(a, n));
+                    }
+                }
                 for (k, (a, n)) in places.iter().enumerate().rev() {
-                    let over = end.min(a + n).saturating_sub(first.max(*a));
+                    let over = over(*a, *n);
                     if over == *n && row.cells.len() > 1 {
-                        row.cells.remove(k);
+                        let mut lead = Rc::unwrap_or_clone(row.cells.remove(k)).lead;
+                        match row.cells.get_mut(k) {
+                            Some(next) if !lead.is_empty() => {
+                                let next = Rc::make_mut(next);
+                                lead.push_str(&next.lead);
+                                next.lead = lead;
+                            }
+                            Some(_) => {}
+                            None => row.tail.insert_str(0, &lead),
+                        }
                     } else if over > 0 {
                         set_span(Rc::make_mut(&mut row.cells[k]), (n - over).max(1));
                     }
@@ -1809,8 +1968,11 @@ impl Editor {
 
     /// Puts something else in the place of what is found and selected, and goes on to the next.
     pub fn replace(&mut self, what: &str, with: &str) -> bool {
-        let low = |s: &str| s.chars().map(low).collect::<String>();
-        let found = self.selected() && low(&self.selected_text()) == low(what);
+        let (a, b) = self.selection();
+        // With all that stands there: a picture beside the words is no part of them.
+        let text = self.par(&a.path).map(Par::text).unwrap_or_default();
+        let here = text.chars().skip(a.at).take(b.at.saturating_sub(a.at));
+        let found = a != b && a.path == b.path && here.map(low).eq(what.chars().map(low));
         if found {
             self.step();
             self.swap(with);
@@ -1909,6 +2071,34 @@ pub fn grid(table: &Table) -> Vec<Vec<(usize, usize)>> {
         cells.collect()
     };
     table.rows.iter().map(row).collect()
+}
+
+/// How many columns a row leaves out before its first cell, and after its last.
+const BEFORE: &str = "w:gridBefore";
+const AFTER: &str = "w:gridAfter";
+
+fn pad(row: &Row, name: &str) -> usize {
+    let props = row.props.iter().find(|p| p.name == "w:trPr");
+    let e = props.and_then(|p| p.find(name));
+    let n = e.and_then(|e| e.number("w:val")).unwrap_or(0);
+    n.clamp(0, 100) as usize
+}
+
+fn set_pad(row: &mut Row, name: &str, n: usize) {
+    let Some(props) = row.props.iter_mut().find(|p| p.name == "w:trPr") else {
+        return;
+    };
+    // The width it has is about other columns now.
+    props.remove(if name == BEFORE {
+        "w:wBefore"
+    } else {
+        "w:wAfter"
+    });
+    if n == 0 {
+        props.remove(name);
+    } else {
+        props.put(El::new(name).with("w:val", &n.to_string()), &[]);
+    }
 }
 
 fn set_span(cell: &mut Cell, span: usize) {
@@ -2095,6 +2285,26 @@ fn drawing(rel: &str, id: u32, (cx, cy): (i64, i64)) -> String {
     format!(
         "<w:drawing><wp:inline xmlns:wp=\"{MAIN}/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{id}\" name=\"图片 {id}\"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a=\"{MAIN}/main\" noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic xmlns:a=\"{MAIN}/main\"><a:graphicData uri=\"{MAIN}/picture\"><pic:pic xmlns:pic=\"{MAIN}/picture\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"图片 {id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"
     )
+}
+
+/// Gives the drawings in an element numbers of their own, and the picture in it another relation.
+fn renumber(el: &mut El, free: &mut u32, rel: Option<&(String, String)>) {
+    if el.name == "wp:docPr" {
+        el.set("id", &free.to_string());
+        *free += 1;
+    }
+    if let Some((old, new)) = rel {
+        for name in ["r:embed", "r:id"] {
+            if el.attr(name).as_ref() == Some(old) {
+                el.set(name, new);
+            }
+        }
+    }
+    for kid in &mut el.kids {
+        if let Node::El(kid) = kid {
+            renumber(kid, free, rel);
+        }
+    }
 }
 
 /// Changes the size in all places a picture says it.

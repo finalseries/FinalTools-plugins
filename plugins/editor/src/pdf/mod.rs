@@ -19,4 +19,4 @@ mod words;
 pub use notes::{Kind as NoteKind, Look, Note};
 pub use paper::Paper;
 pub use sheet::Insert;
-pub use view::{Chosen, Found, PdfView, Refused, Told, Tool, MARKERS};
+pub use view::{Chosen, Found, PdfView, Refused, Told, Tool, Typed, MARKERS};

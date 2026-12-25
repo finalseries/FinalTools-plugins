@@ -149,7 +149,7 @@ impl Paper {
                 continue;
             };
             // Hidden, not for the screen, or not to be changed.
-            if flags & (2 | 32 | 128) != 0 || area.width() + area.height() < 0.5 {
+            if flags & (2 | 32 | 64 | 128) != 0 || area.width() + area.height() < 0.5 {
                 continue;
             }
             let boxes = dict
@@ -173,13 +173,24 @@ impl Paper {
                 kind,
                 rect: view.transform_rect_bbox(area),
                 boxes,
-                look: (kind == Kind::Words).then(|| self.look(dict)).flatten(),
+                // The words of some may not be changed, but where they are may.
+                look: (kind == Kind::Words && flags & 512 == 0)
+                    .then(|| self.look(dict))
+                    .flatten(),
             });
         }
         out
     }
 
+    /// How words look that can be written again as they are. Those of other programs may have more than is known here:
+    /// a line that leads somewhere, a frame, several fonts.
     fn look(&self, dict: &Dictionary) -> Option<Look> {
+        let own = dict.get_deref(b"FTFont", &self.doc).ok();
+        let own = own.and_then(|f| Style::from_code(&fonts::text_of(f.as_str().ok()?)));
+        let style = match own {
+            Some(style) => style,
+            None => self.foreign(dict)?,
+        };
         let text = dict.get_deref(b"Contents", &self.doc).ok()?.as_str().ok()?;
         let text = fonts::text_of(text)
             .replace("\r\n", "\n")
@@ -187,6 +198,7 @@ impl Paper {
         let mut look = Look {
             text,
             size: 12.,
+            style,
             ..Look::default()
         };
         if let Ok(how) = dict.get_deref(b"DA", &self.doc).and_then(Object::as_str) {
@@ -202,6 +214,39 @@ impl Paper {
         look.fill = dict.get(b"C").ok().and_then(|c| numbers(&self.doc, c));
         look.wide = dict.get(b"FTWide").ok().and_then(|w| w.as_float_f64().ok());
         Some(look)
+    }
+
+    /// The font of words another program wrote, when that is all there is to them.
+    fn foreign(&self, dict: &Dictionary) -> Option<Style> {
+        let number = |dict: &Dictionary, key: &[u8]| {
+            let n = dict.get_deref(key, &self.doc).ok()?;
+            n.as_float_f64().ok()
+        };
+        let frame = self.dict_in(dict, b"BS").and_then(|b| number(b, b"W"));
+        let frame = frame.or_else(|| {
+            let old = dict.get_deref(b"Border", &self.doc).ok()?;
+            let wide = self.doc.dereference(old.as_array().ok()?.get(2)?).ok()?.1;
+            wide.as_float_f64().ok()
+        });
+        let more = dict.has(b"CL") || dict.has(b"BE") || frame.is_some_and(|w| w > 0.);
+        // In the middle or at the right.
+        if more || number(dict, b"Q").is_some_and(|q| q != 0.) {
+            return None;
+        }
+        let face = self
+            .dict_in(dict, b"AP")
+            .and_then(|a| self.dict_in(a, b"N"));
+        let with = face.and_then(|f| self.dict_in(f, b"Resources"));
+        let Some(all) = with.and_then(|r| self.dict_in(r, b"Font")) else {
+            return Some(Style::default());
+        };
+        let mut all = all.iter();
+        let (Some((_, font)), None) = (all.next(), all.next()) else {
+            return None;
+        };
+        let font = self.doc.dereference(font).ok()?.1.as_dict().ok()?;
+        let (called, flags) = self.about(font);
+        Some(Style::like(&called, flags))
     }
 
     fn set_notes(&mut self, page: usize, notes: Vec<Object>) -> Result<(), String> {
@@ -328,7 +373,7 @@ impl Paper {
         let base = (LINE - up - down) / 2. * look.size + up * look.size;
         for (n, line) in lines.iter().enumerate() {
             let y = size.1 - PAD - n as f64 * row - base;
-            let runs = set.runs(line).map_err(|c| format!("没有字体写得出“{c}”"))?;
+            let runs = set.runs(line).map_err(fonts::why)?;
             let mut x = PAD;
             for run in runs {
                 let slant = if set.flat(run.font) { 0.21 } else { 0. };
@@ -363,6 +408,7 @@ impl Paper {
                 look.size
             )),
         );
+        note.set("FTFont", Object::string_literal(look.style.code()));
         note.set("BS", border);
         note.set("AP", looks);
         if let Some(fill) = look.fill {
@@ -491,6 +537,9 @@ impl Paper {
             };
             return self.rewrite(page, nth, to.origin(), &look);
         }
+        if note.kind != Kind::Picture && !same {
+            return Err("这个批注只能整个移动".into());
+        }
         self.change(page, |p| {
             let notes = p.raw(page);
             let old = notes.get(nth).and_then(|n| p.note_of(n)).cloned();
@@ -527,21 +576,27 @@ impl Paper {
             let gone = notes.remove(nth);
             match &gone {
                 Object::Reference(id) => {
-                    let id = *id;
-                    // The window that says more about it, and answers to it.
-                    notes.retain(|n| {
-                        let of = p
-                            .note_of(n)
-                            .filter(|d| is(d, b"Subtype", b"Popup") || d.has(b"IRT"));
-                        !of.is_some_and(|d| {
-                            [&b"Parent"[..], b"IRT"].iter().any(|k| {
-                                d.get(k)
-                                    .and_then(Object::as_reference)
-                                    .is_ok_and(|r| r == id)
-                            })
-                        })
-                    });
-                    p.drop(id);
+                    // The window that says more about it, and answers to it with theirs.
+                    let mut all = vec![*id];
+                    let mut next = 0;
+                    while let Some(id) = all.get(next).copied() {
+                        next += 1;
+                        notes.retain(|n| {
+                            let of = p
+                                .note_of(n)
+                                .filter(|d| is(d, b"Subtype", b"Popup") || d.has(b"IRT"));
+                            let gone = of.is_some_and(|d| {
+                                [&b"Parent"[..], b"IRT"].iter().any(|k| {
+                                    d.get(k)
+                                        .and_then(Object::as_reference)
+                                        .is_ok_and(|r| r == id)
+                                })
+                            });
+                            all.extend(n.as_reference().ok().filter(|_| gone));
+                            !gone
+                        });
+                    }
+                    all.into_iter().for_each(|id| p.drop(id));
                 }
                 _ => p.erase(),
             }
@@ -551,10 +606,12 @@ impl Paper {
 }
 
 fn moved(p: &Paper, value: &Object, on: Affine) -> Object {
-    let Ok(list) = value.as_array() else {
+    let list = |v: &Object| p.doc.dereference(v).ok()?.1.as_array().ok().cloned();
+    let Some(list) = list(value) else {
         return value.clone();
     };
-    if list.iter().any(|v| v.as_array().is_ok()) {
+    let deeper = |v: &Object| matches!(p.doc.dereference(v), Ok((_, Object::Array(_))));
+    if list.iter().any(deeper) {
         return Object::Array(list.iter().map(|v| moved(p, v, on)).collect());
     }
     let all = list.as_chunks::<2>().0.iter().flat_map(|pair| {

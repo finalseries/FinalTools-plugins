@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::{Affine, Rect, Vec2};
+use lopdf::content::Content;
 use lopdf::{Dictionary, Object, ObjectId};
 
 use super::fonts::{Run, Set, Style};
@@ -56,7 +57,7 @@ struct Show {
     unit: Vec2,
 }
 
-/// Where a part that is read aloud or copied as something else begins and ends.
+/// Where a part that something is said of begins and ends.
 type Aloud = (Range<usize>, Range<usize>);
 /// Which operator is written anew, what it draws then, and where it ends.
 type Written = (usize, Vec<Spelt>, f64);
@@ -67,7 +68,8 @@ pub struct Plan {
     shows: Vec<Show>,
     /// How many letters each of them draws.
     counts: Vec<usize>,
-    /// Places of what says how a part is read aloud or copied, which would say what was there before.
+    /// What is said of parts: how one is read aloud or copied, which would say what was there before, and which part of
+    /// the document's outline it is.
     aloud: Vec<Aloud>,
     pub text: Text,
 }
@@ -131,12 +133,7 @@ fn shows(bytes: &[u8], view: Affine) -> (Vec<Show>, Vec<Aloud>) {
             b"Tc" => now.letters = one.unwrap_or(now.letters),
             b"Tw" => now.words = one.unwrap_or(now.words),
             b"Tz" => now.scale = one.map_or(now.scale, |n| n / 100.),
-            b"BDC" => {
-                let says = bytes[op.span.clone()]
-                    .windows(10)
-                    .any(|w| w == b"ActualText");
-                open.push(says.then_some(op.span));
-            }
+            b"BDC" => open.push(Some(op.span)),
             b"BMC" => open.push(None),
             b"EMC" => {
                 if let Some(Some(from)) = open.pop() {
@@ -279,10 +276,14 @@ impl Paper {
     }
 
     /// The name and the flags of a page's font.
-    fn font(&self, page: usize, name: &[u8]) -> Option<(String, i64, bool)> {
+    fn font(&self, page: usize, name: &[u8]) -> Option<(String, i64)> {
         let from = self.inherited(self.leaves()[page].id, b"Resources")?;
         let from = self.doc.dereference(&from).ok()?.1.as_dict().ok()?;
-        let font = self.dict_in(self.dict_in(from, b"Font")?, name)?;
+        Some(self.about(self.dict_in(self.dict_in(from, b"Font")?, name)?))
+    }
+
+    /// The name and the flags of a font.
+    pub(super) fn about(&self, font: &Dictionary) -> (String, i64) {
         let called = font
             .get_deref(b"BaseFont", &self.doc)
             .ok()
@@ -293,7 +294,7 @@ impl Paper {
         let below = below.and_then(|b| self.doc.dereference(b).ok()?.1.as_dict().ok());
         let about = self.dict_in(below.unwrap_or(font), b"FontDescriptor");
         let flags = about.and_then(|a| a.get_deref(b"Flags", &self.doc).ok()?.as_i64().ok());
-        Some((called, flags.unwrap_or(0), below.is_some()))
+        (called, flags.unwrap_or(0))
     }
 
     /// The piece of a line around a letter.
@@ -315,7 +316,7 @@ impl Paper {
         if letters[from..to].iter().any(|l| l.text.is_empty()) {
             return Err("这一行的字认不出是什么，不能直接改".into());
         }
-        let (called, flags, _) = self.font(page, &first.font).unwrap_or_default();
+        let (called, flags) = self.font(page, &first.font).unwrap_or_default();
         let mut style = Style::like(&called, flags);
         style.bold |= called.to_lowercase().contains("bold");
         let rect = plan.text.boxes(from..to);
@@ -348,7 +349,7 @@ impl Paper {
             let (shows, set) = p.respell(page, plan, piece, &new)?;
             let mut names = HashMap::new();
             for (font, id) in set.embed(p)? {
-                names.insert(font, p.lend_font(page, id)?);
+                names.insert(font, p.lend(page, "Font", id)?);
             }
             let mut parts: Vec<_> = shows
                 .into_iter()
@@ -357,67 +358,124 @@ impl Paper {
                     (show.span.clone(), show.write(&line, end, &names))
                 })
                 .collect();
+            let mut marks = Vec::new();
             for (from, to) in &plan.aloud {
-                if parts
-                    .iter()
-                    .any(|(at, _)| from.end <= at.start && at.end <= to.start)
-                {
-                    let name = tokens::read(&plan.bytes[from.clone()]);
-                    let tag = match name.first().and_then(|o| o.given.first()) {
-                        Some(Value::Name(tag)) => tag.clone(),
-                        _ => b"Span".to_vec(),
-                    };
-                    parts.push((from.clone(), [&b"/"[..], &escaped(&tag), b" BMC"].concat()));
+                let within = |at: &Range<usize>| from.end <= at.start && at.end <= to.start;
+                if parts.iter().any(|(at, _)| within(at)) {
+                    let (mark, new) = p.unmark(page, &plan.bytes[from.clone()])?;
+                    marks.extend(mark);
+                    parts.extend(new.map(|new| (from.clone(), new)));
                 }
             }
             parts.sort_by_key(|p| p.0.start);
             let bytes = splice(&plan.bytes, &parts);
             let now = p.reread(page, bytes)?;
             unmoved(plan, piece, &now, &new)?;
-            p.unsay(page);
+            p.unsay(page, &marks);
             p.erase();
             p.renew(page)
         })
     }
 
-    /// Gives a page a font under a name it has not used.
-    fn lend_font(&mut self, page: usize, font: ObjectId) -> Result<Vec<u8>, String> {
+    /// What begins a part, without the text that is said in the place of its letters; none when it has no such text.
+    /// With it the number by which the document's outline knows the part.
+    fn unmark(
+        &mut self,
+        page: usize,
+        part: &[u8],
+    ) -> Result<(Option<i64>, Option<Vec<u8>>), String> {
+        let mut read = Content::decode(part).map_err(|_| NO)?;
+        let [_, about] = &mut read.operations.first_mut().ok_or(NO)?.operands[..] else {
+            return Err(NO.into());
+        };
+        let mut dict = match about {
+            Object::Dictionary(dict) => dict.clone(),
+            Object::Name(name) => {
+                let from = self.inherited(self.leaves()[page].id, b"Resources");
+                let from = from.as_ref().and_then(|r| self.doc.dereference(r).ok());
+                let from = from.and_then(|r| r.1.as_dict().ok());
+                let all = from.and_then(|r| self.dict_in(r, b"Properties"));
+                match all.and_then(|all| self.dict_in(all, name)) {
+                    Some(dict) => dict.clone(),
+                    None => return Ok((None, None)),
+                }
+            }
+            _ => return Err(NO.into()),
+        };
+        let mark = dict.get_deref(b"MCID", &self.doc);
+        let mark = mark.and_then(Object::as_i64).ok();
+        if dict.remove(b"ActualText").is_none() {
+            return Ok((mark, None));
+        }
+        // Others may use the one that has the name.
+        *about = if matches!(about, Object::Name(_)) {
+            let id = self.add(dict);
+            Object::Name(self.lend(page, "Properties", id)?)
+        } else {
+            dict.into()
+        };
+        let new = read.encode().map_err(|_| NO)?;
+        Ok((mark, Some(new)))
+    }
+
+    /// Gives a page a font or something else to draw with under a name it has not used.
+    fn lend(&mut self, page: usize, kind: &str, font: ObjectId) -> Result<Vec<u8>, String> {
         let id = self.leaves()[page].id;
         let from = self.inherited(id, b"Resources");
         let from = from.and_then(|r| self.doc.dereference(&r).ok()?.1.as_dict().ok().cloned());
         let mut from = from.unwrap_or_default();
-        let mut fonts = self.dict_in(&from, b"Font").cloned().unwrap_or_default();
+        let fonts = self.dict_in(&from, kind.as_bytes()).cloned();
+        let mut fonts = fonts.unwrap_or_default();
         let name = (0..)
             .map(|n| format!("FT{n}"))
             .find(|n| !fonts.has(n.as_bytes()));
         let name = name.ok_or(NO)?;
         fonts.set(name.clone(), font);
-        from.set("Font", fonts);
+        from.set(kind, fonts);
         self.page(page, |d| d.set("Resources", from));
         Ok(name.into_bytes())
     }
 
-    /// The outline of the document for those who hear it may say the old text as well.
-    fn unsay(&mut self, page: usize) {
+    /// The outline of the document for those who hear it may say the old text of some parts as well, there or above.
+    fn unsay(&mut self, page: usize, marks: &[i64]) {
         let id = self.leaves()[page].id;
-        let of_page = |o: &Object| {
-            let dict = o.as_dict().ok()?;
-            let here = dict.get(b"Pg").ok()?.as_reference().ok()? == id;
-            (here && (dict.has(b"ActualText") || dict.has(b"Alt")) && dict.has(b"S")).then_some(())
+        let on = |dict: &Dictionary| {
+            let page = dict.get(b"Pg").and_then(Object::as_reference);
+            page.ok().map(|p| p == id)
         };
-        let all = self
-            .doc
-            .objects
-            .iter()
-            .filter(|(_, o)| of_page(o).is_some());
-        let all: Vec<_> = all.map(|(id, _)| *id).collect();
-        for id in all {
-            if let Some(mut dict) = self.dict(id).cloned() {
-                dict.remove(b"ActualText");
-                if !super::paper::is(&dict, b"S", b"Figure") {
-                    dict.remove(b"Alt");
+        let has = |o: &Object| {
+            let dict = o.as_dict().ok().filter(|d| d.has(b"S"))?;
+            let one = |kid: &Object| match self.doc.dereference(kid).ok()?.1 {
+                Object::Integer(n) => (on(dict)? && marks.contains(n)).then_some(()),
+                // One within a drawing has a number of that.
+                Object::Dictionary(part) if !part.has(b"Stm") => {
+                    let n = part.get(b"MCID").ok()?.as_i64().ok()?;
+                    (on(part).or(on(dict))? && marks.contains(&n)).then_some(())
                 }
-                self.put(id, dict);
+                _ => None,
+            };
+            match dict.get_deref(b"K", &self.doc).ok()? {
+                Object::Array(kids) => kids.iter().find_map(one),
+                kid => one(kid),
+            }
+        };
+        let all = self.doc.objects.iter().filter(|(_, o)| has(o).is_some());
+        let all: Vec<_> = all.map(|(id, _)| *id).collect();
+        let mut seen = std::collections::HashSet::new();
+        for id in all {
+            let mut next = Some(id);
+            while let Some(id) = next.take().filter(|id| seen.insert(*id)) {
+                let Some(mut dict) = self.dict(id).cloned() else {
+                    break;
+                };
+                next = dict.get(b"P").and_then(Object::as_reference).ok();
+                let mut old = dict.remove(b"ActualText").is_some();
+                if !super::paper::is(&dict, b"S", b"Figure") {
+                    old |= dict.remove(b"Alt").is_some();
+                }
+                if old {
+                    self.put(id, dict);
+                }
             }
         }
     }
@@ -486,11 +544,13 @@ impl Paper {
                 known.entry(&l.text).or_insert(i);
             }
         }
-        let (called, flags, _) = self.font(page, &show.font).unwrap_or_default();
+        let (called, flags) = self.font(page, &show.font).unwrap_or_default();
         let mut set = Set::new(Style::like(&called, flags));
-        let own = |i: usize| -> Option<Vec<u8>> {
+        let mut codes = HashMap::new();
+        let mut own = |i: usize| -> Option<Vec<u8>> {
             let (op, nth) = letters[i].by?;
-            plan.codes(op as usize)?.get(nth as usize).cloned()
+            let codes = codes.entry(op).or_insert_with(|| plan.codes(op as usize));
+            codes.as_ref()?.get(nth as usize).cloned()
         };
         let mut spelt = Vec::new();
         let mut wide = 0.;
@@ -513,7 +573,7 @@ impl Paper {
             }
             for run in set
                 .runs(c.encode_utf8(&mut [0; 4]))
-                .map_err(|c| format!("没有字体写得出“{c}”"))?
+                .map_err(super::fonts::why)?
             {
                 wide += run.wide * 1000.;
                 match spelt.last_mut() {
@@ -525,9 +585,10 @@ impl Paper {
                 }
             }
         }
-        let gone_to = match gone.last() {
-            Some(i) => end(*i)?,
-            None => start,
+        let gone_to = match (items[head..tail].last(), after) {
+            // A space that is none but a gap goes when what follows takes its place.
+            (Some((Item::Gap, _)), Some(after)) => at(after),
+            _ => gone.last().map_or(Ok(start), |i| end(*i))?,
         };
         // How far what follows moves.
         let on = wide * unit + start - gone_to;
@@ -767,7 +828,7 @@ fn unmoved(plan: &Plan, piece: &Piece, now: &Text, new: &str) -> Result<(), Stri
                 a.text == b.text && (a.origin - b.origin).hypot() < 0.05 + a.size * 0.005
             })
     };
-    let bare = |text: &str| text.split_whitespace().collect::<String>();
+    let bare = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let ok = now.letters.len() >= piece.letters.start + after
         && same(&old[..piece.letters.start], &now.letters[..range.start])
         && same(&old[piece.letters.end..], &now.letters[range.end..])

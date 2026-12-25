@@ -1,6 +1,6 @@
 //! Drawing pages, and reading their text, away from the window's own thread.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use hayro::hayro_interpret::{InterpreterCache, InterpreterSettings};
@@ -46,7 +46,7 @@ struct Queue {
     over: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     Draw(Shot),
     Read(u64),
@@ -100,8 +100,9 @@ impl Press {
     /// Says what is wanted now, the most urgent first. What was wanted before and has not begun is left.
     pub fn want(&self, jobs: Vec<Job>) {
         let mut queue = self.0.lock();
-        let busy = queue.busy.clone();
-        let new = jobs.into_iter().filter(|j| !busy.contains(&Some(j.key())));
+        // What is asked for twice is done once.
+        let mut known: HashSet<Key> = queue.busy.iter().flatten().copied().collect();
+        let new = jobs.into_iter().filter(|j| known.insert(j.key()));
         queue.jobs = new.collect();
         drop(queue);
         self.0.more.notify_all();

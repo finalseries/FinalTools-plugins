@@ -318,6 +318,34 @@ impl Paper {
         }
     }
 
+    /// What the change that was made last would be, as a file. Nothing of it stays.
+    pub fn preview(
+        &mut self,
+        work: impl FnOnce(&mut Paper) -> Result<(), String>,
+    ) -> Result<Vec<u8>, String> {
+        let undone = std::mem::take(&mut self.undone);
+        let before = self.done.len();
+        let done = work(self);
+        let bytes = done.and_then(|()| self.write());
+        while self.done.len() > before {
+            if let Some(mut step) = self.done.pop() {
+                self.swap(&mut step);
+            }
+        }
+        self.undone = undone;
+        bytes
+    }
+
+    /// What the fonts in the file are called.
+    pub(super) fn font_names(&self) -> HashSet<&[u8]> {
+        let names = self.doc.objects.values().filter_map(|o| {
+            let dict = o.as_dict().ok()?;
+            let name = dict.get(b"FontName").or(dict.get(b"BaseFont")).ok()?;
+            name.as_name().ok()
+        });
+        names.collect()
+    }
+
     /// Takes away an object nothing leads to any more, and those only it led to. Those of the file go when it is written.
     pub(super) fn drop(&mut self, id: ObjectId) {
         if self.old(id) {
@@ -330,10 +358,27 @@ impl Paper {
         self.doc.objects.remove(&id);
         let mut below = Vec::new();
         references(&object, &mut |r| below.push(r));
-        for id in below {
-            let page = self.dict(id).is_some_and(|d| is(d, b"Type", b"Page"));
-            if !self.old(id) && !page {
-                self.drop(id);
+        loop {
+            // Only what was changed can lead to what is new.
+            let steps = self.done.iter().chain(&self.now);
+            let changed: HashSet<_> = steps.flat_map(|s| &s.objects).map(|o| o.0).collect();
+            let mut used = HashSet::new();
+            for object in changed.iter().filter_map(|id| self.doc.objects.get(id)) {
+                references(object, &mut |r| {
+                    used.insert(r);
+                });
+            }
+            let page = |id| self.dict(id).is_some_and(|d| is(d, b"Type", b"Page"));
+            below.retain(|id| !self.old(*id) && !used.contains(id) && !page(*id));
+            let gone = std::mem::take(&mut below);
+            if gone.is_empty() {
+                return;
+            }
+            for id in gone {
+                self.note(id);
+                if let Some(object) = self.doc.objects.remove(&id) {
+                    references(&object, &mut |r| below.push(r));
+                }
             }
         }
     }
@@ -526,21 +571,32 @@ impl Paper {
                 }
             }
         }
-        for id in &fields {
-            out.objects.remove(id);
-        }
-        if !fields.is_empty() {
+        while !fields.is_empty() {
+            for id in &fields {
+                out.objects.remove(id);
+            }
             let kept = |o: &Object| o.as_reference().map_or(true, |r| !fields.contains(&r));
-            for object in out.objects.values_mut() {
+            // Lists of which nothing is left, and the fields that had them: what those say goes as well.
+            let mut empty = HashSet::new();
+            let mut above = HashSet::new();
+            for (id, object) in &mut out.objects {
                 let Object::Dictionary(dict) = object else {
                     if let Object::Array(list) = object {
+                        let before = list.len();
                         list.retain(kept);
+                        if list.is_empty() && before > 0 {
+                            empty.insert(*id);
+                        }
                     }
                     continue;
                 };
                 for key in [&b"Kids"[..], b"Fields", b"CO"] {
                     if let Ok(Object::Array(list)) = dict.get_mut(key) {
+                        let before = list.len();
                         list.retain(kept);
+                        if list.is_empty() && before > 0 && key == b"Kids" {
+                            above.insert(*id);
+                        }
                     }
                 }
                 if let Ok(Object::Dictionary(form)) = dict.get_mut(b"AcroForm") {
@@ -551,6 +607,13 @@ impl Paper {
                     }
                 }
             }
+            let by_list = |o: &Object| {
+                let kids = o.as_dict().ok()?.get(b"Kids").ok()?;
+                kids.as_reference().ok().filter(|r| empty.contains(r))
+            };
+            let more = out.objects.iter().filter(|(_, o)| by_list(o).is_some());
+            above.extend(more.map(|(id, _)| *id));
+            fields = above;
         }
         out.prune_objects();
         let small = matches!(
@@ -676,13 +739,14 @@ pub(super) fn references(object: &Object, found: &mut impl FnMut(ObjectId)) {
     }
 }
 
-fn signed(doc: &Document) -> bool {
+pub(super) fn signed(doc: &Document) -> bool {
     doc.objects.values().any(|object| {
         let Ok(dict) = object.as_dict() else {
             return false;
         };
         is(dict, b"Type", b"Sig") && dict.has(b"Contents")
-            || is(dict, b"FT", b"Sig") && dict.has(b"V")
+            || is(dict, b"FT", b"Sig")
+                && matches!(dict.get_deref(b"V", doc), Ok(Object::Dictionary(_)))
             || dict.has(b"ByteRange") && dict.has(b"Contents")
     })
 }

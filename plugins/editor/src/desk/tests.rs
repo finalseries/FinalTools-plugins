@@ -47,6 +47,21 @@ fn text(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> String {
     desk.update(cx, |d, cx| d.text(cx).unwrap().0)
 }
 
+/// The draft of a window as the next program finds it.
+fn left(d: &mut Desk, cx: &mut Context<Desk>) -> (PathBuf, Draft) {
+    d.keep(cx);
+    assert!(d.kept);
+    let store = &cx.global::<Shared>().store;
+    let first = d.place.with_file_name("0-0.json");
+    fs::rename(&d.place, &first).unwrap();
+    let draft = store.left().remove(0).1;
+    let at = d.place.with_file_name("0-1.json");
+    assert!(store.keep(&at, &draft));
+    Store::unkeep(&first);
+    Store::unkeep(&d.place);
+    store.left().remove(0)
+}
+
 fn paste(text: &str, cx: &mut VisualTestContext) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
     cx.simulate_keystrokes("ctrl-v");
@@ -416,14 +431,12 @@ fn a_word_file_from_new_to_saved_to_opened_again(cx: &mut TestAppContext) {
         );
         // A draft of it, as the next program finds it.
         d.word(cx, |e| e.insert("稿"));
-        d.keep(cx);
-        assert!(d.kept && d.place.with_extension("bin").exists());
-        let place = d.place.with_file_name("0-0.json");
-        fs::rename(&d.place, &place).unwrap();
-        fs::rename(d.place.with_extension("bin"), place.with_extension("bin")).unwrap();
-        let (at, draft) = cx.global::<Shared>().store.left().remove(0);
-        d.begin(Begin::Draft(at, draft), window, cx);
-        assert!(d.dirty(cx) && !place.exists() && !place.with_extension("bin").exists());
+        let (at, draft) = left(d, cx);
+        let Body::File(whole) = draft.body.clone() else {
+            panic!("{draft:?}")
+        };
+        d.begin(Begin::Draft(at.clone(), draft), window, cx);
+        assert!(d.dirty(cx) && !at.exists() && !whole.exists());
     });
     assert!(words(&desk, cx).contains('稿'));
     cx.simulate_keystrokes("ctrl-s");
@@ -494,6 +507,171 @@ fn pdf(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> Entity<PdfView> {
         Page::Pdf(view) => view.clone(),
         _ => panic!("no PDF"),
     })
+}
+
+#[gpui::test]
+fn a_draft_has_what_is_still_typed_on_a_pdf(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says, HELLO};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("typed");
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, sample(&[HELLO], 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    let click = |words: &str, down: f32, cx: &mut VisualTestContext| {
+        let at = view.update(cx, |v, _| v.place_of(0, words)).unwrap();
+        let at = at.center() + gpui::point(px(0.), px(down));
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    let kept = |cx: &mut VisualTestContext| -> Option<Paper> {
+        // As long as it takes until one is written.
+        cx.executor().advance_clock(DRAFT * 2);
+        cx.run_until_parked();
+        let place = desk.update(cx, |d, _| d.place.clone());
+        let json: serde_json::Value = serde_json::from_slice(&fs::read(&place).ok()?).unwrap();
+        let whole = place.with_file_name(json["file"].as_str().unwrap());
+        Some(Paper::open(fs::read(whole).unwrap()).unwrap())
+    };
+    let dirty = |cx: &mut VisualTestContext| desk.update(cx, |d, cx| d.dirty(cx));
+
+    // New words, not finished.
+    view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
+    click("third", 60., cx);
+    assert!(!dirty(cx) && kept(cx).is_none());
+    cx.simulate_input("写到一半");
+    assert!(dirty(cx));
+    let paper = kept(cx).unwrap();
+    assert_eq!(paper.notes(0)[0].look.as_ref().unwrap().text, "写到一半");
+    view.update(cx, |v, cx| {
+        assert!(v.typing() && v.paper.notes(0).is_empty() && !v.paper.can(false));
+        v.cancel(cx);
+    });
+    assert!(!dirty(cx) && kept(cx).is_none(), "nothing is left of it");
+
+    // A line of the page, and one that does not go in.
+    for (more, gone_in) in [("s", true), (&*" and on".repeat(20), false)] {
+        view.update(cx, |v, cx| v.set_tool(Tool::Retype, cx));
+        click("wide", 0., cx);
+        cx.simulate_keystrokes("end");
+        assert!(!dirty(cx));
+        cx.simulate_input(more);
+        let paper = kept(cx).unwrap();
+        assert_eq!(says(&paper, 0).contains("worlds"), gone_in);
+        assert_eq!(paper.notes(0).len(), usize::from(!gone_in));
+        view.update(cx, |v, cx| {
+            assert!(says(&v.paper, 0).contains("Hello wide world\n"));
+            v.cancel(cx);
+        });
+    }
+
+    // While there is a question about it the pages stay, and it is in the draft as well.
+    click("wide", 0., cx);
+    cx.simulate_keystrokes("end");
+    cx.simulate_input(&" and on".repeat(20));
+    view.update(cx, |v, cx| v.turn(1, cx));
+    cx.run_until_parked();
+    view.update(cx, |v, _| {
+        assert!(v.refused() && v.paper.leaves()[0].size == (400., 300.))
+    });
+    assert_eq!(kept(cx).unwrap().notes(0).len(), 1);
+}
+
+#[gpui::test]
+fn the_page_that_was_chosen_stays_so(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("here");
+    let path = folder.0.join("a.pdf");
+    let page = |n| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");
+    let all: Vec<_> = (0..12).map(page).collect();
+    let all: Vec<_> = all.iter().map(|p| &**p).collect();
+    fs::write(&path, sample(&all, 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = pdf(&desk, cx);
+    // Small enough to see all of them.
+    view.update(cx, |v, cx| v.set_zoom(Some(0.1), cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.show(1, None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert_eq!(v.here(), 1);
+        v.remove_page(cx);
+        assert_eq!(says(&v.paper, 0) + &says(&v.paper, 1), "Page 0Page 2");
+    });
+    // The letters of all pages that are seen are kept.
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert_eq!(view.update(cx, |v, _| v.known()), 11);
+
+    // A picture stays in the hand when it is put beside the pages.
+    let mut png = std::io::Cursor::new(Vec::new());
+    let dots = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 0, 0, 255]));
+    dots.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let file = folder.0.join("p.png");
+    fs::write(&file, png.get_ref()).unwrap();
+    desk.update_in(cx, |d, window, cx| d.picture(&file, window, cx));
+    cx.run_until_parked();
+    let first = view.update(cx, |v, _| v.place_of(0, "page")).unwrap();
+    let room = view.update(cx, |v, _| v.room());
+    let beside = gpui::point(room.left() + px(3.), first.center().y);
+    cx.simulate_click(beside, gpui::Modifiers::default());
+    view.update(cx, |v, _| {
+        assert!(v.tool == Tool::Stick && v.paper.notes(0).is_empty())
+    });
+    cx.simulate_click(first.center(), gpui::Modifiers::default());
+    view.update(cx, |v, _| {
+        assert!(v.tool == Tool::Look && v.paper.notes(0).len() == 1)
+    });
+    // One that is none, and one that is too large, are told of.
+    for (size, why) in [(9, NO_PICTURE), (65 << 20, "图片有 65 MB，太大了")] {
+        fs::File::create(&file).unwrap().set_len(size).unwrap();
+        desk.update_in(cx, |d, window, cx| d.picture(&file, window, cx));
+        cx.run_until_parked();
+        desk.update(cx, |d, _| assert_eq!(d.status, why));
+    }
+}
+
+#[gpui::test]
+fn a_text_is_not_saved_as_what_it_is_not(cx: &mut TestAppContext) {
+    let folder = Folder::new("odd");
+    let (desk, cx) = folder.open(Begin::New(Kind::Markdown), cx);
+    cx.simulate_input("x");
+    for (name, end) in [
+        ("a.docx", "a.docx.md"),
+        ("b.pdf", "b.pdf.md"),
+        ("c.txt", "c.txt"),
+    ] {
+        desk.update_in(cx, |d, window, cx| d.ask_place(false, window, cx));
+        cx.simulate_new_path_selection(|_| Some(folder.0.join(name)));
+        cx.run_until_parked();
+        assert!(folder.0.join(end).exists(), "{end}");
+        assert_eq!(folder.0.join(name).exists(), name == end);
+    }
+}
+
+#[gpui::test]
+fn the_words_of_a_document_that_came_anew_are_counted_anew(cx: &mut TestAppContext) {
+    let folder = Folder::new("count");
+    let path = folder.0.join("a.docx");
+    let made = |text: &str| {
+        let mut editor = Editor::open(word::pack::new().into()).unwrap();
+        editor.insert(text);
+        editor.write().unwrap()
+    };
+    fs::write(&path, made("一二三")).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    assert_eq!(desk.update(cx, |d, cx| d.facts(cx)), "3 字");
+    fs::write(&path, made("一二三四五")).unwrap();
+    desk.update_in(cx, |d, window, cx| d.load(&path, window, cx));
+    assert_eq!(desk.update(cx, |d, cx| d.facts(cx)), "5 字");
 }
 
 #[gpui::test]
@@ -589,15 +767,8 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     assert_eq!(count(cx), 1);
 
     // What was not saved comes back.
-    let place = desk.update(cx, |d, cx| {
-        d.keep(cx);
-        d.place.clone()
-    });
-    let left = place.with_file_name("0-0.json");
-    fs::rename(&place, &left).unwrap();
-    fs::rename(place.with_extension("bin"), left.with_extension("bin")).unwrap();
-    let (at, draft) = desk.update(cx, |_, cx| cx.global::<Shared>().store.left().remove(0));
     desk.update_in(cx, |d, window, cx| {
+        let (at, draft) = left(d, cx);
         d.begin(Begin::Draft(at, draft), window, cx)
     });
     let view = pdf(&desk, cx);

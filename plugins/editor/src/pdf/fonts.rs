@@ -201,6 +201,21 @@ impl Style {
         FAMILIES[self.family].shown
     }
 
+    /// How it is written down in a note, to be read again.
+    pub fn code(self) -> String {
+        let (b, i) = (u8::from(self.bold), u8::from(self.slanted));
+        format!("{b}{i}{}", self.shown())
+    }
+
+    pub fn from_code(code: &str) -> Option<Style> {
+        let (how, shown) = code.split_at_checked(2)?;
+        Some(Style {
+            family: FAMILIES.iter().position(|f| f.shown == shown)?,
+            bold: how.starts_with('1'),
+            slanted: how.ends_with('1'),
+        })
+    }
+
     /// The one nearest to a font of a file. `flags` are those of its description.
     pub fn like(name: &str, flags: i64) -> Style {
         let name = name.split_once('+').map_or(name, |n| n.1);
@@ -236,8 +251,9 @@ impl Style {
 struct Loaded {
     data: Vec<u8>,
     used: GlyphRemapper,
-    /// The letters that were asked for, by their number in the smaller font.
-    letters: BTreeMap<u16, (char, f64)>,
+    /// The letters that were asked for, numbered from 1 in the text, with their glyph in the smaller font and how wide
+    /// they are. Two of them may look the same.
+    letters: Vec<(char, u16, f64)>,
     /// The font has no slant of its own.
     flat: bool,
 }
@@ -276,7 +292,7 @@ impl Loaded {
         Some(Loaded {
             flat: style.slanted && n < 2,
             used: GlyphRemapper::new(),
-            letters: BTreeMap::new(),
+            letters: Vec::new(),
             data,
         })
     }
@@ -329,6 +345,9 @@ impl Set {
         if let Some(known) = self.known.get(&c) {
             return *known;
         }
+        if joined(c) {
+            return None;
+        }
         let mut found = None;
         for family in self.order.clone() {
             let Some(loaded) = self.load(family) else {
@@ -340,8 +359,9 @@ impl Set {
             if let Some(glyph) = face.glyph_index(c) {
                 let em = f64::from(face.units_per_em());
                 let wide = f64::from(face.glyph_hor_advance(glyph).unwrap_or(0)) / em;
-                let new = loaded.used.remap(glyph.0);
-                loaded.letters.insert(new, (c, wide));
+                let glyph = loaded.used.remap(glyph.0);
+                loaded.letters.push((c, glyph, wide));
+                let new = loaded.letters.len() as u16;
                 found = Some((family, new, wide));
                 break;
             }
@@ -419,6 +439,22 @@ fn name(text: &str) -> Object {
     Object::Name(text.into())
 }
 
+/// Letters that change with those beside them or are written to the left. Here each is only put after the one before.
+fn joined(c: char) -> bool {
+    matches!(c as u32,
+        0x0590..=0x0DFF | 0x0F00..=0x109F | 0x1780..=0x18AF | 0x1900..=0x1CFF | 0xA800..=0xABFF
+        | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFE | 0x10800..=0x11FFF | 0x1E800..=0x1EFFF)
+}
+
+/// Why a letter cannot be written.
+pub fn why(c: char) -> String {
+    if joined(c) {
+        format!("“{c}”这种文字的连写和方向这里排不出来")
+    } else {
+        format!("没有字体写得出“{c}”")
+    }
+}
+
 impl Loaded {
     fn embed(&self, paper: &mut Paper) -> Option<ObjectId> {
         let face = Face::parse(&self.data, 0).ok()?;
@@ -428,25 +464,19 @@ impl Loaded {
             .into_iter()
             .find(|n| n.name_id == name_id::POST_SCRIPT_NAME);
         let called = called.and_then(|n| n.to_string()).unwrap_or("Font".into());
-        // Six letters that tell this part of the font from others.
-        let mut mark = self
-            .letters
-            .values()
-            .fold(17u32, |h, l| h.wrapping_mul(31).wrapping_add(l.0 as u32));
-        let tag: String = (0..6)
-            .map(|_| {
-                let c = (b'A' + (mark % 26) as u8) as char;
-                mark = (mark / 26) ^ mark.rotate_left(11);
-                c
-            })
-            .collect();
-        let called = format!("{tag}+{called}");
         let em = f64::from(face.units_per_em());
         let of = |n: i16| (f64::from(n) / em * 1000.).round() as i64;
 
         let mut file = Dictionary::new();
         file.set("Length1", small.len() as i64);
         let file = paper.add_stream(file, small);
+        // Six letters that tell this part of the font from all others in the file.
+        let taken = paper.font_names();
+        let tagged = (file.0..).map(|n| {
+            let letter = |i: u32| (b'A' + (n / 26u32.pow(i) % 26) as u8) as char;
+            format!("{}+{called}", (0..6).map(letter).collect::<String>())
+        });
+        let called = tagged.into_iter().find(|c| !taken.contains(c.as_bytes()))?;
         let bbox = face.global_bounding_box();
         let mut about = Dictionary::new();
         about.set("Type", name("FontDescriptor"));
@@ -476,12 +506,15 @@ impl Loaded {
         below.set("CIDSystemInfo", system);
         below.set("FontDescriptor", about);
         below.set("DW", 1000);
-        let wide = self.letters.iter().flat_map(|(glyph, (_, wide))| {
-            let wide = Object::Real((wide * 1e6).round() / 1000.);
-            [Object::Integer((*glyph).into()), Object::Array(vec![wide])]
+        let wide = self.letters.iter().map(|(.., wide)| {
+            // In thousandths.
+            Object::Real((wide * 1e6).round() / 1000.)
         });
-        below.set("W", wide.collect::<Vec<_>>());
-        below.set("CIDToGIDMap", name("Identity"));
+        let wide = Object::Array(wide.collect());
+        below.set("W", vec![Object::Integer(1), wide]);
+        let glyphs = [0].into_iter().chain(self.letters.iter().map(|l| l.1));
+        let glyphs = glyphs.flat_map(u16::to_be_bytes).collect();
+        below.set("CIDToGIDMap", paper.add_stream(Dictionary::new(), glyphs));
         let below = paper.add(below);
 
         // So that it can be copied and found.
@@ -490,16 +523,16 @@ impl Loaded {
              << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n\
              /CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
         );
-        let all: Vec<_> = self.letters.iter().collect();
+        let all: Vec<_> = (1u16..).zip(&self.letters).collect();
         for part in all.chunks(100) {
             map += &format!("{} beginbfchar\n", part.len());
-            for (glyph, (c, _)) in part {
+            for (n, (c, ..)) in part {
                 let units = c
                     .encode_utf16(&mut [0; 2])
                     .iter()
                     .map(|u| format!("{u:04X}"))
                     .collect::<String>();
-                map += &format!("<{glyph:04X}> <{units}>\n");
+                map += &format!("<{n:04X}> <{units}>\n");
             }
             map += "endbfchar\n";
         }
@@ -542,5 +575,51 @@ pub fn text_of(bytes: &[u8]) -> String {
     if let [0xEF, 0xBB, 0xBF, rest @ ..] = bytes {
         return String::from_utf8_lossy(rest).into();
     }
-    bytes.iter().map(|b| *b as char).collect()
+    bytes.iter().map(|b| letter(*b)).collect()
+}
+
+/// A letter of the encoding such texts have (ISO 32000-1, annex D).
+fn letter(b: u8) -> char {
+    const LOW: [char; 8] = ['˘', 'ˇ', 'ˆ', '˙', '˝', '˛', '˚', '˜'];
+    const HIGH: [char; 33] = [
+        '•', '†', '‡', '…', '—', '–', 'ƒ', '⁄', '‹', '›', '−', '‰', '„', '“', '”', '‘', '’', '‚',
+        '™', 'ﬁ', 'ﬂ', 'Ł', 'Œ', 'Š', 'Ÿ', 'Ž', 'ı', 'ł', 'œ', 'š', 'ž', '\u{fffd}', '€',
+    ];
+    match b {
+        0x18..=0x1F => LOW[usize::from(b - 0x18)],
+        0x80..=0xA0 => HIGH[usize::from(b - 0x80)],
+        _ => b.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_without_a_mark_of_their_encoding() {
+        assert_eq!(text_of(b"\x80 5 \xA0 \xE9\x8D"), "• 5 € é“");
+        for one in ["ab", "中文 €", "a\nb"] {
+            let Object::String(bytes, _) = text(one) else {
+                panic!()
+            };
+            assert_eq!(text_of(&bytes), one);
+        }
+    }
+
+    #[test]
+    fn letters_that_have_to_be_joined_are_refused() {
+        let mut set = Set::new(Style::default());
+        assert_eq!(set.runs("aש"), Err('ש'));
+        assert!(why('ש').contains("方向") && !why('\u{10FFFF}').contains("方向"));
+    }
+
+    #[test]
+    fn letters_that_look_the_same_have_two_numbers() {
+        let mut set = Set::new(Style::default());
+        // A space and one that does not break are one glyph in most fonts.
+        let runs = set.runs(" \u{a0} ").unwrap();
+        let [one] = &runs[..] else { panic!("{runs:?}") };
+        assert_eq!(one.bytes, [0, 1, 0, 2, 0, 1]);
+    }
 }

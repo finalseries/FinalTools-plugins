@@ -763,3 +763,252 @@ fn a_bullet_of_a_font_of_symbols_is_drawn_with_another() {
     let look = &lists.level((1, 0)).unwrap().look;
     assert!(look.find("w:rFonts").is_none() && look.find("w:b").is_some());
 }
+
+fn run(text: &str) -> String {
+    format!("<w:r><w:t>{text}</w:t></w:r>")
+}
+
+#[test]
+fn rows_and_cells_in_a_content_control_can_be_edited() {
+    let cell = |text: &str| format!("<w:tc>{}</w:tc>", p(text));
+    let held = |inside: &str| {
+        format!("<w:sdt><w:sdtPr><w:id w:val=\"7\"/></w:sdtPr><w:sdtContent>{inside}</w:sdtContent></w:sdt>")
+    };
+    let row = |inside: &str| format!("<w:tr>{inside}</w:tr>");
+    let table = |rows: &str| {
+        format!("<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"9\"/><w:gridCol w:w=\"9\"/></w:tblGrid>{rows}</w:tbl>{}", p("后"))
+    };
+    let first = row(&(cell("甲") + &held(&cell("乙"))));
+    let second = held(&row(&(cell("丙") + &cell("丁"))));
+    let old = table(&(first.clone() + &second));
+    let mut editor = open(&old);
+    assert_eq!(editor.text(), "甲\n乙\n丙\n丁\n后\n");
+    editor.go(Pos::new(&[0, 1, 0, 0], 1), false);
+    editor.insert("字");
+    assert_eq!(body(&editor), old.replace('丙', "丙字"));
+    editor.back(false);
+    // The control stays, with nothing in it.
+    editor.go(Pos::new(&[0, 1, 0, 0], 0), false);
+    editor.remove_line(true);
+    assert_eq!(body(&editor), table(&(first + &held(""))));
+    editor.go(Pos::new(&[0, 0, 1, 0], 0), false);
+    editor.remove_line(false);
+    assert!(body(&editor).contains(&row(&(cell("甲") + &held("")))));
+}
+
+#[test]
+fn a_control_with_nothing_to_see_stays() {
+    let control = "<w:sdt><w:sdtPr><w:id w:val=\"7\"/></w:sdtPr><w:sdtContent><w:r><w:t/></w:r></w:sdtContent></w:sdt>";
+    let mut editor = open(&format!("<w:p>{control}{}</w:p>", run("字")));
+    editor.go(Pos::new(&[0], 1), false);
+    editor.insert("后");
+    assert_eq!(
+        body(&editor),
+        format!("<w:p>{control}{}</w:p>", run("字后"))
+    );
+}
+
+#[test]
+fn names_declared_on_a_run_still_mean_something() {
+    let old = "<w:p><w:r xmlns:q=\"urn:q\"><w:t>字</w:t><q:x/></w:r></w:p>";
+    let mut editor = open(old);
+    assert_eq!(body(&editor), old);
+    editor.go(Pos::new(&[0], 1), false);
+    editor.insert("后");
+    assert!(body(&editor).contains("<q:x xmlns:q=\"urn:q\"/>"));
+}
+
+#[test]
+fn a_field_that_shows_nothing_yet_stays() {
+    let char = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+    let field = |shows: &str| {
+        format!(
+            "{}<w:r><w:instrText>PAGE</w:instrText></w:r>{}{shows}{}",
+            char("begin"),
+            char("separate"),
+            char("end")
+        )
+    };
+    let mut editor = open(&format!("<w:p>{}{}</w:p>", run("字"), field("")));
+    editor.go(Pos::new(&[0], 0), false);
+    editor.insert("前");
+    assert!(body(&editor).contains("PAGE"));
+    // One whose words are deleted goes with them.
+    let mut editor = open(&format!("<w:p>{}{}</w:p>", run("字"), field(&run("3"))));
+    at(&mut editor, &[0], 1, 2);
+    editor.delete(true, false);
+    assert_eq!(body(&editor), format!("<w:p>{}</w:p>", run("字")));
+}
+
+#[test]
+fn halves_of_a_bookmark_keep_their_order() {
+    let mark = |end: &str| format!("<w:bookmark{end} w:id=\"1\"/>");
+    let old = format!(
+        "<w:p>{}{}{}{}</w:p>",
+        mark("Start"),
+        run("甲"),
+        mark("End"),
+        run("乙")
+    );
+    let mut editor = open(&old);
+    at(&mut editor, &[0], 0, 2);
+    editor.delete(true, false);
+    let new = format!("<w:p>{}{}</w:p>", mark("Start"), mark("End"));
+    assert_eq!(body(&editor), new);
+    // Both in what goes from the beginning of a cell to a later paragraph.
+    let cell = format!(
+        "<w:p>{}{}</w:p><w:p>{}{}{}</w:p>",
+        mark("Start"),
+        run("甲"),
+        run("乙"),
+        mark("End"),
+        run("丙丁")
+    );
+    let table = format!("<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{cell}</w:tc></w:tr></w:tbl>");
+    let mut editor = open(&(p("前") + &table + &p("后")));
+    editor.go(Pos::new(&[0], 1), false);
+    editor.go(Pos::new(&[1, 0, 0, 1], 2), true);
+    editor.delete(true, false);
+    let text = body(&editor);
+    assert!(!text.contains("bookmark") && text.contains('丁'), "{text}");
+}
+
+#[test]
+fn only_what_is_selected_of_a_table_is_copied() {
+    let cells = ["甲乙", "丙丁", "戊己"].map(|t| format!("<w:tc>{}</w:tc>", p(t)));
+    let table = format!(
+        "<w:tbl><w:tblPr/><w:tblGrid/><w:tr>{}</w:tr></w:tbl>",
+        cells.concat()
+    );
+    let mut editor = open(&(table + &p("后")));
+    editor.go(Pos::new(&[0, 0, 0, 0], 1), false);
+    editor.go(Pos::new(&[0, 0, 1, 0], 1), true);
+    let clip = editor.copy().unwrap();
+    assert_eq!(clip.text, "乙\t丙");
+    editor.go(Pos::new(&[1], 1), false);
+    editor.paste(&clip);
+    assert_eq!(editor.text(), "甲乙\n丙丁\n戊己\n后\n乙\n丙\n\n\n");
+}
+
+#[test]
+fn a_section_ends_where_it_did_after_a_heading() {
+    let section = "<w:sectPr><w:pgSz w:w=\"9\" w:h=\"9\"/></w:sectPr>";
+    let mut editor = open(&p("题"));
+    editor.go(Pos::new(&[0], 1), false);
+    editor.heading(Heading::Level(1));
+    let old = body(&editor).replace("</w:pPr>", &format!("{section}</w:pPr>"));
+    let bytes = file(&old);
+    let pack = Pack::open(bytes).unwrap();
+    let mut parts = Parts::new();
+    parts.insert(
+        "word/styles.xml".into(),
+        part(&editor, "word/styles.xml").into_bytes().into(),
+    );
+    let mut editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+    editor.go(Pos::new(&[0], 1), false);
+    editor.enter();
+    let text = body(&editor);
+    assert_eq!(text.matches(section).count(), 1, "{text}");
+    assert!(text.find(section) > text.find('题'), "{text}");
+}
+
+#[test]
+fn a_key_that_does_nothing_keeps_redo() {
+    let mut editor = open(&(p("一") + "<w:p/>"));
+    editor.go(Pos::new(&[0], 1), false);
+    editor.insert("二");
+    editor.back(false);
+    editor.go(Pos::new(&[1], 0), false);
+    let before = editor.revision();
+    editor.delete(true, false);
+    assert_eq!(editor.revision(), before);
+    assert!(editor.back(true));
+    assert_eq!(editor.text(), "一二\n\n");
+}
+
+#[test]
+fn a_copied_link_is_another_link() {
+    let mut editor = open(&p("甲乙"));
+    at(&mut editor, &[0], 0, 1);
+    assert!(editor.set_link("https://a.example"));
+    at(&mut editor, &[0], 0, 1);
+    let clip = editor.copy().unwrap();
+    editor.go(Pos::new(&[0], 2), false);
+    editor.paste(&clip);
+    editor.go(Pos::new(&[0], 3), false);
+    assert_eq!(editor.link().unwrap().0, (2, 3));
+    editor.go(Pos::new(&[0], 0), false);
+    assert_eq!(editor.link().unwrap().0, (0, 1));
+    // Put in after the link itself was undone, with another one in its place.
+    editor.back(false);
+    editor.back(false);
+    assert!(editor.link().is_none());
+    at(&mut editor, &[0], 1, 2);
+    assert!(editor.set_link("https://b.example"));
+    editor.go(Pos::new(&[0], 0), false);
+    editor.paste(&clip);
+    editor.go(Pos::new(&[0], 0), false);
+    assert_eq!(editor.link().unwrap().1, "https://a.example");
+    editor.go(Pos::new(&[0], 3), false);
+    assert_eq!(editor.link().unwrap().1, "https://b.example");
+}
+
+#[test]
+fn a_copied_picture_is_another_drawing() {
+    let mut editor = open(&p("甲"));
+    editor.go(Pos::new(&[0], 1), false);
+    assert!(editor.picture(b"one", "png", (9, 9)));
+    at(&mut editor, &[0], 1, 2);
+    let clip = editor.copy().unwrap();
+    editor.go(Pos::new(&[0], 2), false);
+    editor.paste(&clip);
+    let ids = |text: &str| -> Vec<String> {
+        let all = text.split("<wp:docPr id=\"").skip(1);
+        all.map(|t| t.split('"').next().unwrap().into()).collect()
+    };
+    assert_eq!(ids(&body(&editor)), ["1", "2"]);
+    // The part of the picture went with the undo, and another took its name.
+    while editor.back(false) {}
+    editor.go(Pos::new(&[0], 0), false);
+    assert!(editor.picture(b"two", "png", (9, 9)));
+    editor.go(Pos::new(&[0], 2), false);
+    editor.paste(&clip);
+    let shown = |at| {
+        let rel = editor.picture_at(&Pos::new(&[0], at)).unwrap().rel;
+        editor.media(&rel).unwrap().1.to_vec()
+    };
+    assert_eq!((shown(0), shown(2)), (b"two".to_vec(), b"one".to_vec()));
+}
+
+#[test]
+fn a_column_goes_from_rows_that_begin_later() {
+    let cell = |text: &str| format!("<w:tc>{}</w:tc>", p(text));
+    let old = format!(
+        "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"9\"/><w:gridCol w:w=\"9\"/></w:tblGrid><w:tr>{}{}</w:tr><w:tr><w:trPr><w:gridBefore w:val=\"1\"/><w:wBefore w:w=\"9\"/></w:trPr>{}</w:tr></w:tbl><w:p/>",
+        cell("甲"),
+        cell("乙"),
+        cell("丙")
+    );
+    let mut editor = open(&old);
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.remove_line(false);
+    let text = body(&editor);
+    assert!(!text.contains("Before") && text.contains('丙'), "{text}");
+    editor.back(false);
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.add_line(Line::Left);
+    let text = body(&editor);
+    assert!(text.contains("<w:gridBefore w:val=\"2\"/>"), "{text}");
+    assert_eq!(text.matches("<w:tc>").count(), 4);
+}
+
+#[test]
+fn a_picture_beside_what_is_found_is_not_replaced() {
+    let mut editor = open(&p("abc"));
+    editor.go(Pos::new(&[0], 3), false);
+    assert!(editor.picture(b"one", "png", (9, 9)));
+    at(&mut editor, &[0], 0, 4);
+    assert!(!editor.replace("abc", "d"));
+    assert!(editor.replace("abc", "d"));
+    assert!(body(&editor).contains("<w:drawing>"));
+}

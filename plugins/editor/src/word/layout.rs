@@ -142,6 +142,8 @@ pub struct ParBox {
     pub y: f32,
     pub w: f32,
     pub par: Rc<Laid>,
+    /// Where it begins and ends to the mouse. `par.h` has space that is left out beside some paragraphs.
+    pub span: (f32, f32),
 }
 
 /// A table or a cell, and which paragraphs are in it.
@@ -910,8 +912,12 @@ impl Layouter {
                         }
                         if l.set.contextual {
                             y -= l.after;
+                            if let Some(p) = out.pars.last_mut() {
+                                p.span.1 = y;
+                            }
                         }
                     }
+                    let begins = y;
                     y -= laid.before - top;
                     let (from, to) = laid.across;
                     let body = Rect {
@@ -971,6 +977,7 @@ impl Layouter {
                         y,
                         w,
                         par: laid.clone(),
+                        span: (begins, y + laid.h),
                     });
                     y += laid.h;
                     last = Some(laid);
@@ -1406,7 +1413,7 @@ impl Sheet {
         let cell = cells.max_by_key(|c| c.path.len());
         let near = cell.map_or(&self.pars[..], |c| &self.pars[c.pars.0..c.pars.1]);
         let away = |v: f32, a: f32, b: f32| (a - v).max(v - b).max(0.);
-        let far = |p: &ParBox| (away(y, p.y, p.y + p.par.h - 0.01), away(x, p.x, p.x + p.w));
+        let far = |p: &ParBox| (away(y, p.span.0, p.span.1 - 0.01), away(x, p.x, p.x + p.w));
         let nearer = |a: &&ParBox, b: &&ParBox| {
             let (a, b) = (far(a), far(b));
             a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))

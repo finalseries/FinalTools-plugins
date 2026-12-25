@@ -16,22 +16,20 @@ fn shared(c: char) -> bool {
 
 /// Which characters take the East Asian font.
 pub fn wide(text: &[char]) -> Vec<bool> {
-    let near = |i: usize, step: isize| {
-        let mut at = i as isize + step;
-        while let Some(&c) = usize::try_from(at).ok().and_then(|a| text.get(a)) {
-            if !shared(c) && c != ' ' {
-                return Some(full_width(c));
+    let mut out: Vec<bool> = text.iter().map(|&c| full_width(c)).collect();
+    // Shared punctuation goes with the text before it or after it.
+    for back in [false, true] {
+        let mut near = false;
+        for i in 0..text.len() {
+            let i = if back { text.len() - 1 - i } else { i };
+            if shared(text[i]) {
+                out[i] |= near;
+            } else if text[i] != ' ' {
+                near = full_width(text[i]);
             }
-            at += step;
         }
-        None
-    };
-    text.iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            full_width(c) || shared(c) && (near(i, -1) == Some(true) || near(i, 1) == Some(true))
-        })
-        .collect()
+    }
+    out
 }
 
 fn never_starts(c: char) -> bool {

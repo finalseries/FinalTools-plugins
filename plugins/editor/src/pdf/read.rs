@@ -23,7 +23,9 @@ pub struct Letter {
     pub way: Vec2,
     /// The height of its font.
     pub size: f64,
-    /// How far on the next one begins, in thousandths of the size, by its font.
+    /// The size along the line: letters may be drawn wider than they are.
+    pub em: f64,
+    /// How far on the next one begins, in thousandths of that, by its font.
     pub wide: f64,
     pub code: u32,
     /// The operator that draws it, and which of its letters it is.
@@ -43,6 +45,11 @@ impl Letter {
     pub fn along(&self) -> f64 {
         self.origin.to_vec2().dot(self.way)
     }
+
+    /// How far on the next one begins by its font.
+    pub fn on(&self) -> f64 {
+        self.wide / 1000. * self.em
+    }
 }
 
 /// The letters of a page in the order they are drawn, which is the one they are read in for nearly all files.
@@ -59,9 +66,12 @@ struct Reader {
     letters: Vec<Letter>,
     marks: Vec<Option<u32>>,
     count: u32,
-    /// The letters drawn last, which are drawn again when they have an outline, too.
-    last: Option<(Option<u32>, Point, usize)>,
+    /// The letters that were filled last, which are drawn again when they have an outline, too.
+    last: Option<Vec<Drawn>>,
 }
+
+/// A letter as it is drawn: its number in the font, what it says and where.
+type Drawn = (u32, String, [f64; 6]);
 
 impl<'a> Device<'a> for Reader {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
@@ -87,13 +97,25 @@ impl<'a> Device<'a> for Reader {
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
         let by = self.marks.iter().rev().find_map(|m| *m);
         let glyphs = run.glyphs();
-        let Some(first) = glyphs.first() else { return };
-        let place = |t: Affine| (props.transform * t) * Point::ZERO;
-        let this = Some((by, place(first.transform()), glyphs.len()));
-        if self.last == this && matches!(mode, DrawMode::Stroke(_)) {
+        if glyphs.is_empty() {
             return;
         }
-        self.last = this;
+        let drawn = glyphs.iter().map(|glyph| {
+            let (text, code) = match &**glyph {
+                Glyph::Outline(g) => (g.as_unicode(), g.char_code()),
+                Glyph::Type3(g) => (g.as_unicode(), g.char_code()),
+            };
+            let to = props.transform * glyph.transform();
+            (code, format!("{text:?}"), to.as_coeffs())
+        });
+        let this: Vec<_> = drawn.collect();
+        if matches!(mode, DrawMode::Stroke(_)) {
+            if self.last.take().is_some_and(|last| last == this) {
+                return;
+            }
+        } else {
+            self.last = matches!(mode, DrawMode::Fill(_)).then_some(this);
+        }
         let color = match &props.paint {
             Paint::Color(c) => {
                 let [r, g, b, _] = c.to_rgba().to_rgba8();
@@ -137,6 +159,7 @@ impl<'a> Device<'a> for Reader {
                 origin: to * Point::ZERO,
                 way,
                 size: up.hypot() * 1000.,
+                em: if upright { up } else { x }.hypot() * 1000.,
                 wide,
                 code,
                 by: by.map(|b| (b, n)),
@@ -208,7 +231,7 @@ impl Text {
             let (before, rest) = self.letters.split_at_mut(i);
             let (a, b) = (&before[i - 1], &mut rest[0]);
             let to = b.origin - a.origin;
-            let on = to.dot(a.way) - a.wide / 1000. * a.size;
+            let on = to.dot(a.way) - a.on();
             let off = to.cross(a.way).abs();
             let same =
                 a.way.dot(b.way) > 0.99 && off < 0.6 * a.size.max(b.size) && on > -1.5 * a.size;
@@ -225,7 +248,10 @@ impl Text {
         for nth in 0..self.lines.len() {
             let range = self.line(nth);
             let letters = &mut self.letters[range];
-            let gaps = |w: &[Letter]| (w[1].along() - w[0].along()) / w[0].size - w[0].wide / 1000.;
+            let gaps = |w: &[Letter]| {
+                let gap = w[1].along() - w[0].along() - w[0].on();
+                gap / w[0].em.max(1e-6)
+            };
             let mut all: Vec<f64> = letters.windows(2).map(gaps).collect();
             let gaps = all.clone();
             all.sort_by(f64::total_cmp);
@@ -259,7 +285,7 @@ impl Text {
         let range = self.line(nth);
         for i in range.clone() {
             let l = &self.letters[i];
-            let half = l.wide / 2000. * l.size;
+            let half = l.on() / 2.;
             if (p - l.origin).dot(l.way) < half {
                 return i;
             }
@@ -293,7 +319,7 @@ impl Text {
         let letters = &self.letters;
         let joined = |a: usize, b: usize| {
             let (a, b) = (&letters[a], &letters[b]);
-            let gap = b.along() - a.along() - a.wide / 1000. * a.size;
+            let gap = b.along() - a.along() - a.on();
             a.line == b.line && may(a) && may(b) && gap.abs() < 1.6 * a.size.max(b.size)
         };
         let (mut from, mut to) = (at, at + 1);
@@ -392,8 +418,16 @@ impl Text {
                     text.push(' ');
                 }
             }
-            from.push((text.len() as u32, i as u32));
-            text.extend(l.text.chars().flat_map(char::to_lowercase));
+            for c in l.text.chars() {
+                // Several spaces are one, as in what is looked for.
+                if !c.is_whitespace() {
+                    from.push((text.len() as u32, i as u32));
+                    text.extend(c.to_lowercase());
+                } else if !text.ends_with(' ') {
+                    from.push((text.len() as u32, i as u32));
+                    text.push(' ');
+                }
+            }
         }
         Index { text, from }
     }

@@ -92,6 +92,11 @@ impl Pack {
         });
         let main = main.and_then(|e| e.attr("Target")).ok_or_else(broken)?;
         pack.main = resolve("", &main);
+        // The signatures may have another name.
+        pack.signed |= rels.els().any(|e| {
+            let kind = e.attr("Type").unwrap_or_default();
+            kind.ends_with("/digital-signature/origin")
+        });
         Ok(pack)
     }
 
@@ -139,7 +144,26 @@ impl Pack {
     }
 }
 
+/// The text of a part, which says it is in UTF-8: that is how it is written when it is changed.
 fn decode(bytes: Vec<u8>) -> Option<String> {
+    let mut text = unicode(bytes)?;
+    if text.starts_with("<?xml") {
+        let end = text.find("?>")?;
+        if let Some(at) = text[..end].find("encoding") {
+            let value = text[at..end].find(['"', '\'']).map(|q| at + q + 1);
+            let value = value.and_then(|a| {
+                let len = text[a..end].find(['"', '\''])?;
+                Some(a..a + len)
+            });
+            if let Some(value) = value.filter(|v| !text[v.clone()].eq_ignore_ascii_case("utf-8")) {
+                text.replace_range(value, "UTF-8");
+            }
+        }
+    }
+    Some(text)
+}
+
+fn unicode(bytes: Vec<u8>) -> Option<String> {
     if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
         let (text, _, bad) = encoding_rs::UTF_16LE.decode(&bytes);
         return (!bad).then(|| text.into_owned());
@@ -217,6 +241,7 @@ impl Now<'_> {
             let same = |e: &&El| {
                 e.attr("Type").as_deref() == Some(&kind)
                     && e.attr("Target").as_deref() == Some(target)
+                    && (e.attr("TargetMode").as_deref() == Some("External")) == outside
             };
             if let Some(old) = root.els().find(same).and_then(|e| e.attr("Id")) {
                 id = old;
@@ -330,4 +355,37 @@ pub fn new() -> Vec<u8> {
         let _ = out.write_all(text.as_bytes());
     }
     out.finish().map(Cursor::into_inner).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_that_is_changed_says_it_is_utf_8() {
+        let text = "<?xml version=\"1.0\" encoding='UTF-16'?><a b=\"中\"/>";
+        let wide = [0xFEFF]
+            .into_iter()
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes);
+        assert_eq!(
+            decode(wide.collect()).unwrap(),
+            "<?xml version=\"1.0\" encoding='UTF-8'?><a b=\"中\"/>"
+        );
+        assert_eq!(decode(b"<a/>".into()).unwrap(), "<a/>");
+    }
+
+    #[test]
+    fn a_relation_to_a_file_outside_is_not_one_to_a_part() {
+        let pack = Pack::open(new().into()).unwrap();
+        let mut parts = Parts::new();
+        let mut now = Now {
+            pack: &pack,
+            parts: &mut parts,
+        };
+        let out = now.relate("image", "media/image1.png", true).unwrap();
+        let own = now.relate("image", "media/image1.png", false).unwrap();
+        assert_ne!(out, own);
+        assert_eq!(now.relate("image", "media/image1.png", true).unwrap(), out);
+    }
 }

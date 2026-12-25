@@ -116,7 +116,7 @@ impl PdfView {
             }
             Done::Read(rev, text, index) => {
                 let near = self.paper.leaves().iter().position(|l| l.rev == rev);
-                if near.is_some_and(|n| n.abs_diff(self.here) < 4) {
+                if near.is_some_and(|n| self.near.contains(&n)) {
                     self.texts.entry(rev).or_insert_with(|| text.into());
                 }
                 self.indexes.insert(rev, index);
@@ -134,7 +134,7 @@ impl PdfView {
         let long = |n: f64| ((n * f64::from(scale) / 1000.).round() as u32).max(1);
         let (w, h) = (long(leaf.size.0), long(leaf.size.1));
         let mut area = (0, 0, w.min(60000), h.min(60000));
-        if u64::from(w) * u64::from(h) > u64::from(MOST) {
+        if u64::from(w) * u64::from(h) > u64::from(MOST) || w.max(h) > 60000 {
             // In steps, so that it is not drawn anew with every pixel it moves.
             let part = |from: f32, room: f32, all: u32| {
                 let step = 512.;
@@ -233,6 +233,7 @@ impl PdfView {
         let to = self.tops[..count]
             .partition_point(|t| *t < bottom)
             .max(from + 1);
+        self.near = from.saturating_sub(4)..to + 4;
         let mut jobs = Vec::new();
         for page in from..to {
             let leaf = self.paper.leaves()[page].clone();
@@ -276,7 +277,7 @@ impl PdfView {
         self.press.want(jobs);
         self.texts.retain(|rev, _| {
             let page = self.paper.leaves().iter().position(|l| l.rev == *rev);
-            page.is_some_and(|p| (from.saturating_sub(4)..to + 4).contains(&p))
+            page.is_some_and(|p| self.near.contains(&p))
         });
         self.shots.sweep(window);
         self.paint_held(window);

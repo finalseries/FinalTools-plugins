@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::prelude::*;
@@ -41,6 +42,9 @@ enum Drag {
     },
 }
 
+/// The revision, what an input method is composing and where, and the zoom.
+type Laid = (u64, Option<(Pos, String)>, u32);
+
 pub struct WordView {
     focus: FocusHandle,
     pub editor: Editor,
@@ -48,7 +52,7 @@ pub struct WordView {
     layouter: Layouter,
     sheet: Sheet,
     /// What the sheet was laid out from.
-    laid: Option<(u64, String, u32)>,
+    laid: Option<Laid>,
     zoom: f32,
     scroll: (f32, f32),
     /// Whether it was moved sideways by hand. Else the middle of a sheet that is too wide is shown.
@@ -60,7 +64,7 @@ pub struct WordView {
     /// The x the caret keeps while it moves up and down.
     goal: Option<f32>,
     pictures: HashMap<String, Option<Arc<RenderImage>>>,
-    clip: Option<Clip>,
+    clip: Option<(Clip, Sign)>,
     /// What is looked for, and where it is.
     pub finding: String,
     hits: Hits,
@@ -68,7 +72,34 @@ pub struct WordView {
     corner: Option<(f32, f32)>,
 }
 
-type Hits = Option<(u64, String, HashMap<Vec<usize>, Vec<(usize, usize)>>, usize)>;
+type Hits = Option<(u64, String, HashMap<Vec<usize>, Vec<(usize, usize)>>)>;
+
+/// How a copy is known again on the clipboard.
+enum Sign {
+    Name(String),
+    /// A picture alone, which other programs get as one.
+    Picture(Vec<u8>),
+}
+
+impl Sign {
+    fn on(&self, item: &ClipboardItem) -> bool {
+        item.entries().iter().any(|e| match (self, e) {
+            (Sign::Name(name), ClipboardEntry::String(s)) => s.metadata.as_ref() == Some(name),
+            // What the clipboard gives back may have a few bytes more.
+            (Sign::Picture(bytes), ClipboardEntry::Image(i)) => i.bytes().starts_with(bytes),
+            _ => false,
+        })
+    }
+}
+
+/// A name no other copy has, of this program or of one before it.
+fn name() -> String {
+    static COPIES: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let time = time.map_or(0, |t| t.as_nanos());
+    let n = COPIES.fetch_add(1, Ordering::Relaxed);
+    format!("editor-word {} {time} {n}", std::process::id())
+}
 
 /// The caret went elsewhere: the buttons may have to show something else.
 pub struct Moved;
@@ -170,7 +201,8 @@ impl WordView {
     fn lay(&mut self, window: &Window) {
         let state = (
             self.editor.revision(),
-            self.composing.clone(),
+            self.composing()
+                .then(|| (self.editor.selection().0, self.composing.clone())),
             self.zoom.to_bits(),
         );
         if self.laid.as_ref() == Some(&state) {
@@ -286,7 +318,7 @@ impl WordView {
             .sheet
             .pars
             .iter()
-            .filter(|b| y >= b.y && y < b.y + b.par.h)
+            .filter(|b| y >= b.span.0 && y < b.span.1)
         {
             for l in &b.par.lines {
                 for s in &l.shots {
@@ -340,13 +372,13 @@ impl WordView {
         } else if by > 0. {
             match p.par.lines.get(line + 1) {
                 Some(next) => p.y + next.y + next.h / 2.,
-                None => p.y + p.par.h + 1.,
+                None => p.span.1 + 1.,
             }
         } else if line > 0 {
             let l = &p.par.lines[line - 1];
             p.y + l.y + l.h / 2.
         } else {
-            p.y - 1.
+            p.span.0 - 1.
         };
         let end = Pos::new(&caret.path, usize::MAX);
         let to = match self.sheet.hit(x, y) {
@@ -416,9 +448,25 @@ impl WordView {
         let Some(clip) = self.editor.copy() else {
             return false;
         };
-        let text = clip.text.replace('\n', "\r\n").replace('\u{FFFC}', "");
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.clip = Some(clip);
+        let picture = clip
+            .text
+            .is_empty()
+            .then(|| {
+                let (at, _) = self.chosen()?;
+                let (name, bytes) = self.editor.media(&self.editor.picture_at(&at)?.rel)?;
+                Some(Image::from_bytes(format(&name)?, bytes.to_vec()))
+            })
+            .flatten();
+        let (item, sign) = match picture {
+            Some(image) => (ClipboardItem::new_image(&image), Sign::Picture(image.bytes)),
+            None => {
+                let (text, name) = (clip.text.replace('\n', "\r\n"), name());
+                let item = ClipboardItem::new_string_with_metadata(text, name.clone());
+                (item, Sign::Name(name))
+            }
+        };
+        cx.write_to_clipboard(item);
+        self.clip = Some((clip, sign));
         true
     }
 
@@ -427,6 +475,12 @@ impl WordView {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        let own = self.clip.as_ref().filter(|c| !plain && c.1.on(&item));
+        if let Some((clip, _)) = own {
+            let clip = clip.clone();
+            self.edit(cx, |e| e.paste(&clip));
+            return;
+        }
         let Some(text) = item.text().filter(|t| !t.is_empty()) else {
             let image = item.into_entries().find_map(|e| match e {
                 ClipboardEntry::Image(image) => Some(image),
@@ -437,15 +491,7 @@ impl WordView {
             }
             return;
         };
-        let text = text.replace("\r\n", "\n");
-        let own = self
-            .clip
-            .clone()
-            .filter(|c| c.text.replace('\u{FFFC}', "") == text);
-        self.edit(cx, |e| match own {
-            Some(clip) if !plain => e.paste(&clip),
-            _ => e.insert(&text),
-        });
+        self.edit(cx, |e| e.insert(&text));
     }
 
     /// Puts a picture in at the size it has, or as wide as the text. False when it is none.
@@ -483,7 +529,9 @@ impl WordView {
     pub fn nth(&self) -> Option<(usize, usize)> {
         let all = self.editor.find_all(&self.finding);
         let (a, b) = self.editor.selection();
-        let here = |f: &(Vec<usize>, usize, usize)| (&f.0, f.1, f.2) == (&a.path, a.at, b.at);
+        let here = |f: &(Vec<usize>, usize, usize)| {
+            (&f.0, f.1, &f.0, f.2) == (&a.path, a.at, &b.path, b.at)
+        };
         Some((all.iter().position(here)? + 1, all.len()))
     }
 
@@ -493,17 +541,15 @@ impl WordView {
             self.hits = None;
             return;
         }
-        let same = |h: &(u64, String, _, usize)| h.0 == revision && h.1 == self.finding;
+        let same = |h: &(u64, String, _)| h.0 == revision && h.1 == self.finding;
         if self.hits.as_ref().is_some_and(same) {
             return;
         }
         let mut all: HashMap<Vec<usize>, Vec<(usize, usize)>> = HashMap::new();
-        let found = self.editor.find_all(&self.finding);
-        let count = found.len();
-        for (path, a, b) in found {
+        for (path, a, b) in self.editor.find_all(&self.finding) {
             all.entry(path).or_default().push((a, b));
         }
-        self.hits = Some((revision, self.finding.clone(), all, count));
+        self.hits = Some((revision, self.finding.clone(), all));
     }
 
     // ---- keys and the mouse ----

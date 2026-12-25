@@ -38,6 +38,16 @@ impl Op {
     }
 }
 
+/// All operators there are, but those only found within a picture.
+#[rustfmt::skip]
+const KNOWN: [&[u8]; 70] = [
+    b"b", b"B", b"b*", b"B*", b"BDC", b"BI", b"BMC", b"BT", b"BX", b"c", b"cm", b"CS", b"cs", b"d", b"d0", b"d1",
+    b"Do", b"DP", b"EMC", b"ET", b"EX", b"f", b"F", b"f*", b"G", b"g", b"gs", b"h", b"i", b"j", b"J", b"K", b"k",
+    b"l", b"m", b"M", b"MP", b"n", b"q", b"Q", b"re", b"RG", b"rg", b"ri", b"s", b"S", b"SC", b"sc", b"SCN",
+    b"scn", b"sh", b"T*", b"Tc", b"Td", b"TD", b"Tf", b"Tj", b"TJ", b"TL", b"Tm", b"Tr", b"Ts", b"Tw", b"Tz",
+    b"v", b"w", b"W", b"W*", b"y", b"'",
+];
+
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -244,22 +254,40 @@ impl Reader<'_> {
         })
     }
 
-    /// The bytes of a picture that is in the midst of the operators.
-    fn picture(&mut self) {
-        self.at += 1;
+    /// Whether an operator that there is comes next with what is given to it, or nothing at all.
+    fn operator(&mut self) -> bool {
+        while self.value(0).is_some() {}
+        self.done() || KNOWN.contains(&self.word())
+    }
+
+    /// The bytes of a picture that is in the midst of the operators. `about` is what is said of it before them.
+    fn picture(&mut self, about: &[Value]) {
+        self.at = (self.at + 1).min(self.bytes.len());
+        if let Some(len) = length(about, &self.bytes[self.at..]) {
+            let mut end = Reader {
+                bytes: self.bytes,
+                at: self.at + len,
+            };
+            while !end.done() && blank(end.peek(0)) {
+                end.at += 1;
+            }
+            if end.word() == b"EI" {
+                self.at = end.at;
+                return;
+            }
+        }
         while !self.done() {
             let ends = self.peek(0) == b'E'
                 && self.peek(1) == b'I'
                 && blank(self.bytes[self.at - 1])
                 && (self.at + 2 >= self.bytes.len() || blank(self.peek(2)));
             if ends {
-                // Not two of its bytes that say the same: text follows.
-                let rest = &self.bytes[(self.at + 2).min(self.bytes.len())..];
-                if rest
-                    .iter()
-                    .take(12)
-                    .all(|b| blank(*b) || (32..127).contains(b))
-                {
+                // Not two of its bytes that say the same: operators follow.
+                let mut rest = Reader {
+                    bytes: self.bytes,
+                    at: (self.at + 2).min(self.bytes.len()),
+                };
+                if rest.operator() && rest.operator() {
                     self.at += 2;
                     return;
                 }
@@ -267,6 +295,68 @@ impl Reader<'_> {
             self.at += 1;
         }
     }
+}
+
+/// How many bytes a picture in the midst of the operators has, when that can be told.
+fn length(about: &[Value], bytes: &[u8]) -> Option<usize> {
+    let of = |short: &[u8], long: &[u8]| {
+        let mut pairs = about.as_chunks::<2>().0.iter();
+        pairs.find_map(|[k, v]| match k {
+            Value::Name(n) if n == short || n == long => Some(v),
+            _ => None,
+        })
+    };
+    let first = |v: &Value| match v {
+        Value::List(all) => all.first().cloned(),
+        v => Some(v.clone()),
+    };
+    if let Some(Value::Name(filter)) = of(b"F", b"Filter").and_then(first) {
+        let after = |what: &[u8]| {
+            let at = bytes.windows(what.len()).position(|w| w == what)?;
+            Some(at + what.len())
+        };
+        return match &*filter {
+            b"AHx" | b"ASCIIHexDecode" => after(b">"),
+            b"A85" | b"ASCII85Decode" => after(b"~>"),
+            b"Fl" | b"FlateDecode" => {
+                let mut coder = flate2::Decompress::new(true);
+                let mut out = vec![0; 1 << 16];
+                loop {
+                    let (read, made) = (coder.total_in(), coder.total_out());
+                    let rest = &bytes[read as usize..];
+                    let how = flate2::FlushDecompress::None;
+                    let state = coder.decompress(rest, &mut out, how).ok()?;
+                    if state == flate2::Status::StreamEnd {
+                        return Some(coder.total_in() as usize);
+                    }
+                    if (read, made) == (coder.total_in(), coder.total_out()) {
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        };
+    }
+    let number = |short, long| match of(short, long) {
+        Some(Value::Number(n)) if (0. ..1e6).contains(n) => Some(*n as usize),
+        _ => None,
+    };
+    let (w, h) = (number(b"W", b"Width")?, number(b"H", b"Height")?);
+    let deep = number(b"BPC", b"BitsPerComponent");
+    let bits = match of(b"CS", b"ColorSpace").and_then(first) {
+        Some(Value::Name(space)) => {
+            let parts = match &*space {
+                b"G" | b"DeviceGray" | b"I" | b"Indexed" => 1,
+                b"RGB" | b"DeviceRGB" => 3,
+                b"CMYK" | b"DeviceCMYK" => 4,
+                _ => return None,
+            };
+            parts * deep?
+        }
+        // A mask has one bit for each dot.
+        _ => deep.unwrap_or(1),
+    };
+    Some((w * bits).div_ceil(8) * h).filter(|n| *n <= bytes.len())
 }
 
 fn number(word: &[u8]) -> f64 {
@@ -304,7 +394,7 @@ pub fn read(bytes: &[u8]) -> Vec<Op> {
             continue;
         }
         if name == b"ID" {
-            reader.picture();
+            reader.picture(&given);
         }
         out.push(Op {
             span: start..reader.at,
@@ -344,6 +434,30 @@ mod tests {
         assert_eq!(all[12].numbers(), Some([-3.]));
         for cut in 0..bytes.len() {
             read(&bytes[..cut]);
+        }
+    }
+
+    #[test]
+    fn where_a_picture_ends() {
+        use std::io::Write;
+        let mut small = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        small.write_all(b" EI Q Q 0 g ").unwrap();
+        let small = small.finish().unwrap();
+        // Bytes that look like the end and operators after it.
+        let trap = b"\x01 EI Q Q ";
+        let cases: [(&[u8], &[u8]); 5] = [
+            (b"/W 10 /H 1 /BPC 8 /CS /G", trap),
+            (b"/W 80 /H 1 /IM true", trap),
+            (b"/W 9 /H 9 /BPC 8 /CS /RGB /F /Fl", &small),
+            (b"/W 9 /H 9 /F [/A85 /DCT]", b"ab EI Q Q ~>"),
+            // Nothing tells how long this one is.
+            (b"/W 9 /H 9 /F /DCT", b"\x01 EI abc EI (x) 5 Q"),
+        ];
+        for (about, data) in cases {
+            let bytes = [b"q BI ", about, b" ID ", data, b"\nEI Q 3 w"].concat();
+            let all = read(&bytes);
+            let names: Vec<_> = all.iter().map(|o| &*o.name).collect();
+            assert_eq!(names, [&b"q"[..], b"BI", b"ID", b"Q", b"w"], "{about:?}");
         }
     }
 }

@@ -1,7 +1,7 @@
 //! What a PDF has besides its pages: the signatures that are kept, the pad to write one on, and the buttons beside what
 //! is chosen.
 
-use gpui::{img, point, AnyElement, Bounds, MouseButton, PathBuilder, Pixels, Point};
+use gpui::{fill, img, point, AnyElement, Bounds, MouseButton, PathBuilder, Pixels, Point};
 use hayro::kurbo::{BezPath, Cap, Join, Stroke};
 use hayro::vello_cpu::color::palette::css::BLACK;
 use hayro::vello_cpu::{Pixmap, RenderContext, Resources};
@@ -28,26 +28,29 @@ pub(super) struct Ink {
 }
 
 /// A line through points, rounded between them.
-fn smooth(points: &[(f32, f32)], mut to: impl FnMut(Option<(f32, f32)>, (f32, f32))) {
+fn smooth(points: &[(f32, f32)], mut to: impl FnMut((f32, f32), (f32, f32))) {
     for (i, p) in points.iter().enumerate().skip(1) {
         let a = points[i - 1];
         let last = i + 1 == points.len();
         let middle = ((a.0 + p.0) / 2., (a.1 + p.1) / 2.);
-        to(Some(a), if last { *p } else { middle });
+        to(a, if last { *p } else { middle });
     }
 }
 
 impl Ink {
-    /// A PNG of it, as large as what was drawn.
-    pub(super) fn png(&self) -> Option<Vec<u8>> {
+    /// Where it was drawn on the pad: left, top, wide and high. None when that is too little for a signature.
+    fn area(&self) -> Option<(f32, f32, f32, f32)> {
         let all = || self.lines.iter().flatten();
         let least = |f: fn(&(f32, f32)) -> f32| all().map(f).fold(f32::MAX, f32::min);
         let most = |f: fn(&(f32, f32)) -> f32| all().map(f).fold(f32::MIN, f32::max);
         let (x0, y0) = (least(|p| p.0) - PEN, least(|p| p.1) - PEN);
         let (w, h) = (most(|p| p.0) + PEN - x0, most(|p| p.1) + PEN - y0);
-        if all().count() < 3 || w < 8. && h < 8. {
-            return None;
-        }
+        (w >= 8. || h >= 8.).then_some((x0, y0, w, h))
+    }
+
+    /// A PNG of it, as large as what was drawn.
+    pub(super) fn png(&self) -> Option<Vec<u8>> {
+        let (x0, y0, w, h) = self.area()?;
         let fine = 4.;
         let (w, h) = ((w * fine).ceil() as u16, (h * fine).ceil() as u16);
         let at = |p: (f32, f32)| (f64::from((p.0 - x0) * fine), f64::from((p.1 - y0) * fine));
@@ -64,10 +67,7 @@ impl Ink {
             if points.len() == 1 {
                 path.line_to(at((first.0 + 0.1, first.1)));
             }
-            smooth(points, |by, to| match by {
-                Some(by) => path.quad_to(at(by), at(to)),
-                None => path.line_to(at(to)),
-            });
+            smooth(points, |by, to| path.quad_to(at(by), at(to)));
             context.stroke_path(&path);
         }
         context.flush();
@@ -97,12 +97,18 @@ impl Ink {
             let Some(first) = points.first() else {
                 continue;
             };
+            if points.len() == 1 {
+                let dot = px(PEN / 2.);
+                let area = Bounds::from_corners(
+                    at(*first) - point(dot, dot),
+                    at(*first) + point(dot, dot),
+                );
+                window.paint_quad(fill(area, gpui::black()).corner_radii(dot));
+                continue;
+            }
             let mut path = PathBuilder::stroke(px(PEN));
             path.move_to(at(*first));
-            smooth(points, |by, to| match by {
-                Some(by) => path.curve_to(at(to), at(by)),
-                None => path.line_to(at(to)),
-            });
+            smooth(points, |by, to| path.curve_to(at(to), at(by)));
             if let Ok(path) = path.build() {
                 window.paint_path(path, gpui::black());
             }
@@ -114,7 +120,7 @@ impl Desk {
     fn hold(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if let Page::Pdf(view) = &self.page {
             if !view.update(cx, |v, cx| v.hold(bytes, true, cx)) {
-                self.warn("这不是能放进来的图片");
+                self.warn(NO_PICTURE);
             }
         }
     }
@@ -198,16 +204,18 @@ impl Desk {
         cx.spawn_in(window, async move |desk, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
                 let _ = desk.update_in(cx, |desk, window, cx| {
-                    let bytes = paths.first().and_then(|p| std::fs::read(p).ok());
-                    match bytes.as_deref().and_then(crate::photo::ink) {
+                    let Some(path) = paths.into_iter().next() else {
+                        return;
+                    };
+                    desk.read_picture(path, window, cx, |desk, bytes, cx| match crate::photo::ink(
+                        &bytes,
+                    ) {
                         Some(png) => {
                             cx.global::<Shared>().store.sign(&png);
                             desk.hold(&png, cx);
                         }
-                        None => desk.warn("这不是能放进来的图片"),
-                    }
-                    desk.focus_page(window, cx);
-                    cx.notify();
+                        None => desk.warn(NO_PICTURE),
+                    });
                 });
             }
         })
@@ -265,8 +273,8 @@ impl Desk {
                     .bg(gpui::rgb(0xd5dae1)),
             )
             .child(paper.absolute().inset_0());
-        let empty = self.ink.lines.is_empty();
-        let hint = if empty {
+        let empty = self.ink.area().is_none();
+        let hint = if self.ink.lines.is_empty() {
             "按住鼠标在上面写"
         } else {
             ""
@@ -469,6 +477,13 @@ mod tests {
     fn what_was_written_becomes_a_picture() {
         let mut ink = Ink::default();
         assert!(ink.png().is_none());
+        ink.lines.push(vec![(5., 5.)]);
+        assert!(ink.area().is_none() && ink.png().is_none(), "a dot");
+        // A quick line may be two points only.
+        ink.lines[0].push((45., 5.));
+        let png = image::load_from_memory(&ink.png().unwrap()).unwrap();
+        assert!(png.width() > 160 && png.height() > 8);
+        ink.lines.clear();
         ink.lines.push(
             (0..40)
                 .map(|i| (50. + i as f32 * 2., 60. + (i % 7) as f32 * 3.))

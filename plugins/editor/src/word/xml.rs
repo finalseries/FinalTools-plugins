@@ -202,7 +202,10 @@ pub fn plain(raw: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let end = rest.find(';').filter(|e| *e < 12);
+        // A name is short, and a number may have any zeros before it.
+        let named = |b: &u8| b.is_ascii_alphanumeric() || *b == b'#';
+        let len = rest.bytes().skip(1).take_while(|b| named(b)).count() + 1;
+        let end = rest[len..].starts_with(';').then_some(len);
         let name = end.map(|e| &rest[1..e]);
         let c = name.and_then(|name| match name {
             "amp" => Some('&'),
@@ -361,7 +364,16 @@ pub fn element(text: &str, at: usize) -> Option<(El, usize)> {
 
 /// The element a whole part is, without what stands before it.
 pub fn root(text: &str) -> Option<El> {
-    Some(element(text, begin(text)?)?.0)
+    let (root, mut end) = element(text, begin(text)?)?;
+    // Anything but a comment after it would be lost when it is written back.
+    loop {
+        end += text[end..].len() - text[end..].trim_start().len();
+        match &text[end..] {
+            "" => return Some(root),
+            rest if rest.starts_with("<![") => return None,
+            rest => end += special_end(rest)?,
+        }
+    }
 }
 
 /// Where the first element begins, after the declaration and comments. A document type is not Word's.
@@ -409,9 +421,13 @@ mod tests {
             "<!DOCTYPE a [<!ENTITY b \"c\">]><a>&b;</a>",
             "<!--",
             "x",
+            "<a/><b/>",
+            "<a/>x",
+            "<a/><![CDATA[x]]>",
         ] {
             assert_eq!(root(no), None, "{no}");
         }
+        assert!(root("<a/>\r\n<!-- b --> <?c?>\n").is_some());
         let deep = "<a>".repeat(5000) + &"</a>".repeat(5000);
         assert_eq!(root(&deep), None);
     }
@@ -423,6 +439,7 @@ mod tests {
             plain("&#20013;&#x6587;&no;&amp;amp; & &#xD800;"),
             "中文&no;&amp; & &#xD800;"
         );
+        assert_eq!(plain("&#0000000065;&#x000000042;&#+67;"), "AB&#+67;");
     }
 
     #[test]

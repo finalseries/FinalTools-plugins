@@ -165,27 +165,46 @@ impl Store {
         let (tree, body) = match &draft.body {
             Body::Text(text) => (false, &**text),
             Body::Tree(tree) => (true, &**tree),
-            Body::File(_) => return true,
-            Body::Bytes(bytes) => {
-                if replace(&place.with_extension("bin"), bytes).is_err() {
-                    return false;
-                }
-                (false, "")
-            }
+            Body::File(_) | Body::Bytes(_) => (false, ""),
         };
+        // The one that was kept before stays whole until this one is.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let whole = (0..).find_map(|_| {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let whole = place.with_extension(format!("{n}.bin"));
+            (!whole.exists()).then_some(whole)
+        });
+        let Some(whole) = whole else {
+            return false;
+        };
+        let done = match &draft.body {
+            Body::Bytes(bytes) => replace(&whole, bytes).is_ok(),
+            Body::File(from) => fs::copy(from, &whole).is_ok(),
+            _ => true,
+        };
+        let name = whole.file_name().and_then(|n| n.to_str());
         let draft = json!({
+            "file": name.filter(|_| !draft.kind.text()),
             "path": draft.path.as_deref().and_then(Path::to_str),
             "known": draft.known,
             "kind": draft.kind.end(),
             "tree": tree,
             "body": body,
         });
-        replace(place, draft.to_string().as_bytes()).is_ok()
+        let done = done && replace(place, draft.to_string().as_bytes()).is_ok();
+        for file in files(place) {
+            if (file == whole) != done {
+                let _ = fs::remove_file(file);
+            }
+        }
+        done
     }
 
     pub fn unkeep(place: &Path) {
         let _ = fs::remove_file(place);
-        let _ = fs::remove_file(place.with_extension("bin"));
+        for file in files(place) {
+            let _ = fs::remove_file(file);
+        }
     }
 
     /// The drafts earlier programs left.
@@ -204,6 +223,21 @@ impl Store {
     }
 }
 
+/// The files with the bytes of a draft: its last one, and maybe one that was to be the next.
+fn files(place: &Path) -> Vec<PathBuf> {
+    let stem = place.file_stem().unwrap_or_default().to_string_lossy();
+    let folder = place.parent().map(fs::read_dir);
+    let files = folder.into_iter().flatten().flatten().flatten();
+    let of = |name: &str| {
+        let rest = name.strip_prefix(&*stem);
+        rest.is_some_and(|r| r.starts_with('.') && r.ends_with(".bin"))
+    };
+    files
+        .filter(|f| of(&f.file_name().to_string_lossy()))
+        .map(|f| f.path())
+        .collect()
+}
+
 fn draft(place: &Path) -> Option<Draft> {
     let file: Value = serde_json::from_slice(&fs::read(place).ok()?).ok()?;
     let body = file["body"].as_str()?.to_owned();
@@ -216,7 +250,11 @@ fn draft(place: &Path) -> Option<Draft> {
         None if file["markdown"].as_bool()? => Kind::Markdown,
         None => Kind::Text,
     };
-    let whole = place.with_extension("bin");
+    let whole = match file["file"].as_str() {
+        Some(name) => place.with_file_name(Path::new(name).file_name()?),
+        // As it was before each had a name of its own.
+        None => place.with_extension("bin"),
+    };
     Some(Draft {
         path: file["path"].as_str().map(PathBuf::from),
         known: file["known"].as_u64()?,
@@ -277,6 +315,40 @@ mod tests {
             panic!("{left:?}")
         };
         assert_eq!(fs::read(whole).unwrap(), b"PK");
+        // One that cannot be kept leaves the last one as it was; the next takes its place.
+        let lost = Draft {
+            path: Some("C:\\other.pdf".into()),
+            body: Body::File(folder.join("none")),
+            ..word.clone()
+        };
+        assert!(!store.keep(&place, &lost));
+        assert_eq!(store.left().pop().unwrap(), left);
+        let more = Draft {
+            body: Body::Bytes(Rc::from(&b"PK2"[..])),
+            ..word.clone()
+        };
+        assert!(store.keep(&place, &more) && !whole.exists());
+        // One that was read is kept in another place.
+        let read = store.left().pop().unwrap().1;
+        let other = folder.join("drafts").join("1-3.json");
+        assert!(store.keep(&other, &read));
+        Store::unkeep(&place);
+        let left = store.left().pop().unwrap();
+        let Body::File(whole) = &left.1.body else {
+            panic!("{left:?}")
+        };
+        assert_eq!((&left.0, fs::read(whole).unwrap()), (&other, b"PK2".into()));
+        Store::unkeep(&other);
+        assert!(!whole.exists());
+        // As the version before kept it.
+        let old = r#"{"path":null,"known":1,"kind":"docx","tree":false,"body":""}"#;
+        fs::write(&place, old).unwrap();
+        let whole = &place.with_extension("bin");
+        fs::write(whole, b"PK").unwrap();
+        assert_eq!(
+            store.left().pop().unwrap().1.body,
+            Body::File(whole.clone())
+        );
         Store::unkeep(&place);
         assert!(!whole.exists() && store.left().len() == 1);
         // What the first version wrote.

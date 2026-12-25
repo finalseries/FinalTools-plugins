@@ -24,7 +24,7 @@ use gpui::{
 use crate::app::{self, Shared};
 use crate::file::{self, hash, File, Kind, SaveError, Whole};
 use crate::md::{self, Source};
-use crate::pdf::{Found, Insert, Paper, PdfView, Refused, Told};
+use crate::pdf::{Found, Insert, Paper, PdfView, Refused, Told, Typed};
 use crate::plain::{Changed, Place, PlainView};
 use crate::store::{Body, Draft, Store};
 use crate::text::Code;
@@ -56,6 +56,8 @@ enum Page {
     Word(Entity<WordView>),
     Pdf(Entity<PdfView>),
 }
+
+const NO_PICTURE: &str = "这不是能放进来的图片";
 
 /// What a box below the buttons is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -280,7 +282,8 @@ impl Desk {
     }
 
     fn dirty(&self, cx: &App) -> bool {
-        !matches!(self.page, Page::Start) && self.clean != Some(self.revision(cx))
+        let typing = matches!(&self.page, Page::Pdf(view) if view.read(cx).unsettled(cx));
+        !matches!(self.page, Page::Start) && self.clean != Some(self.revision(cx)) || typing
     }
 
     /// As [`Desk::dirty`], but typed and taken back it is no change.
@@ -381,6 +384,7 @@ impl Desk {
         self.watch
             .push(cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()));
         self.page = Page::Word(view);
+        self.count = Default::default();
         self.seen = self.revision(cx);
         self.clean = clean.then_some(self.seen);
         self.name(window, cx);
@@ -401,6 +405,11 @@ impl Desk {
         self.watch.truncate(1);
         let more = [
             cx.subscribe_in(&view, window, |desk, _, _: &Changed, window, cx| {
+                desk.touched(window, cx);
+            }),
+            cx.subscribe_in(&view, window, |desk, _, _: &Typed, window, cx| {
+                // What the line below says of typing stays.
+                desk.told = true;
                 desk.touched(window, cx);
             }),
             cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()),
@@ -443,19 +452,24 @@ impl Desk {
             prompt: Some("插入 PDF".into()),
         });
         cx.spawn_in(window, async move |desk, cx| {
-            if let Ok(Ok(Some(paths))) = paths.await {
-                let _ = desk.update(cx, |desk, cx| {
-                    let read = paths.first().map(|path| File::load(path).map(|f| f.1));
-                    match (read, &desk.page) {
-                        (Some(Ok(bytes)), Page::Pdf(view)) => {
-                            view.update(cx, |v, cx| v.insert(&bytes, cx));
-                        }
-                        (Some(Err(why)), _) => desk.warn(format!("插入不了：{why}")),
-                        _ => {}
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read = async move { File::load(&path).map(|f| f.1) };
+            let read = cx.background_executor().spawn(read).await;
+            let _ = desk.update(cx, |desk, cx| {
+                match (read, &desk.page) {
+                    (Ok(bytes), Page::Pdf(view)) => {
+                        view.update(cx, |v, cx| v.insert(&bytes, cx));
                     }
-                    cx.notify();
-                });
-            }
+                    (Err(why), _) => desk.warn(format!("插入不了：{why}")),
+                    _ => {}
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -699,7 +713,15 @@ impl Desk {
         if !self.dirty(cx) {
             return self.unkeep();
         }
-        let body = match self.whole(cx) {
+        let whole = match &self.page {
+            // With what is still being typed.
+            Page::Pdf(view) => view.update(cx, |v, cx| {
+                let bytes = v.draft(cx).or_else(|_| v.paper.write())?;
+                Ok((Body::Bytes(bytes.into()), Vec::new()))
+            }),
+            _ => self.whole(cx),
+        };
+        let body = match whole {
             Ok((Body::Text(text), _)) if hash(text.as_bytes()) == self.saved => {
                 return self.unkeep()
             }
@@ -881,8 +903,8 @@ impl Desk {
                 Ok(Ok(Some(mut path))) => {
                     // The system asked about the name as it was typed.
                     let mut other = false;
-                    // Another program would not know a Word file by another name.
-                    let odd = !desk.kind.text() && Kind::of(&path) != desk.kind;
+                    // By another name neither other programs nor this one would know what it is.
+                    let odd = desk.odd(&path);
                     if path.extension().is_none() || odd {
                         let mut name = path.file_name().unwrap_or_default().to_owned();
                         name.push(format!(".{end}"));
@@ -916,6 +938,12 @@ impl Desk {
             });
         })
         .detach();
+    }
+
+    /// Whether a name says that the file is of another kind than it will be.
+    fn odd(&self, path: &Path) -> bool {
+        let kind = Kind::of(path);
+        kind != self.kind && !(kind.text() && self.kind.text())
     }
 
     /// Asks whether a file goes that the person has not said so of yet.
@@ -1526,13 +1554,17 @@ impl Desk {
 
     fn picture(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let done = match &self.page {
-            Page::Word(view) => {
-                let bytes = std::fs::read(path).unwrap_or_default();
-                view.update(cx, |v, cx| v.insert_picture(&bytes, cx))
-            }
-            Page::Pdf(view) => {
-                let bytes = std::fs::read(path).unwrap_or_default();
-                view.update(cx, |v, cx| v.hold(&bytes, false, cx))
+            Page::Word(_) | Page::Pdf(_) => {
+                return self.read_picture(path.into(), window, cx, |desk, bytes, cx| {
+                    let done = match &desk.page {
+                        Page::Word(view) => view.update(cx, |v, cx| v.insert_picture(&bytes, cx)),
+                        Page::Pdf(view) => view.update(cx, |v, cx| v.hold(&bytes, false, cx)),
+                        _ => true,
+                    };
+                    if !done {
+                        desk.warn(NO_PICTURE);
+                    }
+                });
             }
             Page::Rich { view, .. } => {
                 let folder = self.path().and_then(Path::parent);
@@ -1555,9 +1587,32 @@ impl Desk {
             _ => return,
         };
         if !done {
-            self.warn("这不是能放进来的图片");
+            self.warn(NO_PICTURE);
         }
         cx.notify();
+    }
+
+    /// Reads a picture without holding up the window, and does something with it.
+    fn read_picture(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Desk, Vec<u8>, &mut Context<Desk>) + 'static,
+    ) {
+        cx.spawn_in(window, async move |desk, cx| {
+            let read = async move { crate::photo::load(&path) };
+            let read = cx.background_executor().spawn(read).await;
+            let _ = desk.update_in(cx, |desk, window, cx| {
+                match read {
+                    Ok(bytes) => then(desk, bytes, cx),
+                    Err(why) => desk.warn(why),
+                }
+                desk.focus_page(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn insert_table(

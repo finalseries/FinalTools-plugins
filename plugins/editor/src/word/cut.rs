@@ -96,6 +96,46 @@ pub fn table<'a>(
     each(blocks, path, 0, path)
 }
 
+/// The blocks a paragraph is among.
+pub fn among<'a>(blocks: &'a [Rc<Block>], path: &[usize]) -> Option<&'a [Rc<Block>]> {
+    let (&i, rest) = path.split_first()?;
+    if rest.is_empty() {
+        return Some(blocks);
+    }
+    match &**blocks.get(i)? {
+        Block::Held(held) => among(&held.blocks, rest),
+        Block::Table(table) => {
+            let [r, c, rest @ ..] = rest else { return None };
+            among(&table.rows.get(*r)?.cells.get(*c)?.blocks, rest)
+        }
+        _ => None,
+    }
+}
+
+/// Changes all paragraphs.
+pub fn each_par(blocks: &mut [Rc<Block>], change: &mut dyn FnMut(&mut Par)) {
+    for block in blocks {
+        match Rc::make_mut(block) {
+            Block::Par(par) => {
+                par.src = None;
+                change(par);
+            }
+            Block::Held(held) => {
+                held.src = None;
+                each_par(&mut held.blocks, change);
+            }
+            Block::Table(table) => {
+                for (r, c) in cells(table) {
+                    if let Some(cell) = cell(table, r, c) {
+                        each_par(&mut cell.blocks, change);
+                    }
+                }
+            }
+            Block::Raw(_) => {}
+        }
+    }
+}
+
 /// The blocks a paragraph is among, to change them. What is on the way there no longer is as it was in the file.
 pub fn siblings<'a>(blocks: &'a mut Blocks, path: &[usize]) -> Option<&'a mut Blocks> {
     let (&i, rest) = path.split_first()?;
@@ -195,6 +235,35 @@ impl Par {
         i
     }
 
+    /// The marks that stand at a place.
+    pub fn marks(&mut self, at: usize) -> Vec<Rc<Mark>> {
+        let end = self.split(at);
+        let before = self.items[..end].iter().rev();
+        let marks = before.map_while(|i| match &i.what {
+            What::Mark(m) => Some(m.clone()),
+            _ => None,
+        });
+        marks.collect()
+    }
+
+    /// Puts marks back that were taken out behind a place, after those of `before`, which stood there already.
+    pub fn restore(&mut self, at: usize, left: Vec<Item>, before: &[Rc<Mark>]) {
+        let end = self.split(at);
+        let (_, within) = self.typed(at);
+        let here = self.items[..end].iter().rev();
+        let after = here
+            .take_while(|i| i.what.len() == 0)
+            .take_while(
+                |i| !matches!(&i.what, What::Mark(m) if before.iter().any(|b| Rc::ptr_eq(b, m))),
+            )
+            .count();
+        let left = left.into_iter().map(|mut item| {
+            item.within.clone_from(&within);
+            item
+        });
+        self.items.splice(end - after..end - after, left);
+    }
+
     /// Takes out what is between two places. Marks at either end stay, and so do those whose other half stays.
     pub fn cut(&mut self, from: usize, to: usize, gone: &mut Vec<Item>) {
         if from >= to {
@@ -211,25 +280,27 @@ impl Par {
             }
         }
         gone.extend(self.items.drain(a..b));
+        self.hollow(a);
     }
 
-    /// Joins pieces that are alike, and takes fields away that show nothing.
-    pub fn tidy(&mut self) {
-        let mut i = 0;
-        while i < self.items.len() {
-            let is = |k: usize, kind: Pair| matches!(self.items.get(k).map(|i| &i.what), Some(What::Mark(m)) if m.kind == kind);
-            if is(i, Pair::FieldBegin) {
-                let mut end = i + 1;
-                while is(end, Pair::FieldPart) {
-                    end += 1;
-                }
-                if is(end, Pair::FieldShows) && is(end + 1, Pair::FieldEnd) {
-                    self.items.drain(i..end + 2);
-                    continue;
-                }
-            }
-            i += 1;
+    /// Takes a field away that shows nothing since what was before the piece `at` is gone. One that never showed
+    /// anything stays: Word has not worked it out yet.
+    fn hollow(&mut self, at: usize) {
+        let is = |k: usize, kind: Pair| matches!(self.items.get(k).map(|i| &i.what), Some(What::Mark(m)) if m.kind == kind);
+        if at < 2 || !is(at - 1, Pair::FieldShows) || !is(at, Pair::FieldEnd) {
+            return;
         }
+        let mut begin = at - 2;
+        while begin > 0 && is(begin, Pair::FieldPart) {
+            begin -= 1;
+        }
+        if is(begin, Pair::FieldBegin) {
+            self.items.drain(begin..=at);
+        }
+    }
+
+    /// Joins pieces that are alike.
+    pub fn tidy(&mut self) {
         let mut out: Vec<Item> = Vec::with_capacity(self.items.len());
         for item in self.items.drain(..) {
             if let (What::Text(new), Some(last)) = (&item.what, out.last_mut()) {
@@ -385,14 +456,7 @@ fn trim(blocks: &mut Blocks, pos: (&[usize], usize), after: bool, gone: &mut Vec
         }
         Block::Held(held) => {
             held.src = None;
-            trim(&mut held.blocks, (rest, pos.1), after, gone);
-            let k = rest.first().copied().unwrap_or(0);
-            let len = held.blocks.len();
-            if after {
-                drop_blocks(&mut held.blocks, (k + 1).min(len)..len, gone);
-            } else {
-                drop_blocks(&mut held.blocks, 0..k.min(len), gone);
-            }
+            trim_all(&mut held.blocks, (rest, pos.1), after, gone);
         }
         Block::Table(table) => {
             let [r, c, rest @ ..] = rest else { return };
@@ -415,15 +479,23 @@ fn trim(blocks: &mut Blocks, pos: (&[usize], usize), after: bool, gone: &mut Vec
     }
 }
 
-fn trim_cell(blocks: &mut Blocks, pos: (&[usize], usize), after: bool, gone: &mut Vec<Item>) {
-    trim(blocks, pos, after, gone);
+/// As [`trim`], with the blocks beside the one the place is in. What is gone is in the order it was.
+fn trim_all(blocks: &mut Blocks, pos: (&[usize], usize), after: bool, gone: &mut Vec<Item>) {
+    let mut own = Vec::new();
+    trim(blocks, pos, after, &mut own);
     let k = pos.0.first().copied().unwrap_or(0);
     let len = blocks.len();
     if after {
+        gone.append(&mut own);
         drop_blocks(blocks, (k + 1).min(len)..len, gone);
     } else {
         drop_blocks(blocks, 0..k.min(len), gone);
+        gone.append(&mut own);
     }
+}
+
+fn trim_cell(blocks: &mut Blocks, pos: (&[usize], usize), after: bool, gone: &mut Vec<Item>) {
+    trim_all(blocks, pos, after, gone);
     close(blocks);
 }
 
@@ -523,7 +595,9 @@ pub fn join(blocks: &mut Blocks, i: usize) -> bool {
             props.put(section, super::styles::PAR);
         }
     }
+    let seam = par.items.len();
     par.items.extend(next.items);
+    par.hollow(seam);
     par.tidy();
     true
 }
@@ -570,15 +644,36 @@ pub fn slice(blocks: &[Rc<Block>], a: (&[usize], usize), b: (&[usize], usize)) -
                     }
                 }
                 let mut part = table.clone();
+                let mut gone = Vec::new();
+                for (y, x) in cells(table) {
+                    // Cells that are only in the same rows are copied empty.
+                    let place = |p: Option<(&[usize], usize)>| match p?.0 {
+                        [r, c, ..] => Some((*r, *c)),
+                        _ => None,
+                    };
+                    let (a, b) = (place(from), place(to));
+                    let out = a.is_some_and(|a| (y, x) < a) || b.is_some_and(|b| (y, x) > b);
+                    let ends = [(b, to, true), (a, from, false)];
+                    let ends = ends.into_iter().filter(|e| e.0 == Some((y, x)));
+                    let ends: Vec<_> = ends.collect();
+                    if !out && ends.is_empty() || !(first..=last).contains(&y) {
+                        continue;
+                    }
+                    let Some(cell) = cell(&mut part, y, x) else {
+                        continue;
+                    };
+                    if out {
+                        clear(&mut cell.blocks, &mut gone);
+                    }
+                    for (_, end, after) in ends {
+                        if let Some((path, at)) = end {
+                            trim_cell(&mut cell.blocks, (&path[2..], at), after, &mut gone);
+                        }
+                    }
+                }
                 if first > 0 || last + 1 < table.rows.len() {
                     part.src = None;
-                    part.rows = table
-                        .rows
-                        .iter()
-                        .take(last + 1)
-                        .skip(first)
-                        .cloned()
-                        .collect();
+                    part.rows = part.rows.drain(..).take(last + 1).skip(first).collect();
                 }
                 out.push(loosen(&Rc::new(Block::Table(part))));
             }
@@ -588,17 +683,13 @@ pub fn slice(blocks: &[Rc<Block>], a: (&[usize], usize), b: (&[usize], usize)) -
     out
 }
 
-/// As [`loose`], for all paragraphs in a block. One that has nothing of the kind stays as it is.
+/// As [`loose`], for all paragraphs in a block. What stands between rows and cells may only be once as well.
 fn loosen(block: &Rc<Block>) -> Rc<Block> {
-    let mut all = Vec::new();
-    pieces(block, &mut all);
-    if !all.iter().any(|i| matches!(i.what, What::Mark(_))) {
-        return block.clone();
-    }
     let mut block = block.clone();
     match Rc::make_mut(&mut block) {
         Block::Par(par) => {
             par.src = None;
+            par.attrs.clear();
             loose(par);
         }
         Block::Held(held) => {
@@ -608,8 +699,22 @@ fn loosen(block: &Rc<Block>) -> Rc<Block> {
         Block::Table(table) => {
             for (r, c) in cells(table) {
                 if let Some(cell) = cell(table, r, c) {
-                    cell.blocks.iter_mut().for_each(|b| *b = loosen(b));
+                    cell.lead.clear();
+                    // The number of a content control is there once as well.
+                    let bare = |b: &Rc<Block>| match &**b {
+                        Block::Held(held) => held.blocks.iter().map(loosen).collect(),
+                        _ => vec![loosen(b)],
+                    };
+                    cell.blocks = cell.blocks.iter().flat_map(bare).collect();
+                    close(&mut cell.blocks);
                 }
+            }
+            table.tail.clear();
+            for row in &mut table.rows {
+                let row = Rc::make_mut(row);
+                row.lead.clear();
+                row.tail.clear();
+                row.attrs.clear();
             }
         }
         Block::Raw(_) => {}
@@ -633,6 +738,10 @@ fn loose(par: &mut Par) {
         }
         _ => true,
     });
+    for item in &mut par.items {
+        item.within
+            .retain(|w| matches!(w.kind, Within::Link { .. }));
+    }
     if par.section().is_some() {
         Rc::make_mut(&mut par.props).remove("w:sectPr");
     }

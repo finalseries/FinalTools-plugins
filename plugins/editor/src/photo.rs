@@ -1,9 +1,31 @@
 //! Pictures on their way into a document.
 
-use std::io::Cursor;
+use std::fs::File;
+use std::io::{Cursor, Read};
+use std::path::Path;
 
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+
+/// Larger files are no pictures for a document.
+const LARGEST: u64 = 64 << 20;
+
+/// The bytes of a picture file, or why they cannot be had.
+pub fn load(path: &Path) -> Result<Vec<u8>, String> {
+    let no = |e: std::io::Error| format!("图片读不出来：{e}");
+    let file = File::open(path).map_err(no)?;
+    let size = file.metadata().map_err(no)?.len();
+    let mut bytes = Vec::new();
+    // It may grow while it is read.
+    let mut file = file.take(LARGEST + 1);
+    if size <= LARGEST {
+        file.read_to_end(&mut bytes).map_err(no)?;
+    }
+    if size > LARGEST || bytes.len() as u64 > LARGEST {
+        return Err(format!("图片有 {} MB，太大了", size >> 20));
+    }
+    Ok(bytes)
+}
 
 /// A picture as Word and PDF files can have it: the bytes of a PNG or JPEG file, which of them it is, and how many
 /// pixels it has.

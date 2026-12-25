@@ -412,10 +412,25 @@ impl Styles {
 
     pub fn look(&self, base: &Look, run: &El) -> Look {
         let mut look = base.clone();
-        for style in self.chain(run.val("w:rStyle").as_deref()) {
-            if let Some(props) = style.el.find("w:rPr") {
-                self.wear(&mut look, props);
-            }
+        let chain = self.chain(run.val("w:rStyle").as_deref());
+        let chain: Vec<_> = chain.iter().filter_map(|s| s.el.find("w:rPr")).collect();
+        for props in &chain {
+            self.wear(&mut look, props);
+        }
+        // Bold words in a style that is bold are not. Among styles that are based on each other the last to say so
+        // counts, and what holds for the whole document is not turned (ECMA-376 part 1, 17.7.3).
+        let whole = self.defaults.deep("w:rPr");
+        let turn = |name: &str, old: bool, new: &mut bool| {
+            let own = chain.iter().rev().find_map(|p| p.on(name));
+            let whole = whole.is_some_and(|w| w.on(name) == Some(true));
+            *new = old != (own == Some(true)) || whole;
+        };
+        turn("w:b", base.bold, &mut look.bold);
+        turn("w:i", base.italic, &mut look.italic);
+        turn("w:caps", base.caps, &mut look.caps);
+        turn("w:vanish", base.hidden, &mut look.hidden);
+        if !chain.iter().any(|p| p.on("w:dstrike") == Some(true)) {
+            turn("w:strike", base.strike, &mut look.strike);
         }
         self.wear(&mut look, run);
         look
@@ -575,6 +590,9 @@ pub struct Level {
     pub look: El,
     /// How the number is parted from the words: by a tab, a space or nothing.
     pub part: String,
+    /// It begins again after a paragraph of this level or a higher one, counted from 1; never at 0. None is after any
+    /// higher one.
+    again: Option<i32>,
 }
 
 /// What `numbering.xml` says.
@@ -608,6 +626,7 @@ fn level(e: &El) -> Level {
         props: e.find("w:pPr").cloned().into_iter().collect(),
         look,
         part: e.val("w:suff").unwrap_or("tab".into()),
+        again: e.find("w:lvlRestart").and_then(|r| r.number("w:val")),
     }
 }
 
@@ -667,7 +686,8 @@ impl Lists {
 /// Counts through a document and says what stands before each paragraph of a list.
 #[derive(Default)]
 pub struct Counter {
-    /// By the kind of list: lists of one kind go on from each other.
+    /// By the kind of list. In Word lists of one `w:abstractNum` are one list with other looks, and go on from each other
+    /// unless one says where it begins.
     at: HashMap<i32, [Option<i32>; 9]>,
     begun: std::collections::HashSet<i32>,
 }
@@ -684,8 +704,11 @@ impl Counter {
         }
         let own = lists.level((id, at))?;
         counts[at] = Some(counts[at].map_or(own.start, |n| n.saturating_add(1)));
-        for deeper in &mut counts[at + 1..] {
-            *deeper = None;
+        for (deeper, count) in counts.iter_mut().enumerate().skip(at + 1) {
+            let again = lists.level((id, deeper)).and_then(|l| l.again);
+            if again.is_none_or(|n| (at as i32) < n) {
+                *count = None;
+            }
         }
         if own.format == "none" {
             return Some(String::new());
@@ -910,6 +933,41 @@ mod tests {
         assert_eq!(next((2, 0)), "第五章");
         assert_eq!(next((2, 0)), "第六章");
         assert_eq!(lists.free(), (1, 3));
+    }
+
+    #[test]
+    fn a_level_that_counts_on() {
+        let level = |n: usize, more: &str| {
+            format!(
+                r#"<w:lvl w:ilvl="{n}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>{more}<w:lvlText w:val="%{}"/></w:lvl>"#,
+                n + 1
+            )
+        };
+        let text = format!(
+            r#"<w:numbering><w:abstractNum w:abstractNumId="0">{}{}{}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#,
+            level(0, ""),
+            level(1, r#"<w:lvlRestart w:val="0"/>"#),
+            level(2, r#"<w:lvlRestart w:val="1"/>"#),
+        );
+        let lists = Lists::read(Some(&text));
+        let mut counter = Counter::default();
+        let mut next = |at| counter.next(&lists, (1, at)).unwrap();
+        assert_eq!([0, 1, 2, 1, 2].map(&mut next), ["1", "1", "1", "2", "2"]);
+        // The second never begins again, the third only after the first.
+        assert_eq!([0, 1, 2].map(&mut next), ["2", "3", "1"]);
+    }
+
+    #[test]
+    fn bold_in_what_is_bold() {
+        let text = r#"<w:styles><w:style w:type="paragraph" w:styleId="A"><w:rPr><w:b/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="B"><w:basedOn w:val="A"/><w:rPr><w:b/></w:rPr></w:style><w:style w:type="character" w:styleId="S"><w:rPr><w:b/><w:i/></w:rPr></w:style></w:styles>"#;
+        let styles = Styles::read(Some(text), None);
+        let el = |text| xml::root(text).unwrap();
+        let base = styles.base(&el(r#"<w:pPr><w:pStyle w:val="B"/></w:pPr>"#), &[]);
+        assert!(base.bold);
+        let strong = styles.look(&base, &el(r#"<w:rPr><w:rStyle w:val="S"/></w:rPr>"#));
+        assert!(!strong.bold && strong.italic);
+        let own = styles.look(&base, &el(r#"<w:rPr><w:rStyle w:val="S"/><w:b/></w:rPr>"#));
+        assert!(own.bold);
     }
 
     #[test]

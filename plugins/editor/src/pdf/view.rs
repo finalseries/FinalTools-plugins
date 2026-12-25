@@ -48,6 +48,9 @@ pub struct Told {
 /// A text could not be changed. [`PdfView::cover`] does what can be done instead.
 pub struct Refused(pub String);
 
+/// What is typed on a page is another text now, which is not in the document yet.
+pub struct Typed;
+
 /// What was looked for: which one it is and how many there are.
 pub struct Found(pub Option<(usize, usize)>);
 
@@ -55,6 +58,7 @@ impl EventEmitter<Changed> for PdfView {}
 impl EventEmitter<Moved> for PdfView {}
 impl EventEmitter<Told> for PdfView {}
 impl EventEmitter<Refused> for PdfView {}
+impl EventEmitter<Typed> for PdfView {}
 impl EventEmitter<Found> for PdfView {}
 
 /// A page and a letter of it.
@@ -84,7 +88,11 @@ pub(super) struct Typing {
     pub at: Point,
     pub look: Look,
     into: Into,
+    /// How it looked and what it said before.
+    was: Look,
     pub field: Entity<PlainView>,
+    /// The revision of the field that was told of.
+    seen: u64,
 }
 
 /// A picture on its way to a page.
@@ -110,6 +118,10 @@ pub struct PdfView {
     anchor: Option<((usize, Point), (f32, f32))>,
     /// The page that is looked at.
     pub(super) here: usize,
+    /// How far down and how large the pages were when that was found out: it stays until one goes on.
+    here_at: Option<(f32, f32, f32)>,
+    /// The pages of which the letters are kept.
+    pub(super) near: std::ops::Range<usize>,
     pub(super) texts: HashMap<u64, Rc<Text>>,
     pub(super) indexes: HashMap<u64, Index>,
     pub(super) notes: HashMap<u64, Rc<Vec<Note>>>,
@@ -183,6 +195,8 @@ impl PdfView {
             tops: Vec::new(),
             anchor: None,
             here: 0,
+            here_at: None,
+            near: 0..0,
             texts: HashMap::new(),
             indexes: HashMap::new(),
             notes: HashMap::new(),
@@ -243,6 +257,7 @@ impl PdfView {
 
     pub fn back(&mut self, redo: bool, cx: &mut Context<Self>) {
         self.typing = None;
+        self.covering = None;
         let Some(page) = self.paper.back(redo) else {
             return;
         };
@@ -337,6 +352,10 @@ impl PdfView {
         let (wide, _) = self.across();
         let over = (wide - f32::from(self.bounds.size.width)).max(0.);
         self.scroll.0 = self.scroll.0.clamp(0., over);
+        let now = Some((self.scroll.1, self.scale(), high));
+        if std::mem::replace(&mut self.here_at, now) == now {
+            return;
+        }
         let middle = self.scroll.1 + high / 2.;
         let here = self.tops.partition_point(|t| *t <= middle).max(1) - 1;
         self.here = here.min(self.paper.leaves().len() - 1);
@@ -395,6 +414,8 @@ impl PdfView {
                 self.scroll.1 = top - super::sheet::GAP;
                 self.clamp();
             }
+            // Also where several are seen at once.
+            self.here = page;
             return;
         };
         let scale = self.scale();
@@ -409,6 +430,7 @@ impl PdfView {
             self.scroll.0 += left - 40.;
         }
         self.clamp();
+        self.here = page;
     }
 
     /// A part of a page in the window.
@@ -636,6 +658,7 @@ impl PdfView {
                 fill: None,
                 ..typing.look.clone()
             };
+            cx.emit(Typed);
             cx.notify();
             return;
         }
@@ -667,12 +690,23 @@ impl PdfView {
         window.focus(&focus, cx);
         // The mouse would give the keys to the pages again.
         window.prevent_default();
-        cx.observe(&field, |_, _, cx| cx.notify()).detach();
+        cx.observe(&field, |view, field, cx| {
+            let now = field.read(cx).buffer.revision();
+            if let Some(typing) = &mut view.typing {
+                if typing.field == field && std::mem::replace(&mut typing.seen, now) != now {
+                    cx.emit(Typed);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         self.typing = Some(Typing {
             page,
             at,
+            was: look.clone(),
             look,
             into,
+            seen: field.read(cx).buffer.revision(),
             field,
         });
         self.sel = None;
@@ -742,6 +776,73 @@ impl PdfView {
         self.typing.is_some()
     }
 
+    /// Whether something is typed that the document does not have.
+    pub fn unsettled(&self, cx: &App) -> bool {
+        let new = |t: &Typing| {
+            let text = t.field.read(cx).buffer.text();
+            match &t.into {
+                Into::New => !text.trim().is_empty(),
+                Into::Note(_) => text != t.was.text || t.look != t.was,
+                Into::Piece(piece) => text != piece.1.text,
+            }
+        };
+        self.refused() || self.typing.as_ref().is_some_and(new)
+    }
+
+    /// How the words that are typed will look.
+    fn typed_look(&self, typing: &Typing, cx: &App) -> Look {
+        let mut look = Look {
+            text: typing.field.read(cx).buffer.text(),
+            ..typing.look.clone()
+        };
+        if look.wide.is_none() {
+            // Lines that came to the edge of the page end there.
+            let room = self.paper.leaves()[typing.page].size.0 - typing.at.x - 2. * PAD - 4.;
+            let mut set = super::fonts::Set::new(look.style);
+            if super::notes::lines(&mut set, &look).1 > room {
+                look.wide = Some(room.max(look.size));
+            }
+        }
+        look
+    }
+
+    /// The file as it would be with what is typed, which goes on.
+    pub fn draft(&mut self, cx: &App) -> Result<Vec<u8>, String> {
+        let over = |view: &Self, page, piece: &Piece, text: &str| {
+            let (at, look) = view.cover_look(page, piece, text.into());
+            (page, at, look)
+        };
+        if let Some((page, piece, text)) = &self.covering {
+            let (page, at, look) = over(self, *page, piece, text);
+            return self
+                .paper
+                .preview(|p| p.write_words(page, at, &look).map(|_| ()));
+        }
+        let Some(typing) = &self.typing else {
+            return self.paper.write();
+        };
+        let (page, at) = (typing.page, typing.at);
+        let look = self.typed_look(typing, cx);
+        let empty = look.text.trim().is_empty();
+        let instead = match &typing.into {
+            Into::Piece(piece) => Some(over(self, page, &piece.1, &look.text)),
+            _ => None,
+        };
+        self.paper.preview(|p| match &typing.into {
+            Into::New if empty => Ok(()),
+            Into::New => p.write_words(page, at, &look).map(|_| ()),
+            Into::Note(nth) if empty => p.unnote(page, *nth),
+            Into::Note(nth) => p.rewrite(page, *nth, at, &look),
+            Into::Piece(piece) => {
+                let done = p.retype(page, &piece.0, &piece.1, &look.text);
+                done.or_else(|why| {
+                    let (page, at, look) = instead.ok_or(why)?;
+                    p.write_words(page, at, &look).map(|_| ())
+                })
+            }
+        })
+    }
+
     /// Puts what is typed on the page.
     pub fn settle(&mut self, cx: &mut Context<Self>) {
         let Some(typing) = self.typing.take() else {
@@ -749,21 +850,9 @@ impl PdfView {
         };
         cx.notify();
         cx.emit(Moved);
-        let text = typing.field.read(cx).buffer.text();
+        let look = self.typed_look(&typing, cx);
         let (page, at) = (typing.page, typing.at);
-        let mut look = Look {
-            text,
-            ..typing.look
-        };
         let empty = look.text.trim().is_empty();
-        if look.wide.is_none() {
-            // Lines that came to the edge of the page end there.
-            let room = self.paper.leaves()[page].size.0 - at.x - 2. * PAD - 4.;
-            let mut set = super::fonts::Set::new(look.style);
-            if super::notes::lines(&mut set, &look).1 > room {
-                look.wide = Some(room.max(look.size));
-            }
-        }
         match typing.into {
             Into::New if empty => {}
             Into::New => {
@@ -810,6 +899,18 @@ impl PdfView {
         let Some((page, piece, text)) = self.covering.take() else {
             return;
         };
+        if page >= self.paper.leaves().len() {
+            return;
+        }
+        let (at, look) = self.cover_look(page, &piece, text);
+        let done = self.paper.write_words(page, at, &look);
+        if let Some(nth) = self.done(done, cx) {
+            self.chosen = Some((page, nth));
+        }
+    }
+
+    /// The words that lie over a piece, and where.
+    fn cover_look(&self, page: usize, piece: &Piece, text: String) -> (Point, Look) {
         let ground = self.ground(page, piece.rect);
         let row = piece.size * LINE;
         let look = Look {
@@ -832,12 +933,7 @@ impl PdfView {
         .1;
         look.wide = look.wide.map(|w| w.max(own + 0.5));
         let y = piece.rect.center().y - row / 2. - PAD;
-        let done = self
-            .paper
-            .write_words(page, Point::new(piece.rect.x0 - PAD, y), &look);
-        if let Some(nth) = self.done(done, cx) {
-            self.chosen = Some((page, nth));
-        }
+        (Point::new(piece.rect.x0 - PAD, y), look)
     }
 
     /// Whether something could not be changed, and nobody said yet what to do.
@@ -856,6 +952,7 @@ impl PdfView {
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
         self.typing = None;
         self.hint(cx);
+        cx.emit(Typed);
         cx.emit(Moved);
         cx.notify();
     }
@@ -910,8 +1007,17 @@ impl PdfView {
         self.here
     }
 
-    pub fn turn(&mut self, quarters: i64, cx: &mut Context<Self>) {
+    /// Ends what is being typed before pages change. False when it did not go in, and the person is asked about it:
+    /// the page it is for has to stay where it is.
+    fn settled(&mut self, cx: &mut Context<Self>) -> bool {
         self.settle(cx);
+        !self.refused()
+    }
+
+    pub fn turn(&mut self, quarters: i64, cx: &mut Context<Self>) {
+        if !self.settled(cx) {
+            return;
+        }
         self.forget();
         let here = self.here;
         let done = self.paper.turn(here, quarters);
@@ -920,7 +1026,9 @@ impl PdfView {
     }
 
     pub fn remove_page(&mut self, cx: &mut Context<Self>) {
-        self.settle(cx);
+        if !self.settled(cx) {
+            return;
+        }
         self.forget();
         let here = self.here;
         let done = self.paper.remove(here);
@@ -934,7 +1042,9 @@ impl PdfView {
     }
 
     fn shift_page(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
-        self.settle(cx);
+        if !self.settled(cx) {
+            return;
+        }
         self.forget();
         let done = self.paper.shift(from, to);
         self.done(done, cx);
@@ -943,7 +1053,9 @@ impl PdfView {
 
     /// Puts the pages of another file after the one that is looked at.
     pub fn insert(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        self.settle(cx);
+        if !self.settled(cx) {
+            return;
+        }
         self.forget();
         let at = self.here + 1;
         let done = self.paper.insert(at, bytes);
@@ -1094,10 +1206,14 @@ impl PdfView {
             return;
         };
         let on = self.on(e.position).is_some();
+        if on {
+            self.here = page;
+        }
         match self.tool {
             Tool::Stick => {
                 let area = self.held_at(page, p).filter(|_| on);
-                if let Some((area, held)) = area.zip(self.held.take()) {
+                // Beside the pages it stays in the hand.
+                if let Some((area, held)) = area.and_then(|a| Some((a, self.held.take()?))) {
                     let done = self.paper.stick(page, area, &held.bytes);
                     let done = self.done(done, cx);
                     self.set_tool(Tool::Look, cx);

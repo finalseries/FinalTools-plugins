@@ -247,19 +247,17 @@ impl Desk {
         let at_right: f32 = right.iter().map(|t| t.width() + 1.).sum::<f32>() + 29.;
         let n = fit(&left, wide - at_right);
         let mut x = 8.;
-        let mut place = |tool: &Tool, cx: &mut Context<Self>| {
-            let at = x;
-            x += tool.width() + 1.;
-            self.tool(tool, at, cx)
+        let row = |tools: &[Tool], x: &mut f32, cx: &mut Context<Self>| -> Vec<AnyElement> {
+            let one = |tool: &Tool| {
+                let at = *x;
+                *x += tool.width() + 1.;
+                self.tool(tool, at, cx)
+            };
+            tools.iter().map(one).collect()
         };
-        let shown: Vec<_> = left[..n].iter().map(|t| place(t, cx)).collect();
+        let shown = row(&left[..n], &mut x, cx);
         x = 8. + wide - at_right;
-        let mut place = |tool: &Tool, cx: &mut Context<Self>| {
-            let at = x;
-            x += tool.width() + 1.;
-            self.tool(tool, at, cx)
-        };
-        let mut others: Vec<_> = right.iter().map(|t| place(t, cx)).collect();
+        let mut others = row(&right, &mut x, cx);
         let open = matches!(self.menu, Some((Menu::More(_), _)));
         let tip = if open { "" } else { "更多" };
         let more = self.button("更多", tip, open, cx, move |desk, _, _| {

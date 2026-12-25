@@ -252,10 +252,15 @@ fn inline(kids: &[Node], within: &mut Vec<Rc<Wrap>>, out: &mut Vec<Item>) {
                 if inside.is_empty() {
                     mark(Pair::Keep)
                 } else {
+                    let before = out.len();
                     within.push(Rc::new(wrap));
                     inline(inside, within, out);
                     within.pop();
-                    continue;
+                    if out.len() > before {
+                        continue;
+                    }
+                    // Nothing in it is shown, and its settings stay.
+                    mark(Pair::Keep)
                 }
             }
             "w:proofErr" => mark(Pair::None),
@@ -558,17 +563,32 @@ fn read_table(e: &El, src: &str) -> Option<Table> {
         match &*kid.name {
             "w:tblPr" => table.props = Rc::new(kid.clone()),
             "w:tblGrid" => table.grid = Rc::new(kid.clone()),
-            "w:tr" => {
-                let row = read_row(kid, std::mem::take(&mut lead))?;
-                table.rows.push(Rc::new(row));
-            }
-            // A content control around rows: the table is shown, not edited.
-            "w:sdt" | "w:customXml" | "w:ins" | "w:del" => return None,
-            _ => kid.write(&mut lead),
+            _ => read_rows(kid, &mut table.rows, &mut lead)?,
         }
     }
     table.tail = lead;
     (!table.rows.is_empty()).then_some(table)
+}
+
+/// The rows an element of a table is or has in it. The tags of a content control around some of them stand between the
+/// rows, as bookmarks do.
+fn read_rows(kid: &El, rows: &mut Vec<Rc<Row>>, lead: &mut String) -> Option<()> {
+    match &*kid.name {
+        "w:tr" => rows.push(Rc::new(read_row(kid, std::mem::take(lead))?)),
+        "w:sdt" | "w:customXml" => {
+            let (wrap, inside) = wrap(kid);
+            lead.push_str(&wrap.open);
+            for kid in inside {
+                match kid {
+                    Node::El(kid) => read_rows(kid, rows, lead)?,
+                    Node::Raw(raw) => lead.push_str(raw),
+                }
+            }
+            lead.push_str(&wrap.close);
+        }
+        _ => kid.write(lead),
+    }
+    Some(())
 }
 
 fn read_row(e: &El, lead: String) -> Option<Row> {
@@ -582,36 +602,89 @@ fn read_row(e: &El, lead: String) -> Option<Row> {
     for kid in e.els() {
         match &*kid.name {
             "w:tblPrEx" | "w:trPr" => row.props.push(kid.clone()),
-            "w:tc" => {
-                let mut cell = Cell {
-                    src: Some(kid.xml().into()),
-                    lead: std::mem::take(&mut lead),
-                    attrs: kid.attrs.clone(),
-                    props: Rc::new(kid.find("w:tcPr").cloned().unwrap_or(El::new("w:tcPr"))),
-                    blocks: Vec::new(),
-                };
-                for block in kid.els().filter(|e| e.name != "w:tcPr") {
-                    cell.blocks.push(Rc::new(read_block(block, &block.xml())));
-                }
-                if !cell.blocks.iter().any(|b| matches!(**b, Block::Par(_))) {
-                    let empty = Par::new(Rc::new(El::new("w:pPr")));
-                    cell.blocks.push(Rc::new(Block::Par(empty)));
-                }
-                row.cells.push(Rc::new(cell));
-            }
-            "w:sdt" | "w:customXml" => return None,
-            _ => kid.write(&mut lead),
+            _ => read_cells(kid, &mut row.cells, &mut lead),
         }
     }
     row.tail = lead;
     (!row.cells.is_empty()).then_some(row)
 }
 
+/// As [`read_rows`], for the cells of a row.
+fn read_cells(kid: &El, cells: &mut Vec<Rc<Cell>>, lead: &mut String) {
+    match &*kid.name {
+        "w:tc" => {
+            let mut cell = Cell {
+                src: Some(kid.xml().into()),
+                lead: std::mem::take(lead),
+                attrs: kid.attrs.clone(),
+                props: Rc::new(kid.find("w:tcPr").cloned().unwrap_or(El::new("w:tcPr"))),
+                blocks: Vec::new(),
+            };
+            for block in kid.els().filter(|e| e.name != "w:tcPr") {
+                cell.blocks.push(Rc::new(read_block(block, &block.xml())));
+            }
+            if !cell.blocks.iter().any(|b| matches!(**b, Block::Par(_))) {
+                let empty = Par::new(Rc::new(El::new("w:pPr")));
+                cell.blocks.push(Rc::new(Block::Par(empty)));
+            }
+            cells.push(Rc::new(cell));
+        }
+        "w:sdt" | "w:customXml" => {
+            let (wrap, inside) = wrap(kid);
+            lead.push_str(&wrap.open);
+            for kid in inside {
+                match kid {
+                    Node::El(kid) => read_cells(kid, cells, lead),
+                    Node::Raw(raw) => lead.push_str(raw),
+                }
+            }
+            lead.push_str(&wrap.close);
+        }
+        _ => kid.write(lead),
+    }
+}
+
+/// Puts what an element says about namespaces on what is in it as well. A run is not kept as an element, and a paragraph
+/// may go into another one: what stands in them has to say itself what its names mean.
+fn spread(e: &mut El) {
+    const AROUND: &[&str] = &[
+        "w:tbl",
+        "w:tr",
+        "w:tc",
+        "w:p",
+        "w:r",
+        "w:hyperlink",
+        "w:ins",
+        "w:moveTo",
+        "w:smartTag",
+        "w:customXml",
+        "w:fldSimple",
+        "w:sdt",
+        "w:sdtContent",
+        "w:dir",
+        "w:bdo",
+    ];
+    if !AROUND.contains(&&*e.name) {
+        return;
+    }
+    let spaces = e.attrs.iter().filter(|a| a.0.starts_with("xmlns"));
+    let spaces: Vec<_> = spaces.cloned().collect();
+    for kid in &mut e.kids {
+        let Node::El(kid) = kid else { continue };
+        for space in &spaces {
+            if !kid.attrs.iter().any(|a| a.0 == space.0) {
+                kid.attrs.push(space.clone());
+            }
+        }
+        spread(kid);
+    }
+}
+
 pub fn read_block(e: &El, src: &str) -> Block {
     match &*e.name {
         "w:p" => Block::Par(read_par(e, src)),
         "w:tbl" => read_table(e, src).map_or_else(|| Block::Raw(src.into()), Block::Table),
-        "w:sdt" => {
+        "w:sdt" | "w:customXml" => {
             let (wrap, inside) = wrap(e);
             let blocks: Blocks = inside
                 .iter()
@@ -674,10 +747,13 @@ impl Tree {
                 at += text[at..].find("-->")? + 3;
                 continue;
             }
-            let (el, end) = xml::element(text, at)?;
+            let (mut el, end) = xml::element(text, at)?;
             if el.name == "w:sectPr" {
                 page = el;
                 break;
+            }
+            if text[at..end].contains("xmlns") {
+                spread(&mut el);
             }
             blocks.push(Rc::new(read_block(&el, &text[from..end])));
             at = end;
