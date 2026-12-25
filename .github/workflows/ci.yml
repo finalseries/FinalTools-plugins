@@ -17,13 +17,17 @@ concurrency:
 
 env:
   RUSTUP_TOOLCHAIN: 1.100.0
+  # Dependencies come from the cache of main's last run, which only main's runs replace: what a pull request builds
+  # never reaches it, and a pull request's run does not spend minutes uploading.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  checks:
+  # The read-only checks of the whole workspace, beside the tests.
+  lint:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,12 +61,16 @@ jobs:
             echo "No changed Rust files outside vendor/."
           fi
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Check that the test shards cover every crate
+        run: tools/ci-shards.sh --check
 
-      # This repository's own crates (`default-members`). plugins/*/tests/host.rs builds the release programs into
-      # target/plugins, where the last step finds them.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: lint
+          save-if: ${{ env.SAVE_CACHE }}
+
+      # This repository's own crates (`default-members`).
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
 
       - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
@@ -74,8 +82,56 @@ jobs:
           git show "$BASE:deny.toml" > "$RUNNER_TEMP/deny.toml"
           cargo deny --config "$RUNNER_TEMP/deny.toml" check
 
-      - name: Pack every plug-in
-        run: tools/pack.sh
+  # The tests, in the shards of tools/ci-shards.sh: every crate is in one of them, and each shard is a machine of its
+  # own, so the tests of a crate run as they did when one machine ran them all.
+  test:
+    name: test (${{ matrix.shard }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [editor, pictures, files, plugins]
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-${{ matrix.shard }}
+          save-if: ${{ env.SAVE_CACHE }}
+
+      # plugins/*/tests/host.rs builds the release programs into target/plugins, where the pack finds them.
+      - name: Test the crates of the shard
+        run: |
+          crates=$(tools/ci-shards.sh "$SHARD")
+          echo "cargo test --locked $crates"
+          cargo test --locked $crates
+
+      - name: Pack the plug-ins of the shard
+        run: |
+          plugins=$(tools/ci-shards.sh --plugins "$SHARD")
+          if [[ -n "$plugins" ]]; then tools/pack.sh $plugins; else echo "No plug-in in this shard."; fi
+
+  # The one result: it runs whatever happened above, and passes only when every job did. A required check that is
+  # skipped would count as passed.
+  checks:
+    needs: [lint, test]
+    if: always()
+    runs-on: windows-latest
+    steps:
+      - name: Every job passed
+        env:
+          LINT: ${{ needs.lint.result }}
+          TEST: ${{ needs.test.result }}
+        run: |
+          echo "lint: $LINT, test: $TEST"
+          [[ "$LINT" == success && "$TEST" == success ]]
 
   # The packages people get: built here from what was merged, with no cache, and their hashes signed for by GitHub
   # together with the commit. tools/publish.ps1 lists no others.
