@@ -3,7 +3,6 @@
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -233,18 +232,23 @@ pub(crate) struct Running {
 
 impl Running {
     /// `heard` is told what it says, on a thread of its own, and nothing when it is gone.
+    #[cfg(not(test))]
     pub fn start(
         problems: &Path,
         mut heard: impl FnMut(Option<Said>) + Send + 'static,
     ) -> io::Result<Running> {
+        use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // While the computer is busy a window would come after a second otherwise. It only draws: what reads the files is started
+        // by it, and Windows has that be as any other program.
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
         let mut process = Command::new(std::env::current_exe()?)
             .arg(SHOW)
             .arg(problems)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS)
             .spawn()?;
         let pipes = process.stdin.take().zip(process.stdout.take());
         let (mut pipe, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
@@ -284,21 +288,19 @@ impl Running {
         self.orders == orders
     }
 
-    pub fn end(self) {
-        let Running {
-            mut process, input, ..
-        } = self;
-        // That it is not spoken to any more is the word to end.
-        drop(input);
-        let since = Instant::now();
-        while matches!(process.try_wait(), Ok(None)) {
-            if since.elapsed() > LAST {
-                let _ = process.kill();
-                let _ = process.wait();
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    /// Has it end. That it is not spoken to any more is the word for that.
+    pub fn dismiss(self) -> Leaving {
+        Leaving(self.process, Instant::now())
+    }
+
+    /// The program of the tests has no windows: this one takes some orders, and says nothing.
+    #[cfg(test)]
+    pub fn start(_: &Path, _: impl FnMut(Option<Said>) + Send + 'static) -> io::Result<Running> {
+        let (mut running, _) = Running::deaf();
+        let (input, orders) = sync_channel(WAITING);
+        std::mem::forget(orders);
+        running.input = input;
+        Ok(running)
     }
 
     /// One that never listens, with room for one order.
@@ -318,6 +320,24 @@ impl Running {
             orders: 0,
         };
         (running, Deaf(orders))
+    }
+}
+
+/// A process that was told to end, and when.
+pub(crate) struct Leaving(Child, Instant);
+
+impl Leaving {
+    /// Until it has, or has had its time.
+    pub fn wait(self) {
+        let Leaving(mut process, since) = self;
+        while matches!(process.try_wait(), Ok(None)) {
+            if since.elapsed() > LAST {
+                let _ = process.kill();
+                let _ = process.wait();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 

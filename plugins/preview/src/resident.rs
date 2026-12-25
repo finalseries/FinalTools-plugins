@@ -13,7 +13,7 @@ use preview_window::Order;
 
 use crate::panel::{self, Look};
 use crate::settings::{Store, Trouble};
-use crate::shown::{Running, Said};
+use crate::shown::{Leaving, Running, Said};
 
 /// Characters the field for an extension keeps. More are refused all the same.
 const DRAFT: usize = 64;
@@ -62,8 +62,13 @@ struct Resident {
     draft: String,
     refused: Option<String>,
     running: Option<Running>,
-    /// Counts the processes with the windows: only the last one is heard.
+    /// The number of that process. Of the others only is heard when the one that waits is gone.
     process: u64,
+    /// Started and waiting for the first file, as Windows may take longer to start one than a person who pressed Space waits.
+    /// It has seen no file. There is none while there is a preview, or while Space does nothing.
+    spare: Option<(u64, Running)>,
+    /// Counts the processes with the windows.
+    processes: u64,
     /// What the windows go by.
     rules: Rules,
     /// The windows are gone though nobody closed them, for this reason.
@@ -85,6 +90,8 @@ impl Resident {
             refused: None,
             running: None,
             process: 0,
+            spare: None,
+            processes: 0,
             rules: Rules::default(),
             broken: None,
         }
@@ -93,9 +100,10 @@ impl Resident {
     fn run(mut self, heard: &Receiver<Word>) {
         while let Ok(word) = heard.recv() {
             if let Word::End(done) = word {
-                if let Some(running) = self.forget() {
-                    running.end();
-                }
+                let spare = self.spare.take().map(|(_, spare)| spare);
+                // Told both before either is waited for.
+                let all = [self.forget(), spare].map(|r| r.map(Running::dismiss));
+                all.into_iter().flatten().for_each(Leaving::wait);
                 let _ = done.send(());
                 return;
             }
@@ -119,6 +127,11 @@ impl Resident {
             Word::Close => self.panel = None,
             Word::Event(event) => self.event(event),
             Word::Said(number, said) => {
+                if self.spare.as_ref().is_some_and(|(n, _)| *n == number) {
+                    // It has nothing to say, so it is gone. The next one is started after the next preview.
+                    self.spare = None;
+                    return;
+                }
                 if number != self.process {
                     return;
                 }
@@ -264,6 +277,7 @@ impl Resident {
         if let Some(trigger) = &self.trigger {
             trigger.set(options);
         }
+        self.prepare();
         let settings = self.store.now();
         let rules = Rules {
             skip: settings.skip.clone(),
@@ -333,18 +347,36 @@ impl Resident {
         if !asked {
             return self.go_on(order);
         }
-        self.end();
-        let (number, words) = (self.process, self.words.clone());
+        self.dismiss();
+        match self.spare.take().map_or_else(|| self.start(), Ok) {
+            Ok((number, mut running)) => {
+                running.tell(&Order::Rules(self.rules.clone()));
+                running.tell(order);
+                (self.running, self.process, self.broken) = (Some(running), number, None);
+            }
+            Err(_) => self.broke("预览没有启动，请再试一次"),
+        }
+    }
+
+    fn start(&mut self) -> std::io::Result<(u64, Running)> {
+        self.processes += 1;
+        let (number, words) = (self.processes, self.words.clone());
         let heard = move |said| {
             let _ = words.send(Word::Said(number, said));
         };
-        match Running::start(&self.data.join("problems"), heard) {
-            Ok(mut running) => {
-                running.tell(&Order::Rules(self.rules.clone()));
-                running.tell(order);
-                (self.running, self.broken) = (Some(running), None);
+        let running = Running::start(&self.data.join("problems"), heard)?;
+        Ok((number, running))
+    }
+
+    /// Has a process wait for the next Space, or none if there will be no such.
+    fn prepare(&mut self) {
+        if !self.store.now().on {
+            if let Some((_, spare)) = self.spare.take() {
+                leave(spare);
             }
-            Err(_) => self.broke("预览没有启动，请再试一次"),
+        } else if self.running.is_none() && self.spare.is_none() {
+            // Without one it is started when it is needed, and if that does not work either it is told.
+            self.spare = self.start().ok();
         }
     }
 
@@ -390,17 +422,28 @@ impl Resident {
         self.forget_it();
     }
 
-    /// Ends the process, and nobody waits for that.
+    /// Ends the process, and has another one wait.
     fn end(&mut self) {
+        self.dismiss();
+        self.prepare();
+    }
+
+    fn dismiss(&mut self) {
         if let Some(running) = self.forget() {
-            std::thread::spawn(|| running.end());
+            leave(running);
         }
     }
 
     fn forget(&mut self) -> Option<Running> {
-        self.process += 1;
+        // No process has this number.
+        self.process = 0;
         self.running.take()
     }
+}
+
+/// Ends it, and nobody waits for that.
+fn leave(running: Running) {
+    std::thread::spawn(|| running.dismiss().wait());
 }
 
 /// What the trigger found, as the windows know it.
@@ -459,7 +502,7 @@ mod tests {
                 .unwrap();
             let mut resident = Resident::new(folder.clone(), channel().0);
             let (running, orders) = Running::deaf();
-            resident.running = Some(running);
+            (resident.running, resident.process, resident.processes) = (Some(running), 1, 1);
             Test {
                 resident,
                 folder,
@@ -501,8 +544,9 @@ mod tests {
 
     impl Drop for Test {
         fn drop(&mut self) {
-            if let Some(running) = self.resident.running.take() {
-                running.end();
+            let spare = self.resident.spare.take().map(|(_, spare)| spare);
+            for running in self.resident.running.take().into_iter().chain(spare) {
+                running.dismiss().wait();
             }
             let _ = std::fs::remove_dir_all(&self.folder);
         }
@@ -632,6 +676,46 @@ mod tests {
         test.show(item(What::File, "a.txt"), None);
         test.resident.hear(Word::Act(Act::Total(4)));
         assert!(test.resident.running.is_none());
+    }
+
+    #[test]
+    fn a_process_waits_for_the_next_space_while_there_is_no_preview() {
+        let mut test = Test::new();
+        let waits = |test: &Test| test.resident.spare.as_ref().map(|(number, _)| *number);
+        test.open();
+        assert_eq!(waits(&test), None, "there is a preview");
+        test.said(Some(Said::Empty(0)));
+        let first = waits(&test).unwrap();
+        test.show(item(What::File, "a.txt"), None);
+        assert_eq!(waits(&test), Some(first), "nobody asked for one");
+        // It is the one that shows the next file, and has heard of what is set first.
+        test.show(item(What::File, "a.txt"), Some(5));
+        assert_eq!((test.resident.process, waits(&test)), (first, None));
+        assert!(test.resident.running.as_ref().unwrap().is_done(2));
+
+        test.said(Some(Said::Empty(2)));
+        let second = waits(&test).unwrap();
+        assert_ne!(second, first);
+        // What the first one says now is not about the second one.
+        test.resident.hear(Word::Said(first, None));
+        assert_eq!(waits(&test), Some(second));
+        // One that does not stay is not started over and over, and nothing is broken.
+        test.resident.hear(Word::Said(second, None));
+        assert_eq!((waits(&test), test.resident.broken), (None, None));
+        test.show(item(What::File, "a.txt"), Some(5));
+        assert!(test.resident.running.is_some());
+
+        // Without Space nobody needs one.
+        test.said(Some(Said::Empty(2)));
+        assert!(waits(&test).is_some());
+        let switch = |test: &mut Test, on| {
+            let id = panel::ON.into();
+            test.event(Event::Switched { id, on });
+        };
+        switch(&mut test, false);
+        assert_eq!(waits(&test), None);
+        switch(&mut test, true);
+        assert!(waits(&test).is_some());
     }
 
     #[test]

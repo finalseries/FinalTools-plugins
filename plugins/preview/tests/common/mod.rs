@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const SOON: Duration = Duration::from_secs(10);
@@ -31,10 +32,21 @@ pub fn windows(of: u32) -> Vec<HWND> {
             // SAFETY: only asks, and writes the one number.
             unsafe {
                 GetWindowThreadProcessId(*window, Some(&mut process));
-                process == of && IsWindowVisible(*window).as_bool()
+                process == of && is_seen(*window)
             }
         })
         .collect()
+}
+
+/// Not one that is there for Windows, but that its own program has nobody see yet.
+pub fn is_seen(window: HWND) -> bool {
+    let mut how = 0_u32;
+    // SAFETY: only asks, and writes the one number.
+    unsafe {
+        let to = (&raw mut how).cast();
+        let asked = DwmGetWindowAttribute(window, DWMWA_CLOAKED, to, size_of::<u32>() as u32);
+        IsWindowVisible(window).as_bool() && !(asked.is_ok() && how & DWM_CLOAKED_APP != 0)
+    }
 }
 
 fn all(within: Option<HWND>, class: PCWSTR) -> Vec<HWND> {
