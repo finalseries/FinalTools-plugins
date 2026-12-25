@@ -10,7 +10,7 @@ use super::breaks::{self, LineRange, OBJECT};
 use super::cut::Pos;
 use super::edit::{self, Editor, Merge};
 use super::model::{Block, Object, Par, Picture, Table, What, Within};
-use super::styles::{self, Align, Lists, Look, Set, Stop, Styles};
+use super::styles::{self, Align, Lists, Look, Marker, Set, Stop, Styles};
 use super::xml::El;
 
 /// The colour of words that name none.
@@ -228,7 +228,7 @@ impl Edges {
 struct Known {
     block: Rc<Block>,
     width: u32,
-    marker: Option<String>,
+    marker: Option<Marker>,
     dress: *const Dress,
     fill: Option<u32>,
     laid: Rc<Laid>,
@@ -240,11 +240,59 @@ struct Work<'a> {
     editor: &'a Editor,
     styles: Rc<Styles>,
     lists: Rc<Lists>,
-    markers: HashMap<Vec<usize>, String>,
+    markers: HashMap<Vec<usize>, Marker>,
     composing: Option<&'a Composing>,
-    /// The height of a line of the paper's grid.
-    pitch: Option<f32>,
+    pages: Rc<[Page]>,
     window: &'a Window,
+}
+
+/// The paper of a section and what is between its margins, in pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    pub wide: f32,
+    pub high: f32,
+    pub top: f32,
+    pub bottom: f32,
+    left: f32,
+    /// Of the text, from the left margin on.
+    width: f32,
+    /// The height of a line of its grid.
+    pitch: Option<f32>,
+}
+
+impl Page {
+    /// From a `w:sectPr`.
+    pub fn of(page: &El, zoom: f32) -> Page {
+        let twips = |t: i32| t as f32 / 15. * zoom;
+        let of = |part: &str, name: &str, other: i32| {
+            let n = page.find(part).and_then(|e| e.number(name));
+            twips(n.unwrap_or(other).clamp(-31680, 31680))
+        };
+        let wide = of("w:pgSz", "w:w", 11906).max(60. * zoom);
+        let left = of("w:pgMar", "w:left", 1800).max(0.);
+        let right = of("w:pgMar", "w:right", 1800).max(0.);
+        let grid = page.find("w:docGrid").filter(|g| {
+            let kind = g.attr("w:type").unwrap_or_default();
+            matches!(&*kind, "lines" | "linesAndChars" | "snapToChars")
+        });
+        let pitch = grid
+            .and_then(|g| g.number("w:linePitch"))
+            .filter(|p| *p > 0);
+        Page {
+            wide,
+            high: of("w:pgSz", "w:h", 16838).max(60. * zoom),
+            top: of("w:pgMar", "w:top", 1440).abs(),
+            bottom: of("w:pgMar", "w:bottom", 1440).abs(),
+            left,
+            width: (wide - left - right).max(40. * zoom),
+            pitch: pitch.map(twips),
+        }
+    }
+
+    /// From the upper margin to the lower one.
+    pub fn room(&self) -> f32 {
+        self.high - self.top - self.bottom
+    }
 }
 
 /// What a cell passes on to the paragraphs in it.
@@ -259,8 +307,11 @@ type Shapes = HashMap<(Rc<Look>, bool, String), Rc<ShapedLine>>;
 #[derive(Default)]
 pub struct Layouter {
     pub zoom: f32,
-    /// For paper, on which pictures are no higher than this and nothing is that only the screen shows.
-    paper: Option<f32>,
+    /// The paper of each section, on which no picture is higher than a page and nothing is that only the screen shows.
+    /// On the screen all of a document is on the paper of its last section.
+    paper: Option<Rc<[Page]>>,
+    /// The section that is being laid out.
+    nth: usize,
     pass: u64,
     looks: HashMap<Look, Rc<Look>>,
     /// Short pieces of text, which come again and again.
@@ -278,11 +329,11 @@ fn dark(color: u32) -> bool {
 }
 
 impl Layouter {
-    /// To lay a document out for pages that have this much room from top to bottom.
-    pub fn paper(room: f32) -> Layouter {
+    /// To lay a document out whose sections have these pages.
+    pub fn paper(pages: Rc<[Page]>) -> Layouter {
         Layouter {
             zoom: 1.,
-            paper: Some(room),
+            paper: Some(pages),
             ..Default::default()
         }
     }
@@ -472,7 +523,7 @@ impl Layouter {
         let none = El::new("w:rPr");
         let mark = styles.look(&base, par.props.find("w:rPr").unwrap_or(&none));
         let mut shown = Shown::default();
-        if let (Some(text), Some(level)) = (
+        if let (Some(Marker { text, .. }), Some(level)) = (
             work.markers.get(path),
             set.list.and_then(|l| lists.level(l)),
         ) {
@@ -537,8 +588,10 @@ impl Layouter {
         shown: &Shown,
         wide: &[bool],
         room: f32,
-        window: &Window,
+        work: &Work,
     ) -> (Vec<f32>, HashMap<usize, (f32, f32)>) {
+        let paper = self.paper.is_some();
+        let most = paper.then(|| work.pages[self.nth].room() * 0.96);
         let n = shown.chars.len();
         let mut adv = vec![0f32; n];
         let mut pictures = HashMap::new();
@@ -549,7 +602,7 @@ impl Layouter {
                     p.size.0 as f32 / 9525. * self.zoom,
                     p.size.1 as f32 / 9525. * self.zoom,
                 );
-                let high = self.paper.map_or(1., |most| most / h.max(1.));
+                let high = most.map_or(1., |most| most / h.max(1.));
                 let fit = (room / w.max(1.)).min(high).min(1.);
                 pictures.insert(i, (w * fit, h * fit));
                 adv[i] = w * fit;
@@ -565,7 +618,7 @@ impl Layouter {
                 &shown.looks[i],
                 wide[i],
                 shown.chars[i..e].iter().collect(),
-                window,
+                work.window,
             );
             let (mut at, mut x) = (0, 0.);
             for k in i..e {
@@ -597,7 +650,7 @@ impl Layouter {
         let right = (width - along(set.right_chars, set.right)).max(left.max(first) + 8.);
 
         let wide = breaks::wide(&shown.chars);
-        let (mut adv, pictures) = self.measure(&shown, &wide, right - left, work.window);
+        let (mut adv, pictures) = self.measure(&shown, &wide, right - left, work);
         let natural = adv.clone();
         // Word leaves a quarter of a character between Chinese and Latin letters or digits.
         for i in 1..shown.chars.len() {
@@ -629,7 +682,7 @@ impl Layouter {
         };
         let ranges = breaks::lines(chars, &wide, &mut adv, first, left, right, &tab);
 
-        let pitch = work.pitch.filter(|_| set.grid);
+        let pitch = work.pages[self.nth].pitch.filter(|_| set.grid);
         let row = pitch.unwrap_or_else(|| self.twips(312));
         let space = |lines: i32, twips: i32| match lines {
             0 => self.twips(twips),
@@ -813,55 +866,36 @@ impl Layouter {
             self.of = Some((styles.clone(), lists.clone()));
         }
         self.pass += 1;
-        let page = editor.page();
-        let of = |part: &str, name: &str, other: i32| {
-            let n = page.find(part).and_then(|e| e.number(name));
-            self.twips(n.unwrap_or(other).clamp(-31680, 31680))
-        };
-        let wide = of("w:pgSz", "w:w", 11906).max(60. * self.zoom);
-        let (left, right) = (
-            of("w:pgMar", "w:left", 1800).max(0.),
-            of("w:pgMar", "w:right", 1800).max(0.),
-        );
-        let (top, bottom) = (
-            of("w:pgMar", "w:top", 1440).abs(),
-            of("w:pgMar", "w:bottom", 1440).abs(),
-        );
-        let grid = page.find("w:docGrid").filter(|g| {
-            let kind = g.attr("w:type").unwrap_or_default();
-            matches!(&*kind, "lines" | "linesAndChars" | "snapToChars")
-        });
-        let pitch = grid
-            .and_then(|g| g.number("w:linePitch"))
-            .filter(|p| *p > 0);
+        self.nth = 0;
+        let pages = self.paper.clone();
+        let pages = pages.unwrap_or_else(|| Rc::new([Page::of(editor.page(), self.zoom)]));
         let work = Work {
             editor,
             markers: styles::markers(editor.blocks(), &styles, &lists),
             styles,
             lists,
             composing,
-            pitch: pitch.map(|p| self.twips(p)),
+            pages,
             window,
         };
         let mut out = Sheet {
-            w: wide,
+            w: work.pages[0].wide,
             ..Default::default()
         };
         let inside = Inside {
             dress: self.plain.clone(),
             fill: None,
         };
-        let width = (wide - left - right).max(40. * self.zoom);
         let y = self.blocks(
             &work,
             editor.blocks(),
             &inside,
             &mut Vec::new(),
-            (left, width),
-            top,
+            None,
+            work.pages[0].top,
             &mut out,
         );
-        out.h = y + bottom;
+        out.h = y + work.pages[self.nth].bottom;
         // What was not met belongs to an older text.
         if self.pars.len() > out.pars.len() * 2 + 64 {
             let pass = self.pass;
@@ -908,6 +942,7 @@ impl Layouter {
         laid
     }
 
+    /// `room` is from where on and how wide a cell is; what is in none has the width of its section.
     #[allow(clippy::too_many_arguments)]
     fn blocks(
         &mut self,
@@ -915,13 +950,15 @@ impl Layouter {
         blocks: &[Rc<Block>],
         inside: &Inside,
         path: &mut Vec<usize>,
-        (x, w): (f32, f32),
+        room: Option<(f32, f32)>,
         mut y: f32,
         out: &mut Sheet,
     ) -> f32 {
         let mut last: Option<Rc<Laid>> = None;
         for (i, block) in blocks.iter().enumerate() {
             path.push(i);
+            let page = &work.pages[self.nth];
+            let (x, w) = room.unwrap_or((page.left, page.width));
             match &**block {
                 Block::Par(par) => {
                     let laid = self.known(work, path, block, par, inside, w);
@@ -1004,9 +1041,13 @@ impl Layouter {
                     });
                     y += laid.h;
                     last = Some(laid);
+                    if room.is_none() && self.paper.is_some() && par.section().is_some() {
+                        self.nth = (self.nth + 1).min(work.pages.len() - 1);
+                        last = None;
+                    }
                 }
                 Block::Held(held) => {
-                    y = self.blocks(work, &held.blocks, inside, path, (x, w), y, out);
+                    y = self.blocks(work, &held.blocks, inside, path, room, y, out);
                     last = None;
                 }
                 Block::Table(table) => {
@@ -1204,7 +1245,7 @@ impl Layouter {
                     &cell.blocks,
                     &inside,
                     path,
-                    (left, width),
+                    Some((left, width)),
                     y + pad(2),
                     out,
                 ) + pad(3);

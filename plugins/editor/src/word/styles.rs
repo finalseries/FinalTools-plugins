@@ -698,6 +698,12 @@ pub struct Counter {
 }
 
 impl Counter {
+    /// The number of the item that came last at this level. None for dots, and for what has no number.
+    fn number(&self, lists: &Lists, (id, at): (i32, usize)) -> Option<i32> {
+        let counted = !matches!(&*lists.level((id, at))?.format, "bullet" | "none");
+        self.at.get(&lists.lists.get(&id)?.0)?[at].filter(|_| counted)
+    }
+
     pub fn next(&mut self, lists: &Lists, (id, at): (i32, usize)) -> Option<String> {
         let (kind, other) = lists.lists.get(&id)?;
         let counts = self.at.entry(*kind).or_default();
@@ -832,12 +838,20 @@ fn chinese(n: i32, digits: &str, tens: &str) -> String {
     out
 }
 
+/// What stands before a paragraph of a list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Marker {
+    pub text: String,
+    /// Its own number, without those of the levels above that the text may have as well.
+    pub number: Option<i32>,
+}
+
 /// The words before the paragraphs of lists, by the place of the paragraph in `blocks` and what is in them.
 pub fn markers(
     blocks: &[Rc<Block>],
     styles: &Styles,
     lists: &Lists,
-) -> HashMap<Vec<usize>, String> {
+) -> HashMap<Vec<usize>, Marker> {
     fn each(blocks: &[Rc<Block>], path: &mut Vec<usize>, see: &mut impl FnMut(&[usize], &Par)) {
         for (i, block) in blocks.iter().enumerate() {
             path.push(i);
@@ -872,8 +886,12 @@ pub fn markers(
                 .entry(style)
                 .or_insert_with(|| styles.set(&par.props, &[], lists).list)
         };
-        if let Some(text) = list.and_then(|l| counter.next(lists, l)) {
-            out.insert(path.to_vec(), text);
+        let Some(list) = list else {
+            return;
+        };
+        if let Some(text) = counter.next(lists, list) {
+            let number = counter.number(lists, list);
+            out.insert(path.to_vec(), Marker { text, number });
         }
     });
     out

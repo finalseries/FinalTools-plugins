@@ -176,7 +176,11 @@ fn plain_text_has_the_words_and_the_marks_of_lists() {
         list.items[0].blocks = vec![code("\nx\ny")];
         list.items[1].blocks.clear();
     }
-    assert_eq!(plain::make(&all), "- \n  x\n  y\n-\n");
+    assert_eq!(plain::make(&all), "- \n  x\n  y\n- \n");
+    // What ends with spaces or with empty cells keeps them.
+    assert_eq!(plain::make(&[code("a  \n  \nb\t")]), "a  \n  \nb\t\n");
+    let table = blocks("| a | b | c |\n| - | - | - |\n| 1 | | |\n");
+    assert_eq!(plain::make(&table), "a\tb\tc\n1\t\t\n");
 }
 
 #[test]
@@ -246,6 +250,154 @@ fn names_get_the_end_they_need() {
     assert_eq!(of("a", Format::Pdf), ("a.pdf".into(), true));
     assert_eq!(of("a.md", Format::Word), ("a.md.docx".into(), true));
     assert_eq!(of("a.htm", Format::Html), ("a.htm".into(), false));
+}
+
+/// Has numbers of two levels: 1. and 1.1.
+fn numbered(inside: &str) -> Editor {
+    let bytes = docx::make(&blocks("1. a\n"), &red).unwrap();
+    let pack = Pack::open(bytes.into()).unwrap();
+    let mut parts = Parts::new();
+    let now = Now {
+        pack: &pack,
+        parts: &mut parts,
+    };
+    let kinds = pack::kind(&pack, now.parts, "numbering").unwrap();
+    let all = now.text(&kinds).unwrap();
+    let all = all.replacen("w:val=\"%2.\"", "w:val=\"%1.%2.\"", 1);
+    let main = now.text(&pack.main).unwrap();
+    let from = main.find("<w:body>").unwrap() + 8;
+    let to = main.rfind("<w:sectPr").unwrap();
+    let main = format!("{}{inside}{}", &main[..from], &main[to..]);
+    now.parts.insert(kinds, all.into_bytes().into());
+    now.parts
+        .insert(pack.main.clone(), main.into_bytes().into());
+    Editor::open(pack.write(&parts).unwrap().into()).unwrap()
+}
+
+fn item(level: usize, text: &str) -> String {
+    par(
+        &format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"1\"/></w:numPr>"),
+        text,
+    )
+}
+
+#[test]
+fn numbers_of_more_levels_are_those_of_their_own() {
+    let all = [(0, "a"), (1, "b"), (1, "c"), (0, "d"), (1, "e")];
+    let all = all.map(|(level, text)| item(level, text)).concat();
+    let back = markdown(of_word(&numbered(&all)));
+    assert_eq!(back, "1. a\n   1. b\n   2. c\n2. d\n   1. e\n");
+}
+
+#[test]
+fn a_new_page_or_column_within_a_paragraph_parts_words() {
+    let brk = |kind: &str| format!("<w:r><w:br w:type=\"{kind}\"/></w:r>");
+    let word = |w: &str| format!("<w:r><w:t>{w}</w:t></w:r>");
+    let (page, column) = (brk("page"), brk("column"));
+    let all = format!(
+        "<w:p>{page}{}{page}{}{column}<w:r><w:br/></w:r>{}{page}</w:p><w:p>{page}</w:p>",
+        word("Hello"),
+        word("World"),
+        word("!")
+    );
+    let said = plain::make(&of_word(&word_of(&all)));
+    assert_eq!(said, "Hello\nWorld\n\n!\n");
+}
+
+fn list(start: Option<u64>, items: Vec<Vec<Block>>) -> Block {
+    let item = |blocks| md::Item {
+        checked: None,
+        blocks,
+        span: Default::default(),
+        mark: Default::default(),
+        indent: Default::default(),
+    };
+    let items = items.into_iter().map(item).collect();
+    Block::new(md::Kind::List(md::List { start, items }))
+}
+
+#[test]
+fn what_is_in_a_cell_keeps_its_pictures_and_marks() {
+    let bytes = docx::make(&blocks("![红](a.png)\n"), &red).unwrap();
+    let whole = Editor::open(bytes.into()).unwrap();
+    let shot = of_word(&whole).remove(0);
+    let bold = || blocks("**b**\n").remove(0);
+    let inner = blocks("| x | y |\n| - | - |\n").remove(0);
+    let all = [
+        blocks("p\n").remove(0),
+        list(
+            Some(3),
+            vec![vec![shot.clone(), list(None, vec![vec![bold()]])], vec![]],
+        ),
+        Block::new(md::Kind::Quote(vec![shot])),
+        inner,
+    ];
+    let runs = blocks::one(&all);
+    let pictures = runs
+        .iter()
+        .filter(|r| matches!(r.what, md::What::Image { .. }));
+    assert_eq!(pictures.count(), 2);
+    assert!(runs
+        .iter()
+        .any(|r| r.marks.bold && r.what == md::What::Text("b".into())));
+    assert_eq!(plain::words(&runs), "p\n3. [图片]\n- b\n4.\n[图片]\nx\ty");
+}
+
+/// The words of the whole Word file, as it is written.
+fn main_of(text: &str, images: Images) -> String {
+    let pack = Pack::open(docx::make(&blocks(text), images).unwrap().into()).unwrap();
+    let mut parts = Parts::new();
+    let now = Now {
+        pack: &pack,
+        parts: &mut parts,
+    };
+    now.text(&pack.main).unwrap().to_string()
+}
+
+#[test]
+fn a_ticked_item_counts() {
+    let mut all = list(Some(1), vec![blocks("a\n"), blocks("b\n"), blocks("c\n")]);
+    if let md::Kind::List(list) = &mut all.kind {
+        list.items[0].checked = Some(true);
+        list.items[2].checked = Some(false);
+    }
+    let bytes = docx::make(&[all], &red).unwrap();
+    let back = markdown(of_word(&Editor::open(bytes.into()).unwrap()));
+    assert_eq!(back, "1. ☑ a\n2. b\n3. ☐ c\n");
+}
+
+#[test]
+fn a_picture_in_a_cell_is_no_wider_than_it() {
+    let big = |_: &str| Some(png(2000, 100));
+    let wide = |text: &str| -> i64 {
+        let main = main_of(text, &big);
+        let from = main.find("<wp:extent cx=\"").unwrap() + 15;
+        main[from..].split('"').next().unwrap().parse().unwrap()
+    };
+    // Between the margins of the paper, and of one of four columns.
+    assert_eq!(wide("![](a.png)\n") / 635, 8306);
+    let table = "| a | b | c | d |\n| - | - | - | - |\n| ![](a.png) | | | |\n";
+    let cell = wide(table) / 635;
+    assert!((1800..=8306 / 4 - 216).contains(&cell), "{cell}");
+}
+
+#[gpui::test]
+fn a_picture_that_cannot_be_read_is_told_of(cx: &mut TestAppContext) {
+    let bytes = docx::make(&blocks("![](a.png) ![](a.png)\n"), &red).unwrap();
+    let pack = Pack::open(bytes.into()).unwrap();
+    let mut parts = Parts::new();
+    let names = (1..3).map(|n| format!("word/media/image{n}.png"));
+    for name in names.filter(|n| pack.has(n)) {
+        parts.insert(name, b"no picture".to_vec().into());
+    }
+    let bytes = pack.write(&parts).unwrap();
+    let cx = cx.add_empty_window();
+    let drawn = cx.update(|window, _| lay(bytes, window).unwrap());
+    let lacks = made(drawn.make()).lacks.unwrap();
+    assert!(
+        lacks.starts_with("有 ") && lacks.contains("张图片读不出来"),
+        "{lacks}"
+    );
 }
 
 /// The lowest that anything is, in points.
@@ -326,6 +478,103 @@ fn a_heading_goes_with_what_is_below_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn all_that_is_to_stay_together_goes_to_the_next_page(cx: &mut TestAppContext) {
+    let kept = |n: usize| par("<w:keepNext/>", &n.to_string());
+    for before in 20..60 {
+        let mut all: String = (0..before).map(|_| par("", "x")).collect();
+        all += &(0..7).map(kept).collect::<String>();
+        all += &(0..9).map(|_| par("", "y")).collect::<String>();
+        let said = said_on(&on_pages(&all, cx));
+        assert!(
+            said.iter().any(|p| p.contains("0123456y")),
+            "{before}: {said:?}"
+        );
+    }
+    // More than a page of it is cut as anything else, and not after each paragraph.
+    let all: String = (0..200).map(kept).collect();
+    let said = said_on(&on_pages(&all, cx));
+    assert!(said.len() < 9, "{}", said.len());
+    assert_eq!(
+        said.concat(),
+        (0..200).map(|n| n.to_string()).collect::<String>()
+    );
+}
+
+/// A paragraph that ends a section with paper of this size, in twentieths of a point, and a left margin of an inch.
+fn ends_section(text: &str, how: &str, (wide, high): (u32, u32)) -> String {
+    let page = format!("<w:pgSz w:w=\"{wide}\" w:h=\"{high}\"/><w:pgMar w:top=\"720\" w:bottom=\"720\" w:left=\"1440\" w:right=\"1440\"/>");
+    par(
+        &format!("<w:sectPr><w:type w:val=\"{how}\"/>{page}</w:sectPr>"),
+        text,
+    )
+}
+
+#[gpui::test]
+fn each_section_has_its_own_paper(cx: &mut TestAppContext) {
+    let (tall, broad) = ((12000, 16000), (16000, 12000));
+    let long = "字".repeat(120);
+    let all = [
+        ends_section(&long, "nextPage", tall),
+        // The same size goes on on the page, and another one cannot.
+        ends_section("b", "continuous", tall),
+        ends_section(&long, "continuous", broad),
+        (0..60).map(|_| par("", "x")).collect(),
+        // Within what holds it, as a cover does.
+        format!(
+            "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>",
+            ends_section("c", "nextPage", broad)
+        ),
+        par("", "d"),
+    ];
+    let drawn = on_pages(&all.concat(), cx);
+    let sizes: Vec<_> = drawn
+        .sizes
+        .iter()
+        .map(|s| (s.0.round() as u32, s.1.round() as u32))
+        .collect();
+    let n = sizes.len();
+    assert!(n > 4, "{sizes:?}");
+    assert_eq!(sizes[0], (600, 800));
+    assert!(
+        sizes[1..n - 1].iter().all(|s| *s == (800, 600)),
+        "{sizes:?}"
+    );
+    // A4, as a new file has it.
+    assert_eq!(sizes[n - 1], (595, 842));
+    let said = said_on(&drawn);
+    assert_eq!(said[0], format!("{long}b"));
+    assert_eq!(said[1], long);
+    assert!(
+        said[n - 2].ends_with("xc") && said[n - 1] == "d",
+        "{said:?}"
+    );
+    // Lines are as long as each paper has room, and nothing is off it.
+    let right = |n: usize| {
+        let edges = drawn.pages[n].iter().filter_map(|t| match t {
+            Thing::Words { letters, .. } => Some(letters.last()?.1),
+            _ => None,
+        });
+        edges.fold(0., f64::max)
+    };
+    assert!(
+        right(0) < 600. - 72. && right(1) > 600. && right(1) < 800. - 72.,
+        "{}, {}",
+        right(0),
+        right(1)
+    );
+    for (things, size) in drawn.pages.iter().zip(&drawn.sizes) {
+        assert!(lowest(things) <= size.1 - 36. + 1., "{}", lowest(things));
+    }
+    // The file has them as well.
+    let paper = Paper::open(drawn.write().unwrap().0).unwrap();
+    let boxes = paper
+        .leaves()
+        .iter()
+        .map(|l| (l.size.0.round() as u32, l.size.1.round() as u32));
+    assert_eq!(boxes.collect::<Vec<_>>(), sizes);
+}
+
+#[gpui::test]
 fn sections_begin_on_the_side_they_say(cx: &mut TestAppContext) {
     let section = |kind: &str| {
         format!("<w:p><w:pPr><w:sectPr><w:type w:val=\"{kind}\"/></w:sectPr></w:pPr><w:r><w:t>s</w:t></w:r></w:p>")
@@ -373,9 +622,16 @@ fn margins_are_kept_and_nothing_is_off_the_paper(cx: &mut TestAppContext) {
         let drawn = on_paper(&all, margins, cx);
         assert_eq!(said_on(&drawn).concat(), "x".repeat(9));
         for things in &drawn.pages {
-            assert!(lowest(things) <= drawn.size.1, "{}", lowest(things));
+            assert!(lowest(things) <= drawn.sizes[0].1, "{}", lowest(things));
         }
     }
+}
+
+#[gpui::test]
+fn no_page_comes_after_a_last_line_higher_than_one(cx: &mut TestAppContext) {
+    let high = "<w:spacing w:before=\"0\" w:after=\"0\" w:line=\"2250\" w:lineRule=\"exact\"/>";
+    let drawn = on_paper(&par(high, "x").repeat(3), (3600, 3900), cx);
+    assert_eq!(said_on(&drawn), ["x", "x", "x"]);
 }
 
 /// A row of two cells with a colour, each with lines of one height, in twentieths of a point.
@@ -401,7 +657,8 @@ fn cells_beside_each_other_go_on_with_their_colour(cx: &mut TestAppContext) {
     // Lines higher than a page: each has its own, and the colour ends where the margin begins.
     let drawn = on_paper(&beside([(2250, 3), (600, 1)]), (3600, 3900), cx);
     let counts: Vec<_> = drawn.pages.iter().map(count).collect();
-    assert!(counts.starts_with(&[2, 1, 1]), "{counts:?}");
+    // The last has the empty paragraph after the table.
+    assert_eq!(counts, [2, 1, 1, 0]);
     for things in &drawn.pages {
         let fills = things.iter().filter_map(|t| match t {
             Thing::Fill { area, .. } => Some(area.y1),
@@ -459,7 +716,7 @@ fn a_table_longer_than_a_page_and_an_empty_file(cx: &mut TestAppContext) {
     assert!((0..120).all(|n| said.contains(&format!("{n};"))));
     let none = on_pages("<w:p/>", cx);
     assert_eq!(none.pages.len(), 1);
-    assert!(none.write().unwrap().1.is_empty());
+    assert!(lacks(&none.write().unwrap().1).is_none());
 }
 
 #[test]

@@ -10,7 +10,7 @@ mod plain;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
@@ -20,7 +20,7 @@ use gpui::{AssetSource, Window};
 
 use crate::file::{File, Kind, SaveError, Whole};
 use crate::md::{self, Block, Source};
-use crate::pdf::{Drawn, Words, Written};
+use crate::pdf::{Drawn, Missing, Words, Written};
 use crate::pictures::{self, Pictures};
 use crate::word::{print, Editor};
 
@@ -158,10 +158,18 @@ fn read(pages: &[Vec<Written>], format: Format) -> Result<Next, String> {
     }))
 }
 
-fn lacks(missing: &BTreeSet<char>) -> Option<String> {
-    let first: String = missing.iter().take(5).collect();
-    let more = if missing.len() > 5 { "等" } else { "" };
-    (!missing.is_empty()).then(|| format!("没有字体写得出“{first}”{more}，用方框代替了"))
+fn lacks(missing: &Missing) -> Option<String> {
+    let Missing { letters, pictures } = missing;
+    let mut out = Vec::new();
+    if *pictures > 0 {
+        out.push(format!("有 {pictures} 张图片读不出来，PDF 里是空白的"));
+    }
+    if !letters.is_empty() {
+        let first: String = letters.iter().take(5).collect();
+        let more = if letters.len() > 5 { "等" } else { "" };
+        out.push(format!("没有字体写得出“{first}”{more}，用方框代替了"));
+    }
+    (!out.is_empty()).then(|| out.join("；"))
 }
 
 /// A Word document, to become another file at `to`.
