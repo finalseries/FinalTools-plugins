@@ -26,6 +26,8 @@ pub const MAX_AUTHOR: usize = 64;
 pub const MAX_DESCRIPTION: usize = 512;
 pub const MAX_KEYWORDS: usize = 8;
 pub const MAX_KEYWORD: usize = 32;
+/// Units in `amounts`: each has a few names.
+pub const MAX_AMOUNTS: usize = 256;
 pub const MAX_FILE_NAME: usize = 128;
 pub const MAX_DOMAIN: usize = 253;
 
@@ -41,6 +43,10 @@ pub struct Manifest {
     #[serde(default)]
     pub description: String,
     pub keywords: Vec<String>,
+    /// The units the plug-in is for, as a keyword is written but with no digit: a number beside one of them, such as
+    /// `100 usd` or `$99`, summons it without a keyword, and it is given the whole line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amounts: Vec<String>,
     /// The `.exe` file in the plug-in's folder.
     pub entry: String,
     /// Host API 1 listed here what the sandbox let a plug-in reach. There is no such limit now, so a manifest that lists
@@ -54,6 +60,9 @@ pub struct Manifest {
     /// Whether it is kept running with FinalTools, unless the person turns that off.
     #[serde(default, skip_serializing_if = "is_no")]
     pub background: bool,
+    /// Whether its panel is better with more room than the launcher has, as one with a long list is.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub large: bool,
     /// A `.png` in the plug-in's folder, for the store and the result rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -81,9 +90,11 @@ pub struct Plugin {
     pub author: String,
     pub description: String,
     pub keywords: Vec<String>,
+    pub amounts: Vec<String>,
     pub entry: String,
     pub panel: bool,
     pub background: bool,
+    pub large: bool,
     pub icon: Option<String>,
 }
 
@@ -98,10 +109,12 @@ impl Plugin {
             author: self.author.clone(),
             description: self.description.clone(),
             keywords: self.keywords.clone(),
+            amounts: self.amounts.clone(),
             entry: self.entry.clone(),
             permissions: Value::Null,
             panel: self.panel,
             background: self.background,
+            large: self.large,
             icon: self.icon.clone(),
         }
     }
@@ -209,6 +222,8 @@ pub enum Refusal {
     /// None, too many, or a repeat.
     Keywords,
     Keyword(String),
+    /// Too many, a repeat, or one that is not a unit.
+    Amounts,
     Entry,
     /// It lists permissions, which this host API has none of.
     Permissions,
@@ -229,6 +244,7 @@ impl fmt::Display for Refusal {
             Refusal::Description => write!(f, "description is longer than {MAX_DESCRIPTION} characters or has control characters or outer spaces"),
             Refusal::Keywords => write!(f, "keywords must be 1 to {MAX_KEYWORDS} distinct entries"),
             Refusal::Keyword(k) => write!(f, "keyword {k:?} is not 1 to {MAX_KEYWORD} characters without spaces"),
+            Refusal::Amounts => write!(f, "amounts must be at most {MAX_AMOUNTS} distinct units of 1 to {MAX_KEYWORD} characters without spaces or digits"),
             Refusal::Entry => write!(f, "entry is not a plain .exe file name"),
             Refusal::Permissions => write!(f, "permissions are not part of host API {API}: a plug-in runs with everything the person can do"),
             Refusal::Icon => write!(f, "icon is not a plain .png file name"),
@@ -281,6 +297,10 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
     if let Some(k) = m.keywords.iter().find(|k| !is_keyword(k)) {
         return Err(Refusal::Keyword(k.clone()));
     }
+    let is_unit = |s: &String| is_keyword(s) && !s.chars().any(char::is_numeric);
+    if m.amounts.len() > MAX_AMOUNTS || repeats(&m.amounts) || !m.amounts.iter().all(is_unit) {
+        return Err(Refusal::Amounts);
+    }
     if !is_plain_file(&m.entry, "exe") {
         return Err(Refusal::Entry);
     }
@@ -300,9 +320,11 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         author: m.author.clone(),
         description: m.description.clone(),
         keywords: m.keywords.clone(),
+        amounts: m.amounts.clone(),
         entry: m.entry.clone(),
         panel: m.panel,
         background: m.background,
+        large: m.large,
         icon: m.icon.clone(),
     })
 }
@@ -335,10 +357,12 @@ mod tests {
             author: "FinalTools".into(),
             description: "Shows the files you drop on it.".into(),
             keywords: vec!["echo".into(), "回声".into()],
+            amounts: vec!["usd".into(), "$".into()],
             entry: "echo.exe".into(),
             permissions: Value::Null,
             panel: true,
             background: true,
+            large: true,
             icon: Some("icon.png".into()),
         }
     }
@@ -348,7 +372,7 @@ mod tests {
         let p = decode(&encode(&good())).unwrap();
         assert_eq!(p.id, "echo");
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
-        assert_eq!((p.panel, p.background), (true, true));
+        assert_eq!((p.panel, p.background, p.large), (true, true, true));
         assert_eq!(p.to_manifest(), good());
     }
 
@@ -356,10 +380,24 @@ mod tests {
     fn the_smallest_manifest_has_a_panel_no_background_and_no_icon() {
         let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#;
         let p = decode(text).unwrap();
-        assert_eq!((p.panel, p.background), (true, false));
+        assert_eq!((p.panel, p.background, p.large), (true, false, false));
         assert_eq!(encode(&p.to_manifest()).matches("background").count(), 0, "what is as usual is not written");
+        assert_eq!(encode(&p.to_manifest()).matches("large").count(), 0);
         assert_eq!(p.icon, None);
         assert_eq!(p.description, "");
+    }
+
+    #[test]
+    fn amounts_are_distinct_units_without_digits() {
+        let amounts = |v: Vec<String>| check(&Manifest { amounts: v, ..good() });
+        assert!(amounts(vec![]).unwrap().amounts.is_empty());
+        assert!(amounts(vec!["日元".into(), "HK$".into()]).is_ok());
+        for bad in [vec!["".into()], vec!["a b".into()], vec!["m2".into()], vec!["$".into(), "$".into()], vec!["x".repeat(MAX_KEYWORD + 1)]] {
+            assert_eq!(amounts(bad.clone()), Err(Refusal::Amounts), "{bad:?}");
+        }
+        let letters = |i: usize| ["a", "b"][i % 2].repeat(i / 2 % 16 + 1) + &"c".repeat(i / 32);
+        assert!(amounts((0..MAX_AMOUNTS).map(letters).collect()).is_ok());
+        assert_eq!(amounts((0..=MAX_AMOUNTS).map(letters).collect()), Err(Refusal::Amounts));
     }
 
     #[test]

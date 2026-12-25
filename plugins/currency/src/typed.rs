@@ -3,7 +3,7 @@
 //! may become, so that there is an answer while the person types.
 
 use crate::exact::Exact;
-use crate::money::{by_code, Currency, CURRENCIES};
+use crate::money::{all, by_code, Currency, CURRENCIES};
 
 pub type Money = &'static Currency;
 
@@ -23,6 +23,30 @@ pub struct Asked {
     /// Several for an unfinished word, none when it was not said.
     pub from: Vec<Money>,
     pub to: Vec<Money>,
+}
+
+impl Asked {
+    /// What is asked for, in full: from which currencies into which. Without one it is from all in common use into the
+    /// person's own, the first of them.
+    pub fn between(&self, common: &[Money]) -> (Vec<Money>, Vec<Money>) {
+        let own = common[0];
+        let not = |money: &[Money], but: Money| -> Vec<Money> {
+            money.iter().copied().filter(|m| *m != but).collect()
+        };
+        match (self.from.as_slice(), self.to.first()) {
+            ([], _) => (not(common, own), vec![own]),
+            ([one], _) => {
+                let to = not(&self.to, one);
+                let to = if to.is_empty() { not(common, one) } else { to };
+                (vec![*one], to)
+            }
+            // An unfinished word.
+            (several, to) => {
+                let to = *to.unwrap_or(&own);
+                (not(several, to), vec![to])
+            }
+        }
+    }
 }
 
 /// Longer than anything that is meant.
@@ -169,10 +193,10 @@ fn letters(rest: &[char], home: Money) -> (Word, usize) {
     if let Some(money) = named(&word, home) {
         return (Word::Money(vec![money]), length);
     }
-    // `usdjpy`, as pairs are written.
-    if length == 6 {
-        if let Some(money) = by_code(&word[..3]).filter(|_| by_code(&word[3..]).is_some()) {
-            return (Word::Money(vec![money]), 3);
+    // `usdjpy` and `btcusdt`, as pairs are written.
+    for at in (3..=4).filter(|at| word.is_char_boundary(*at) && *at < length) {
+        if let Some(money) = by_code(&word[..at]).filter(|_| by_code(&word[at..]).is_some()) {
+            return (Word::Money(vec![money]), at);
         }
     }
     (Word::Money(becomes(&word)), length)
@@ -213,17 +237,21 @@ fn named(word: &str, home: Money) -> Option<Money> {
         "¥" => return own(&["CNY", "JPY"], "CNY"),
         _ => {}
     }
-    let is = |c: &&Currency| c.name == word || c.also.split(' ').any(|a| a == word);
-    by_code(word).or_else(|| CURRENCIES.iter().find(is))
+    let is = |c: &&Currency| plain(c.name) == word || c.also.split(' ').any(|a| a == word);
+    by_code(word).or_else(|| all().find(is))
 }
 
 fn becomes(word: &str) -> Vec<Money> {
     let may = |c: &&Currency| {
         let code = c.code.to_lowercase();
-        let mut names = c.also.split_whitespace().chain([c.name, code.as_str()]);
+        let name = plain(c.name);
+        let mut names = c.also.split_whitespace().chain([&*name, &*code]);
         names.any(|n| n.starts_with(word))
     };
-    CURRENCIES.iter().filter(may).take(MAX_GUESSES).collect()
+    // `us` is on its way to dollars, not to one of the coins that are named after them.
+    let coins = !CURRENCIES.iter().any(|c| may(&c));
+    let all = all().filter(|c| c.is_coin() == coins);
+    all.filter(may).take(MAX_GUESSES).collect()
 }
 
 /// With any signs before it, so that a negative one is never taken for a positive one.
@@ -454,6 +482,12 @@ pub fn plain(text: &str) -> String {
         '幾' => '几',
         '於' => '于',
         '匯' => '汇',
+        '萊' => '莱',
+        '恆' => '恒',
+        '經' => '经',
+        '現' => '现',
+        '場' => '场',
+        '達' => '达',
         c => c,
     };
     text.chars().map(one).collect::<String>().to_lowercase()
@@ -573,7 +607,8 @@ mod tests {
             let unit = unit.as_str().unwrap();
             for text in [format!("100 {unit}"), format!("{unit}100")] {
                 let (amount, from, _) = at_home(&text, "USD");
-                assert_eq!((amount, from.len()), (Some(100.0), 3), "{text}");
+                assert_eq!(amount, Some(100.0), "{text}");
+                assert!(by_code(&from).is_some(), "{text}: {from}");
             }
         }
     }

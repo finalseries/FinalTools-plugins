@@ -831,6 +831,7 @@ fn playing(
                     picture,
                     caption: String::new(),
                     large: false,
+                    spots: Vec::new(),
                 },
             ));
         }

@@ -780,10 +780,15 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "png 0.18.1",
+ "raw-window-handle",
+ "serde",
  "serde_json",
  "windows 0.101.0",
  "windows-core 0.101.0",

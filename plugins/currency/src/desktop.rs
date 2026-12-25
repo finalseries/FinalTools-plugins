@@ -1,19 +1,25 @@
-//! What the panel asks of Windows: the clipboard, the time, and the currency of the person's region.
+//! What the panel asks of Windows: the clipboard, the time, the currency of the person's region, and the window.
 
 use std::mem::size_of;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use ft_plugin_guest::Remote;
+use windows::Win32::Foundation::{GlobalFree, FILETIME, HANDLE, HGLOBAL, SYSTEMTIME};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SINTLSYMBOL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows_core::{w, Result, PCWSTR};
 
+use crate::beside;
+use crate::kept::Folder;
 use crate::panel::Desktop;
 
 pub struct Windows;
@@ -36,6 +42,79 @@ impl Desktop for Windows {
             unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SINTLSYMBOL, Some(&mut code)) };
         let length = usize::try_from(length).ok()?.checked_sub(1)?;
         String::from_utf16(&code[..length]).ok()
+    }
+
+    fn clock(&self, at: i64) -> String {
+        clock(at, self.now())
+    }
+
+    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool {
+        beside::leave(folder, remote, stay)
+    }
+
+    fn tell(&self, folder: &Folder) {
+        beside::tell(folder);
+    }
+}
+
+/// A time by the person's clock: `09:01`, and on another day than `now` `12-24 09:01`.
+fn clock(at: i64, now: i64) -> String {
+    let (Some(at), Some(now)) = (local(at), local(now)) else {
+        return String::new();
+    };
+    let time = format!("{:02}:{:02}", at.wHour, at.wMinute);
+    match (at.wYear, at.wMonth, at.wDay) == (now.wYear, now.wMonth, now.wDay) {
+        true => time,
+        false => format!("{:02}-{:02} {time}", at.wMonth, at.wDay),
+    }
+}
+
+fn local(at: i64) -> Option<SYSTEMTIME> {
+    // Tenths of a microsecond since 1601.
+    let ticks = u64::try_from(at.checked_add(11_644_473_600)?.checked_mul(10_000_000)?).ok()?;
+    let time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all three live through the calls.
+    unsafe {
+        FileTimeToSystemTime(&time, &mut world).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &world, &mut here).ok()?;
+    }
+    Some(here)
+}
+
+/// The window's icon, and a title bar as dark as the rest: the system's own setting may be another than FinalTools'.
+pub fn dress(window: &gpui::Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    let handle = HasWindowHandle::window_handle(window);
+    let Ok(RawWindowHandle::Win32(handle)) = handle.map(|h| h.as_raw()) else {
+        return;
+    };
+    let window = HWND(handle.hwnd.get() as _);
+    let dark = i32::from(dark);
+    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
+    // icon is made once for a window and ends with the process.
+    unsafe {
+        let value = (&raw const dark).cast();
+        let size = size_of::<i32>() as u32;
+        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, value, size);
+        let has = SendMessageW(window, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
+        if has.0 == 0 {
+            let png = include_bytes!("../icon.png");
+            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
+            if let Ok(icon) = icon {
+                for which in [ICON_BIG, ICON_SMALL] {
+                    let icon = LPARAM(icon.0 as isize);
+                    SendMessageW(window, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
+                }
+            }
+        }
     }
 }
 
@@ -92,5 +171,23 @@ fn copy(text: &str) -> Result<()> {
         });
         let _ = DestroyWindow(window);
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_time_of_another_day_has_its_day() {
+        let at = 1_798_160_460;
+        let (today, later) = (clock(at, at + 1), clock(at, at + 3 * 24 * 3600));
+        // Not everywhere the hours are whole ones away.
+        assert!(today.len() == 5 && &today[2..3] == ":", "{today}");
+        assert!(
+            later.starts_with("12-2") && later.ends_with(&today),
+            "{later}"
+        );
+        assert_eq!(clock(i64::MAX, at), "");
     }
 }

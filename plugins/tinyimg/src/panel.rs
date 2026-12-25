@@ -118,6 +118,7 @@ impl State {
                         },
                         caption: "左：原图　右：压缩后（同一处细节，按原始像素显示）".into(),
                         large: false,
+                        spots: Vec::new(),
                     },
                 ),
             });
