@@ -162,16 +162,28 @@ impl Words {
         unsafe {
             let of = self.client.ElementFromHandle(dialog).unwrap();
             let every = self.client.CreateTrueCondition().unwrap();
-            let all = of.FindAll(TreeScope_Descendants, &every).unwrap();
-            let all: Vec<_> = (0..all.Length().unwrap())
-                .filter_map(|n| all.GetElement(n).ok())
-                .collect();
-            let program = all.iter().find(|e| {
-                e.CurrentControlType() == Ok(UIA_ListItemControlTypeId)
-                    && text(e.CurrentName()) == "preview-window-test-worker"
-            });
-            let program: IUIAutomationSelectionItemPattern = program
-                .unwrap()
+            // Windows shows the dialog before it has listed the programs, and may say after a name that it is new.
+            let by = Instant::now() + ms(8_000);
+            let (all, program) = loop {
+                let all = of.FindAll(TreeScope_Descendants, &every).unwrap();
+                let all: Vec<_> = (0..all.Length().unwrap())
+                    .filter_map(|n| all.GetElement(n).ok())
+                    .collect();
+                let program = all.iter().position(|e| {
+                    e.CurrentControlType() == Ok(UIA_ListItemControlTypeId)
+                        && text(e.CurrentName()).starts_with("preview-window-test-worker")
+                });
+                if let Some(program) = program {
+                    break (all, program);
+                }
+                if Instant::now() >= by {
+                    self.cancel(dialog);
+                    let names: Vec<_> = all.iter().map(|e| text(e.CurrentName())).collect();
+                    panic!("the program is not in {names:?}");
+                }
+                nap(100);
+            };
+            let program: IUIAutomationSelectionItemPattern = all[program]
                 .GetCurrentPatternAs(UIA_SelectionItemPatternId)
                 .unwrap();
             program.Select().unwrap();
