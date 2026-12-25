@@ -15,6 +15,8 @@ use crate::settings::folder;
 const ROWS: usize = 50;
 /// Transfers with a bar of their own.
 const BARS: usize = 4;
+/// Transfers that may be on their way at once.
+const MOST: usize = 20;
 /// Folders inside each other that are looked into.
 const DEEPEST: usize = 24;
 /// Characters of a path.
@@ -321,7 +323,8 @@ fn moving(state: &State) -> Vec<Node> {
         all.push(row(&id("r"), children));
         all.push(node(&id("b"), Kind::Progress { value }));
     }
-    let more = state.transfers.iter().filter(bar).skip(BARS).take(ROWS);
+    // All the others, so that each can be stopped; there are no more than [`MOST`].
+    let more = state.transfers.iter().filter(bar).skip(BARS);
     let of = |t: &Transfer| {
         let id = format!("m{}", t.id);
         line(id, words(t), String::new(), part(t).0, &[("stop", "取消")])
@@ -479,9 +482,6 @@ struct Found {
 /// The files at these places, and those in the folders among them.
 fn collect(places: Vec<PathBuf>) -> Found {
     fn add(path: &Path, name: String, deep: usize, found: &mut Found) {
-        if found.more {
-            return;
-        }
         // Not what a link leads to: it may be a folder that this one is in.
         let about = match path.symlink_metadata() {
             Ok(about) if about.is_file() || (about.is_dir() && deep < DEEPEST) => about,
@@ -506,12 +506,18 @@ fn collect(places: Vec<PathBuf>) -> Found {
         }
         within.sort();
         for path in within {
+            if found.more {
+                break;
+            }
             let own = path.file_name().unwrap_or_default().to_string_lossy();
             add(&path, format!("{name}/{own}"), deep + 1, found);
         }
     }
     let mut found = Found::default();
     for path in places {
+        if found.more {
+            break;
+        }
         // A drive has no name.
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         let name = name.unwrap_or_else(|| "磁盘".into());
@@ -527,6 +533,16 @@ fn typed_address(text: &str) -> Option<(std::net::IpAddr, u16)> {
         return Some(((*at.ip()).into(), at.port()));
     }
     Some((text.parse::<std::net::Ipv4Addr>().ok()?.into(), PORT))
+}
+
+/// Whether no other transfer can begin now, which is said then.
+fn full(state: &mut State) -> bool {
+    let full = state.transfers.iter().filter(|t| !t.stage.over()).count() >= MOST;
+    if full {
+        let note = format!("同时最多传 {MOST} 项，等其中一项结束再发。");
+        state.view.note = Some(note);
+    }
+    full
 }
 
 /// The transfer a PIN's field is for.
@@ -754,6 +770,9 @@ impl Hub {
             if cargo.is_none() {
                 state.view.note = Some("先拖入文件，或者在输入框里打字。".into());
             }
+            if full(&mut state) {
+                return;
+            }
             let id = number::<u64>(row);
             let device = state.devices.iter().find(|d| Some(d.id) == id).cloned();
             device.zip(cargo)
@@ -834,8 +853,11 @@ impl Hub {
             }
             "again" => {
                 if let Some((device, cargo)) = job {
+                    let mut state = self.state();
+                    if full(&mut state) {
+                        return;
+                    }
                     // It may have another address by now.
-                    let state = self.state();
                     let same = |d: &&Device| {
                         d.fingerprint == device.fingerprint && d.at.secure == device.at.secure
                     };

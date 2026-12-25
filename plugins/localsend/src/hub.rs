@@ -440,14 +440,15 @@ impl Hub {
             if hub.is_open(panel) && (all || hub.state().heard.is_empty()) {
                 scan(&hub, &|| !hub.is_open(panel));
             }
-            if hub.is_open(panel) {
-                hub.change(|state| {
+            hub.change(|state| {
+                // Another panel looks for itself.
+                if state.has_panel() && state.panels == panel {
                     state.view.looking = false;
                     // The others left, or are in another network.
                     let State { devices, heard, .. } = state;
                     devices.retain(|d| heard.contains(&d.id));
-                });
-            }
+                }
+            });
         });
     }
 
@@ -509,7 +510,15 @@ impl Hub {
             if let Some(device) = state.devices.iter_mut().find(same) {
                 (device.alias, device.model, device.at) = (alias, model, at);
                 state.heard.insert(device.id);
-            } else if state.devices.len() < MAX_DEVICES {
+            } else {
+                if state.devices.len() >= MAX_DEVICES {
+                    // One that did not answer lately makes room.
+                    let State { devices, heard, .. } = state;
+                    let Some(old) = devices.iter().position(|d| !heard.contains(&d.id)) else {
+                        return;
+                    };
+                    devices.remove(old);
+                }
                 let id = state.number();
                 state.heard.insert(id);
                 state.devices.push(Device {

@@ -591,6 +591,27 @@ fn every_state_of_the_panel_can_be_shown() {
         button: "stop".into(),
     });
     assert_eq!(a.row("more").len(), 1);
+    // There is an end to it, before any would not be shown.
+    a.hub.change(|state| {
+        for _ in 0..15 {
+            state.add(crate::hub::Transfer::new(true, "丙", "a.txt".into(), 1));
+        }
+        state.view.note = None;
+        state.view.items = Arc::new(vec![crate::hub::Item {
+            path: "a.txt".into(),
+            name: "a.txt".into(),
+            size: 1,
+        }]);
+    });
+    let count = a.hub.state().transfers.len();
+    a.hub.event(Event::RowClicked {
+        list: "devices".into(),
+        row: a.row("devices")[0].id.clone(),
+    });
+    assert_eq!(a.hub.state().transfers.len(), count);
+    let note = a.hub.state().view.note.clone().unwrap();
+    assert!(note.starts_with("同时最多传"), "{note}");
+    assert_eq!(a.row("more").len(), 16);
     a.click("settings");
     a.tree();
     a.hub.state().settings.trusted.push(Trusted {
@@ -726,12 +747,16 @@ fn a_choice_made_for_an_earlier_panel_is_not_taken() {
     let file = a.file("a.txt", b"a");
     *lock(&a.person.files) = vec![file];
     // The dialog opens, and by the time of its answer the panel is another one.
+    let threads = Arc::strong_count(&a.hub);
     let open = lock(&a.person.files);
     a.click("files");
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(Arc::strong_count(&a.hub) > threads);
     a.hub.close();
     drop(open);
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Each thread that works on it has it.
+    until("the choice is dealt with", || {
+        Arc::strong_count(&a.hub) == threads
+    });
     assert!(a.hub.state().view.items.is_empty());
     a.click("files");
     until("a file", || a.hub.state().view.items.len() == 1);
@@ -826,4 +851,29 @@ fn store_shots() {
         state.add(out);
     });
     shoot("moving");
+}
+
+#[test]
+fn a_new_device_takes_the_place_of_one_that_is_gone() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    a.hub.change(|state| {
+        for last in 0..100 {
+            let id = state.number();
+            state.devices.push(crate::hub::Device {
+                id,
+                alias: "旧".into(),
+                model: String::new(),
+                at: Address {
+                    ip: Ipv4Addr::new(192, 168, 1, last).into(),
+                    port: 1,
+                    secure: true,
+                },
+                fingerprint: last.to_string(),
+            });
+        }
+    });
+    assert!(a.hub.meet(b.at().ip, b.port()));
+    let state = a.hub.state();
+    assert_eq!(state.devices.len(), 100);
+    assert_eq!(state.devices.last().unwrap().alias, "乙");
 }
