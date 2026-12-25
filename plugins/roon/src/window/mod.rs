@@ -261,11 +261,12 @@ impl Board {
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |board, cx| match side {
             Side::Large => {
-                let large = async move { covers::large(key, &picture?) };
+                let of = key.clone();
+                let large = async move { covers::large(of, &picture?) };
                 let large = executor.spawn(large).await;
                 let _ = board.update_in(cx, |board, window, cx| {
                     // A song later, it is the wrong one.
-                    if board.covers.wanted(ask) {
+                    if board.covers.wanted(&key, ask) {
                         let_go_of(board.covers.show(large), window);
                         cx.notify();
                     }

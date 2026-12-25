@@ -36,7 +36,10 @@ impl Board {
             let live = player.live().is_some();
             (player.view().clone(), live, player.shown().is_some())
         };
-        let before = std::mem::take(&mut self.rows);
+        let chosen = self
+            .chosen
+            .and_then(|n| Some((n, self.rows.get(n)?.clone())));
+        self.rows.clear();
         let lost = matches!(view, View::Lost(_)) && shown;
         let searches = self.waits.is_some() || self.finder.found().is_some();
         let body = if self.keys {
@@ -51,12 +54,9 @@ impl Board {
             self.queue(live, cx)
         };
         // What was chosen, wherever it is by now, and not what took its place.
-        self.chosen = self.chosen.and_then(|n| {
-            let row = before.get(n)?;
-            match self.rows.get(n) == Some(row) {
-                true => Some(n),
-                false => self.rows.iter().position(|r| r == row),
-            }
+        self.chosen = chosen.and_then(|(n, row)| match self.rows.get(n) == Some(&row) {
+            true => Some(n),
+            false => self.rows.iter().position(|r| *r == row),
         });
         let whole = self.keys || shown;
         div()

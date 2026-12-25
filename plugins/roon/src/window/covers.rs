@@ -1,6 +1,7 @@
 //! The covers as they are drawn, and what a cover gives the window: a colour, and a glow behind what plays.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::RenderImage;
@@ -35,12 +36,16 @@ pub struct Covers {
     /// Each with when it was drawn last.
     small: HashMap<String, (u64, Small)>,
     drawn: u64,
-    /// Counts the requests, for small ones and large ones.
-    asks: u64,
     /// The one before stays until the next is there, so that nothing blinks.
     large: Option<Large>,
     /// The one that was asked for last, and the number of that.
     wanted: Option<(String, u64)>,
+}
+
+/// The number of a request, for a small one or a large one. No other window of this process has the same.
+fn next() -> u64 {
+    static ASKS: AtomicU64 = AtomicU64::new(1);
+    ASKS.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Covers {
@@ -61,10 +66,9 @@ impl Covers {
                 }
             }
             None => {
-                self.asks += 1;
-                self.small
-                    .insert(key.into(), (now, Small::Asked(self.asks)));
-                (None, Some(self.asks))
+                let ask = next();
+                self.small.insert(key.into(), (now, Small::Asked(ask)));
+                (None, Some(ask))
             }
         }
     }
@@ -110,8 +114,7 @@ impl Covers {
     /// What was asked for does not come any more.
     pub fn lost(&mut self) {
         self.small.retain(|_, s| matches!(s.1, Small::Here(_)));
-        self.asks += 1;
-        self.wanted = self.large.as_ref().map(|l| (l.key.clone(), self.asks));
+        self.wanted = self.large.as_ref().map(|l| (l.key.clone(), next()));
     }
 
     pub fn large(&self) -> Option<&Large> {
@@ -123,14 +126,15 @@ impl Covers {
         if self.wanted.as_ref().map(|w| w.0.as_str()) == key {
             return None;
         }
-        self.asks += 1;
-        self.wanted = key.map(|k| (k.into(), self.asks));
-        key.map(|_| self.asks)
+        self.wanted = key.map(|k| (k.into(), next()));
+        self.wanted.as_ref().map(|w| w.1)
     }
 
-    /// Whether the large one is the one of request `ask`.
-    pub fn wanted(&self, ask: u64) -> bool {
-        self.wanted.as_ref().is_some_and(|w| w.1 == ask)
+    /// Whether the large one is `key`, still waited for by request `ask`.
+    pub fn wanted(&self, key: &str, ask: u64) -> bool {
+        self.wanted
+            .as_ref()
+            .is_some_and(|w| w.0 == key && w.1 == ask)
     }
 
     /// Shows this one from now on. The pictures of the one before are given back as in [`Self::came`].
@@ -310,9 +314,12 @@ mod tests {
         assert!(covers.want(Some("a")).is_none());
         assert!(covers.want(Some("b")).is_some());
         let last = covers.want(Some("a")).unwrap();
-        assert!(!covers.wanted(first) && covers.wanted(last));
+        assert!(!covers.wanted("a", first) && covers.wanted("a", last));
+        assert!(!covers.wanted("b", last));
+        let other = Covers::default().want(Some("a"));
+        assert_ne!(other, Some(last), "of another window");
         covers.lost();
-        assert!(!covers.wanted(last) && covers.want(Some("a")).is_some());
+        assert!(!covers.wanted("a", last) && covers.want(Some("a")).is_some());
         let photo = include_bytes!("../../../../testdata/photo.jpg");
         assert!(covers.show(large("a".into(), photo)).is_empty());
         assert!(covers.want(None).is_none());

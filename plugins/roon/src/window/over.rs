@@ -138,6 +138,7 @@ impl Board {
             let able: Vec<String> = outputs.iter().filter(may).map(|o| o.id.clone()).collect();
             (live && !able.is_empty()).then(|| {
                 cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                    // Those that are in the zone still. The player leaves the others alone.
                     for output in &able {
                         board.player().nudge(output, up);
                     }

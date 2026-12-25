@@ -446,8 +446,12 @@ impl Player {
         aim.is_some_and(|a| a.at.elapsed() < REPORT)
     }
 
-    /// One step louder or quieter.
+    /// One step louder or quieter, unless the output left the zone since the button or the bar was drawn: another zone's
+    /// volume is left alone.
     pub fn nudge(&mut self, output: &str, up: bool) {
+        if self.own(output).is_none() {
+            return;
+        }
         let Some(volume) = self.volume(output) else {
             return;
         };
