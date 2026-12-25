@@ -7,11 +7,18 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
 use safe_read::facts::{About, Aim, Bin, Count, Counting, Drive, DriveKind, Fact, Halt, Tree};
 use safe_read::{Place, Reason, Selected, State, View, Why};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
 
 const LONG: Duration = Duration::from_secs(70);
 
@@ -304,11 +311,49 @@ fn half_a_million_are_counted_and_no_more() {
     assert!(took < alone + Duration::from_millis(200));
 }
 
+/// A place that notices whoever so much as asks after it: a pipe of this test's, which anybody who opens the path, or
+/// asks Windows what is there, is connected to. It has room for one, and is let go of as soon as somebody came: so at the
+/// end the test itself gets in only if nobody did.
+struct Nobody {
+    path: String,
+    waiting: std::thread::JoinHandle<()>,
+}
+
+impl Nobody {
+    fn new(name: &str) -> Nobody {
+        let path = format!(r"\\.\pipe\safe-read-{name}-{}", std::process::id());
+        let (is_there, there) = channel();
+        let name = HSTRING::from(&path);
+        let waiting = std::thread::spawn(move || {
+            // SAFETY: a pipe of this name is made here and closed below, and nothing else is pointed to.
+            unsafe {
+                let kind = PIPE_TYPE_BYTE | PIPE_WAIT;
+                let pipe = CreateNamedPipeW(&name, PIPE_ACCESS_DUPLEX, kind, 1, 0, 0, 0, None);
+                assert_ne!(pipe, INVALID_HANDLE_VALUE);
+                is_there.send(()).unwrap();
+                // Somebody came, or came and went already, or it is the test itself at the end: whichever, it is over.
+                let _ = ConnectNamedPipe(pipe, None);
+                CloseHandle(pipe).unwrap();
+            }
+        });
+        there.recv().unwrap();
+        Nobody { path, waiting }
+    }
+
+    /// Whether anybody came by, and the end of the pipe.
+    fn anybody(self) -> bool {
+        let mine = fs::File::open(&self.path);
+        self.waiting.join().unwrap();
+        mine.is_err()
+    }
+}
+
 #[test]
 fn a_shortcut_says_where_it_leads_and_nobody_goes_there() {
     let folder = Folder::new("shortcuts");
     let preview = Preview::new();
-    let far = r"\\no-such-computer.invalid\share\a b.exe";
+    let nobody = Nobody::new("there");
+    let there = nobody.path.clone();
     // As Windows itself writes them.
     let script = r#"$s=New-Object -ComObject WScript.Shell;
          $a=$s.CreateShortcut("$env:SHORTCUTS\near.lnk");$a.TargetPath="$env:windir\notepad.exe";
@@ -321,13 +366,11 @@ fn a_shortcut_says_where_it_leads_and_nobody_goes_there() {
         .unwrap();
     assert!(done.status.success(), "{done:?}");
     folder.file(
-        "far.url",
-        format!("[InternetShortcut]\r\nURL=file:{far}\r\n"),
+        "there.url",
+        format!("[InternetShortcut]\r\nURL=file:{there}\r\n"),
     );
     let aim = |name: &str| {
-        let began = Instant::now();
         let view = preview.show(folder.path(name));
-        assert!(began.elapsed() < Duration::from_secs(2), "{name}");
         assert_eq!((why(&view), view.action()), (Why::Shortcut, None));
         assert!(matches!(card(&view).size, Fact::Is(_)));
         match &card(&view).about {
@@ -343,7 +386,8 @@ fn a_shortcut_says_where_it_leads_and_nobody_goes_there() {
     // Windows wrote down only how to get there from the shortcut.
     let (target, _) = aim("none.lnk");
     assert!(target.ends_with(r"\no such\file.txt"), "{target}");
-    assert_eq!(aim("far.url"), (format!("file:{far}"), None));
+    assert_eq!(aim("there.url"), (format!("file:{there}"), None));
+    assert!(!nobody.anybody(), "somebody went there");
 
     // Broken, or not a shortcut at all.
     let whole = fs::read(folder.path("near.lnk")).unwrap();

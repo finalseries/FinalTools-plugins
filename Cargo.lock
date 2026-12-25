@@ -2592,6 +2592,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "input-check"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "raw-window-handle",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "interpolate_name"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2800,10 +2813,14 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "raw-window-handle",
  "rcgen",
  "ring",
  "rustls",

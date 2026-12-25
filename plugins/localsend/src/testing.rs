@@ -1,11 +1,14 @@
 //! For the tests: a folder that goes with them, and a person who answers as told.
 
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::desktop::{Answer, Desktop, Question};
+use crate::desktop::{Desktop, Picks};
+use crate::hub::Hub;
+use crate::scene::{Act, Answer, Card, Face, Scene};
 
 /// An empty one that goes when it is dropped.
 pub struct Folder(pub PathBuf);
@@ -35,63 +38,64 @@ pub fn until(what: &str, mut is: impl FnMut() -> bool) {
     }
 }
 
+/// Someone who sees the cards, and does with them as told.
 #[derive(Default)]
 pub struct Person {
     /// What they say to a question; none to leave it open.
     pub answer: Mutex<Option<Answer>>,
-    pub asked: Mutex<Vec<Question>>,
+    /// The names, how many there are, and who asks.
+    pub asked: Mutex<Vec<(String, usize, Vec<String>)>>,
+    /// A question went away before there was an answer.
     pub left: AtomicBool,
     pub messages: Mutex<Vec<(String, String)>>,
-    pub arrived: Mutex<Vec<(String, String)>>,
-    pub copied: Mutex<Vec<String>>,
-    pub revealed: Mutex<Vec<PathBuf>>,
-    pub files: Mutex<Vec<PathBuf>>,
-    pub folder: Mutex<Option<PathBuf>>,
+    /// Texts stay on the screen.
+    pub reads_later: AtomicBool,
+    /// Where something came.
+    pub came: Mutex<Vec<PathBuf>>,
+    pub broken: Mutex<Vec<String>>,
+    /// What is on the screen.
+    pub scene: Mutex<Scene>,
+    seen: Mutex<HashSet<(u64, u8)>>,
 }
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Desktop for std::sync::Arc<Person> {
-    fn files(&self) -> Vec<PathBuf> {
-        lock(&self.files).clone()
-    }
-
-    fn folder(&self, _: &str) -> Option<PathBuf> {
-        lock(&self.folder).clone()
-    }
-
-    fn ask(&self, question: &Question, gone: &mut dyn FnMut() -> bool) -> Answer {
-        lock(&self.asked).push(question.clone());
-        loop {
-            if gone() {
+impl Desktop for Arc<Person> {
+    fn show(&self, scene: &Scene, _: &Picks, hub: &Arc<Hub>) {
+        let was = std::mem::replace(&mut *lock(&self.scene), scene.clone());
+        let ask = |c: &&Card| matches!(c.face, Face::Ask { .. });
+        for old in was.cards.iter().filter(ask) {
+            if scene.cards.iter().all(|c| c.id != old.id) {
                 self.left.store(true, Ordering::Relaxed);
-                return Answer::No;
             }
-            if let Some(answer) = *lock(&self.answer) {
-                return answer;
-            }
-            std::thread::sleep(Duration::from_millis(10));
         }
-    }
-
-    fn message(&self, who: &str, text: &str) -> bool {
-        lock(&self.messages).push((who.into(), text.into()));
-        true
-    }
-
-    fn arrived(&self, who: &str, what: &str, _: &mut dyn FnMut() -> bool) -> bool {
-        lock(&self.arrived).push((who.into(), what.into()));
-        true
-    }
-
-    fn copy(&self, text: &str) -> bool {
-        lock(&self.copied).push(text.into());
-        true
-    }
-
-    fn reveal(&self, path: &Path) {
-        lock(&self.revealed).push(path.into());
+        for card in &scene.cards {
+            let new = |of| lock(&self.seen).insert((card.id, of));
+            let who = card.who.clone();
+            match &card.face {
+                Face::Ask { names, count, .. } => {
+                    if new(0) {
+                        lock(&self.asked).push((who, *count, names.clone()));
+                        let answer = *lock(&self.answer);
+                        if let Some(answer) = answer {
+                            hub.act(Act::Answer(card.id, answer));
+                        }
+                    }
+                }
+                Face::Text(text) => {
+                    if new(0) {
+                        lock(&self.messages).push((who, text.clone()));
+                        if !self.reads_later.load(Ordering::Relaxed) {
+                            hub.act(Act::Dismiss(card.id));
+                        }
+                    }
+                }
+                Face::Over { at: Some(at), .. } if new(1) => lock(&self.came).push(at.clone()),
+                Face::Broken { why, .. } if new(1) => lock(&self.broken).push(why.clone()),
+                _ => {}
+            }
+        }
     }
 }

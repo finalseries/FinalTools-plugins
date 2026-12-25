@@ -14,6 +14,7 @@ use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, Run};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_TERMINATE,
@@ -158,7 +159,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let small = file("private-small.txt", b"hello");
     let locked = file("private-locked.png", b"\x89PNG\r\n\x1a\n\0");
 
-    // In the background it is alone, small, and without a file. It hears the keys, and so far nobody could be told that its
+    // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
     let mut data = PathBuf::new();
     let mut run = Run::start(&exe, |at| {
@@ -169,10 +170,16 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let plugins = started_by(here);
     assert_eq!(plugins.len(), 1);
     let plugin = plugins[0];
-    assert_eq!(started_by(plugin), []);
     let memory = run.memory();
     println!("at rest {} KB", memory >> 10);
     assert!(memory < 10 << 20);
+    // One waits for the first Space, with nothing to be seen, and is small as well.
+    let waits = preview_of(plugin);
+    assert_eq!(windows(waits.0), []);
+    assert_eq!(started_by(waits), []);
+    let memory = own_memory(waits);
+    println!("the one that waits {} KB", memory >> 10);
+    assert!(memory < 3 << 20);
 
     let said = run.tell(|h| h.open(Some(Record::Empty)));
     let is_told = |a: &Action| matches!(a, Action::Notify { text, .. } if text.contains("已损坏"));
@@ -187,6 +194,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     tree(&mut run, |t| t.find("trouble").is_none());
     // Whoever uses this computer meanwhile may press Space.
     off(&mut run);
+    until("none waits", SOON, || gone(&[waits]));
     let began = Instant::now();
     drop_file(&mut run, &large);
     let (preview, _) = preview_of(plugin);
@@ -298,14 +306,31 @@ fn at_rest_it_costs_next_to_nothing() {
     let run = Run::start(&exe, |_| ());
     std::thread::sleep(Duration::from_secs(3));
     let plugin = started_by(here)[0];
-    let before = busy(plugin.0);
+    let waits = preview_of(plugin);
+    let both = || busy(plugin.0) + busy(waits.0);
+    let before = both();
     std::thread::sleep(WHILE);
-    let used = busy(plugin.0) - before;
+    let used = both() - before;
     let cores = std::thread::available_parallelism().unwrap().get() as u32;
     let share = used.as_secs_f64() / (WHILE * cores).as_secs_f64();
     println!("{used:?} in {WHILE:?}, {:.5} %", share * 100.0);
     assert!(share <= 0.001);
     run.quit();
+}
+
+/// The bytes that are its alone, counted as FinalTools counts them.
+fn own_memory((id, _): Process) -> usize {
+    let mut all = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = size_of_val(&all) as u32;
+    // SAFETY: the handle is closed, and the structure outlives the call and is as long as is said.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id).unwrap();
+        let to = (&raw mut all).cast();
+        let asked = GetProcessMemoryInfo(process, to, size);
+        let _ = CloseHandle(process);
+        asked.unwrap();
+    }
+    all.PrivateUsage
 }
 
 /// The time the processor worked for it.

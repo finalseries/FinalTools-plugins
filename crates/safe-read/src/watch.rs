@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::session::Look;
 use crate::source::{differs, same_file};
@@ -20,6 +20,9 @@ const AWAY: Duration = Duration::from_secs(3);
 pub(crate) struct Watch(Arc<AtomicBool>, std::thread::Thread);
 
 impl Watch {
+    /// The first look is after the first wait: `mark` is of the file as it was just read whole, so to look at once would
+    /// find nothing new, and would hold the file open for a moment right when it is shown, which is when another
+    /// program may be about to replace it. A change in the meantime is still found, for every look compares with `mark`.
     pub fn start(
         path: OsString,
         mark: Mark,
@@ -30,11 +33,21 @@ impl Watch {
         let every = if mark.network { AWAY } else { HERE };
         let thread = std::thread::Builder::new()
             .name("watch".into())
-            .spawn(move || {
-                while !over.load(Ordering::Acquire) {
-                    tell(look(&path, &mark));
-                    std::thread::park_timeout(every);
+            .spawn(move || loop {
+                // Woken before it is time, for the end or for nothing: Windows is early by a little now and then.
+                let time = Instant::now() + every;
+                loop {
+                    let left = time.saturating_duration_since(Instant::now());
+                    if over.load(Ordering::Acquire) || left.is_zero() {
+                        break;
+                    }
+                    std::thread::park_timeout(left);
                 }
+                // Ended meanwhile: not one look more, nor a word.
+                if over.load(Ordering::Acquire) {
+                    return;
+                }
+                tell(look(&path, &mark));
             })?;
         Ok(Watch(ended, thread.thread().clone()))
     }
@@ -87,6 +100,67 @@ fn look(path: &std::ffi::OsStr, mark: &Mark) -> Look {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    fn mark_of(path: &std::ffi::OsStr) -> Mark {
+        let facts = win::facts(&win::open_facts(path).unwrap(), false).unwrap();
+        Mark {
+            id: facts.id,
+            size: facts.size,
+            created: facts.created,
+            modified: facts.modified,
+            network: false,
+        }
+    }
+
+    /// What is told first, and after how long.
+    fn watched(path: &std::path::Path, then: impl FnOnce()) -> (Look, Duration) {
+        let (tell, told) = channel();
+        let began = Instant::now();
+        let _watch = Watch::start(path.into(), mark_of(path.as_os_str()), move |look| {
+            let _ = tell.send(look);
+        })
+        .unwrap();
+        then();
+        let look = told.recv_timeout(Duration::from_secs(10)).unwrap();
+        (look, began.elapsed())
+    }
+
+    #[test]
+    fn what_happens_right_after_it_is_read_is_found_by_the_first_look() {
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a");
+        std::fs::write(&path, b"one").unwrap();
+        // Not at once, for it was just read whole; but the first look finds it.
+        let (look, after) = watched(&path, || std::fs::write(&path, b"another").unwrap());
+        assert_eq!(look, Look::Changed);
+        assert!(after >= HERE, "{after:?}");
+        std::fs::write(&path, b"one").unwrap();
+        let (look, _) = watched(&path, || std::fs::remove_file(&path).unwrap());
+        assert_eq!(look, Look::Gone);
+        std::fs::write(&path, b"one").unwrap();
+        let (look, _) = watched(&path, || {});
+        assert_eq!(look, Look::Same);
+    }
+
+    #[test]
+    fn one_that_has_ended_looks_no_more_and_says_nothing() {
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a");
+        std::fs::write(&path, b"one").unwrap();
+        let (tell, told) = channel();
+        let watch = Watch::start(
+            path.clone().into(),
+            mark_of(path.as_os_str()),
+            move |look| {
+                let _ = tell.send(look);
+            },
+        )
+        .unwrap();
+        drop(watch);
+        let heard = told.recv_timeout(HERE * 2);
+        assert_eq!(heard, Err(RecvTimeoutError::Disconnected));
+    }
 
     #[test]
     fn another_file_that_would_be_fetched_is_not_taken_for_the_one_shown() {
