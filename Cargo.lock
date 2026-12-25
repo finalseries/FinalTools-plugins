@@ -4044,13 +4044,12 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.5.0"
+version = "0.4.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "serde",
  "serde_json",
- "shown-pictures",
  "windows 0.101.0",
 ]
 

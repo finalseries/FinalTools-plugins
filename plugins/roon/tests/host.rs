@@ -134,17 +134,19 @@ fn it_plays_and_ends() {
     panel.until(|p| p.tree.find("play.0").is_some());
     panel.click("up.1");
     panel.until(|p| text(&p.tree, "volume.1").unwrap() == "音箱1  31");
-    // As typed after the keyword, and then Enter, which is the first of the actions.
-    let first = |tree: &Tree| match &tree.find("actions").unwrap().kind {
-        Kind::Actions { actions } => actions[0].id.clone(),
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(first(&panel.tree), "play.0");
-    panel.until_typed(|p| first(&p.tree) == "search", "专辑");
-    let (id, action) = ("actions".into(), "search".into());
-    let enter = Event::Acted { id, action };
-    let actions = panel.run.tell(|h| h.event(enter));
+    // As typed after the keyword, and then pressed.
+    let actions = panel.run.tell(|h| h.input("专辑"));
     panel.take(actions);
+    panel.until_typed(
+        |p| {
+            matches!(
+                p.tree.find("search").map(|n| &n.kind),
+                Some(Kind::Button { enabled: true, .. })
+            )
+        },
+        "专辑",
+    );
+    panel.click("search");
     panel.until_typed(|p| p.tree.find("found").is_some(), "专辑");
     println!("private memory: {} KB", panel.run.memory() >> 10);
     panel.run.tell(|h| h.close());

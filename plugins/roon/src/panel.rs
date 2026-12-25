@@ -1,31 +1,26 @@
-//! The panel. A person opens it in the middle of something else, to do one thing and go back: to stop the music, to see
-//! what plays, to turn it down, to put something on. So the input box is the only field there is: with nothing in it Enter
-//! plays and pauses, with something in it Enter searches. What is done now and then is in the menu of actions and has keys,
-//! so that all of the panel is what plays ([`view`]). Before that, it is what is needed to reach a Roon Server.
+//! The panel: the song and its cover, the transport, the volume of each output, and the zones to choose from. Before
+//! that, what is needed to reach a Roon Server.
 
 mod side;
-mod view;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::protocol::{Level, PictureId};
-use ft_plugin_guest::core::ui::{Event, Tree};
+use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId};
+use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::Remote;
 use serde_json::Value;
-use shown_pictures::Pictures;
 
-use crate::browse::{Heard, Page, Step};
+use crate::browse::{Heard, Item, Page, Step};
 use crate::keys::{Combo, Keys, Press};
 use crate::link::{Input, News, Order};
 use crate::sood::Server;
 use crate::thumbs::Thumbs;
-use crate::zones::{clean, near, Lines, Playing, Zone, Zones};
+use crate::zones::{clean, near, Again, Lines, Output, Playing, Settings, State, Zone, Zones};
 
 use side::Side;
-use view::short;
 
 const COVER: PictureId = PictureId(1);
 /// Rows of zones and of servers, and outputs of one zone: far more than a house has, and few enough for the host.
@@ -35,6 +30,8 @@ const MOST_FOUND: usize = 500;
 /// How long to wait for the server to tell a volume that was sent. It may never: when the output does not obey, or
 /// when somebody else was quicker.
 const REPORT: Duration = Duration::from_secs(2);
+/// Characters of a song's name, and of each line about it.
+const LINE: usize = 80;
 
 pub struct Panel {
     remote: Remote,
@@ -45,7 +42,6 @@ pub struct Panel {
     /// The cover that was asked for last, and whether one is there to show.
     cover: Option<String>,
     has_cover: bool,
-    pictures: Pictures,
     /// The volume on its way to each output. Until it is there a press on that output's volume does nothing: one is
     /// counted from what is shown, and what is shown is what the server says.
     aims: BTreeMap<String, Aim>,
@@ -74,10 +70,9 @@ type Song = (String, Lines, Option<f64>);
 
 #[derive(Default)]
 struct Search {
-    /// What is in the input box.
+    /// What the field was given, and what is in it now.
+    given: String,
     typed: String,
-    /// The panel was opened with that, and there is no zone yet to search from.
-    waits: bool,
     /// Counts the lists of all searches, so that a press on a row of one before is not one on this one's.
     lists: u64,
     /// None while there is nothing but the field.
@@ -127,7 +122,6 @@ impl Panel {
             chosen: None,
             cover: None,
             has_cover: false,
-            pictures: Pictures::default(),
             aims: BTreeMap::new(),
             asks: 0,
             search: Search::default(),
@@ -184,10 +178,7 @@ impl Panel {
                     };
                     self.order(Order::Keep(output.clone()));
                     self.chosen = Some(output);
-                    // Hotkeys that are being typed stay.
-                    if !matches!(self.side, Some(Side::Keys { .. })) {
-                        self.close_side();
-                    }
+                    self.close_side();
                     self.want_cover();
                     return self.draw();
                 }
@@ -217,7 +208,8 @@ impl Panel {
                     }
                     self.has_cover = picture.is_some();
                     if let Some(picture) = picture {
-                        self.pictures.put(&self.remote, COVER, picture);
+                        self.remote
+                            .send(&FromPlugin::Picture { picture: COVER }, &picture);
                     }
                     return self.draw();
                 }
@@ -231,8 +223,9 @@ impl Panel {
         self.keep_side();
         if self.shown().is_none() {
             self.search.found = None;
+            // The field goes, and comes back with what was in it.
+            self.search.given = clean(&self.search.typed);
         }
-        self.search_if_waiting();
         self.want_cover();
         self.draw();
     }
@@ -280,7 +273,8 @@ impl Panel {
     fn thumb(&mut self, ask: u64, picture: Option<Vec<u8>>) {
         let (place, show) = self.thumbs.came(ask, picture.is_some());
         if let (Some(place), Some(bytes)) = (place, picture) {
-            self.pictures.put(&self.remote, place, bytes);
+            self.remote
+                .send(&FromPlugin::Picture { picture: place }, &bytes);
         }
         if show {
             self.draw();
@@ -293,13 +287,27 @@ impl Panel {
 
     pub fn event(&mut self, event: Event) {
         match event {
-            Event::Clicked { id } | Event::Acted { action: id, .. } => self.clicked(&id),
-            // Only as the panel opens with text after the keyword, which mostly is before there is a zone.
-            Event::Entered { text } => {
-                self.search.typed = clean(&text);
-                self.search.waits = true;
+            Event::Clicked { id } => match id.split_once('.') {
+                None if id == "leave" => self.order(Order::Leave),
+                None if id == "search" => self.search(),
+                None if id == "close" => self.search.found = None,
+                None if ["queue", "devices", "keys"].contains(&id.as_str()) => self.open_side(&id),
+                None if id == "save-keys" => self.save_keys(),
+                None if id == "close-side" => self.close_side(),
+                None => {}
+                Some((what @ ("back" | "more"), list)) => self.browse(what, list),
+                Some((what, number)) => {
+                    let name = number.parse().ok().and_then(|n: usize| self.names.get(n));
+                    if let Some(name) = name.cloned() {
+                        self.pressed(what, name);
+                    }
+                }
+            },
+            Event::Changed { id, value } if id == "text" => self.search.typed = value,
+            Event::Submitted { id, value } if id == "text" => {
+                self.search.typed = value;
+                self.search();
             }
-            Event::Chosen { id, option } if id == "zone-choice" => self.choose_zone(&option),
             Event::Changed { id, value } => self.type_keys(&id, value),
             Event::Submitted { id, value } if id.starts_with(side::KEY) => {
                 self.type_keys(&id, value);
@@ -318,62 +326,38 @@ impl Panel {
                 self.device(&list, &row, "");
             }
             Event::RowButton { list, row, button } => self.device(&list, &row, &button),
-            Event::RowClicked { list, row } if list == "zones" => self.choose_zone(&row),
-            Event::RowClicked { list, row } if list == "servers" => {
-                let id = row.parse().ok().and_then(|n: usize| self.names.get(n));
-                if let View::Found { servers, .. } = &self.view {
-                    if let Some(server) = servers.iter().find(|s| Some(&s.id) == id) {
-                        self.order(Order::Choose(server.clone()));
+            Event::RowClicked { list, row } => {
+                let Some(number) = row.parse::<usize>().ok() else {
+                    return;
+                };
+                match &self.view {
+                    View::Found { servers, .. } if list == "servers" => {
+                        let id = self.names.get(number);
+                        if let Some(server) = servers.iter().find(|s| Some(&s.id) == id) {
+                            self.order(Order::Choose(server.clone()));
+                        }
                     }
+                    View::Zones(zones)
+                        if list == "zones"
+                            && self.search.found.is_none()
+                            && self.side.is_none() =>
+                    {
+                        let zone = self.names.get(number);
+                        let zone = zones.all.iter().find(|z| Some(&z.id) == zone);
+                        if let Some(output) = zone.and_then(|z| z.outputs.first()) {
+                            let output = output.id.clone();
+                            self.order(Order::Keep(output.clone()));
+                            self.chosen = Some(output);
+                            self.moving = None;
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
-        self.search_if_waiting();
         self.want_cover();
         self.draw();
-    }
-
-    /// A button, or an action, which has the id of the button that does the same.
-    fn clicked(&mut self, id: &str) {
-        match id.split_once('.') {
-            None => match id {
-                "leave" => self.order(Order::Leave),
-                "search" => {
-                    self.search();
-                }
-                "close" => self.search.found = None,
-                "queue" | "devices" | "keys" => self.open_side(id),
-                "save-keys" => self.save_keys(),
-                "close-side" => self.close_side(),
-                _ => {}
-            },
-            Some((what @ ("back" | "more"), list)) => self.browse(what, list),
-            Some((what, number)) => {
-                let name = number.parse().ok().and_then(|n: usize| self.names.get(n));
-                if let Some(name) = name.cloned() {
-                    self.pressed(what, name);
-                }
-            }
-        }
-    }
-
-    /// Another zone, by its number. Not from a page that has none to choose from: it was pressed before that was there.
-    fn choose_zone(&mut self, number: &str) {
-        let View::Zones(zones) = &self.view else {
-            return;
-        };
-        if self.search.found.is_some() || self.side.is_some() {
-            return;
-        }
-        let zone = number.parse().ok().and_then(|n: usize| self.names.get(n));
-        let zone = zones.all.iter().find(|z| Some(&z.id) == zone);
-        if let Some(output) = zone.and_then(|z| z.outputs.first()) {
-            let output = output.id.clone();
-            self.order(Order::Keep(output.clone()));
-            self.chosen = Some(output);
-            self.moving = None;
-        }
     }
 
     /// The button's id says what it does, so that a press made just as things changed elsewhere does not do the
@@ -385,7 +369,6 @@ impl Panel {
             "stop" => "stop",
             "previous" => "previous",
             "next" => "next",
-            "silence" | "unsilence" => return self.silence(&of, button == "silence"),
             _ => {
                 return match setting(button) {
                     Some((name, to)) => self.order(Order::Setting { zone: of, name, to }),
@@ -421,45 +404,18 @@ impl Panel {
         }
     }
 
-    /// Every output of a zone that can be muted, or be heard again.
-    fn silence(&self, zone: &str, on: bool) {
-        let View::Zones(zones) = &self.view else {
-            return;
-        };
-        let zone = zones.all.iter().find(|z| z.id == zone);
-        for output in zone.iter().flat_map(|z| &z.outputs) {
-            if output.volume.as_ref().and_then(|v| v.muted) == Some(!on) {
-                let output = output.id.clone();
-                self.order(Order::Mute { output, on });
-            }
-        }
-    }
-
     /// What was typed after the keyword in the input window.
     pub fn input(&mut self, text: &str) {
-        let text = clean(text);
-        if text != self.search.typed {
-            self.search.typed = text;
-            self.search.waits = false;
-        }
+        self.search.given = clean(text);
+        self.search.typed = self.search.given.clone();
         self.draw();
     }
 
-    /// What the panel was opened with is searched for as soon as there is a zone to play it in.
-    /// Not while hotkeys are being typed, which would be gone: then it is once that page is closed.
-    fn search_if_waiting(&mut self) {
-        let typing = matches!(self.side, Some(Side::Keys { .. }));
-        if self.search.waits && !typing && self.shown().is_some() {
-            self.search();
-        }
-    }
-
     fn search(&mut self) {
-        let text = self.search.typed.clone();
+        let text = clean(&self.search.typed);
         if text.is_empty() || self.shown().is_none() {
             return;
         }
-        self.search.waits = false;
         self.close_side();
         self.moving = None;
         self.search.found = Some(Found {
@@ -664,9 +620,124 @@ impl Panel {
         }
         let tree = self.tree();
         if self.drawn.as_ref() != Some(&tree) {
-            self.pictures.show(&self.remote, tree.clone());
+            self.remote.ui(tree.clone());
             self.drawn = Some(tree);
         }
+    }
+
+    fn tree(&mut self) -> Tree {
+        let keys = self
+            .side
+            .as_ref()
+            .and_then(|s| s.hotkeys(self.keys.as_ref()));
+        if let Some(children) = keys {
+            let root = node("all", Kind::Column { children });
+            return Tree { root };
+        }
+        let mut lines = Vec::new();
+        let mut names = std::mem::take(&mut self.names);
+        let mut number = |name: &str| match names.iter().position(|n| n == name) {
+            Some(known) => known,
+            None => {
+                names.push(name.into());
+                names.len() - 1
+            }
+        };
+        match &self.view {
+            View::Looking => lines.push(hint("state", "正在连接 Roon Server…")),
+            View::Lost => {
+                lines.push(hint("state", "和 Roon Server 的连接断了，正在重连…"));
+                lines.push(leave());
+            }
+            View::Refused(why) => {
+                lines.push(hint("state", &format!("Roon Server 不接受这个扩展：{why}")));
+                lines.push(leave());
+            }
+            View::Waiting(server) => {
+                lines.push(title("还差一步：在 Roon 里启用"));
+                let how = format!("打开 Roon 的「设置 → 扩展」，在「FinalTools」旁边按「启用」。这里会自动继续。\n正在等：{server}");
+                lines.push(hint("state", &how));
+                lines.push(leave());
+            }
+            View::Found { servers, failed } => {
+                found(&mut lines, servers, failed.as_deref(), &mut number)
+            }
+            View::Zones(zones) => {
+                let shown = self.chosen.as_ref().and_then(|o| zones.with(o));
+                if shown.is_some() {
+                    lines.push(self.search.field());
+                }
+                let found = self.search.found.as_ref().filter(|_| shown.is_some());
+                let side = self.side.as_ref();
+                if let Some(found) = found {
+                    found.draw(&mut lines, &self.thumbs);
+                } else if let (Some(side), Some(zone)) = (side, shown) {
+                    side.draw(&mut lines, zones, zone, &self.thumbs, &mut number);
+                } else if let Some(zone) = shown {
+                    playing(&mut lines, zone, self.has_cover, self.song.1, &mut number);
+                    let children = vec![
+                        press("queue", "播放队列", true),
+                        press("devices", "设备与分组", true),
+                        press("keys", "快捷键", true),
+                    ];
+                    lines.push(node("sides", Kind::Row { children }));
+                }
+                let others = shown.is_none() || zones.all.len() > 1;
+                if zones.all.is_empty() {
+                    lines.push(hint(
+                        "state",
+                        "没有可用的播放区域。请在 Roon 的「设置 → 音频」里启用一个设备。",
+                    ));
+                } else if others && found.is_none() && side.is_none() {
+                    if shown.is_some() {
+                        lines.push(node("over-zones", Kind::Divider));
+                    }
+                    lines.push(hint(
+                        "choose",
+                        if shown.is_some() {
+                            "播放区域"
+                        } else {
+                            "选择播放区域"
+                        },
+                    ));
+                    let rows = zones.all.iter().take(MOST).map(|z| {
+                        let now = shown.is_some_and(|s| s.id == z.id);
+                        row(
+                            number(&z.id),
+                            &z.name,
+                            song(z),
+                            if now { "正在显示" } else { state(z) },
+                        )
+                    });
+                    let rows = rows.collect();
+                    lines.push(node("zones", Kind::List { rows }));
+                }
+                lines.push(leave());
+            }
+        }
+        self.names = names;
+        if self.shown().is_none() {
+            let children = vec![press("keys", "快捷键", true)];
+            lines.push(node("sides", Kind::Row { children }));
+        }
+        Tree {
+            root: node("all", Kind::Column { children: lines }),
+        }
+    }
+}
+
+impl Search {
+    fn field(&self) -> Node {
+        let field = Kind::TextField {
+            value: self.given.clone(),
+            placeholder: "搜索专辑、艺术家、歌曲…".into(),
+            masked: false,
+        };
+        let children = vec![
+            node("text", field),
+            press("search", "搜索", !clean(&self.typed).is_empty()),
+        ];
+        node("search-row", Kind::Row { children })
     }
 }
 
@@ -675,9 +746,146 @@ impl Found {
     fn deeper(&self) -> bool {
         self.page.as_ref().is_some_and(|p| p.level > self.top)
     }
+
+    fn draw(&self, lines: &mut Vec<Node>, thumbs: &Thumbs) {
+        let Some(page) = &self.page else {
+            lines.push(hint("state", "正在搜索…"));
+            lines.push(press("close", "关闭搜索", true));
+            return;
+        };
+        lines.push(match page.level == self.top {
+            true => title(&format!("「{}」的搜索结果", short(&self.text))),
+            false => title(&short(&page.title)),
+        });
+        if page.items.is_empty() {
+            lines.push(hint("state", "没有找到"));
+        } else {
+            let row = |(n, item): (usize, &Item)| ListRow {
+                id: format!("{}.{n}", self.number),
+                icon: thumbs.of(item.image.as_ref()),
+                title: short(&item.title),
+                subtitle: short(&item.subtitle),
+                right: String::new(),
+                buttons: vec![],
+            };
+            let rows = page.items.iter().take(MOST_FOUND).enumerate().map(row);
+            let rows = rows.collect();
+            lines.push(node("found", Kind::List { rows }));
+        }
+        let mut children = Vec::new();
+        if self.deeper() {
+            children.push(press(&format!("back.{}", self.number), "返回", true));
+        }
+        if page.loaded < page.count && page.loaded < MOST_FOUND {
+            children.push(press(&format!("more.{}", self.number), "更多", true));
+        }
+        children.push(press("close", "关闭搜索", true));
+        lines.push(node("found-row", Kind::Row { children }));
+    }
 }
 
-/// What an action that changes a zone's settings is for the server.
+fn found(
+    lines: &mut Vec<Node>,
+    servers: &[Server],
+    failed: Option<&str>,
+    number: &mut impl FnMut(&str) -> usize,
+) {
+    if let Some(address) = failed {
+        lines.push(hint("failed", &format!("连接不到 {address}，正在重试…")));
+    }
+    if servers.is_empty() {
+        lines.push(title("没有找到 Roon Server"));
+        lines.push(hint(
+            "state",
+            "请确认它已经开着，而且和这台电脑在同一个局域网。会一直自动寻找；也可以填它的地址，按 Enter。",
+        ));
+    } else {
+        lines.push(hint("state", "选择要控制的 Roon Server"));
+        let rows = servers.iter().take(MOST);
+        let rows = rows.map(|s| row(number(&s.id), &clean(&s.name), &s.at.ip().to_string(), ""));
+        let rows = rows.collect();
+        lines.push(node("servers", Kind::List { rows }));
+    }
+    let field = Kind::TextField {
+        value: String::new(),
+        placeholder: "地址或 地址:端口，例如 192.168.1.10:9330".into(),
+        masked: false,
+    };
+    lines.push(node("address", field));
+}
+
+/// The song, the transport and the volumes of the zone that is shown.
+fn playing(
+    lines: &mut Vec<Node>,
+    zone: &Zone,
+    has_cover: bool,
+    count: u64,
+    number: &mut impl FnMut(&str) -> usize,
+) {
+    if let Some(now) = &zone.playing {
+        if has_cover && now.image.is_some() {
+            let picture = Picture::Sent { picture: COVER };
+            lines.push(node(
+                "cover",
+                Kind::Picture {
+                    picture,
+                    caption: String::new(),
+                    large: false,
+                    spots: Vec::new(),
+                },
+            ));
+        }
+        let name = now.lines.line1.as_deref().unwrap_or("未知曲目");
+        lines.push(title(&short(name)));
+        let by = by(&now.lines);
+        if !by.is_empty() {
+            lines.push(hint("by", &by));
+        }
+        lines.extend(progress(now, zone.seek.then_some(count)));
+    } else {
+        lines.push(title("没有在播放"));
+    }
+    lines.push(hint("zone", &format!("{} · {}", zone.name, state(zone))));
+    let of = number(&zone.id);
+    let middle = match zone.state {
+        // Radio may have no pause.
+        State::Playing | State::Loading if zone.pause => button("pause", of, "暂停", true),
+        State::Playing | State::Loading => button("stop", of, "停止", true),
+        _ => button("play", of, "播放", zone.play),
+    };
+    let children = vec![
+        button("previous", of, "上一首", zone.previous),
+        middle,
+        button("next", of, "下一首", zone.next),
+    ];
+    lines.push(node("transport", Kind::Row { children }));
+    lines.extend(zone.settings.map(|s| settings(s, of)));
+    for output in zone.outputs.iter().take(MOST) {
+        lines.extend(sound(output, number(&output.id)));
+    }
+}
+
+/// Each says what is, and is called after what a press makes of it.
+fn settings(now: Settings, of: usize) -> Node {
+    let shuffle = match now.shuffle {
+        true => ("shuffle-off", "随机：开"),
+        false => ("shuffle-on", "随机：关"),
+    };
+    let again = match now.again {
+        Again::Disabled => ("loop-all", "循环：关"),
+        Again::Loop => ("loop-one", "循环：全部"),
+        Again::LoopOne => ("loop-off", "循环：单曲"),
+    };
+    let radio = match now.radio {
+        true => ("radio-off", "Roon Radio：开"),
+        false => ("radio-on", "Roon Radio：关"),
+    };
+    let children = [shuffle, again, radio].map(|(does, label)| button(does, of, label, true));
+    let children = children.into();
+    node("settings", Kind::Row { children })
+}
+
+/// What a button of [`settings`] is for the server.
 fn setting(button: &str) -> Option<(&'static str, Value)> {
     Some(match button {
         "shuffle-on" => ("shuffle", true.into()),
@@ -691,17 +899,159 @@ fn setting(button: &str) -> Option<(&'static str, Value)> {
     })
 }
 
+/// Classical music and musicals name everybody who sings.
+fn short(text: &str) -> String {
+    match text.char_indices().nth(LINE) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.into(),
+    }
+}
+
+/// Whose a song is, and what it is from.
+fn by(lines: &Lines) -> String {
+    let lines = [&lines.line2, &lines.line3];
+    let lines = lines.into_iter().filter_map(|l| l.as_deref()).map(short);
+    lines.collect::<Vec<_>>().join(" · ")
+}
+
+fn time(seconds: f64) -> String {
+    format!("{}:{:02}", seconds as u64 / 60, seconds as u64 % 60)
+}
+
+/// How far the song is, and with `slider` the number of the one to set it with. Nothing for one without an end.
+fn progress(now: &Playing, slider: Option<u64>) -> Option<Node> {
+    let length = now.length.filter(|l| *l > 0.0)?;
+    let position = now.position.unwrap_or(0.0).clamp(0.0, length);
+    let times = format!("{} / {}", time(position), time(length));
+    let bar = match slider {
+        // Whole seconds, and at least one.
+        // Every FinalTools that takes this plug-in has sliders: 0.7.0, the last one without, speaks API 1 and refuses
+        // a plug-in of API 2.
+        Some(slider) if length >= 1.0 => {
+            let kind = Kind::Slider {
+                value: position as i32,
+                min: 0,
+                max: length as i32,
+                step: 1,
+                shown: false,
+                unit: String::new(),
+                enabled: true,
+            };
+            node(&format!("seek.{slider}"), kind)
+        }
+        _ => {
+            let value = Some((position / length) as f32);
+            node("bar", Kind::Progress { value })
+        }
+    };
+    let children = vec![bar, hint("time", &times)];
+    Some(node("progress", Kind::Row { children }))
+}
+
+/// An output's volume. Nothing for one whose volume is not Roon's to set.
+fn sound(output: &Output, of: usize) -> Option<Node> {
+    let volume = output.volume.as_ref()?;
+    let text = match volume.shown() {
+        Some(shown) if volume.muted == Some(true) => format!("{}  {shown}（已静音）", output.name),
+        Some(shown) => format!("{}  {shown}", output.name),
+        None => output.name.clone(),
+    };
+    let mut children = vec![
+        text_line(&format!("volume.{of}"), &text, TextStyle::Body),
+        button("down", of, "−", volume.may(false)),
+        button("up", of, "+", volume.may(true)),
+    ];
+    children.extend(volume.muted.map(|muted| {
+        if muted {
+            button("unmute", of, "恢复", true)
+        } else {
+            button("mute", of, "静音", true)
+        }
+    }));
+    Some(node(&format!("sound.{of}"), Kind::Row { children }))
+}
+
+fn state(zone: &Zone) -> &'static str {
+    match zone.state {
+        State::Playing => "正在播放",
+        State::Paused => "已暂停",
+        State::Loading => "正在载入",
+        State::Stopped => "已停止",
+    }
+}
+
+fn song(zone: &Zone) -> &str {
+    let playing = zone.playing.as_ref();
+    playing
+        .and_then(|p| p.lines.line1.as_deref())
+        .unwrap_or_default()
+}
+
+fn node(id: &str, kind: Kind) -> Node {
+    Node {
+        id: id.into(),
+        kind,
+    }
+}
+
+fn text_line(id: &str, text: &str, style: TextStyle) -> Node {
+    let text = text.into();
+    node(id, Kind::Text { text, style })
+}
+
+fn title(text: &str) -> Node {
+    text_line("title", text, TextStyle::Title)
+}
+
+fn hint(id: &str, text: &str) -> Node {
+    text_line(id, text, TextStyle::Hint)
+}
+
+fn button(does: &str, of: usize, label: &str, enabled: bool) -> Node {
+    let label = label.into();
+    node(
+        &format!("{does}.{of}"),
+        Kind::Button {
+            label,
+            enabled,
+            strong: false,
+        },
+    )
+}
+
+fn press(id: &str, label: &str, enabled: bool) -> Node {
+    let label = label.into();
+    node(
+        id,
+        Kind::Button {
+            label,
+            enabled,
+            strong: false,
+        },
+    )
+}
+
+fn leave() -> Node {
+    press("leave", "更换 Roon Server", true)
+}
+
+fn row(number: usize, title: &str, subtitle: &str, right: &str) -> ListRow {
+    ListRow {
+        id: number.to_string(),
+        icon: None,
+        title: title.into(),
+        subtitle: subtitle.into(),
+        right: right.into(),
+        buttons: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::view::LINE;
     use super::*;
-    use crate::browse::Item;
     use crate::core::zone;
-    use ft_plugin_guest::core::protocol::FromPlugin;
-    use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node, RowButton};
     use ft_plugin_guest::{sent, Host};
     use serde_json::json;
-    use shown_pictures::Screen;
     use std::sync::mpsc::{channel, Receiver};
 
     struct Test {
@@ -733,40 +1083,12 @@ mod tests {
             self.ordered()
         }
 
-        fn act(&mut self, action: &str) -> Vec<Order> {
-            let (id, action) = ("actions".into(), action.into());
-            self.panel.event(Event::Acted { id, action });
-            self.ordered()
-        }
-
         fn row(&mut self, list: &str, row: &str) -> Vec<Order> {
             self.panel.event(Event::RowClicked {
                 list: list.into(),
                 row: row.into(),
             });
             self.ordered()
-        }
-
-        /// The menu of actions of the last tree, the first of which is what Enter does: what each does, and in brackets
-        /// one that cannot be done now.
-        fn actions(&self) -> Vec<(String, String)> {
-            let tree = self.panel.drawn.as_ref().unwrap();
-            let Kind::Actions { actions } = &tree.find("actions").unwrap().kind else {
-                panic!()
-            };
-            let action = |a: &Action| match a.enabled {
-                true => (a.id.clone(), a.label.clone()),
-                false => (a.id.clone(), format!("({})", a.label)),
-            };
-            actions.iter().map(action).collect()
-        }
-
-        fn enter(&self) -> String {
-            self.actions().swap_remove(0).1
-        }
-
-        fn has(&self, id: &str) -> bool {
-            self.actions().iter().any(|a| a.0 == id)
         }
 
         fn ordered(&self) -> Vec<Order> {
@@ -793,9 +1115,9 @@ mod tests {
         let Kind::Column { children } = tree.root.kind else {
             panic!()
         };
-        // The menu has its own look, and the last line is there with every zone.
-        let own = |n: &&Node| n.id != "actions" && n.id != "how";
-        children.iter().filter(own).map(said).collect()
+        // The field to search with and the ways to the queue and the outputs are there with every zone.
+        let field = |n: &&Node| n.id != "search-row" && n.id != "sides";
+        children.iter().filter(field).map(said).collect()
     }
 
     fn said(node: &Node) -> String {
@@ -804,22 +1126,10 @@ mod tests {
             Kind::Text { text, .. } => text.clone(),
             Kind::Button { label, enabled, .. } if *enabled => format!("[{label} {}]", node.id),
             Kind::Button { label, .. } => format!("({label})"),
-            Kind::Progress { value: Some(value) } => format!("{value:.2}"),
-            Kind::Progress { value: None } => "…".into(),
+            Kind::Progress { value } => format!("{:.2}", value.unwrap()),
             Kind::Picture { .. } => "picture".into(),
             Kind::TextField { .. } => "field".into(),
-            Kind::Choice {
-                options,
-                chosen,
-                arrows,
-                ..
-            } => {
-                let arrows = if *arrows { "←→ " } else { "" };
-                format!("{arrows}{}", choice(options, chosen))
-            }
-            Kind::Select {
-                options, chosen, ..
-            } => format!("select {}", choice(options, chosen)),
+            Kind::Divider => "---".into(),
             Kind::Slider { value, max, .. } => format!("<{value}/{max} {}>", node.id),
             Kind::List { rows } => {
                 let row = |r: &ListRow| {
@@ -837,14 +1147,6 @@ mod tests {
         }
     }
 
-    fn choice(options: &[RowButton], chosen: &str) -> String {
-        let option = |o: &RowButton| match o.id == chosen {
-            true => format!("<{} {}>", o.label, o.id),
-            false => format!("{} {}", o.label, o.id),
-        };
-        options.iter().map(option).collect::<Vec<_>>().join(" | ")
-    }
-
     #[test]
     fn the_only_zone_is_shown_with_all_there_is_to_press() {
         let mut t = test(None);
@@ -855,25 +1157,13 @@ mod tests {
         let expected = [
             "歌",
             "歌手 · 专辑",
-            "0.32",
-            "[上一首 previous.0] [暂停 pause.0] (下一首) 1:05 / 3:20 · 区域1 [播放队列 queue]",
-            "音箱1  30 0.30 [− down.1] [+ up.1] [静音 mute.1]",
+            "0.32 1:05 / 3:20",
+            "区域1 · 正在播放",
+            "[上一首 previous.0] [暂停 pause.0] (下一首)",
+            "音箱1  30 [− down.1] [+ up.1] [静音 mute.1]",
+            "[更换 Roon Server leave]",
         ];
         assert_eq!(shown, expected);
-        let expected = [
-            ("pause.0", "暂停"),
-            ("previous.0", "上一首"),
-            ("next.0", "(下一首)"),
-            ("silence.0", "静音"),
-            ("queue", "播放队列"),
-            ("devices", "设备与分组"),
-            ("keys", "全局快捷键"),
-            ("leave", "更换 Roon Server"),
-        ];
-        assert_eq!(
-            t.actions(),
-            expected.map(|(id, label)| (id.to_string(), label.to_string()))
-        );
         assert_eq!(t.ordered(), [Order::Cover("cover of 歌".into())]);
         let what = "pause";
         assert_eq!(
@@ -892,7 +1182,9 @@ mod tests {
         let shown = t.told("Changed", radio);
         let expected = [
             "没有在播放",
-            "(上一首) [停止 stop.0] (下一首) R [播放队列 queue]",
+            "R · 正在播放",
+            "(上一首) [停止 stop.0] (下一首)",
+            "[更换 Roon Server leave]",
         ];
         assert_eq!(shown, expected);
     }
@@ -904,227 +1196,46 @@ mod tests {
         let steps = [
             (
                 json!({"shuffle": false, "loop": "disabled", "auto_radio": true}),
-                "",
+                "[随机：关 shuffle-on.0] [循环：关 loop-all.0] [Roon Radio：开 radio-off.0]",
                 [
-                    ("shuffle-on.0", "随机播放", "shuffle", json!(true)),
-                    ("loop-all.0", "循环播放全部", "loop", json!("loop")),
-                    ("radio-off.0", "关闭 Roon Radio", "auto_radio", json!(false)),
+                    ("shuffle", json!(true)),
+                    ("loop", json!("loop")),
+                    ("auto_radio", json!(false)),
                 ],
             ),
             (
                 json!({"shuffle": true, "loop": "loop", "auto_radio": false}),
-                " · 随机 · 循环全部",
+                "[随机：开 shuffle-off.0] [循环：全部 loop-one.0] [Roon Radio：关 radio-on.0]",
                 [
-                    ("shuffle-off.0", "关闭随机播放", "shuffle", json!(false)),
-                    ("loop-one.0", "只循环这一首", "loop", json!("loop_one")),
-                    ("radio-on.0", "打开 Roon Radio", "auto_radio", json!(true)),
+                    ("shuffle", json!(false)),
+                    ("loop", json!("loop_one")),
+                    ("auto_radio", json!(true)),
                 ],
             ),
             (
                 json!({"loop": "loop_one"}),
-                " · 单曲循环",
+                "[随机：关 shuffle-on.0] [循环：单曲 loop-off.0] [Roon Radio：关 radio-on.0]",
                 [
-                    ("shuffle-on.0", "随机播放", "shuffle", json!(true)),
-                    ("loop-off.0", "关闭循环", "loop", json!("disabled")),
-                    ("radio-on.0", "打开 Roon Radio", "auto_radio", json!(true)),
+                    ("shuffle", json!(true)),
+                    ("loop", json!("disabled")),
+                    ("auto_radio", json!(true)),
                 ],
             ),
         ];
-        for (settings, said, orders) in steps {
+        for (settings, line, orders) in steps {
             told["settings"] = settings;
             let shown = t.told("Subscribed", json!({"zones": [told]}));
-            let about = format!(" 1:05 / 3:20 · 区域1{said} [");
-            assert!(shown[3].contains(&about), "{}", shown[3]);
+            assert_eq!(shown[5], line);
             t.ordered();
-            for (id, label, name, to) in orders {
-                assert!(t.actions().contains(&(id.into(), label.into())));
+            for (button, (name, to)) in line
+                .split(['[', ']'])
+                .filter(|b| b.contains('.'))
+                .zip(orders)
+            {
                 let zone = "z1".into();
-                let done = [Order::Setting { zone, name, to }];
-                assert_eq!(t.act(id), done);
-                assert_eq!(t.click(id), done);
+                let id = button.rsplit(' ').next().unwrap();
+                assert_eq!(t.click(id), [Order::Setting { zone, name, to }]);
             }
-        }
-    }
-
-    #[test]
-    fn enter_plays_or_searches_and_never_leaves_what_is_there() {
-        let mut t = test(None);
-        t.panel.draw();
-        assert_eq!(t.enter(), "(正在连接…)");
-        assert!(!t.has("leave"));
-        t.panel.news(News::Lost);
-        assert_eq!(t.enter(), "(正在重连…)");
-        let server = "书房".into();
-        t.panel.news(News::Waiting { server });
-        assert_eq!(t.enter(), "(正在等待启用…)");
-        t.told("Subscribed", json!({"zones": []}));
-        assert_eq!(t.enter(), "(没有播放区域)");
-        let two = json!([zone(1, "paused", "A", 1), zone(2, "paused", "B", 2)]);
-        t.told("Subscribed", json!({"zones": two}));
-        assert_eq!(t.enter(), "(先选播放区域)");
-        let play = |state: &str, pause: bool, play: bool| {
-            let mut told = zone(1, state, "A", 30);
-            told["is_pause_allowed"] = json!(pause);
-            told["is_play_allowed"] = json!(play);
-            json!({"zones": [told]})
-        };
-        let mut t = test(None);
-        for (state, pause, may, first) in [
-            ("playing", true, false, "暂停"),
-            ("playing", false, false, "停止"),
-            ("paused", false, true, "播放"),
-            ("stopped", false, false, "(播放)"),
-        ] {
-            t.told("Subscribed", play(state, pause, may));
-            assert_eq!(t.enter(), first);
-        }
-        // With a word in the box it searches, from every page of the zone.
-        t.told("Subscribed", play("playing", true, false));
-        t.panel.input("  一二三四五六七八九十一二三 ");
-        assert_eq!(t.enter(), "搜索「一二三四五六七八九十一二…」");
-        t.panel.input("周");
-        for page in ["queue", "devices"] {
-            t.click(page);
-            assert_eq!(t.enter(), "搜索「周」");
-            assert!(!t.has(page), "it is there already");
-        }
-        t.click("keys");
-        assert_eq!(t.enter(), "(保存快捷键)");
-        t.click("close-side");
-        t.act("search");
-        assert_eq!(t.enter(), "(正在搜索…)");
-        let list = vec![item("B", Some("kb"))];
-        let heard = Heard::Page(page(1, 1, list));
-        t.panel.news(News::Browse { ask: 2, heard });
-        // Enter once more, on the same word, leaves what it found.
-        assert_eq!(t.enter(), "重新搜索");
-        t.panel.input("林");
-        assert_eq!(t.enter(), "搜索「林」");
-        t.panel.input("");
-        assert_eq!(t.enter(), "返回播放");
-    }
-
-    #[test]
-    fn what_the_panel_is_opened_with_is_searched_for_once_there_is_a_zone() {
-        let entered = |t: &mut Test, text: &str| {
-            t.panel.input(text);
-            t.panel.event(Event::Entered { text: text.into() });
-        };
-        let search = |output: &str, text: &str| Order::Browse {
-            output: output.into(),
-            step: Step::Search(text.into()),
-            ask: 1,
-        };
-        let one = json!({"zones": [zone(1, "playing", "A", 30)]});
-        let mut t = test(None);
-        entered(&mut t, " 周 ");
-        assert_eq!(t.ordered(), []);
-        assert_eq!(
-            t.told("Subscribed", one.clone())[0],
-            "正在搜索「周」… [返回播放 close]"
-        );
-        assert_eq!(t.ordered()[0], search("o1", "周"));
-        // Once.
-        t.click("close");
-        t.ordered();
-        t.told("Subscribed", one.clone());
-        assert_eq!(t.ordered(), []);
-        // Not when it was taken back in the meantime.
-        let mut t = test(None);
-        entered(&mut t, "周");
-        t.panel.input("");
-        t.told("Subscribed", one.clone());
-        assert!(t.panel.search.found.is_none());
-        // With several zones, in the one that is chosen then.
-        let mut t = test(None);
-        entered(&mut t, "周");
-        let two = json!([zone(1, "paused", "A", 1), zone(2, "paused", "B", 2)]);
-        assert_eq!(
-            t.told("Subscribed", json!({"zones": two}))[0],
-            "选择播放区域"
-        );
-        let ordered = t.row("zones", "1");
-        assert_eq!(ordered[..2], [Order::Keep("o2".into()), search("o2", "周")]);
-        // There is one already.
-        let mut t = test(None);
-        t.told("Subscribed", one);
-        t.ordered();
-        entered(&mut t, "周");
-        assert_eq!(t.ordered(), [search("o1", "周")]);
-        // What is typed for the hotkeys meanwhile is not lost: it is searched for after that.
-        let mut t = test(None);
-        entered(&mut t, "周");
-        t.click("keys");
-        let one = json!({"zones": [zone(1, "playing", "A", 30)]});
-        t.told("Subscribed", one);
-        assert!(matches!(t.panel.side, Some(Side::Keys { .. })));
-        assert!(t.panel.search.found.is_none());
-        t.ordered();
-        assert_eq!(t.click("close-side"), [search("o1", "周")]);
-    }
-
-    #[test]
-    fn all_the_outputs_of_a_zone_are_muted_and_heard_again() {
-        let mut t = test(None);
-        let mut told = zone(1, "playing", "A", 30);
-        let mut other = zone(2, "playing", "A", 30)["outputs"][0].clone();
-        other["volume"]["is_muted"] = json!(true);
-        let mut fixed = other.clone();
-        (fixed["output_id"], fixed["volume"]) = (json!("o3"), Value::Null);
-        let outputs = told["outputs"].as_array_mut().unwrap();
-        outputs.extend([other, fixed]);
-        t.told("Subscribed", json!({"zones": [told]}));
-        t.ordered();
-        let mute = |output: &str, on| Order::Mute {
-            output: output.into(),
-            on,
-        };
-        // Only those that are not yet as they are to be.
-        assert!(t.has("silence.0") && !t.has("unsilence.0"));
-        assert_eq!(t.act("silence.0"), [mute("o1", true)]);
-        told["outputs"][0]["volume"]["is_muted"] = json!(true);
-        t.told("Subscribed", json!({"zones": [told]}));
-        assert!(t.has("unsilence.0") && !t.has("silence.0"));
-        let both = [mute("o1", false), mute("o2", false)];
-        assert_eq!(t.act("unsilence.0"), both);
-    }
-
-    #[test]
-    fn a_volume_is_shown_within_its_limits() {
-        let mut t = test(None);
-        let mut at = |volume: Value| {
-            let mut told = zone(1, "playing", "A", 30);
-            told["outputs"][0]["volume"] = volume;
-            t.told("Subscribed", json!({"zones": [told]}))[4].clone()
-        };
-        let shown = at(json!({"type": "db", "min": -80, "max": 0, "value": -40, "step": 1}));
-        assert!(shown.contains(" 0.50 "), "{shown}");
-        let limited = json!({"type": "number", "min": 0, "max": 100, "value": 30, "step": 1, "soft_limit": 60});
-        let shown = at(limited);
-        assert!(shown.contains(" 0.50 "), "{shown}");
-        // Over it already, and with nothing between the ends.
-        let over = json!({"type": "number", "min": 0, "max": 100, "value": 90, "step": 1, "soft_limit": 60});
-        assert!(at(over).contains(" 1.00 "));
-        let none = json!({"type": "number", "min": 5, "max": 5, "value": 5, "step": 1});
-        assert!(!at(none).contains("0."));
-    }
-
-    #[test]
-    fn a_song_of_no_length_has_no_slider() {
-        for (length, at, expected) in [
-            (json!(0.4), 0.0, "0.00"),
-            (json!(200), 500.0, "<200/200 seek.1>"),
-            (json!(0), 3.0, "(上一首)"),
-            (Value::Null, 3.0, "(上一首)"),
-        ] {
-            let mut t = test(None);
-            let mut told = zone(1, "playing", "A", 30);
-            told["is_seek_allowed"] = json!(true);
-            told["is_previous_allowed"] = json!(false);
-            told["now_playing"]["length"] = length;
-            told["now_playing"]["seek_position"] = json!(at);
-            let shown = t.told("Subscribed", json!({"zones": [told]}));
-            assert!(shown[2].starts_with(expected), "{shown:?}");
         }
     }
 
@@ -1168,22 +1279,27 @@ mod tests {
             drawn()
         };
         assert_eq!(t.click("search"), [go(1, Step::Search("a".into()))]);
-        assert_eq!(drawn(), ["正在搜索「a」… [返回播放 close]", "…"]);
-        // A search begun meanwhile is the one that is waited for.
-        t.panel.input(" b ");
-        assert_eq!(t.act("search"), [go(2, Step::Search("b".into()))]);
-        sent();
+        assert_eq!(
+            drawn(),
+            ["正在搜索…", "[关闭搜索 close]", "[更换 Roon Server leave]"]
+        );
+        // What is typed into the field counts as well, and a search begun meanwhile is the one that is waited for.
+        t.panel.event(Event::Submitted {
+            id: "text".into(),
+            value: " b ".into(),
+        });
+        assert_eq!(t.ordered(), [go(2, Step::Search("b".into()))]);
         let list = vec![item("组", None), item("B", Some("kb"))];
         assert_eq!(heard(&mut t, 1, Heard::Done), [""; 0]);
         let shown = heard(&mut t, 2, Heard::Page(page(1, 3, list)));
         assert_eq!(
-            shown,
+            shown[..3],
             [
-                "「b」的搜索结果 [更多 more.1] [返回播放 close]",
+                "「b」的搜索结果",
                 "1.0:组//; 1.1:B//",
+                "[更多 more.1] [关闭搜索 close]"
             ]
         );
-        assert!(t.has("more.1") && !t.has("back.1"));
         // What plays goes on behind it.
         assert_eq!(
             t.told(
@@ -1199,11 +1315,8 @@ mod tests {
         more.loaded = 3;
         let shown = heard(&mut t, 3, Heard::More(more));
         assert_eq!(
-            shown,
-            [
-                "「b」的搜索结果 [返回播放 close]",
-                "1.0:组//; 1.1:B//; 1.2:C//"
-            ]
+            shown[1..3],
+            ["1.0:组//; 1.1:B//; 1.2:C//", "[关闭搜索 close]"]
         );
         assert_eq!(t.row("found", "1.0"), []);
         assert_eq!(t.row("found", "1.9"), []);
@@ -1212,10 +1325,9 @@ mod tests {
         assert_eq!(t.row("found", "1.1"), []);
         let shown = heard(&mut t, 4, Heard::Page(page(2, 0, vec![])));
         assert_eq!(
-            shown,
-            ["L2 [返回上一层 back.2] [返回播放 close]", "没有找到"]
+            shown[..3],
+            ["L2", "没有找到", "[返回 back.2] [关闭搜索 close]"]
         );
-        assert_eq!(t.enter(), "返回上一层");
         // A press on the list before.
         assert_eq!(t.row("found", "1.1"), []);
         assert_eq!(t.click("back.2"), [go(5, Step::Back)]);
@@ -1229,7 +1341,6 @@ mod tests {
             text: text.into(),
             error,
         };
-        sent();
         t.panel.news(News::Browse {
             ask: 6,
             heard: said("no", true),
@@ -1269,8 +1380,9 @@ mod tests {
         assert_eq!(t.ordered(), []);
         // Left, the panel is as before; an answer comes too late.
         t.click("close");
-        let now = drawn();
-        assert_eq!((now.len(), &now[..2]), (whole.len(), &whole[..2]));
+        let mut now = drawn();
+        now[2] = whole[2].clone();
+        assert_eq!(now, whole);
         assert_eq!(heard(&mut t, 10, Heard::Done), [""; 0]);
         // A search that fails leaves nothing open, and neither does a zone that is gone.
         t.click("search");
@@ -1286,11 +1398,16 @@ mod tests {
         assert_eq!(shown[1], "7.0:加入队列//; 7.1:D//");
         assert_eq!(t.row("found", "1.0"), []);
         assert_eq!(t.row("found", "7.0"), [go(15, Step::Open("q".into()))]);
-        assert_eq!(heard(&mut t, 15, Heard::Done), shown);
+        assert_eq!(heard(&mut t, 15, Heard::Done), [""; 0]);
         assert_eq!(t.ordered(), []);
-        // A zone that is gone takes it along.
+        t.click("search");
+        // What was typed into the field is there again when the field is.
+        let (id, value) = ("text".into(), "typed".into());
+        t.panel.event(Event::Changed { id, value });
         t.told("Changed", json!({"zones_removed": ["z1"]}));
         assert_eq!(t.told("Subscribed", playing)[0], "A");
+        let field = t.panel.drawn.as_ref().unwrap().find("text").unwrap();
+        assert!(matches!(&field.kind, Kind::TextField { value, .. } if value == "typed"));
     }
 
     #[test]
@@ -1302,13 +1419,13 @@ mod tests {
             t.click("search");
             let heard = Heard::Page(page(1, 3, vec![item("A", None)]));
             t.panel.news(News::Browse { ask: 1, heard });
-            assert!(drawn()[0].ends_with(" [更多 more.1] [返回播放 close]"));
+            assert_eq!(drawn()[2], "[更多 more.1] [关闭搜索 close]");
             t.click("more.1");
             let mut more = page(1, count, vec![item("B", None); items]);
             more.loaded = loaded;
             let heard = Heard::More(more);
             t.panel.news(News::Browse { ask: 2, heard });
-            assert!(drawn()[0].ends_with("结果 [返回播放 close]"));
+            assert_eq!(drawn()[2], "[关闭搜索 close]");
         }
     }
 
@@ -1320,7 +1437,10 @@ mod tests {
             told["is_seek_allowed"] = json!(seek);
             json!({"zones": [told]})
         };
-        assert_eq!(t.told("Subscribed", song("A", true))[2], "<65/200 seek.1>");
+        assert_eq!(
+            t.told("Subscribed", song("A", true))[2],
+            "<65/200 seek.1> 1:05 / 3:20"
+        );
         t.ordered();
         let slide = |t: &mut Test, id: &str, value, done| {
             let id = id.into();
@@ -1333,7 +1453,10 @@ mod tests {
         };
         assert_eq!(slide(&mut t, "seek.1", 80, false), []);
         assert_eq!(slide(&mut t, "seek.1", 90, true), [to]);
-        assert_eq!(t.told("Subscribed", song("B", true))[2], "<65/200 seek.2>");
+        assert_eq!(
+            t.told("Subscribed", song("B", true))[2],
+            "<65/200 seek.2> 1:05 / 3:20"
+        );
         t.ordered();
         assert_eq!(slide(&mut t, "seek.1", 90, true), []);
         // More is queued, and this goes on.
@@ -1348,7 +1471,10 @@ mod tests {
             assert_eq!(slide(&mut t, "seek.2", 90, true).len(), 1);
         }
         // The same song once more in the queue.
-        assert_eq!(t.told("Subscribed", place(1, 0))[2], "<0/200 seek.3>");
+        assert_eq!(
+            t.told("Subscribed", place(1, 0))[2],
+            "<0/200 seek.3> 0:00 / 3:20"
+        );
         assert_eq!(slide(&mut t, "seek.2", 90, true), []);
         // And another, skipped to before that one had begun.
         t.told("Subscribed", place(0, 0));
@@ -1375,7 +1501,10 @@ mod tests {
         // And back to the same song before it, with neither begun.
         t.told("Subscribed", lasting(6, 980));
         assert_eq!(slide(&mut t, "seek.6", 90, true), []);
-        assert_eq!(t.told("Subscribed", song("B", false))[2], "0.32");
+        assert_eq!(
+            t.told("Subscribed", song("B", false))[2],
+            "0.32 1:05 / 3:20"
+        );
         assert_eq!(slide(&mut t, "seek.6", 90, true), []);
     }
 
@@ -1391,8 +1520,15 @@ mod tests {
             ask,
         };
         assert_eq!(t.click("queue"), [queue("z1", 1)]);
-        assert!(whole[3].ends_with("[播放队列（还有 299 首） queue]"));
-        assert_eq!(drawn(), ["播放队列 [返回播放 close-side]", "正在读取…"]);
+        assert_eq!(
+            drawn(),
+            [
+                "播放队列",
+                "正在读取…",
+                "[返回 close-side]",
+                "[更换 Roon Server leave]"
+            ]
+        );
         let items = json!({"items": [
             {"queue_item_id": 7, "length": 200, "image_key": "ka", "three_line": {"line1": "A", "line2": "歌手", "line3": "专辑"}},
             {"queue_item_id": 9, "length": 61},
@@ -1465,7 +1601,7 @@ mod tests {
             ]
         );
         assert_eq!(t.click("queue"), [queue("z5", 6)]);
-        assert!(drawn()[0].starts_with("播放队列 "));
+        assert_eq!(drawn()[0], "播放队列");
         // The outputs in its place, pressed before the panel showed the queue.
         assert_eq!(t.click("devices"), [Order::Unqueue]);
         assert_eq!(t.click("queue"), [queue("z5", 7)]);
@@ -1496,12 +1632,14 @@ mod tests {
         t.click("devices");
         let shown = drawn();
         let expected = [
-            "「区域1」的设备 [返回播放 close-side]",
+            "「区域1」的设备",
             "1:音箱1// [待机 sleep]",
             "加入分组，一起播放同样的音乐",
             "4:音箱2/A/已暂停",
             "把音乐转到别的区域",
             "2:区域2/A/已暂停; 3:区域3/A/已停止",
+            "[返回 close-side]",
+            "[更换 Roon Server leave]",
         ];
         assert_eq!(shown, expected);
         t.ordered();
@@ -1549,7 +1687,7 @@ mod tests {
         // Moved: that zone is shown, now and the next time.
         t.panel.news(News::Moved { ask: 1 });
         assert_eq!(t.ordered(), [Order::Keep("o3".into())]);
-        assert!(drawn()[3].contains(" · 区域3 · 已停止 "));
+        assert_eq!(drawn()[3], "区域3 · 已停止");
         // Not when the person searches in the zone that was shown, or chose another one, before it is done.
         t.panel.chosen = Some("o1".into());
         t.click("devices");
@@ -1563,7 +1701,7 @@ mod tests {
         assert_eq!(t.row("targets", "3"), [transfer(4)]);
         t.click("close-side");
         t.row("zones", "3");
-        t.row("zones", "5");
+        t.row("zones", "6");
         t.panel.news(News::Moved { ask: 4 });
         assert_eq!(t.ordered(), []);
         assert_eq!(t.panel.chosen.as_deref(), Some("o1"));
@@ -1579,7 +1717,7 @@ mod tests {
         t.ordered();
         // What there is has to be known first, or saving one would take the others away.
         t.click("keys");
-        assert_eq!(drawn()[0], "全局快捷键 (保存快捷键) [返回 close-side]");
+        assert_eq!(drawn()[5], "(保存快捷键)");
         let (id, value) = ("key-play".into(), "ctrl+alt+x".into());
         t.panel.event(Event::Submitted { id, value });
         assert_eq!(t.click("save-keys"), []);
@@ -1592,11 +1730,9 @@ mod tests {
         t.click("keys");
         let row = |id: &str, label: &str| format!("{label} field{id}");
         let shown = drawn();
-        assert_eq!(
-            shown[0],
-            "全局快捷键 [保存快捷键 save-keys] [返回 close-side]"
-        );
+        assert_eq!(shown[0], "全局快捷键");
         assert_eq!(shown[2], row("", "播放 / 暂停"));
+        assert_eq!(shown[5], "[保存快捷键 save-keys]");
         let write = |t: &mut Test, id: &str, value: &str| {
             let (id, value) = (id.into(), value.into());
             t.panel.event(Event::Changed { id, value });
@@ -1696,6 +1832,16 @@ mod tests {
         assert_eq!([value("key-play"), value("key-next")], ["", "Ctrl+Alt+N"]);
         t.click("save-keys");
         assert!(matches!(&t.panel.side, Some(Side::Keys { wrong, .. }) if wrong.len() == 1));
+        // The field to search with comes back as it was.
+        t.click("close-side");
+        typed(&mut t, "text", "周");
+        t.click("keys");
+        t.click("close-side");
+        let tree = t.panel.drawn.clone().unwrap();
+        let Kind::TextField { value, .. } = &tree.find("text").unwrap().kind else {
+            panic!()
+        };
+        assert_eq!(value, "周");
     }
 
     #[test]
@@ -1777,24 +1923,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cover_is_there_again_after_another_page() {
-        let mut t = test(None);
-        let mut screen = Screen::default();
-        let playing = json!({"zones": [zone(1, "playing", "A", 30)]});
-        t.zones.hear("Subscribed", &playing);
-        t.panel.news(News::Zones(t.zones.clone()));
-        let (key, picture) = ("cover of A".into(), Some(b"a".to_vec()));
-        t.panel.news(News::Cover { key, picture });
-        for page in ["queue", "devices", "keys"] {
-            t.click(page);
-            t.click("close-side");
-            screen.take(&sent());
-            let cover = Some(&b"a"[..]);
-            assert_eq!(screen.pictures().collect::<Vec<_>>(), [(COVER.0, cover)]);
-        }
-    }
-
-    #[test]
     fn one_volume_at_a_time_and_never_over_the_limit() {
         let mut t = test(None);
         t.told(
@@ -1819,16 +1947,16 @@ mod tests {
         // What is shown is what the server says.
         let at = |value| json!({"zones_changed": [zone(1, "playing", "A", value)]});
         let shown = t.told("Changed", at(99));
-        assert_eq!(shown[4], "音箱1  99 0.99 [− down.1] [+ up.1] [静音 mute.1]");
+        assert_eq!(shown[5], "音箱1  99 [− down.1] [+ up.1] [静音 mute.1]");
         assert_eq!(t.ordered(), []);
         assert_eq!(t.click("up.1"), [to(2, 100.0)]);
         let shown = t.told("Changed", at(100));
-        assert_eq!(shown[4], "音箱1  100 1.00 [− down.1] (+) [静音 mute.1]");
+        assert_eq!(shown[5], "音箱1  100 [− down.1] (+) [静音 mute.1]");
         assert_eq!(t.click("up.1"), []);
         // Somebody else's volume comes while ours is on its way: ours is still to come, and is waited for.
         assert_eq!(t.click("down.1"), [to(3, 99.0)]);
         let shown = t.told("Changed", at(20));
-        assert_eq!(shown[4], "音箱1  20 0.20 [− down.1] [+ up.1] [静音 mute.1]");
+        assert_eq!(shown[5], "音箱1  20 [− down.1] [+ up.1] [静音 mute.1]");
         assert_eq!(t.click("down.1"), []);
         t.told("Changed", at(99));
         assert_eq!(t.click("down.1"), [to(4, 98.0)]);
@@ -1860,14 +1988,14 @@ mod tests {
         muted["outputs"][0]["volume"]["is_muted"] = json!(true);
         let shown = t.told("Changed", json!({"zones_changed": [muted]}));
         assert_eq!(
-            shown[4],
-            "音箱1  50（已静音） 0.50 [− down.1] [+ up.1] [取消静音 unmute.1]"
+            shown[5],
+            "音箱1  50（已静音） [− down.1] [+ up.1] [恢复 unmute.1]"
         );
         assert_eq!(t.click("unmute.1"), [mute(false)]);
         let mut blind = zone(1, "playing", "A", 50);
         blind["outputs"][0]["volume"] = json!({"type": "incremental"});
         let shown = t.told("Changed", json!({"zones_changed": [blind]}));
-        assert_eq!(shown[4], "音箱1 [− down.1] [+ up.1]");
+        assert_eq!(shown[5], "音箱1 [− down.1] [+ up.1]");
         let nudge = Order::Nudge {
             output: "o1".into(),
             up: true,
@@ -1880,7 +2008,11 @@ mod tests {
         let mut t = test(None);
         let zones = json!([zone(1, "paused", "A", 1), zone(2, "stopped", "B", 2)]);
         let shown = t.told("Subscribed", json!({"zones": zones}));
-        let expected = ["选择播放区域", "0:区域1/A/已暂停; 1:区域2/B/已停止"];
+        let expected = [
+            "选择播放区域",
+            "0:区域1/A/已暂停; 1:区域2/B/已停止",
+            "[更换 Roon Server leave]",
+        ];
         assert_eq!(shown, expected);
         let ordered = t.row("zones", "1");
         assert_eq!(
@@ -1889,19 +2021,10 @@ mod tests {
         );
         let shown = drawn();
         assert_eq!(shown[0], "B");
-        assert_eq!(shown[5], "←→ 区域1 0 | <区域2 1>");
-        // The arrows go through what is in the box, once there is something.
-        t.panel.input("b");
-        assert_eq!(drawn()[5], "区域1 0 | <区域2 1>");
-        t.panel.input("");
-        let chosen = |t: &mut Test, option: &str| {
-            let (id, option) = ("zone-choice".into(), option.into());
-            t.panel.event(Event::Chosen { id, option });
-            t.ordered()
-        };
-        assert_eq!(chosen(&mut t, "0")[0], Order::Keep("o1".into()));
-        assert_eq!(chosen(&mut t, "1")[0], Order::Keep("o2".into()));
-        assert_eq!(chosen(&mut t, "9"), []);
+        assert_eq!(
+            shown[7..9],
+            ["播放区域", "0:区域1/A/已暂停; 1:区域2/B/正在显示"]
+        );
         // Grouped: another zone, with both outputs, the volume of each its own.
         let mut group = zone(3, "playing", "B", 2);
         let other = zone(1, "paused", "A", 1)["outputs"][0].clone();
@@ -1911,8 +2034,8 @@ mod tests {
             "Changed",
             json!({"zones_removed": ["z1", "z2"], "zones_added": [group]}),
         );
-        assert!(shown[3].contains(" · 区域3 ["));
-        assert!(shown[4].starts_with("音箱1  1 ") && shown[5].starts_with("音箱3  2 "));
+        assert_eq!(shown[3], "区域3 · 正在播放");
+        assert!(shown[5].starts_with("音箱1  1 ") && shown[6].starts_with("音箱3  2 "));
         // Gone: no other is taken in its place.
         let shown = t.told(
             "Changed",
@@ -1920,23 +2043,11 @@ mod tests {
         );
         assert_eq!(shown[0], "选择播放区域");
         assert_eq!(
-            t.click("pause.4"),
+            t.click("pause.3"),
             [Order::Control {
                 zone: "z3".into(),
                 what: "pause"
             }]
-        );
-    }
-
-    #[test]
-    fn many_zones_are_in_a_list_that_opens() {
-        let mut t = test(Some("o3"));
-        let mut zones: Vec<Value> = (1..=5).map(|n| zone(n, "paused", "A", 1)).collect();
-        zones[1]["state"] = json!("playing");
-        let shown = t.told("Subscribed", json!({"zones": zones}));
-        assert_eq!(
-            shown[5],
-            "select 区域1 2 | 区域2（播放中） 3 | <区域3 0> | 区域4 4 | 区域5 5"
         );
     }
 
@@ -1962,7 +2073,7 @@ mod tests {
     fn on_the_way_to_a_server_it_says_what_to_do() {
         let mut t = test(None);
         t.panel.draw();
-        assert_eq!(drawn(), ["正在连接 Roon Server…", "…"]);
+        assert_eq!(drawn(), ["正在连接 Roon Server…"]);
         t.panel.news(News::Found {
             servers: vec![],
             failed: Some("x".into()),
@@ -2014,7 +2125,7 @@ mod tests {
         t.panel.news(News::Refused("no".into()));
         assert!(drawn()[0].ends_with("：no"));
         t.panel.news(News::Lost);
-        assert_eq!(drawn()[2], "[更换 Roon Server leave]");
+        assert_eq!(drawn()[1], "[更换 Roon Server leave]");
         assert!(t.told("Subscribed", json!({"zones": []}))[0].starts_with("没有可用的播放区域"));
         t.panel.news(News::Failed);
         assert!(matches!(sent()[0].0, FromPlugin::Notify { .. }));
