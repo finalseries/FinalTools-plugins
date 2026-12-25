@@ -33,28 +33,32 @@ pub(crate) fn candidates(system: Encoding) -> Vec<Encoding> {
     all
 }
 
-/// Of bytes that are no UTF-8. When none is clearly more likely, it is that of the `system`.
-pub(crate) fn guess(bytes: &[u8], system: Encoding) -> Encoding {
-    let sample = sample(bytes);
-    let of = |encoding| score(&sample, encoding);
-    let all = candidates(system).into_iter().map(|e| (of(e), e));
-    let best = all.max_by_key(|(score, _)| *score);
-    best.filter(|(score, _)| *score > of(system) + CLEARLY)
+/// Of bytes that are no UTF-8, and whose last character may be cut off if they are `is_cut`. When none is clearly more
+/// likely, it is that of the `system`.
+pub(crate) fn guess(bytes: &[u8], is_cut: bool, system: Encoding) -> Encoding {
+    let sample = sample(bytes, is_cut);
+    let of_system = score(&sample, system);
+    let others = candidates(system).into_iter().filter(|e| *e != system);
+    let best = others
+        .map(|e| (score(&sample, e), e))
+        .max_by_key(|(score, _)| *score);
+    best.filter(|(score, _)| *score > of_system + CLEARLY)
         .map_or(system, |(_, encoding)| encoding)
 }
 
 /// Of each line that is not all ASCII what there is from the byte before the first other one on. No encoding here has an end
-/// of a line within a character, nor a character that begins with ASCII.
-fn sample(bytes: &[u8]) -> Vec<u8> {
+/// of a line within a character, nor a character that begins with ASCII. Each has its end but one that is cut off.
+fn sample(bytes: &[u8], is_cut: bool) -> Vec<u8> {
     let mut sample = Vec::new();
-    for line in bytes.split(|b| matches!(b, b'\n' | b'\r')) {
+    let mut lines = bytes.split(|b| matches!(b, b'\n' | b'\r')).peekable();
+    while let Some(line) = lines.next() {
         let Some(first) = line.iter().position(|b| !b.is_ascii()) else {
             continue;
         };
         let line = &line[first.saturating_sub(1)..];
         let room = ENOUGH - sample.len();
         sample.extend(&line[..line.len().min(room)]);
-        if line.len() >= room {
+        if line.len() >= room || (is_cut && lines.peek().is_none()) {
             break;
         }
         sample.push(b'\n');
@@ -98,6 +102,8 @@ fn double(sample: &[u8], encoding: Encoding) -> i32 {
         let second = sample.get(at + 1).copied();
         let long = match second {
             _ if is_japanese && matches!(first, 0x80 | 0xA0..=0xDF | 0xFD..) => 1,
+            // The euro sign.
+            _ if encoding == Encoding::GB18030 && first == 0x80 => 1,
             Some(b'0'..=b'9') if encoding == Encoding::GB18030 => 4,
             _ => 2,
         };
@@ -282,7 +288,7 @@ mod tests {
         ] {
             let mut wrong = std::collections::BTreeMap::<_, Vec<_>>::new();
             for (encoding, article) in &all {
-                let is = guess(&encoded(article, *encoding), system);
+                let is = guess(&encoded(article, *encoding), false, system);
                 // Both have the same letters for the languages of the articles, or nearly.
                 let is_same = *encoding == Encoding::WINDOWS_1252 && is.0 == rs::WINDOWS_1250;
                 if is != *encoding && !is_same {
@@ -305,30 +311,41 @@ mod tests {
     fn the_language_of_the_system_is_known_too() {
         let system = Encoding(rs::WINDOWS_1251);
         let russian = "Съешь ещё этих мягких французских булок, да выпей чаю. В чащах юга жил бы цитрус? Да, но фальшивый экземпляр!";
-        assert_eq!(guess(&encoded(russian, system), system), system);
+        assert_eq!(guess(&encoded(russian, system), false, system), system);
         let system = Encoding(rs::WINDOWS_1250);
         let czech = "Příliš žluťoučký kůň úpěl ďábelské ódy. Vypětá dcéra grófa Maxwella s IQ nižším ako kôň núti čeľaď hrýzť hŕbu jabĺk.";
-        assert_eq!(guess(&encoded(czech, system), system), system);
+        assert_eq!(guess(&encoded(czech, system), false, system), system);
     }
 
     #[test]
     fn a_word_or_two_go_by_the_system() {
         for system in candidates(Encoding::BIG5) {
             for bytes in [&b"a \xA1\xB1"[..], b"\xB0\xA1\n", b"25\xB0C"] {
-                assert_eq!(guess(bytes, system), system, "{bytes:?} {}", system.name());
+                assert_eq!(
+                    guess(bytes, false, system),
+                    system,
+                    "{bytes:?} {}",
+                    system.name()
+                );
             }
         }
+        // "€中"
+        let euro = guess(b"\x80\xD6\xD0", false, Encoding::GB18030);
+        assert_eq!(euro, Encoding::GB18030);
         // Unless they mean nothing there.
-        let degrees = guess(b"25 \xB0\n", Encoding::BIG5);
+        let degrees = guess(b"25 \xB0\n", false, Encoding::BIG5);
         assert_eq!(degrees, Encoding::WINDOWS_1252);
         let accent = encoded("cafétéria", Encoding::WINDOWS_1252);
-        assert_eq!(guess(&accent, Encoding::BIG5), Encoding::WINDOWS_1252);
+        assert_eq!(
+            guess(&accent, false, Encoding::BIG5),
+            Encoding::WINDOWS_1252
+        );
         // Of anything there comes something.
         for seed in 0..2_000_u32 {
             let byte =
                 |n: u32| (seed.wrapping_mul(2_654_435_761).wrapping_add(n * 40_503) >> 13) as u8;
             let bytes: Vec<u8> = (0..seed % 40).map(byte).collect();
-            guess(&bytes, Encoding::BIG5);
+            guess(&bytes, seed % 2 == 0, Encoding::BIG5);
         }
     }
 
@@ -339,14 +356,14 @@ mod tests {
             "错误：无法打开文件，请检查路径是否正确，然后再试一次。",
             Encoding::GB18030,
         ));
-        assert_eq!(guess(&bytes, Encoding::BIG5), Encoding::GB18030);
+        assert_eq!(guess(&bytes, false, Encoding::BIG5), Encoding::GB18030);
         // All in one line, and with more than is looked at.
         let mut line = vec![b'a'; 1 << 20];
         line.extend(encoded(
             &"設定檔案的內容已經更新，".repeat(20_000),
             Encoding::BIG5,
         ));
-        assert_eq!(sample(&line).len(), ENOUGH);
-        assert_eq!(guess(&line, Encoding::GB18030), Encoding::BIG5);
+        assert_eq!(sample(&line, false).len(), ENOUGH);
+        assert_eq!(guess(&line, false, Encoding::GB18030), Encoding::BIG5);
     }
 }

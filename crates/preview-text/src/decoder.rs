@@ -49,25 +49,68 @@ impl Decoder for Text {
             Kind::Marked(_) | Kind::Wide(_) | Kind::Plain => {}
         }
         let size = input.size();
-        let end = size.min(LIMIT);
-        let (mut at, mut long) = (0, FIRST);
-        let mut part = Vec::new();
-        while at < end {
-            let left = usize::try_from(end - at).unwrap_or(usize::MAX);
-            part.resize(long.min(left), 0);
-            let n = input.read_at(at, &mut part)?;
-            if n == 0 {
-                // It was cut meanwhile.
-                break;
-            }
-            at += n as u64;
-            out.part(&part[..n], at, Some(size));
-            long = (long * 2).min(MOST);
+        hand_over(
+            size,
+            |at, into| Ok(input.read_at(at, into)?),
+            |bytes, shown| out.part(bytes, shown, Some(size)),
+        )
+    }
+}
+
+/// The first [`LIMIT`] bytes of `size`, in parts, each with how much there was up to its end.
+fn hand_over(
+    size: u64,
+    mut read: impl FnMut(u64, &mut [u8]) -> Result<usize, Problem>,
+    mut tell: impl FnMut(&[u8], u64),
+) -> Result<Extent, Problem> {
+    let end = size.min(LIMIT);
+    let (mut at, mut long) = (0, FIRST);
+    let mut part = Vec::new();
+    while at < end {
+        let left = usize::try_from(end - at).unwrap_or(usize::MAX);
+        part.resize(long.min(left), 0);
+        let n = read(at, &mut part)?;
+        if n == 0 {
+            // The file was cut meanwhile.
+            break;
         }
-        Ok(if size > LIMIT {
-            Extent::Part
-        } else {
-            Extent::Whole
-        })
+        at += n as u64;
+        tell(&part[..n], at);
+        long = (long * 2).min(MOST);
+    }
+    Ok(if at < size {
+        Extent::Part
+    } else {
+        Extent::Whole
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of a file that was said to have `size` bytes and has `there`: how much is told, and as what.
+    fn told(size: u64, there: u64) -> (u64, Extent) {
+        let mut all = 0;
+        let read = |at: u64, into: &mut [u8]| {
+            let left = usize::try_from(there.saturating_sub(at)).unwrap();
+            Ok(left.min(into.len()))
+        };
+        let extent = hand_over(size, read, |bytes, shown| {
+            all += bytes.len() as u64;
+            assert_eq!(all, shown);
+        });
+        (all, extent.unwrap())
+    }
+
+    #[test]
+    fn what_is_not_all_there_is_said_to_be_a_part() {
+        for size in [1, FIRST as u64, FIRST as u64 + 1, LIMIT] {
+            assert_eq!(told(size, size), (size, Extent::Whole));
+            // It was cut while it was read.
+            assert_eq!(told(size, size - 1), (size - 1, Extent::Part));
+            assert_eq!(told(size, 0), (0, Extent::Part));
+        }
+        assert_eq!(told(LIMIT + 1, LIMIT + 1), (LIMIT, Extent::Part));
     }
 }

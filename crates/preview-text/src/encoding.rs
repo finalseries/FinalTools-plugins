@@ -135,7 +135,7 @@ impl Chosen {
         } else if is_mostly_utf8(whole) {
             guess(Encoding::UTF_8)
         } else {
-            guess(guess::guess(bytes, system))
+            guess(guess::guess(bytes, is_cut, system))
         }
     }
 }
@@ -143,15 +143,13 @@ impl Chosen {
 /// Without the beginning of a character of UTF-8 at the end, if there is one.
 fn without_half(bytes: &[u8]) -> &[u8] {
     for back in 1..=bytes.len().min(3) {
-        let at = bytes.len() - back;
-        let long = match bytes[at] {
-            0x80..=0xBF => continue,
-            0xC2..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF4 => 4,
-            _ => 1,
-        };
-        return if long > back { &bytes[..at] } else { bytes };
+        let (before, last) = bytes.split_at(bytes.len() - back);
+        if matches!(last[0], 0x80..=0xBF) {
+            continue;
+        }
+        // Not when nothing that follows could make it a character.
+        let is_half = std::str::from_utf8(last).is_err_and(|e| e.error_len().is_none());
+        return if is_half { before } else { bytes };
     }
     bytes
 }
@@ -238,6 +236,25 @@ mod tests {
             assert_eq!(decoded(encoding, bytes, true), (text.into(), false));
             assert!(decoded(encoding, bytes, false).1);
         }
+    }
+
+    #[test]
+    fn what_no_character_begins_with_is_not_taken_for_a_half() {
+        for end in [&b"\xE0\x80"[..], b"\xED\xA0", b"\xF4\x90", b"\xC0", b"\xFF"] {
+            let bytes = [b"ascii ", end].concat();
+            assert!(Encoding::UTF_8.decode(&bytes, true).broken, "{end:X?}");
+            let chosen = Chosen::of(&bytes, true, Encoding::BIG5);
+            assert!(chosen.guessed, "{end:X?}");
+        }
+    }
+
+    #[test]
+    fn a_half_at_the_end_is_nothing_against_an_encoding() {
+        // "一國", of which the last byte is not there.
+        let bytes = b"\xA4\x40\xB0";
+        let chosen = Chosen::of(bytes, true, Encoding::BIG5);
+        assert_eq!(chosen.encoding, Encoding::BIG5);
+        assert_eq!(decoded(chosen.encoding, bytes, true), ("一".into(), false));
     }
 
     #[test]
