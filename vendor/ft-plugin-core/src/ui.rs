@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::document;
-use crate::protocol::{FileId, PictureId};
+use crate::protocol::{FileId, Glow, Level, PictureId, Ring, MAX_RINGS};
 
 /// Components in one tree.
 pub const MAX_NODES: usize = 2_000;
@@ -54,6 +54,12 @@ pub const MAX_TILES: usize = 200;
 pub const MAX_COLUMNS: u8 = 8;
 /// Spots on one picture.
 pub const MAX_SPOTS: usize = 32;
+/// Dials side by side.
+pub const MAX_DIALS: usize = 5;
+/// Lines at the foot of a dial.
+pub const MAX_DIAL_LINES: usize = 3;
+/// Buttons of one dial.
+pub const MAX_DIAL_BUTTONS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -179,6 +185,10 @@ pub enum Kind {
         #[serde(default)]
         chosen: String,
     },
+    /// Cards of one size side by side, each about one thing of which a part is left: rings around its sign, and a number.
+    /// Three or more stand; one or two lie, the rings beside the words. A press on one of its buttons is
+    /// [`Event::RowButton`], with the dial as the row.
+    Dials { dials: Vec<Dial> },
     /// Rows like the input window's result rows. A press on a row is [`Event::RowClicked`]; a press on a row's
     /// button is [`Event::RowButton`].
     List { rows: Vec<ListRow> },
@@ -279,6 +289,70 @@ pub struct RowButton {
     pub label: String,
 }
 
+/// One card of [`Kind::Dials`]. What is empty takes no room, and what has no room beside the others is cut off, so a plug-in
+/// breaks a long line itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dial {
+    /// Unique within its component. Rings of a dial that was there in the tree before turn from where they were.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Picture>,
+    /// The outer one first. Without any the sign is drawn faint: nothing is known.
+    #[serde(default)]
+    pub rings: Vec<Ring>,
+    pub title: String,
+    /// Whose it is, in the hint style.
+    #[serde(default)]
+    pub subtitle: String,
+    /// The number, large, with `unit` small after it. `level` is its colour: only `error` has one of its own.
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub level: Level,
+    /// What the number is, and more about it in the hint style.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub note: String,
+    /// Under a line of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<DialLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<DialButton>,
+    /// Under the buttons, in the colour of the glow of the one that glows most.
+    #[serde(default)]
+    pub foot: String,
+    /// What it shows is being asked for again, or old: its rings and its number are paler.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pale: bool,
+}
+
+/// Something and how much of it, at the two ends of a line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialLine {
+    pub left: String,
+    pub right: String,
+    #[serde(default)]
+    pub level: Level,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialButton {
+    /// Unique on its dial.
+    pub id: String,
+    pub label: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Filled with the accent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strong: bool,
+    /// What it offers is over soon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
+}
+
 /// One thing that can be done on a panel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Action {
@@ -374,6 +448,7 @@ pub enum Event {
     /// Files dropped on a drop zone. Each gets a [`FileId`] the plug-in reads it through; the host keeps the paths.
     Dropped { id: String, files: Vec<DroppedFile> },
     RowClicked { list: String, row: String },
+    /// A button of a list's row, or of a dial.
     RowButton { list: String, row: String, button: String },
     /// Another option of choice or select `id`.
     Chosen { id: String, option: String },
@@ -433,6 +508,9 @@ pub enum Fault {
     Gallery(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
+    /// No dials or more than [`MAX_DIALS`]; one with more rings, lines or buttons than it may have, a ring over 100, or a
+    /// button with a glow that does not fit ([`Glow::fits`]).
+    Dials(String),
     /// A text area of no lines or more than [`MAX_LINES`].
     Lines(String),
     /// No actions or more than [`MAX_ACTIONS`], a second [`Kind::Actions`], a shortcut that is none, or one given twice.
@@ -518,6 +596,11 @@ impl Tree {
     /// Whether gallery `id` is there and has `tile`.
     pub fn has_tile(&self, id: &str, tile: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Gallery { tiles, .. }) if tiles.iter().any(|t| t.id == tile))
+    }
+
+    /// Whether dials `id` are there and `dial` of them has `button`, enabled.
+    pub fn dial_has(&self, id: &str, dial: &str, button: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { dials }) if dials.iter().any(|d| d.id == dial && d.buttons.iter().any(|b| b.id == button && b.enabled)))
     }
 
     /// Whether picture `id` is there and has `spot`.
@@ -677,6 +760,21 @@ impl Node {
                     return Err(Fault::Gallery(self.id.clone()));
                 }
             }
+            Kind::Dials { dials } => {
+                unique(dials.iter().map(|d| d.id.as_str()))?;
+                for d in dials {
+                    unique(d.buttons.iter().map(|b| b.id.as_str()))?;
+                    let lines = d.lines.iter().flat_map(|l| [&l.left, &l.right]);
+                    let texts = [&d.title, &d.subtitle, &d.value, &d.unit, &d.label, &d.note, &d.foot].into_iter().chain(lines);
+                    texts.chain(d.buttons.iter().map(|b| &b.label)).try_for_each(|t| text(t, MAX_TEXT))?;
+                }
+                let fits = |d: &Dial| {
+                    d.rings.len() <= MAX_RINGS && d.rings.iter().all(|r| r.value <= 100) && d.lines.len() <= MAX_DIAL_LINES && d.buttons.len() <= MAX_DIAL_BUTTONS && d.buttons.iter().all(|b| b.glow.is_none_or(|g| g.fits()))
+                };
+                if !(1..=MAX_DIALS).contains(&dials.len()) || !dials.iter().all(fits) {
+                    return Err(Fault::Dials(self.id.clone()));
+                }
+            }
             Kind::Picture { caption, spots, .. } => {
                 text(caption, MAX_TEXT)?;
                 unique(spots.iter().map(|s| s.id.as_str()))?;
@@ -722,6 +820,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{GlowLook, MAX_GLOW};
 
     fn node(id: &str, kind: Kind) -> Node {
         Node { id: id.into(), kind }
@@ -795,6 +894,39 @@ mod tests {
         assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false, spots: vec![] });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r"}}"#).is_err(), "a component of no kind");
+    }
+
+    #[test]
+    fn dials_are_few_and_a_button_is_pressed_only_where_it_is() {
+        let button = |id: &str, enabled, glow| DialButton { id: id.into(), label: "x".into(), enabled, strong: false, glow };
+        let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
+        let ring = Ring { value: 100, level: Level::Info };
+        let dial = |id: &str| Dial { id: id.into(), rings: vec![ring; MAX_RINGS], title: "x".into(), buttons: vec![button("a", true, glow(MAX_GLOW)), button("b", false, None)], ..Dial::default() };
+        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials }) };
+        let ids = ["1", "2", "3", "4", "5", "6"];
+        let all = |n: usize| tree(ids[..n].iter().map(|id| dial(id)).collect());
+        assert_eq!((all(1).check(), all(MAX_DIALS).check()), (Ok(()), Ok(())));
+        for bad in [0, MAX_DIALS + 1] {
+            assert_eq!(all(bad).check(), Err(Fault::Dials("d".into())), "{bad}");
+        }
+        let line = DialLine { left: "x".into(), right: "y".into(), level: Level::Info };
+        let bad = [
+            Dial { rings: vec![ring; MAX_RINGS + 1], ..dial("1") },
+            Dial { rings: vec![Ring { value: 101, ..ring }], ..dial("1") },
+            Dial { lines: vec![line; MAX_DIAL_LINES + 1], ..dial("1") },
+            Dial { buttons: vec![button("a", true, None), button("b", true, None), button("c", true, None)], ..dial("1") },
+            Dial { buttons: vec![button("a", true, glow(MAX_GLOW + 1))], ..dial("1") },
+        ];
+        for d in bad {
+            assert_eq!(tree(vec![d.clone()]).check(), Err(Fault::Dials("d".into())), "{d:?}");
+        }
+        assert_eq!(tree(vec![dial("1"), dial("1")]).check(), Err(Fault::Duplicate("1".into())));
+        assert_eq!(tree(vec![Dial { note: "a\tb".into(), ..dial("1") }]).check(), Err(Fault::Text("d".into())));
+        let t = all(2);
+        assert!(t.dial_has("d", "2", "a"));
+        for (id, of, button) in [("d", "2", "b"), ("d", "2", "c"), ("d", "3", "a"), ("e", "2", "a")] {
+            assert!(!t.dial_has(id, of, button), "{id} {of} {button}");
+        }
     }
 
     /// A plug-in made for a later host has a line where its new component would be, and goes on.

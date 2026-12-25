@@ -1,0 +1,63 @@
+//! AI 额度, a FinalTools plug-in: how much is left of the person's plans with Claude, ChatGPT, Grok and Gemini, as rings at
+//! the end of the input row.
+//!
+//! A person may have several accounts with one service, and a reset card, which can be used from the panel.
+//!
+//! It asks the services' own command-line programs, which the person has and is signed in to ([`ask`]), and never looks at
+//! what they keep. [`hub::Hub`] knows what they said last and when to ask again: when the input window comes up and what is
+//! known is old, so nothing runs while nobody looks. [`draw`] makes the rings and the panel of it.
+
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+pub mod ask;
+pub mod draw;
+pub mod hub;
+pub mod kept;
+pub mod service;
+#[doc(hidden)]
+pub mod testing;
+#[allow(unsafe_code)]
+mod win;
+
+use std::sync::Arc;
+
+use ft_plugin_guest::core::protocol::ToPlugin;
+use ft_plugin_guest::{Host, Plugin};
+
+use hub::Hub;
+use kept::Store;
+
+#[derive(Default)]
+pub struct Quota(Option<Arc<Hub>>);
+
+impl Plugin for Quota {
+    fn started(&mut self, host: &mut Host) {
+        let folder = host.data_dir().to_path_buf();
+        let store = Store::new(folder);
+        let programs = Box::new(ask::Programs::new(store.clone()));
+        self.0 = Some(Hub::new(store, programs, host.remote()));
+    }
+
+    fn shown(&mut self, _: &mut Host) {
+        if let Some(hub) = &self.0 {
+            hub.look(false);
+        }
+    }
+
+    fn theme(&mut self, _: bool, _: &mut Host) {
+        if let Some(hub) = &self.0 {
+            hub.theme();
+        }
+    }
+
+    fn handle(&mut self, message: ToPlugin, _: &[u8], _: &mut Host) {
+        let Some(hub) = &self.0 else { return };
+        match message {
+            ToPlugin::Open { .. } => hub.open(),
+            ToPlugin::Close => hub.close(),
+            ToPlugin::Event { event } => hub.event(&event),
+            _ => {}
+        }
+    }
+}

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ft_plugin_core::manifest;
-use ft_plugin_core::protocol::{self, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, WriteOutcome};
+use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, ToolOutcome, WriteOutcome};
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
@@ -30,6 +30,7 @@ pub(crate) enum Outgoing {
     /// An answer of this module's own; so many may wait.
     Own(ToPlugin),
     Theme(bool),
+    Shown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ enum Pending {
     Write,
     Http,
     Save,
+    Tool,
 }
 
 /// Where the person typed a text, or set a number.
@@ -69,6 +71,7 @@ impl Pending {
             Pending::Write => ToPlugin::Written { request, outcome: WriteOutcome::Failed },
             Pending::Http => ToPlugin::Http { request, outcome: HttpOutcome::Unreachable },
             Pending::Save => ToPlugin::Saved { request, outcome: SaveOutcome::Failed },
+            Pending::Tool => ToPlugin::Tool { request, outcome: ToolOutcome::Unreachable },
         }
     }
 }
@@ -100,8 +103,10 @@ pub(crate) struct Session {
     picture_bytes: usize,
     /// Whether a `Save` goes to the program; otherwise it is answered with `Failed`.
     saves: bool,
-    /// The plug-in is handling an event and has not revealed a file for it.
-    may_reveal: bool,
+    /// How the plug-in's service stands; none for a plug-in that is no app, whose tools are refused.
+    app: Option<AppState>,
+    /// The plug-in is handling an event and has not opened a window for it, with `Reveal` or `Connect`.
+    may_show: bool,
     /// The request the plug-in was handed the answer to last, if the last thing it was handed is one.
     answered: Option<RequestId>,
     /// Where a text was longer than a frame holds: until the plug-in has the next one from each, what the person does is
@@ -130,7 +135,8 @@ impl Session {
             pictures: HashMap::new(),
             picture_bytes: 0,
             saves: false,
-            may_reveal: false,
+            app: None,
+            may_show: false,
             answered: None,
             unheard: Vec::new(),
             untold: false,
@@ -186,7 +192,7 @@ impl Session {
                 _ => break next,
             }
         };
-        self.may_reveal = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
+        self.may_show = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
         self.answered = if let Outgoing::Message(message, _) | Outgoing::Own(message) = &next { answers(message) } else { None };
         self.opening = matches!(next, Outgoing::Message(ToPlugin::Open { .. }, _));
         self.taken = false;
@@ -205,7 +211,7 @@ impl Session {
 
     /// The plug-in handled what it was handed last.
     pub(crate) fn done(&mut self) {
-        self.may_reveal = false;
+        self.may_show = false;
     }
 
     fn send(&mut self, message: ToPlugin, payload: Vec<u8>) {
@@ -236,7 +242,17 @@ impl Session {
             Some(Record::Failed) => (Some(RecordOutcome::Failed), Vec::new()),
             None => (None, Vec::new()),
         };
-        self.send(ToPlugin::Open { api: API, record }, bytes);
+        self.send(ToPlugin::Open { api: API, record, app: self.app }, bytes);
+    }
+
+    /// How the plug-in's service stands, told with the next `Open` and, when it is another while the panel is open, at
+    /// once. The program says it before the first `Open`, or never.
+    pub(crate) fn app(&mut self, app: AppState) {
+        if self.app.replace(app) == Some(app) || !self.open {
+            return;
+        }
+        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::App { .. }, _)));
+        self.send(ToPlugin::App { app }, Vec::new());
     }
 
     /// The panel closes. What waited for it is not handed over any more; an `Open` still waiting is taken back.
@@ -251,9 +267,14 @@ impl Session {
     /// This was longer than a frame may be: a response is told as too large, and anything else is passed over, which the
     /// person is told of when it was theirs.
     pub(crate) fn too_long(&mut self, message: ToPlugin) {
-        self.may_reveal = false;
-        if let ToPlugin::Http { request, .. } = message {
-            self.queue.push_front(Outgoing::Message(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }, Vec::new()));
+        self.may_show = false;
+        let answer = match message {
+            ToPlugin::Http { request, .. } => Some(ToPlugin::Http { request, outcome: HttpOutcome::TooLarge }),
+            ToPlugin::Tool { request, .. } => Some(ToPlugin::Tool { request, outcome: ToolOutcome::TooLarge }),
+            _ => None,
+        };
+        if let Some(answer) = answer {
+            self.queue.push_front(Outgoing::Message(answer, Vec::new()));
             return;
         }
         let typed = Typed::of(&message);
@@ -288,14 +309,14 @@ impl Session {
     }
 
     fn shut(&mut self, tell: bool) {
-        (self.open, self.told, self.opening, self.may_reveal) = (false, false, false, false);
+        (self.open, self.told, self.opening, self.may_show) = (false, false, false, false);
         self.unheard.clear();
         self.untold = false;
         self.tree = None;
         self.files.clear();
         self.pictures.clear();
         self.picture_bytes = 0;
-        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::Open { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. }, _)));
+        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. }, _)));
         if tell {
             self.send(ToPlugin::Close, Vec::new());
         }
@@ -310,6 +331,12 @@ impl Session {
     pub(crate) fn theme(&mut self, dark: bool) {
         self.queue.retain(|o| !matches!(o, Outgoing::Theme(_)));
         self.queue.push_back(Outgoing::Theme(dark));
+    }
+
+    pub(crate) fn shown(&mut self) {
+        if !self.queue.contains(&Outgoing::Shown) {
+            self.queue.push_back(Outgoing::Shown);
+        }
     }
 
     pub(crate) fn input(&mut self, text: &str) {
@@ -478,6 +505,17 @@ impl Session {
         self.send(ToPlugin::Saved { request, outcome }, Vec::new());
     }
 
+    /// `result` is what the tool gave, with `Done`.
+    pub(crate) fn tool_done(&mut self, request: RequestId, outcome: ToolOutcome, result: Vec<u8>) {
+        let Some(request) = self.answered(request, Pending::Tool) else { return };
+        let (outcome, result) = match outcome {
+            ToolOutcome::Done if result.len() > self.payload_limit() || !self.has_room(result.len()) => (ToolOutcome::TooLarge, Vec::new()),
+            ToolOutcome::Done => (ToolOutcome::Done, result),
+            other => (other, Vec::new()),
+        };
+        self.send(ToPlugin::Tool { request, outcome }, result);
+    }
+
     /// An answer of this module's own. So many may wait: a plug-in that asks without looking at the answers is stopped.
     fn answer(&mut self, message: ToPlugin) -> Result<Option<Action>, Fault> {
         if self.queue.iter().filter(|o| matches!(o, Outgoing::Own(_))).count() >= self.limits.replies_per_message {
@@ -515,6 +553,16 @@ impl Session {
         if let Some(request) = asks(&message).filter(|r| self.is_asked(*r)) {
             return Err(Fault::Request(request));
         }
+        if let FromPlugin::Gauges { gauges } = message {
+            // `check` saw that the icons are the payload.
+            let mut rest = payload;
+            let taken = gauges.into_iter().filter_map(|g| {
+                let (icon, after) = rest.split_at_checked(g.icon as usize)?;
+                rest = after;
+                Some((g, icon.to_vec()))
+            });
+            return Ok(Some(Action::Gauges(taken.collect())));
+        }
         if !self.told {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
@@ -522,7 +570,8 @@ impl Session {
                 FromPlugin::Write { request, .. } => self.answer(Pending::Write.failed(request)),
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Close => Ok(None),
+                FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -565,7 +614,7 @@ impl Session {
             }
             // A `Reveal` opens a window on the person's screen: once for something the person did, and not later.
             FromPlugin::Reveal { file } => {
-                if !self.taken || !std::mem::take(&mut self.may_reveal) {
+                if !self.taken || !std::mem::take(&mut self.may_show) {
                     return Ok(None);
                 }
                 match self.written.get(&file) {
@@ -575,7 +624,18 @@ impl Session {
                     None => return Err(Fault::Reveal(file)),
                 }
             }
+            FromPlugin::Tool { request, .. } if self.app.is_none() => return self.answer(ToPlugin::Tool { request, outcome: ToolOutcome::Refused }),
+            FromPlugin::Tool { request, .. } if payload.len() > protocol::MAX_ARGUMENTS => {
+                return self.answer(ToPlugin::Tool { request, outcome: ToolOutcome::TooLarge });
+            }
+            FromPlugin::Tool { request, tool } => {
+                let Some(arguments) = protocol::object(payload) else { return Err(Fault::Message(protocol::Fault::Payload)) };
+                Action::Tool { request: self.begin(request, Pending::Tool)?, tool, arguments: arguments.to_string() }
+            }
+            FromPlugin::Connect if self.app.is_none() || !self.taken || !std::mem::take(&mut self.may_show) => return Ok(None),
+            FromPlugin::Connect => Action::Connect,
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
+            FromPlugin::Gauges { .. } => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -593,16 +653,16 @@ fn has_extension(name: &str, extension: &str) -> bool {
 /// The number of the request this is.
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
-        FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } => Some(*request),
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
 /// The number of the request this answers.
 fn answers(message: &ToPlugin) -> Option<RequestId> {
     match message {
-        ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } => Some(*request),
-        ToPlugin::Open { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
+        ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } | ToPlugin::Tool { request, .. } => Some(*request),
+        ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
     }
 }
 
@@ -645,7 +705,7 @@ mod tests {
     fn opened() -> Session {
         let mut s = Session::new(Limits::default());
         s.open(Some(Record::Empty));
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty) });
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty), app: None });
         assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(tree())));
         s.done();
         s
@@ -725,6 +785,97 @@ mod tests {
         assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[]), Err(Fault::Reveal(FileId(99))));
     }
 
+    fn tool(request: u32) -> FromPlugin {
+        FromPlugin::Tool { request: RequestId(request), tool: "GMAIL_FETCH_EMAILS".into() }
+    }
+
+    /// Opened, for a plug-in that is an app and connected.
+    fn an_app() -> Session {
+        let mut s = Session::new(Limits::default());
+        s.app(AppState::Ready);
+        assert!(!s.has_work(), "told with the panel");
+        s.open(None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready) });
+        s.done();
+        s
+    }
+
+    #[test]
+    fn a_tool_is_called_with_a_json_object_and_answered_with_what_it_gave() {
+        let mut s = an_app();
+        let Ok(Some(Action::Tool { request, tool: name, arguments })) = s.receive(tool(7), br#"{"max":5}"#) else { panic!() };
+        assert_eq!((name.as_str(), arguments.as_str()), ("GMAIL_FETCH_EMAILS", r#"{"max":5}"#));
+        assert_eq!(s.receive(tool(7), b"{}"), Err(Fault::Request(RequestId(7))), "still open");
+        s.tool_done(request, ToolOutcome::Done, b"[1]".to_vec());
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Tool { request: RequestId(7), outcome: ToolOutcome::Done }, b"[1]".to_vec())));
+        assert!(s.take_up());
+        let outcome = |s: &mut Session, outcome, result| {
+            let Ok(Some(Action::Tool { request, .. })) = s.receive(tool(8), b"{}") else { panic!() };
+            s.tool_done(request, outcome, result);
+            s.hand_over()
+        };
+        let told = |outcome| Some(Outgoing::Message(ToPlugin::Tool { request: RequestId(8), outcome }, vec![]));
+        assert_eq!(outcome(&mut s, ToolOutcome::Busy, b"left out".to_vec()), told(ToolOutcome::Busy));
+        assert!(s.take_up());
+        let too_long = vec![0; s.payload_limit() + 1];
+        assert_eq!(outcome(&mut s, ToolOutcome::Done, too_long), told(ToolOutcome::TooLarge));
+        assert!(s.take_up());
+        assert_eq!(s.receive(tool(9), &vec![b' '; protocol::MAX_ARGUMENTS + 1]), Ok(None));
+        assert_eq!(handed(&mut s), ToPlugin::Tool { request: RequestId(9), outcome: ToolOutcome::TooLarge });
+        assert_eq!(s.receive(tool(10), b"[]"), Err(Fault::Message(protocol::Fault::Payload)));
+    }
+
+    #[test]
+    fn a_plug_in_that_is_no_app_calls_no_tool_and_one_without_its_panel_is_answered_at_once() {
+        let mut s = opened();
+        assert_eq!(s.receive(tool(1), b"{}"), Ok(None));
+        assert_eq!(handed(&mut s), ToPlugin::Tool { request: RequestId(1), outcome: ToolOutcome::Refused });
+        s.event(Event::Clicked { id: "x".into() });
+        handed(&mut s);
+        assert_eq!(ask(&mut s, FromPlugin::Connect), None);
+
+        let mut s = an_app();
+        assert!(matches!(s.receive(tool(1), b"{}"), Ok(Some(Action::Tool { .. }))));
+        s.close();
+        assert_eq!(handed(&mut s), ToPlugin::Close);
+        let unreachable = |n| ToPlugin::Tool { request: RequestId(n), outcome: ToolOutcome::Unreachable };
+        assert_eq!(handed(&mut s), unreachable(1));
+        assert_eq!(s.receive(tool(2), b"{}"), Ok(None));
+        assert_eq!(handed(&mut s), unreachable(2));
+    }
+
+    #[test]
+    fn an_app_is_told_of_its_service_when_that_changes_while_its_panel_is_open() {
+        let mut s = an_app();
+        s.app(AppState::Ready);
+        assert!(!s.has_work(), "as it was");
+        s.app(AppState::Out);
+        s.app(AppState::Apart);
+        assert_eq!(handed(&mut s), ToPlugin::App { app: AppState::Apart }, "the last alone");
+        assert!(!s.has_work());
+        s.app(AppState::Out);
+        s.close();
+        assert_eq!(handed(&mut s), ToPlugin::Close, "the panel it was for is gone");
+        s.app(AppState::Ready);
+        assert!(!s.has_work());
+        s.open(None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready) });
+    }
+
+    #[test]
+    fn a_connect_is_one_for_each_event_and_shares_it_with_a_reveal() {
+        let mut s = an_app();
+        assert_eq!(ask(&mut s, FromPlugin::Connect), None, "nothing the person did");
+        let click = || Event::Clicked { id: "x".into() };
+        s.event(click());
+        on_its_way(&mut s);
+        assert_eq!(ask(&mut s, FromPlugin::Connect), None, "sent before it knew of the click");
+        assert!(s.take_up());
+        assert_eq!(ask(&mut s, FromPlugin::Connect), Some(Action::Connect));
+        assert_eq!(ask(&mut s, FromPlugin::Connect), None, "a second one");
+        assert_eq!(ask(&mut s, FromPlugin::Reveal { file: FileId(1) }), None, "one window for one click");
+    }
+
     #[test]
     fn closing_fails_what_was_asked_and_a_late_answer_meets_no_newer_request() {
         let mut s = opened();
@@ -740,7 +891,7 @@ mod tests {
         assert!(!s.has_work());
 
         s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None });
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None });
         ask(&mut s, FromPlugin::Ui { tree: tree() });
         let newer = drop_one(&mut s);
         assert_ne!(newer, file, "a number is not used twice");
@@ -787,6 +938,24 @@ mod tests {
         assert_eq!(ask(&mut s, FromPlugin::Close), Some(Action::Close));
     }
 
+    /// Its gauges are the plug-in's, not the panel's: they pass with none open, each with its own icon.
+    #[test]
+    fn gauges_pass_with_a_panel_and_without() {
+        let mut s = Session::new(Limits::default());
+        let gauge = |icon: u32, text: &str| ft_plugin_core::protocol::Gauge { icon, text: text.into(), ..Default::default() };
+        let sent = || FromPlugin::Gauges { gauges: vec![gauge(1, "a"), gauge(2, "b")] };
+        let shown = Some(Action::Gauges(vec![(gauge(1, "a"), vec![7]), (gauge(2, "b"), vec![8, 9])]));
+        assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown.clone()));
+        s.open(None);
+        assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
+        assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown));
+        assert_eq!(s.receive(sent(), &[7, 8]), Err(Fault::Message(protocol::Fault::Gauges)));
+        s.done();
+        s.shown();
+        s.shown();
+        assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Shown), None), "once is enough");
+    }
+
     #[test]
     fn an_open_not_handed_over_is_taken_back() {
         let mut s = Session::new(Limits::default());
@@ -823,7 +992,7 @@ mod tests {
         }
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
         s.open(Some(Record::Data(vec![1; 11])));
-        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed) }, vec![])), "longer than this host hands over");
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed), app: None }, vec![])), "longer than this host hands over");
         assert!(s.take_up());
         assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new"), Ok(None));
         let mut s = opened();

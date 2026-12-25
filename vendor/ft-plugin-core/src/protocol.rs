@@ -46,10 +46,15 @@ pub enum ToPlugin {
     /// from an earlier [`FromPlugin::Save`]; with `Data`, the frame's payload is that record. Absent from a host that
     /// keeps no records: a plug-in sends such a host no `Save` (it does not know the message and would stop the
     /// plug-in).
+    /// `app` says how the service in the manifest's `app` stands. Absent for a plug-in that names none, and from a host
+    /// from before it, to which a plug-in sends neither `Tool` nor `Connect` (it does not know them and would stop the
+    /// plug-in): the person needs a newer FinalTools.
     Open {
         api: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record: Option<RecordOutcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        app: Option<AppState>,
     },
     /// What the person typed after the keyword in the input window, whole, after each change.
     Input { text: String },
@@ -63,6 +68,10 @@ pub enum ToPlugin {
     Http { request: RequestId, outcome: HttpOutcome },
     /// The answer to a `Save`.
     Saved { request: RequestId, outcome: SaveOutcome },
+    /// The person connected or disconnected the plug-in's service while its panel is open. Only when `Open` carried `app`.
+    App { app: AppState },
+    /// The answer to a `Tool`: with `Done`, the frame's payload is what the tool gave, as JSON.
+    Tool { request: RequestId, outcome: ToolOutcome },
     /// The last message: the panel is closing. The plug-in's program is told to end after it.
     Close,
 }
@@ -136,6 +145,40 @@ pub enum SaveOutcome {
     Failed,
 }
 
+/// How the service a plug-in is an app of stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AppState {
+    /// Connected: the plug-in's tools may be called.
+    Ready,
+    /// FinalTools is signed in and the service is not connected.
+    Apart,
+    /// FinalTools is not signed in to what connects services.
+    Out,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolOutcome {
+    /// The tool did it; the payload holds what it gave, as JSON.
+    Done,
+    /// The service or the tool said no, in its own words.
+    Failed { text: String },
+    /// Not one of the tools in the plug-in's manifest; nothing was sent.
+    Refused,
+    /// As [`AppState::Apart`]: the connection is not there, or not any more.
+    Apart,
+    /// As [`AppState::Out`].
+    Out,
+    /// No connection, or the host's time limit passed. The tool may have done its work all the same.
+    Unreachable,
+    /// Too many calls for now, or the month's are used up; the tool did nothing.
+    Busy,
+    /// The arguments are longer than [`MAX_ARGUMENTS`] and nothing was sent, or what the tool gave is longer than the
+    /// host's limit.
+    TooLarge,
+}
+
 /// One HTTP header, as sent or as received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
@@ -197,14 +240,88 @@ pub enum FromPlugin {
     /// one per host message; one at any other time is passed over. No answer; the host ends a plug-in that names any other
     /// number.
     Reveal { file: FileId },
+    /// Call a tool of the service the plug-in is an app of, one its manifest names; the frame's payload is the arguments, a
+    /// JSON object. Answered by `Tool`. The host sends it with the person's sign-in, which the plug-in never sees. Only when
+    /// `Open` carried `app`.
+    Tool { request: RequestId, tool: String },
+    /// Show the person where the plug-in's service is connected. Only while handling an `Event`, at most one per host
+    /// message, as `Reveal`; one at any other time is passed over. No answer: an `App` says when it is connected. Only when
+    /// `Open` carried `app`.
+    Connect,
     /// A line the host shows the person outside the panel (the input window's notice).
     Notify {
         text: String,
         #[serde(default)]
         level: Level,
     },
+    /// What the plug-in shows at the end of the input row while the box is empty, replacing what it showed before; none
+    /// takes it away. With a panel open or not. The payload is the icons (PNG) one after the other, each as long as its
+    /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
+    Gauges { gauges: Vec<Gauge> },
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
+}
+
+/// An icon with up to two rings around it, each filled as far as something is left.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gauge {
+    /// How many bytes of the payload are its icon.
+    pub icon: u32,
+    /// The outer one first. Without any the icon is drawn faint: nothing is known.
+    pub rings: Vec<Ring>,
+    /// What it says in words while the pointer is on it.
+    pub text: String,
+    /// One or two characters in its corner that tell it from another with the same icon, or none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub badge: String,
+    /// Something of it is over soon. Drawn around the rings, over none of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
+}
+
+/// That something is over soon, and how it asks to be seen for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Glow {
+    /// 1 to [`MAX_GLOW`], louder each step.
+    pub step: u8,
+    /// Hours left, of the `of` there were when it first asked to be seen.
+    pub left: u16,
+    pub of: u16,
+    #[serde(default)]
+    pub look: GlowLook,
+}
+
+impl Glow {
+    pub fn fits(&self) -> bool {
+        (1..=MAX_GLOW).contains(&self.step) && self.of > 0 && self.left <= self.of
+    }
+}
+
+/// What a [`Glow`] looks like. One of a later host is drawn as stripes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlowLook {
+    /// It crumbles away, as far as time is gone.
+    Crumble,
+    /// Dust goes round it and falls in at last.
+    Dust,
+    /// A mark for each day left, and for each hour on the last.
+    Count,
+    /// A fuse burns, as far as time is gone.
+    Fuse,
+    /// Warning stripes, and a sign at the corner.
+    #[default]
+    #[serde(other)]
+    Stripes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ring {
+    /// How much of the ring is filled, in percent.
+    pub value: u8,
+    /// The colour: `info` is all well.
+    #[serde(default)]
+    pub level: Level,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +335,18 @@ pub enum Level {
 
 /// Characters in a notice.
 pub const MAX_NOTICE: usize = 256;
+/// Gauges the input row has room for.
+pub const MAX_GAUGES: usize = 5;
+/// Rings around one icon.
+pub const MAX_RINGS: usize = 2;
+/// Characters of a gauge's badge.
+pub const MAX_BADGE: usize = 2;
+/// The loudest step of a [`Glow`].
+pub const MAX_GLOW: u8 = 3;
+/// Bytes of a gauge's icon.
+pub const MAX_GAUGE_ICON: usize = 64 << 10;
+/// Characters of what a gauge says.
+pub const MAX_GAUGE_TEXT: usize = 64;
 /// Characters in a URL.
 pub const MAX_URL: usize = 2_048;
 /// Headers on one request.
@@ -233,6 +362,8 @@ pub const DEFAULT_WAIT: u32 = 15;
 pub const MAX_WAIT: u32 = 300;
 /// Bytes of a plug-in's record. A larger one is answered with [`SaveOutcome::TooLarge`].
 pub const MAX_RECORD: usize = 8 * 1024 * 1024;
+/// Bytes of a tool's arguments. Longer ones are answered with [`ToolOutcome::TooLarge`].
+pub const MAX_ARGUMENTS: usize = 1024 * 1024;
 
 /// Why a plug-in's message is refused; the plug-in is stopped for any of these.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -251,7 +382,12 @@ pub enum Fault {
     Wait,
     /// Over [`MAX_NOTICE`] or with a control character.
     Notice,
-    /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`).
+    /// Over [`MAX_GAUGES`], [`MAX_RINGS`], [`MAX_GAUGE_ICON`], [`MAX_GAUGE_TEXT`], [`MAX_BADGE`] or [`MAX_GLOW`], a ring over 100, a control character,
+    /// or a payload that is not as long as the icons together.
+    Gauges,
+    /// Not a tool's name ([`crate::manifest::is_tool`]).
+    Tool,
+    /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`, a `Tool`).
     Payload,
 }
 
@@ -289,17 +425,23 @@ pub fn header_ok(h: &Header) -> bool {
     token(&h.name) && value(&h.value) && !BLOCKED_HEADERS.contains(&lower.as_str()) && !lower.starts_with("proxy-")
 }
 
+/// The text of a tool's arguments: a JSON object, and nothing beside it.
+pub fn object(payload: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(payload).ok()?;
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(text).ok().map(|_| text)
+}
+
 impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
     /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -322,9 +464,24 @@ impl FromPlugin {
                 Ok(())
             }
             FromPlugin::Picture { .. } => (payload_len > 0).then_some(()).ok_or(Fault::Payload),
+            FromPlugin::Tool { tool, .. } if !crate::manifest::is_tool(tool) => Err(Fault::Tool),
+            FromPlugin::Tool { .. } => (payload_len > 0).then_some(()).ok_or(Fault::Payload),
             FromPlugin::Notify { text, .. } => {
                 let ok = text.chars().count() <= MAX_NOTICE && !text.chars().any(char::is_control);
                 ok.then_some(()).ok_or(Fault::Notice)
+            }
+            FromPlugin::Gauges { gauges } => {
+                let ok = |g: &Gauge| {
+                    (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize))
+                        && g.rings.len() <= MAX_RINGS
+                        && g.rings.iter().all(|r| r.value <= 100)
+                        && g.text.chars().count() <= MAX_GAUGE_TEXT
+                        && g.badge.chars().count() <= MAX_BADGE
+                        && g.glow.is_none_or(|g| g.fits())
+                        && !g.text.chars().chain(g.badge.chars()).any(char::is_control)
+                };
+                let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
+                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
             }
         }
     }
@@ -340,8 +497,50 @@ mod tests {
     }
 
     #[test]
+    fn gauges_are_few_and_their_icons_are_the_payload() {
+        let ring = |value| Ring { value, level: Level::Info };
+        let glow = Glow { step: MAX_GLOW, left: 24, of: 24, look: GlowLook::Fuse };
+        let gauge = Gauge { icon: 3, rings: vec![ring(100), ring(0)], text: "每周剩 25%".into(), badge: "Y".into(), glow: Some(glow) };
+        let check = |gauges: Vec<Gauge>, payload| FromPlugin::Gauges { gauges }.check(payload);
+        assert_eq!(check(vec![], 0), Ok(()));
+        assert_eq!(check(vec![gauge.clone(); MAX_GAUGES], 3 * MAX_GAUGES), Ok(()));
+        assert_eq!(check(vec![Gauge { rings: vec![], text: String::new(), ..gauge.clone() }], 3), Ok(()));
+        assert_eq!(check(vec![gauge.clone(); MAX_GAUGES + 1], 3 * (MAX_GAUGES + 1)), Err(Fault::Gauges));
+        let bad = [
+            Gauge { icon: 0, ..gauge.clone() },
+            Gauge { icon: MAX_GAUGE_ICON as u32 + 1, ..gauge.clone() },
+            Gauge { icon: u32::MAX, ..gauge.clone() },
+            Gauge { rings: vec![ring(1); MAX_RINGS + 1], ..gauge.clone() },
+            Gauge { rings: vec![ring(101)], ..gauge.clone() },
+            Gauge { text: "x".repeat(MAX_GAUGE_TEXT + 1), ..gauge.clone() },
+            Gauge { text: "a\nb".into(), ..gauge.clone() },
+            Gauge { badge: "abc".into(), ..gauge.clone() },
+            Gauge { badge: "\n".into(), ..gauge.clone() },
+            Gauge { glow: Some(Glow { step: MAX_GLOW + 1, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { step: 0, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { left: 25, ..glow }), ..gauge.clone() },
+            Gauge { glow: Some(Glow { left: 0, of: 0, ..glow }), ..gauge.clone() },
+        ];
+        for g in bad {
+            assert_eq!(check(vec![g.clone()], g.icon as usize), Err(Fault::Gauges), "{g:?}");
+        }
+        for payload in [0, 2, 4] {
+            assert_eq!(check(vec![gauge.clone()], payload), Err(Fault::Gauges), "{payload}");
+        }
+        let json = r#"{"type":"gauges","gauges":[{"icon":3,"rings":[{"value":7}],"text":"a"}]}"#;
+        let read: FromPlugin = serde_json::from_str(json).unwrap();
+        assert_eq!(read, FromPlugin::Gauges { gauges: vec![Gauge { icon: 3, rings: vec![ring(7)], text: "a".into(), badge: String::new(), glow: None }] });
+        let look = |json: &str| serde_json::from_str::<Glow>(json).unwrap().look;
+        assert_eq!(look(r#"{"step":1,"left":2,"of":3}"#), GlowLook::Stripes);
+        assert_eq!(look(r#"{"step":1,"left":2,"of":3,"look":"of a later host"}"#), GlowLook::Stripes);
+        for look in [GlowLook::Stripes, GlowLook::Crumble, GlowLook::Dust, GlowLook::Count, GlowLook::Fuse] {
+            assert_eq!(serde_json::from_str::<GlowLook>(&serde_json::to_string(&look).unwrap()).unwrap(), look);
+        }
+    }
+
+    #[test]
     fn host_messages_are_tagged_json_objects() {
-        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None }).unwrap();
+        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None, app: None }).unwrap();
         assert_eq!(open, r#"{"type":"open","api":2}"#);
         assert_eq!(serde_json::to_string(&ToPlugin::Close).unwrap(), r#"{"type":"close"}"#);
         let file = ToPlugin::File { request: RequestId(3), outcome: FileOutcome::Data { size: 10 } };
@@ -363,6 +562,8 @@ mod tests {
             FromPlugin::Http { request: RequestId(3), method: Method::Post, url: "https://api.example.com/shrink".into(), headers: vec![Header { name: "Authorization".into(), value: "Basic x".into() }], wait: Some(180), after: Some(20) },
             FromPlugin::Save { request: RequestId(4) },
             FromPlugin::Picture { picture: PictureId(1) },
+            FromPlugin::Tool { request: RequestId(5), tool: "GMAIL_FETCH_EMAILS".into() },
+            FromPlugin::Connect,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Close,
         ];
@@ -401,13 +602,41 @@ mod tests {
 
     #[test]
     fn open_tells_of_the_record_only_when_the_host_keeps_one() {
-        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record }).unwrap();
+        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record, app: None }).unwrap();
         assert_eq!(open(None), r#"{"type":"open","api":2}"#, "what a host from before records sends");
         assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":2,"record":{"kind":"data","size":3}}"#);
         assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":2,"record":{"kind":"empty"}}"#);
-        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None });
+        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None, app: None });
         let saved = ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::TooLarge };
         assert_eq!(serde_json::to_string(&saved).unwrap(), r#"{"type":"saved","request":2,"outcome":{"kind":"too_large"}}"#);
+    }
+
+    #[test]
+    fn open_tells_of_the_app_only_to_one() {
+        let open = ToPlugin::Open { api: 2, record: None, app: Some(AppState::Apart) };
+        let text = serde_json::to_string(&open).unwrap();
+        assert_eq!(text, r#"{"type":"open","api":2,"app":{"kind":"apart"}}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open);
+        let ready = r#"{"type":"app","app":{"kind":"ready","since":"a later host's"}}"#;
+        assert_eq!(serde_json::from_str::<ToPlugin>(ready).unwrap(), ToPlugin::App { app: AppState::Ready });
+        let failed = ToPlugin::Tool { request: RequestId(2), outcome: ToolOutcome::Failed { text: "no".into() } };
+        assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"type":"tool","request":2,"outcome":{"kind":"failed","text":"no"}}"#);
+    }
+
+    #[test]
+    fn a_tool_has_a_tools_name_and_arguments() {
+        let tool = |name: &str, payload| FromPlugin::Tool { request: RequestId(1), tool: name.into() }.check(payload);
+        assert_eq!(tool("GMAIL_FETCH_EMAILS", 2), Ok(()));
+        assert_eq!(tool("GMAIL_FETCH_EMAILS", MAX_ARGUMENTS + 1), Ok(()), "too large is answered, not a fault");
+        assert_eq!(tool("GMAIL_FETCH_EMAILS", 0), Err(Fault::Payload));
+        for bad in ["", "gmail_fetch", "A/../B", "A B"] {
+            assert_eq!(tool(bad, 2), Err(Fault::Tool), "{bad:?}");
+        }
+        assert_eq!(object(br#" {"q":"is:unread"} "#), Some(r#" {"q":"is:unread"} "#));
+        for bad in [&b""[..], b"[]", b"1", b"{", b"{} {}", b"{\"a\":1},\"b\":{}", b"\xff{}"] {
+            assert_eq!(object(bad), None, "{bad:?}");
+        }
+        assert_eq!((FromPlugin::Connect.check(0), FromPlugin::Connect.check(1)), (Ok(()), Err(Fault::Payload)));
     }
 
     #[test]

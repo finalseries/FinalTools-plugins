@@ -8,7 +8,7 @@
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ft_plugin_core::protocol::{FileId, FromPlugin, Level, RequestId, ToPlugin};
+use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RequestId, ToPlugin};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::wire;
 
@@ -23,11 +23,19 @@ pub use process::{outlive, run};
 /// its panel.
 pub trait Plugin: Default {
     /// `payload` is the frame's payload: the record with an `Open` that has one, a file's bytes after a `Read`, an HTTP
-    /// body after an `Http`, empty otherwise.
+    /// body after an `Http`, what a tool gave after a `Tool`, empty otherwise.
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
+
+    /// The process runs, and nothing was asked of it yet: for a background plug-in FinalTools may just have started. The time
+    /// for the first [`Remote::gauges`].
+    fn started(&mut self, _host: &mut Host) {}
 
     /// The person changed the theme. For a plug-in with a window of its own; a panel's colours are the host's.
     fn theme(&mut self, _dark: bool, _host: &mut Host) {}
+
+    /// The input window came up with this plug-in's gauges ([`Remote::gauges`]) in it. What they show may be old by now:
+    /// a thread sees to that, and sends them again.
+    fn shown(&mut self, _host: &mut Host) {}
 
     /// The process ends when this returns, and soon in any case.
     fn quit(&mut self, _host: &mut Host) {}
@@ -107,6 +115,31 @@ impl Remote {
     /// `Failed` when `Open` carried no `record`.
     pub fn save(&self, request: RequestId, record: &[u8]) {
         self.send(&FromPlugin::Save { request }, record);
+    }
+
+    /// What the plug-in shows at the end of the input row, replacing what it showed before: each with its icon, a PNG
+    /// with something to spare for a 200 % screen, 48 pixels wide, whose length is filled in here. Passed over by a
+    /// FinalTools from before there were any.
+    pub fn gauges(&self, gauges: &[(&[u8], Gauge)]) {
+        #[cfg(windows)]
+        if self.link().is_some_and(|l| !l.takes_gauges()) {
+            return;
+        }
+        let icons = gauges.iter().flat_map(|(icon, ..)| icon.iter().copied()).collect::<Vec<u8>>();
+        let gauges = gauges.iter().map(|(icon, gauge)| Gauge { icon: icon.len() as u32, ..gauge.clone() }).collect();
+        self.send(&FromPlugin::Gauges { gauges }, &icons);
+    }
+
+    /// Calls `tool` of the service in the manifest's `app` with `arguments`, a JSON object. Only when `Open` carried `app`: a
+    /// host from before it ends a plug-in that asks.
+    pub fn tool(&self, request: RequestId, tool: &str, arguments: &[u8]) {
+        self.send(&FromPlugin::Tool { request, tool: tool.to_string() }, arguments);
+    }
+
+    /// Shows the person where the service in the manifest's `app` is connected. Only when `Open` carried `app`, and while
+    /// handling an event, once for each: the host passes over any other.
+    pub fn connect(&self) {
+        self.send(&FromPlugin::Connect, &[]);
     }
 
     pub fn close(&self) {

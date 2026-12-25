@@ -24,10 +24,20 @@ pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToProcess {
-    /// The first message. `data_dir` is the plug-in's own folder, there already.
-    Hello { api: u32, data_dir: String, dark: bool },
+    /// The first message. `data_dir` is the plug-in's own folder, there already. `gauges`: this host takes
+    /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it.
+    Hello {
+        api: u32,
+        data_dir: String,
+        dark: bool,
+        #[serde(default)]
+        gauges: bool,
+    },
     /// The person changed the theme.
     Theme { dark: bool },
+    /// The input window came up, with the plug-in's gauges in it: the time to see whether they are still right. The SDK
+    /// from before it passes it over.
+    Shown,
     /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
     Quit,
 }
@@ -126,7 +136,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true }, ToProcess::Theme { dark: false }, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);
