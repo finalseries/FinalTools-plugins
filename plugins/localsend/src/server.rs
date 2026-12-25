@@ -12,11 +12,12 @@ use ring::digest::{Context, SHA256};
 use rustls::{ServerConnection, StreamOwned};
 
 use crate::client::{keep_alive, Address, PIECE};
-use crate::desktop::{Answer, Question};
+use crate::desk::{About, Question};
 use crate::http::{address, Body, Conn, Head, Stop, Wire};
 use crate::hub::{what, Hub, Listen, Stage, Transfer};
 use crate::names::{new_folder, parts, Coming};
 use crate::proto::{clean, Accepted, FileInfo, Info, Offer, BASE, MAX_FILES, MAX_MESSAGE};
+use crate::scene::{Answer, Look};
 use crate::settings::{folder, Trusted};
 use crate::tls::{fingerprint, hex, secret};
 use crate::win::composed;
@@ -414,54 +415,63 @@ impl Visit {
         let free = Free(self.hub.clone(), id.clone());
         let alias = Some(clean(&offer.info.alias, 40)).filter(|a| !a.is_empty());
         let who = alias.unwrap_or_else(|| self.ip.to_string());
+        let model = offer.info.device_model.as_deref().unwrap_or_default();
+        let look = Look::of(offer.info.device_type.as_deref(), model);
+        let secure = shown.is_some();
         let mut files = offer.files.values();
         if let (Some(message), None) = (files.next().and_then(FileInfo::message), files.next()) {
             if message.len() <= MAX_MESSAGE {
-                self.message(who, message.into(), free);
-                return Reply(204, Vec::new());
+                let about = About::Text(message.into());
+                return self.hub.change(|state| {
+                    // Until the person has read some of them.
+                    if state.crowded() {
+                        state.show_again();
+                        return Reply::why(409, "Too many messages");
+                    }
+                    state.put(&who, look, secure, about);
+                    Reply(204, Vec::new())
+                });
             }
         }
         let trusted = shown
             .as_ref()
             .is_some_and(|s| self.hub.state().settings.trusts(s));
-        let answer = if trusted {
-            Answer::Yes
-        } else {
-            self.ask(&who, &offer, shown.is_some(), &gone)
+        let (answer, card) = match trusted {
+            true => (Answer::Yes, None),
+            false => {
+                let (answer, card) = self.ask(&who, look, &offer, secure, &gone);
+                (answer, Some(card))
+            }
         };
-        if answer == Answer::No || gone.load(Ordering::Relaxed) {
+        let drop_card = || _ = card.map(|card| self.hub.drop_note(card));
+        if answer == Answer::No {
             return Reply::why(403, "Rejected");
         }
-        let accepted = self.accept(&id, who, offer, shown, answer == Answer::Always);
+        if gone.load(Ordering::Relaxed) {
+            drop_card();
+            return Reply::why(403, "Rejected");
+        }
+        let always = answer == Answer::Always;
+        let accepted = self.accept(&id, (who, look, card), offer, shown, always);
+        if accepted.is_none() {
+            drop_card();
+        }
         drop(free);
         accepted.map_or_else(|| Reply::why(403, "Rejected"), |a| Reply::json(&a))
     }
 
-    /// Shows a message, and lets its sender go meanwhile.
-    fn message(&self, who: String, text: Arc<str>, free: Free) {
-        let hub = self.hub.clone();
-        hub.change(|state| {
-            let mut transfer = Transfer::new(false, &who, "文字".into(), text.len() as u64);
-            transfer.stage = Stage::Done;
-            transfer.text = Some(text.clone());
-            state.add(transfer);
-        });
-        std::thread::spawn(move || {
-            let _free = free;
-            if hub.desktop.message(&who, &text) {
-                hub.desktop.copy(&text);
-            }
-        });
-    }
-
-    fn ask(&mut self, who: &str, offer: &Offer, known: bool, gone: &AtomicBool) -> Answer {
+    fn ask(
+        &mut self,
+        who: &str,
+        look: Look,
+        offer: &Offer,
+        secure: bool,
+        gone: &AtomicBool,
+    ) -> (Answer, u64) {
         let sizes = offer.files.values().map(|f| f.size);
         let question = Question {
-            who: who.into(),
-            ip: self.ip.to_string(),
-            files: offer.files.values().map(|f| f.file_name.clone()).collect(),
+            names: offer.files.values().map(|f| f.file_name.clone()).collect(),
             size: sizes.fold(0, u64::saturating_add),
-            known,
         };
         let conn = self.wire.get_mut();
         let mut left = || {
@@ -470,13 +480,13 @@ impl Visit {
             }
             gone.load(Ordering::Relaxed)
         };
-        self.hub.desktop.ask(&question, &mut left)
+        self.hub.ask(who, look, secure, question, &mut left)
     }
 
     fn accept(
         &self,
         id: &str,
-        who: String,
+        (who, look, card): (String, Look, Option<u64>),
         offer: Offer,
         shown: Option<String>,
         always: bool,
@@ -486,7 +496,6 @@ impl Visit {
         let sizes = offer.files.values().map(|f| f.size);
         let mut transfer = Transfer::new(false, &who, what, sizes.fold(0, u64::saturating_add));
         transfer.stage = Stage::Moving;
-        transfer.since = Some(Instant::now());
         let stop = transfer.stop.clone();
         let part = |(name, info)| {
             let part = Part {
@@ -524,6 +533,7 @@ impl Visit {
                 self.hub.store.keep(&state.settings);
             }
             let transfer = state.add(transfer);
+            state.follow(card, transfer, &who, look, shown.is_some());
             state.slot = Slot::Open(Session {
                 id: id.into(),
                 ip: self.ip,
@@ -739,15 +749,17 @@ struct Told {
 
 impl Drop for Told {
     fn drop(&mut self) {
-        let over = self.hub.change(|state| {
+        self.hub.change(|state| {
             let Slot::Open(open) = &mut state.slot else {
-                return None;
+                return;
             };
             if open.id != self.session {
-                return None;
+                return;
             }
             open.touched = Instant::now();
-            let part = open.files.get_mut(&self.file)?;
+            let Some(part) = open.files.get_mut(&self.file) else {
+                return;
+            };
             part.stage = match self.came {
                 Came::Whole(_) => PartStage::Here,
                 Came::Damaged if part.tries < TRIES => PartStage::Pending,
@@ -764,39 +776,33 @@ impl Drop for Told {
             if let Some(transfer) = state.transfer(id) {
                 transfer.at = transfer.at.take().or(at);
             }
-            finish(state, false)
+            finish(state, false);
         });
-        if let Some((who, what, at)) = over {
-            self.hub.arrived(&who, &what, &at);
-        }
     }
 }
 
-/// Ends the session when no file is to come any more, or with `anyway`. Who sent what, and where it is, when all came.
-fn finish(state: &mut crate::hub::State, anyway: bool) -> Option<(String, String, PathBuf)> {
+/// Ends the session when no file is to come any more, or with `anyway`.
+fn finish(state: &mut crate::hub::State, anyway: bool) {
     let Slot::Open(open) = &state.slot else {
-        return None;
+        return;
     };
     let count = |stage| open.files.values().filter(|p| p.stage == stage).count();
     let left = count(PartStage::Pending) + count(PartStage::Coming);
     if left > 0 && !anyway {
-        return None;
+        return;
     }
     let (id, all, here) = (open.transfer, open.files.len(), count(PartStage::Here));
     // Not by [`Slot::take`]: the answer to the last file is still to go out on its connection.
     state.slot = Slot::Free;
-    let transfer = state.transfer(id)?;
-    if here == all {
-        transfer.stage = Stage::Done;
-        let at = transfer.at.clone()?;
-        return Some((transfer.who.clone(), transfer.what.clone(), at));
-    }
-    transfer.stage = Stage::Failed(match (all, anyway) {
-        (1, false) => "没有收到：连接断了，或者写不进保存的文件夹".into(),
-        (_, false) => format!("{all} 个里有 {} 个没有收到", all - here),
-        (_, true) => format!("对方没有再传，{all} 个里收到 {here} 个"),
-    });
-    None
+    let Some(transfer) = state.transfer(id) else {
+        return;
+    };
+    transfer.stage = match (all, anyway) {
+        _ if here == all => Stage::Done,
+        (1, false) => Stage::Failed("没有收到：连接断了，或者写不进保存的文件夹".into()),
+        (_, false) => Stage::Failed(format!("{all} 个里有 {} 个没有收到", all - here)),
+        (_, true) => Stage::Failed(format!("对方没有再传，{all} 个里收到 {here} 个")),
+    };
 }
 
 /// Ends the session of a sender that went away.

@@ -22,10 +22,10 @@ pub struct Settings {
     pub folder: Option<PathBuf>,
     /// Devices whose files are taken without a question.
     pub trusted: Vec<Trusted>,
-    /// Only this computer can reach it, and it looks for nobody. For the tests that run the program, which would have Windows
-    /// ask about the firewall; the panel does not offer it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub only_here: bool,
+    /// Only this computer can reach it, at this port, and it looks for nobody. For the tests that run the program, which would
+    /// have Windows ask about the firewall; the window does not offer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub only_here: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,7 +41,7 @@ impl Default for Settings {
             receive: true,
             folder: None,
             trusted: Vec::new(),
-            only_here: false,
+            only_here: None,
         }
     }
 }
