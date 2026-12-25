@@ -94,7 +94,7 @@ impl Panel {
         self.trouble_part(children);
         if let Some(why) = self.failed {
             children.push(text("failed", reason(why), TextStyle::Body));
-            let how = "改用网页按 Ctrl+B；换一家按 ← →。";
+            let how = "改用网页按 Ctrl+B；换一家按 ← → 或 Ctrl+J。";
             children.push(text("how", how, TextStyle::Hint));
             let again = if why == Why::Unsure {
                 "再发一次"
@@ -132,7 +132,7 @@ impl Panel {
             }
         };
         children.push(text("does", &does, TextStyle::Hint));
-        let other = "换一家按 ← →；想直接在这里看回答按 Ctrl+E。";
+        let other = "换一家按 ← → 或 Ctrl+J；想直接在这里看回答按 Ctrl+E。";
         children.push(text("other", other, TextStyle::Hint));
         vec![action("ask", &label, "", some)]
     }
@@ -300,7 +300,10 @@ impl Panel {
             if talk.turns.is_empty() {
                 let does = format!("Enter：{model} 在这里回答，接着可以追问。它不会联网搜索；关掉面板，对话就没了。");
                 children.push(text("does", &does, TextStyle::Hint));
-                let other = format!("换一家按 ← →；改到 {} 里问按 Ctrl+E。", self.place(who));
+                let other = format!(
+                    "换一家按 ← → 或 Ctrl+J；改到 {} 里问按 Ctrl+E。",
+                    self.place(who)
+                );
                 children.push(text("other", &other, TextStyle::Hint));
             }
         }
