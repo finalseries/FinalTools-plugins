@@ -1158,7 +1158,11 @@ fn threads(process: u32) -> Vec<HANDLE> {
         let mut more = Thread32First(all, &mut entry).is_ok();
         while more {
             if entry.th32OwnerProcessID == process {
-                found.extend(OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID));
+                found.extend(OpenThread(
+                    THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION,
+                    false,
+                    entry.th32ThreadID,
+                ));
             }
             more = Thread32Next(all, &mut entry).is_ok();
         }
@@ -1280,14 +1284,20 @@ fn a_space_waits_for_a_window_that_is_on_its_way() {
         });
         desk.nothing("another key came after it");
     }
-    coming(300, &|| {
-        space();
-        nap(40);
-        point(100, 100);
-        mouse(MOUSEEVENTF_MIDDLEDOWN);
-        mouse(MOUSEEVENTF_MIDDLEUP);
-    });
-    desk.nothing("a click came after it");
+    for after in [0, 40] {
+        coming(300, &|| {
+            point(100, 100);
+            nap(40);
+            send(VK_SPACE, false);
+            nap(after);
+            mouse(MOUSEEVENTF_MIDDLEDOWN);
+            // Nobody is quicker than that.
+            nap(30);
+            mouse(MOUSEEVENTF_MIDDLEUP);
+            send(VK_SPACE, true);
+        });
+        desk.nothing("a click came after it");
+    }
     coming(300, &|| {
         send(VK_SHIFT, false);
         space();
@@ -1308,6 +1318,47 @@ fn a_space_waits_for_a_window_that_is_on_its_way() {
     desk.in_field();
     coming(300, &space);
     desk.nothing("a field has the focus");
+}
+
+/// The computer is so busy that the keys are heard only long after they were typed.
+#[test]
+#[ignore = "takes the keyboard and the screen"]
+fn a_letter_counts_however_late_it_is_heard() {
+    let mut desk = Desk::new();
+    let tab = desk.open("a");
+    tab.select(1);
+    for (first, opens) in [(VK_B, false), (VK_HOME, true)] {
+        nap(1_500);
+        desk.guard();
+        input_method_off();
+        let ears = threads(std::process::id()).into_iter();
+        let (ears, others): (Vec<_>, _) = ears.partition(|t| name(*t) == "explorer-trigger");
+        drop(Hung(others.into_iter().map(|t| (t, false)).collect()));
+        assert_eq!(ears.len(), 1);
+        let hung = Hung::new(ears);
+        send(first, false);
+        send(first, true);
+        nap(400);
+        send(VK_SPACE, false);
+        send(VK_SPACE, true);
+        nap(500);
+        drop(hung);
+        if opens {
+            desk.shows("sub", 1, AT_ONCE);
+        } else {
+            desk.nothing("it is one letter more");
+        }
+    }
+}
+
+fn name(thread: HANDLE) -> String {
+    // SAFETY: the handle is open, and the name is given back.
+    unsafe {
+        let name = GetThreadDescription(thread).unwrap();
+        let text = name.to_string().unwrap();
+        LocalFree(Some(HLOCAL(name.0.cast())));
+        text
+    }
 }
 
 #[test]

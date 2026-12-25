@@ -403,7 +403,8 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             self.not_early();
         }
         let Some(key) = key else {
-            if down && ago < GIVE_UP {
+            // However late it is: the Space after it is not as late.
+            if down {
                 self.other_key(code, at);
             }
             return;
@@ -495,8 +496,11 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         if self.ear.clicks(true).is_err() {
             return false;
         }
-        // Nor of one that came after the key and before they are heard.
-        let missed = win::last_input().is_none_or(|last| since(tick, last) > 0);
+        // Nor of one that came after the key and before they are heard: there is something newer than the key then, or, with
+        // both in one step of the clock, the button is still down. That may be no click, but nobody can tell. To hear the
+        // mouse all the time instead would wake this thread at every move of it.
+        let newer = win::last_input().is_none_or(|last| since(tick, last) > 0);
+        let missed = newer || win::is_button_down();
         let press = if missed {
             None
         } else {

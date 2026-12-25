@@ -178,9 +178,10 @@ impl Ear {
     /// process, and one that is another window's is left alone.
     pub fn clicks(&self, on: bool) -> io::Result<()> {
         match hears(MOUSE)? {
-            Some(window) if window != self.window => Err(io::ErrorKind::ResourceBusy.into()),
-            None if !on => Ok(()),
-            _ => self.device(MOUSE, on),
+            Some(window) if window == self.window => self.device(MOUSE, on),
+            Some(_) if on => Err(io::ErrorKind::ResourceBusy.into()),
+            None if on => self.device(MOUSE, on),
+            _ => Ok(()),
         }
     }
 
@@ -224,13 +225,17 @@ impl Ear {
 
 /// Which window of this process has the copies of that, if one has.
 fn hears(usage: u16) -> io::Result<Option<HWND>> {
-    let mut devices = [RAWINPUTDEVICE::default(); 16];
-    let mut count = devices.len() as u32;
     let size = size_of::<RAWINPUTDEVICE>() as u32;
+    let mut count = 0;
+    // SAFETY: only asks how many there are.
+    unsafe { GetRegisteredRawInputDevices(None, &mut count, size) };
+    // There may be more by the time they are asked for.
+    let mut devices = vec![RAWINPUTDEVICE::default(); count as usize + 8];
+    count = devices.len() as u32;
     // SAFETY: no more are written than there is room for.
     let found =
         unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
-    // More than there is room for is an error, all bits set.
+    // An error is all bits set, which is more than there is room for.
     let found = devices.get(..found as usize);
     let mut found = found.ok_or_else(io::Error::last_os_error)?.iter();
     let its = found.find(|d| d.usUsagePage == 1 && d.usUsage == usage);
@@ -406,6 +411,12 @@ pub fn last_input() -> Option<Tick> {
     // SAFETY: the size is the structure's.
     let known = unsafe { GetLastInputInfo(&mut last) }.as_bool();
     known.then_some(last.dwTime)
+}
+
+/// Whether any button of the mouse is down.
+pub fn is_button_down() -> bool {
+    let all = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2];
+    all.into_iter().any(is_down)
 }
 
 pub fn foreground() -> isize {
@@ -644,7 +655,7 @@ mod tests {
         let (one, other) = (Ear::new().unwrap(), Ear::new().unwrap());
         one.clicks(true).unwrap();
         assert!(other.clicks(true).is_err());
-        assert!(other.clicks(false).is_err());
+        other.clicks(false).unwrap();
         drop(other);
         assert_eq!(hears(MOUSE).unwrap(), Some(one.window));
         one.clicks(false).unwrap();
