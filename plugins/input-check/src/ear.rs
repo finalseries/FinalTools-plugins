@@ -82,6 +82,10 @@ struct Thread {
 /// What goes down while the window is in front is always kept, so that nothing else acts on it. What the system saw go down
 /// before, it has to see go up, or it takes the key for held for good. That is asked of the system rather than remembered: the
 /// two Enter keys have one number, and which of them it saw cannot be told.
+///
+/// With one Enter held from before and the other pressed and let go in front, the system so takes Enter for up while the first
+/// is still held. That is on purpose. An Enter held from before that repeats itself sends the very same events, scan code and
+/// all, and keeping its way up would leave Enter held for good. Up too early does no harm: nothing goes down in front.
 fn is_kept(up: bool, front: bool, held: bool) -> bool {
     match up {
         true => !held,
@@ -453,6 +457,28 @@ mod tests {
                 self.0 = !up;
             }
         }
+    }
+
+    /// Why one Enter going up in front is let through although the other is still held: see `is_kept`.
+    #[test]
+    fn up_too_early_is_the_price_of_never_held_for_good() {
+        let (down, up) = (false, true);
+        // The number pad's Enter was held from before, repeats itself and goes up: the system has to hear that.
+        let mut repeats = System::default();
+        repeats.key(down, false);
+        repeats.key(down, true);
+        repeats.key(up, true);
+        assert!(!repeats.0, "held for good");
+        // The main Enter was, and the number pad's is pressed and let go. In front, the hook gets the same two events with the
+        // same state of the system, so it cannot but do the same.
+        let mut other = System::default();
+        other.key(down, false);
+        other.key(down, true);
+        other.key(up, true);
+        assert!(!other.0, "up early");
+        // The main one goes up at last: nothing is left held, and the system heard no key go down in front.
+        other.key(up, true);
+        assert_eq!((other.0, other.1), (false, 1));
     }
 
     /// Two keys of one number, as the two Enter keys are, in all orders of eight events, with the window coming to the front
