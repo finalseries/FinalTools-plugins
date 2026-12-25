@@ -106,6 +106,12 @@ impl Field {
         let composing = !self.composing.is_empty();
         let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
         match named {
+            // Away from the word, which nothing came of then: the place is the one in the text without it.
+            Some(r) if composing && r.end < composed.start => self.replaced = r,
+            Some(r) if composing && r.start > composed.end => {
+                let own = |at: usize| at - composed.end + self.replaced.end;
+                self.replaced = own(r.start)..own(r.end);
+            }
             // From here on the word is all from the first to the last of the two, with what is left of it around `text`.
             Some(r) if composing => {
                 let all = r.start.min(composed.start)..r.end.max(composed.end);
