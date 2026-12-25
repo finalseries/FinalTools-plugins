@@ -36,6 +36,10 @@ pub const SETTINGS: &str = drawn!("16" "1.6" r#"<path d="M2 5h6M12 5h2M2 11h2M8 
 pub const BACK: &str = drawn!("16" "1.6" r#"<path d="M10 3L5 8l5 5"/>"#);
 pub const ON: &str = drawn!("16" "1.6" r#"<path d="M6 3l5 5-5 5"/>"#);
 pub const AGAIN: &str = drawn!("16" "1.6" r#"<path d="M13 8a5 5 0 1 1-1.6-3.7M13 2.5v2.8h-2.8"/>"#);
+pub const PLUS: &str = drawn!("16" "1.3" r#"<path d="M8 3v10M3 8h10"/>"#);
+pub const FOLDER: &str = drawn!("16" "1.3" r#"<path d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.700l1.400 1.700h4.900A1.5 1.5 0 0 1 14 6.700v4.800a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/>"#);
+/// Somebody is looked for nearby.
+pub const NEAR: &str = drawn!("40" "2.2" r#"<path d="M8 22a12 12 0 0 1 24 0M14 22a6 6 0 0 1 12 0"/><circle cx="20" cy="26" r="2"/>"#);
 pub const TICK: &str = drawn!("16" "2.2" r#"<path d="M3.5 8.5l3 3 6-7"/>"#);
 
 pub fn glyph(what: &'static str, size: f32, color: Hsla) -> Svg {

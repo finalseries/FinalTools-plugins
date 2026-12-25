@@ -84,7 +84,7 @@ fn click(x: f32, y: f32, cx: &mut VisualTestContext) {
 
 /// The button of a device that is there alone.
 fn press(cx: &mut VisualTestContext) {
-    click(board::WIDE - 55., board::HIGH - 53., cx);
+    click(board::WIDE - 55., 82., cx);
 }
 
 fn text(field: &Entity<Field>, cx: &mut VisualTestContext) -> String {
@@ -94,9 +94,11 @@ fn text(field: &Entity<Field>, cx: &mut VisualTestContext) -> String {
 #[gpui::test]
 fn a_text_is_typed_and_sent(cx: &mut TestAppContext) {
     let (view, heard, cx) = open(board(vec![peer(7, PeerState::Idle)]), vec![], cx);
-    // Nothing is there to be sent.
-    press(cx);
+    // Nothing is there to be sent: the button is for choosing it then, and the keys do nothing.
     cx.simulate_keystrokes("ctrl-enter");
+    assert!(!cx.did_prompt_for_paths());
+    press(cx);
+    assert!(cx.did_prompt_for_paths());
     assert_eq!(said(&heard), []);
     cx.simulate_input("你好");
     cx.simulate_keystrokes("enter");
@@ -140,7 +142,7 @@ fn with_several_devices_one_is_pressed(cx: &mut TestAppContext) {
     // Which one is not guessed.
     cx.simulate_keystrokes("ctrl-enter");
     assert_eq!(said(&heard), []);
-    click(board::WIDE / 2. + 67., board::HIGH - 80., cx);
+    click(board::WIDE / 2. + 63., 90., cx);
     assert_eq!(said(&heard), [Act::Send(4)]);
     // Any number is drawn, and of files as well.
     let states = [
@@ -150,12 +152,88 @@ fn with_several_devices_one_is_pressed(cx: &mut TestAppContext) {
     ];
     let many = (1..9).map(|id| peer(id, states[id as usize % 3].clone()));
     tell(&view, board(many.collect()), cx);
-    for count in [2, 3, 5, 7, 500, 0] {
+    for count in [2, 3, 4, 5, 7, 500, 0] {
         let picks = Arc::new((0..count).map(pick).collect());
         view.update_in(cx, |v, window, cx| v.chosen(picks, window, cx));
         cx.run_until_parked();
     }
     tell(&view, board(vec![]), cx);
+}
+
+fn wheel(x: f32, y: f32, by: f32, cx: &mut VisualTestContext) {
+    cx.simulate_event(gpui::ScrollEvent {
+        position: point(px(x), px(y)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(by))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn many_devices_are_a_row_that_is_moved(cx: &mut TestAppContext) {
+    let idle = |id| peer(id, PeerState::Idle);
+    let (view, heard, cx) = open(board((1..=8).map(idle).collect()), vec![pick(1)], cx);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let sent = |x, cx: &mut VisualTestContext| {
+        click(x, 90., cx);
+        said(&heard)
+    };
+    assert_eq!(sent(61., cx), [Act::Send(1)]);
+    // The round button at the end, which does not send to the one under it.
+    assert_eq!(sent(board::WIDE - 22., cx), []);
+    assert_eq!(sent(61., cx), [Act::Send(4)]);
+    assert_eq!(sent(board::WIDE - 22., cx), []);
+    // It is at its end, where there is no button any more.
+    assert_eq!(sent(board::WIDE - 22., cx), [Act::Send(8)]);
+    // The usual wheel moves it as well.
+    wheel(200., 90., 5000., cx);
+    assert_eq!(sent(61., cx), [Act::Send(1)]);
+    // Who wants a PIN is brought into sight, and the box is under it.
+    let mut peers: Vec<_> = (1..=8).map(idle).collect();
+    peers[6].state = PeerState::Pin {
+        id: 5,
+        wrong: false,
+    };
+    tell(&view, board(peers), cx);
+    cx.simulate_input("12");
+    click(board::WIDE - 60., 256., cx);
+    assert_eq!(said(&heard), [Act::Pin(5, "12".into())]);
+}
+
+#[gpui::test]
+fn a_long_list_has_a_bar(cx: &mut TestAppContext) {
+    let picks = (0..100).map(pick).collect();
+    let (view, heard, cx) = open(board(vec![peer(7, PeerState::Idle)]), picks, cx);
+    // Its height is known once it was drawn.
+    tell(&view, board(vec![peer(7, PeerState::Idle)]), cx);
+    let at = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.list_at(100));
+    let (first, most, see) = at(cx);
+    assert_eq!(first, 0.);
+    assert_eq!(most, 4400. - see);
+    wheel(200., 300., -440., cx);
+    assert_eq!(at(cx).0, 440.);
+    // It is taken in its middle, and goes with the pointer wherever that is.
+    let top = board::HIGH - 12. - 1. - 54. - see;
+    let (left, none) = (gpui::MouseButton::Left, Modifiers::none());
+    let x = px(board::WIDE - 12. - 1. - 6.);
+    cx.simulate_mouse_down(point(x, px(top + see / 2.)), left, none);
+    assert!((at(cx).0 - most / 2.).abs() < 1., "{:?}", at(cx));
+    cx.simulate_mouse_move(point(px(100.), px(board::HIGH + 50.)), left, none);
+    assert_eq!(at(cx).0, most);
+    cx.simulate_mouse_move(point(px(100.), px(0.)), left, none);
+    assert_eq!(at(cx).0, 0.);
+    cx.simulate_mouse_up(point(px(100.), px(82.)), left, none);
+    cx.simulate_mouse_move(point(px(100.), px(400.)), None, none);
+    assert_eq!(at(cx).0, 0.);
+    // Nothing was carried to the device meanwhile.
+    assert_eq!(said(&heard), []);
+    // Fewer files than were scrolled past.
+    wheel(200., 300., -9000., cx);
+    let few = Arc::new((0..9).map(pick).collect());
+    view.update_in(cx, |v, window, cx| v.chosen(few, window, cx));
+    cx.run_until_parked();
+    let (last, most, _) = view.update(cx, |v, _| v.list_at(9));
+    assert_eq!(last, most);
 }
 
 #[gpui::test]
@@ -181,8 +259,8 @@ fn a_pin_is_for_the_device_that_wants_it(cx: &mut TestAppContext) {
 fn the_pages_lead_back_and_the_window_closes(cx: &mut TestAppContext) {
     let (view, heard, cx) = open(board(vec![]), vec![], cx);
     let page = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.page);
-    // The way by an address, from the lower edge.
-    click(board::WIDE - 50., board::HIGH - 35., cx);
+    // The way by an address, beside the words that nobody was found.
+    click(board::WIDE - 40., 82., cx);
     assert_eq!(page(cx), Page::Address);
     cx.simulate_input("192.168.1.20");
     cx.simulate_keystrokes("enter");
@@ -386,8 +464,8 @@ fn the_keyboard_stays_with_the_pin(cx: &mut TestAppContext) {
 
 /// From the files to the device that is there alone.
 fn carry(cx: &mut VisualTestContext) {
-    let from = point(px(200.), px(200.));
-    let to = point(px(board::WIDE / 2.), px(board::HIGH - 53.));
+    let from = point(px(200.), px(300.));
+    let to = point(px(board::WIDE / 2.), px(82.));
     let (left, none) = (gpui::MouseButton::Left, Modifiers::none());
     cx.simulate_mouse_down(from, left, none);
     cx.simulate_mouse_move(from + point(px(0.), px(20.)), left, none);
