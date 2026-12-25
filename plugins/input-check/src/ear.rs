@@ -7,7 +7,7 @@
 //! Nothing of it leaves the process.
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -71,44 +71,21 @@ struct Thread {
     own: HWND,
     front: Option<HWND>,
     hook: Option<HHOOK>,
-    down: Down,
     pads: HashMap<isize, Reader>,
     /// In eights, as Windows wants raw input.
     room: Vec<u64>,
 }
 
-/// A key as the hook tells of it: its number, and whether it is one of the extended ones. The two Enter keys have one number.
-type Which = (u32, bool);
-
-/// The keys that are down. What the system saw go down it has to see go up, or it takes the key for held for good.
-#[derive(Default)]
-struct Down {
-    kept: BTreeSet<Which>,
-    /// Those that the system was let see.
-    passed: BTreeSet<Which>,
-}
-
-impl Down {
-    /// Whether this is to be kept from the system. `held` is whether the system has a key of this number as down already.
-    fn down(&mut self, which: Which, front: bool, held: bool) -> bool {
-        // What it has is this key, which went down before the window was in front and repeats itself, unless it is known to be
-        // the other one.
-        let other = (which.0, !which.1);
-        let others = self.kept.contains(&which)
-            || self.passed.contains(&other) && !self.passed.contains(&which);
-        let keep = front && (!held || others);
-        let (to, from) = match keep {
-            true => (&mut self.kept, &mut self.passed),
-            false => (&mut self.passed, &mut self.kept),
-        };
-        to.insert(which);
-        from.remove(&which);
-        keep
-    }
-
-    fn up(&mut self, which: Which) -> bool {
-        self.passed.remove(&which);
-        self.kept.remove(&which)
+/// Whether a key's event is kept from the system. `held` is whether the system has a key of that number as down, for which it
+/// does not count this event yet, nor any that was kept from it.
+///
+/// What goes down while the window is in front is always kept, so that nothing else acts on it. What the system saw go down
+/// before, it has to see go up, or it takes the key for held for good. That is asked of the system rather than remembered: the
+/// two Enter keys have one number, and which of them it saw cannot be told.
+fn is_kept(up: bool, front: bool, held: bool) -> bool {
+    match up {
+        true => !held,
+        false => front,
     }
 }
 
@@ -147,7 +124,6 @@ fn begin(book: Book) -> Option<HWND> {
         own: window,
         front: None,
         hook: None,
-        down: Down::default(),
         pads: HashMap::new(),
         room: Vec::new(),
     };
@@ -243,7 +219,6 @@ impl Thread {
             // SAFETY: the hook is this thread's own and is not used after this.
             let _ = unsafe { UnhookWindowsHookEx(hook) };
         }
-        self.down = Down::default();
         self.pads.values_mut().for_each(Reader::let_go);
         self.register(front.is_some());
         if front.is_none() {
@@ -328,22 +303,22 @@ impl Thread {
         }
         let extended = about.flags.0 & LLKHF_EXTENDED.0 != 0;
         let up = about.flags.0 & LLKHF_UP.0 != 0;
-        let which = (about.vkCode, extended);
         let when = When {
             at: Instant::now(),
             tick: about.time,
         };
         let virtual_key = about.vkCode as u16;
         let code = keys::code_of(about.scanCode, extended, virtual_key);
+        // SAFETY: only asks.
+        let held = unsafe { GetAsyncKeyState(virtual_key.into()) } < 0;
+        let kept = is_kept(up, self.in_front(), held);
         if up {
             if let Some(code) = code {
                 self.book.write(|s| s.key_up(code, when));
             }
-            return self.down.up(which);
+            return kept;
         }
-        // SAFETY: only asks. The system does not count this event yet, nor any that was kept from it.
-        let held = unsafe { GetAsyncKeyState(virtual_key.into()) } < 0;
-        if !self.down.down(which, self.in_front(), held) {
+        if !kept {
             return false;
         }
         if let Some(code) = code {
@@ -467,33 +442,45 @@ impl Thread {
 mod tests {
     use super::*;
 
-    const TAB: (u32, bool) = (9, false);
+    /// The system: whether it has the number of the keys as down, and how often it heard one of them go down.
+    #[derive(Default)]
+    struct System(bool, u32);
 
-    #[test]
-    fn what_the_system_saw_go_down_it_sees_go_up() {
-        let mut keys = Down::default();
-        assert!(keys.down(TAB, true, false) && keys.down(TAB, true, false) && keys.up(TAB));
-        // Held when the window came to the front, it repeats itself.
-        assert!(!keys.down(TAB, true, true) && !keys.down(TAB, true, true) && !keys.up(TAB));
-        assert!(keys.down(TAB, true, false), "pressed anew");
-        // Another window comes to the front meanwhile, and hears the key repeat.
-        assert!(!keys.down(TAB, false, false) && !keys.down(TAB, true, true) && !keys.up(TAB));
-        assert!(keys.down(TAB, true, false) && keys.up(TAB));
+    impl System {
+        fn key(&mut self, up: bool, front: bool) {
+            if !is_kept(up, front, self.0) {
+                self.1 += u32::from(!up);
+                self.0 = !up;
+            }
+        }
     }
 
+    /// Two keys of one number, as the two Enter keys are, in all orders of eight events, with the window coming to the front
+    /// before each of them.
     #[test]
-    fn the_two_enter_keys_are_told_apart() {
-        let (main, number) = ((13, false), (13, true));
-        let mut keys = Down::default();
-        // The one was held before the window was in front, the other is pressed in it.
-        assert!(!keys.down(main, true, true));
-        assert!(keys.down(number, true, true) && keys.down(number, true, true));
-        assert!(!keys.up(main), "the system hears of it");
-        assert!(keys.down(number, true, false) && keys.up(number));
-        // Again, and the other goes up first.
-        assert!(!keys.down(main, true, true) && keys.down(number, true, true));
-        assert!(keys.up(number) && !keys.down(main, true, true) && !keys.up(main));
-        assert!(keys.down(main, true, false) && keys.down(number, true, false));
-        assert!(keys.up(main) && keys.up(number));
+    fn no_key_is_held_for_good_and_none_is_heard_in_front() {
+        for order in 0..1u32 << 8 {
+            for comes in 0..=8 {
+                let (mut system, mut down) = (System::default(), [false; 2]);
+                let mut heard = 0;
+                for n in 0..8 {
+                    if n == comes {
+                        heard = system.1;
+                    }
+                    let key = (order >> n & 1) as usize;
+                    system.key(down[key], n >= comes);
+                    down[key] = !down[key];
+                    // The one that is held repeats itself.
+                    if down[key] {
+                        system.key(false, n >= comes);
+                    }
+                }
+                for key in down.into_iter().filter(|d| *d) {
+                    system.key(key, true);
+                }
+                assert!(!system.0, "{order:b} {comes}: held for good");
+                assert!(comes == 8 || system.1 == heard, "{order:b} {comes}");
+            }
+        }
     }
 }
