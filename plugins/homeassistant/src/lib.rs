@@ -1,0 +1,44 @@
+//! Home Assistant, a FinalTools plug-in: the devices of the person's own Home Assistant, to look at and to use.
+//!
+//! What is typed in FinalTools finds a device, and Enter turns it on or off ([`panel`]). A person who wants the whole house to
+//! look at has [`window`] instead, a process of its own, which is also where they sign in. With both closed nothing runs.
+//!
+//! A thread ([`link`]) speaks with that one Home Assistant ([`socket`]) and nobody else, as the person who signed in ([`login`]).
+
+#![cfg(windows)]
+#![deny(unsafe_code)]
+
+// The Home Assistant of the tests is shared with `tests/host.rs`, which knows this crate by its name.
+#[cfg(test)]
+extern crate self as homeassistant;
+#[cfg(test)]
+#[path = "../tests/house/mod.rs"]
+mod house;
+
+pub mod address;
+pub mod home;
+pub mod http;
+mod icons;
+pub mod kept;
+pub mod link;
+pub mod login;
+pub mod net;
+pub mod panel;
+mod plugin;
+pub mod socket;
+mod tls;
+#[allow(unsafe_code)]
+pub mod win;
+pub mod window;
+
+pub use plugin::HomeAssistant;
+
+/// Bytes nobody can guess.
+pub fn random<const N: usize>() -> [u8; N] {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut out = [0; N];
+    SystemRandom::new()
+        .fill(&mut out)
+        .expect("Windows gives random numbers");
+    out
+}

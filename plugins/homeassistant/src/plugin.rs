@@ -1,0 +1,126 @@
+//! What FinalTools speaks with: a panel for as long as one is open, and the thread that draws it when the house changed.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
+
+use ft_plugin_guest::core::protocol::ToPlugin;
+use ft_plugin_guest::{Host, Plugin, Remote};
+use own_window::beside::{self, Place};
+
+use crate::kept::{Account, Folder};
+use crate::link::{Link, Patience};
+use crate::panel::{Desktop, Panel};
+use crate::win;
+
+/// How long `Open` waits for the house, so that the first tree is mostly the real one.
+const FIRST: Duration = Duration::from_millis(150);
+/// How long the end waits for what the person pressed last; FinalTools gives two seconds.
+const LAST: Duration = Duration::from_millis(500);
+/// A house says many things at once, which are drawn together.
+const TOGETHER: Duration = Duration::from_millis(30);
+
+pub fn place(folder: &Folder) -> Place {
+    Place {
+        plugin: "homeassistant",
+        folder: folder.path().into(),
+    }
+}
+
+struct Windows {
+    wake: Sender<()>,
+}
+
+impl Desktop for Windows {
+    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool {
+        beside::leave(&place(folder), remote, stay)
+    }
+
+    fn tell(&self, folder: &Folder) {
+        beside::tell(&place(folder));
+    }
+
+    fn browse(&self, address: &str) -> bool {
+        win::browse(address)
+    }
+
+    fn link(&self, account: Account) -> Link {
+        let wake = self.wake.clone();
+        Link::new(account, Patience::default(), move || {
+            let _ = wake.send(());
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct HomeAssistant {
+    open: Option<Arc<Mutex<Panel>>>,
+}
+
+fn held(panel: &Mutex<Panel>) -> MutexGuard<'_, Panel> {
+    panel.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Draws until the panel is gone.
+fn draw(panel: &Weak<Mutex<Panel>>, woken: &Receiver<()>) {
+    while woken.recv().is_ok() {
+        std::thread::sleep(TOGETHER);
+        while woken.try_recv().is_ok() {}
+        let Some(panel) = panel.upgrade() else { return };
+        held(&panel).renewed();
+    }
+}
+
+impl HomeAssistant {
+    fn open(&mut self, host: &Host) {
+        self.close();
+        let (wake, woken) = channel();
+        let folder = Folder::new(host.data_dir());
+        let mut panel = Panel::new(host.remote(), Box::new(Windows { wake }), folder);
+        if let Some(link) = &panel.link {
+            let end = Instant::now() + FIRST;
+            while !link.view().known {
+                let left = end.saturating_duration_since(Instant::now());
+                if woken.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+        }
+        panel.draw();
+        let panel = Arc::new(Mutex::new(panel));
+        let own = Arc::downgrade(&panel);
+        std::thread::spawn(move || draw(&own, &woken));
+        self.open = Some(panel);
+    }
+
+    fn close(&mut self) {
+        let Some(panel) = self.open.take() else {
+            return;
+        };
+        let link = held(&panel).close();
+        // What was pressed last is to be there before the connection goes.
+        if let Some(link) = link {
+            let end = Instant::now() + LAST;
+            while !link.view().busy.is_empty() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+impl Plugin for HomeAssistant {
+    fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
+        match (message, &self.open) {
+            (ToPlugin::Open { .. }, _) => self.open(host),
+            (ToPlugin::Close, _) => self.close(),
+            (ToPlugin::Input { text }, Some(panel)) => held(panel).typed(&text),
+            (ToPlugin::Event { event }, Some(panel)) => held(panel).event(event),
+            _ => {}
+        }
+    }
+
+    fn quit(&mut self, _: &mut Host) {
+        self.close();
+    }
+}

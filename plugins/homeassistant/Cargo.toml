@@ -1,0 +1,45 @@
+[package]
+name = "homeassistant"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Home Assistant, the FinalTools plug-in: the devices of the person's own Home Assistant, in the panel and in a window."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `homeassistant.exe`.
+[[bin]]
+name = "homeassistant-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+# The window beside the panel, by itself.
+own-window = { path = "../../crates/own-window", version = "0.0.0" }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+# What Home Assistant says and what is kept are JSON.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# For a Home Assistant behind HTTPS. The same as LocalSend's; the certificates are judged by Windows (`src/tls.rs`).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Numbers nobody can guess, and the sums of the sign-in and of the WebSocket. rustls has it already.
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_Dns",
+    "Win32_Security_Cryptography",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# A window that is not on the screen, for `src/window/tests.rs`.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }

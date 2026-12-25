@@ -1,0 +1,12 @@
+{
+  "api": 2,
+  "id": "homeassistant",
+  "name": "Home Assistant",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "打「ha 客厅灯」按 Enter 就开关你家的设备：灯、插座、空调、窗帘、播放器、锁、场景、脚本。也可以换成独立的大窗口，按区域看全家的设备和传感器，状态即时更新。在浏览器里登录你自己的 Home Assistant，密码不经过插件；只连接你的那一台。开锁和开门要再确认一次。不在后台运行。不是 Home Assistant 官方的产品。",
+  "keywords": ["ha", "homeassistant", "智能家居"],
+  "large": true,
+  "entry": "homeassistant.exe",
+  "icon": "icon.png"
+}
