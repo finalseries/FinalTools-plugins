@@ -73,11 +73,42 @@ fn it_opens_and_ends() {
         run.tell(|h| h.close());
         let actions = run.tell(|h| h.open(Some(Record::Empty)));
         assert!(
-            matches!(actions.first(), Some(Action::Ui(_))),
+            actions.iter().any(|a| matches!(a, Action::Ui(_))),
             "{actions:?}"
         );
     }
     println!("private memory: {} KB", run.memory() >> 10);
+    run.tell(|h| h.close());
+    let mut kept = None;
+    run.quit_and(|folder| kept = std::fs::read(folder.join("icons")).ok());
+    if shown.pictures == 0 {
+        return;
+    }
+    // The next process has them at once: they come before the tree that shows them.
+    let kept = kept.expect("the pictures are kept");
+    let mut run = Run::start(&exe, |folder| {
+        std::fs::write(folder.join("icons"), kept).unwrap();
+    });
+    let began = Instant::now();
+    let actions = run.tell(|h| h.open(Some(Record::Empty)));
+    let mut before = 0;
+    // On a computer that is busy the first tree says that the volumes are being read.
+    let mut volumes = |action: &Action| match action {
+        Action::Ui(tree) => has(tree, "under-device"),
+        Action::Picture(_) => {
+            before += 1;
+            false
+        }
+        _ => false,
+    };
+    if !actions.iter().any(&mut volumes) {
+        run.wait(Duration::from_secs(10), &mut volumes);
+    }
+    println!(
+        "{before} pictures and the tree after {} ms",
+        began.elapsed().as_millis()
+    );
+    assert!(before > 0);
     run.tell(|h| h.close());
     run.quit();
 }
