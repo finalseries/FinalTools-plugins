@@ -72,7 +72,7 @@ cargo run -p roon --example demo -- light playing   # 只看窗口，用虚构�
 | `src/keys.rs` | 快捷键：哪个做什么，怎么读打进去的字 |
 | `src/away.rs` | 快捷键按下之后：有窗口就交给窗口，没有就自己连线、执行、离开 |
 | `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶。只有这里有 `unsafe` |
-| `src/app.rs` | 程序本身：FinalTools 说的话交给窗口。第一次打开窗口才启动 GPUI，关掉时把显卡放开，所以在后台占得很少 |
+| `src/app.rs` | 程序本身：FinalTools 说的话交给窗口。第一次打开窗口才启动 GPUI，关掉时把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
 | `src/window/` | 窗口：`now.rs` 左边，`list.rs` 右边，`over.rs` 音箱清单和菜单，`covers.rs` 封面和它的颜色 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测。

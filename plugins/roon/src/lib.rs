@@ -53,6 +53,8 @@ use sood::Server;
 
 /// How long the end waits for what the person pressed last; FinalTools gives two seconds.
 const LAST: Duration = Duration::from_millis(500);
+/// And for the window to go.
+const DRAWN: Duration = Duration::from_millis(1200);
 /// How long servers have to answer: the one used last, and any.
 const FOR_ONE: Duration = Duration::from_millis(1500);
 const FOR_ALL: Duration = Duration::from_millis(800);
@@ -284,9 +286,13 @@ impl Plugin for Roon {
 
     fn quit(&mut self, _: &mut Host) {
         let over = lock(&self.0).close();
+        // With the window open the end may never come: see [`app`].
+        let (done, bare) = channel();
+        app::ask(Ask::End(done));
         if let Some(over) = over {
             let _ = over.recv_timeout(LAST);
         }
+        let _ = bare.recv_timeout(DRAWN);
     }
 }
 

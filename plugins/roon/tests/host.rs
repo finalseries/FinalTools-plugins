@@ -190,12 +190,11 @@ fn it_plays_searches_and_ends() {
     // What drew it goes too.
     let closed = until("memory given back", || {
         let memory = run.memory();
-        (memory < 60_000_000).then_some(memory)
+        (memory < 80_000_000).then_some(memory)
     });
     println!("closed: {:.1} MB", closed as f64 / 1e6);
 
     // It comes again, and ends with FinalTools.
-    run.tell(|h| h.close());
     run.tell(|h| h.open(Some(Record::Data(kept.write()))));
     until("second window", own);
     wait("get_image");

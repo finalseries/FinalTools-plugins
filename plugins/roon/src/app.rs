@@ -5,8 +5,10 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Poll, Waker};
+use std::time::Duration;
 
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
@@ -18,6 +20,10 @@ use gpui::{
 use crate::window::{self, theme, Board};
 use crate::{lock, win, Begin, Bell, Engine, Roon};
 
+/// GPUI's thread for the screen's rhythm lets go of the graphics card after the window did, and nothing tells when. A
+/// process that ends just then hangs in the driver, where Windows cannot end it either.
+const LET_GO: Duration = Duration::from_millis(300);
+
 /// What another thread asks of the one with the window.
 pub enum Ask {
     /// The plug-in was chosen.
@@ -28,6 +34,8 @@ pub enum Ask {
     /// There is something else to show.
     Changed,
     Closed,
+    /// The process is about to end. The other end is dropped once nothing draws any more.
+    End(Sender<()>),
 }
 
 /// The way from the other threads to that one.
@@ -179,10 +187,22 @@ impl Desk {
                 lock(&engine).close();
                 // Until then FinalTools does not take a newer version of itself or of this.
                 remote.close();
-                let bare = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
-                self.bare = bare.await.is_ok();
+                self.strip(cx).await;
+            }
+            Ask::End(_done) => {
+                if let Some((window, ..)) = self.window.take() {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                    self.strip(cx).await;
+                    cx.background_executor().timer(LET_GO).await;
+                }
             }
         }
+    }
+
+    /// Lets go of all that draws, once there is no window.
+    async fn strip(&mut self, cx: &mut AsyncApp) {
+        let bare = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
+        self.bare = bare.await.is_ok();
     }
 
     fn tell(
