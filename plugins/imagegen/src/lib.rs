@@ -36,6 +36,7 @@ use ft_plugin_guest::core::ui::{
     Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tile, TileState, Tree, MAX_ID,
 };
 use ft_plugin_guest::{Host, Plugin};
+use shown_pictures::Pictures;
 
 use api::{
     Auth, Format, Lane, Params, Refusal, Settings, GEMINI_MODELS, MAX_PROMPT, MODELS, QUALITIES,
@@ -109,8 +110,9 @@ pub struct ImageGen {
     shown: Option<u32>,
     /// The next picture is shown when it comes: the person has not chosen one since they started it.
     follow: bool,
-    /// The picture sent under [`LARGE`].
+    /// The picture that is under [`LARGE`].
     large: Option<u32>,
+    pictures: Pictures,
     /// Seconds the last picture took.
     took: Option<u64>,
     settings_open: bool,
@@ -150,6 +152,7 @@ impl Default for ImageGen {
             shown: None,
             follow: false,
             large: None,
+            pictures: Pictures::default(),
             took: None,
             settings_open: false,
             all: false,
@@ -335,7 +338,8 @@ impl Plugin for ImageGen {
             }
         }
         self.save(host);
-        host.ui(self.tree());
+        let tree = self.tree();
+        self.pictures.show(host, tree);
     }
 }
 
@@ -351,8 +355,7 @@ impl ImageGen {
         self.next_id
     }
 
-    /// A number for a picture that no picture on the panel has. The host keeps what was sent under a number until
-    /// another picture comes under it, and holds 64 of them, so numbers are used again.
+    /// A number for a picture that no picture on the panel has. The host holds 64 of them, so numbers are used again.
     fn picture_number(&self) -> Option<PictureId> {
         let used = |n: u32| {
             let sent = Some(Picture::Sent {
@@ -364,9 +367,9 @@ impl ImageGen {
         (0..PICTURES).find(|n| !used(*n)).map(PictureId)
     }
 
-    fn send_picture(&self, thumb: Option<&Vec<u8>>, host: &mut Host) -> Option<PictureId> {
+    fn put_picture(&mut self, thumb: Option<Vec<u8>>, host: &Host) -> Option<PictureId> {
         let (thumb, picture) = (thumb?, self.picture_number()?);
-        host.send(&FromPlugin::Picture { picture }, thumb);
+        self.pictures.put(host, picture, thumb);
         Some(picture)
     }
 
@@ -407,7 +410,7 @@ impl ImageGen {
         self.settings = r.settings;
         // The oldest first, so a newer one has the higher number.
         for e in r.entries.into_iter().rev() {
-            let icon = self.send_picture(e.thumb.as_ref(), host);
+            let icon = self.put_picture(e.thumb.clone(), host);
             let id = self.id();
             self.entries.push(Entry {
                 id,
@@ -769,7 +772,7 @@ impl ImageGen {
             .and_then(|e| e.bytes.as_ref())
             .and_then(|b| picture::small(b, picture::LARGE_SIDE));
         if let Some(large) = large {
-            host.send(&FromPlugin::Picture { picture: LARGE }, &large);
+            self.pictures.put(host, LARGE, large);
             self.large = Some(id);
         }
     }
@@ -915,8 +918,9 @@ impl ImageGen {
             entry.file.clone().unwrap_or_else(|| "刚生成的图".into()),
             entry.origin.clone(),
         );
+        let thumb = entry.thumb.clone();
         let icon = self
-            .send_picture(entry.thumb.as_ref(), host)
+            .put_picture(thumb, host)
             .map(|picture| Picture::Sent { picture });
         let state = self.loaded(bytes);
         let id = self.id();
@@ -1522,7 +1526,7 @@ impl ImageGen {
             };
             self.entries.remove(oldest);
         }
-        let icon = self.send_picture(thumb.as_ref(), host);
+        let icon = self.put_picture(thumb.clone(), host);
         let id = job.id;
         let at = self
             .entries

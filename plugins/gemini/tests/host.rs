@@ -17,6 +17,12 @@ fn tree(actions: &[Action]) -> &Tree {
     tree
 }
 
+/// The first of the actions.
+fn enter() -> Event {
+    let (id, action) = ("do".into(), "ask".into());
+    Event::Acted { id, action }
+}
+
 #[test]
 fn it_asks_shows_the_answer_and_remembers_the_key() {
     let exe = build("gemini");
@@ -58,6 +64,8 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
         text: "天为什么蓝".into(),
     };
     let actions = run.tell(|h| h.event(entered));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http { .. })));
+    let actions = run.tell(|h| h.event(enter()));
     let request = actions.iter().find_map(|a| match a {
         Action::Http {
             request, target, ..
@@ -92,10 +100,7 @@ fn a_question_reaches_the_app() {
     let began = Instant::now();
     let question = "测试：请只回复“收到”";
     run.tell(|h| h.input(question));
-    let entered = Event::Entered {
-        text: question.into(),
-    };
-    run.tell(|h| h.event(entered));
+    run.tell(|h| h.event(enter()));
     // The panel closes for the browser as well, but there is nothing to stop then.
     let mut sending = false;
     let done = run.wait(Duration::from_secs(60), |action| {

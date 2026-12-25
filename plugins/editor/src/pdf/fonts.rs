@@ -267,6 +267,8 @@ struct Loaded {
     letters: Vec<(char, u16, f64)>,
     /// The font has no slant of its own.
     flat: bool,
+    /// It has no bold letters of its own.
+    thin: bool,
 }
 
 /// Whether a font may be put into other files, and only a part of it. One that does not say may not.
@@ -313,6 +315,7 @@ impl Loaded {
         }
         Some(Loaded {
             flat: style.slanted && n < 2,
+            thin: style.bold && n & 1 == 0,
             used: GlyphRemapper::new(),
             letters: Vec::new(),
             data,
@@ -443,6 +446,12 @@ impl Set {
         self.loaded
             .get(&font)
             .is_some_and(|l| l.as_ref().is_some_and(|l| l.flat))
+    }
+
+    /// Whether a font of the set has to be made bold by drawing it so.
+    pub fn thin(&self, font: usize) -> bool {
+        let loaded = self.loaded.get(&font);
+        loaded.is_some_and(|l| l.as_ref().is_some_and(|l| l.thin))
     }
 
     /// Puts the fonts into a file: by which of the set they are.

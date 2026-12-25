@@ -1,6 +1,6 @@
 [package]
 name = "imagegen"
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 rust-version.workspace = true
 # Parts are ported from ima2-gen under the MIT licence alone (`LICENSE-ima2`; the files that hold them say so).
@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+shown-pictures = { path = "../../crates/shown-pictures", version = "0.1.0" }
 # The request, the answer and the kept record are JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

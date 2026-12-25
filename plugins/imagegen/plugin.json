@@ -2,10 +2,11 @@
   "api": 2,
   "id": "imagegen",
   "name": "AI 生图",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "FinalTools",
   "description": "用你的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图：打一句话，按一次画一张，存进「下载」文件夹；可以拖入参考图，也可以拿生成的图继续改。提示词和参考图会发给你选的那一家；用订阅时算进订阅用量，用密钥时按那一家的价格计费。",
   "keywords": ["生图", "imagegen", "画图", "banana"],
   "entry": "imagegen.exe",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "large": true
 }

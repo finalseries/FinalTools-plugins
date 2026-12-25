@@ -23,12 +23,14 @@ const ADDED: u32 = 0x1a7f37;
 #[derive(Default)]
 pub struct Shown {
     pub chars: Vec<char>,
-    looks: Vec<Rc<Look>>,
+    pub(super) looks: Vec<Rc<Look>>,
     /// The place in the paragraph before each character.
     off: Vec<u32>,
     /// Whether the caret goes there. The number of a list is shown, but is no part of the text.
     own: Vec<bool>,
     pictures: HashMap<usize, Picture>,
+    /// Where a new page begins. Only laid out for paper: on the screen a line says it.
+    pub(super) turns: Vec<usize>,
     /// The part an input method is composing.
     composing: Option<(usize, usize)>,
 }
@@ -109,7 +111,7 @@ pub struct Laid {
     before: f32,
     after: f32,
     pub h: f32,
-    set: Set,
+    pub(super) set: Set,
     /// From the left indent to the right one.
     across: (f32, f32),
 }
@@ -257,6 +259,8 @@ type Shapes = HashMap<(Rc<Look>, bool, String), Rc<ShapedLine>>;
 #[derive(Default)]
 pub struct Layouter {
     pub zoom: f32,
+    /// For paper, on which pictures are no higher than this and nothing is that only the screen shows.
+    paper: Option<f32>,
     pass: u64,
     looks: HashMap<Look, Rc<Look>>,
     /// Short pieces of text, which come again and again.
@@ -274,6 +278,15 @@ fn dark(color: u32) -> bool {
 }
 
 impl Layouter {
+    /// To lay a document out for pages that have this much room from top to bottom.
+    pub fn paper(room: f32) -> Layouter {
+        Layouter {
+            zoom: 1.,
+            paper: Some(room),
+            ..Default::default()
+        }
+    }
+
     /// Forgets what was laid out, for another zoom.
     pub fn reset(&mut self, zoom: f32) {
         *self = Layouter {
@@ -292,7 +305,7 @@ impl Layouter {
         own.or_insert_with_key(|l| Rc::new(l.clone())).clone()
     }
 
-    fn size(&self, look: &Look) -> f32 {
+    pub(super) fn size(&self, look: &Look) -> f32 {
         let full = look.size as f32 / 1.5 * self.zoom;
         if look.shift == 0 {
             full
@@ -398,7 +411,16 @@ impl Layouter {
                 What::Text(text) => out.push(text, &look, off, 1, true),
                 What::Tab => out.push("\t", &look, off, 1, true),
                 What::Break(e) => {
-                    let name = match e.attr("w:type").as_deref() {
+                    let kind = e.attr("w:type");
+                    if self.paper.is_some() {
+                        out.push("\n", &look, off, 0, true);
+                        if kind.as_deref() == Some("page") {
+                            out.turns.push(out.chars.len());
+                        }
+                        off += step;
+                        continue;
+                    }
+                    let name = match kind.as_deref() {
                         Some("page") => "┄┄┄┄ 分页 ┄┄┄┄",
                         Some("column") => "┄┄┄┄ 分栏 ┄┄┄┄",
                         _ => "",
@@ -527,7 +549,8 @@ impl Layouter {
                     p.size.0 as f32 / 9525. * self.zoom,
                     p.size.1 as f32 / 9525. * self.zoom,
                 );
-                let fit = (room / w.max(1.)).min(1.);
+                let high = self.paper.map_or(1., |most| most / h.max(1.));
+                let fit = (room / w.max(1.)).min(high).min(1.);
                 pictures.insert(i, (w * fit, h * fit));
                 adv[i] = w * fit;
                 i += 1;
@@ -958,7 +981,7 @@ impl Layouter {
                             ..body
                         });
                     }
-                    if par.section().is_some() {
+                    if par.section().is_some() && self.paper.is_none() {
                         let y = y + laid.h - 1.;
                         for n in 0..(w / 8.) as usize {
                             let x = x + n as f32 * 8.;

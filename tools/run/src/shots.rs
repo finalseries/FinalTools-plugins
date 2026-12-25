@@ -15,6 +15,8 @@ pub struct Shots {
     id: &'static str,
     /// The plug-in's name, which the input window has on its chip.
     chip: Value,
+    /// Whether its panel has the large window.
+    large: bool,
     pictures: Vec<(Picture, Vec<u8>)>,
     tree: Option<Tree>,
 }
@@ -29,6 +31,7 @@ impl Shots {
             folder,
             id,
             chip: manifest["name"].clone(),
+            large: manifest["large"] == true,
             pictures: Vec::new(),
             tree: None,
         })
@@ -65,7 +68,7 @@ impl Shots {
             json!([picture, file])
         };
         let pictures: Vec<Value> = self.pictures.iter().enumerate().map(picture).collect();
-        let all = json!({ "chip": self.chip, "typed": typed, "tree": tree, "pictures": pictures });
+        let all = json!({ "chip": self.chip, "large": self.large, "typed": typed, "tree": tree, "pictures": pictures });
         let file = self.folder.join(format!("{}-{name}.json", self.id));
         std::fs::write(file, all.to_string()).unwrap();
     }
