@@ -158,15 +158,16 @@ impl Words {
         let text = |b: windows::core::Result<windows::core::BSTR>| {
             b.map(|b| String::from_utf16_lossy(&b)).unwrap_or_default()
         };
+        // By its whole name, or that with what Windows adds to one it has not listed before.
         let is_it = |name: &str| {
-            let more = name.strip_prefix("preview-window-test-worker");
-            more.is_some_and(|m| m.is_empty() || m.starts_with(['，', ',']))
+            let name = name.strip_suffix("，新标记").unwrap_or(name);
+            name == "preview-window-test-worker"
         };
         // SAFETY: the dialog is one this test had opened.
         unsafe {
             let of = self.client.ElementFromHandle(dialog).unwrap();
             let every = self.client.CreateTrueCondition().unwrap();
-            // Windows shows the dialog before it has listed the programs, and may say after a name that it is new.
+            // Windows shows the dialog before it has listed the programs.
             let by = Instant::now() + ms(8_000);
             let (all, program) = loop {
                 let all = of.FindAll(TreeScope_Descendants, &every).unwrap();
