@@ -163,7 +163,7 @@ fn tools(book: &Book) -> Tools {
             if let Some(ear) = &ear {
                 ear.front(own);
             }
-            pads.front(own.is_some());
+            pads.front(own);
         }),
         shake: Rc::new(move |slot, side| shaking.shake(slot, side)),
     }

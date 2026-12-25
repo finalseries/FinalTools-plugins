@@ -28,6 +28,31 @@ struct Span {
 }
 
 impl Span {
+    /// `None` if there is nothing between the two ends. 65535 is told as -1 by many.
+    fn new(usage: u16, low: i32, high: i32, bits: u16) -> Option<Span> {
+        let high = match high <= low && (1..=31).contains(&bits) {
+            true => ((1u32 << bits) - 1) as i32,
+            false => high,
+        };
+        (high > low).then_some(Span {
+            usage,
+            low,
+            high,
+            bits,
+        })
+    }
+
+    fn number(&self, value: u32) -> i64 {
+        match self.low < 0 {
+            // A number that may be below zero comes without the bits above its own.
+            true if (1..32).contains(&self.bits) => {
+                (((value << (32 - self.bits)) as i32) >> (32 - self.bits)).into()
+            }
+            true => (value as i32).into(),
+            false => value.into(),
+        }
+    }
+
     /// From -1 to 1.
     fn both(&self, value: u32) -> f32 {
         self.one(value) * 2. - 1.
@@ -35,13 +60,8 @@ impl Span {
 
     /// From 0 to 1.
     fn one(&self, value: u32) -> f32 {
-        // A number that may be below zero comes without the bits above its own.
-        let value = match self.low < 0 && (1..32).contains(&self.bits) {
-            true => ((value << (32 - self.bits)) as i32) >> (32 - self.bits),
-            false => value as i32,
-        };
         let (low, high) = (f64::from(self.low), f64::from(self.high));
-        ((f64::from(value) - low) / (high - low)).clamp(0., 1.) as f32
+        ((self.number(value) as f64 - low) / (high - low)).clamp(0., 1.) as f32
     }
 }
 
@@ -49,16 +69,12 @@ impl Span {
 fn hat(span: &Span, value: u32) -> u64 {
     use button::{DOWN, LEFT, RIGHT, UP};
     // Eight directions from the top, clockwise; anything else is none. A few have four.
-    let Some(turn) = (value as i32).checked_sub(span.low) else {
-        return 0;
-    };
-    let eighth = match span.high - span.low {
-        3 => turn * 2,
-        _ => turn,
-    };
-    if turn > span.high - span.low {
+    let turn = span.number(value) - i64::from(span.low);
+    let last = i64::from(span.high) - i64::from(span.low);
+    if !(0..=last).contains(&turn) {
         return 0;
     }
+    let eighth = if last == 3 { turn * 2 } else { turn };
     let down: &[u8] = match eighth {
         0 => &[UP],
         1 => &[UP, RIGHT],
@@ -90,13 +106,79 @@ fn axes(has: impl Fn(u16) -> bool) -> Axes {
     }
 }
 
+/// What a pad has of what is known here.
+struct Shape {
+    spans: Vec<Span>,
+    axes: Axes,
+    parts: Parts,
+}
+
+impl Shape {
+    /// `None` for one with nothing.
+    fn new(spans: Vec<Span>, buttons: u16) -> Option<Shape> {
+        let has = |usage| spans.iter().any(|s| s.usage == usage);
+        let axes = axes(has);
+        let parts = Parts {
+            buttons: buttons.min(button::MOST.into()) as u8,
+            cross: has(HAT),
+            sticks: axes.sticks.map(|s| s.is_some()),
+            triggers: axes.triggers.is_some(),
+        };
+        let any = parts.buttons > 0 || parts.cross || axes != Axes::default();
+        any.then_some(Shape { spans, axes, parts })
+    }
+
+    /// What is said by a report with these buttons down and these values, if it has them. A pad may have reports of several
+    /// kinds, each with a part of it: of the others stays what was before, and one with nothing of it says nothing.
+    fn read(
+        &self,
+        before: Report,
+        down: Option<&[u16]>,
+        value: impl Fn(u16) -> Option<u32>,
+    ) -> Option<Report> {
+        let mut says = before;
+        let mut any = false;
+        let value = |usage| {
+            let span = self.spans.iter().find(|s| s.usage == usage)?;
+            Some((span, value(usage)?))
+        };
+        if let Some(down) = down {
+            any = true;
+            let known = 1..=u16::from(self.parts.buttons);
+            let cross = says.buttons & 0xf;
+            let down = down.iter().filter(|b| known.contains(b));
+            says.buttons = down.fold(cross, |all, b| {
+                all | 1 << (b - 1 + u16::from(button::OTHER))
+            });
+        }
+        if let Some((span, value)) = value(HAT) {
+            any = true;
+            says.buttons = says.buttons & !0xf | hat(span, value);
+        }
+        for (stick, pair) in says.sticks.iter_mut().zip(self.axes.sticks) {
+            let Some((x, y)) = pair else { continue };
+            if let (Some((x, a)), Some((y, b))) = (value(x), value(y)) {
+                any = true;
+                *stick = (x.both(a), y.both(b));
+            }
+        }
+        if let Some((left, right)) = self.axes.triggers {
+            for (trigger, usage) in says.triggers.iter_mut().zip([left, right]) {
+                if let Some((span, value)) = value(usage) {
+                    any = true;
+                    *trigger = span.one(value);
+                }
+            }
+        }
+        any.then_some(says)
+    }
+}
+
 /// How to read one kind of pad.
 pub struct Reader {
     /// Windows' own form of the description. In eights, as it is read by more than bytes.
     about: Vec<u64>,
-    spans: Vec<Span>,
-    axes: Axes,
-    parts: Parts,
+    shape: Shape,
     last: Report,
 }
 
@@ -168,21 +250,10 @@ impl Reader {
                     ),
                 }
             };
-            let bits = value.BitSize;
-            let (low, mut high) = (value.LogicalMin, value.LogicalMax);
-            // 65535 is told as -1 by many.
-            if high <= low && (1..=31).contains(&bits) {
-                high = (1 << bits) - 1;
-            }
             let known = |u: &u16| AXES.contains(u) || *u == HAT;
-            if high > low {
-                spans.extend((first..=last).filter(known).map(|usage| Span {
-                    usage,
-                    low,
-                    high,
-                    bits,
-                }));
-            }
+            let (low, high) = (value.LogicalMin, value.LogicalMax);
+            let span = |usage| Span::new(usage, low, high, value.BitSize);
+            spans.extend((first..=last).filter(known).filter_map(span));
         }
         let most = buttons.iter().filter(|b| b.UsagePage == BUTTONS);
         // SAFETY: as above.
@@ -192,49 +263,43 @@ impl Reader {
                 false => b.Anonymous.NotRange.Usage,
             }
         });
-        let axes = axes(|usage| spans.iter().any(|s| s.usage == usage));
-        let parts = Parts {
-            buttons: most.max().unwrap_or(0).min(button::MOST.into()) as u8,
-            cross: spans.iter().any(|s| s.usage == HAT),
-            sticks: axes.sticks.map(|s| s.is_some()),
-            triggers: axes.triggers.is_some(),
-        };
-        let nothing = parts.buttons == 0 && axes == Axes::default();
-        (!nothing).then_some(Reader {
+        let shape = Shape::new(spans, most.max().unwrap_or(0))?;
+        Some(Reader {
             about,
-            spans,
-            axes,
-            parts,
+            shape,
             last: Report::default(),
         })
     }
 
-    pub fn parts(&self) -> Parts {
-        self.parts
+    /// Nobody listens for a while. What was held is not held for sure when it says something again.
+    pub fn let_go(&mut self) {
+        self.last = Report::default();
     }
 
-    fn value(&self, usage: u16, report: &[u8]) -> Option<(&Span, u32)> {
-        let span = self.spans.iter().find(|s| s.usage == usage)?;
+    pub fn parts(&self) -> Parts {
+        self.shape.parts
+    }
+
+    fn value(&self, usage: u16, report: &[u8]) -> Option<u32> {
         let data = PHIDP_PREPARSED_DATA(self.about.as_ptr() as isize);
         let mut value = 0;
         // SAFETY: the data is this device's, and the report is read within its length.
         let told = unsafe {
             HidP_GetUsageValue(HidP_Input, GENERIC, None, usage, &mut value, data, report)
         };
-        told.is_ok().then_some((span, value))
+        told.is_ok().then_some(value)
     }
 
-    /// What a report says. One of another kind than those with the buttons says nothing, and what was before stays.
+    /// What a report says.
     pub fn read(&mut self, report: &mut [u8]) -> Option<Report> {
-        let mut says = self.last;
-        let mut any = false;
-        if self.parts.buttons > 0 {
+        let mut down = [0u16; 128];
+        let mut count = down.len() as u32;
+        let mut told = false;
+        if self.shape.parts.buttons > 0 {
             let data = PHIDP_PREPARSED_DATA(self.about.as_ptr() as isize);
-            let mut down = [0u16; 128];
-            let mut count = down.len() as u32;
             // SAFETY: the data is this device's, the list has the room that is told, and the report is read within its
             // length.
-            let told = unsafe {
+            let status = unsafe {
                 HidP_GetUsages(
                     HidP_Input,
                     BUTTONS,
@@ -245,36 +310,13 @@ impl Reader {
                     report,
                 )
             };
-            if told.is_ok() {
-                any = true;
-                let known = 1..=u16::from(self.parts.buttons);
-                let down = down[..count as usize].iter().filter(|b| known.contains(b));
-                let cross = says.buttons & 0xf;
-                says.buttons = down.fold(cross, |all, b| {
-                    all | 1 << (b - 1 + u16::from(button::OTHER))
-                });
-            }
+            told = status.is_ok();
         }
-        if let Some((span, value)) = self.value(HAT, report) {
-            any = true;
-            says.buttons = says.buttons & !0xf | hat(span, value);
-        }
-        for (stick, pair) in says.sticks.iter_mut().zip(self.axes.sticks) {
-            let Some((x, y)) = pair else { continue };
-            if let (Some((x, a)), Some((y, b))) = (self.value(x, report), self.value(y, report)) {
-                any = true;
-                *stick = (x.both(a), y.both(b));
-            }
-        }
-        if let Some((left, right)) = self.axes.triggers {
-            for (trigger, usage) in says.triggers.iter_mut().zip([left, right]) {
-                if let Some((span, value)) = self.value(usage, report) {
-                    *trigger = span.one(value);
-                }
-            }
-        }
+        let down = told.then(|| &down[..count as usize]);
+        let value = |usage| self.value(usage, report);
+        let says = self.shape.read(self.last, down, value)?;
         self.last = says;
-        any.then_some(says)
+        Some(says)
     }
 }
 
@@ -313,6 +355,50 @@ mod tests {
         let from_one = span(1, 8, 4);
         assert_eq!((hat(&from_one, 0), hat(&from_one, 1)), (0, 1 << button::UP));
         assert_eq!(hat(&span(0, 3, 4), 2), 1 << button::DOWN);
+    }
+
+    #[test]
+    fn a_device_may_tell_anything() {
+        let top = |low, high, bits| Span::new(HAT, low, high, bits).map(|s| s.high);
+        assert_eq!(top(0, -1, 16), Some(65535));
+        assert_eq!(top(0, -1, 31), Some(i32::MAX));
+        assert_eq!(
+            (top(0, 0, 32), top(0, 0, 0), top(5, 5, 2)),
+            (None, None, None)
+        );
+        assert_eq!(hat(&span(0, 3, 32), 0x8000_0000), 0);
+        for (low, high) in [(i32::MIN, i32::MAX), (i32::MAX - 1, i32::MAX), (-1, 6)] {
+            for bits in [0, 4, 31, 32, 64] {
+                for value in [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
+                    let span = span(low, high, bits);
+                    hat(&span, value);
+                    assert!((0. ..=1.).contains(&span.one(value)));
+                }
+            }
+        }
+        // The top, told as -1.
+        assert_eq!(hat(&span(-1, 6, 4), 0xf), 1 << button::UP);
+    }
+
+    #[test]
+    fn a_pad_may_have_little_and_say_it_in_parts() {
+        let all = |usages: &[u16]| -> Vec<Span> {
+            let span = |u: &u16| Span::new(*u, 0, 255, 8);
+            usages.iter().filter_map(span).collect()
+        };
+        assert!(Shape::new(all(&[0x32]), 0).is_none());
+        let cross = Shape::new(all(&[HAT]), 0).unwrap();
+        assert!(cross.parts.cross && cross.parts.buttons == 0);
+        let sony = Shape::new(all(&[0x30, 0x31, 0x32, 0x33, 0x34, 0x35]), 13).unwrap();
+        let none = |_| None;
+        let before = Report::default();
+        assert_eq!(sony.read(before, None, none), None);
+        let held = sony.read(before, Some(&[1, 99]), none).unwrap();
+        assert_eq!(held.buttons, 1 << button::OTHER);
+        // The triggers in a report of their own.
+        let trigger = |usage| (usage == 0x34).then_some(255);
+        let says = sony.read(held, None, trigger).unwrap();
+        assert_eq!((says.buttons, says.triggers), (held.buttons, [0., 1.]));
     }
 
     #[test]

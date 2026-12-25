@@ -248,7 +248,13 @@ impl Mouse {
                 self.slips += 1;
             }
         }
-        self.notches = [self.notches[1], Some((up, when))];
+        // Of several at once the last two went the same way.
+        let before = if count > 1 {
+            Some((up, when))
+        } else {
+            self.notches[1]
+        };
+        self.notches = [before, Some((up, when))];
         true
     }
 
@@ -552,7 +558,8 @@ impl Pad {
 
     fn let_go(&mut self) {
         self.buttons.let_go();
-        self.last.buttons = 0;
+        // A pad that speaks only when something changes may have changed since, and this is asked again.
+        self.last = Report::default();
         for stick in &mut self.sticks {
             (stick.at, stick.out) = ((0., 0.), false);
             stick.settle = Settle::default();
@@ -847,6 +854,15 @@ pub mod tests {
             state.wheel(delta, t.after(300.));
         }
         assert_eq!(state.mouse.slips, 0);
+        // Up, down, down and up, two of them at once.
+        let (mut state, mut t) = (State::default(), Clock::new());
+        for delta in [120, -240, 120] {
+            state.wheel(delta, t.after(40.));
+        }
+        assert_eq!((state.mouse.up, state.mouse.down), (2, 2));
+        assert_eq!(state.mouse.slips, 0);
+        state.wheel(-240, t.after(40.));
+        assert_eq!(state.mouse.slips, 1, "down, up and down");
     }
 
     fn with_pad() -> (State, Clock) {
@@ -977,6 +993,22 @@ pub mod tests {
             state.tick(t.after(100.));
         }
         assert_eq!(state.pad().unwrap().sticks[0].off(), Some(0.02));
+        // Let go while another window was in front, of which it is not told.
+        let pushed = Report {
+            sticks: [(0.9, 0.), (0., 0.)],
+            triggers: [1., 0.],
+            ..Default::default()
+        };
+        state.pad_says(id, pushed, 1, t.after(10.));
+        state.let_go();
+        let touches = state.touched.1;
+        for _ in 0..7 {
+            state.tick(t.after(100.));
+        }
+        let pad = state.pad().unwrap();
+        assert_eq!((pad.sticks[0].at, pad.triggers[0].at), ((0., 0.), 0.));
+        assert_eq!(pad.triggers[0].rest, None, "nobody saw it come back");
+        assert_eq!(state.touched.1, touches);
     }
 
     #[test]

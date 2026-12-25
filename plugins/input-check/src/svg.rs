@@ -39,22 +39,32 @@ fn number(path: &str, i: &mut usize) -> Option<f32> {
     path[from..*i].parse().ok()
 }
 
-/// The commands `M L H V C S Q Z`, absolute and relative. Anything else ends it, which a test would see.
 fn steps(path: &str) -> Vec<Step> {
+    read(path).0
+}
+
+/// The commands `M L H V C S Q Z`, absolute and relative. Anything else ends it: then it is false that all was read.
+fn read(path: &str) -> (Vec<Step>, bool) {
     let mut steps = Vec::new();
     let bytes = path.as_bytes();
     let (mut i, mut command) = (0, b' ');
     let (mut at, mut start): (P, P) = ((0., 0.), (0., 0.));
     // The second point of the curve before, for a smooth one.
     let mut handle = None;
+    // A command without its numbers.
+    let mut bare = false;
     loop {
         while bytes.get(i).is_some_and(|c| b" ,\n".contains(c)) {
             i += 1;
         }
         let Some(&c) = bytes.get(i) else { break };
         if c.is_ascii_alphabetic() {
+            if bare {
+                return (steps, false);
+            }
             (command, i) = (c, i + 1);
-            if command.eq_ignore_ascii_case(&b'z') {
+            bare = !command.eq_ignore_ascii_case(&b'z');
+            if !bare {
                 steps.push(Step::Close);
                 (at, handle) = (start, None);
             }
@@ -83,8 +93,10 @@ fn steps(path: &str) -> Vec<Step> {
                 _ => return None,
             })
         })();
-        let Some(step) = step else { break };
-        handle = None;
+        let Some(step) = step else {
+            return (steps, false);
+        };
+        (handle, bare) = (None, false);
         match step {
             Step::Move(p) => {
                 (at, start) = (p, p);
@@ -92,12 +104,16 @@ fn steps(path: &str) -> Vec<Step> {
                 command = if relative { b'l' } else { b'L' };
             }
             Step::Line(p) => at = p,
-            Step::Curve(_, h, p) => (at, handle) = (p, Some(h)),
+            Step::Curve(_, h, p) => {
+                // A smooth curve goes on from one of its own kind only.
+                let same = matches!(command.to_ascii_uppercase(), b'C' | b'S');
+                (at, handle) = (p, same.then_some(h));
+            }
             Step::Close => {}
         }
         steps.push(step);
     }
-    steps
+    (steps, !bare)
 }
 
 /// The part of the curve from its start to `t`.
@@ -389,12 +405,10 @@ fn circle((x, y): P, r: f32) -> [Step; 6] {
 pub mod tests {
     use super::*;
 
-    /// Whether all of a path is understood: each letter gives something, and it ends where it should.
+    /// Whether all of a path is understood.
     pub fn is_whole(path: &str) -> bool {
-        let letters = path.bytes().filter(u8::is_ascii_alphabetic).count();
-        let steps = steps(path);
-        let closed = path.trim_end().ends_with(['z', 'Z']);
-        steps.len() >= letters && closed == (steps.last() == Some(&Step::Close))
+        let (steps, whole) = read(path);
+        whole && !steps.is_empty()
     }
 
     #[test]
@@ -409,7 +423,19 @@ pub mod tests {
         assert_eq!(two[1], Curve((11., 10.), (12., 11.), (12., 12.)));
         assert_eq!(two[2], Curve((12., 13.), (12., 14.), (11., 15.)));
         assert_eq!(two[3], Curve((10., 16.), (5., 5.), (6., 6.)));
-        assert!(is_whole("M0 0Q1 1 2 0Z") && !is_whole("M0 0A1 1 0 0 0 2 2Z"));
+        let smooth = steps("M0 0Q3 3 6 0S9 0 12 0");
+        assert_eq!(smooth[2], Curve((6., 0.), (9., 0.), (12., 0.)));
+        assert!(is_whole("M0 0Q1 1 2 0Z") && is_whole("M0 0h1 2 "));
+        for cut in [
+            "M0 0 1 1A1 1 0 0 0 2 2",
+            "M0 0L1",
+            "M0 0L",
+            "M0 0LZ",
+            "M0 0Z1",
+            "",
+        ] {
+            assert!(!is_whole(cut), "{cut}");
+        }
     }
 
     #[test]

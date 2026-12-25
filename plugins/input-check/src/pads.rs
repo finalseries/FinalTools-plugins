@@ -4,9 +4,10 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::XboxController::*;
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::book::Book;
 use crate::state::{button, Battery, Pad, PadId, Report, When};
@@ -18,7 +19,8 @@ const BATTERY: Duration = Duration::from_secs(10);
 const SHAKE: Duration = Duration::from_millis(400);
 
 enum Ask {
-    Front(bool),
+    /// The window, if it is in front.
+    Front(Option<isize>),
     /// A pad, and which of its motors.
     Shake(u32, usize),
 }
@@ -33,8 +35,8 @@ impl Pads {
         Pads(tx)
     }
 
-    pub fn front(&self, front: bool) {
-        let _ = self.0.send(Ask::Front(front));
+    pub fn front(&self, window: Option<HWND>) {
+        let _ = self.0.send(Ask::Front(window.map(|w| w.0 as isize)));
     }
 
     pub fn shake(&self, slot: u32, side: usize) {
@@ -67,7 +69,7 @@ impl Drop for Beat {
 
 struct Thread {
     book: Book,
-    front: bool,
+    front: Option<isize>,
     /// The number of the last report of each pad that is there.
     last: [Option<u32>; SLOTS],
     /// Until when each motor runs.
@@ -82,7 +84,7 @@ impl Thread {
     fn new(book: Book) -> Thread {
         Thread {
             book,
-            front: false,
+            front: None,
             last: [None; SLOTS],
             shake: [[None; 2]; SLOTS],
             looked: None,
@@ -95,7 +97,7 @@ impl Thread {
     fn serve(mut self, asks: &mpsc::Receiver<Ask>) {
         loop {
             let polled = self.last.iter().any(Option::is_some);
-            let ask = if !self.front {
+            let ask = if self.front.is_none() {
                 asks.recv().map_err(|_| RecvTimeoutError::Disconnected)
             } else if !polled {
                 asks.recv_timeout(LOOK)
@@ -116,16 +118,21 @@ impl Thread {
                 Ok(Ask::Front(front)) => {
                     self.front = front;
                     self.looked = None;
-                    self.beat = front.then(Beat::new).flatten();
-                    if !front {
+                    self.beat = front.and_then(|_| Beat::new());
+                    if front.is_none() {
                         self.still();
+                        // Again, for this thread may have written since the other did.
+                        self.book.write(|s| {
+                            s.let_go();
+                            true
+                        });
                     }
                 }
-                Ok(Ask::Shake(slot, side)) if self.front => self.start(slot, side),
+                Ok(Ask::Shake(slot, side)) if self.front.is_some() => self.start(slot, side),
                 Ok(Ask::Shake(..)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return self.still(),
             }
-            if self.front {
+            if self.front.is_some() {
                 self.ask();
             }
         }
@@ -133,6 +140,11 @@ impl Thread {
 
     fn ask(&mut self) {
         let now = Instant::now();
+        self.stop(now);
+        // SAFETY: only asks. The window that comes to the front next is told of later than what is done there.
+        if Some(unsafe { GetForegroundWindow() }.0 as isize) != self.front {
+            return;
+        }
         let due = |last: Option<Instant>, each| last.is_none_or(|l| now - l >= each);
         let look = due(self.looked, LOOK);
         let battery = due(self.battery, BATTERY);
@@ -148,7 +160,6 @@ impl Thread {
                 self.ask_one(slot, battery || !known);
             }
         }
-        self.stop(now);
     }
 
     fn ask_one(&mut self, slot: usize, battery: bool) {

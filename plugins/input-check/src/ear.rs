@@ -17,6 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -70,11 +71,31 @@ struct Thread {
     own: HWND,
     front: Option<HWND>,
     hook: Option<HHOOK>,
-    /// The keys whose going down was kept from the system, by what the hook calls them.
-    kept: BTreeSet<(u32, bool)>,
+    kept: Kept,
     pads: HashMap<isize, Reader>,
     /// In eights, as Windows wants raw input.
     room: Vec<u64>,
+}
+
+/// The keys whose going down was kept from the system, by what the hook calls them: the key's number, and whether it is one of
+/// the extended ones. What the system saw go down it has to see go up, or it takes the key for held for good.
+#[derive(Default)]
+struct Kept(BTreeSet<(u32, bool)>);
+
+impl Kept {
+    /// Whether this is kept, too. `held` is whether the system has the key as down already: then it went down before the window
+    /// was in front, and only repeats itself.
+    fn down(&mut self, which: (u32, bool), front: bool, held: bool) -> bool {
+        match front && !held {
+            true => self.0.insert(which),
+            false => self.0.remove(&which),
+        };
+        front && !held
+    }
+
+    fn up(&mut self, which: (u32, bool)) -> bool {
+        self.0.remove(&which)
+    }
 }
 
 thread_local! {
@@ -112,7 +133,7 @@ fn begin(book: Book) -> Option<HWND> {
         own: window,
         front: None,
         hook: None,
-        kept: BTreeSet::new(),
+        kept: Kept::default(),
         pads: HashMap::new(),
         room: Vec::new(),
     };
@@ -143,7 +164,12 @@ unsafe extern "system" fn procedure(
             with(|t| t.set_front(front));
         }
         WM_INPUT => {
-            with(|t| t.input(HRAWINPUT(more.0 as _)));
+            with(|t| {
+                // The window that comes to the front next is told of later than what is done there.
+                if t.in_front() {
+                    t.input(HRAWINPUT(more.0 as _));
+                }
+            });
         }
         WM_INPUT_DEVICE_CHANGE => {
             let came = what.0 as u32 == GIDC_ARRIVAL;
@@ -189,6 +215,11 @@ unsafe extern "system" fn key(code: i32, what: WPARAM, about: LPARAM) -> LRESULT
 }
 
 impl Thread {
+    fn in_front(&self) -> bool {
+        // SAFETY: only asks.
+        self.front.is_some() && Some(unsafe { GetForegroundWindow() }) == self.front
+    }
+
     fn set_front(&mut self, front: Option<HWND>) {
         if self.front == front {
             return;
@@ -198,7 +229,8 @@ impl Thread {
             // SAFETY: the hook is this thread's own and is not used after this.
             let _ = unsafe { UnhookWindowsHookEx(hook) };
         }
-        self.kept.clear();
+        self.kept = Kept::default();
+        self.pads.values_mut().for_each(Reader::let_go);
         self.register(front.is_some());
         if front.is_none() {
             self.book.write(|s| {
@@ -288,19 +320,18 @@ impl Thread {
             tick: about.time,
         };
         let virtual_key = about.vkCode as u16;
-        // SAFETY: only asks.
-        let front = Some(unsafe { GetForegroundWindow() }) == self.front;
         let code = keys::code_of(about.scanCode, extended, virtual_key);
         if up {
             if let Some(code) = code {
                 self.book.write(|s| s.key_up(code, when));
             }
-            return self.kept.remove(&which);
+            return self.kept.up(which);
         }
-        if !front {
+        // SAFETY: only asks. The system does not count this event yet, nor any that was kept from it.
+        let held = unsafe { GetAsyncKeyState(virtual_key.into()) } < 0;
+        if !self.kept.down(which, self.in_front(), held) {
             return false;
         }
-        self.kept.insert(which);
         if let Some(code) = code {
             let other = keys::on_board(code)
                 .is_none()
@@ -415,5 +446,24 @@ impl Thread {
             self.pads.insert(id, reader);
             self.book.write(|s| s.pad_came(pad));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TAB: (u32, bool) = (9, false);
+
+    #[test]
+    fn what_the_system_saw_go_down_it_sees_go_up() {
+        let mut kept = Kept::default();
+        assert!(kept.down(TAB, true, false) && kept.down(TAB, true, false) && kept.up(TAB));
+        // Held when the window came to the front, it repeats itself.
+        assert!(!kept.down(TAB, true, true) && !kept.up(TAB));
+        assert!(kept.down(TAB, true, false), "pressed anew");
+        // Another window comes to the front meanwhile, and hears the key repeat.
+        assert!(!kept.down(TAB, false, false) && !kept.down(TAB, true, true) && !kept.up(TAB));
+        assert!(kept.down(TAB, true, false) && kept.up(TAB));
     }
 }

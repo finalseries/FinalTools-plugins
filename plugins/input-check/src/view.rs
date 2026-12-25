@@ -139,7 +139,7 @@ impl View {
                 cx.spawn_in(window, async move |view, cx| {
                     cx.background_executor().timer(HOLD).await;
                     let _ = view.update(cx, |view, cx| {
-                        if view.state.esc == Some(since) {
+                        if view.book.esc() == Some(since) {
                             view.leaving = true;
                             cx.notify();
                         }
@@ -186,10 +186,11 @@ impl View {
         cx.notify();
     }
 
-    fn shake(&mut self, side: usize, cx: &mut Context<Self>) {
+    /// `id` is the pad that the button was drawn for. By now another may be shown.
+    fn shake(&mut self, id: PadId, side: usize, cx: &mut Context<Self>) {
         let mut slot = None;
         self.book.write(|s| {
-            if let Some(pad) = s.pad_mut().filter(|p| p.there) {
+            if let Some(pad) = s.pad_mut().filter(|p| p.there && p.id == id) {
                 if let PadId::Xbox(of) = pad.id {
                     pad.shaken[side] = true;
                     slot = Some(of);

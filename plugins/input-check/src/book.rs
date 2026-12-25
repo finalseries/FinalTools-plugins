@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use crate::mail::Mail;
 use crate::state::State;
@@ -28,6 +29,14 @@ impl Book {
         self.told.store(false, Ordering::Release);
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.clone()
+    }
+
+    /// Since when Esc is held, as of now: what the window knows may be some milliseconds old.
+    pub fn esc(&self) -> Option<Instant> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .esc
     }
 
     pub async fn news(&self) {

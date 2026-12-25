@@ -326,12 +326,12 @@ fn keyboard_rows(state: &State) -> Vec<Row> {
     let fine = state.keys.iter().filter(|(_, p)| p.extra == 0).count();
     if fine > 0 {
         let other = if bad.is_empty() { "" } else { "其他 " };
-        let under = match state.others.is_empty() {
+        let is_fine = |code: &keys::Code| state.keys.get(*code).is_some_and(|p| p.extra == 0);
+        let names = state.others.iter().filter(|(code, _)| is_fine(code));
+        let names: Vec<_> = names.map(|(_, name)| name.as_str()).collect();
+        let under = match names.is_empty() {
             true => "按一次出一次".into(),
-            false => {
-                let names: Vec<_> = state.others.values().cloned().collect();
-                format!("按一次出一次。图上没有的：{}", names.join("、"))
-            }
+            false => format!("按一次出一次。图上没有的：{}", names.join("、")),
         };
         rows.push(row(format!("{other}{fine} 个键"), under, Verdict::Works));
     }
@@ -527,6 +527,16 @@ mod tests {
         let rows = rows(Device::Keyboard, &state);
         assert_eq!(rows[0].name, "2 个键");
         assert!(rows[0].under.contains("音量 +"));
+        // One of these with a fault is not among those that are fine.
+        let mut worn = state.clone();
+        worn.key_up(0xe030, t.after(60.));
+        worn.key_down(0xe030, None, t.after(10.));
+        let list = super::rows(Device::Keyboard, &worn);
+        assert_eq!(list[0].verdict, Verdict::Look);
+        assert_eq!(
+            (list[1].name.as_str(), list[1].under.as_str()),
+            ("其他 1 个键", "按一次出一次")
+        );
         assert_eq!(
             (rows[1].name.as_str(), rows[1].verdict),
             ("103 个键", Verdict::Untried)

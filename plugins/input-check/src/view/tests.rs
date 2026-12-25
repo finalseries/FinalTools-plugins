@@ -152,6 +152,21 @@ fn a_pad_is_shaken(cx: &mut TestAppContext) {
     desk.click(802., 455.);
     assert_eq!(*desk.world.shaken.borrow(), [(2, 0), (2, 1)]);
     assert_eq!(desk.device(), Some(Device::Pad));
+    // Another takes its place before the window is drawn anew.
+    desk.book.write(|s| s.pad_came(Pad::xbox(3)));
+    desk.book.write(|s| {
+        s.shown = 1;
+        true
+    });
+    let old = PadId::Xbox(2);
+    desk.view.update(desk.cx, |v, cx| v.shake(old, 0, cx));
+    assert_eq!(desk.world.shaken.borrow().len(), 2);
+    assert_eq!(desk.book.read().pad().unwrap().shaken, [false; 2]);
+    desk.write(|s| s.pad_left(PadId::Xbox(3)));
+    desk.write(|s| {
+        s.shown = 0;
+        true
+    });
     desk.write(|s| s.pad_left(PadId::Xbox(2)));
     assert_eq!(desk.title(), "还没有接上手柄");
 }
@@ -171,6 +186,22 @@ fn esc_is_a_key_and_closes_only_when_it_is_held(cx: &mut TestAppContext) {
     assert_eq!(desk.cx.windows().len(), 1, "not while it is held");
     desk.write(|s| s.key_up(crate::keys::ESC, when()));
     assert_eq!(desk.cx.windows().len(), 0);
+}
+
+#[gpui::test]
+fn esc_that_went_up_just_in_time_does_not_close(cx: &mut TestAppContext) {
+    let mut desk = Desk::new(cx);
+    desk.write(|s| s.key_down(crate::keys::ESC, None, when()));
+    desk.wait(1977);
+    // The window has just looked, and rests until after the two seconds.
+    desk.book.write(|s| s.key_down(0x1e, None, when()));
+    desk.cx.run_until_parked();
+    desk.book.write(|s| s.key_up(crate::keys::ESC, when()));
+    desk.cx.executor().advance_clock(Duration::from_millis(4));
+    desk.cx.run_until_parked();
+    assert!(!desk.view.update(desk.cx, |v, _| v.leaving));
+    desk.wait(100);
+    assert_eq!(desk.cx.windows().len(), 1);
 }
 
 /// Every view is drawn, with all sizes of window.

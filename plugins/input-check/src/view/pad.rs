@@ -7,7 +7,7 @@ use gpui::{div, px, Animation, AnimationExt, Background, Context, Div, FontWeigh
 
 use super::{drawn, label, View};
 use crate::say;
-use crate::state::{button, Pad, Stick, Trigger};
+use crate::state::{button, Pad, PadId, Stick, Trigger};
 use crate::svg::Sheet;
 use crate::theme;
 
@@ -240,6 +240,10 @@ impl View {
         let Some(pad) = self.state.known_pad() else {
             return div().child(picture(None, 470. * scale)).opacity(0.45);
         };
+        let slot = match pad.id {
+            PadId::Xbox(slot) => Some(slot),
+            PadId::Other(_) => None,
+        };
         let side = |side: usize| {
             if !pad.parts.sticks[side] {
                 return div().w(s(150.));
@@ -267,9 +271,10 @@ impl View {
                 .child(scope(stick, scale))
                 .child(ink(name, theme::ink()).child(["左摇杆", "右摇杆"][side]))
                 .child(ink(says, theme::dim()).child(say::stick(stick)))
-                .when(pad.is_xbox() && pad.there, |d| {
+                .when_some(slot.filter(|_| pad.there), |d, slot| {
+                    // Another pad has other buttons: one is not pressed on the one and let go on the other.
                     let button = self
-                        .pressable(("shake", side))
+                        .pressable(("shake", slot as usize * 2 + side))
                         .mt(s(20.))
                         .h(s(32.))
                         .px(s(16.))
@@ -277,7 +282,9 @@ impl View {
                         .bg(theme::well())
                         .hover(|d| d.bg(theme::hair()))
                         .child(shake)
-                        .on_click(cx.listener(move |view, _, _, cx| view.shake(side, cx)));
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.shake(PadId::Xbox(slot), side, cx)
+                        }));
                     d.child(button)
                 })
         };
