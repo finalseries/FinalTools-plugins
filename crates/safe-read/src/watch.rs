@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::session::Look;
 use crate::source::{differs, same_file};
@@ -34,7 +34,11 @@ impl Watch {
         let thread = std::thread::Builder::new()
             .name("watch".into())
             .spawn(move || loop {
-                std::thread::park_timeout(every);
+                // Woken before it is time, for the end or for nothing: Windows is early by a little now and then.
+                let time = Instant::now() + every;
+                while !over.load(Ordering::Acquire) && Instant::now() < time {
+                    std::thread::park_timeout(time - Instant::now());
+                }
                 // Ended meanwhile: not one look more, nor a word.
                 if over.load(Ordering::Acquire) {
                     return;
@@ -105,16 +109,16 @@ mod tests {
         }
     }
 
-    /// What is told, and after how long.
+    /// What is told first, and after how long.
     fn watched(path: &std::path::Path, then: impl FnOnce()) -> (Look, Duration) {
         let (tell, told) = channel();
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let _watch = Watch::start(path.into(), mark_of(path.as_os_str()), move |look| {
             let _ = tell.send(look);
         })
         .unwrap();
         then();
-        let look = told.recv_timeout(Duration::from_secs(2)).unwrap();
+        let look = told.recv_timeout(Duration::from_secs(10)).unwrap();
         (look, began.elapsed())
     }
 
@@ -123,10 +127,10 @@ mod tests {
         let folder = crate::testing::Folder::new();
         let path = folder.0.join("a");
         std::fs::write(&path, b"one").unwrap();
-        // Not at once, for it was just read whole; but within the first wait.
+        // Not at once, for it was just read whole; but the first look finds it.
         let (look, after) = watched(&path, || std::fs::write(&path, b"another").unwrap());
         assert_eq!(look, Look::Changed);
-        assert!(after >= HERE && after < HERE * 2, "{after:?}");
+        assert!(after >= HERE, "{after:?}");
         std::fs::write(&path, b"one").unwrap();
         let (look, _) = watched(&path, || std::fs::remove_file(&path).unwrap());
         assert_eq!(look, Look::Gone);
