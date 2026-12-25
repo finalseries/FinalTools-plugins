@@ -1,8 +1,12 @@
 //! What is shown in the place of the song when it is asked for: the queue of the zone, its outputs with those that could
 //! join them, and the hotkeys.
 
+use ft_plugin_guest::core::ui::{Kind, ListRow, Node, RowButton, TextStyle};
+
+use super::view::{by, headed, hint, node, press, row, song, state, text_line, time};
 use super::*;
 use crate::queue::Queued;
+use crate::zones::{Output, State};
 
 pub(super) enum Side {
     Queue {
@@ -43,8 +47,6 @@ fn joinable<'a>(zones: &'a Zones, zone: &'a Zone) -> impl Iterator<Item = (&'a Z
 impl Panel {
     pub(super) fn open_side(&mut self, which: &str) {
         self.search.found = None;
-        // The field to search with goes with some pages, and comes back with what was in it.
-        self.search.given = clean(&self.search.typed);
         // This is something else than waiting for a transfer.
         self.moving = None;
         match which {
@@ -241,9 +243,8 @@ impl Side {
         match self {
             Side::Queue { ask, items, .. } => queue(lines, zone, *ask, items.as_deref(), thumbs),
             Side::Devices => devices(lines, zones, zone, number),
-            Side::Keys { .. } => return,
+            Side::Keys { .. } => {}
         }
-        lines.push(press("close-side", "返回", true));
     }
 
     /// The page of the hotkeys, whatever there is of a server; none for the others.
@@ -258,9 +259,12 @@ impl Side {
         };
         let mut lines = Vec::new();
         hotkeys(&mut lines, given, typed, wrong, keys);
-        lines.push(press("close-side", "返回", true));
         Some(lines)
     }
+}
+
+fn close(label: &str) -> Node {
+    press("close-side", label, true)
 }
 
 /// A row has the number of the queue's request too: another zone's queue has items of the same numbers.
@@ -269,7 +273,7 @@ fn queue_row(ask: u64, item: &Queued) -> String {
 }
 
 fn queue(lines: &mut Vec<Node>, zone: &Zone, ask: u64, items: Option<&[Queued]>, thumbs: &Thumbs) {
-    lines.push(title("播放队列"));
+    lines.push(headed("播放队列", vec![close("返回播放")]));
     let Some(items) = items else {
         return lines.push(hint("state", "正在读取…"));
     };
@@ -308,7 +312,8 @@ fn hotkeys(
     wrong: &[(Press, &'static str)],
     known: Option<&(Keys, Vec<Press>)>,
 ) {
-    lines.push(title("全局快捷键"));
+    let save = press("save-keys", "保存快捷键", known.is_some());
+    lines.push(headed("全局快捷键", vec![save, close("返回")]));
     lines.push(hint(
         "state",
         "在别的程序里也能按，控制最后显示的播放区域。要有 Ctrl、Alt、Shift、Win 里的至少两个，留空就是不用。\n关掉「已安装」里的「在后台运行」后，只在面板开着时有效。",
@@ -338,7 +343,6 @@ fn hotkeys(
         }
         lines.push(node(&format!("{id}-row"), Kind::Row { children }));
     }
-    lines.push(press("save-keys", "保存快捷键", known.is_some()));
 }
 
 fn devices(
@@ -347,7 +351,8 @@ fn devices(
     zone: &Zone,
     number: &mut impl FnMut(&str) -> usize,
 ) {
-    lines.push(title(&format!("「{}」的设备", zone.name)));
+    let title = format!("「{}」的设备", zone.name);
+    lines.push(headed(&title, vec![close("返回播放")]));
     let button = |id: &str, label: &str| RowButton {
         id: id.into(),
         label: label.into(),
