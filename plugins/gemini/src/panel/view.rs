@@ -132,7 +132,7 @@ impl Panel {
             }
         };
         children.push(text("does", &does, TextStyle::Hint));
-        let other = "换一家按 ← → 或 Ctrl+J；想直接在这里看回答按 Ctrl+E。";
+        let other = "换一家按 ← → 或 Ctrl+J；想在这里选模型、直接看回答按 Ctrl+E。";
         children.push(text("other", other, TextStyle::Hint));
         vec![action("ask", &label, "", some)]
     }
@@ -159,8 +159,9 @@ impl Panel {
         self.key_part(children);
         self.trouble_part(children);
         self.lost_part(children);
+        self.model_part(children);
         let model = who.model(&self.kept.of(who).model);
-        let price = format!("用 {} 回答：{}。换模型按 Ctrl+S。", model.name, model.price);
+        let price = format!("{}：{}。", model.name, model.price);
         children.push(text("price", &price, TextStyle::Hint));
         children.push(text("data", who.data_use(), TextStyle::Hint));
         let typed = self
@@ -171,6 +172,20 @@ impl Panel {
         let mut actions = vec![action("save_key", "保存密钥", "", typed)];
         self.turns_part(children, &mut actions);
         actions
+    }
+
+    /// Which model answers here, from now on.
+    fn model_part(&self, children: &mut Vec<Node>) {
+        let who = self.who();
+        let options = who.models().iter();
+        let select = Kind::Select {
+            label: "模型".into(),
+            options: options.map(|m| option(m.id, &m.label())).collect(),
+            chosen: who.model(&self.kept.of(who).model).id.into(),
+            placeholder: String::new(),
+            enabled: true,
+        };
+        children.push(node("model", select));
     }
 
     fn key_part(&self, children: &mut Vec<Node>) {
@@ -241,17 +256,7 @@ impl Panel {
         // A key that is there can be taken away whatever is chosen.
         if here || !own.key.is_empty() {
             let model = who.model(&own.model);
-            let options = who.models().iter();
-            children.push(node(
-                "model",
-                Kind::Select {
-                    label: "默认模型".into(),
-                    options: options.map(|m| option(m.id, &m.label())).collect(),
-                    chosen: model.id.into(),
-                    placeholder: String::new(),
-                    enabled: true,
-                },
-            ));
+            self.model_part(children);
             self.key_part(children);
             self.trouble_part(children);
             let price = format!("{}：{}。", model.name, model.price);
@@ -290,6 +295,7 @@ impl Panel {
             actions.push(action("ask", "正在回答…", "", false));
             actions.push(action("stop", "不等了", "ctrl+d", true));
         } else {
+            self.model_part(children);
             let some = !self.text.trim().is_empty();
             let verb = if talk.turns.is_empty() {
                 "提问"
@@ -358,10 +364,8 @@ fn turns_part(talk: &Talk, who: Who, children: &mut Vec<Node>) {
             return;
         }
         let id = |what: &str| format!("{what}.{i}");
-        // Between two of them; nothing is over the first.
-        if children.len() > 1 {
-            children.push(node(&id("line"), Kind::Divider));
-        }
+        // Between two of them, and under the model or what is on its way.
+        children.push(node(&id("line"), Kind::Divider));
         children.push(text(&id("q"), &short(&turn.question), TextStyle::Title));
         children.push(node(&id("a"), Kind::Document { text: shown.text }));
         let note = match (turn.cut, shown.cut) {
