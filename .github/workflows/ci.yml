@@ -107,12 +107,34 @@ jobs:
           shared-key: test-${{ matrix.shard }}
           save-if: ${{ env.SAVE_CACHE }}
 
-      # plugins/*/tests/host.rs builds the release programs into target/plugins, where the pack finds them.
+      # The release programs of the shard's plug-ins, which plugins/*/tests/host.rs builds (into target/plugins, where
+      # the pack finds them too): started now, so that their link-time optimization, one thread for minutes, runs
+      # while the tests compile on the other cores. The host tests wait for cargo's lock on target/plugins and find
+      # them built; if this build fails, theirs fails the same way, with the error.
+      - name: Start building the release programs
+        run: |
+          plugins=$(tools/ci-shards.sh --plugins "$SHARD")
+          if [[ -z "$plugins" ]]; then echo "No plug-in in this shard."; exit 0; fi
+          args=()
+          for plugin in $plugins; do args+=(-p "$plugin"); done
+          echo "cargo build --locked --release --bins ${args[*]} --target-dir target/plugins"
+          nohup cargo build --locked --release --bins "${args[@]}" --target-dir target/plugins \
+            > "$RUNNER_TEMP/release-build.log" 2>&1 < /dev/null &
+          echo $! > "$RUNNER_TEMP/release-build.pid"
+
       - name: Test the crates of the shard
         run: |
           crates=$(tools/ci-shards.sh "$SHARD")
           echo "cargo test --locked $crates"
           cargo test --locked $crates
+
+      - name: What the release build said
+        if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/release-build.pid" ]]; then
+            while kill -0 "$(cat "$RUNNER_TEMP/release-build.pid")" 2> /dev/null; do sleep 1; done
+            cat "$RUNNER_TEMP/release-build.log"
+          fi
 
       - name: Pack the plug-ins of the shard
         run: |
