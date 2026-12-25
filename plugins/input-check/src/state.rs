@@ -715,12 +715,20 @@ impl State {
         self.pads.get_mut(self.shown)
     }
 
-    /// The window is no longer in front: nothing is heard of what is held.
+    /// The window is no longer in front: nothing is heard of what is held. Each of the two threads that listen says so of its
+    /// own devices: they hear of it one after the other, and by then the other may have begun anew.
     pub fn let_go(&mut self) {
         self.keys.let_go();
         self.esc = None;
         self.mouse.buttons.let_go();
-        self.pads.iter_mut().for_each(Pad::let_go);
+        let others = self.pads.iter_mut().filter(|p| !p.is_xbox());
+        others.for_each(Pad::let_go);
+    }
+
+    /// The same for the pads that XInput knows.
+    pub fn xbox_let_go(&mut self) {
+        let own = self.pads.iter_mut().filter(|p| p.is_xbox());
+        own.for_each(Pad::let_go);
     }
 
     /// Begins anew, with the pads that are there.
@@ -1009,6 +1017,16 @@ pub mod tests {
         assert_eq!((pad.sticks[0].at, pad.triggers[0].at), ((0., 0.), 0.));
         assert_eq!(pad.triggers[0].rest, None, "nobody saw it come back");
         assert_eq!(state.touched.1, touches);
+        // The other thread is late, and does not undo what this one heard since.
+        state.pad_says(id, pushed, 1, t.after(10.));
+        state.pad_came(Pad::xbox(0));
+        state.pad_says(PadId::Xbox(0), pushed, 1, t.after(10.));
+        let at = |s: &State| [0, 1].map(|n| s.pads[n].triggers[0].at);
+        state.xbox_let_go();
+        assert_eq!(at(&state), [1., 0.]);
+        state.pad_says(PadId::Xbox(0), pushed, 1, t.after(10.));
+        state.let_go();
+        assert_eq!(at(&state), [0., 1.]);
     }
 
     #[test]

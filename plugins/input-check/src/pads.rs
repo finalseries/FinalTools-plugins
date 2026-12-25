@@ -121,9 +121,8 @@ impl Thread {
                     self.beat = front.and_then(|_| Beat::new());
                     if front.is_none() {
                         self.still();
-                        // Again, for this thread may have written since the other did.
                         self.book.write(|s| {
-                            s.let_go();
+                            s.xbox_let_go();
                             true
                         });
                     }
