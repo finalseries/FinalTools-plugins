@@ -123,16 +123,25 @@ jobs:
           echo $! > "$RUNNER_TEMP/release-build.pid"
 
       - name: Test the crates of the shard
+        id: test
         run: |
           crates=$(tools/ci-shards.sh "$SHARD")
           echo "cargo test --locked $crates"
           cargo test --locked $crates
 
+      # Not when the job is cancelled: the build would keep the runner for minutes.
       - name: What the release build said
-        if: always()
+        if: ${{ !cancelled() }}
+        env:
+          TESTED: ${{ steps.test.outcome }}
         run: |
           if [[ -f "$RUNNER_TEMP/release-build.pid" ]]; then
-            while kill -0 "$(cat "$RUNNER_TEMP/release-build.pid")" 2> /dev/null; do sleep 1; done
+            pid=$(cat "$RUNNER_TEMP/release-build.pid")
+            if [[ "$TESTED" != success ]]; then
+              echo "The tests did not pass: the release build is stopped."
+              kill "$pid" 2> /dev/null || true
+            fi
+            while kill -0 "$pid" 2> /dev/null; do sleep 1; done
             cat "$RUNNER_TEMP/release-build.log"
           fi
 
