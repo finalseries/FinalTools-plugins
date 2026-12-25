@@ -1,4 +1,4 @@
-//! The release program run by FinalTools' own host (`ft-plugin-run`). Google is stood in for by an answer made here, and
+//! The release program run by FinalTools' own host (`ft-plugin-run`). Anthropic is stood in for by an answer made here, and
 //! the Gemini app is not touched, but by the test that is run by hand.
 #![cfg(windows)]
 
@@ -24,17 +24,21 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     let began = Instant::now();
     let (mut run, actions) = Run::open(&exe, Record::Empty);
     println!("first tree after {} ms", began.elapsed().as_millis());
-    assert!(tree(&actions).find("to").is_some());
+    assert!(tree(&actions).find("who").is_some());
 
     let mut record = Vec::new();
     let events = [
         Event::Chosen {
-            id: "to".into(),
-            option: "api".into(),
+            id: "who".into(),
+            option: "claude".into(),
+        },
+        Event::Acted {
+            id: "do".into(),
+            action: "way".into(),
         },
         Event::Submitted {
             id: "key".into(),
-            value: "AIza-abcdefgh".into(),
+            value: "sk-ant-abcdefgh".into(),
         },
     ];
     for event in events {
@@ -48,7 +52,7 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     run.tell(|h| h.close());
 
     let actions = run.tell(|h| h.open(Some(Record::Data(record))));
-    assert!(tree(&actions).find("change_key").is_some());
+    assert!(tree(&actions).find("does").is_some(), "no key is asked for");
     run.tell(|h| h.input("天为什么蓝"));
     let entered = Event::Entered {
         text: "天为什么蓝".into(),
@@ -58,12 +62,12 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
         Action::Http {
             request, target, ..
         } => {
-            assert_eq!(target.host, "generativelanguage.googleapis.com");
+            assert_eq!(target.host, "api.anthropic.com");
             Some(*request)
         }
         _ => None,
     });
-    let body = r#"{"status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"因为**散射**"}]}]}"#;
+    let body = r#"{"stop_reason":"end_turn","content":[{"type":"text","text":"因为**散射**"}]}"#;
     let outcome = HttpOutcome::Response {
         status: 200,
         headers: vec![],
@@ -82,8 +86,9 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
 fn a_question_reaches_the_app() {
     let exe = build("gemini");
     let (mut run, actions) = Run::open(&exe, Record::Empty);
-    let send = tree(&actions).find("send").is_some();
-    assert!(send, "without the app it would go to the browser");
+    let does = tree(&actions).find("does").map(|n| &n.kind);
+    let sends = matches!(does, Some(Kind::Text { text, .. }) if text.contains("并发送"));
+    assert!(sends, "without the app it would go to the browser");
     let began = Instant::now();
     let question = "测试：请只回复“收到”";
     run.tell(|h| h.input(question));

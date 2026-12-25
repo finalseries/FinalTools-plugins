@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::outlive;
-use windows::core::{w, Result, BOOL, BSTR, PWSTR};
+use windows::core::{w, Result, BOOL, BSTR, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
@@ -29,6 +29,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_NamePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
 };
+use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumWindows, GetClassNameW, GetForegroundWindow,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindowAsync,
@@ -36,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{place, Button, Gemini, Look, Place};
+use crate::who::Who;
 
 /// How long one question to the app's page may take.
 const ANSWER: Duration = Duration::from_secs(5);
@@ -48,13 +50,37 @@ fn program() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-pub fn installed() -> bool {
-    program().is_some()
+/// Whether there is an app here that takes a question.
+pub fn installed(who: Who) -> bool {
+    match who {
+        Who::Gemini => program().is_some(),
+        Who::Claude => opens(w!("claude")),
+        // Neither says how its app would be given one.
+        Who::ChatGpt | Who::Grok => false,
+    }
 }
 
-/// Opens an address in the person's browser, which goes on when the plug-in ends.
+/// Whether an app opens addresses that begin so.
+fn opens(scheme: PCWSTR) -> bool {
+    let mut length = 0;
+    // SAFETY: only the length of the app's name is asked for.
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL,
+            ASSOCSTR_FRIENDLYAPPNAME,
+            scheme,
+            None,
+            None,
+            &mut length,
+        )
+    };
+    found.is_ok() && length > 1
+}
+
+/// Opens an address in the person's browser, or in the Claude app when it is one of its; both go on when the plug-in ends.
 pub fn browse(url: &str) {
-    if !url.starts_with("https://") && !url.starts_with("http://") {
+    let known = ["https://", "http://", "claude://claude.ai/"];
+    if !known.iter().any(|k| url.starts_with(k)) {
         return;
     }
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
@@ -440,6 +466,13 @@ impl Gemini for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_app_is_known_by_the_addresses_it_opens() {
+        assert!(opens(w!("https")));
+        assert!(!opens(w!("nobody-opens-this")));
+        println!("the Claude app: {}", installed(Who::Claude));
+    }
 
     /// Reads what the Gemini app shows now, if it is open, and changes nothing.
     #[test]

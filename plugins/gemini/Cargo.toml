@@ -1,11 +1,11 @@
 [package]
 name = "gemini"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "问 Gemini, the FinalTools plug-in: sends what is typed to a new chat of the Gemini app, or asks the Gemini API with the person's own key and shows the answer."
+description = "问 AI, the FinalTools plug-in: sends what is typed to a new chat of Gemini, Claude, ChatGPT or Grok, or asks the API of one with the person's own key and shows the answer."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `gemini.exe`.
 [[bin]]
@@ -30,6 +30,7 @@ features = [
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
 

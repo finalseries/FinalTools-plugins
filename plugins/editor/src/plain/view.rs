@@ -7,7 +7,7 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, font, point, px, size, App, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, Focusable, Font,
-    FontFallbacks, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+    FontFallbacks, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
     ScrollDelta, ScrollEvent, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
     WrappedLine,
 };
@@ -81,6 +81,20 @@ impl Laid {
     }
 }
 
+/// How text looks that is typed right on a page of something else, which then is all there is to see of its box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look {
+    pub family: &'static str,
+    pub bold: bool,
+    pub slanted: bool,
+    /// The height of the font and of a line.
+    pub size: f32,
+    pub row: f32,
+    pub color: Hsla,
+    /// Where lines end.
+    pub wide: Option<f32>,
+}
+
 pub struct PlainView {
     focus: FocusHandle,
     pub buffer: Buffer,
@@ -89,6 +103,7 @@ pub struct PlainView {
     pub locked: bool,
     /// One line, as in a box to type a name in.
     single: bool,
+    look: Option<Look>,
     /// How much of that line is left of the box.
     shift: f32,
     zoom: f32,
@@ -119,6 +134,7 @@ impl PlainView {
             mono,
             locked: false,
             single: false,
+            look: None,
             shift: 0.,
             zoom: 1.,
             top: (0, 0.),
@@ -140,6 +156,35 @@ impl PlainView {
         view
     }
 
+    /// A box on a page. `single` is one for a single line.
+    pub fn over(text: &str, look: Look, single: bool, cx: &mut Context<Self>) -> PlainView {
+        let mut view = PlainView::new(text, false, cx);
+        view.look = Some(look);
+        view.single = single;
+        let end = view.buffer.end();
+        view.buffer.select(end, false);
+        view
+    }
+
+    pub fn set_look(&mut self, look: Look, cx: &mut Context<Self>) {
+        if self.look.as_ref() != Some(&look) {
+            self.look = Some(look);
+            self.laid.clear();
+            cx.notify();
+        }
+    }
+
+    /// How wide and how high its text is.
+    pub fn extent(&mut self, window: &Window) -> (f32, f32) {
+        let mut size = (0f32, 0.);
+        for line in 0..self.buffer.lines().len() {
+            size.1 += self.height(line, window);
+            let laid = &self.lay(line, window).line;
+            size.0 = size.0.max(f32::from(laid.size(px(1.)).width));
+        }
+        size
+    }
+
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.top.1 *= zoom / self.zoom;
         self.zoom = zoom;
@@ -157,11 +202,15 @@ impl PlainView {
     }
 
     fn font(&self) -> Font {
-        let mut one = font(if self.mono {
-            "Consolas"
-        } else {
-            "Microsoft YaHei UI"
+        let mut one = font(match &self.look {
+            Some(look) => look.family,
+            None if self.mono => "Consolas",
+            None => "Microsoft YaHei UI",
         });
+        if let Some(look) = &self.look {
+            one = if look.bold { one.bold() } else { one };
+            one = if look.slanted { one.italic() } else { one };
+        }
         let others = [
             "Microsoft YaHei UI",
             "Microsoft JhengHei UI",
@@ -173,14 +222,23 @@ impl PlainView {
 
     /// Left of the text.
     fn pad(&self) -> f32 {
-        if self.single {
+        if self.look.is_some() {
+            -self.shift
+        } else if self.single {
             8. - self.shift
         } else {
             PAD
         }
     }
 
+    fn ink(&self) -> Hsla {
+        self.look.as_ref().map_or_else(theme::text, |l| l.color)
+    }
+
     fn size(&self) -> f32 {
+        if let Some(look) = &self.look {
+            return look.size;
+        }
         if self.single {
             return 13.;
         }
@@ -188,10 +246,16 @@ impl PlainView {
     }
 
     fn row(&self) -> f32 {
+        if let Some(look) = &self.look {
+            return look.row;
+        }
         (self.size() * 1.6).round()
     }
 
     fn width(&self) -> f32 {
+        if let Some(look) = &self.look {
+            return look.wide.unwrap_or(1e5);
+        }
         if self.single {
             return 1e5;
         }
@@ -228,14 +292,14 @@ impl PlainView {
             let run = |len, underline| TextRun {
                 len,
                 font: self.font(),
-                color: theme::text(),
+                color: self.ink(),
                 background_color: None,
                 underline,
                 strikethrough: None,
             };
             let under = UnderlineStyle {
                 thickness: px(1.),
-                color: Some(theme::text()),
+                color: Some(self.ink()),
                 wavy: false,
             };
             let runs = [
@@ -306,6 +370,9 @@ impl PlainView {
     }
 
     fn scroll(&mut self, by: f32, window: &Window) {
+        if self.look.is_some() {
+            return;
+        }
         self.top.1 += by;
         while self.top.1 < 0. && self.top.0 > 0 {
             self.top.0 -= 1;
@@ -413,13 +480,49 @@ impl PlainView {
         });
     }
 
-    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        let Some(hit) = self.buffer.find(&self.finding, forward) else {
-            return false;
-        };
+    /// Selects the next place that is looked for: which one, from 1, and how many there are.
+    pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
+        let hit = self.buffer.find(&self.finding, forward)?;
+        let (mut nth, mut all) = (0, 0);
+        for (n, line) in self.buffer.lines().iter().enumerate() {
+            for found in found(line, &self.finding) {
+                all += 1;
+                if (n, found.start) <= (hit.start.line, hit.start.at) {
+                    nth = all;
+                }
+            }
+        }
         (self.buffer.anchor, self.buffer.caret) = (hit.start, hit.end);
         self.moved(cx);
-        true
+        Some((nth, all))
+    }
+
+    /// Puts another text in all places that say `what`. Gives how many there were.
+    pub fn replace_all(&mut self, what: &str, with: &str, cx: &mut Context<Self>) -> usize {
+        let mut count = 0;
+        let lines = self.buffer.lines().iter().map(|line| {
+            let mut out = String::with_capacity(line.len());
+            let mut from = 0;
+            for hit in found(line, what) {
+                out.push_str(&line[from..hit.start]);
+                out.push_str(with);
+                from = hit.end;
+                count += 1;
+            }
+            out.push_str(&line[from..]);
+            out
+        });
+        let text = lines.collect::<Vec<_>>().join("\n");
+        if count > 0 {
+            let caret = self.buffer.caret;
+            let all = Place::default()..self.buffer.end();
+            self.edit(cx, |b| {
+                b.replace(all, &text);
+                let line = caret.line.min(b.lines().len() - 1);
+                b.select(Place { line, at: 0 }, false);
+            });
+        }
+        count
     }
 
     fn up_down(&mut self, by: f32, extend: bool, window: &Window, cx: &mut Context<Self>) {
@@ -587,7 +690,11 @@ impl PlainView {
         }
         self.bounds = bounds;
         self.top.0 = self.top.0.min(self.buffer.lines().len() - 1);
-        if self.single {
+        if self.look.is_some() {
+            // Its box is as large as it is.
+            self.follow = false;
+            self.top = (0, 0.);
+        } else if self.single {
             // The one line is half way down the box.
             self.follow = false;
             self.top = (0, (self.row() - f32::from(bounds.size.height)) / 2.);
@@ -597,7 +704,7 @@ impl PlainView {
             self.scroll(0., window);
         }
         let row = self.row();
-        if self.single {
+        if self.single && self.look.is_none() {
             let (x, _) = self.spot(self.buffer.caret, window);
             let room = f32::from(bounds.size.width) - 16.;
             self.shift = self.shift.clamp((x - room).max(0.), x);
@@ -648,7 +755,11 @@ impl PlainView {
                 let at = point(left + px(x - 0.5), top + px(dy + (row - tall) / 2.));
                 window.paint_quad(fill(
                     Bounds::new(at, size(px(1.5), px(tall))),
-                    theme::caret(),
+                    if self.look.is_some() {
+                        gpui::rgb(0x111111).into()
+                    } else {
+                        theme::caret()
+                    },
                 ));
             }
             y += tall;
@@ -661,7 +772,7 @@ impl PlainView {
         }
         let all = self.buffer.lines().len();
         let shown = line - self.top.0;
-        if shown < all && !self.single {
+        if shown < all && !self.single && self.look.is_none() {
             let len = (height * shown as f32 / all as f32).max(30.);
             let y = (height - len) * self.top.0 as f32 / (all - shown).max(1) as f32;
             let at = point(
@@ -791,7 +902,7 @@ impl Render for PlainView {
         );
         div()
             .size_full()
-            .bg(theme::paper())
+            .when(self.look.is_none(), |d| d.bg(theme::paper()))
             .track_focus(&self.focus)
             .key_context("plainText")
             .cursor(CursorStyle::IBeam)

@@ -19,7 +19,7 @@ use crate::session::{Effect, Look, Selected, Session};
 use crate::view::View;
 use crate::watch::Watch;
 use crate::win::{self, Job};
-use crate::worker::{path_to_bytes, Order, Said};
+use crate::worker::{path_to_bytes, Said};
 
 /// Between two looks at the worker's memory.
 const MEASURE: Duration = Duration::from_millis(100);
@@ -327,8 +327,8 @@ impl<S: FnMut(View)> Driver<S> {
                 Effect::Stop => {
                     (self.worker, self.order, self.unsaid) = (None, None, None);
                 }
-                Effect::Start { run, path, fetch } => {
-                    let frame = wire::encode(&Order { fetch }, &path_to_bytes(&path));
+                Effect::Start { run, path, order } => {
+                    let frame = wire::encode(&order, &path_to_bytes(&path));
                     match self.spare.take() {
                         Some(worker) => {
                             let _ = worker.input.send(frame.clone());

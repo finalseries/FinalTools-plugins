@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
 /// The longest path Windows takes, in UTF-16 units with the NUL at its end.
-const MAX_PATH: usize = 32_767;
+pub(crate) const MAX_PATH: usize = 32_767;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Root {

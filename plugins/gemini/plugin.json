@@ -1,11 +1,11 @@
 {
   "api": 2,
   "id": "gemini",
-  "name": "问 Gemini",
-  "version": "0.1.0",
+  "name": "问 AI",
+  "version": "0.2.0",
   "author": "FinalTools",
-  "description": "打一句话按 Enter，在 Gemini 桌面版开一个新对话并发送，用你在那里登录的账号，不用密钥；没装桌面版时复制问题并打开网页版。也可以改用你自己的 Gemini API 密钥，直接在面板里看回答、接着追问。问题会发给 Google。不是 Google 的产品。",
-  "keywords": ["gemini", "gm", "?", "？"],
+  "description": "打一句话按 Enter，发给 Gemini、Claude、ChatGPT 或 Grok 的新对话，用你在那里登录的账号，不用密钥。Gemini 桌面版会直接发送；其他的会打开并填好问题，填不了时先复制好，由你粘贴；网页会不会自动发送由网站决定。也可以用你自己的 API 密钥，直接在面板里看回答、接着追问，还能把同一句话拿去问另一家。问题会发给你选的那一家。不是这几家公司的产品。",
+  "keywords": ["?", "？", "ai", "ask", "问"],
   "entry": "gemini.exe",
   "icon": "icon.png"
 }

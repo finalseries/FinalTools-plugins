@@ -1,24 +1,30 @@
 {
-  "version": "0.1.0",
-  "released": "2026-12-24",
-  "summary": "打一句话，在 Gemini 开一个新对话",
+  "version": "0.2.0",
+  "released": "2026-12-25",
+  "summary": "打一句话，发给 Gemini、Claude、ChatGPT 或 Grok",
   "features": [
-    "打「? 问题」按 Enter，在 Gemini 桌面版开新对话并发送",
-    "用你在 Gemini 桌面版登录的账号，不用密钥",
-    "没装桌面版时，复制问题并打开网页版",
-    "也可以用自己的 Gemini API 密钥，直接在面板里看回答、接着追问",
+    "打「? 问题」按 Enter，就在你上次用的那一家开新对话；换一家按 Ctrl+J",
+    "Gemini 桌面版会自动发送；Claude 桌面版、ChatGPT 和 Grok 网页会填好问题，网页会不会自动发送由网站决定；填不了时先复制好，由你粘贴",
+    "用你在那里登录的账号，不用密钥",
+    "也可以用自己的 API 密钥，直接在面板里看回答、接着追问",
+    "同一句话可以接着问另一家，各家的对话分开，互不相传",
+    "每一家用应用还是密钥、默认用哪个模型，都分别记住；也可以固定每次先问哪一家",
     "没发成功时会写明原因，问题还在输入框里"
   ],
   "changes": [
-    "第一个版本"
+    "改名为「问 AI」：除了 Gemini，还能问 Claude、ChatGPT 和 Grok",
+    "重做界面：上面只选问谁，密钥和模型收进设置，能做的事都在下面的操作里",
+    "可以同时问几家；还在等回答时多按一次 Enter 不会中断",
+    "关键字改为 ?、ai、ask、问；原来填的 Gemini 密钥和选择会保留"
   ],
-  "needs": "Gemini 桌面版（已登录），或者自己的 Gemini API 密钥",
-  "network": "问题会发给 Google；插件自己只在用 API 时连 generativelanguage.googleapis.com",
+  "needs": "在那一家的应用或网页登录过，或者有它的 API 密钥",
+  "network": "问题会发给你选的那一家；插件自己只在用 API 时连它的接口",
   "running": "关掉面板就结束",
-  "cost": "插件免费；用 API 时按 Google 的免费额度或价格算",
-  "note": "不是 Google 的产品。用 API 的免费额度时，Google 会用你的问题和回答改进产品",
+  "cost": "插件免费；用 API 时按那一家的价格算，和网页版的订阅是分开的",
+  "note": "不是 Google、Anthropic、OpenAI 或 xAI 的产品。用 Gemini API 的免费额度时，Google 会用你的问题和回答改进产品",
   "shots": [
-    { "file": "app.png", "title": "按 Enter 就开一个新对话" },
-    { "file": "answer.png", "title": "也可以直接在面板里回答" }
+    { "file": "app.png", "title": "选问谁，按 Enter 就去" },
+    { "file": "answer.png", "title": "也可以直接在面板里回答" },
+    { "file": "settings.png", "title": "每一家分别记住" }
   ]
 }
