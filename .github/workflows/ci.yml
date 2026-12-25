@@ -129,19 +129,19 @@ jobs:
           echo "cargo test --locked $crates"
           cargo test --locked $crates
 
-      # Not when the job is cancelled: the build would keep the runner for minutes.
+      # Waited for only when the tests passed (they did, so it is done or nearly): when they failed, or the job was
+      # cancelled, what it said so far is enough, and the runner ends it with the job.
       - name: What the release build said
         if: ${{ !cancelled() }}
         env:
           TESTED: ${{ steps.test.outcome }}
         run: |
           if [[ -f "$RUNNER_TEMP/release-build.pid" ]]; then
-            pid=$(cat "$RUNNER_TEMP/release-build.pid")
-            if [[ "$TESTED" != success ]]; then
-              echo "The tests did not pass: the release build is stopped."
-              kill "$pid" 2> /dev/null || true
+            if [[ "$TESTED" == success ]]; then
+              while kill -0 "$(cat "$RUNNER_TEMP/release-build.pid")" 2> /dev/null; do sleep 1; done
+            else
+              echo "The tests did not pass; this is what the release build said so far."
             fi
-            while kill -0 "$pid" 2> /dev/null; do sleep 1; done
             cat "$RUNNER_TEMP/release-build.log"
           fi
 
