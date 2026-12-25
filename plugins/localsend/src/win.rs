@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateIconFromResourceEx, GetWindowLongPtrW, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWL_STYLE, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
     LR_DEFAULTCOLOR, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    WM_GETICON, WM_SETICON, WS_CAPTION, WS_POPUP,
+    WM_SETICON, WS_CAPTION, WS_POPUP,
 };
 
 /// Encrypts for this Windows account.
@@ -227,19 +227,20 @@ pub fn dress(window: isize, dark: bool, round: bool) {
         return;
     }
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    // SAFETY: the window is this thread's, and the picture outlives the call that reads it. The icon is made once for a
-    // window and ends with the process.
-    unsafe {
-        let has = SendMessageW(window, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 != 0 {
-            return;
-        }
+    // Made once, for every window there will be; it ends with the process.
+    static ICON: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+    let icon = ICON.get_or_init(|| {
         let png = include_bytes!("../icon.png");
-        if let Ok(icon) = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) {
-            for which in [ICON_BIG, ICON_SMALL] {
-                let icon = LPARAM(icon.0 as isize);
-                SendMessageW(window, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-            }
+        // SAFETY: the picture outlives the call that reads it.
+        let icon =
+            unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) };
+        icon.ok().map(|icon| icon.0 as isize)
+    });
+    if let Some(icon) = *icon {
+        for which in [ICON_BIG, ICON_SMALL] {
+            let which = Some(WPARAM(which as usize));
+            // SAFETY: the window is this thread's, and the icon stays.
+            unsafe { SendMessageW(window, WM_SETICON, which, Some(LPARAM(icon))) };
         }
     }
 }
@@ -253,7 +254,7 @@ pub fn end() -> ! {
 }
 
 /// Puts a window at the lower right corner of the first screen, over all others, and leaves the keyboard where it is. The
-/// size is in the screen's own points.
+/// size is in the screen's own points; it is no higher than there is room.
 pub fn corner(window: isize, width: i32, height: i32) {
     let window = HWND(window as _);
     // SAFETY: the window is this thread's, and `about` says how long it is.
@@ -266,7 +267,10 @@ pub fn corner(window: isize, width: i32, height: i32) {
         if !GetMonitorInfoW(screen, &mut about).as_bool() {
             return;
         }
-        let RECT { right, bottom, .. } = about.rcWork;
+        let RECT {
+            top, right, bottom, ..
+        } = about.rcWork;
+        let height = height.min(bottom - top);
         let (x, y) = (right - width, bottom - height);
         let _ = SetWindowPos(
             window,

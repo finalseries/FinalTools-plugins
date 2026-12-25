@@ -162,7 +162,7 @@ pub struct State {
     pub settings: Settings,
     pub devices: Vec<Device>,
     /// Those that were heard of since they were looked for last.
-    heard: HashSet<u64>,
+    pub heard: HashSet<u64>,
     /// The newest first.
     pub transfers: Vec<Transfer>,
     pub view: View,
@@ -210,6 +210,15 @@ impl State {
     /// Whether the person looks at the devices.
     fn watched(&self) -> bool {
         self.panel.is_some() || self.desk.is_some()
+    }
+
+    /// Whether the person sees at the device how it went with what was sent to it as `batch`: not when there is something else
+    /// to be sent by now.
+    fn seen_at(&self, device: &Device, batch: u64) -> bool {
+        let place = self.devices.iter().position(|d| d.same(device));
+        let in_panel = self.panel.is_some() && self.view.batch == batch;
+        let in_window = self.desk.as_ref().is_some_and(|d| d.batch == batch);
+        place.is_some_and(|at| in_window || (in_panel && at < panel::ROWS))
     }
 
     pub fn looking(&self) -> bool {
@@ -507,9 +516,15 @@ impl Hub {
             hub.change(|state| {
                 if state.search == Some(search) {
                     state.search = None;
-                    // The others left, or are in another network.
-                    let State { devices, heard, .. } = state;
-                    devices.retain(|d| heard.contains(&d.id));
+                    // The others left, or are in another network. One that something is on its way to stays, or there
+                    // would be no place to cancel it or to give its PIN.
+                    let State {
+                        devices,
+                        heard,
+                        transfers,
+                        ..
+                    } = state;
+                    devices.retain(|d| heard.contains(&d.id) || busy(transfers, d));
                 }
             });
         });
@@ -578,8 +593,14 @@ impl Hub {
             } else {
                 if state.devices.len() >= MAX_DEVICES {
                     // One that did not answer lately makes room.
-                    let State { devices, heard, .. } = state;
-                    let Some(old) = devices.iter().position(|d| !heard.contains(&d.id)) else {
+                    let State {
+                        devices,
+                        heard,
+                        transfers,
+                        ..
+                    } = state;
+                    let gone = |d: &Device| !heard.contains(&d.id) && !busy(transfers, d);
+                    let Some(old) = devices.iter().position(gone) else {
                         return;
                     };
                     devices.remove(old);
@@ -630,8 +651,8 @@ impl Hub {
         std::thread::spawn(move || {
             let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop);
             let ask = hub.change(|state| {
-                let watched = state.watched();
-                let (desk, typed) = (state.desk.is_some(), state.view.batch);
+                let (panel, typed) = (state.panel.is_some(), state.view.batch);
+                let desk = state.desk.is_some();
                 let transfer = state.transfer(id)?;
                 transfer.session = None;
                 // One that was given up says so already.
@@ -640,13 +661,13 @@ impl Hub {
                 }
                 let pin = matches!(transfer.stage, Stage::Pin(_));
                 if pin && !desk {
-                    if watched && transfer.batch == typed {
+                    if panel && transfer.batch == typed {
                         return Some(());
                     }
                     transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
                 }
-                // Nobody sees it at the device.
-                if !watched && transfer.stage.over() {
+                let (over, batch) = (transfer.stage.over(), transfer.batch);
+                if over && !state.seen_at(&device, batch) {
                     state.follow(None, id, &device.alias, device.look, device.at.secure);
                 }
                 None
@@ -738,13 +759,22 @@ impl Hub {
             match self.upload(&mut client, &path, cargo, file, &moved) {
                 Ok(200..=299) => {}
                 // It no longer knows of the transfer.
-                Ok(403 | 409) => return failed("对方取消了"),
+                Ok(403 | 409) => {
+                    lost.extend(accepted.files.keys().skip(at));
+                    self.left_over(id, cargo, &lost, accepted.files.len());
+                    return failed("对方取消了");
+                }
                 Ok(_) => lost.push(name),
                 Err(Failure::Changed) => {
                     lost.push(name);
                     unsent = true;
                 }
-                Err(_) if stop.stopped() => return Stage::Cancelled,
+                Err(_) if stop.stopped() => {
+                    // By the other device, it can be tried again.
+                    lost.extend(accepted.files.keys().skip(at));
+                    self.left_over(id, cargo, &lost, accepted.files.len());
+                    return Stage::Cancelled;
+                }
                 Err(e) => {
                     end(&mut client);
                     let left = accepted.files.len() - at;
@@ -766,17 +796,18 @@ impl Hub {
         }
     }
 
-    /// To try again is to send only what did not get there, once some did.
+    /// To try again is to send only what was wanted and did not get there. `all` is how many were wanted.
     fn left_over(&self, id: u64, cargo: &Cargo, lost: &[&String], all: usize) {
         let Cargo::Files(items) = cargo else { return };
-        if lost.is_empty() || lost.len() == all {
+        if lost.is_empty() || lost.len() == items.len() {
             return;
         }
         let of = |name: &&String| items.get(name.parse::<usize>().ok()?).cloned();
         let left: Vec<Item> = lost.iter().filter_map(of).collect();
         self.change(|state| {
             if let Some(transfer) = state.transfer(id) {
-                transfer.lost = left.len();
+                // Of none that got there it is said that all of it failed.
+                transfer.lost = if left.len() == all { 0 } else { left.len() };
                 if let Some((_, cargo)) = &mut transfer.job {
                     *cargo = Cargo::Files(Arc::new(left));
                 }
@@ -862,6 +893,12 @@ impl Hub {
             }
         });
     }
+}
+
+/// Whether something is on its way to this device.
+fn busy(transfers: &[Transfer], device: &Device) -> bool {
+    let to = |t: &Transfer| t.job.as_ref().is_some_and(|(d, _)| d.same(device));
+    transfers.iter().any(|t| t.out && !t.stage.over() && to(t))
 }
 
 /// The files as they are offered. Their ids are their places.

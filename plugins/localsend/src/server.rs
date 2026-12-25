@@ -425,6 +425,7 @@ impl Visit {
                 return self.hub.change(|state| {
                     // Until the person has read some of them.
                     if state.crowded() {
+                        state.show_again();
                         return Reply::why(409, "Too many messages");
                     }
                     state.put(&who, look, secure, about);
@@ -443,7 +444,10 @@ impl Visit {
             }
         };
         let drop_card = || _ = card.map(|card| self.hub.drop_note(card));
-        if answer == Answer::No || gone.load(Ordering::Relaxed) {
+        if answer == Answer::No {
+            return Reply::why(403, "Rejected");
+        }
+        if gone.load(Ordering::Relaxed) {
             drop_card();
             return Reply::why(403, "Rejected");
         }

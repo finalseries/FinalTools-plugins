@@ -46,6 +46,8 @@ pub struct Field {
     /// What the input method composes, and what of the text it is shown in place of. The text itself changes when it is done.
     composing: String,
     replaced: Range<usize>,
+    /// What the input method selects in that, or where its caret is.
+    marked: Range<usize>,
     bounds: Bounds<Pixels>,
     /// The lines as they are drawn, and where each begins.
     laid: Vec<(usize, WrappedLine)>,
@@ -72,6 +74,7 @@ impl Field {
             caret: 0,
             composing: String::new(),
             replaced: 0..0,
+            marked: 0..0,
             bounds: Bounds::default(),
             laid: Vec::new(),
             shift: Point::default(),
@@ -119,8 +122,17 @@ impl Field {
     }
 
     /// What the input method composes from here on, in place of `range` of what is to be seen, which it names in UTF-16.
-    /// The text and the selection stay, to be there again when nothing comes of it.
-    fn compose(&mut self, range: Option<Range<usize>>, text: &str) {
+    /// The text and the selection stay, to be there again when nothing comes of it. `marked` is of the new text, also in
+    /// UTF-16.
+    pub fn compose(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        marked: Option<Range<usize>>,
+    ) {
+        self.follow = true;
+        let marked = marked.map(|m| bytes(text, m.start)..bytes(text, m.end.max(m.start)));
+        self.marked = marked.unwrap_or(text.len()..text.len());
         let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
         let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
@@ -139,6 +151,7 @@ impl Field {
                 let end = self.replaced.end + (all.end - composed.end);
                 self.replaced = start..end;
                 let (before, after) = (&shown[all.start..r.start], &shown[r.end..all.end]);
+                self.marked = before.len() + self.marked.start..before.len() + self.marked.end;
                 self.composing = [before, text, after].concat();
                 return;
             }
@@ -153,26 +166,16 @@ impl Field {
     fn done(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
         let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
-        self.composing.clear();
-        let mut other = false;
-        match range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start))) {
+        let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
+        let (of, place) = match named {
             // The rest of the word stays.
-            Some(r) if composing && r != composed => {
-                other = self.text != shown;
-                self.text = shown;
-                (self.anchor, self.caret) = (r.start, r.end);
-            }
-            Some(r) if !composing => (self.anchor, self.caret) = (r.start, r.end),
-            _ if composing => {
-                (self.anchor, self.caret) = (self.replaced.start, self.replaced.end);
-            }
-            _ => {}
-        }
-        // Nothing in place of nothing is no change by itself.
-        if other && text.is_empty() && self.selection().is_empty() {
-            cx.emit(Said::Changed);
-        }
-        self.put(text, cx);
+            Some(r) if composing && r != composed => (shown, r),
+            Some(r) if !composing => (shown, r),
+            _ if composing => (self.text.clone(), self.replaced.clone()),
+            _ => (shown, self.selection()),
+        };
+        self.composing.clear();
+        self.change(of, place, text, cx);
     }
 
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
@@ -185,26 +188,35 @@ impl Field {
     }
 
     fn put(&mut self, text: &str, cx: &mut Context<Self>) {
-        let range = self.selection();
-        let most = if self.lines.is_some() { MANY } else { ONE };
-        let room = most.saturating_sub(self.text.chars().count());
-        let room = room + self.text[range.clone()].chars().count();
+        self.change(self.text.clone(), self.selection(), text, cx);
+    }
+
+    /// The text is `of` from now on, with `text` in place of a part of it; or it stays as it is when that is too long.
+    fn change(&mut self, of: String, place: Range<usize>, text: &str, cx: &mut Context<Self>) {
         let lines = self.lines.is_some();
         let fit = |c: &char| !c.is_control() || (lines && matches!(c, '\n' | '\t'));
         let text: String = text.replace("\r\n", "\n").chars().filter(fit).collect();
-        if text.chars().count() > room {
+        let caret = place.start + text.len();
+        let mut new = of;
+        new.replace_range(place, &text);
+        let (most, count) = (if lines { MANY } else { ONE }, new.chars().count());
+        if count > most && count > self.text.chars().count() {
             // A part of it would be taken for all.
+            self.follow = true;
+            cx.notify();
             return cx.emit(Said::Full);
         }
-        if text.is_empty() && range.is_empty() {
-            return;
+        if new == self.text {
+            // Nothing in place of nothing leaves the selection as well.
+            let to = if text.is_empty() { self.caret } else { caret };
+            return self.go(to, text.is_empty(), cx);
         }
         if self.before.len() >= BACK {
             self.before.remove(0);
         }
-        self.before.push((self.text.clone(), self.caret));
-        self.text.replace_range(range.clone(), &text);
-        self.go(range.start + text.len(), false, cx);
+        let old = std::mem::replace(&mut self.text, new);
+        self.before.push((old, self.caret));
+        self.go(caret, false, cx);
         cx.emit(Said::Changed);
     }
 
@@ -482,7 +494,7 @@ impl Field {
         let caret = match (empty, self.composing.is_empty()) {
             (true, _) => Point::default(),
             (_, true) => self.place(self.caret),
-            (_, false) => self.place(composed.end),
+            (_, false) => self.place(composed.start + self.marked.end),
         };
         let shift = &mut self.shift;
         if self.lines.is_some() {
@@ -491,9 +503,7 @@ impl Field {
                 let low = (caret.y + tall - room).max(px(0.));
                 shift.y = shift.y.clamp(low, caret.y.max(low));
             }
-            let rows = self.laid.iter().map(|(_, l)| l.wrap_boundaries().len() + 1);
-            let high = tall * rows.sum::<usize>() as f32;
-            self.shift.y = self.shift.y.min((high - room).max(px(0.)));
+            self.shift.y = self.shift.y.min((self.high() - room).max(px(0.)));
         } else {
             let room = bounds.size.width - px(2.);
             let wide = self.laid.first().map_or(px(0.), |(_, l)| l.width());
@@ -572,7 +582,7 @@ impl EntityInputHandler for Field {
         let (shown, composed) = self.shown();
         let range = match self.composing.is_empty() {
             true => self.selection(),
-            false => composed.end..composed.end,
+            false => composed.start + self.marked.start..composed.start + self.marked.end,
         };
         Some(UTF16Selection {
             range: units(&shown, range.start)..units(&shown, range.end),
@@ -588,6 +598,7 @@ impl EntityInputHandler for Field {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.composing.clear();
+        self.follow = true;
         cx.notify();
     }
 
@@ -601,6 +612,7 @@ impl EntityInputHandler for Field {
         if text.is_empty() && range.is_none() {
             // It was given up: all is as it was.
             self.composing.clear();
+            self.follow = true;
         } else {
             self.done(range, text, cx);
         }
@@ -611,11 +623,11 @@ impl EntityInputHandler for Field {
         &mut self,
         range: Option<Range<usize>>,
         text: &str,
-        _: Option<Range<usize>>,
+        marked: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.compose(range, text);
+        self.compose(range, text, marked);
         cx.notify();
     }
 

@@ -143,6 +143,14 @@ pub enum PeerState {
     },
 }
 
+impl PeerState {
+    /// Nothing is on its way to the device.
+    pub fn calm(&self) -> bool {
+        use PeerState::{Done, Failed, Idle};
+        matches!(self, Idle | Done | Failed { .. })
+    }
+}
+
 /// Something at the corner of the screen, whatever else is there.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Card {

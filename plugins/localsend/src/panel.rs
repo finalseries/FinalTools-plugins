@@ -9,7 +9,7 @@ use crate::proto::clean;
 use crate::scene::{Peer, PeerState};
 
 /// Devices in the list. The window has all of them.
-const ROWS: usize = 8;
+pub const ROWS: usize = 8;
 /// Characters of a name in a button.
 const NAME: usize = 24;
 

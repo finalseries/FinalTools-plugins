@@ -1,13 +1,13 @@
 //! The cards at the corner of the screen: who wants to send something, how far it is, and what came. They leave the keyboard
 //! where it is, and none of them says yes by itself or with Enter.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, ease_out_quint, px, relative, Animation, AnimationExt, AnyElement, ClipboardItem,
-    Context, FontWeight, Role, SharedString, Toggled, Window,
+    Context, FontWeight, Role, ScrollHandle, SharedString, Toggled, Window,
 };
 
 use super::parts::{button, disc, font, glyph, shadow, tap, Weight, TICK};
@@ -32,9 +32,12 @@ pub struct Cards {
     say: Say,
     /// Those on which the person agreed to be asked no more.
     always: HashSet<u64>,
-    copied: HashSet<u64>,
-    /// The height of all of them, once drawn.
+    /// Those whose text was to be copied, and whether it was.
+    copied: HashMap<u64, bool>,
+    /// The height of all of them and what is around them, once drawn.
     high: f32,
+    /// For when there is no room for them all.
+    scroll: ScrollHandle,
 }
 
 impl Cards {
@@ -43,19 +46,25 @@ impl Cards {
             all,
             say,
             always: HashSet::new(),
-            copied: HashSet::new(),
+            copied: HashMap::new(),
             high: 0.,
+            scroll: ScrollHandle::new(),
         }
     }
 
     pub fn told(&mut self, all: Vec<Card>, cx: &mut Context<Self>) {
         self.always.retain(|id| all.iter().any(|c| c.id == *id));
-        self.copied.retain(|id| all.iter().any(|c| c.id == *id));
+        self.copied.retain(|id, _| all.iter().any(|c| c.id == *id));
+        // The newest is the lowest.
+        let new = |c: &Card| self.all.iter().all(|old| old.id != c.id);
+        if all.iter().any(new) {
+            self.scroll.scroll_to_bottom();
+        }
         self.all = all;
         cx.notify();
     }
 
-    /// The window is as large as what is in it.
+    /// The window is as large as what is in it, if the screen is.
     fn measured(&mut self, high: f32, window: &mut Window, cx: &mut Context<Self>) {
         if (high - self.high).abs() < 0.5 {
             return;
@@ -63,7 +72,7 @@ impl Cards {
         self.high = high;
         let scale = window.scale_factor();
         let points = |of: f32| (of * scale).round() as i32;
-        let (wide, high) = (points(WIDE), points(high + ROOM + EDGE));
+        let (wide, high) = (points(WIDE), points(high));
         if let Some(window) = native(window) {
             // Windows says at once that it is another size, which is heard only when this is over.
             cx.spawn(async move |_, _| win::corner(window, wide, high))
@@ -73,8 +82,15 @@ impl Cards {
 
     fn copy(&mut self, id: u64, text: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
-        self.copied.insert(id);
+        // It does not say when another program holds the clipboard.
+        let plain = |text: &str| text.replace("\r\n", "\n");
+        let there = cx.read_from_clipboard().and_then(|held| held.text());
+        let done = there.is_some_and(|there| plain(&there) == plain(text));
+        self.copied.insert(id, done);
         cx.notify();
+        if !done {
+            return;
+        }
         cx.spawn(async move |cards, cx| {
             cx.background_executor().timer(COPIED).await;
             let _ = cards.update(cx, |cards, _| (cards.say)(Act::Dismiss(id)));
@@ -231,8 +247,12 @@ impl Cards {
                     .children(at.as_deref().map(folder)),
             ),
             Face::Text(text) => {
-                let copied = self.copied.contains(&id);
-                let (label, text_) = (if copied { "已复制" } else { "复制" }, text.clone());
+                let label = match self.copied.get(&id) {
+                    None => "复制",
+                    Some(true) => "已复制",
+                    Some(false) => "没有复制 · 重试",
+                };
+                let text_ = text.clone();
                 body.child(
                     div()
                         .id("text")
@@ -324,6 +344,10 @@ fn apart(what: &str) -> String {
 
 impl Render for Cards {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Someone who looks at an upper one is not disturbed by what only changed.
+        if -self.scroll.offset().y >= self.scroll.max_offset().y - px(1.) {
+            self.scroll.scroll_to_bottom();
+        }
         let me = cx.entity();
         let cards: Vec<_> = self.all.clone();
         let cards: Vec<_> = cards.iter().map(|c| self.card(c, cx)).collect();
@@ -334,17 +358,28 @@ impl Render for Cards {
             },
             |_, _, _, _| (),
         );
-        div().size_full().font(font()).child(
-            div()
-                .absolute()
-                .right(px(EDGE))
-                .bottom(px(EDGE))
-                .w(px(CARD))
-                .flex()
-                .flex_col()
-                .gap(px(GAP))
-                .children(cards)
-                .child(measure.absolute().inset_0()),
-        )
+        div()
+            .id("cards")
+            .size_full()
+            .font(font())
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            // They are at the lower edge.
+            .child(div().flex_1())
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .pt(px(ROOM))
+                    .pb(px(EDGE))
+                    .pl(px(ROOM))
+                    .flex()
+                    .flex_col()
+                    .gap(px(GAP))
+                    .children(cards)
+                    .child(measure.absolute().inset_0()),
+            )
     }
 }

@@ -26,7 +26,7 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::scene::{Act, Pick, Scene, Show};
+use crate::scene::{Act, Answer, Face, Pick, Scene, Show};
 use crate::win;
 use board::BoardView;
 use card::Cards;
@@ -260,6 +260,8 @@ impl Windows {
                 return;
             }
         }
+        let ask = |c: &crate::scene::Card| matches!(c.face, Face::Ask { .. }).then_some(c.id);
+        let asked: Vec<u64> = cards.iter().filter_map(ask).collect();
         let say = self.say.clone();
         let opening = cx.update(|cx| {
             let first = size(px(card::WIDE), px(card::HIGH));
@@ -280,6 +282,17 @@ impl Windows {
             })
         });
         self.cards = opening.await.ok();
+        if self.cards.is_some() {
+            return;
+        }
+        // Nobody sees them. Without a window that would be lost with it the end of this process says so; or else what is
+        // asked is answered here.
+        if self.board.is_none() {
+            win::end();
+        }
+        asked.into_iter().for_each(|id| {
+            (self.say)(Act::Answer(id, Answer::No));
+        });
     }
 }
 

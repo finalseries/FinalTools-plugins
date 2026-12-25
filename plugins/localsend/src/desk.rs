@@ -51,6 +51,8 @@ pub struct Desk {
     /// How many times folders are being read.
     reading: usize,
     meeting: Meeting,
+    /// Which address it was that was typed last.
+    asked: u64,
     note: Option<String>,
 }
 
@@ -74,6 +76,8 @@ pub struct Note {
     secure: bool,
     about: About,
     until: Option<Instant>,
+    /// It could not be shown, or was no longer: it waits for the next thing that is.
+    waits: bool,
 }
 
 #[derive(Debug)]
@@ -166,6 +170,7 @@ impl State {
 
     pub fn put(&mut self, who: &str, look: Look, secure: bool, about: About) -> u64 {
         let id = self.number();
+        self.show_again();
         self.notes.push(Note {
             id,
             who: who.into(),
@@ -173,6 +178,7 @@ impl State {
             secure,
             about,
             until: None,
+            waits: false,
         });
         while self.notes.len() > CARDS {
             let over = |n: &Note| match n.about {
@@ -188,6 +194,11 @@ impl State {
             self.notes.remove(old);
         }
         id
+    }
+
+    /// There is something to be shown: what waits for that is shown with it.
+    pub fn show_again(&mut self) {
+        self.notes.iter_mut().for_each(|n| n.waits = false);
     }
 
     pub fn note(&mut self, id: u64) -> Option<&mut Note> {
@@ -243,6 +254,9 @@ impl State {
     }
 
     fn card(&self, note: &Note) -> Option<Card> {
+        if note.waits {
+            return None;
+        }
         let face = match &note.about {
             About::Question(q, None) => Face::Ask {
                 names: q.names.iter().take(NAMED).map(|n| clean(n, 40)).collect(),
@@ -395,6 +409,7 @@ impl Hub {
     pub fn open_window(self: &Arc<Hub>) {
         self.change(|state| {
             let raised = state.number();
+            state.show_again();
             let typed = state.view.typed.clone();
             let batch = state.view.batch;
             let desk = state.desk.get_or_insert_with(|| Desk {
@@ -522,11 +537,15 @@ impl Hub {
         }
     }
 
-    /// The windows are gone, and nobody closed them: whatever they asked is answered with no.
+    /// The windows are gone, and nobody closed them: whatever they asked is answered with no. A text is kept, since its sender
+    /// was told that it is here; to show it at once might go on for ever.
     pub fn front_gone(self: &Arc<Hub>) {
         self.change(|state| {
             state.desk = None;
-            state.notes.clear();
+            state.notes.retain_mut(|note| {
+                note.waits = true;
+                matches!(note.about, About::Text(_))
+            });
         });
         self.unwatched();
     }
@@ -588,9 +607,18 @@ impl Hub {
     }
 
     fn meet_at(self: &Arc<Hub>, typed: &str) {
-        let meeting = |hub: &Hub, meeting| {
+        let asked = self.change(|state| {
+            let asked = state.number();
+            if let Some(desk) = &mut state.desk {
+                desk.asked = asked;
+            }
+            asked
+        });
+        // Not when another one was asked for meanwhile, or in another window.
+        let meeting = move |hub: &Hub, meeting| {
             hub.change(|state| {
-                if let Some(desk) = &mut state.desk {
+                let desk = state.desk.as_mut();
+                if let Some(desk) = desk.filter(|d| d.asked == asked) {
                     desk.meeting = meeting;
                 }
             });
@@ -678,6 +706,7 @@ impl State {
         let Some(desk) = &mut self.desk else { return };
         desk.reading = desk.reading.saturating_sub(1);
         let all = desk.picked.iter().flat_map(|p| &p.items);
+        let before = desk.picked.len();
         let mut had: HashSet<PathBuf> = all.map(|i| i.path.clone()).collect();
         for ((path, name, folder, mut items), id) in picked.into_iter().zip(numbers) {
             items.retain(|i| {
@@ -705,6 +734,9 @@ impl State {
             note += &format!("有 {left} 项没有加进来：读不了，是链接，或者文件夹套得太深。");
         }
         desk.note = (!note.is_empty()).then_some(note);
-        self.picked();
+        // Otherwise there is nothing else to be sent than before.
+        if desk.picked.len() > before {
+            self.picked();
+        }
     }
 }

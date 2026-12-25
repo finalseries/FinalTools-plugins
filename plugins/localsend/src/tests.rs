@@ -9,7 +9,7 @@ use std::sync::Arc;
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
 
 use crate::client::{Address, Client, Load};
-use crate::desk::Question;
+use crate::desk::{About, Question};
 use crate::http::encode;
 use crate::hub::{Cargo, Device, Hub, Listen, Stage, Transfer};
 use crate::proto::{Accepted, FileInfo, Offer, MAX_MESSAGE};
@@ -520,25 +520,38 @@ fn the_receiver_can_stop_what_comes_in_the_middle() {
         .unwrap()
         .set_len(4 << 30)
         .unwrap();
-    a.drop(&[&file]);
+    let small = a.file("small.txt", b"a");
+    a.drop(&[&small, &file]);
     a.send_to(&b);
     until("some of it is there", || {
         let state = b.hub.state();
         let first = state.transfers.first();
         first.is_some_and(|t| t.moved.load(Ordering::Relaxed) > 1 << 20)
     });
-    assert!(matches!(a.peer(), PeerState::Moving { at: (1, 1), .. }));
+    assert!(matches!(a.peer(), PeerState::Moving { at: (2, 2), .. }));
     let card = b.scene().cards.remove(0);
     let Face::Coming { transfer, what, .. } = card.face else {
         panic!("{card:?}");
     };
-    assert_eq!(what, "large.bin");
+    assert_eq!(what, "2 个文件");
     b.hub.act(Act::Cancel(transfer));
     assert_eq!(b.stage(), Some(Stage::Cancelled));
     assert!(matches!(a.over(), Stage::Failed(_)));
     until("nothing of it is left", || {
-        std::fs::read_dir(b.folder.0.join("收到")).unwrap().count() == 0
+        std::fs::read_dir(b.folder.0.join("收到")).unwrap().count() == 1
     });
+    // What is there already does not go again.
+    until("only the other is left", || {
+        let state = a.hub.state();
+        let Some((_, Cargo::Files(left))) = &state.transfers[0].job else {
+            return false;
+        };
+        left.len() == 1 && left[0].name == "large.bin"
+    });
+    let PeerState::Failed { short, .. } = a.peer() else {
+        panic!("{:?}", a.peer());
+    };
+    assert_eq!(short, "1 个失败 · 重试");
 }
 
 #[test]
@@ -963,4 +976,107 @@ fn a_new_device_takes_the_place_of_one_that_is_gone() {
     let state = a.hub.state();
     assert_eq!(state.devices.len(), 100);
     assert_eq!(state.devices.last().unwrap().alias, "乙");
+}
+
+#[test]
+fn a_text_outlives_the_windows() {
+    let b = Side::new("乙", None);
+    b.person.reads_later.store(true, Ordering::Relaxed);
+    let text = |b: &Side, text: &str| {
+        let about = About::Text(text.into());
+        b.hub
+            .change(|state| state.put("丙", Look::Phone, true, about));
+    };
+    text(&b, "一");
+    assert_eq!(b.scene().cards.len(), 1);
+    // They are not started again at once, which might go on for ever.
+    b.hub.front_gone();
+    assert!(b.scene().is_empty());
+    // It is there again with the next one, and with the window.
+    text(&b, "二");
+    assert_eq!(b.scene().cards.len(), 2);
+    b.hub.front_gone();
+    b.hub.open_window();
+    assert_eq!(b.scene().cards.len(), 2);
+}
+
+#[test]
+fn a_device_stays_while_something_is_on_its_way_to_it() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    let id = a.board().peers[0].id;
+    // Of many it is the one that was not heard of for the longest time.
+    a.hub.change(|state| {
+        state.heard.clear();
+        for last in 0..99 {
+            device(state, "旧", last, true);
+        }
+    });
+    let c = Side::new("丙", None);
+    a.finds(&c);
+    assert_eq!(a.board().peers.len(), 100);
+    assert!(a.board().peers.iter().any(|p| p.id == id));
+    // Nor does a search that it does not answer take it away.
+    a.hub.act(Act::Look);
+    until("the search is over", || !a.board().looking);
+    let state = a.board().peers.into_iter().find(|p| p.id == id);
+    assert_eq!(state.unwrap().state, PeerState::Waiting(a.newest()));
+    a.hub.act(Act::Cancel(a.newest()));
+}
+
+#[test]
+fn how_it_went_is_told_where_it_is_not_seen() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    // At the device is what is chosen now.
+    a.hub.act(Act::Clear);
+    a.hub.act(Act::Words("别的".into()));
+    b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
+    assert_eq!(a.over(), Stage::Done);
+    assert_eq!(a.peer(), PeerState::Idle);
+    let out = |c: &crate::scene::Card| matches!(c.face, Face::Over { out: true, .. });
+    until("a card", || a.scene().cards.iter().any(out));
+}
+
+#[test]
+fn what_is_chosen_twice_is_no_other_choice() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", Some(Answer::Yes)));
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    assert_eq!(a.over(), Stage::Done);
+    let threads = Arc::strong_count(&a.hub);
+    a.hub.act(Act::Take(vec![file]));
+    until("it is read", || {
+        !a.board().reading && Arc::strong_count(&a.hub) <= threads
+    });
+    assert_eq!((a.picks().len(), a.peer()), (1, PeerState::Done));
+}
+
+#[test]
+fn only_the_last_address_is_answered() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    // One that takes the connection and says nothing.
+    let mute = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = mute.local_addr().unwrap().port();
+    a.hub.open_window();
+    a.hub.act(Act::Meet(format!("127.0.0.1:{port}")));
+    let (first, _) = mute.accept().unwrap();
+    a.hub.act(Act::Closed);
+    a.hub.open_window();
+    a.hub.act(Act::Meet(format!("127.0.0.1:{}", b.port())));
+    let met = || matches!(a.board().meeting, Meeting::Met(_));
+    until("the device is there", met);
+    let threads = Arc::strong_count(&a.hub);
+    drop((first, mute));
+    until("the other is given up", || {
+        Arc::strong_count(&a.hub) < threads
+    });
+    assert!(met());
 }

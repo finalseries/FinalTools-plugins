@@ -185,13 +185,12 @@ impl BoardView {
     /// The keyboard is where one types.
     pub fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle(window, cx);
-        if self.pin_of.is_none() {
-            self.home(window, cx);
-        }
+        self.home(window, cx);
     }
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = match self.picks.is_empty() {
+            _ if self.pin_of.is_some() => self.pin.read(cx).focus(),
             true => self.words.read(cx).focus(),
             false => self.focus.clone(),
         };
@@ -245,9 +244,8 @@ impl BoardView {
         self.pin.update(cx, |f, cx| f.set("", cx));
         if now.is_some() {
             self.page = Page::Main;
-            let focus = self.pin.read(cx).focus();
-            window.focus(&focus, cx);
-        } else if had {
+        }
+        if had || now.is_some() {
             self.home(window, cx);
         }
     }
@@ -379,8 +377,8 @@ impl BoardView {
             (true, "r") => (self.say)(Act::Look),
             (true, "enter") if self.page == Page::Main => {
                 if let [Peer { id, state, .. }] = self.board.peers.as_slice() {
-                    let idle = matches!(state, PeerState::Idle | PeerState::Failed { .. });
-                    if idle && self.ready(cx) {
+                    // To cancel takes a press on the button.
+                    if state.calm() && self.ready(cx) {
                         self.press(*id, cx);
                     }
                 }
@@ -665,18 +663,24 @@ impl BoardView {
             3 => few(124., 14.),
             _ => (124., 14., false),
         };
+        let held = picks.first().map(|p| {
+            let points = ((side - 2.) * window.scale_factor()).ceil() as u32;
+            self.pictures.get((p.id, points), &p.path)
+        });
+        let held = held.flatten();
+        // All of them go to a device together.
+        let carried = |d: Stateful<Div>| {
+            d.on_drag(Carried, move |_, at, _, cx| {
+                let picture = held.clone();
+                cx.new(|_| Ghost { picture, count, at })
+            })
+        };
         let body = if picks.len() <= TILES {
             let tiles: Vec<_> = picks
                 .iter()
                 .map(|pick| self.tile(pick, side, window))
                 .collect();
-            let held = picks.first().map(|p| {
-                let points = ((side - 2.) * window.scale_factor()).ceil() as u32;
-                self.pictures.get((p.id, points), &p.path)
-            });
-            let held = held.flatten();
-            div()
-                .id("files")
+            carried(div().id("files"))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -694,10 +698,6 @@ impl BoardView {
                         .pb(px(12.)),
                 })
                 .children(tiles)
-                .on_drag(Carried, move |_, at, _, cx| {
-                    let picture = held.clone();
-                    cx.new(|_| Ghost { picture, count, at })
-                })
                 .into_any_element()
         } else {
             let lines = uniform_list(
@@ -710,7 +710,7 @@ impl BoardView {
             )
             .track_scroll(&self.list)
             .size_full();
-            raised(div())
+            carried(raised(div()).id("files"))
                 .flex_1()
                 .min_h_0()
                 .mt(px(4.))
@@ -936,15 +936,10 @@ impl BoardView {
 
     /// The files were carried to this device.
     fn dropped(&mut self, id: u64, cx: &mut Context<Self>) {
-        let busy = self.board.peers.iter().any(|p| {
-            let calm = matches!(
-                p.state,
-                PeerState::Idle | PeerState::Done | PeerState::Failed { .. }
-            );
-            p.id == id && !calm
-        });
-        if !busy && self.ready(cx) {
-            (self.say)(Act::Send(id));
+        let peer = self.board.peers.iter().find(|p| p.id == id);
+        // Not to cancel what is on its way.
+        if peer.is_some_and(|p| p.state.calm()) {
+            self.press(id, cx);
         }
     }
 
@@ -1243,7 +1238,7 @@ impl BoardView {
             )
             .on_click(self.act(Act::Receive(!on)));
         let about = match on {
-            true => "关闭窗口后仍可接收，每次都会先询问",
+            true => "关闭窗口后仍可接收；除自动接收的设备外，都会先询问",
             false => "当前不会接收任何文件和文字",
         };
         let name = line()

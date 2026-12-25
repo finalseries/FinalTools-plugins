@@ -4,7 +4,7 @@
 
 use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
@@ -20,6 +20,12 @@ use localsend::testing::{lock, until, Folder, Person};
 fn program() -> &'static Path {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
     EXE.get_or_init(|| build("localsend"))
+}
+
+/// Those that start the program do so one after the other: what is counted and measured is their own.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    lock(&ONE)
 }
 
 const LONG: Duration = Duration::from_secs(60);
@@ -51,6 +57,7 @@ fn click(run: &mut Run, row: &str) -> Vec<Action> {
 
 #[test]
 fn text_and_files_go_both_ways() {
+    let _alone = alone();
     let folder = Folder::new();
     let own = folder.0.join("own");
     std::fs::create_dir(&own).unwrap();
@@ -122,6 +129,7 @@ fn text_and_files_go_both_ways() {
 
 #[test]
 fn it_is_small_while_it_waits_and_does_nothing_before_the_first_use() {
+    let _alone = alone();
     let settings = Settings {
         only_here: Some(0),
         ..Settings::default()
@@ -144,6 +152,7 @@ fn it_is_small_while_it_waits_and_does_nothing_before_the_first_use() {
 /// The other process closes the windows by saying no more.
 #[test]
 fn the_windows_end_with_what_is_said_to_them() {
+    let _alone = alone();
     use std::io::Write;
     use std::process::{Command, Stdio};
     let card = Card {
@@ -176,23 +185,26 @@ fn the_windows_end_with_what_is_said_to_them() {
     }
 }
 
-/// How many processes there are with windows of this program.
-fn windows() -> usize {
+/// The processes of this program that were started by `parent`: those with windows, or the others.
+fn started_by(parent: u32, windows: bool) -> Vec<u32> {
     let exe = program().display().to_string();
     let exe = exe.replace('/', "\\").replace('\'', "''");
+    let like = if windows { "-like" } else { "-notlike" };
     let script = format!(
-        "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{exe}' -and \
-         $_.CommandLine -like '*--window*' }}).Count"
+        "Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent}' | Where-Object {{ \
+         $_.ExecutablePath -eq '{exe}' -and $_.CommandLine {like} '*--window*' }} | \
+         ForEach-Object {{ $_.ProcessId }}"
     );
     let mut shell = std::process::Command::new("powershell");
     let out = shell.args(["-NoProfile", "-Command", &script]).output();
-    let count = String::from_utf8(out.unwrap().stdout).unwrap();
-    count.trim().parse().unwrap()
+    let ids = String::from_utf8(out.unwrap().stdout).unwrap();
+    ids.split_whitespace().map(|i| i.parse().unwrap()).collect()
 }
 
 #[test]
 #[ignore = "a window comes up on the screen"]
 fn the_window_comes_and_goes_with_the_plug_in() {
+    let _alone = alone();
     let settings = Settings {
         only_here: Some(0),
         ..Settings::default()
@@ -200,6 +212,9 @@ fn the_window_comes_and_goes_with_the_plug_in() {
     let mut run = Run::start(program(), |own| {
         assert!(Store::new(own.into()).keep(&settings));
     });
+    let own = started_by(std::process::id(), false);
+    let [own] = own[..] else { panic!("{own:?}") };
+    let windows = || started_by(own, true).len();
     for _ in 0..2 {
         run.tell(|h| h.open(Some(Record::Empty)));
         let began = Instant::now();

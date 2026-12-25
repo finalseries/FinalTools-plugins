@@ -9,7 +9,7 @@ use gpui::{
 use super::board::Page;
 use super::field::Field;
 use super::*;
-use crate::scene::{Answer, Board, Card, Face, Look, Meeting, Peer, PeerState};
+use crate::scene::{Board, Card, Look, Meeting, Peer, PeerState};
 
 type Heard = Rc<RefCell<Vec<Act>>>;
 
@@ -319,4 +319,135 @@ fn a_text_is_copied_and_goes(cx: &mut TestAppContext) {
         .advance_clock(std::time::Duration::from_secs(2));
     cx.run_until_parked();
     assert_eq!(said(&heard), [Act::Dismiss(3)]);
+}
+
+#[gpui::test]
+fn a_long_word_leaves_all_as_it_is(cx: &mut TestAppContext) {
+    let (view, heard, cx) = open(board(vec![]), vec![], cx);
+    let name = view.update(cx, |v, _| v.name.clone());
+    let long = "长".repeat(200);
+    name.update_in(cx, |f, window, cx| {
+        f.set(&long, cx);
+        // In place of one there is no room for two, whichever way they come.
+        f.replace_text_in_range(Some(0..1), "二三", window, cx);
+        assert_eq!(f.text(), long);
+        f.replace_and_mark_text_in_range(Some(0..1), "ab", None, window, cx);
+        f.replace_text_in_range(Some(1..2), "二三", window, cx);
+        assert_eq!(f.text(), long);
+        f.replace_text_in_range(Some(0..1), "二", window, cx);
+        assert_eq!(f.text(), format!("二{}", "长".repeat(199)));
+    });
+    // What was there is there again with one step.
+    name.update_in(cx, |f, window, cx| window.focus(&f.focus(), cx));
+    view.update(cx, |v, _| v.page = Page::Settings);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&name, cx), long);
+    assert_eq!(said(&heard), []);
+}
+
+#[gpui::test]
+fn the_caret_is_where_the_input_method_has_it(cx: &mut TestAppContext) {
+    let (view, _, cx) = open(board(vec![]), vec![], cx);
+    let words = view.update(cx, |v, _| v.words.clone());
+    cx.simulate_input("我😀");
+    words.update_in(cx, |f, window, cx| {
+        let mut caret = |f: &mut Field, cx: &mut Context<Field>| {
+            f.selected_text_range(false, window, cx).unwrap().range
+        };
+        assert_eq!(caret(f, cx), 3..3);
+        f.compose(None, "ni😀hao", Some(4..4));
+        assert_eq!(caret(f, cx), 7..7);
+        // Within the word, and what is around it counts.
+        f.compose(Some(5..7), "x", Some(0..1));
+        assert_eq!(caret(f, cx), 5..6);
+        f.compose(None, "nihao", None);
+        assert_eq!(caret(f, cx), 8..8);
+    });
+}
+
+#[gpui::test]
+fn the_keyboard_stays_with_the_pin(cx: &mut TestAppContext) {
+    let wants = PeerState::Pin {
+        id: 5,
+        wrong: false,
+    };
+    let (view, heard, cx) = open(board(vec![peer(1, wants)]), vec![], cx);
+    // Files come, and the settings were looked at.
+    let picks = Arc::new(vec![pick(1)]);
+    view.update_in(cx, |v, window, cx| v.chosen(picks, window, cx));
+    cx.run_until_parked();
+    click(board::WIDE - 60., 24., cx);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("12");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(said(&heard), [Act::Pin(5, "12".into())]);
+}
+
+/// From the files to the device that is there alone.
+fn carry(cx: &mut VisualTestContext) {
+    let from = point(px(200.), px(200.));
+    let to = point(px(board::WIDE / 2.), px(board::HIGH - 53.));
+    let (left, none) = (gpui::MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_down(from, left, none);
+    cx.simulate_mouse_move(from + point(px(0.), px(20.)), left, none);
+    cx.simulate_mouse_move(to, left, none);
+    cx.simulate_mouse_up(to, left, none);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn files_are_carried_to_a_device(cx: &mut TestAppContext) {
+    let failed = PeerState::Failed {
+        id: 10,
+        short: "1 个失败 · 重试".into(),
+        why: "连接断了".into(),
+    };
+    // A few, and a list of them.
+    let (view, heard, cx) = open(board(vec![]), vec![pick(1)], cx);
+    for count in [1, 9] {
+        let picks = Arc::new((0..count).map(pick).collect());
+        view.update_in(cx, |v, window, cx| v.chosen(picks, window, cx));
+        for (state, acts) in [
+            (PeerState::Idle, vec![Act::Send(7)]),
+            (PeerState::Done, vec![Act::Send(7)]),
+            // What is there already is not sent again.
+            (failed.clone(), vec![Act::Again(10)]),
+            (PeerState::Waiting(8), vec![]),
+        ] {
+            tell(&view, board(vec![peer(7, state.clone())]), cx);
+            carry(cx);
+            assert_eq!(said(&heard), acts, "{count} {state:?}");
+        }
+    }
+    // By the keyboard once more as well, but nothing is cancelled so.
+    for (state, acts) in [
+        (PeerState::Done, vec![Act::Send(7)]),
+        (PeerState::Waiting(8), vec![]),
+    ] {
+        tell(&view, board(vec![peer(7, state)]), cx);
+        cx.simulate_keystrokes("ctrl-enter");
+        assert_eq!(said(&heard), acts);
+    }
+}
+
+#[gpui::test]
+fn cards_that_find_no_room_are_scrolled_to(cx: &mut TestAppContext) {
+    let numbered = |id| Card { id, ..ask(false) };
+    let (heard, cx) = cards((1..=5).map(numbered).collect(), cx);
+    // The newest is in sight, and the first one can be.
+    click(RIGHT, ROW, cx);
+    assert_eq!(said(&heard), [Act::Answer(5, Answer::Yes)]);
+    cx.simulate_event(gpui::ScrollEvent {
+        position: point(px(RIGHT), px(100.)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(5000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let mut hit = Vec::new();
+    for y in (40..card::HIGH as i32).step_by(8) {
+        click(RIGHT, y as f32, cx);
+        hit.extend(said(&heard));
+    }
+    assert!(hit.contains(&Act::Answer(1, Answer::Yes)), "{hit:?}");
 }
