@@ -113,7 +113,12 @@ jobs:
           if [[ -z "$BASE" ]]; then
             echo "Not a pull request: every shard runs."
             echo "run=true" >> "$GITHUB_OUTPUT"
-          elif tools/ci-affected.sh "$BASE" | tee "$RUNNER_TEMP/affected" | grep -qx -e all -e "$SHARD"; then
+            exit
+          fi
+          # On its own, so that a script that fails fails the step instead of skipping the shard.
+          tools/ci-affected.sh "$BASE" > "$RUNNER_TEMP/affected"
+          echo "Shards to run: $(tr '\n' ' ' < "$RUNNER_TEMP/affected")"
+          if grep -qx -e all -e "$SHARD" "$RUNNER_TEMP/affected"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

@@ -14,7 +14,8 @@ cd "$(dirname "$0")/.."
 
 base=${1:?the base commit}
 head=${2:-HEAD}
-mapfile -t changed < <(git diff --name-only --diff-filter=ACMRD "$base...$head")
+# Without rename detection a file that moved is seen where it was and where it is; -z keeps names as they are.
+mapfile -d '' -t changed < <(git diff --name-only --no-renames -z "$base...$head")
 echo "Changed files: ${#changed[@]}" >&2
 
 if (( ${#changed[@]} == 0 )); then
@@ -24,18 +25,20 @@ if (( ${#changed[@]} == 0 )); then
 fi
 
 metadata=$(cargo metadata --locked --format-version 1)
+# Windows' jq may end its lines with CR LF.
+jq_lines() { jq -r "$@" | tr -d '\r'; }
 # Every crate of the workspace, vendor/ too: <name> <folder relative to the root>.
-root=$(jq -r '.workspace_root' <<< "$metadata" | sed 's#\\#/#g')
+root=$(jq_lines '.workspace_root' <<< "$metadata" | sed 's#\\#/#g')
 declare -A folder_of
 while read -r name manifest; do
     folder=$(dirname "$manifest")
     folder_of[$name]=${folder#"$root"/}
-done < <(jq -r '.workspace_members as $m | .packages[] | select(.id as $i | $m | index($i)) | "\(.name) \(.manifest_path)"' <<< "$metadata" | sed 's#\\#/#g')
+done < <(jq_lines '.workspace_members as $m | .packages[] | select(.id as $i | $m | index($i)) | "\(.name) \(.manifest_path)"' <<< "$metadata" | sed 's#\\#/#g')
 # Who depends on whom, among those crates: <dependency> <dependent>.
 declare -A dependents_of
 while read -r dep dependent; do
     dependents_of[$dep]+=" $dependent"
-done < <(jq -r '
+done < <(jq_lines '
     (.packages | map({key: .id, value: .name}) | from_entries) as $names
     | .workspace_members as $m
     | .resolve.nodes[] | select(.id as $i | $m | index($i)) | .name = $names[.id]
@@ -73,7 +76,7 @@ while (( changed_any )); do
 done
 
 echo "Affected crates: ${!affected[*]}" >&2
-default=$(jq -r '.workspace_default_members as $d | .packages[] | select(.id as $i | $d | index($i)) | .name' <<< "$metadata")
+default=$(jq_lines '.workspace_default_members as $d | .packages[] | select(.id as $i | $d | index($i)) | .name' <<< "$metadata")
 declare -A shards
 for name in "${!affected[@]}"; do
     # A vendor crate has no shard; its dependents have.

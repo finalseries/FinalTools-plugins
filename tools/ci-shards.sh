@@ -24,6 +24,12 @@ shard_of() {
     esac
 }
 
+# Needs no cargo: tools/ci-affected.sh asks it for crate after crate.
+if [[ "${1:-}" == --shard-of ]]; then
+    shard_of "${2:?a crate}"
+    exit
+fi
+
 # The crates cargo tests from the root, one per line: <name> <manifest path>.
 members() {
     cargo metadata --no-deps --locked --format-version 1 |
@@ -69,9 +75,6 @@ case "${1:-}" in
             exit 1
         fi
         for shard in "${SHARDS[@]}"; do echo "$shard:${crates_of[$shard]}"; done
-        ;;
-    --shard-of)
-        shard_of "${2:?a crate}"
         ;;
     --plugins)
         shard=${2:?a shard}
