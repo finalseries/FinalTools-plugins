@@ -169,8 +169,7 @@ impl Field {
         let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
         let (of, place) = match named {
             // The rest of the word stays.
-            Some(r) if composing && r != composed => (shown, r),
-            Some(r) if !composing => (shown, r),
+            Some(r) if !composing || r != composed => (shown, r),
             _ if composing => (self.text.clone(), self.replaced.clone()),
             _ => (shown, self.selection()),
         };

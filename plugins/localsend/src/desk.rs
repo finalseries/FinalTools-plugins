@@ -162,6 +162,22 @@ impl State {
         }
     }
 
+    /// Another address is asked for: its number.
+    pub fn asks(&mut self) -> u64 {
+        let asked = self.number();
+        if let Some(desk) = &mut self.desk {
+            desk.asked = asked;
+        }
+        asked
+    }
+
+    /// How it goes with that address, unless another one was asked for meanwhile, or the window is another.
+    pub fn met(&mut self, asked: u64, how: Meeting) {
+        if let Some(desk) = self.desk.as_mut().filter(|d| d.asked == asked) {
+            desk.meeting = how;
+        }
+    }
+
     /// Whether another card finds room. A question and what comes always do: there is one at a time.
     pub fn crowded(&self) -> bool {
         let text = |n: &&Note| matches!(n.about, About::Text(_));
@@ -607,22 +623,8 @@ impl Hub {
     }
 
     fn meet_at(self: &Arc<Hub>, typed: &str) {
-        let asked = self.change(|state| {
-            let asked = state.number();
-            if let Some(desk) = &mut state.desk {
-                desk.asked = asked;
-            }
-            asked
-        });
-        // Not when another one was asked for meanwhile, or in another window.
-        let meeting = move |hub: &Hub, meeting| {
-            hub.change(|state| {
-                let desk = state.desk.as_mut();
-                if let Some(desk) = desk.filter(|d| d.asked == asked) {
-                    desk.meeting = meeting;
-                }
-            });
-        };
+        let asked = self.change(State::asks);
+        let meeting = move |hub: &Hub, how| hub.change(|state| state.met(asked, how));
         let Some((ip, port)) = typed_address(typed) else {
             let why = "这不是 IP 地址。它像 192.168.1.20，在对方的 LocalSend 里能看到。";
             return meeting(self, Meeting::Failed(why.into()));

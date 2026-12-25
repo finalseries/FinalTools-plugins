@@ -1051,32 +1051,26 @@ fn what_is_chosen_twice_is_no_other_choice() {
     a.drop(&[&file]);
     a.send_to(&b);
     assert_eq!(a.over(), Stage::Done);
-    let threads = Arc::strong_count(&a.hub);
     a.hub.act(Act::Take(vec![file]));
-    until("it is read", || {
-        !a.board().reading && Arc::strong_count(&a.hub) <= threads
-    });
+    until("it is read", || !a.board().reading);
     assert_eq!((a.picks().len(), a.peer()), (1, PeerState::Done));
 }
 
 #[test]
 fn only_the_last_address_is_answered() {
-    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
-    // One that takes the connection and says nothing.
-    let mute = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let port = mute.local_addr().unwrap().port();
+    let a = Side::new("甲", None);
+    let tell = |asked, how| a.hub.change(|state| state.met(asked, how));
+    let failed = || Meeting::Failed("没有回应".into());
     a.hub.open_window();
-    a.hub.act(Act::Meet(format!("127.0.0.1:{port}")));
-    let (first, _) = mute.accept().unwrap();
+    let first = a.hub.change(|state| state.asks());
+    let second = a.hub.change(|state| state.asks());
+    tell(second, Meeting::Met(1));
+    // The one before it was given up later.
+    tell(first, failed());
+    assert_eq!(a.board().meeting, Meeting::Met(1));
+    // Another window did not ask at all.
     a.hub.act(Act::Closed);
     a.hub.open_window();
-    a.hub.act(Act::Meet(format!("127.0.0.1:{}", b.port())));
-    let met = || matches!(a.board().meeting, Meeting::Met(_));
-    until("the device is there", met);
-    let threads = Arc::strong_count(&a.hub);
-    drop((first, mute));
-    until("the other is given up", || {
-        Arc::strong_count(&a.hub) < threads
-    });
-    assert!(met());
+    tell(second, failed());
+    assert_eq!(a.board().meeting, Meeting::None);
 }

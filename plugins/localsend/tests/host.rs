@@ -191,13 +191,17 @@ fn started_by(parent: u32, windows: bool) -> Vec<u32> {
     let exe = exe.replace('/', "\\").replace('\'', "''");
     let like = if windows { "-like" } else { "-notlike" };
     let script = format!(
-        "Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent}' | Where-Object {{ \
+        "$ErrorActionPreference = 'Stop'; \
+         Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent}' | Where-Object {{ \
          $_.ExecutablePath -eq '{exe}' -and $_.CommandLine {like} '*--window*' }} | \
          ForEach-Object {{ $_.ProcessId }}"
     );
     let mut shell = std::process::Command::new("powershell");
     let out = shell.args(["-NoProfile", "-Command", &script]).output();
-    let ids = String::from_utf8(out.unwrap().stdout).unwrap();
+    let out = out.unwrap();
+    // Without an answer it is not known that there are none.
+    assert!(out.status.success(), "{out:?}");
+    let ids = String::from_utf8(out.stdout).unwrap();
     ids.split_whitespace().map(|i| i.parse().unwrap()).collect()
 }
 
