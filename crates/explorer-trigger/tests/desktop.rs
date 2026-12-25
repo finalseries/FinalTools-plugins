@@ -220,6 +220,20 @@ fn focused_class() -> String {
     class(state.hwndFocus)
 }
 
+/// What has the focus while it is in a list of files.
+const LIST: &str = "DirectUIHWND";
+
+/// Whether the focus is where text is written.
+fn is_field() -> bool {
+    // SAFETY: on the thread that made it.
+    let kind = unsafe {
+        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).unwrap();
+        let focused = automation.GetFocusedElement();
+        focused.and_then(|f| f.CurrentControlType())
+    };
+    kind.is_ok_and(|kind| kind == UIA_EditControlTypeId)
+}
+
 /// In the window that has the focus, which is one a test opened.
 fn input_method_off() {
     const WM_IME_CONTROL: u32 = 0x0283;
@@ -387,21 +401,43 @@ impl Desk {
         self.tab(window)
     }
 
-    /// Back to the list from a field with something written in it, which stays without effect.
-    fn leave_field(&self, tab: &Tab) {
-        for _ in 0..3 {
-            self.press(VK_BACK);
-            nap(25);
-        }
-        for _ in 0..6 {
-            // On some computers it is for a menu that opened by itself.
-            self.press(VK_ESCAPE);
-            tab.select(1);
-            if focused_class() == "DirectUIHWND" {
-                return;
+    /// Until the field has the focus. Some computers open a menu there by themselves, over and over, and a Space in that
+    /// pastes whatever whoever sits here has copied.
+    fn in_field(&self) {
+        let by = Instant::now() + ms(5_000);
+        while !is_field() {
+            assert!(Instant::now() < by, "no field has the focus");
+            if focused_class() != LIST {
+                self.press(VK_ESCAPE);
             }
+            nap(40);
         }
-        panic!("the focus stays in {}", focused_class());
+    }
+
+    /// Writes in a field of the window, takes it back, and goes back to the list.
+    fn write_in_field(&self, tab: &Tab, text: &str) {
+        self.in_field();
+        input_method_off();
+        for unit in text.encode_utf16() {
+            self.in_field();
+            self.unit(unit);
+        }
+        for _ in text.encode_utf16() {
+            self.in_field();
+            self.press(VK_BACK);
+        }
+        for _ in 0..8 {
+            if focused_class() == LIST {
+                break;
+            }
+            self.press(VK_ESCAPE);
+            nap(20);
+            if !is_field() {
+                continue;
+            }
+            tab.select(1);
+        }
+        assert_eq!(focused_class(), LIST);
     }
 
     /// The tab that is seen.
@@ -481,19 +517,23 @@ impl Desk {
         self.guard();
         input_method_off();
         for unit in text.encode_utf16() {
-            self.guard();
-            if unit == 0x20 {
-                self.press(VK_SPACE);
-            } else {
-                for up in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
-                    input(KEYBDINPUT {
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE | up,
-                        ..KEYBDINPUT::default()
-                    });
-                }
-            }
+            self.unit(unit);
             nap(25);
+        }
+    }
+
+    fn unit(&self, unit: u16) {
+        self.guard();
+        if unit == 0x20 {
+            self.press(VK_SPACE);
+            return;
+        }
+        for up in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
+            input(KEYBDINPUT {
+                wScan: unit,
+                dwFlags: KEYEVENTF_UNICODE | up,
+                ..KEYBDINPUT::default()
+            });
         }
     }
 
@@ -841,8 +881,8 @@ fn renaming_and_typing_are_left_alone() {
     for field in [[VK_MENU, VK_D], [VK_CONTROL, VK_F]] {
         desk.keys(&field);
         nap(500);
-        desk.write("x y");
-        desk.leave_field(&tab);
+        // Spaces alone are not looked for, which would lead away from the folder.
+        desk.write_in_field(&tab, "  ");
         desk.nothing("a field in the window");
     }
 
@@ -995,8 +1035,7 @@ fn places_and_tabs_are_followed() {
     mouse(MOUSEEVENTF_MIDDLEUP);
     until("it is closed", ms(2_000), || tabs_of() < there);
     desk.nothing("a tab that is not seen");
-    desk.keys(&[VK_CONTROL, VK_T]);
-    nap(1_300);
+    desk.add_tab(window, "c");
     desk.keys(&[VK_CONTROL, VK_1]);
     nap(500);
     while desk.acts.try_recv().is_ok() {}
