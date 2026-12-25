@@ -79,6 +79,8 @@ pub enum Problem {
     /// It would take more memory than this.
     TooMuchMemory(u64),
     Reading(Fault),
+    /// It is over this one.
+    Over(Limit),
 }
 
 impl From<Fault> for Problem {
@@ -617,6 +619,7 @@ fn preview(
             Problem::Damaged => Some(Reason::Damaged),
             Problem::TooLarge(limit) => Some(too_large(changed.size, Limit::Bytes(limit))),
             Problem::TooMuchMemory(limit) => Some(too_large(changed.size, Limit::Memory(limit))),
+            Problem::Over(limit) => Some(too_large(changed.size, limit)),
         };
         let changed = changed.changed || end == Problem::Reading(Fault::Replaced);
         return match why {

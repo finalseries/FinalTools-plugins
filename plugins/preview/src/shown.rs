@@ -10,20 +10,23 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
 use ft_plugin_guest::core::wire;
-use preview_window::body::Words;
+use preview_image::copy::{finish, Copier};
 use preview_window::desk::{Likings, Rules, Subject, What};
 use preview_window::{Order, Remote, Setup, Windows};
 use safe_read::Config;
 use serde::{Deserialize, Serialize};
 
-/// The argument the program is started with to be this process, before the folder for the problems; to be a reader; and to
-/// open a file with the program it belongs to.
+/// The argument the program is started with to be this process, before the folder for the problems; to be a reader; to open
+/// a file with the program it belongs to; and to copy a picture.
 pub const SHOW: &str = "--show";
 pub const READ: &str = "--read";
 pub const OPEN: &str = "--open";
+pub const COPY: &str = "--copy";
 
 /// How long the process has to end by itself once it is told to.
 const LAST: Duration = Duration::from_secs(1);
+/// As much of that is for what is being copied still.
+const COPIED: Duration = Duration::from_millis(800);
 
 /// Orders the process may be behind with. One that is behind with more does not listen, and another takes its place.
 const WAITING: usize = 16;
@@ -196,10 +199,10 @@ fn serve(problems: Option<PathBuf>) -> io::Result<()> {
     // Each file has readers of its own, so there is no next one to wait for.
     config.ahead = false;
     let mut to = io::stdout();
+    let picture = preview_image::body::make(Copier::new(program.clone(), COPY));
     let (windows, remote) = Windows::new(Setup {
         config,
-        // Without a decoder there is no content to be seen.
-        make: Box::new(|_, _| Box::new(Words::default())),
+        make: Box::new(move |content, _| picture(content)),
         opener: program,
         open: OPEN,
         said: Box::new(move |said| {
@@ -207,7 +210,9 @@ fn serve(problems: Option<PathBuf>) -> io::Result<()> {
         }),
     })?;
     std::thread::spawn(move || listen(&mut io::stdin(), &remote));
-    windows.run()
+    let ended = windows.run();
+    finish(COPIED);
+    ended
 }
 
 fn listen(from: &mut impl Read, remote: &Remote) {

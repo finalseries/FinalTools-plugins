@@ -30,6 +30,7 @@ fn damaged(seed: u64) -> (String, Vec<u8>) {
         Format::Pdf => b"%PDF-1.7\n",
         Format::Bmp => b"BM",
         Format::Tiff => b"II\x2A\0",
+        Format::Ico => b"\0\0\x01\0\x01\0",
         Format::Zip => b"PK\x03\x04",
         Format::Heic => b"\0\0\0\x18ftypmif1\0\0\0\0miafheic",
         Format::Avif => b"\0\0\0\x18ftypmif1\0\0\0\0miafavif",

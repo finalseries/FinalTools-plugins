@@ -20,10 +20,11 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::Ime::{ImmAssociateContext, HIMC};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::Body;
+use crate::body::{Body, Hand, Own, OWN};
 use crate::canvas::{Canvas, Painter, Tools};
 use crate::desk::Id;
 use crate::keys::Focus;
@@ -39,6 +40,8 @@ const CONTENT: PCWSTR = w!("FinalTools.Preview.Content");
 /// In the order Tab goes through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Button {
+    /// Of the content's own, with this number.
+    Own(u8),
     /// What can be done about what is seen: look again, have it brought here.
     Act,
     Pin,
@@ -53,7 +56,15 @@ pub(crate) enum Button {
     Close,
 }
 
-const ALL: [Button; 11] = [
+const ALL: [Button; 11 + OWN] = [
+    Button::Own(0),
+    Button::Own(1),
+    Button::Own(2),
+    Button::Own(3),
+    Button::Own(4),
+    Button::Own(5),
+    Button::Own(6),
+    Button::Own(7),
     Button::Pin,
     Button::Top,
     Button::Full,
@@ -73,8 +84,9 @@ pub(crate) enum Event {
     Close(Id),
     /// It was moved or its size changed by the person, or that begins.
     Moving(Id, bool),
-    /// The wheel, in notches.
-    Wheel(Id, f32),
+    Hand(Id, Hand),
+    /// The content was drawn: what is written beside it may be about how.
+    Drawn(Id),
     /// The canvas has to be another one.
     Lost,
     Front,
@@ -149,6 +161,10 @@ pub(crate) struct Pane {
     /// Said for a while in place of where the file is.
     message: RefCell<Option<String>>,
     body: RefCell<Option<Box<dyn Body>>>,
+    /// The buttons that has, and what is written beside them.
+    own: RefCell<(Vec<Own>, String)>,
+    /// Where the fingers were last, and how far from each other.
+    fingers: Cell<(POINT, u64)>,
     canvas: RefCell<Option<Canvas>>,
     /// The last key or click was a key: only then the focus is marked.
     pub keyboard: Cell<bool>,
@@ -162,6 +178,12 @@ pub(crate) struct Pane {
     /// While it fills the screen: how it was before.
     before: Cell<Option<(RECT, WINDOW_STYLE)>>,
 }
+
+/// What two fingers do, and one or more: go up and down, to the sides, and on for a while. But not in one direction alone,
+/// if it began in that. <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-gestureconfig>
+const APART: u32 = 1;
+const MOVES: u32 = 1 | 2 | 4 | 16;
+const GUTTER: u32 = 8;
 
 const FRAME: WINDOW_STYLE = WINDOW_STYLE(WS_CAPTION.0 | WS_THICKFRAME.0);
 const STYLE: WINDOW_STYLE =
@@ -179,8 +201,9 @@ pub(crate) fn register() -> windows::core::Result<()> {
         };
         let _ = InitCommonControlsEx(&how);
         let module = GetModuleHandleW(None)?;
-        let class = |name, procedure: WNDPROC| -> windows::core::Result<()> {
+        let class = |name, style, procedure: WNDPROC| -> windows::core::Result<()> {
             let class = WNDCLASSW {
+                style,
                 lpfnWndProc: procedure,
                 hInstance: module.into(),
                 lpszClassName: name,
@@ -192,8 +215,8 @@ pub(crate) fn register() -> windows::core::Result<()> {
             RegisterClassW(&class);
             Ok(())
         };
-        class(CLASS, Some(procedure))?;
-        class(CONTENT, Some(content_procedure))
+        class(CLASS, WNDCLASS_STYLES(0), Some(procedure))?;
+        class(CONTENT, CS_DBLCLKS, Some(content_procedure))
     }
 }
 
@@ -213,6 +236,8 @@ impl Pane {
             text: RefCell::default(),
             message: RefCell::default(),
             body: RefCell::default(),
+            own: RefCell::default(),
+            fingers: Cell::default(),
             canvas: RefCell::default(),
             keyboard: Cell::new(false),
             hot: Cell::default(),
@@ -272,10 +297,10 @@ impl Pane {
                     None,
                 )
             };
-            for button in ALL {
+            for (n, button) in ALL.into_iter().enumerate() {
                 let made = child(w!("BUTTON"), "", BS_OWNERDRAW as u32)?;
                 let data = Rc::as_ptr(&pane) as usize;
-                let _ = SetWindowSubclass(made, Some(button_procedure), button as usize, data);
+                let _ = SetWindowSubclass(made, Some(button_procedure), n, data);
                 pane.buttons.borrow_mut().push((button, made));
             }
             let content = child(CONTENT, "", WS_VISIBLE.0)?;
@@ -363,7 +388,12 @@ impl Pane {
     }
 
     /// The whole of what is seen, from one moment to the next.
-    pub fn show(&self, text: Text, body: Option<Box<dyn Body>>) {
+    pub fn show(&self, mut text: Text, body: Option<Box<dyn Body>>) {
+        if let Some(body) = body {
+            *self.body.borrow_mut() = Some(body);
+        }
+        let notes = self.with_body(|body| body.notes());
+        text.notes.extend(notes.unwrap_or_default());
         let changed = *self.text.borrow() != text;
         if changed {
             let pinned = std::mem::replace(&mut *self.text.borrow_mut(), text).pinned;
@@ -372,16 +402,40 @@ impl Pane {
             }
             self.label();
         }
-        if let Some(body) = body {
-            *self.body.borrow_mut() = Some(body);
-        }
         self.name_content();
-        if changed {
+        if !self.renew() && !changed {
+            self.redraw_content();
+        } else if changed {
             self.arrange();
             self.redraw();
-        } else {
-            self.redraw_content();
         }
+    }
+
+    /// The buttons the content has of its own and what is written beside them, as they are now. Whether the buttons are others
+    /// than before.
+    pub fn renew(&self) -> bool {
+        let own = self.with_body(|body| (body.buttons(), body.line()));
+        let own = own.unwrap_or_default();
+        let had = self.has_own();
+        let before = std::mem::replace(&mut *self.own.borrow_mut(), own);
+        let now = self.own.borrow();
+        if now.1 != before.1 {
+            self.redraw_part(self.layout().own);
+        }
+        let changed = now.0 != before.0;
+        drop(now);
+        let changed = changed || had != self.has_own();
+        if changed {
+            self.label();
+            self.arrange();
+            self.redraw();
+        }
+        changed
+    }
+
+    fn has_own(&self) -> bool {
+        let own = self.own.borrow();
+        !own.0.is_empty() || !own.1.is_empty()
     }
 
     /// What the content is called for who does not see it: all that is written there.
@@ -415,9 +469,12 @@ impl Pane {
     }
 
     fn redraw_status(&self) {
-        let status = to_rect(self.layout().status);
+        self.redraw_part(self.layout().status);
+    }
+
+    fn redraw_part(&self, part: Rect) {
         // SAFETY: the window is this thread's.
-        let _ = unsafe { InvalidateRect(Some(self.window.get()), Some(&status), false) };
+        let _ = unsafe { InvalidateRect(Some(self.window.get()), Some(&to_rect(part)), false) };
     }
 
     /// Tells a screen reader, without the focus going anywhere.
@@ -434,11 +491,13 @@ impl Pane {
     /// Which buttons there are, what they are called, and what the window is called on the taskbar.
     fn label(&self) {
         let text = self.text.borrow().clone();
+        let own = self.own.borrow().0.len();
         title(self.window.get(), &text.name);
         // SAFETY: the windows are this thread's.
         let focus = unsafe { GetFocus() };
         for (button, window) in self.buttons.borrow().iter().copied() {
             let there = match button {
+                Button::Own(n) => usize::from(n) < own,
                 Button::Act => text.act.is_some(),
                 Button::Pin => !text.pinned,
                 Button::Least => text.pinned,
@@ -464,7 +523,9 @@ impl Pane {
         let full = self.before.get().is_some();
         // SAFETY: only asks.
         let most = unsafe { IsZoomed(self.window.get()) }.as_bool();
+        let own = self.own.borrow();
         let name = match button {
+            Button::Own(n) => own.0.get(usize::from(n)).map_or("", |own| &own.name),
             Button::Act => text.act.unwrap_or_default(),
             Button::Pin if text.full => "固定：已达 6 个上限，请先关闭一个",
             Button::Pin => "固定：保留这个窗口，之后不能取消，只能关闭",
@@ -494,6 +555,7 @@ impl Pane {
             inside,
             text.notes.len() as i32,
             text.act.is_some(),
+            self.has_own(),
             self.dpi.get(),
         )
     }
@@ -505,6 +567,8 @@ impl Pane {
         let most = self.before.get().is_none();
         let mut right = layout.name.w;
         let mut left = gap;
+        let own = units(place::OWN, dpi);
+        let mut own_right = layout.own.w - gap;
         for (button, window) in self.buttons.borrow().iter().rev().copied() {
             // SAFETY: the windows are this thread's.
             let there = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
@@ -512,6 +576,15 @@ impl Pane {
                 continue;
             }
             let at = match button {
+                Button::Own(_) => {
+                    own_right -= own;
+                    Rect {
+                        x: own_right,
+                        y: layout.own.y + (layout.own.h - own) / 2,
+                        w: own,
+                        h: own,
+                    }
+                }
                 Button::Close | Button::Most | Button::Least => {
                     if button == Button::Most && !most {
                         // SAFETY: as above.
@@ -546,7 +619,7 @@ impl Pane {
             let there = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
             let tool = !matches!(
                 button,
-                Button::Close | Button::Most | Button::Least | Button::Act
+                Button::Close | Button::Most | Button::Least | Button::Act | Button::Own(_)
             );
             if there && tool {
                 let h = size.min(layout.tools.h);
@@ -630,7 +703,8 @@ impl Pane {
         let (work, dpi) = (screen.work, screen.dpi);
         let text = self.text.borrow();
         let around = self.frame(dpi);
-        let chrome = place::chrome(text.notes.len() as i32, text.act.is_some(), dpi);
+        let (notes, act) = (text.notes.len() as i32, text.act.is_some());
+        let chrome = place::chrome(notes, act, self.has_own(), dpi);
         let around = Size {
             w: around.w,
             h: around.h + chrome,
@@ -940,6 +1014,9 @@ impl Pane {
             let rows = body.rows().into_iter();
             reader.set(rows.map(|(says, at)| (says, place(at))).collect());
         }
+        if body.due().is_some() || body.line() != self.own.borrow().1 {
+            told(Event::Drawn(self.id));
+        }
     }
 
     /// What is around the content.
@@ -1003,6 +1080,18 @@ impl Pane {
             }
             line(dc, layout.content.y - 1, layout.name.w, look.line);
         });
+        paint(to, layout.own, look.back, |dc| {
+            let own = self.own.borrow();
+            line(dc, layout.own.y, layout.own.w, look.line);
+            let taken = own.0.len() as i32 * units(place::OWN, dpi) + units(4, dpi);
+            let at = Rect {
+                x: gap,
+                w: (layout.own.w - 2 * gap - taken).max(0),
+                ..layout.own
+            };
+            let says = measured(*fonts.text, |width| shorten(&own.1, at.w, width));
+            write(dc, &says, at, *fonts.text, look.text);
+        });
         paint(to, layout.status, look.back, |dc| {
             line(dc, layout.status.y, layout.status.w, look.line);
             let at = Rect {
@@ -1049,11 +1138,14 @@ impl Pane {
                 let label = text.act.unwrap_or_default();
                 write_in_the_middle(dc, label, at, *fonts.text, with);
             } else {
+                let sign = self.sign(button);
                 let font = match button {
+                    // Those of the font are in the part for private use.
+                    Button::Own(_) if sign.is_ascii() => *fonts.text,
                     Button::Least | Button::Most | Button::Close => *fonts.small,
                     _ => *fonts.signs,
                 };
-                write_in_the_middle(dc, self.sign(button), at, font, with);
+                write_in_the_middle(dc, sign, at, font, with);
             }
             if item.itemState.0 & ODS_FOCUS.0 != 0 && self.keyboard.get() {
                 let mark = if on || hot { with } else { look.mark };
@@ -1067,6 +1159,10 @@ impl Pane {
         // SAFETY: only asks.
         let most = unsafe { IsZoomed(self.window.get()) }.as_bool();
         match button {
+            Button::Own(n) => {
+                let own = self.own.borrow();
+                own.0.get(usize::from(n)).map_or("", |own| own.sign)
+            }
             Button::Act => "",
             Button::Pin => "\u{E718}",
             Button::Top => "\u{E74A}",
@@ -1290,16 +1386,82 @@ impl Pane {
             }
             // Over the name or a button it is for the content as well.
             WM_MOUSEWHEEL => {
-                self.wheel(w);
+                self.wheel(w, l);
                 DONE
             }
             _ => None,
         }
     }
 
-    fn wheel(&self, w: WPARAM) {
+    fn wheel(&self, w: WPARAM, l: LPARAM) {
         let notches = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
-        told(Event::Wheel(self.id, notches));
+        let at = self.on_content(point(l));
+        self.hand(Hand::Wheel { at, notches });
+    }
+
+    fn hand(&self, hand: Hand) {
+        told(Event::Hand(self.id, hand));
+    }
+
+    /// In units of the content, from dots of it.
+    fn in_units(&self, at: POINT) -> (f32, f32) {
+        let unit = 96.0 / self.dpi.get() as f32;
+        (at.x as f32 * unit, at.y as f32 * unit)
+    }
+
+    /// The same from dots of the screen, and as near to it as is on the content.
+    fn on_content(&self, mut at: POINT) -> (f32, f32) {
+        let mut inside = RECT::default();
+        // SAFETY: the window is this thread's.
+        unsafe {
+            let _ = ScreenToClient(self.content.get(), &mut at);
+            let _ = GetClientRect(self.content.get(), &mut inside);
+        }
+        self.in_units(POINT {
+            x: at.x.clamp(0, inside.right.max(0)),
+            y: at.y.clamp(0, inside.bottom.max(0)),
+        })
+    }
+
+    /// Whether these fingers do something here. <https://learn.microsoft.com/en-us/windows/win32/wintouch/wm-gesture>
+    fn fingers(&self, l: LPARAM) -> bool {
+        let handle = HGESTUREINFO(l.0 as _);
+        let mut how = GESTUREINFO {
+            cbSize: size_of::<GESTUREINFO>() as u32,
+            ..GESTUREINFO::default()
+        };
+        // SAFETY: the structure says how long it is, and what came with the message is closed only if it was for here.
+        unsafe {
+            if GetGestureInfo(handle, &mut how).is_err()
+                || ![GID_PAN.0, GID_ZOOM.0].contains(&how.dwID)
+            {
+                return false;
+            }
+            let _ = CloseGestureInfoHandle(handle);
+        }
+        let to = POINT {
+            x: how.ptsLocation.x.into(),
+            y: how.ptsLocation.y.into(),
+        };
+        let apart = how.ullArguments & 0xFFFF_FFFF;
+        let (from, were) = self.fingers.replace((to, apart));
+        if how.dwFlags & GF_BEGIN != 0 {
+            return true;
+        }
+        let by = POINT {
+            x: to.x - from.x,
+            y: to.y - from.y,
+        };
+        if (by.x, by.y) != (0, 0) {
+            let (x, y) = self.in_units(by);
+            self.hand(Hand::Pan(x, y));
+        }
+        if how.dwID == GID_ZOOM.0 && were > 0 && apart > 0 && apart != were {
+            let at = self.on_content(to);
+            let times = apart as f32 / were as f32;
+            self.hand(Hand::Pinch { at, times });
+        }
+        true
     }
 
     /// The inside goes up to the upper edge; the other three are as Windows has them.
@@ -1709,19 +1871,52 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
                 pane.draw_content();
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 pane.keyboard.set(false);
                 let _ = SetFocus(Some(window));
                 pane.redraw_content();
+                let (x, y) = pane.in_units(point(l));
+                if message == WM_LBUTTONDOWN {
+                    SetCapture(window);
+                    pane.hand(Hand::Down(x, y));
+                } else {
+                    pane.hand(Hand::Twice(x, y));
+                }
                 LRESULT(0)
             }
+            WM_MOUSEMOVE if GetCapture() == window => {
+                let (x, y) = pane.in_units(point(l));
+                pane.hand(Hand::Move(x, y));
+                LRESULT(0)
+            }
+            WM_LBUTTONUP if GetCapture() == window => {
+                let _ = ReleaseCapture();
+                LRESULT(0)
+            }
+            // Let go of, or taken away.
+            WM_CAPTURECHANGED => {
+                pane.hand(Hand::Up);
+                LRESULT(0)
+            }
+            WM_GESTURENOTIFY => {
+                let config = |id, wants, not| GESTURECONFIG {
+                    dwID: id,
+                    dwWant: wants,
+                    dwBlock: not,
+                };
+                let all = [config(GID_ZOOM, APART, 0), config(GID_PAN, MOVES, GUTTER)];
+                let size = size_of::<GESTURECONFIG>() as u32;
+                let _ = SetGestureConfig(window, 0, &all, size);
+                DefWindowProcW(window, message, w, l)
+            }
+            WM_GESTURE if pane.fingers(l) => LRESULT(0),
             WM_SETFOCUS | WM_KILLFOCUS => {
                 pane.redraw_content();
                 pane.redraw_status();
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                pane.wheel(w);
+                pane.wheel(w, l);
                 LRESULT(0)
             }
             _ => DefWindowProcW(window, message, w, l),
@@ -1741,7 +1936,7 @@ extern "system" fn button_procedure(
     // SAFETY: the window it is in is of `CLASS`.
     unsafe {
         let pane = GetParent(window).ok().and_then(|parent| of(parent));
-        let button = ALL.into_iter().find(|b| *b as usize == button);
+        let button = ALL.get(button).copied();
         let (Some(pane), Some(button)) = (pane, button) else {
             return DefSubclassProc(window, message, w, l);
         };

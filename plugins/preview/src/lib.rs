@@ -1,13 +1,15 @@
-//! 文件预览, in four roles that are four processes of the one program:
+//! 文件预览, in five roles that are five processes of the one program:
 //!
 //! - the plug-in ([`Preview`]), which stays with FinalTools, hears Space in File Explorer (`explorer_trigger`) and holds
 //!   nothing of any file;
 //! - the windows ([`show`], `preview_window`), which live from the first file to the last close, so that all they took goes
 //!   with them. One without a file waits for the next Space, as to start it may take longer than whoever pressed it waits;
 //! - a reader for each file (`safe_read::worker`), which may crash or hang on it;
-//! - one that opens a file with the program it belongs to, and ends ([`open`]).
+//! - one that opens a file with the program it belongs to, and ends ([`open`]);
+//! - one that puts a picture on the clipboard, and ends ([`copy`]).
 //!
-//! There is no decoder yet ([`DECODERS`]): of every file there is a card with what is known of it.
+//! What has a content to be seen is what there is a decoder for ([`DECODERS`]). Of all others there is a card with what is
+//! known of them.
 
 #![cfg(windows)]
 #![forbid(unsafe_code)]
@@ -24,11 +26,12 @@ use ft_plugin_guest::core::protocol::ToPlugin;
 use ft_plugin_guest::{Host, Plugin};
 use safe_read::worker::Decoder;
 
+pub use preview_image::copy::run as copy;
 use resident::Word;
-pub use shown::{open, show, OPEN, READ, SHOW};
+pub use shown::{open, show, COPY, OPEN, READ, SHOW};
 
 /// What can show a content.
-pub const DECODERS: &[&dyn Decoder] = &[];
+pub const DECODERS: &[&dyn Decoder] = &[&preview_image::Pictures];
 
 /// The windows have a second to end by themselves.
 const LAST: Duration = Duration::from_secs(3);

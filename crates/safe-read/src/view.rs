@@ -178,6 +178,8 @@ impl View {
 impl Partial {
     fn text(self) -> String {
         let part = match self.total {
+            // There is some of each, and not all of that.
+            Some(total) if total == self.shown => "内容不完整".into(),
             Some(total) => format!("只显示了一部分：{} / {total}", self.shown),
             None => format!("只显示了一部分：{}，总量未知", self.shown),
         };
@@ -232,6 +234,7 @@ mod tests {
             why,
         };
         assert_eq!(of(Some(9), None).text(), "只显示了一部分：5 / 9");
+        assert_eq!(of(Some(5), None).text(), "内容不完整");
         assert!(of(None, None).text().ends_with("总量未知"));
         assert!(of(Some(9), Some(Reason::TimedOut)).text().contains("超时"));
     }

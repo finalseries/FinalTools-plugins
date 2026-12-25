@@ -157,8 +157,6 @@ const ALOUD: Duration = Duration::from_millis(300);
 /// not the one that was picked.
 const COMES: Duration = Duration::from_secs(1);
 const PICKED: Duration = Duration::from_secs(5);
-/// Of one notch of the wheel, in units.
-const NOTCH: f32 = 72.0;
 
 impl Windows {
     pub fn new(setup: Setup) -> io::Result<(Windows, Remote)> {
@@ -696,8 +694,11 @@ impl App {
                     open.pane.left();
                 }
             }
-            Event::Wheel(id, notches) => {
-                self.body(id, |body| body.scrolled(-notches * NOTCH));
+            Event::Hand(id, hand) => self.body(id, |body| body.hand(hand)),
+            Event::Drawn(id) => {
+                if let Some(open) = self.open.get(&id) {
+                    open.pane.renew();
+                }
             }
             Event::Lost => {
                 let now = Instant::now();
@@ -758,16 +759,26 @@ impl App {
     }
 
     fn body(&mut self, id: Id, how: impl FnOnce(&mut dyn body::Body) -> Did) {
-        let Some(open) = self.open.get(&id) else {
+        let Some(open) = self.open.get_mut(&id) else {
             return;
         };
-        match open.pane.with_body(how).unwrap_or(Did::Nothing) {
-            Did::Nothing => {}
-            Did::Redraw => open.pane.redraw_content(),
+        let did = open.pane.with_body(how).unwrap_or(Did::Nothing);
+        if did == Did::Nothing {
+            return;
+        }
+        open.pane.renew();
+        open.pane.redraw_content();
+        match did {
+            Did::Nothing | Did::Redraw => {}
             Did::Like(what, how) => {
-                open.pane.redraw_content();
                 self.desk.like(id, &what, how);
                 (self.setup.said)(Said::Like(what, how));
+            }
+            Did::Say(says) => self.say(id, &says),
+            Did::Aloud(says) => {
+                open.pane.name_content();
+                open.was = open.pane.says();
+                open.pane.announce(&says);
             }
         }
     }
@@ -812,6 +823,7 @@ impl App {
             }
             Button::Open => self.open_file(id, How::Open),
             Button::With => self.open_file(id, How::With),
+            Button::Own(n) => self.body(id, |body| body.press(n.into())),
             Button::Least => pane.make_least(),
             Button::Most => pane.turn_most(),
             Button::Close => self.close(id),
@@ -840,10 +852,13 @@ impl App {
         }
         // SAFETY: only asks.
         let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
-        if held(VK_CONTROL) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
+        if held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
             return false;
         }
         let again = message.lParam.0 & (1 << 30) != 0;
+        if held(VK_CONTROL) {
+            return focus != Focus::Field && self.typed(id, code, true, again);
+        }
         let key = match code {
             VK_SPACE => Key::Space,
             VK_RETURN => Key::Enter,
@@ -851,7 +866,10 @@ impl App {
             VK_F5 => Key::F5,
             VK_F11 => Key::F11,
             VK_TAB => Key::Tab,
-            _ => return focus == Focus::Content && self.moves(id, code),
+            _ => {
+                return focus == Focus::Content
+                    && (self.moves(id, code) || self.typed(id, code, false, again))
+            }
         };
         if key == Key::Enter && !again {
             self.enter = Some(place);
@@ -890,6 +908,18 @@ impl App {
             }
             Does::Theirs => return false,
             Does::Nothing => {}
+        }
+        true
+    }
+
+    /// Whether the key has a character on it.
+    fn typed(&mut self, id: Id, code: VIRTUAL_KEY, ctrl: bool, again: bool) -> bool {
+        let Some(key) = keys::character(code.0) else {
+            return false;
+        };
+        // What a letter does is done once, however long it is held.
+        if !(again && key.is_ascii_uppercase()) {
+            self.body(id, |body| body.typed(key, ctrl));
         }
         true
     }
@@ -1089,6 +1119,8 @@ impl App {
             }
             if open.aloud.is_some_and(|at| now >= at) {
                 open.aloud = None;
+                // How large it is seen is known only since it was drawn.
+                open.pane.name_content();
                 let says = open.pane.says();
                 let run = open.made.as_ref().map(|(run, _)| *run);
                 let rows = open.pane.with_body(|b| b.rows()).unwrap_or_default();
