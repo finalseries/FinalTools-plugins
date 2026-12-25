@@ -860,18 +860,31 @@ impl Pane {
         }
     }
 
-    /// Has it seen for the first time, all at once and without the focus.
+    /// Has it be there and drawn, without the focus, and nobody sees it yet: that takes longer than all the rest.
+    pub fn stand(&self) {
+        let window = self.window.get();
+        set(window, DWMWA_CLOAK, 1);
+        // SAFETY: the window is this thread's.
+        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        self.raise();
+        self.draw_now();
+    }
+
+    /// Has it seen for the first time, all at once.
     pub fn appear(&self) {
         let window = self.window.get();
-        // SAFETY: the window is this thread's.
-        unsafe {
-            set(window, DWMWA_CLOAK, 1);
-            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        // Another one may have come to the front since.
+        if !system::is_above(window.0 as isize, system::front()) {
             self.raise();
-            let now = RDW_UPDATENOW | RDW_ALLCHILDREN;
-            let _ = RedrawWindow(Some(window), None, None, now);
-            set(window, DWMWA_CLOAK, 0);
         }
+        self.draw_now();
+        set(window, DWMWA_CLOAK, 0);
+    }
+
+    fn draw_now(&self) {
+        let now = RDW_UPDATENOW | RDW_ALLCHILDREN;
+        // SAFETY: the window is this thread's.
+        let _ = unsafe { RedrawWindow(Some(self.window.get()), None, None, now) };
     }
 
     // ---- drawing ----

@@ -4,6 +4,7 @@
 //! which is kept as it was before, so a change can be taken back and a file is only added to where that is enough.
 
 mod fonts;
+mod made;
 mod notes;
 mod pages;
 mod paper;
@@ -16,6 +17,8 @@ mod tokens;
 mod view;
 mod words;
 
+pub use hayro::kurbo::Rect as Area;
+pub use made::{Drawn, Missing, Thing, Words, Written};
 pub use notes::{Kind as NoteKind, Look, Note};
 pub use paper::Paper;
 pub use sheet::Insert;

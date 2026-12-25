@@ -322,7 +322,8 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
             .iter()
             .filter(|a| matches!(a, Action::Picture(_)))
             .count(),
-        9
+        kept.len(),
+        "the ones that are in sight; FinalTools would let go of the others"
     );
     s.quit();
 }

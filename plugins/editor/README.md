@@ -24,6 +24,23 @@
 
 Markdown 也可以照着写：行首的 `# `、`- `、`1. `、`[ ] `、`> `、三个反引号加空格，都会马上变成那种格式。贴上 Markdown 会照它的意思放进来。按住 `Ctrl` 单击链接，用浏览器打开。
 
+## 导出
+
+工具栏的「导出」把文件另外写成一种格式，先选种类，再选放在哪里。打开着的文件不变，还没保存的修改也会写进去。
+
+| 打开的是 | 可以导出成 |
+| --- | --- |
+| Word | PDF、Markdown、网页、纯文本 |
+| Markdown | Word、PDF、网页、纯文本 |
+| 文本 | Word、PDF、网页 |
+| PDF | Word（仅文字）、纯文本 |
+
+- PDF 按 Word 里的纸张和页边距分页，标题不会单独留在页尾，字体放在文件里，链接可以点。页眉、页脚、页码和批注不会写进去。没有字体写得出的字用方框代替，并且会告诉你。
+- 网页是一个文件，图片都在里面，不连网。Markdown 里的 HTML 只显示源码，不会执行。
+- 从 Word 导出 Markdown 时，图片放在旁边的「文件名.files」文件夹。颜色、字号、合并的单元格这类 Markdown 没有的格式不会带过去。
+- 从 PDF 导出只有文字，段落是照行的位置猜的；扫描件没有文字，导不出来。
+- 要盖掉的旧文件会先留在备份文件夹里。
+
 ## 规则
 
 - **没改过的内容原样保留。** Markdown 没动过的段落、列表项、表格行，一个字节都不变。Word 没动过的段落和部件原样写回，编辑器不会显示的东西（批注、图表、公式等）也带着。PDF 尽量只在文件后面加上改过的部分；删掉或改掉了内容时整份重写，旧的内容不会留在文件里。
@@ -41,9 +58,9 @@ Markdown 也可以照着写：行首的 `# `、`- `、`1. `、`[ ] `、`> `、�
 
 - 不联网：Markdown 里的网络图片只显示说明文字，不会去下载。
 - 打不开旧的 `.doc`，也打不开要密码的 PDF。
-- Word 显示成一张连续的长页，不分页，也不显示页眉、页脚和批注。
+- Word 显示成一张连续的长页，导出 PDF 才分页（每一节用它自己的纸张和页边距），也不显示页眉、页脚和批注。
 - PDF 一次改一行，改长了不会自动换到下一行。希伯来文、阿拉伯文、印地文、泰米尔文这类要连写或从右往左排的字写不进去。别的程序写的标注，凡是带引线、边框、多种字体的，只能移动和删除，不能改字。有 XFA 表单的 PDF 不能和别的表单合到一起。这里的签名是一张图，不是数字签名。
-- 没有拼写检查，不能导出成别的格式。
+- 没有拼写检查。
 
 签名存在插件自己的数据文件夹里，最多五个，在签名菜单里可以删掉。
 
@@ -59,12 +76,14 @@ cargo test -p editor --test host           # 用 FinalTools 自己的宿主跑�
 cargo run -p editor -- --data <文件夹> [--dark] [文件…]    # 不经过 FinalTools 打开，设置和草稿放在那个文件夹
 FT_SEED=7 FT_ROUNDS=20000 cargo test -p editor --lib any_change   # 随机改 Markdown 再写回，换个种子跑久一点
 FT_DOCX=<文件夹> cargo test -p editor --lib real_files            # 里面每份 .docx 改一处、写回、核对
+FT_EXPORT=<文件夹> cargo test -p editor --lib export::tests::files_named -- --ignored    # 用真正的字体导出里面每个文件
 FT_PDF=<文件夹> cargo test -p editor --lib real_files             # 里面每份 PDF 改字、写回、核对
 ```
 
 - `src/md/` 读写 Markdown：`parse.rs` 用 pulldown-cmark 读成自己的结构并记住原文位置，`write.rs` 比对前后，只写不同的部分。`src/rich.rs` 是排版视图，建立在 [gpdoc](https://github.com/hhhjin/gpdoc) 上；`src/nodes.rs` 在两种结构之间转换；`src/code.rs` 给代码上色。
 - `src/word/` 是 Word：`pack.rs` 和 `xml.rs` 读写压缩包和 XML，`model.rs` 是文档，`styles.rs` 算出每段的样子，`edit.rs` 和 `cut.rs` 改它，`layout.rs` 排版，`view.rs` 显示和输入。
 - `src/pdf/` 是 PDF：`paper.rs` 管文件里的对象、撤销和写回（lopdf），`press.rs` 在别的线程画页面（hayro），`read.rs` 读出每个字的位置，`words.rs` 改页面原有的字，`notes.rs` 是批注，`pages.rs` 是页面，`fonts.rs` 把系统字体里用到的字放进文件，`view.rs` 和 `sheet.rs` 是显示和操作。
+- `src/export/` 是导出：各种文件先变成 Markdown 那种结构（`blocks.rs`），再写成 `docx.rs`、`html.rs`、`plain.rs`。PDF 由 `src/word/print.rs` 把排好的 Word 切成页，`src/pdf/made.rs` 写成文件。
 - `src/plain/` 是文本和源码的编辑器，只排版看得见的行，十万行也一样快。
 - `src/text.rs` 管编码和换行，`src/file.rs` 管保存、冲突和备份，`src/store.rs` 管草稿、签名和最近文件。
 - `src/desk.rs` 和 `src/desk/` 是一个窗口：工具栏、菜单、查找栏、签名板。`src/app.rs` 是程序和 FinalTools 之间的部分。`unsafe` 代码只在 `app.rs`、`file.rs` 和 `text.rs`，都是调用 Windows。

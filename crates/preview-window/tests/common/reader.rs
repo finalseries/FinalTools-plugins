@@ -158,28 +158,45 @@ impl Words {
         let text = |b: windows::core::Result<windows::core::BSTR>| {
             b.map(|b| String::from_utf16_lossy(&b)).unwrap_or_default()
         };
+        // By its whole name, or that with what Windows adds to one it has not listed before.
+        let is_it = |name: &str| {
+            let name = name.strip_suffix("，新标记").unwrap_or(name);
+            name == "preview-window-test-worker"
+        };
         // SAFETY: the dialog is one this test had opened.
         unsafe {
             let of = self.client.ElementFromHandle(dialog).unwrap();
             let every = self.client.CreateTrueCondition().unwrap();
-            let all = of.FindAll(TreeScope_Descendants, &every).unwrap();
-            let all: Vec<_> = (0..all.Length().unwrap())
-                .filter_map(|n| all.GetElement(n).ok())
-                .collect();
-            let program = all.iter().find(|e| {
-                e.CurrentControlType() == Ok(UIA_ListItemControlTypeId)
-                    && text(e.CurrentName()) == "preview-window-test-worker"
-            });
-            let program: IUIAutomationSelectionItemPattern = program
-                .unwrap()
+            // Windows shows the dialog before it has listed the programs.
+            let by = Instant::now() + ms(8_000);
+            let (all, program) = loop {
+                let all = of.FindAll(TreeScope_Descendants, &every).unwrap();
+                let all: Vec<_> = (0..all.Length().unwrap())
+                    .filter_map(|n| all.GetElement(n).ok())
+                    .collect();
+                let program = all.iter().position(|e| {
+                    e.CurrentControlType() == Ok(UIA_ListItemControlTypeId)
+                        && is_it(&text(e.CurrentName()))
+                });
+                if let Some(program) = program {
+                    break (all, program);
+                }
+                if Instant::now() >= by {
+                    self.cancel(dialog);
+                    let names: Vec<_> = all.iter().map(|e| text(e.CurrentName())).collect();
+                    panic!("the program is not in {names:?}");
+                }
+                nap(100);
+            };
+            let program: IUIAutomationSelectionItemPattern = all[program]
                 .GetCurrentPatternAs(UIA_SelectionItemPatternId)
                 .unwrap();
             program.Select().unwrap();
             nap(300);
-            let is_it = |e: &&IUIAutomationElement| {
+            let is_once = |e: &&IUIAutomationElement| {
                 text(e.CurrentAutomationId()) == "OpenWith_SingleButton"
             };
-            let once = all.iter().find(is_it);
+            let once = all.iter().find(is_once);
             let once: IUIAutomationInvokePattern = once
                 .expect("for this once")
                 .GetCurrentPatternAs(UIA_InvokePatternId)

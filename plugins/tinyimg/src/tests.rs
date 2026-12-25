@@ -142,7 +142,14 @@ impl Panel {
             tree: serde_json::from_str(nothing).unwrap(),
             out: Vec::new(),
         };
-        panel.tell(ToPlugin::Open { api: 2, record }, bytes);
+        panel.tell(
+            ToPlugin::Open {
+                api: 2,
+                record,
+                app: None,
+            },
+            bytes,
+        );
         panel
     }
 
@@ -1004,7 +1011,14 @@ fn a_picture_taken_out_leaves_nothing_behind() {
     let task = panel.plugin.shared.lock().next().unwrap();
     panel.tell(ToPlugin::Close, &[]);
     let record = Some(RecordOutcome::Empty);
-    panel.tell(ToPlugin::Open { api: 2, record }, &[]);
+    panel.tell(
+        ToPlugin::Open {
+            api: 2,
+            record,
+            app: None,
+        },
+        &[],
+    );
     panel.plugin.shared.run(task);
     panel.work();
     assert_eq!(dir.names(), ["a.png"]);

@@ -2,7 +2,7 @@
   "api": 2,
   "id": "localsend",
   "name": "LocalSend 互传",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "FinalTools",
   "description": "和同一个局域网里的手机、平板、电脑互传文件、文件夹和文字，对方装 LocalSend 就行，不经过互联网，也不用登录。每次收文件都会先问你，也可以让信任的设备直接发来。为了随时能收，会在后台运行；可以关掉接收，只用来发送。兼容 LocalSend 协议，不是 LocalSend 官方产品。",
   "keywords": ["localsend", "互传", "传文件", "huchuan"],

@@ -1,157 +1,218 @@
-//! The release program run by FinalTools' own host (`ft-plugin-run`), against a Roon Server that is part of the test: it
-//! connects with the record it is given, shows what plays, does what is pressed, and ends by itself. Started without a
-//! panel, it has its hotkeys.
+//! The release program run by FinalTools' own host (`ft-plugin-run`), against a Roon Server that is part of the test: its
+//! window comes up on the screen for a few seconds, shows what plays, does what is pressed, and ends with FinalTools.
+//! Without a window it has its hotkeys.
 #![cfg(windows)]
 
 mod core;
 
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
+use core::library::Library;
 use core::{zone, Core, ID, TOKEN};
 use ft_plugin_guest::core::protocol::SaveOutcome;
-use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use roon::kept::{Kept, Store};
 use roon::keys::{Combo, Keys};
 use serde_json::json;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CHAR,
+    WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+};
 
-/// The text of a component, when it is there and has one.
-fn text(tree: &Tree, id: &str) -> Option<String> {
-    match &tree.find(id)?.kind {
-        Kind::Text { text, .. } => Some(text.clone()),
-        _ => None,
+const SOON: Duration = Duration::from_secs(20);
+
+/// The player's windows of this process: the person at this computer may have one open too.
+fn windows(process: u32) -> Vec<HWND> {
+    unsafe extern "system" fn each(window: HWND, all: LPARAM) -> BOOL {
+        // SAFETY: `all` is the list below, which lives until `EnumWindows` returns.
+        unsafe { (*(all.0 as *mut Vec<HWND>)).push(window) };
+        TRUE
+    }
+    let mut all: Vec<HWND> = Vec::new();
+    // SAFETY: the list outlives the call, and only `each` touches it meanwhile.
+    unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)).unwrap() };
+    all.retain(|window| {
+        let (mut title, mut of) = ([0; 200], 0);
+        // SAFETY: a window that is gone has no title and no process. The number outlives the call that writes it.
+        let (len, seen) = unsafe {
+            GetWindowThreadProcessId(*window, Some(&raw mut of));
+            (
+                GetWindowTextW(*window, &mut title),
+                IsWindowVisible(*window),
+            )
+        };
+        of == process
+            && seen.as_bool()
+            && String::from_utf16_lossy(&title[..len as usize]) == "Roon 播放器"
+    });
+    all
+}
+
+fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+    let limit = Instant::now() + SOON;
+    loop {
+        if let Some(found) = found() {
+            return found;
+        }
+        assert!(Instant::now() < limit, "no {what} in {SOON:?}");
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-struct Panel {
-    run: Run,
-    tree: Tree,
-    pictures: usize,
+fn post(window: HWND, message: u32, w: usize, l: isize) {
+    // SAFETY: a message without pointers.
+    unsafe { PostMessageW(Some(window), message, WPARAM(w), LPARAM(l)).unwrap() };
 }
 
-impl Panel {
-    fn take(&mut self, actions: Vec<Action>) {
-        for action in actions {
-            match action {
-                Action::Ui(newer) => self.tree = newer,
-                Action::Picture { .. } => self.pictures += 1,
-                Action::Save { request, .. } => {
-                    let more = self.run.tell(|h| h.saved(request, SaveOutcome::Saved));
-                    self.take(more);
-                }
-                _ => {}
+/// Does FinalTools' part for a while, which is to keep the records it is given.
+fn go_on(run: &mut Run, mut actions: Vec<Action>) {
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        for action in std::mem::take(&mut actions) {
+            if let Action::Save { request, .. } = action {
+                actions.extend(run.tell(|h| h.saved(request, SaveOutcome::Saved)));
             }
         }
+        std::thread::sleep(Duration::from_millis(20));
+        // The host looks at what came when it has something to say.
+        actions.extend(run.tell(|h| h.theme(false)));
     }
+}
 
-    /// Waits until the panel is as `done` says. What is typed in the input window, the same again and again, has the
-    /// host look at what the plug-in's own thread sent.
-    fn until(&mut self, done: impl Fn(&Panel) -> bool) {
-        self.until_typed(done, "");
-    }
-
-    fn until_typed(&mut self, done: impl Fn(&Panel) -> bool, typed: &str) {
-        let by = Instant::now() + Duration::from_secs(10);
-        while !done(self) {
-            assert!(Instant::now() < by, "{:?}", self.tree);
-            std::thread::sleep(Duration::from_millis(10));
-            let actions = self.run.tell(|h| h.input(typed));
-            self.take(actions);
-        }
-    }
-
-    fn click(&mut self, id: &str) {
-        assert!(self.tree.find(id).is_some(), "{id} in {:?}", self.tree);
-        let event = Event::Clicked { id: id.into() };
-        let actions = self.run.tell(|h| h.event(event));
-        self.take(actions);
+/// Presses the big button in the middle of the left side.
+fn press_main(window: HWND) {
+    // SAFETY: no pointers.
+    let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.;
+    let at = ((415. * scale) as isize) << 16 | (160. * scale) as isize;
+    for (message, button) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
+        post(window, message, button, at);
     }
 }
 
 #[test]
-fn it_plays_and_ends() {
+fn it_plays_searches_and_ends() {
+    // SAFETY: before this process has a window.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let exe = build("roon");
     let core = Core::new();
     let kept = Kept {
         server: Some(ID.into()),
         at: Some(core.at()),
         tokens: [(ID.into(), TOKEN.into())].into(),
-        output: None,
         ..Kept::default()
     };
-    let server = std::thread::spawn(move || {
-        let mut song = zone(1, "playing", "歌", 30);
-        song["is_seek_allowed"] = json!(true);
-        let (mut guest, zones) = core.listener(json!([song]));
-        let cover = guest.asked("com.roonlabs.image:1/get_image");
-        guest.picture(&cover, include_bytes!("../../../testdata/photo.jpg"));
-        let seek = guest.asked("com.roonlabs.transport:2/seek");
-        assert_eq!(seek.json()["seconds"], 90);
-        guest.complete(&seek, "Success", None);
-        let pause = guest.asked("com.roonlabs.transport:2/control");
-        assert_eq!(pause.json()["control"], "pause");
-        guest.complete(&pause, "Success", None);
-        let paused = json!({"zones_changed": [zone(1, "paused", "歌", 30)]});
-        guest.go_on(&zones, "Changed", paused);
-        let louder = guest.asked("com.roonlabs.transport:2/change_volume");
-        assert_eq!(louder.json()["value"], 31.0);
-        guest.complete(&louder, "Success", None);
-        let louder = json!({"zones_changed": [zone(1, "paused", "歌", 31)]});
-        guest.go_on(&zones, "Changed", louder);
-        let search = guest.asked("com.roonlabs.browse:1/browse");
-        assert_eq!(search.json()["input"], "专辑");
-        let list = json!({"title": "Search", "level": 0, "count": 1});
-        let found = json!({"action": "list", "list": list});
-        guest.complete(&search, "Success", Some(found));
-        let load = guest.asked("com.roonlabs.browse:1/load");
-        let items = json!([{"title": "一张专辑", "item_key": "1:0", "hint": "list"}]);
-        let found = json!({"list": list, "items": items});
-        guest.complete(&load, "Success", Some(found));
-        assert_eq!(guest.next(), None);
+    // What the server was asked for, until each connection's end, which is an empty one.
+    let (say, asked) = channel::<String>();
+    std::thread::spawn(move || {
+        let songs = [("繁體", "A", "專輯", 1, "1"), ("简体", "A", "专辑", 1, "2")];
+        let mut library = Library::new(&songs);
+        loop {
+            let (mut guest, zones) = core.listener(json!([zone(1, "playing", "歌", 30)]));
+            while let Some(request) = guest.next() {
+                let method = request.name.rsplit('/').next().unwrap().to_string();
+                match method.as_str() {
+                    "subscribe_queue" => {
+                        guest.go_on(&request, "Subscribed", json!({"items": []}));
+                    }
+                    "get_image" => {
+                        let photo = include_bytes!("../../../testdata/photo.jpg");
+                        guest.picture(&request, photo);
+                    }
+                    "browse" | "load" => {
+                        let body = request.json();
+                        let answer = library.answer(&method, body);
+                        guest.complete(&request, "Success", answer);
+                        for text in library.searched.drain(..) {
+                            say.send(format!("search {text}")).unwrap();
+                        }
+                        continue;
+                    }
+                    "control" => {
+                        guest.complete(&request, "Success", None);
+                        let paused = json!({"zones_changed": [zone(1, "paused", "歌", 30)]});
+                        guest.go_on(&zones, "Changed", paused);
+                    }
+                    _ => guest.complete(&request, "Success", None),
+                }
+                say.send(method).unwrap();
+            }
+            say.send(String::new()).unwrap();
+        }
     });
-    let began = Instant::now();
-    let (run, actions) = Run::open(&exe, Record::Data(kept.write()));
-    println!("first tree after {} ms", began.elapsed().as_millis());
-    let first = actions.iter().find_map(|a| match a {
-        Action::Ui(tree) => Some(tree.clone()),
-        _ => None,
-    });
-    let mut panel = Panel {
-        run,
-        tree: first.expect("a tree"),
-        pictures: 0,
+    // The next one that is as it should be. All that come before it have the same time together.
+    let next = |what: &str, is: &dyn Fn(&str) -> bool| {
+        let limit = Instant::now() + SOON;
+        loop {
+            match asked.recv_timeout(limit.saturating_duration_since(Instant::now())) {
+                Ok(one) if is(&one) => return one,
+                Ok(_) if Instant::now() < limit => {}
+                _ => panic!("no {what} in {SOON:?}"),
+            }
+        }
     };
-    panel.take(actions);
-    panel.until(|p| p.pictures == 1 && p.tree.find("cover").is_some());
-    println!("all of it after {} ms", began.elapsed().as_millis());
-    assert_eq!(text(&panel.tree, "title").unwrap(), "歌");
-    let (id, value, done) = ("seek.1".into(), 90, true);
-    let slid = Event::Slid { id, value, done };
-    let actions = panel.run.tell(|h| h.event(slid));
-    panel.take(actions);
-    panel.click("pause.0");
-    panel.until(|p| p.tree.find("play.0").is_some());
-    panel.click("up.1");
-    panel.until(|p| text(&p.tree, "volume.1").unwrap() == "音箱1  31");
-    // As typed after the keyword, and then pressed.
-    let actions = panel.run.tell(|h| h.input("专辑"));
-    panel.take(actions);
-    panel.until_typed(
-        |p| {
-            matches!(
-                p.tree.find("search").map(|n| &n.kind),
-                Some(Kind::Button { enabled: true, .. })
-            )
-        },
-        "专辑",
-    );
-    panel.click("search");
-    panel.until_typed(|p| p.tree.find("found").is_some(), "专辑");
-    println!("private memory: {} KB", panel.run.memory() >> 10);
-    panel.run.tell(|h| h.close());
-    panel.run.quit();
-    server.join().unwrap();
+    let wait = |what: &str| drop(next(what, &|one| one == what));
+
+    let began = Instant::now();
+    let (mut run, actions) = Run::open(&exe, Record::Data(kept.write()));
+    let process = run.pid();
+    let own = || windows(process).pop();
+    let window = until("window", own);
+    println!("window after {} ms", began.elapsed().as_millis());
+    wait("get_image");
+    println!("the cover after {} ms", began.elapsed().as_millis());
+    go_on(&mut run, actions);
+    // Chosen again it is the same window.
+    run.tell(|h| h.close());
+    let actions = run.tell(|h| h.open(Some(Record::Data(kept.write()))));
+    // The button is there once the window was drawn with the zone.
+    go_on(&mut run, actions);
+    assert_eq!(windows(process), [window]);
+    press_main(window);
+    wait("control");
+    for unit in "专辑".encode_utf16() {
+        post(window, WM_CHAR, unit.into(), 1);
+    }
+    let mut both = ["one", "other"].map(|_| next("search", &|one| one.starts_with("search ")));
+    both.sort();
+    assert_eq!(both, ["search 专辑", "search 專輯"]);
+    println!("open: {:.1} MB", run.memory() as f64 / 1e6);
+
+    // FinalTools hears of it when the window is closed, the server is left, and the process stays.
+    post(window, WM_CLOSE, 0, 0);
+    run.wait(SOON, |a| matches!(a, Action::Close));
+    wait("");
+    until("end of the window", || own().is_none().then_some(()));
+    // What drew it goes too.
+    let closed = until("memory given back", || {
+        let memory = run.memory();
+        (memory < 80_000_000).then_some(memory)
+    });
+    println!("closed: {:.1} MB", closed as f64 / 1e6);
+
+    // It comes again, and ends with FinalTools.
+    run.tell(|h| h.open(Some(Record::Data(kept.write()))));
+    until("second window", own);
+    wait("get_image");
+    run.quit();
+    wait("");
+    until("end of the window", || own().is_none().then_some(()));
+
+    // Also when it was closed only just before.
+    let (mut run, _) = Run::open(&exe, Record::Data(kept.write()));
+    let process = run.pid();
+    let window = until("third window", || windows(process).pop());
+    wait("get_image");
+    post(window, WM_CLOSE, 0, 0);
+    run.wait(SOON, |a| matches!(a, Action::Close));
+    run.quit();
+    wait("");
 }
 
 /// Whether this process could have the hotkey, which it gives back at once.

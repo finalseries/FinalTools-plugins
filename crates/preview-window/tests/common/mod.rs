@@ -15,6 +15,7 @@ use preview_window::{tick, Order, Painter, Remote, Said, Setup, Style, Windows};
 use safe_read::{Config, Content};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
@@ -92,6 +93,17 @@ pub struct Stage {
     thread: Option<std::thread::JoinHandle<()>>,
     /// The window the selection is in.
     pub source: isize,
+}
+
+/// Whether it is there for Windows, but its own program has nobody see it yet.
+fn is_cloaked(window: HWND) -> bool {
+    let mut how = 0_u32;
+    // SAFETY: only asks, and writes the one number.
+    let asked = unsafe {
+        let to = (&raw mut how).cast();
+        DwmGetWindowAttribute(window, DWMWA_CLOAKED, to, size_of::<u32>() as u32)
+    };
+    asked.is_ok() && how & DWM_CLOAKED_APP != 0
 }
 
 impl Stage {
@@ -244,7 +256,7 @@ impl Stage {
             // SAFETY: only asks, and writes the one number.
             let seen = unsafe {
                 GetWindowThreadProcessId(found, Some(&mut process));
-                IsWindowVisible(found).as_bool()
+                IsWindowVisible(found).as_bool() && !is_cloaked(found)
             };
             if process == std::process::id() && seen {
                 all.push(found);

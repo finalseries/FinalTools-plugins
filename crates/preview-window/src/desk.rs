@@ -13,6 +13,8 @@ use safe_read::{Place, Selected, State, View};
 
 /// So many windows can be pinned.
 pub const MOST: usize = 6;
+/// The [`Front::run`] of what is seen first in a window.
+pub const FIRST: u64 = 1;
 /// So long nothing says that a file is being read, or what was seen before is seen still.
 const PATIENCE: Duration = Duration::from_millis(150);
 
@@ -132,6 +134,12 @@ impl Desk {
 
     pub fn window(&self, id: Id) -> Option<&Window> {
         self.windows.get(&id)
+    }
+
+    /// What is on its way to this window, as it is to be seen if it takes its time.
+    pub fn awaited(&self, id: Id) -> Option<(&Subject, View)> {
+        let next = self.windows.get(&id)?.next.as_ref()?;
+        Some((&next.subject, loading(&next.subject)))
     }
 
     pub fn windows(&self) -> impl Iterator<Item = Id> + '_ {
@@ -425,7 +433,7 @@ impl Desk {
 /// From what was seen in the window to the next, as it is liked by now.
 fn turn(id: Id, window: &mut Window, next: Next, view: View, likings: &Likings) -> Vec<Effect> {
     window.likings.clone_from(likings);
-    let run = window.front.as_ref().map_or(0, |f| f.run) + 1;
+    let run = window.front.as_ref().map_or(FIRST, |f| f.run + 1);
     let same = window
         .front
         .as_ref()

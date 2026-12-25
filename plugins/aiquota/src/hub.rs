@@ -1210,19 +1210,19 @@ mod tests {
         };
         let (short, long) = (300, WEEK);
         let claude = said(
-            "example.a@gmail.com",
+            "demo.a@example.com",
             vec![limit(short, 82.0, 3), limit(long, 64.0, 98)],
         );
         let codex = Said {
             cards: vec![card(20)],
-            ..said("example.b@gmail.com", vec![limit(long, 24.0, 50)])
+            ..said("demo.b@example.com", vec![limit(long, 24.0, 50)])
         };
         let first = said(
-            "example.a@gmail.com",
+            "demo.a@example.com",
             vec![limit(short, 100.0, 5), limit(long, 87.0, 122)],
         );
         let second = said(
-            "example.c@gmail.com",
+            "demo.c@example.com",
             vec![limit(short, 18.0, 2), limit(long, 42.0, 74)],
         );
         let world = world(&[

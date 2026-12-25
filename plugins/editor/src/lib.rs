@@ -3,6 +3,7 @@
 pub mod app;
 mod code;
 mod desk;
+pub mod export;
 pub mod file;
 mod icons;
 mod mail;

@@ -251,6 +251,11 @@ impl Editor {
         Some((name, bytes))
     }
 
+    /// Where a link leads.
+    pub fn address(&self, rel: &str) -> Option<String> {
+        pack::target(&self.pack, &self.now.parts, rel)
+    }
+
     pub fn par(&self, path: &[usize]) -> Option<&Par> {
         cut::par(&self.now.blocks, path)
     }
@@ -2282,7 +2287,8 @@ fn next_word(text: &str, at: usize, on: bool) -> usize {
     i
 }
 
-fn drawing(rel: &str, id: u32, (cx, cy): (i64, i64)) -> String {
+/// A picture in a run, by the relation that leads to it.
+pub fn drawing(rel: &str, id: u32, (cx, cy): (i64, i64)) -> String {
     const MAIN: &str = "http://schemas.openxmlformats.org/drawingml/2006";
     format!(
         "<w:drawing><wp:inline xmlns:wp=\"{MAIN}/wordprocessingDrawing\" distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\"><wp:extent cx=\"{cx}\" cy=\"{cy}\"/><wp:docPr id=\"{id}\" name=\"图片 {id}\"/><wp:cNvGraphicFramePr><a:graphicFrameLocks xmlns:a=\"{MAIN}/main\" noChangeAspect=\"1\"/></wp:cNvGraphicFramePr><a:graphic xmlns:a=\"{MAIN}/main\"><a:graphicData uri=\"{MAIN}/picture\"><pic:pic xmlns:pic=\"{MAIN}/picture\"><pic:nvPicPr><pic:cNvPr id=\"{id}\" name=\"图片 {id}\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"{rel}\"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>"

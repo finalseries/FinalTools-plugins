@@ -177,6 +177,21 @@ fn what_is_there_in_time_is_seen_at_once() {
 }
 
 #[test]
+fn what_is_made_ready_is_what_is_seen_once_its_time_has_come() {
+    let mut test = Test::new();
+    let id = test.press("a")[..].first().copied();
+    assert_eq!(id, None, "nothing is seen yet");
+    let id = test.desk.active().unwrap();
+    test.follow("b");
+    let (subject, view) = test.desk.awaited(id).unwrap();
+    assert_eq!((subject, &view.state), (&file("b"), &State::Loading));
+    assert_eq!(test.wait(ms(200)), [id]);
+    let front = test.desk.window(id).unwrap().front.as_ref().unwrap();
+    assert_eq!((&front.view, front.run), (&view, FIRST));
+    assert!(test.desk.awaited(id).is_none());
+}
+
+#[test]
 fn it_counts_from_when_the_key_went_down() {
     let mut test = Test::new();
     let pressed = test.now;

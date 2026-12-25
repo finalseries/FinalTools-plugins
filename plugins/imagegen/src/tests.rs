@@ -185,6 +185,7 @@ fn open(record: RecordOutcome, payload: &[u8]) -> (ImageGen, Sent) {
         ToPlugin::Open {
             api: 1,
             record: Some(record),
+            app: None,
         },
         payload,
     );
@@ -350,6 +351,7 @@ fn an_older_host_is_told_of_and_asked_for_nothing() {
         ToPlugin::Open {
             api: 1,
             record: None,
+            app: None,
         },
         &[],
     );
@@ -1218,18 +1220,20 @@ fn a_long_list_stays_within_its_limits() {
     );
     let record = p.record();
     assert!(record.len() < MAX_RECORD / 2, "{}", record.len());
-    let (_, out) = open(
+    let (mut p, out) = open(
         RecordOutcome::Data {
             size: record.len() as u64,
         },
         &record,
     );
-    assert_eq!(
-        out.iter()
-            .filter(|(m, _)| matches!(m, FromPlugin::Picture { .. }))
-            .count(),
-        MAX_ENTRIES
-    );
+    // However often the rest comes and goes, none of the tiles is blank.
+    let mut screen = shown_pictures::Screen::default();
+    screen.take(&out);
+    for all in [true, false, true] {
+        screen.take(&click(&mut p, "all"));
+        assert!(screen.blank().is_empty());
+        assert_eq!(screen.pictures().count() == MAX_ENTRIES, all);
+    }
 }
 
 /// Pictures paid for whose files could not be written: none has to leave the list for a new one.

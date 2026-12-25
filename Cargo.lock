@@ -840,16 +840,18 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "line-field",
  "png 0.18.1",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]
@@ -932,10 +934,11 @@ dependencies = [
 
 [[package]]
 name = "display"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "shown-pictures",
  "windows 0.101.0",
 ]
 
@@ -973,7 +976,7 @@ dependencies = [
 
 [[package]]
 name = "editor"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -1482,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "gemini"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2284,13 +2287,32 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "serde_json",
+ "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
+]
+
+[[package]]
+name = "homeassistant"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "line-field",
+ "own-window",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "shown-pictures",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -2549,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2557,6 +2579,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "serde_json",
+ "shown-pictures",
 ]
 
 [[package]]
@@ -2597,6 +2620,19 @@ checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
  "block-padding",
  "hybrid-array",
+]
+
+[[package]]
+name = "input-check"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "raw-window-handle",
+ "windows 0.101.0",
 ]
 
 [[package]]
@@ -2780,6 +2816,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "line-field"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+]
+
+[[package]]
 name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2808,10 +2851,14 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "raw-window-handle",
  "rcgen",
  "ring",
  "rustls",
@@ -3208,6 +3255,18 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
+
+[[package]]
+name = "own-window"
+version = "0.0.0"
+dependencies = [
+ "ft-plugin-guest",
+ "gpui",
+ "line-field",
+ "raw-window-handle",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
 
 [[package]]
 name = "page_size"
@@ -4052,10 +4111,15 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "line-field",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "windows 0.101.0",
@@ -4366,6 +4430,13 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "shown-pictures"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+]
 
 [[package]]
 name = "simd-adler32"
@@ -5189,10 +5260,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volume"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]

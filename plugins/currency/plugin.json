@@ -2,7 +2,7 @@
   "api": 2,
   "id": "currency",
   "name": "汇率换算",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "FinalTools",
   "description": "打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制；还有近 30 天、90 天和 1 年的走势。认得「1.5万日元」「$99」「0.5 btc」「(100+20) 欧元」，支持 150 多种货币和 24 种加密货币。可以在 FinalTools 的面板里用，也可以换成独立的大窗口。用的是每日参考汇率，不是银行或刷卡的成交价。会连到 Frankfurter 和 CoinGecko 下载整张汇率表和价格表，金额只在本机计算；断网时用上次的。",
   "keywords": ["汇率", "hl", "fx", "currency"],

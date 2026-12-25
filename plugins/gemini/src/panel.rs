@@ -1,7 +1,11 @@
 //! The panel: whom a question goes to, what became of it, and the answers of the APIs.
 //!
-//! Whom to ask is all a person decides from one question to the next, so it is all that is always there. How each is asked,
-//! in its app or here with a key, is chosen once and kept for each, on the lower half that the settings take.
+//! Whom to ask is what a person decides from one question to the next, so it is always there, with the model where the
+//! answer comes here. How each is asked, in its app or here with a key, is chosen once and kept for each, on the lower half
+//! that the settings take.
+//!
+//! Nothing is sent before Enter is pressed in the panel, also when it was opened with a question: only here can be seen who
+//! gets it, and another be chosen.
 //!
 //! Each has a talk of its own. What one was told and answered is never given to another.
 
@@ -211,11 +215,8 @@ impl Panel {
 
     fn event(&mut self, event: Event) -> Option<Question> {
         match event {
-            // Only when the panel is opened with a question: the first of the actions has Enter afterwards.
-            Event::Entered { text } => {
-                self.write(text);
-                return self.enter();
-            }
+            // The panel is opened with a question. Enter in the panel, the first of the actions, sends it.
+            Event::Entered { text } => self.write(text),
             Event::Acted { action, .. } => return self.act(&action),
             Event::Clicked { id } => match id.as_str() {
                 "get_key" => self.desktop.browse(self.who().keys()),

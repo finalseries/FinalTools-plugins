@@ -1,0 +1,177 @@
+//! What the rest is made of: buttons, bars, covers.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui::prelude::*;
+use gpui::{
+    canvas, div, img, px, AnyView, App, Bounds, BoxShadow, ClickEvent, Div, Hsla, MouseButton,
+    ObjectFit, Pixels, Point, RenderImage, SharedString, Stateful, Window,
+};
+
+use super::icons::{self, icon};
+use super::theme;
+
+/// The words for an icon.
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(theme::raised())
+            .border_1()
+            .border_color(theme::line())
+            .text_color(theme::text())
+            .text_size(px(12.))
+            .font_family("Microsoft YaHei UI")
+            .child(self.0.clone())
+    }
+}
+
+pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let text = text.into();
+    move |_, cx| {
+        let text = text.clone();
+        cx.new(|_| Tip(text)).into()
+    }
+}
+
+/// An icon to press, on a round of `size`. One that cannot be pressed now stays in its place.
+pub fn button(
+    id: &'static str,
+    of: &'static str,
+    (size, drawn): (f32, f32),
+    words: &'static str,
+    press: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+) -> Stateful<Div> {
+    let color = if press.is_some() {
+        theme::text()
+    } else {
+        theme::faint()
+    };
+    let round = div()
+        .id(id)
+        .debug_selector(|| id.into())
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .child(icon(of, drawn, color));
+    match press {
+        None => round,
+        Some(press) => round
+            .hover(|s| s.bg(theme::fill()))
+            .active(|s| s.opacity(0.6))
+            .tooltip(tip(words))
+            .on_click(move |e, window, cx| {
+                cx.stop_propagation();
+                press(e, window, cx);
+            }),
+    }
+}
+
+/// Where on a bar that is, from 0 to 1.
+pub fn part(bar: Bounds<Pixels>, at: Point<Pixels>) -> f32 {
+    let wide = f32::from(bar.size.width);
+    if wide <= 0. {
+        return 0.;
+    }
+    (f32::from(at.x - bar.left()) / wide).clamp(0., 1.)
+}
+
+/// A thin bar, full up to `part`, that is easy to hit. Where it is drawn is left in `place`.
+pub fn bar(
+    id: impl Into<SharedString>,
+    part: f32,
+    place: Rc<Cell<Bounds<Pixels>>>,
+    press: Option<impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let name = id.to_string();
+    let group = SharedString::from(format!("{id}-bar"));
+    let may = press.is_some();
+    let line = div()
+        .relative()
+        .w_full()
+        .h(px(4.))
+        .rounded(px(3.))
+        .bg(theme::track())
+        .when(may, |d| d.group_hover(group.clone(), |s| s.h(px(6.))))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(gpui::relative(part.clamp(0., 1.)))
+                .rounded(px(3.))
+                .bg(theme::text().opacity(if may { 0.75 } else { 0.4 })),
+        );
+    let whole = div()
+        .id(id)
+        .debug_selector(|| name)
+        .group(group)
+        .relative()
+        .flex_1()
+        .h(px(16.))
+        .flex()
+        .items_center()
+        .child(
+            canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| ())
+                .absolute()
+                .size_full(),
+        )
+        .child(line);
+    match press {
+        None => whole,
+        Some(press) => {
+            whole
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                    press(e, window, cx);
+                })
+        }
+    }
+}
+
+/// A cover, or its place.
+pub fn cover(picture: Option<Arc<RenderImage>>, size: f32, round: f32) -> Div {
+    let place = div()
+        .size(px(size))
+        .flex_none()
+        .rounded(px(round))
+        .bg(theme::blank());
+    match picture {
+        Some(picture) => place.child(
+            img(picture)
+                .size_full()
+                .rounded(px(round))
+                .object_fit(ObjectFit::Cover),
+        ),
+        None => place.flex().items_center().justify_center().child(icon(
+            icons::note,
+            (size * 0.4).min(72.),
+            theme::faint(),
+        )),
+    }
+}
+
+pub fn shadow(color: Hsla, down: f32, blur: f32) -> Vec<BoxShadow> {
+    vec![BoxShadow::new(px(0.), px(down), color).blur_radius(px(blur))]
+}
+
+/// `3:51`, and with hours `1:02:03`.
+pub fn time(seconds: f64) -> String {
+    let all = seconds.max(0.) as u64;
+    let (hours, minutes, seconds) = (all / 3600, all / 60 % 60, all % 60);
+    match hours {
+        0 => format!("{minutes}:{seconds:02}"),
+        _ => format!("{hours}:{minutes:02}:{seconds:02}"),
+    }
+}
