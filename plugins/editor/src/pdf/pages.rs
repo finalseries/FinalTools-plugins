@@ -199,10 +199,14 @@ impl Paper {
             let look = dict.get_deref(b"DA", doc).ok()?.as_str().ok()?;
             Some(Object::string_literal(renamed(look, &fonts)))
         };
-        if let Some(look) = look(other, &form) {
-            form.set("DA", look);
+        // Where no font got another name all of them stay as they are.
+        let mut open = Vec::new();
+        if !fonts.is_empty() {
+            open.clone_from(&fields);
+            if let Some(look) = look(other, &form) {
+                form.set("DA", look);
+            }
         }
-        let mut open = fields.clone();
         let mut seen = HashSet::new();
         while let Some(field) = open.pop() {
             let id = field.as_reference().ok().filter(|id| seen.insert(*id));
