@@ -7,16 +7,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
 use safe_read::facts::{About, Aim, Bin, Count, Counting, Drive, DriveKind, Fact, Halt, Tree};
 use safe_read::{Place, Reason, Selected, State, View, Why};
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE};
+use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -314,23 +312,18 @@ fn half_a_million_are_counted_and_no_more() {
 }
 
 /// A place that notices whoever so much as asks after it: a pipe of this test's, which anybody who opens the path, or
-/// asks Windows what is there, is connected to.
+/// asks Windows what is there, is connected to. It has room for one, and is let go of as soon as somebody came: so at the
+/// end the test itself gets in only if nobody did.
 struct Nobody {
     path: String,
-    came: Arc<AtomicBool>,
-    closing: Arc<AtomicBool>,
     waiting: std::thread::JoinHandle<()>,
 }
 
 impl Nobody {
     fn new(name: &str) -> Nobody {
         let path = format!(r"\\.\pipe\safe-read-{name}-{}", std::process::id());
-        let (came, closing) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicBool::new(false)),
-        );
         let (is_there, there) = channel();
-        let (name, noticed, over) = (HSTRING::from(&path), came.clone(), closing.clone());
+        let name = HSTRING::from(&path);
         let waiting = std::thread::spawn(move || {
             // SAFETY: a pipe of this name is made here and closed below, and nothing else is pointed to.
             unsafe {
@@ -338,30 +331,20 @@ impl Nobody {
                 let pipe = CreateNamedPipeW(&name, PIPE_ACCESS_DUPLEX, kind, 1, 0, 0, 0, None);
                 assert_ne!(pipe, INVALID_HANDLE_VALUE);
                 is_there.send(()).unwrap();
-                let connected = ConnectNamedPipe(pipe, None)
-                    .map_or_else(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult(), |()| true);
-                if connected && !over.load(Ordering::Acquire) {
-                    noticed.store(true, Ordering::Release);
-                }
+                // Somebody came, or came and went already, or it is the test itself at the end: whichever, it is over.
+                let _ = ConnectNamedPipe(pipe, None);
                 CloseHandle(pipe).unwrap();
             }
         });
         there.recv().unwrap();
-        Nobody {
-            path,
-            came,
-            closing,
-            waiting,
-        }
+        Nobody { path, waiting }
     }
 
     /// Whether anybody came by, and the end of the pipe.
     fn anybody(self) -> bool {
-        self.closing.store(true, Ordering::Release);
-        // The test itself, to let the pipe go; or nobody, if somebody came before.
-        let _ = fs::File::open(&self.path);
+        let mine = fs::File::open(&self.path);
         self.waiting.join().unwrap();
-        self.came.load(Ordering::Acquire)
+        mine.is_err()
     }
 }
 
