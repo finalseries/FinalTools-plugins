@@ -117,6 +117,18 @@ fn part(t: &Transfer) -> f32 {
 }
 
 impl State {
+    /// There is a window from now on, and in the front.
+    pub fn raise(&mut self) {
+        let raised = self.number();
+        self.show_again();
+        let desk = self.desk.get_or_insert_with(|| Desk {
+            id: raised,
+            batch: raised,
+            ..Desk::default()
+        });
+        desk.raised = raised;
+    }
+
     /// The devices, and how it goes with what has this number.
     pub fn peers(&self, batch: u64) -> Vec<Peer> {
         let of = |d: &Device| Peer {
@@ -421,34 +433,33 @@ fn typed_address(text: &str) -> Option<(std::net::IpAddr, u16)> {
 }
 
 impl Hub {
-    /// Opens the window, or brings it to the front. What is typed in the panel goes with the person, and what was sent of it.
+    /// Opens the window, or brings it to the front.
     pub fn open_window(self: &Arc<Hub>) {
-        self.change(|state| {
-            let raised = state.number();
-            state.show_again();
-            let typed = state.view.typed.clone();
-            let batch = state.view.batch;
-            let desk = state.desk.get_or_insert_with(|| Desk {
-                id: raised,
-                batch,
-                ..Desk::default()
-            });
-            desk.raised = raised;
-            if !typed.trim().is_empty() {
-                desk.words.clone_from(&typed);
-                desk.begun = (raised, typed);
-                if desk.picked.is_empty() {
-                    desk.batch = batch;
-                }
-            }
-        });
+        self.change(State::raise);
         self.tend();
         self.look(false);
     }
 
+    /// What was typed in FinalTools after the keyword is what the window has to send.
+    pub fn typed(&self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.change(|state| {
+            let batch = state.number();
+            let Some(desk) = &mut state.desk else { return };
+            desk.words.clone_from(&text);
+            desk.begun = (batch, text);
+            // Under files it waits, and what was sent of those still stands.
+            if desk.picked.is_empty() {
+                desk.batch = batch;
+            }
+        });
+    }
+
     /// What the person did in the window or at a card. What needs a while goes to a thread.
     pub fn act(self: &Arc<Hub>, act: Act) {
-        let quiet = matches!(act, Act::Up | Act::Dismiss(_) | Act::Answer(..));
+        let quiet = matches!(act, Act::Dismiss(_) | Act::Answer(..));
         if !quiet {
             self.change(|state| {
                 if let Some(desk) = &mut state.desk {
@@ -457,8 +468,6 @@ impl Hub {
             });
         }
         match act {
-            // What the panel was for is there now.
-            Act::Up => self.leave_panel(),
             Act::Closed => {
                 self.change(|state| state.desk = None);
                 self.unwatched();
@@ -557,7 +566,9 @@ impl Hub {
     /// was told that it is here; to show it at once might go on for ever.
     pub fn front_gone(self: &Arc<Hub>) {
         self.change(|state| {
-            state.desk = None;
+            if state.desk.take().is_some() {
+                state.tell("互传窗口没能打开，或者中途关掉了，请再打开一次");
+            }
             state.notes.retain_mut(|note| {
                 note.waits = true;
                 matches!(note.about, About::Text(_))

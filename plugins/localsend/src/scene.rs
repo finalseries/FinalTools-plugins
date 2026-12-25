@@ -200,9 +200,7 @@ pub enum Answer {
 /// From the windows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
-    /// The window is there.
-    Up,
-    /// And no longer.
+    /// The window was closed.
     Closed,
     Take(Vec<PathBuf>),
     Remove(u64),

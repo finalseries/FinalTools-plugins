@@ -34,7 +34,7 @@ const TRIES: u8 = 3;
 /// How long an accepted transfer may be without any file coming.
 const IDLE: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(500);
-/// How often the panel hears of a file on its way.
+/// How often the window hears of a file on its way.
 const FRAME: Duration = Duration::from_millis(120);
 
 /// There is room for one transfer to this device at a time, as with the other LocalSend programs.

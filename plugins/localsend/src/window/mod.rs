@@ -199,9 +199,6 @@ impl Windows {
             });
             if done.is_ok() {
                 self.raised = raised;
-                if raise {
-                    (self.say)(Act::Up);
-                }
                 return;
             }
         }
@@ -236,13 +233,11 @@ impl Windows {
         });
         self.board = opening.await.ok();
         match &self.board {
-            Some(board) => {
-                // Not for a picture of it.
-                if raised > 0 {
-                    let _ = board.update(cx, |_, window, _| window.activate_window());
-                }
-                (self.say)(Act::Up);
+            // Not for a picture of it.
+            Some(board) if raised > 0 => {
+                let _ = board.update(cx, |_, window, _| window.activate_window());
             }
+            Some(_) => {}
             None => (self.say)(Act::Closed),
         }
     }

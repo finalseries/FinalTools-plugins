@@ -1,5 +1,5 @@
-//! The plug-in's program, which FinalTools starts. It starts itself again with `--window` for what is to be seen beside the
-//! panel: see `front.rs`.
+//! The plug-in's program, which FinalTools starts. It starts itself again with `--window` for all that is to be seen: see
+//! `front.rs`.
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]

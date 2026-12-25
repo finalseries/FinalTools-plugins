@@ -1,4 +1,4 @@
-//! What the plug-in knows and does, whether or not there is a panel: the devices that are there, what goes to them and
+//! What the plug-in knows and does, whether or not there is a window: the devices that are there, what goes to them and
 //! comes from them, and the settings. Every thread works on the one [`State`]; none keeps it while it waits for a network.
 
 use std::collections::{BTreeMap, HashSet};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::ui::Tree;
+use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::Remote;
 
 use crate::client::{Address, Client, Failure, Load};
@@ -16,7 +16,6 @@ use crate::desk::{self, Desk, Note};
 use crate::desktop::Desktop;
 use crate::find::{scan, Finder};
 use crate::http::{encode, Stop};
-use crate::panel::{self, View};
 use crate::proto::{self, clean, mime, written, Accepted, FileInfo, Info, Offer, Times};
 use crate::scene::{Look, Scene};
 use crate::server::{Server, Slot};
@@ -165,7 +164,6 @@ pub struct State {
     pub heard: HashSet<u64>,
     /// The newest first.
     pub transfers: Vec<Transfer>,
-    pub view: View,
     /// The window, while it is open.
     pub desk: Option<Desk>,
     /// The cards at the corner of the screen.
@@ -177,9 +175,8 @@ pub struct State {
     pub deaf: bool,
     /// Which search for devices is on.
     search: Option<u64>,
-    /// The panel, while it is open, and what it shows.
-    panel: Option<Remote>,
-    drawn: Option<Tree>,
+    /// The way to FinalTools, from when it opened the plug-in until all of that is over.
+    host: Option<Remote>,
     dirty: bool,
     over: bool,
     given: u64,
@@ -209,30 +206,38 @@ impl State {
 
     /// Whether the person looks at the devices.
     fn watched(&self) -> bool {
-        self.panel.is_some() || self.desk.is_some()
+        self.desk.is_some()
+    }
+
+    /// Tells FinalTools once there is no window, no card and nothing on its way: it may be updated then, and where the
+    /// plug-in is not to stay in the background, it ends this process.
+    fn rest(&mut self, scene: &Scene) {
+        // Without the window nobody can give a PIN any more.
+        let done = |t: &Transfer| t.stage.over() || matches!(t.stage, Stage::Pin(_));
+        if self.watched() || !scene.is_empty() || !self.transfers.iter().all(done) {
+            return;
+        }
+        if let Some(host) = self.host.take() {
+            host.close();
+        }
+    }
+
+    /// To the person, by way of FinalTools, when there is no window to say it in.
+    pub fn tell(&self, text: &str) {
+        if let Some(host) = &self.host {
+            host.notify(text, Level::Error);
+        }
     }
 
     /// Whether the person sees at the device how it went with what was sent to it as `batch`: not when there is something else
     /// to be sent by now.
     fn seen_at(&self, device: &Device, batch: u64) -> bool {
-        let place = self.devices.iter().position(|d| d.same(device));
-        let in_panel = self.panel.is_some() && self.view.batch == batch;
-        let in_window = self.desk.as_ref().is_some_and(|d| d.batch == batch);
-        place.is_some_and(|at| in_window || (in_panel && at < panel::ROWS))
+        let there = self.devices.iter().any(|d| d.same(device));
+        there && self.desk.as_ref().is_some_and(|d| d.batch == batch)
     }
 
     pub fn looking(&self) -> bool {
         self.search.is_some()
-    }
-
-    /// The panel as it is now, when it is not what is there already.
-    pub fn draw(&mut self) {
-        let Some(remote) = &self.panel else { return };
-        let tree = panel::draw(self);
-        if self.drawn.as_ref() != Some(&tree) {
-            remote.ui(tree.clone());
-            self.drawn = Some(tree);
-        }
     }
 }
 
@@ -271,7 +276,7 @@ struct Service {
 
 pub struct Hub {
     state: Mutex<State>,
-    /// Something is to be drawn, or the panel closed.
+    /// Something is to be shown, or all is over.
     wake: Condvar,
     pub store: Store,
     pub desktop: Box<dyn Desktop>,
@@ -313,7 +318,7 @@ impl Hub {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes something, and has the panel drawn soon.
+    /// Changes something, and has it shown soon.
     pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state();
         let out = change(&mut state);
@@ -358,7 +363,7 @@ impl Hub {
         })
     }
 
-    /// Listens while a panel or the window is open, and without one as long as files are taken; not otherwise.
+    /// Listens while the window is open, and without it as long as files are taken; not otherwise.
     pub fn tend(self: &Arc<Hub>) {
         let service = self.service.lock();
         let mut service = service.unwrap_or_else(PoisonError::into_inner);
@@ -389,42 +394,21 @@ impl Hub {
         }
     }
 
-    pub fn open(self: &Arc<Hub>, remote: Remote) {
-        {
-            let mut state = self.state();
-            let settings = state.settings.clone();
+    /// The person chose the plug-in in FinalTools.
+    pub fn open(self: &Arc<Hub>, host: Remote) {
+        self.change(|state| {
             // From here on the plug-in was used.
-            self.store.keep(&settings);
-            state.view = View {
-                batch: state.number(),
-                ..View::default()
-            };
-            state.panel = Some(remote);
-            state.drawn = None;
-        }
+            self.store.keep(&state.settings);
+            state.dark = Some(host.dark());
+            // With the window at once: without one all would be over.
+            state.host = Some(host);
+            state.raise();
+        });
         self.tend();
-        self.state().draw();
         self.look(false);
     }
 
-    pub fn close(self: &Arc<Hub>) {
-        self.change(|state| {
-            state.panel = None;
-            state.drawn = None;
-            state.view = View::default();
-        });
-        self.unwatched();
-    }
-
-    /// The window is there: the panel has done what it was for.
-    pub fn leave_panel(&self) {
-        let panel = self.state().panel.clone();
-        if let Some(panel) = panel {
-            panel.close();
-        }
-    }
-
-    /// The panel or the window was closed.
+    /// The window was closed.
     pub fn unwatched(self: &Arc<Hub>) {
         self.change(|state| {
             if !state.watched() {
@@ -439,7 +423,7 @@ impl Hub {
         let service = self.service.lock();
         *service.unwrap_or_else(PoisonError::into_inner) = None;
         let mut state = self.state();
-        state.panel = None;
+        state.host = None;
         state.over = true;
         for transfer in &state.transfers {
             transfer.stop.stop();
@@ -460,9 +444,9 @@ impl Hub {
             if state.dirty || due.is_some_and(|due| due <= now) {
                 state.dirty = false;
                 due = state.tidy(now);
-                state.draw();
                 let picks = state.picks();
                 let next = (desk::scene(&state), picks.count);
+                state.rest(&next.0);
                 drop(state);
                 if next != shown {
                     self.desktop.show(&next.0, &picks, &self);
@@ -650,32 +634,26 @@ impl Hub {
         let (hub, pin) = (self.clone(), again.map(|(_, pin)| pin));
         std::thread::spawn(move || {
             let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop);
-            let ask = hub.change(|state| {
-                let (panel, typed) = (state.panel.is_some(), state.view.batch);
+            hub.change(|state| {
                 let desk = state.desk.is_some();
-                let transfer = state.transfer(id)?;
+                let Some(transfer) = state.transfer(id) else {
+                    return;
+                };
                 transfer.session = None;
                 // One that was given up says so already.
                 if !transfer.stage.over() {
                     transfer.stage = stage;
                 }
                 let pin = matches!(transfer.stage, Stage::Pin(_));
+                // There is no field for it anywhere else.
                 if pin && !desk {
-                    if panel && transfer.batch == typed {
-                        return Some(());
-                    }
                     transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
                 }
                 let (over, batch) = (transfer.stage.over(), transfer.batch);
                 if over && !state.seen_at(&device, batch) {
                     state.follow(None, id, &device.alias, device.look, device.at.secure);
                 }
-                None
             });
-            // There is no field for it in the panel.
-            if ask.is_some() {
-                hub.open_window();
-            }
         });
     }
 
