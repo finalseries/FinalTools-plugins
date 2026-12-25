@@ -398,6 +398,19 @@ fn cells_beside_each_other_go_on_with_their_colour(cx: &mut TestAppContext) {
     };
     let counts: Vec<_> = drawn.pages.iter().map(count).filter(|n| *n > 0).collect();
     assert_eq!(counts, [4, 4]);
+    // Lines higher than a page: each has its own, and the colour ends where the margin begins.
+    let drawn = on_paper(&beside([(2250, 3), (600, 1)]), (3600, 3900), cx);
+    let counts: Vec<_> = drawn.pages.iter().map(count).collect();
+    assert!(counts.starts_with(&[2, 1, 1]), "{counts:?}");
+    for things in &drawn.pages {
+        let fills = things.iter().filter_map(|t| match t {
+            Thing::Fill { area, .. } => Some(area.y1),
+            _ => None,
+        });
+        // The last has the edge of the table as well.
+        let low = fills.fold(0., f64::max);
+        assert!(low <= 450. - 195. + 9., "{low}");
+    }
     // Any heights: each line is there once, on the paper within its margins, and on the colour of its cell.
     for high in [310, 400, 555, 900] {
         let drawn = on_paper(&beside([(285, 60), (high, 30)]), (1500, 1500), cx);

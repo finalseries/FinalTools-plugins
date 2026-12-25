@@ -124,8 +124,7 @@ fn turns(editor: &Editor, sheet: &Sheet) -> Vec<(f32, Option<usize>)> {
 }
 
 /// Where each page begins on the sheet. An empty page begins where the one after it does.
-fn cuts(sheet: &Sheet, page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> {
-    let rows = rows(sheet);
+fn cuts(sheet: &Sheet, rows: &[Row], page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> {
     let last = rows.iter().map(|r| r.bottom).fold(0., f32::max);
     let mut out = vec![page.top];
     let mut from = page.top;
@@ -177,13 +176,19 @@ fn cuts(sheet: &Sheet, page: &Page, turns: &[(f32, Option<usize>)]) -> Vec<f32> 
 }
 
 /// Where each page ends on the sheet: a line that begins above the next page is all on this one, and the colour behind it
-/// goes as far. The last has no end.
-fn ends(sheet: &Sheet, page: &Page, cuts: &[f32]) -> Vec<f32> {
-    let mut out: Vec<f32> = cuts[1..].to_vec();
-    out.push(f32::MAX);
-    for r in rows(sheet) {
+/// goes as far, but not below what a page has room for. On the last there may be the edge of a table after its last line.
+fn ends(rows: &[Row], page: &Page, cuts: &[f32]) -> Vec<f32> {
+    let next = cuts[1..].iter().copied().chain([f32::MAX]);
+    let mut out: Vec<f32> = next
+        .zip(cuts)
+        .map(|(next, from)| next.min(from + page.room))
+        .collect();
+    for r in rows {
         let n = on(cuts, r.top);
         out[n] = out[n].max(r.bottom.min(cuts[n] + page.room));
+    }
+    if let Some(last) = out.last_mut() {
+        *last += THIN;
     }
     out
 }
@@ -198,7 +203,8 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
     let page = Page::of(editor.page());
     let mut layouter = Layouter::paper(page.room * 0.96);
     let sheet = layouter.document(editor, None, window);
-    let cuts = cuts(&sheet, &page, &turns(editor, &sheet));
+    let rows = rows(&sheet);
+    let cuts = cuts(&sheet, &rows, &page, &turns(editor, &sheet));
     let mut out = Drawn {
         size: (
             f64::from(page.size.0) * POINT,
@@ -207,7 +213,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
         pages: cuts.iter().map(|_| Vec::new()).collect(),
         pictures: Vec::new(),
     };
-    let ends = ends(&sheet, &page, &cuts);
+    let ends = ends(&rows, &page, &cuts);
     let on = |y: f32| on(&cuts, y);
     let down = |n: usize| page.top - cuts[n];
     let area = |x: f32, y: f32, w: f32, h: f32| {
