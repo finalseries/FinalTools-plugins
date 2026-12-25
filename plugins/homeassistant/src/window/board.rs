@@ -12,8 +12,8 @@ use gpui::{
     ImageFormat, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, ScrollHandle,
     SharedString, Stateful, Subscription, Task, UniformListScrollHandle, Window,
 };
+use line_field::{Field, Said as Typed};
 use own_window::beside::Listening;
-use own_window::field::{Field, Said as Typed};
 use own_window::theme;
 
 use super::card::Drag;
@@ -111,7 +111,7 @@ pub struct Board {
 
 impl Board {
     pub fn new(folder: Folder, tools: Tools, window: &mut Window, cx: &mut Context<Self>) -> Board {
-        let search = cx.new(|cx| Field::new("", "搜索设备", 13., cx));
+        let search = cx.new(|cx| Field::new("", "搜索设备", 13., theme::field, cx));
         let sign_in = SignIn::new(cx);
         let kept = vec![
             cx.subscribe_in(&search, window, Self::search_said),
@@ -385,7 +385,7 @@ impl Board {
             Typed::Up => self.step(-1, cx),
             Typed::Down => self.step(1, cx),
             Typed::Lines => self.say("复制的有好几行，这里只能贴一行", true, cx),
-            Typed::Tab => {}
+            Typed::Tab | Typed::Space => {}
         }
         cx.notify();
     }

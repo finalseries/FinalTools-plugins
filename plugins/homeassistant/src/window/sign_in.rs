@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{div, px, ClipboardItem, Context, Div, Entity, FontWeight, SharedString, Task, Window};
-use own_window::field::{Field, Said};
+use line_field::{Field, Said};
 use own_window::theme;
 
 use super::board::{boxed, button, faint, Board};
@@ -47,7 +47,7 @@ impl SignIn {
     pub fn new(cx: &mut Context<Board>) -> SignIn {
         SignIn {
             seen: None,
-            address: cx.new(|cx| Field::new("", HINT, 13., cx)),
+            address: cx.new(|cx| Field::new("", HINT, 13., theme::field, cx)),
             waits: None,
             wrong: None,
             at_it: Task::ready(()),

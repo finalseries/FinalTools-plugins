@@ -1,5 +1,5 @@
 //! For a plug-in that has a panel in FinalTools and a window of its own beside it, a process each: how the two find each
-//! other ([`beside`]), a box for text ([`field`]), the colours ([`theme`]) and the title bar.
+//! other ([`beside`]), the colours ([`theme`]) and the title bar.
 //!
 //! 汇率换算 had these first and still has its own.
 
@@ -8,7 +8,6 @@
 
 #[allow(unsafe_code)]
 pub mod beside;
-pub mod field;
 pub mod theme;
 
 #[allow(unsafe_code)]

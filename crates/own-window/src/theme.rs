@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{rgba, Hsla};
+use line_field::Colors;
 
 static DARK: AtomicBool = AtomicBool::new(false);
 
@@ -38,4 +39,14 @@ colors! {
     accent 0x2563ebff 0x79a9ffff
     danger 0xb42318ff 0xff9c8fff
     selection 0x3b82f64d 0x5b8def66
+}
+
+/// Those of a box for text.
+pub fn field() -> Colors {
+    Colors {
+        text: text(),
+        hint: faint(),
+        selection: selection(),
+        caret: text(),
+    }
 }

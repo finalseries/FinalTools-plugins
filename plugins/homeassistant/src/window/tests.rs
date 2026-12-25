@@ -323,7 +323,7 @@ fn a_line_is_no_longer_than_it_may_be(cx: &mut TestAppContext) {
     let folder = Temporary::new();
     let (board, cx) = Fake::default().open(&folder, cx);
     let field = board.update(cx, |b, _| b.search.clone());
-    let text = |f: &own_window::field::Field| f.text().to_owned();
+    let text = |f: &line_field::Field| f.text().to_owned();
     let full = "a".repeat(199);
     field.update_in(cx, |f, w, cx| {
         f.set(&full, cx);
