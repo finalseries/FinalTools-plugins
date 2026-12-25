@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::facts::{About, Fact, Picture};
 use crate::kind::Format;
-use crate::reason::Reason;
+use crate::reason::{self, Reason};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -40,11 +42,19 @@ pub struct Content {
     pub partial: Option<Partial>,
 }
 
+/// What a format counts to say how much of a file is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    /// Whatever it has: pages, pictures.
+    Things,
+    Bytes,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Partial {
-    /// In what the format counts.
     pub shown: u64,
     pub total: Option<u64>,
+    pub unit: Unit,
     /// None when that is all the format shows of a file.
     pub why: Option<Reason>,
 }
@@ -95,6 +105,10 @@ pub enum Why {
     /// A kind of file the person does not want to see.
     Skipped,
     Unsupported(Option<Format>),
+    /// It is text, in an encoding that is not shown.
+    Encoding,
+    /// There is only the mark of its encoding in it.
+    NoText,
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
 }
@@ -121,6 +135,8 @@ impl Why {
             Why::Skipped => "此类型已设定为略过预览".into(),
             Why::Unsupported(Some(format)) => format!("暂不支持预览 {} 文件", format.name()),
             Why::Unsupported(None) => "不支持预览这种类型的文件".into(),
+            Why::Encoding => "这是文本文件，但不支持它的编码（UTF-32）".into(),
+            Why::NoText => "文件里没有文字，只有编码标记".into(),
             Why::NoSupport(format) => {
                 format!("这是 {} 图片，系统缺少对它的支持", format.name())
             }
@@ -177,11 +193,19 @@ impl View {
 
 impl Partial {
     fn text(self) -> String {
+        let of = |n: u64| match self.unit {
+            Unit::Things => n.to_string(),
+            Unit::Bytes => reason::size(n),
+        };
         let part = match self.total {
             // There is some of each, and not all of that.
             Some(total) if total == self.shown => "内容不完整".into(),
-            Some(total) => format!("只显示了一部分：{} / {total}", self.shown),
-            None => format!("只显示了一部分：{}，总量未知", self.shown),
+            // Rounded they are the same.
+            Some(total) if of(total) == of(self.shown) => {
+                format!("只显示了一部分：{} / {total} 字节", self.shown)
+            }
+            Some(total) => format!("只显示了一部分：{} / {}", of(self.shown), of(total)),
+            None => format!("只显示了一部分：{}，总量未知", of(self.shown)),
         };
         match self.why {
             Some(why) => format!("{part}。{}", why.text()),
@@ -218,6 +242,8 @@ mod tests {
             (Why::Unsupported(None), None),
             (Why::NoSupport(Format::Heic), None),
             (Why::Empty, None),
+            (Why::Encoding, None),
+            (Why::NoText, None),
             (Why::Shortcut, None),
             (Why::Drive(Reason::Disconnected), Some(Action::Reload)),
             (Why::Elsewhere(r"\\a\b\c".into()), None),
@@ -231,10 +257,23 @@ mod tests {
         let of = |total, why| Partial {
             shown: 5,
             total,
+            unit: Unit::Things,
             why,
         };
         assert_eq!(of(Some(9), None).text(), "只显示了一部分：5 / 9");
         assert_eq!(of(Some(5), None).text(), "内容不完整");
+        let bytes = |total| Partial {
+            shown: 8 << 20,
+            unit: Unit::Bytes,
+            ..of(total, None)
+        };
+        let text = |total| bytes(total).text();
+        assert_eq!(text(Some(20 << 30)), "只显示了一部分：8 MB / 20 GB");
+        assert_eq!(
+            text(Some((8 << 20) + 1)),
+            "只显示了一部分：8388608 / 8388609 字节"
+        );
+        assert_eq!(text(None), "只显示了一部分：8 MB，总量未知");
         assert!(of(None, None).text().ends_with("总量未知"));
         assert!(of(Some(9), Some(Reason::TimedOut)).text().contains("超时"));
     }

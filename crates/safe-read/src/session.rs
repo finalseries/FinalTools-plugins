@@ -11,7 +11,7 @@ use crate::kind::Format;
 use crate::location::{extension, visible};
 use crate::problems::Problem;
 use crate::reason::{Limit, Reason};
-use crate::view::{Card, Content, Partial, State, View, Why};
+use crate::view::{Card, Content, Partial, State, Unit, View, Why};
 use crate::worker::{path_from_bytes, End, Mark, Order, Said};
 
 /// How long nothing at all may come from the disk or the network.
@@ -95,8 +95,10 @@ pub(crate) struct Session {
     format: Option<Format>,
     /// Bytes in the parts that came.
     held: u64,
+    /// How much is shown, of how much.
     shown: u64,
     total: Option<u64>,
+    unit: Unit,
     /// For the card, if there is to be one.
     kind: Fact<String>,
     icon: Option<Picture>,
@@ -131,6 +133,7 @@ impl Session {
             held: 0,
             shown: 0,
             total: None,
+            unit: Unit::Things,
             kind: Fact::Coming,
             icon: None,
         }
@@ -272,13 +275,13 @@ impl Session {
                 self.view.actual = format.filter(other);
                 self.format = format;
             }
-            Said::Part { shown, total } => {
+            Said::Part { shown, total, unit } => {
                 let held = self.held + payload.len() as u64;
                 if held > self.budget {
                     return self.too_much(now);
                 }
                 self.held = held;
-                (self.shown, self.total) = (shown, total);
+                (self.shown, self.total, self.unit) = (shown, total, unit);
                 let content = self.content();
                 content.parts.push(Arc::from(payload));
                 self.phase = Phase::Working(now, Duration::ZERO);
@@ -400,8 +403,7 @@ impl Session {
         let why = match end {
             End::Whole { changed } => return self.content_ended(None, changed, now),
             End::Part { why, changed } => {
-                let (shown, total) = (self.shown, self.total);
-                return self.content_ended(Some(Partial { shown, total, why }), changed, now);
+                return self.content_ended(Some(self.part(why)), changed, now);
             }
             End::Failed(reason) => {
                 if let State::Content(_) = self.view.state {
@@ -447,6 +449,8 @@ impl Session {
             }
             End::Empty => Some(Why::Empty),
             End::Unsupported => Some(Why::Unsupported(self.format)),
+            End::Encoding => Some(Why::Encoding),
+            End::NoText => Some(Why::NoText),
             End::NoSupport => Some(match self.format {
                 Some(format) => Why::NoSupport(format),
                 None => Why::Unsupported(None),
@@ -468,6 +472,16 @@ impl Session {
             size: Fact::or_unknown(mark.map(|m| m.size)),
             modified: Fact::or_unknown(modified),
         });
+    }
+
+    /// What there is so far is all, for this reason.
+    fn part(&self, why: Option<Reason>) -> Partial {
+        Partial {
+            shown: self.shown,
+            total: self.total,
+            unit: self.unit,
+            why,
+        }
     }
 
     fn content_ended(
@@ -493,8 +507,7 @@ impl Session {
     /// Nothing more comes, for this reason: what is there already stays.
     fn failed(&mut self, reason: Reason, now: Instant) -> Vec<Effect> {
         if let State::Content(_) = self.view.state {
-            let (shown, total, why) = (self.shown, self.total, Some(reason));
-            return self.content_ended(Some(Partial { shown, total, why }), false, now);
+            return self.content_ended(Some(self.part(Some(reason))), false, now);
         }
         self.no_content(reason);
         self.complete(Halt::Broken);
@@ -674,8 +687,8 @@ mod tests {
         }
 
         fn part(&mut self) -> Vec<Effect> {
-            let total = Some(9);
-            self.say(Said::Part { shown: 4, total })
+            let (shown, total, unit) = (4, Some(9), Unit::Bytes);
+            self.say(Said::Part { shown, total, unit })
         }
 
         fn pass(&mut self, seconds: f32) -> Vec<Effect> {
@@ -865,8 +878,13 @@ mod tests {
                     test.say(Said::End(End::Part { why, changed }));
                 }
             }
-            let (shown, total, why) = (4, Some(9), Some(reason));
-            assert_eq!(test.partial(), Some(Partial { shown, total, why }));
+            let partial = Partial {
+                shown: 4,
+                total: Some(9),
+                unit: Unit::Bytes,
+                why: Some(reason),
+            };
+            assert_eq!(test.partial(), Some(partial));
             assert_eq!(
                 test.session.view.action().map(|a| a.0),
                 Some(Action::Reload)
@@ -883,6 +901,7 @@ mod tests {
         let part = Said::Part {
             shown: 1,
             total: None,
+            unit: Unit::Things,
         };
         let end = Said::End(End::Failed(Reason::Damaged));
         assert_eq!(test.session.said(old, part, b"old", now), []);

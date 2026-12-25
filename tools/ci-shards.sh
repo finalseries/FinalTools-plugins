@@ -18,7 +18,7 @@ shard_of() {
     case "$1" in
         editor) echo editor ;;
         tinyimg | tinyimg-core | imagegen) echo pictures ;;
-        safe-read | preview | preview-image | preview-window | explorer-trigger) echo files ;;
+        safe-read | preview | preview-image | preview-text | preview-window | explorer-trigger) echo files ;;
         *) echo plugins ;;
     esac
 }

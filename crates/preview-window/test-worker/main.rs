@@ -88,7 +88,7 @@ mod does {
             &Format::ALL
         }
 
-        fn is_text(&self, _: &[u8]) -> bool {
+        fn is_text(&self, _: &[u8], _: Option<&str>) -> bool {
             true
         }
 
