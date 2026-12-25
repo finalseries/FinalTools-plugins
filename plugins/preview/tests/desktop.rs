@@ -264,8 +264,7 @@ fn all() -> Vec<HWND> {
     {
         all.push(found);
     }
-    // SAFETY: only asks.
-    all.retain(|w| unsafe { IsWindowVisible(*w) }.as_bool());
+    all.retain(|w| common::is_seen(*w));
     all
 }
 
