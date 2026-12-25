@@ -410,9 +410,10 @@ fn lists_begin_go_on_and_end() {
     assert_eq!(editor.here().list, Some(false));
     assert_eq!(editor.text(), "甲\n乙\n\n");
     let marks = super::styles::markers(editor.blocks(), editor.styles(), editor.lists());
+    let of = |n: usize| (&*marks[&vec![n]].text, marks[&vec![n]].number);
     assert_eq!(
-        (&*marks[&vec![0]], &*marks[&vec![1]], &*marks[&vec![2]]),
-        ("•", "◦", "1.")
+        [of(0), of(1), of(2)],
+        [("•", None), ("◦", None), ("1.", Some(1))]
     );
     editor.back(false);
     assert_eq!(editor.text(), "甲\n乙\n1. \n");

@@ -6,20 +6,24 @@ use crate::md::{Block, Inline, Kind, List, What};
 pub fn make(blocks: &[Block]) -> String {
     let mut out = String::new();
     write(blocks, "", &mut out);
-    let text = out.trim_end();
-    if text.is_empty() {
+    // Only the empty lines at the end go: a line of code or of a table may end with spaces and tabs.
+    let text = out.trim_end_matches('\n');
+    if text.trim().is_empty() {
         String::new()
     } else {
         format!("{text}\n")
     }
 }
 
-/// Every line begins with `before`.
+/// Every line that is not empty begins with `before`.
 fn write(blocks: &[Block], before: &str, out: &mut String) {
     for block in blocks {
         let mut lines = |text: &str| {
             for line in text.split('\n') {
-                *out += format!("{before}{line}").trim_end();
+                if !line.is_empty() {
+                    *out += before;
+                    *out += line;
+                }
                 out.push('\n');
             }
         };

@@ -18,7 +18,7 @@ mod view;
 mod words;
 
 pub use hayro::kurbo::Rect as Area;
-pub use made::{Drawn, Thing, Words, Written};
+pub use made::{Drawn, Missing, Thing, Words, Written};
 pub use notes::{Kind as NoteKind, Look, Note};
 pub use paper::Paper;
 pub use sheet::Insert;

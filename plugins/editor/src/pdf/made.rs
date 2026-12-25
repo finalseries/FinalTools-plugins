@@ -40,8 +40,9 @@ pub enum Thing {
 
 /// Pages that are to be a file.
 pub struct Drawn {
-    pub size: (f64, f64),
     pub pages: Vec<Vec<Thing>>,
+    /// How large each of them is.
+    pub sizes: Vec<(f64, f64)>,
     /// The bytes of picture files.
     pub pictures: Vec<Vec<u8>>,
 }
@@ -85,9 +86,18 @@ fn silent(c: char) -> bool {
         || c.is_control()
 }
 
+/// What a file could not be given.
+#[derive(Default)]
+pub struct Missing {
+    /// Letters no font has: there is a box in the place of each.
+    pub letters: BTreeSet<char>,
+    /// How many places of pictures are empty.
+    pub pictures: usize,
+}
+
 struct Press {
     sets: Vec<(Style, Set)>,
-    missing: BTreeSet<char>,
+    missing: Missing,
     /// How many letters each page has.
     counts: Vec<usize>,
 }
@@ -129,7 +139,7 @@ impl Press {
             }
             let mut own = [0; 4];
             let run = set.runs(c.encode_utf8(&mut own)).or_else(|c| {
-                self.missing.insert(c);
+                self.missing.letters.insert(c);
                 set.runs("□")
             });
             let Some(run) = run.ok().and_then(|r| r.into_iter().next()) else {
@@ -173,13 +183,14 @@ impl Press {
 }
 
 impl Drawn {
-    /// The file, and the letters no font has: there is a box in the place of each.
-    pub fn write(&self) -> Result<(Vec<u8>, BTreeSet<char>), String> {
-        let mut paper = Paper::open(empty(self.size)?)?;
+    /// The file, and what is not in it.
+    pub fn write(&self) -> Result<(Vec<u8>, Missing), String> {
+        let first = self.sizes.first().ok_or("写不出 PDF")?;
+        let mut paper = Paper::open(empty(*first)?)?;
         let first = paper.leaves()[0].id;
         let mut press = Press {
             sets: Vec::new(),
-            missing: BTreeSet::new(),
+            missing: Missing::default(),
             counts: Vec::new(),
         };
         paper.change(0, |p| self.fill(p, first, &mut press))?;
@@ -216,14 +227,14 @@ impl Drawn {
         let root = root.ok_or("写不出 PDF")?;
         let with = p.add(Dictionary::new());
         let mut kids = Vec::new();
-        for things in &self.pages {
+        for (things, size) in self.pages.iter().zip(&self.sizes) {
             press.counts.push(0);
-            let (draw, links) = self.page(things, &there, press);
+            let (draw, links) = page(things, size.1, &there, press);
             let draw = p.add_stream(Dictionary::new(), draw.into_bytes());
             let mut page = Dictionary::new();
             page.set("Type", name("Page"));
             page.set("Parent", root);
-            page.set("MediaBox", array([0., 0., self.size.0, self.size.1]));
+            page.set("MediaBox", array([0., 0., size.0, size.1]));
             page.set("Resources", with);
             page.set("Contents", draw);
             if !links.is_empty() {
@@ -254,49 +265,49 @@ impl Drawn {
         p.put(with, all);
         Ok(())
     }
+}
 
-    fn page(&self, things: &[Thing], there: &[bool], press: &mut Press) -> (String, Vec<Object>) {
-        let high = self.size.1;
-        // From the lower left corner, as pages have it.
-        let turned = |r: &Rect| Rect::new(r.x0, high - r.y1, r.x1, high - r.y0);
-        let mut out = String::new();
-        let mut links = Vec::new();
-        for thing in things {
-            match thing {
-                Thing::Fill { area, color } => {
-                    let r = turned(area);
-                    let (w, h) = (r.width(), r.height());
-                    out += &ink(*color);
-                    out += &format!("{:.2} {:.2} {w:.2} {h:.2} re f ", r.x0, r.y0);
-                }
-                Thing::Words { .. } => {
-                    out += "BT ";
-                    press.words(thing, high, &mut out);
-                    out += "ET ";
-                }
-                Thing::Picture { area, nth } if there.get(*nth) == Some(&true) => {
-                    let r = turned(area);
-                    let (w, h) = (r.width(), r.height());
-                    let place = format!("{w:.2} 0 0 {h:.2} {:.2} {:.2}", r.x0, r.y0);
-                    out += &format!("q {place} cm /P{nth} Do Q ");
-                }
-                Thing::Picture { .. } => {}
-                Thing::Link { area, to } => {
-                    let mut does = Dictionary::new();
-                    does.set("S", name("URI"));
-                    does.set("URI", Object::string_literal(address(to)));
-                    let mut link = Dictionary::new();
-                    link.set("Type", name("Annot"));
-                    link.set("Subtype", name("Link"));
-                    link.set("Rect", array_of(turned(area)));
-                    link.set("Border", array([0., 0., 0.]));
-                    link.set("A", does);
-                    links.push(link.into());
-                }
+/// What draws a page this high, and its links.
+fn page(things: &[Thing], high: f64, there: &[bool], press: &mut Press) -> (String, Vec<Object>) {
+    // From the lower left corner, as pages have it.
+    let turned = |r: &Rect| Rect::new(r.x0, high - r.y1, r.x1, high - r.y0);
+    let mut out = String::new();
+    let mut links = Vec::new();
+    for thing in things {
+        match thing {
+            Thing::Fill { area, color } => {
+                let r = turned(area);
+                let (w, h) = (r.width(), r.height());
+                out += &ink(*color);
+                out += &format!("{:.2} {:.2} {w:.2} {h:.2} re f ", r.x0, r.y0);
+            }
+            Thing::Words { .. } => {
+                out += "BT ";
+                press.words(thing, high, &mut out);
+                out += "ET ";
+            }
+            Thing::Picture { area, nth } if there.get(*nth) == Some(&true) => {
+                let r = turned(area);
+                let (w, h) = (r.width(), r.height());
+                let place = format!("{w:.2} 0 0 {h:.2} {:.2} {:.2}", r.x0, r.y0);
+                out += &format!("q {place} cm /P{nth} Do Q ");
+            }
+            Thing::Picture { .. } => press.missing.pictures += 1,
+            Thing::Link { area, to } => {
+                let mut does = Dictionary::new();
+                does.set("S", name("URI"));
+                does.set("URI", Object::string_literal(address(to)));
+                let mut link = Dictionary::new();
+                link.set("Type", name("Annot"));
+                link.set("Subtype", name("Link"));
+                link.set("Rect", array_of(turned(area)));
+                link.set("Border", array([0., 0., 0.]));
+                link.set("A", does);
+                links.push(link.into());
             }
         }
-        (out, links)
     }
+    (out, links)
 }
 
 /// An address in the letters one may have.
