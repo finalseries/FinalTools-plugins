@@ -48,6 +48,8 @@ pub struct Said {
     /// None if it has none, or was not asked.
     pub mail: Option<String>,
     pub cards: Vec<Card>,
+    /// Every card there is is among them, by its id: one that is not is gone.
+    pub listed: bool,
 }
 
 /// What came of using a card.
@@ -65,6 +67,8 @@ pub enum Outcome {
     Unsent,
     /// It was asked and nothing definite came back.
     Unsure,
+    /// The card is not there any more, used or over: nobody knows which. Nothing was asked now.
+    Gone,
 }
 
 /// What the plug-in needs of the world around it.
@@ -165,6 +169,7 @@ impl Programs {
             limits: claude(answer)?,
             mail,
             cards: cards.unwrap_or_default(),
+            listed: false,
         })
     }
 
@@ -183,10 +188,12 @@ impl Programs {
         let answer = talk.call(json!({"id": 2, "method": "account/rateLimits/read"}))?;
         let mail = codex_mail(&mut talk)?;
         talk.end();
+        let (cards, listed) = codex_cards(&answer);
         Ok(Said {
             limits: codex(&answer)?,
             mail,
-            cards: codex_cards(&answer),
+            cards,
+            listed,
         })
     }
 
@@ -220,7 +227,7 @@ impl Programs {
         Ok(Said {
             limits,
             mail: mail.flatten(),
-            cards: Vec::new(),
+            ..Said::default()
         })
     }
 
@@ -306,9 +313,10 @@ impl Ask for Programs {
             return Outcome::Unsent;
         };
         match codex_mail(&mut talk) {
-            Ok(mail) if mail == card.mail => {}
-            Ok(_) => return Outcome::Elsewhere,
-            Err(_) => return Outcome::Unsent,
+            Ok(Some(mail)) if mail == card.mail => {}
+            Ok(Some(_)) => return Outcome::Elsewhere,
+            // Nobody knows whose it would be.
+            Ok(None) | Err(_) => return Outcome::Unsent,
         }
         let mut params = json!({"idempotencyKey": card.key});
         if let Some(id) = &card.card {
@@ -417,6 +425,10 @@ impl Talk {
     ) -> Result<T, Failure> {
         loop {
             let left = self.until.saturating_duration_since(Instant::now());
+            // Before each, since it may never stop talking.
+            if left.is_zero() || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                return Err(Failure::Silent);
+            }
             let wait = if stop.is_some() { left.min(LOOK) } else { left };
             match self.lines.recv_timeout(wait) {
                 Ok(said) => {
@@ -424,11 +436,7 @@ impl Talk {
                         return Ok(picked);
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {
-                    if left <= wait || stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                        return Err(Failure::Silent);
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Err(Failure::Unknown),
             }
         }
@@ -592,7 +600,8 @@ fn counted_in(kept: &Value, mail: &str, now: u64) -> Option<Vec<Card>> {
     Some((0..count).map(card).collect())
 }
 
-fn codex_cards(answer: &Value) -> Vec<Card> {
+/// The cards, and whether that is each there is by its id.
+fn codex_cards(answer: &Value) -> (Vec<Card>, bool) {
     let cards = &answer["rateLimitResetCredits"];
     let count = cards["availableCount"].as_u64().unwrap_or(0);
     let listed = cards["credits"].as_array().into_iter().flatten();
@@ -605,7 +614,9 @@ fn codex_cards(answer: &Value) -> Vec<Card> {
     if cards["credits"].is_null() {
         all.resize(count.min(MOST_CARDS) as usize, Card::default());
     }
-    all
+    let few = all.len() < MOST_CARDS as usize;
+    let listed = cards["credits"].is_array() && few && all.iter().all(|c| c.id.is_some());
+    (all, listed)
 }
 
 fn codex(answer: &Value) -> Result<Vec<Limit>, Failure> {
@@ -723,12 +734,17 @@ mod tests {
         ];
         let said = json!({"rateLimitResetCredits": {"availableCount": 2, "credits": listed}});
         let both = [card(Some("a"), Some(7)), card(Some("c"), None)];
-        assert_eq!(codex_cards(&said), both);
+        assert_eq!(codex_cards(&said), (both.into(), true));
         let said = json!({"rateLimitResetCredits": {"availableCount": 2, "credits": null}});
-        assert_eq!(codex_cards(&said), [card(None, None), card(None, None)]);
+        let two = vec![card(None, None), card(None, None)];
+        assert_eq!(codex_cards(&said), (two, false));
         for none in [json!({}), json!({"rateLimitResetCredits": null})] {
-            assert_eq!(codex_cards(&none), []);
+            assert_eq!(codex_cards(&none), (vec![], false));
         }
+        let said = json!({"rateLimitResetCredits": {"availableCount": 0, "credits": []}});
+        assert_eq!(codex_cards(&said), (vec![], true));
+        let said = json!({"rateLimitResetCredits": {"credits": [{"status": "available"}]}});
+        assert_eq!(codex_cards(&said), (vec![card(None, None)], false));
 
         let grant = |left, paused| json!({"id": "g", "resets_left": left, "paused": paused, "ends_at": "2026-12-27T00:00:00Z"});
         let grants = json!([grant(2, false), grant(3, true), grant(0, false)]);
@@ -839,14 +855,35 @@ set /p x="#;
 
     /// Stand-ins: no real card is ever used by a test.
     #[test]
+    fn a_program_that_talks_without_end_is_given_up() {
+        let folder = Folder::new();
+        let line = r#"
+:again
+echo {"method":"more"}
+goto again"#;
+        let program = write(&folder, "talks.cmd", line);
+        let mut talk = Talk::start(Command::new(program)).unwrap();
+        talk.until = Instant::now() + Duration::from_millis(500);
+        let by = Instant::now() + Duration::from_secs(20);
+        let none = |_: &Value| None::<()>;
+        assert_eq!(talk.hear(none), Err(Failure::Silent));
+        talk.until = by;
+        let stop = AtomicBool::new(true);
+        assert_eq!(talk.hear_until(Some(&stop), none), Err(Failure::Silent));
+        assert!(Instant::now() < by);
+    }
+
+    #[test]
     fn a_card_is_used_for_who_was_shown_and_what_is_not_definite_is_not_told_as_done() {
         let folder = Folder::new();
         let programs = Programs::new(Store::new(folder.0.clone()));
         let account = Account::first(Service::ChatGpt);
         let card = Pending {
             key: "the-key".into(),
+            service: Service::ChatGpt,
+            mail: "a@example.com".into(),
             card: Some("the-card".into()),
-            mail: Some("a@example.com".into()),
+            expires: None,
         };
         let redeem = |last: &str| {
             let lines = format!(
@@ -881,7 +918,7 @@ findstr "^" >"%~dp0heard.txt""#
         // Somebody else by now, and one that cannot be asked.
         std::fs::remove_file(folder.0.join("heard.txt")).unwrap();
         let other = Pending {
-            mail: Some("b@example.com".into()),
+            mail: "b@example.com".into(),
             ..card.clone()
         };
         let codex = folder.0.join("codex.cmd");
@@ -894,6 +931,14 @@ echo {"id":"mail","result":{"account":{"email":"a@example.com"}}}
 set /p x="#,
         );
         assert_eq!(programs.redeem(account, &codex, &other), Outcome::Elsewhere);
+        // Or nobody says who.
+        let nobody = r#"
+echo {"id":1,"result":{}}
+echo {"id":"mail","result":{"account":null}}
+echo {"id":3,"result":{"outcome":"reset"}}
+set /p x="#;
+        write(&folder, "codex.cmd", nobody);
+        assert_eq!(programs.redeem(account, &codex, &card), Outcome::Unsent);
         write(&folder, "codex.cmd", "exit");
         assert_eq!(programs.redeem(account, &codex, &card), Outcome::Unsent);
     }

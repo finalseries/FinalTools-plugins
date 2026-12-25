@@ -80,7 +80,10 @@ fn it_asks_when_the_person_looks_and_is_small_while_it_waits() {
     }
     let mut run = Run::start(exe, |_| ());
     for (name, value) in real {
-        std::env::set_var(name, value.unwrap());
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
     }
 
     // Its places are there before anybody opened it.

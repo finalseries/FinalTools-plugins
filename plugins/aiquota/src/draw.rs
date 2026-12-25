@@ -8,7 +8,7 @@ use ft_plugin_guest::core::ui::{
 };
 
 use crate::ask::Outcome;
-use crate::hub::{State, View};
+use crate::hub::{State, Using, View, MOST};
 use crate::kept::{Remind, DAYS};
 use crate::service::{Account, Card, Failure, Limit, Reading, Service, ALL};
 
@@ -206,8 +206,8 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
         View::Dials => dials(state, now, dark, clock),
         View::Edit { more } => edit(state, *more, dark),
         View::Remind => remind(state.kept.remind, now, dark, clock),
-        View::Card(account, outcome) => {
-            let dial = card(state, *account, *outcome, now, dark, clock);
+        View::Card(using) => {
+            let dial = card(state, using, now, dark, clock);
             vec![node("dials", Kind::Dials { dials: vec![dial] })]
         }
     };
@@ -258,17 +258,21 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
     let last = shown.iter().filter_map(|a| state.kept.said.get(a));
     let last = last.map(|r| r.at).max();
     let words = match (busy, failed, last) {
+        _ if state.unread => "读不了保存的设置，改动不会保存".into(),
         (true, ..) => "正在查询……".into(),
         (_, Some(failed), _) => failed,
         (_, _, Some(at)) if now.saturating_sub(at) < 60 => "刚刚更新".into(),
         (_, _, Some(at)) => when(at, now, clock).map_or(String::new(), |at| format!("{at} 更新")),
         _ => String::new(),
     };
-    let children = vec![
+    let mut children = vec![
         text("when", words, TextStyle::Hint),
         button("again", "更新", !busy),
         button("edit", "编辑", true),
     ];
+    if state.unread {
+        children.insert(1, button("restart", "重新设置", true));
+    }
     all.push(node("foot", Kind::Row { children }));
     all
 }
@@ -338,9 +342,11 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
             ""
         };
         let label = format!("重置卡 ×{}{away}", cards.len());
+        // Not where nobody knows whose it is, unless it is used elsewhere.
+        let known = service == Service::Claude || !dial.subtitle.is_empty();
         dial.buttons = vec![DialButton {
             glow,
-            ..press("card", label, true)
+            ..press("card", label, known)
         }];
         dial.foot = left;
     }
@@ -349,28 +355,24 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
 
 /// What a card would do, that it is being used, or what came of it. The dial is the one the person pressed, so that its
 /// rings go on from where they were.
-fn card(
-    state: &State,
-    account: Account,
-    outcome: Option<Outcome>,
-    now: u64,
-    dark: bool,
-    clock: Clock,
-) -> Dial {
+fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dial {
+    let (account, outcome) = (using.account, using.outcome);
     let none = Reading::default();
     let reading = state.kept.said.get(&account).unwrap_or(&none);
     let (limits, cards) = (reading.limits(now), reading.cards(now));
     let (name, program) = (account.service.name(), account.service.program());
-    let whose = match &reading.mail {
-        Some(mail) => format!("{name} · {mail}"),
-        None => name.into(),
-    };
+    let whose = format!("{name} · {}", using.pending.mail);
     let first = limits.first();
     let left = first.map(|l| format!("{}额度现在还剩 {}%。\n", l.name(), l.left));
     let left = left.unwrap_or_default();
     let busy = state.spending == Some(account);
-    let again = state.kept.pending.get(&account);
-    let again = again.is_some_and(|p| p.mail == reading.mail) && !busy;
+    let again = using.asked && !busy;
+    // This time it was not. The time before nobody knows.
+    let unused = if state.kept.pending.contains(&using.pending) {
+        "上次有没有用掉重置卡，还是不知道"
+    } else {
+        "重置卡没有用掉"
+    };
     let (title, note) = match outcome {
         None if again => (
             "再确认一次？",
@@ -382,9 +384,9 @@ fn card(
                 None => "这个账号的额度会恢复到 100%，".into(),
             };
             let count = cards.len();
-            let soonest = if count > 1 { "最早的" } else { "" };
-            let expires = cards.first().and_then(|c| when(c.expires?, now, clock));
-            let expires = expires.map_or(String::new(), |e| format!("，{soonest}{e} 到期"));
+            let this = if count > 1 { "这张" } else { "" };
+            let expires = using.pending.expires.and_then(|e| when(e, now, clock));
+            let expires = expires.map_or(String::new(), |e| format!("，{this}{e} 到期"));
             let note = format!("{fills}\n每周重置的时间也会跟着改变。\n用掉后不能撤回。你有 {count} 张{expires}。");
             ("使用 1 张重置卡？", note)
         }
@@ -400,13 +402,17 @@ fn card(
             "没有可用的重置卡",
             "可能已经用掉，或者到期了。".into(),
         ),
+        Some(Outcome::Gone) => (
+            "这张重置卡不在了",
+            format!("可能已经用掉，或者到期了。\n{left}重置卡还有 {} 张。", cards.len()),
+        ),
         Some(Outcome::Elsewhere) => (
             "账号换了",
-            format!("{program} 现在登录的是另一个账号。\n重置卡没有用掉，请回去看新的账号。"),
+            format!("{program} 现在登录的是另一个账号。\n{unused}，请回去看新的账号。"),
         ),
         Some(Outcome::Unsent) => (
-            "没有连上",
-            format!("{program} 没有回应。\n这次没有用掉重置卡，请稍后再试。"),
+            "这次没有问成",
+            format!("没有问到 {program}，或者没法保存这次的记录。\n{unused}，请稍后再试。"),
         ),
         Some(Outcome::Unsure) => (
             "没有收到确认",
@@ -436,11 +442,14 @@ fn card(
     }
 }
 
+/// Accounts the page has room for: a panel has so many parts. More than [`MOST`] are there only if somebody wrote them in.
+const ROWS: usize = 100;
+
 /// Which accounts have rings, and more of them.
 fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     let mut all = Vec::new();
     let full = state.shown().len() >= MAX_GAUGES;
-    for account in state.accounts() {
+    for account in state.accounts().into_iter().take(ROWS) {
         let service = account.service;
         let missing = state.now(account).missing;
         let on = !missing && !state.kept.off.contains(&account);
@@ -499,7 +508,9 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
             children.extend(there.iter().map(one));
             children.push(button("less", "取消", true));
         }
-        None if !there.is_empty() => children.push(button("add", "添加账号", true)),
+        None if !there.is_empty() && state.kept.added.len() < MOST => {
+            children.push(button("add", "添加账号", true))
+        }
         None => {}
     }
     if !more && signing.is_none() {

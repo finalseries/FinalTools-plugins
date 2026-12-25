@@ -3,12 +3,13 @@
 //! program keeps its sign-in, which the plug-in does not read.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::GlowLook;
 use serde::{Deserialize, Serialize};
 
-use crate::service::{Account, Reading};
+use crate::service::{Account, Reading, Service};
 
 const NAME: &str = "kept.json";
 const ACCOUNTS: &str = "accounts";
@@ -18,9 +19,11 @@ const ACCOUNTS: &str = "accounts";
 pub struct Kept {
     pub off: BTreeSet<Account>,
     pub added: BTreeSet<Account>,
+    /// Accounts whose folder is to go: the sign-in was not finished yet, or the account was taken away.
+    pub unwanted: BTreeSet<Account>,
     pub said: BTreeMap<Account, Reading>,
     /// Uses of a card of which nobody knows yet what came of them.
-    pub pending: BTreeMap<Account, Pending>,
+    pub pending: Vec<Pending>,
     pub remind: Remind,
 }
 
@@ -49,9 +52,11 @@ impl Default for Remind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub key: String,
+    pub service: Service,
+    /// Whose it is, as the person was shown. A card of nobody knows whom is not used.
+    pub mail: String,
     pub card: Option<String>,
-    /// Whose it is, as the person was shown.
-    pub mail: Option<String>,
+    pub expires: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -71,27 +76,37 @@ impl Store {
         self.0.join(ACCOUNTS).join(account.to_string())
     }
 
-    /// Nothing where there is none, or none that can be read: it is asked for again.
-    pub fn read(&self) -> Kept {
-        let kept = std::fs::read(self.0.join(NAME)).ok();
-        let kept: Option<Kept> = kept.and_then(|kept| serde_json::from_slice(&kept).ok());
-        let Some(mut kept) = kept else {
-            return Kept::default();
+    /// None where there is something that cannot be read: it is not to be written over, nor is any folder to go.
+    pub fn read(&self) -> Option<Kept> {
+        let mut kept: Kept = match std::fs::read(self.0.join(NAME)) {
+            Ok(kept) => serde_json::from_slice(&kept).ok()?,
+            Err(e) if e.kind() == ErrorKind::NotFound => self.anew(),
+            Err(_) => return None,
         };
         if !DAYS.contains(&kept.remind.days) {
             kept.remind.days = Remind::default().days;
         }
-        // A sign-in that was not finished when the plug-in ended is nobody's.
+        Some(kept)
+    }
+
+    /// Nothing but the accounts whose folders are there.
+    fn anew(&self) -> Kept {
         let folders = std::fs::read_dir(self.0.join(ACCOUNTS));
-        for folder in folders.into_iter().flatten().flatten() {
-            let name = folder.file_name().into_string().unwrap_or_default();
-            if let Ok(account) = Account::try_from(name) {
-                if !kept.added.contains(&account) {
-                    self.forget(account);
-                }
-            }
+        let names = folders.into_iter().flatten().flatten();
+        let names = names.filter_map(|f| f.file_name().into_string().ok());
+        let accounts = names.filter_map(|name| Account::try_from(name).ok());
+        Kept {
+            added: accounts.filter(|a| a.added()).collect(),
+            ..Kept::default()
         }
-        kept
+    }
+
+    /// Puts what cannot be read beside, for whoever may read it, and begins anew. None if that cannot be done.
+    pub fn restart(&self, now: u64) -> Option<Kept> {
+        let beside = self.0.join(format!("{NAME}.{now}.bad"));
+        std::fs::rename(self.0.join(NAME), beside).ok()?;
+        let kept = self.anew();
+        self.write(&kept).then_some(kept)
     }
 
     /// All of it or nothing.
@@ -101,10 +116,14 @@ impl Store {
             && std::fs::rename(new, to).is_ok()
     }
 
-    /// Takes an added account's sign-in away.
-    pub fn forget(&self, account: Account) {
-        if account.added() {
-            let _ = std::fs::remove_dir_all(self.of(account));
+    /// Takes an added account's sign-in away. Whether nothing of it is left.
+    pub fn forget(&self, account: Account) -> bool {
+        if !account.added() {
+            return true;
+        }
+        match std::fs::remove_dir_all(self.of(account)) {
+            Ok(()) => true,
+            Err(e) => e.kind() == ErrorKind::NotFound,
         }
     }
 }

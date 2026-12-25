@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use ft_plugin_guest::Remote;
 use crate::ask::{Ask, Outcome, Said};
 use crate::draw::{self, LOOKS};
 use crate::kept::{Kept, Pending, Store, DAYS};
-use crate::service::{Account, Failure, Reading, Service, ALL};
+use crate::service::{Account, Card, Failure, Reading, Service, ALL};
 
 /// Seconds after which what a program said is asked for again when the person looks.
 const FRESH: u64 = 5 * 60;
@@ -25,6 +25,8 @@ const AGAIN: u64 = 60;
 const ADDRESS: u64 = 12 * 60 * 60;
 /// How often, and after how long each, the limits are read again for a used card to show.
 const READS: usize = 3;
+/// Accounts that can be added: each takes a line of the panel, which has room for so much.
+pub const MOST: usize = 20;
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 2_000 });
 /// Where Claude's cards are used.
 const CLAUDE: &str = "https://claude.ai/settings/usage";
@@ -49,9 +51,19 @@ pub enum View {
     /// `more`: which service to add an account of.
     Edit { more: bool },
     /// Using a reset card, and what came of it.
-    Card(Account, Option<Outcome>),
+    Card(Using),
     /// When a card that is over soon asks to be seen, and how.
     Remind,
+}
+
+/// The use of a card that the panel is about: this account's, and this card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Using {
+    pub account: Account,
+    pub pending: Pending,
+    /// It was asked for before. Nobody knows what came of it, or it goes on.
+    pub asked: bool,
+    pub outcome: Option<Outcome>,
 }
 
 /// A sign-in that goes on.
@@ -63,6 +75,8 @@ pub struct Signing {
 #[derive(Default)]
 pub struct State {
     pub kept: Kept,
+    /// There is something kept that cannot be read. It is left as it is, so nothing new is kept.
+    pub unread: bool,
     now: BTreeMap<Account, Now>,
     pub view: View,
     pub signing: Option<Signing>,
@@ -89,12 +103,19 @@ impl State {
         self.now.get(&account).cloned().unwrap_or_default()
     }
 
-    /// Those that have rings.
+    /// Those that are on: they have rings and are asked about.
     pub fn shown(&self) -> Vec<Account> {
         let on = |a: &Account| !self.kept.off.contains(a) && !self.now(*a).missing;
-        let mut shown: Vec<_> = self.accounts().into_iter().filter(on).collect();
-        shown.truncate(MAX_GAUGES);
-        shown
+        self.accounts().into_iter().filter(on).collect()
+    }
+
+    /// Turns off what there is no room for: first what nothing is known of, so not what the person sees.
+    fn fit(&mut self) -> bool {
+        let mut on = self.shown();
+        let over = on.len().saturating_sub(MAX_GAUGES);
+        on.sort_by_key(|a| (self.kept.said.contains_key(a), std::cmp::Reverse(*a)));
+        self.kept.off.extend(on.into_iter().take(over));
+        over > 0
     }
 }
 
@@ -108,22 +129,65 @@ pub struct Hub {
 impl Hub {
     /// Shows what was kept. No program is asked before the person looks.
     pub fn new(store: Store, world: Box<dyn Ask>, remote: Remote) -> Arc<Hub> {
-        let mut state = State {
-            kept: store.read(),
+        let kept = store.read();
+        let state = State {
+            unread: kept.is_none(),
+            kept: kept.unwrap_or_default(),
             ..State::default()
         };
-        for account in state.accounts() {
-            let missing = world.find(account.service).is_none();
-            state.now.entry(account).or_default().missing = missing;
-        }
         let hub = Hub {
             store,
             world,
             remote,
             state: Mutex::new(state),
         };
-        hub.draw();
+        {
+            let mut state = hub.state();
+            hub.sweep(&mut state);
+            hub.find(&mut state);
+            hub.show(&state);
+        }
         Arc::new(hub)
+    }
+
+    /// Whether it is on the disk now.
+    fn save(&self, state: &State) -> bool {
+        !state.unread && self.store.write(&state.kept)
+    }
+
+    /// Takes the folders away that are to go. What cannot be is tried again the next time.
+    fn sweep(&self, state: &mut State) {
+        let signing = state.signing.as_ref().map(|s| s.account);
+        let State { kept, unread, .. } = state;
+        let before = kept.unwanted.len();
+        if *unread {
+            return;
+        }
+        let added = &kept.added;
+        kept.unwanted.retain(|account| {
+            let theirs = signing == Some(*account);
+            theirs || !(added.contains(account) || self.store.forget(*account))
+        });
+        if kept.unwanted.len() != before {
+            self.save(state);
+        }
+    }
+
+    /// Which programs are there now.
+    fn find(&self, state: &mut State) {
+        let missing = ALL.map(|service| self.world.find(service).is_none());
+        for account in state.accounts() {
+            let of = state.now.entry(account).or_default();
+            of.missing = missing[account.service as usize];
+            match of.failure {
+                _ if of.missing => of.failure = Some(Failure::Missing),
+                Some(Failure::Missing) => of.failure = None,
+                _ => {}
+            }
+        }
+        if state.fit() {
+            self.save(state);
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -173,17 +237,21 @@ impl Hub {
     }
 
     fn ask(self: &Arc<Self>, state: &mut State, all: bool) {
-        let now = self.world.now();
-        for account in state.accounts() {
-            let of = state.now.entry(account).or_default();
-            if state.kept.off.contains(&account) || of.busy {
-                continue;
+        if state.unread {
+            // Another program may have had it open.
+            if let Some(kept) = self.store.read() {
+                (state.kept, state.unread) = (kept, false);
             }
-            let Some(program) = self.world.find(account.service) else {
-                (of.missing, of.failure) = (true, Some(Failure::Missing));
+        }
+        self.sweep(state);
+        self.find(state);
+        let now = self.world.now();
+        for account in state.shown() {
+            let of = state.now.entry(account).or_default();
+            let program = self.world.find(account.service);
+            let Some(program) = program.filter(|_| !of.busy) else {
                 continue;
             };
-            of.missing = false;
             let reading = state.kept.said.get(&account);
             let last = of.tried.max(reading.map(|r| r.at));
             let good = if reading.is_some_and(|r| r.holds(now)) && of.failure.is_none() {
@@ -220,7 +288,9 @@ impl Hub {
             return;
         }
         let at = self.world.now();
-        let State { kept, now, .. } = state;
+        let State {
+            kept, now, view, ..
+        } = state;
         let of = now.entry(account).or_default();
         (of.busy, of.failure) = (false, said.as_ref().err().copied());
         match said {
@@ -228,18 +298,27 @@ impl Hub {
                 limits,
                 mail,
                 cards,
+                listed,
             }) => {
                 let old = kept.said.remove(&account);
                 let mail = match mail {
                     Some(mail) => (Some(mail), at),
                     None => old.map_or((None, 0), |old| (old.mail, old.mail_at)),
                 };
-                // The card is gone, whatever was heard about its use.
-                let gone = |p: &Pending| {
-                    p.mail == mail.0 && p.card.is_some() && cards.iter().all(|c| c.id != p.card)
-                };
-                if kept.pending.get(&account).is_some_and(gone) {
-                    kept.pending.remove(&account);
+                // A card that is not there any more can be asked about no more.
+                kept.pending.retain(|p| {
+                    let theirs = p.service == account.service && Some(&p.mail) == mail.0.as_ref();
+                    let listed = listed && p.card.is_some();
+                    let gone = listed && cards.iter().all(|c| c.id != p.card);
+                    !(theirs && (gone || p.expires.is_some_and(|e| e <= at)))
+                });
+                if let View::Card(using) = view {
+                    let unsure = using.outcome == Some(Outcome::Unsure);
+                    let asks = using.asked && using.outcome.is_none();
+                    let goes_on = state.spending == Some(using.account);
+                    if (unsure || asks) && !goes_on && !kept.pending.contains(&using.pending) {
+                        using.outcome = Some(Outcome::Gone);
+                    }
                 }
                 let reading = Reading {
                     at,
@@ -249,12 +328,12 @@ impl Hub {
                     cards,
                 };
                 kept.said.insert(account, reading);
-                self.store.write(kept);
+                self.save(state);
             }
             // What was known is somebody's who is not signed in any more.
             Err(Failure::SignedOut) => {
                 if kept.said.remove(&account).is_some() {
-                    self.store.write(kept);
+                    self.save(state);
                 }
             }
             // The rest passes, and what was known is shown with its time meanwhile.
@@ -291,6 +370,12 @@ impl Hub {
         match event {
             Event::Clicked { id } => match id.as_str() {
                 "again" => self.ask(&mut state, true),
+                "restart" if state.unread => {
+                    if let Some(kept) = self.store.restart(self.world.now()) {
+                        (state.kept, state.unread) = (kept, false);
+                        self.ask(&mut state, false);
+                    }
+                }
                 "edit" => {
                     state.view = View::Edit { more: false };
                     state.note.clear();
@@ -327,12 +412,12 @@ impl Hub {
                 let Some(account) = found(&state, id) else {
                     return;
                 };
-                if *on {
-                    state.kept.off.remove(&account);
-                } else {
+                if !*on {
                     state.kept.off.insert(account);
+                } else if state.shown().len() < MAX_GAUGES {
+                    state.kept.off.remove(&account);
                 }
-                self.store.write(&state.kept);
+                self.save(&state);
                 self.ask(&mut state, false);
             }
             Event::Chosen { id, option } => {
@@ -348,7 +433,7 @@ impl Hub {
                     }
                     _ => {}
                 }
-                self.store.write(&state.kept);
+                self.save(&state);
             }
             Event::RowButton { row, button, .. } => {
                 let Some(account) = found(&state, row) else {
@@ -356,7 +441,7 @@ impl Hub {
                 };
                 match button.as_str() {
                     "card" if account.service == Service::Claude => self.world.browse(CLAUDE),
-                    "card" => state.view = View::Card(account, None),
+                    "card" => self.offer(&mut state, account),
                     "use" => self.redeem(&mut state, account),
                     "sign" => self.sign_in(&mut state, account),
                     // Not while it is being used: what came of it is to be read.
@@ -369,64 +454,122 @@ impl Hub {
         self.show(&state);
     }
 
-    fn program(&self, account: Account) -> Option<PathBuf> {
-        self.world.find(account.service)
-    }
-
-    /// Uses the card that is over first. Only what the person pressed on the panel that asked comes here.
-    fn redeem(self: &Arc<Self>, state: &mut State, account: Account) {
-        let asked = matches!(state.view, View::Card(of, _) if of == account);
-        if !asked || state.spending.is_some() {
-            return;
-        }
-        let Some(program) = self.program(account) else {
-            state.view = View::Card(account, Some(Outcome::Unsent));
-            return;
-        };
+    /// Asks the person about the card that is over first, or once more about one that nobody knows the end of.
+    fn offer(&self, state: &mut State, account: Account) {
+        let now = self.world.now();
         let Some(reading) = state.kept.said.get(&account) else {
             return;
         };
-        let now = self.world.now();
-        let pending = state.kept.pending.get(&account);
-        let pending = match pending.filter(|p| p.mail == reading.mail) {
-            Some(pending) => pending.clone(),
-            None => {
-                let Some(card) = reading.cards(now).first().copied() else {
-                    state.view = View::Card(account, Some(Outcome::NoCard));
-                    return;
-                };
-                Pending {
-                    key: key(),
-                    card: card.id.clone(),
-                    mail: reading.mail.clone(),
-                }
-            }
+        let Some(mail) = &reading.mail else { return };
+        let service = account.service;
+        let mut before = state.kept.pending.iter();
+        let before = before.find(|p| p.service == service && p.mail == *mail);
+        let pending = match (before, reading.cards(now).first()) {
+            (Some(before), _) => before.clone(),
+            (None, Some(card)) => Pending {
+                key: key(),
+                service,
+                mail: mail.clone(),
+                card: card.id.clone(),
+                expires: card.expires,
+            },
+            (None, None) => return,
         };
-        state.kept.pending.insert(account, pending.clone());
-        // Without its key kept, it could be used twice.
-        if !self.store.write(&state.kept) {
-            state.kept.pending.remove(&account);
-            state.view = View::Card(account, Some(Outcome::Unsent));
-            return;
-        }
-        state.spending = Some(account);
-        state.view = View::Card(account, None);
-        let hub = self.clone();
-        std::thread::spawn(move || {
-            let outcome = hub.world.redeem(account, &program, &pending);
-            hub.redeemed(account, &program, outcome);
+        state.view = View::Card(Using {
+            account,
+            asked: state.kept.pending.contains(&pending),
+            pending,
+            outcome: None,
         });
     }
 
-    fn redeemed(&self, account: Account, program: &std::path::Path, outcome: Outcome) {
+    /// Uses the card the person was asked about, and no other. Only what was pressed on the panel that asked comes here.
+    fn redeem(self: &Arc<Self>, state: &mut State, account: Account) {
+        let View::Card(using) = &state.view else {
+            return;
+        };
+        let open = matches!(using.outcome, None | Some(Outcome::Unsure));
+        if using.account != account || !open || state.spending.is_some() {
+            return;
+        }
+        let (pending, asked) = (using.pending.clone(), using.asked);
+        let program = self.world.find(account.service);
+        let program = match self.ready(state, account, &pending, asked) {
+            Ok(()) => program.ok_or(Outcome::Unsent),
+            Err(outcome) => Err(outcome),
+        };
+        // Without its key kept, it could be used twice.
+        let program = program.and_then(|program| {
+            if !asked {
+                state.kept.pending.push(pending.clone());
+                if !self.save(state) {
+                    state.kept.pending.pop();
+                    return Err(Outcome::Unsent);
+                }
+            }
+            Ok(program)
+        });
+        let View::Card(using) = &mut state.view else {
+            return;
+        };
+        let program = match program {
+            Ok(program) => program,
+            Err(outcome) => {
+                using.outcome = Some(outcome);
+                return;
+            }
+        };
+        (using.asked, using.outcome) = (true, None);
+        state.spending = Some(account);
+        let hub = self.clone();
+        std::thread::spawn(move || {
+            let outcome = hub.world.redeem(account, &program, &pending);
+            hub.redeemed(account, &program, &pending, !asked, outcome);
+        });
+    }
+
+    /// Whether it is still as the person was told.
+    fn ready(
+        &self,
+        state: &State,
+        account: Account,
+        pending: &Pending,
+        asked: bool,
+    ) -> Result<(), Outcome> {
+        let reading = state.kept.said.get(&account).ok_or(Outcome::Unsent)?;
+        if reading.mail.as_ref() != Some(&pending.mail) {
+            return Err(Outcome::Elsewhere);
+        }
+        let there = if asked {
+            state.kept.pending.contains(pending)
+        } else {
+            let cards = reading.cards(self.world.now());
+            let same = |c: &&Card| c.id == pending.card && c.expires == pending.expires;
+            cards.iter().any(same)
+        };
+        there.then_some(()).ok_or(Outcome::Gone)
+    }
+
+    /// `first`: it was asked for the first time.
+    fn redeemed(
+        &self,
+        account: Account,
+        program: &Path,
+        pending: &Pending,
+        first: bool,
+        outcome: Outcome,
+    ) {
         let before = {
             let mut state = self.state();
-            if !matches!(
-                outcome,
-                Outcome::Unsure | Outcome::Unsent | Outcome::Elsewhere
-            ) {
-                state.kept.pending.remove(&account);
-                self.store.write(&state.kept);
+            let over = match outcome {
+                Outcome::Unsure => false,
+                // This time nothing was asked. The time before it may have been.
+                Outcome::Unsent | Outcome::Elsewhere | Outcome::Gone => first,
+                _ => true,
+            };
+            if over {
+                state.kept.pending.retain(|p| p != pending);
+                self.save(&state);
             }
             state.kept.said.get(&account).cloned()
         };
@@ -447,29 +590,44 @@ impl Hub {
         }
         let mut state = self.state();
         state.spending = None;
-        // It is on the list no more: it was used.
-        let gone = outcome == Outcome::Unsure && !state.kept.pending.contains_key(&account);
-        let outcome = if gone { Outcome::Already } else { outcome };
-        if matches!(state.view, View::Card(of, _) if of == account) {
-            state.view = View::Card(account, Some(outcome));
+        let gone = outcome == Outcome::Unsure && !state.kept.pending.contains(pending);
+        if let View::Card(using) = &mut state.view {
+            if using.pending == *pending {
+                using.outcome = Some(if gone { Outcome::Gone } else { outcome });
+            }
         }
         self.show(&state);
     }
 
     fn add(self: &Arc<Self>, state: &mut State, service: Service) {
-        let taken = |number| state.kept.added.contains(&Account { service, number });
-        let number = (2..=u8::MAX).find(|n| !taken(*n));
-        if let Some(number) = number.filter(|_| state.signing.is_none()) {
-            let account = Account { service, number };
-            // What an older try left there.
-            self.store.forget(account);
-            self.sign_in(state, account);
+        if state.signing.is_some() || state.kept.added.len() >= MOST {
+            return;
         }
+        // Not where there is a folder: whatever it is, it is not this one's.
+        let free = |account: &Account| {
+            let kept = &state.kept;
+            !kept.added.contains(account)
+                && !kept.unwanted.contains(account)
+                && !self.store.of(*account).exists()
+        };
+        let mut all = (2..=u8::MAX).map(|number| Account { service, number });
+        let Some(account) = all.find(free) else {
+            return;
+        };
+        // Until it is signed in, its folder is to go.
+        state.kept.unwanted.insert(account);
+        if !self.save(state) {
+            state.kept.unwanted.remove(&account);
+            state.view = View::Edit { more: false };
+            state.note = "设置保存不了，暂时不能添加账号".into();
+            return;
+        }
+        self.sign_in(state, account);
     }
 
     /// The person signs in in the browser, which closes the panel: this goes on without it.
     fn sign_in(self: &Arc<Self>, state: &mut State, account: Account) {
-        let Some(program) = self.program(account) else {
+        let Some(program) = self.world.find(account.service) else {
             return;
         };
         if state.signing.is_some() || !account.added() {
@@ -486,13 +644,15 @@ impl Hub {
         std::thread::spawn(move || {
             let signed = hub.world.sign_in(account, &program, &stop);
             let said = signed.and_then(|()| hub.world.ask(account, &program, true));
-            hub.signed_in(account, said, stop.load(Ordering::Relaxed));
+            hub.signed_in(account, said, &stop);
         });
     }
 
-    fn signed_in(&self, account: Account, said: Result<Said, Failure>, stopped: bool) {
+    fn signed_in(&self, account: Account, said: Result<Said, Failure>, stop: &AtomicBool) {
         let mut state = self.state();
         state.signing = None;
+        // Under the lock, as it is set: what was given up until now is.
+        let stopped = stop.load(Ordering::Relaxed);
         let name = account.service.name();
         let new = !state.kept.added.contains(&account);
         let twice = |mail: &str| {
@@ -502,6 +662,7 @@ impl Hub {
             state.kept.said.iter().any(same)
         };
         let (note, level) = match &said {
+            Ok(_) if new && stopped => ("已取消登录".into(), Level::Info),
             Ok(said) if new && said.mail.as_deref().is_some_and(twice) => {
                 let mail = said.mail.as_deref().unwrap_or_default();
                 (
@@ -511,18 +672,24 @@ impl Hub {
             }
             Ok(said) => {
                 let mail = said.mail.as_deref().unwrap_or(name);
-                let note = format!("已添加 {mail}");
+                let before = state.kept.clone();
                 if new && state.shown().len() >= MAX_GAUGES {
                     state.kept.off.insert(account);
                 }
                 state.kept.added.insert(account);
-                (note, Level::Info)
+                state.kept.unwanted.remove(&account);
+                if new && !self.save(&state) {
+                    state.kept = before;
+                    ("设置保存不了，没有添加这个账号".into(), Level::Warning)
+                } else {
+                    (format!("已添加 {mail}"), Level::Info)
+                }
             }
             Err(_) if stopped => ("已取消登录".into(), Level::Info),
             Err(_) => (format!("{name} 没有登录成功"), Level::Warning),
         };
         if !state.kept.added.contains(&account) {
-            self.store.forget(account);
+            self.sweep(&mut state);
         } else if said.is_ok() {
             self.keep(&mut state, account, said);
         }
@@ -544,14 +711,25 @@ impl Hub {
             state.note = "正在查询这个账号，请稍后再移除".into();
             return;
         }
-        state.now.remove(&account);
+        let before = state.kept.clone();
         let kept = &mut state.kept;
         kept.added.remove(&account);
         kept.off.remove(&account);
         kept.said.remove(&account);
-        kept.pending.remove(&account);
-        self.store.write(kept);
-        self.store.forget(account);
+        kept.unwanted.insert(account);
+        // Its sign-in goes only once nothing says that it is there.
+        if !self.save(state) {
+            state.kept = before;
+            state.note = "设置保存不了，没有移除".into();
+            return;
+        }
+        state.now.remove(&account);
+        self.sweep(state);
+        state.note = if state.kept.unwanted.contains(&account) {
+            "已移除，但有登录文件暂时删不掉，之后会再试".into()
+        } else {
+            String::new()
+        };
     }
 }
 
@@ -575,6 +753,7 @@ mod tests {
     use ft_plugin_guest::core::protocol::{Gauge, Glow, GlowLook};
     use ft_plugin_guest::core::ui::{Dial, Kind, Tree};
     use ft_plugin_guest::sent;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::time::Instant;
 
     const NOW: u64 = 1_798_200_000;
@@ -612,7 +791,7 @@ mod tests {
         Said {
             limits,
             mail: (!mail.is_empty()).then(|| mail.into()),
-            cards: Vec::new(),
+            ..Said::default()
         }
     }
 
@@ -627,6 +806,7 @@ mod tests {
         };
         Said {
             cards: cards.iter().map(card).collect(),
+            listed: true,
             ..said("a@example.com", vec![week(left)])
         }
     }
@@ -806,10 +986,8 @@ mod tests {
         let dial = &out.dials()[0];
         let wanted = ("没有登录", "在终端运行 codex\n登录后按「更新」");
         assert_eq!((dial.label.as_str(), dial.note.as_str()), wanted);
-        assert_eq!(Store::new(folder.0.clone()).read(), Kept::default());
-        // What is kept and cannot be read is asked for again.
-        std::fs::write(folder.0.join("kept.json"), "{").unwrap();
-        assert_eq!(settled(&hub(&folder, &world)).gauges.len(), 1);
+        let kept = Store::new(folder.0.clone()).read();
+        assert_eq!(kept, Some(Kept::default()));
     }
 
     #[test]
@@ -827,7 +1005,7 @@ mod tests {
         // It says none where it was not asked: the one before stays.
         lock(&world.says).insert(GEMINI, Ok(said("", vec![week(50.0)])));
         assert_eq!(look(300, false), [(GEMINI, false)]);
-        let kept = Store::new(folder.0.clone()).read();
+        let kept = Store::new(folder.0.clone()).read().unwrap();
         let mail = kept.said[&GEMINI].mail.as_deref();
         assert_eq!(mail, Some("a@example.com"));
         assert_eq!(look(400, true), [(GEMINI, true)]);
@@ -1007,7 +1185,7 @@ mod tests {
         assert_eq!(dial.subtitle, "ChatGPT · a@example.com");
         assert!(dial.note.contains("从 24% 恢复到 100%"), "{}", dial.note);
         assert!(
-            dial.note.ends_with("你有 2 张，最早的明天 12:00 到期。"),
+            dial.note.ends_with("你有 2 张，这张明天 12:00 到期。"),
             "{}",
             dial.note
         );
@@ -1023,11 +1201,15 @@ mod tests {
         let used = lock(&world.used).clone();
         assert_eq!(used.len(), 1, "a second press does nothing");
         assert_eq!(used[0].card.as_deref(), Some("soon"));
-        assert_eq!(used[0].mail.as_deref(), Some("a@example.com"));
+        assert_eq!(used[0].mail, "a@example.com");
         let store = Store::new(folder.0.clone());
-        assert_eq!(store.read().pending[&CODEX], used[0]);
+        assert_eq!(store.read().unwrap().pending, used);
         press(&hub, CODEX, "use");
-        assert_eq!(settled(&hub).dials()[0].title, "没有连上");
+        let unsent = settled(&hub);
+        let dial = &unsent.dials()[0];
+        assert_eq!(dial.title, "这次没有问成");
+        assert!(dial.note.contains("还是不知道"), "{}", dial.note);
+        assert_eq!(store.read().unwrap().pending, used);
 
         let next = self::hub(&folder, &world);
         next.open();
@@ -1046,7 +1228,7 @@ mod tests {
             used.len() == 3 && used.iter().all(|u| *u == used[0]),
             "one key"
         );
-        assert!(store.read().pending.is_empty());
+        assert!(store.read().unwrap().pending.is_empty());
 
         // It came to an end with no panel there: the next one says so, and only that one.
         press(&next, CODEX, "back");
@@ -1073,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_that_is_gone_was_used_whatever_was_heard() {
+    fn a_card_that_is_gone_is_not_asked_about_again_nor_told_as_used() {
         let folder = Folder::new();
         let world = world(&[(CODEX, Ok(with_card(24.0, &[("a", DAY)])))]);
         let hub = hub(&folder, &world);
@@ -1083,8 +1265,37 @@ mod tests {
         *lock(&world.outcomes) = vec![Outcome::Unsure];
         lock(&world.says).insert(CODEX, Ok(with_card(100.0, &[])));
         press(&hub, CODEX, "use");
-        assert_eq!(settled(&hub).dials()[0].title, "已经重置");
-        assert!(Store::new(folder.0.clone()).read().pending.is_empty());
+        assert_eq!(settled(&hub).dials()[0].title, "这张重置卡不在了");
+        let store = Store::new(folder.0.clone());
+        let pending = || store.read().unwrap().pending;
+        assert_eq!(pending(), []);
+
+        // It is found out while the person is asked to try again.
+        let look = |said: Said| {
+            lock(&world.says).insert(CODEX, Ok(said));
+            hub.look(true);
+            settled(&hub)
+        };
+        press(&hub, CODEX, "back");
+        look(with_card(24.0, &[("c", DAY)]));
+        press(&hub, CODEX, "card");
+        *lock(&world.outcomes) = vec![Outcome::Unsure];
+        press(&hub, CODEX, "use");
+        assert_eq!(settled(&hub).dials()[0].title, "没有收到确认");
+        assert_eq!(pending().len(), 1);
+        // A mere number says nothing of this one.
+        let counted = Said {
+            cards: vec![Card::default()],
+            listed: false,
+            ..with_card(24.0, &[])
+        };
+        assert_eq!(look(counted).dials()[0].title, "没有收到确认");
+        assert_eq!(pending().len(), 1);
+        let gone = look(with_card(24.0, &[("d", DAY)]));
+        assert_eq!(gone.dials()[0].title, "这张重置卡不在了");
+        press(&hub, CODEX, "use");
+        settled(&hub);
+        assert_eq!((lock(&world.used).len(), pending().len()), (2, 0));
 
         // Claude's are used on its page.
         let cards = with_card(50.0, &[("b", DAY)]);
@@ -1095,7 +1306,252 @@ mod tests {
         press(&hub, CLAUDE, "use");
         settled(&hub);
         assert_eq!(*lock(&world.browsed), [super::CLAUDE]);
-        assert_eq!(lock(&world.used).len(), 1);
+        assert_eq!(lock(&world.used).len(), 2);
+    }
+
+    #[test]
+    fn only_the_card_that_was_shown_is_used_and_only_for_who_was_shown() {
+        let folder = Folder::new();
+        let cards = with_card(24.0, &[("soon", 60), ("later", DAY)]);
+        let world = world(&[(CODEX, Ok(cards.clone()))]);
+        let hub = hub(&folder, &world);
+        hub.open();
+        settled(&hub);
+        let title = || {
+            press(&hub, CODEX, "use");
+            settled(&hub).dials()[0].title.clone()
+        };
+        // It is over while the person thinks. The other is another question.
+        press(&hub, CODEX, "card");
+        world.now.store(NOW + 61, Ordering::Relaxed);
+        assert_eq!(title(), "这张重置卡不在了");
+        press(&hub, CODEX, "back");
+
+        // Somebody else signs in meanwhile.
+        press(&hub, CODEX, "card");
+        let mut other = cards.clone();
+        other.mail = Some("b@example.com".into());
+        lock(&world.says).insert(CODEX, Ok(other));
+        hub.look(true);
+        settled(&hub);
+        assert_eq!(title(), "账号换了");
+        press(&hub, CODEX, "back");
+
+        // It cannot be kept.
+        press(&hub, CODEX, "card");
+        std::fs::create_dir(folder.0.join("kept.json.new")).unwrap();
+        assert_eq!(title(), "这次没有问成");
+        std::fs::remove_dir(folder.0.join("kept.json.new")).unwrap();
+        press(&hub, CODEX, "back");
+
+        // Nobody says whose it is.
+        lock(&world.says).insert(CODEX, Err(Failure::SignedOut));
+        click(&hub, "again");
+        let nobody = Said {
+            mail: None,
+            ..cards
+        };
+        lock(&world.says).insert(CODEX, Ok(nobody));
+        let dials = click(&hub, "again");
+        assert!(!dials.dials()[0].buttons[0].enabled);
+        press(&hub, CODEX, "card");
+        press(&hub, CODEX, "use");
+        assert_eq!(settled(&hub).dials()[0].title, "ChatGPT");
+        assert_eq!(*lock(&world.used), []);
+        let kept = Store::new(folder.0.clone()).read().unwrap();
+        assert_eq!(kept.pending, []);
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_left_as_it_is_until_the_person_begins_anew() {
+        let folder = Folder::new();
+        let one = said("one@example.com", vec![week(87.0)]);
+        let two = said("two@example.com", vec![week(42.0)]);
+        let world = world(&[(GEMINI, Ok(one)), (SECOND, Ok(two))]);
+        let store = Store::new(folder.0.clone());
+        std::fs::create_dir_all(store.of(SECOND)).unwrap();
+        let file = folder.0.join("kept.json");
+        std::fs::write(&file, "{").unwrap();
+        let hub = hub(&folder, &world);
+        hub.open();
+        let now = settled(&hub);
+        assert_eq!(now.gauges.len(), 1);
+        assert_eq!(now.text("when"), "读不了保存的设置，改动不会保存");
+        click(&hub, "add");
+        click(&hub, "new.agy");
+        assert!(hub.state().signing.is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{");
+        assert!(store.of(SECOND).exists());
+
+        click(&hub, "done");
+        let anew = click(&hub, "restart");
+        assert_eq!(anew.gauges.len(), 2, "the account that was added is there");
+        assert!(!anew.has("restart"));
+        assert!(store.read().unwrap().added.contains(&SECOND));
+        let beside = folder.0.join(format!("kept.json.{NOW}.bad"));
+        assert_eq!(std::fs::read(beside).unwrap(), b"{");
+
+        // It was only held by another program for a while.
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let next = self::hub(&folder, &world);
+        next.open();
+        assert!(settled(&next).has("restart"));
+        std::fs::write(&file, good).unwrap();
+        next.look(false);
+        let back = settled(&next);
+        assert!(!back.has("restart") && back.gauges.len() == 2);
+    }
+
+    #[test]
+    fn no_more_accounts_are_asked_than_there_are_rings() {
+        let folder = Folder::new();
+        let gemini = |number| Account {
+            service: Service::Gemini,
+            number,
+        };
+        let any = || Ok(said("", vec![week(50.0)]));
+        let world = world(&[(CLAUDE, any()), (GEMINI, any())]);
+        lock(&world.says).extend((2..=5).map(|n| (gemini(n), any())));
+        let kept = r#"{"off":["grok"],"added":["agy-2","agy-3","agy-4","agy-5"]}"#;
+        std::fs::write(folder.0.join("kept.json"), kept).unwrap();
+        let hub = hub(&folder, &world);
+        hub.open();
+        assert_eq!(settled(&hub).gauges.len(), 5);
+        let five = [CLAUDE, GEMINI, SECOND, gemini(3), gemini(4)];
+        assert_eq!(asked(&world), five);
+        let store = Store::new(folder.0.clone());
+        assert_eq!(store.read().unwrap().off, [GROK, gemini(5)].into());
+        let switch = |id: &str, on| {
+            let id = id.into();
+            hub.event(&Event::Switched { id, on });
+            settled(&hub)
+        };
+        switch("agy-5", true);
+        assert_eq!(asked(&world), [], "there is no room");
+
+        // Two programs are installed later: the one that is off can be switched on, and none pushes out what is seen.
+        lock(&world.says).extend([(CODEX, any()), (GROK, any())]);
+        click(&hub, "again");
+        assert_eq!(asked(&world), five);
+        assert!(store.read().unwrap().off.contains(&CODEX));
+        switch("agy-4", false);
+        assert_eq!(switch("grok", true).gauges.len(), 5);
+        assert_eq!(asked(&world), [GROK]);
+    }
+
+    #[test]
+    fn accounts_are_kept_or_not_as_the_person_is_told() {
+        let folder = Folder::new();
+        let one = said("one@example.com", vec![week(87.0)]);
+        let two = said("two@example.com", vec![week(42.0)]);
+        let world = world(&[(GEMINI, Ok(one)), (SECOND, Ok(two))]);
+        let hub = hub(&folder, &world);
+        let store = Store::new(folder.0.clone());
+        let blocked = folder.0.join("kept.json.new");
+        hub.open();
+        settled(&hub);
+        let add = || {
+            let id = "new.agy".into();
+            hub.event(&Event::Clicked { id });
+        };
+        // It is given up while the program is asked who it is.
+        add();
+        std::fs::create_dir_all(store.of(SECOND)).unwrap();
+        assert!(store.read().unwrap().unwanted.contains(&SECOND));
+        let held = lock(&world.says);
+        *lock(&world.signs) = Some(Ok(()));
+        while lock(&world.signs).is_some() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        hub.event(&Event::Clicked { id: "stop".into() });
+        drop(held);
+        assert_eq!(settled(&hub).text("note"), "已取消登录");
+        assert!(!store.of(SECOND).exists());
+        assert_eq!(store.read().unwrap().unwanted, [].into());
+
+        // Nothing can be kept, before and after.
+        std::fs::create_dir(&blocked).unwrap();
+        add();
+        let not = settled(&hub);
+        assert_eq!(not.text("note"), "设置保存不了，暂时不能添加账号");
+        std::fs::remove_dir(&blocked).unwrap();
+        add();
+        std::fs::create_dir_all(store.of(SECOND)).unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+        *lock(&world.signs) = Some(Ok(()));
+        let not = settled(&hub);
+        assert_eq!(not.text("note"), "设置保存不了，没有添加这个账号");
+        assert!(!not.has("words.agy-2") && !store.of(SECOND).exists());
+        std::fs::remove_dir(&blocked).unwrap();
+
+        // Nor when it is taken away: it stays.
+        add();
+        std::fs::create_dir_all(store.of(SECOND)).unwrap();
+        *lock(&world.signs) = Some(Ok(()));
+        assert!(settled(&hub).has("words.agy-2"));
+        std::fs::create_dir(&blocked).unwrap();
+        click(&hub, "remove.agy-2");
+        let not = click(&hub, "remove.agy-2");
+        assert_eq!(not.text("note"), "设置保存不了，没有移除");
+        assert!(not.has("words.agy-2") && store.of(SECOND).exists());
+        std::fs::remove_dir(&blocked).unwrap();
+
+        // A file of it is in use: it goes the next time.
+        let file = store.of(SECOND).join("in use");
+        let open = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(file)
+            .unwrap();
+        click(&hub, "remove.agy-2");
+        let later = click(&hub, "remove.agy-2");
+        let note = "已移除，但有登录文件暂时删不掉，之后会再试";
+        assert_eq!(later.text("note"), note);
+        assert!(!later.has("words.agy-2") && store.of(SECOND).exists());
+        drop(open);
+        hub.look(false);
+        settled(&hub);
+        assert!(!store.of(SECOND).exists());
+    }
+
+    #[test]
+    fn there_is_an_end_to_adding_accounts() {
+        let folder = Folder::new();
+        let world = world(&[(GEMINI, Ok(said("", vec![week(50.0)])))]);
+        let kept = |added: u8| Kept {
+            added: (2..=u8::MAX)
+                .take(added.into())
+                .map(|number| Account {
+                    service: Service::Gemini,
+                    number,
+                })
+                .collect(),
+            ..Kept::default()
+        };
+        let any = || Ok(said("", vec![week(50.0)]));
+        let all = kept(u8::MAX - 1).added;
+        lock(&world.says).extend(all.into_iter().map(|a| (a, any())));
+        let store = Store::new(folder.0.clone());
+        let more = |added: u8| {
+            assert!(store.write(&kept(added)));
+            let hub = hub(&folder, &world);
+            hub.open();
+            settled(&hub);
+            // Each page is checked as FinalTools does.
+            let edit = click(&hub, "edit");
+            hub.event(&Event::Clicked {
+                id: "new.agy".into(),
+            });
+            let signing = hub.state().signing.is_some();
+            click(&hub, "stop");
+            assert_eq!(edit.has("add"), signing);
+            signing
+        };
+        assert!(more(MOST as u8 - 1));
+        assert!(!more(MOST as u8));
+        assert!(!more(u8::MAX - 1));
     }
 
     #[test]
@@ -1150,7 +1606,7 @@ mod tests {
             (2, "T")
         );
         assert!(store.of(SECOND).exists());
-        assert!(store.read().added.contains(&SECOND));
+        assert!(store.read().unwrap().added.contains(&SECOND));
 
         // It is signed out some day, and in again.
         lock(&world.says).insert(SECOND, Err(Failure::SignedOut));
@@ -1171,16 +1627,18 @@ mod tests {
         click(&hub, "remove.agy");
         click(&hub, "remove.agy");
         assert!(!store.of(SECOND).exists());
-        let kept = store.read();
+        let kept = store.read().unwrap();
         assert!(kept.added.is_empty() && kept.said.contains_key(&GEMINI));
 
-        // A sign-in that nobody finished is gone with the next process, and not where nothing can be read.
+        // A sign-in that nobody finished is gone with the next process, and a folder of nobody knows what stays.
         sign(None);
-        std::fs::write(folder.0.join("kept.json"), "{").unwrap();
-        store.read();
+        self::hub(&folder, &world);
         assert!(store.of(SECOND).exists());
-        store.write(&kept);
-        store.read();
+        store.write(&Kept {
+            unwanted: [SECOND].into(),
+            ..kept
+        });
+        self::hub(&folder, &world);
         assert!(!store.of(SECOND).exists());
     }
 

@@ -139,6 +139,10 @@ impl Limit {
         }
     }
 
+    fn holds(&self, now: u64) -> bool {
+        self.resets.is_none_or(|resets| resets > now)
+    }
+
     pub fn name(&self) -> String {
         match self.minutes {
             0 => "目前".into(),
@@ -161,6 +165,12 @@ pub struct Card {
     pub expires: Option<u64>,
 }
 
+impl Card {
+    fn holds(&self, now: u64) -> bool {
+        self.expires.is_none_or(|expires| expires > now)
+    }
+}
+
 /// What a service's program said.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -177,23 +187,21 @@ pub struct Reading {
 impl Reading {
     /// Those that still hold at `now`, the longest first: one that started anew since says nothing any more.
     pub fn limits(&self, now: u64) -> Vec<&Limit> {
-        let holds = |l: &&Limit| l.resets.is_none_or(|r| r > now);
-        let mut limits: Vec<_> = self.limits.iter().filter(holds).collect();
+        let mut limits: Vec<_> = self.limits.iter().filter(|l| l.holds(now)).collect();
         limits.sort_by_key(|l| std::cmp::Reverse(l.minutes));
         limits
     }
 
     /// Those that can be used yet, the one that is over first at the beginning.
     pub fn cards(&self, now: u64) -> Vec<&Card> {
-        let holds = |c: &&Card| c.expires.is_none_or(|e| e > now);
-        let mut cards: Vec<_> = self.cards.iter().filter(holds).collect();
+        let mut cards: Vec<_> = self.cards.iter().filter(|c| c.holds(now)).collect();
         cards.sort_by_key(|c| c.expires.unwrap_or(u64::MAX));
         cards
     }
 
     /// Whether nothing it says is over.
     pub fn holds(&self, now: u64) -> bool {
-        self.limits(now).len() == self.limits.len() && self.cards(now).len() == self.cards.len()
+        self.limits.iter().all(|l| l.holds(now)) && self.cards.iter().all(|c| c.holds(now))
     }
 }
 
