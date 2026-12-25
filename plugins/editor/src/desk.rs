@@ -1,27 +1,34 @@
 //! One window: the bars, the document in the middle, and what happens to its file.
 
 mod bars;
+mod menus;
+mod signing;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tools;
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpdoc::{DocumentSource, EditorSurface, EditorView};
 use gpdoc_plugin::prelude::*;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, rems, App, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable,
+    canvas, div, px, rems, App, DispatchPhase, Entity, ExternalPaths, FocusHandle, Focusable, Hsla,
     KeyDownEvent, PathPromptOptions, ScrollDelta, ScrollEvent, SharedString, Subscription, Task,
     Window,
 };
 
 use crate::app::{self, Shared};
-use crate::file::{self, hash, File, Kind, SaveError};
+use crate::file::{self, hash, File, Kind, SaveError, Whole};
 use crate::md::{self, Source};
+use crate::pdf::{Found, Insert, Paper, PdfView, Refused, Told, Typed};
 use crate::plain::{Changed, Place, PlainView};
-use crate::store::{Body, Draft};
+use crate::store::{Body, Draft, Store};
 use crate::text::Code;
+use crate::word::{self, Editor, Moved, WordView};
 use crate::{nodes, rich, theme};
 
 /// Longer Markdown files open as source, which is as quick for any length.
@@ -46,7 +53,12 @@ enum Page {
         source: Box<Source>,
     },
     Plain(Entity<PlainView>),
+    Word(Entity<WordView>),
+    Pdf(Entity<PdfView>),
 }
+
+const OTHER: &str = "文件已经重新打开过，没有放进去，请再选一次";
+const NO_PICTURE: &str = "这不是能放进来的图片";
 
 /// What a box below the buttons is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +66,17 @@ enum For {
     Find,
     Link,
     Language,
+}
+
+/// The row below the buttons, with a box to type in.
+#[derive(Clone)]
+struct Entry {
+    what: For,
+    field: Entity<PlainView>,
+    /// What is put in the place of what is found.
+    with: Option<Entity<PlainView>>,
+    /// Which of all that were found this is.
+    nth: Option<(usize, usize)>,
 }
 
 /// What an answer to a question does.
@@ -68,6 +91,10 @@ enum Then {
     Replace,
     Utf8,
     Discard,
+    /// Puts words over the ones of a PDF that could not be changed.
+    Cover,
+    /// Throws this one of the drafts away.
+    Drop(usize),
 }
 
 /// A place to save to, and what was there when it was chosen ([`file::seen`]).
@@ -101,19 +128,31 @@ pub struct Desk {
     status: SharedString,
     /// It is something that went wrong.
     alarm: bool,
+    /// It is about the change that is told of next, which does not take it away.
+    told: bool,
     question: Option<Question>,
     /// The save the question is about.
     asked: Order,
     /// Closes once it is saved.
     closing: bool,
-    entry: Option<(For, Entity<PlainView>)>,
+    entry: Option<Entry>,
+    /// What is open below a button, and where.
+    menu: Option<(menus::Menu, f32)>,
+    /// The rows and columns of a new table under the mouse.
+    pick: (usize, usize),
+    /// What is drawn on the pad for signatures.
+    ink: signing::Ink,
     zoom: f32,
     /// Where the draft is kept, and whether one is.
     place: PathBuf,
     kept: bool,
     keeping: Option<Task<()>>,
     seen: u64,
+    /// What listens to the box that is typed in.
+    typed: Option<Subscription>,
     watch: Vec<Subscription>,
+    /// How many words the document of this revision has.
+    count: std::cell::Cell<(u64, usize)>,
     /// For the page a window begins with.
     recent: Vec<PathBuf>,
     drafts: Vec<(PathBuf, Draft)>,
@@ -142,16 +181,22 @@ impl Desk {
             saved: hash(b""),
             status: SharedString::default(),
             alarm: false,
+            told: false,
             question: None,
             asked: Order::default(),
             closing: false,
             entry: None,
+            menu: None,
+            pick: (0, 0),
+            ink: signing::Ink::default(),
             zoom: store.zoom(),
             place: store.place(),
             kept: false,
             keeping: None,
             seen: 0,
+            typed: None,
             watch: vec![active],
+            count: Default::default(),
             recent: Vec::new(),
             drafts: Vec::new(),
         };
@@ -170,7 +215,15 @@ impl Desk {
             Begin::New(kind) => {
                 self.file = File::new(kind);
                 self.kind = kind;
-                self.show("", kind == Kind::Markdown, true, window, cx);
+                match kind {
+                    Kind::Word => {
+                        let editor = Editor::open(word::pack::new().into());
+                        if let Ok(editor) = editor {
+                            self.show_word(editor, true, window, cx);
+                        }
+                    }
+                    _ => self.show("", kind == Kind::Markdown, true, window, cx),
+                }
             }
             Begin::Draft(place, draft) => self.resume(&place, draft, window, cx),
         }
@@ -206,6 +259,16 @@ impl Desk {
                 let focus = view.focus_handle(cx);
                 window.focus(&focus, cx);
             }
+            Page::Word(view) => {
+                let focus = view.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+            // The keys stay with what is typed on a page.
+            Page::Pdf(view) if view.read(cx).typing() => {}
+            Page::Pdf(view) => {
+                let focus = view.focus_handle(cx);
+                window.focus(&focus, cx);
+            }
         }
     }
 
@@ -214,23 +277,45 @@ impl Desk {
             Page::Start => 0,
             Page::Rich { view, .. } => view.read(cx).editor().revision(),
             Page::Plain(view) => view.read(cx).buffer.revision(),
+            Page::Word(view) => view.read(cx).editor.revision(),
+            Page::Pdf(view) => view.read(cx).paper.revision(),
         }
     }
 
     fn dirty(&self, cx: &App) -> bool {
-        !matches!(self.page, Page::Start) && self.clean != Some(self.revision(cx))
+        let typing = matches!(&self.page, Page::Pdf(view) if view.read(cx).unsettled(cx));
+        !matches!(self.page, Page::Start) && self.clean != Some(self.revision(cx)) || typing
     }
 
     /// As [`Desk::dirty`], but typed and taken back it is no change.
     fn differs(&self, cx: &App) -> bool {
         let same = |text: &str| hash(text.as_bytes()) == self.saved;
-        self.dirty(cx) && !self.text(cx).is_ok_and(|(text, _)| same(&text))
+        self.dirty(cx) && !(self.kind.text() && self.text(cx).is_ok_and(|(text, _)| same(&text)))
     }
 
-    /// The document as it would be in the file, and the beginnings of the paragraphs that lose a mark there.
+    /// The document as it would be in the file: a text, or the bytes of another kind of file. With it the beginnings of
+    /// the paragraphs that lose a mark there.
+    fn whole(&self, cx: &App) -> Result<(Body, Vec<String>), String> {
+        if let Page::Word(view) = &self.page {
+            let bytes = view.read(cx).editor.write()?;
+            return Ok((Body::Bytes(bytes.into()), Vec::new()));
+        }
+        if let Page::Pdf(view) = &self.page {
+            let bytes = view.read(cx).paper.write()?;
+            return Ok((Body::Bytes(bytes.into()), Vec::new()));
+        }
+        match self.text(cx) {
+            Ok((text, lost)) => Ok((Body::Text(text), lost)),
+            Err(where_) => Err(format!(
+                "没有保存：Markdown 写不出“{where_}”这一段现在的样子，请改一下它再保存"
+            )),
+        }
+    }
+
+    /// A text as it would be in the file.
     fn text(&self, cx: &App) -> Result<(String, Vec<String>), String> {
         match &self.page {
-            Page::Start => Ok(Default::default()),
+            Page::Start | Page::Word(_) | Page::Pdf(_) => Ok(Default::default()),
             Page::Plain(view) => Ok((view.read(cx).buffer.text(), Vec::new())),
             Page::Rich { view, source } => {
                 let blocks = view.read(cx).editor().document().blocks();
@@ -275,6 +360,152 @@ impl Desk {
         cx.notify();
     }
 
+    fn show_word(
+        &mut self,
+        editor: Editor,
+        clean: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.entry = None;
+        let (zoom, locked) = (self.zoom, self.file.locked.is_some());
+        let view = cx.new(|cx| {
+            let mut view = WordView::new(editor, cx);
+            view.locked = locked;
+            view.set_zoom(zoom, cx);
+            view
+        });
+        self.watch.truncate(1);
+        self.watch.push(
+            cx.subscribe_in(&view, window, |desk, _, _: &Changed, window, cx| {
+                desk.touched(window, cx);
+            }),
+        );
+        // The buttons show what the caret is in.
+        self.watch
+            .push(cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()));
+        self.page = Page::Word(view);
+        self.count = Default::default();
+        self.seen = self.revision(cx);
+        self.clean = clean.then_some(self.seen);
+        self.name(window, cx);
+        cx.notify();
+    }
+
+    fn show_pdf(&mut self, paper: Paper, clean: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.entry = None;
+        // A narrow window is for the page itself.
+        let panel = cx.global::<Shared>().store.on("pages")
+            && paper.leaves().len() > 1
+            && window.viewport_size().width >= px(840.);
+        let view = cx.new(|cx| {
+            let mut view = PdfView::new(paper, cx);
+            view.panel = panel;
+            view
+        });
+        self.watch.truncate(1);
+        let more = [
+            cx.subscribe_in(&view, window, |desk, _, _: &Changed, window, cx| {
+                desk.touched(window, cx);
+            }),
+            cx.subscribe_in(&view, window, |desk, _, _: &Typed, window, cx| {
+                // What the line below says of typing stays.
+                desk.told = true;
+                desk.touched(window, cx);
+            }),
+            cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()),
+            cx.subscribe(&view, |desk, _, told: &Told, cx| {
+                desk.status = told.what.clone();
+                desk.alarm = told.alarm;
+                cx.notify();
+            }),
+            cx.subscribe(&view, |desk, _, found: &Found, cx| {
+                desk.found(found.0);
+                cx.notify();
+            }),
+            cx.subscribe_in(&view, window, |desk, _, _: &Insert, window, cx| {
+                desk.ask_pages(window, cx);
+            }),
+            cx.subscribe_in(&view, window, |desk, _, why: &Refused, window, cx| {
+                desk.ask(
+                    why.0.clone(),
+                    "可以在原处盖一块底色，再写上新的字。看上去是改好了，但原来的字还在文件里，能被搜到或复制出来。",
+                    vec![("盖住再写", Then::Cover), ("回去改", Then::Nothing)],
+                    window,
+                    cx,
+                );
+            }),
+        ];
+        self.watch.extend(more);
+        self.page = Page::Pdf(view);
+        self.seen = self.revision(cx);
+        self.clean = clean.then_some(self.seen);
+        self.name(window, cx);
+        cx.notify();
+    }
+
+    /// The view of a Word or PDF file, which is another one when the file is read again.
+    fn shown(&self) -> Option<gpui::EntityId> {
+        match &self.page {
+            Page::Word(view) => Some(view.entity_id()),
+            Page::Pdf(view) => Some(view.entity_id()),
+            _ => None,
+        }
+    }
+
+    /// Asks for another PDF, whose pages come after the one that is looked at.
+    fn ask_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Pdf(view) = &self.page else {
+            return;
+        };
+        let (view, after) = (view.clone(), view.read(cx).here_id());
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("插入 PDF".into()),
+        });
+        cx.spawn_in(window, async move |desk, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read = async move { File::load(&path).map(|f| f.1) };
+            let read = cx.background_executor().spawn(read).await;
+            let _ = desk.update(cx, |desk, cx| {
+                match read {
+                    // The person may have gone on meanwhile.
+                    Ok(_) if desk.shown() != Some(view.entity_id()) => desk.warn(OTHER),
+                    Ok(bytes) => view.update(cx, |v, cx| v.insert(after, &bytes, cx)),
+                    Err(why) => desk.warn(format!("插入不了：{why}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What is typed on a page of a PDF becomes part of it. Tells whether something was typed.
+    fn settle(&mut self, cx: &mut Context<Self>) -> bool {
+        match &self.page {
+            Page::Pdf(view) => view.update(cx, |v, cx| {
+                let typing = v.typing();
+                v.settle(cx);
+                typing
+            }),
+            _ => false,
+        }
+    }
+
+    /// Changes the Word document.
+    fn word(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Editor)) {
+        if let Page::Word(view) = &self.page {
+            view.update(cx, |v, cx| v.edit(cx, change));
+        }
+    }
+
     /// Lays a text out as a document. `tree` is one that Markdown could not say. False when the document would not have
     /// all that the text says.
     fn show_rich(
@@ -317,22 +548,76 @@ impl Desk {
 
     /// Reads a file. False when it cannot be.
     fn load(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let (file, text) = match File::open(path) {
-            Ok(read) => read,
-            Err(why) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.warn(format!("“{name}”{why}"));
-                cx.notify();
-                return false;
-            }
+        self.menu = None;
+        let kind = Kind::of(path);
+        let done = match kind {
+            Kind::Word => self.load_word(path, window, cx),
+            Kind::Pdf => self.load_pdf(path, window, cx),
+            _ => self.load_text(path, kind, window, cx),
         };
-        self.kind = Kind::of(path);
-        self.say(file.locked.map_or(String::new(), |why| {
+        if let Err(why) = &done {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            self.warn(format!("打不开“{name}”：{why}"));
+            cx.notify();
+            return false;
+        }
+        cx.global::<Shared>().store.opened(path);
+        true
+    }
+
+    /// Says why a file may only be looked at.
+    fn say_locked(&mut self) {
+        self.say(self.file.locked.map_or(String::new(), |why| {
             format!("{why}，只能查看，可以另存一份")
         }));
-        let rich = self.kind == Kind::Markdown && file.locked.is_none();
+    }
+
+    fn load_word(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (mut file, bytes) = File::load(path)?;
+        let editor = Editor::open(bytes.into())?;
+        let signed = editor.signed();
+        file.locked = signed.then_some("文件有数字签名，改了签名就失效");
+        self.kind = Kind::Word;
+        self.file = file;
+        self.say_locked();
+        self.show_word(editor, true, window, cx);
+        Ok(())
+    }
+
+    fn load_pdf(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (mut file, bytes) = File::load(path)?;
+        let paper = Paper::open(bytes)?;
+        file.locked = paper.locked;
+        self.kind = Kind::Pdf;
+        self.file = file;
+        self.say_locked();
+        self.show_pdf(paper, true, window, cx);
+        Ok(())
+    }
+
+    fn load_text(
+        &mut self,
+        path: &Path,
+        kind: Kind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (file, text) = File::open(path)?;
+        self.kind = kind;
+        let rich = kind == Kind::Markdown && file.locked.is_none();
         let long = text.len() > LONG;
         self.file = file;
+        self.say_locked();
         self.show(&text, rich && !long, true, window, cx);
         if rich && matches!(self.page, Page::Plain(_)) {
             let why = if long {
@@ -342,8 +627,7 @@ impl Desk {
             };
             self.say(format!("{why}，用源码打开"));
         }
-        cx.global::<Shared>().store.opened(path);
-        true
+        Ok(())
     }
 
     fn resume(&mut self, place: &Path, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
@@ -367,17 +651,40 @@ impl Desk {
                 self.name(window, cx);
                 shown
             }
+            Body::File(whole) => self.resume_file(whole, window, cx),
+            Body::Bytes(_) => false,
         };
         if !shown {
             self.warn("这份草稿打不开");
             return self.home(cx);
         }
         self.saved = 0;
+        if let (Page::Pdf(view), false) = (&self.page, draft.typing.is_null()) {
+            view.update(cx, |v, cx| v.go_on(&draft.typing, window, cx));
+        }
         self.say("恢复了没有保存的修改，还没有写进文件");
         self.keep(cx);
         if self.kept {
-            let _ = std::fs::remove_file(place);
+            Store::unkeep(place);
         }
+    }
+
+    fn resume_file(&mut self, whole: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Ok(bytes) = std::fs::read(whole) else {
+            return false;
+        };
+        if self.kind == Kind::Pdf {
+            let Ok(paper) = Paper::open(bytes) else {
+                return false;
+            };
+            self.show_pdf(paper, false, window, cx);
+            return true;
+        }
+        let Ok(editor) = Editor::open(bytes.into()) else {
+            return false;
+        };
+        self.show_word(editor, false, window, cx);
+        true
     }
 
     /// The name in the title bar.
@@ -395,13 +702,19 @@ impl Desk {
     /// Something was typed.
     fn touched(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.seen = self.revision(cx);
-        if !self.alarm {
+        if !self.alarm && !std::mem::take(&mut self.told) {
             self.status = SharedString::default();
         }
         self.name(window, cx);
         if self.keeping.is_none() {
+            // A large file is written less often.
+            let size = match &self.page {
+                Page::Pdf(view) => view.read(cx).paper.size(),
+                _ => 0,
+            };
+            let wait = DRAFT + Duration::from_micros(size as u64 / 5);
             self.keeping = Some(cx.spawn(async move |desk, cx| {
-                cx.background_executor().timer(DRAFT).await;
+                cx.background_executor().timer(wait).await;
                 let _ = desk.update(cx, |desk, cx| {
                     desk.keeping = None;
                     desk.keep(cx);
@@ -416,9 +729,11 @@ impl Desk {
         if !self.dirty(cx) {
             return self.unkeep();
         }
-        let body = match self.text(cx) {
-            Ok((text, _)) if hash(text.as_bytes()) == self.saved => return self.unkeep(),
-            Ok((text, _)) => Body::Text(text),
+        let body = match self.whole(cx) {
+            Ok((Body::Text(text), _)) if hash(text.as_bytes()) == self.saved => {
+                return self.unkeep()
+            }
+            Ok((body, _)) => body,
             Err(_) => match &self.page {
                 Page::Rich { view, .. } => {
                     let root = view.read(cx).editor().document().root().to_json();
@@ -427,7 +742,13 @@ impl Desk {
                 _ => return,
             },
         };
+        // Beside the file and not in it: the person has not said yet that it is to be there.
+        let typing = match &self.page {
+            Page::Pdf(view) => view.read(cx).pending(cx),
+            _ => Default::default(),
+        };
         let draft = Draft {
+            typing,
             path: self.file.path.clone(),
             known: self.file.known(),
             kind: self.kind,
@@ -440,7 +761,7 @@ impl Desk {
 
     fn unkeep(&mut self) {
         if std::mem::take(&mut self.kept) {
-            let _ = std::fs::remove_file(&self.place);
+            Store::unkeep(&self.place);
         }
     }
 
@@ -474,30 +795,53 @@ impl Desk {
         if matches!(self.page, Page::Start) {
             return;
         }
-        let (text, lost) = match self.text(cx) {
-            Ok(text) => text,
-            Err(where_) => {
+        if self.settle(cx) {
+            // The view tells what came of it when this is over.
+            self.focus_page(window, cx);
+            return cx.defer_in(window, |desk, window, cx| desk.write(order, window, cx));
+        }
+        let refused = matches!(&self.page, Page::Pdf(view) if view.read(cx).refused());
+        if refused && self.question.is_some() {
+            // What was typed did not go in, and there is a question about it.
+            self.closing = false;
+            return;
+        }
+        let (body, lost) = match self.whole(cx) {
+            Ok(whole) => whole,
+            Err(why) => {
                 self.closing = false;
-                self.warn(format!(
-                    "没有保存：Markdown 写不出“{where_}”这一段现在的样子，请改一下它再保存"
-                ));
+                self.warn(why);
                 return cx.notify();
             }
+        };
+        let whole = match &body {
+            Body::Text(text) => Whole::Text(text),
+            Body::Bytes(bytes) => Whole::Bytes(bytes),
+            _ => return,
         };
         let backups = cx.global::<Shared>().store.backups();
         let code = self.file.form.code;
         if order.utf8 {
             self.file.form.code = Code::Utf8;
         }
+        let locked = self.file.locked;
         let done = match &order.to {
-            Some((to, there)) => self.file.save_as(to, *there, &text, &backups),
-            None => self.file.save(&text, &backups, order.over),
+            Some((to, there)) => self.file.save_as(to, *there, whole, &backups),
+            None => self.file.save(whole, &backups, order.over),
         };
         if done.is_err() {
             self.file.form.code = code;
         }
         match done {
-            Ok(()) => self.wrote(&text, &lost, window, cx),
+            Ok(()) => {
+                if let Whole::Text(text) = whole {
+                    self.saved = hash(text.as_bytes());
+                } else {
+                    // Another place does not make it one that can be changed.
+                    self.file.locked = locked;
+                }
+                self.wrote(&lost, window, cx)
+            }
             Err(SaveError::NeedsPath) => self.ask_place(order.utf8, window, cx),
             Err(SaveError::Changed) if order.to.is_some() => self.ask_over(order, window, cx),
             Err(SaveError::Changed) => {
@@ -532,9 +876,8 @@ impl Desk {
         cx.notify();
     }
 
-    fn wrote(&mut self, text: &str, lost: &[String], window: &mut Window, cx: &mut Context<Self>) {
+    fn wrote(&mut self, lost: &[String], window: &mut Window, cx: &mut Context<Self>) {
         self.clean = Some(self.revision(cx));
-        self.saved = hash(text.as_bytes());
         self.unkeep();
         match lost {
             [] => self.say("已保存"),
@@ -557,10 +900,7 @@ impl Desk {
 
     /// Asks for a place in the system's own window, and saves there.
     fn ask_place(&mut self, utf8: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let end = match self.kind {
-            Kind::Markdown => "md",
-            Kind::Text => "txt",
-        };
+        let end = self.kind.end();
         let (folder, name) = match self.path() {
             Some(path) => (path.parent().unwrap_or(path).to_owned(), self.file.name()),
             None => {
@@ -577,8 +917,12 @@ impl Desk {
                 Ok(Ok(Some(mut path))) => {
                     // The system asked about the name as it was typed.
                     let mut other = false;
-                    if path.extension().is_none() {
-                        path.set_extension(end);
+                    // By another name neither other programs nor this one would know what it is.
+                    let odd = desk.odd(&path);
+                    if path.extension().is_none() || odd {
+                        let mut name = path.file_name().unwrap_or_default().to_owned();
+                        name.push(format!(".{end}"));
+                        path.set_file_name(name);
                         other = path.exists();
                     }
                     if app::with_file(&path, cx)
@@ -608,6 +952,12 @@ impl Desk {
             });
         })
         .detach();
+    }
+
+    /// Whether a name says that the file is of another kind than it will be.
+    fn odd(&self, path: &Path) -> bool {
+        let kind = Kind::of(path);
+        kind != self.kind && !(kind.text() && self.kind.text())
     }
 
     /// Asks whether a file goes that the person has not said so of yet.
@@ -655,7 +1005,24 @@ impl Desk {
         cx.notify();
         let mut order = std::mem::take(&mut self.asked);
         match then {
-            Then::Nothing => self.closing = false,
+            Then::Nothing => {
+                self.closing = false;
+                if let Page::Pdf(view) = &self.page {
+                    let view = view.clone();
+                    view.update(cx, |v, cx| v.uncover(window, cx));
+                }
+            }
+            Then::Cover => {
+                if let Page::Pdf(view) = &self.page {
+                    view.update(cx, |v, cx| v.cover(cx));
+                }
+            }
+            Then::Drop(nth) => {
+                if let Some((place, _)) = self.drafts.get(nth) {
+                    Store::unkeep(place);
+                }
+                self.home(cx);
+            }
             Then::Save => self.save(window, cx),
             Then::SaveAs => self.ask_place(order.utf8, window, cx),
             Then::Over => {
@@ -678,6 +1045,12 @@ impl Desk {
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.settle(cx) {
+            self.focus_page(window, cx);
+            if matches!(&self.page, Page::Pdf(view) if view.read(cx).refused()) {
+                return false;
+            }
+        }
         if !self.differs(cx) {
             self.unkeep();
             self.keeping = None;
@@ -738,6 +1111,21 @@ impl Desk {
         }
     }
 
+    /// Files were dropped on the window. A picture goes into a document that can have one.
+    fn dropped(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let picture = |path: &Path| {
+            let end = path.extension().unwrap_or_default().to_string_lossy();
+            word::view::format(&format!("x.{end}")).is_some()
+        };
+        match &*paths {
+            [path] if self.free(cx) && picture(path) && !matches!(self.page, Page::Plain(_)) => {
+                self.picture(path, window, cx);
+                self.focus_page(window, cx);
+            }
+            _ => self.open_all(paths, window, cx),
+        }
+    }
+
     /// From the document to its source, or back.
     fn turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file.locked.is_some() {
@@ -755,7 +1143,7 @@ impl Desk {
         };
         let saved = self.saved;
         match &self.page {
-            Page::Start => return,
+            Page::Start | Page::Word(_) | Page::Pdf(_) => return,
             Page::Rich { view, .. } => {
                 // The caret goes to the beginning of the same block.
                 let editor = view.read(cx).editor();
@@ -822,7 +1210,32 @@ impl Desk {
             Page::Plain(view) => {
                 view.update(cx, |v, cx| if redo { v.redo(cx) } else { v.undo(cx) })
             }
+            Page::Word(view) => view.update(cx, |v, cx| v.back(redo, cx)),
+            Page::Pdf(view) => view.update(cx, |v, cx| v.back(redo, cx)),
         }
+    }
+
+    /// How large the document is shown.
+    fn zoom(&self, cx: &App) -> f32 {
+        match &self.page {
+            Page::Pdf(view) => view.read(cx).zoom(),
+            _ => self.zoom,
+        }
+    }
+
+    /// Larger or smaller by a step; none is back to the usual size, which for a PDF is that of the window.
+    fn step_zoom(&mut self, up: Option<bool>, cx: &mut Context<Self>) {
+        if let Page::Pdf(view) = &self.page {
+            view.update(cx, |v, cx| {
+                let zoom = up.map(|up| v.zoom() * if up { 1.15 } else { 1. / 1.15 });
+                v.set_zoom(zoom, cx);
+            });
+            return cx.notify();
+        }
+        self.set_zoom(
+            up.map_or(1., |up| self.zoom + if up { 0.1 } else { -0.1 }),
+            cx,
+        );
     }
 
     fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -832,8 +1245,10 @@ impl Desk {
         }
         self.zoom = zoom;
         cx.global::<Shared>().store.set_zoom(zoom);
-        if let Page::Plain(view) = &self.page {
-            view.update(cx, |v, cx| v.set_zoom(zoom, cx));
+        match &self.page {
+            Page::Plain(view) => view.update(cx, |v, cx| v.set_zoom(zoom, cx)),
+            Page::Word(view) => view.update(cx, |v, cx| v.set_zoom(zoom, cx)),
+            _ => {}
         }
         cx.notify();
     }
@@ -846,25 +1261,46 @@ impl Desk {
             // The colours of words are part of how they were laid out.
             Page::Rich { view, .. } => view.update(cx, |_, cx| cx.notify()),
             Page::Plain(view) => view.update(cx, |v, cx| v.redraw(cx)),
+            Page::Word(view) => view.update(cx, |_, cx| cx.notify()),
+            Page::Pdf(view) => view.update(cx, |_, cx| cx.notify()),
         }
         window.refresh();
         cx.notify();
     }
 
-    /// Opens the box for one of its uses.
-    fn enter(&mut self, what: For, window: &mut Window, cx: &mut Context<Self>) {
-        let text = match (&self.page, what) {
-            (Page::Start, _) => return,
-            (Page::Rich { view, .. }, For::Find) => {
+    /// What is selected, to look for it. Text of more than one line is none.
+    fn chosen(&self, cx: &mut Context<Self>) -> String {
+        let text = match &self.page {
+            Page::Start => String::new(),
+            Page::Rich { view, .. } => {
                 let editor = view.read(cx).editor();
                 let range = editor.selection().bounds(editor.document());
                 let root = editor.document().root();
                 let text = root.text_between(range.start.0, range.end.0, "\n", "");
                 text.unwrap_or_default()
             }
-            (Page::Plain(view), For::Find) => view.read(cx).buffer.selected(),
+            Page::Plain(view) => view.read(cx).buffer.selected(),
+            Page::Word(view) => view.read(cx).editor.selected_text(),
+            Page::Pdf(view) => return view.update(cx, |v, _| v.selected()).replace('\n', " "),
+        };
+        if text.contains(['\n', '\u{fffc}']) {
+            return String::new();
+        }
+        text
+    }
+
+    /// Opens the box for one of its uses.
+    fn enter(&mut self, what: For, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let text = match (&self.page, what) {
+            (Page::Start, _) => return,
+            (_, For::Find) => self.chosen(cx),
             (Page::Rich { view, .. }, For::Link) => {
                 rich::link_at(view.read(cx).editor()).unwrap_or_default()
+            }
+            (Page::Word(view), For::Link) if !view.read(cx).locked => {
+                let link = view.read(cx).editor.link();
+                link.map(|l| l.1).unwrap_or_default()
             }
             (Page::Rich { view, .. }, For::Language) => {
                 let editor = view.read(cx).editor();
@@ -873,32 +1309,75 @@ impl Desk {
                     None => return,
                 }
             }
-            (Page::Plain(_), _) => return,
+            _ => return,
         };
-        let text = if text.contains('\n') { "" } else { &text };
-        let field = cx.new(|cx| PlainView::field(text, cx));
+        let field = cx.new(|cx| PlainView::field(&text, cx));
         let focus = field.focus_handle(cx);
         window.focus(&focus, cx);
-        if what == For::Find {
+        self.typed = (what == For::Find).then(|| {
             // What is found is marked while it is typed.
-            let watch = cx.subscribe(&field, |desk, field, _: &Changed, cx| {
+            cx.subscribe(&field, |desk, field, _: &Changed, cx| {
                 let what = field.read(cx).buffer.text().to_lowercase();
                 desk.mark(what, cx);
-            });
-            self.watch.truncate(2);
-            self.watch.push(watch);
+                if let Some(entry) = &mut desk.entry {
+                    entry.nth = None;
+                }
+                cx.notify();
+            })
+        });
+        self.entry = Some(Entry {
+            what,
+            field,
+            with: None,
+            nth: None,
+        });
+        if what == For::Find {
             self.mark(text.to_lowercase(), cx);
         }
-        self.entry = Some((what, field));
+        cx.notify();
+    }
+
+    /// Whether what is found can be replaced.
+    fn replaces(&self, cx: &App) -> bool {
+        self.free(cx) && !matches!(self.page, Page::Pdf(_))
+    }
+
+    /// Opens the boxes to find something and to put something else there.
+    fn enter_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.replaces(cx) {
+            return;
+        }
+        if !self.entry.as_ref().is_some_and(|e| e.what == For::Find) {
+            self.enter(For::Find, window, cx);
+        }
+        let with = cx.new(|cx| PlainView::field("", cx));
+        if let Some(entry) = &mut self.entry {
+            if entry.with.is_none() {
+                if !entry.field.read(cx).buffer.text().is_empty() {
+                    let focus = with.focus_handle(cx);
+                    window.focus(&focus, cx);
+                }
+                entry.with = Some(with);
+            }
+        }
         cx.notify();
     }
 
     fn mark(&mut self, what: String, cx: &mut Context<Self>) {
-        if let Page::Plain(view) = &self.page {
-            view.update(cx, |v, cx| {
+        match &self.page {
+            Page::Plain(view) => view.update(cx, |v, cx| {
                 v.finding = what;
                 cx.notify();
-            });
+            }),
+            Page::Word(view) => view.update(cx, |v, cx| {
+                v.finding = what;
+                cx.notify();
+            }),
+            Page::Pdf(view) => view.update(cx, |v, cx| {
+                v.finding = what;
+                cx.notify();
+            }),
+            _ => {}
         }
     }
 
@@ -912,20 +1391,22 @@ impl Desk {
 
     /// Enter in the box, with or without Shift.
     fn entered(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((what, field)) = self.entry.clone() else {
+        let Some(Entry { what, field, .. }) = self.entry.clone() else {
             return;
         };
         let text = field.read(cx).buffer.text();
         if what == For::Find {
             return self.find(&text.to_lowercase(), !back, window, cx);
         }
-        let Page::Rich { view, .. } = &self.page else {
-            return;
-        };
         let text = text.trim().to_owned();
-        let done = view.update(cx, |v, cx| match what {
-            For::Link => link(v, text, window, cx),
-            _ => {
+        let done = match (&self.page, what) {
+            (Page::Word(view), For::Link) => view.update(cx, |v, cx| {
+                v.edit(cx, |e| e.set_link(&text)).unwrap_or(false)
+            }),
+            (Page::Rich { view, .. }, For::Link) => {
+                view.update(cx, |v, cx| link(v, text, window, cx))
+            }
+            (Page::Rich { view, .. }, _) => view.update(cx, |v, cx| {
                 let editor = v.editor();
                 let Some((at, _)) = rich::attr_around(editor, "codeBlock", "language") else {
                     return true;
@@ -938,8 +1419,9 @@ impl Desk {
                 let mut tx = editor.transaction();
                 tx.push(Step::set_node_attribute(at, "language", language));
                 v.apply_node_view(tx, window, cx).is_ok()
-            }
-        });
+            }),
+            _ => return,
+        };
         if done {
             self.leave(window, cx);
         } else {
@@ -952,23 +1434,245 @@ impl Desk {
         if what.is_empty() {
             return;
         }
-        let found = match &self.page {
+        let nth = match &self.page {
             Page::Start => return,
             Page::Plain(view) => view.update(cx, |v, cx| {
                 v.finding = what.into();
                 v.find(forward, cx)
             }),
-            Page::Rich { view, .. } => view.update(cx, |v, cx| {
-                let hit = rich::find(v.editor(), what, forward);
-                hit.is_some_and(|hit| v.select_document(hit, window, cx).is_ok())
+            Page::Word(view) => view.update(cx, |v, cx| {
+                v.finding = what.into();
+                v.find(forward, cx)
             }),
+            Page::Rich { view, .. } => view.update(cx, |v, cx| {
+                let (hit, nth, all) = rich::find(v.editor(), what, forward)?;
+                v.select_document(hit, window, cx).ok()?;
+                Some((nth, all))
+            }),
+            Page::Pdf(view) => {
+                let found = view.update(cx, |v, cx| {
+                    v.finding = what.into();
+                    v.find(forward, cx)
+                });
+                let Some(found) = found else {
+                    self.say("正在找…");
+                    return cx.notify();
+                };
+                found
+            }
         };
-        if found {
+        self.found(nth);
+        cx.notify();
+    }
+
+    fn found(&mut self, nth: Option<(usize, usize)>) {
+        if nth.is_some() {
             self.say("");
         } else {
             self.warn("没有找到");
         }
+        if let Some(entry) = &mut self.entry {
+            entry.nth = nth.or(Some((0, 0)));
+        }
+    }
+
+    /// Puts what the second box says in the place of what is found: here, or everywhere.
+    fn replace(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Entry {
+            field,
+            with: Some(with),
+            ..
+        }) = self.entry.clone()
+        else {
+            return;
+        };
+        let what = field.read(cx).buffer.text().to_lowercase();
+        let with = with.read(cx).buffer.text();
+        if what.is_empty() || !self.replaces(cx) {
+            return;
+        }
+        if all {
+            let count = match &self.page {
+                Page::Plain(view) => view.update(cx, |v, cx| v.replace_all(&what, &with, cx)),
+                Page::Word(view) => view.update(cx, |v, cx| {
+                    let done = v.edit(cx, |e| e.replace_all(&what, &with));
+                    done.unwrap_or(0)
+                }),
+                Page::Rich { view, .. } => view.update(cx, |v, cx| {
+                    rich::replace(v, &rich::all(v.editor(), &what), &with, window, cx)
+                }),
+                Page::Start | Page::Pdf(_) => return,
+            };
+            match count {
+                0 => self.warn("没有找到"),
+                n => {
+                    self.say(format!("已替换 {n} 处，Ctrl+Z 可以一次撤销"));
+                    self.told = true;
+                }
+            }
+            if let Some(entry) = &mut self.entry {
+                entry.nth = None;
+            }
+            return cx.notify();
+        }
+        if self.chosen(cx).to_lowercase() == what {
+            match &self.page {
+                Page::Plain(view) => {
+                    view.update(cx, |v, cx| v.edit(cx, |b| b.insert(&with)));
+                }
+                Page::Word(view) => {
+                    view.update(cx, |v, cx| v.edit(cx, |e| e.replace(&what, &with)));
+                }
+                Page::Rich { view, .. } => view.update(cx, |v, cx| {
+                    let editor = v.editor();
+                    let range = editor.selection().bounds(editor.document());
+                    let here = [(range.start.0, range.end.0)];
+                    rich::replace(v, &here, &with, window, cx);
+                }),
+                Page::Start | Page::Pdf(_) => return,
+            }
+        }
+        if let Page::Word(view) = &self.page {
+            // It went on to the next already; only which one that is has to be known.
+            let nth = view.read(cx).nth();
+            if nth.is_some() {
+                if let Some(entry) = &mut self.entry {
+                    entry.nth = nth;
+                }
+                return cx.notify();
+            }
+        }
+        self.find(&what, true, window, cx);
+    }
+
+    /// Asks for a picture in the system's own window, and puts it in.
+    fn ask_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择图片".into()),
+        });
+        cx.spawn_in(window, async move |desk, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = desk.update_in(cx, |desk, window, cx| {
+                    if let Some(path) = paths.first() {
+                        desk.picture(path, window, cx);
+                        desk.focus_page(window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn picture(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let done = match &self.page {
+            Page::Word(_) | Page::Pdf(_) => {
+                let place = |desk: &Desk, cx: &App| match &desk.page {
+                    Page::Word(view) => {
+                        let editor = &view.read(cx).editor;
+                        Some((editor.revision(), editor.selection()))
+                    }
+                    _ => None,
+                };
+                let was = place(self, cx);
+                return self.read_picture(path.into(), window, cx, move |desk, bytes, cx| {
+                    let now = place(desk, cx);
+                    let done = match &desk.page {
+                        // Where the caret was has moved with what was typed since.
+                        Page::Word(_) if now.as_ref().map(|n| n.0) != was.as_ref().map(|w| w.0) => {
+                            return desk.warn("读图片时文档改过了，没有放进去，请再选一次");
+                        }
+                        Page::Word(view) => view.update(cx, |v, cx| {
+                            if let Some((_, (a, b))) = was {
+                                v.editor.go(a, false);
+                                v.editor.go(b, true);
+                            }
+                            v.insert_picture(&bytes, cx)
+                        }),
+                        Page::Pdf(view) => view.update(cx, |v, cx| v.hold(&bytes, false, cx)),
+                        _ => true,
+                    };
+                    if !done {
+                        desk.warn(NO_PICTURE);
+                    }
+                });
+            }
+            Page::Rich { view, .. } => {
+                let folder = self.path().and_then(Path::parent);
+                let node = nodes::picture(path, folder);
+                node.is_some_and(|node| {
+                    view.update(cx, |v, cx| {
+                        let editor = v.editor();
+                        let range = editor.selection().bounds(editor.document());
+                        let after = DocPos(range.start.0 + node.size());
+                        let mut tx = editor.transaction();
+                        tx.push(Edit::ReplaceInline {
+                            range,
+                            nodes: vec![node],
+                        });
+                        tx.select(Selection::caret(after));
+                        v.apply_node_view(tx, window, cx).is_ok()
+                    })
+                })
+            }
+            _ => return,
+        };
+        if !done {
+            self.warn(NO_PICTURE);
+        }
         cx.notify();
+    }
+
+    /// Reads a picture without holding up the window, and does something with it.
+    fn read_picture(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Desk, Vec<u8>, &mut Context<Desk>) + 'static,
+    ) {
+        let view = self.shown();
+        cx.spawn_in(window, async move |desk, cx| {
+            let read = async move { crate::photo::load(&path) };
+            let read = cx.background_executor().spawn(read).await;
+            let _ = desk.update_in(cx, |desk, window, cx| {
+                match read {
+                    Ok(_) if desk.shown() != view => desk.warn(OTHER),
+                    Ok(bytes) => then(desk, bytes, cx),
+                    Err(why) => desk.warn(why),
+                }
+                desk.focus_page(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn insert_table(
+        &mut self,
+        rows: usize,
+        columns: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Page::Word(view) = &self.page {
+            return view.update(cx, |v, cx| {
+                let room = v.room();
+                v.edit(cx, |e| e.insert_table(rows, columns, room));
+            });
+        }
+        let (Some(rows), Some(columns)) = (NonZeroUsize::new(rows), NonZeroUsize::new(columns))
+        else {
+            return;
+        };
+        let table = gpdoc_plugin_table::Insert {
+            rows,
+            columns,
+            with_header_row: true,
+        };
+        self.run(table, window, cx);
     }
 
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -989,11 +1693,34 @@ impl Desk {
         if k.modifiers.alt || k.modifiers.platform {
             return;
         }
-        if let Some((what, field)) = &self.entry {
-            let within = field.focus_handle(cx).is_focused(window) && !field.read(cx).composing();
+        if self.menu.is_some() {
+            // The document behind a menu gets no keys.
+            if key == "escape" {
+                self.menu = None;
+                self.focus_page(window, cx);
+                cx.notify();
+            }
+            return cx.stop_propagation();
+        }
+        if let Some(Entry {
+            what, field, with, ..
+        }) = &self.entry
+        {
+            let has = |field: &Entity<PlainView>| {
+                field.focus_handle(cx).is_focused(window) && !field.read(cx).composing()
+            };
+            let within = has(field);
+            let other = with.as_ref().is_some_and(has);
             match key {
                 "enter" if within => self.entered(shift, window, cx),
-                "escape" if within || *what == For::Find => self.leave(window, cx),
+                "enter" if other => self.replace(ctrl, window, cx),
+                "tab" if within || other => {
+                    let to = if within { with.as_ref() } else { Some(field) };
+                    if let Some(focus) = to.map(|f| f.focus_handle(cx)) {
+                        window.focus(&focus, cx);
+                    }
+                }
+                "escape" if within || other || *what == For::Find => self.leave(window, cx),
                 "f3" => self.entered(shift, window, cx),
                 _ if ctrl => return self.shortcut(key, shift, window, cx),
                 _ => return,
@@ -1010,9 +1737,17 @@ impl Desk {
             ("s", false) => self.save(window, cx),
             ("s", true) if !matches!(self.page, Page::Start) => self.ask_place(false, window, cx),
             ("o", false) => self.ask_file(window, cx),
-            ("n", false) => self.open(Begin::New(Kind::Markdown), window, cx),
+            ("n", false) => {
+                // Another one of what is open here; a PDF is not begun from nothing.
+                let kind = match self.kind {
+                    Kind::Pdf => Kind::Markdown,
+                    kind => kind,
+                };
+                self.open(Begin::New(kind), window, cx);
+            }
             ("n", true) => self.open(Begin::New(Kind::Text), window, cx),
             ("f", false) => self.enter(For::Find, window, cx),
+            ("h", false) => self.enter_replace(window, cx),
             ("k", false) => self.enter(For::Link, window, cx),
             ("/", false) if self.kind == Kind::Markdown => self.turn(window, cx),
             ("w", false) => {
@@ -1020,12 +1755,26 @@ impl Desk {
                     window.remove_window();
                 }
             }
-            ("=" | "+", _) => self.set_zoom(self.zoom + 0.1, cx),
-            ("-", false) => self.set_zoom(self.zoom - 0.1, cx),
-            ("0", false) => self.set_zoom(1., cx),
+            ("=" | "+", _) => self.step_zoom(Some(true), cx),
+            ("-", false) => self.step_zoom(Some(false), cx),
+            ("0", false) => self.step_zoom(None, cx),
+            ("\\", false) if self.kind == Kind::Pdf => self.toggle_pages(cx),
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// Shows the pages beside a PDF, or puts them away.
+    fn toggle_pages(&mut self, cx: &mut Context<Self>) {
+        if let Page::Pdf(view) = &self.page {
+            let on = view.update(cx, |v, cx| {
+                v.panel = !v.panel;
+                cx.notify();
+                v.panel
+            });
+            cx.global::<Shared>().store.set("pages", on.into());
+            cx.notify();
+        }
     }
 
     fn copy(&mut self, cut: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1046,6 +1795,20 @@ impl Desk {
                 .size_full()
                 .pt(px(10.))
                 .child(view.clone())
+                .into_any_element(),
+            Page::Word(view) => div()
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .child(view.clone())
+                .children(self.table_strip(cx))
+                .into_any_element(),
+            Page::Pdf(view) => div()
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .child(view.clone())
+                .children(self.paper_strip(cx))
                 .into_any_element(),
             Page::Rich { view, .. } => EditorSurface::new(view)
                 .layout(|page| {
@@ -1114,8 +1877,7 @@ impl Render for Desk {
                         ScrollDelta::Lines(l) => l.y,
                     };
                     cx.stop_propagation();
-                    let step = if y > 0. { 0.1 } else { -0.1 };
-                    let _ = me.update(cx, |desk, cx| desk.set_zoom(desk.zoom + step, cx));
+                    let _ = me.update(cx, |desk, cx| desk.step_zoom(Some(y > 0.), cx));
                 });
             },
         );
@@ -1137,13 +1899,14 @@ impl Render for Desk {
             .on_action(cx.listener(|d, _: &rich::Copy, window, cx| d.copy(false, window, cx)))
             .on_action(cx.listener(|d, _: &rich::Cut, window, cx| d.copy(true, window, cx)))
             .on_drop(cx.listener(|desk, paths: &ExternalPaths, window, cx| {
-                desk.open_all(paths.paths().to_vec(), window, cx);
+                desk.dropped(paths.paths().to_vec(), window, cx);
             }))
-            .children(self.tools(cx))
-            .children(self.entry_bar(cx))
+            .children(self.tools(window, cx))
+            .children(self.entry_bar(window, cx))
             .child(div().flex_1().min_h_0().w_full().child(body))
             .children(self.status_bar(cx))
             .child(wheel.absolute().size_0())
+            .children(self.menu_box(window, cx))
             .children(self.question_box(cx))
     }
 }

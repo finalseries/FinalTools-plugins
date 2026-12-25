@@ -47,6 +47,21 @@ fn text(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> String {
     desk.update(cx, |d, cx| d.text(cx).unwrap().0)
 }
 
+/// The draft of a window as the next program finds it.
+fn left(d: &mut Desk, cx: &mut Context<Desk>) -> (PathBuf, Draft) {
+    d.keep(cx);
+    assert!(d.kept);
+    let store = &cx.global::<Shared>().store;
+    let first = d.place.with_file_name("0-0.json");
+    fs::rename(&d.place, &first).unwrap();
+    let draft = store.left().remove(0).1;
+    let at = d.place.with_file_name("0-1.json");
+    assert!(store.keep(&at, &draft));
+    Store::unkeep(&first);
+    Store::unkeep(&d.place);
+    store.left().remove(0)
+}
+
 fn paste(text: &str, cx: &mut VisualTestContext) {
     cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
     cx.simulate_keystrokes("ctrl-v");
@@ -362,4 +377,484 @@ fn a_new_file_gets_a_place(cx: &mut TestAppContext) {
         assert!(!d.dirty(cx));
         assert_eq!(cx.global::<Shared>().store.recent().len(), 1);
     });
+}
+
+fn words(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> String {
+    desk.update(cx, |d, cx| match &d.page {
+        Page::Word(view) => view.read(cx).editor.text().trim_end().to_owned(),
+        _ => panic!("no Word document"),
+    })
+}
+
+#[gpui::test]
+fn a_word_file_from_new_to_saved_to_opened_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("word");
+    let (desk, cx) = folder.open(Begin::New(Kind::Word), cx);
+    desk.update(cx, |d, cx| assert!(!d.dirty(cx)));
+    cx.simulate_input("标题一");
+    cx.simulate_keystrokes("ctrl-alt-1 enter");
+    cx.simulate_input("one two one");
+    cx.simulate_keystrokes("shift-home ctrl-b end");
+    assert_eq!(words(&desk, cx), "标题一\none two one");
+    // All of them in one step.
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("1");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(words(&desk, cx), "标题一\n1 two 1");
+    desk.update(cx, |d, _| {
+        assert!(d.status.contains("2 处"), "{}", d.status)
+    });
+    cx.simulate_keystrokes("escape ctrl-z");
+    assert_eq!(words(&desk, cx), "标题一\none two one");
+    // One after the other.
+    cx.simulate_keystrokes("ctrl-home ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter tab");
+    cx.simulate_input("3");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(words(&desk, cx), "标题一\n3 two one");
+    cx.simulate_keystrokes("escape ctrl-s");
+    let to = folder.0.join("报告");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    let path = to.with_extension("docx");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(
+            !d.dirty(cx) && d.path() == Some(&path),
+            "{} {:?} {:?} {:?}",
+            d.status,
+            d.path(),
+            d.clean,
+            d.question.as_ref().map(|q| &q.text)
+        );
+        // A draft of it, as the next program finds it.
+        d.word(cx, |e| e.insert("稿"));
+        let (at, draft) = left(d, cx);
+        let Body::File(whole) = draft.body.clone() else {
+            panic!("{draft:?}")
+        };
+        d.begin(Begin::Draft(at.clone(), draft), window, cx);
+        assert!(d.dirty(cx) && !at.exists() && !whole.exists());
+    });
+    assert!(words(&desk, cx).contains('稿'));
+    cx.simulate_keystrokes("ctrl-s");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(!d.dirty(cx) && !d.place.exists(), "{}", d.status);
+        assert!(d.load(&path, window, cx));
+    });
+    assert!(words(&desk, cx).contains('稿'));
+}
+
+#[gpui::test]
+fn menus_open_and_close(cx: &mut TestAppContext) {
+    let folder = Folder::new("menus");
+    let (desk, cx) = folder.open(Begin::New(Kind::Word), cx);
+    for menu in [
+        menus::Menu::Style,
+        menus::Menu::Font,
+        menus::Menu::Table,
+        menus::Menu::More(3),
+    ] {
+        desk.update(cx, |d, cx| {
+            d.toggle(menu, 100.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        desk.update(cx, |d, _| assert!(d.menu.is_none()));
+    }
+    // The keys belong to the document.
+    cx.simulate_input("x");
+    assert_eq!(words(&desk, cx), "x");
+    desk.update_in(cx, |d, window, cx| d.insert_table(2, 2, window, cx));
+    cx.run_until_parked();
+    cx.simulate_input("a");
+    cx.simulate_keystrokes("tab tab tab tab");
+    cx.simulate_input("b");
+    desk.update(cx, |d, cx| {
+        let Page::Word(view) = &d.page else { panic!() };
+        assert!(view.read(cx).table_corner().is_some());
+        assert_eq!(
+            view.read(cx).sheet().cells.len(),
+            6,
+            "the last cell adds a row"
+        );
+    });
+}
+
+#[gpui::test]
+fn replacing_in_markdown_and_text(cx: &mut TestAppContext) {
+    let folder = Folder::new("replace");
+    let path = folder.file("a.md", "**one** two\n\n- one\n");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    for _ in 0..2 {
+        cx.simulate_keystrokes("ctrl-h");
+        cx.simulate_input("one");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("ctrl-enter escape");
+        assert_eq!(text(&desk, cx), "**x** two\n\n- x\n");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&desk, cx), "**one** two\n\n- one\n");
+        cx.simulate_keystrokes("ctrl-/");
+    }
+}
+
+fn pdf(desk: &Entity<Desk>, cx: &mut VisualTestContext) -> Entity<PdfView> {
+    desk.update(cx, |d, _| match &d.page {
+        Page::Pdf(view) => view.clone(),
+        _ => panic!("no PDF"),
+    })
+}
+
+#[gpui::test]
+fn a_draft_has_what_is_still_typed_on_a_pdf(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says, HELLO};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("typed");
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, sample(&[HELLO], 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    let click = |words: &str, down: f32, cx: &mut VisualTestContext| {
+        let at = view.update(cx, |v, _| v.place_of(0, words)).unwrap();
+        let at = at.center() + gpui::point(px(0.), px(down));
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    };
+    // As long as it takes until one is written.
+    let kept = |cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(DRAFT * 2);
+        cx.run_until_parked();
+        desk.update(cx, |d, _| d.place.exists())
+    };
+    // The next program finds it. Nothing of what was typed is in the document yet.
+    let next = |cx: &mut VisualTestContext| {
+        desk.update_in(cx, |d, window, cx| {
+            let (at, draft) = left(d, cx);
+            let Body::File(whole) = &draft.body else {
+                panic!("{draft:?}")
+            };
+            let paper = Paper::open(fs::read(whole).unwrap()).unwrap();
+            assert!(says(&paper, 0).starts_with("Hello wide world\n"));
+            assert_eq!(paper.notes(0).len(), 0);
+            d.begin(Begin::Draft(at, draft), window, cx);
+        });
+        cx.run_until_parked();
+        let view = pdf(&desk, cx);
+        assert!(view.update(cx, |v, _| v.typing()));
+        view
+    };
+    let dirty = |cx: &mut VisualTestContext| desk.update(cx, |d, cx| d.dirty(cx));
+
+    // New words, not finished.
+    view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
+    click("third", 60., cx);
+    assert!(!dirty(cx) && !kept(cx));
+    cx.simulate_input("写到一半");
+    assert!(dirty(cx) && kept(cx));
+    view.update(cx, |v, cx| v.cancel(cx));
+    assert!(!dirty(cx) && !kept(cx), "nothing is left of it");
+    view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
+    click("third", 60., cx);
+    // Also with a letter that cannot be written.
+    cx.simulate_input("写到一半ש");
+    assert!(kept(cx));
+    let view = next(cx);
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("了");
+    view.update(cx, |v, cx| {
+        v.settle(cx);
+        assert_eq!(
+            v.paper.notes(0)[0].look.as_ref().unwrap().text,
+            "写到一半了"
+        );
+        v.back(false, cx);
+    });
+
+    // A line of the page, and one that does not go in, before and after the question about that.
+    let long = " and on".repeat(20);
+    for (more, asked) in [("s", false), (&*long, false), (&*long, true)] {
+        let view = pdf(&desk, cx);
+        view.update(cx, |v, cx| v.set_tool(Tool::Retype, cx));
+        let at = view.update(cx, |v, _| v.place_of(0, "wide")).unwrap();
+        cx.simulate_click(at.center(), gpui::Modifiers::default());
+        cx.simulate_keystrokes("end");
+        cx.simulate_input(more);
+        if asked {
+            // The pages stay until it is answered.
+            view.update(cx, |v, cx| v.turn(1, cx));
+            cx.run_until_parked();
+            view.update(cx, |v, _| {
+                assert!(v.refused() && v.paper.leaves()[0].size == (400., 300.))
+            });
+            desk.update(cx, |d, _| assert!(d.question.take().is_some()));
+        }
+        assert!(dirty(cx) && kept(cx));
+        let view = next(cx);
+        view.update(cx, |v, cx| v.settle(cx));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            assert_eq!(says(&v.paper, 0).contains("worlds"), more == "s");
+            assert_eq!((v.refused(), v.paper.notes(0).len()), (more != "s", 0));
+            v.back(false, cx);
+            v.cancel(cx);
+        });
+        desk.update(cx, |d, _| d.question = None);
+    }
+}
+
+#[gpui::test]
+fn pages_come_where_they_were_asked_for(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says};
+    cx.executor().allow_parking();
+    let folder = Folder::new("insert");
+    let page = |n: &str| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");
+    let made = |all: &[&str]| {
+        let all: Vec<_> = all.iter().map(|n| page(n)).collect();
+        sample(&all.iter().map(|p| &**p).collect::<Vec<_>>(), 0)
+    };
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, made(&["1", "2", "3"])).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    let other = made(&["9"]);
+    view.update(cx, |v, cx| {
+        let first = v.here_id();
+        // The person goes on, and moves the page, while the other file is read.
+        v.show(2, None);
+        v.insert(first, &other, cx);
+        assert!(says(&v.paper, 1).contains('9'), "after the first");
+        v.show(0, None);
+        v.remove_page(cx);
+        v.insert(first, &other, cx);
+        assert_eq!(v.paper.leaves().len(), 3, "it is not there any more");
+    });
+
+    // A picture that comes when the file was read again is for the one before.
+    let file = folder.0.join("p.png");
+    fs::write(&file, b"x").unwrap();
+    desk.update_in(cx, |d, window, cx| {
+        d.picture(&file, window, cx);
+        assert!(d.load(&path, window, cx));
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert_eq!(d.status, OTHER));
+}
+
+#[gpui::test]
+fn the_page_that_was_chosen_stays_so(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("here");
+    let path = folder.0.join("a.pdf");
+    let page = |n| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");
+    let all: Vec<_> = (0..12).map(page).collect();
+    let all: Vec<_> = all.iter().map(|p| &**p).collect();
+    fs::write(&path, sample(&all, 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = pdf(&desk, cx);
+    // Small enough to see all of them.
+    view.update(cx, |v, cx| v.set_zoom(Some(0.1), cx));
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        v.show(1, None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        assert_eq!(v.here(), 1);
+        v.remove_page(cx);
+        assert_eq!(says(&v.paper, 0) + &says(&v.paper, 1), "Page 0Page 2");
+    });
+    // The letters of all pages that are seen are kept.
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(10));
+        cx.run_until_parked();
+    }
+    assert_eq!(view.update(cx, |v, _| v.known()), 11);
+
+    // A picture stays in the hand when it is put beside the pages.
+    let mut png = std::io::Cursor::new(Vec::new());
+    let dots = image::RgbaImage::from_pixel(8, 4, image::Rgba([200, 0, 0, 255]));
+    dots.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let file = folder.0.join("p.png");
+    fs::write(&file, png.get_ref()).unwrap();
+    desk.update_in(cx, |d, window, cx| d.picture(&file, window, cx));
+    cx.run_until_parked();
+    let first = view.update(cx, |v, _| v.place_of(0, "page")).unwrap();
+    let room = view.update(cx, |v, _| v.room());
+    let beside = gpui::point(room.left() + px(3.), first.center().y);
+    cx.simulate_click(beside, gpui::Modifiers::default());
+    view.update(cx, |v, _| {
+        assert!(v.tool == Tool::Stick && v.paper.notes(0).is_empty())
+    });
+    cx.simulate_click(first.center(), gpui::Modifiers::default());
+    view.update(cx, |v, _| {
+        assert!(v.tool == Tool::Look && v.paper.notes(0).len() == 1)
+    });
+    // One that is none, and one that is too large, are told of.
+    for (size, why) in [(9, NO_PICTURE), (65 << 20, "图片有 65 MB，太大了")] {
+        fs::File::create(&file).unwrap().set_len(size).unwrap();
+        desk.update_in(cx, |d, window, cx| d.picture(&file, window, cx));
+        cx.run_until_parked();
+        desk.update(cx, |d, _| assert_eq!(d.status, why));
+    }
+}
+
+#[gpui::test]
+fn a_text_is_not_saved_as_what_it_is_not(cx: &mut TestAppContext) {
+    let folder = Folder::new("odd");
+    let (desk, cx) = folder.open(Begin::New(Kind::Markdown), cx);
+    cx.simulate_input("x");
+    for (name, end) in [
+        ("a.docx", "a.docx.md"),
+        ("b.pdf", "b.pdf.md"),
+        ("c.txt", "c.txt"),
+    ] {
+        desk.update_in(cx, |d, window, cx| d.ask_place(false, window, cx));
+        cx.simulate_new_path_selection(|_| Some(folder.0.join(name)));
+        cx.run_until_parked();
+        assert!(folder.0.join(end).exists(), "{end}");
+        assert_eq!(folder.0.join(name).exists(), name == end);
+    }
+}
+
+#[gpui::test]
+fn the_words_of_a_document_that_came_anew_are_counted_anew(cx: &mut TestAppContext) {
+    let folder = Folder::new("count");
+    let path = folder.0.join("a.docx");
+    let made = |text: &str| {
+        let mut editor = Editor::open(word::pack::new().into()).unwrap();
+        editor.insert(text);
+        editor.write().unwrap()
+    };
+    fs::write(&path, made("一二三")).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    assert_eq!(desk.update(cx, |d, cx| d.facts(cx)), "3 字");
+    fs::write(&path, made("一二三四五")).unwrap();
+    desk.update_in(cx, |d, window, cx| d.load(&path, window, cx));
+    assert_eq!(desk.update(cx, |d, cx| d.facts(cx)), "5 字");
+}
+
+#[gpui::test]
+fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says, HELLO};
+    use crate::pdf::Tool;
+    use gpui::{Modifiers, MouseButton};
+    cx.executor().allow_parking();
+    let folder = Folder::new("pdf");
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, sample(&[HELLO, HELLO], 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    let place = |words: &str, cx: &mut VisualTestContext| {
+        view.update(cx, |v, _| v.place_of(0, words))
+            .expect("the words are there")
+    };
+    let click = |at: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext| {
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    };
+    let count = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.paper.notes(0).len());
+    desk.update(cx, |d, cx| {
+        assert!(!d.dirty(cx) && d.free(cx) && !d.replaces(cx))
+    });
+
+    // Text is chosen with the mouse and marked.
+    let at = place("wide", cx);
+    cx.simulate_mouse_down(
+        at.origin + gpui::point(px(1.), px(3.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(at.center(), MouseButton::Left, Modifiers::default());
+    let end = gpui::point(at.right() - px(1.), at.center().y);
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    assert_eq!(view.update(cx, |v, _| v.selected()), "wide");
+    cx.simulate_keystrokes("h");
+    assert_eq!(count(cx), 1);
+    desk.update(cx, |d, cx| assert!(d.dirty(cx)));
+
+    // A line of the page is changed.
+    view.update(cx, |v, cx| v.set_tool(Tool::Retype, cx));
+    let at = place("wide", cx).center();
+    click(at, cx);
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("s");
+    cx.simulate_keystrokes("enter");
+    assert!(!view.update(cx, |v, _| v.typing()));
+    assert!(view
+        .update(cx, |v, _| says(&v.paper, 0))
+        .contains("Hello wide worlds"));
+
+    // Words that would go past the edge do not go in, and are not lost.
+    let at = place("wide", cx).center();
+    click(at, cx);
+    cx.simulate_keystrokes("end");
+    let long = " and on".repeat(20);
+    cx.simulate_input(&long);
+    cx.simulate_keystrokes("ctrl-s");
+    let asked = |cx: &mut VisualTestContext| desk.update(cx, |d, _| d.question.is_some());
+    assert!(asked(cx) && !fs::read(&path).unwrap().is_empty());
+    assert!(!view.update(cx, |v, _| says(&v.paper, 0)).contains("and on"));
+    cx.simulate_keystrokes("escape");
+    assert!(!asked(cx) && view.update(cx, |v, _| v.typing()));
+    cx.simulate_keystrokes("enter");
+    assert!(asked(cx), "the same words again");
+    cx.simulate_keystrokes("escape escape");
+    assert!(!asked(cx) && !view.update(cx, |v, _| v.typing()));
+    desk.update(cx, |d, cx| assert!(d.dirty(cx)));
+
+    // Words are written, and what is typed is saved without more ado.
+    view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
+    let below = place("third", cx).center() + gpui::point(px(0.), px(90.));
+    click(below, cx);
+    cx.simulate_input("批注 v");
+    cx.simulate_keystrokes("ctrl-s");
+    let now = Paper::open(fs::read(&path).unwrap()).unwrap();
+    assert!(says(&now, 0).contains("Hello wide worlds") && now.notes(0).len() == 2);
+    assert_eq!(now.notes(0)[1].look.as_ref().unwrap().text, "批注 v");
+    desk.update(cx, |d, cx| assert!(!d.dirty(cx) && d.status == "已保存"));
+
+    // All of it is taken back.
+    for _ in 0..3 {
+        cx.simulate_keystrokes("ctrl-z");
+    }
+    assert_eq!(count(cx), 0);
+    assert!(view
+        .update(cx, |v, _| says(&v.paper, 0))
+        .contains("Hello wide world\n"));
+    cx.simulate_keystrokes("ctrl-shift-z");
+    assert_eq!(count(cx), 1);
+
+    // What was not saved comes back.
+    desk.update_in(cx, |d, window, cx| {
+        let (at, draft) = left(d, cx);
+        d.begin(Begin::Draft(at, draft), window, cx)
+    });
+    let view = pdf(&desk, cx);
+    assert_eq!(view.update(cx, |v, _| v.paper.notes(0).len()), 1);
+    desk.update(cx, |d, cx| assert!(d.dirty(cx)));
+
+    // Finding goes through the pages.
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("wide");
+    for _ in 0..100 {
+        cx.simulate_keystrokes("enter");
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+        if desk
+            .update(cx, |d, _| d.entry.as_ref().and_then(|e| e.nth))
+            .is_some_and(|n| n.1 == 2)
+        {
+            return;
+        }
+    }
+    panic!("not found");
 }

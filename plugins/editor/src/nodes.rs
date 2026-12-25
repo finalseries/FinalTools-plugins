@@ -121,6 +121,41 @@ fn is_break(tag: &str) -> bool {
     tag.starts_with('<') && name.eq_ignore_ascii_case("br")
 }
 
+fn image(src: &str, alt: &str, title: &str, folder: Option<&Path>) -> Node {
+    let mut attrs = Attrs::from([
+        ("src".into(), Value::String(src.into())),
+        ("alt".into(), Value::String(alt.into())),
+        ("title".into(), Value::String(title.into())),
+    ]);
+    if let Some(file) = folder.and_then(|f| crate::pictures::name(f, src)) {
+        attrs.insert(FILE.into(), Value::String(file));
+    }
+    Node::leaf("image", attrs)
+}
+
+/// A picture that is a file, for a document in `folder`: by the way from there when it leads down, else by its whole
+/// address. None when it is not one that is shown.
+pub fn picture(path: &Path, folder: Option<&Path>) -> Option<Node> {
+    let below = folder.and_then(|f| path.strip_prefix(f).ok());
+    let mut to = String::new();
+    if below.is_none() {
+        to.push_str("file:///");
+    }
+    for c in below.unwrap_or(path).to_str()?.chars() {
+        match c {
+            '\\' => to.push('/'),
+            ' ' | '%' | '#' | '?' | '(' | ')' | '<' | '>' => {
+                to.push_str(&format!("%{:02X}", c as u32));
+            }
+            c => to.push(c),
+        }
+    }
+    let folder = folder.or(path.parent())?;
+    crate::pictures::name(folder, &to)?;
+    let alt = path.file_stem()?.to_string_lossy();
+    Some(image(&to, &alt.replace(['[', ']'], " "), "", Some(folder)))
+}
+
 fn words(runs: &[Inline], one_line: bool, folder: Option<&Path>) -> Vec<Node> {
     let nodes = runs.iter().map(|run| {
         let mut marks = Vec::new();
@@ -156,17 +191,7 @@ fn words(runs: &[Inline], one_line: bool, folder: Option<&Path>) -> Vec<Node> {
                 let text = Value::String(text.clone());
                 Node::leaf(RAW_INLINE, [("text".into(), text)].into())
             }
-            What::Image { src, alt, title } => {
-                let mut attrs = Attrs::from([
-                    ("src".into(), Value::String(src.clone())),
-                    ("alt".into(), Value::String(alt.clone())),
-                    ("title".into(), Value::String(title.clone())),
-                ]);
-                if let Some(file) = folder.and_then(|f| crate::pictures::name(f, src)) {
-                    attrs.insert(FILE.into(), Value::String(file));
-                }
-                Node::leaf("image", attrs)
-            }
+            What::Image { src, alt, title } => image(src, alt, title, folder),
         }
         .mark(marks)
     });
@@ -309,4 +334,25 @@ fn runs(node: &Node) -> Vec<Inline> {
         Inline { what, marks }
     });
     runs.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_beside_the_document_is_named_from_there() {
+        let folder = std::env::temp_dir().join(format!("ft-editor-nodes-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("图 片")).unwrap();
+        let path = folder.join("图 片").join("a(1)#.png");
+        std::fs::write(&path, b"x").unwrap();
+        let near = picture(&path, Some(&folder)).unwrap();
+        assert_eq!(attr(&near, "src"), "图%20片/a%281%29%23.png");
+        assert_eq!(attr(&near, "alt"), "a(1)#");
+        assert!(!attr(&near, FILE).is_empty());
+        let far = picture(&path, None).unwrap();
+        assert!(attr(&far, "src").starts_with("file:///") && !attr(&far, FILE).is_empty());
+        assert!(picture(&folder, None).is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

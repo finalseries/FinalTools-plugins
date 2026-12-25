@@ -751,8 +751,8 @@ pub fn link_at(editor: &Editor) -> Option<String> {
     })
 }
 
-/// The next place that says `what`, which is in small letters, after the selection or before it.
-pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<Selection> {
+/// All places that say `what`, which is in small letters.
+pub fn all(editor: &Editor, what: &str) -> Vec<(usize, usize)> {
     fn walk(node: &Node, start: usize, what: &str, out: &mut Vec<(usize, usize)>) {
         if node.inline_content() {
             let size = node.content.size();
@@ -777,22 +777,56 @@ pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<Selection> {
             at += child.size();
         }
     }
-    let document = editor.document();
     let mut hits = Vec::new();
-    walk(document.root(), 0, what, &mut hits);
-    let now = editor.selection().bounds(document);
-    let next = if forward {
-        hits.iter().find(|h| h.0 >= now.end.0).or(hits.first())
+    walk(editor.document().root(), 0, what, &mut hits);
+    hits
+}
+
+/// The next of them after the selection or before it: which one, from 1, and how many there are.
+pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<(Selection, usize, usize)> {
+    let hits = all(editor, what);
+    let now = editor.selection().bounds(editor.document());
+    let nth = if forward {
+        hits.iter().position(|h| h.0 >= now.end.0).unwrap_or(0)
     } else {
-        hits.iter()
-            .rev()
-            .find(|h| h.1 <= now.start.0)
-            .or(hits.last())
+        let before = hits.iter().rposition(|h| h.1 <= now.start.0);
+        before.unwrap_or(hits.len().saturating_sub(1))
     };
-    next.map(|&(from, to)| Selection::Text {
+    let &(from, to) = hits.get(nth)?;
+    let hit = Selection::Text {
         anchor: DocPos(from),
         head: DocPos(to),
-    })
+    };
+    Some((hit, nth + 1, hits.len()))
+}
+
+/// Puts a text in these places, in one step. Gives how many it was put in.
+pub fn replace(
+    view: &mut EditorView,
+    places: &[(usize, usize)],
+    with: &str,
+    window: &mut Window,
+    cx: &mut Context<EditorView>,
+) -> usize {
+    let Some(first) = places.first() else {
+        return 0;
+    };
+    let mut tx = view.editor().transaction();
+    // From the last on, so that the places before stay where they are.
+    for &(from, to) in places.iter().rev() {
+        tx.push(Edit::ReplaceText {
+            range: DocPos(from)..DocPos(to),
+            text: with.into(),
+        });
+    }
+    let end = DocPos(first.0 + with.encode_utf16().count());
+    tx.select(Selection::caret(end));
+    let done = view.apply_node_view(tx, window, cx);
+    if done.is_ok() {
+        places.len()
+    } else {
+        0
+    }
 }
 
 /// Selects the whole of the link the caret is in or touches.

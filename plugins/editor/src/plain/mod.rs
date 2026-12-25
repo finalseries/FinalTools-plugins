@@ -5,4 +5,4 @@ pub mod buffer;
 mod view;
 
 pub use buffer::{found, word, Buffer, Place};
-pub use view::{Changed, PlainView};
+pub use view::{Changed, Look, PlainView};

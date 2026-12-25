@@ -1,5 +1,6 @@
 //! One file on disk: reading it, and writing it so that neither a crash nor another program's change loses anything.
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -9,26 +10,75 @@ use std::time::SystemTime;
 
 use crate::text::{self, Code, End, Form};
 
-/// Larger files are for other programs.
-pub const LARGEST: u64 = 64 << 20;
-/// How many files' backups are kept.
+/// How many files' backups are kept, and how many bytes they have together at most.
 const BACKUPS: usize = 50;
+const BACKED_UP: u64 = 1 << 30;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Markdown,
     Text,
+    Word,
+    Pdf,
 }
 
 impl Kind {
     pub fn of(path: &Path) -> Kind {
         let end = path.extension().unwrap_or_default();
-        let known = ["md", "markdown", "mdown", "mkd"];
-        if known.iter().any(|k| end.eq_ignore_ascii_case(k)) {
+        let is = |known: &[&str]| known.iter().any(|k| end.eq_ignore_ascii_case(k));
+        if is(&["md", "markdown", "mdown", "mkd"]) {
             Kind::Markdown
+        } else if is(&["docx", "docm", "dotx"]) {
+            Kind::Word
+        } else if is(&["pdf"]) {
+            Kind::Pdf
         } else {
             Kind::Text
         }
+    }
+
+    /// What the names of its files end with.
+    pub fn end(self) -> &'static str {
+        match self {
+            Kind::Markdown => "md",
+            Kind::Text => "txt",
+            Kind::Word => "docx",
+            Kind::Pdf => "pdf",
+        }
+    }
+
+    /// Whether its files are text, in one encoding or another.
+    pub fn text(self) -> bool {
+        matches!(self, Kind::Markdown | Kind::Text)
+    }
+
+    /// Larger files are for other programs.
+    fn largest(self) -> u64 {
+        match self {
+            Kind::Pdf => 512 << 20,
+            Kind::Word => 256 << 20,
+            _ => 64 << 20,
+        }
+    }
+}
+
+/// What a file is to hold.
+#[derive(Clone, Copy, Debug)]
+pub enum Whole<'a> {
+    /// Written in the encoding of the file.
+    Text(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> From<&'a str> for Whole<'a> {
+    fn from(text: &'a str) -> Whole<'a> {
+        Whole::Text(text)
+    }
+}
+
+impl<'a> From<&'a String> for Whole<'a> {
+    fn from(text: &'a String) -> Whole<'a> {
+        Whole::Text(text)
     }
 }
 
@@ -86,8 +136,8 @@ impl File {
             form: Form {
                 code: Code::Utf8,
                 end: match kind {
-                    Kind::Markdown => End::Lf,
                     Kind::Text => End::CrLf,
+                    _ => End::Lf,
                 },
                 mixed: false,
             },
@@ -98,7 +148,8 @@ impl File {
         }
     }
 
-    pub fn open(path: &Path) -> Result<(File, String), String> {
+    /// Reads a file that is no text.
+    pub fn load(path: &Path) -> Result<(File, Vec<u8>), String> {
         let size = fs::metadata(path).map_err(|e| match failed("打不开")(e) {
             SaveError::Failed(why) => why,
             _ => String::new(),
@@ -106,29 +157,39 @@ impl File {
         if size.is_dir() {
             return Err("这是一个文件夹".into());
         }
-        if size.len() > LARGEST {
-            return Err(format!("文件有 {} MB，太大了", size.len() >> 20));
+        let kind = Kind::of(path);
+        if size.len() > kind.largest() {
+            return Err(format!("有 {} MB，太大了", size.len() >> 20));
         }
         let stamp = stamp(path);
         let bytes = fs::read(path).map_err(|e| format!("读不了：{e}"))?;
-        let read = text::read(&bytes).ok_or("这不是文本文件")?;
-        let file = File {
-            path: Some(path.into()),
-            form: read.form,
-            locked: read.damaged.then_some("有几个字节不是文字，保存会改掉它们"),
-            stamp,
-            hash: hash(&bytes),
-            backed_up: false,
-        };
+        // What Word wrote before 2007, and what it locks with a password.
+        if bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]) {
+            return Err(match kind {
+                Kind::Word => "有密码，或是旧格式改了名字，请先用 Word 另存为没有密码的 .docx",
+                _ => "是旧的 Office 格式，请先用 Word 或 WPS 另存为 .docx",
+            }
+            .into());
+        }
+        let mut file = File::new(kind);
+        file.path = Some(path.into());
+        file.stamp = stamp;
+        file.hash = hash(&bytes);
+        Ok((file, bytes))
+    }
+
+    pub fn open(path: &Path) -> Result<(File, String), String> {
+        let (mut file, bytes) = File::load(path)?;
+        let read = text::read(&bytes).ok_or("不是这里能打开的文件")?;
+        file.form = read.form;
+        file.locked = read.damaged.then_some("有几个字节不是文字，保存会改掉它们");
         Ok((file, read.text))
     }
 
     /// The file a draft belongs to, which may be gone by now. `known` is what it was then.
     pub fn resume(path: &Path, known: u64, kind: Kind) -> File {
-        let mut file = match File::open(path) {
-            Ok((file, _)) => file,
-            Err(_) => File::new(kind),
-        };
+        let text = kind.text().then(|| File::open(path).ok()).flatten();
+        let mut file = text.map_or_else(|| File::new(kind), |t| t.0);
         file.path = Some(path.into());
         // Not a time a file has, so it is looked at before it is written over.
         file.stamp = (None, u64::MAX);
@@ -161,7 +222,12 @@ impl File {
     }
 
     /// Writes the file where it is. `over` is after the person said that another program's change may go.
-    pub fn save(&mut self, text: &str, backups: &Path, over: bool) -> Result<(), SaveError> {
+    pub fn save<'a>(
+        &mut self,
+        whole: impl Into<Whole<'a>>,
+        backups: &Path,
+        over: bool,
+    ) -> Result<(), SaveError> {
         let Some(path) = self.path.clone().filter(|_| self.locked.is_none()) else {
             return Err(SaveError::NeedsPath);
         };
@@ -172,8 +238,8 @@ impl File {
         if !over && before.as_deref().is_some_and(|b| hash(b) != self.hash) {
             return Err(SaveError::Changed);
         }
-        let bytes = text::write(text, &self.form, before.as_deref()).map_err(SaveError::Unknown)?;
-        if before.as_deref() == Some(&bytes) {
+        let bytes = self.bytes(whole.into(), before.as_deref())?;
+        if before.as_deref() == Some(&*bytes) {
             self.note(&path, &bytes);
             return Ok(());
         }
@@ -187,14 +253,14 @@ impl File {
     }
 
     /// Writes it to another place. `there` is what [`seen`] said of that when the person chose it.
-    pub fn save_as(
+    pub fn save_as<'a>(
         &mut self,
         to: &Path,
         there: Option<u64>,
-        text: &str,
+        whole: impl Into<Whole<'a>>,
         backups: &Path,
     ) -> Result<(), SaveError> {
-        let bytes = text::write(text, &self.form, None).map_err(SaveError::Unknown)?;
+        let bytes = self.bytes(whole.into(), None)?;
         let place = fs::canonicalize(to).unwrap_or(to.into());
         let before = held(&place)?;
         if before.is_some() && before.as_deref().map(hash) != there {
@@ -210,6 +276,20 @@ impl File {
         self.note(to, &bytes);
         self.backed_up = true;
         Ok(())
+    }
+
+    fn bytes<'a>(
+        &self,
+        whole: Whole<'a>,
+        before: Option<&[u8]>,
+    ) -> Result<Cow<'a, [u8]>, SaveError> {
+        match whole {
+            Whole::Bytes(bytes) => Ok(bytes.into()),
+            Whole::Text(text) => {
+                let bytes = text::write(text, &self.form, before).map_err(SaveError::Unknown)?;
+                Ok(bytes.into())
+            }
+        }
     }
 
     fn note(&mut self, path: &Path, bytes: &[u8]) {
@@ -243,8 +323,13 @@ fn backup(path: &Path, bytes: &[u8], folder: &Path) -> std::io::Result<()> {
     // The time comes first in the name, so the first are the oldest.
     let mut all: Vec<_> = fs::read_dir(folder)?.flatten().map(|e| e.path()).collect();
     all.sort();
-    for old in all.iter().rev().skip(BACKUPS) {
-        let _ = fs::remove_file(old);
+    let mut size = 0;
+    for (n, old) in all.iter().rev().enumerate() {
+        size += fs::metadata(old).map_or(0, |m| m.len());
+        // The one that was made just now stays, however large it is.
+        if n >= BACKUPS || n > 0 && size > BACKED_UP {
+            let _ = fs::remove_file(old);
+        }
     }
     Ok(())
 }
