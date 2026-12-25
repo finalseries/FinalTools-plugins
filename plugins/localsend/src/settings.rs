@@ -94,8 +94,9 @@ impl Store {
     }
 
     pub fn keep(&self, settings: &Settings) -> bool {
-        let text = serde_json::to_vec_pretty(settings).unwrap_or_default();
-        self.write("settings.json", &text)
+        // A folder's name that is not Unicode cannot be written.
+        let text = serde_json::to_vec_pretty(settings);
+        text.is_ok_and(|text| self.write("settings.json", &text))
     }
 
     /// The one that is kept, or a new one, which the other devices take for a device they do not know. The key is encrypted
@@ -149,6 +150,14 @@ mod tests {
         assert!(settings.trusts("AB") && !settings.trusts("ab"));
         assert!(store.keep(&settings));
         assert_eq!(settings.alias, "书房");
+        assert_eq!(store.settings().as_ref(), Some(&settings));
+        // What cannot be written leaves what is there.
+        let odd: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0xd800]);
+        let bad = Settings {
+            folder: Some(odd.into()),
+            ..Settings::default()
+        };
+        assert!(!store.keep(&bad));
         assert_eq!(store.settings(), Some(settings));
         let made = store.identity().unwrap().fingerprint();
         assert_eq!(store.identity().unwrap().fingerprint(), made);

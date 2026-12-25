@@ -143,6 +143,8 @@ impl Transfer {
 pub struct State {
     pub settings: Settings,
     pub devices: Vec<Device>,
+    /// Those that were heard of since they were looked for last.
+    heard: HashSet<u64>,
     /// The newest first.
     pub transfers: Vec<Transfer>,
     pub view: View,
@@ -416,12 +418,15 @@ impl Hub {
                 return None;
             }
             state.view.looking = true;
-            if all {
-                state.devices.clear();
-            }
-            Some(state.panels)
+            state.heard.clear();
+            let known: Vec<Address> = state.devices.iter().map(|d| d.at).collect();
+            Some((state.panels, known))
         });
-        let Some(panel) = panel else { return };
+        let Some((panel, known)) = panel else { return };
+        // The network may not pass on what is told to all.
+        for at in known {
+            self.probe(at);
+        }
         {
             let service = self.service.lock();
             let service = service.unwrap_or_else(PoisonError::into_inner);
@@ -432,11 +437,16 @@ impl Hub {
         let hub = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(ANSWERS);
-            if hub.is_open(panel) && (all || hub.state().devices.is_empty()) {
+            if hub.is_open(panel) && (all || hub.state().heard.is_empty()) {
                 scan(&hub, &|| !hub.is_open(panel));
             }
             if hub.is_open(panel) {
-                hub.change(|state| state.view.looking = false);
+                hub.change(|state| {
+                    state.view.looking = false;
+                    // The others left, or are in another network.
+                    let State { devices, heard, .. } = state;
+                    devices.retain(|d| heard.contains(&d.id));
+                });
             }
         });
     }
@@ -498,8 +508,10 @@ impl Hub {
             let same = |d: &&mut Device| d.fingerprint == fingerprint && d.at.secure == at.secure;
             if let Some(device) = state.devices.iter_mut().find(same) {
                 (device.alias, device.model, device.at) = (alias, model, at);
+                state.heard.insert(device.id);
             } else if state.devices.len() < MAX_DEVICES {
                 let id = state.number();
+                state.heard.insert(id);
                 state.devices.push(Device {
                     id,
                     alias,
@@ -584,6 +596,15 @@ impl Hub {
         let Ok(accepted) = accepted else {
             return failed("看不懂对方的回应");
         };
+        let end = |client: &mut Client| {
+            let path = format!("cancel?sessionId={}", encode(&accepted.session_id));
+            let _ = client.ask(&path, Load::Nothing, Some(SOON));
+        };
+        let known = |name: &String| offer.files.contains_key(name);
+        if accepted.files.is_empty() || !accepted.files.keys().all(known) {
+            end(&mut client);
+            return failed("对方的回应不对，没有传任何文件");
+        }
         let moved = self.change(|state| {
             let transfer = state.transfer(id).filter(|t| !t.stage.over())?;
             transfer.stage = Stage::Moving;
@@ -598,7 +619,7 @@ impl Hub {
         let Some(moved) = moved else {
             return failed("已取消");
         };
-        let mut lost = 0;
+        let (mut lost, mut unsent) = (0, false);
         for (at, (name, token)) in accepted.files.iter().enumerate() {
             let Some(file) = offer.files.get(name) else {
                 continue;
@@ -613,13 +634,19 @@ impl Hub {
                 Ok(200..=299) => {}
                 // It no longer knows of the transfer.
                 Ok(403 | 409) => return failed("对方取消了"),
-                Ok(_) | Err(Failure::Changed) => lost += 1,
+                Ok(_) => lost += 1,
+                Err(Failure::Changed) => (lost, unsent) = (lost + 1, true),
                 Err(_) if stop.stopped() => return failed("已取消"),
                 Err(e) => {
+                    end(&mut client);
                     let left = accepted.files.len() - at;
                     return failed(&format!("{}，还有 {left} 个没有传完", why(e)));
                 }
             }
+        }
+        if unsent {
+            // It would wait for that file, and take nothing else meanwhile.
+            end(&mut client);
         }
         match lost {
             0 => Stage::Done,
@@ -667,12 +694,14 @@ impl Hub {
     /// The person wants no more of it. The other device is told.
     pub fn cancel(self: &Arc<Hub>, id: u64) {
         let told = self.change(|state| {
-            if state.slot.transfer() == Some(id) {
-                return state.slot.take();
-            }
+            let coming = state.slot.transfer() == Some(id);
+            let back = coming.then(|| state.slot.take()).flatten();
             let transfer = state.transfer(id).filter(|t| !t.stage.over())?;
             transfer.stage = Stage::Failed("已取消".into());
             transfer.stop.stop();
+            if back.is_some() {
+                return back;
+            }
             let (_, session) = transfer.session.take()?;
             let (device, _) = transfer.job.as_ref()?;
             let only = device.at.secure.then(|| device.fingerprint.clone());
@@ -681,12 +710,6 @@ impl Hub {
         let Some((at, only, session)) = told else {
             return;
         };
-        self.change(|state| {
-            if let Some(transfer) = state.transfer(id) {
-                transfer.stage = Stage::Failed("已取消".into());
-                transfer.stop.stop();
-            }
-        });
         let hub = self.clone();
         std::thread::spawn(move || {
             let Some(identity) = hub.identity() else {

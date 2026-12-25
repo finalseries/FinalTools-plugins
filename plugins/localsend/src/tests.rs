@@ -203,7 +203,7 @@ fn text_is_shown_and_not_stored() {
     a.send_to(&b);
     assert_eq!((a.over(), b.over()), (Stage::Done, Stage::Done));
     until("a message", || lock(&b.person.messages).len() == 1);
-    let said = ("甲".to_string(), "你好\n世界".to_string());
+    let said = ("甲".to_string(), " 你好\n世界 ".to_string());
     assert_eq!(lock(&b.person.messages)[0], said);
     until("a copy", || lock(&b.person.copied).len() == 1);
     assert!(lock(&b.person.asked).is_empty());
@@ -477,6 +477,13 @@ fn a_file_that_changed_is_not_sent() {
     assert_eq!(a.over(), failed("有 1 个文件没有传过去，其余的传完了"));
     assert_eq!(b.got("2.txt").unwrap(), b"two");
     assert_eq!(b.got("1.txt"), None);
+    // The other does not wait for what does not come.
+    assert_eq!(b.over(), failed("对方取消了"));
+    a.click("clear");
+    a.drop(&[&one]);
+    a.send_to(&b);
+    assert_eq!(a.over(), Stage::Done);
+    assert_eq!(b.got("1.txt").unwrap(), b"longer");
 }
 
 #[test]
@@ -554,10 +561,36 @@ fn every_state_of_the_panel_can_be_shown() {
         state.view.looking = true;
         state.view.reading = true;
     });
-    assert!(a.tree().find("pin").is_some());
-    a.click("pin-stop");
-    a.click("pin-stop");
-    assert!(a.tree().find("pin").is_none());
+    // The oldest first, and what is typed for one never goes to another.
+    let ids: Vec<u64> = a.hub.state().transfers.iter().map(|t| t.id).collect();
+    let field = |id: u64| format!("pin{id}");
+    assert!(a.tree().find(&field(ids[0])).is_none());
+    assert!(a.tree().find(&field(ids[1])).is_some());
+    a.hub.event(Event::Changed {
+        id: field(ids[1]),
+        value: "12".into(),
+    });
+    a.click(&format!("go{}", ids[0]));
+    assert_eq!(a.hub.state().transfers[0].stage, Stage::Pin(true));
+    a.click(&format!("stop{}", ids[1]));
+    let shown = a.tree().find(&field(ids[0])).unwrap().kind.clone();
+    assert!(matches!(shown, Kind::TextField { value, .. } if value.is_empty()));
+    a.click(&format!("stop{}", ids[0]));
+    assert!(a.tree().find(&field(ids[0])).is_none());
+    // Each that is on its way can be stopped.
+    a.hub.change(|state| {
+        for _ in 0..5 {
+            state.add(crate::hub::Transfer::new(true, "丙", "a.txt".into(), 1));
+        }
+    });
+    let more = a.row("more");
+    assert_eq!(more.len(), 2);
+    a.hub.event(Event::RowButton {
+        list: "more".into(),
+        row: more[0].id.clone(),
+        button: "stop".into(),
+    });
+    assert_eq!(a.row("more").len(), 1);
     a.click("settings");
     a.tree();
     a.hub.state().settings.trusted.push(Trusted {
@@ -640,8 +673,9 @@ fn a_device_without_tls_can_want_a_pin() {
         list: "devices".into(),
         row: rows[0].id.clone(),
     });
+    let id = a.hub.state().transfers.first().unwrap().id;
     let pin = |value: &str| Event::Submitted {
-        id: "pin".into(),
+        id: format!("pin{id}"),
         value: value.into(),
     };
     until("a PIN", || a.stage() == Some(Stage::Pin(false)));
@@ -658,6 +692,67 @@ fn a_device_without_tls_can_want_a_pin() {
     let last = lock(&asked).last().unwrap().clone();
     let path = "/api/localsend/v2/upload?sessionId=s&fileId=0&token=t";
     assert_eq!(last, (path.to_string(), 3));
+    // One file alone is not the second, which it answers for: nothing is sent, and it does not count as done.
+    a.click("clear");
+    a.hub.change(|state| {
+        let job = state.transfers[0].job.as_mut().unwrap();
+        job.1 = crate::hub::Cargo::Files(Arc::default());
+        state.transfers[0].stage = Stage::Pin(false);
+    });
+    a.hub.event(pin("12 34"));
+    assert_eq!(a.over(), failed("对方的回应不对，没有传任何文件"));
+    assert!(lock(&asked)
+        .last()
+        .unwrap()
+        .0
+        .contains("/cancel?sessionId=s"));
+}
+
+#[test]
+fn what_is_left_out_of_a_folder_is_said() {
+    let a = Side::new("甲", None);
+    let deep = format!("夹/{}b.txt", "a/".repeat(30));
+    a.file(&deep, b"b");
+    a.file("夹/a.txt", b"a");
+    a.drop(&[&a.folder.0.join("夹")]);
+    assert_eq!(a.row("items").len(), 1);
+    let note = a.hub.state().view.note.clone().unwrap();
+    assert!(note.starts_with("有 1 项没有加进来"), "{note}");
+}
+
+#[test]
+fn a_choice_made_for_an_earlier_panel_is_not_taken() {
+    let a = Side::new("甲", None);
+    let file = a.file("a.txt", b"a");
+    *lock(&a.person.files) = vec![file];
+    // The dialog opens, and by the time of its answer the panel is another one.
+    let open = lock(&a.person.files);
+    a.click("files");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    a.hub.close();
+    drop(open);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(a.hub.state().view.items.is_empty());
+    a.click("files");
+    until("a file", || a.hub.state().view.items.len() == 1);
+}
+
+#[test]
+fn a_body_nobody_asked_for_is_not_the_next_request() {
+    use std::io::{Read, Write};
+    let b = Side::new("乙", None);
+    let identity = Identity::new().unwrap();
+    let config = identity.client(None).unwrap();
+    let tcp = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let tls = rustls::ClientConnection::new(config, name).unwrap();
+    let mut wire = rustls::StreamOwned::new(tls, tcp);
+    let first = "GET /api/localsend/v2/info HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
+    let last = "GET /api/localsend/v2/info HTTP/1.1\r\nConnection: close\r\n\r\n";
+    wire.write_all(format!("{first}{last}").as_bytes()).unwrap();
+    let mut said = String::new();
+    let _ = wire.read_to_string(&mut said);
+    assert_eq!(said.matches("HTTP/1.1 200 OK").count(), 2, "{said}");
 }
 
 /// The panel for the store's pictures: `tools/shots.ps1`.

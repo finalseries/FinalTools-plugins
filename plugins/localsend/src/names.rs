@@ -5,8 +5,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Result, Write};
 use std::path::{Path, PathBuf};
 
-/// Characters of one name. Windows takes 255, and a number may come behind.
+/// Of one name, in the units Windows counts, UTF-16's. It takes 255; a number and `.part` may come behind.
 const LONGEST: usize = 180;
+const ENDING: usize = 24;
 /// Folders inside each other.
 const DEEPEST: usize = 24;
 
@@ -36,9 +37,8 @@ fn part(name: &str) -> String {
     let name: String = name.trim_start().chars().map(allowed).collect();
     let (stem, ending) = split(&name);
     // The ending stays when a long name is cut.
-    let ending: String = ending.chars().take(24).collect();
-    let room = LONGEST - ending.chars().count();
-    let stem: String = stem.chars().take(room).collect();
+    let ending = cut(ending, ENDING);
+    let stem = cut(stem, LONGEST - ending.encode_utf16().count());
     let name = format!("{stem}{ending}");
     let name = name.trim_end_matches(['.', ' ']);
     if name.is_empty() {
@@ -48,6 +48,19 @@ fn part(name: &str) -> String {
         return format!("_{name}");
     }
     name.into()
+}
+
+/// As much of it as fits into `room` units.
+fn cut(name: &str, room: usize) -> &str {
+    let mut used = 0;
+    let over = |(_, c): &(usize, char)| {
+        used += c.len_utf16();
+        used > room
+    };
+    match name.char_indices().find(over) {
+        Some((at, _)) => &name[..at],
+        None => name,
+    }
 }
 
 /// `CON`, `COM1.txt` and the like: Windows opens the device, wherever the name is.
@@ -108,7 +121,8 @@ pub fn new_folder(within: &Path, name: &str) -> Result<PathBuf> {
 /// when it does not come to that.
 pub struct Coming {
     file: Option<File>,
-    at: PathBuf,
+    /// None once it has its name: another file may have this one then.
+    at: Option<PathBuf>,
     folder: PathBuf,
     name: String,
 }
@@ -119,7 +133,7 @@ impl Coming {
         let (at, file) = first_free(&folder, &format!("{name}.part"), new)?;
         Ok(Coming {
             file: Some(file),
-            at,
+            at: Some(at),
             folder,
             name: name.into(),
         })
@@ -135,25 +149,29 @@ impl Coming {
     /// Gives it its name, or the next one that is free, and says where it is.
     pub fn finish(mut self, modified: Option<std::time::SystemTime>) -> Result<PathBuf> {
         let file = self.file.take().ok_or(ErrorKind::NotFound)?;
-        if let Some(at) = modified {
-            let _ = file.set_modified(at);
+        let at = self.at.clone().ok_or(ErrorKind::NotFound)?;
+        if let Some(time) = modified {
+            let _ = file.set_modified(time);
         }
         drop(file);
         // Windows asks before it runs what came from elsewhere. A drive without such notes takes the file as it is.
-        let mut note = self.at.clone().into_os_string();
+        let mut note = at.clone().into_os_string();
         note.push(":Zone.Identifier");
         if std::fs::write(note, "[ZoneTransfer]\r\nZoneId=3\r\n").is_ok() {
             // The note is a change of the file as well.
-            if let (Some(at), Ok(file)) = (modified, File::options().write(true).open(&self.at)) {
-                let _ = file.set_modified(at);
+            if let (Some(time), Ok(file)) = (modified, File::options().write(true).open(&at)) {
+                let _ = file.set_modified(time);
             }
         }
         // `rename` writes over what is there, so it goes over an empty file that is made for it and is nobody else's.
         let new = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path);
         let (path, mine) = first_free(&self.folder, &self.name, new)?;
         drop(mine);
-        match std::fs::rename(&self.at, &path) {
-            Ok(()) => Ok(path),
+        match std::fs::rename(&at, &path) {
+            Ok(()) => {
+                self.at = None;
+                Ok(path)
+            }
             Err(e) => {
                 let _ = std::fs::remove_file(&path);
                 Err(e)
@@ -165,8 +183,9 @@ impl Coming {
 impl Drop for Coming {
     fn drop(&mut self) {
         self.file = None;
-        // Not there any more once it has its name.
-        let _ = std::fs::remove_file(&self.at);
+        if let Some(at) = &self.at {
+            let _ = std::fs::remove_file(at);
+        }
     }
 }
 
@@ -204,6 +223,9 @@ mod tests {
         let long = parts(&format!("{}.jpeg", "长".repeat(400))).remove(0);
         assert_eq!(long.chars().count(), LONGEST);
         assert!(long.ends_with("长.jpeg"));
+        let long = parts(&format!("{}.txt", "🌸".repeat(125))).remove(0);
+        assert_eq!(long.encode_utf16().count(), LONGEST);
+        assert!(long.ends_with("🌸.txt"));
     }
 
     #[test]

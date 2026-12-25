@@ -29,7 +29,8 @@ pub struct View {
     pub typed: String,
     /// The name in its field, until it is taken over.
     pub name: Option<String>,
-    pub pin: String,
+    /// What is typed as a PIN, and for which transfer.
+    pub pin: (u64, String),
     pub address: String,
     /// Devices are looked for.
     pub looking: bool,
@@ -125,9 +126,9 @@ fn path(path: &Path) -> String {
 
 /// What would be sent now: the text in the input box, or else the files.
 fn cargo(state: &State) -> Option<Cargo> {
-    let typed = state.view.typed.trim();
-    if !typed.is_empty() {
-        return Some(Cargo::Text(typed.into()));
+    let typed = &state.view.typed;
+    if !typed.trim().is_empty() {
+        return Some(Cargo::Text(typed.as_str().into()));
     }
     let items = &state.view.items;
     (!items.is_empty()).then(|| Cargo::Files(items.clone()))
@@ -153,20 +154,22 @@ fn front(state: &State) -> Vec<Node> {
     if let Some(note) = &view.note {
         all.push(text("note", note, TextStyle::Body));
     }
-    let pin = state
-        .transfers
-        .iter()
-        .find(|t| matches!(t.stage, Stage::Pin(_)));
-    if let Some(Transfer { who, stage, .. }) = pin {
+    // The oldest: another that comes meanwhile does not take its place.
+    let pin = |t: &&Transfer| matches!(t.stage, Stage::Pin(_));
+    if let Some(Transfer { id, who, stage, .. }) = state.transfers.iter().rfind(pin) {
         let words = match stage {
             Stage::Pin(true) => format!("PIN 不对。再填一次「{who}」上设的 PIN"),
             _ => format!("「{who}」要先填 PIN"),
         };
         all.push(text("pin-text", words, TextStyle::Body));
+        let typed = match &view.pin {
+            (of, typed) if of == id => typed,
+            _ => "",
+        };
         let children = vec![
-            field("pin", &view.pin, "PIN"),
-            button("pin-send", "继续发送"),
-            button("pin-stop", "取消"),
+            field(&format!("pin{id}"), typed, "PIN"),
+            button(&format!("go{id}"), "继续发送"),
+            button(&format!("stop{id}"), "取消"),
         ];
         all.push(row("pin-row", children));
         all.push(node("pin-line", Kind::Divider));
@@ -302,21 +305,30 @@ fn devices(state: &State) -> Vec<Node> {
 fn moving(state: &State) -> Vec<Node> {
     let mut all = Vec::new();
     let bar = |t: &&Transfer| matches!(t.stage, Stage::Waiting | Stage::Moving);
+    let words = |t: &Transfer| match (&t.stage, t.out) {
+        (Stage::Waiting, _) => format!("等「{}」接收：{}", t.who, t.what),
+        (_, true) => format!("发给「{}」：{}", t.who, t.what),
+        (_, false) => format!("来自「{}」：{}", t.who, t.what),
+    };
     for t in state.transfers.iter().filter(bar).take(BARS) {
         let id = |of: &str| format!("{of}{}", t.id);
         let (moved, value) = part(t);
-        let (words, right) = match (&t.stage, t.out) {
-            (Stage::Waiting, _) => (format!("等「{}」接收：{}", t.who, t.what), String::new()),
-            (_, true) => (format!("发给「{}」：{}", t.who, t.what), moved),
-            (_, false) => (format!("来自「{}」：{}", t.who, t.what), moved),
-        };
-        let mut children = vec![text(&id("w"), words, TextStyle::Body)];
-        if !right.is_empty() {
-            children.push(hint(&id("p"), right));
+        let mut children = vec![text(&id("w"), words(t), TextStyle::Body)];
+        if !moved.is_empty() {
+            children.push(hint(&id("p"), moved));
         }
         children.push(button(&id("stop"), "取消"));
         all.push(row(&id("r"), children));
         all.push(node(&id("b"), Kind::Progress { value }));
+    }
+    let more = state.transfers.iter().filter(bar).skip(BARS).take(ROWS);
+    let of = |t: &Transfer| {
+        let id = format!("m{}", t.id);
+        line(id, words(t), String::new(), part(t).0, &[("stop", "取消")])
+    };
+    let more: Vec<ListRow> = more.map(of).collect();
+    if !more.is_empty() {
+        all.push(list("more", more));
     }
     if !all.is_empty() {
         all.push(node("moving-line", Kind::Divider));
@@ -454,39 +466,58 @@ fn settings(state: &State) -> Vec<Node> {
     all
 }
 
-/// The files at these places, and those in the folders among them; and whether there were more than can be sent.
-fn collect(places: Vec<PathBuf>) -> (Vec<Item>, bool) {
-    fn add(path: &Path, name: String, deep: usize, all: &mut Vec<Item>) -> bool {
+/// What was found at the places a person chose.
+#[derive(Default)]
+struct Found {
+    items: Vec<Item>,
+    /// There were more than can be sent.
+    more: bool,
+    /// Files and folders that could not be read, or are not gone into.
+    left: usize,
+}
+
+/// The files at these places, and those in the folders among them.
+fn collect(places: Vec<PathBuf>) -> Found {
+    fn add(path: &Path, name: String, deep: usize, found: &mut Found) {
+        if found.more {
+            return;
+        }
         // Not what a link leads to: it may be a folder that this one is in.
-        let Ok(about) = path.symlink_metadata() else {
-            return false;
+        let about = match path.symlink_metadata() {
+            Ok(about) if about.is_file() || (about.is_dir() && deep < DEEPEST) => about,
+            _ => return found.left += 1,
         };
         if about.is_file() {
-            if all.len() >= MAX_FILES {
-                return true;
+            if found.items.len() >= MAX_FILES {
+                return found.more = true;
             }
             let (path, size) = (path.into(), about.len());
-            all.push(Item { path, name, size });
-            return false;
+            return found.items.push(Item { path, name, size });
         }
-        if !about.is_dir() || deep >= DEEPEST {
-            return false;
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return found.left += 1;
+        };
+        let mut within: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => within.push(entry.path()),
+                Err(_) => found.left += 1,
+            }
         }
-        let within = std::fs::read_dir(path).into_iter().flatten().flatten();
-        let mut within: Vec<PathBuf> = within.map(|e| e.path()).collect();
         within.sort();
-        within.iter().any(|path| {
+        for path in within {
             let own = path.file_name().unwrap_or_default().to_string_lossy();
-            add(path, format!("{name}/{own}"), deep + 1, all)
-        })
+            add(&path, format!("{name}/{own}"), deep + 1, found);
+        }
     }
-    let mut all = Vec::new();
-    let more = places.iter().any(|path| {
+    let mut found = Found::default();
+    for path in places {
         // A drive has no name.
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        add(path, name.unwrap_or_else(|| "磁盘".into()), 0, &mut all)
-    });
-    (all, more)
+        let name = name.unwrap_or_else(|| "磁盘".into());
+        add(&path, name, 0, &mut found);
+    }
+    found
 }
 
 /// An address as a person types it, with a port or without.
@@ -496,6 +527,11 @@ fn typed_address(text: &str) -> Option<(std::net::IpAddr, u16)> {
         return Some(((*at.ip()).into(), at.port()));
     }
     Some((text.parse::<std::net::Ipv4Addr>().ok()?.into(), PORT))
+}
+
+/// The transfer a PIN's field is for.
+fn pin_of(id: &str) -> Option<u64> {
+    id.strip_prefix("pin")?.parse().ok()
 }
 
 /// The number behind the letter in a row's id.
@@ -517,29 +553,35 @@ impl Hub {
             Event::Clicked { id } => self.pressed(&id),
             Event::Dropped { files, .. } => {
                 let paths = files.into_iter().filter_map(|f| Some(f.path?.into()));
-                self.take(paths.collect());
+                self.take(self.panel(), paths.collect());
             }
             Event::Changed { id, value } => {
                 let mut state = self.state();
                 match id.as_str() {
-                    "pin" => state.view.pin = value,
                     "address" => state.view.address = value,
                     "name" => state.view.name = Some(value),
-                    _ => {}
+                    id => {
+                        if let Some(id) = pin_of(id) {
+                            state.view.pin = (id, value);
+                        }
+                    }
                 }
+            }
+            Event::Submitted { id, value } if pin_of(&id).is_some() => {
+                let id = pin_of(&id).unwrap_or_default();
+                self.state().view.pin = (id, value);
+                self.go_on(id);
             }
             Event::Submitted { id, value } => {
                 {
                     let view = &mut self.state().view;
                     match id.as_str() {
-                        "pin" => view.pin = value,
                         "address" => view.address = value,
                         "name" => view.name = Some(value),
                         _ => {}
                     }
                 }
                 match id.as_str() {
-                    "pin" => self.go_on(),
                     "address" => self.add(),
                     "name" => self.rename(),
                     _ => {}
@@ -571,6 +613,11 @@ impl Hub {
                         self.store.keep(&state.settings);
                     }
                 }
+                "more" => {
+                    if let Some(id) = number(&row) {
+                        self.cancel(id);
+                    }
+                }
                 "past" => self.past(number(&row), &button),
                 _ => {}
             },
@@ -580,14 +627,16 @@ impl Hub {
     }
 
     fn pressed(self: &Arc<Hub>, id: &str) {
-        let hub = self.clone();
+        // A choice may take longer than the panel is there.
+        let (hub, panel) = (self.clone(), self.panel());
         match id {
             "files" => {
-                std::thread::spawn(move || hub.take(hub.desktop.files()));
+                std::thread::spawn(move || hub.take(panel, hub.desktop.files()));
             }
             "folder" => {
                 std::thread::spawn(move || {
                     hub.take(
+                        panel,
                         hub.desktop
                             .folder("选择要发送的文件夹")
                             .into_iter()
@@ -613,16 +662,10 @@ impl Hub {
             }
             "to-usual" => self.save_to(None),
             "forget" => self.state().transfers.retain(|t| !t.stage.over()),
-            "pin-send" => self.go_on(),
-            "pin-stop" => {
-                let of = |t: &&Transfer| matches!(t.stage, Stage::Pin(_));
-                let id = self.state().transfers.iter().find(of).map(|t| t.id);
-                if let Some(id) = id {
-                    self.cancel(id);
-                }
-            }
             _ => {
-                if let Some(id) = id.strip_prefix("stop").and_then(|id| id.parse().ok()) {
+                if let Some(id) = id.strip_prefix("go").and_then(|id| id.parse().ok()) {
+                    self.go_on(id);
+                } else if let Some(id) = id.strip_prefix("stop").and_then(|id| id.parse().ok()) {
                     self.cancel(id);
                 }
             }
@@ -631,6 +674,10 @@ impl Hub {
 
     fn save_to(&self, folder: Option<PathBuf>) {
         self.change(|state| {
+            if folder.as_ref().is_some_and(|f| f.to_str().is_none()) {
+                state.view.note = Some("记不住这个文件夹的名称，请换一个。".into());
+                return;
+            }
             state.settings.folder = folder;
             self.store.keep(&state.settings);
         });
@@ -645,18 +692,28 @@ impl Hub {
         }
     }
 
-    /// Adds files, and what is in folders, to what is to be sent.
-    fn take(self: &Arc<Hub>, places: Vec<PathBuf>) {
-        if places.is_empty() {
+    /// Which panel this is.
+    fn panel(&self) -> u64 {
+        self.state().panels
+    }
+
+    /// Adds files, and what is in folders, to what is to be sent from this panel.
+    fn take(self: &Arc<Hub>, panel: u64, places: Vec<PathBuf>) {
+        let here = |state: &mut State| {
+            let here = state.panels == panel;
+            state.view.reading |= here;
+            here
+        };
+        if places.is_empty() || !self.change(here) {
             return;
         }
-        let panel = self.change(|state| {
-            state.view.reading = true;
-            state.panels
-        });
         let hub = self.clone();
         std::thread::spawn(move || {
-            let (new, mut more) = collect(places);
+            let Found {
+                items: new,
+                mut more,
+                left,
+            } = collect(places);
             hub.change(|state| {
                 // Another panel starts with nothing chosen.
                 if state.panels != panel {
@@ -675,8 +732,15 @@ impl Hub {
                     items.push(item);
                 }
                 state.view.items = Arc::new(items);
+                let mut note = String::new();
                 if more {
-                    let note = format!("一次最多发送 {MAX_FILES} 个文件，其余的没有加进来。");
+                    note += &format!("一次最多发送 {MAX_FILES} 个文件，其余的没有加进来。");
+                }
+                if left > 0 {
+                    note +=
+                        &format!("有 {left} 项没有加进来：读不了，是链接，或者文件夹套得太深。");
+                }
+                if !note.is_empty() {
                     state.view.note = Some(note);
                 }
             });
@@ -699,22 +763,21 @@ impl Hub {
         }
     }
 
-    /// Goes on with the PIN that was typed.
-    fn go_on(self: &Arc<Hub>) {
+    /// Goes on with the PIN that was typed for this transfer.
+    fn go_on(self: &Arc<Hub>, id: u64) {
         let found = {
             let mut state = self.state();
-            let pin = state.view.pin.trim().to_string();
-            let of = |t: &&Transfer| matches!(t.stage, Stage::Pin(_));
-            let found = state.transfers.iter().find(of);
-            let found = found.and_then(|t| Some((t.id, t.job.clone()?)));
-            if !pin.is_empty() && found.is_some() {
-                state.view.pin.clear();
+            let (of, typed) = &state.view.pin;
+            let pin = typed.trim().to_string();
+            if *of != id || pin.is_empty() {
+                return;
             }
-            found
-                .filter(|_| !pin.is_empty())
-                .map(|(id, job)| (id, job, pin))
+            let waits = |t: &&mut Transfer| matches!(t.stage, Stage::Pin(_));
+            let job = state.transfer(id).filter(waits).and_then(|t| t.job.clone());
+            state.view.pin = Default::default();
+            job.map(|job| (job, pin))
         };
-        if let Some((id, (device, cargo), pin)) = found {
+        if let Some(((device, cargo), pin)) = found {
             self.send(device, cargo, Some((id, pin)));
         }
     }

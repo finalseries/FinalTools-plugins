@@ -294,6 +294,7 @@ impl Visit {
         };
         match (head.first[0].as_str(), what) {
             ("GET", "info") => {
+                self.body(head)?.all(SMALL)?;
                 *read = true;
                 Ok(self.who())
             }
@@ -511,8 +512,9 @@ impl Visit {
         };
         self.hub.change(|state| {
             // It may have been cancelled just now.
-            if !matches!(&state.slot, Slot::Asking { id: of, .. } if of == id) {
-                return None;
+            match &state.slot {
+                Slot::Asking { id: of, gone, .. } if of == id && !gone.load(Ordering::Relaxed) => {}
+                _ => return None,
             }
             if let (true, Some(fingerprint)) = (always, &shown) {
                 state.settings.trusted.push(Trusted {

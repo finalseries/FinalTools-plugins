@@ -280,10 +280,7 @@ unsafe extern "system" fn told(
 
 fn question(question: &Question) -> Words {
     let Question { who, files, .. } = question;
-    let what = match files.len() {
-        1 => "1 个文件".into(),
-        n => format!("{n} 个文件"),
-    };
+    let what = format!("{} 个文件", files.len());
     let mut lines: Vec<String> = files.iter().take(NAMED).map(|n| clean(n, 60)).collect();
     if files.len() > NAMED {
         lines.push(format!("……还有 {} 个", files.len() - NAMED));
@@ -320,7 +317,9 @@ struct Block(HGLOBAL);
 
 impl Block {
     fn of(text: &str) -> Option<Block> {
-        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        // Who reads it stops at the first NUL.
+        let text = text.replace('\0', "").replace("\r\n", "\n");
+        let text = text.replace('\n', "\r\n");
         let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
         // SAFETY: the block is as long as what is written to it, and is locked while it is written.
         unsafe {
