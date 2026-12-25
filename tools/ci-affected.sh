@@ -24,7 +24,8 @@ if (( ${#changed[@]} == 0 )); then
     exit
 fi
 
-metadata=$(cargo metadata --locked --format-version 1)
+# --no-deps: the crates here and what they name, nothing fetched.
+metadata=$(cargo metadata --no-deps --locked --format-version 1)
 # Windows' jq may end its lines with CR LF.
 jq_lines() { jq -r "$@" | tr -d '\r'; }
 # Every crate of the workspace, vendor/ too: <name> <folder relative to the root>.
@@ -34,15 +35,13 @@ while read -r name manifest; do
     folder=$(dirname "$manifest")
     folder_of[$name]=${folder#"$root"/}
 done < <(jq_lines '.workspace_members as $m | .packages[] | select(.id as $i | $m | index($i)) | "\(.name) \(.manifest_path)"' <<< "$metadata" | sed 's#\\#/#g')
-# Who depends on whom, among those crates: <dependency> <dependent>.
+# Who depends on whom, among those crates (dev- and build-dependencies too): <dependency> <dependent>. A dependency
+# by path is one of them.
 declare -A dependents_of
 while read -r dep dependent; do
     dependents_of[$dep]+=" $dependent"
-done < <(jq_lines '
-    (.packages | map({key: .id, value: .name}) | from_entries) as $names
-    | .workspace_members as $m
-    | .resolve.nodes[] | select(.id as $i | $m | index($i)) | .name = $names[.id]
-    | .name as $dependent | .deps[] | select(.pkg as $p | $m | index($p)) | "\($names[.pkg]) \($dependent)"' <<< "$metadata" | sort -u)
+done < <(jq_lines '.workspace_members as $m | .packages[] | select(.id as $i | $m | index($i))
+    | .name as $dependent | .dependencies[] | select(.path != null) | "\(.name) \($dependent)"' <<< "$metadata" | sort -u)
 
 declare -A affected
 for file in "${changed[@]}"; do
@@ -58,10 +57,13 @@ for file in "${changed[@]}"; do
         exit
     fi
     affected[$owner]=1
-    case "$file" in
-        plugins/*/src/* | plugins/*/tests/* | plugins/*/README.md) ;;
-        plugins/*) affected[ft-store]=1 ;;
-    esac
+    if [[ "$owner_folder" == plugins/* ]]; then
+        # Within the plug-in's folder; `*` would match across `/`.
+        case "${file#"$owner_folder"/}" in
+            src/* | tests/* | README.md) ;;
+            *) affected[ft-store]=1 ;;
+        esac
+    fi
 done
 
 # And all that depends on them.
