@@ -179,7 +179,7 @@ jobs:
   # Their hashes, signed for by GitHub together with the commit, once every check passed. tools/publish.ps1 takes no
   # other package than these.
   packages:
-    needs: [checks, package]
+    needs: [checks, released, package]
     runs-on: windows-latest
     permissions:
       contents: read
@@ -191,6 +191,21 @@ jobs:
           pattern: package-*
           merge-multiple: true
           path: dist/packages
+      # Every plug-in's, or none is signed for: an artifact that was lost (they are kept one day, which a rerun of only the
+      # failed jobs later than that outlives) would otherwise leave a short set that looks released.
+      - name: One package for every plug-in
+        env:
+          PLUGINS: ${{ needs.released.outputs.plugins }}
+        run: |
+          short=0
+          for plugin in $(jq -r '.[]' <<< "$PLUGINS" | tr -d '\r'); do
+            found=$(ls dist/packages/"$plugin"-[0-9]*.zip 2>/dev/null | wc -l)
+            if (( found != 1 )); then echo "::error::$plugin: $found packages, not 1"; short=1; fi
+          done
+          expected=$(jq length <<< "$PLUGINS")
+          got=$(ls dist/packages/*.zip 2>/dev/null | wc -l)
+          echo "$got packages for $expected plug-ins"
+          (( short == 0 && got == expected ))
       - run: sha256sum dist/packages/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
