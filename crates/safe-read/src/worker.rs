@@ -22,6 +22,7 @@ use crate::shell::{self, Kind};
 use crate::shortcut;
 use crate::source::{Fault, Source};
 use crate::survey::{survey, Place, Stop, Surveyed};
+use crate::view::Unit;
 use crate::win;
 
 /// The most one piece of what is shown may be.
@@ -53,9 +54,14 @@ pub trait Decoder: Sync {
         true
     }
 
-    /// Whether a file that begins so is plain text, for the decoder that shows text.
-    fn is_text(&self, _head: &[u8]) -> bool {
+    /// Whether a file that begins so, and has this extension, is for the decoder that shows text.
+    fn is_text(&self, _head: &[u8], _extension: Option<&str>) -> bool {
         false
+    }
+
+    /// What it counts when it says how much of a file it has shown.
+    fn unit(&self) -> Unit {
+        Unit::Things
     }
 
     fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem>;
@@ -74,6 +80,12 @@ pub enum Extent {
 pub enum Problem {
     /// The content is not what it should be.
     Damaged,
+    /// It is no file of the decoder's after all, and nothing is wrong with it.
+    Unsupported,
+    /// It is text in an encoding that is not shown.
+    Encoding,
+    /// There is no text in it.
+    NoText,
     /// The file is over this many bytes, and no part of it can be shown alone.
     TooLarge(u64),
     /// It would take more memory than this.
@@ -91,6 +103,7 @@ impl From<Fault> for Problem {
 pub struct Input<'a> {
     source: Source,
     head: Vec<u8>,
+    extension: Option<&'a str>,
     pipe: &'a Pipe,
 }
 
@@ -98,6 +111,11 @@ impl Input<'_> {
     /// The first 4,096 bytes, or all there are.
     pub fn head(&self) -> &[u8] {
         &self.head
+    }
+
+    /// Of the file, in lower case and without the dot.
+    pub fn extension(&self) -> Option<&str> {
+        self.extension
     }
 
     /// The bytes there were at the beginning. There may be fewer by now, and are never more to read.
@@ -142,6 +160,7 @@ fn read(source: &mut Source, pipe: &Pipe, offset: u64, into: &mut [u8]) -> Resul
 pub struct Out<'a> {
     pipe: &'a Pipe,
     began: bool,
+    unit: Unit,
 }
 
 impl Out<'_> {
@@ -150,7 +169,8 @@ impl Out<'_> {
     pub fn part(&mut self, bytes: &[u8], shown: u64, total: Option<u64>) {
         assert!(bytes.len() <= MAX_PART, "a part is too long");
         self.began = true;
-        self.pipe.send(&Said::Part { shown, total }, bytes);
+        let unit = self.unit;
+        self.pipe.send(&Said::Part { shown, total, unit }, bytes);
     }
 
     pub fn has_begun(&self) -> bool {
@@ -199,6 +219,7 @@ pub(crate) enum Said {
     Part {
         shown: u64,
         total: Option<u64>,
+        unit: Unit,
     },
     End(End),
     // What a card is told besides, after its `End`; the first two also before.
@@ -272,6 +293,10 @@ pub(crate) enum End {
     Empty,
     /// Nothing here shows files like it.
     Unsupported,
+    /// It is text, in an encoding that is not shown.
+    Encoding,
+    /// There is only the mark of its encoding in it.
+    NoText,
     /// Windows lacks what it takes to show this format.
     NoSupport,
     Failed(Reason),
@@ -599,7 +624,11 @@ fn preview(
         };
         found(&file, pipe);
         let extension = file.at.extension();
-        let mut out = Out { pipe, began: false };
+        let mut out = Out {
+            pipe,
+            began: false,
+            unit: Unit::Things,
+        };
         let source = match Source::new(file, false) {
             Ok(source) => source,
             Err(_) => return End::Failed(Reason::Unreadable),
@@ -609,6 +638,11 @@ fn preview(
             Err(failed) => failed,
         };
         let why = match end {
+            Problem::Unsupported if !out.began => return End::Unsupported,
+            Problem::Encoding if !out.began => return End::Encoding,
+            Problem::NoText if !out.began => return End::NoText,
+            // Too late for that.
+            Problem::Unsupported | Problem::Encoding | Problem::NoText => Some(Reason::Unreadable),
             Problem::Reading(Fault::Replaced) if !out.began => continue,
             Problem::Reading(Fault::Replaced) => None,
             Problem::Reading(Fault::Online) if !out.began => return End::Online,
@@ -677,10 +711,15 @@ fn show(
         }
     };
     head.truncate(got);
-    let mut input = Input { source, head, pipe };
+    let mut input = Input {
+        source,
+        head,
+        extension,
+        pipe,
+    };
     let shown = read
         .map_err(Problem::from)
-        .and_then(|()| by_kind(&mut input, extension, decoders, out));
+        .and_then(|()| by_kind(&mut input, decoders, out));
     // Changes between the last piece and now were not seen yet.
     let shown = match shown {
         Ok(Ok(extent)) => match input.source.check() {
@@ -708,14 +747,26 @@ fn show(
     }
 }
 
+fn have_shown(
+    decoder: &dyn Decoder,
+    input: &mut Input,
+    out: &mut Out,
+) -> Result<Result<Extent, End>, Problem> {
+    out.unit = decoder.unit();
+    decoder.show(input, out).map(Ok)
+}
+
 /// Tells what the file is and has it shown: how much was, or why there is no decoder for it.
 fn by_kind(
     input: &mut Input,
-    extension: Option<&str>,
     decoders: &[&dyn Decoder],
     out: &mut Out,
 ) -> Result<Result<Extent, End>, Problem> {
-    let text = |input: &Input| decoders.iter().find(|d| d.is_text(&input.head));
+    let extension = input.extension;
+    let text = |input: &Input| {
+        let takes = |d: &&&dyn Decoder| d.is_text(&input.head, extension);
+        decoders.iter().find(takes)
+    };
     let format = kind::by_head(&input.head, extension);
     let Some(format) = format else {
         // By the extension alone; what it holds is then found to be damaged, and not something else.
@@ -736,7 +787,7 @@ fn by_kind(
             }
         }
         return match named.or_else(|| text(input)) {
-            Some(decoder) => decoder.show(input, out).map(Ok),
+            Some(decoder) => have_shown(*decoder, input, out),
             None => Ok(Err(End::Unsupported)),
         };
     };
@@ -746,7 +797,7 @@ fn by_kind(
         Some(d) if !d.has_support(format) => Ok(Err(End::NoSupport)),
         Some(d) => {
             input.pipe.say(&Said::Format(Some(format)));
-            d.show(input, out).map(Ok)
+            have_shown(*d, input, out)
         }
     };
     // A text may begin like another format.
@@ -756,7 +807,7 @@ fn by_kind(
     if not_so && may_be_text && !out.began {
         if let Some(decoder) = text(input) {
             input.pipe.say(&Said::Format(None));
-            return decoder.show(input, out).map(Ok);
+            return have_shown(*decoder, input, out);
         }
     }
     if matches!(shown, Ok(Err(_))) {
