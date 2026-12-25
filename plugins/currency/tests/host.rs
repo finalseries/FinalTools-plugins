@@ -143,11 +143,11 @@ fn the_panel_gives_way_to_the_window() {
     answered(&mut run, actions);
     run.tell(|h| h.input("100 usd jpy"));
     let id = "window".into();
+    // The panel closes itself, and the host has nothing more to tell it.
     let began = Instant::now();
     run.tell(|h| h.event(Event::Clicked { id }));
     run.wait(limit, |a| matches!(a, Action::Close));
     println!("the window was there after {:?}", began.elapsed());
-    run.tell(|h| h.close());
 
     // From now on it is what opens.
     let began = Instant::now();
@@ -156,7 +156,6 @@ fn the_panel_gives_way_to_the_window() {
     run.tell(|h| h.input("5 eur"));
     run.wait(limit, |a| matches!(a, Action::Close));
     println!("and again after {:?}", began.elapsed());
-    run.tell(|h| h.close());
     end_windows(&folder);
     run.quit();
 }
