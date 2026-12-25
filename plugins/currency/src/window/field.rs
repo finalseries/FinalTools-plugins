@@ -106,20 +106,16 @@ impl Field {
         let composing = !self.composing.is_empty();
         let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
         match named {
-            // A part of the word alone.
-            Some(r) if composing && r.start >= composed.start && r.end <= composed.end => {
-                let part = r.start - composed.start..r.end - composed.start;
-                self.composing.replace_range(part, text);
-                return;
-            }
-            // Another place, as it is in the text without the word.
+            // From here on the word is all from the first to the last of the two, with what is left of it around `text`.
             Some(r) if composing => {
-                let own = |at: usize| match at {
-                    at if at <= composed.start => at,
-                    at if at >= composed.end => at - composed.end + self.replaced.end,
-                    _ => self.replaced.end,
-                };
-                self.replaced = own(r.start)..own(r.end);
+                let all = r.start.min(composed.start)..r.end.max(composed.end);
+                // The same in the text, where the word is not.
+                let start = self.replaced.start - (composed.start - all.start);
+                let end = self.replaced.end + (all.end - composed.end);
+                self.replaced = start..end;
+                let (before, after) = (&shown[all.start..r.start], &shown[r.end..all.end]);
+                self.composing = [before, text, after].concat();
+                return;
             }
             Some(r) => self.replaced = r,
             None if composing => {}

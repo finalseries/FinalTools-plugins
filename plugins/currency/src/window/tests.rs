@@ -387,10 +387,44 @@ fn the_input_method_changes_what_it_says_and_nothing_before_it_is_done(cx: &mut 
     part(cx, 0..1, "x");
     assert_eq!(
         (seen(cx).as_str(), boxed(&board, cx).as_str()),
-        ("x00", "100")
+        ("x00ri", "100")
     );
     put(cx, None, "");
     assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 3..3));
+
+    // Over either end of the word, or beside it: what is not named stays, and all of it is one word.
+    // What is selected, the part that is named, what is to be seen then, and what there is once `9` is in its place.
+    for (keys, range, then, done) in [
+        ("home shift-right shift-right", 1..3, "rx", "9"),
+        ("end shift-left shift-left", 0..2, "xi", "9"),
+        ("home shift-right", 3..4, "ri0x", "9"),
+        ("home right shift-right", 0..4, "x", "9"),
+        ("home shift-right", 2..3, "rix0", "90"),
+        ("end shift-left", 1..3, "1xi", "19"),
+    ] {
+        for confirmed in [false, true] {
+            board.update(cx, |b, cx| b.ask("100", cx));
+            cx.simulate_keystrokes(keys);
+            let before = selected(cx);
+            compose(cx, "ri");
+            part(cx, range.clone(), "x");
+            assert_eq!(
+                (seen(cx).as_str(), boxed(&board, cx).as_str()),
+                (then, "100"),
+                "{keys}"
+            );
+            match confirmed {
+                true => put(cx, None, "9"),
+                false => put(cx, None, ""),
+            }
+            match confirmed {
+                true => assert_eq!(boxed(&board, cx), done, "{keys}"),
+                false => assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", before)),
+            }
+        }
+    }
+    board.update(cx, |b, cx| b.ask("100 usd cny", cx));
+    cx.simulate_keystrokes("end");
 
     compose(cx, "riyuan");
     put(cx, None, "日元");
