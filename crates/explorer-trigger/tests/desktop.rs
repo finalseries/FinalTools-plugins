@@ -1219,6 +1219,96 @@ fn one_that_hangs_is_given_up_and_nothing_comes_of_it_later() {
     desk.shows("alpha.txt", 1, AT_ONCE);
 }
 
+/// File Explorer takes its time to come to the front, and no window is there meanwhile.
+#[test]
+#[ignore = "takes the keyboard and the screen"]
+fn a_space_waits_for_a_window_that_is_on_its_way() {
+    let mut desk = Desk::new();
+    let other = desk.open("b");
+    let tab = desk.open("a");
+    let its = process(tab.window);
+    // SAFETY: only asks.
+    let shell = process(unsafe { GetShellWindow() });
+    assert!(
+        its != shell && its != process(other.window),
+        "they would hang too"
+    );
+    let _pad = Pad::new();
+    tab.select(1);
+    // It stands still for so long, and `then` is done while nothing is in front.
+    let coming = |hangs: u64, then: &dyn Fn()| {
+        to_front(other.window);
+        until("the other one", ms(3_000), || front() == other.window);
+        nap(400);
+        while desk.acts.try_recv().is_ok() {}
+        desk.guard();
+        let hung = Hung::new(threads(its));
+        let began = Instant::now();
+        to_front(tab.window);
+        until("nothing is in front", ms(200), || front().is_invalid());
+        then();
+        nap(hangs.saturating_sub(began.elapsed().as_millis() as u64));
+        assert!(
+            front().is_invalid(),
+            "it is the time in between that counts"
+        );
+        drop(hung);
+    };
+    let space = || {
+        send(VK_SPACE, false);
+        send(VK_SPACE, true);
+    };
+    let tap = |key| {
+        send(key, false);
+        send(key, true);
+    };
+    for hangs in [100, 300, 500] {
+        coming(hangs, &space);
+        desk.shows("alpha.txt", 1, AT_ONCE);
+        desk.press(VK_SPACE);
+        desk.closes(AT_ONCE);
+    }
+
+    coming(1_000, &space);
+    desk.nothing("it is too late");
+    for key in [VK_SHIFT, VK_CONTROL, VK_ESCAPE] {
+        coming(300, &|| {
+            space();
+            nap(40);
+            tap(key);
+        });
+        desk.nothing("another key came after it");
+    }
+    coming(300, &|| {
+        space();
+        nap(40);
+        point(100, 100);
+        mouse(MOUSEEVENTF_MIDDLEDOWN);
+        mouse(MOUSEEVENTF_MIDDLEUP);
+    });
+    desk.nothing("a click came after it");
+    coming(300, &|| {
+        send(VK_SHIFT, false);
+        space();
+        send(VK_SHIFT, true);
+    });
+    desk.nothing("another key was down");
+    coming(300, &|| {
+        tap(VK_B);
+        nap(100);
+        space();
+    });
+    desk.nothing("somebody types");
+
+    // The focus goes back to where it was in the window, which is a field.
+    to_front(tab.window);
+    until("it is in front", ms(3_000), || front() == tab.window);
+    desk.keys(&[VK_MENU, VK_D]);
+    desk.in_field();
+    coming(300, &space);
+    desk.nothing("a field has the focus");
+}
+
 #[test]
 #[ignore = "takes the keyboard and the screen"]
 fn the_first_is_the_first_that_is_seen_and_nothing_is_touched() {

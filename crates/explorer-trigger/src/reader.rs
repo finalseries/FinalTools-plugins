@@ -131,6 +131,11 @@ impl<W: Way> Reader<W> {
     }
 
     pub fn ask(&mut self, ask: Ask, now: Instant) {
+        self.ask_of(ask, now, now);
+    }
+
+    /// One that was asked for at `asked`.
+    fn ask_of(&mut self, ask: Ask, asked: Instant, now: Instant) {
         self.count(now);
         if self.asker.is_none() {
             // Nothing is known of any window yet.
@@ -142,7 +147,7 @@ impl<W: Way> Reader<W> {
         let Some(asker) = &mut self.asker else {
             return;
         };
-        if !locked(&asker.queue).add(ask, now) {
+        if !locked(&asker.queue).add(ask, asked) {
             return;
         }
         if asker.more.send(()).is_ok() {
@@ -190,7 +195,7 @@ impl<W: Way> Reader<W> {
             self.way.take_back(asker.thread.load(Ordering::Acquire));
         } else if now >= asker.since + PATIENCE + GRACE {
             if self.stuck.load(Ordering::Acquire) < STUCK {
-                self.leave();
+                self.leave(now);
             } else {
                 // Once more, from the start.
                 (asker.since, asker.taken_back) = (now, false);
@@ -198,11 +203,29 @@ impl<W: Way> Reader<W> {
         }
     }
 
-    fn leave(&mut self) {
-        if let Some(asker) = self.asker.take() {
-            self.stuck.fetch_add(1, Ordering::AcqRel);
-            if asker.left.swap(LEFT, Ordering::AcqRel) == GONE {
-                self.stuck.fetch_sub(1, Ordering::AcqRel);
+    /// The presses that wait behind what it hangs in go to the next one, with the time they have left.
+    fn leave(&mut self, now: Instant) {
+        let Some(mut asker) = self.asker.take() else {
+            return;
+        };
+        let mut queue = locked(&asker.queue);
+        // It went on just now, and may be at the next question already.
+        if asker.done.try_recv().is_ok() {
+            drop(queue);
+            asker.open = asker.open.saturating_sub(1);
+            (asker.since, asker.taken_back) = (now, false);
+            self.asker = Some(asker);
+            return;
+        }
+        self.stuck.fetch_add(1, Ordering::AcqRel);
+        if asker.left.swap(LEFT, Ordering::AcqRel) == GONE {
+            self.stuck.fetch_sub(1, Ordering::AcqRel);
+        }
+        let asks = std::mem::take(&mut queue.asks);
+        drop(queue);
+        for (ask, asked) in asks {
+            if matches!(ask, Ask::Press(..)) && now < asked + PATIENCE {
+                self.ask_of(ask, asked, now);
             }
         }
     }
@@ -366,6 +389,48 @@ mod tests {
             reader.count(now);
         }
         assert_eq!(hung.1.load(Ordering::Acquire), 1);
+    }
+
+    /// Only the first that is opened hangs.
+    struct First(Hung, AtomicU32);
+
+    impl Way for First {
+        type Explorer = Hung;
+
+        fn open(&self) -> Hung {
+            match self.1.fetch_add(1, Ordering::AcqRel) {
+                0 => self.0.clone(),
+                _ => Hung::default(),
+            }
+        }
+
+        fn take_back(&self, _: u32) {}
+    }
+
+    #[test]
+    fn a_press_does_not_go_with_a_look_ahead_that_hangs() {
+        let (hung, (said, hear)) = (Hung::default(), channel());
+        hung.set(true);
+        let said = Mutex::new(said);
+        let mut reader = Reader::new(First(hung.clone(), AtomicU32::new(0)), move |s| {
+            let _ = said.lock().unwrap().send(s);
+        });
+        let (mut now, soon) = (Instant::now(), Duration::from_secs(5));
+        reader.ask(Ask::Ahead(1, LIST), now);
+        // The thread is to have begun.
+        std::thread::sleep(Duration::from_millis(50));
+        now += PATIENCE;
+        reader.tick(now);
+        // One that nobody waits for any more, and one that somebody does.
+        reader.ask(Ask::Press(2, LIST), now - PATIENCE);
+        reader.ask(Ask::Press(3, LIST), now);
+        now += GRACE;
+        reader.tick(now);
+        assert!(matches!(hear.recv_timeout(soon), Ok(Said::Press(3, _))));
+        assert_eq!(reader.stuck.load(Ordering::Acquire), 1);
+        hung.set(false);
+        assert!(hear.recv_timeout(Duration::from_millis(300)).is_err());
+        assert_eq!(reader.stuck.load(Ordering::Acquire), 0);
     }
 
     #[test]

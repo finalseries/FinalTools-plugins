@@ -30,6 +30,15 @@ use crate::machine::{Source, Standing};
 const VIEW: &str = "SHELLDLL_DefView";
 /// Where Windows writes what an input method makes of the keys, for a window that does not do so itself, as a list.
 const COMPOSITION: &str = "MSCTFIME Composition";
+/// What they are among the devices of a desktop.
+const MOUSE: u16 = 2;
+const KEYBOARD: u16 = 6;
+/// Any button of the mouse.
+const DOWN: u32 = RI_MOUSE_BUTTON_1_DOWN
+    | RI_MOUSE_BUTTON_2_DOWN
+    | RI_MOUSE_BUTTON_3_DOWN
+    | RI_MOUSE_BUTTON_4_DOWN
+    | RI_MOUSE_BUTTON_5_DOWN;
 /// For whoever wakes this thread.
 const WAKE: u32 = WM_APP;
 
@@ -41,6 +50,8 @@ pub enum Heard {
         down: bool,
         at: Tick,
     },
+    /// A button of the mouse went down, while [`Ear::clicks`] is on.
+    Click,
     Event {
         event: Event,
         window: isize,
@@ -160,9 +171,18 @@ impl Ear {
     /// Has a copy of every key come here from now on, whichever window it is for; or no more.
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice>
     pub fn keys(&self, on: bool) -> io::Result<()> {
+        self.device(KEYBOARD, on)
+    }
+
+    /// The same of the mouse. Only for as long as it matters: every move of it comes along.
+    pub fn clicks(&self, on: bool) -> io::Result<()> {
+        self.device(MOUSE, on)
+    }
+
+    fn device(&self, usage: u16, on: bool) -> io::Result<()> {
         let device = RAWINPUTDEVICE {
             usUsagePage: 1,
-            usUsage: 6,
+            usUsage: usage,
             dwFlags: if on { RIDEV_INPUTSINK } else { RIDEV_REMOVE },
             hwndTarget: if on { self.window } else { HWND::default() },
         };
@@ -181,7 +201,8 @@ impl Ear {
             unsafe { GetRegisteredRawInputDevices(Some(devices.as_mut_ptr()), &mut count, size) };
         // More than there is room for is an error, all bits set.
         let found = devices.get(..found as usize).unwrap_or_default();
-        found.iter().any(|d| d.hwndTarget == self.window)
+        let mine = |d: &RAWINPUTDEVICE| d.usUsage == KEYBOARD && d.hwndTarget == self.window;
+        found.iter().any(mine)
     }
 
     /// Waits, at most so long, and gives what was heard until then.
@@ -196,7 +217,7 @@ impl Ear {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 if message.message == WM_INPUT {
-                    key(message.lParam, message.time);
+                    input(message.lParam, message.time);
                 }
                 DispatchMessageW(&message);
             }
@@ -207,6 +228,7 @@ impl Ear {
 
 impl Drop for Ear {
     fn drop(&mut self) {
+        let _ = self.clicks(false);
         let _ = self.keys(false);
         // SAFETY: all are this one's own, made on this thread, and not used after this.
         unsafe {
@@ -220,9 +242,9 @@ impl Drop for Ear {
     }
 }
 
-/// Which key it is, if it is one. What the program in front has it for is not known here, so it is told to nobody but
-/// [`crate::core`], which drops it unless a list has the focus.
-unsafe fn key(input: LPARAM, at: Tick) {
+/// Which key it is, if it is one, or that it is a click. What the program in front has it for is not known here, so it is told
+/// to nobody but [`crate::core`], which drops it unless a list has the focus.
+unsafe fn input(input: LPARAM, at: Tick) {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let head = size_of::<RAWINPUTHEADER>() as u32;
@@ -237,7 +259,18 @@ unsafe fn key(input: LPARAM, at: Tick) {
             head,
         )
     };
-    if read == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+    if read == u32::MAX {
+        return;
+    }
+    if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        // SAFETY: the type says that it is a mouse's, and all of its buttons are in either form.
+        let buttons = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
+        if u32::from(buttons) & DOWN != 0 {
+            hear(Heard::Click);
+        }
+        return;
+    }
+    if raw.header.dwType != RIM_TYPEKEYBOARD.0 {
         return;
     }
     // SAFETY: the type says that it is a keyboard's.
@@ -349,6 +382,8 @@ pub struct Now {
     pub focus: Focus,
     /// A menu is open, or something is dragged: whatever has the focus, the keys are for that.
     pub busy: bool,
+    /// Only that a window has the mouse is why: no menu is open and no button is down.
+    pub captured: bool,
 }
 
 pub fn foreground() -> isize {
@@ -371,12 +406,15 @@ pub fn now() -> Now {
         }
         let menu = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
         let pressed = [VK_LBUTTON, VK_RBUTTON].into_iter().any(is_down);
+        let captured = !state.hwndCapture.is_invalid();
+        let other = state.flags.0 & menu.0 != 0 || pressed;
         Now {
             window: window.0 as isize,
             // None if it is not known, which is in no list.
             focused: state.hwndFocus.0 as isize,
             focus: focus(state.hwndFocus.0 as isize),
-            busy: state.flags.0 & menu.0 != 0 || !state.hwndCapture.is_invalid() || pressed,
+            busy: other || captured,
+            captured: captured && !other,
         }
     }
 }

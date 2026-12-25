@@ -8,6 +8,7 @@
 //!
 //! - [`machine`]: what becomes of a preview. No clock, no thread, no window.
 //! - [`before`], [`typing`]: what was true before a key, and whether somebody types.
+//! - [`early`]: a Space that comes while no window is in front.
 //! - [`Trigger`]: these put to work, on a thread that hears and one that asks File Explorer, which may not answer.
 
 #![cfg(windows)]
@@ -15,6 +16,7 @@
 
 mod before;
 mod core;
+mod early;
 mod item;
 mod machine;
 mod reader;
