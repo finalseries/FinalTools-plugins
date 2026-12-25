@@ -4,8 +4,12 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use lopdf::{Dictionary, Object, ObjectId, StringFormat};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::raw::tables::os2::SelectionFlags;
+use skrifa::raw::TableProvider;
+use skrifa::string::StringId;
+use skrifa::{FontRef, MetadataProvider};
 use subsetter::GlyphRemapper;
-use ttf_parser::{name_id, Face};
 
 use super::paper::Paper;
 
@@ -265,6 +269,19 @@ struct Loaded {
     flat: bool,
 }
 
+/// Whether a font may be put into other files, and only a part of it. One that does not say may not.
+fn may(face: &FontRef) -> bool {
+    face.os2().is_ok_and(|os2| {
+        let told = os2.fs_type();
+        // Of several the first versions take the one that allows most.
+        let restricted = match os2.version() {
+            0..=2 => told & 0xF != 0 && told & 0xC == 0,
+            _ => told & 0xF == 2,
+        };
+        !restricted && (os2.version() < 2 || told & 0x100 == 0)
+    })
+}
+
 fn folders() -> Vec<PathBuf> {
     let from = |key: &str, rest: &str| Some(PathBuf::from(std::env::var_os(key)?).join(rest));
     [
@@ -289,11 +306,9 @@ impl Loaded {
         let data = folders()
             .iter()
             .find_map(|f| std::fs::read(f.join(file)).ok())?;
-        let face = Face::parse(&data, 0).ok()?;
-        // Some may not be put into other files.
-        let may = face.permissions() != Some(ttf_parser::Permissions::Restricted)
-            && face.is_subsetting_allowed();
-        if !may || face.tables().glyf.is_none() {
+        let face = FontRef::from_index(&data, 0).ok()?;
+        let sized = face.head().is_ok_and(|h| h.units_per_em() > 0);
+        if !sized || !may(&face) || face.glyf().is_err() {
             return None;
         }
         Some(Loaded {
@@ -360,13 +375,17 @@ impl Set {
             let Some(loaded) = self.load(family) else {
                 continue;
             };
-            let Ok(face) = Face::parse(&loaded.data, 0) else {
+            let Ok(face) = FontRef::from_index(&loaded.data, 0) else {
                 continue;
             };
-            if let Some(glyph) = face.glyph_index(c) {
-                let em = f64::from(face.units_per_em());
-                let wide = f64::from(face.glyph_hor_advance(glyph).unwrap_or(0)) / em;
-                let glyph = loaded.used.remap(glyph.0);
+            let em = f64::from(face.head().map_or(1000, |h| h.units_per_em()));
+            let glyph = face.charmap().map(c);
+            if let Some((glyph, number)) =
+                glyph.and_then(|g| Some((g, g.to_u32().try_into().ok()?)))
+            {
+                let widths = face.glyph_metrics(Size::unscaled(), LocationRef::default());
+                let wide = f64::from(widths.advance_width(glyph).unwrap_or(0.)) / em;
+                let glyph = loaded.used.remap(number);
                 loaded.letters.push((c, glyph, wide));
                 let new = loaded.letters.len() as u16;
                 found = Some((family, new, wide));
@@ -385,13 +404,11 @@ impl Set {
     /// How far the font goes above and below the line letters stand on.
     pub fn height(&mut self) -> (f64, f64) {
         for family in self.order.clone() {
-            let face = self.load(family).map(|l| Face::parse(&l.data, 0));
+            let face = self.load(family).map(|l| FontRef::from_index(&l.data, 0));
             if let Some(Ok(face)) = face {
-                let em = f64::from(face.units_per_em());
-                return (
-                    f64::from(face.ascender()) / em,
-                    -f64::from(face.descender()) / em,
-                );
+                let all = face.metrics(Size::unscaled(), LocationRef::default());
+                let em = f64::from(all.units_per_em);
+                return (f64::from(all.ascent) / em, -f64::from(all.descent) / em);
             }
         }
         (0.9, 0.2)
@@ -464,15 +481,14 @@ pub fn why(c: char) -> String {
 
 impl Loaded {
     fn embed(&self, paper: &mut Paper) -> Option<ObjectId> {
-        let face = Face::parse(&self.data, 0).ok()?;
+        let face = FontRef::from_index(&self.data, 0).ok()?;
         let small = subsetter::subset(&self.data, 0, &self.used).ok()?;
-        let called = face
-            .names()
-            .into_iter()
-            .find(|n| n.name_id == name_id::POST_SCRIPT_NAME);
-        let called = called.and_then(|n| n.to_string()).unwrap_or("Font".into());
-        let em = f64::from(face.units_per_em());
-        let of = |n: i16| (f64::from(n) / em * 1000.).round() as i64;
+        let called = face.localized_strings(StringId::POSTSCRIPT_NAME);
+        let called = called.english_or_first();
+        let called = called.map_or("Font".into(), |n| n.to_string());
+        let all = face.metrics(Size::unscaled(), LocationRef::default());
+        let em = f64::from(all.units_per_em);
+        let of = |n: f32| (f64::from(n) / em * 1000.).round() as i64;
 
         let mut file = Dictionary::new();
         file.set("Length1", small.len() as i64);
@@ -485,21 +501,21 @@ impl Loaded {
         });
         let tag = tags.find(|t| !taken.contains(t.as_bytes()))?;
         let called = format!("{tag}+{called}");
-        let bbox = face.global_bounding_box();
+        let bbox = all.bounds?;
         let mut about = Dictionary::new();
         about.set("Type", name("FontDescriptor"));
         about.set("FontName", name(&called));
         about.set("Flags", 4);
         let bbox = [bbox.x_min, bbox.y_min, bbox.x_max, bbox.y_max];
         about.set("FontBBox", bbox.map(|n| Object::Integer(of(n))).to_vec());
-        about.set("ItalicAngle", face.italic_angle());
-        about.set("Ascent", of(face.ascender()));
-        about.set("Descent", of(face.descender()));
-        about.set(
-            "CapHeight",
-            of(face.capital_height().unwrap_or(face.ascender())),
-        );
-        about.set("StemV", if face.is_bold() { 140 } else { 80 });
+        about.set("ItalicAngle", all.italic_angle);
+        about.set("Ascent", of(all.ascent));
+        about.set("Descent", of(all.descent));
+        about.set("CapHeight", of(all.cap_height.unwrap_or(all.ascent)));
+        let bold = face
+            .os2()
+            .is_ok_and(|o| o.fs_selection().contains(SelectionFlags::BOLD));
+        about.set("StemV", if bold { 140 } else { 80 });
         about.set("FontFile2", file);
         let about = paper.add(about);
 

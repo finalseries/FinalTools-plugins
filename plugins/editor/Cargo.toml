@@ -37,8 +37,8 @@ gpui = { version = "=0.3.0", default-features = false, features = ["windows-mani
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
 hayro = "0.10"
 lopdf = { version = "0.48", default-features = false }
+skrifa = "0.50"
 subsetter = { version = "0.2", default-features = false }
-ttf-parser = "0.25"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
