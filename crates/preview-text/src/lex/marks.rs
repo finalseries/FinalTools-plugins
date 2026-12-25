@@ -125,8 +125,7 @@ fn value<'a>(at: &At<'a>) -> &'a str {
 fn is_script(kind: &str) -> bool {
     let kind = kind.split(';').next().unwrap_or_default().trim();
     let kind = kind.to_ascii_lowercase();
-    // The last of them are what others turn into one.
-    const SCRIPTS: [&str; 21] = [
+    const SCRIPTS: [&str; 18] = [
         "",
         "module",
         "application/ecmascript",
@@ -145,11 +144,14 @@ fn is_script(kind: &str) -> bool {
         "text/livescript",
         "text/x-ecmascript",
         "text/x-javascript",
-        "text/babel",
-        "text/jsx",
-        "text/typescript",
     ];
-    SCRIPTS.contains(&kind.as_str())
+    // What others turn into one, whichever way they write it.
+    let kind = kind.as_str();
+    let other = kind
+        .strip_prefix("text/")
+        .or_else(|| kind.strip_prefix("application/"));
+    let other = other.map(|name| name.strip_prefix("x-").unwrap_or(name));
+    SCRIPTS.contains(&kind) || matches!(other, Some("babel" | "jsx" | "typescript" | "tsx"))
 }
 
 /// Where the tag comes that ends it.

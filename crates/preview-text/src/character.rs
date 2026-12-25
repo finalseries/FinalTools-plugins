@@ -204,6 +204,7 @@ mod tests {
         assert!(begins_right("\u{5BE}abc") && begins_right("\u{61B}abc"));
         assert!(!begins_right("\u{5B0}abc") && !begins_right("\u{660}abc"));
         assert!(!begins_right("\u{64B}\u{60C}abc") && begins_right("\u{10900}a"));
+        assert!(!begins_right("\u{31350}א"));
         assert!(!begins_right("a שלום") && !begins_right("123") && !begins_right("中م"));
     }
 }

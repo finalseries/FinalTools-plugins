@@ -389,6 +389,9 @@ fn a_script_is_one_by_its_type_and_ends_with_its_tag() {
         " type=module\u{C}defer",
         " type=text/javascript1.5",
         " type=text/jscript",
+        " type=application/typescript",
+        " type=text/x-typescript",
+        " type=application/jsx",
     ] {
         assert!(has(&format!("<script{kind}>const a</script>")), "{kind}");
     }
