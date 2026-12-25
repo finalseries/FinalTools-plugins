@@ -14,7 +14,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
 plugins/<id>/store/  它在商店里的介绍（store.json）与截图
-crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；preview-text：判断文件是不是文本、用哪种编码；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
+crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；preview-image：预览里的图片：解码、缩放与复制；preview-text：判断文件是不是文本、用哪种编码；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板

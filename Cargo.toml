@@ -1,7 +1,7 @@
 [workspace]
-members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "vendor/ft-win-common", "crates/explorer-trigger", "crates/line-field", "crates/own-window", "crates/preview-text", "crates/preview-window", "crates/safe-read", "crates/shown-pictures", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/homeassistant", "plugins/imagegen", "plugins/input-check", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
+members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "vendor/ft-win-common", "crates/explorer-trigger", "crates/line-field", "crates/own-window", "crates/preview-image", "crates/preview-text", "crates/preview-window", "crates/safe-read", "crates/shown-pictures", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/homeassistant", "plugins/imagegen", "plugins/input-check", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
 # The rest is FinalTools' (vendor/SOURCE.md), and tested there.
-default-members = ["crates/explorer-trigger", "crates/line-field", "crates/own-window", "crates/preview-text", "crates/preview-window", "crates/safe-read", "crates/shown-pictures", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/homeassistant", "plugins/imagegen", "plugins/input-check", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
+default-members = ["crates/explorer-trigger", "crates/line-field", "crates/own-window", "crates/preview-image", "crates/preview-text", "crates/preview-window", "crates/safe-read", "crates/shown-pictures", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/homeassistant", "plugins/imagegen", "plugins/input-check", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
 resolver = "3"
 
 [workspace.package]
@@ -16,8 +16,10 @@ lto = true
 opt-level = 3
 strip = true
 
-# The tests compress real pictures, which takes minutes without optimization. The checks of a debug build stay.
+# The tests compress and show real pictures, which takes minutes without optimization. The checks of a debug build stay.
 [profile.dev.package.tinyimg-core]
+opt-level = 3
+[profile.dev.package.preview-image]
 opt-level = 3
 [profile.dev.package.color_quant]
 opt-level = 3
@@ -31,9 +33,13 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.image-webp]
 opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
 [profile.dev.package.jpeg-encoder]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.moxcms]
 opt-level = 3
 [profile.dev.package.png]
 opt-level = 3

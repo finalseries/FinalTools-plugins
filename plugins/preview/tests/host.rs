@@ -158,6 +158,10 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let large = file("private-large.png", &large);
     let small = file("private-small.txt", b"hello");
     let locked = file("private-locked.png", b"\x89PNG\r\n\x1a\n\0");
+    let picture = file(
+        "private-picture.png",
+        include_bytes!("../../volume/icon.png"),
+    );
 
     // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
@@ -205,6 +209,13 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let read = ["private-small.txt", "大小：5 字节"];
     assert_eq!(shows(preview, &read), window, "in the same one");
     println!("the next one after {:?}", began.elapsed());
+    let began = Instant::now();
+    drop_file(&mut run, &picture);
+    shows(
+        preview,
+        &["private-picture.png", "宽 256、高 256 像素", "PNG", "100%"],
+    );
+    println!("a picture after {:?}", began.elapsed());
 
     let alone = |path: &Path| {
         let mut options = std::fs::File::options();
@@ -242,7 +253,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         gone(&[preview]) && started_by(preview).is_empty()
     });
     assert!(!gone(&[plugin]));
-    for path in [&large, &small, &locked] {
+    for path in [&large, &small, &locked, &picture] {
         alone(path).unwrap();
     }
 

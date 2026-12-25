@@ -3589,11 +3589,27 @@ dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "preview-image",
  "preview-window",
  "safe-read",
  "serde",
  "serde_json",
  "windows 0.101.0",
+]
+
+[[package]]
+name = "preview-image"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image-webp",
+ "jpeg-encoder",
+ "moxcms",
+ "png 0.18.1",
+ "preview-window",
+ "safe-read",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

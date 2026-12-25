@@ -231,6 +231,51 @@ impl Painter<'_> {
         self.fill(Area { w, ..inside }, self.look.on);
     }
 
+    /// How many dots of the screen a unit is.
+    pub fn scale(&self) -> f32 {
+        self.canvas.dpi / 96.0
+    }
+
+    /// Dots for those of the screen, one for one, from there on: four bytes each, blue first, and nothing is seen through
+    /// them. They are not kept.
+    pub fn dots(&self, at: (i32, i32), width: u32, dots: &[u8]) {
+        let height = (dots.len() / 4).checked_div(width as usize).unwrap_or(0) as u32;
+        assert_eq!(dots.len(), width as usize * height as usize * 4);
+        if dots.is_empty() {
+            return;
+        }
+        let size = D2D_SIZE_U { width, height };
+        let how = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: FORMAT,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let (x, y) = (at.0 as f32, at.1 as f32);
+        let at = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + width as f32,
+            bottom: y + height as f32,
+        };
+        // SAFETY: as in `fill`; there are as many as was seen above.
+        unsafe {
+            let context = &self.canvas.context;
+            let target: &ID2D1RenderTarget = context;
+            let from = Some(dots.as_ptr().cast());
+            if let Ok(bitmap) = target.CreateBitmap(size, from, width * 4, &how) {
+                context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+                let exact = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                context.DrawBitmap(&bitmap, Some(&at), 1.0, exact, None, None);
+                context.SetUnitMode(D2D1_UNIT_MODE_DIPS);
+                // Otherwise all of a window's would be there at once until the end.
+                let _ = context.Flush(None, None);
+            }
+        }
+    }
+
     pub(crate) fn picture(&self, picture: &Picture, area: Area) {
         let size = D2D_SIZE_U {
             width: picture.side,
