@@ -2266,6 +2266,7 @@ fn choice<'a>(
             options: offered.map(|(id, label)| row_button(id, label)).collect(),
             chosen: chosen.into(),
             enabled: true,
+            arrows: false,
         },
     }
 }
