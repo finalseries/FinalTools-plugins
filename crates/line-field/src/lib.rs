@@ -133,6 +133,7 @@ impl Field {
     /// What the input method composes from here on, in place of `range` of what is to be seen, which it names in UTF-16.
     /// The text and the selection stay, to be there again when nothing comes of it.
     fn compose(&mut self, range: Option<Range<usize>>, text: &str) {
+        let text = &*allowed(text, usize::MAX);
         let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
         let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
@@ -166,13 +167,9 @@ impl Field {
         let (shown, composed) = self.shown();
         let composing = !self.composing.is_empty();
         self.composing.clear();
-        let mut other = false;
         match range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start))) {
-            // The rest of the word stays.
             Some(r) if composing && r != composed => {
-                other = self.text != shown;
-                self.text = shown;
-                (self.anchor, self.caret) = (r.start, r.end);
+                return self.part(&shown, composed, r, text, cx)
             }
             Some(r) if !composing => (self.anchor, self.caret) = (r.start, r.end),
             _ if composing => {
@@ -180,11 +177,55 @@ impl Field {
             }
             _ => {}
         }
-        // Nothing in place of nothing is no change by itself.
-        if other && text.is_empty() && self.selection().is_empty() {
+        self.put(text, cx);
+    }
+
+    /// A part of the word is done, or something beside it: `text` is in place of `range`, and the rest of the word stays, as
+    /// much of it as there is room for. The word is `composed` in `shown`.
+    fn part(
+        &mut self,
+        shown: &str,
+        composed: Range<usize>,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let text = allowed(text, usize::MAX);
+        let count = |text: &str| text.chars().count();
+        let all = count(shown) - count(&shown[range.clone()]) + count(&text);
+        let mut over = all.saturating_sub(MOST);
+        let mut fit = |part: &str| {
+            let has = count(part);
+            let stays = has.saturating_sub(over);
+            over -= has - stays;
+            part.chars().take(stays).collect::<String>()
+        };
+        // What is left of the word before the range and after it. What was there before the word is never cut.
+        let first = composed.start.min(range.start)..composed.end.min(range.start);
+        let last = composed.start.max(range.end)..composed.end.max(range.end);
+        let after = fit(&shown[last.clone()]);
+        let text = fit(&text);
+        let before = fit(&shown[first.clone()]);
+        let before = [
+            &shown[..first.start],
+            &before,
+            &shown[first.end..range.start],
+        ]
+        .concat();
+        let after = [&shown[range.end..last.start], &after, &shown[last.end..]].concat();
+        let new = [&*before, &text, &after].concat();
+        let changed = self.text != new;
+        self.text = new;
+        self.go(before.len() + text.len(), false, cx);
+        if changed {
             cx.emit(Said::Changed);
         }
-        self.put(text, cx);
+    }
+
+    /// How many characters there may be in place of `range`.
+    fn room(&self, range: &Range<usize>) -> usize {
+        let rest = self.text.chars().count() - self.text[range.clone()].chars().count();
+        MOST.saturating_sub(rest)
     }
 
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
@@ -197,13 +238,7 @@ impl Field {
 
     fn put(&mut self, text: &str, cx: &mut Context<Self>) {
         let range = self.selection();
-        let room = MOST.saturating_sub(self.text.chars().count());
-        let room = room + self.text[range.clone()].chars().count();
-        let text: String = text
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(room)
-            .collect();
+        let text = allowed(text, self.room(&range));
         if text.is_empty() && range.is_empty() {
             return;
         }
@@ -242,6 +277,8 @@ impl Field {
         let selection = self.selection();
         let end = self.text.len();
         match (ctrl, k.key.as_str()) {
+            // Held down it is one press: what asks for a second one is not to be answered by it.
+            (false, "enter") if e.is_held => {}
             (false, "enter") => cx.emit(Said::Enter),
             (false, "up") => cx.emit(Said::Up),
             (false, "down") => cx.emit(Said::Down),
@@ -366,8 +403,7 @@ impl Field {
             false => composed.end,
         });
         let room = f32::from(bounds.size.width) - 2.;
-        let most = (f32::from(self.laid.width) - room).max(0.);
-        self.shift = self.shift.min(most).clamp((caret - room).max(0.), caret);
+        self.shift = shifted(self.shift, caret, f32::from(self.laid.width), room);
         let left = bounds.left() - px(self.shift);
         let tall = px(self.size * 1.3);
         let top = bounds.top() + (bounds.size.height - tall) / 2.;
@@ -392,6 +428,20 @@ impl Field {
             window.paint_quad(fill(Bounds::new(at, size(px(1.5), tall)), colors.caret));
         }
     }
+}
+
+/// How much of a line `wide` is to be left of a box with this much room, so that the caret is to be seen.
+fn shifted(shift: f32, caret: f32, wide: f32, room: f32) -> f32 {
+    // A box may have no width at all while the window is laid out.
+    let room = room.max(0.);
+    let most = (wide - room).max(0.);
+    shift.min(most).clamp((caret - room).max(0.), caret)
+}
+
+/// What a line may have of `text`: at most `room` characters.
+fn allowed(text: &str, room: usize) -> String {
+    let plain = text.chars().filter(|c| !c.is_control());
+    plain.take(room).collect()
 }
 
 /// Where the input method's place in a text, in UTF-16, is in bytes.
@@ -542,5 +592,23 @@ impl Render for Field {
                 cx.listener(|f, _, _, _| f.selecting = false),
             )
             .child(line.size_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_caret_is_in_sight_whatever_the_width() {
+        for (shift, caret, wide, room, is) in [
+            (0., 0., 0., -2., 0.),
+            (9., 30., 30., -2., 30.),
+            (0., 80., 100., 50., 30.),
+            (90., 80., 100., 50., 50.),
+            (9., 5., 20., 50., 0.),
+        ] {
+            assert_eq!(shifted(shift, caret, wide, room), is, "{caret} in {room}");
+        }
     }
 }

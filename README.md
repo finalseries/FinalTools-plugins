@@ -14,7 +14,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
 plugins/<id>/store/  它在商店里的介绍（store.json）与截图
-crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；line-field：窗口里的单行输入框）
+crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板
@@ -37,6 +37,7 @@ testdata/            生成的测试图片与生成脚本
 | [汇率换算](plugins/currency/) | 打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制，也能看走势和加密货币；可以换成自己的大窗口；每日参考汇率，金额只在本机计算 |
 | [文件编辑器](plugins/editor/) | 改 Word、PDF、Markdown 和 .txt 等文本文件；PDF 能改原有的字、高亮、加字、签名、调整页面；可以导出成 Word、PDF、Markdown、网页或纯文本；没改过的内容原样保留，不联网；有自己的窗口 |
 | [LocalSend 互传](plugins/localsend/) | 和同一个局域网里的手机、平板、电脑互传文件、文件夹和文字，对方装 LocalSend 就行；收文件前会先问你，不经过互联网 |
+| [Home Assistant](plugins/homeassistant/) | 打「ha 客厅灯」按 Enter 就开关你家的设备；可以换成自己的大窗口，按区域看全家的设备和传感器；在浏览器里登录，只连接你自己的 Home Assistant |
 | [键鼠手柄检测](plugins/input-check/) | 碰一下就知道键盘、鼠标、手柄有没有毛病：按键没反应、按一次出两次、滚轮往回跳、摇杆漂移，还有回报率、扳机、震动和电量；只在窗口最前面时检测，不记录内容，不联网；有自己的窗口 |
 
 ## 上架要求
