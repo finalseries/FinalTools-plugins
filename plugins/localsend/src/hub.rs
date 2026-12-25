@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -12,11 +12,13 @@ use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::Remote;
 
 use crate::client::{Address, Client, Failure, Load};
+use crate::desk::{self, Desk, Note};
 use crate::desktop::Desktop;
 use crate::find::{scan, Finder};
 use crate::http::{encode, Stop};
 use crate::panel::{self, View};
 use crate::proto::{self, clean, mime, written, Accepted, FileInfo, Info, Offer, Times};
+use crate::scene::{Look, Scene};
 use crate::server::{Server, Slot};
 use crate::settings::{Settings, Store};
 use crate::tls::{secret, Identity};
@@ -30,12 +32,13 @@ const MAX_PROBES: usize = 32;
 const SOON: Duration = Duration::from_secs(4);
 /// For one that has to write a file first.
 const STORED: Duration = Duration::from_secs(120);
-/// How often the panel is drawn at most while something moves.
-const FRAME: Duration = Duration::from_millis(120);
+/// How often all is drawn at most, and how often a transfer says how far it is.
+const FRAME: Duration = Duration::from_millis(40);
+const STEP: Duration = Duration::from_millis(120);
 /// How long the devices have to answer before every address is asked.
 const ANSWERS: Duration = Duration::from_millis(2500);
-/// How long the note stays that something came.
-const NOTE: Duration = Duration::from_secs(20);
+/// Why nothing went when the other person did not want it.
+pub const DECLINED: &str = "对方没有接收";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
@@ -43,9 +46,18 @@ pub struct Device {
     pub id: u64,
     pub alias: String,
     pub model: String,
+    pub look: Look,
     pub at: Address,
     /// What it has shown with TLS. Without, only what it says.
     pub fingerprint: String,
+}
+
+impl Device {
+    /// Whether this is the same one, though it may have another name or address by now. One without TLS can say that it is
+    /// anybody, so it is never one with.
+    pub fn same(&self, other: &Device) -> bool {
+        self.fingerprint == other.fingerprint && self.at.secure == other.at.secure
+    }
 }
 
 /// A file that is to be sent.
@@ -88,12 +100,14 @@ pub enum Stage {
     /// The other device wants a PIN; whether one was given that is not it.
     Pin(bool),
     Done,
+    /// By the person here.
+    Cancelled,
     Failed(String),
 }
 
 impl Stage {
     pub fn over(&self) -> bool {
-        matches!(self, Stage::Done | Stage::Failed(_))
+        matches!(self, Stage::Done | Stage::Cancelled | Stage::Failed(_))
     }
 }
 
@@ -106,14 +120,17 @@ pub struct Transfer {
     pub what: String,
     pub total: u64,
     pub moved: Arc<AtomicU64>,
-    pub since: Option<Instant>,
     pub stage: Stage,
+    /// Which file it is at, of how many.
+    pub at_file: (usize, usize),
+    /// How many did not get there, when it is over and some did.
+    pub lost: usize,
+    /// What it was sent as: see [`Desk::batch`].
+    pub batch: u64,
     /// The first thing that was received.
     pub at: Option<PathBuf>,
-    /// The text that was received.
-    pub text: Option<Arc<str>>,
     pub stop: Arc<Stop>,
-    /// What it was, to try again.
+    /// What it was, or what of it is still to be sent, to try again.
     pub job: Option<(Device, Cargo)>,
     /// The other device's name for it, once it has one.
     session: Option<(IpAddr, String)>,
@@ -128,10 +145,11 @@ impl Transfer {
             what,
             total,
             moved: Arc::default(),
-            since: None,
             stage: Stage::Waiting,
+            at_file: (0, 0),
+            lost: 0,
+            batch: 0,
             at: None,
-            text: None,
             stop: Arc::default(),
             job: None,
             session: None,
@@ -144,17 +162,26 @@ pub struct State {
     pub settings: Settings,
     pub devices: Vec<Device>,
     /// Those that were heard of since they were looked for last.
-    heard: HashSet<u64>,
+    pub heard: HashSet<u64>,
     /// The newest first.
     pub transfers: Vec<Transfer>,
     pub view: View,
+    /// The window, while it is open.
+    pub desk: Option<Desk>,
+    /// The cards at the corner of the screen.
+    pub notes: Vec<Note>,
     pub slot: Slot,
+    /// FinalTools' theme, once it said.
+    pub dark: Option<bool>,
+    /// No port could be had.
+    pub deaf: bool,
+    /// Which search for devices is on.
+    search: Option<u64>,
     /// The panel, while it is open, and what it shows.
     panel: Option<Remote>,
     drawn: Option<Tree>,
     dirty: bool,
-    /// Counts the times a panel was opened or closed.
-    pub panels: u64,
+    over: bool,
     given: u64,
 }
 
@@ -180,13 +207,26 @@ impl State {
         self.transfers.iter_mut().find(|t| t.id == id)
     }
 
-    pub fn has_panel(&self) -> bool {
-        self.panel.is_some()
+    /// Whether the person looks at the devices.
+    fn watched(&self) -> bool {
+        self.panel.is_some() || self.desk.is_some()
+    }
+
+    /// Whether the person sees at the device how it went with what was sent to it as `batch`: not when there is something else
+    /// to be sent by now.
+    fn seen_at(&self, device: &Device, batch: u64) -> bool {
+        let place = self.devices.iter().position(|d| d.same(device));
+        let in_panel = self.panel.is_some() && self.view.batch == batch;
+        let in_window = self.desk.as_ref().is_some_and(|d| d.batch == batch);
+        place.is_some_and(|at| in_window || (in_panel && at < panel::ROWS))
+    }
+
+    pub fn looking(&self) -> bool {
+        self.search.is_some()
     }
 
     /// The panel as it is now, when it is not what is there already.
     pub fn draw(&mut self) {
-        self.dirty = false;
         let Some(remote) = &self.panel else { return };
         let tree = panel::draw(self);
         if self.drawn.as_ref() != Some(&tree) {
@@ -239,8 +279,6 @@ pub struct Hub {
     identity: OnceLock<Identity>,
     service: Mutex<Option<Service>>,
     probes: Mutex<HashSet<Address>>,
-    /// Counts the notes that something came: a newer one takes the place of the one before.
-    notes: AtomicU64,
 }
 
 impl Hub {
@@ -262,8 +300,9 @@ impl Hub {
             identity: OnceLock::new(),
             service: Mutex::new(None),
             probes: Mutex::default(),
-            notes: AtomicU64::new(0),
         });
+        let own = hub.clone();
+        std::thread::spawn(move || own.paint());
         if known {
             hub.tend();
         }
@@ -281,6 +320,12 @@ impl Hub {
         state.dirty = true;
         self.wake.notify_all();
         out
+    }
+
+    /// Until something changes, or for this long.
+    pub fn wait(&self, most: Duration) -> MutexGuard<'_, State> {
+        let waited = self.wake.wait_timeout(self.state(), most);
+        waited.unwrap_or_else(PoisonError::into_inner).0
     }
 
     pub fn identity(&self) -> Option<&Identity> {
@@ -313,13 +358,13 @@ impl Hub {
         })
     }
 
-    /// Listens while a panel is open, and without one as long as files are taken; not otherwise.
+    /// Listens while a panel or the window is open, and without one as long as files are taken; not otherwise.
     pub fn tend(self: &Arc<Hub>) {
         let service = self.service.lock();
         let mut service = service.unwrap_or_else(PoisonError::into_inner);
         let wanted = {
             let state = self.state();
-            state.settings.receive || state.has_panel()
+            state.settings.receive || state.watched()
         };
         if !wanted {
             *service = None;
@@ -340,37 +385,51 @@ impl Hub {
                     service.finder = finder;
                 }
             }
-            self.change(|state| state.view.deaf = problem);
+            self.change(|state| state.deaf = problem);
         }
     }
 
     pub fn open(self: &Arc<Hub>, remote: Remote) {
-        let panel = {
+        {
             let mut state = self.state();
             let settings = state.settings.clone();
             // From here on the plug-in was used.
             self.store.keep(&settings);
-            state.view = View::default();
+            state.view = View {
+                batch: state.number(),
+                ..View::default()
+            };
             state.panel = Some(remote);
             state.drawn = None;
-            state.panels += 1;
-            state.panels
-        };
-        // A note is no longer needed.
-        self.notes.fetch_add(1, Ordering::Relaxed);
+        }
         self.tend();
         self.state().draw();
-        let hub = self.clone();
-        std::thread::spawn(move || hub.paint(panel));
         self.look(false);
     }
 
     pub fn close(self: &Arc<Hub>) {
         self.change(|state| {
             state.panel = None;
-            state.panels += 1;
             state.drawn = None;
             state.view = View::default();
+        });
+        self.unwatched();
+    }
+
+    /// The window is there: the panel has done what it was for.
+    pub fn leave_panel(&self) {
+        let panel = self.state().panel.clone();
+        if let Some(panel) = panel {
+            panel.close();
+        }
+    }
+
+    /// The panel or the window was closed.
+    pub fn unwatched(self: &Arc<Hub>) {
+        self.change(|state| {
+            if !state.watched() {
+                state.search = None;
+            }
         });
         self.tend();
     }
@@ -381,29 +440,40 @@ impl Hub {
         *service.unwrap_or_else(PoisonError::into_inner) = None;
         let mut state = self.state();
         state.panel = None;
+        state.over = true;
         for transfer in &state.transfers {
             transfer.stop.stop();
         }
         self.wake.notify_all();
+        drop(state);
+        self.desktop.over();
     }
 
-    fn is_open(&self, panel: u64) -> bool {
-        let state = self.state();
-        state.has_panel() && state.panels == panel
-    }
-
-    /// Draws one panel until it is closed.
-    fn paint(&self, panel: u64) {
+    /// Shows what changes until the end.
+    fn paint(self: Arc<Hub>) {
+        let mut shown = (Scene::default(), 0);
+        // When a card goes by itself.
+        let mut due: Option<Instant> = None;
         let mut state = self.state();
-        while state.has_panel() && state.panels == panel {
-            if state.dirty {
+        while !state.over {
+            let now = Instant::now();
+            if state.dirty || due.is_some_and(|due| due <= now) {
+                state.dirty = false;
+                due = state.tidy(now);
                 state.draw();
+                let picks = state.picks();
+                let next = (desk::scene(&state), picks.count);
                 drop(state);
+                if next != shown {
+                    self.desktop.show(&next.0, &picks, &self);
+                    shown = next;
+                }
                 std::thread::sleep(FRAME);
                 state = self.state();
             } else {
-                let waited = self.wake.wait(state);
-                state = waited.unwrap_or_else(PoisonError::into_inner);
+                let most = due.map_or(Duration::from_secs(3600), |due| due - now);
+                let waited = self.wake.wait_timeout(state, most);
+                state = waited.unwrap_or_else(PoisonError::into_inner).0;
             }
         }
     }
@@ -413,16 +483,17 @@ impl Hub {
         if !self.listen.find {
             return;
         }
-        let panel = self.change(|state| {
-            if state.view.looking {
+        let begun = self.change(|state| {
+            if state.looking() {
                 return None;
             }
-            state.view.looking = true;
+            let search = state.number();
+            state.search = Some(search);
             state.heard.clear();
             let known: Vec<Address> = state.devices.iter().map(|d| d.at).collect();
-            Some((state.panels, known))
+            Some((search, known))
         });
-        let Some((panel, known)) = panel else { return };
+        let Some((search, known)) = begun else { return };
         // The network may not pass on what is told to all.
         for at in known {
             self.probe(at);
@@ -436,17 +507,24 @@ impl Hub {
         }
         let hub = self.clone();
         std::thread::spawn(move || {
+            // Nobody waits for it any more, or another one is on.
+            let given_up = || hub.state().search != Some(search);
             std::thread::sleep(ANSWERS);
-            if hub.is_open(panel) && (all || hub.state().heard.is_empty()) {
-                scan(&hub, &|| !hub.is_open(panel));
+            if !given_up() && (all || hub.state().heard.is_empty()) {
+                scan(&hub, &given_up);
             }
             hub.change(|state| {
-                // Another panel looks for itself.
-                if state.has_panel() && state.panels == panel {
-                    state.view.looking = false;
-                    // The others left, or are in another network.
-                    let State { devices, heard, .. } = state;
-                    devices.retain(|d| heard.contains(&d.id));
+                if state.search == Some(search) {
+                    state.search = None;
+                    // The others left, or are in another network. One that something is on its way to stays, or there
+                    // would be no place to cancel it or to give its PIN.
+                    let State {
+                        devices,
+                        heard,
+                        transfers,
+                        ..
+                    } = state;
+                    devices.retain(|d| heard.contains(&d.id) || busy(transfers, d));
                 }
             });
         });
@@ -504,17 +582,25 @@ impl Hub {
         let alias = Some(clean(&who.alias, 40)).filter(|a| !a.is_empty());
         let alias = alias.unwrap_or_else(|| at.ip.to_string());
         let model = clean(who.device_model.as_deref().unwrap_or_default(), 40);
+        let look = Look::of(who.device_type.as_deref(), &model);
         self.change(|state| {
             // One without TLS can say that it is anybody, so it never takes the place of one with.
             let same = |d: &&mut Device| d.fingerprint == fingerprint && d.at.secure == at.secure;
             if let Some(device) = state.devices.iter_mut().find(same) {
                 (device.alias, device.model, device.at) = (alias, model, at);
+                device.look = look;
                 state.heard.insert(device.id);
             } else {
                 if state.devices.len() >= MAX_DEVICES {
                     // One that did not answer lately makes room.
-                    let State { devices, heard, .. } = state;
-                    let Some(old) = devices.iter().position(|d| !heard.contains(&d.id)) else {
+                    let State {
+                        devices,
+                        heard,
+                        transfers,
+                        ..
+                    } = state;
+                    let gone = |d: &Device| !heard.contains(&d.id) && !busy(transfers, d);
+                    let Some(old) = devices.iter().position(gone) else {
                         return;
                     };
                     devices.remove(old);
@@ -525,6 +611,7 @@ impl Hub {
                     id,
                     alias,
                     model,
+                    look,
                     at,
                     fingerprint,
                 });
@@ -532,8 +619,15 @@ impl Hub {
         });
     }
 
-    /// Sends it, on a thread. `again` is the transfer this takes up once more, with the PIN that was asked for.
-    pub fn send(self: &Arc<Hub>, device: Device, cargo: Cargo, again: Option<(u64, String)>) {
+    /// Sends it, on a thread. `batch` is what it is sent as. `again` is the transfer this takes up once more, with the PIN
+    /// that was asked for.
+    pub fn send(
+        self: &Arc<Hub>,
+        device: Device,
+        cargo: Cargo,
+        batch: u64,
+        again: Option<(u64, String)>,
+    ) {
         let total = match &cargo {
             Cargo::Files(items) => items.iter().fold(0u64, |sum, i| sum.saturating_add(i.size)),
             Cargo::Text(text) => text.len() as u64,
@@ -547,6 +641,7 @@ impl Hub {
             if let Some(transfer) = state.transfer(id) {
                 transfer.stage = Stage::Waiting;
                 transfer.stop = stop.clone();
+                transfer.batch = batch;
                 transfer.moved.store(0, Ordering::Relaxed);
                 transfer.job = Some((device.clone(), cargo.clone()));
             }
@@ -555,16 +650,32 @@ impl Hub {
         let (hub, pin) = (self.clone(), again.map(|(_, pin)| pin));
         std::thread::spawn(move || {
             let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop);
-            hub.change(|state| {
-                let Some(transfer) = state.transfer(id) else {
-                    return;
-                };
+            let ask = hub.change(|state| {
+                let (panel, typed) = (state.panel.is_some(), state.view.batch);
+                let desk = state.desk.is_some();
+                let transfer = state.transfer(id)?;
                 transfer.session = None;
                 // One that was given up says so already.
                 if !transfer.stage.over() {
                     transfer.stage = stage;
                 }
+                let pin = matches!(transfer.stage, Stage::Pin(_));
+                if pin && !desk {
+                    if panel && transfer.batch == typed {
+                        return Some(());
+                    }
+                    transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
+                }
+                let (over, batch) = (transfer.stage.over(), transfer.batch);
+                if over && !state.seen_at(&device, batch) {
+                    state.follow(None, id, &device.alias, device.look, device.at.secure);
+                }
+                None
             });
+            // There is no field for it in the panel.
+            if ask.is_some() {
+                hub.open_window();
+            }
         });
     }
 
@@ -597,7 +708,7 @@ impl Hub {
             200 => serde_json::from_slice::<Accepted>(&answer.body),
             204 => return Stage::Done,
             401 => return Stage::Pin(pin.is_some()),
-            403 => return failed("对方没有接收"),
+            403 => return failed(DECLINED),
             409 => return failed("对方正忙着和别的设备传，稍后再试"),
             429 => return failed("PIN 错的次数太多，对方暂时不接受"),
             other => return failed(&format!("对方出错了（{other}）")),
@@ -617,7 +728,7 @@ impl Hub {
         let moved = self.change(|state| {
             let transfer = state.transfer(id).filter(|t| !t.stage.over())?;
             transfer.stage = Stage::Moving;
-            transfer.since = Some(Instant::now());
+            transfer.at_file = (1, accepted.files.len());
             transfer.session = Some((device.at.ip, accepted.session_id.clone()));
             // The person may want only some of them.
             let wanted = |file: &FileInfo| accepted.files.contains_key(&file.id);
@@ -626,13 +737,19 @@ impl Hub {
             Some(transfer.moved.clone())
         });
         let Some(moved) = moved else {
-            return failed("已取消");
+            return Stage::Cancelled;
         };
-        let (mut lost, mut unsent) = (0, false);
+        // By their places, those that did not get there.
+        let (mut lost, mut unsent) = (Vec::new(), false);
         for (at, (name, token)) in accepted.files.iter().enumerate() {
             let Some(file) = offer.files.get(name) else {
                 continue;
             };
+            self.change(|state| {
+                if let Some(transfer) = state.transfer(id) {
+                    transfer.at_file.0 = at + 1;
+                }
+            });
             let session = encode(&accepted.session_id);
             let path = format!(
                 "upload?sessionId={session}&fileId={}&token={}",
@@ -642,13 +759,27 @@ impl Hub {
             match self.upload(&mut client, &path, cargo, file, &moved) {
                 Ok(200..=299) => {}
                 // It no longer knows of the transfer.
-                Ok(403 | 409) => return failed("对方取消了"),
-                Ok(_) => lost += 1,
-                Err(Failure::Changed) => (lost, unsent) = (lost + 1, true),
-                Err(_) if stop.stopped() => return failed("已取消"),
+                Ok(403 | 409) => {
+                    lost.extend(accepted.files.keys().skip(at));
+                    self.left_over(id, cargo, &lost, accepted.files.len());
+                    return failed("对方取消了");
+                }
+                Ok(_) => lost.push(name),
+                Err(Failure::Changed) => {
+                    lost.push(name);
+                    unsent = true;
+                }
+                Err(_) if stop.stopped() => {
+                    // By the other device, it can be tried again.
+                    lost.extend(accepted.files.keys().skip(at));
+                    self.left_over(id, cargo, &lost, accepted.files.len());
+                    return Stage::Cancelled;
+                }
                 Err(e) => {
                     end(&mut client);
                     let left = accepted.files.len() - at;
+                    lost.extend(accepted.files.keys().skip(at));
+                    self.left_over(id, cargo, &lost, accepted.files.len());
                     return failed(&format!("{}，还有 {left} 个没有传完", why(e)));
                 }
             }
@@ -657,11 +788,31 @@ impl Hub {
             // It would wait for that file, and take nothing else meanwhile.
             end(&mut client);
         }
-        match lost {
+        self.left_over(id, cargo, &lost, accepted.files.len());
+        match lost.len() {
             0 => Stage::Done,
             1 if accepted.files.len() == 1 => failed("文件没有传过去：读不了，或者对方写不了"),
             lost => failed(&format!("有 {lost} 个文件没有传过去，其余的传完了")),
         }
+    }
+
+    /// To try again is to send only what was wanted and did not get there. `all` is how many were wanted.
+    fn left_over(&self, id: u64, cargo: &Cargo, lost: &[&String], all: usize) {
+        let Cargo::Files(items) = cargo else { return };
+        if lost.is_empty() || lost.len() == items.len() {
+            return;
+        }
+        let of = |name: &&String| items.get(name.parse::<usize>().ok()?).cloned();
+        let left: Vec<Item> = lost.iter().filter_map(of).collect();
+        self.change(|state| {
+            if let Some(transfer) = state.transfer(id) {
+                // Of none that got there it is said that all of it failed.
+                transfer.lost = if left.len() == all { 0 } else { left.len() };
+                if let Some((_, cargo)) = &mut transfer.job {
+                    *cargo = Cargo::Files(Arc::new(left));
+                }
+            }
+        });
     }
 
     fn upload(
@@ -675,7 +826,7 @@ impl Hub {
         let mut last = Instant::now();
         let mut tell = |bytes| {
             moved.fetch_add(bytes, Ordering::Relaxed);
-            if last.elapsed() >= FRAME {
+            if last.elapsed() >= STEP {
                 last = Instant::now();
                 self.change(|_| ());
             }
@@ -706,7 +857,7 @@ impl Hub {
             let coming = state.slot.transfer() == Some(id);
             let back = coming.then(|| state.slot.take()).flatten();
             let transfer = state.transfer(id).filter(|t| !t.stage.over())?;
-            transfer.stage = Stage::Failed("已取消".into());
+            transfer.stage = Stage::Cancelled;
             transfer.stop.stop();
             if back.is_some() {
                 return back;
@@ -742,27 +893,12 @@ impl Hub {
             }
         });
     }
+}
 
-    /// Something came whole. With a panel it is seen there.
-    pub fn arrived(self: &Arc<Hub>, who: &str, what: &str, at: &Path) {
-        if self.state().has_panel() {
-            return;
-        }
-        let (hub, who, what, at) = (
-            self.clone(),
-            who.to_string(),
-            what.to_string(),
-            at.to_owned(),
-        );
-        std::thread::spawn(move || {
-            let note = hub.notes.fetch_add(1, Ordering::Relaxed) + 1;
-            let by = Instant::now() + NOTE;
-            let mut gone = || Instant::now() >= by || hub.notes.load(Ordering::Relaxed) != note;
-            if hub.desktop.arrived(&who, &what, &mut gone) {
-                hub.desktop.reveal(&at);
-            }
-        });
-    }
+/// Whether something is on its way to this device.
+fn busy(transfers: &[Transfer], device: &Device) -> bool {
+    let to = |t: &Transfer| t.job.as_ref().is_some_and(|(d, _)| d.same(device));
+    transfers.iter().any(|t| t.out && !t.stage.over() && to(t))
 }
 
 /// The files as they are offered. Their ids are their places.
