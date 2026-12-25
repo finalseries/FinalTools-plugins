@@ -253,7 +253,7 @@ impl Writer<'_> {
         );
         // Between the margins of its cell, which the table has at each side.
         let inner = At {
-            cell: Some((each - 2 * SIDE).max(SIDE)),
+            cell: Some((each - 2 * SIDE).max(1)),
             ..At::default()
         };
         for (n, row) in table.rows.iter().enumerate() {

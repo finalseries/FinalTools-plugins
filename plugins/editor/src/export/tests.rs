@@ -379,11 +379,19 @@ fn a_picture_in_a_cell_is_no_wider_than_it() {
     let table = "| a | b | c | d |\n| - | - | - | - |\n| ![](a.png) | | | |\n";
     let cell = wide(table) / 635;
     assert!((1800..=8306 / 4 - 216).contains(&cell), "{cell}");
+    // Of thirty, each has little more than its margins.
+    let table = format!(
+        "|{}\n|{}\n| ![](a.png) |\n",
+        " a |".repeat(30),
+        " - |".repeat(30)
+    );
+    let cell = wide(&table) / 635;
+    assert!((1..=8306 / 30 - 216).contains(&cell), "{cell}");
 }
 
 #[gpui::test]
 fn a_picture_that_cannot_be_read_is_told_of(cx: &mut TestAppContext) {
-    let bytes = docx::make(&blocks("![](a.png) ![](a.png)\n"), &red).unwrap();
+    let bytes = docx::make(&blocks("![](a.png) ![](a.png) ![](a.png)\n"), &red).unwrap();
     let pack = Pack::open(bytes.into()).unwrap();
     let mut parts = Parts::new();
     let names = (1..3).map(|n| format!("word/media/image{n}.png"));
@@ -394,10 +402,7 @@ fn a_picture_that_cannot_be_read_is_told_of(cx: &mut TestAppContext) {
     let cx = cx.add_empty_window();
     let drawn = cx.update(|window, _| lay(bytes, window).unwrap());
     let lacks = made(drawn.make()).lacks.unwrap();
-    assert!(
-        lacks.starts_with("有 ") && lacks.contains("张图片读不出来"),
-        "{lacks}"
-    );
+    assert!(lacks.starts_with("有 3 张图片读不出来"), "{lacks}");
 }
 
 /// The lowest that anything is, in points.
@@ -492,6 +497,20 @@ fn all_that_is_to_stay_together_goes_to_the_next_page(cx: &mut TestAppContext) {
     }
     // More than a page of it is cut as anything else, and not after each paragraph.
     let all: String = (0..200).map(kept).collect();
+    let first = said_on(&on_pages(&all, cx)).remove(0);
+    // Also after something else, which is not left alone.
+    let after = said_on(&on_pages(&(par("", "x") + &all + &par("", "y")), cx));
+    assert!(after[0].len() + 3 > first.len(), "{after:?}");
+    // It ends where a page does anyway.
+    let brk = "<w:p><w:pPr><w:keepNext/></w:pPr><w:r><w:br w:type=\"page\"/></w:r></w:p>";
+    let few: String = (0..7).map(kept).collect();
+    let before = par("", "x").repeat(40);
+    let said = said_on(&on_pages(&(before + &few + brk + &all), cx));
+    assert!(
+        said.iter()
+            .any(|p| p == "0123456" || p.ends_with("x0123456")),
+        "{said:?}"
+    );
     let said = said_on(&on_pages(&all, cx));
     assert!(said.len() < 9, "{}", said.len());
     assert_eq!(

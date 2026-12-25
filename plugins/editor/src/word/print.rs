@@ -171,7 +171,12 @@ fn cuts<'a>(sections: &'a [Section], sheet: &Sheet, rows: &[Row]) -> Vec<Cut<'a>
                     Some(r) if r.begins > from + 0.5 => back = r.begins,
                     Some(_) => break,
                     None => {
-                        at = back;
+                        let turn = turns.iter().find(|t| t.0 > back + 0.5);
+                        let end = turn.map_or(f32::INFINITY, |t| t.0);
+                        let below = &rows[first + above..];
+                        if together(below, end) - back < cut(back).page.room() + 0.5 {
+                            at = back;
+                        }
                         break;
                     }
                 }
@@ -199,6 +204,19 @@ fn cuts<'a>(sections: &'a [Section], sheet: &Sheet, rows: &[Row]) -> Vec<Cut<'a>
         out.push(cut(at));
         from = at;
     }
+}
+
+/// How far down goes what is to be on one page with the first of these: to the first line of what stays with nothing, or
+/// where a page ends anyway.
+fn together(rows: &[Row], end: f32) -> f32 {
+    let mut out = 0f32;
+    for r in rows.iter().take_while(|r| r.top < end - 0.5) {
+        out = out.max(r.bottom);
+        if !r.keep {
+            break;
+        }
+    }
+    out
 }
 
 /// Where each page ends on the sheet: a line that begins above the next page is all on this one, and the colour behind it

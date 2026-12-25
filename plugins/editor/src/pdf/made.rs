@@ -91,7 +91,7 @@ fn silent(c: char) -> bool {
 pub struct Missing {
     /// Letters no font has: there is a box in the place of each.
     pub letters: BTreeSet<char>,
-    /// How many of the pictures.
+    /// How many places of pictures are empty.
     pub pictures: usize,
 }
 
@@ -221,7 +221,6 @@ impl Drawn {
             }
             there.push(id.is_some());
         }
-        press.missing.pictures = there.iter().filter(|there| !**there).count();
         let root = p
             .dict(first)
             .and_then(|d| d.get(b"Parent").ok()?.as_reference().ok());
@@ -293,7 +292,7 @@ fn page(things: &[Thing], high: f64, there: &[bool], press: &mut Press) -> (Stri
                 let place = format!("{w:.2} 0 0 {h:.2} {:.2} {:.2}", r.x0, r.y0);
                 out += &format!("q {place} cm /P{nth} Do Q ");
             }
-            Thing::Picture { .. } => {}
+            Thing::Picture { .. } => press.missing.pictures += 1,
             Thing::Link { area, to } => {
                 let mut does = Dictionary::new();
                 does.set("S", name("URI"));
