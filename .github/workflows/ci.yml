@@ -18,8 +18,9 @@ concurrency:
 env:
   RUSTUP_TOOLCHAIN: 1.100.0
   # Dependencies come from the cache of main's last run, which only main's runs replace: what a pull request builds
-  # never reaches it, and a pull request's run does not spend minutes uploading.
-  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' }}
+  # never reaches it, and a pull request's run does not spend minutes uploading. A run started by hand on a branch
+  # saves a cache of its own, which only that branch's runs see: the second such run shows the branch's times warm.
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
 defaults:
   run:
