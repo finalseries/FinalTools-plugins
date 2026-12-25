@@ -54,4 +54,5 @@ features = [
     "Win32_Storage_CloudFilters",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_CorrelationVector",
+    "Win32_System_Pipes",
 ]
