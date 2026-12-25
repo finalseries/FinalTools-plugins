@@ -335,6 +335,7 @@ impl Panel {
                 options: WHEN.iter().map(|(id, label)| option(id, label)).collect(),
                 chosen: self.when.into(),
                 enabled: true,
+                arrows: false,
             };
             let mut children = vec![node("from", from), node("when", when)];
             if one {

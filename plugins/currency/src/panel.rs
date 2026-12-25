@@ -695,6 +695,7 @@ impl Panel {
             options: options.collect(),
             chosen: span.id().into(),
             enabled: true,
+            arrows: false,
         };
         let trend = self.book.trend(span, pair.from, pair.to);
         let says = match &trend {

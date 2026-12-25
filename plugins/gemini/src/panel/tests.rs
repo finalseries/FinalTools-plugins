@@ -701,6 +701,33 @@ fn what_was_chosen_is_there_the_next_time() {
     assert!(saves().is_empty(), "nothing changed");
 }
 
+/// The host gives them to one choice; it is whom to ask everywhere, and none while a question is on its way.
+#[test]
+fn the_arrows_of_the_input_box_choose_whom_to_ask() {
+    let has_them = |panel: &Panel| {
+        let tree = panel.tree();
+        let ids = ["who", "way"].into_iter().filter(|id| {
+            let kind = tree.find(id).map(|n| &n.kind);
+            matches!(
+                kind,
+                Some(Kind::Choice {
+                    arrows: true,
+                    enabled: true,
+                    ..
+                })
+            )
+        });
+        ids.collect::<Vec<_>>()
+    };
+    let mut panel = open(&desk(), None);
+    assert_eq!(has_them(&panel), ["who"]);
+    act(&mut panel, "settings");
+    assert_eq!(has_them(&panel), ["who"]);
+    act(&mut panel, "back");
+    enter(&mut panel, "a").unwrap();
+    assert!(has_them(&panel).is_empty());
+}
+
 #[test]
 fn the_one_to_begin_with_can_be_set() {
     let switch = |panel: &mut Panel, on| {

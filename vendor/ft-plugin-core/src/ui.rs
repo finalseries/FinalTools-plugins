@@ -115,7 +115,8 @@ pub enum Kind {
     },
     /// A few options side by side, one of them chosen: all are seen, and one press sets any. `label` is before them.
     /// Another chosen is [`Event::Chosen`]; the host marks what the tree says, so the plug-in answers with a tree.
-    /// `chosen` is an option's id, or empty for none.
+    /// `chosen` is an option's id, or empty for none. `arrows` gives Left and Right in the input box to it while the caret
+    /// is at the end of the text there; for the one choice a person makes again and again as they type.
     Choice {
         #[serde(default)]
         label: String,
@@ -124,6 +125,8 @@ pub enum Kind {
         chosen: String,
         #[serde(default = "yes")]
         enabled: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        arrows: bool,
     },
     /// Something that is on or off. A press is [`Event::Switched`] with what it is to be; the host draws what the tree says,
     /// as with a choice. `check` draws a box with a tick instead of a switch: for one of several things picked, or
@@ -867,7 +870,7 @@ mod tests {
 
     #[test]
     fn a_choice_has_options_and_what_it_says_is_chosen_is_one() {
-        let choice = |ids: &[&str], chosen: &str, enabled| Tree { root: node("c", Kind::Choice { label: "形状".into(), options: ids.iter().map(|i| option(i)).collect(), chosen: chosen.into(), enabled }) };
+        let choice = |ids: &[&str], chosen: &str, enabled| Tree { root: node("c", Kind::Choice { label: "形状".into(), options: ids.iter().map(|i| option(i)).collect(), chosen: chosen.into(), enabled, arrows: false }) };
         assert_eq!(choice(&["a", "b"], "b", true).check(), Ok(()));
         assert_eq!(choice(&["a"], "", true).check(), Ok(()), "none chosen yet");
         for (ids, chosen) in [(&[][..], ""), (&["a", "b"], "c"), (&["a"; MAX_OPTIONS + 1], "a")] {
