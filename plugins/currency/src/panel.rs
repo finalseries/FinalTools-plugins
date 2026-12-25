@@ -94,6 +94,38 @@ impl Pair {
     }
 }
 
+/// From which currencies into which.
+#[derive(Clone, Debug)]
+struct Instead {
+    from: Vec<Money>,
+    to: Vec<Money>,
+    /// The side that has the ones in common use, where nobody named others.
+    common: Option<Side>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    From,
+    To,
+}
+
+impl Instead {
+    /// The ones in common use are these. The answer stays the one it is.
+    fn follow(&mut self, common: &[Money]) {
+        let (list, other) = match self.common {
+            Some(Side::From) => (&mut self.from, &self.to),
+            Some(Side::To) => (&mut self.to, &self.from),
+            None => return,
+        };
+        list.truncate(1);
+        for money in common {
+            if !list.contains(money) && !other.contains(money) {
+                list.push(money);
+            }
+        }
+    }
+}
+
 pub struct Panel {
     remote: Remote,
     desktop: Box<dyn Desktop>,
@@ -106,9 +138,11 @@ pub struct Panel {
     /// The requests that are out.
     asked: Vec<(RequestId, Ask)>,
     text: String,
-    /// From which currencies into which, after the question was turned round or another answer chosen. Until something else
-    /// is typed.
-    instead: Option<(Vec<Money>, Vec<Money>)>,
+    /// What is asked in place of what was typed, after that was turned round or another answer chosen. Until something else is
+    /// typed.
+    instead: Option<Instead>,
+    /// What there was before it was turned round, to be turned back to.
+    back: Option<Option<Instead>>,
     /// The common currencies are shown to be put in order, not what was typed.
     sorting: bool,
     /// The window is on its way, and the panel goes when it is there. True inside when the person would rather stay.
@@ -144,6 +178,7 @@ impl Panel {
             asked: Vec::new(),
             text: String::new(),
             instead: None,
+            back: None,
             sorting: false,
             leaving: None,
             sides: Default::default(),
@@ -177,7 +212,7 @@ impl Panel {
         self.open = true;
         self.text.clear();
         self.sorting = false;
-        self.instead = None;
+        (self.instead, self.back) = (None, None);
         self.asked.clear();
         // The host begins without pictures.
         self.flags.clear();
@@ -203,7 +238,7 @@ impl Panel {
     pub fn typed(&mut self, text: &str) {
         self.text = text.into();
         self.sorting = false;
-        self.instead = None;
+        (self.instead, self.back) = (None, None);
         if self.leaving.is_some() {
             self.folder.put_ask(text, self.remote.dark());
             self.desktop.tell(&self.folder);
@@ -229,8 +264,11 @@ impl Panel {
     /// What the answer is to, for the window to have the same one.
     fn question(&self) -> String {
         match self.pairs.first() {
-            Some(p) => format!("{} {} {}", exact(p.amount), p.from.code, p.to.code),
-            None => self.text.clone(),
+            // The window is to see that there is more to come, too.
+            Some(p) if !self.unfinished => {
+                format!("{} {} {}", exact(p.amount), p.from.code, p.to.code)
+            }
+            _ => self.text.clone(),
         }
     }
 
@@ -282,6 +320,12 @@ impl Panel {
         if !self.folder.keep_chosen(&chosen) {
             let text = "没能记住这次的改动，关掉面板后会还原";
             self.remote.notify(text, Level::Warning);
+        }
+        if self.chosen.common != chosen.common {
+            let back = self.back.as_mut().and_then(Option::as_mut);
+            for instead in self.instead.as_mut().into_iter().chain(back) {
+                instead.follow(&chosen.common);
+            }
         }
         self.chosen = chosen;
     }
@@ -451,45 +495,82 @@ impl Panel {
         }
     }
 
-    /// The same question the other way: from what the first answer is in, into what it was from and all in common use.
+    /// What is asked now, for the person to change.
+    fn asked_now(&self) -> Instead {
+        if let Some(instead) = &self.instead {
+            return instead.clone();
+        }
+        let (from, to) = self.sides.clone();
+        let common = match read(&self.text, self.chosen.common[0]) {
+            Typed::Asked(asked) if asked.from.is_empty() => Some(Side::From),
+            Typed::Asked(asked) if asked.from.len() == 1 => {
+                // Into itself is into nothing.
+                let named = asked.to.iter().any(|m| *m != asked.from[0]);
+                (!named).then_some(Side::To)
+            }
+            Typed::Asked(_) => None,
+            _ => Some(Side::From),
+        };
+        Instead { from, to, common }
+    }
+
+    /// The same question the other way: from what the first answer is in, into what it was from and all in common use. The
+    /// second time it is the question before.
     fn turn(&mut self) {
+        if let Some(before) = self.back.take() {
+            self.instead = before;
+            return;
+        }
         let Some(first) = self.pairs.first().copied() else {
             return;
         };
-        let (from, to) = self.sides.clone();
-        self.instead = Some(match from.len() == 1 && to.len() > 1 {
+        let now = self.asked_now();
+        let turned = match now.from.len() == 1 && now.to.len() > 1 {
             true => {
-                let common = self.chosen.common.iter().copied();
-                let others = common.filter(|m| *m != first.from && *m != first.to);
-                (
-                    vec![first.to],
-                    [first.from].into_iter().chain(others).collect(),
-                )
+                let mut turned = Instead {
+                    from: vec![first.to],
+                    to: vec![first.from],
+                    common: Some(Side::To),
+                };
+                turned.follow(&self.chosen.common);
+                turned
             }
-            false => (to, from),
-        });
+            false => Instead {
+                from: now.to,
+                to: now.from,
+                common: now.common.map(|side| match side {
+                    Side::From => Side::To,
+                    Side::To => Side::From,
+                }),
+            },
+        };
+        self.back = Some(self.instead.replace(turned));
     }
 
     /// One of the others is the answer, and the one before is in its place in the list.
     fn answer_with(&mut self, code: &str) {
         let is = |p: &&Pair| self.row_of(p).code == code;
-        let (Some(new), Some(old)) = (self.pairs.iter().find(is), self.pairs.first()) else {
+        let Some(new) = self.pairs.iter().find(is).map(|p| self.row_of(p)) else {
             return;
         };
-        let (new, old) = (self.row_of(new), self.row_of(old));
-        let (mut from, mut to) = self.sides.clone();
-        let side = if self.is_from { &mut from } else { &mut to };
-        let at = |m: Money| side.iter().position(|s| *s == m);
-        if let (Some(new), Some(old)) = (at(new), at(old)) {
-            side.swap(new, old);
-            self.instead = Some((from, to));
+        let mut now = self.asked_now();
+        let side = if self.is_from {
+            &mut now.from
+        } else {
+            &mut now.to
+        };
+        // To the very front: what is there may have no rate yet, and is not to take its place when it has.
+        if let Some(at) = side.iter().position(|s| *s == new) {
+            side.swap(0, at);
+            self.instead = Some(now);
+            self.back = None;
         }
     }
 
     fn convert(&mut self, asked: &Asked) {
         let amount = asked.amount.unwrap_or(1.0);
         self.sides = match &self.instead {
-            Some(sides) => sides.clone(),
+            Some(instead) => (instead.from.clone(), instead.to.clone()),
             None => asked.between(&self.chosen.common),
         };
         let (from, to) = &self.sides;

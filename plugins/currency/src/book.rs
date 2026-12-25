@@ -61,6 +61,8 @@ pub enum Kind {
     Weeks,
     /// Each hour of the last seven days, of a coin whose days there are none of.
     Hours,
+    /// The same, since what was wanted did not come.
+    HoursInstead,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,8 +158,7 @@ impl Book {
     /// The rates of the past are only fetched to be looked at, and one span after the other.
     pub fn past_due(&mut self, span: Span, now: i64) -> Option<Ask> {
         let at = self.past[span as usize].as_ref().map(|p| p.at);
-        let coming = self.out.iter().any(|a| matches!(a, Ask::Past(_)));
-        if coming || self.failed_past[span as usize] || !is_old(at, now, OLD_HISTORY) {
+        if self.coming_past() || self.failed_past[span as usize] || !is_old(at, now, OLD_HISTORY) {
             return None;
         }
         self.out.push(Ask::Past(span));
@@ -270,7 +271,12 @@ impl Book {
             return Err(NoTrend::Coming);
         }
         if let Some(week) = self.week(from, to) {
-            return Ok(Trend::new(week, Kind::Hours));
+            // There may be days of it, only not here.
+            let kind = match past.is_none() && self.failed_past[span as usize] {
+                true => Kind::HoursInstead,
+                false => Kind::Hours,
+            };
+            return Ok(Trend::new(week, kind));
         }
         Err(match self.failed_past[span as usize] {
             true => NoTrend::Failed,
@@ -278,31 +284,36 @@ impl Book {
         })
     }
 
-    /// Another span is on its way, and the one that is wanted is next.
+    /// The past is on its way. It may be of another span, and the one that is wanted is next.
     fn coming_past(&self) -> bool {
         self.out.iter().any(|a| matches!(a, Ask::Past(_)))
     }
 
     /// The last seven days by the hour. A currency is taken for as much as it is now all the while.
     fn week(&self, from: Money, to: Money) -> Option<Vec<(String, f64)>> {
+        const HOURS: usize = 7 * 24;
         let prices = self.prices.as_ref()?;
-        let line = |of: Money| Some(&prices.coin(of)?.week).filter(|w| w.len() > 1);
-        let hours = match (from.is_coin(), to.is_coin()) {
-            (true, true) => line(from)?.len().min(line(to)?.len()),
-            (true, false) => line(from)?.len(),
-            (false, true) => line(to)?.len(),
-            (false, false) => return None,
+        // How many hours ago the last of a coin's was, and how many of them there are.
+        let line = |of: Money| {
+            let coin = prices.coin(of).filter(|c| !c.week.is_empty())?;
+            let behind = usize::try_from((prices.at - coin.week_at) / 3600).ok()?;
+            Some((behind, &coin.week))
         };
+        let coins = [from, to].into_iter().filter(|m| m.is_coin());
+        let hours = coins.map(|m| line(m).map(|(behind, week)| behind + week.len()));
+        let hours = hours.collect::<Option<Vec<_>>>()?.into_iter().min()?;
         let worth = |of: Money, ago: usize| match of.is_coin() {
-            true => line(of).map(|w| w[w.len() - 1 - ago]),
+            true => {
+                let (behind, week) = line(of)?;
+                *week.get(week.len().checked_sub(1 + ago.checked_sub(behind)?)?)?
+            }
             false => self.dollars(of),
         };
-        let mut points = Vec::with_capacity(hours);
-        for ago in (1..hours).rev() {
-            points.push((before(ago), worth(from, ago)? / worth(to, ago)?));
-        }
+        // Both at the same hour, or not at all.
+        let rate = |ago: usize| Some((before(ago), worth(from, ago)? / worth(to, ago)?));
+        let mut points: Vec<_> = (1..hours.min(HOURS)).rev().filter_map(rate).collect();
         points.push(("现在".into(), self.rate(from, to)?));
-        Some(points)
+        (points.len() > 1).then_some(points)
     }
 
     /// Of when what is shown is, and whether there is something newer on its way. `pairs` are all that are shown, the
@@ -418,6 +429,7 @@ impl Trend {
             Kind::Days => "",
             Kind::Weeks => "按每周平均折算",
             Kind::Hours => "这种币只有近 7 天",
+            Kind::HoursInstead => "没能取得这段走势，先看近 7 天",
         }
     }
 }
@@ -544,6 +556,68 @@ mod tests {
         let prices = book.prices.as_ref().unwrap();
         let coin = prices.coin(money("BTC")).unwrap();
         assert!(coin.week.is_empty(), "that is too long ago");
+
+        // However often there were prices without it since.
+        let mut book = self::book();
+        for hour in 1..=30 {
+            book.answered(ask, Some(second.as_bytes()), NOW + hour * 3600);
+            let prices = book.prices.as_ref().unwrap();
+            let week = &prices.coin(money("BTC")).unwrap().week;
+            assert_eq!(week.is_empty(), hour >= 24, "{hour}");
+            if hour == 3 {
+                let line = book.week(money("BTC"), money("USD")).unwrap();
+                assert_eq!(line[line.len() - 2].0, "3 小时前", "it did not go on");
+            }
+        }
+    }
+
+    #[test]
+    fn an_hour_without_a_price_is_left_out_and_moves_no_other() {
+        let with = |btc: Value, eth: Value| {
+            let mut all: Value = serde_json::from_slice(&coins(&[])).unwrap();
+            for coin in all.as_array_mut().unwrap() {
+                let week = match coin["id"].as_str().unwrap() {
+                    "bitcoin" => &btc,
+                    "ethereum" => &eth,
+                    _ => continue,
+                };
+                coin["sparkline_in_7d"]["price"] = week.clone();
+            }
+            let mut book = Book::default();
+            let ask = Ask::Prices(Market::CoinGecko);
+            assert!(
+                book.answered(ask, Some(all.to_string().as_bytes()), NOW)
+                    .new
+            );
+            Book::from_json(&book.to_json())
+        };
+        let line = |book: &Book, a, b| book.week(money(a), money(b));
+        let at = |when: &str, rate: f64| (when.to_string(), rate);
+        let book = with(json!([100, null, 120, 130]), json!([10, 20, null, 26]));
+        assert_eq!(
+            line(&book, "BTC", "USD").unwrap(),
+            [
+                at("3 小时前", 100.0),
+                at("1 小时前", 120.0),
+                at("现在", 10.0)
+            ]
+        );
+        assert_eq!(
+            line(&book, "BTC", "ETH").unwrap(),
+            [at("3 小时前", 10.0), at("现在", 1.0)]
+        );
+        let none = with(json!([null, 5, null]), json!([]));
+        assert_eq!(line(&none, "BTC", "USD"), None);
+    }
+
+    #[test]
+    fn days_that_did_not_come_are_not_said_to_be_none() {
+        let mut book = book();
+        let ask = book.past_due(Span::Month, NOW).unwrap();
+        book.answered(ask, None, NOW);
+        let trend = book.trend(Span::Month, money("BTC"), money("USD")).unwrap();
+        assert_eq!(trend.kind, Kind::HoursInstead);
+        assert!(trend.note().starts_with("没能取得"));
     }
 
     #[test]

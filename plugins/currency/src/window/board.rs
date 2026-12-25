@@ -20,7 +20,7 @@ use crate::book::{change, Ask, Book, Trend};
 use crate::flags::flag;
 use crate::history::Span;
 use crate::kept::{Chosen, Folder, MAX_COMMON, MIN_COMMON};
-use crate::money::{all, by_code};
+use crate::money::all;
 use crate::panel::{unclear, Pair, UNFINISHED};
 use crate::rates::{exact, grouped, short};
 use crate::typed::{plain, read, Money, Typed};
@@ -43,6 +43,8 @@ const TURN: f32 = 36.;
 const GAP: f32 = 10.;
 const CARD: f32 = 15.;
 const VALUE: f32 = 100.;
+
+const LINES: &str = "复制的有好几行，这里只能贴一行";
 
 /// What the window needs of the computer.
 #[derive(Clone)]
@@ -294,16 +296,18 @@ impl Board {
         cx.notify();
     }
 
-    /// Changes what is chosen, where the panel may have changed it meanwhile.
-    fn choose(&mut self, cx: &mut Context<Self>, how: impl FnOnce(&mut Chosen)) {
+    /// Changes what is chosen, where the panel may have changed it meanwhile. Whether that is kept.
+    fn choose(&mut self, cx: &mut Context<Self>, how: impl FnOnce(&mut Chosen)) -> bool {
         let mut chosen = self.folder.chosen().unwrap_or(self.chosen.clone());
         how(&mut chosen);
-        if !self.folder.keep_chosen(&chosen) {
+        let kept = self.folder.keep_chosen(&chosen);
+        if !kept {
             self.say("没能记住这次的改动", true, cx);
         }
         self.chosen = chosen;
         self.fetch_due(cx);
         cx.notify();
+        kept
     }
 
     fn amount_said(
@@ -327,6 +331,7 @@ impl Board {
                 let focus = self.search.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
+            Said::Lines => self.say(LINES, true, cx),
             Said::Escape => {}
         }
         cx.notify();
@@ -352,6 +357,10 @@ impl Board {
                 first.is_some()
             }
             Said::Escape | Said::Tab => true,
+            Said::Lines => {
+                self.say(LINES, true, cx);
+                false
+            }
             Said::Up | Said::Down => false,
         };
         if done {
@@ -389,24 +398,27 @@ impl Board {
         found
     }
 
-    /// The next one of the list for the side that has the frame.
+    /// The next one of the list, as it is to be seen, for the side that has the frame.
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let common = self.chosen.common.clone();
+        let listed = self.listed(cx);
         let (now, other) = match self.into {
             true => (self.to, self.from),
             false => (self.from, self.to),
         };
-        let count = common.len() as isize;
-        let at = common.iter().position(|m| *m == now);
+        if listed.iter().all(|m| *m == other) {
+            return;
+        }
+        let count = listed.len() as isize;
+        let at = listed.iter().position(|m| *m == now);
         let mut at = at.map_or(if by > 0 { -1 } else { count }, |at| at as isize);
         loop {
             at = (at + by).rem_euclid(count);
-            if common[at as usize] != other {
+            if listed[at as usize] != other {
                 break;
             }
         }
         self.scroll.scroll_to_item(at as usize);
-        self.take(common[at as usize], cx);
+        self.take(listed[at as usize], cx);
     }
 
     /// This one is on the side that has the frame.
@@ -462,7 +474,10 @@ impl Board {
 
     /// From now on the panel opens, not this.
     fn back_to_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.choose(cx, |c| c.window = false);
+        // The next time it would be the window again.
+        if !self.choose(cx, |c| c.window = false) {
+            return;
+        }
         if (self.tools.summon)() {
             self.close(window);
         } else {
@@ -550,12 +565,9 @@ impl Board {
         let size = fitting(&value, VALUE, 14.);
         let coin = self.book.prices.as_ref().and_then(|p| p.coin(money));
         let changed = coin.and_then(|c| c.change).map(change);
-        // How it went in the person's own money, and that itself against the dollar.
-        let against = match money == own {
-            true => by_code("USD").unwrap_or(own),
-            false => own,
-        };
-        let days = self.book.trend(Span::Month, money, against);
+        // How it went in the person's own money, of which there is nothing to say itself.
+        let days = self.book.trend(Span::Month, money, own);
+        let days = days.ok().filter(|_| money != own);
         let days = days.map_or(Vec::new(), |t| t.rates());
         let button = |id: &'static str, label: &'static str| {
             div()
@@ -594,7 +606,9 @@ impl Board {
             .when(common, |d| {
                 d.invisible()
                     .group_hover("row", |d| d.visible())
-                    .when(at > 0, |d| d.child(button("first", "↑").on_click(first)))
+                    .when(money != own, |d| {
+                        d.child(button("first", "↑").on_click(first))
+                    })
                     .when(spare, |d| d.child(button("remove", "×").on_click(remove)))
             })
             .when(!common && room, |d| {
@@ -684,7 +698,7 @@ impl Board {
             .child(search)
             .when(!self.searching(cx), |d| {
                 let own = self.chosen.common[0].name;
-                let says = format!("常用 · 小线是近 30 天对{own}的走势");
+                let says = format!("小线：对{own}近 30 天，部分币近 7 天");
                 d.child(faint(says).flex_none().px(px(16.)))
             })
             .child(

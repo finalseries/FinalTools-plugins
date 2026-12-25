@@ -54,8 +54,10 @@ pub struct Coin {
     pub price: f64,
     /// In percent, against a day before.
     pub change: Option<f64>,
-    /// By the hour, the oldest first. Empty when the source has none.
-    pub week: Vec<f64>,
+    /// By the hour, the oldest first, with none where the source has none. Empty without two of them.
+    pub week: Vec<Option<f64>>,
+    /// When that was fetched.
+    pub week_at: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +88,15 @@ fn good(price: &f64) -> bool {
     price.is_normal() && *price > 0.0
 }
 
+/// Each hour stays in its place.
+fn hours(all: impl Iterator<Item = Option<f64>>) -> Vec<Option<f64>> {
+    let all: Vec<Option<f64>> = all.map(|p| p.filter(good)).collect();
+    match all.iter().flatten().count() {
+        0 | 1 => Vec::new(),
+        _ => all,
+    }
+}
+
 impl Prices {
     pub fn read(source: Market, body: &[u8], at: i64) -> Option<Prices> {
         let mut of = BTreeMap::new();
@@ -99,7 +110,8 @@ impl Prices {
                         let coin = Coin {
                             price,
                             change: one.price_change_percentage_24h.filter(|c| c.is_finite()),
-                            week: week.into_iter().flatten().filter(good).collect(),
+                            week: hours(week.into_iter()),
+                            week_at: at,
                         };
                         of.insert(money.code, coin);
                     }
@@ -119,6 +131,7 @@ impl Prices {
                                 price,
                                 change,
                                 week,
+                                week_at: at,
                             },
                         );
                     }
@@ -135,18 +148,20 @@ impl Prices {
     /// The last week of a source that has it, for one that has not, as long as it is about the same one.
     pub fn fill_from(&mut self, old: &Prices) {
         const DAY: i64 = 24 * 3600;
-        let fresh = (0..DAY).contains(&(self.at - old.at));
         for (code, coin) in &mut self.of {
-            if let Some(old) = old.of.get(code).filter(|_| fresh) {
+            // Prices may have come without it many times since.
+            let fresh = |c: &&Coin| (0..DAY).contains(&(self.at - c.week_at));
+            if let Some(old) = old.of.get(code).filter(fresh) {
                 if coin.week.is_empty() {
                     coin.week.clone_from(&old.week);
+                    coin.week_at = old.week_at;
                 }
             }
         }
     }
 
     pub fn to_json(&self) -> Value {
-        let coin = |c: &Coin| json!([c.price, c.change, c.week]);
+        let coin = |c: &Coin| json!([c.price, c.change, c.week, c.week_at]);
         let of: BTreeMap<&str, Value> = self.of.iter().map(|(k, c)| (*k, coin(c))).collect();
         json!({ "source": self.source.name(), "at": self.at, "usd": of })
     }
@@ -156,11 +171,12 @@ impl Prices {
         let source = Market::ALL.into_iter().find(|s| s.name() == source)?;
         let mut of = BTreeMap::new();
         for (code, kept) in kept["usd"].as_object()? {
-            let week = kept[2].as_array()?.iter().filter_map(Value::as_f64);
+            let week = kept[2].as_array()?.iter().map(Value::as_f64);
             let coin = Coin {
                 price: kept[0].as_f64().filter(good)?,
                 change: kept[1].as_f64(),
-                week: week.filter(good).collect(),
+                week: hours(week),
+                week_at: kept[3].as_i64()?,
             };
             if let Some(money) = by_code(code).filter(|m| m.is_coin()) {
                 of.insert(money.code, coin);

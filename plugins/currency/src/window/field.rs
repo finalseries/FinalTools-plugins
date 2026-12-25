@@ -24,6 +24,8 @@ pub enum Said {
     Down,
     Escape,
     Tab,
+    /// What was to be pasted has more than one line. Nothing is changed.
+    Lines,
 }
 
 pub struct Field {
@@ -35,8 +37,9 @@ pub struct Field {
     /// Where the selection began and where the caret is, in bytes. The same when nothing is selected.
     anchor: usize,
     caret: usize,
-    /// What the input method composes. The text itself changes when it is done.
+    /// What the input method composes, and what of the text it is shown in place of. The text itself changes when it is done.
     composing: String,
+    replaced: Range<usize>,
     bounds: Bounds<Pixels>,
     laid: ShapedLine,
     /// How much of the line is left of the box.
@@ -56,6 +59,7 @@ impl Field {
             anchor: 0,
             caret: text.len(),
             composing: String::new(),
+            replaced: 0..0,
             bounds: Bounds::default(),
             laid: ShapedLine::default(),
             shift: 0.,
@@ -81,6 +85,37 @@ impl Field {
 
     fn selection(&self) -> Range<usize> {
         self.anchor.min(self.caret)..self.anchor.max(self.caret)
+    }
+
+    /// What is to be seen, and which part of it is composed.
+    fn shown(&self) -> (String, Range<usize>) {
+        if self.composing.is_empty() {
+            let at = self.selection().start;
+            return (self.text.clone(), at..at);
+        }
+        let mut shown = self.text.clone();
+        shown.replace_range(self.replaced.clone(), &self.composing);
+        let start = self.replaced.start;
+        (shown, start..start + self.composing.len())
+    }
+
+    /// Makes `range` of what is to be seen the one that is typed over. The input method names it, in UTF-16. Without a name
+    /// it is what is composed, or else what is selected.
+    fn over(&mut self, range: Option<Range<usize>>) {
+        let (shown, composed) = self.shown();
+        let range = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
+        let composing = !self.composing.is_empty();
+        self.composing.clear();
+        (self.anchor, self.caret) = match range {
+            // The rest of what is composed stays.
+            Some(range) if composing && range != composed => {
+                self.text = shown;
+                (range.start, range.end)
+            }
+            Some(range) if !composing => (range.start, range.end),
+            _ if composing => (self.replaced.start, self.replaced.end),
+            _ => return,
+        };
     }
 
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
@@ -172,7 +207,11 @@ impl Field {
             }
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.put(text.trim(), cx);
+                    // Lines put together would be another number.
+                    match text.trim() {
+                        text if text.contains(char::is_control) => cx.emit(Said::Lines),
+                        text => self.put(text, cx),
+                    }
                 }
             }
             _ => return,
@@ -193,6 +232,9 @@ impl Field {
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let focused = self.focus.is_focused(window);
         window.focus(&self.focus, cx);
+        if !self.composing.is_empty() {
+            return;
+        }
         // The first press is on the box, not into its text.
         if e.click_count > 1 || !focused {
             self.select_all(cx);
@@ -212,9 +254,7 @@ impl Field {
     fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         self.bounds = bounds;
         let style = window.text_style();
-        let start = self.selection().start;
-        let mut shown = self.text.clone();
-        shown.insert_str(start, &self.composing);
+        let (shown, composed) = self.shown();
         let empty = shown.is_empty();
         let run = |len, color, underline| TextRun {
             len,
@@ -232,9 +272,9 @@ impl Field {
         let runs = match empty {
             true => vec![run(self.hint.len(), theme::faint(), None)],
             false => vec![
-                run(start, theme::text(), None),
-                run(self.composing.len(), theme::text(), Some(under)),
-                run(self.text.len() - start, theme::text(), None),
+                run(composed.start, theme::text(), None),
+                run(composed.len(), theme::text(), Some(under)),
+                run(shown.len() - composed.end, theme::text(), None),
             ],
         };
         let runs: Vec<TextRun> = runs.into_iter().filter(|r| r.len > 0).collect();
@@ -250,7 +290,10 @@ impl Field {
             true => 0.,
             false => f32::from(self.laid.x_for_index(at)),
         };
-        let caret = place(self.caret + self.composing.len());
+        let caret = place(match self.composing.is_empty() {
+            true => self.caret,
+            false => composed.end,
+        });
         let room = f32::from(bounds.size.width) - 2.;
         let most = (f32::from(self.laid.width) - room).max(0.);
         self.shift = self.shift.min(most).clamp((caret - room).max(0.), caret);
@@ -280,6 +323,23 @@ impl Field {
     }
 }
 
+/// Where the input method's place in a text, in UTF-16, is in bytes.
+fn bytes(text: &str, units: usize) -> usize {
+    let mut before = 0;
+    for (at, c) in text.char_indices() {
+        if before >= units {
+            return at;
+        }
+        before += c.len_utf16();
+    }
+    text.len()
+}
+
+/// The other way round.
+fn units(text: &str, bytes: usize) -> usize {
+    text[..bytes].encode_utf16().count()
+}
+
 impl Focusable for Field {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -289,12 +349,14 @@ impl Focusable for Field {
 impl EntityInputHandler for Field {
     fn text_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         _: &mut Option<Range<usize>>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        None
+        let (shown, _) = self.shown();
+        let from = bytes(&shown, range.start);
+        Some(shown[from..bytes(&shown, range.end).max(from)].into())
     }
 
     fn selected_text_range(
@@ -303,15 +365,21 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        let (shown, composed) = self.shown();
+        let range = match self.composing.is_empty() {
+            true => self.selection(),
+            false => composed.end..composed.end,
+        };
         Some(UTF16Selection {
-            range: 0..0,
-            reversed: false,
+            range: units(&shown, range.start)..units(&shown, range.end),
+            reversed: self.composing.is_empty() && self.caret < self.anchor,
         })
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        let length = self.composing.encode_utf16().count();
-        (length > 0).then_some(0..length)
+        let (shown, composed) = self.shown();
+        let range = units(&shown, composed.start)..units(&shown, composed.end);
+        (!range.is_empty()).then_some(range)
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -321,13 +389,16 @@ impl EntityInputHandler for Field {
 
     fn replace_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         text: &str,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.composing.clear();
-        if !text.is_empty() {
+        if text.is_empty() && range.is_none() {
+            // It was given up: all is as it was.
+            self.composing.clear();
+        } else {
+            self.over(range);
             self.put(text, cx);
         }
         cx.notify();
@@ -335,14 +406,17 @@ impl EntityInputHandler for Field {
 
     fn replace_and_mark_text_in_range(
         &mut self,
-        _: Option<Range<usize>>,
+        range: Option<Range<usize>>,
         text: &str,
         _: Option<Range<usize>>,
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !text.is_empty() && !self.selection().is_empty() {
-            self.put("", cx);
+        if range.is_some() {
+            self.over(range);
+        }
+        if self.composing.is_empty() {
+            self.replaced = self.selection();
         }
         self.composing = text.into();
         cx.notify();
@@ -350,13 +424,19 @@ impl EntityInputHandler for Field {
 
     fn bounds_for_range(
         &mut self,
-        _: Range<usize>,
+        range: Range<usize>,
         bounds: Bounds<Pixels>,
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let start = self.selection().start.min(self.laid.len());
-        let x = self.laid.x_for_index(start) - px(self.shift);
+        let (shown, composed) = self.shown();
+        // The candidates stay where the word begins.
+        let at = match self.composing.is_empty() {
+            true => bytes(&shown, range.start),
+            false => composed.start,
+        };
+        // Of an empty box the hint is laid out.
+        let x = self.laid.x_for_index(at.min(self.laid.len())) - px(self.shift);
         // The list of candidates is put half way down: twice the height is the bottom of the line.
         let tall = bounds.size.height * 2.;
         let at = point(bounds.left() + x, bounds.top());

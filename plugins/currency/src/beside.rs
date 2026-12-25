@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::{outlive, Remote};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -79,9 +79,17 @@ pub fn listen(folder: &Folder, each: impl Fn() + Send + 'static) -> Option<Liste
     if tell(folder) {
         return None;
     }
-    // SAFETY: the name lives through the call.
-    let event = unsafe { CreateEventW(None, false, false, &name(folder)) };
+    // SAFETY: the name lives through the call, and nothing is between it and the look at how it went.
+    let (event, how) = unsafe {
+        let event = CreateEventW(None, false, false, &name(folder));
+        (event, GetLastError())
+    };
     let event = Arc::new(Handle(event.ok()?));
+    // Another one was started at the same time, and was first.
+    if how == ERROR_ALREADY_EXISTS {
+        tell(folder);
+        return None;
+    }
     let gone = Arc::new(AtomicBool::new(false));
     let own = Listening {
         event: event.clone(),
@@ -216,6 +224,23 @@ mod tests {
         drop(own);
         assert!(rx.recv_timeout(long).is_err(), "its thread is over");
         assert!(!tell(&folder.0));
+    }
+
+    #[test]
+    fn of_two_that_start_at_the_same_time_one_is_the_window() {
+        for _ in 0..50 {
+            let folder = Temporary::new();
+            let both = std::sync::Barrier::new(2);
+            let start = || {
+                both.wait();
+                listen(&folder.0, || ())
+            };
+            let (one, other) = std::thread::scope(|s| {
+                let other = s.spawn(start);
+                (start(), other.join().unwrap())
+            });
+            assert!(one.is_some() != other.is_some());
+        }
     }
 
     #[test]

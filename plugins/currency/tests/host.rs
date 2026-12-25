@@ -114,12 +114,17 @@ fn it_converts_keeps_the_rates_and_ends() {
     });
 }
 
-/// Ends the windows that work in this folder.
-fn end_windows(folder: &str) {
+/// Ends the window that works in this folder, and no other.
+fn end_window(folder: &str) {
     let all = "Get-CimInstance Win32_Process -Filter \"Name='currency-plugin.exe'\"";
-    let own = format!("Where-Object {{ $_.CommandLine -like '*--window*{folder}*' }}");
-    let end = "ForEach-Object { Stop-Process -Id $_.ProcessId -PassThru } | Measure-Object | ForEach-Object Count";
-    let script = format!("{all} | {own} | {end}");
+    // The whole argument, which has quotes around it when there is a space in it. FinalTools' program comes after it.
+    let quoted = folder.replace('\'', "''");
+    let is = |arg: String| format!("$_.CommandLine.Contains('--window {arg} ')");
+    let own = format!("{} -or {}", is(quoted.clone()), is(format!("\"{quoted}\"")));
+    let script = format!(
+        "$own = @({all} | Where-Object {{ {own} }}); \
+         if ($own.Count -eq 1) {{ Stop-Process -Id $own[0].ProcessId }}; $own.Count"
+    );
     let mut shell = std::process::Command::new("powershell");
     let out = shell.args(["-NoProfile", "-Command", &script]).output();
     let count = String::from_utf8(out.unwrap().stdout).unwrap();
@@ -137,7 +142,7 @@ fn the_panel_gives_way_to_the_window() {
     let exe = build("currency");
     let mut folder = String::new();
     let mut run = Run::start(&exe, |path| {
-        folder = path.file_name().unwrap().to_str().unwrap().into();
+        folder = path.to_str().unwrap().into();
     });
     let actions = run.tell(|h| h.open(Some(Record::Empty)));
     answered(&mut run, actions);
@@ -156,6 +161,6 @@ fn the_panel_gives_way_to_the_window() {
     run.tell(|h| h.input("5 eur"));
     run.wait(limit, |a| matches!(a, Action::Close));
     println!("and again after {:?}", began.elapsed());
-    end_windows(&folder);
+    end_window(&folder);
     run.quit();
 }

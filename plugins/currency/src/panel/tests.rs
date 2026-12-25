@@ -481,6 +481,13 @@ fn an_unfinished_amount_is_not_copied() {
     );
     assert!(act(&mut panel, "copy").notices.is_empty());
     assert!(fake.copied.borrow().is_empty());
+    act(&mut panel, "window");
+    assert_eq!(
+        fake.told.take(),
+        [("leave", "$1,5".to_string())],
+        "nor there"
+    );
+    act(&mut panel, "panel");
     let tree = typed(&mut panel, "$1,500");
     assert!(tree.actions().unwrap().1[0].enabled);
 }
@@ -722,6 +729,72 @@ fn it_is_turned_round_until_something_else_is_typed() {
     typed(&mut panel, "100 usd jpy");
     let tree = click(&mut panel, "turn");
     assert_eq!(said(&tree, "answer"), "100 日元 = 0.618 美元");
+}
+
+#[test]
+fn turned_twice_it_is_the_question_that_was_typed() {
+    let mut panel = ready(&Fake::default());
+    for text in ["100 usd eur gbp", "100 usd", "100", "100 usd jpy"] {
+        let typed = typed(&mut panel, text);
+        click(&mut panel, "turn");
+        let tree = click(&mut panel, "turn");
+        assert_eq!(said(&tree, "answer"), said(&typed, "answer"), "{text}");
+        assert_eq!(titles(&tree), titles(&typed), "{text}");
+    }
+    // One that is chosen in between is a question of its own.
+    typed(&mut panel, "100 usd eur gbp");
+    click(&mut panel, "turn");
+    pick(&mut panel, "JPY");
+    let tree = click(&mut panel, "turn");
+    assert_eq!(said(&tree, "answer"), "100 日元 = 0.5782 欧元");
+}
+
+#[test]
+fn the_one_that_was_chosen_stays_when_another_gets_its_price() {
+    let mut panel = new(&Fake::default());
+    panel.open(None);
+    let asked = look().asked;
+    panel.answered(asked[0].0, &OK, &rates());
+    look();
+    let tree = typed(&mut panel, "100 usd btc eur jpy");
+    assert_eq!(said(&tree, "answer"), "100 美元 = 93.56 欧元");
+    pick(&mut panel, "JPY");
+    panel.answered(asked[1].0, &OK, &prices());
+    let tree = look().tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 16,182 日元");
+    assert_eq!(others(&tree).len(), 2);
+}
+
+#[test]
+fn what_is_in_common_use_is_in_the_list_after_one_was_chosen_too() {
+    let mut panel = ready(&Fake::default());
+    typed(&mut panel, "100 usd");
+    pick(&mut panel, "JPY");
+    let sort = |panel: &mut Panel| {
+        press(panel, "EUR", "remove");
+        choose(panel, "more", "THB");
+        let tree = act(panel, "done").tree.unwrap();
+        let codes: Vec<String> = others(&tree).into_iter().map(|r| r.id).collect();
+        assert!(codes.contains(&"THB".into()) && !codes.contains(&"EUR".into()));
+        tree
+    };
+    act(&mut panel, "sort");
+    let tree = sort(&mut panel);
+    assert_eq!(said(&tree, "answer"), "100 美元 = 16,182 日元", "it stays");
+
+    let mut panel = ready(&Fake::default());
+    typed(&mut panel, "100 usd");
+    click(&mut panel, "turn");
+    act(&mut panel, "sort");
+    let tree = sort(&mut panel);
+    assert_eq!(said(&tree, "answer"), "100 人民币 = 14.93 美元");
+    // Those that were named are what they were.
+    typed(&mut panel, "100 usd eur gbp");
+    pick(&mut panel, "GBP");
+    act(&mut panel, "sort");
+    choose(&mut panel, "more", "KRW");
+    let tree = act(&mut panel, "done").tree.unwrap();
+    assert_eq!(titles(&tree), ["93.56 欧元"]);
 }
 
 #[test]

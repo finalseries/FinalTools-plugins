@@ -116,11 +116,17 @@ fn open(folder: Folder, host: PathBuf, cx: &mut App) {
         let rings = bell.clone();
         let listening = beside::listen(&folder, move || rings.ring());
         let first = window.update(cx, |board, window, cx| {
+            if listening.is_none() {
+                // There is another one, which was told of the question.
+                window.remove_window();
+                return false;
+            }
             board.listening = listening;
             board.take_ask(window, cx);
             window.activate_window();
+            true
         });
-        if first.is_err() {
+        if !matches!(first, Ok(true)) {
             return;
         }
         loop {

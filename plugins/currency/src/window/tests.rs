@@ -3,9 +3,11 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use gpui::{Entity, TestAppContext, VisualTestContext};
+use gpui::{ClipboardItem, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
+use std::ops::Range;
 
 use super::board::{Board, Tools};
+use super::field::Field;
 use super::*;
 use crate::history::Span;
 use crate::kept::tests::Temporary;
@@ -304,4 +306,118 @@ fn it_gives_way_to_the_panel(cx: &mut TestAppContext) {
     assert!(cx.windows().is_empty());
     let kept = crate::book::Book::from_json(&folder.0.fetched());
     assert!(kept.prices.is_some() && kept.rates.is_some());
+}
+
+#[gpui::test]
+fn lines_that_are_pasted_are_not_put_together(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    for several in ["100\n200", "100\t200", "100\r\n200"] {
+        cx.write_to_clipboard(ClipboardItem::new_string(several.into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(boxed(&board, cx), "100");
+        assert!(
+            board.update(cx, |b, _| b.said.clone().unwrap().1),
+            "it is said"
+        );
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(" 250 usd\r\n".into()));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(boxed(&board, cx), "250 usd", "it is still all selected");
+}
+
+#[gpui::test]
+fn the_input_method_changes_what_it_says_and_nothing_before_it_is_done(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    let field = board.update(cx, |b, _| b.amount.clone());
+    let with =
+        |cx: &mut VisualTestContext,
+         how: &dyn Fn(&mut Field, &mut gpui::Window, &mut gpui::Context<Field>)| {
+            cx.update(|window, cx| field.update(cx, |f, cx| how(f, window, cx)));
+            cx.run_until_parked();
+        };
+    let compose = |cx: &mut VisualTestContext, text: &str| {
+        with(cx, &|f, w, cx| {
+            f.replace_and_mark_text_in_range(None, text, None, w, cx)
+        });
+    };
+    let put = |cx: &mut VisualTestContext, range: Option<Range<usize>>, text: &str| {
+        with(cx, &|f, w, cx| {
+            f.replace_text_in_range(range.clone(), text, w, cx)
+        });
+    };
+    let selected = |cx: &mut VisualTestContext| {
+        let selected =
+            cx.update(|w, cx| field.update(cx, |f, cx| f.selected_text_range(false, w, cx)));
+        selected.unwrap().range
+    };
+
+    // All of `100` is selected, and stays when nothing comes of the word.
+    assert_eq!(selected(cx), 0..3);
+    compose(cx, "ri");
+    compose(cx, "riyuan");
+    assert_eq!(selected(cx), 6..6);
+    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
+    put(cx, None, "");
+    assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 0..3));
+
+    cx.simulate_keystrokes("end");
+    compose(cx, "riyuan");
+    put(cx, None, "日元");
+    compose(cx, "");
+    assert_eq!(boxed(&board, cx), "100日元");
+    assert!(answered(&board, cx).starts_with("100 日元 = "));
+    assert_eq!(selected(cx), 5..5);
+
+    // A part it names itself, in its own way to count.
+    put(cx, Some(1..2), "9");
+    assert_eq!(
+        (boxed(&board, cx).as_str(), selected(cx)),
+        ("190日元", 2..2)
+    );
+    put(cx, Some(3..5), "😀美元");
+    put(cx, Some(3..5), "");
+    assert_eq!(boxed(&board, cx), "190美元");
+    compose(cx, "x");
+    put(cx, Some(3..4), "5");
+    assert_eq!(
+        boxed(&board, cx),
+        "1905美元",
+        "in place of what is composed"
+    );
+}
+
+#[gpui::test]
+fn the_arrows_go_through_what_is_to_be_seen(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    let to = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.to.code);
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("新");
+    cx.simulate_keystrokes("tab down");
+    assert_eq!(to(cx), "TWD");
+    cx.simulate_keystrokes("down");
+    assert_eq!(to(cx), "SGD", "which is not in common use");
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("xyz");
+    cx.simulate_keystrokes("tab down up");
+    assert_eq!(to(cx), "SGD", "there is none");
+    cx.simulate_keystrokes("ctrl-f ctrl-a");
+    cx.simulate_input("usd");
+    board.update(cx, |b, cx| {
+        let usd = by_code("USD").unwrap();
+        assert!(b.from == usd && b.listed(cx).contains(&usd));
+    });
+}
+
+#[gpui::test]
+fn it_stays_when_the_change_to_the_panel_is_not_kept(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    std::fs::remove_dir_all(folder.0.path()).unwrap();
+    cx.simulate_keystrokes("ctrl-o");
+    cx.run_until_parked();
+    assert_eq!((fake.summoned.get(), cx.windows().len()), (0, 1));
+    assert!(board.update(cx, |b, _| b.said.clone().unwrap().1));
 }
