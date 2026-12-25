@@ -3590,6 +3590,7 @@ dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "preview-image",
+ "preview-text",
  "preview-window",
  "safe-read",
  "serde",
@@ -3617,7 +3618,10 @@ name = "preview-text"
 version = "0.1.0"
 dependencies = [
  "encoding_rs",
+ "memchr",
+ "preview-window",
  "safe-read",
+ "unicode-segmentation",
  "windows 0.101.0",
 ]
 

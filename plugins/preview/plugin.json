@@ -4,8 +4,8 @@
   "name": "文件预览",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "开发中，目前能显示图片：在文件资源管理器里按空白键打开预览窗口，查看图片，以及文件、文件夹、磁盘与快捷方式的信息。不联网，不保存看过的文件。",
-  "keywords": ["预览", "preview", "yulan", "图片", "看图", "tupian"],
+  "description": "开发中，目前能显示图片、文本与代码：在文件资源管理器里按空白键打开预览窗口，查看图片、文本与代码，以及文件、文件夹、磁盘与快捷方式的信息。不联网，不保存看过的文件。",
+  "keywords": ["预览", "preview", "yulan", "图片", "看图", "tupian", "文本", "代码", "wenben", "daima"],
   "entry": "preview.exe",
   "background": true
 }

@@ -14,6 +14,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi,
@@ -24,7 +25,7 @@ use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{Body, Hand, Own, OWN};
+use crate::body::{Body, Hand, Menu, Own, NOTCH, OWN};
 use crate::canvas::{Canvas, Painter, Tools};
 use crate::desk::Id;
 use crate::keys::Focus;
@@ -158,6 +159,8 @@ pub(crate) struct Pane {
     look: Cell<Look>,
     fonts: RefCell<Option<Fonts>>,
     text: RefCell<Text>,
+    /// What there is to say of it without what its content says of itself.
+    notes: RefCell<Vec<String>>,
     /// Said for a while in place of where the file is.
     message: RefCell<Option<String>>,
     body: RefCell<Option<Box<dyn Body>>>,
@@ -234,6 +237,7 @@ impl Pane {
             look: Cell::new(look),
             fonts: RefCell::default(),
             text: RefCell::default(),
+            notes: RefCell::default(),
             message: RefCell::default(),
             body: RefCell::default(),
             own: RefCell::default(),
@@ -392,6 +396,7 @@ impl Pane {
         if let Some(body) = body {
             *self.body.borrow_mut() = Some(body);
         }
+        self.notes.borrow_mut().clone_from(&text.notes);
         let notes = self.with_body(|body| body.notes());
         text.notes.extend(notes.unwrap_or_default());
         let changed = *self.text.borrow() != text;
@@ -414,11 +419,17 @@ impl Pane {
         }
     }
 
-    /// The buttons the content has of its own and what is written beside them, as they are now. Whether the buttons are others
-    /// than before.
+    /// The buttons the content has of its own, what is written beside them and what it says of itself, as they are now. Whether
+    /// more is to be drawn for that than one line.
     pub fn renew(&self) -> bool {
-        let own = self.with_body(|body| (body.buttons(), body.line()));
-        let own = own.unwrap_or_default();
+        let own = self.with_body(|body| ((body.buttons(), body.line()), body.notes()));
+        let (own, notes) = own.unwrap_or_default();
+        let notes = [self.notes.borrow().clone(), notes].concat();
+        let is_noted = self.text.borrow().notes != notes;
+        if is_noted {
+            self.text.borrow_mut().notes = notes;
+            self.name_content();
+        }
         let had = self.has_own();
         let before = std::mem::replace(&mut *self.own.borrow_mut(), own);
         let now = self.own.borrow();
@@ -427,7 +438,7 @@ impl Pane {
         }
         let changed = now.0 != before.0;
         drop(now);
-        let changed = changed || had != self.has_own();
+        let changed = changed || had != self.has_own() || is_noted;
         if changed {
             self.label();
             self.arrange();
@@ -1126,7 +1137,14 @@ impl Pane {
         let at = system::rect(item.rcItem);
         let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let hot = pressed || self.hot.get() == Some(button);
-        let on = button == Button::Top && self.top.get();
+        let on = match button {
+            Button::Top => self.top.get(),
+            Button::Own(n) => {
+                let own = self.own.borrow();
+                own.0.get(usize::from(n)).is_some_and(|own| own.on)
+            }
+            _ => false,
+        };
         let dim = button == Button::Pin && text.full;
         let (back, with) = match (on, hot) {
             (true, _) => (look.on, look.on_on),
@@ -1392,14 +1410,57 @@ impl Pane {
                 self.wheel(w, l);
                 DONE
             }
+            WM_MOUSEHWHEEL => {
+                self.wheel_aside(w);
+                DONE
+            }
             _ => None,
         }
     }
 
     fn wheel(&self, w: WPARAM, l: LPARAM) {
-        let notches = f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32;
         let at = self.on_content(point(l));
-        self.hand(Hand::Wheel { at, notches });
+        self.hand(Hand::Wheel {
+            at,
+            notches: notches(w),
+            ctrl: w.0 as u32 & MK_CONTROL.0 != 0,
+        });
+    }
+
+    /// To the right the content goes to the left, as under a finger.
+    fn wheel_aside(&self, w: WPARAM) {
+        self.hand(Hand::Pan(-notches(w) * NOTCH, 0.0));
+    }
+
+    /// Has the person choose, at the button: the number of what it was, if anything. Until then Windows does all the rest there
+    /// is to do on this thread, so nobody has anything of the windows borrowed meanwhile.
+    pub fn choose(&self, menu: &Menu) -> Option<usize> {
+        let button = self.button(Button::Own(menu.button as u8));
+        // SAFETY: the windows are this thread's, the texts outlive the calls, and the menu is let go of.
+        unsafe {
+            let made = CreatePopupMenu().ok()?;
+            for (n, choice) in menu.choices.iter().enumerate() {
+                let choice = HSTRING::from(choice.replace('&', "&&"));
+                let _ = AppendMenuW(made, MF_STRING, n + 1, &choice);
+            }
+            let last = menu.choices.len() as u32;
+            if let Some(now) = menu.now {
+                let _ = CheckMenuRadioItem(made, 1, last, now as u32 + 1, MF_BYCOMMAND.0);
+            }
+            let mut at = RECT::default();
+            let _ = GetWindowRect(button, &mut at);
+            let how = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_BOTTOMALIGN;
+            // It opens beside the button, not on it.
+            let not = TPMPARAMS {
+                cbSize: size_of::<TPMPARAMS>() as u32,
+                rcExclude: at,
+            };
+            let window = self.window.get();
+            let chosen =
+                TrackPopupMenuEx(made, how.0, at.right, at.top, window, Some(&raw const not)).0;
+            let _ = DestroyMenu(made);
+            usize::try_from(chosen).ok()?.checked_sub(1)
+        }
     }
 
     fn hand(&self, hand: Hand) {
@@ -1571,6 +1632,10 @@ fn mark(to: &Painter, area: crate::body::Area, with: Color) {
     ] {
         to.fill(side, with);
     }
+}
+
+fn notches(w: WPARAM) -> f32 {
+    f32::from((w.0 >> 16) as i16) / WHEEL_DELTA as f32
 }
 
 fn point(l: LPARAM) -> POINT {
@@ -1922,6 +1987,11 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
                 pane.wheel(w, l);
                 LRESULT(0)
             }
+            WM_MOUSEHWHEEL => {
+                pane.wheel_aside(w);
+                // As this message wants it.
+                LRESULT(1)
+            }
             _ => DefWindowProcW(window, message, w, l),
         }
     }
@@ -1987,6 +2057,7 @@ mod tests {
         on_on: Color(0, 0, 0),
         mark: Color(255, 255, 255),
         dark: true,
+        contrast: true,
     };
 
     fn dot(window: HWND, x: i32, y: i32) -> Color {

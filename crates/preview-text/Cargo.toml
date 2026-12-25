@@ -18,10 +18,25 @@ test = false
 
 [dependencies]
 encoding_rs = "0.8"
+memchr = "2"
+preview-window = { path = "../preview-window", version = "0.1.0" }
 safe-read = { path = "../safe-read", version = "0.1.0" }
+unicode-segmentation = "1"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
 features = [
     "Win32_Globalization",
+]
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ]

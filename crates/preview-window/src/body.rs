@@ -1,7 +1,9 @@
 //! What a window shows of a file: the one thing the formats have in common. The window knows nothing of a format, and a
 //! format nothing of windows.
 
+use std::any::Any;
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::time::Instant;
 
 use safe_read::{Content, State, View};
@@ -40,12 +42,14 @@ pub enum Hand {
     Up,
     /// Down for the second time, soon after the first.
     Twice(f32, f32),
-    /// The wheel was turned there: more than 0 away from the person.
+    /// The wheel was turned there: more than 0 away from the person. With `ctrl` that key was held, as Windows has it also
+    /// when two fingers go apart on a touchpad.
     Wheel {
         at: (f32, f32),
         notches: f32,
+        ctrl: bool,
     },
-    /// A finger moved it by so much.
+    /// A finger moved it by so much, or a wheel that goes to the sides.
     Pan(f32, f32),
     /// Two fingers are so many times as far from each other, with that in the middle.
     Pinch {
@@ -61,13 +65,25 @@ pub struct Own {
     pub name: String,
     /// One of the signs Windows has, or a few letters.
     pub sign: &'static str,
+    /// It is something that is switched on now.
+    pub on: bool,
+}
+
+/// A few things to choose from, at one of the content's own buttons.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Menu {
+    /// The number of the button.
+    pub button: usize,
+    pub choices: Vec<String>,
+    /// The one that is so now.
+    pub now: Option<usize>,
 }
 
 /// No content has more buttons.
 pub const OWN: usize = 8;
 
 /// Of one notch of the wheel, in units.
-const NOTCH: f32 = 72.0;
+pub const NOTCH: f32 = 72.0;
 
 /// What came of something the person did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +97,8 @@ pub enum Did {
     Say(String),
     /// The same, but whoever sees it sees it already: it is only read aloud.
     Aloud(String),
+    /// The person is to choose: [`Body::chose`] hears of it.
+    Menu(Menu),
 }
 
 pub trait Body {
@@ -146,6 +164,11 @@ pub trait Body {
         Did::Nothing
     }
 
+    /// The one with this number was chosen of the last [`Menu`].
+    fn chose(&mut self, _choice: usize) -> Did {
+        Did::Nothing
+    }
+
     /// What is seen beside the buttons: how large it is, where one is in it.
     fn line(&self) -> String {
         String::new()
@@ -176,16 +199,49 @@ pub trait Body {
     fn tick(&mut self, _now: Instant) -> Did {
         Did::Nothing
     }
+
+    /// What the next content in this window is told of this one ([`New::kept`]), when it takes its place. Nothing of it is
+    /// kept longer than the window.
+    fn keep(&self) -> Option<Box<dyn Any>> {
+        None
+    }
 }
 
-/// Makes the body for the content of a file, liked as it is there.
-pub type Make = Box<dyn Fn(&Content, &Likings) -> Box<dyn Body>>;
+/// What a body is made of.
+pub struct New<'a> {
+    pub content: &'a Content,
+    /// The name of the file, with its extension.
+    pub name: &'a OsStr,
+    /// How the person likes it in this window.
+    pub likings: &'a Likings,
+    /// What [`Body::keep`] gave last in this window.
+    pub kept: Option<&'a dyn Any>,
+    /// That was of the same file, which was only read again since.
+    pub again: bool,
+}
+
+/// Makes the body for the content of a file.
+pub type Make = Box<dyn Fn(&New) -> Box<dyn Body>>;
 
 /// For what is not content: a card, or a few lines in the middle.
-pub fn of(view: &View, subject: &Subject, make: &Make, likings: &Likings) -> Box<dyn Body> {
+pub(crate) fn of(
+    view: &View,
+    subject: &Subject,
+    make: &Make,
+    likings: &Likings,
+    kept: Option<(&dyn Any, bool)>,
+) -> Box<dyn Body> {
     let mut lines = Vec::new();
     match &view.state {
-        State::Content(content) => return make(content, likings),
+        State::Content(content) => {
+            return make(&New {
+                content,
+                name: &subject.name,
+                likings,
+                kept: kept.map(|(kept, _)| kept),
+                again: kept.is_some_and(|(_, again)| again),
+            })
+        }
         State::Loading => lines.push((Style::Plain, "正在读取…".into())),
         State::Fetching => lines.push((Style::Plain, "正在下载…".into())),
         State::Card(_) => {

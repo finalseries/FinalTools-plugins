@@ -202,7 +202,14 @@ fn serve(problems: Option<PathBuf>) -> io::Result<()> {
     let picture = preview_image::body::make(Copier::new(program.clone(), COPY));
     let (windows, remote) = Windows::new(Setup {
         config,
-        make: Box::new(move |content, _| picture(content)),
+        make: Box::new(move |new| {
+            // What begins like a picture and is shown is one: of a text no format is said.
+            if new.content.format.is_some() {
+                picture(new.content)
+            } else {
+                preview_text::body::make(new)
+            }
+        }),
         opener: program,
         open: OPEN,
         said: Box::new(move |said| {

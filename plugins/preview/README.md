@@ -1,6 +1,6 @@
 # 文件预览
 
-开发中，不发布（`UNRELEASED`）。现在能显示图片。其他文件先列出信息，或说明为什么读不了。
+开发中，不发布（`UNRELEASED`）。现在能显示图片、文本与代码。其他文件先列出信息，或说明为什么读不了。
 
 在文件资源管理器或桌面选一个文件，按空白键；再按一次、按 Esc 或 Enter 关闭。选取改变时跟着换。在输入框打 `预览` 打开面板，也可以把文件拖进去。
 
@@ -48,6 +48,25 @@ JPEG、PNG、GIF、WebP、BMP、TIFF 和 ICO 都能看。HEIC（`.heic`、`.heif
 - JPEG 中间有损坏、但文件长度没少时，Windows 不一定说得出来，这时没有「不完整」的标示。
 - AVIF 的透明部分，Windows 不提供，会显示成不透明。
 - 比屏幕更亮的部分（HDR）换算到普通亮度，不会更亮。
+
+## 文本与代码
+
+常见的文本与代码文件都能看，没有扩展名或扩展名不认识的，按内容判断是不是文本。网页、SVG、CSV、笔记本显示的是文件里的原文，不排版、不执行，里面的网址不能点。
+
+| 操作 | 作用 |
+| --- | --- |
+| 滚轮、方向键、Page Up、Page Down、Home、End | 移动 |
+| 两指滑动，或没有自动换行时的左右键 | 左右移动 |
+| Ctrl+滚轮、两指开合，或 `+` `-` | 放大、缩小，60% 到 400% |
+| `0` | 回到 100% |
+
+- **行号**、**自动换行**：默认开启，换文件或重新启动后维持上次的选择。
+- **编码**：下方写着用哪种编码解读，猜的会标「推测」。猜错时按「编码」改，只对这个窗口的这一次预览有效；重新加载时沿用，换文件后重新判断。从不改动文件。
+- **上色**：C、C++、C#、Java、Kotlin、Swift、Go、Rust、Python、Ruby、PHP、JavaScript、TypeScript、CSS、SCSS、HTML、XML、SVG、JSON、YAML、TOML、INI、SQL、Shell、PowerShell、批处理、Lua、R、Dart、diff、Markdown。看起来像什么就上什么颜色，不检查语法，少数写法会上错。超过 1 MB 或用高对比度时不上色。
+- 平常看不见的字符（控制字符、多余的零宽字符、会改变显示顺序的方向字符）写成看得见的符号，例如 `[U+202E]`，代码看起来的顺序就是真正的顺序。
+- 只显示前 8 MB，每行只显示前 20,000 个字符，没有显示的会说明。
+
+还不能搜索、选取和复制。
 
 ## 信息卡
 
@@ -101,4 +120,4 @@ JPEG、PNG、GIF、WebP、BMP、TIFF 和 ICO 都能看。HEIC（`.heic`、`.heif
 | 打开（`--open`）：请 Windows 打开一个文件。它不受 FinalTools 约束，所以打开的程序在 FinalTools 结束后仍在 | 到打开为止 |
 | 复制（`--copy`）：把一张图片放到剪贴板。复制要用很多内存，所以做完就结束 | 不到一秒 |
 
-触发与跟随在 [`crates/explorer-trigger`](../../crates/explorer-trigger/)，窗口在 [`crates/preview-window`](../../crates/preview-window/)，图片在 [`crates/preview-image`](../../crates/preview-image/)，读取、限时与隔离在 [`crates/safe-read`](../../crates/safe-read/)。
+触发与跟随在 [`crates/explorer-trigger`](../../crates/explorer-trigger/)，窗口在 [`crates/preview-window`](../../crates/preview-window/)，图片在 [`crates/preview-image`](../../crates/preview-image/)，文本在 [`crates/preview-text`](../../crates/preview-text/)，读取、限时与隔离在 [`crates/safe-read`](../../crates/safe-read/)。

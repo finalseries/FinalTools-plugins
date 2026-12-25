@@ -40,6 +40,8 @@ pub struct Content {
     pub coming: bool,
     /// It ended, and this is not all.
     pub partial: Option<Partial>,
+    /// By what the file begins with. None for what no format can be told by, such as text.
+    pub format: Option<Format>,
 }
 
 /// What a format counts to say how much of a file is shown.

@@ -155,7 +155,7 @@ fn without_half(bytes: &[u8]) -> &[u8] {
 }
 
 /// Such as a log somebody wrote a few other bytes into: at least ten characters that nothing but UTF-8 has, and ten for each
-/// place that is broken. The product's owner decided so on 2026-12-26, where the specification has another encoding guessed.
+/// place that is broken.
 fn is_mostly_utf8(bytes: &[u8]) -> bool {
     let (mut good, mut bad) = (0, 0);
     for chunk in bytes.utf8_chunks() {
