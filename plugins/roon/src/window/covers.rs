@@ -316,8 +316,8 @@ mod tests {
         let last = covers.want(Some("a")).unwrap();
         assert!(!covers.wanted("a", first) && covers.wanted("a", last));
         assert!(!covers.wanted("b", last));
-        let other = Covers::default().want(Some("a"));
-        assert_ne!(other, Some(last), "of another window");
+        let new = || Covers::default().want(Some("a")).unwrap();
+        assert_ne!(new(), new(), "the first ones of two windows");
         covers.lost();
         assert!(!covers.wanted("a", last) && covers.want(Some("a")).is_some());
         let photo = include_bytes!("../../../../testdata/photo.jpg");
