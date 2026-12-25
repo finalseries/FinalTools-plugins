@@ -134,22 +134,79 @@ jobs:
           echo "lint: $LINT, test: $TEST"
           [[ "$LINT" == success && "$TEST" == success ]]
 
-  # The packages people get: built here from what was merged, with no cache, and their hashes signed for by GitHub
-  # together with the commit. tools/publish.ps1 lists no others.
-  packages:
-    needs: checks
+  # The plug-ins that are for people, as tools/pack.sh lists them: one package job each.
+  released:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    outputs:
+      plugins: ${{ steps.list.outputs.plugins }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: list
+        run: |
+          plugins=$(tools/pack.sh --list | jq -R -s -c 'split("\n") | map(select(. != ""))' | tr -d '\r')
+          echo "$plugins"
+          [[ "$plugins" != "[]" ]]
+          echo "plugins=$plugins" >> "$GITHUB_OUTPUT"
+
+  # The packages people get: built here from what was merged, with no cache, each on a machine of its own while the
+  # checks run. One that the checks do not pass is never signed for: `packages` below does that, after `checks`.
+  package:
+    name: package (${{ matrix.plugin }})
+    needs: released
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.released.outputs.plugins) }}
+    env:
+      PLUGIN: ${{ matrix.plugin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: tools/pack.sh "$PLUGIN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.plugin }}
+          path: dist/packages/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # Their hashes, signed for by GitHub together with the commit, once every check passed. tools/publish.ps1 takes no
+  # other package than these.
+  packages:
+    needs: [checks, released, package]
     runs-on: windows-latest
     permissions:
       contents: read
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: tools/pack.sh
+          pattern: package-*
+          merge-multiple: true
+          path: dist/packages
+      # Every plug-in's, or none is signed for: an artifact that was lost (they are kept one day, which a rerun of only the
+      # failed jobs later than that outlives) would otherwise leave a short set that looks released.
+      - name: One package for every plug-in
+        env:
+          PLUGINS: ${{ needs.released.outputs.plugins }}
+        run: |
+          shopt -s nullglob
+          short=0
+          for plugin in $(jq -r '.[]' <<< "$PLUGINS" | tr -d '\r'); do
+            found=(dist/packages/"$plugin"-[0-9]*.zip)
+            if (( ${#found[@]} != 1 )); then echo "::error::$plugin: ${#found[@]} packages, not 1"; short=1; fi
+          done
+          expected=$(jq length <<< "$PLUGINS" | tr -d '\r')
+          got=(dist/packages/*.zip)
+          echo "${#got[@]} packages for $expected plug-ins"
+          (( short == 0 && ${#got[@]} == expected ))
       - run: sha256sum dist/packages/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

@@ -5,8 +5,17 @@
 #
 #   tools/pack.sh                every plug-in
 #   tools/pack.sh <id> <id>...   only these (CI's test shards pack the ones whose programs they built)
+#   tools/pack.sh --list         the ids of the plug-ins that are for people, one per line, and nothing is built
 set -euo pipefail
 cd "$(dirname "$0")/.."
+
+if [[ "${1:-}" == --list ]]; then
+    for manifest in plugins/*/plugin.json; do
+        folder=$(dirname "$manifest")
+        if [[ ! -f "$folder/UNRELEASED" ]]; then basename "$folder"; fi
+    done
+    exit
+fi
 
 if (( $# )); then
     manifests=()
