@@ -1,8 +1,20 @@
-//! The flags of the currencies, as PNGs of 64 by 48. Written by `tools/flags/make.mjs`, from flag-icons (MIT).
+//! The flags of the currencies, as PNGs of 64 by 48, and the signs of the coins, of 48 by 48. Written by
+//! `tools/flags/make.mjs`, from flag-icons (MIT) and cryptocurrency-icons (CC0).
 
-/// In the order of [`crate::money::CURRENCIES`].
+use crate::typed::Money;
+
+pub fn flag(of: Money) -> Option<&'static [u8]> {
+    let (_, png) = FLAGS.iter().find(|(code, _)| *code == of.code)?;
+    Some(png)
+}
+
+/// For one more, and for another order.
+pub const PLUS: &[u8] = include_bytes!("../flags/plus.png");
+pub const ORDER: &[u8] = include_bytes!("../flags/order.png");
+
+/// In the order of [`crate::money::all`].
 #[rustfmt::skip]
-pub static FLAGS: [(&str, &[u8]); 159] = [
+static FLAGS: [(&str, &[u8]); 183] = [
     ("USD", include_bytes!("../flags/us.png")),
     ("CNY", include_bytes!("../flags/cn.png")),
     ("EUR", include_bytes!("../flags/eu.png")),
@@ -162,17 +174,41 @@ pub static FLAGS: [(&str, &[u8]); 159] = [
     ("YER", include_bytes!("../flags/ye.png")),
     ("ZMW", include_bytes!("../flags/zm.png")),
     ("ZWG", include_bytes!("../flags/zw.png")),
+    ("BTC", include_bytes!("../flags/coin-btc.png")),
+    ("ETH", include_bytes!("../flags/coin-eth.png")),
+    ("USDT", include_bytes!("../flags/coin-usdt.png")),
+    ("BNB", include_bytes!("../flags/coin-bnb.png")),
+    ("SOL", include_bytes!("../flags/coin-sol.png")),
+    ("XRP", include_bytes!("../flags/coin-xrp.png")),
+    ("USDC", include_bytes!("../flags/coin-usdc.png")),
+    ("DOGE", include_bytes!("../flags/coin-doge.png")),
+    ("TRX", include_bytes!("../flags/coin-trx.png")),
+    ("ADA", include_bytes!("../flags/coin-ada.png")),
+    ("LINK", include_bytes!("../flags/coin-link.png")),
+    ("XLM", include_bytes!("../flags/coin-xlm.png")),
+    ("BCH", include_bytes!("../flags/coin-bch.png")),
+    ("LTC", include_bytes!("../flags/coin-ltc.png")),
+    ("AVAX", include_bytes!("../flags/coin-avax.png")),
+    ("DOT", include_bytes!("../flags/coin-dot.png")),
+    ("UNI", include_bytes!("../flags/coin-uni.png")),
+    ("ETC", include_bytes!("../flags/coin-etc.png")),
+    ("FIL", include_bytes!("../flags/coin-fil.png")),
+    ("ATOM", include_bytes!("../flags/coin-atom.png")),
+    ("AAVE", include_bytes!("../flags/coin-aave.png")),
+    ("XMR", include_bytes!("../flags/coin-xmr.png")),
+    ("ZEC", include_bytes!("../flags/coin-zec.png")),
+    ("DAI", include_bytes!("../flags/coin-dai.png")),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::money::CURRENCIES;
+    use crate::money::all;
 
     #[test]
     fn every_currency_has_its_own_in_the_same_place() {
-        assert_eq!(FLAGS.len(), CURRENCIES.len());
-        for (money, (code, png)) in CURRENCIES.iter().zip(FLAGS) {
+        assert_eq!(FLAGS.len(), all().count());
+        for (money, (code, png)) in all().zip(FLAGS) {
             assert_eq!(money.code, code);
             assert!(png.starts_with(b"\x89PNG"), "{code}");
         }

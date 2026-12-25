@@ -1,16 +1,16 @@
 //! A line of rates as a picture. The host draws no charts, but it shows pictures. What a person is to read is in the panel's
 //! own texts, so there are no letters in it, and its colours are ones to be seen on a light and on a dark ground.
 
-/// The place of a picture on the panel is 616 by 160, and the host keeps at most 1024 pixels of a side.
-pub const SIZE: (usize, usize) = (1024, 266);
+/// The place of a picture on the panel is 776 by 160, and the host keeps at most 1024 pixels of a side.
+pub const SIZE: (usize, usize) = (1024, 211);
 
 const LINE: [u8; 3] = [0x2f, 0x80, 0xed];
 const GREY: [u8; 3] = [0x80, 0x88, 0x94];
 /// Half as wide as the line, in pixels.
-const HALF: f64 = 2.2;
-const DOT: f64 = 7.0;
+const HALF: f64 = 1.8;
+const DOT: f64 = 5.6;
 /// Room for the dot and the line's own width.
-const EDGE: f64 = 12.0;
+const EDGE: f64 = 10.0;
 
 /// A PNG with a clear ground. The first and the last rate are at its ends, the lowest and the highest at its bottom and top,
 /// and a broken line is at `mean`. None of fewer than two rates.

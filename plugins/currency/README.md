@@ -6,44 +6,58 @@
 
 | 打的字 | 看到 |
 | --- | --- |
-| `hl 100 usd` | 100 美元等于多少人民币，下面是其他常用货币 |
-| `hl 100 usd jpy`、`hl 100美元换日元` | 只看日元，下面是近 30 天、90 天或 1 年的走势 |
+| `hl 100 usd` | 100 美元等于多少人民币，下面是近 30 天的走势和其他常用货币 |
+| `hl 100 usd jpy`、`hl 100美元换日元` | 只看日元 |
+| `hl 0.5 btc`、`hl 1000元换以太坊` | 加密货币也一样 |
 | `hl 100` | 100 美元、100 欧元、100 日元……各等于多少人民币 |
 | `hl` | 各种常用货币今天的汇率 |
 
-- 较新的 FinalTools 不用打关键字：直接打 `100 usd`、`$99`、`1.5万日元` 就行。`cad`、`php` 这类也是别的意思的词，还是要先打关键字。
-- 按 `Enter` 复制最上面的结果；点下面任何一行就复制那一行。复制的是 `3308.80` 这样的纯数字，可以直接贴进表格。
-- 每种货币前面有国旗。几个国家共用的货币（如中非法郎 `XAF`）没有单一国旗，用写着代码的牌子代替。
+- 较新的 FinalTools 不用打关键字：直接打 `100 usd`、`$99`、`1.5万日元`、`0.5 btc` 就行。`cad`、`php`、`sol` 这类也是别的意思的词，还是要先打关键字。
+- 按 `Enter` 复制最上面的结果。点下面任何一行，它就换到最上面，走势也跟着换。复制的是 `3308.80` 这样的纯数字，可以直接贴进表格。
+- 每种货币前面有国旗。几个国家共用的货币（如中非法郎 `XAF`）没有单一国旗，用写着代码的牌子代替；加密货币用它自己的标志。
 - 按 `Ctrl+S` 或点「对调」就反过来算：`100 usd` 变成 100 人民币等于多少美元。接着打别的字就恢复。
-- 点「走势」或按 `Ctrl+T` 看最上面那一种的走势，再按一次回到列表；要看别的，把两种货币都打出来，例如 `100 usd eur`。走势上面那句话只说现在比这段时间的平均高多少或低多少，不预测以后。
+- 走势可以选近 30 天、90 天或 1 年。上面那句话只说现在比这段时间的平均高多少或低多少，不预测以后。
 - 货币可以打代码、中文名、国家或符号：`usd`、`美元`、`美金`、`美国`、`$`。没打完也会先猜，例如 `100 澳` 会列出澳元和澳门元。
 - 金额可以写成 `1,299.50`、`1 299.50`、`1.5万`、`20k`，也可以是算式：`(100+20)*3 usd`。
 - `¥` 和 `元` 在不同地方指不同的钱：先看你的本国货币是不是用它，不是就当人民币。`$` 一律当美元，其他的写 `hk$`、`nt$`、`a$`。答案的第一行会写明它是怎么理解的。
 
+## 小面板和大窗口
+
+两种界面随时可以换，会记住你选的那一种：
+
+- **小面板**：在 FinalTools 里，全部内容一屏看完。
+- **大窗口**：按 `Ctrl+O` 或点「大窗口」。它是独立的窗口，可以留在旁边、拉大缩小；左边是常用货币的清单和搜索，右边是换算和可以用鼠标查看每一天的走势。之后在 FinalTools 里打 `汇率` 就直接打开它，打的金额也会带过去。
+
+在大窗口里再按 `Ctrl+O` 就换回小面板：窗口关掉，FinalTools 的输入框出来，打 `汇率` 就是小面板。
+
+小面板要用到 FinalTools 的「加高面板」；还没有这个功能的旧版本照样能用，只是面板较窄，要滚动。
+
 ## 常用货币
 
-第一次用时，本国货币取自 Windows 的地区格式。按 `Ctrl+E` 可以把别的货币放到最前，或移除不用的；最前面的就是默认换成的货币。要加一种，在同一页的「加一种货币」里选；或者打它的名字（例如 `hl 泰铢`）再按 `Ctrl+D`。
+第一次用时，本国货币取自 Windows 的地区格式。按 `Ctrl+E` 可以把别的货币放到最前，或移除不用的；最前面的就是默认换成的货币。要加一种，在同一页的「加一种货币」里选；或者打它的名字（例如 `hl 泰铢`）再按 `Ctrl+D`。在大窗口里，鼠标移到一行上就有放到最前（↑）和移除（×），搜索到的货币可以按 ＋ 加进来。
 
 ## 汇率从哪里来
 
 - 主要用 [Frankfurter](https://frankfurter.dev/)，它把各国央行公布的汇率合成一个每日参考价。连不上时改用 [currency-api](https://github.com/fawazahmed0/exchange-api)（CC0）。
 - 这是**每日参考汇率**，不是实时价，也不是银行、刷卡或换钱的成交价。面板最下面写着是哪一天的。
-- 打开面板时，如果上次下载已超过 6 小时就重新下载，也可以按 `Ctrl+R`。断网时用上次的汇率，并会写明。
-- 走势只来自 Frankfurter，看的时候才下载，12 小时内不重复下载。30 天和 90 天是每天的参考汇率；1 年是由两种货币每周对美元的平均汇率折算的，和它们之间真正的每周平均会有很小的差别。
+- 24 种加密货币的价格来自 [CoinGecko](https://www.coingecko.com/)，连不上时改用 [Coinbase](https://www.coinbase.com/) 公开的价格（没有涨跌）。旁边写着是几点几分的价格；`▲` `▼` 是近 24 小时对美元的涨跌。
+- 打开时，汇率超过 6 小时、加密货币的价格超过 1 分钟就重新下载，也可以按 `Ctrl+R`。大窗口开着时，加密货币每分钟更新一次；没有人在看就慢下来，10 分钟一次。断网时用上次的，并会写明。
+- 走势来自 Frankfurter，看的时候才下载，12 小时内不重复下载。30 天和 90 天是每天的参考汇率；1 年是由两种货币每周对美元的平均汇率折算的，和它们之间真正的每周平均会有很小的差别。币安币、狗狗币、波场币、门罗币、大零币和 Dai 没有这份数据，只有 CoinGecko 的近 7 天，画面上会写明。
 
 ## 它不做的事
 
-你打的金额和货币不会离开这台电脑：今天的汇率和走势都是下载全部货币的整张表，在本机计算。不在后台运行，不需要账号或密钥。
+你打的金额和货币不会离开这台电脑：汇率、走势和加密货币的价格都是下载整张表，在本机计算，所以来源也不知道你在看哪一种。关掉面板和大窗口就什么都不运行，不需要账号或密钥。这里只看价格，不能买卖。
 
 ## 开发
 
 ```sh
-cargo test -p currency --lib                                       # 逻辑测试，不联网
-cargo test -p currency --test host                                 # 用 FinalTools 自己的宿主跑发行版程序
-cargo test -p currency --lib -- --ignored --nocapture both_sources # 连两个来源，看它们还答得出、差得不多
-cargo test -p currency --lib -- --ignored --nocapture the_source   # 连 Frankfurter，看走势还拿得到
+cargo test -p currency --lib                                  # 逻辑和大窗口的测试，不联网，不出现窗口
+cargo test -p currency --test host                            # 用 FinalTools 自己的宿主跑发行版程序
+cargo test -p currency --test host -- --ignored --nocapture   # 从小面板换到大窗口，屏幕上会出现窗口
+cargo test -p currency --lib -- --ignored --nocapture answer  # 连每个来源，看它们还答得出、差得不多
+cargo run -p currency -- --window <一个文件夹>                 # 只开大窗口，设定和汇率放在那个文件夹
 ```
 
-`src/typed.rs` 读懂打的字；`src/money.rs` 是货币的清单和别名，加一个叫法就是加一个词；`src/rates.rs` 读汇率和写数字；`src/history.rs` 读过去的汇率，`src/chart.rs` 把它画成图；`src/panel.rs` 是面板。全部 `unsafe` 代码都在 `src/desktop.rs`（剪贴板和地区）。
+`src/typed.rs` 读懂打的字；`src/money.rs` 是货币的清单和别名，加一个叫法就是加一个词；`src/rates.rs`、`src/market.rs`、`src/history.rs` 读汇率、加密货币的价格和过去的汇率；`src/book.rs` 把三者合在一起，决定什么时候取、说什么。`src/kept.rs` 是插件文件夹里的设定和上次的汇率，小面板和大窗口共用。`src/panel.rs` 是小面板，`src/chart.rs` 画它的图；`src/window/` 是大窗口（GPUI），`src/beside.rs` 让两者找到对方，`src/net.rs` 是大窗口自己的下载。`unsafe` 代码只在 `src/desktop.rs`、`src/beside.rs` 和 `src/net.rs`。
 
-国旗来自 [flag-icons](https://github.com/lipis/flag-icons)（MIT，见 `LICENSE-flag-icons`）。`flags/` 和 `src/flags.rs` 由 `tools/flags/make.mjs` 产生；在 `src/money.rs` 加了货币就再跑一次。
+国旗来自 [flag-icons](https://github.com/lipis/flag-icons)（MIT，见 `LICENSE-flag-icons`），加密货币的标志来自 [cryptocurrency-icons](https://github.com/spothq/cryptocurrency-icons)（CC0，见 `LICENSE-cryptocurrency-icons`）。`flags/` 和 `src/flags.rs` 由 `tools/flags/make.mjs` 产生；在 `src/money.rs` 加了货币就再跑一次。

@@ -73,7 +73,7 @@ impl Span {
     }
 }
 
-/// How much of each currency one US dollar was, on each of some days.
+/// How much of each currency, and of each coin the source has, one US dollar was, on each of some days.
 #[derive(Clone, Debug, PartialEq)]
 pub struct History {
     /// When it was fetched, in seconds since 1970.
@@ -157,7 +157,7 @@ pub fn is_day(text: &str) -> bool {
 }
 
 /// The day of a time in seconds since 1970, as `2026-12-24`.
-fn date(at: i64) -> String {
+pub fn date(at: i64) -> String {
     // Howard Hinnant's `civil_from_days`: years begin in March, so that the leap day is a year's last.
     let days = at.div_euclid(DAY) + 719_468;
     let (era, day) = (days.div_euclid(146_097), days.rem_euclid(146_097));
@@ -222,7 +222,9 @@ mod tests {
             {"date":"2026-12-24","base":"USD","quote":"CNY","rate":8.0},
             {"date":"2026-12-24","base":"USD","quote":"EUR","rate":0.5},
             {"date":"2026-12-24","base":"USD","quote":"GBP","rate":0.0},
-            {"date":"2026-12-24","base":"USD","quote":"BTC","rate":0.1}
+            {"date":"2026-12-24","base":"USD","quote":"MANA","rate":0.1},
+            {"date":"2026-12-23","base":"USD","quote":"BTC","rate":0.5},
+            {"date":"2026-12-24","base":"USD","quote":"BTC","rate":0.25}
         ]"#;
         let all = History::read(body, 7).unwrap();
         let of = |all: &History, from, to| -> Vec<(String, f64)> {
@@ -233,6 +235,7 @@ mod tests {
         assert_eq!(of(&all, "USD", "JPY"), days(150.0, 160.0));
         assert_eq!(of(&all, "CNY", "JPY"), days(150.0 / 6.4, 20.0));
         assert_eq!(of(&all, "EUR", "CNY"), [("2026-12-24".into(), 16.0)]);
+        assert_eq!(of(&all, "BTC", "USD"), days(2.0, 4.0));
         assert!(of(&all, "GBP", "CNY").is_empty() && of(&all, "USD", "THB").is_empty());
         assert_eq!(History::from_json(&all.to_json()), Some(all));
         assert_eq!(History::read(b"[]", 7), None);

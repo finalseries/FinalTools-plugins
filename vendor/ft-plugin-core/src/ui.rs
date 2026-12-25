@@ -52,6 +52,8 @@ pub const MAX_ACTIONS: usize = 24;
 pub const MAX_TILES: usize = 200;
 /// Tiles side by side in a gallery.
 pub const MAX_COLUMNS: u8 = 8;
+/// Spots on one picture.
+pub const MAX_SPOTS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -201,13 +203,16 @@ pub enum Kind {
         enabled: bool,
     },
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
-    /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about.
+    /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about. A press on one of its
+    /// `spots` is [`Event::SpotClicked`]; where two lie over each other, the later one is pressed.
     Picture {
         picture: Picture,
         #[serde(default)]
         caption: String,
         #[serde(default, skip_serializing_if = "is_false")]
         large: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        spots: Vec<Spot>,
     },
     /// A small picture for a row, such as a logo or a sign, in a box of the same size for all of them. It is drawn in its
     /// own colours, so the plug-in sends one that goes with the person's theme.
@@ -314,6 +319,22 @@ pub struct Tile {
     pub state: TileState,
 }
 
+/// A place on a picture that is a button. The plug-in draws what is there; the host shows where the pointer and the keyboard
+/// are. Its place is in parts of the picture's own width and height, from its top left corner, so it is the same however
+/// large the picture is drawn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Spot {
+    /// Unique on its picture.
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// The ellipse in this box, and not its corners.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub round: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TileState {
@@ -361,6 +382,8 @@ pub enum Event {
     LinkClicked { id: String, link: String },
     /// Tile `tile` of gallery `id`.
     TileClicked { id: String, tile: String },
+    /// Spot `spot` of picture `id`.
+    SpotClicked { id: String, spot: String },
     /// Enter in the input box, with the text there; and the Enter or click that opened the panel, when text followed the
     /// keyword. The same text was told as [`crate::protocol::ToPlugin::Input`] before.
     Entered { text: String },
@@ -405,6 +428,8 @@ pub enum Fault {
     Choice(String),
     /// More tiles than [`MAX_TILES`], no columns or more than [`MAX_COLUMNS`], or a `chosen` that is none of the tiles.
     Gallery(String),
+    /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
+    Spots(String),
     /// A text area of no lines or more than [`MAX_LINES`].
     Lines(String),
     /// No actions or more than [`MAX_ACTIONS`], a second [`Kind::Actions`], a shortcut that is none, or one given twice.
@@ -490,6 +515,11 @@ impl Tree {
     /// Whether gallery `id` is there and has `tile`.
     pub fn has_tile(&self, id: &str, tile: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Gallery { tiles, .. }) if tiles.iter().any(|t| t.id == tile))
+    }
+
+    /// Whether picture `id` is there and has `spot`.
+    pub fn has_spot(&self, id: &str, spot: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Picture { spots, .. }) if spots.iter().any(|s| s.id == spot))
     }
 
     /// The shape check: counts, depth, ids and texts within their limits. Nothing about meaning.
@@ -644,7 +674,15 @@ impl Node {
                     return Err(Fault::Gallery(self.id.clone()));
                 }
             }
-            Kind::Picture { caption, .. } => text(caption, MAX_TEXT)?,
+            Kind::Picture { caption, spots, .. } => {
+                text(caption, MAX_TEXT)?;
+                unique(spots.iter().map(|s| s.id.as_str()))?;
+                // What is not a number is in no range. It begins on the picture: a sum loses a length that is next to none.
+                let fits = |from: f32, long: f32| (0.0..1.0).contains(&from) && long > 0.0 && from + long <= 1.0;
+                if spots.len() > MAX_SPOTS || !spots.iter().all(|s| fits(s.x, s.width) && fits(s.y, s.height)) {
+                    return Err(Fault::Spots(self.id.clone()));
+                }
+            }
             Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
         }
         Ok(())
@@ -713,7 +751,7 @@ mod tests {
                     node("progress", Kind::Progress { value: Some(0.5) }),
                     node("sep", Kind::Divider),
                     node("row", Kind::Row { children: vec![node("name", Kind::TextField { value: "x".into(), placeholder: "名称".into(), masked: false }), node("go", Kind::Button { label: "开始".into(), enabled: true, strong: false })] }),
-                    node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new(), large: false }),
+                    node("preview", Kind::Picture { picture: Picture::Sent { picture: PictureId(7) }, caption: String::new(), large: false, spots: vec![] }),
                     node("logo", Kind::Icon { picture: Picture::Sent { picture: PictureId(8) } }),
                 ],
             ),
@@ -752,7 +790,7 @@ mod tests {
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
         assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
-        assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false });
+        assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false, spots: vec![] });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r"}}"#).is_err(), "a component of no kind");
     }
 
@@ -860,6 +898,29 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_s_spots_are_on_it() {
+        let spot = |id: &str, x, y, width, height| Spot { id: id.into(), x, y, width, height, round: true };
+        let picture = |spots| Tree { root: node("p", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: true, spots }) };
+        let t = picture(vec![spot("go", 0.25, 0.0, 0.5, 1.0), spot("past", 0.9, 0.9, 0.1, 0.1)]);
+        assert_eq!(t.check(), Ok(()));
+        assert_eq!([t.has_spot("p", "past"), t.has_spot("p", "x"), t.has_spot("q", "go")], [true, false, false]);
+        assert_eq!(serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
+        for (x, y, width, height) in [(-0.1, 0.0, 0.5, 0.5), (0.0, 1.1, 0.5, 0.5), (0.6, 0.0, 0.5, 0.5), (0.0, 0.6, 0.5, 0.5), (0.0, 0.0, 0.0, 0.5), (0.0, 0.0, 0.5, -0.5), (f32::NAN, 0.0, 0.5, 0.5), (0.0, 0.0, 0.5, f32::NAN), (0.0, 0.0, f32::INFINITY, 0.5), (1.0, 0.0, 0.0005, 1.0), (1.0, 0.0, 1e-9, 1.0), (0.0, 1.0, 1.0, 1e-9), (0.0, 0.5, 1.0, 0.5005)] {
+            assert_eq!(picture(vec![spot("a", x, y, width, height)]).check(), Err(Fault::Spots("p".into())), "{x} {y} {width} {height}");
+        }
+        // Two parts that make a whole do so as they are written, whatever is lost of each.
+        for i in 1..1000 {
+            let at = i as f32 / 1000.0;
+            assert_eq!(picture(vec![spot("a", at, 0.0, (1000 - i) as f32 / 1000.0, 1.0)]).check(), Ok(()), "{at}");
+        }
+        assert_eq!(picture((0..=MAX_SPOTS).map(|i| spot(&i.to_string(), 0.0, 0.0, 1.0, 1.0)).collect()).check(), Err(Fault::Spots("p".into())));
+        assert_eq!(picture(vec![spot("a", 0.0, 0.0, 1.0, 1.0), spot("a", 0.0, 0.0, 1.0, 1.0)]).check(), Err(Fault::Duplicate("a".into())));
+        assert_eq!(picture(vec![spot("a/b", 0.0, 0.0, 1.0, 1.0)]).check(), Err(Fault::Id("a/b".into())));
+        // One without spots is written as it was before there were any.
+        assert_eq!(serde_json::to_string(&picture(vec![])).unwrap(), r#"{"root":{"id":"p","kind":"picture","picture":{"source":"sent","picture":1},"caption":"","large":true}}"#);
+    }
+
+    #[test]
     fn a_sliders_numbers_fit_each_other() {
         let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true }) }.check();
         for (value, min, max, step, unit) in [(0, 0, 100, 1, "%"), (100, 0, 100, 1, ""), (-5, i32::MIN, i32::MAX, i32::MAX, "毫秒"), (3, 0, 7, 50, "12345678")] {
@@ -940,7 +1001,7 @@ mod tests {
         assert_eq!(field(&"v".repeat(MAX_VALUE + 1), ""), Err(Fault::Text("f".into())));
         assert_eq!(field("a\nb", ""), Err(Fault::Text("f".into())), "a text field is one line");
         assert_eq!(field("", "a\nb"), Err(Fault::Text("f".into())));
-        let caption = Tree { root: node("i", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "x\u{1}".into(), large: false }) };
+        let caption = Tree { root: node("i", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: "x\u{1}".into(), large: false, spots: vec![] }) };
         assert_eq!(caption.check(), Err(Fault::Text("i".into())));
     }
 
