@@ -186,7 +186,8 @@ fn the_window_comes_and_goes_with_the_plug_in() {
     run.tell(|h| h.open(Some(Record::Empty)));
     until("the window's process", || windows().len() == 1);
     println!("the window's process was there after {:?}", began.elapsed());
-    // Chosen once more it is the same one.
+    // Chosen once more it is the same one. FinalTools says that it is closed first.
+    run.tell(|h| h.close());
     run.tell(|h| h.open(Some(Record::Empty)));
     run.tell(|h| h.input("你好"));
     std::thread::sleep(Duration::from_secs(3));
