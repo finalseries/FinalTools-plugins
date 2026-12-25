@@ -11,14 +11,21 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# The slow ones apart. editor's host test builds its release program, which is minutes of LTO; the picture crates
-# compress real pictures; safe-read and the preview read files and processes for a while.
-SHARDS=(editor pictures files plugins)
+# The slow ones apart. A plug-in's host test builds its release program, minutes of LTO each for the big ones, one
+# after the other in a shard; the picture crates compress real pictures; safe-read and the preview read files and
+# processes for a while. A shard should take no longer than editor (about 8 minutes): when one does, the job's summary
+# shows it, and its slowest plug-in moves to a shard of its own or to a lighter one here, and to the workflow's matrix
+# if it is new. Release builds on main, 2026-12-25, cached dependencies:
+#   editor 4m36s | roon 2m45s, homeassistant 2m46s | localsend 2m53s, input-check 1m58s | currency 2m21s, the rest of
+#   the plug-ins 15 to 25 s each, the tools and libraries build no program.
+SHARDS=(editor pictures files home devices plugins)
 shard_of() {
     case "$1" in
         editor) echo editor ;;
         tinyimg | tinyimg-core | imagegen) echo pictures ;;
         safe-read | preview | preview-text | preview-window | explorer-trigger) echo files ;;
+        roon | homeassistant) echo home ;;
+        localsend | input-check) echo devices ;;
         *) echo plugins ;;
     esac
 }

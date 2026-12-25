@@ -91,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [editor, pictures, files, plugins]
+        shard: [editor, pictures, files, home, devices, plugins]
     env:
       SHARD: ${{ matrix.shard }}
     steps:
@@ -113,6 +113,8 @@ jobs:
           crates=$(tools/ci-shards.sh "$SHARD")
           echo "cargo test --locked $crates"
           cargo test --locked $crates
+          # Where a shard that has grown slow shows (tools/ci-shards.sh says what to do about it).
+          echo "test ($SHARD): $SECONDS s for$crates" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Pack the plug-ins of the shard
         run: |
