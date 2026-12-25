@@ -1,0 +1,236 @@
+//! The music of the tests' Roon Server, and its browser: lists that are opened one after the other, in each session by
+//! itself. An item's key is good only while the list it came with is the open one, which is the least the server promises.
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+
+/// Title, artist, album, seconds, and the key of the cover.
+pub type Song = (&'static str, &'static str, &'static str, u32, &'static str);
+
+#[derive(Clone)]
+struct Item {
+    title: String,
+    subtitle: String,
+    image: Option<String>,
+    hint: &'static str,
+    /// None for what does something, which is this.
+    list: Option<Vec<Item>>,
+    does: String,
+}
+
+#[derive(Default)]
+struct Session {
+    /// Each with a number that no other list has.
+    open: Vec<(String, Vec<Item>, u64)>,
+}
+
+pub struct Library {
+    songs: Vec<Song>,
+    sessions: HashMap<String, Session>,
+    lists: u64,
+    /// What was searched for, and what was done: `Play Now: a song`.
+    pub searched: Vec<String>,
+    pub done: Vec<String>,
+}
+
+fn list(
+    title: &str,
+    subtitle: &str,
+    image: Option<&str>,
+    hint: &'static str,
+    items: Vec<Item>,
+) -> Item {
+    Item {
+        title: title.into(),
+        subtitle: subtitle.into(),
+        image: image.map(Into::into),
+        hint,
+        list: Some(items),
+        does: String::new(),
+    }
+}
+
+fn acts(of: &str) -> Vec<Item> {
+    let act = |title: &&str| Item {
+        title: title.to_string(),
+        subtitle: String::new(),
+        image: None,
+        hint: "action",
+        list: None,
+        does: format!("{title}: {of}"),
+    };
+    ["Play Now", "Add Next", "Queue", "Shuffle", "Start Radio"]
+        .iter()
+        .map(act)
+        .collect()
+}
+
+impl Library {
+    pub fn new(songs: &[Song]) -> Library {
+        Library {
+            songs: songs.into(),
+            sessions: HashMap::new(),
+            lists: 0,
+            searched: Vec::new(),
+            done: Vec::new(),
+        }
+    }
+
+    fn song(&self, song: &Song) -> Item {
+        // A song leads to a list of itself, and that one to what can be done with it.
+        let own = list(song.0, song.1, Some(song.4), "action_list", acts(song.0));
+        list(song.0, song.1, Some(song.4), "action_list", vec![own])
+    }
+
+    fn album(&self, name: &str) -> Item {
+        let songs: Vec<&Song> = self.songs.iter().filter(|s| s.2 == name).collect();
+        let mut items = vec![list("Play Album", "", None, "action_list", acts(name))];
+        items.extend(songs.iter().map(|s| self.song(s)));
+        list(name, songs[0].1, Some(songs[0].4), "list", items)
+    }
+
+    fn albums<'a>(&self, of: impl Iterator<Item = &'a Song>) -> Vec<Item> {
+        let mut names: Vec<&str> = Vec::new();
+        for song in of {
+            if !names.contains(&song.2) {
+                names.push(song.2);
+            }
+        }
+        names.into_iter().map(|n| self.album(n)).collect()
+    }
+
+    fn artist(&self, name: &str) -> Item {
+        let albums = self.albums(self.songs.iter().filter(|s| s.1 == name));
+        let count = albums.len();
+        let mut items = vec![list("Play Artist", "", None, "action_list", acts(name))];
+        items.extend(albums);
+        let word = if count == 1 { "Album" } else { "Albums" };
+        list(name, &format!("{count} {word}"), None, "list", items)
+    }
+
+    /// As it is written, and no other way.
+    fn find(&self, text: &str) -> Vec<Item> {
+        let has = |t: &str| t.to_lowercase().contains(&text.to_lowercase());
+        let mut artists: Vec<&str> = Vec::new();
+        for song in self.songs.iter().filter(|s| has(s.1)) {
+            if !artists.contains(&song.1) {
+                artists.push(song.1);
+            }
+        }
+        let groups = [
+            (
+                "Artists",
+                artists
+                    .into_iter()
+                    .map(|a| self.artist(a))
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "Albums",
+                self.albums(self.songs.iter().filter(|s| has(s.2) || has(s.1))),
+            ),
+            (
+                "Tracks",
+                self.songs
+                    .iter()
+                    .filter(|s| has(s.0) || has(s.1))
+                    .map(|s| self.song(s))
+                    .collect(),
+            ),
+        ];
+        let group = |(name, items): (&str, Vec<Item>)| {
+            let word = if items.len() == 1 {
+                "Result"
+            } else {
+                "Results"
+            };
+            (!items.is_empty()).then(|| {
+                list(
+                    name,
+                    &format!("{} {word}", items.len()),
+                    None,
+                    "list",
+                    items,
+                )
+            })
+        };
+        groups.into_iter().filter_map(group).collect()
+    }
+
+    /// The answer's body to a request to the browser; none for one it refuses.
+    pub fn answer(&mut self, method: &str, body: &Value) -> Option<Value> {
+        let name = body["multi_session_key"].as_str()?.to_string();
+        let mut session = self.sessions.remove(&name).unwrap_or_default();
+        let answer = match method {
+            "browse" => self.browse(&mut session, body),
+            "load" => load(&session, body),
+            _ => None,
+        };
+        self.sessions.insert(name, session);
+        answer
+    }
+
+    fn browse(&mut self, session: &mut Session, body: &Value) -> Option<Value> {
+        let mut enter = |session: &mut Session, title: &str, items: Vec<Item>| {
+            self.lists += 1;
+            session.open.push((title.into(), items, self.lists));
+        };
+        if let Some(text) = body["input"].as_str() {
+            session.open.clear();
+            self.searched.push(text.into());
+            let found = self.find(text);
+            self.lists += 1;
+            session.open.push(("Search".into(), found, self.lists));
+        } else if let Some(levels) = body["pop_levels"].as_u64() {
+            let left = session.open.len().checked_sub(levels as usize)?;
+            session.open.truncate(left);
+            // It is another list than before, though it has the same in it.
+            let (title, items, _) = session.open.pop()?;
+            enter(session, &title, items);
+        } else {
+            let (_, items, number) = session.open.last()?;
+            let (of, at) = body["item_key"].as_str()?.split_once(':')?;
+            if of.parse() != Ok(*number) {
+                return None;
+            }
+            let item = items.get(at.parse::<usize>().ok()?)?.clone();
+            let Some(items) = item.list else {
+                self.done.push(item.does);
+                return Some(json!({"action": "none"}));
+            };
+            enter(session, &item.title, items);
+        }
+        Some(json!({"action": "list", "list": about(session)?}))
+    }
+}
+
+fn about(session: &Session) -> Option<Value> {
+    let (title, items, _) = session.open.last()?;
+    Some(json!({"title": title, "level": session.open.len() - 1, "count": items.len()}))
+}
+
+fn load(session: &Session, body: &Value) -> Option<Value> {
+    let (_, items, number) = session.open.last()?;
+    if body["level"].as_u64()? as usize + 1 != session.open.len() {
+        return None;
+    }
+    let (from, count) = (
+        body["offset"].as_u64()? as usize,
+        body["count"].as_u64()? as usize,
+    );
+    let item = |(n, i): (usize, &Item)| {
+        json!({
+            "title": i.title, "subtitle": i.subtitle, "image_key": i.image, "hint": i.hint,
+            "item_key": format!("{number}:{n}"),
+        })
+    };
+    let items: Vec<Value> = items
+        .iter()
+        .enumerate()
+        .skip(from)
+        .take(count)
+        .map(item)
+        .collect();
+    Some(json!({"list": about(session)?, "offset": from, "items": items}))
+}

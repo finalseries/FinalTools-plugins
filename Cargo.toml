@@ -1,7 +1,7 @@
 [workspace]
-members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "vendor/ft-win-common", "crates/explorer-trigger", "crates/preview-window", "crates/safe-read", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/imagegen", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
+members = ["vendor/ft-plugin-core", "vendor/ft-plugin-guest", "vendor/ft-plugin-host", "vendor/ft-win-common", "crates/explorer-trigger", "crates/line-field", "crates/preview-window", "crates/safe-read", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/imagegen", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
 # The rest is FinalTools' (vendor/SOURCE.md), and tested there.
-default-members = ["crates/explorer-trigger", "crates/preview-window", "crates/safe-read", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/imagegen", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
+default-members = ["crates/explorer-trigger", "crates/line-field", "crates/preview-window", "crates/safe-read", "crates/tinyimg-core", "plugins/currency", "plugins/display", "plugins/editor", "plugins/gemini", "plugins/history", "plugins/imagegen", "plugins/localsend", "plugins/preview", "plugins/roon", "plugins/tinyimg", "plugins/volume", "tools/run", "tools/store"]
 resolver = "3"
 
 [workspace.package]

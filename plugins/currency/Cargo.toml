@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+line-field = { path = "../../crates/line-field", version = "0.1.0" }
 # The line of the rates is a picture.
 png = "0.18"
 # The rates and the kept record are JSON.

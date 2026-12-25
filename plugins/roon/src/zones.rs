@@ -8,7 +8,7 @@ use crate::keys::Press;
 
 /// Numbers this near to each other are one step of a volume.
 const NEAR: f64 = 1e-6;
-/// Characters of a name or a title that are kept: the host refuses a panel with a text that is very long.
+/// Characters of a name or a title that are kept: nobody reads more, and it is laid out each time.
 const LONGEST: usize = 300;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -193,6 +193,39 @@ impl Volume {
         (!limits.into_iter().flatten().any(over)).then_some(to)
     }
 
+    /// From where to where it goes: not further than is comfortable, unless it is there already.
+    fn range(&self) -> Option<(f64, f64)> {
+        let least = [self.min, self.hard_limit_min].into_iter().flatten();
+        let most = [self.max, self.soft_limit, self.hard_limit_max];
+        let least = least.reduce(f64::max)?;
+        let most = most.into_iter().flatten().reduce(f64::min)?;
+        (most > least).then_some((least, most))
+    }
+
+    /// Where it is, as a part of that.
+    pub fn part(&self) -> Option<f64> {
+        let (least, most) = self.range().filter(|_| !self.blind())?;
+        Some(((self.value? - least) / (most - least)).clamp(0.0, 1.0))
+    }
+
+    /// The step at a part of it.
+    pub fn at(&self, part: f64) -> Option<f64> {
+        let (least, most) = self.range().filter(|_| !self.blind())?;
+        let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
+        let steps = (part.clamp(0.0, 1.0) * (most - least) / step + NEAR).floor();
+        Some(least + steps * step)
+    }
+
+    /// Louder, towards `to`, and by no more than `most` of all there is; by one step at the least. None when that is over a
+    /// limit.
+    pub fn towards(&self, to: f64, most: f64) -> Option<f64> {
+        let (value, (least, end)) = (self.value?, self.range()?);
+        let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
+        let steps = ((end - least) * most / step + NEAR).floor().max(1.0);
+        let to = to.min(value + steps * step);
+        self.stepped(value, true).map(|one| to.max(one).min(end))
+    }
+
     pub fn may(&self, up: bool) -> bool {
         self.blind() || self.value.is_some_and(|v| self.stepped(v, up).is_some())
     }
@@ -211,6 +244,23 @@ impl Volume {
 }
 
 impl Zone {
+    /// What the large button does, as the server calls it; None when it can do nothing.
+    pub fn main(&self) -> Option<&'static str> {
+        match self.state {
+            State::Playing | State::Loading if self.pause => Some("pause"),
+            State::Playing | State::Loading => Some("stop"),
+            _ => self.play.then_some("play"),
+        }
+    }
+
+    /// Whether all outputs that can be muted are; None when none can.
+    pub fn muted(&self) -> Option<bool> {
+        let muted = |o: &Output| o.volume.as_ref()?.muted;
+        let mut all = self.outputs.iter().filter_map(muted).peekable();
+        all.peek()?;
+        Some(all.all(|m| m))
+    }
+
     /// What the server calls that which a hotkey is for, or why it cannot be done now. The server itself decides between
     /// playing and pausing: pressed twice quickly, the second time is the other way.
     pub fn pressed(&self, press: Press) -> Result<&'static str, &'static str> {
@@ -420,6 +470,34 @@ mod tests {
         let number = volume("number", 0.0, 100.0, 45.0, 1.0);
         assert_eq!(number.shown().unwrap(), "45");
         assert_eq!(volume("number", 0.0, 9.0, -0.01, 1.0).shown().unwrap(), "0");
+    }
+
+    #[test]
+    fn a_bar_ends_where_it_is_comfortable() {
+        let db = Volume {
+            soft_limit: Some(-20.0),
+            ..volume("db", -80.0, 0.0, -50.0, 0.5)
+        };
+        assert_eq!(db.part(), Some(0.5));
+        assert_eq!((db.at(1.0), db.at(0.0)), (Some(-20.0), Some(-80.0)));
+        assert_eq!(db.at(0.504), Some(-50.0));
+        assert_eq!(db.towards(-20.0, 0.05), Some(-47.0));
+        assert_eq!(db.towards(-49.5, 0.05), Some(-49.5));
+        let value = Some(-21.0);
+        let near = Volume {
+            value,
+            ..db.clone()
+        };
+        assert_eq!(near.towards(-20.0, 0.05), Some(-20.0));
+        // Over it already: the bar is full, and it does not get louder.
+        let value = Some(-10.0);
+        let over = Volume { value, ..db };
+        assert_eq!((over.part(), over.towards(0.0, 0.05)), (Some(1.0), None));
+        // Steps larger than what is allowed at once.
+        let coarse = volume("number", 0.0, 10.0, 3.0, 1.0);
+        assert_eq!(coarse.towards(9.0, 0.05), Some(4.0));
+        assert_eq!(volume("number", 5.0, 5.0, 5.0, 1.0).part(), None);
+        assert_eq!(volume("incremental", 0.0, 9.0, 5.0, 1.0).part(), None);
     }
 
     #[test]

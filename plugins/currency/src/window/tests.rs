@@ -4,10 +4,10 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use gpui::{ClipboardItem, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
+use line_field::Field;
 use std::ops::Range;
 
 use super::board::{Board, Tools};
-use super::field::Field;
 use super::*;
 use crate::history::Span;
 use crate::kept::tests::Temporary;

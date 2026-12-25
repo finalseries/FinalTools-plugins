@@ -1,0 +1,253 @@
+//! The covers as they are drawn, and what a cover gives the window: a colour, and a glow behind what plays.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::RenderImage;
+use image::imageops::{self, FilterType};
+use image::{Frame, Rgba, RgbaImage};
+
+/// Small ones that are kept, of some 40 KB each.
+const MOST: usize = 240;
+/// The glow's size. It is drawn four times as large, which nobody sees.
+pub const GLOW: (u32, u32) = (110, 110);
+
+/// What plays.
+#[derive(Clone)]
+pub struct Large {
+    pub key: String,
+    pub picture: Arc<RenderImage>,
+    pub glow: Arc<RenderImage>,
+    /// See [`super::theme::tint`].
+    pub hue: Option<(f32, f32)>,
+}
+
+enum Small {
+    Asked,
+    /// There is none.
+    None,
+    Here(Arc<RenderImage>),
+}
+
+#[derive(Default)]
+pub struct Covers {
+    /// Each with when it was drawn last.
+    small: HashMap<String, (u64, Small)>,
+    drawn: u64,
+    /// The one before stays until the next is there, so that nothing blinks.
+    pub large: Option<Large>,
+    /// The one that was asked for last.
+    pub wanted: Option<String>,
+}
+
+impl Covers {
+    /// All of the window is about to be drawn again.
+    pub fn next_frame(&mut self) {
+        self.drawn += 1;
+    }
+
+    /// A small one, and whether it has to be asked for.
+    pub fn small(&mut self, key: &str) -> (Option<Arc<RenderImage>>, bool) {
+        let now = self.drawn;
+        match self.small.get_mut(key) {
+            Some((at, small)) => {
+                *at = now;
+                match small {
+                    Small::Here(picture) => (Some(picture.clone()), false),
+                    _ => (None, false),
+                }
+            }
+            None => {
+                self.small.insert(key.into(), (now, Small::Asked));
+                (None, true)
+            }
+        }
+    }
+
+    /// The same without asking.
+    pub fn there(&self, key: &str) -> Option<Arc<RenderImage>> {
+        match self.small.get(key) {
+            Some((_, Small::Here(picture))) => Some(picture.clone()),
+            _ => None,
+        }
+    }
+
+    /// It came. The ones that give way for it are given back, to be let go of by the window.
+    pub fn came(
+        &mut self,
+        key: String,
+        picture: Option<Arc<RenderImage>>,
+    ) -> Vec<Arc<RenderImage>> {
+        let small = picture.map_or(Small::None, Small::Here);
+        self.small.insert(key, (self.drawn, small));
+        let mut gone = Vec::new();
+        while self.small.len() > MOST {
+            let oldest = self.small.iter().min_by_key(|(_, s)| s.0);
+            let Some(key) = oldest.map(|o| o.0.clone()) else {
+                break;
+            };
+            if let Some((_, Small::Here(picture))) = self.small.remove(&key) {
+                gone.push(picture);
+            }
+        }
+        gone
+    }
+
+    /// What was asked for does not come any more.
+    pub fn lost(&mut self) {
+        self.small.retain(|_, s| matches!(s.1, Small::Here(_)));
+        self.wanted = self.large.as_ref().map(|l| l.key.clone());
+    }
+}
+
+/// `bytes` as it is drawn. This takes a while.
+pub fn small(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    Some(drawn(read(bytes)?))
+}
+
+pub fn large(key: String, bytes: &[u8]) -> Option<Large> {
+    let picture = read(bytes)?;
+    Some(Large {
+        key,
+        glow: drawn(glow(&picture)),
+        hue: hue(&picture),
+        picture: drawn(picture),
+    })
+}
+
+/// None for what is no picture, or one that would take too much memory.
+fn read(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height) = (Some(2000), Some(2000));
+    reader.limits(limits);
+    Some(reader.decode().ok()?.into_rgba8())
+}
+
+fn drawn(mut picture: RgbaImage) -> Arc<RenderImage> {
+    // GPUI has blue first.
+    for pixel in picture.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![Frame::new(picture)]))
+}
+
+/// The cover as a light without shapes, that fades out to all sides.
+fn glow(picture: &RgbaImage) -> RgbaImage {
+    let mut few = imageops::thumbnail(picture, 6, 6);
+    for pixel in few.pixels_mut() {
+        // A dark cover shines too: by its colours, not by how light they are.
+        let mut color = gpui::Hsla::from(rgb(*pixel));
+        color.l = color.l.clamp(0.5, 0.7);
+        color.s = (color.s * 1.3).min(0.8);
+        let color = gpui::Rgba::from(color);
+        let part = |v: f32| (v * 255.) as u8;
+        *pixel = Rgba([part(color.r), part(color.g), part(color.b), 255]);
+    }
+    let mut glow = imageops::resize(&few, GLOW.0, GLOW.1, FilterType::CatmullRom);
+    for (x, y, pixel) in glow.enumerate_pixels_mut() {
+        let away = |at: u32, of: u32| (at as f32 + 0.5) / of as f32 * 2. - 1.;
+        let away = away(x, GLOW.0).hypot(away(y, GLOW.1));
+        let part = (1. - away).clamp(0., 1.);
+        // Slow at both ends.
+        pixel.0[3] = (part * part * (3. - 2. * part) * 255.) as u8;
+    }
+    glow
+}
+
+fn rgb(Rgba([r, g, b, _]): Rgba<u8>) -> gpui::Rgba {
+    let part = |v: u8| f32::from(v) / 255.;
+    gpui::Rgba {
+        r: part(r),
+        g: part(g),
+        b: part(b),
+        a: 1.,
+    }
+}
+
+/// The hue there is most of, and how strong it is; from 0 to 1. None when there is hardly any colour.
+fn hue(picture: &RgbaImage) -> Option<(f32, f32)> {
+    const PARTS: usize = 24;
+    let few = imageops::thumbnail(picture, 32, 32);
+    // By hue: how much of it, and the sums of the hues and saturations so weighted.
+    let mut parts = [(0f32, 0f32, 0f32); PARTS];
+    for pixel in few.pixels() {
+        let color = rgb(*pixel);
+        let (most, least) = (
+            color.r.max(color.g).max(color.b),
+            color.r.min(color.g).min(color.b),
+        );
+        // What is nearly black or white has a hue that nobody sees.
+        let weight = most - least;
+        let color = gpui::Hsla::from(color);
+        let part = &mut parts[(color.h * PARTS as f32) as usize % PARTS];
+        part.0 += weight;
+        part.1 += weight * color.h;
+        part.2 += weight * color.s;
+    }
+    let most = parts.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let pixels = (few.width() * few.height()) as f32;
+    (most.0 / pixels > 0.02).then(|| (most.1 / most.0, most.2 / most.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(color: [u8; 3]) -> RgbaImage {
+        RgbaImage::from_pixel(64, 64, Rgba([color[0], color[1], color[2], 255]))
+    }
+
+    #[test]
+    fn a_colour_comes_from_what_has_one() {
+        let (hue_, _) = hue(&plain([200, 30, 30])).unwrap();
+        assert!(!(0.04..0.96).contains(&hue_), "{hue_}");
+        let (blue, _) = hue(&plain([40, 60, 180])).unwrap();
+        assert!((0.6..0.7).contains(&blue), "{blue}");
+        for none in [[0, 0, 0], [255, 255, 255], [128, 128, 128], [30, 29, 28]] {
+            assert_eq!(hue(&plain(none)), None);
+        }
+        // A black cover with something red on it.
+        let mut spot = plain([5, 5, 5]);
+        for (_, _, p) in spot.enumerate_pixels_mut().filter(|p| p.0 < 10) {
+            *p = Rgba([220, 20, 20, 255]);
+        }
+        assert!(hue(&spot).is_some());
+        let glow = glow(&spot);
+        assert_eq!((glow.get_pixel(0, 0).0[3], glow.dimensions()), (0, GLOW));
+        assert!(glow.get_pixel(55, 55).0[3] > 240);
+    }
+
+    #[test]
+    fn a_picture_is_read_or_left() {
+        let photo = include_bytes!("../../../../testdata/photo.jpg");
+        assert!(small(photo).is_some() && large("k".into(), photo).is_some());
+        assert!(small(b"none").is_none());
+    }
+
+    #[test]
+    fn each_is_asked_for_once_and_the_oldest_give_way() {
+        let mut covers = Covers::default();
+        let picture = || Some(drawn(plain([1, 2, 3])));
+        assert!(covers.small("a").1);
+        assert!(!covers.small("a").1);
+        // The connection broke before it came.
+        covers.lost();
+        assert!(covers.small("a").1);
+        covers.came("a".into(), picture());
+        covers.lost();
+        assert!(covers.small("a").0.is_some());
+        covers.came("b".into(), None);
+        let (none, ask) = covers.small("b");
+        assert!(none.is_none() && !ask);
+        for n in 0..MOST - 2 {
+            covers.next_frame();
+            assert!(covers.came(n.to_string(), picture()).is_empty());
+        }
+        covers.small("b");
+        assert_eq!(covers.came("c".into(), picture()).len(), 1);
+        assert!(covers.small("a").1);
+    }
+}
