@@ -19,7 +19,7 @@ impl Board {
             let player = self.player();
             (player.shown().cloned(), player.live().is_some())
         };
-        let large = self.covers.large.clone();
+        let large = self.covers.large().cloned();
         let glow = large.as_ref().map(|l| {
             img(l.glow.clone())
                 .absolute()

@@ -23,7 +23,8 @@ pub struct Large {
 }
 
 enum Small {
-    Asked,
+    /// With the number of the request: what an earlier one brought may still be on its way to be a picture.
+    Asked(u64),
     /// There is none.
     None,
     Here(Arc<RenderImage>),
@@ -34,10 +35,12 @@ pub struct Covers {
     /// Each with when it was drawn last.
     small: HashMap<String, (u64, Small)>,
     drawn: u64,
+    /// Counts the requests, for small ones and large ones.
+    asks: u64,
     /// The one before stays until the next is there, so that nothing blinks.
-    pub large: Option<Large>,
-    /// The one that was asked for last.
-    pub wanted: Option<String>,
+    large: Option<Large>,
+    /// The one that was asked for last, and the number of that.
+    wanted: Option<(String, u64)>,
 }
 
 impl Covers {
@@ -58,7 +61,9 @@ impl Covers {
                 }
             }
             None => {
-                self.small.insert(key.into(), (now, Small::Asked));
+                self.asks += 1;
+                self.small
+                    .insert(key.into(), (now, Small::Asked(self.asks)));
                 (None, true)
             }
         }
@@ -72,12 +77,24 @@ impl Covers {
         }
     }
 
-    /// It came. The ones that give way for it are given back, to be let go of by the window.
+    /// The request for a small one that is not answered yet.
+    pub fn asked(&self, key: &str) -> Option<u64> {
+        match self.small.get(key) {
+            Some((_, Small::Asked(ask))) => Some(*ask),
+            _ => None,
+        }
+    }
+
+    /// What request `ask` brought. The ones that give way for it are given back, to be let go of by the window.
     pub fn came(
         &mut self,
         key: String,
+        ask: u64,
         picture: Option<Arc<RenderImage>>,
     ) -> Vec<Arc<RenderImage>> {
+        if self.asked(&key) != Some(ask) {
+            return Vec::new();
+        }
         let small = picture.map_or(Small::None, Small::Here);
         self.small.insert(key, (self.drawn, small));
         let mut gone = Vec::new();
@@ -96,7 +113,34 @@ impl Covers {
     /// What was asked for does not come any more.
     pub fn lost(&mut self) {
         self.small.retain(|_, s| matches!(s.1, Small::Here(_)));
-        self.wanted = self.large.as_ref().map(|l| l.key.clone());
+        self.asks += 1;
+        self.wanted = self.large.as_ref().map(|l| (l.key.clone(), self.asks));
+    }
+
+    pub fn large(&self) -> Option<&Large> {
+        self.large.as_ref()
+    }
+
+    /// This is the one of what plays, or there is none. Whether it has to be asked for.
+    pub fn want(&mut self, key: Option<&str>) -> bool {
+        if self.wanted.as_ref().map(|w| w.0.as_str()) == key {
+            return false;
+        }
+        self.asks += 1;
+        self.wanted = key.map(|k| (k.into(), self.asks));
+        key.is_some()
+    }
+
+    /// The request for the large one, if it is this one.
+    pub fn wanted(&self, key: &str) -> Option<u64> {
+        let wanted = self.wanted.as_ref().filter(|w| w.0 == key);
+        wanted.map(|w| w.1)
+    }
+
+    /// Shows this one from now on. The pictures of the one before are given back as in [`Self::came`].
+    pub fn show(&mut self, large: Option<Large>) -> Vec<Arc<RenderImage>> {
+        let old = std::mem::replace(&mut self.large, large);
+        old.map_or_else(Vec::new, |old| vec![old.picture, old.glow])
     }
 }
 
@@ -236,18 +280,48 @@ mod tests {
         // The connection broke before it came.
         covers.lost();
         assert!(covers.small("a").1);
-        covers.came("a".into(), picture());
+        let come = |covers: &mut Covers, key: &str, picture| {
+            covers.small(key);
+            let ask = covers.asked(key).unwrap();
+            covers.came(key.into(), ask, picture)
+        };
+        come(&mut covers, "a", picture());
         covers.lost();
         assert!(covers.small("a").0.is_some());
-        covers.came("b".into(), None);
+        come(&mut covers, "b", None);
         let (none, ask) = covers.small("b");
         assert!(none.is_none() && !ask);
         for n in 0..MOST - 2 {
             covers.next_frame();
-            assert!(covers.came(n.to_string(), picture()).is_empty());
+            assert!(come(&mut covers, &n.to_string(), picture()).is_empty());
         }
         covers.small("b");
-        assert_eq!(covers.came("c".into(), picture()).len(), 1);
+        assert_eq!(come(&mut covers, "c", picture()).len(), 1);
         assert!(covers.small("a").1);
+    }
+
+    #[test]
+    fn what_an_earlier_request_brought_is_not_taken() {
+        let mut covers = Covers::default();
+        covers.small("a");
+        let first = covers.asked("a").unwrap();
+        covers.lost();
+        covers.small("a");
+        let second = covers.asked("a").unwrap();
+        covers.came("a".into(), first, None);
+        assert_eq!(covers.asked("a"), Some(second), "it is still waited for");
+        covers.came("a".into(), second, Some(drawn(plain([1, 2, 3]))));
+        covers.came("a".into(), first, None);
+        assert!(covers.small("a").0.is_some());
+        // The large one too.
+        assert!(covers.want(Some("a")) && !covers.want(Some("a")));
+        let first = covers.wanted("a");
+        covers.lost();
+        assert!(covers.wanted("a").is_none() && covers.want(Some("a")));
+        assert_ne!(covers.wanted("a"), first);
+        let photo = include_bytes!("../../../../testdata/photo.jpg");
+        assert!(covers.show(large("a".into(), photo)).is_empty());
+        assert!(!covers.want(None));
+        assert_eq!(covers.show(None).len(), 2, "both are let go of");
     }
 }

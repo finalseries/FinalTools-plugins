@@ -1,6 +1,6 @@
 //! A person at a window that is not on the screen, with a player that notes what it is asked, and a library to search.
 
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Instant;
 
 use gpui::{point, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
@@ -17,10 +17,14 @@ use crate::zones::Zones;
 
 struct Test {
     player: Arc<Mutex<Player>>,
+    inputs: Sender<Input>,
     orders: Receiver<Order>,
     library: Arc<Mutex<Library>>,
     zones: Zones,
 }
+
+/// Asks the test's own thread, and no server.
+const MARK: &str = "mark";
 
 impl Test {
     /// What the server says, and then the window draws.
@@ -36,8 +40,15 @@ impl Test {
 
     /// What it was asked since, but for what every window asks.
     fn ordered(&self) -> Vec<Order> {
-        // The orders come by way of a thread.
-        std::thread::sleep(Duration::from_millis(30));
+        // The orders come by way of a thread, which answers this after all that was sent before.
+        let (answer, answered) = channel();
+        let mark = Input::Call {
+            method: MARK,
+            body: Value::Null,
+            answer,
+        };
+        self.inputs.send(mark).unwrap();
+        answered.recv_timeout(Duration::from_secs(10)).unwrap();
         let quiet = |o: &Order| {
             matches!(
                 o,
@@ -76,6 +87,9 @@ fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext
     std::thread::spawn(move || {
         for input in inputs {
             match input {
+                Input::Call { method, answer, .. } if method == MARK => {
+                    let _ = answer.send(Value::Null);
+                }
                 Input::Call {
                     method,
                     body,
@@ -96,7 +110,7 @@ fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext
     let player = Arc::new(Mutex::new(player));
     let running = Running {
         player: player.clone(),
-        orders: to,
+        orders: to.clone(),
     };
     let (board, cx) = cx.add_window_view(|window, cx| {
         Board::new(running, Arc::new(|| ()), Rc::default(), window, cx)
@@ -107,6 +121,7 @@ fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext
     let zones = Zones::default();
     let test = Test {
         player,
+        inputs: to,
         orders,
         library,
         zones,
@@ -214,6 +229,11 @@ fn what_plays_next_is_chosen_by_its_button_or_by_keys(cx: &mut TestAppContext) {
     assert_eq!(t.ordered(), [], "only the button plays");
     cx.simulate_keystrokes("down enter up enter");
     assert_eq!(t.ordered(), [play_from(8), control("pause")]);
+    // What was chosen is not what is typed then.
+    cx.simulate_keystrokes("down");
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(t.ordered(), []);
 }
 
 #[gpui::test]
@@ -410,6 +430,14 @@ fn hotkeys_are_set_by_pressing_them(cx: &mut TestAppContext) {
     click("key-play", cx);
     cx.simulate_keystrokes("backspace");
     assert_eq!(t.ordered(), [Order::Keys(Keys::default())]);
+    // Without the list nobody sees what the keys are for.
+    click("key-play", cx);
+    cx.simulate_resize(size(px(SMALL), px(HIGH)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("backspace space");
+    assert_eq!(t.ordered(), [control("pause")]);
+    cx.simulate_resize(size(px(WIDE), px(HIGH)));
+    cx.run_until_parked();
     cx.simulate_keystrokes("escape");
     assert!(!board.update(cx, |b, _| b.keys));
 }

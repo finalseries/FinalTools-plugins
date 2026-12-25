@@ -32,6 +32,14 @@ pub struct Library {
     /// What was searched for, and what was done: `Play Now: a song`.
     pub searched: Vec<String>,
     pub done: Vec<String>,
+    /// The most it gives of a list at once.
+    pub part: usize,
+    /// So many songs come before the kinds.
+    pub direct: usize,
+    /// The kinds do not open.
+    pub shut: bool,
+    /// An album has its songs and nothing else.
+    pub plain: bool,
 }
 
 fn list(
@@ -51,19 +59,21 @@ fn list(
     }
 }
 
-fn acts(of: &str) -> Vec<Item> {
-    let act = |title: &&str| Item {
-        title: title.to_string(),
+fn act(title: &str, of: &str) -> Item {
+    Item {
+        title: title.into(),
         subtitle: String::new(),
         image: None,
         hint: "action",
         list: None,
         does: format!("{title}: {of}"),
-    };
+    }
+}
+
+fn acts(of: &str) -> Vec<Item> {
     ["Play Now", "Add Next", "Queue", "Shuffle", "Start Radio"]
-        .iter()
-        .map(act)
-        .collect()
+        .map(|title| act(title, of))
+        .into()
 }
 
 impl Library {
@@ -74,6 +84,10 @@ impl Library {
             lists: 0,
             searched: Vec::new(),
             done: Vec::new(),
+            part: usize::MAX,
+            direct: 0,
+            shut: false,
+            plain: false,
         }
     }
 
@@ -85,7 +99,12 @@ impl Library {
 
     fn album(&self, name: &str) -> Item {
         let songs: Vec<&Song> = self.songs.iter().filter(|s| s.2 == name).collect();
-        let mut items = vec![list("Play Album", "", None, "action_list", acts(name))];
+        let mut items = vec![
+            list("Play Album", "", None, "action_list", acts(name)),
+            // Nobody knows what a later server can do.
+            act("Something New", name),
+        ];
+        items.retain(|_| !self.plain);
         items.extend(songs.iter().map(|s| self.song(s)));
         list(name, songs[0].1, Some(songs[0].4), "list", items)
     }
@@ -155,7 +174,9 @@ impl Library {
                 )
             })
         };
-        groups.into_iter().filter_map(group).collect()
+        let songs = self.songs.iter().filter(|s| has(s.0) || has(s.1));
+        let direct = songs.take(self.direct).map(|s| self.song(s));
+        direct.chain(groups.into_iter().filter_map(group)).collect()
     }
 
     /// The answer's body to a request to the browser; none for one it refuses.
@@ -164,7 +185,7 @@ impl Library {
         let mut session = self.sessions.remove(&name).unwrap_or_default();
         let answer = match method {
             "browse" => self.browse(&mut session, body),
-            "load" => load(&session, body),
+            "load" => load(&session, body, self.part),
             _ => None,
         };
         self.sessions.insert(name, session);
@@ -195,6 +216,9 @@ impl Library {
                 return None;
             }
             let item = items.get(at.parse::<usize>().ok()?)?.clone();
+            if self.shut && item.subtitle.contains(" Result") {
+                return None;
+            }
             let Some(items) = item.list else {
                 self.done.push(item.does);
                 return Some(json!({"action": "none"}));
@@ -210,7 +234,7 @@ fn about(session: &Session) -> Option<Value> {
     Some(json!({"title": title, "level": session.open.len() - 1, "count": items.len()}))
 }
 
-fn load(session: &Session, body: &Value) -> Option<Value> {
+fn load(session: &Session, body: &Value, most: usize) -> Option<Value> {
     let (_, items, number) = session.open.last()?;
     if body["level"].as_u64()? as usize + 1 != session.open.len() {
         return None;
@@ -229,7 +253,7 @@ fn load(session: &Session, body: &Value) -> Option<Value> {
         .iter()
         .enumerate()
         .skip(from)
-        .take(count)
+        .take(count.min(most))
         .map(item)
         .collect();
     Some(json!({"list": about(session)?, "offset": from, "items": items}))

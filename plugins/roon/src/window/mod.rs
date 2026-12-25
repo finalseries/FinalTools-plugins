@@ -136,6 +136,10 @@ impl Board {
                 if wide >= LEAST {
                     board.wide = wide;
                 }
+                if wide < LEAST {
+                    // Nobody would see what the keys are taken for.
+                    (board.setting, board.wrong) = (None, None);
+                }
                 board.looks(wide < LEAST);
                 board.focus(window, cx);
                 cx.notify();
@@ -225,9 +229,11 @@ impl Board {
             self.read(key, side, picture, window, cx);
         }
         match wanted {
-            None => (self.covers.wanted, self.covers.large) = (None, None),
-            Some((key, true)) if self.covers.wanted.as_ref() != Some(&key) => {
-                self.covers.wanted = Some(key.clone());
+            None => {
+                self.covers.want(None);
+                let_go_of(self.covers.show(None), window);
+            }
+            Some((key, true)) if self.covers.want(Some(&key)) => {
                 let side = Side::Large;
                 self.player().order(Order::Picture { key, side });
             }
@@ -253,6 +259,12 @@ impl Board {
         cx: &mut Context<Self>,
     ) {
         let executor = cx.background_executor().clone();
+        // Another may be asked for until it is a picture.
+        let ask = match side {
+            Side::Large => self.covers.wanted(&key),
+            Side::Small => self.covers.asked(&key),
+        };
+        let Some(ask) = ask else { return };
         cx.spawn_in(window, async move |board, cx| match side {
             Side::Large => {
                 let of = key.clone();
@@ -260,11 +272,8 @@ impl Board {
                 let large = executor.spawn(large).await;
                 let _ = board.update_in(cx, |board, window, cx| {
                     // A song later, it is the wrong one.
-                    if board.covers.wanted.as_ref() == Some(&key) {
-                        if let Some(old) = std::mem::replace(&mut board.covers.large, large) {
-                            let _ = window.drop_image(old.picture);
-                            let _ = window.drop_image(old.glow);
-                        }
+                    if board.covers.wanted(&key) == Some(ask) {
+                        let_go_of(board.covers.show(large), window);
                         cx.notify();
                     }
                 });
@@ -273,9 +282,7 @@ impl Board {
                 let small = async move { covers::small(&picture?) };
                 let small = executor.spawn(small).await;
                 let _ = board.update_in(cx, |board, window, cx| {
-                    for gone in board.covers.came(key, small) {
-                        let _ = window.drop_image(gone);
-                    }
+                    let_go_of(board.covers.came(key, ask, small), window);
                     cx.notify();
                 });
             }
@@ -284,7 +291,7 @@ impl Board {
     }
 
     fn tint(&self) -> Tint {
-        theme::tint(self.covers.large.as_ref().and_then(|l| l.hue))
+        theme::tint(self.covers.large().and_then(|l| l.hue))
     }
 
     fn say(&mut self, told: Told, cx: &mut Context<Self>) {
@@ -350,6 +357,8 @@ impl Board {
             }
             Said::Changed => {
                 self.typed += 1;
+                // Enter is for what is typed now.
+                self.chosen = None;
                 let number = self.typed;
                 cx.spawn(async move |board, cx| {
                     cx.background_executor().timer(PAUSE).await;
@@ -722,6 +731,13 @@ impl Board {
             self.player().order(Order::Picture { key, side });
         }
         picture
+    }
+}
+
+/// The window keeps what it drew until it is told.
+fn let_go_of(pictures: Vec<Arc<gpui::RenderImage>>, window: &mut Window) {
+    for picture in pictures {
+        let _ = window.drop_image(picture);
     }
 }
 

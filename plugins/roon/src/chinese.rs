@@ -70,16 +70,17 @@ const WORDS: [(&str, &str); 14] = [
 pub fn ways(text: &str) -> Vec<String> {
     let simplified = simplified(text);
     let mut ways = vec![text.to_string()];
-    let mut add = |way: String| {
-        if ways.len() < MOST && !ways.contains(&way) {
-            ways.push(way);
-        }
-    };
-    add(simplified.clone());
     // Who typed the traditional ones knows which was meant.
     let few = if simplified == text { MOST } else { 1 };
-    let traditional = traditional(&simplified).into_iter();
-    traditional.take(few).for_each(&mut add);
+    let traditional = traditional(&simplified).take(few);
+    for way in std::iter::once(simplified).chain(traditional) {
+        if !ways.contains(&way) {
+            ways.push(way);
+        }
+        if ways.len() == MOST {
+            break;
+        }
+    }
     ways
 }
 
@@ -92,8 +93,9 @@ fn simplified(text: &str) -> String {
     in_script(text, true).chars().map(one).collect()
 }
 
-/// The likeliest first, and then those that are another in one character.
-fn traditional(text: &str) -> Vec<String> {
+/// The likeliest first, and then those that are another in one character. Each is made when it is asked for: a long text may
+/// have thousands.
+fn traditional(text: &str) -> impl Iterator<Item = String> {
     let chars: Vec<char> = text.chars().collect();
     let mut first: Vec<char> = Vec::with_capacity(chars.len());
     let mut others: Vec<(usize, char)> = Vec::new();
@@ -114,13 +116,12 @@ fn traditional(text: &str) -> Vec<String> {
             first.push(one.chars().next().unwrap_or(rest[0]));
         }
     }
-    let mut ways = vec![first.iter().collect::<String>()];
-    for (at, other) in others {
+    let likeliest = std::iter::once(first.iter().collect());
+    likeliest.chain(others.into_iter().map(move |(at, other)| {
         let mut way = first.clone();
         way[at] = other;
-        ways.push(way.into_iter().collect());
-    }
-    ways
+        way.into_iter().collect()
+    }))
 }
 
 #[cfg(test)]
@@ -160,7 +161,13 @@ mod tests {
             assert_eq!(ways(same), [same]);
         }
         // A word that says which of the two it is.
-        assert_eq!(traditional("皇后大道东")[0], "皇后大道東");
+        assert_eq!(traditional("皇后大道东").next().unwrap(), "皇后大道東");
         assert!(!ways("皇后").iter().any(|w| w.contains('後')));
+    }
+
+    #[test]
+    fn a_long_text_is_not_written_in_all_its_ways() {
+        // All of them would be some 20 GB.
+        assert_eq!(ways(&"里".repeat(60_000)).len(), MOST);
     }
 }

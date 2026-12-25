@@ -177,8 +177,12 @@ impl Player {
             }
             News::Volume { done: true, .. } => return,
             News::Volume { ask, .. } => {
-                self.aims.retain(|_, a| a.ask != ask);
-                self.held = None;
+                // One that was sent since, or to another output, is still on its way.
+                let of = self.aims.iter().find(|(_, a)| a.ask == ask);
+                if let Some(output) = of.map(|(output, _)| output.clone()) {
+                    self.aims.remove(&output);
+                    self.held.take_if(|h| h.output == output);
+                }
             }
             News::Queue { ask, items } => {
                 if let Some(queue) = self.queue.as_mut().filter(|q| q.ask == ask) {
@@ -360,9 +364,13 @@ impl Player {
         }
     }
 
-    /// `ask` is the queue's: another zone's has items of the same numbers.
+    /// `ask` is the queue's: another zone's has items of the same numbers. The item may have gone since it was drawn.
     pub fn play_from(&self, ask: u64, item: u64) {
-        if let Some(queue) = self.queue.as_ref().filter(|q| q.ask == ask) {
+        let there = |q: &&Queue| match &q.items {
+            Items::Told(items) => q.ask == ask && items.iter().any(|i| i.id == item),
+            _ => false,
+        };
+        if let Some(queue) = self.queue.as_ref().filter(there) {
             let zone = queue.zone.clone();
             self.order(Order::PlayFrom { zone, item });
         }
@@ -479,6 +487,8 @@ impl Player {
         };
         if let Some(to) = to {
             let output = held.output.clone();
+            // Let go of, this is the last: whatever becomes of it, the volume is not the person's from here any more.
+            self.held.take_if(|h| h.free);
             if let Some(held) = self.held.as_mut().filter(|_| up) {
                 held.louder = Some(Instant::now());
             }
@@ -540,9 +550,14 @@ impl Player {
         }
     }
 
+    /// An output of the zone goes to sleep, or wakes up. It may play in another one by now.
     pub fn sleep(&self, output: &str, on: bool) {
-        let output = output.into();
-        self.order(Order::Sleep { output, on });
+        if let Some(zone) = self.live() {
+            if zone.outputs.iter().any(|o| o.id == output) {
+                let output = output.into();
+                self.order(Order::Sleep { output, on });
+            }
+        }
     }
 
     /// What plays goes on in another zone, which is shown then.
@@ -687,6 +702,12 @@ mod tests {
         t.player.play_from(1, 7);
         let zone = "z1".into();
         assert_eq!(t.ordered(), [Order::PlayFrom { zone, item: 7 }]);
+        // Another took its place, and then there is none.
+        for items in [items(8), None] {
+            t.player.news(News::Queue { ask: 1, items });
+            t.player.play_from(1, 7);
+            assert_eq!(t.ordered(), []);
+        }
         t.player.choose_zone("z2");
         // Late, and of the other one.
         t.player.news(News::Queue {
@@ -728,6 +749,7 @@ mod tests {
         t.player.nudge("o1", true);
         t.player.hold("o1", 0.1);
         t.player.mute(true);
+        t.player.sleep("o1", true);
         t.player.choose_zone("z1");
         assert_eq!(t.ordered(), []);
         let far = Instant::now() + REPORT;
@@ -843,6 +865,58 @@ mod tests {
         t.told("Subscribed", at(6.));
         t.player.let_go();
         assert!(!t.player.holds());
+    }
+
+    #[test]
+    fn a_volume_that_was_let_go_of_is_sent_once() {
+        let mut t = test(None);
+        let both = |one: f64, two: f64| {
+            let mut told = zone(1, "playing", "A", 30);
+            let mut other = zone(2, "playing", "A", 30)["outputs"][0].clone();
+            told["outputs"][0]["volume"]["value"] = json!(one);
+            other["volume"]["value"] = json!(two);
+            told["outputs"].as_array_mut().unwrap().push(other);
+            json!({"zones": [told]})
+        };
+        t.told("Subscribed", both(50., 50.));
+        t.ordered();
+        t.player.hold("o1", 0.3);
+        t.player.hold("o1", 0.2);
+        t.player.let_go();
+        assert!(t.player.holds());
+        // It gets there, and the rest of the way is sent.
+        t.told("Subscribed", both(30., 50.));
+        assert_eq!(t.ordered().len(), 2);
+        // Somebody else was quicker, who is not to be fought.
+        assert!(!t.player.holds());
+        // What failed there is nothing to the one that is held now.
+        let failed = t.player.asks;
+        t.player.hold("o2", 0.4);
+        t.player.hold("o2", 0.1);
+        t.player.news(News::Volume {
+            ask: failed,
+            done: false,
+        });
+        assert!(t.player.holds() && !t.player.aims.contains_key("o1"));
+        let own = t.player.asks;
+        t.player.news(News::Volume {
+            ask: own,
+            done: false,
+        });
+        assert!(!t.player.holds());
+    }
+
+    #[test]
+    fn only_an_output_of_the_zone_is_put_to_sleep() {
+        let mut t = test(Some("o1"));
+        let two = json!([zone(1, "playing", "A", 1), zone(2, "playing", "B", 2)]);
+        t.told("Subscribed", json!({"zones": two}));
+        t.ordered();
+        t.player.sleep("o2", true);
+        assert_eq!(t.ordered(), []);
+        t.player.sleep("o1", true);
+        let (output, on) = ("o1".into(), true);
+        assert_eq!(t.ordered(), [Order::Sleep { output, on }]);
     }
 
     #[test]

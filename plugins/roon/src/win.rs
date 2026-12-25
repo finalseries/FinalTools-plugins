@@ -2,6 +2,7 @@
 //! not do for a window.
 
 use std::sync::mpsc::channel;
+use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, GetMessageW, PeekMessageW, PostThreadMessageW, SendMessageW,
     SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
     MB_ICONWARNING, MSG, PM_NOREMOVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WM_GETICON, WM_HOTKEY, WM_QUIT, WM_SETICON, WM_USER,
+    WM_HOTKEY, WM_QUIT, WM_SETICON, WM_USER,
 };
 
 use crate::keys::{Combo, Press};
@@ -183,14 +184,26 @@ fn handle_of(window: &gpui::Window) -> Option<HWND> {
     }
 }
 
+/// The icon of all windows there will be: one that is made for each would stay behind. Zero when Windows made none.
+fn icon() -> isize {
+    static ICON: OnceLock<isize> = OnceLock::new();
+    *ICON.get_or_init(|| {
+        let png = include_bytes!("../icon.png");
+        // SAFETY: the picture outlives the call that reads it.
+        let icon =
+            unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) };
+        icon.map_or(0, |i| i.0 as isize)
+    })
+}
+
 /// The window's icon, and an edge as dark as the rest: the system's own setting may be another than FinalTools'.
 pub fn dress(window: &gpui::Window, dark: bool) {
     let Some(hwnd) = handle_of(window) else {
         return;
     };
     let dark = i32::from(dark);
-    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
-    // icon is made once for a window.
+    // SAFETY: the window is this thread's and lives; the number outlives the call that reads it. The icon stays until the
+    // process ends.
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -198,16 +211,9 @@ pub fn dress(window: &gpui::Window, dark: bool) {
             (&raw const dark).cast(),
             size_of_val(&dark) as u32,
         );
-        let has = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 == 0 {
-            let png = include_bytes!("../icon.png");
-            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
-            if let Ok(icon) = icon {
-                for which in [ICON_BIG, ICON_SMALL] {
-                    let icon = LPARAM(icon.0 as isize);
-                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-                }
-            }
+        for which in [ICON_BIG, ICON_SMALL] {
+            let icon = LPARAM(icon());
+            SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
         }
     }
 }

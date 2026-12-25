@@ -6,9 +6,10 @@
 //! walks through it. What is found remembers the way that led to it, since the keys of a list are only good while it is
 //! open: to play something is to walk there again.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -17,7 +18,7 @@ use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
 use crate::link::Input;
-use crate::Bell;
+use crate::{lock, Bell};
 
 /// Of each kind at first, in each way to write the words.
 const FIRST: usize = 20;
@@ -52,12 +53,17 @@ struct Way {
 struct Step {
     title: String,
     subtitle: String,
+    image: Option<String>,
+    group: Option<Kind>,
     place: usize,
 }
 
 impl Step {
     fn is(&self, item: &Item) -> bool {
-        (&self.title, &self.subtitle) == (&item.title, &item.subtitle)
+        // How much was found of a kind may be another number each time.
+        let kind = self.group.is_some() && self.group == item.group;
+        self.title == item.title
+            && (kind || (&self.subtitle, &self.image) == (&item.subtitle, &item.image))
     }
 }
 
@@ -66,6 +72,8 @@ impl From<&Item> for Step {
         Step {
             title: item.title.clone(),
             subtitle: item.subtitle.clone(),
+            image: item.image.clone(),
+            group: item.group,
             place: item.place,
         }
     }
@@ -166,10 +174,6 @@ pub struct Finder {
     state: Arc<Mutex<State>>,
 }
 
-fn locked<T>(own: &Mutex<T>) -> MutexGuard<'_, T> {
-    own.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Finder {
     pub fn new(orders: Sender<Input>, bell: Bell) -> Finder {
         Finder {
@@ -181,7 +185,7 @@ impl Finder {
     }
 
     pub fn found(&self) -> Option<Found> {
-        let state = locked(&self.state);
+        let state = lock(&self.state);
         state.search.as_ref().map(|s| Found {
             text: s.text.clone(),
             busy: s.busy > 0,
@@ -191,28 +195,28 @@ impl Finder {
     }
 
     pub fn opened(&self) -> Option<Opened> {
-        locked(&self.state).opened.last().cloned()
+        lock(&self.state).opened.last().cloned()
     }
 
     /// What there is to say since the last time.
     pub fn told(&self) -> Vec<Told> {
-        std::mem::take(&mut locked(&self.state).told)
+        std::mem::take(&mut lock(&self.state).told)
     }
 
     /// Nothing is searched for.
     pub fn clear(&self) {
-        let mut state = locked(&self.state);
+        let mut state = lock(&self.state);
         state.number += 1;
         (state.search, state.opened) = (None, Vec::new());
     }
 
     /// Back to the list before; false when there is none.
     pub fn back(&self) -> bool {
-        locked(&self.state).opened.pop().is_some()
+        lock(&self.state).opened.pop().is_some()
     }
 
     fn slot(&self, n: usize) -> Arc<Slot> {
-        let mut slots = locked(&self.slots);
+        let mut slots = lock(&self.slots);
         while slots.len() <= n {
             slots.push(Arc::default());
         }
@@ -223,7 +227,7 @@ impl Finder {
     pub fn search(&self, text: &str, output: &str) {
         let ways = chinese::ways(text);
         let number = {
-            let mut state = locked(&self.state);
+            let mut state = lock(&self.state);
             state.number += 1;
             state.opened.clear();
             state.search = Some(Search {
@@ -249,12 +253,12 @@ impl Finder {
     }
 
     fn wanted(&self, number: u64) -> bool {
-        let state = locked(&self.state);
+        let state = lock(&self.state);
         state.search.as_ref().is_some_and(|s| s.number == number)
     }
 
     fn change(&self, number: u64, how: impl FnOnce(&mut Search)) {
-        let mut state = locked(&self.state);
+        let mut state = lock(&self.state);
         if let Some(search) = state.search.as_mut().filter(|s| s.number == number) {
             how(search);
             search.sections = Arc::new(together(&search.found));
@@ -275,15 +279,12 @@ impl Finder {
         let first = {
             let mut walk = walk();
             walk.search(text)?;
-            walk.load(0, PART)?
+            walk.all()?
         };
-        let (mut groups, tops): (Vec<&Item>, Vec<&Item>) =
-            first.items.iter().partition(|i| i.group.is_some());
-        let tops: Vec<Entry> = tops
-            .into_iter()
-            .filter(|i| i.key.is_some())
-            .map(|i| entry(i, Kind::Other, &way(vec![])))
-            .collect();
+        let (mut groups, tops): (Vec<Item>, Vec<Item>) =
+            first.into_iter().partition(|i| i.group.is_some());
+        let tops = entries(&tops, Kind::Other, &way(vec![]));
+        let mut good = !tops.is_empty() || groups.is_empty();
         if !tops.is_empty() {
             let top = Section {
                 kind: None,
@@ -294,7 +295,7 @@ impl Finder {
             self.change(number, |s| s.found[n].push(top));
         }
         groups.sort_by_key(|g| g.group);
-        for group in groups {
+        for group in &groups {
             let Some(kind) = group.group else { continue };
             let way = way(vec![group.into()]);
             // Let go after each, for what the person wants meanwhile.
@@ -306,18 +307,21 @@ impl Finder {
                 Err(_) => continue,
             };
             drop(walk);
-            let entries: Vec<Entry> = page.items.iter().map(|i| entry(i, kind, &way)).collect();
+            good = true;
             let section = Section {
                 kind: Some(kind),
-                more: page.count > entries.len(),
-                entries,
+                more: page.next.is_some(),
+                entries: entries(&page.items, kind, &way),
                 ways: vec![way],
             };
             if !section.entries.is_empty() {
                 self.change(number, |s| s.found[n].push(section));
             }
         }
-        Ok(())
+        match good {
+            true => Ok(()),
+            false => Err(Stop::Failed),
+        }
     }
 
     /// Opens the list of `entry`.
@@ -339,7 +343,7 @@ impl Finder {
 
     fn open_ways(&self, of: Option<Entry>, kind: Kind, ways: Vec<Way>, output: &str) {
         let number = {
-            let mut state = locked(&self.state);
+            let mut state = lock(&self.state);
             state.number += 1;
             let number = state.number;
             state.opened.push(Opened {
@@ -357,14 +361,9 @@ impl Finder {
     }
 
     fn read(&self, number: u64, kind: Kind, ways: Vec<Way>, output: &str) {
-        let wanted = || {
-            locked(&self.state)
-                .opened
-                .iter()
-                .any(|o| o.number == number)
-        };
+        let wanted = || lock(&self.state).opened.iter().any(|o| o.number == number);
         let change = |how: &dyn Fn(&mut Opened)| {
-            let mut state = locked(&self.state);
+            let mut state = lock(&self.state);
             if let Some(opened) = state.opened.iter_mut().find(|o| o.number == number) {
                 how(opened);
                 drop(state);
@@ -376,7 +375,7 @@ impl Finder {
         for (n, mut way) in ways.into_iter().enumerate() {
             let slot = self.slot(way.slot);
             let mut walk = self.walk(way.slot, &slot, output, true, &wanted);
-            let of_one = locked(&self.state)
+            let of_one = lock(&self.state)
                 .opened
                 .iter()
                 .any(|o| o.number == number && o.of.is_some());
@@ -384,7 +383,8 @@ impl Finder {
                 walk.go(&way)?;
                 let mut page = walk.load(0, PART)?;
                 for _ in 0..DEEPEST {
-                    let Some(only) = page.only().filter(|_| of_one) else {
+                    // A lone song is what the person looks for, and what can be done with it is no list of music.
+                    let Some(only) = page.only().filter(|i| of_one && i.list) else {
                         break;
                     };
                     let step = Step::from(only);
@@ -392,18 +392,14 @@ impl Finder {
                     way.steps.push(step);
                     page = walk.load(0, PART)?;
                 }
-                let mut from = 0;
                 loop {
-                    let items = page.items.iter().filter(|i| !i.whole && i.act.is_none());
-                    let entries = items.filter(|i| i.key.is_some());
-                    found[n].extend(entries.map(|i| entry(i, kind, &way)));
+                    found[n].extend(entries(&page.items, kind, &way));
                     let all = Arc::new(mixed(&found));
                     change(&|o| o.entries = all.clone());
-                    from += PART;
-                    if from >= page.count.min(MOST) {
+                    let Some(next) = page.next.filter(|n| *n < MOST) else {
                         return Ok(());
-                    }
-                    page = walk.load(from, PART)?;
+                    };
+                    page = walk.load(next, PART)?;
                 }
             };
             match read() {
@@ -417,7 +413,7 @@ impl Finder {
 
     /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done.
     pub fn act(&self, entry: &Entry, act: Act, output: &str) {
-        if std::mem::replace(&mut locked(&self.state).acting, true) {
+        if std::mem::replace(&mut lock(&self.state).acting, true) {
             return;
         }
         let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());
@@ -437,7 +433,7 @@ impl Finder {
                 (Err(_), _) => ("Roon 没有执行这个操作".into(), true),
             };
             {
-                let mut state = locked(&finder.state);
+                let mut state = lock(&finder.state);
                 state.acting = false;
                 if !text.is_empty() {
                     state.told.push(Told { text, wrong });
@@ -449,7 +445,7 @@ impl Finder {
 
     /// Something is about to be played.
     pub fn acting(&self) -> bool {
-        locked(&self.state).acting
+        lock(&self.state).acting
     }
 
     /// The session, once nobody else walks in it.
@@ -463,14 +459,14 @@ impl Finder {
     ) -> Walk<'a> {
         let place = if first {
             slot.waiting.fetch_add(1, Ordering::Relaxed);
-            let place = locked(&slot.place);
+            let place = lock(&slot.place);
             slot.waiting.fetch_sub(1, Ordering::Relaxed);
             place
         } else {
             while slot.waiting.load(Ordering::Relaxed) > 0 {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            locked(&slot.place)
+            lock(&slot.place)
         };
         Walk {
             orders: &self.orders,
@@ -524,7 +520,8 @@ impl Walk<'_> {
     fn list_after(&mut self, body: Value) -> Result<u64, Stop> {
         match self.step(body)? {
             Answer::List(level) => Ok(level),
-            Answer::Done => Err(Stop::Failed),
+            // It did something instead, and is not to do it once more.
+            Answer::Done => Err(Stop::Said("Roon 没有打开它".into())),
             Answer::Said { text, .. } => Err(Stop::Said(text)),
         }
     }
@@ -542,7 +539,22 @@ impl Walk<'_> {
         browse::page(&self.call("load", body)?, from).ok_or(Stop::Failed)
     }
 
+    /// The list that is open, up to [`MOST`].
+    fn all(&mut self) -> Result<Vec<Item>, Stop> {
+        let mut items = Vec::new();
+        let mut from = Some(0);
+        while let Some(at) = from {
+            let page = self.load(at, PART)?;
+            items.extend(page.items);
+            from = page.next.filter(|n| *n < MOST);
+        }
+        Ok(items)
+    }
+
     fn enter(&mut self, item: &Item) -> Result<(), Stop> {
+        if item.does {
+            return Err(Stop::Failed);
+        }
         let key = item.key.as_ref().ok_or(Stop::Failed)?;
         self.list_after(browse::open(&self.session, self.output, key))?;
         Ok(())
@@ -569,9 +581,14 @@ impl Walk<'_> {
             let near = self.load(step.place, 1)?;
             let mut item = near.items.into_iter().find(|i| step.is(i));
             if item.is_none() {
-                // The list is another by now.
-                let all = self.load(0, PART)?;
-                item = all.items.into_iter().find(|i| step.is(i));
+                // The list is another by now. Where it was, nobody could tell it from one that looks the same; here it may
+                // be any of them.
+                let mut same = self.all()?.into_iter().filter(|i| step.is(i));
+                item = same.next();
+                if same.next().is_some() {
+                    let why = "有几个看起来一样的，请重新搜索后再选";
+                    return Err(Stop::Said(why.into()));
+                }
             }
             self.enter(&item.ok_or(Stop::Failed)?)?;
         }
@@ -598,6 +615,13 @@ impl Walk<'_> {
     }
 }
 
+/// Those that can be opened or played. What does something at once has no place among music.
+fn entries(items: &[Item], kind: Kind, list: &Way) -> Vec<Entry> {
+    let music = |i: &&Item| i.key.is_some() && !i.whole && !i.does;
+    let music = items.iter().filter(music);
+    music.map(|i| entry(i, kind, list)).collect()
+}
+
 fn entry(item: &Item, kind: Kind, list: &Way) -> Entry {
     let mut way = list.clone();
     way.steps.push(item.into());
@@ -619,15 +643,18 @@ fn entry(item: &Item, kind: Kind, list: &Way) -> Entry {
 fn mixed(found: &[Vec<Entry>]) -> Vec<Entry> {
     let mut all: Vec<Entry> = Vec::new();
     let longest = found.iter().map(Vec::len).max().unwrap_or(0);
-    let same = |a: &Entry, b: &Entry| {
-        // One list may have two songs of the same name.
-        a.way.slot != b.way.slot
-            && (&a.title, &a.subtitle, &a.image, a.kind)
-                == (&b.title, &b.subtitle, &b.image, b.kind)
-    };
+    // How often each is there so far, in all and in each list. One list may have two songs of the same name.
+    let mut seen: HashMap<_, (usize, Vec<usize>)> = HashMap::new();
     for n in 0..longest {
-        for entry in found.iter().filter_map(|f| f.get(n)) {
-            if !all.iter().any(|a| same(a, entry)) {
+        for (list, entry) in found.iter().enumerate() {
+            let Some(entry) = entry.get(n) else { continue };
+            let same = (&entry.title, &entry.subtitle, &entry.image, entry.kind);
+            let (taken, own) = seen
+                .entry(same)
+                .or_insert_with(|| (0, vec![0; found.len()]));
+            own[list] += 1;
+            if own[list] > *taken {
+                *taken += 1;
                 all.push(entry.clone());
             }
         }
@@ -656,6 +683,7 @@ fn together(found: &[Vec<Section>]) -> Vec<Section> {
 pub mod tests {
     use super::*;
     use crate::core::library::{Library, Song};
+    use serde_json::json;
     use std::time::Instant;
 
     pub const SONGS: [Song; 9] = [
@@ -685,7 +713,7 @@ pub mod tests {
                 else {
                     continue;
                 };
-                if let Some(body) = locked(&own).answer(method, &body) {
+                if let Some(body) = lock(&own).answer(method, &body) {
                     let _ = answer.send(body);
                 }
             }
@@ -743,7 +771,7 @@ pub mod tests {
             assert_eq!(kinds, [Kind::Track, Kind::Album, Kind::Artist]);
             // What was typed comes first.
             assert_eq!(found.sections[2].entries[0].title, typed);
-            assert!(locked(&library).searched.contains(&typed.to_string()));
+            assert!(lock(&library).searched.contains(&typed.to_string()));
         }
         let (finder, _) = with(&SONGS);
         let found = search(&finder, "发");
@@ -756,7 +784,7 @@ pub mod tests {
     fn one_way_to_write_it_is_one_search_and_each_is_there_once() {
         let (finder, library) = with(&SONGS);
         let found = search(&finder, "月光");
-        assert_eq!(locked(&library).searched, ["月光"]);
+        assert_eq!(lock(&library).searched, ["月光"]);
         // Two songs of one name are two.
         assert_eq!(of(&found, Kind::Track), ["月光码头", "月光", "月光"]);
         // Both ways find it, for its artist and for its name.
@@ -764,6 +792,47 @@ pub mod tests {
         let (finder, _) = with(&songs);
         let found = search(&finder, "周杰伦");
         assert_eq!(of(&found, Kind::Track), ["周杰伦 周杰倫"]);
+    }
+
+    #[test]
+    fn as_many_of_a_name_as_the_list_with_the_most() {
+        let entry = |slot, title: &str| {
+            let item = json!({"title": title, "item_key": "k"});
+            let page = browse::page(&json!({"items": [item]}), 0).unwrap();
+            let way = Way {
+                slot,
+                text: String::new(),
+                steps: vec![],
+            };
+            entry(&page.items[0], Kind::Track, &way)
+        };
+        let one = vec![entry(0, "A"), entry(0, "B")];
+        let two = vec![entry(1, "A"), entry(1, "A"), entry(1, "C")];
+        assert_eq!(
+            titles(&mixed(&[one.clone(), two.clone()])),
+            ["A", "B", "A", "C"]
+        );
+        assert_eq!(titles(&mixed(&[two, one])), ["A", "A", "B", "C"]);
+    }
+
+    #[test]
+    fn what_looks_the_same_is_not_taken_for_it() {
+        let song = |cover| ("歌", "A", "B", 1, cover);
+        let play = |then: &[Song]| {
+            let (finder, library) = with(&[song("1"), song("2")]);
+            let first = search(&finder, "歌").sections[0].entries[0].clone();
+            *lock(&library) = Library::new(then);
+            let told = act(&finder, &first, Act::Now);
+            let done = lock(&library).done.len();
+            (told.first().map(|t| t.text.contains("重新搜索")), done)
+        };
+        assert_eq!(play(&[song("2"), song("1")]), (None, 1));
+        assert_eq!(play(&[song("2")]), (Some(false), 0));
+        // Any of the two may be it.
+        let twice = [song("2"), song("1"), song("1")];
+        assert_eq!(play(&twice), (Some(true), 0));
+        // More was found than before.
+        assert_eq!(play(&[song("1"), song("2"), song("3")]), (None, 1));
     }
 
     #[test]
@@ -778,6 +847,13 @@ pub mod tests {
         assert!(search(&finder, "周杰伦").failed);
         finder.clear();
         assert!(finder.found().is_none());
+        // Nor when it went away with only the kinds told.
+        let (finder, library) = with(&SONGS);
+        lock(&library).shut = true;
+        assert!(search(&finder, "月光").failed);
+        lock(&library).direct = 1;
+        let found = search(&finder, "月光");
+        assert!(!found.failed && found.sections.len() == 1);
     }
 
     #[test]
@@ -800,15 +876,15 @@ pub mod tests {
         search(&finder, "Moon");
         act(&finder, &songs[1], Act::Queue);
         let done = ["Play Now: 夜曲", "Add Next: 晴天", "Queue: 晴天"];
-        assert_eq!(locked(&library).done, done);
+        assert_eq!(lock(&library).done, done);
         let album = entry(&found, Kind::Album, "叶惠美");
         act(&finder, &album, Act::Shuffle);
-        assert_eq!(locked(&library).done.pop().unwrap(), "Shuffle: 叶惠美");
+        assert_eq!(lock(&library).done.pop().unwrap(), "Shuffle: 叶惠美");
         // One that is there no more.
-        locked(&library).done.clear();
-        *locked(&library) = Library::new(&SONGS[4..]);
+        lock(&library).done.clear();
+        *lock(&library) = Library::new(&SONGS[4..]);
         let told = act(&finder, &songs[0], Act::Now);
-        assert!(told[0].wrong && locked(&library).done.is_empty());
+        assert!(told[0].wrong && lock(&library).done.is_empty());
     }
 
     #[test]
@@ -828,7 +904,7 @@ pub mod tests {
         assert_eq!(titles(&songs.entries), ["夜曲", "髮如雪"]);
         assert!(!songs.entries[0].opens);
         act(&finder, &songs.entries[1], Act::Now);
-        assert_eq!(locked(&library).done, ["Play Now: 髮如雪"]);
+        assert_eq!(lock(&library).done, ["Play Now: 髮如雪"]);
         assert!(finder.back());
         assert_eq!(titles(&list(&finder).entries), ["十一月的蕭邦"]);
         assert!(finder.back() && !finder.back());
@@ -856,5 +932,33 @@ pub mod tests {
         finder.open_all(section, "o1");
         let last = list(&finder).entries[249].clone();
         assert_eq!(last.title, "歌 249");
+    }
+
+    #[test]
+    fn a_server_may_give_less_than_it_was_asked_for() {
+        let name = |n: usize| -> &'static str { Box::leak(format!("歌 {n}").into_boxed_str()) };
+        let songs: Vec<Song> = (0..150).map(|n| (name(n), "A", "B", 1, "1")).collect();
+        let (finder, library) = with(&songs);
+        (lock(&library).part, lock(&library).direct) = (40, 150);
+        // The kinds come after what the server puts before them.
+        let found = search(&finder, "歌");
+        let first = &found.sections[0];
+        assert_eq!((first.kind, first.entries.len()), (None, 150));
+        finder.open_all(&found.sections[1], "o1");
+        let all = list(&finder).entries;
+        assert_eq!(all.len(), 150);
+        assert!((0..150).all(|n| all[n].title == name(n)));
+    }
+
+    #[test]
+    fn a_lone_song_is_there_to_be_played() {
+        let (finder, library) = with(&[("歌", "A", "专辑", 1, "1")]);
+        lock(&library).plain = true;
+        let found = search(&finder, "专辑");
+        finder.open(&found.sections[0].entries[0], "o1");
+        let songs = list(&finder).entries;
+        assert_eq!(titles(&songs), ["歌"]);
+        act(&finder, &songs[0], Act::Now);
+        assert_eq!(lock(&library).done, ["Play Now: 歌"]);
     }
 }

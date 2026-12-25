@@ -136,6 +136,11 @@ impl Run {
         }
     }
 
+    /// The process's number, by which its windows are known.
+    pub fn pid(&self) -> u32 {
+        self.host.pid()
+    }
+
     /// The bytes of memory that are the process's alone.
     pub fn memory(&self) -> u64 {
         self.host.ender().memory().expect("it runs")

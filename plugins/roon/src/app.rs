@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
@@ -149,8 +149,8 @@ struct Desk {
     /// Leaves the foreground to whoever has it.
     quiet: bool,
     window: Option<(WindowHandle<Board>, Arc<Mutex<Engine>>, Remote)>,
-    /// Nothing that draws is there.
-    bare: bool,
+    /// Nothing that draws is there, since then.
+    bare: Option<Instant>,
     /// Where the window was last.
     place: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
@@ -193,8 +193,10 @@ impl Desk {
                 if let Some((window, ..)) = self.window.take() {
                     let _ = window.update(cx, |_, window, _| window.remove_window());
                     self.strip(cx).await;
-                    cx.background_executor().timer(LET_GO).await;
                 }
+                // The person may have closed it just now.
+                let rest = self.bare.map(|at| LET_GO.saturating_sub(at.elapsed()));
+                cx.background_executor().timer(rest.unwrap_or(LET_GO)).await;
             }
         }
     }
@@ -202,7 +204,7 @@ impl Desk {
     /// Lets go of all that draws, once there is no window.
     async fn strip(&mut self, cx: &mut AsyncApp) {
         let bare = cx.update(|cx| cx.request_windowing(WindowingRequest::Headless));
-        self.bare = bare.await.is_ok();
+        self.bare = bare.await.is_ok().then(Instant::now);
     }
 
     fn tell(
@@ -216,7 +218,7 @@ impl Desk {
     }
 
     async fn show(&mut self, engine: Arc<Mutex<Engine>>, begin: Begin, cx: &mut AsyncApp) {
-        if std::mem::take(&mut self.bare) {
+        if self.bare.take().is_some() {
             let all = WindowingRequest::Windowed(gpui::GraphicalEnvironment::detect());
             // Without it there is no window, which is told below.
             let _ = cx.update(|cx| cx.request_windowing(all)).await;
@@ -253,6 +255,7 @@ impl Desk {
                 );
                 lock(&engine).close();
                 remote.close();
+                self.strip(cx).await;
             }
         }
     }

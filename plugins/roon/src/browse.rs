@@ -11,7 +11,7 @@ const HIERARCHY: &str = "search";
 pub const PART: usize = 100;
 
 /// What music can be found as, in the order it is shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
     Track,
     Album,
@@ -54,6 +54,8 @@ pub struct Page {
     /// How many there are, and those that came. One that does not read is left out.
     pub count: usize,
     pub items: Vec<Item>,
+    /// Where the next part starts. The server may give fewer than it was asked for. None at the end, or when nothing came.
+    pub next: Option<usize>,
 }
 
 impl Page {
@@ -84,6 +86,8 @@ pub struct Item {
     pub group: Option<Kind>,
     /// It leads to what can be done with all of the list it is in.
     pub whole: bool,
+    /// It does something at once, which may be nothing that is known here.
+    pub does: bool,
     pub act: Option<Act>,
 }
 
@@ -195,15 +199,17 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             acts,
             group: (list && results).then(|| Kind::of(&title)),
             whole: acts && whole && subtitle.is_empty(),
+            does: hint == Some("action"),
             act: act.filter(|_| hint == Some("action")),
             title,
             subtitle,
         })
     });
-    let items = items.collect::<Vec<_>>();
+    let next = from + all.len();
     Some(Page {
-        count: if items.is_empty() { from } else { count },
-        items,
+        count,
+        items: items.collect(),
+        next: (next > from && next < count).then_some(next),
     })
 }
 
@@ -253,7 +259,8 @@ mod tests {
             ],
         });
         let page = page(&body, 100).unwrap();
-        assert_eq!(page.count, 250);
+        // All that came count, also what does not read.
+        assert_eq!((page.count, page.next), (250, Some(105)));
         let items = page.items.iter();
         let items: Vec<_> = items
             .map(|i| (i.place, i.title.as_str(), i.key.as_deref()))
@@ -266,6 +273,12 @@ mod tests {
         ];
         assert_eq!(items, expected);
         assert_eq!(super::page(&json!({}), 0), None);
+        let next = |count, items: Value, from| {
+            let body = json!({"list": {"count": count}, "items": items});
+            super::page(&body, from).unwrap().next
+        };
+        assert_eq!(next(3, json!([{}, {}]), 1), None);
+        assert_eq!(next(3, json!([]), 1), None, "it would never end");
     }
 
     #[test]
@@ -294,6 +307,8 @@ mod tests {
         assert_eq!(group("Tracks", "Somebody", list), None);
         let act = |hint| read("Queue", "", hint).unwrap().act;
         assert_eq!((act(Some("action")), act(acts)), (Some(Act::Queue), None));
+        let does = |hint| read("Something New", "", hint).unwrap().does;
+        assert!(does(Some("action")) && !does(acts) && !does(None));
         let whole = |title, subtitle| read(title, subtitle, acts).unwrap().whole;
         assert!(whole("Play Album", "") && !whole("Play Album", "Somebody"));
         assert!(!whole("Play Dead", ""));

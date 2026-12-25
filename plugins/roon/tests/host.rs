@@ -5,7 +5,7 @@
 
 mod core;
 
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use core::library::Library;
@@ -22,14 +22,14 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, IsWindowVisible, PostMessageW, WM_CHAR, WM_CLOSE, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CHAR,
+    WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 const SOON: Duration = Duration::from_secs(20);
 
-/// The windows that are the player's by their title.
-fn windows() -> Vec<HWND> {
+/// The player's windows of this process: the person at this computer may have one open too.
+fn windows(process: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, all: LPARAM) -> BOOL {
         // SAFETY: `all` is the list below, which lives until `EnumWindows` returns.
         unsafe { (*(all.0 as *mut Vec<HWND>)).push(window) };
@@ -39,15 +39,18 @@ fn windows() -> Vec<HWND> {
     // SAFETY: the list outlives the call, and only `each` touches it meanwhile.
     unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)).unwrap() };
     all.retain(|window| {
-        let mut title = [0; 200];
-        // SAFETY: a window that is gone has no title.
+        let (mut title, mut of) = ([0; 200], 0);
+        // SAFETY: a window that is gone has no title and no process. The number outlives the call that writes it.
         let (len, seen) = unsafe {
+            GetWindowThreadProcessId(*window, Some(&raw mut of));
             (
                 GetWindowTextW(*window, &mut title),
                 IsWindowVisible(*window),
             )
         };
-        seen.as_bool() && String::from_utf16_lossy(&title[..len as usize]) == "Roon 播放器"
+        of == process
+            && seen.as_bool()
+            && String::from_utf16_lossy(&title[..len as usize]) == "Roon 播放器"
     });
     all
 }
@@ -143,20 +146,23 @@ fn it_plays_searches_and_ends() {
             say.send(String::new()).unwrap();
         }
     });
-    let wait = |what: &str| loop {
-        match asked.recv_timeout(SOON) {
-            Ok(one) if one == what => return,
-            Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => panic!("no {what} in {SOON:?}"),
-            Err(e) => panic!("{e}"),
+    // The next one that is as it should be. All that come before it have the same time together.
+    let next = |what: &str, is: &dyn Fn(&str) -> bool| {
+        let limit = Instant::now() + SOON;
+        loop {
+            match asked.recv_timeout(limit.saturating_duration_since(Instant::now())) {
+                Ok(one) if is(&one) => return one,
+                Ok(_) if Instant::now() < limit => {}
+                _ => panic!("no {what} in {SOON:?}"),
+            }
         }
     };
-    // The person at this computer may have one open.
-    let others = windows();
-    let own = || windows().into_iter().find(|w| !others.contains(w));
+    let wait = |what: &str| drop(next(what, &|one| one == what));
 
     let began = Instant::now();
     let (mut run, actions) = Run::open(&exe, Record::Data(kept.write()));
+    let process = run.pid();
+    let own = || windows(process).pop();
     let window = until("window", own);
     println!("window after {} ms", began.elapsed().as_millis());
     wait("get_image");
@@ -167,19 +173,15 @@ fn it_plays_searches_and_ends() {
     let actions = run.tell(|h| h.open(Some(Record::Data(kept.write()))));
     // The button is there once the window was drawn with the zone.
     go_on(&mut run, actions);
-    assert_eq!(windows().len(), others.len() + 1);
+    assert_eq!(windows(process), [window]);
     press_main(window);
     wait("control");
     for unit in "专辑".encode_utf16() {
         post(window, WM_CHAR, unit.into(), 1);
     }
-    let mut both = Vec::new();
-    while both.len() < 2 {
-        let one = asked.recv_timeout(SOON).expect("two searches");
-        both.extend(one.strip_prefix("search ").map(String::from));
-    }
+    let mut both = ["one", "other"].map(|_| next("search", &|one| one.starts_with("search ")));
     both.sort();
-    assert_eq!(both, ["专辑", "專輯"]);
+    assert_eq!(both, ["search 专辑", "search 專輯"]);
     println!("open: {:.1} MB", run.memory() as f64 / 1e6);
 
     // FinalTools hears of it when the window is closed, the server is left, and the process stays.
@@ -201,6 +203,16 @@ fn it_plays_searches_and_ends() {
     run.quit();
     wait("");
     until("end of the window", || own().is_none().then_some(()));
+
+    // Also when it was closed only just before.
+    let (mut run, _) = Run::open(&exe, Record::Data(kept.write()));
+    let process = run.pid();
+    let window = until("third window", || windows(process).pop());
+    wait("get_image");
+    post(window, WM_CLOSE, 0, 0);
+    run.wait(SOON, |a| matches!(a, Action::Close));
+    run.quit();
+    wait("");
 }
 
 /// Whether this process could have the hotkey, which it gives back at once.
