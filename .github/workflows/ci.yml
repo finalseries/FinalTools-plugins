@@ -197,15 +197,16 @@ jobs:
         env:
           PLUGINS: ${{ needs.released.outputs.plugins }}
         run: |
+          shopt -s nullglob
           short=0
           for plugin in $(jq -r '.[]' <<< "$PLUGINS" | tr -d '\r'); do
-            found=$(ls dist/packages/"$plugin"-[0-9]*.zip 2>/dev/null | wc -l)
-            if (( found != 1 )); then echo "::error::$plugin: $found packages, not 1"; short=1; fi
+            found=(dist/packages/"$plugin"-[0-9]*.zip)
+            if (( ${#found[@]} != 1 )); then echo "::error::$plugin: ${#found[@]} packages, not 1"; short=1; fi
           done
-          expected=$(jq length <<< "$PLUGINS")
-          got=$(ls dist/packages/*.zip 2>/dev/null | wc -l)
-          echo "$got packages for $expected plug-ins"
-          (( short == 0 && got == expected ))
+          expected=$(jq length <<< "$PLUGINS" | tr -d '\r')
+          got=(dist/packages/*.zip)
+          echo "${#got[@]} packages for $expected plug-ins"
+          (( short == 0 && ${#got[@]} == expected ))
       - run: sha256sum dist/packages/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
