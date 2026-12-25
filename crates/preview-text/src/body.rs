@@ -47,6 +47,9 @@ const WRAP: &str = "text.wrap";
 
 const ENCODING: usize = 5;
 
+const READING: &str = "正在读取…";
+const NOTHING: &str = "没有文字";
+
 /// What the languages have: on what [`preview_window::look::LIGHT`] has behind it, and on that of the dark one.
 fn colour(class: Class, is_dark: bool) -> Color {
     let (light, dark) = match class {
@@ -259,17 +262,10 @@ impl Ink<'_> {
             text,
             size: self.size,
             high: self.high,
-            room: f32::INFINITY,
+            room: 0.0,
+            wraps: false,
+            tab: self.size,
             from_right: false,
-        }
-    }
-
-    /// The same as it is measured, in units.
-    fn scaled<'t>(&self, code: &Code<'t>) -> Code<'t> {
-        Code {
-            room: code.room * self.size,
-            from_right: code.from_right,
-            ..self.code(code.text)
         }
     }
 
@@ -290,7 +286,7 @@ impl Ink<'_> {
                 continue;
             }
             let shown = first..n - usize::from(is_tab);
-            let range = line.within(&shown);
+            let range = line.places(&shown);
             if !range.is_empty() {
                 let colours = look.colours(line, shown);
                 let at = (at.0 + from * self.size, at.1);
@@ -309,8 +305,14 @@ impl Pen for Ink<'_> {
         clusters
     }
 
-    fn rows(&self, code: &Code) -> Rows {
-        let mut rows = self.to.rows(&self.scaled(code));
+    fn lay(&self, code: &Code) -> Rows {
+        let mut rows = self.to.lay(&Code {
+            size: self.size,
+            high: self.high,
+            room: code.room * self.size,
+            tab: code.tab * self.size,
+            ..*code
+        });
         rows.wide /= self.size;
         rows
     }
@@ -330,7 +332,7 @@ impl Paint<'_> {
         } else {
             self.doc.spans(&line.range)
         };
-        let from = line.within(&cells).start;
+        let from = line.places(&cells).start;
         let dark = self.look.dark;
         let of = |class| colour(class, dark);
         let mut colours = line.colours(cells, spans, of, self.look.quiet);
@@ -363,6 +365,7 @@ impl body::Body for Body {
                 wide: self.wraps.then_some(room),
                 digit,
                 seen: room,
+                size: (size, high),
             },
             is_code: self.lang.is_some_and(|lang| lang != Lang::Markdown),
             rows: ((area.h - 2.0 * ABOVE) / high).max(1.0),
@@ -384,20 +387,12 @@ impl body::Body for Body {
             let is_first = last.replace(row.line) != Some(row.line);
             match &row.row {
                 Row::Cells(cells) => ink.cells(line, cells, (x, y), area.w, &paint),
-                Row::Of(n, of) => {
-                    let block = &line.blocks[*n];
+                Row::Of(n) => {
                     // All of it is drawn with the first of its rows that is seen.
-                    if is_first || *of == 0 {
-                        let cells = line.cells_in(&block.shown);
-                        let colours = paint.colours(line, cells);
-                        let code = Code {
-                            text: &line.shown[block.shown.clone()].replace('\t', " "),
-                            room: block.room,
-                            from_right: line.right == Some(true),
-                            ..ink.code("")
-                        };
-                        let at = (x, y - *of as f32 * high);
-                        to.code(&ink.scaled(&code), at, &colours);
+                    if let Some(laid) = line.laid.as_ref().filter(|_| is_first) {
+                        let colours = paint.colours(line, 0..line.cells.len());
+                        let at = (x, y - *n as f32 * high);
+                        to.laid(laid, &line.shown, at, &colours);
                     }
                 }
                 Row::Left(_) => {
@@ -433,8 +428,13 @@ impl body::Body for Body {
 
     fn says(&self) -> String {
         let (line, lines) = (self.page.borrow().top().line + 1, self.doc.lines());
-        let mut says = format!("第 {line} 行起，共 {lines} 行");
-        if self.coming {
+        let is_coming = self.coming || self.job.is_some();
+        let mut says = match lines {
+            0 if is_coming => return READING.into(),
+            0 => return NOTHING.into(),
+            _ => format!("第 {} 行起，共 {lines} 行", line.min(lines)),
+        };
+        if is_coming {
             says.push_str("，还在读取");
         }
         format!("{says}。编码 {}。{}%", self.encoding(), self.percent())
@@ -556,6 +556,11 @@ impl body::Body for Body {
 
     fn line(&self) -> String {
         let (line, lines) = (self.page.borrow().top().line + 1, self.doc.lines());
+        match lines {
+            0 if self.coming || self.job.is_some() => return READING.into(),
+            0 => return NOTHING.into(),
+            _ => {}
+        }
         let line = line.min(lines);
         let encoding = self.encoding();
         format!("第 {line} / {lines} 行 · {encoding} · {}%", self.percent())
@@ -761,6 +766,16 @@ mod tests {
         text.push(b' ');
         assert_eq!(notes("a.json", &text), (1, 0));
         assert_eq!(notes("a.txt", &text), (0, 0));
+    }
+
+    #[test]
+    fn nothing_is_not_counted() {
+        let none = body("a.txt", &content(&[], true), None, false);
+        assert_eq!((none.says(), none.line()), (READING.into(), READING.into()));
+        let none = body("a.txt", &content(&[b"\xFE\xFF"], false), None, false);
+        assert_eq!((none.says(), none.line()), (NOTHING.into(), NOTHING.into()));
+        let one = body("a.txt", &content(&[b"a"], true), None, false);
+        assert!(one.says().starts_with("第 1 行起，共 1 行，还在读取。"));
     }
 
     #[test]

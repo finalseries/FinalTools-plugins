@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use preview_window::{Cluster, Code};
+use preview_window::{Cluster, Code, Laid};
 
 use crate::character::{begins_right, is_from_right, show, Characters};
 use crate::lex::{Class, Span};
@@ -12,7 +12,7 @@ use crate::lex::{Class, Span};
 pub(crate) trait Pen {
     fn clusters(&self, text: &str) -> Vec<Cluster>;
     /// Windows' own rows of a text that goes from the right: how many bytes are in each, and how wide the widest is.
-    fn rows(&self, code: &Code) -> preview_window::Rows;
+    fn lay(&self, code: &Code) -> preview_window::Rows;
 }
 
 /// So many characters are measured at a time. Windows takes far more than twice as long for twice as many.
@@ -29,8 +29,10 @@ pub(crate) struct Room {
     pub wide: Option<f32>,
     /// How wide a digit is.
     pub digit: f32,
-    /// Of a line with letters from the right, if it is only as wide as that.
+    /// How much is seen.
     pub seen: f32,
+    /// How large the letters are and how high a row is, in units. What Windows laid out is only right for one size.
+    pub size: (f32, f32),
 }
 
 /// One of the characters, or what is seen in its place.
@@ -52,17 +54,9 @@ pub(crate) struct Cell {
 pub(crate) enum Row {
     Cells(Range<usize>),
     /// The one with this number in what Windows laid out.
-    Of(usize, usize),
+    Of(usize),
     /// How many characters are not shown.
     Left(usize),
-}
-
-/// Rows of one text Windows laid out.
-#[derive(Clone, Debug)]
-pub(crate) struct Block {
-    pub shown: Range<usize>,
-    pub room: f32,
-    rows: Vec<Range<usize>>,
 }
 
 #[derive(Debug)]
@@ -74,7 +68,9 @@ pub(crate) struct Line {
     pub cells: Vec<Cell>,
     /// Some of it goes from the right, and whether all of it begins there.
     pub right: Option<bool>,
-    pub blocks: Vec<Block>,
+    /// What Windows made of it then, and what of it is in each row.
+    pub laid: Option<Laid>,
+    within: Vec<Range<usize>>,
     room: Option<Room>,
     rows: Vec<Row>,
     /// Of the row that is not full yet: where it begins, how wide it is, where it may end, and which cell is next.
@@ -94,7 +90,8 @@ impl Line {
             shown: String::new(),
             cells: Vec::new(),
             right: right.then(|| !is_code && begins_right(text)),
-            blocks: Vec::new(),
+            laid: None,
+            within: Vec::new(),
             room: None,
             rows: Vec::new(),
             open: (0, 0.0, 0, 0),
@@ -160,13 +157,14 @@ impl Line {
     /// Makes the rows anew if they are to be otherwise than they were.
     pub fn fit(&mut self, room: Room) {
         let is_same = self.room.is_some_and(|had| {
-            let seen = self.right.is_none() || had.seen == room.seen;
+            let seen = self.right.is_none() || (had.seen, had.size) == (room.seen, room.size);
             had.wide == room.wide && had.digit == room.digit && seen
         });
         if !is_same {
             self.room = Some(room);
             self.rows.clear();
-            self.blocks.clear();
+            self.laid = None;
+            self.within.clear();
             self.open = (0, 0.0, 0, 0);
             self.wide = 0.0;
             self.is_done = false;
@@ -219,8 +217,8 @@ impl Line {
     pub fn start(&self, row: &Row) -> Option<usize> {
         let cell = match row {
             Row::Cells(cells) => cells.start,
-            Row::Of(block, n) => {
-                let start = self.blocks[*block].rows[*n].start;
+            Row::Of(n) => {
+                let start = self.within[*n].start;
                 self.cells.partition_point(|c| c.shown as usize <= start)
             }
             Row::Left(_) => return None,
@@ -234,22 +232,16 @@ impl Line {
     /// What is seen in a row.
     pub fn says(&self, row: &Row) -> String {
         match row {
-            Row::Cells(cells) => self.shown[self.within(cells)].into(),
-            Row::Of(block, n) => self.shown[self.blocks[*block].rows[*n].clone()].into(),
+            Row::Cells(cells) => self.shown[self.places(cells)].into(),
+            Row::Of(n) => self.shown[self.within[*n].clone()].into(),
             Row::Left(left) => format!("…还有 {left} 个字符没有显示"),
         }
     }
 
     /// Where these are in what is shown.
-    pub fn within(&self, cells: &Range<usize>) -> Range<usize> {
+    pub fn places(&self, cells: &Range<usize>) -> Range<usize> {
         let end = |n: usize| n.checked_sub(1).map_or(0, |n| self.cells[n].shown as usize);
         end(cells.start)..end(cells.end)
-    }
-
-    /// The cells of a part of what is shown, that begins and ends with one.
-    pub fn cells_in(&self, shown: &Range<usize>) -> Range<usize> {
-        let upto = |at: usize| self.cells.partition_point(|c| c.shown as usize <= at);
-        upto(shown.start)..upto(shown.end)
     }
 
     pub fn is_tab(&self, cell: usize) -> bool {
@@ -283,7 +275,7 @@ impl Line {
         let mut all: Vec<(Range<usize>, C)> = Vec::new();
         let mut spans = spans.iter().peekable();
         for n in cells {
-            let at = self.within(&(n..n + 1));
+            let at = self.places(&(n..n + 1));
             let start =
                 self.range.start + n.checked_sub(1).map_or(0, |n| self.cells[n].end as usize);
             while spans.next_if(|span| span.end as usize <= start).is_some() {}
@@ -308,7 +300,7 @@ impl Line {
             return;
         };
         if let Some(from_right) = self.right {
-            self.blocks(room, from_right, text, pen);
+            self.lay_out(room, from_right, text, pen);
         } else {
             self.break_up(room, text, pen);
         }
@@ -349,55 +341,33 @@ impl Line {
         }
     }
 
-    fn blocks(&mut self, room: Room, from_right: bool, text: &str, pen: &dyn Pen) {
-        let from = self.blocks.last().map_or(0, |b| b.shown.end);
-        // With what was left of a word before.
-        if self.shown.len() - from < PIECE && !self.is_whole() {
+    /// Has Windows lay out all of it: where letters go from the right, none can be placed without the others.
+    fn lay_out(&mut self, room: Room, from_right: bool, text: &str, pen: &dyn Pen) {
+        while !self.is_whole() {
             self.grow(text, None);
         }
-        let mut shown = from..self.shown.len();
-        if !self.is_whole() {
-            // The letters of a word have to be laid out together.
-            let ends = self.shown[shown.clone()].rfind([' ', '\t']);
-            shown.end = ends.map_or(shown.end, |n| from + n + 1);
-        }
-        let mut code = Code {
-            text: &self.shown[shown.clone()].replace('\t', " "),
+        let laid = pen.lay(&Code {
+            text: &self.shown,
             size: 1.0,
             high: 1.0,
-            room: room.wide.unwrap_or(f32::INFINITY),
+            room: room.seen,
+            wraps: room.wide.is_some(),
+            tab: TAB * room.digit,
             from_right,
-        };
-        let mut rows = pen.rows(&code);
-        if room.wide.is_none() {
-            // Now that it is known how wide it is, it can be at the right of that.
-            code.room = (rows.wide * 1.001 + 0.1).max(room.seen);
-            rows = pen.rows(&code);
-        }
-        self.wide = self.wide.max(rows.wide);
-        let block = self.blocks.len();
-        let mut at = shown.start;
-        let ranges = rows.long.iter().map(|long| {
+        });
+        self.wide = laid.wide;
+        let mut at = 0;
+        self.within.extend(laid.long.iter().map(|long| {
             let start = at;
-            at = (at + long).min(shown.end);
+            at = (at + long).min(self.shown.len());
             start..at
-        });
-        let mut ranges: Vec<_> = ranges.collect();
-        if ranges.is_empty() {
-            ranges.push(shown.clone());
+        }));
+        if self.within.is_empty() {
+            self.within.push(0..self.shown.len());
         }
-        self.rows
-            .extend((0..ranges.len()).map(|n| Row::Of(block, n)));
-        let is_last = shown.end == self.shown.len() && self.is_whole();
-        let room = code.room;
-        self.blocks.push(Block {
-            shown,
-            room,
-            rows: ranges,
-        });
-        if is_last {
-            self.end_rows();
-        }
+        self.rows.extend((0..self.within.len()).map(Row::Of));
+        self.laid = laid.laid;
+        self.end_rows();
     }
 }
 
@@ -426,9 +396,9 @@ pub(crate) mod tests {
             text.chars().map(one).collect()
         }
 
-        fn rows(&self, code: &Code) -> preview_window::Rows {
+        fn lay(&self, code: &Code) -> preview_window::Rows {
             let long: Vec<_> = code.text.chars().map(char::len_utf8).collect();
-            let most = if code.room.is_finite() {
+            let most = if code.wraps {
                 code.room as usize
             } else {
                 usize::MAX
@@ -436,6 +406,7 @@ pub(crate) mod tests {
             preview_window::Rows {
                 long: long.chunks(most).map(|row| row.iter().sum()).collect(),
                 wide: long.len().min(most) as f32,
+                laid: None,
             }
         }
     }
@@ -445,6 +416,7 @@ pub(crate) mod tests {
             wide,
             digit: 0.5,
             seen: wide.unwrap_or(10.0),
+            size: (1.0, 1.0),
         }
     }
 
@@ -534,7 +506,7 @@ pub(crate) mod tests {
 
     #[test]
     fn windows_lays_out_what_goes_from_the_right() {
-        let text = "אב גד".repeat(300);
+        let text = "אב\tגד ".repeat(300);
         for wide in [Some(20.0), None] {
             let pen = Ruler::default();
             let mut line = Line::new(0..text.len(), 0, &text, false);
@@ -546,10 +518,7 @@ pub(crate) mod tests {
                 .collect();
             let all: String = rows.iter().map(|row| line.says(row)).collect();
             assert_eq!(all, text);
-            // Between two that are laid out there is the end of a word.
-            for block in &line.blocks[1..] {
-                assert!(line.shown[..block.shown.start].ends_with(' '));
-            }
+            assert_eq!(count == 1, wide.is_none());
             for (n, row) in rows.iter().enumerate() {
                 let start = line.start(row).unwrap();
                 assert_eq!(line.row_of(start, &text, &pen), n);

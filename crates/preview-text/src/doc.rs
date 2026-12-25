@@ -123,7 +123,8 @@ impl Doc {
     /// What is shown of a line, and how many characters are not.
     pub fn line(&self, line: usize) -> (Range<usize>, usize) {
         let bytes = self.text.as_bytes();
-        let Some(&start) = self.starts.get(line / EVERY) else {
+        let start = self.starts.get(line / EVERY).filter(|_| line < self.lines);
+        let Some(&start) = start else {
             return (0..0, 0);
         };
         let end = |start: usize| {
@@ -190,6 +191,8 @@ mod tests {
         }
         assert_eq!(doc.line(1_000).0.len(), 0);
         assert_eq!(doc.line(5_000).0.len(), 0);
+        assert_eq!(Doc::new("a".into()).line(1), (0..0, 0));
+        assert_eq!(Doc::new("a\n".into()).line(1), (0..0, 0));
     }
 
     #[test]

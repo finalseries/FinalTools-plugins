@@ -229,19 +229,20 @@ impl Page {
         }
         self.left = self.left.max(0.0);
         let to = self.left + on.room.seen;
-        let mut wide = self.wide;
+        // There is always something to move on to, as long as not all of it is measured.
+        let mut most = 0.0_f32;
         for n in 0..self.seen.len() {
             let line = self.line(on, self.seen[n].line);
             let more = line.reach(to, on.doc.text(line.range.clone()), on.pen);
-            // There is always something to move on to.
-            wide = wide.max(line.wide + if more { on.room.seen } else { on.room.digit });
-            let cells = line.cells.len();
+            let (wide, cells) = (line.wide, line.cells.len());
+            self.wide = self.wide.max(wide);
+            most = most.max(if more { wide + on.room.seen } else { wide });
             if let Row::Cells(range) = &mut self.seen[n].row {
                 range.end = cells;
             }
         }
-        self.wide = wide;
-        self.left = self.left.min((wide - on.room.seen).max(0.0));
+        let most = most.max(self.wide) + on.room.digit;
+        self.left = self.left.min((most - on.room.seen).max(0.0));
     }
 }
 
@@ -379,6 +380,13 @@ mod tests {
         test.wide = Some(10.0);
         test.seen();
         assert_eq!(test.page.left, 0.0);
+        // What is measured last may be less than what is seen.
+        let mut test = Test::new(&"a".repeat(501), None, 5.0);
+        for _ in 0..3 {
+            test.page.aside(1e4);
+            test.seen();
+        }
+        assert_eq!(test.page.left, 250.5 + 0.5 - 10.0);
     }
 
     /// Whatever is seen, only what is around it is kept.

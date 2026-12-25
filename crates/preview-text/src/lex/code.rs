@@ -19,7 +19,6 @@ struct Code<'r> {
     open: Vec<usize>,
     /// The next line begins a text that ends with this word.
     until: Option<String>,
-    vain: usize,
 }
 
 /// Goes on to `end`, or where PHP says that it ends.
@@ -31,7 +30,6 @@ pub(super) fn code(at: &mut At, end: usize, rules: &Rules) {
         is_value: false,
         open: Vec::new(),
         until: None,
-        vain: 0,
     };
     while at.at < end && !(rules.lang == Some(Lang::Php) && at.is("?>")) {
         code.next(at);
@@ -65,7 +63,10 @@ impl Code<'_> {
         if is_first && self.line(at) {
             return;
         }
-        if self.string(at) {
+        if b == b'`' && matches!(self.rules.lang, Some(Lang::Js | Lang::Ts)) {
+            at.at += 1;
+            self.template(at, start);
+        } else if self.string(at) {
             self.is_value = true;
         } else if b.is_ascii_digit() || b == b'.' && at.peek(1).is_ascii_digit() {
             self.number(at);
@@ -185,11 +186,6 @@ impl Code<'_> {
     fn string(&mut self, at: &mut At) -> bool {
         let start = at.at;
         let is_long = match self.rules.lang {
-            Some(Lang::Js | Lang::Ts) if at.byte() == b'`' => {
-                at.at += 1;
-                self.template(at, start);
-                return true;
-            }
             Some(Lang::Lua) => at.byte() == b'[' && self.long(at, 0),
             Some(Lang::Rust) => self.rust(at),
             Some(Lang::C) => self.raw_c(at),
@@ -383,7 +379,7 @@ impl Code<'_> {
     }
 
     fn text_until(&mut self, at: &mut At) {
-        let Some(word) = self.until.take().filter(|_| self.vain < VAIN) else {
+        let Some(word) = self.until.take().filter(|_| at.vain < VAIN) else {
             return;
         };
         let start = at.at;
@@ -399,7 +395,7 @@ impl Code<'_> {
             at.next_line();
         }
         // It was no such text.
-        (at.at, self.vain) = (start, self.vain + 1);
+        (at.at, at.vain) = (start, at.vain + 1);
     }
 
     fn number(&self, at: &mut At) {

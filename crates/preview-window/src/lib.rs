@@ -32,4 +32,4 @@ mod system;
 
 pub use app::{tick, Order, Remote, Said, Setup, Windows};
 pub use canvas::{Painter, Style};
-pub use code::{Cluster, Code, Rows};
+pub use code::{Cluster, Code, Laid, Rows};

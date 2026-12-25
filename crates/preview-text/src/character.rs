@@ -2,6 +2,7 @@
 //! order than they are in, is written out.
 
 use unicode_segmentation::UnicodeSegmentation;
+use windows::Win32::Globalization::*;
 
 /// A character has no more codes than this. Whatever goes on is the next one, or one of them could be a whole file.
 const CODES: usize = 32;
@@ -82,9 +83,11 @@ fn selects(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{180B}'..='\u{180D}' | '\u{180F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// Belongs to what is before it, so that nothing is joined to it.
+/// Belongs to whatever is before it, so that no joiner is needed for that.
 fn follows(c: char) -> bool {
-    is_joiner(c) || selects(c) || is_hidden(c)
+    let after = format!("a{c}");
+    let mut one = after.graphemes(true);
+    one.next().is_some_and(|one| one.len() == after.len())
 }
 
 /// Its letters look different next to each other, which is what the joiners are for there.
@@ -121,8 +124,26 @@ pub(crate) fn is_from_right(c: char) -> bool {
 /// Whether the first letter of a line that goes one way goes from the right.
 /// <https://www.unicode.org/reports/tr9/#The_Paragraph_Level>
 pub(crate) fn begins_right(line: &str) -> bool {
-    let mut letters = line.chars().filter(|c| c.is_alphabetic());
-    letters.next().is_some_and(is_from_right)
+    line.chars().find_map(goes_right).unwrap_or(false)
+}
+
+/// Whether it has those around it go from the right, or from the left, if either.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/stringapiset/nf-stringapiset-getstringtypew>
+#[allow(unsafe_code)]
+fn goes_right(c: char) -> Option<bool> {
+    // Windows says nothing of what takes two units; there, letters are what counts.
+    let mut units = [0; 2];
+    let [unit] = *c.encode_utf16(&mut units) else {
+        return c.is_alphabetic().then(|| is_from_right(c));
+    };
+    let mut class = [0];
+    // SAFETY: it is told of one unit, and writes one number for each.
+    let said = unsafe { GetStringTypeW(CT_CTYPE2, &[unit], class.as_mut_ptr()) };
+    match (said.is_ok(), u32::from(class[0])) {
+        (true, C2_LEFTTORIGHT) => Some(false),
+        (true, C2_RIGHTTOLEFT) => Some(true),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +196,7 @@ mod tests {
         assert_eq!(shown("x\u{200B}y\u{FEFF}z"), "x[U+200B]y[U+FEFF]z");
         assert_eq!(shown("a\u{200D}b\u{200C}c"), "a[U+200D]b[U+200C]c");
         assert_eq!(shown("\u{FE0F}a\u{E0041}"), "[U+FE0F]a[U+E0041]");
+        assert_eq!(shown("a\u{200D}\u{301}b"), "a[U+200D]\u{301}b");
         // More of them than anybody needs.
         assert_eq!(shown("👩\u{200D}\u{200D}👩"), "👩[U+200D][U+200D]👩");
     }
@@ -196,6 +218,10 @@ mod tests {
     #[test]
     fn a_line_goes_as_its_first_letter_does() {
         assert!(begins_right("12 (שלום) abc") && begins_right("\u{202A}مرحبا"));
+        // A hyphen that has a side, and points that have none.
+        assert!(begins_right("\u{5BE}abc") && begins_right("\u{61B}abc"));
+        assert!(!begins_right("\u{5B0}abc") && !begins_right("\u{660}abc"));
+        assert!(!begins_right("\u{64B}\u{60C}abc") && begins_right("\u{10900}a"));
         assert!(!begins_right("a שלום") && !begins_right("123") && !begins_right("中م"));
     }
 }

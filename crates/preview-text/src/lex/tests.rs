@@ -377,6 +377,44 @@ fn anything_can_be_coloured() {
     }
 }
 
+#[test]
+fn a_script_is_one_by_its_type_and_ends_with_its_tag() {
+    let has = |text: &str| parts("html", text).contains(&"wconst".to_string());
+    for kind in [
+        "",
+        " type=module",
+        " TYPE='application/javascript'",
+        " type = \"text/javascript; a\"",
+        " src='a'",
+    ] {
+        assert!(has(&format!("<script{kind}>const a</script>")), "{kind}");
+    }
+    for kind in ["application/ld+json", "text/template", "importmap"] {
+        assert!(
+            !has(&format!("<script type=\"{kind}\">const a</script>")),
+            "{kind}"
+        );
+    }
+    assert!(has("<script>'</scripture>'; const a</script>"));
+    assert!(!has("<script>a</script >const"));
+}
+
+#[test]
+fn a_pattern_may_be_first_in_a_string() {
+    check(
+        "js",
+        "`${/[}]/.test(x) ? true : 1}`",
+        &["t`", "t/[}]/", "wtrue", "01", "t`"],
+    );
+    check("js", "`a` / 2 / b", &["t`a`", "02"]);
+}
+
+#[test]
+fn code_in_a_line_ends_with_as_many_signs() {
+    check("md", "a `b ``c` d`` e", &["t`b ``c`"]);
+    check("md", "``a ` b`` `c", &["t``a ` b``"]);
+}
+
 /// Nothing in a file has it take more than so many times as long as another of its size.
 #[test]
 fn no_text_takes_long() {
@@ -392,6 +430,8 @@ fn no_text_takes_long() {
         "<<A\n",
         "<script>",
         "<script><?",
+        "<?php $a = <<<EOF\n?>\n",
+        "<script type='",
         "<a b=\"",
         "[",
         "[=",
@@ -411,6 +451,13 @@ fn no_text_takes_long() {
         "1 ",
         "é",
     ];
+    let falling: String = (1..440)
+        .rev()
+        .map(|n| "a".to_string() + &"`".repeat(n))
+        .collect();
+    let since = std::time::Instant::now();
+    assert!(colour(&falling, Lang::Markdown).is_empty());
+    assert!(since.elapsed() < std::time::Duration::from_millis(500));
     // Many times this is still soon enough, and a computer that has a lot to do is not taken for an error.
     let most = std::time::Duration::from_secs(4);
     for extension in [

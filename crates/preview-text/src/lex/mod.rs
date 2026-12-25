@@ -126,6 +126,8 @@ pub(crate) struct At<'a> {
     spans: Vec<Span>,
     /// From where on it was looked for the end of a line last, and where that is: a line may be all of the text.
     line: Cell<(usize, usize)>,
+    /// How many times the end of a text was looked for in all the rest, and was not there.
+    vain: usize,
 }
 
 impl<'a> At<'a> {
@@ -136,6 +138,7 @@ impl<'a> At<'a> {
             at: 0,
             spans: Vec::new(),
             line: Cell::new((1, 0)),
+            vain: 0,
         }
     }
 

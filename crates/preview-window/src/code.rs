@@ -18,8 +18,11 @@ pub struct Code<'a> {
     pub size: f32,
     /// From one row to the next, in units.
     pub high: f32,
-    /// How wide a row may be before the next one begins.
+    /// How wide a row may be before the next one begins. If it does not wrap there is only one, and it gets at least that.
     pub room: f32,
+    pub wraps: bool,
+    /// From where a tab may end to the next such place.
+    pub tab: f32,
     /// It begins at the right.
     pub from_right: bool,
 }
@@ -42,7 +45,13 @@ pub struct Rows {
     pub long: Vec<usize>,
     /// Of the widest.
     pub wide: f32,
+    /// To draw it with.
+    pub laid: Option<Laid>,
 }
+
+/// It is kept for the next time: to lay out a long line takes a while.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Laid(IDWriteTextLayout);
 
 const FONT: windows::core::PCWSTR = w!("Consolas");
 /// Where the letters stand in a row, of its height.
@@ -73,13 +82,18 @@ impl Painter<'_> {
         clusters
     }
 
-    /// Where Windows has the rows end.
-    pub fn rows(&self, code: &Code) -> Rows {
+    /// Has Windows lay it out, and says where the rows end.
+    pub fn lay(&self, code: &Code) -> Rows {
         let laid = self.written(code).and_then(|layout| {
             let mut about = DWRITE_TEXT_METRICS::default();
             // SAFETY: as in `clusters`; `about` outlives the call.
             unsafe {
                 layout.GetMetrics(&mut about)?;
+                if !code.wraps {
+                    // What begins at the right begins at the right of that.
+                    let whole = about.widthIncludingTrailingWhitespace.ceil();
+                    layout.SetMaxWidth(code.room.max(whole))?;
+                }
                 let mut count = about.lineCount;
                 let mut all = vec![DWRITE_LINE_METRICS::default(); count as usize];
                 layout.GetLineMetrics(Some(&mut all), &mut count)?;
@@ -88,6 +102,7 @@ impl Painter<'_> {
                 Ok(Rows {
                     long: long.collect(),
                     wide: about.width,
+                    laid: Some(Laid(layout.clone())),
                 })
             }
         });
@@ -96,10 +111,29 @@ impl Painter<'_> {
 
     /// Draws it from there on, each of the ranges (in bytes) in its colour, and what is in none in that of the text.
     pub fn code(&self, code: &Code, at: (f32, f32), colours: &[(Range<usize>, Color)]) {
-        let (Ok(layout), Some(plain)) = (self.written(code), self.brush(self.look.text)) else {
+        if let Ok(layout) = self.written(code) {
+            self.laid(&Laid(layout), code.text, at, colours);
+        }
+    }
+
+    /// The same of what is laid out already, which was `text`.
+    pub fn laid(
+        &self,
+        Laid(layout): &Laid,
+        text: &str,
+        at: (f32, f32),
+        colours: &[(Range<usize>, Color)],
+    ) {
+        let Some(plain) = self.brush(self.look.text) else {
             return;
         };
-        let mut units = Units::new(code.text);
+        let all = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: u32::MAX,
+        };
+        // SAFETY: the layout is this thread's. It may have the colours of the last time.
+        let _ = unsafe { layout.SetDrawingEffect(None, all) };
+        let mut units = Units::new(text);
         let mut before = 0;
         for (range, colour) in colours {
             let start = units.upto(range.start.max(before));
@@ -112,29 +146,29 @@ impl Painter<'_> {
                 startPosition: start as u32,
                 length: (end - start) as u32,
             };
-            // SAFETY: the layout keeps the brush, and is gone before the canvas is.
+            // SAFETY: the layout keeps the brush for as long as it has it.
             let _ = unsafe { layout.SetDrawingEffect(&brush, range) };
         }
         let at = windows_numerics::Vector2 { x: at.0, y: at.1 };
         // SAFETY: between `BeginDraw` and `EndDraw`, which says what went wrong.
         unsafe {
             let how = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-            self.context().DrawTextLayout(at, &layout, &plain, how);
+            self.context().DrawTextLayout(at, layout, &plain, how);
         }
     }
 
     fn written(&self, code: &Code) -> Result<IDWriteTextLayout> {
         let text: Vec<u16> = code.text.encode_utf16().collect();
         let format = self.format(code.size)?;
-        let wraps = code.room.is_finite();
-        let room = if wraps { code.room.max(1.0) } else { 0.0 };
+        let room = if code.wraps { code.room.max(1.0) } else { 0.0 };
         // SAFETY: the text outlives the call, which copies it, and the layout is nobody else's.
         unsafe {
             let writing = &self.tools().writing;
             let layout = writing.CreateTextLayout(&text, &format, room, f32::MAX)?;
             let uniform = DWRITE_LINE_SPACING_METHOD_UNIFORM;
             layout.SetLineSpacing(uniform, code.high, (code.high * BASE).round())?;
-            if wraps {
+            layout.SetIncrementalTabStop(code.tab.max(1.0))?;
+            if code.wraps {
                 layout.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)?;
             }
             if code.from_right {

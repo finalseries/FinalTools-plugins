@@ -1,5 +1,7 @@
 //! What is written line by line, each with a way of its own; and styles.
 
+use std::collections::HashMap;
+
 use super::words::Escape;
 use super::{is_letter, is_space, At, Class};
 
@@ -369,19 +371,37 @@ pub(super) fn markdown(at: &mut At) {
     }
 }
 
+/// Where in a line, that begins at `first`, there are some of these signs together, and past the next that are as many.
+fn runs(line: &[u8], first: usize) -> Vec<(usize, Option<usize>)> {
+    let mut runs = Vec::new();
+    let mut open = HashMap::new();
+    let mut n = 0;
+    while let Some(next) = memchr::memchr(b'`', &line[n..]) {
+        let start = n + next;
+        n = start + line[start..].iter().take_while(|b| **b == b'`').count();
+        if let Some(before) = open.insert(n - start, runs.len()) {
+            let before: &mut (_, Option<usize>) = &mut runs[before];
+            before.1 = Some(first + n);
+        }
+        runs.push((first + start, None));
+    }
+    runs
+}
+
 /// Code and comments in a line. Whether a comment went on beyond it.
 fn in_line(at: &mut At, end: usize) -> bool {
+    let runs = runs(&at.bytes[at.at..end], at.at);
+    let mut runs = runs.iter().peekable();
     while at.at < end {
         let start = at.at;
         match at.byte() {
             b'\\' => at.at = (start + 2).min(end),
             b'`' => {
                 at.skip(|b| b == b'`', end);
-                let sign = "`".repeat(at.at - start);
-                let past = at.past(&sign, at.at, end);
+                while runs.next_if(|(from, _)| *from < start).is_some() {}
                 // Without an end it is only that sign.
-                if at.at < end && at.bytes[..past].ends_with(sign.as_bytes()) {
-                    at.at = past;
+                if let Some((_, Some(past))) = runs.next_if(|(from, _)| *from == start) {
+                    at.at = *past;
                     at.mark(start, Class::Text);
                 }
             }

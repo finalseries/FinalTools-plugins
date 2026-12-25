@@ -30,7 +30,7 @@ pub(super) fn marks(at: &mut At, lang: Lang) {
             at.at = at.past(">", start, whole);
             at.mark(start, Class::Note);
         } else if is_letter(at.peek(1)) || at.peek(1) == b'/' {
-            let inside = tag(at, lang == Lang::Xml);
+            let inside = tag(at);
             let is_php = lang == Lang::Php;
             if let Some(close) = inside.filter(|_| lang != Lang::Xml && start >= mixed) {
                 // Whatever is in it, it ends where the tag does.
@@ -54,7 +54,7 @@ pub(super) fn marks(at: &mut At, lang: Lang) {
 }
 
 /// What ends it, if another language is in it.
-fn tag(at: &mut At, is_xml: bool) -> Option<&'static str> {
+fn tag(at: &mut At) -> Option<&'static str> {
     let whole = at.bytes.len();
     let start = at.at;
     let is_name = |b: u8| is_letter(b) || matches!(b, b'-' | b':' | b'.');
@@ -92,9 +92,8 @@ fn tag(at: &mut At, is_xml: bool) -> Option<&'static str> {
             }
             b if is_name(b) => {
                 at.skip(is_name, whole);
-                if !is_xml && &at.text[from..at.at] == "type" && at.is("=\"application/") {
-                    // Data for a script, or something else that is none.
-                    inside = None;
+                if name == "script" && at.text[from..at.at].eq_ignore_ascii_case("type") {
+                    inside = inside.filter(|_| is_script(value(at)));
                 }
                 at.mark(from, Class::Word);
             }
@@ -104,14 +103,49 @@ fn tag(at: &mut At, is_xml: bool) -> Option<&'static str> {
     None
 }
 
+/// What the attribute is that ends here.
+fn value<'a>(at: &At<'a>) -> &'a str {
+    let rest = at.text[at.at..].trim_ascii_start();
+    let Some(rest) = rest.strip_prefix('=').map(str::trim_ascii_start) else {
+        return "";
+    };
+    let end = match rest.as_bytes().first() {
+        Some(b'"') => rest[1..].find('"').map(|n| 1..n + 1),
+        Some(b'\'') => rest[1..].find('\'').map(|n| 1..n + 1),
+        _ => rest.find([' ', '\t', '\r', '\n', '>']).map(|n| 0..n),
+    };
+    end.map_or("", |range| &rest[range])
+}
+
+/// Whether what a script says it is has it run, and is no data for another.
+/// <https://mimesniff.spec.whatwg.org/#javascript-mime-type>
+fn is_script(kind: &str) -> bool {
+    let kind = kind.split(';').next().unwrap_or_default().trim();
+    let kind = kind.to_ascii_lowercase();
+    let of = |place: &str| {
+        let name = kind.strip_prefix(place)?.strip_prefix('/')?;
+        Some(name.strip_prefix("x-").unwrap_or(name))
+    };
+    let name = of("text").or_else(|| of("application"));
+    matches!(kind.as_str(), "" | "module")
+        || matches!(
+            name,
+            Some("javascript" | "ecmascript" | "babel" | "jsx" | "typescript")
+        )
+}
+
 /// Where the tag comes that ends it.
 fn ending(at: &At, close: &str) -> usize {
     let rest = &at.bytes[at.at..];
     let mut from = 0;
     while let Some(n) = memchr::memmem::find(&rest[from..], b"</") {
         let there = &rest[from + n..];
-        let is = there.get(..close.len());
-        if is.is_some_and(|is| is.eq_ignore_ascii_case(close.as_bytes())) {
+        let is = there.split_at_checked(close.len());
+        // And not another one whose name begins the same.
+        let ends = |b: Option<&u8>| b.is_none_or(|b| b.is_ascii_whitespace() || b"/>".contains(b));
+        if is.is_some_and(|(is, next)| {
+            is.eq_ignore_ascii_case(close.as_bytes()) && ends(next.first())
+        }) {
             return at.at + from + n;
         }
         from += n + 2;

@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -39,10 +40,15 @@ struct Stage {
     folder: PathBuf,
     remote: Remote,
     thread: Option<JoinHandle<()>>,
+    /// Let go of last: there is one screen, and one folder.
+    _alone: MutexGuard<'static, ()>,
 }
 
 impl Stage {
     fn new() -> Stage {
+        static ALONE: Mutex<()> = Mutex::new(());
+        // One that failed has cleaned up as well.
+        let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let (give, given) = channel();
         let thread = std::thread::spawn(move || {
             let mut config = Config::new(WORKER);
@@ -65,6 +71,7 @@ impl Stage {
             folder,
             remote: given.recv().unwrap(),
             thread: Some(thread),
+            _alone: alone,
         }
     }
 
@@ -337,11 +344,15 @@ fn a_text_is_seen_as_the_person_wants_it() {
     shown.press("行号：关");
     shown.press("自动换行：关");
 
-    let mixed =
-        "שלום abc עולם 123.\nabc שלום\n".to_string() + &"مرحبا بالعالم ".repeat(60) + "\nend\n";
+    let mixed = "שלום abc עולם 123.\nabc שלום\n".to_string()
+        + &"مرحبا بالعالم ".repeat(60)
+        + "\nend\na\tb\tאב\nabc\tb\tאב\nabc\tb\tab\n";
     let right = stage.show(&stage.file("right.txt", &mixed));
     nap(200);
     right.keep("right");
+    right.press("自动换行：开");
+    right.keep("right-one-row");
+    right.press("自动换行：关");
     let same = stage.show(&stage.file("right.py", &mixed));
     nap(200);
     same.keep("right-code");
