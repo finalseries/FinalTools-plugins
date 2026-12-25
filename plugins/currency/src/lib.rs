@@ -2,8 +2,7 @@
 //!
 //! [`typed`] reads what was typed, `book` has the rates of the day, the prices of the coins and the rates of the past, and
 //! [`panel`] answers. All currencies are fetched at once when the ones that are kept are old, so an amount never leaves the
-//! computer. A person who wants more room, and to have it stay, has [`window`] instead: the same in a process of its own. With
-//! both closed nothing runs.
+//! computer. With the panel closed nothing runs.
 
 #![deny(unsafe_code)]
 
@@ -21,15 +20,7 @@ pub mod typed;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub mod beside;
-#[cfg(windows)]
-#[allow(unsafe_code)]
 mod desktop;
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod net;
-#[cfg(windows)]
-pub mod window;
 
 #[cfg(windows)]
 pub use plugin::Currency;

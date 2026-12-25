@@ -1,8 +1,11 @@
 //! A line of rates as a picture. The host draws no charts, but it shows pictures. What a person is to read is in the panel's
 //! own texts, so there are no letters in it, and its colours are ones to be seen on a light and on a dark ground.
 
-/// The place of a picture on the panel is 776 by 160, and the host keeps at most 1024 pixels of a side.
-pub const SIZE: (usize, usize) = (1024, 211);
+/// Its width and height. The host keeps at most 1024 pixels of a side.
+type Size = (usize, usize);
+/// The place of a picture on the panel is 956 by 160, or 300 for a large one.
+pub const SMALL: Size = (1024, 171);
+pub const LARGE: Size = (1024, 321);
 
 const LINE: [u8; 3] = [0x2f, 0x80, 0xed];
 const GREY: [u8; 3] = [0x80, 0x88, 0x94];
@@ -13,9 +16,9 @@ const DOT: f64 = 5.6;
 const EDGE: f64 = 10.0;
 
 /// A PNG with a clear ground. The first and the last rate are at its ends, the lowest and the highest at its bottom and top,
-/// and a broken line is at `mean`. None of fewer than two rates.
-pub fn draw(rates: &[f64], mean: f64) -> Option<Vec<u8>> {
-    let (wide, high) = SIZE;
+/// and a broken line is at `mean`. The dot is on the rate `marked`, or on the last. None of fewer than two rates.
+pub fn draw(rates: &[f64], mean: f64, marked: Option<usize>, size: Size) -> Option<Vec<u8>> {
+    let (wide, high) = size;
     if rates.len() < 2 {
         return None;
     }
@@ -33,7 +36,7 @@ pub fn draw(rates: &[f64], mean: f64) -> Option<Vec<u8>> {
     };
     let points: Vec<(f64, f64)> = rates.iter().enumerate().map(place).collect();
 
-    let mut picture = Picture(vec![0; wide * high * 4]);
+    let mut picture = Picture(size, vec![0; wide * high * 4]);
     for pair in points.windows(2) {
         let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
         for x in x0.ceil() as usize..=x1.floor() as usize {
@@ -54,26 +57,40 @@ pub fn draw(rates: &[f64], mean: f64) -> Option<Vec<u8>> {
         picture.lay(x, middle + 1, GREY, 0.8);
     }
     picture.stroke(&points, HALF);
-    let end = points[points.len() - 1];
-    picture.stroke(&[end, end], DOT);
+    let last = points.len() - 1;
+    let dot = points[marked.map_or(last, |m| m.min(last))];
+    if marked.is_some() {
+        for y in EDGE as usize..=bottom as usize {
+            picture.lay(dot.0 as usize, y, GREY, 0.8);
+        }
+    }
+    picture.stroke(&[dot, dot], DOT);
 
     let mut out = Vec::new();
     let mut png = png::Encoder::new(&mut out, wide as u32, high as u32);
     png.set_color(png::ColorType::Rgba);
     png.set_depth(png::BitDepth::Eight);
     let mut writer = png.write_header().ok()?;
-    writer.write_image_data(&picture.0).ok()?;
+    writer.write_image_data(&picture.1).ok()?;
     writer.finish().ok()?;
     Some(out)
 }
 
-struct Picture(Vec<u8>);
+/// Which of `count` rates is nearest to a place, in parts of the picture's width.
+pub fn nearest(count: usize, along: f32, size: Size) -> usize {
+    let (wide, last) = (size.0 as f64, count.saturating_sub(1));
+    let along = (f64::from(along) * wide - EDGE) / (wide - 2.0 * EDGE);
+    ((along.clamp(0.0, 1.0) * last as f64).round() as usize).min(last)
+}
+
+struct Picture(Size, Vec<u8>);
 
 impl Picture {
     /// A colour over what is there.
     fn lay(&mut self, x: usize, y: usize, colour: [u8; 3], part: f64) {
-        let at = (y * SIZE.0 + x) * 4;
-        let Some(there) = self.0.get_mut(at..at + 4).filter(|_| x < SIZE.0) else {
+        let wide = self.0 .0;
+        let at = (y * wide + x) * 4;
+        let Some(there) = self.1.get_mut(at..at + 4).filter(|_| x < wide) else {
             return;
         };
         let under = f64::from(there[3]) / 255.0 * (1.0 - part);
@@ -88,7 +105,7 @@ impl Picture {
 
     /// All pieces as one shape: where two of them meet it is not darker.
     fn stroke(&mut self, points: &[(f64, f64)], half: f64) {
-        let (wide, high) = SIZE;
+        let (wide, high) = self.0;
         let mut cover = vec![0.0f64; wide * high];
         for pair in points.windows(2) {
             let ((x0, y0), (x1, y1)) = (pair[0], pair[1]);
@@ -121,7 +138,7 @@ mod tests {
     use super::*;
 
     fn pixels(rates: &[f64]) -> Vec<u8> {
-        let bytes = draw(rates, rates[0]).unwrap();
+        let bytes = draw(rates, rates[0], None, SMALL).unwrap();
         let mut reader = png::Decoder::new(std::io::Cursor::new(bytes))
             .read_info()
             .unwrap();
@@ -132,7 +149,7 @@ mod tests {
 
     #[test]
     fn the_line_goes_from_the_first_rate_to_the_last() {
-        let (wide, high) = SIZE;
+        let (wide, high) = SMALL;
         let rising = pixels(&[1.0, 2.0]);
         let clear = |x: usize, y: usize| rising[(y * wide + x) * 4 + 3];
         let edge = EDGE as usize;
@@ -142,6 +159,16 @@ mod tests {
         assert!(clear(wide - 1 - edge, high / 2) > 0, "filled under it");
         let still = pixels(&[3.0, 3.0, 3.0]);
         assert_eq!(still[(high / 2 * wide + wide / 2) * 4 + 3], 255);
-        assert!(draw(&[1.0], 1.0).is_none() && draw(&[], 1.0).is_none());
+        assert!([&[1.0][..], &[]]
+            .iter()
+            .all(|few| draw(few, 1.0, None, SMALL).is_none()));
+    }
+
+    #[test]
+    fn a_place_on_it_is_of_the_nearest_rate() {
+        let at = |along| nearest(30, along, LARGE);
+        assert_eq!((at(0.0), at(0.5), at(1.0)), (0, 15, 29));
+        assert_eq!((nearest(1, 0.7, LARGE), nearest(0, 0.7, LARGE)), (0, 0));
+        assert!(draw(&[1.0, 2.0], 1.5, Some(9), LARGE).is_some());
     }
 }

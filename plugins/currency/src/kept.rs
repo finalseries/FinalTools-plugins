@@ -1,6 +1,5 @@
-//! What is kept from one time to the next, in the plug-in's own folder: the panel and the window both read it there. What
-//! the person chose is one file and what was fetched is another, since the window may be open for days and is not to undo
-//! what was chosen in the panel meanwhile.
+//! What is kept from one time to the next, in the plug-in's own folder: what the person chose is one file and what
+//! was fetched is another.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,10 +17,6 @@ pub const MIN_COMMON: usize = 2;
 
 const CHOSEN: &str = "chosen.json";
 const FETCHED: &str = "fetched.json";
-const ASK: &str = "ask.txt";
-const TAKEN: &str = "ask.taken.txt";
-/// Longer than anything that is typed.
-const MAX_ASK: usize = 1000;
 
 /// What the person chose.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,8 +24,9 @@ pub struct Chosen {
     /// The currencies in common use. The first is the person's own.
     pub common: Vec<Money>,
     pub span: Span,
-    /// The plug-in opens its own window, not the panel.
-    pub window: bool,
+    /// The line is large, in the place of the other currencies. Before 0.3.0 it was whether the plug-in had a window of its
+    /// own, whose main thing that line was, and it is kept under that name.
+    pub large: bool,
 }
 
 impl Chosen {
@@ -40,13 +36,13 @@ impl Chosen {
         Chosen {
             common: unique(all.filter_map(by_code)),
             span: Span::Month,
-            window: false,
+            large: false,
         }
     }
 
     fn to_json(&self) -> Value {
         let common: Vec<&str> = self.common.iter().map(|c| c.code).collect();
-        json!({ "common": common, "span": self.span.id(), "window": self.window })
+        json!({ "common": common, "span": self.span.id(), "window": self.large })
     }
 
     /// Of version 0.1 there is the list alone, which has no coins: they are new to it, and put at its end.
@@ -56,8 +52,8 @@ impl Chosen {
         if common.len() < MIN_COMMON {
             return None;
         }
-        let window = kept["window"].as_bool();
-        if window.is_none() {
+        let large = kept["window"].as_bool();
+        if large.is_none() {
             let coins = COMMON_COINS.into_iter().filter_map(by_code);
             common = unique(common.into_iter().chain(coins));
         }
@@ -65,7 +61,7 @@ impl Chosen {
         Some(Chosen {
             common,
             span: span.unwrap_or(Span::Month),
-            window: window.unwrap_or(false),
+            large: large.unwrap_or(false),
         })
     }
 
@@ -107,6 +103,7 @@ impl Folder {
         Folder(path.into())
     }
 
+    #[cfg(test)]
     pub fn path(&self) -> &Path {
         &self.0
     }
@@ -115,7 +112,7 @@ impl Folder {
         serde_json::from_slice(&fs::read(self.0.join(name)).ok()?).ok()
     }
 
-    /// Whole or not at all: the other process may read it at any time.
+    /// Whole or not at all: the program may be ended at any time.
     fn write(&self, name: &str, bytes: &[u8]) -> bool {
         let new = self.0.join(format!("{name}.{}.new", std::process::id()));
         let done = fs::write(&new, bytes).and_then(|()| fs::rename(&new, self.0.join(name)));
@@ -144,24 +141,6 @@ impl Folder {
 
     pub fn keep_fetched(&self, fetched: &Value) -> bool {
         self.write(FETCHED, fetched.to_string().as_bytes())
-    }
-
-    /// For the window: what was typed in FinalTools, and whether its theme is the dark one. It takes it once.
-    pub fn put_ask(&self, text: &str, dark: bool) -> bool {
-        let text: String = text.chars().take(MAX_ASK).collect();
-        let theme = if dark { "dark" } else { "light" };
-        self.write(ASK, format!("{theme}\n{text}").as_bytes())
-    }
-
-    pub fn take_ask(&self) -> Option<(String, bool)> {
-        // The panel may put another one there at any time, which is not to go with this one. One that could not be read the
-        // last time is still there, until there is a newer one.
-        let taken = self.0.join(TAKEN);
-        let _ = fs::rename(self.0.join(ASK), &taken);
-        let ask = fs::read_to_string(&taken).ok()?;
-        fs::remove_file(taken).ok()?;
-        let (theme, text) = ask.split_once('\n')?;
-        Some((text.into(), theme == "dark"))
     }
 }
 
@@ -205,7 +184,7 @@ pub mod tests {
         assert_eq!(codes(&chosen)[..3], ["THB", "CNY", "USD"]);
         assert_eq!(codes(&chosen)[8..], COMMON_COINS);
         assert_eq!(Chosen::new(Some("???")).common[0].code, "CNY");
-        (chosen.window, chosen.span) = (true, Span::Year);
+        (chosen.large, chosen.span) = (true, Span::Year);
         chosen.put_first(by_code("ETH").unwrap());
         assert!(folder.0.keep_chosen(&chosen));
         assert_eq!(folder.0.chosen(), Some(chosen));
@@ -222,7 +201,7 @@ pub mod tests {
         let old = br#"{"common":["TWD","JPY"],"rates":{}}"#;
         let chosen = Folder::chosen_before(old).unwrap();
         assert_eq!(codes(&chosen)[..3], ["TWD", "JPY", "BTC"]);
-        assert!(!chosen.window);
+        assert!(!chosen.large);
         assert_eq!(Folder::chosen_before(b"no json"), None);
     }
 
@@ -238,52 +217,5 @@ pub mod tests {
             chosen.remove(money);
         }
         assert_eq!(chosen.common.len(), MIN_COMMON);
-    }
-
-    #[test]
-    fn a_question_that_cannot_be_read_yet_is_there_the_next_time() {
-        use std::os::windows::fs::OpenOptionsExt;
-        let folder = Temporary::new();
-        folder.0.put_ask("1", false);
-        fs::rename(folder.0.path().join(ASK), folder.0.path().join(TAKEN)).unwrap();
-        let mut alone = fs::OpenOptions::new();
-        let alone = alone.read(true).share_mode(0);
-        let held = alone.open(folder.0.path().join(TAKEN)).unwrap();
-        assert_eq!(folder.0.take_ask(), None);
-        drop(held);
-        assert_eq!(folder.0.take_ask(), Some(("1".into(), false)));
-
-        folder.0.put_ask("2", false);
-        fs::rename(folder.0.path().join(ASK), folder.0.path().join(TAKEN)).unwrap();
-        folder.0.put_ask("3", true);
-        assert_eq!(folder.0.take_ask(), Some(("3".into(), true)), "the newer");
-        assert_eq!(folder.0.take_ask(), None);
-    }
-
-    #[test]
-    fn a_question_is_taken_once() {
-        let folder = Temporary::new();
-        assert!(folder.0.put_ask("1.5万日元", true));
-        assert_eq!(folder.0.take_ask(), Some(("1.5万日元".into(), true)));
-        assert_eq!(folder.0.take_ask(), None);
-        assert_eq!(fs::read_dir(folder.0.path()).unwrap().count(), 0);
-        // None is lost, however the two are at it.
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        let late = || std::time::Instant::now() > end;
-        let last = std::thread::scope(|s| {
-            s.spawn(|| {
-                for n in 0..300 {
-                    while !folder.0.put_ask(&n.to_string(), false) && !late() {}
-                }
-            });
-            let mut last = None;
-            while last.as_deref() != Some("299") && !late() {
-                last = folder.0.take_ask().map(|(text, _)| text).or(last);
-            }
-            last
-        });
-        assert_eq!(last.as_deref(), Some("299"));
-        let nowhere = Folder::new(Path::new("Z:\\no such folder"));
-        assert!(!nowhere.put_ask("1", false) && nowhere.take_ask().is_none());
     }
 }
