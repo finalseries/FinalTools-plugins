@@ -775,28 +775,21 @@ impl Tree {
     }
 
     /// Whether all that a talk names is there, and once: the parts in the column that is the talk, and the rows in the list at
-    /// its side.
+    /// its side. Without such a list it names no rows.
     fn has_parts(&self, chat: &Chat) -> bool {
-        let mut lists = Vec::new();
-        let column = match &self.root.kind {
+        let (beside, column) = match &self.root.kind {
             Kind::Row { children } => match &children[..] {
-                [Node { kind: Kind::List { rows }, .. }, Node { kind: Kind::Column { children }, .. }] => {
-                    lists.push(&rows[..]);
-                    children
-                }
-                _ => children,
+                [Node { kind: Kind::List { rows }, .. }, Node { kind: Kind::Column { children }, .. }] => (&rows[..], children),
+                _ => (&[][..], children),
             },
-            Kind::Column { children } => children,
+            Kind::Column { children } => (&[][..], children),
             _ => return false,
         };
-        if lists.is_empty() {
-            self.root.lists(&mut lists);
-        }
         let kind = |id: &str| column.iter().find(|n| n.id == id).map(|n| &n.kind);
         let Some(Kind::Choice { options, .. }) = kind(&chat.who) else { return false };
         let faces = chat.faces.len() == options.len() && options.iter().zip(&chat.faces).all(|(o, f)| o.id == f.option);
         let model = chat.model.is_empty() || matches!(kind(&chat.model), Some(Kind::Select { .. }));
-        let rows: Vec<&str> = lists.iter().flat_map(|rows| rows.iter().map(|r| r.id.as_str())).collect();
+        let rows: Vec<&str> = beside.iter().map(|r| r.id.as_str()).collect();
         let row = |id: &str| rows.contains(&id);
         let named = chat.groups.len() <= MAX_GROUPS && chat.groups.iter().all(|g| row(&g.from) && text_ok(&g.label, MAX_TEXT));
         let mut at = 0;
@@ -1017,14 +1010,6 @@ impl Node {
         }
     }
 
-    fn lists<'a>(&'a self, out: &mut Vec<&'a [ListRow]>) {
-        match &self.kind {
-            Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.lists(out)),
-            Kind::List { rows } => out.push(rows),
-            _ => {}
-        }
-    }
-
     fn actions(&self) -> Option<(&str, &[Action])> {
         match &self.kind {
             Kind::Column { children } | Kind::Row { children } => children.iter().find_map(Node::actions),
@@ -1120,6 +1105,21 @@ mod tests {
             let mut tree = talk();
             change(chat_of(&mut tree));
             assert_eq!(tree.check(), Err(Fault::Chat("chat".into())), "{i}");
+        }
+        // Without a list at its side it names no rows, though a list in it has them.
+        let alone = |change: fn(&mut Chat)| {
+            let mut tree = talk();
+            let chat = chat_of(&mut tree);
+            (chat.groups, chat.open, chat.waiting) = (Vec::new(), String::new(), Vec::new());
+            change(chat);
+            let Kind::Row { children } = &mut tree.root.kind else { unreachable!() };
+            tree.root = children.remove(1);
+            tree.check()
+        };
+        assert_eq!(alone(|_| {}), Ok(()));
+        let named: [fn(&mut Chat); 3] = [|c| c.open = "inside".into(), |c| c.waiting = vec!["inside".into()], |c| c.groups = vec![ChatGroup { from: "inside".into(), label: "x".into() }]];
+        for (i, change) in named.into_iter().enumerate() {
+            assert_eq!(alone(change), Err(Fault::Chat("chat".into())), "{i}");
         }
         let mut two = talk();
         let chat = chat_of(&mut two).clone();
