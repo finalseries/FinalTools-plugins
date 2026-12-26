@@ -22,14 +22,14 @@ const TAB: usize = 4;
 /// A line as it was laid out, with spaces for its tabs.
 struct Laid {
     line: WrappedLine,
-    /// Where each tab is in the text, and how many spaces it got.
+    /// Each tab's source byte offset and the total extra bytes through that tab.
     tabs: Vec<(usize, usize)>,
 }
 
 /// Where a byte of the text is when every tab before it is spaces.
 fn shown(tabs: &[(usize, usize)], at: usize) -> usize {
-    let before = tabs.iter().take_while(|t| t.0 < at);
-    at + before.map(|t| t.1 - 1).sum::<usize>()
+    let before = tabs.partition_point(|&(offset, _)| offset < at);
+    at + tabs[..before].last().map_or(0, |&(_, extra)| extra)
 }
 
 impl Laid {
@@ -39,16 +39,17 @@ impl Laid {
 
     fn real(&self, shown: usize) -> usize {
         let mut more = 0;
-        for &(at, wide) in &self.tabs {
+        for &(at, extra) in &self.tabs {
             let start = at + more;
             if shown <= start {
                 break;
             }
+            let wide = extra - more + 1;
             if shown < start + wide {
                 // Nearer to its beginning or to its end.
                 return at + usize::from(shown - start > wide / 2);
             }
-            more += wide - 1;
+            more = extra;
         }
         shown - more
     }
@@ -278,8 +279,8 @@ impl PlainView {
                 for (at, c) in text.char_indices() {
                     if c == '\t' {
                         let n = TAB - column % TAB;
-                        tabs.push((at, n));
                         wide.extend(std::iter::repeat_n(' ', n));
+                        tabs.push((at, wide.len() - (at + 1)));
                         column += n;
                     } else {
                         wide.push(c);
@@ -924,6 +925,33 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
+    fn tab_offsets_and_clicks(cx: &mut TestAppContext) {
+        // Consecutive tabs, all four widths, and byte offsets that differ from columns.
+        let text = "\t\tx\t界\tabc\té";
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(text, false, cx));
+        view.update_in(cx, |v, window, _| {
+            let laid = v.lay(0, window);
+            assert_eq!(laid.line.text.as_ref(), "        x   界  abc é");
+            let offsets = [0, 4, 8, 9, 12, 15, 17, 18, 19, 20, 21, 23];
+            for (at, shown) in text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .zip(offsets)
+            {
+                assert_eq!(laid.shown(at), shown);
+                assert_eq!(laid.real(shown), at);
+            }
+            // A click halfway through a tab stays at its start.
+            assert_eq!(laid.real(6), 1);
+            assert_eq!(laid.real(7), 2);
+            assert_eq!(laid.real(10), 3);
+            assert_eq!(laid.real(11), 4);
+            assert_eq!(laid.real(16), 7);
+        });
+    }
+
+    #[gpui::test]
     fn composing_after_a_tab(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("\tx", false, cx));
         cx.run_until_parked();
@@ -934,7 +962,7 @@ mod tests {
             let bounds = v.bounds;
             assert!(v.bounds_for_range(0..0, bounds, window, cx).is_some());
             assert_eq!(v.laid[&0].line.text.as_ref(), "    abcdx");
-            assert_eq!(v.laid[&0].tabs, [(0, 4)]);
+            assert_eq!(v.laid[&0].tabs, [(0, 3)]);
         });
         cx.run_until_parked();
         view.update_in(cx, |v, window, cx| {
