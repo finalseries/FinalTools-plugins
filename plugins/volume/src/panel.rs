@@ -8,7 +8,8 @@
 //! key goes on from the last one until the device moves.
 //!
 //! The programs keep their places while the panel is open, so that nothing moves under the pointer: those playing when it
-//! opened first, by name; later ones below. Those that play now have a note after their name.
+//! opened first, by name; later ones below. Those that play now have a note after their name, and what is heard of them is
+//! seen on their sliders.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -57,6 +58,8 @@ pub struct Panel {
     wished: HashMap<What, (u64, Change)>,
     /// The number of the last wish.
     last: u64,
+    /// How loud those are that are heard now, by id.
+    sounds: HashMap<u32, u8>,
     pictures: Pictures,
     drawn: Option<Tree>,
     closed: bool,
@@ -141,6 +144,7 @@ impl Panel {
             failed: Vec::new(),
             wished: HashMap::new(),
             last: 0,
+            sounds: HashMap::new(),
             drawn: None,
             closed: false,
         }
@@ -232,6 +236,12 @@ impl Panel {
         if std::mem::take(&mut self.entered) {
             self.enter();
         }
+        self.draw();
+    }
+
+    /// How loud each is that is heard now, by id and from 0 to 100. The sliders stay where they are.
+    pub fn sounds(&mut self, levels: Vec<(u32, u8)>) {
+        self.sounds = levels.into_iter().collect();
         self.draw();
     }
 
@@ -379,10 +389,26 @@ impl Panel {
         if self.closed {
             return;
         }
-        let tree = self.tree();
+        let mut tree = self.tree();
+        self.sound(&mut tree.root);
         if self.drawn.as_ref() != Some(&tree) {
             self.pictures.shown.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
+        }
+    }
+
+    /// Puts on each slider how loud what it is for is now: nothing on one that is muted, also when it is only about to be.
+    fn sound(&self, node: &mut Node) {
+        match &mut node.kind {
+            Kind::Column { children } | Kind::Row { children } => {
+                children.iter_mut().for_each(|child| self.sound(child));
+            }
+            Kind::Slider { sounds, .. } => {
+                let id = number(&node.id, "volume.");
+                let id = id.filter(|id| !self.is_muted(*id));
+                *sounds = id.and_then(|id| self.sounds.get(&id)).copied();
+            }
+            _ => {}
         }
     }
 
@@ -1576,6 +1602,64 @@ mod tests {
         assert_eq!(changes(&rx).last(), Some(&last));
     }
 
+    /// Where each slider of the last tree sent is, and how loud what it is for is.
+    fn heard() -> Option<Vec<(u32, i32, Option<u8>)>> {
+        fn look(node: &Node, into: &mut Vec<(u32, i32, Option<u8>)>) {
+            match &node.kind {
+                Kind::Column { children } | Kind::Row { children } => {
+                    children.iter().for_each(|child| look(child, into));
+                }
+                Kind::Slider { value, sounds, .. } => {
+                    into.push((number(&node.id, "volume.").unwrap(), *value, *sounds));
+                }
+                _ => {}
+            }
+        }
+        let FromPlugin::Ui { tree } = sent().pop()?.0 else {
+            panic!()
+        };
+        assert_eq!(tree.check(), Ok(()));
+        let mut all = Vec::new();
+        look(&tree.root, &mut all);
+        Some(all)
+    }
+
+    #[test]
+    fn what_is_heard_is_seen_and_moves_no_slider() {
+        let (mut p, _rx) = panel();
+        let mut now = speakers(40);
+        now[0].programs.truncate(3);
+        now[0].programs.remove(0);
+        found(&mut p, Some(now.clone()), 0);
+        let silent = [(1, 60, None), (4, 40, None), (3, 50, None)];
+        assert_eq!(heard().unwrap(), silent);
+        // One that is not shown is nowhere.
+        p.sounds(vec![(1, 90), (4, 70), (9, 100)]);
+        let loud = [(1, 60, Some(90)), (4, 40, Some(70)), (3, 50, None)];
+        assert_eq!(heard().unwrap(), loud);
+        p.sounds(vec![(1, 90), (4, 70)]);
+        assert_eq!(heard(), None, "nothing new is nothing sent");
+        // The person drags it: what is heard comes with where they put it, also before Windows did it.
+        p.event(slid(4, 55));
+        assert_eq!(heard().unwrap()[1], (4, 55, Some(70)));
+        p.sounds(vec![(1, 90), (4, 0)]);
+        assert_eq!(heard().unwrap()[1], (4, 55, Some(0)));
+        found(&mut p, Some(now.clone()), 0);
+        assert_eq!(heard(), None);
+        // Muted, it is not heard, and that shows with the press. The others are.
+        p.event(clicked("mute.4"));
+        assert_eq!(heard().unwrap()[1], (4, 55, None));
+        now[0].muted = true;
+        found(&mut p, Some(now), 0);
+        let muted = heard().unwrap();
+        assert_eq!((muted[0].2, muted[1].2), (None, None));
+        p.sounds(vec![]);
+        assert_eq!(heard(), None);
+        p.close();
+        p.sounds(vec![(1, 90)]);
+        assert_eq!(heard(), None);
+    }
+
     #[test]
     fn each_picture_is_asked_for_once() {
         let (ask, asked) = channel();
@@ -1811,6 +1895,7 @@ mod tests {
             shots.save(name, typed);
         };
         found(&mut p, Some(devices.clone()), 0);
+        p.sounds(vec![(3, 78), (5, 46)]);
         shoot(&mut p, "programs", "");
         devices[0].programs[1].muted = true;
         found(&mut p, Some(devices), 0);

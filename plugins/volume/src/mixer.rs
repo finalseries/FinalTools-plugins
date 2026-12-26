@@ -3,7 +3,7 @@
 //! Windows has sessions: a program may have several, and a browser has many. The person has programs. So the sessions of
 //! one program on one device are one [`Program`] here, and what the person sets goes to all of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -12,6 +12,13 @@ use std::time::{Duration, Instant};
 pub const GAP: Duration = Duration::from_millis(50);
 /// When to look again though nothing was heard, while there is no device or Windows does not answer.
 pub const RETRY: Duration = Duration::from_secs(2);
+/// The time between two looks at how loud it is, while something is heard; and while what plays is silent.
+pub const METER: Duration = Duration::from_millis(100);
+const LISTENS: Duration = Duration::from_millis(300);
+/// What was heard is silent for so long before it is said to be silent for good.
+const QUIET: Duration = Duration::from_secs(3);
+/// What is softer than this many decibels under the loudest is silence.
+const SOFTEST: f32 = 60.0;
 /// How often the sessions are listed before a wish is done, when others come each time or Windows does not answer.
 const LISTS: usize = 3;
 /// Characters of a name that are shown. Names come from other programs.
@@ -329,6 +336,10 @@ pub trait Mixer {
     fn list(&mut self) -> Option<Listing>;
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Listing>;
+    /// How loud those of the last look that play are at this moment, from 0 to 1: the devices, and each session of a program.
+    fn peaks(&self) -> Vec<(Key, f32)> {
+        Vec::new()
+    }
     /// Sets a volume, from 0 to 1. False when Windows did not take it for each session it is for: they are as they were then.
     fn set(&mut self, key: &Key, volume: f32) -> bool;
     fn mute(&mut self, key: &Key, muted: bool) -> bool;
@@ -357,6 +368,8 @@ pub struct Done {
 /// The thread, until a `Stop`: `tell` gets what each look found and what was done before it, and gives the number of the last
 /// wish the person made before that was shown.
 ///
+/// While something plays, `sound` gets how loud each that is heard is, by id and from 0 to 100, each time that is another.
+///
 /// The first change is looked at at once and the next ones [`GAP`] after it, together. Of the wishes that wait for the same
 /// volume only the newest is done.
 pub fn work(
@@ -364,10 +377,55 @@ pub fn work(
     marks: &Marks,
     orders: &Receiver<Order>,
     tell: impl FnMut(Option<Vec<Device>>, &Done) -> u64,
+    sound: impl FnMut(Vec<(u32, u8)>),
 ) {
     let mut worker = Worker::new(mixer, marks, tell);
+    worker.sound = Box::new(sound);
     worker.look();
     while worker.turn(orders) {}
+}
+
+/// How loud a person hears a peak of 0 to 1, from 0 to 100: by its decibels, so that what is soft is seen as well.
+fn loud(peak: f32) -> u8 {
+    if peak.is_nan() {
+        return 0;
+    }
+    let under = 20.0 * peak.min(1.0).log10();
+    (100.0 * (1.0 + under / SOFTEST)).round().max(0.0) as u8
+}
+
+/// How loud each is, from the peaks of its sessions.
+#[derive(Default)]
+struct Meter {
+    /// With when it was last heard.
+    heard: BTreeMap<u32, (u8, Instant)>,
+    /// What was told last.
+    told: Vec<(u32, u8)>,
+}
+
+impl Meter {
+    /// Takes the `peaks` at `now`. What to tell of them, if it is another than the last.
+    fn take(
+        &mut self,
+        peaks: impl Iterator<Item = (u32, f32)>,
+        now: Instant,
+    ) -> Option<Vec<(u32, u8)>> {
+        self.heard.values_mut().for_each(|(level, _)| *level = 0);
+        for (id, peak) in peaks {
+            let level = loud(peak);
+            if level > 0 {
+                let (most, at) = self.heard.entry(id).or_insert((0, now));
+                (*most, *at) = (level.max(*most), now);
+            }
+        }
+        self.heard
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < QUIET);
+        let all: Vec<_> = self.heard.iter().map(|(id, (l, _))| (*id, *l)).collect();
+        (all != self.told).then(|| {
+            self.told.clone_from(&all);
+            all
+        })
+    }
 }
 
 /// What a wish does to what is heard, in the order in which they are done.
@@ -392,6 +450,9 @@ struct Refused {
     until: Option<u64>,
 }
 
+/// Is told how loud each slider's sound is.
+type Sound<'a> = Box<dyn FnMut(Vec<(u32, u8)>) + 'a>;
+
 struct Worker<'a, M, T> {
     mixer: &'a mut M,
     marks: &'a Marks,
@@ -415,6 +476,12 @@ struct Worker<'a, M, T> {
     again: Option<Instant>,
     /// When the next look may be at the earliest.
     free: Instant,
+    sound: Sound<'a>,
+    meter: Meter,
+    /// Something plays, by the last look.
+    plays: bool,
+    /// When to look how loud it is. None while nothing plays.
+    listen: Option<Instant>,
 }
 
 impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T> {
@@ -434,6 +501,10 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
             next: None,
             again: None,
             free: Instant::now(),
+            sound: Box::new(|_| ()),
+            meter: Meter::default(),
+            plays: false,
+            listen: None,
         }
     }
 
@@ -460,8 +531,12 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
             let wished = |id| self.wishes.iter().any(|(of, ..)| *of == id);
             self.numbers.forget(devices, self.done.missing, wished);
         }
-        let programs = devices.iter().flatten().flat_map(|d| &d.programs);
-        self.known = programs.filter(|p| p.known).map(|p| p.id).collect();
+        let programs = || devices.iter().flatten().flat_map(|d| &d.programs);
+        self.known = programs().filter(|p| p.known).map(|p| p.id).collect();
+        self.plays = programs().any(|p| p.playing);
+        if self.plays {
+            self.listen.get_or_insert(Instant::now());
+        }
         let last = (self.tell)(devices, &self.done);
         for refused in &mut self.refused {
             refused.until.get_or_insert(last);
@@ -472,17 +547,39 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
         self.done.muted.clear();
     }
 
+    /// Looks how loud it is. Until nothing plays and what was heard is silent for good.
+    fn listen(&mut self) {
+        let now = Instant::now();
+        let ids = &self.numbers.ids;
+        let peaks = self.mixer.peaks().into_iter();
+        let peaks = peaks.filter_map(|(key, peak)| Some((*ids.get(&key)?, peak)));
+        if let Some(levels) = self.meter.take(peaks, now) {
+            (self.sound)(levels);
+        }
+        self.listen = match (self.meter.heard.is_empty(), self.plays) {
+            (false, _) => Some(now + METER),
+            (true, true) => Some(now + LISTENS),
+            (true, false) => None,
+        };
+    }
+
     /// Waits for what comes first and does it. False when it was a `Stop`.
     fn turn(&mut self, orders: &Receiver<Order>) -> bool {
         let now = Instant::now();
         let again = self.again.map(|at| at.max(self.free));
-        let first = match self.next.into_iter().chain(again).min() {
+        let due = self.next.into_iter().chain(again).min();
+        let first = match due.into_iter().chain(self.listen).min() {
             Some(at) if at <= now => Err(RecvTimeoutError::Timeout),
             Some(at) => orders.recv_timeout(at - now),
             None => orders.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         let first = match first {
             Ok(order) => order,
+            // It is only time to listen.
+            Err(RecvTimeoutError::Timeout) if due.is_none_or(|at| at > Instant::now()) => {
+                self.listen();
+                return true;
+            }
             Err(RecvTimeoutError::Timeout) if self.wishes.is_empty() => {
                 self.look();
                 return true;
@@ -859,11 +956,19 @@ mod tests {
         /// Where the device is, if not at the usual 0.6, and how far its steps are apart.
         device: Option<f32>,
         step: f32,
+        /// How high the program and its device go now. It plays when there is such a thing.
+        peak: Option<f32>,
     }
 
     impl Fake {
         fn usual(&self) -> Listing {
-            let web = session(program("web.exe"), "Web", self.volume, false, false);
+            let web = session(
+                program("web.exe"),
+                "Web",
+                self.volume,
+                false,
+                self.peak.is_some(),
+            );
             let mut a = output("a", vec![web]);
             a.volume = self.device.unwrap_or(a.volume);
             whole(vec![a])
@@ -886,6 +991,25 @@ mod tests {
             self.at.push(Instant::now());
             self.did.push("read".into());
             self.reads.pop().unwrap_or_else(|| Some(self.usual()))
+        }
+
+        fn peaks(&self) -> Vec<(Key, f32)> {
+            let key = |owner| Key {
+                output: "a".into(),
+                owner,
+            };
+            let of = |peak| {
+                let web = || key(Some(program("web.exe")));
+                // One of its two sessions is louder. What was not listed is of no one that is shown.
+                let other = key(Some(program("other.exe")));
+                [
+                    (key(None), peak),
+                    (web(), peak / 100.0),
+                    (web(), peak),
+                    (other, 1.0),
+                ]
+            };
+            self.peak.into_iter().flat_map(of).collect()
         }
 
         fn set(&mut self, key: &Key, volume: f32) -> bool {
@@ -942,12 +1066,13 @@ mod tests {
         let (tx, rx) = channel();
         let marks = Marks::new(tx.clone());
         let mut looks = 0;
-        work(fake, &marks, &rx, |found, done| {
+        let tell = |found: Option<Vec<Device>>, done: &Done| {
             looks += 1;
             then(looks, found, done, &marks, &tx);
             // What it orders is ordered by someone who saw this.
             0
-        });
+        };
+        work(fake, &marks, &rx, tell, |_| ());
     }
 
     fn set(id: u32, change: Change, number: u64) -> Order {
@@ -1199,6 +1324,78 @@ mod tests {
         assert_eq!(worker.mixer.did.last().unwrap(), "list");
         let at = &worker.mixer.at;
         assert!(at[at.len() - 1] - at[at.len() - 2] >= GAP);
+    }
+
+    #[test]
+    fn what_is_soft_is_seen_as_well() {
+        let all = [1.0, 0.5, 0.1, 0.01, 0.0011, 0.001, 0.0, 9.0, -1.0, f32::NAN].map(loud);
+        assert_eq!(all, [100, 90, 67, 33, 1, 0, 0, 100, 0, 0]);
+    }
+
+    #[test]
+    fn what_is_silent_for_long_is_told_of_no_more() {
+        let mut meter = Meter::default();
+        let began = Instant::now();
+        let mut at = |ms: u64, peaks: &[(u32, f32)]| {
+            let now = began + Duration::from_millis(ms);
+            meter.take(peaks.iter().copied(), now)
+        };
+        assert_eq!(at(0, &[(1, 0.0)]), None, "it was not heard yet");
+        // The loudest session of a program is what it is.
+        let both = [(2, 0.1), (1, 1.0), (2, 0.01)];
+        assert_eq!(at(100, &both), Some(vec![(1, 100), (2, 67)]));
+        assert_eq!(at(200, &both), None, "nothing new is nothing told");
+        assert_eq!(at(300, &[(1, 1.0), (2, 0.0)]), Some(vec![(1, 100), (2, 0)]));
+        assert_eq!(at(3_199, &[(1, 1.0)]), None);
+        assert_eq!(at(3_200, &[(1, 1.0)]), Some(vec![(1, 100)]));
+        assert_eq!(at(3_300, &[]), Some(vec![(1, 0)]));
+        assert_eq!(at(6_199, &[]), None);
+        assert_eq!(at(6_200, &[]), Some(vec![]));
+        assert_eq!(at(9_000, &[]), None);
+    }
+
+    #[test]
+    fn it_listens_only_while_something_plays_and_not_too_often() {
+        let mut fake = Fake::default();
+        let (tx, rx) = channel();
+        let marks = Marks::new(tx.clone());
+        let mut worker = Worker::new(&mut fake, &marks, |_, _: &Done| 0);
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let into = told.clone();
+        worker.sound = Box::new(move |levels| into.borrow_mut().push((Instant::now(), levels)));
+        worker.look();
+        assert_eq!(worker.listen, None);
+        worker.mixer.peak = Some(0.1);
+        worker.look();
+        // A turn for each time it listens: nothing else is due.
+        for peak in [0.1, 0.1, 1.0, 0.0] {
+            worker.mixer.peak = Some(peak);
+            assert!(worker.turn(&rx));
+        }
+        {
+            let told = told.borrow();
+            let levels: Vec<_> = told.iter().map(|(_, levels)| levels.clone()).collect();
+            let both = |level| vec![(1, level), (2, level)];
+            assert_eq!(levels, [both(67), both(100), both(0)]);
+            assert!(told.windows(2).all(|w| w[1].0 - w[0].0 >= METER));
+        }
+        // What the person wishes is done meanwhile, and then looked at.
+        let looks = worker.mixer.at.len();
+        tx.send(set(1, Change::Percent(3), 1)).unwrap();
+        let by = Instant::now() + Duration::from_secs(5);
+        while worker.mixer.at.len() == looks {
+            assert!(Instant::now() < by && worker.turn(&rx));
+        }
+        assert_eq!(worker.mixer.did[looks..], ["web 0.03", "read"]);
+        // Silent for good, it listens less often as long as something plays, and then not at all.
+        worker.meter.heard.clear();
+        worker.listen();
+        assert_eq!(told.borrow().last().unwrap().1, []);
+        assert!(worker.listen.unwrap() > Instant::now() + METER);
+        worker.mixer.peak = None;
+        worker.look();
+        worker.listen();
+        assert_eq!(worker.listen, None);
     }
 
     #[test]
