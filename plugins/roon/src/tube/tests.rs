@@ -537,7 +537,7 @@ fn an_account_is_kept_sealed_until_the_person_leaves() {
     run.order(Order::SignOut);
     run.told(Told::Forget);
     run.news(|n| matches!(n, News::Said { wrong: true, .. }).then_some(()));
-    assert!(run.stands(|_| true).signed);
+    assert!(run.stands(|_| true).signed && run.file.exists());
     std::fs::remove_file(&stuck).unwrap();
     run.order(Order::SignOut);
     run.told(Told::Forget);

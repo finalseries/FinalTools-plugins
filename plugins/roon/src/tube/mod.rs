@@ -62,6 +62,8 @@ pub enum Why {
     Unplayable,
     /// No WebView2.
     NoWeb,
+    /// It plays, and cannot be made as loud as it is to be.
+    NoSound,
     Silent,
 }
 
@@ -74,6 +76,7 @@ impl Why {
             Why::Gone => "这首歌现在不能播放",
             Why::TooLong => "这段太长，只有兼容模式能放",
             Why::Unplayable => "这首歌放不出来",
+            Why::NoSound => "兼容模式没有声音，请重试",
             Why::NoWeb => "没有找到 WebView2，兼容模式不能用",
             Why::Silent => "YouTube 没有回应",
         }
@@ -673,11 +676,13 @@ impl<W: Way> Tube<W> {
     fn sign_out(&mut self) {
         let web = self.standing.compat && self.voice.take().is_some();
         let forgot = (self.tools.forget)();
-        let gone = match std::fs::remove_file(&self.tools.file) {
-            Ok(()) => true,
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        if forgot && gone {
+        // As long as the browser may know the person, the file says so, also after the next start.
+        let gone = forgot
+            && match std::fs::remove_file(&self.tools.file) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+        if gone {
             self.client.sign(None);
             self.standing.signed = false;
         } else {
