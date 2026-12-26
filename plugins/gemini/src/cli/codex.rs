@@ -34,6 +34,14 @@ pub fn start(program: &Path, folder: &Path, wish: &Wish) -> Option<(Command, Box
     Some((command, Box::new(Codex::new(folder, wish))))
 }
 
+/// What it is told that is asked for the plan alone, with the second.
+pub fn plan_lines() -> Vec<Value> {
+    let mut lines = Codex::default().hello();
+    lines.truncate(2);
+    lines.push(json!({"id": 2, "method": "account/read", "params": {"refreshToken": false}}));
+    lines
+}
+
 #[derive(Default)]
 pub struct Codex {
     folder: String,

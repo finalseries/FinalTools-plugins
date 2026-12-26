@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_MESSAGE, SW_RESTORE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
-use crate::app::{place, Button, Gemini, Look, Place};
+use crate::app::{self, place, Button, Gemini, Look, Place};
 use crate::who::Who;
 
 /// How long one question to the app's page may take.
@@ -424,6 +424,33 @@ impl App {
         }
     }
 
+    /// The plan of whoever is signed in, when a window of the app is open. Nothing there is touched.
+    pub fn plan(&self) -> Option<String> {
+        let windows = windows_of_the_app().into_iter();
+        let mut plans = windows.filter_map(|window| self.plan_in(window).ok().flatten());
+        plans.next()
+    }
+
+    fn plan_in(&self, window: HWND) -> Result<Option<String>> {
+        // SAFETY: calls of COM objects this holds.
+        unsafe {
+            let button = VARIANT::from(UIA_ButtonControlTypeId.0);
+            let button = self
+                .automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &button)?;
+            let root = self.automation.ElementFromHandle(window)?;
+            let all = root.FindAllBuildCache(TreeScope_Descendants, &button, &self.cache)?;
+            for i in 0..all.Length()? {
+                let element = all.GetElement(i)?;
+                let class = string(&element.CachedClassName()?);
+                if class.split(' ').any(|c| c == "account-switcher-trigger") {
+                    return Ok(app::plan(&string(&element.CachedName()?)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// UI Automation's name for an element.
     fn id(&self, element: &IUIAutomationElement) -> Result<Vec<i32>> {
         // SAFETY: the array is this one's to free, and so is the copy of it.
@@ -713,6 +740,15 @@ mod tests {
         said.read_to_string(&mut rest).unwrap();
         assert!(rest.is_empty() && began.elapsed() < Duration::from_secs(20));
         process.wait().unwrap();
+    }
+
+    #[test]
+    #[ignore = "looks at the open Gemini app"]
+    fn the_app_says_the_plan() {
+        let began = Instant::now();
+        let plan = App::new().unwrap().plan();
+        println!("{plan:?} in {} ms", began.elapsed().as_millis());
+        assert!(plan.is_some());
     }
 
     /// Opens the list of models in the Gemini app and chooses the one that is on, so that nothing changes.

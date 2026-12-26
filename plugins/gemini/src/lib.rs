@@ -111,6 +111,25 @@ mod plugin {
         });
     }
 
+    /// Asks after the plans of `whose`, one after another, on a thread that stops when the panel is closed.
+    fn ask_plans(panel: &Arc<Mutex<Panel>>, whose: Vec<Who>, folder: PathBuf) {
+        let panel = Arc::downgrade(panel);
+        std::thread::spawn(move || {
+            for who in whose {
+                if panel.strong_count() == 0 {
+                    return;
+                }
+                let plan = match who {
+                    Who::Gemini => win::App::new().ok().and_then(|app| app.plan()),
+                    _ => cli::find(who).and_then(|program| cli::plan(&program, &folder, who)),
+                };
+                if let Some(panel) = panel.upgrade() {
+                    lock(&panel).learn(who, plan);
+                }
+            }
+        });
+    }
+
     impl Plugin for Ask {
         fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
             match (message, &self.open) {
@@ -126,7 +145,12 @@ mod plugin {
                         Mutex::new(Panel::new(host.remote(), windows, record, payload, left))
                     });
                     // Not before there is a panel for it to tell.
-                    lock(&panel).tend(Duration::ZERO);
+                    let whose = {
+                        let mut panel = lock(&panel);
+                        panel.tend(Duration::ZERO);
+                        panel.unsure()
+                    };
+                    ask_plans(&panel, whose, host.data_dir().into());
                     self.open = Some(panel);
                 }
                 (ToPlugin::Close, _) => {

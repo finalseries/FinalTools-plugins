@@ -254,6 +254,57 @@ impl Say for Nobody {
     fn say(&mut self, _: &Value) {}
 }
 
+/// As the programs of 2026-12-27 said it, and none of it but the plan is kept.
+#[test]
+fn a_plan_is_known_by_its_name() {
+    let is = |plan: &str| Plan::Is(Some(plan.into()));
+    let claude = |plan: Value| {
+        let account = json!({"email": "a@example.com", "subscriptionType": plan});
+        let response = json!({"subtype": "success", "response": {"account": account}});
+        plan_said(
+            Who::Claude,
+            &json!({"type": "control_response", "response": response}),
+        )
+    };
+    assert_eq!(claude(json!("Claude Ultra")), is("Ultra"));
+    assert_eq!(claude(json!("pro")), is("Pro"));
+    assert_eq!(claude(Value::Null), is(""));
+    let codex = |account: Value| {
+        plan_said(
+            Who::ChatGpt,
+            &json!({"id": 2, "result": {"account": account}}),
+        )
+    };
+    assert_eq!(codex(json!({"planType": "plus"})), is("Plus"));
+    assert_eq!(codex(json!({"planType": "free"})), is(""));
+    assert_eq!(codex(Value::Null), is(""));
+    let grok = |id: u64, what: &str, of: Value| plan_said(Who::Grok, &json!({"id": id, what: of}));
+    assert_eq!(grok(1, "result", json!({})), Plan::Ask(grok::billing()));
+    let tier = json!({"subscription_tier": "SuperGrok"});
+    assert_eq!(grok(2, "result", tier), is("SuperGrok"));
+    assert_eq!(grok(2, "error", json!({"code": -32000})), is(""));
+    // One that does not know the question says nothing of a plan.
+    for (what, of) in [("error", json!({"code": -32601})), ("result", json!({}))] {
+        assert_eq!(grok(2, what, of), Plan::Is(None));
+    }
+    let other = json!({"method": "remoteControl/status/changed", "params": {}});
+    assert_eq!(plan_said(Who::ChatGpt, &other), Plan::Wait);
+}
+
+#[test]
+#[ignore = "asks the signed-in programs for their plans"]
+fn the_programs_say_their_plans() {
+    let folder = Folder::new();
+    for who in Who::ALL {
+        if let Some(program) = find(who) {
+            let began = Instant::now();
+            let plan = plan(&program, &folder.0, who);
+            println!("{}: {plan:?} in {:?}", name(who), began.elapsed());
+            assert!(plan.is_some());
+        }
+    }
+}
+
 /// One that answers what it hears: the word itself, or its end.
 struct Echo(std::sync::mpsc::Sender<String>);
 

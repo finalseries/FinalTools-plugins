@@ -39,6 +39,16 @@ pub struct Own {
     pub deep: bool,
     /// What the program offered when it was last asked, so that it can be shown at once.
     pub offers: Vec<Offer>,
+    /// The plan the person has with it: empty for none, and nothing while that is not known.
+    pub plan: Option<String>,
+    /// When it was last asked for, in Unix seconds.
+    pub planned: u64,
+}
+
+impl Own {
+    pub fn paid(&self) -> bool {
+        self.plan.as_ref().is_some_and(|plan| !plan.is_empty())
+    }
 }
 
 /// A talk that can be gone on with.
@@ -82,9 +92,15 @@ impl Past {
 pub struct Kept {
     v: u32,
     pub who: Who,
-    /// Who is chosen whenever the panel opens; none for the one it was left at.
+    /// Who is chosen whenever the panel opens; none for one the person has a plan with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Who>,
+    /// Which model of theirs is, by its id; empty for the one that suits.
+    #[serde(default)]
+    pub first_model: String,
+    /// It opens as it was left instead.
+    #[serde(default)]
+    pub last: bool,
     /// What the panel is opened with is asked at once.
     #[serde(default)]
     pub at_once: bool,
@@ -118,6 +134,8 @@ impl Kept {
             v: VERSION,
             who,
             first: None,
+            first_model: String::new(),
+            last: false,
             at_once: false,
             forgets: false,
             talks: Vec::new(),

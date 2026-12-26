@@ -12,7 +12,7 @@ use ft_plugin_guest::core::ui::{
 use ft_plugin_guest::core::wire::MAX_JSON;
 
 use super::kept::Way;
-use super::{looks, Asking, By, Panel, Past, Talk};
+use super::{looks, Asking, By, Panel, Past, Talk, AUTO};
 use crate::answer;
 use crate::api::Turn;
 use crate::app::{Step, Why};
@@ -428,14 +428,63 @@ impl Panel {
                 own.deep,
             ));
         }
-        let first = format!("每次打开都先问 {}", who.name());
-        children.push(toggle("first", &first, self.kept.first == Some(who)));
         children.push(node("line", Kind::Divider));
+        self.first_part(children);
         let at_once = "带着问题打开时马上提问，不等再按一次 Enter";
         children.push(toggle("at_once", at_once, self.kept.at_once));
         let history = "记住最近的对话（加密存在这台电脑；关掉就全部删除）";
         children.push(toggle("history", history, !self.kept.forgets));
         vec![action("back", "返回提问", "", true)]
+    }
+
+    /// Whom the panel opens with, and what is known of the plans that decide it.
+    fn first_part(&self, children: &mut Vec<Node>) {
+        let suits = format!("自动（{}）", self.suits().name());
+        let mut options = vec![option(AUTO, &suits), option("last", "上次用的那一家")];
+        options.extend(Who::ALL.map(|who| option(who.id(), who.name())));
+        let chosen = match self.kept.first {
+            _ if self.kept.last => "last",
+            Some(who) => who.id(),
+            None => AUTO,
+        };
+        let select = |label: &str, options, chosen: &str| Kind::Select {
+            label: label.into(),
+            options,
+            chosen: chosen.into(),
+            placeholder: String::new(),
+            enabled: true,
+        };
+        children.push(node("first", select("打开时先问", options, chosen)));
+        let who = self.first();
+        let offers = self.offers(who);
+        if !self.kept.last && offers.len() > 1 {
+            let suits = self.label(who, &self.model_that_suits(who));
+            let mut options = vec![option(AUTO, &format!("自动（{suits}）"))];
+            let models = offers.iter().take(MAX_SELECT - 1);
+            options.extend(models.map(|m| option(&m.id, &self.label(who, &m.id))));
+            // One that is not offered any more is as good as none.
+            let set = &self.kept.first_model;
+            let there = offers.iter().any(|m| m.id == *set);
+            let chosen = if there { set } else { AUTO };
+            let label = format!("{} 的模型", who.name());
+            children.push(node("first_model", select(&label, options, chosen)));
+        }
+        let mut plans = Vec::new();
+        for who in Who::ALL {
+            match self.kept.of(who).plan.as_deref() {
+                Some("") => plans.push(format!("{} 没有", who.name())),
+                Some(plan) if plan.contains(who.name()) => plans.push(plan.into()),
+                Some(plan) => plans.push(format!("{} {plan}", who.name())),
+                None if who == Who::Gemini && self.apps[who as usize] => {
+                    plans.push("Gemini 要开着桌面版才看得到".into());
+                }
+                None => {}
+            }
+        }
+        if !plans.is_empty() {
+            let plans = format!("自动会先问有订阅的。你的订阅：{}。", plans.join("，"));
+            children.push(text("plans", &plans, TextStyle::Hint));
+        }
     }
 
     fn talk_part(&self, children: &mut Vec<Node>) -> Vec<Action> {

@@ -182,6 +182,13 @@ fn send_button<'a>(before: &[Button], now: &'a [Button]) -> Option<&'a Button> {
     }
 }
 
+/// The plan, as the button of the account says it: `Google Account: Name (address) Pro`, in the page's language. Empty for
+/// none, and nothing when it says something else.
+pub fn plan(button: &str) -> Option<String> {
+    let (_, plan) = button.rsplit_once([')', '）'])?;
+    Some(plan.trim().into())
+}
+
 /// The page may write a space and the end of a line in its own way, but has as many of them.
 fn same(a: &str, b: &str) -> bool {
     let plain = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ");
@@ -495,6 +502,14 @@ mod tests {
                 assert_eq!(done, expected, "{look}");
             }
         }
+    }
+
+    #[test]
+    fn the_button_of_the_account_says_the_plan() {
+        let is = |plan: &str| Some(plan.to_string());
+        let named = |end: &str| plan(&format!("Google 帳戶：A (B) C (a@example.com){end}"));
+        assert_eq!((named(" Pro"), named(" ")), (is("Pro"), is("")));
+        assert_eq!(plan("Sign in"), None);
     }
 
     #[test]

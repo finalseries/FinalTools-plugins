@@ -28,7 +28,9 @@
 
 想省掉那一次 Enter，在设置里打开「带着问题打开时马上提问」。
 
-每一家的模型分别记住。打开时问的是上次用的那一家；想固定的话，在设置里打开「每次打开都先问 …」。
+**打开时先问谁**：默认是「自动」，看你订阅了哪一家，按 Gemini、Claude、ChatGPT、Grok 的顺序选第一个有订阅的；有 Gemini 订阅时用 Neon。一家都没有时，先选填了密钥的，再选电脑上装了程序的。想固定某一家和它的模型，或者打开时接着用上次的，在设置（Ctrl+S）里的「打开时先问」改；查到的订阅也写在那里。临时换一家或换模型不会改掉这个设置，其他各家的模型分别记住。
+
+订阅每天查一次：Claude、ChatGPT、Grok 问它们各自的命令行程序，Gemini 看开着的桌面版账号按钮上写的方案（没开着就看不到，下次再看）。只留下方案的名字，不提问，也不用额度。
 
 **各家的对话是分开的**：一家的问答不会送给另一家。之前的对话一直列在左边，按今天、昨天、更早分开，最多 100 段（全部文字合计约 1 MB，超过时先忘掉最旧的）。换到别的对话时，正在写的回答会继续写完，左边那一行后面有一个点；同一时间最多等 3 段这样的，再多就停下来，留住已经写出来的。没得到回答的问题也留在左边，点开它按 Enter 就再问一次。不想留的可以逐段删除，也可以在设置里关掉「记住最近的对话」，关掉就全部删除。
 
@@ -111,7 +113,7 @@ Gemini 桌面版没有给别的程序用的接口。插件用 Windows 的无障�
 - **用 Gemini 的免费额度时，Google 会用你的问题和回答改进它的产品**，付费的不会。Anthropic、OpenAI 和 xAI 都写明默认不用 API 的内容训练模型。
 - 密钥和记住的对话由 FinalTools 加密（Windows DPAPI，绑定你的 Windows 账户）存在这台电脑，移除插件时一并删除。加密挡不住以你的账户运行的其他程序，别的插件也算在内。
 - 插件自己只在用 API 时联网，而且只连你选的那一家：`generativelanguage.googleapis.com`、`api.anthropic.com`、`api.openai.com`、`api.x.ai`。
-- 从旧版更新后，原来的密钥和模型都在；用密钥回答的照旧，用应用或网页的，电脑上有那一家的命令行程序时改由它在面板里回答，可以在设置里改回去。插件的 id 仍是 `gemini`，所以在 FinalTools 里打 `gemini` 也找得到它，但问题一样是去上次用的（或你固定的）那一家。
+- 从旧版更新后，原来的密钥和模型都在；用密钥回答的照旧，用应用或网页的，电脑上有那一家的命令行程序时改由它在面板里回答，可以在设置里改回去。插件的 id 仍是 `gemini`，所以在 FinalTools 里打 `gemini` 也找得到它，但问题一样是去设置里「打开时先问」的那一家。
 - 本插件不是 Google、Anthropic、OpenAI 或 xAI 的产品。四家的标志是它们各自的商标，图取自 [Lobe Icons](https://github.com/lobehub/lobe-icons)，见 `LICENSE-lobe-icons`。
 
 ## 开发
@@ -122,6 +124,7 @@ cargo test -p gemini --test host -- --nocapture               # 用 FinalTools �
 cargo test -p gemini --test host -- --ignored --nocapture a_question   # 真的往本机的 Gemini 发一个测试问题
 cargo test -p gemini --test host -- --ignored --nocapture a_program    # 真的问本机已登录的命令行程序，会用一点额度；FT_ASK_WHO=claude 只问一家
 cargo test -p gemini --lib -- --ignored --nocapture the_programs       # 直接问那些程序，看它们说有哪些工具
+cargo test -p gemini --lib -- --ignored --nocapture the_programs_say   # 问那些程序是什么方案，不提问；the_app_says 看开着的 Gemini
 cargo test -p gemini --lib -- --ignored --nocapture a_model            # 在开着的 Gemini 里打开模型列表，选回原来那个
 ```
 

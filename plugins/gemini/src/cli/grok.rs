@@ -51,6 +51,11 @@ fn call(id: u64, method: &str, params: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 }
 
+/// Asks what the plan has left, which comes with its name.
+pub fn billing() -> Value {
+    call(2, "_x.ai/billing", json!({}))
+}
+
 impl Tongue for Grok {
     fn hello(&mut self) -> Vec<Value> {
         let files = json!({"readTextFile": false, "writeTextFile": false});

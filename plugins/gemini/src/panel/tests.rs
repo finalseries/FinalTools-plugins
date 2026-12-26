@@ -151,6 +151,7 @@ fn here(who: Who) -> Kept {
         let own = kept.of_mut(who);
         (own.way, own.key) = (Some(Way::Here), key(who).into());
     }
+    kept.last = true;
     kept
 }
 
@@ -1030,37 +1031,132 @@ fn the_arrows_of_the_input_box_choose_whom_to_ask() {
     assert!(has_them(&panel).is_empty());
 }
 
+/// What the first of its settings is, and the model that goes with it.
+fn begins(panel: &Panel) -> (String, String) {
+    let chosen = |id| match panel.tree().find(id).map(|n| n.kind.clone()) {
+        Some(Kind::Select { chosen, .. }) => chosen,
+        _ => String::new(),
+    };
+    (chosen("first"), chosen("first_model"))
+}
+
 #[test]
 fn the_one_to_begin_with_can_be_set() {
-    let switch = |panel: &mut Panel, on| {
-        let id = "first".into();
-        event(panel, Event::Switched { id, on });
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    panel.told(desk.runs().number, Told::Ready(claudes()));
+    act(&mut panel, "settings");
+    assert_eq!(begins(&panel), ("auto".into(), "auto".into()));
+    choose(&mut panel, "first", "chatgpt");
+    assert_eq!(panel.who(), Who::Claude, "it is for the next time");
+    choose(&mut panel, "first", "claude");
+    choose(&mut panel, "first_model", "haiku");
+    act(&mut panel, "back");
+    assert_eq!(models(&panel).1, "haiku");
+    // Another and another model are asked now, and it is still the first the next time.
+    choose(&mut panel, "model", "opus");
+    act(&mut panel, "who.grok");
+    let last = saves().remove(0).1;
+    let mut panel = open(&desk, Some(&last));
+    assert!(panel.who() == Who::Claude && models(&panel).1 == "haiku");
+    // The model was one of the other's.
+    act(&mut panel, "settings");
+    choose(&mut panel, "first", "chatgpt");
+    choose(&mut panel, "first", "claude");
+    assert_eq!(begins(&panel).1, "auto");
+    // Or it opens as it was left.
+    choose(&mut panel, "first", "last");
+    assert_eq!(begins(&panel), ("last".into(), String::new()));
+    act(&mut panel, "back");
+    choose(&mut panel, "model", "opus");
+    act(&mut panel, "who.grok");
+    act(&mut panel, "who.claude");
+    let last = saves().remove(0).1;
+    let panel = open(&desk, Some(&last));
+    assert!(panel.who() == Who::Claude && models(&panel).1 == "opus");
+}
+
+#[test]
+fn whom_the_person_has_a_plan_with_is_the_first() {
+    let desk = programs();
+    let paid = |plans: [Option<&str>; 4]| {
+        let mut panel = open(&desk, None);
+        assert_eq!(panel.unsure(), Who::ALL);
+        for (who, plan) in Who::ALL.into_iter().zip(plans) {
+            panel.learn(who, plan.map(Into::into));
+        }
+        panel
     };
-    let is_on = |panel: &Panel| match panel.tree().find("first").map(|n| n.kind.clone()) {
-        Some(Kind::Toggle { on, .. }) => on,
+    // Not one of them is known: the program that is here.
+    assert_eq!(paid([None; 4]).who(), Who::Claude);
+    let panel = paid([Some("Pro"), Some("Ultra"), Some("Plus"), Some("")]);
+    assert!(panel.who() == Who::Gemini && models(&panel).1 == "Neon");
+    assert!(panel.unsure().is_empty());
+    let panel = paid([Some(""), Some(""), Some("Plus"), Some("SuperGrok")]);
+    assert_eq!(panel.who(), Who::ChatGpt);
+    // The app was not open: who is there otherwise, and it is looked at again.
+    let mut panel = paid([None, Some("Ultra"), None, None]);
+    assert!(panel.who() == Who::Claude && panel.unsure() == [Who::Gemini]);
+    // Once somebody is there, nobody takes their place before the panel opens again.
+    panel.learn(Who::Gemini, Some("Pro".into()));
+    assert_eq!(panel.who(), Who::Claude);
+    act(&mut panel, "settings");
+    panel.learn(Who::Grok, Some("SuperGrok".into()));
+    let plans = "自动会先问有订阅的。你的订阅：Gemini Pro，Claude Ultra，SuperGrok。";
+    assert_eq!(reads(&panel, "plans"), plans);
+    let auto = |id| match panel.tree().find(id).map(|n| n.kind.clone()) {
+        Some(Kind::Select { options, .. }) => options[0].label.clone(),
         other => panic!("{other:?}"),
     };
-    let mut panel = open(&desk(), None);
-    act(&mut panel, "settings");
-    choose(&mut panel, "who", "chatgpt");
-    assert!(!is_on(&panel));
-    switch(&mut panel, true);
-    assert!(is_on(&panel));
-    // Another is asked now, and it is still the first the next time.
-    act(&mut panel, "who.grok");
-    assert!(panel.who() == Who::Grok && !is_on(&panel));
-    let last = saves().remove(0).1;
-    let mut panel = open(&desk(), Some(&last));
+    assert_eq!(
+        (auto("first"), auto("first_model")),
+        ("自动（Gemini）".into(), "自动（Neon）".into())
+    );
+    let kept = saves().remove(0).1;
+    let mut panel = open(&desk, Some(&kept));
+    assert!(panel.who() == Who::Gemini && models(&panel).1 == "Neon");
+    assert_eq!(enter(&mut panel, "a").unwrap().model, "Neon");
+}
+
+#[test]
+fn whom_to_ask_does_not_change_under_the_persons_hands() {
+    let desk = programs();
+    let does: [fn(&mut Panel); 4] = [
+        |panel| drop(act(panel, "settings")),
+        |panel| choose(panel, "who", "grok"),
+        |panel| drop(enter(panel, "a")),
+        |panel| {
+            write(panel, "a");
+            write(panel, "ab");
+        },
+    ];
+    for (i, does) in does.into_iter().enumerate() {
+        let mut panel = open(&desk, None);
+        does(&mut panel);
+        let who = panel.who();
+        panel.learn(Who::Gemini, Some("Pro".into()));
+        assert_eq!(panel.who(), who, "{i}");
+    }
+    // What it was opened with is not the person's hand.
+    let mut panel = open(&desk, None);
+    write(&mut panel, "a");
+    event(&mut panel, Event::Entered { text: "a".into() });
+    panel.learn(Who::Gemini, Some("Pro".into()));
+    assert_eq!(panel.who(), Who::Gemini);
+}
+
+#[test]
+fn one_nobody_is_signed_in_to_any_more_is_not_the_first() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    panel.learn(Who::Claude, Some("Ultra".into()));
+    panel.learn(Who::ChatGpt, Some("Plus".into()));
+    enter(&mut panel, "a");
+    panel.told(desk.runs().number, Told::Lost(Lost::SignedOut));
+    let kept = saves().remove(0).1;
+    let panel = open(&desk, Some(&kept));
     assert_eq!(panel.who(), Who::ChatGpt);
-    // One takes the place of the other, and with none it is the last that was asked.
-    act(&mut panel, "settings");
-    choose(&mut panel, "who", "claude");
-    switch(&mut panel, true);
-    assert_eq!(panel.kept.first, Some(Who::Claude));
-    switch(&mut panel, false);
-    choose(&mut panel, "who", "grok");
-    let last = saves().remove(0).1;
-    assert_eq!(open(&desk(), Some(&last)).who(), Who::Grok);
+    assert!(panel.unsure().contains(&Who::Claude), "they may be again");
 }
 
 fn programs() -> Desk {
@@ -1200,8 +1296,9 @@ fn another_model_is_asked_the_same_and_told_what_was_said_before() {
     // Whose each answer is can be seen now.
     assert_eq!(reads(&panel, "by.1"), "Sonnet 5.6");
     assert_eq!(reads(&panel, "by.2"), "Haiku 5.5");
-    let last = saves().remove(0).1;
+    let mut last = saves().remove(0).1;
     assert_eq!(last.of(Who::Claude).pick, "haiku");
+    last.last = true;
     let _panel = open(&desk, Some(&last));
     assert_eq!(desk.running().last().unwrap().wish.model, "haiku");
 }
@@ -1210,6 +1307,7 @@ fn another_model_is_asked_the_same_and_told_what_was_said_before() {
 fn all_models_can_be_chosen_and_the_newest_of_each_kind_come_one_after_the_other() {
     let desk = programs();
     let mut kept = Kept::new(Who::ChatGpt);
+    kept.last = true;
     kept.of_mut(Who::ChatGpt).pick = "gone".into();
     let mut panel = open(&desk, Some(&kept));
     let first = desk.runs();
@@ -1326,7 +1424,8 @@ fn the_gemini_app_is_told_which_model() {
     let question = act(&mut panel, "ask").unwrap();
     assert_eq!(question.model, "Neon");
     assert!(panel.step(question.number, Step::Choosing));
-    let last = saves().remove(0).1;
+    let mut last = saves().remove(0).1;
+    last.last = true;
     assert_eq!(models(&open(&desk(), Some(&last))).1, "Neon");
     // On its page there is nobody to choose it.
     let none = Desk::default();
@@ -1716,6 +1815,10 @@ fn store_shots() {
             open,
         });
     }
+    kept.last = true;
+    for (who, plan) in Who::ALL.into_iter().zip(["Pro", "Pro", "Plus", ""]) {
+        kept.of_mut(who).plan = Some(plan.into());
+    }
     let mut panel = open(&bench, Some(&kept));
     let first = bench.runs().number;
     panel.told(first, Told::Ready(claudes()));
@@ -1733,7 +1836,9 @@ fn store_shots() {
     panel.told(first, Told::Done);
     save("answer", "");
     act(&mut panel, "settings");
+    choose(&mut panel, "first", "auto");
     save("settings", "");
+    choose(&mut panel, "first", "last");
     act(&mut panel, "back");
     let kept = panel.kept.clone();
 

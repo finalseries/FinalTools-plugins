@@ -35,10 +35,14 @@ const STAY: Duration = Duration::from_millis(250);
 const KEEP: Duration = Duration::from_secs(1);
 /// What is said of a question that was still being answered then.
 const LEFT: &str = "面板关掉时还没有回答。";
+/// Seconds after which a plan is asked for again.
+const PLAN: u64 = 24 * 60 * 60;
 /// Models side by side.
 const FRONT: usize = 4;
 /// In the place of a model: whichever is on in the app.
 const AS_IS: &str = "as-is";
+/// In the place of a model or of whom to ask: whichever suits.
+const AUTO: &str = "auto";
 /// Talks left behind in the middle of an answer that are waited for at once.
 const PARKED: usize = 3;
 /// Characters of a talk that a program which was not there is told of it.
@@ -192,6 +196,8 @@ pub struct Panel {
     talks: [Talk; Who::ALL.len()],
     /// Those the person left while they were answered. Each is let go once it was, since it is kept.
     parked: Vec<(Who, Talk)>,
+    /// No plan was known when it opened, and the person has done nothing yet: whom to ask first can still change.
+    open: bool,
 }
 
 impl Panel {
@@ -220,15 +226,7 @@ impl Panel {
         }
         let apps = Who::ALL.map(|who| desktop.installed(who));
         let programs = Who::ALL.map(|who| desktop.program(who));
-        let mut kept = kept.unwrap_or_else(|| {
-            // Whoever's program or app is here is who the person uses.
-            let of = |here: [bool; Who::ALL.len()]| {
-                let mut all = Who::ALL.into_iter().zip(here);
-                all.find(|(_, here)| *here).map(|(who, _)| who)
-            };
-            Kept::new(of(programs).or(of(apps)).unwrap_or_default())
-        });
-        kept.who = kept.first.unwrap_or(kept.who);
+        let kept = kept.unwrap_or_else(|| Kept::new(Who::default()));
         let talks = Who::ALL.map(|who| Talk {
             draft: kept.of(who).key.is_empty().then(String::new),
             ..Talk::default()
@@ -251,7 +249,14 @@ impl Panel {
             failed: None,
             talks,
             parked: Vec::new(),
+            open: false,
         };
+        if !panel.kept.last {
+            let known = |who: Who| panel.kept.of(who).plan.is_some();
+            panel.open = panel.kept.first.is_none() && !Who::ALL.into_iter().any(known);
+            panel.kept.who = panel.first();
+            panel.start_as_set();
+        }
         // Unless something else became of the record meanwhile.
         if let Some(left) = left.filter(|left| panel.keeps && left.record == payload) {
             panel.kept.talks = left.kept.talks;
@@ -285,6 +290,72 @@ impl Panel {
 
     fn who(&self) -> Who {
         self.kept.who
+    }
+
+    /// Who is chosen when the panel opens, unless it opens as it was left.
+    fn first(&self) -> Who {
+        self.kept.first.unwrap_or_else(|| self.suits())
+    }
+
+    /// Of those the person has a plan with, the first. With none, one they have a key for; or else whoever's program or app
+    /// is here is who the person uses.
+    fn suits(&self) -> Who {
+        let all = || Who::ALL.into_iter();
+        let here = |who: &Who| self.programs[*who as usize] || self.apps[*who as usize];
+        all()
+            .find(|who| self.kept.of(*who).paid() && here(who))
+            .or(all().find(|who| self.way(*who) == Way::Here && !self.kept.of(*who).key.is_empty()))
+            .or(all().find(|who| self.programs[*who as usize]))
+            .or(all().find(here))
+            .unwrap_or_default()
+    }
+
+    /// Has the first answer with the model that is set for it.
+    fn start_as_set(&mut self) {
+        let (who, model) = (self.first(), self.kept.first_model.clone());
+        if self.talks[who as usize].asking.is_some() {
+            return;
+        }
+        if self.way(who) != Way::Here {
+            self.kept.of_mut(who).pick = model;
+        } else if who.models().iter().any(|m| m.id == model) {
+            self.kept.of_mut(who).model = model;
+        }
+    }
+
+    /// Whose plans are to be asked for, in the order in which they are taken.
+    pub fn unsure(&self) -> Vec<Who> {
+        let now = self.desktop.now();
+        let all = Who::ALL.into_iter().filter(|who| {
+            let there = match who {
+                Who::Gemini => self.apps[*who as usize],
+                _ => self.programs[*who as usize],
+            };
+            there && now.abs_diff(self.kept.of(*who).planned) >= PLAN
+        });
+        all.collect()
+    }
+
+    /// What the plan with `who` is; nothing when it could not be seen.
+    pub fn learn(&mut self, who: Who, plan: Option<String>) {
+        let now = self.desktop.now();
+        let own = self.kept.of_mut(who);
+        // The Gemini app was not open, which costs nothing to look at again.
+        if plan.is_some() || who != Who::Gemini {
+            own.planned = now;
+        }
+        if plan.is_some() {
+            own.plan = plan;
+        }
+        if self.open && self.sending.is_none() {
+            self.kept.who = self.first();
+            self.start_as_set();
+            // They are asked for in the order in which they are taken: the first there is stays.
+            self.open = !self.kept.of(self.who()).paid();
+            self.tend(STAY);
+        }
+        self.save();
+        self.draw();
     }
 
     fn talk(&self) -> &Talk {
@@ -350,11 +421,22 @@ impl Panel {
         if offers.iter().any(|o| o.id == own.pick) {
             return own.pick.clone();
         }
+        self.model_that_suits(who)
+    }
+
+    /// The one of [`Panel::offers`] that is taken while the person has chosen none.
+    fn model_that_suits(&self, who: Who) -> String {
+        let (own, offers) = (self.kept.of(who), self.offers(who));
+        if self.way(who) == Way::Here {
+            return own.model.clone();
+        }
         // Good enough for a question in passing, and quick.
         let quick = offers.iter().find(|o| match who {
             Who::Claude => o.id == "sonnet",
             Who::ChatGpt => o.id.ends_with("-sol"),
-            _ => false,
+            // It comes with the plan.
+            Who::Gemini => own.paid() && o.id == "Neon",
+            Who::Grok => false,
         });
         let first = quick.or(offers.first());
         first.map(|o| o.id.clone()).unwrap_or_default()
@@ -490,6 +572,8 @@ impl Panel {
 
     fn write(&mut self, text: String) {
         if text != self.text {
+            // It is typed in, and not only what the panel was opened with.
+            self.open &= self.text.is_empty();
             self.text = text;
             // FinalTools empties the box when a question went.
             if !self.text.is_empty() {
@@ -502,6 +586,7 @@ impl Panel {
     }
 
     fn event(&mut self, event: Event) -> Option<Question> {
+        self.open &= matches!(event, Event::Entered { .. });
         match event {
             // The panel is opened with a question. Enter in the panel, the first of the actions, sends it.
             Event::Entered { text } => {
@@ -537,10 +622,21 @@ impl Panel {
                     _ => Way::App,
                 }),
                 "model" => self.take(&option),
+                "first" => {
+                    let who = Who::of(&option);
+                    self.kept.last = option == "last";
+                    if self.kept.first != who {
+                        self.kept.first_model.clear();
+                    }
+                    self.kept.first = who;
+                }
+                "first_model" => {
+                    self.kept.first_model = if option == AUTO { "" } else { &option }.into();
+                    self.start_as_set();
+                }
                 _ => {}
             },
             Event::Switched { id, on } => match id.as_str() {
-                "first" => self.kept.first = on.then_some(self.who()),
                 "at_once" => self.kept.at_once = on,
                 "deep" => {
                     let who = self.who();
@@ -903,6 +999,7 @@ impl Panel {
     }
 
     fn carry(&mut self, text: String) -> Option<Question> {
+        self.open = false;
         let who = self.who();
         match route(who, self.apps[who as usize], &text) {
             Route::Drive if self.sending.is_some() => {}
@@ -1046,6 +1143,7 @@ impl Panel {
             By::Program
         };
         self.taken += 1;
+        self.open = false;
         let view = self.number();
         let talk = self.talk_mut();
         talk.unkept = talk.unkept.min(talk.turns.len());
@@ -1184,6 +1282,11 @@ impl Panel {
         let talk = &mut self.talks[who as usize];
         let ready = talk.line.take().is_some_and(|l| l.ready);
         talk.broken = true;
+        if why == Lost::SignedOut {
+            // Another may be the first from now on. It is asked again the next time.
+            let own = self.kept.of_mut(who);
+            (own.plan, own.planned) = (Some(String::new()), 0);
+        }
         if !ready && matches!(why, Lost::Ended | Lost::Said(_)) {
             // It may have been for a model it does not have any more: the next is started without one.
             self.kept.of_mut(who).offers.clear();

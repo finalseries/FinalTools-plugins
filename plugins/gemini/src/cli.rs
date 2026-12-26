@@ -200,18 +200,101 @@ pub fn start(
     std::thread::spawn(move || {
         let wait = wish.wait;
         let begin = || {
-            let _ = std::fs::create_dir_all(&folder);
-            let (command, tongue) = match wish.who {
-                Who::Claude => claude::start(&program, &folder, &wish),
-                Who::ChatGpt => codex::start(&program, &folder, &wish),
-                Who::Grok => grok::start(&program, &folder, &wish),
-                Who::Gemini => return None,
-            }?;
+            let (command, tongue) = prepare(&program, &folder, &wish)?;
             Some((Talk::start(command, back)?, tongue))
         };
         run(&orders, wait, READY, begin, tell);
     });
     Box::new(Line(send))
+}
+
+fn prepare(program: &Path, folder: &Path, wish: &Wish) -> Option<(Command, Box<dyn Tongue>)> {
+    let _ = std::fs::create_dir_all(folder);
+    match wish.who {
+        Who::Claude => claude::start(program, folder, wish),
+        Who::ChatGpt => codex::start(program, folder, wish),
+        Who::Grok => grok::start(program, folder, wish),
+        Who::Gemini => None,
+    }
+}
+
+/// The plan of whoever is signed in to `program`: its name, empty for none, or nothing when it does not say. It is asked for
+/// that alone, and no model hears of it.
+pub fn plan(program: &Path, folder: &Path, who: Who) -> Option<String> {
+    let wish = Wish {
+        who,
+        model: String::new(),
+        deep: false,
+        wait: Duration::ZERO,
+    };
+    // Another folder than that of one that answers meanwhile, which has files of the same names in it.
+    let (command, _) = prepare(program, &folder.join("plan"), &wish)?;
+    let (tell, said) = channel();
+    let mut talk = Talk::start(command, tell)?;
+    for line in plan_lines(who) {
+        talk.say(&line);
+    }
+    let until = Instant::now() + READY;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let Ok(Into::Said(said)) = said.recv_timeout(left) else {
+            return None;
+        };
+        match plan_said(who, &said) {
+            Plan::Is(plan) => return plan,
+            Plan::Ask(line) => talk.say(&line),
+            Plan::Wait => {}
+        }
+    }
+}
+
+fn plan_lines(who: Who) -> Vec<Value> {
+    match who {
+        Who::Gemini => vec![],
+        Who::Claude => claude::Claude::default().hello(),
+        Who::ChatGpt => codex::plan_lines(),
+        Who::Grok => grok::Grok::default().hello(),
+    }
+}
+
+/// What one line comes to, for one who wants to know the plan.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    Is(Option<String>),
+    Ask(Value),
+    Wait,
+}
+
+fn plan_said(who: Who, said: &Value) -> Plan {
+    let error = !said["error"].is_null();
+    let id = said["id"].as_u64();
+    let plan = match who {
+        Who::Claude if said["type"] == "control_response" => {
+            &said["response"]["response"]["account"]["subscriptionType"]
+        }
+        Who::ChatGpt if id == Some(2) && !error => &said["result"]["account"]["planType"],
+        Who::Grok if id == Some(1) && !error => return Plan::Ask(grok::billing()),
+        Who::Grok if id == Some(2) && !error => {
+            let tier = &said["result"]["subscription_tier"];
+            if tier.is_null() {
+                return Plan::Is(None);
+            }
+            tier
+        }
+        // Nobody is signed in.
+        Who::Grok if said["error"]["code"] == -32000 => &Value::Null,
+        Who::ChatGpt | Who::Grok if error && id.is_some() => return Plan::Is(None),
+        _ => return Plan::Wait,
+    };
+    let plan = plan.as_str().unwrap_or_default();
+    let plan = plan.trim_start_matches("Claude ");
+    let mut letters = plan.chars();
+    Plan::Is(Some(match letters.next() {
+        Some(first) if !["free", "unknown"].contains(&plan.to_lowercase().as_str()) => {
+            first.to_uppercase().chain(letters).collect()
+        }
+        _ => String::new(),
+    }))
 }
 
 fn command_in(program: &Path, folder: &Path) -> Command {
