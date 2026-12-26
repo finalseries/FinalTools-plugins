@@ -1,5 +1,5 @@
 //! The window as FinalTools' panel: what plays on the left, its words or what plays next on the right, and in place of both
-//! what was searched for. FinalTools puts it under its input row ([`crate::win::stand`]) and keeps the keyboard, so what is typed and
+//! what was searched for. FinalTools puts it under its input row ([`own_window::hosted`]) and keeps the keyboard, so what is typed and
 //! pressed comes by way of it.
 
 use ft_plugin_guest::core::ui::{Event, Kind as Component, Node, Tree};
@@ -8,6 +8,7 @@ use gpui::{
     linear_color_stop, linear_gradient, Animation, AnimationExt, AnyElement, ClickEvent,
     FontWeight, Keystroke, Modifiers, MouseDownEvent,
 };
+use own_window::hosted::{Stand, LARGE};
 
 use super::icons::{self, icon};
 use super::list::{faint, kind, note};
@@ -18,8 +19,6 @@ use super::*;
 use crate::finder::Kind;
 use crate::zones::{Output, State, Zone};
 
-/// Its size in FinalTools' large window, under the input row.
-pub const PANEL: (f32, f32) = (980., 592.);
 /// What plays, and the cover there.
 const LEFT: f32 = 408.;
 const COVER: f32 = 276.;
@@ -33,8 +32,10 @@ const ROWS: isize = 6;
 /// Where the panel is.
 pub struct Place {
     pub remote: Remote,
-    /// See [`crate::win::stand`]; none without a FinalTools, where it has a ground of its own.
+    /// What FinalTools is told of it; none without a FinalTools, where it has a ground of its own.
     pub window: Option<u64>,
+    /// How it comes each time it is shown.
+    pub stand: Option<Stand>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,7 +114,7 @@ impl Board {
             return;
         };
         if panel.told.replace((back, keys)) != Some((back, keys)) {
-            let height = PANEL.1 as u32;
+            let height = LARGE.1 as u32;
             let kind = Component::Window {
                 window,
                 height,
@@ -245,11 +246,7 @@ impl Board {
         cx.notify();
     }
 
-    pub(super) fn in_panel(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(super) fn in_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let over = self.over(window, cx);
         let toast = self.toast(true);
         let (view, live, shown) = {
@@ -290,7 +287,8 @@ impl Board {
         let place = self.panel.as_ref().map(|p| &p.place);
         let alone = place.is_none_or(|p| p.window.is_none());
         let remote = place.map(|p| p.remote.clone());
-        div()
+        let stand = place.and_then(|p| p.stand.clone());
+        let all = div()
             .id("window")
             .relative()
             .size_full()
@@ -340,7 +338,11 @@ impl Board {
                 d.child(line.flex().justify_center().child(told))
             })
             .children(over)
-            .children(toast)
+            .children(toast);
+        match stand {
+            Some(stand) => stand.comes(all).into_any_element(),
+            None => all.into_any_element(),
+        }
     }
 
     fn more_button(&self, cx: &mut Context<Self>) -> impl IntoElement {

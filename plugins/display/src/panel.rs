@@ -963,6 +963,7 @@ impl Panel {
                 shown: true,
                 unit: "%".into(),
                 enabled: true,
+                sounds: None,
             };
             node(&format!("level.{id}"), slider)
         });

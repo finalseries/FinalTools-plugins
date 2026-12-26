@@ -1,4 +1,4 @@
-//! The panel. A person comes with one question, what that much money is in theirs, and with something else to go back to. So
+//! The panel in a FinalTools that has no place for a window of the plug-in's own. A person comes with one question, what that much money is in theirs, and with something else to go back to. So
 //! the box is the only thing to fill in, the currency wanted is not asked for but known, and the answer is one sentence on
 //! top, which says how the question was read, too. Enter copies it. Under it is whether that is much or little these days,
 //! and then the same amount in everything else in common use, currencies and coins: one that is clicked is the answer.
@@ -29,7 +29,7 @@ use crate::rates::{exact, grouped, price, short};
 use crate::typed::{read, Asked, Money, Typed};
 
 /// Seconds a source has to answer before the next is asked.
-const WAIT: u32 = 8;
+pub const WAIT: u32 = 8;
 /// The host ends a plug-in that sends more than 64 pictures, so the flags take turns in this many places.
 const FLAG_PLACES: usize = 60;
 const CHART: PictureId = PictureId(100);
@@ -40,7 +40,7 @@ const SIGNS: [(PictureId, &[u8]); 2] = [(PictureId(102), PLUS), (PictureId(103),
 /// Lists beside each other.
 const COLUMNS: usize = 3;
 
-const EXAMPLES: &str = "打金额和货币就会换算，例如 100 usd、1.5万日元、0.5 btc";
+pub const EXAMPLES: &str = "打金额和货币就会换算，例如 100 usd、1.5万日元、0.5 btc";
 const TRY: &str = "试试 100 usd、1.5万日元、0.5 btc";
 pub const UNFINISHED: &str = "逗号后面要有三位数字，写完才能复制";
 
@@ -193,17 +193,11 @@ impl Panel {
     /// `record` is what a version that did not have a folder gave FinalTools to keep.
     pub fn open(&mut self, record: Option<&[u8]>) {
         let own = self.desktop.currency();
-        let kept = self.folder.chosen();
-        if let Some(record) = record.filter(|r| !r.is_empty()) {
-            let before = Folder::chosen_before(record).filter(|_| kept.is_none());
-            // It is let go of once it is in the folder.
-            if before.as_ref().is_none_or(|b| self.folder.keep_chosen(b)) {
-                let request = self.request();
-                self.remote.save(request, &[]);
-            }
-            self.chosen = before.or(kept).unwrap_or(Chosen::new(own.as_deref()));
-        } else {
-            self.chosen = kept.unwrap_or(Chosen::new(own.as_deref()));
+        let (chosen, done) = self.folder.begin(record, own.as_deref());
+        self.chosen = chosen;
+        if done {
+            let request = self.request();
+            self.remote.save(request, &[]);
         }
         self.book = Book::from_json(&self.folder.fetched());
         self.cache_failed = false;

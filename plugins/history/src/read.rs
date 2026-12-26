@@ -29,7 +29,7 @@ pub struct Visit {
 /// Pages taken from one history, the newest: a bound on the memory, which hardly any history comes to.
 const MAX: u32 = 200_000;
 /// An address longer than this is a picture or a page written into its own address, and no page to find again.
-const MAX_URL: usize = 8_192;
+pub(crate) const MAX_URL: usize = 8_192;
 const GIVEN_UP: Failed = Failed(-1);
 const TRIES: u32 = 4;
 const PAUSE: Duration = Duration::from_millis(40);
@@ -47,7 +47,7 @@ pub fn read(
 
 /// Looks until nothing was written meanwhile, by the `stamp` before and after. When that never comes, what was read whole at
 /// last is better than nothing.
-fn steady<S: PartialEq, T>(
+pub(crate) fn steady<S: PartialEq, T>(
     stamp: impl Fn() -> S,
     mut look: impl FnMut() -> Result<T, Failed>,
     wants: &dyn Fn() -> bool,
@@ -72,7 +72,7 @@ fn steady<S: PartialEq, T>(
 }
 
 /// Another one when a file was written to.
-fn stamp(file: &Path) -> [Option<(u64, SystemTime)>; 2] {
+pub(crate) fn stamp(file: &Path) -> [Option<(u64, SystemTime)>; 2] {
     [file.to_path_buf(), log_of(file)].map(|f| {
         let about = fs::metadata(f).ok()?;
         Some((about.len(), about.modified().ok()?))
@@ -85,14 +85,34 @@ fn once(
     own: &Path,
     wants: &dyn Fn() -> bool,
 ) -> Result<Vec<Visit>, Failed> {
-    if has_log(file) {
-        let copy = Copy::of(file, own, wants).map_err(|_| GIVEN_UP)?;
-        // The log is worked in as it is opened, which takes writing. Closed before the copy goes: an open file stays.
-        let db = Database::open(&uri(&copy.file, ""), true)?;
-        pages(engine, &db)
-    } else {
-        pages(engine, &Database::open(&uri(file, "?immutable=1"), false)?)
+    pages(engine, &open(file, own, wants)?.db)
+}
+
+/// A browser's database, open to be read.
+pub(crate) struct Opened {
+    // Closed before the copy goes: an open file stays.
+    pub db: Database,
+    copy: Option<Copy>,
+}
+
+impl Opened {
+    /// It has all that was written until now, and nothing that is written later.
+    pub fn is_copy(&self) -> bool {
+        self.copy.is_some()
     }
+}
+
+/// Opens the browser's file itself, or a copy in the folder `own` when it has a log.
+pub(crate) fn open(file: &Path, own: &Path, wants: &dyn Fn() -> bool) -> Result<Opened, Failed> {
+    if !has_log(file) {
+        let db = Database::open(&uri(file, "?immutable=1"), false)?;
+        return Ok(Opened { db, copy: None });
+    }
+    let copy = Copy::of(file, own, wants).map_err(|_| GIVEN_UP)?;
+    // The log is worked in as it is opened, which takes writing.
+    let db = Database::open(&uri(&copy.file, ""), true)?;
+    let copy = Some(copy);
+    Ok(Opened { db, copy })
 }
 
 /// Whether the database is one with a log (`-wal`), by the byte that says so, and there is something in it.
@@ -265,7 +285,7 @@ impl Drop for Copy {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::testing::Folder;
 
@@ -274,7 +294,7 @@ mod tests {
     const FIREFOX: &str =
         "CREATE TABLE moz_places (url, title, last_visit_date INTEGER, hidden INTEGER DEFAULT 0, visit_count INTEGER DEFAULT 1)";
 
-    fn make(file: &Path, sql: &[&str]) -> Database {
+    pub fn make(file: &Path, sql: &[&str]) -> Database {
         fs::write(file, b"").unwrap();
         let db = Database::open(&uri(file, ""), true).unwrap();
         for sql in sql {

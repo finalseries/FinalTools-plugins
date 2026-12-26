@@ -5,7 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::ui::{Kind, ListRow, Tree};
+use ft_plugin_guest::core::protocol::PictureId;
+use ft_plugin_guest::core::ui::{Kind, ListRow, Picture, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use history::sqlite::Database;
@@ -75,6 +76,23 @@ fn it_finds_a_page_opens_again_and_ends() {
     ] {
         running.each(sql, |_| ()).unwrap();
     }
+    let file = profile.join("Favicons");
+    fs::write(&file, b"").unwrap();
+    let icons = Database::open(file.to_str().unwrap(), true).unwrap();
+    let icon: String = include_bytes!("../globe.png")
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    for sql in [
+        "CREATE TABLE icon_mapping (page_url, icon_id INTEGER)",
+        "CREATE TABLE favicon_bitmaps (icon_id INTEGER, image_data BLOB, width INTEGER)",
+        "INSERT INTO icon_mapping VALUES ('https://a.b/other', 7)",
+        &format!("INSERT INTO favicon_bitmaps VALUES (7, X'{icon}', 48)"),
+        "PRAGMA locking_mode = EXCLUSIVE",
+        "BEGIN EXCLUSIVE",
+    ] {
+        icons.each(sql, |_| ()).unwrap();
+    }
     // The plug-in's process gets them from this one, whose only test this is.
     std::env::set_var("LOCALAPPDATA", &home.0);
     std::env::set_var("APPDATA", &home.0);
@@ -86,7 +104,20 @@ fn it_finds_a_page_opens_again_and_ends() {
             .map(|r| r.title.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(titles(&read(&mut run, &actions)), ["第二页", "第一页"]);
+    let first = read(&mut run, &actions);
+    assert_eq!(titles(&first), ["第二页", "第一页"]);
+    // The other page of the same site has a picture. It comes with the first tree, or soon after on a busy computer.
+    let icon = |tree: &Tree| rows(tree).iter().map(|r| r.icon).collect::<Vec<_>>();
+    let sent = |n| {
+        let picture = PictureId(n);
+        Some(Picture::Sent { picture })
+    };
+    if icon(&first) != [sent(0), sent(1)] {
+        run.wait(
+            Duration::from_secs(30),
+            |a| matches!(a, Action::Ui(tree) if icon(tree) == [sent(0), sent(1)]),
+        );
+    }
     let actions = run.tell(|h| h.input("a.b"));
     assert_eq!(titles(tree(&actions)), ["第一页"]);
     for _ in 0..20 {

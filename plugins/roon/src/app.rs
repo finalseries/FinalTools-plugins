@@ -15,14 +15,15 @@ use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
 use gpui::{
-    px, size, App, Application, AsyncApp, Bounds, Pixels, QuitMode, TitlebarOptions,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowId, WindowKind, WindowOptions,
-    WindowingRequest,
+    px, size, App, Application, AsyncApp, Bounds, Pixels, QuitMode, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowId, WindowOptions, WindowingRequest,
 };
+use own_window::hosted;
 
 use crate::kept::Look;
 use crate::player::Player;
-use crate::window::{self, theme, Board, Place, PANEL};
+use crate::rest::Rest;
+use crate::window::{self, theme, Alone, Board, Place};
 use crate::{lock, win, Begin, Bell, Engine, Roon, Running};
 
 /// GPUI's thread for the screen's rhythm lets go of the graphics card after the window did, and nothing tells when. A
@@ -339,21 +340,24 @@ impl Desk {
         let (player, place) = (running.player.clone(), self.place.clone());
         let (quiet, of) = (self.quiet, remote.clone());
         let window = cx.update(|cx| {
-            let bounds = Bounds::centered(None, size(px(PANEL.0), px(PANEL.1)), cx);
+            cx.set_reduce_motion(!hosted::moves());
             let options = if quiet {
+                let (wide, high) = hosted::LARGE;
+                let bounds = Bounds::centered(None, size(px(wide), px(high)), cx);
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     focus: false,
                     ..Default::default()
                 }
             } else {
-                stands(bounds)
+                hosted::options(hosted::LARGE, cx)
             };
             cx.open_window(options, move |window, cx| {
-                let window_ = (!quiet).then(|| win::stand(window)).flatten();
+                let stand = (!quiet).then(|| hosted::stand(window, cx)).flatten();
                 let panel = Place {
                     remote: of,
-                    window: window_,
+                    window: stand.as_ref().map(|s| s.handle()),
+                    stand,
                 };
                 cx.new(|cx| Board::new(running, bell(), place, Some(panel), window, cx))
             })
@@ -418,7 +422,10 @@ impl Desk {
         }
         match &self.window {
             Some(window) => {
-                let _ = window.update(cx, |_, window, _| window.activate_window());
+                let _ = window.update(cx, |board, window, cx| {
+                    board.begin_rest(window, cx);
+                    window.activate_window();
+                });
             }
             None => self.show(running, cx).await,
         }
@@ -433,7 +440,10 @@ impl Desk {
         self.dressed(cx).await;
         let look = lock(&running.player).look();
         let (place, quiet) = (self.place.clone(), self.quiet);
+        // Beside the panel it is for what plays. Without one it is all there is, and stays.
+        let hosted = self.engine.as_ref().is_some_and(|e| e.2);
         let window = cx.update(|cx| {
+            cx.set_reduce_motion(!hosted::moves());
             let options = WindowOptions {
                 focus: !quiet,
                 ..options(look.small, place.get(), cx)
@@ -443,7 +453,15 @@ impl Desk {
                 if look.front {
                     win::front(window, true);
                 }
-                cx.new(|cx| Board::new(running, bell(), place, None, window, cx))
+                let alone = Alone {
+                    frame: win::Frame::of(window),
+                    rest: hosted.then(Rest::begun),
+                };
+                cx.new(|cx| {
+                    let mut board = Board::new(running, bell(), place, None, window, cx);
+                    board.stands_alone(alone, window, cx);
+                    board
+                })
             })
         });
         match window.await {
@@ -475,24 +493,6 @@ impl Desk {
 
 fn bell() -> Bell {
     Arc::new(|| ask(Ask::Changed))
-}
-
-/// Without a frame or a ground: FinalTools' own shows through. It is shown, placed and hidden by FinalTools.
-fn stands(bounds: Bounds<Pixels>) -> WindowOptions {
-    WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: None,
-        focus: false,
-        show: false,
-        kind: WindowKind::PopUp,
-        is_movable: false,
-        is_resizable: false,
-        is_minimizable: false,
-        window_background: WindowBackgroundAppearance::Transparent,
-        // It is never active, and as lively as one that is.
-        inactive_frame_interval: None,
-        ..Default::default()
-    }
 }
 
 fn options(small: bool, place: Option<Bounds<Pixels>>, cx: &App) -> WindowOptions {

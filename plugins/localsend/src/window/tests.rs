@@ -63,7 +63,7 @@ fn open(
     let (heard, say) = hear();
     let (view, cx) = cx.add_window_view(|window, cx| {
         let closed = Rc::new(Cell::new(u64::MAX));
-        let mut view = BoardView::new(board, Arc::new(picks), say, closed, window, cx);
+        let mut view = BoardView::new(board, Arc::new(picks), say, closed, None, window, cx);
         view.begin(window, cx);
         view
     });
@@ -319,7 +319,7 @@ fn the_pages_lead_back_and_the_window_closes(cx: &mut TestAppContext) {
     met.alias = "客厅".into();
     tell(&view, met, cx);
     cx.simulate_keystrokes("escape");
-    assert_eq!(said(&heard), [Act::Closed]);
+    assert_eq!(said(&heard), [Act::Closed(1)]);
 }
 
 #[gpui::test]
@@ -370,7 +370,7 @@ fn words_are_composed(cx: &mut TestAppContext) {
 
 fn cards(cards: Vec<Card>, cx: &mut TestAppContext) -> (Heard, &mut VisualTestContext) {
     let (heard, say) = hear();
-    let (_, cx) = cx.add_window_view(|_, _| Cards::new(cards, say));
+    let (_, cx) = cx.add_window_view(|_, _| Cards::new(cards, say, false));
     cx.simulate_resize(size(px(card::WIDE), px(card::HIGH)));
     cx.run_until_parked();
     (heard, cx)
@@ -571,3 +571,6 @@ fn cards_that_find_no_room_are_scrolled_to(cx: &mut TestAppContext) {
     }
     assert!(hit.contains(&Act::Answer(1, Answer::Yes)), "{hit:?}");
 }
+
+mod look;
+mod panel;

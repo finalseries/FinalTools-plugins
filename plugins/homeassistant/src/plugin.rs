@@ -1,4 +1,5 @@
-//! What FinalTools speaks with: a panel for as long as one is open, and the thread that draws it when the house changed.
+//! What FinalTools speaks with: it hands on what it hears to the window in the panel ([`crate::app`]), or, for a FinalTools
+//! that has no place for one, to a panel of components and the thread that draws it when the house changed.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -6,13 +7,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::ToPlugin;
-use ft_plugin_guest::{Host, Plugin, Remote};
-use own_window::beside::{self, Place};
+use ft_plugin_guest::{Host, Plugin};
 
+use crate::app::{self, Ask};
 use crate::kept::{Account, Folder};
 use crate::link::{Link, Patience};
 use crate::panel::{Desktop, Panel};
-use crate::win;
+use crate::sign_in::Ways;
+use crate::window::{Begin, Bell, Line, Tools};
+use crate::{login, win};
 
 /// How long `Open` waits for the house, so that the first tree is mostly the real one.
 const FIRST: Duration = Duration::from_millis(150);
@@ -21,10 +24,10 @@ const LAST: Duration = Duration::from_millis(500);
 /// A house says many things at once, which are drawn together.
 const TOGETHER: Duration = Duration::from_millis(30);
 
-pub fn place(folder: &Folder) -> Place {
-    Place {
-        plugin: "homeassistant",
-        folder: folder.path().into(),
+fn ways() -> Ways {
+    Ways {
+        find: Arc::new(login::find),
+        browse: Arc::new(win::browse),
     }
 }
 
@@ -33,16 +36,12 @@ struct Windows {
 }
 
 impl Desktop for Windows {
-    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool {
-        beside::leave(&place(folder), remote, stay)
+    fn ways(&self) -> Ways {
+        ways()
     }
 
-    fn tell(&self, folder: &Folder) {
-        beside::tell(&place(folder));
-    }
-
-    fn browse(&self, address: &str) -> bool {
-        win::browse(address)
+    fn wake(&self) -> Sender<()> {
+        self.wake.clone()
     }
 
     fn let_go(&self) -> Arc<AtomicBool> {
@@ -59,6 +58,7 @@ impl Desktop for Windows {
 
 #[derive(Default)]
 pub struct HomeAssistant {
+    /// Only for a FinalTools without a place for the window.
     open: Option<Arc<Mutex<Panel>>>,
 }
 
@@ -74,6 +74,24 @@ fn draw(panel: &Weak<Mutex<Panel>>, woken: &Receiver<()>) {
         let Some(panel) = panel.upgrade() else { return };
         held(&panel).renewed();
     }
+}
+
+/// All the window needs. The connection is on its way before there is one.
+fn show(host: &Host) -> Ask {
+    let folder = Folder::new(host.data_dir());
+    let line = folder
+        .account()
+        .map(|account| Line::new(account, Patience::default(), Bell::default()));
+    Ask::Show(Box::new(Begin {
+        folder,
+        line,
+        remote: host.remote(),
+        tools: Tools {
+            ways: ways(),
+            let_go: Arc::new(win::let_go),
+            patience: Patience::default(),
+        },
+    }))
 }
 
 impl HomeAssistant {
@@ -114,7 +132,22 @@ impl HomeAssistant {
 }
 
 impl Plugin for HomeAssistant {
+    fn started(&mut self, host: &mut Host) {
+        if host.is_hosted() {
+            app::begin();
+        }
+    }
+
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
+        if host.is_hosted() {
+            return app::ask(match message {
+                ToPlugin::Open { .. } => show(host),
+                ToPlugin::Close => Ask::Leave,
+                ToPlugin::Input { text } => Ask::Typed(text),
+                ToPlugin::Event { event } => Ask::Event(event),
+                _ => return,
+            });
+        }
         match (message, &self.open) {
             (ToPlugin::Open { .. }, _) => self.open(host),
             (ToPlugin::Close, _) => self.close(),
@@ -124,7 +157,16 @@ impl Plugin for HomeAssistant {
         }
     }
 
-    fn quit(&mut self, _: &mut Host) {
-        self.close();
+    fn theme(&mut self, dark: bool, host: &mut Host) {
+        if host.is_hosted() {
+            app::ask(Ask::Theme(dark));
+        }
+    }
+
+    fn quit(&mut self, host: &mut Host) {
+        match host.is_hosted() {
+            true => app::end(),
+            false => self.close(),
+        }
     }
 }

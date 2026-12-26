@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aiquota"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -841,10 +841,13 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "own-window",
  "png 0.18.1",
  "serde",
  "serde_json",
@@ -2040,6 +2043,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2285,7 +2289,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2297,13 +2301,12 @@ dependencies = [
 
 [[package]]
 name = "homeassistant"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
- "line-field",
  "own-window",
  "ring",
  "rustls",
@@ -2850,13 +2853,14 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
  "image",
+ "own-window",
  "raw-window-handle",
  "rcgen",
  "ring",
@@ -4127,6 +4131,7 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "line-field",
+ "own-window",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -5271,7 +5276,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volume"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

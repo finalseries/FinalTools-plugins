@@ -1,35 +1,66 @@
-//! The release program run by FinalTools' own host (`ft-plugin-run`), with the Home Assistant of the tests.
+//! The release program run by FinalTools' own host (`ft-plugin-run`), with the Home Assistant of the tests. Nothing comes up on
+//! the screen: only FinalTools shows the window that stands in its panel, and here nobody does.
 #![cfg(windows)]
 
 mod house;
 
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::ui::{Event, Tree};
+use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use homeassistant::kept::Folder;
-use house::furnished;
+use house::{furnished, House};
 use serde_json::json;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, GWL_EXSTYLE,
+    WS_EX_NOACTIVATE,
+};
 
 const LONG: Duration = Duration::from_secs(15);
 
-fn trees(actions: &[Action]) -> impl DoubleEndedIterator<Item = &Tree> {
-    actions.iter().filter_map(|a| match a {
-        Action::Ui(tree) => Some(tree),
+/// The window that is the panel, once FinalTools is told of one.
+fn window(run: &mut Run, actions: &[Action]) -> HWND {
+    let of = |action: &Action| match action {
+        Action::Ui(tree) => match tree.root.kind {
+            Kind::Window { window, back, .. } => {
+                assert!(!back, "Esc closes the panel");
+                Some(HWND(window as usize as _))
+            }
+            _ => panic!("{tree:?}"),
+        },
         _ => None,
+    };
+    let told = actions.iter().find_map(of);
+    told.unwrap_or_else(|| {
+        let action = run.wait(LONG, |action| of(action).is_some());
+        of(&action).unwrap()
     })
 }
 
-fn has(actions: &[Action], text: &str) -> bool {
-    let tree = trees(actions).next_back();
-    tree.is_some_and(|t| serde_json::to_string(t).unwrap().contains(text))
+/// It is one of this process that FinalTools can show, and has not been shown by anybody else.
+fn is_ready(window: HWND, run: &Run) {
+    let mut of = 0;
+    // SAFETY: the number outlives the call that writes it.
+    unsafe { GetWindowThreadProcessId(window, Some(&raw mut of)) };
+    assert_eq!(of, run.pid());
+    // SAFETY: no pointers.
+    let (seen, style) = unsafe {
+        (
+            IsWindowVisible(window).as_bool(),
+            GetWindowLongPtrW(window, GWL_EXSTYLE),
+        )
+    };
+    assert!(!seen, "only FinalTools shows it");
+    assert_ne!(style & WS_EX_NOACTIVATE.0 as isize, 0);
 }
 
-fn act(action: &str) -> Event {
-    Event::Acted {
-        id: "actions".into(),
-        action: action.into(),
+fn calls(house: &House, many: usize) {
+    let end = Instant::now() + LONG;
+    while house.state().calls.len() < many {
+        assert!(Instant::now() < end, "Home Assistant was not asked");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -38,102 +69,67 @@ fn it_turns_a_light_on_and_ends() {
     let exe = build("homeassistant");
     let house = furnished();
     let account = house.account();
+    let began = Instant::now();
     let mut run = Run::start(&exe, |path| {
         assert!(Folder::new(path).keep_account(&account));
     });
-    let began = Instant::now();
-    let actions = run.tell(|h| h.open(Some(Record::Empty)));
-    println!("the panel was there after {:?}", began.elapsed());
-    if !has(&actions, "客厅") {
-        run.wait(LONG, |a| has(std::slice::from_ref(a), "客厅"));
-    }
-    let actions = run.tell(|h| h.input("电视灯带"));
-    assert!(has(&actions, "开 客厅电视灯带"));
-    // The panel goes at once, and what was pressed is done all the same.
-    run.tell(|h| h.event(act("first")));
-    let memory = run.memory();
-    assert!(memory < 16 << 20, "{memory} bytes");
+    // As FinalTools does when somebody types `ha 客厅电视灯带` and presses Enter, once.
+    let text = "客厅电视灯带";
+    let mut actions = run.tell(|h| h.open(Some(Record::Empty)));
+    actions.extend(run.tell(|h| h.input(text)));
+    actions.extend(run.tell(|h| h.event(Event::Entered { text: text.into() })));
+    let window = window(&mut run, &actions);
+    println!("the window was there after {:?}", began.elapsed());
+    is_ready(window, &run);
+    calls(&house, 1);
+    println!("the light was on after {:?}", began.elapsed());
+    println!("{} MB", run.memory() >> 20);
+    // What was pressed last is done all the same when the panel goes at once.
+    let key = "enter".into();
+    let (ctrl, alt, shift, win, held) = Default::default();
+    run.tell(|h| {
+        h.event(Event::Key {
+            key,
+            ctrl,
+            alt,
+            shift,
+            win,
+            held,
+        })
+    });
     run.tell(|h| h.close());
+    calls(&house, 2);
     let call = house.state().calls[0].clone();
     assert_eq!(
         (&call["service"], &call["target"]["entity_id"]),
         (&json!("turn_on"), &json!("light.tv"))
     );
+    assert_eq!(house.state().calls[1]["target"], call["target"]);
     run.quit_and(|folder| {
         let kept = std::fs::read_dir(folder).unwrap();
         let kept: Vec<_> = kept.map(|f| f.unwrap().file_name()).collect();
         assert_eq!(kept, ["account.bin"], "and nothing is left over");
     });
+    // SAFETY: no pointers.
+    assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
 }
 
 #[test]
-fn who_has_no_account_is_asked_to_sign_in() {
+fn who_has_no_account_signs_in_there_and_it_opens_again() {
     let (mut run, actions) = Run::open(&build("homeassistant"), Record::Empty);
-    assert!(has(&actions, "连接你的 Home Assistant"));
+    let first = window(&mut run, &actions);
+    is_ready(first, &run);
+    run.tell(|h| h.close());
+    let actions = run.tell(|h| h.open(Some(Record::Empty)));
+    let second = window(&mut run, &actions);
+    is_ready(second, &run);
     run.tell(|h| h.close());
     run.quit();
 }
 
-/// Ends the window that works in this folder, and no other.
-fn end_window(folder: &str) {
-    let all = "Get-CimInstance Win32_Process -Filter \"Name='homeassistant-plugin.exe'\"";
-    // The whole argument, which has quotes around it when there is a space in it. FinalTools' program comes after it.
-    let quoted = folder.replace('\'', "''");
-    let is = |arg: String| format!("$_.CommandLine.Contains('--window {arg} ')");
-    let own = format!("{} -or {}", is(quoted.clone()), is(format!("\"{quoted}\"")));
-    let script = format!(
-        "$own = @({all} | Where-Object {{ {own} }}); \
-         if ($own.Count -eq 1) {{ Stop-Process -Id $own[0].ProcessId }}; $own.Count"
-    );
-    let mut shell = std::process::Command::new("powershell");
-    let out = shell.args(["-NoProfile", "-Command", &script]).output();
-    let count = String::from_utf8(out.unwrap().stdout).unwrap();
-    assert_eq!(
-        count.trim(),
-        "1",
-        "one window for all the times it was asked for"
-    );
-}
-
 #[test]
-#[ignore = "a window comes up on the screen"]
-fn the_panel_gives_way_to_the_window() {
-    let exe = build("homeassistant");
-    let account = furnished().account();
-    let mut folder = String::new();
-    let mut run = Run::start(&exe, |path| {
-        folder = path.to_str().unwrap().into();
-        assert!(Folder::new(path).keep_account(&account));
-    });
-    let gone = |a: &Action| matches!(a, Action::Close);
+fn it_ends_at_once_when_nobody_waits_for_the_window() {
+    let mut run = Run::start(&build("homeassistant"), |_| ());
     run.tell(|h| h.open(Some(Record::Empty)));
-    run.tell(|h| h.input("灯"));
-    let began = Instant::now();
-    run.tell(|h| h.event(act("window")));
-    run.wait(LONG, gone);
-    println!("the window was there after {:?}", began.elapsed());
-    // From now on it is what opens.
-    let began = Instant::now();
-    run.tell(|h| h.open(Some(Record::Empty)));
-    run.tell(|h| h.input("空调"));
-    run.wait(LONG, gone);
-    println!("and again after {:?}", began.elapsed());
-    end_window(&folder);
     run.quit();
-}
-
-/// For looking at the window, and for its pictures in the store: its folder is in `FT_HOUSE`, and it is there for as many
-/// seconds as `FT_HOUSE_FOR` says.
-#[test]
-#[ignore = "waits for somebody to look at it"]
-fn a_house_to_look_at() {
-    let folder = std::env::var_os("FT_HOUSE").expect("FT_HOUSE is a folder");
-    let long = std::env::var("FT_HOUSE_FOR")
-        .ok()
-        .and_then(|s| s.parse().ok());
-    let house = furnished();
-    assert!(Folder::new(folder.as_ref()).keep_account(&house.account()));
-    println!("{}", house.address);
-    std::thread::sleep(Duration::from_secs(long.unwrap_or(60)));
-    println!("{:#?}", house.state().calls);
 }

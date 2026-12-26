@@ -4,15 +4,24 @@ use ft_plugin_guest::core::protocol::FromPlugin;
 use ft_plugin_guest::core::ui::{Event, Kind as Component};
 use ft_plugin_guest::{sent, Host};
 use gpui::Keystroke;
+use own_window::hosted::LARGE;
 
 use super::*;
 use crate::lyrics::Words;
+
+pub fn place(remote: ft_plugin_guest::Remote, window: Option<u64>) -> Place {
+    Place {
+        remote,
+        window,
+        stand: None,
+    }
+}
 
 /// The panel, with what [`super::plays`] has.
 fn hosted(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
     let remote = Host::default().remote();
     let window = Some(7);
-    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let (mut t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
     plays(&mut t, &board, cx);
     (t, board, cx)
 }
@@ -286,7 +295,7 @@ fn roon_radio_is_in_the_row_and_after_the_last_song(cx: &mut TestAppContext) {
 fn an_address_is_typed_in_the_input_box(cx: &mut TestAppContext) {
     let remote = Host::default().remote();
     let window = Some(7);
-    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let (mut t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
     let found = News::Found {
         servers: vec![],
         failed: None,
@@ -308,7 +317,7 @@ fn an_address_is_typed_in_the_input_box(cx: &mut TestAppContext) {
 fn an_address_may_be_typed_before_it_is_asked_for(cx: &mut TestAppContext) {
     let remote = Host::default().remote();
     let window = Some(7);
-    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let (mut t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
     typed("192.168.1.9", &board, cx);
     let found = News::Found {
         servers: vec![],

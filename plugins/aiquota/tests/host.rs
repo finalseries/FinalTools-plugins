@@ -37,7 +37,7 @@ fn dials(seen: &[Action]) -> Vec<Dial> {
         _ => None,
     });
     let of = |tree: &Tree| match &tree.find("dials")?.kind {
-        Kind::Dials { dials } => Some(dials.clone()),
+        Kind::Dials { dials, .. } => Some(dials.clone()),
         _ => None,
     };
     tree.and_then(of).unwrap_or_default()
@@ -132,7 +132,8 @@ fn it_asks_when_the_person_looks_and_is_small_while_it_waits() {
         None => run.wait(LONG, done),
     };
     let last = &dials(&[last])[0];
-    assert_eq!(last.note, "本周额度现在还剩 100%。\n重置卡还有 0 张。");
+    let lines: Vec<_> = last.lines.iter().map(|l| [&*l.left, &*l.right]).collect();
+    assert_eq!(lines, [["本周额度", "100%"], ["重置卡", "没有了"]]);
     let heard = std::fs::read_to_string(home.join("heard.txt")).unwrap();
     let used = heard.matches("rateLimitResetCredit/consume").count();
     assert_eq!((used, heard.contains(r#""creditId":"c""#)), (1, true));

@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 line-field = { path = "../../crates/line-field", version = "0.1.0" }
+own-window = { path = "../../crates/own-window", version = "0.0.0" }
 # What the Roon Server says and the kept record are JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

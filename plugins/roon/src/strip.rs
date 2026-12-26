@@ -17,6 +17,7 @@ use ft_plugin_guest::Remote;
 use crate::lock;
 use crate::lyrics::Words;
 use crate::player::Player;
+use crate::rest::{Now, Rest};
 use crate::zones::{Output, State, Zone};
 
 /// While a volume is held it is followed this often.
@@ -319,12 +320,20 @@ impl Sent {
     }
 }
 
+/// How long to wait for the next ring: while a volume is held it is followed, and what does not play any more goes when it is
+/// time.
+fn wait(holds: bool, left: Option<Duration>) -> Option<Duration> {
+    let left = left.filter(|l| !l.is_zero());
+    let follows = holds.then_some(FOLLOWS);
+    left.into_iter().chain(follows).min()
+}
+
 /// Shows what `player` has, each time it `rings`, until it is closed. Without a window it says what went wrong as well.
 pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
     std::thread::spawn(move || {
-        let mut sent = Sent::default();
+        let (mut sent, mut rest) = (Sent::default(), Rest::default());
         loop {
-            let (strip, cover, song, told, holds) = {
+            let (strip, cover, song, told, wait) = {
                 let mut player = lock(&player);
                 if player.is_closed() {
                     break;
@@ -335,7 +344,10 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     false => player.take_told(),
                 };
                 let cover = player.cover();
-                (of(&player), cover, player.song(), told, player.holds())
+                let left = rest.left(Now::of(&player), Instant::now());
+                let strip = of(&player).filter(|_| left != Some(Duration::ZERO));
+                let wait = wait(player.holds(), left);
+                (strip, cover, player.song(), told, wait)
             };
             for told in told {
                 remote.notify(&told.text, Level::Warning);
@@ -350,9 +362,9 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                 remote.strip(strip.map(|s| (cover, s)));
             }
             lock(&player).strip_song = shown;
-            let rung = match holds {
-                true => rings.recv_timeout(FOLLOWS),
-                false => rings.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            let rung = match wait {
+                Some(wait) => rings.recv_timeout(wait),
+                None => rings.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match rung {
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -713,5 +725,54 @@ mod tests {
             .is_some());
         assert_eq!(sent.next(None, cover.clone(), 1, after(3_002)), Some(None));
         assert_eq!(sent.next(None, None, 1, after(3_003)), None);
+    }
+
+    #[test]
+    fn it_waits_no_longer_than_there_is_something_to_do() {
+        let secs = Duration::from_secs;
+        assert_eq!(wait(false, None), None);
+        assert_eq!(wait(true, None), Some(FOLLOWS));
+        assert_eq!(wait(false, Some(secs(5))), Some(secs(5)));
+        assert_eq!(wait(true, Some(secs(5))), Some(FOLLOWS));
+        // It is gone, and only the server can bring it back.
+        assert_eq!(wait(false, Some(Duration::ZERO)), None);
+    }
+
+    #[test]
+    fn it_goes_by_itself_after_the_music_stopped_and_comes_back_with_it() {
+        let (ring, rings) = channel();
+        let (tx, _orders) = channel();
+        let bell = move || {
+            let _ = ring.send(());
+        };
+        let mut player = Player::new(tx, Arc::new(bell));
+        player.choose(Some("o1".into()));
+        let player = Arc::new(Mutex::new(player));
+        let remote = ft_plugin_guest::Host::default().remote();
+        show(player.clone(), remote, rings);
+        // The next one that was sent, and after how long.
+        let next = || {
+            let start = Instant::now();
+            loop {
+                for (message, _) in ft_plugin_guest::sent() {
+                    if let ft_plugin_guest::core::protocol::FromPlugin::Strip { strip } = message {
+                        return (strip.is_some(), start.elapsed());
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let state = |state: &str| tell(&mut lock(&player), json!([with(state, json!({}))]));
+        state("playing");
+        assert!(next().0);
+        state("stopped");
+        assert!(next().0, "as it is now");
+        let (there, after) = next();
+        assert!(!there && after > Duration::from_secs(4), "{after:?}");
+        state("playing");
+        assert!(next().0);
+        lock(&player).close();
+        assert!(!next().0);
     }
 }

@@ -536,4 +536,45 @@ mod tests {
             assert_eq!(shifted(shift, caret, wide, room), is, "{caret} in {room}");
         }
     }
+
+    #[gpui::test]
+    fn a_line_is_no_longer_than_it_may_be(cx: &mut gpui::TestAppContext) {
+        let colors = || {
+            let [text, hint, selection, caret] = [gpui::black(); 4];
+            Colors {
+                text,
+                hint,
+                selection,
+                caret,
+            }
+        };
+        let (field, cx) = cx.add_window_view(|_, cx| Field::new("", "", 13., colors, cx));
+        field.update_in(cx, |f, w, cx| {
+            let full = "a".repeat(199);
+            f.set(&full, cx);
+            f.replace_text_in_range(Some(199..199), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
+            // Only the last character of the word is replaced.
+            f.replace_text_in_range(Some(200..201), "们", w, cx);
+            assert_eq!(f.text(), format!("{full}你"));
+            // With room for what is there in the end nothing is lost on the way.
+            let full = "a".repeat(197);
+            f.set(&full, cx);
+            f.replace_text_in_range(Some(197..197), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "甲乙丙丁", None, w, cx);
+            f.replace_text_in_range(Some(197..199), "戊", w, cx);
+            assert_eq!(f.text(), format!("{full}戊丙丁"));
+            // What was there before the word is never cut.
+            f.set(&"b".repeat(200), cx);
+            f.replace_text_in_range(Some(100..100), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "你", None, w, cx);
+            f.replace_text_in_range(Some(200..200), "好", w, cx);
+            assert_eq!(f.text(), "b".repeat(200));
+            f.set("ab", cx);
+            f.replace_text_in_range(Some(1..1), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
+            f.replace_text_in_range(Some(2..3), "们", w, cx);
+            assert_eq!(f.text(), "a你们b");
+        });
+    }
 }

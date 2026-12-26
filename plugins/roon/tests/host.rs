@@ -19,14 +19,14 @@ use roon::kept::{Kept, Store};
 use roon::keys::{Combo, Keys};
 use serde_json::json;
 use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
-    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, PostMessageW, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 const SOON: Duration = Duration::from_secs(20);
@@ -163,6 +163,47 @@ fn press_main(window: HWND) {
     }
 }
 
+/// How wide what is in the window is, as its screen has it.
+fn width(window: HWND) -> i32 {
+    let mut inside = RECT::default();
+    // SAFETY: the number outlives the call that writes it.
+    unsafe { GetClientRect(window, &mut inside) }.unwrap();
+    (inside.right as f32 / scale(window)).round() as i32
+}
+
+/// The small window gets its list and loses it again, each time bit by bit.
+fn unfolds(window: HWND) {
+    until("size", || (width(window) == 320).then_some(()));
+    // Beside "close", in the corner of the small one, and in the row over the list.
+    for (x, y, to) in [(277., 15., 760), (661., 28., 320)] {
+        let scale = scale(window);
+        // The row may still be on its way there.
+        std::thread::sleep(Duration::from_millis(300));
+        let at = ((y * scale) as isize) << 16 | (x * scale) as isize;
+        // The corner's buttons are there only while the pointer is on the window.
+        post(window, WM_MOUSEMOVE, 0, at);
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        post(window, WM_LBUTTONDOWN, 1, at);
+        post(window, WM_LBUTTONUP, 0, at);
+        let mut all = vec![width(window)];
+        while *all.last().unwrap() != to {
+            assert!(start.elapsed() < SOON, "{to}: {all:?}");
+            std::thread::sleep(Duration::from_millis(1));
+            let now = width(window);
+            if all.last() != Some(&now) {
+                all.push(now);
+            }
+        }
+        println!("to {to} in {} ms: {all:?}", start.elapsed().as_millis());
+        let widens = to == 760;
+        assert!(all.windows(2).all(|w| (w[0] < w[1]) == widens), "{all:?}");
+        if own_window::hosted::moves() {
+            assert!(all.len() > 4, "{all:?}");
+        }
+    }
+}
+
 #[test]
 fn it_plays_searches_and_ends() {
     // SAFETY: before this process has a window.
@@ -264,6 +305,7 @@ fn it_plays_searches_and_ends() {
         matches!(a, Action::Close)
     });
     let its_own = until("small window", own);
+    unfolds(its_own);
     close(&mut run, window);
 
     // The process stays when that is closed too, and what plays is still shown over the input box and can be paused there.

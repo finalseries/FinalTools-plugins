@@ -1,5 +1,5 @@
-//! The plug-in's program, which FinalTools starts. It starts itself again with `--window` for all that is to be seen: see
-//! `front.rs`.
+//! The plug-in's program, which FinalTools starts. It starts itself again with `--window` for what is to be seen outside of
+//! FinalTools' panel: see `front.rs`.
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
@@ -10,7 +10,7 @@ fn main() {
     {
         localsend::window::run();
     } else {
-        ft_plugin_guest::run::<localsend::LocalSend>()
+        localsend::app::run()
     }
 }
 

@@ -698,3 +698,122 @@ fn without_the_server_nothing_can_be_pressed(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("space ctrl-n down enter");
     assert_eq!(t.ordered(), []);
 }
+
+/// Whether the small window is there still, after so long.
+fn stays(seconds: u64, cx: &mut VisualTestContext) -> bool {
+    cx.executor().advance_clock(Duration::from_secs(seconds));
+    cx.run_until_parked();
+    !cx.windows().is_empty()
+}
+
+/// The small window beside the panel, with a zone that is as `state` says. The pointer is on it while the cell says so.
+fn beside_the_panel<'a>(
+    state: &str,
+    cx: &'a mut TestAppContext,
+) -> (
+    Test,
+    Entity<Board>,
+    Rc<Cell<bool>>,
+    &'a mut VisualTestContext,
+) {
+    let (mut t, board, cx) = open_as(None, (SMALL, HIGH), cx);
+    t.zones(json!([zone(1, state, "歌", 30)]), &board, cx);
+    let pointed = Rc::new(Cell::new(false));
+    let is = pointed.clone();
+    board.update_in(cx, |board, window, cx| {
+        let alone = Alone {
+            frame: None,
+            rest: Some(Rest::begun()),
+        };
+        board.stands_alone(alone, window, cx);
+        board.pointed = Box::new(move || is.get());
+    });
+    (t, board, pointed, cx)
+}
+
+#[gpui::test]
+fn the_small_window_goes_soon_after_the_music_stopped(cx: &mut TestAppContext) {
+    let (mut t, board, _, cx) = beside_the_panel("playing", cx);
+    assert!(stays(3600, cx));
+    t.zones(json!([zone(1, "stopped", "歌", 30)]), &board, cx);
+    assert!(stays(4, cx));
+    // The next song.
+    t.zones(json!([zone(1, "playing", "二", 30)]), &board, cx);
+    assert!(stays(60, cx));
+    t.news(News::Lost, &board, cx);
+    assert!(stays(4, cx));
+    assert!(!stays(2, cx));
+}
+
+#[gpui::test]
+fn the_small_window_stays_for_three_minutes_of_pause(cx: &mut TestAppContext) {
+    let (t, _board, _, cx) = beside_the_panel("paused", cx);
+    assert!(stays(170, cx));
+    click("main", cx);
+    assert_eq!(t.ordered(), [control("play")], "it can go on all the while");
+    assert!(stays(9, cx));
+    assert!(!stays(2, cx));
+}
+
+#[gpui::test]
+fn the_small_window_does_not_go_from_under_the_pointer(cx: &mut TestAppContext) {
+    let (_t, board, pointed, cx) = beside_the_panel("stopped", cx);
+    pointed.set(true);
+    assert!(stays(60, cx));
+    // Held, the pointer may be anywhere.
+    pointed.set(false);
+    board.update(cx, |b, _| b.held = Some(Held::Song(0, 0.5)));
+    assert!(stays(60, cx));
+    board.update(cx, |b, _| b.held = None);
+    assert!(!stays(3, cx));
+}
+
+#[gpui::test]
+fn with_the_list_the_window_stays(cx: &mut TestAppContext) {
+    let (_t, _board, _, cx) = beside_the_panel("stopped", cx);
+    cx.simulate_resize(size(px(WIDE), px(HIGH)));
+    assert!(stays(600, cx));
+    cx.simulate_resize(size(px(SMALL), px(HIGH)));
+    assert!(stays(4, cx), "it begins anew");
+    assert!(!stays(2, cx));
+}
+
+#[gpui::test]
+fn the_only_window_there_is_does_not_go_by_itself(cx: &mut TestAppContext) {
+    let (t, board, cx) = open_as(None, (SMALL, HIGH), cx);
+    t.news(News::Lost, &board, cx);
+    assert!(stays(600, cx));
+}
+
+#[gpui::test]
+fn while_it_unfolds_nothing_in_it_moves(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let (cover, row) = (at("main", cx), at("row-0", cx));
+    for (wide, part) in [(340., 0.1), (600., 0.7), (750., 0.98)] {
+        board.update(cx, |board, _| {
+            board.fold = Some(Fold {
+                small: false,
+                part,
+                left: SMALL,
+                edge: wide,
+            });
+        });
+        cx.simulate_resize(size(px(wide), px(HIGH)));
+        cx.run_until_parked();
+        assert_eq!((at("main", cx), at("row-0", cx)), (cover, row));
+        assert_eq!(board.update(cx, |b, _| b.wide), WIDE, "no width of its own");
+    }
+    // What is typed meanwhile is for the search already.
+    cx.simulate_input("x");
+    let text = board.update(cx, |b, cx| b.search.read(cx).text().to_string());
+    assert_eq!(text, "x");
+    assert!(!lock(&t.player).look().small);
+}
+
+#[test]
+fn it_unfolds_fast_at_first() {
+    assert_eq!((eased(0.), eased(1.), eased(3.)), (0., 1., 1.));
+    assert!(eased(0.5) > 0.8);
+    assert_eq!(between(SMALL, WIDE, 0.5), 540.);
+    assert_eq!(between(WIDE, SMALL, 1.), SMALL);
+}

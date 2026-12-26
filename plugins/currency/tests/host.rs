@@ -1,23 +1,13 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`), with an answer made up here.
 #![cfg(windows)]
 
+use std::time::{Duration, Instant};
+
 use currency::money::{COINS, CURRENCIES};
 use ft_plugin_guest::core::protocol::{HttpOutcome, RequestId};
-use ft_plugin_guest::core::ui::{Event, Kind, Tree};
+use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
-
-fn answer(actions: &[Action]) -> String {
-    let mut trees = actions.iter().filter_map(|a| match a {
-        Action::Ui(tree) => Some(tree),
-        _ => None,
-    });
-    let tree: &Tree = trees.next_back().expect("a tree");
-    match tree.find("answer").map(|n| &n.kind) {
-        Some(Kind::Text { text, .. }) => text.clone(),
-        _ => String::new(),
-    }
-}
 
 /// What it wants to have from the network.
 fn asked(actions: &[Action]) -> Vec<(RequestId, String)> {
@@ -35,16 +25,32 @@ fn ok() -> HttpOutcome {
     }
 }
 
-/// Answers all it wants, with as many rates of the past as in the 90 days, which are the most that come at once.
-fn answered(run: &mut Run, mut actions: Vec<Action>) -> Vec<Action> {
-    let mut all = Vec::new();
+/// Does FinalTools' part until the plug-in has named the window that is its panel and wants nothing more: which window it is,
+/// and how often it asked for something. `named` is the window it has named before: it says so once. Nobody sees the window: it is hidden until FinalTools shows it.
+fn go_on(run: &mut Run, mut actions: Vec<Action>, mut named: Option<u64>) -> (u64, usize) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    let (mut quiet, mut count) = (Instant::now(), 0);
     loop {
-        let asked = asked(&actions);
-        all.append(&mut actions);
-        if asked.is_empty() {
-            return all;
+        for action in &actions {
+            match action {
+                Action::Ui(tree) => {
+                    let Kind::Window { window, back, .. } = tree.root.kind else {
+                        panic!("{tree:?}")
+                    };
+                    assert!(!back, "Esc closes the panel");
+                    named = Some(window);
+                }
+                Action::Notify { .. } | Action::Close => panic!("{action:?}"),
+                _ => {}
+            }
         }
+        let asked = asked(&actions);
+        if !actions.is_empty() {
+            quiet = Instant::now();
+        }
+        actions.clear();
         for (request, url) in asked {
+            count += 1;
             let body = match url.as_str() {
                 url if url.contains("coingecko") => prices(),
                 url if url.contains("from=") => rates(1..=90),
@@ -52,6 +58,17 @@ fn answered(run: &mut Run, mut actions: Vec<Action>) -> Vec<Action> {
             };
             actions.extend(run.tell(|h| h.http(request, ok(), body)));
         }
+        if let Some(window) = named.filter(|_| quiet.elapsed() > Duration::from_millis(700)) {
+            return (window, count);
+        }
+        assert!(
+            Instant::now() < limit,
+            "window {named:?}, asked {count}, quiet for {:?}",
+            quiet.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        // The host looks at what came when it has something to say.
+        actions.extend(run.tell(|h| h.theme(true)));
     }
 }
 
@@ -83,31 +100,43 @@ fn rates(days: std::ops::RangeInclusive<u32>) -> Vec<u8> {
     format!("[{}]", all.join(",")).into_bytes()
 }
 
+fn key(key: &str, ctrl: bool) -> Event {
+    let key = key.into();
+    let (alt, shift, win, held) = Default::default();
+    Event::Key {
+        key,
+        ctrl,
+        alt,
+        shift,
+        win,
+        held,
+    }
+}
+
 #[test]
-fn it_converts_keeps_the_rates_and_ends() {
+fn its_window_is_the_panel_and_it_ends() {
     let exe = build("currency");
     let (mut run, actions) = Run::open(&exe, Record::Empty);
-    assert!(!asked(&actions).is_empty(), "it asks for the rates");
-    let actions = answered(&mut run, actions);
-    assert!(actions.iter().any(|a| matches!(a, Action::Picture(_))));
-    let actions = run.tell(|h| h.input("100 usd jpy"));
-    assert_eq!(answer(&actions), "100 美元 = 250 日元");
-    let actions = run.tell(|h| h.input("0.5 btc cny"));
-    assert_eq!(answer(&actions), "0.5 比特币 = 62,500.00 人民币");
+    let (window, count) = go_on(&mut run, actions, None);
+    assert!(window != 0);
+    assert_eq!(count, 3, "the rates, the prices and the days, each once");
+    // What is pressed here is nothing that copies: the clipboard is the person's at this computer.
+    let mut actions = run.tell(|h| h.input("0.5 btc jpy"));
+    for (name, ctrl) in [("s", true), ("down", false), ("tab", false), ("t", true)] {
+        actions.extend(run.tell(|h| h.event(key(name, ctrl))));
+    }
+    assert_eq!(
+        go_on(&mut run, actions, Some(window)).1,
+        1,
+        "the days of 90"
+    );
     let memory = run.memory();
-    assert!(memory < 10 << 20, "{memory} bytes");
-    // The large line comes in the same panel.
-    let id = "large".into();
-    let actions = run.tell(|h| h.event(Event::Clicked { id }));
-    assert!(actions.iter().any(|a| matches!(a, Action::Picture(_))));
-    assert!(!actions.iter().any(|a| matches!(a, Action::Close)));
+    assert!(memory < 250 << 20, "{memory} bytes");
     run.tell(|h| h.close());
 
     let actions = run.tell(|h| h.open(Some(Record::Empty)));
-    assert_eq!(asked(&actions), [], "all of it was kept");
-    let actions = run.tell(|h| h.input("2 usd eur"));
-    assert_eq!(answer(&actions), "2 美元 = 5.00 欧元");
-    assert_eq!(asked(&actions), []);
+    let (_, count) = go_on(&mut run, actions, None);
+    assert_eq!(count, 0, "all of it was kept");
     run.tell(|h| h.close());
     run.quit_and(|folder| {
         let kept = std::fs::read_dir(folder).unwrap();

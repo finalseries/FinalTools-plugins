@@ -965,6 +965,21 @@ impl Home {
         found.sort_by(|a, b| a.0.cmp(&b.0));
         found.into_iter().map(|(_, e)| e).collect()
     }
+
+    /// The one that is surely meant, for who has not seen yet what is found: there is no other, or no other of just this name.
+    pub fn meant(&self, text: &str, favorites: &[String]) -> Option<&Entity> {
+        let found = self.find(text, favorites, false);
+        let plain = |text: &str| simplified(&text.trim().to_lowercase());
+        let text = plain(text);
+        let is_it = |e: &&Entity| plain(e.name()) == text || plain(self.name_in_area(e)) == text;
+        match found.as_slice() {
+            [only] => Some(*only),
+            _ => {
+                let mut exact = found.into_iter().filter(is_it);
+                exact.next().filter(|_| exact.next().is_none())
+            }
+        }
+    }
 }
 
 #[derive(Default)]

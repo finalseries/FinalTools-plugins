@@ -1,7 +1,8 @@
 //! The rings in the input row, and the panel.
 
 use ft_plugin_guest::core::protocol::{
-    Gauge, Glow, GlowLook, Level, PictureId, Ring, MAX_GAUGES, MAX_GAUGE_TEXT,
+    Gauge, GaugeCard, GaugeLine, Glow, GlowLook, Level, PictureId, Ring, MAX_GAUGES,
+    MAX_GAUGE_LINES, MAX_GAUGE_TEXT,
 };
 use ft_plugin_guest::core::ui::{
     Dial, DialButton, DialLine, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_DIAL_LINES,
@@ -53,14 +54,29 @@ fn when(unix: u64, now: u64, clock: Clock) -> Option<String> {
     })
 }
 
+fn ring(limit: &Limit) -> Ring {
+    Ring {
+        value: limit.left,
+        level: level(limit.left),
+    }
+}
+
 /// The longest limit outside, the shortest inside.
 fn rings(limits: &[&Limit]) -> Vec<Ring> {
-    let ring = |l: &&Limit| Ring {
-        value: l.left,
-        level: level(l.left),
-    };
     let inner = limits.last().filter(|_| limits.len() > 1);
-    limits.first().into_iter().chain(inner).map(ring).collect()
+    let both = limits.first().into_iter().chain(inner);
+    both.map(|l| ring(l)).collect()
+}
+
+/// As much of `text` as a gauge can say, on one line.
+fn cut(text: &str) -> String {
+    let mut all = text.chars().filter(|c| !c.is_control());
+    let mut cut: String = all.by_ref().take(MAX_GAUGE_TEXT).collect();
+    if all.next().is_some() {
+        cut.pop();
+        cut.push('…');
+    }
+    cut
 }
 
 /// How a card asks to be seen in its last days, and how long it has.
@@ -144,16 +160,58 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
         words.push_str(" · ");
         words.push_str(&more);
     }
-    if words.chars().count() > MAX_GAUGE_TEXT {
-        words = words.chars().take(MAX_GAUGE_TEXT - 1).collect();
-        words.push('…');
-    }
     Gauge {
         rings: rings(&limits),
-        text: words,
+        text: cut(&words),
         badge: badge(state, account, &state.shown()),
         glow: glows,
+        card: Some(gauge_card(state, account, now, clock)),
         ..Gauge::default()
+    }
+}
+
+/// What the rings of an account say one thing under another: each limit, and at the foot what there is to know of it now.
+fn gauge_card(state: &State, account: Account, now: u64, clock: Clock) -> GaugeCard {
+    let (service, of) = (account.service, state.now(account));
+    let reading = state.kept.said.get(&account);
+    let limits = reading.map_or(Vec::new(), |r| r.limits(now));
+    let line = |l: &&Limit| GaugeLine {
+        left: cut(&l.name()),
+        right: format!("{}%", l.left),
+        ring: Some(ring(l)),
+        note: l
+            .resets
+            .and_then(|r| when(r, now, clock))
+            .map_or(String::new(), |r| format!("{r} 重置")),
+    };
+    let failed = of.failure.filter(|_| !of.busy).map(|f| f.words(service));
+    let foot = if limits.is_empty() {
+        failed.unwrap_or_else(|| match reading {
+            Some(_) if !of.busy => "待更新".into(),
+            _ => "正在查询……".into(),
+        })
+    } else {
+        let old = reading.filter(|r| now.saturating_sub(r.at) > OLD);
+        let old = old.and_then(|r| when(r.at, now, clock));
+        let cards = reading.map_or(Vec::new(), |r| r.cards(now));
+        let soon = cards.first().and_then(|card| {
+            let (glow, left) = glow(card, state.kept.remind, now, clock);
+            glow.map(|_| format!("重置卡{left}"))
+        });
+        match (soon, failed, old) {
+            (Some(soon), _, Some(at)) => format!("{soon} · {at} 查到"),
+            (Some(soon), _, None) => soon,
+            (None, Some(failed), Some(at)) => format!("{failed}，这是{at} 的"),
+            (None, Some(failed), None) => failed,
+            (None, None, Some(at)) => format!("{at} 查到"),
+            (None, None, None) => String::new(),
+        }
+    };
+    GaugeCard {
+        title: service.name().into(),
+        subtitle: cut(reading.and_then(|r| r.mail.as_deref()).unwrap_or_default()),
+        lines: limits.iter().take(MAX_GAUGE_LINES).map(line).collect(),
+        foot: cut(&foot),
     }
 }
 
@@ -209,7 +267,13 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
         View::Remind => remind(state.kept.remind, now, dark, clock),
         View::Card(using) => {
             let dial = card(state, using, now, dark, clock);
-            vec![node("dials", Kind::Dials { dials: vec![dial] })]
+            vec![node(
+                "dials",
+                Kind::Dials {
+                    dials: vec![dial],
+                    stays: true,
+                },
+            )]
         }
     };
     Tree {
@@ -248,7 +312,13 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             dial
         };
         let dials = shown.iter().map(one).collect();
-        all.push(node("dials", Kind::Dials { dials }));
+        all.push(node(
+            "dials",
+            Kind::Dials {
+                dials,
+                stays: false,
+            },
+        ));
     }
     let busy = shown.iter().any(|a| state.now(*a).busy);
     let failed = shown.iter().find_map(|a| {
@@ -355,6 +425,11 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     dial
 }
 
+/// A limit as what a card fills: 本周额度, 5 小时额度.
+fn quota(limit: &Limit) -> String {
+    format!("{}额度", limit.name())
+}
+
 /// What a card would do, that it is being used, or what came of it. The dial is the one the person pressed, so that its
 /// rings go on from where they were.
 fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dial {
@@ -370,65 +445,105 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
     let (name, program) = (account.service.name(), account.service.program());
     let whose = format!("{name} · {}", using.pending.mail);
     let first = limits.first();
-    let left = first.map(|l| format!("{}额度现在还剩 {}%。\n", l.name(), l.left));
-    let left = left.unwrap_or_default();
     let busy = state.spending == Some(account);
     let again = using.asked && !busy;
-    // This time it was not. The time before nobody knows.
-    let unused = if state.kept.pending.contains(&using.pending) {
-        "上次有没有用掉重置卡，还是不知道"
-    } else {
-        "重置卡没有用掉"
+    let line = |left: &str, right: String| DialLine {
+        left: left.into(),
+        right,
+        level: Level::Info,
     };
-    let (title, note) = match outcome {
-        None if again => (
-            "再确认一次？",
-            format!("上次没有收到 {program} 的确认，不知道有没有用掉。\n再按一次只会确认同一张，不会多用一张。"),
-        ),
+    // How it is now, as far as it is known.
+    let left = || first.map(|l| line(&quota(l), format!("{}%", l.left)));
+    let count = || match cards.len() {
+        _ if reading.mail.is_none() => None,
+        0 => Some(line("重置卡", "没有了".into())),
+        count => Some(line("重置卡", format!("还有 {count} 张"))),
+    };
+    let expires = || {
+        let at = when(using.pending.expires?, now, clock)?;
+        let this = if cards.len() > 1 {
+            "这张到期"
+        } else {
+            "到期"
+        };
+        Some(line(this, at))
+    };
+    // This time it was not. The time before nobody knows.
+    let unused = || {
+        let unused = if state.kept.pending.contains(&using.pending) {
+            "还是不知道有没有用掉"
+        } else {
+            "没有用掉"
+        };
+        Some(line("重置卡", unused.into()))
+    };
+    let same = "再按一次只会确认同一张，不会多用一张";
+    let (title, lines, note) = match outcome {
+        None if again => {
+            let before = line("上次", format!("没有收到 {program} 的确认"));
+            ("再确认一次？", [Some(before), expires(), None], same.into())
+        }
         None => {
             let fills = match first {
-                Some(l) => format!("{}额度会从 {}% 恢复到 100%，", l.name(), l.left),
-                None => "这个账号的额度会恢复到 100%，".into(),
+                Some(l) => line(&quota(l), format!("{}% → 100%", l.left)),
+                None => line("额度", "恢复到 100%".into()),
             };
-            let count = cards.len();
-            let this = if count > 1 { "这张" } else { "" };
-            let expires = using.pending.expires.and_then(|e| when(e, now, clock));
-            let expires = expires.map_or(String::new(), |e| format!("，{this}{e} 到期"));
-            let note = format!("{fills}\n每周重置的时间也会跟着改变。\n用掉后不能撤回。你有 {count} 张{expires}。");
-            ("使用 1 张重置卡？", note)
+            let one = match cards.len() {
+                // It is used already, and the new number is on its way.
+                0 => None,
+                1 => Some(line("重置卡", "1 张 → 用完".into())),
+                count => Some(line("重置卡", format!("{count} 张 → {} 张", count - 1))),
+            };
+            let note = "用掉后不能撤回，每周重置的时间也会改变";
+            (
+                "使用 1 张重置卡？",
+                [Some(fills), one, expires()],
+                note.into(),
+            )
         }
         Some(Outcome::Reset | Outcome::Already) if first.is_none() => (
             "已经重置",
-            "还没有查到新的额度和重置卡数量，请稍后返回点「更新」。".into(),
+            [Some(line("新的额度", "还没有查到".into())), None, None],
+            "请稍后返回，点「更新」再看".into(),
         ),
-        Some(Outcome::Reset | Outcome::Already) => (
-            "已经重置",
-            format!("{left}重置卡还有 {} 张。", cards.len()),
-        ),
+        Some(Outcome::Reset | Outcome::Already) => {
+            let next = first.and_then(|l| when(l.resets?, now, clock));
+            let next = next.map(|at| line("下次重置", at));
+            ("已经重置", [left(), count(), next], String::new())
+        }
         Some(Outcome::Nothing) => (
             "现在用不了",
-            format!("{program} 说没有需要重置的额度。\n重置卡没有用掉，额度少一些之后再试。"),
+            [left(), unused(), None],
+            format!("{program} 说没有需要重置的额度\n额度少一些之后再试"),
         ),
         Some(Outcome::NoCard) => (
             "没有可用的重置卡",
-            "可能已经用掉，或者到期了。".into(),
+            [left(), None, None],
+            "可能已经用掉，或者到期了".into(),
         ),
         Some(Outcome::Gone) => (
             "这张重置卡不在了",
-            format!("可能已经用掉，或者到期了。\n{left}重置卡还有 {} 张。", cards.len()),
+            [left(), count(), None],
+            "可能已经用掉，或者到期了".into(),
         ),
         Some(Outcome::Elsewhere) => (
             "账号换了",
-            format!("{program} 现在登录的是另一个账号。\n{unused}，请回去看新的账号。"),
+            [unused(), None, None],
+            format!("{program} 现在登录的是另一个账号\n请回去看新的账号"),
         ),
         Some(Outcome::Unsent) => (
             "这次没有问成",
-            format!("没有问到 {program}，或者没法保存这次的记录。\n{unused}，请稍后再试。"),
+            [unused(), None, None],
+            format!("没有问到 {program}，或者没法保存这次的记录\n请稍后再试"),
         ),
-        Some(Outcome::Unsure) => (
-            "没有收到确认",
-            format!("不知道 {program} 有没有用掉这张重置卡。\n再按一次只会确认同一张，不会多用一张。"),
-        ),
+        Some(Outcome::Unsure) => {
+            let unknown = line("重置卡", "不知道有没有用掉".into());
+            (
+                "没有收到确认",
+                [Some(unknown), expires(), None],
+                same.into(),
+            )
+        }
     };
     let strong = |label: &str, enabled| DialButton {
         strong: true,
@@ -449,6 +564,7 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
         title: title.into(),
         subtitle: whose,
         note,
+        lines: lines.into_iter().flatten().collect(),
         buttons,
         ..Dial::default()
     }
@@ -618,7 +734,13 @@ fn remind(remind: Remind, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
         all.push(text("none", words, TextStyle::Hint));
     } else {
         let dials = each.into_iter().map(example).collect();
-        all.push(node("dials", Kind::Dials { dials }));
+        all.push(node(
+            "dials",
+            Kind::Dials {
+                dials,
+                stays: false,
+            },
+        ));
     }
     let children = vec![
         text("note", "以上是示范", TextStyle::Hint),

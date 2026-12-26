@@ -85,7 +85,7 @@ impl Board {
                     .child(div().flex_1())
                     .child(self.sound(zone.as_ref(), live, cx)),
             )
-            .when(small, |d| d.child(self.corner(cx)))
+            .when(small && self.fold.is_none(), |d| d.child(self.corner(cx)))
     }
 
     /// The window's own buttons, while there is no other side that has them.

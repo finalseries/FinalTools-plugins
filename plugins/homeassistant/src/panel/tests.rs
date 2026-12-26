@@ -1,37 +1,47 @@
 //! A person at the panel, with the Home Assistant of the tests behind it.
 
+use std::sync::mpsc::{channel, Receiver};
+
 use ft_plugin_guest::sent;
 use serde_json::json;
 
 use super::*;
 use crate::house::House;
 use crate::kept::tests::Temporary;
+use crate::kept::Key;
 use crate::link::tests::{furnished, quick, until};
+use crate::login::Seen;
+use crate::sign_in::tests::ways;
 
 struct Fake {
-    /// Whether the window can be started.
-    opens: bool,
+    ways: Ways,
+    wake: Sender<()>,
     let_go: Arc<AtomicBool>,
 }
 
-fn fake(opens: bool) -> Box<Fake> {
-    let let_go = Arc::new(AtomicBool::new(true));
-    Box::new(Fake { opens, let_go })
+fn fake() -> Box<Fake> {
+    Box::new(Fake {
+        ways: ways(Vec::new(), None).0,
+        wake: channel().0,
+        let_go: Arc::new(AtomicBool::new(true)),
+    })
 }
 
 impl Desktop for Fake {
-    fn leave(&self, _: &Folder, _: Remote, _: Arc<AtomicBool>) -> bool {
-        self.opens
+    fn ways(&self) -> Ways {
+        self.ways.clone()
     }
-    fn tell(&self, _: &Folder) {}
-    fn browse(&self, _: &str) -> bool {
-        true
+    fn wake(&self) -> Sender<()> {
+        self.wake.clone()
     }
     fn let_go(&self) -> Arc<AtomicBool> {
         self.let_go.clone()
     }
     fn link(&self, account: Account) -> Link {
-        Link::new(account, quick(), || ())
+        let wake = self.wake.clone();
+        Link::new(account, quick(), move || {
+            let _ = wake.send(());
+        })
     }
 }
 
@@ -58,7 +68,7 @@ impl Test {
             json!({"friendly_name": "台灯", "brightness": 255, "supported_color_modes": ["brightness"]}),
         );
         let remote = ft_plugin_guest::Host::default().remote();
-        let desktop = fake(true);
+        let desktop = fake();
         let let_go = desktop.let_go.clone();
         let panel = Panel::new(remote, desktop, folder.0.clone());
         let mut test = Test {
@@ -289,22 +299,6 @@ fn an_area_stays_the_chosen_one_when_the_others_change() {
     assert_eq!(t.panel.rows.len(), 0, "it is gone, and the first is there");
 }
 
-#[test]
-fn without_the_window_there_is_the_panel() {
-    let (house, folder) = (furnished(), Temporary::new());
-    folder.0.keep_account(&house.account());
-    folder.0.keep_chosen(&Chosen {
-        window: true,
-        ..Chosen::default()
-    });
-    let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, fake(false), folder.0.clone());
-    until(panel.link.as_ref().unwrap(), |v| v.known);
-    panel.act("panel");
-    panel.act("window");
-    assert!(panel.link.is_some() && !folder.0.chosen().window);
-}
-
 /// FinalTools lets go of the pictures that a tree does not show.
 #[test]
 fn no_icon_is_blank_after_a_word_that_found_nothing() {
@@ -320,15 +314,6 @@ fn no_icon_is_blank_after_a_word_that_found_nothing() {
     let (all, few) = (count("灯"), count("灯灯灯"));
     assert!(few < all, "some are let go of on the way");
     assert_eq!(count("灯"), all);
-}
-
-#[test]
-fn closing_the_panel_cancels_its_pending_window_handoff() {
-    let mut t = Test::new();
-    t.act("window");
-    let pending = t.panel.leaving.clone().unwrap();
-    t.panel.close();
-    assert!(pending.load(Ordering::Relaxed));
 }
 
 #[test]
@@ -359,25 +344,119 @@ fn a_sentence_goes_to_assist_and_a_refusal_is_shown() {
     assert!(t.seen().contains("没有执行，a b"));
 }
 
-#[test]
-fn who_is_not_signed_in_is_led_to_the_window() {
-    let folder = Temporary::new();
+/// A panel for who has no account, on a computer with this house around it.
+fn nobody(house: &House, folder: &Temporary) -> (Panel, Receiver<()>) {
+    let seen = Seen {
+        name: "我的家".into(),
+        address: house.address.clone(),
+    };
+    let (wake, woken) = channel();
+    let fake = Fake {
+        ways: ways(vec![seen], Some(house.clone())).0,
+        wake,
+        let_go: Arc::new(AtomicBool::new(true)),
+    };
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, fake(true), folder.0.clone());
+    let mut panel = Panel::new(remote, Box::new(fake), folder.0.clone());
     panel.draw();
-    let has = |panel: &Panel, text: &str| {
+    (panel, woken)
+}
+
+/// Goes on as the thread that draws does, until the tree has this.
+fn until_seen(panel: &mut Panel, woken: &Receiver<()>, text: &str) {
+    loop {
         let tree = panel.drawn.as_ref().unwrap();
         tree.check().unwrap();
-        serde_json::to_string(tree).unwrap().contains(text)
+        if serde_json::to_string(tree).unwrap().contains(text) {
+            return;
+        }
+        let wait = Duration::from_secs(10);
+        woken.recv_timeout(wait).expect("it does not come to that");
+        panel.renewed();
+    }
+}
+
+#[test]
+fn who_is_not_signed_in_does_it_from_the_panel() {
+    let (house, folder) = (furnished(), Temporary::new());
+    let (mut panel, woken) = nobody(&house, &folder);
+    until_seen(&mut panel, &woken, "我的家");
+    panel.event(Event::RowClicked {
+        list: "houses".into(),
+        row: "house-0".into(),
+    });
+    until_seen(&mut panel, &woken, "主灯");
+    assert!(folder.0.account().unwrap().address == house.address);
+}
+
+#[test]
+fn what_opened_the_panel_is_not_done_in_a_house_that_is_signed_in_to_later() {
+    let (house, folder) = (furnished(), Temporary::new());
+    let (mut panel, woken) = nobody(&house, &folder);
+    panel.event(Event::Entered {
+        text: "客厅主灯".into(),
+    });
+    until_seen(&mut panel, &woken, "我的家");
+    panel.event(Event::RowClicked {
+        list: "houses".into(),
+        row: "house-0".into(),
+    });
+    until_seen(&mut panel, &woken, "主灯");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(house.state().calls.is_empty());
+}
+
+#[test]
+fn without_a_browser_the_address_is_there_to_be_copied() {
+    let (house, folder) = (furnished(), Temporary::new());
+    let (wake, woken) = channel();
+    let mut ways = ways(Vec::new(), None).0;
+    ways.browse = Arc::new(|_| false);
+    let fake = Fake {
+        ways,
+        wake,
+        let_go: Arc::new(AtomicBool::new(true)),
     };
-    assert!(has(&panel, "连接你的 Home Assistant"));
-    panel.act("sign-in");
+    let remote = ft_plugin_guest::Host::default().remote();
+    let mut panel = Panel::new(remote, Box::new(fake), folder.0.clone());
     panel.draw();
-    assert!(has(&panel, "正在打开大窗口"));
-    assert!(
-        !folder.0.chosen().window,
-        "which is no choice between the two"
-    );
+    panel.event(Event::Submitted {
+        id: "address".into(),
+        value: house.address.to_string(),
+    });
+    until_seen(&mut panel, &woken, "没能打开浏览器");
+    let tree = panel.drawn.as_ref().unwrap();
+    let page = tree.find("page").map(|n| n.kind.clone());
+    assert!(matches!(page, Some(Ui::TextField { value, .. }) if value.starts_with("http")));
+}
+
+#[test]
+fn a_token_is_pasted_where_nobody_can_read_it() {
+    let (house, folder) = (furnished(), Temporary::new());
+    let made = "a-token-the-person-made";
+    house.state().made = Some(made.into());
+    let (mut panel, woken) = nobody(&house, &folder);
+    panel.act("token");
+    panel.draw();
+    until_seen(&mut panel, &woken, r#""masked":true"#);
+    for (id, value) in [
+        ("address", house.address.to_string()),
+        ("token", made.into()),
+    ] {
+        panel.event(Event::Changed {
+            id: id.into(),
+            value,
+        });
+    }
+    panel.event(Event::Acted {
+        id: "actions".into(),
+        action: "sign-in".into(),
+    });
+    until_seen(&mut panel, &woken, "主灯");
+    assert!(folder.0.account().unwrap().key == Key::Made(made.into()));
+    for (message, _) in sent() {
+        assert!(!serde_json::to_string(&message).unwrap().contains(made));
+    }
 }
 
 #[test]
@@ -406,7 +485,7 @@ fn store_shots() {
     let (house, folder) = (crate::house::furnished(), Temporary::new());
     folder.0.keep_account(&house.account());
     let remote = ft_plugin_guest::Host::default().remote();
-    let mut panel = Panel::new(remote, fake(true), folder.0.clone());
+    let mut panel = Panel::new(remote, fake(), folder.0.clone());
     until(panel.link.as_ref().unwrap(), |v| {
         v.known && v.home.areas.len() == 4
     });

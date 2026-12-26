@@ -93,6 +93,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools 
 
 每张会在屏幕左上方出现两三秒，不抢焦点；这时不要让别的窗口盖住它。结果在 `target/shots`，看过之后把要用的复制成 `plugins/<id>/store/<名字>.png`。用到的封面和应用图标由 `tools/shots/samples.py` 画出；`made-*.jpg` 是为本仓库用生图模型做的。
 
+用自己的窗口放进面板的插件（汇率、Home Assistant、LocalSend），`shots.ps1` 只拍得到外框。面板里的画面由各自 `window` 下的 `look.rs` 用显卡画出，不会上屏幕，运行方法写在文件里；画出的 PNG 是预乘透明度的，叠到外框输入栏下面就是商店的图。
+
 ## index.json.sig
 
 base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名，签的是 `SHA-256(index.json 发布的原始字节)`，不做任何正规化；可带一个结尾换行，至多 1 KiB。密钥与 `FinalTools-update.json` 的同一把，由所有者用 `tools/publish.ps1` 签；`ft-store` 不碰密钥。

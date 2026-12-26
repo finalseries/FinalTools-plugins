@@ -2,9 +2,11 @@
 //! back, and most often one word brings it: the room is the list's. It comes right after the input box, so that one press of
 //! Down is in it. Which browser and which time the pages are from is chosen under it, once the person wants to (筛选).
 
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use ft_plugin_guest::core::protocol::{Level, PictureId};
 use ft_plugin_guest::core::ui::{
@@ -14,6 +16,7 @@ use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
 
 use crate::browsers::{Source, BROWSERS};
+use crate::icons::{places, site, Icon, Look, Places, Wanted};
 use crate::pages::{shown, Hit, Pages};
 
 /// Pages at once. Who does not find it among them types another word, as one more row says.
@@ -58,6 +61,12 @@ pub struct Panel {
     desktop: Box<dyn Desktop>,
     /// Asks for the histories to be read, for [`Panel::loaded`].
     ask: Sender<()>,
+    /// Asks for the pictures of sites, for [`Panel::pictured`].
+    look: Sender<Look>,
+    /// Where they are in the histories as they were read last.
+    places: Places,
+    /// The ones that were told to who finds the pictures.
+    told: Places,
     pages: Option<Pages>,
     /// When they were asked for last, until they come.
     asked: Option<i64>,
@@ -70,11 +79,44 @@ pub struct Panel {
     filter: bool,
     /// The last search in these pages, including the addresses for the row actions.
     results: Option<Results>,
-    /// The browsers whose picture was asked for.
-    pictured: Vec<usize>,
+    icons: Icons,
     pictures: Pictures,
     drawn: Option<Tree>,
+    /// `Open` still waits for the first tree to be whole: nothing is shown yet.
+    opening: bool,
     closed: bool,
+}
+
+/// The pictures of the pages that were on show, by their numbers. Pages with the same picture share it.
+#[derive(Default)]
+struct Icons {
+    /// Those that were asked for, since the last reading or with success.
+    asked: HashSet<Seen>,
+    pages: HashMap<Seen, u32>,
+    /// The last one of each site.
+    sites: HashMap<Seen, u32>,
+    numbers: HashMap<Icon, u32>,
+}
+
+/// An address, and the browser's database for the pictures it was seen with: another browser may have another one.
+type Seen = (PathBuf, String);
+
+/// The number of what a page has without a picture of its own.
+const GLOBE: u32 = 0;
+
+impl Icons {
+    /// The page's, or until that is known, the one of its site.
+    fn of(&self, page: &Seen) -> Picture {
+        let site = || Some((page.0.clone(), site(&page.1)?.to_owned()));
+        let known = self.pages.get(page);
+        let known = known.or_else(|| self.sites.get(&site()?));
+        let picture = PictureId(*known.unwrap_or(&GLOBE));
+        Picture::Sent { picture }
+    }
+}
+
+fn seen(places: &Places, row: &Row) -> Seen {
+    (places[row.source].1.clone(), row.url.clone())
 }
 
 struct Results {
@@ -83,11 +125,15 @@ struct Results {
     since: i64,
     now: i64,
     rows: Vec<Row>,
+    /// How many more there are.
+    more: usize,
 }
 
 struct Row {
     url: String,
     time: i64,
+    source: usize,
+    item: ListRow,
 }
 
 impl Results {
@@ -99,7 +145,7 @@ impl Results {
             && (self.now == now || self.rows.len() < 2 || text.trim().is_empty())
     }
 
-    fn find(pages: &Pages, text: &str, from: &str, since: i64, now: i64) -> (Self, Vec<ListRow>) {
+    fn find(pages: &Pages, text: &str, from: &str, since: i64, now: i64) -> Self {
         let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
         let found = pages.find(
             text,
@@ -109,43 +155,29 @@ impl Results {
         );
         let row = |hit: &Hit| {
             let source = &pages.sources[hit.source];
-            // The picture says which browser it was. Which of its profiles is not to be seen from that.
-            let whose = clean(&source.profile);
-            let told = whose.is_empty() || !several(pages, source) || from == profile(source);
-            let (title, subtitle) = about(hit, if told { "" } else { &whose });
-            let item = ListRow {
-                id: row_id(&hit.page.url),
-                icon: icon(source),
-                title,
-                subtitle,
-                right: String::new(),
-                buttons: vec![option("copy", "复制")],
-            };
-            let row = Row {
+            let (title, subtitle) = about(hit, whose(pages, source, from));
+            Row {
                 url: hit.page.url.clone(),
                 time: hit.time.div_euclid(MICROS),
-            };
-            (row, item)
+                source: hit.source,
+                item: ListRow {
+                    id: row_id(&hit.page.url),
+                    icon: None,
+                    title,
+                    subtitle,
+                    right: String::new(),
+                    buttons: vec![option("copy", "复制")],
+                },
+            }
         };
-        let (rows, mut items): (Vec<_>, Vec<_>) = found.iter().take(MAX_ROWS).map(row).unzip();
-        if found.len() > MAX_ROWS {
-            items.push(ListRow {
-                id: "more".into(),
-                icon: None,
-                title: format!("还有 {} 个网页", found.len() - MAX_ROWS),
-                subtitle: "再打一个词，范围就会缩小".into(),
-                right: String::new(),
-                buttons: Vec::new(),
-            });
-        }
-        let results = Self {
+        Self {
             text: text.into(),
             from: from.into(),
             since,
             now,
-            rows,
-        };
-        (results, items)
+            rows: found.iter().take(MAX_ROWS).map(row).collect(),
+            more: found.len().saturating_sub(MAX_ROWS),
+        }
     }
 }
 
@@ -159,11 +191,22 @@ const WHEN: [(&str, &str); 4] = [
 ];
 
 impl Panel {
-    pub fn new(remote: Remote, desktop: Box<dyn Desktop>, ask: Sender<()>) -> Panel {
+    pub fn new(
+        remote: Remote,
+        desktop: Box<dyn Desktop>,
+        ask: Sender<()>,
+        look: Sender<Look>,
+    ) -> Panel {
+        let mut pictures = Pictures::default();
+        let globe = &include_bytes!("../globe.png")[..];
+        pictures.put(&remote, PictureId(GLOBE), globe);
         let mut panel = Panel {
             remote,
             desktop,
             ask,
+            look,
+            places: Places::default(),
+            told: Places::default(),
             pages: None,
             asked: None,
             read_at: 0,
@@ -172,13 +215,20 @@ impl Panel {
             when: ALL,
             filter: false,
             results: None,
-            pictured: Vec::new(),
-            pictures: Pictures::default(),
+            icons: Icons::default(),
+            pictures,
             drawn: None,
+            opening: true,
             closed: false,
         };
         panel.read();
         panel
+    }
+
+    /// The first tree is shown now, whatever there is.
+    pub fn opened(&mut self) {
+        self.opening = false;
+        self.draw();
     }
 
     /// Nothing is drawn from here on: the next tree would be the next panel's.
@@ -193,34 +243,40 @@ impl Panel {
         }
     }
 
-    /// The histories as they were read. Gives the programs whose pictures are needed, for [`Panel::picture`].
-    pub fn loaded(&mut self, pages: Pages) -> Vec<(u32, PathBuf)> {
+    /// The histories as they were read. Whether pictures of sites were asked for.
+    pub fn loaded(&mut self, pages: Pages) -> bool {
         self.read_at = self.asked.take().unwrap_or_default();
-        let mut wanted = Vec::new();
-        for source in &pages.sources {
-            let browser = place(source);
-            if let Some(exe) = source
-                .exe
-                .clone()
-                .filter(|_| !self.pictured.contains(&browser))
-            {
-                self.pictured.push(browser);
-                wanted.push((number(browser), exe));
-            }
-        }
         self.from = still(&self.from, &pages);
         self.results = None;
+        self.places = places(&pages.sources);
+        // A site without a picture may have one by now.
+        let Icons {
+            asked,
+            pages: known,
+            ..
+        } = &mut self.icons;
+        asked.retain(|page| known.contains_key(page));
         self.pages = Some(pages);
-        self.draw();
-        wanted
+        self.draw()
     }
 
-    /// A picture that was asked for. False once the panel is closed.
-    pub fn picture(&mut self, number: u32, png: &[u8]) -> bool {
-        if !self.closed {
-            self.pictures.put(&self.remote, PictureId(number), png);
+    /// The pictures of the pages that were asked for, in their order. Nothing for one that has none.
+    pub fn pictured(&mut self, look: Look, found: Vec<Option<Icon>>) {
+        for (page, icon) in look.pages.into_iter().zip(found) {
+            let Some(icon) = icon else { continue };
+            let next = GLOBE + 1 + self.icons.numbers.len() as u32;
+            let number = *self.icons.numbers.entry(icon.clone()).or_insert(next);
+            if number == next {
+                self.pictures.put(&self.remote, PictureId(number), icon);
+            }
+            let place = look.places[page.source].1.clone();
+            if let Some(site) = site(&page.url) {
+                let site = (place.clone(), site.into());
+                self.icons.sites.insert(site, number);
+            }
+            self.icons.pages.insert((place, page.url), number);
         }
-        !self.closed
+        self.draw();
     }
 
     pub fn typed(&mut self, text: &str) {
@@ -283,18 +339,31 @@ impl Panel {
         self.results.as_ref().map_or(&[], |r| &r.rows)
     }
 
-    /// The last tree owns the formatted rows in the same order, followed by "more" if needed.
-    fn visible(&self) -> &[ListRow] {
-        let list = self.drawn.as_ref().and_then(|tree| tree.find("pages"));
-        match list.map(|node| &node.kind) {
-            Some(Kind::List { rows }) => rows,
-            _ => &[],
-        }
+    fn row(&self, id: &str) -> Option<&str> {
+        let row = self.rows().iter().find(|row| row.item.id == id)?;
+        Some(&row.url)
     }
 
-    fn row(&self, id: &str) -> Option<&str> {
-        let at = self.visible().iter().position(|item| item.id == id)?;
-        self.rows().get(at).map(|row| row.url.as_str())
+    /// Asks for the pictures of the pages on show that were not asked for yet. Whether there are any.
+    fn look(&mut self) -> bool {
+        let rows = self.results.iter().flat_map(|r| &r.rows);
+        let mut pages = Vec::new();
+        for row in rows {
+            if self.icons.asked.insert(seen(&self.places, row)) {
+                pages.push(Wanted {
+                    url: row.url.clone(),
+                    source: row.source,
+                });
+            }
+        }
+        let any = !pages.is_empty();
+        // After each reading it is told of the places in any case: it lets go of its copies then.
+        if !any && Arc::ptr_eq(&self.told, &self.places) {
+            return false;
+        }
+        let places = self.places.clone();
+        self.told = places.clone();
+        self.look.send(Look { places, pages }).is_ok() && any
     }
 
     fn open(&self, url: &str) {
@@ -326,22 +395,24 @@ impl Panel {
     }
 
     fn show(&mut self, tree: Tree) {
-        if self.drawn.as_ref() != Some(&tree) {
+        if !self.opening && self.drawn.as_ref() != Some(&tree) {
             self.pictures.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
 
-    pub fn draw(&mut self) {
+    /// Whether pictures of sites were asked for.
+    fn draw(&mut self) -> bool {
         if self.closed {
-            return;
+            return false;
         }
         let Some(pages) = &self.pages else {
             let bar = node("reading", Kind::Progress { value: None });
             let children = vec![bar, hint("state", "正在读取浏览器的历史记录…")];
-            return self.show(Tree {
+            self.show(Tree {
                 root: node("all", Kind::Column { children }),
             });
+            return false;
         };
         let now = self.desktop.now();
         let today = self.desktop.local(now);
@@ -359,16 +430,27 @@ impl Panel {
             .results
             .as_ref()
             .is_some_and(|r| r.matches(&self.text, &self.from, since, now));
-        let mut rows = if cached {
-            self.visible().to_vec()
-        } else {
-            let (results, rows) = Results::find(pages, &self.text, &self.from, since, now);
-            self.results = Some(results);
-            rows
+        if !cached {
+            let found = Results::find(pages, &self.text, &self.from, since, now);
+            self.results = Some(found);
+        }
+        // The date or the time zone may have changed even when the same pages are shown, and pictures may have come.
+        let row = |row: &Row| ListRow {
+            icon: Some(self.icons.of(&seen(&self.places, row))),
+            right: when(&self.desktop.local(row.time), &today, &yesterday),
+            ..row.item.clone()
         };
-        // The date or the time zone may have changed even when the same pages are shown.
-        for (item, row) in rows.iter_mut().zip(self.rows()) {
-            item.right = when(&self.desktop.local(row.time), &today, &yesterday);
+        let mut rows: Vec<ListRow> = self.rows().iter().map(row).collect();
+        let more = self.results.as_ref().map_or(0, |r| r.more);
+        if more > 0 {
+            rows.push(ListRow {
+                id: "more".into(),
+                icon: None,
+                title: format!("还有 {more} 个网页"),
+                subtitle: "再打一个词，范围就会缩小".into(),
+                right: String::new(),
+                buttons: Vec::new(),
+            });
         }
         let mut lines = Vec::new();
         let any = !rows.is_empty();
@@ -465,6 +547,7 @@ impl Panel {
         self.show(Tree {
             root: node("all", Kind::Column { children: lines }),
         });
+        self.look()
     }
 }
 
@@ -478,8 +561,19 @@ fn after(when: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// The browser and the profile that the page was visited in last, as far as they do not go without saying.
+fn whose(pages: &Pages, source: &Source, from: &str) -> String {
+    let others = pages.sources.iter().any(|s| s.browser != source.browser);
+    let browser = (from == ALL && others).then_some(source.browser.name);
+    let told = !several(pages, source) || from == profile(source);
+    let profile = (!told).then(|| clean(&source.profile));
+    let profile = profile.as_deref().filter(|name| !name.is_empty());
+    let parts = browser.into_iter().chain(profile);
+    parts.collect::<Vec<_>>().join(" · ")
+}
+
 /// What a row says of the page, and `whose` it is where that is to be said.
-fn about(hit: &Hit, whose: &str) -> (String, String) {
+fn about(hit: &Hit, whose: String) -> (String, String) {
     let address = clean(&shown(&hit.page.url));
     let title = clean(hit.title);
     let (title, address) = if title.is_empty() {
@@ -487,8 +581,7 @@ fn about(hit: &Hit, whose: &str) -> (String, String) {
     } else {
         (title, address)
     };
-    let parts = [whose, &address].map(str::to_string);
-    let parts = parts.into_iter().filter(|p| !p.is_empty());
+    let parts = [whose, address].into_iter().filter(|p| !p.is_empty());
     let subtitle = parts.collect::<Vec<_>>().join(" · ");
     (title, subtitle)
 }
@@ -597,16 +690,6 @@ fn place(source: &Source) -> usize {
     place.unwrap_or_default()
 }
 
-/// The number of a browser's picture.
-fn number(browser: usize) -> u32 {
-    browser as u32 + 1
-}
-
-fn icon(source: &Source) -> Option<Picture> {
-    let picture = PictureId(number(place(source)));
-    source.exe.is_some().then_some(Picture::Sent { picture })
-}
-
 fn browser(source: &Source) -> String {
     format!("browser.{}", place(source))
 }
@@ -660,8 +743,9 @@ fn hint(id: &str, text: &str) -> Node {
 mod tests {
     use super::*;
     use ft_plugin_guest::core::protocol::FromPlugin;
+    use std::cell::RefCell;
     use std::sync::mpsc::{channel, Receiver};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use crate::pages::tests::source;
     use crate::read::Visit;
@@ -739,9 +823,16 @@ mod tests {
     }
 
     fn panel(fake: &Fake) -> (Panel, Receiver<()>) {
-        let (ask, asked) = channel();
-        let panel = Panel::new(Host::default().remote(), Box::new(fake.clone()), ask);
+        let (panel, asked, _) = looking(fake);
         (panel, asked)
+    }
+
+    fn looking(fake: &Fake) -> (Panel, Receiver<()>, Receiver<Look>) {
+        let ((ask, asked), (look, looks)) = (channel(), channel());
+        let remote = Host::default().remote();
+        let mut panel = Panel::new(remote, Box::new(fake.clone()), ask, look);
+        panel.opened();
+        (panel, asked, looks)
     }
 
     fn open() -> (Panel, Receiver<()>, Fake) {
@@ -878,7 +969,12 @@ mod tests {
         let below: Vec<String> = rows(&tree).into_iter().map(|r| r.subtitle).collect();
         assert_eq!(
             below,
-            ["工作 · a.b/new", "工作", "家 · home", "工作 · a.b/old"]
+            [
+                "Chrome · 工作 · a.b/new",
+                "Chrome · 工作",
+                "Chrome · 家 · home",
+                "Chrome · 工作 · a.b/old"
+            ]
         );
         assert_eq!(says(&tree, "failed"), "读取不到：Edge");
         let mut long_ago = Local {
@@ -1189,28 +1285,136 @@ mod tests {
         assert!(actions(&tree()).pop().unwrap().enabled);
     }
 
+    /// Which of these pictures each row shows: 0 is the globe.
+    fn shown_icons(tree: &Tree) -> Vec<u32> {
+        let number = |row: ListRow| match row.icon {
+            Some(Picture::Sent { picture }) => picture.0,
+            other => panic!("{other:?}"),
+        };
+        rows(tree).into_iter().map(number).collect()
+    }
+
     #[test]
-    fn each_browser_s_picture_is_asked_for_once() {
+    fn each_page_is_asked_for_its_picture_once_and_has_a_globe_until_then() {
         let fake = Fake::default();
-        let (mut panel, _asked) = panel(&fake);
-        let wanted = panel.loaded(pages());
-        let chrome = number(place(&source("Chrome", "")));
-        assert_eq!(wanted[0], (chrome, r"C:\Chrome.exe".into()));
-        assert_eq!(wanted.len(), 2);
-        assert!(panel.loaded(pages()).is_empty());
-        // FinalTools lets go of it once no page is shown.
-        for (number, _) in &wanted {
-            assert!(panel.picture(*number, b"png"));
-        }
+        let (mut panel, _asked, looks) = looking(&fake);
+        let last = RefCell::new(None);
+        let asked = || -> Vec<(String, usize)> {
+            let Some(look) = looks.try_iter().last() else {
+                return Vec::new();
+            };
+            *last.borrow_mut() = Some(look.clone());
+            let pages = look.pages.into_iter();
+            pages.map(|page| (page.url, page.source)).collect()
+        };
+        sent();
+        assert!(panel.loaded(pages()));
+        let all = [
+            ("https://a.b/new", 0),
+            ("https://a.b/yesterday", 0),
+            ("https://home/", 1),
+            ("https://a.b/old", 0),
+        ];
+        assert_eq!(asked(), all.map(|(url, source)| (url.into(), source)));
         let mut screen = shown_pictures::Screen::default();
-        for (text, some) in [("", true), ("nothing has this", false), ("", true)] {
+        let first = sent();
+        screen.take(&first);
+        assert!(screen.blank().is_empty());
+        let Some((FromPlugin::Ui { tree: first }, _)) = first.last() else {
+            panic!("{first:?}");
+        };
+        assert_eq!(shown_icons(first), [GLOBE; 4]);
+
+        // Two pages have one picture, which is sent once. The third takes the one of its site.
+        let icon = |bytes: &[u8]| Some(Icon::from(bytes));
+        let mut look = last.borrow_mut().take().unwrap();
+        // Not a word of this one yet.
+        look.pages.remove(1);
+        panel.pictured(look, vec![icon(b"one"), None, icon(b"one")]);
+        let next = sent();
+        let pictures = next.iter().filter(|(_, bytes)| !bytes.is_empty());
+        assert_eq!(
+            pictures.map(|(_, bytes)| &bytes[..]).collect::<Vec<_>>(),
+            [b"one"]
+        );
+        screen.take(&next);
+        assert!(screen.blank().is_empty());
+        panel.typed("a.b");
+        assert_eq!(shown_icons(&tree()), [1, 1, 1]);
+        panel.typed("");
+        assert_eq!(shown_icons(&tree()), [1, 1, GLOBE, 1]);
+        assert!(asked().is_empty());
+
+        // FinalTools lets go of them once no page is shown.
+        for (text, some) in [("nothing has this", false), ("", true)] {
             panel.typed(text);
             screen.take(&sent());
             assert!(screen.blank().is_empty());
             assert_eq!(screen.pictures().count() > 0, some);
         }
+
+        // Read again, one that had none may have one.
+        panel.loaded(pages());
+        let again = ["https://a.b/yesterday", "https://home/"].map(String::from);
+        assert_eq!(
+            asked().into_iter().map(|(url, _)| url).collect::<Vec<_>>(),
+            again
+        );
         panel.close();
-        assert!(!panel.picture(chrome, b"png"));
+        sent();
+        let look = last.borrow_mut().take().unwrap();
+        panel.pictured(look, vec![None, icon(b"two")]);
+        assert!(!sent()
+            .iter()
+            .any(|(m, _)| matches!(m, FromPlugin::Ui { .. })));
+    }
+
+    #[test]
+    fn nothing_is_shown_before_the_panel_is_open() {
+        let ((ask, _asked), (look, looks)) = (channel(), channel());
+        let remote = Host::default().remote();
+        let mut panel = Panel::new(remote, Box::new(Fake::default()), ask, look);
+        sent();
+        assert!(panel.loaded(pages()));
+        let mut look = looks.try_recv().unwrap();
+        look.pages.retain(|page| page.url == "https://home/");
+        panel.pictured(look, vec![Some(Icon::from(&b"one"[..]))]);
+        assert!(sent().is_empty());
+        panel.opened();
+        assert_eq!(shown_icons(&tree()), [GLOBE, GLOBE, 1, GLOBE]);
+        assert_eq!(looks.try_iter().count(), 0, "once");
+    }
+
+    #[test]
+    fn two_browsers_may_have_two_pictures_of_one_address() {
+        let (mut panel, _asked, looks) = looking(&Fake::default());
+        let two = || {
+            Pages::new(vec![
+                (
+                    source("Chrome", ""),
+                    Some(vec![visit("https://a.b/one", "One", NOW)]),
+                ),
+                (
+                    source("Firefox", ""),
+                    Some(vec![visit("https://a.b/two", "Two", NOW - 60)]),
+                ),
+            ])
+        };
+        panel.loaded(two());
+        let look = looks.try_recv().unwrap();
+        assert_eq!(look.pages.len(), 2);
+        // Neither has one but for its site.
+        let icon = |bytes: &[u8]| Some(Icon::from(bytes));
+        sent();
+        panel.pictured(look.clone(), vec![icon(b"one"), None]);
+        assert_eq!(shown_icons(&tree()), [1, GLOBE]);
+        panel.pictured(look, vec![None, icon(b"two")]);
+        assert_eq!(shown_icons(&tree()), [1, 2]);
+        // Read again all of them are known, and who finds them hears of the reading all the same.
+        panel.loaded(two());
+        assert!(looks.try_recv().unwrap().pages.is_empty());
+        panel.typed("one");
+        assert!(looks.try_recv().is_err(), "once");
     }
 
     #[test]
@@ -1284,8 +1488,9 @@ mod tests {
         let Some(mut shots) = Shots::of("history") else {
             return;
         };
-        let (ask, _asked) = channel();
-        let mut panel = Panel::new(Host::default().remote(), Box::new(December), ask);
+        let ((ask, _asked), (look, looks)) = (channel(), channel());
+        let mut panel = Panel::new(Host::default().remote(), Box::new(December), ask, look);
+        panel.opened();
         let page = |address: &str, title: &str, minutes: i64| {
             visit(&format!("https://{address}"), title, NOW - minutes * 60)
         };
@@ -1313,12 +1518,23 @@ mod tests {
             page("trains.example/timetable", "山线列车时刻表", 95),
             page("photos.example/ridge", "在山脊上拍日出", 2 * 1440 + 300),
         ];
-        let wanted = panel.loaded(Pages::new(vec![
+        panel.loaded(Pages::new(vec![
             (source("Chrome", ""), Some(first)),
             (source("Firefox", ""), Some(second)),
         ]));
-        for ((number, _), icon) in wanted.iter().zip(["app-web.png", "app-compass.png"]) {
-            panel.picture(*number, &sample(icon));
+        let samples = [
+            ("trails.example", "app-compass.png"),
+            ("weather.example", "app-web.png"),
+            ("trains.example", "app-game.png"),
+            ("notes.example", "app-talk.png"),
+        ];
+        let icon = |url: &str| {
+            let of = samples.iter().find(|(site, _)| url.contains(site))?;
+            Some(Icon::from(sample(of.1)))
+        };
+        for look in looks.try_iter() {
+            let found = look.pages.iter().map(|page| icon(&page.url)).collect();
+            panel.pictured(look, found);
         }
         shots.take(sent());
         shots.save("recent", "");

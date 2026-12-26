@@ -1,7 +1,9 @@
 //! What is there only with YouTube as the source, and the way to it and back.
 
 use ft_plugin_guest::Host;
+use own_window::hosted::LARGE;
 
+use super::panel::place;
 use super::*;
 use crate::tube::{shelf::LIBRARY, Standing, Why, OUTPUT};
 
@@ -9,7 +11,7 @@ use crate::tube::{shelf::LIBRARY, Standing, Why, OUTPUT};
 fn tube(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
     let remote = Host::default().remote();
     let window = Some(7);
-    let (t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let (t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
     from(Source::YouTube, &t, &board, cx);
     (t, board, cx)
 }
@@ -42,7 +44,7 @@ fn there(id: &'static str, cx: &mut VisualTestContext) -> bool {
 fn the_source_is_chosen_in_the_menu_or_instead_of_a_server(cx: &mut TestAppContext) {
     let remote = Host::default().remote();
     let window = Some(7);
-    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let (mut t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
     let found = News::Found {
         servers: vec![],
         failed: None,

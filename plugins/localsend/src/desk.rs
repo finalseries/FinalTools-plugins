@@ -136,14 +136,18 @@ fn part(t: &Transfer) -> f32 {
 }
 
 impl State {
-    /// There is a window from now on, and in the front.
+    /// There is a window from now on, and in the front. The panel is the one it was, if that was closed only just before:
+    /// FinalTools closes it also when the plug-in is chosen once more.
     pub fn raise(&mut self) {
         let raised = self.number();
         self.show_again();
-        let desk = self.desk.get_or_insert_with(|| Desk {
-            id: raised,
-            batch: raised,
-            ..Desk::default()
+        let left = self.left.take();
+        let desk = self.desk.get_or_insert_with(|| {
+            left.unwrap_or_else(|| Desk {
+                id: raised,
+                batch: raised,
+                ..Desk::default()
+            })
         });
         desk.raised = raised;
     }
@@ -362,8 +366,10 @@ impl State {
 
 pub fn scene(state: &State) -> Scene {
     let settings = &state.settings;
-    let board = state.desk.as_ref().map(|desk| Board {
+    let mut board = state.desk.as_ref().map(|desk| Board {
         raised: desk.raised,
+        hosted: state.hosted,
+        cards: Vec::new(),
         alias: settings.alias.clone(),
         receive: settings.receive,
         folder: path(&folder(settings)),
@@ -392,10 +398,14 @@ pub fn scene(state: &State) -> Scene {
         words: desk.begun.clone(),
         meeting: desk.meeting.clone(),
     });
+    let mut cards: Vec<Card> = state.notes.iter().filter_map(|n| state.card(n)).collect();
+    if let Some(board) = board.as_mut().filter(|_| state.hosted && state.seen) {
+        board.cards = std::mem::take(&mut cards);
+    }
     Scene {
         dark: state.dark,
         board,
-        cards: state.notes.iter().filter_map(|n| state.card(n)).collect(),
+        cards,
     }
 }
 
@@ -484,6 +494,12 @@ impl Hub {
         self.look(false);
     }
 
+    /// The window that is open now is closed.
+    pub fn close(self: &Arc<Hub>) {
+        self.change(State::close_desk);
+        self.unwatched();
+    }
+
     /// What was typed in FinalTools after the keyword is what the window has to send.
     pub fn typed(&self, text: String) {
         if text.trim().is_empty() {
@@ -494,7 +510,10 @@ impl Hub {
 
     /// What the person did in the window or at a card. What needs a while goes to a thread.
     pub fn act(self: &Arc<Hub>, act: Act) {
-        let quiet = matches!(act, Act::Dismiss(_) | Act::Answer(..));
+        let quiet = matches!(
+            act,
+            Act::Dismiss(_) | Act::Answer(..) | Act::Rested | Act::Seen(_)
+        );
         if !quiet {
             self.change(|state| {
                 if let Some(desk) = &mut state.desk {
@@ -503,10 +522,17 @@ impl Hub {
             });
         }
         match act {
-            Act::Closed => {
-                self.change(State::close_desk);
+            Act::Closed(raised) => {
+                let still = |state: &State| state.desk.as_ref().is_some_and(|d| d.raised == raised);
+                self.change(|state| {
+                    if still(state) {
+                        state.close_desk();
+                    }
+                });
                 self.unwatched();
             }
+            Act::Rested => self.change(|state| state.left = None),
+            Act::Seen(seen) => self.change(|state| state.seen = seen),
             Act::Take(paths) => {
                 if let Some(read) = self.prepare_take(paths) {
                     std::thread::spawn(read);
@@ -596,7 +622,8 @@ impl Hub {
     /// was told that it is here; to show it at once might go on for ever.
     pub fn front_gone(self: &Arc<Hub>) {
         self.change(|state| {
-            if state.desk.is_some() {
+            // The panel is not theirs.
+            if state.desk.is_some() && !state.hosted {
                 state.close_desk();
                 state.tell("互传窗口没能打开，或者中途关掉了，请再打开一次");
             }
@@ -661,6 +688,10 @@ impl Hub {
                 // Another window starts with nothing chosen.
                 if state.desk.as_ref().is_some_and(|d| d.id == window) {
                     state.took(found);
+                } else if state.left.as_ref().is_some_and(|d| d.id == window) {
+                    std::mem::swap(&mut state.desk, &mut state.left);
+                    state.took(found);
+                    std::mem::swap(&mut state.desk, &mut state.left);
                 }
             });
         })
@@ -736,7 +767,22 @@ impl Hub {
 
 impl State {
     fn close_desk(&mut self) {
-        self.desk = None;
+        let desk = self.desk.take();
+        if self.hosted {
+            let batch = self.number();
+            self.left = desk.map(|desk| Desk {
+                // What was typed is not in FinalTools' box any more.
+                words: String::new(),
+                batch: match desk.picked.is_empty() {
+                    true => batch,
+                    false => desk.batch,
+                },
+                meeting: Meeting::None,
+                asked: 0,
+                note: None,
+                ..desk
+            });
+        }
         for transfer in &mut self.transfers {
             if matches!(transfer.stage, Stage::Pin(_)) {
                 transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());

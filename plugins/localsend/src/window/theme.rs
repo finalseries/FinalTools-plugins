@@ -8,6 +8,8 @@ colors! {
     window 0xf5f5f7ff 0x1e1e20ff
     /// What lies on it.
     card 0xffffffff 0x2c2c2fff
+    /// The same on the glass of FinalTools' panel, as its own cards are.
+    glass 0xffffff73 0xffffff16
     /// Behind a device.
     disc 0xffffffff 0x39393dff
     ink 0x1d1d1fff 0xf5f5f7ff

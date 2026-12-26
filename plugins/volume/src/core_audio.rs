@@ -5,6 +5,7 @@
 //! wait and nothing may be let go, so all it does there is leave a mark. A new session is handed over by [`Bell`]: Windows
 //! may leave it out of the list it gives.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io::ErrorKind;
@@ -24,6 +25,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+    IAudioMeterInformation,
 };
 use windows::Win32::Media::Audio::{
     eMultimedia, eRender, AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
@@ -62,11 +64,12 @@ pub fn work(
     orders: &Receiver<Order>,
     to: Sender<Order>,
     tell: impl FnMut(Option<Vec<Device>>, &Done) -> u64,
+    sound: impl FnMut(Vec<(u32, u8)>),
 ) {
     let _com = Com::enter(COINIT_MULTITHREADED);
     let marks = Arc::new(Marks::new(to));
     let mut audio = CoreAudio::new(marks.clone());
-    mixer::work(&mut audio, &marks, orders, tell);
+    mixer::work(&mut audio, &marks, orders, tell, sound);
 }
 
 /// What Windows calls when something changed.
@@ -375,6 +378,8 @@ struct Listened {
     icon: Icon,
     default: bool,
     volume: IAudioEndpointVolume,
+    /// None when Windows did not give it.
+    meter: Option<IAudioMeterInformation>,
     sessions: Vec<Heard>,
     /// No session is left out because it gave no answer.
     whole: bool,
@@ -387,6 +392,9 @@ struct Heard {
     control: IAudioSessionControl2,
     /// None when Windows did not give it.
     volume: Option<ISimpleAudioVolume>,
+    meter: Option<IAudioMeterInformation>,
+    /// As it was read last: Windows tells when it is another.
+    playing: Cell<bool>,
     owner: Owner,
     name: String,
     icon: Icon,
@@ -406,6 +414,7 @@ impl Listened {
                 default: default == Some(id.as_str()),
                 id,
                 volume: device.Activate(CLSCTX_ALL, None)?,
+                meter: device.Activate(CLSCTX_ALL, None).ok(),
                 sessions: Vec::new(),
                 whole: true,
                 heard: true,
@@ -464,6 +473,8 @@ impl Listened {
                 icon: whose.icon,
                 owner: whose.owner,
                 volume: control.cast().ok(),
+                meter: control.cast().ok(),
+                playing: Cell::new(false),
                 control,
                 ear: hears.then_some(ear),
             });
@@ -526,9 +537,11 @@ impl Drop for Listened {
 impl Heard {
     /// None once it is over.
     fn read(&self) -> Result<Option<Session>> {
+        self.playing.set(false);
         // SAFETY: calls on live objects of this thread.
         unsafe {
             let state = self.control.GetState()?;
+            self.playing.set(state == AudioSessionStateActive);
             if state == AudioSessionStateExpired {
                 return Ok(None);
             }
@@ -542,6 +555,22 @@ impl Heard {
                 playing: state == AudioSessionStateActive,
                 known: true,
             }))
+        }
+    }
+
+    /// The highest it went a moment ago, as loud as its volume lets it be; None while it does not play or is muted.
+    fn peak(&self) -> Option<f32> {
+        let (meter, volume) = (self.meter.as_ref()?, self.volume.as_ref()?);
+        if !self.playing.get() {
+            return None;
+        }
+        // SAFETY: calls on live objects of this thread.
+        unsafe {
+            let peak = meter.GetPeakValue().ok().filter(|p| *p > 0.0)?;
+            if volume.GetMute().ok()?.as_bool() {
+                return None;
+            }
+            Some(peak * volume.GetMasterVolume().ok()?)
         }
     }
 
@@ -704,6 +733,27 @@ impl Mixer for CoreAudio {
             whole: true,
             again: answered.contains(&false),
         })
+    }
+
+    fn peaks(&self) -> Vec<(Key, f32)> {
+        let mut peaks = Vec::new();
+        for output in &self.outputs {
+            if !output.sessions.iter().any(|s| s.playing.get()) {
+                continue;
+            }
+            let key = |owner| Key {
+                output: output.id.clone(),
+                owner,
+            };
+            // SAFETY: a call on a live object of this thread.
+            let all = output.meter.as_ref();
+            let all = all.and_then(|m| unsafe { m.GetPeakValue() }.ok());
+            peaks.extend(all.map(|peak| (key(None), peak)));
+            let each = output.sessions.iter();
+            let each = each.filter_map(|s| Some((s.owner.clone(), s.peak()?)));
+            peaks.extend(each.map(|(owner, peak)| (key(Some(owner)), peak)));
+        }
+        peaks
     }
 
     fn set(&mut self, key: &Key, volume: f32) -> bool {
@@ -1319,6 +1369,63 @@ mod tests {
                 .unwrap();
             client.Start().unwrap();
             (client, render)
+        }
+    }
+
+    /// Plays a tone of its own, soft and at a volume that makes it far too soft to be heard, for a second.
+    #[test]
+    #[ignore = "needs a playback device"]
+    fn a_meter_is_before_the_volume_of_its_session() {
+        use windows::Win32::Media::Audio::WAVEFORMATEX;
+        let _com = Com::enter(COINIT_MULTITHREADED);
+        // SAFETY: as Windows documents them; the format is freed with the process.
+        unsafe {
+            let all: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let device = all.GetDefaultAudioEndpoint(eRender, eMultimedia).unwrap();
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
+            let format: *mut WAVEFORMATEX = client.GetMixFormat().unwrap();
+            // A session of its own, whose volume is not the one Windows remembers for others.
+            let own = GUID::from_u128(0x6b1f_9d1e_9d0c_4a55_8f13_0a51_77d2_10c4);
+            client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    0,
+                    10_000_000,
+                    0,
+                    format,
+                    Some(&own),
+                )
+                .unwrap();
+            let volume: ISimpleAudioVolume = client.GetService().unwrap();
+            volume.SetMasterVolume(0.01, std::ptr::null()).unwrap();
+            assert!(volume.GetMasterVolume().unwrap() < 0.011);
+            let (channels, bits) = ((*format).nChannels, (*format).wBitsPerSample);
+            assert_eq!(bits, 32, "the mixer works with floats");
+            let render: IAudioRenderClient = client.GetService().unwrap();
+            let frames = client.GetBufferSize().unwrap();
+            let into = render.GetBuffer(frames).unwrap().cast::<f32>();
+            for k in 0..frames as usize * usize::from(channels) {
+                let turn = (k / usize::from(channels)) as f32 * 0.05;
+                into.add(k).write_unaligned(turn.sin() * 0.02);
+            }
+            render.ReleaseBuffer(frames, 0).unwrap();
+            client.Start().unwrap();
+            let control: IAudioSessionControl = client.GetService().unwrap();
+            let meter: IAudioMeterInformation = control.cast().unwrap();
+            let end: IAudioMeterInformation = device.Activate(CLSCTX_ALL, None).unwrap();
+            let master: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).unwrap();
+            let (mut most, mut out) = (0.0_f32, 0.0_f32);
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(100));
+                most = most.max(meter.GetPeakValue().unwrap());
+                out = out.max(end.GetPeakValue().unwrap());
+            }
+            let _ = client.Stop();
+            volume.SetMasterVolume(1.0, std::ptr::null()).unwrap();
+            let master = master.GetMasterVolumeLevelScalar().unwrap();
+            println!("session {most}, device {out}, whose volume is {master}");
+            assert!((most - 0.02).abs() < 0.005, "{most}");
         }
     }
 

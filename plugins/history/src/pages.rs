@@ -325,7 +325,6 @@ pub mod tests {
             browser: BROWSERS.iter().find(|b| b.name == browser).unwrap(),
             profile: profile.into(),
             file: format!(r"C:\{browser}\{profile}\History").into(),
-            exe: Some(format!(r"C:\{browser}.exe").into()),
         }
     }
 

@@ -75,15 +75,17 @@ winget install DenoLand.Deno      # 已经有 Node.js 就不用装
 「更多 → 收成小窗口」把正在播放的放进一个 320 像素宽的窗口，面板关上，它留在桌面上。「小窗口保持在最前面」让别的程序盖不住它。
 
 - 可以拉宽或按展开，右边就有搜索和接下来，按键和面板一样；在这里 Ctrl+F 到搜索框，Ctrl+Shift+M 收起或展开，Esc 退回一步，最后关掉窗口。歌词只在面板和输入框上方显示。
+- 音乐停了、没有歌曲或和 Roon Server 断开，过 5 秒小窗口自己关掉；暂停的话留 3 分钟，这段时间里按播放就继续。鼠标在它上面时先不关。它不会自己再出来，要时从面板再收一次。展开着的时候不会自己关。
+- 展开和收起是滑过去的；在 Windows 里关掉了动画效果时直接切换。
 - 要打开「已安装」里的「在后台运行」。关掉它时，面板一关插件就结束，小窗口也跟着关。
-- 旧版的 FinalTools 打开插件时就是这个窗口，上次收起的话还是收起的。
+- 旧版的 FinalTools 打开插件时就是这个窗口，上次收起的话还是收起的，也不会自己关。
 
 ## 输入框上方的条
 
 叫出 FinalTools 时，输入框上方有一条正在播放的音乐：封面、歌名、上一首 / 播放 / 下一首、进度，以及在哪里播放。不占用输入框，照样直接打字。
 
 - 按封面或歌名打开面板，面板开着时这一条不显示；按音箱的名字展开清单，可以换音箱、一起播放、把音乐搬过去和调音量。
-- 没有正在播放的歌曲，或没有连上 Roon Server 时，没有这一条。
+- 没有正在播放的歌曲，或没有连上 Roon Server 时，没有这一条。停止播放 5 秒后，或暂停 3 分钟后，它自己收起来；再开始播放就回来。
 - **歌词**：在面板里打开歌词后，第二行跟着唱到的地方显示。一开始是关着的，因为 Roon 不提供歌词，要到 [lrclib.net](https://lrclib.net) 查。那里没有带时间的歌词时，第二行还是专辑名。直播没有歌词。
 - 要支持这一条的 FinalTools，并打开「已安装」里的「在后台运行」。旧版的 FinalTools 里没有这一条，其他功能照常。
 
@@ -129,10 +131,11 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/zones.rs` | 播放区域、设备与音量 |
 | `src/keys.rs` | 快捷键：哪个做什么，怎么读打进去的字 |
 | `src/away.rs` | 快捷键按下之后：有窗口就交给窗口，没有就自己连线、执行、离开 |
-| `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶，以及让一个窗口能放进面板：没有边框，从不拿走键盘。只有这里、`src/net.rs` 和 `src/tube/` 的两种播放方式有 `unsafe` |
+| `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶、展开时的宽度，以及鼠标在不在小窗口上。只有这里、`src/net.rs` 和 `src/tube/` 的两种播放方式有 `unsafe` |
 | `src/strip.rs` | 输入框上方的条：上面有什么，按下之后做什么。画它的是 FinalTools |
+| `src/rest.rs` | 不再播放之后，小窗口和输入框上方的条还留多久 |
 | `src/lyrics.rs`、`src/net.rs` | 歌词：向 lrclib.net 问什么、怎么读，以及用 Windows 自带的 WinHTTP 去问 |
 | `src/app.rs` | 程序本身：FinalTools 说的话交给面板或小窗口。第一次打开才启动 GPUI；面板关上后窗口藏着留半分钟，再打开马上就有，之后把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
-| `src/window/` | 画面：`panel.rs` 面板和它的按键，`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`tube.rs` 只有 YouTube 才有的，`covers.rs` 封面和它的颜色 |
+| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`tube.rs` 只有 YouTube 才有的，`covers.rs` 封面和它的颜色 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。YouTube Music 的接口没有说明，依据的是对网站回应的实测。

@@ -3,8 +3,9 @@
 //!
 //! One thread owns every audio object and lives as long as the panel ([`mixer::work`] over [`core_audio`]). It does what
 //! the person asked, and tells the [`panel::Panel`] what it found whenever Windows says that something changed; the panel
-//! draws itself. Nothing runs while nothing changes. The plug-in listens to no microphone and reads no sound, only how loud
-//! it is set.
+//! draws itself. While something plays it also asks Windows ten times a second how loud that is, which the panel shows on the
+//! sliders; else nothing runs while nothing changes. The plug-in listens to no microphone and reads no sound, only how loud
+//! it is and is set.
 
 #![deny(unsafe_code)]
 
@@ -95,7 +96,7 @@ mod plugin {
             };
             let (looked, first) = channel();
             let panel = open.panel.clone();
-            let shown = panel.clone();
+            let (shown, sounding) = (panel.clone(), panel.clone());
             // A panel that is closed before its first look showed nothing that could be set.
             let wanted = move || {
                 let panel = shown.lock().unwrap_or_else(PoisonError::into_inner);
@@ -103,12 +104,17 @@ mod plugin {
             };
             // What was asked in the panel before comes first.
             in_turn(&mut self.last, wanted, move || {
-                core_audio::work(&taken, orders, |found, done| {
+                let tell = |found: Option<Vec<_>>, done: &_| {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                     panel.found(found, done);
                     let _ = looked.send(());
                     panel.last()
-                });
+                };
+                let sound = |levels| {
+                    let mut panel = sounding.lock().unwrap_or_else(PoisonError::into_inner);
+                    panel.sounds(levels);
+                };
+                core_audio::work(&taken, orders, tell, sound);
             });
             // It ends by itself: with the panel, which it does not keep, or when that is closed.
             let shown = Arc::downgrade(&open.panel);
