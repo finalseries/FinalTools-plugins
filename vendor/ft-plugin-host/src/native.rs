@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
@@ -197,7 +198,7 @@ impl Host {
             writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true }, &[]));
         Ok(host)
     }
 
@@ -269,6 +270,11 @@ impl Host {
     /// The input window came up.
     pub fn shown(&mut self) {
         self.tell(Session::shown);
+    }
+
+    /// The person did this on the plug-in's strip.
+    pub fn strip(&mut self, act: Act) {
+        self.tell(|s| s.strip(act));
     }
 
     /// What was typed after the keyword, whole.
@@ -456,6 +462,7 @@ impl Host {
                 Some(Outgoing::Own(message)) => (message, Vec::new()),
                 Some(Outgoing::Theme(dark)) => break wire::encode(&ToProcess::Theme { dark }, &[]),
                 Some(Outgoing::Shown) => break wire::encode(&ToProcess::Shown, &[]),
+                Some(Outgoing::Strip(act)) => break wire::encode(&ToProcess::Strip(act), &[]),
                 None => return,
             };
             let frame = wire::to_plugin(&message, &payload);

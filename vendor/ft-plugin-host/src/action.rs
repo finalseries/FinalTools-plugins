@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ft_plugin_core::protocol::{FileId, Gauge, Header, Level, Method, PictureId, RequestId};
+use ft_plugin_core::strip::Strip;
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::url::Url;
 
@@ -48,6 +49,9 @@ pub enum Action {
     /// Show these at the end of the input row, each with the bytes of its icon, in place of those before. With a panel open
     /// or not.
     Gauges(Vec<(Gauge, Vec<u8>)>),
+    /// Show this over the input window with the bytes of its picture, in place of the one before, or nothing. With a panel open or
+    /// not.
+    Strip(Option<(Box<Strip>, Vec<u8>)>),
     /// The plug-in is done with its panel: close it.
     Close,
 }

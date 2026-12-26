@@ -22,6 +22,7 @@ pub(crate) struct Link {
     data_dir: PathBuf,
     dark: AtomicBool,
     gauges: bool,
+    strip: bool,
     quitting: Arc<AtomicBool>,
 }
 
@@ -56,6 +57,10 @@ impl Link {
 
     pub(crate) fn takes_gauges(&self) -> bool {
         self.gauges
+    }
+
+    pub(crate) fn takes_strip(&self) -> bool {
+        self.strip
     }
 
     pub(crate) fn quitting(&self) -> bool {
@@ -100,9 +105,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -135,6 +140,7 @@ pub fn run<P: Plugin>() -> ! {
                 plugin.theme(dark, &mut host);
             }
             Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
+            Ok((ToProcess::Strip(act), _)) => plugin.strip(act, &mut host),
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);
                 // `exit` drops nothing, and what the plug-in holds may write on its way out.

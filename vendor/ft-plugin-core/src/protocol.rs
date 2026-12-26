@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::strip::Strip;
 use crate::ui::{Event, Tree};
 
 /// A plug-in's own number for a request; the host echoes it in the answer.
@@ -258,6 +259,13 @@ pub enum FromPlugin {
     /// takes it away. With a panel open or not. The payload is the icons (PNG) one after the other, each as long as its
     /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
     Gauges { gauges: Vec<Gauge> },
+    /// What the plug-in shows over the input window, replacing what it showed before; none takes it away. With a panel open or
+    /// not. The payload is its picture (PNG, JPEG). Only to a host whose `Hello` said that it takes one, from a plug-in whose
+    /// manifest says `strip`.
+    Strip {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strip: Option<Box<Strip>>,
+    },
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
@@ -385,6 +393,8 @@ pub enum Fault {
     /// Over [`MAX_GAUGES`], [`MAX_RINGS`], [`MAX_GAUGE_ICON`], [`MAX_GAUGE_TEXT`], [`MAX_BADGE`] or [`MAX_GLOW`], a ring over 100, a control character,
     /// or a payload that is not as long as the icons together.
     Gauges,
+    /// Not a strip the host takes ([`Strip::fits`]).
+    Strip,
     /// Not a tool's name ([`crate::manifest::is_tool`]).
     Tool,
     /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`, a `Tool`).
@@ -435,7 +445,7 @@ impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
     /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
@@ -483,6 +493,7 @@ impl FromPlugin {
                 let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
                 (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
             }
+            FromPlugin::Strip { strip } => strip.as_ref().map_or(payload_len == 0, |s| s.fits(payload_len)).then_some(()).ok_or(Fault::Strip),
         }
     }
 }
