@@ -34,7 +34,7 @@ const TRIES: u8 = 3;
 /// How long an accepted transfer may be without any file coming.
 const IDLE: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(500);
-/// How often the panel hears of a file on its way.
+/// How often the window hears of a file on its way.
 const FRAME: Duration = Duration::from_millis(120);
 
 /// There is room for one transfer to this device at a time, as with the other LocalSend programs.
@@ -156,7 +156,7 @@ impl Server {
                 std::thread::spawn(move || {
                     let _one = one;
                     if let (Ok(tls), Ok(from)) = (ServerConnection::new(config), tcp.peer_addr()) {
-                        let conn = Conn::Server(Box::new(StreamOwned::new(tls, tcp)));
+                        let conn = Conn::Server(Box::new(StreamOwned::new(tls, tcp.into())));
                         let wire = BufReader::with_capacity(16 << 10, conn);
                         let _ = Visit {
                             hub,
@@ -274,7 +274,7 @@ impl Visit {
             tls.conn.send_close_notify();
             tls.flush()?;
         }
-        let mut tcp = conn.tcp();
+        let mut tcp = conn.tcp().clone();
         tcp.shutdown(std::net::Shutdown::Write)?;
         tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
         let (by, mut waste) = (Instant::now() + Duration::from_secs(2), vec![0; PIECE]);

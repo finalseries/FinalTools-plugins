@@ -2,10 +2,10 @@
 //! LocalSend protocol, without a server in between.
 //!
 //! The process stays with FinalTools, since a file may come at any time. [`hub::Hub`] is all it knows and does; [`server`]
-//! answers the other devices, [`client`] asks them, and [`find`] hears which there are. In FinalTools the person sees
-//! [`panel`]. All else is in windows ([`window`]), which are a process of their own that [`front`] starts when there is
-//! something to be seen and ends when there is not: what draws them is many times larger than all of this. [`desk`] is what
-//! they show and do.
+//! answers the other devices, [`client`] asks them, and [`find`] hears which there are. It has no panel in FinalTools: all
+//! that is seen is in windows ([`window`]), which are a process of their own that [`front`] starts when there is something to
+//! be seen and ends when there is not: what draws them is many times larger than all of this. [`desk`] is what they show and
+//! do.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -18,7 +18,6 @@ pub mod front;
 pub mod http;
 pub mod hub;
 pub mod names;
-pub mod panel;
 pub mod proto;
 pub mod scene;
 pub mod server;
@@ -64,14 +63,9 @@ impl Default for LocalSend {
 impl Plugin for LocalSend {
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         match message {
-            ToPlugin::Open { .. } => {
-                let dark = host.dark();
-                self.0.change(|state| state.dark = Some(dark));
-                self.0.open(host.remote());
-            }
-            ToPlugin::Close => self.0.close(),
+            // A `Close` comes before another `Open`: the window stays.
+            ToPlugin::Open { .. } => self.0.open(host.remote()),
             ToPlugin::Input { text } => self.0.typed(text),
-            ToPlugin::Event { event } => self.0.event(event),
             _ => {}
         }
     }

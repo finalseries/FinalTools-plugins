@@ -1,19 +1,20 @@
-//! The window: what is to be sent above, and the devices to send it to below. A page for the settings and one for a device's
+//! The window: the devices to send to above, and what is to be sent below. A page for the settings and one for a device's
 //! address take its place for as long as they are needed.
 
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, img, linear_color_stop, linear_gradient, point, px, rgba, uniform_list, Animation,
     AnimationExt, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Entity, ExternalPaths,
-    FocusHandle, FontWeight, KeyDownEvent, MouseMoveEvent, ObjectFit, PathBuilder,
-    PathPromptOptions, Pixels, PlatformInput, Point, Role, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, Toggled, UniformListScrollHandle, Window, WindowControlArea,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PathBuilder, PathPromptOptions, Pixels, PlatformInput, Point, Role,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Toggled, UniformListScrollHandle,
+    Window, WindowControlArea,
 };
 
 use super::field::{Field, Said};
@@ -26,16 +27,29 @@ use crate::scene::{Act, Board, Meeting, Peer, PeerState, Pick};
 pub const WIDE: f32 = 440.;
 pub const HIGH: f32 = 544.;
 /// Between the edge and what is in the window.
-const SIDE: f32 = 16.;
+const SIDE: f32 = 20.;
+/// The first line, by which the window is moved.
+const HEAD: f32 = 46.;
 /// A device among others.
-const PEER: f32 = 94.;
+const PEER: f32 = 98.;
 const DISC: f32 = 56.;
+/// More devices than these are a row that is moved sideways, and what is beside its first and its last one.
+const ROW: usize = 4;
+const ENDS: f32 = 12.;
 /// The box for a PIN.
 const PIN: f32 = 232.;
 /// More files than these are a list.
 const TILES: usize = 6;
-/// The picture in a list.
+/// A file in a list, and its picture.
+const LINE: f32 = 44.;
 const SMALL: f32 = 28.;
+/// Between the ends of the list and those of its bar.
+const BAR: f32 = 4.;
+/// How long the list's bar stays once nothing moves any more, and how long it takes to go.
+const STAYS: Duration = Duration::from_millis(900);
+const GOES: Duration = Duration::from_millis(250);
+/// How long the row takes to the next devices.
+const GLIDE: Duration = Duration::from_millis(260);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
@@ -46,6 +60,13 @@ pub enum Page {
 
 /// The chosen files, held by the pointer.
 struct Carried;
+
+/// The row of devices on its way.
+struct Glide {
+    from: f32,
+    to: f32,
+    began: Instant,
+}
 
 struct Ghost {
     picture: Option<Picture>,
@@ -70,7 +91,14 @@ pub struct BoardView {
     own_note: Option<&'static str>,
     pictures: Pictures,
     row: ScrollHandle,
+    glide: Option<Glide>,
     list: UniformListScrollHandle,
+    /// Where the list was when it was last drawn, and when that changed.
+    was_at: f32,
+    moved: Option<Instant>,
+    /// The bar is held, so far below its upper end.
+    pub grip: Option<f32>,
+    _fades: Task<()>,
     _heard: Vec<Subscription>,
     _arriving: Task<()>,
 }
@@ -176,7 +204,12 @@ impl BoardView {
             own_note: None,
             pictures,
             row: ScrollHandle::new(),
+            glide: None,
             list: UniformListScrollHandle::new(),
+            was_at: 0.,
+            moved: None,
+            grip: None,
+            _fades: Task::ready(()),
             _heard: heard,
             _arriving: arriving,
         }
@@ -223,6 +256,9 @@ impl BoardView {
             let _ = window.drop_image(image);
         }
         self.picks = picks;
+        if self.picks.len() <= TILES {
+            self.grip = None;
+        }
         if was != self.picks.is_empty() && self.page == Page::Main {
             self.home(window, cx);
         }
@@ -244,6 +280,13 @@ impl BoardView {
         self.pin.update(cx, |f, cx| f.set("", cx));
         if now.is_some() {
             self.page = Page::Main;
+            // Its device is to be seen.
+            let at = self.board.peers.iter().position(|p| asks(p) == now);
+            if let Some(at) = at.filter(|_| self.board.peers.len() > ROW) {
+                let to = ENDS + PEER * (at as f32 + 0.5) - WIDE / 2.;
+                self.glide = None;
+                self.row_to(to);
+            }
         }
         if had || now.is_some() {
             self.home(window, cx);
@@ -253,6 +296,7 @@ impl BoardView {
     fn turn(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.rename(cx);
         self.page = page;
+        self.grip = None;
         match page {
             Page::Main => self.home(window, cx),
             Page::Settings => window.focus(&self.focus, cx),
@@ -353,6 +397,8 @@ impl BoardView {
             }
             PeerState::Failed { id, .. } => (self.say)(Act::Again(*id)),
             PeerState::Idle | PeerState::Done if self.ready(cx) => (self.say)(Act::Send(id)),
+            // There is nothing yet that could be sent.
+            PeerState::Idle | PeerState::Done if !self.board.reading => self.choose(false, cx),
             PeerState::Idle | PeerState::Done => {}
         }
     }
@@ -428,7 +474,7 @@ impl BoardView {
         let again = again.on_click(self.act(Act::Look));
         div()
             .flex_none()
-            .h(px(48.))
+            .h(px(HEAD))
             .pl(px(if main { 20. } else { 8. }))
             .pr(px(8.))
             .flex()
@@ -442,7 +488,7 @@ impl BoardView {
             })
             .child(
                 // By this the window is moved.
-                bold(13., 48.)
+                bold(15., HEAD)
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag)
@@ -492,8 +538,8 @@ impl BoardView {
         Some(
             small(12., 17.)
                 .flex_none()
-                .mx(px(SIDE))
-                .mb(px(6.))
+                .mx(px(12.))
+                .mb(px(8.))
                 .px(px(12.))
                 .py(px(7.))
                 .rounded(px(9.))
@@ -503,21 +549,31 @@ impl BoardView {
         )
     }
 
-    fn picture(&mut self, pick: &Pick, side: f32, round: f32, window: &Window) -> Div {
-        let points = (side * window.scale_factor()).ceil() as u32;
+    /// How large a picture is asked for that fills this place: it is seldom as wide as high, and is cut to it.
+    fn points((wide, high): (f32, f32), window: &Window) -> u32 {
+        (wide.max(high) * window.scale_factor()).ceil() as u32
+    }
+
+    fn picture(&mut self, pick: &Pick, place: (f32, f32), round: f32, window: &Window) -> Div {
+        let (wide, high) = place;
+        let points = Self::points(place, window);
         let picture = self.pictures.get((pick.id, points), &pick.path);
         // A picture fills its place; the sign of a kind of file lies in it.
+        let side = wide.min(high);
         let inner = side
             * if side <= 40. {
                 0.9
             } else if pick.files.is_some() {
                 0.7
             } else {
-                0.52
+                0.56
             };
+        // The shadow around it is not to be seen through it.
+        let behind = theme::card().blend(theme::fill());
         let base = div()
             .flex_none()
-            .size(px(side))
+            .w(px(wide))
+            .h(px(high))
             .rounded(px(round))
             .flex()
             .items_center()
@@ -527,14 +583,15 @@ impl BoardView {
             // A folder's shows what is in it, and is not as wide as high.
             Some(p) if p.own && pick.files.is_none() => base.child(
                 img(p.image)
-                    .size(px(side))
+                    .w(px(wide))
+                    .h(px(high))
                     .rounded(px(round))
                     .object_fit(ObjectFit::Cover),
             ),
             Some(p) => base
-                .when(side > 40., |d| d.bg(theme::card()))
+                .when(side > 40., |d| d.bg(behind))
                 .child(img(p.image).size(px(inner)).object_fit(ObjectFit::Contain)),
-            None => base.bg(theme::card()),
+            None => base.bg(behind),
         }
     }
 
@@ -552,13 +609,14 @@ impl BoardView {
             .on_click(self.act(Act::Remove(pick.id)))
     }
 
-    fn tile(&mut self, pick: &Pick, side: f32, window: &Window) -> Stateful<Div> {
-        // The name's size and line, what is above it, and the size's.
-        let (round, name, line, above, other) = match side {
-            s if s >= 200. => (16., 14., 20., 12., 12.),
-            s if s >= 160. => (14., 13., 18., 9., 12.),
-            _ => (12., 12., 16., 7., 11.),
-        };
+    fn tile(
+        &mut self,
+        pick: &Pick,
+        place: (f32, f32),
+        with_size: bool,
+        window: &Window,
+    ) -> Stateful<Div> {
+        let (wide, high) = place;
         let remove = self.remove(pick);
         let remove = remove
             .absolute()
@@ -566,36 +624,32 @@ impl BoardView {
             .right(px(6.))
             .bg(rgba(0x1d1d1fb3))
             .child(glyph(CLOSE, 13., gpui::white()));
+        let all = format!("{} · {}", pick.name, about(pick));
         div()
             .id(("pick", pick.id))
             .group("pick")
             .relative()
             .flex_none()
-            .w(px(side))
-            .child(raised(div()).rounded(px(round)).child(self.picture(
+            .w(px(wide))
+            .child(raised(div()).rounded(px(12.)).child(self.picture(
                 pick,
-                side - 2.,
-                round - 1.,
+                (wide - 2., high - 2.),
+                11.,
                 window,
             )))
             .child(
                 div()
-                    .mt(px(above))
-                    .text_size(px(name))
-                    .line_height(px(line))
+                    .mt(px(if with_size { 8. } else { 5. }))
+                    .line_height(px(17.))
                     .text_center()
                     .truncate()
-                    .when(side >= 160., |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(pick.name.clone()),
             )
-            .child(
-                small(other, 16.)
-                    .text_center()
-                    .truncate()
-                    .child(about(pick)),
-            )
+            .when(with_size, |d| {
+                d.child(small(12., 16.).text_center().truncate().child(about(pick)))
+            })
             .child(remove)
-            .tooltip(tip(pick.name.clone()))
+            .tooltip(tip(if with_size { pick.name.clone() } else { all }))
     }
 
     fn line(&mut self, at: usize, window: &Window) -> Stateful<Div> {
@@ -606,18 +660,18 @@ impl BoardView {
             .id(("pick", pick.id))
             .group("pick")
             .w_full()
-            .h(px(44.))
-            .pl(px(12.))
-            .pr(px(10.))
+            .h(px(LINE))
+            .pl(px(16.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .child(self.picture(&pick, SMALL, 6., window))
+            .gap(px(11.))
+            .child(self.picture(&pick, (SMALL, SMALL), 6., window))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .pr(px(16.))
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -635,6 +689,85 @@ impl BoardView {
             )
     }
 
+    /// A card with what is to be sent: files or a text, and under it how to add to it.
+    fn tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let files = !self.picks.is_empty();
+        let typed = !files && !self.words.read(cx).text().is_empty();
+        let what = match files {
+            true => self.files(window, cx),
+            false => div()
+                .flex_1()
+                .min_h_0()
+                .px(px(16.))
+                .pt(px(14.))
+                .child(self.words.clone()),
+        };
+        let add = |id, sign, label: &'static str, folder| {
+            tap(id, label)
+                .flex_none()
+                .h(px(32.))
+                .px(px(13.))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .rounded(px(9.))
+                .bg(theme::fill())
+                .hover(|d| d.bg(theme::fill2()))
+                .active(|d| d.opacity(0.75))
+                .child(glyph(sign, 15., theme::ink()))
+                .child(label)
+                .on_click(cx.listener(move |view, _, _, cx| view.choose(folder, cx)))
+        };
+        let label = if files {
+            "添加文件"
+        } else {
+            "选择文件"
+        };
+        let idle = |p: &Peer| p.state == PeerState::Idle;
+        let hint = match self.board.peers.as_slice() {
+            _ if !files && !typed => None,
+            [] => None,
+            [one] => (typed && one.state.calm()).then_some("Ctrl+Enter 发送"),
+            many => many.iter().all(idle).then_some("点上面的设备发送"),
+        };
+        let foot = div()
+            .flex_none()
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(add("files", PLUS, label, false))
+            .child(add("folder", FOLDER, "文件夹", true))
+            .child(div().flex_1())
+            .when_some(hint, |d, hint| {
+                d.child(small(12., 16.).text_color(theme::ink3()).child(hint))
+            })
+            .when(typed, |d| {
+                d.child(
+                    link("empty", "清空")
+                        .text_color(theme::ink2())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.words.update(cx, |f, cx| f.set("", cx));
+                            (view.say)(Act::Words(String::new()));
+                            view.home(window, cx);
+                        })),
+                )
+            });
+        raised(div())
+            .flex_1()
+            .min_h_0()
+            .mx(px(12.))
+            .mb(px(12.))
+            .rounded(px(16.))
+            .bg(theme::card())
+            .flex()
+            .flex_col()
+            .child(what)
+            .child(foot)
+    }
+
     fn files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let picks = self.picks.clone();
         let count: usize = picks.iter().map(|p| p.files.unwrap_or(1)).sum();
@@ -642,29 +775,34 @@ impl BoardView {
         let head = div()
             .flex_none()
             .h(px(36.))
-            .pl(px(4.))
+            .pt(px(10.))
+            .pl(px(16.))
+            .pr(px(8.))
             .flex()
             .items_center()
+            .gap(px(6.))
             .child(bold(15., 20.).child(format!("{count} 个文件")))
-            .child(small(13., 20.).flex_1().child(format!(" · {}", size(sum))))
+            .child(small(13., 20.).flex_1().child(size(sum)))
             .child(
-                link("more", "添加文件")
-                    .on_click(cx.listener(|view, _, _, cx| view.choose(false, cx))),
-            )
-            .child(
-                link("more-folder", "文件夹")
-                    .on_click(cx.listener(|view, _, _, cx| view.choose(true, cx))),
-            )
-            .child(link("clear", "清空").on_click(self.act(Act::Clear)));
-        let few = |side: f32, gap: f32| (side, gap, true);
-        let (side, gap, middle) = match picks.len() {
-            1 => few(200., 0.),
-            2 => few(164., 20.),
-            3 => few(124., 14.),
-            _ => (124., 14., false),
+                link("clear", "清空")
+                    .text_color(theme::ink2())
+                    .on_click(self.act(Act::Clear)),
+            );
+        // Lower while there is something to be said above.
+        let less = if self.note().is_some() { 36. } else { 0. };
+        let (place, gap, with_size) = match picks.len() {
+            1 => ((204., 204. - less), 0., true),
+            2 => ((164., 176. - less), 14., true),
+            3 => ((120., 176. - less), 12., true),
+            4 => ((160., 98. - less / 2.), 14., false),
+            _ => ((112., 98. - less / 2.), 14., false),
         };
         let held = picks.first().map(|p| {
-            let points = ((side - 2.) * window.scale_factor()).ceil() as u32;
+            let place = match picks.len() <= TILES {
+                true => (place.0 - 2., place.1 - 2.),
+                false => (SMALL, SMALL),
+            };
+            let points = Self::points(place, window);
             self.pictures.get((p.id, points), &p.path)
         });
         let held = held.flatten();
@@ -678,26 +816,28 @@ impl BoardView {
         let body = if picks.len() <= TILES {
             let tiles: Vec<_> = picks
                 .iter()
-                .map(|pick| self.tile(pick, side, window))
+                .map(|pick| self.tile(pick, place, with_size, window))
                 .collect();
             carried(div().id("files"))
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .flex()
-                .flex_wrap()
-                .justify_center()
-                .gap(px(gap))
-                .map(|d| match middle {
-                    true => d.content_center().items_start().pb(px(20.)),
-                    false => d
-                        .content_start()
-                        .justify_start()
-                        .px(px(4.))
-                        .pt(px(6.))
-                        .pb(px(12.)),
-                })
-                .children(tiles)
+                .flex_col()
+                .child(
+                    // In the middle, and from the top when there is no room for that.
+                    div()
+                        .my_auto()
+                        .flex_none()
+                        .px(px(12.))
+                        .py(px(4.))
+                        .flex()
+                        .flex_wrap()
+                        .justify_center()
+                        .gap_x(px(gap))
+                        .gap_y(px(8.))
+                        .children(tiles),
+                )
                 .into_any_element()
         } else {
             let lines = uniform_list(
@@ -710,84 +850,187 @@ impl BoardView {
             )
             .track_scroll(&self.list)
             .size_full();
-            carried(raised(div()).id("files"))
+            let list = carried(div().id("files")).size_full().child(lines);
+            div()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .mt(px(4.))
-                .mb(px(14.))
-                .rounded(px(12.))
-                .overflow_hidden()
-                .bg(theme::card())
-                .child(lines)
+                .mt(px(8.))
+                .child(list)
+                .children(self.bar(picks.len(), window, cx))
                 .into_any_element()
         };
         div()
             .flex_1()
             .min_h_0()
-            .px(px(SIDE))
             .flex()
             .flex_col()
             .child(head)
             .child(body)
     }
 
-    fn canvas(&mut self, cx: &mut Context<Self>) -> Div {
-        let empty = self.words.read(cx).text().is_empty();
-        let alone = self.board.peers.len() == 1;
-        let choose = |id, label, folder| {
-            button(id, label, Weight::Plain)
-                .h(px(32.))
-                .px(px(14.))
-                .text_size(px(13.))
-                .bg(theme::fill())
-                .on_click(cx.listener(move |view, _, _, cx| view.choose(folder, cx)))
-        };
-        let bar = div()
-            .flex_none()
-            .mt(px(8.))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(choose("files", "选择文件", false))
-            .child(choose("folder", "选择文件夹", true))
-            .child(div().flex_1())
-            .when(!empty && alone, |d| {
-                d.child(
-                    small(12., 16.)
-                        .text_color(theme::ink3())
-                        .child("Ctrl+Enter 发送"),
-                )
-            })
-            .when(!empty, |d| {
-                d.child(
-                    link("empty", "清空").on_click(cx.listener(|view, _, window, cx| {
-                        view.words.update(cx, |f, cx| f.set("", cx));
-                        (view.say)(Act::Words(String::new()));
-                        view.home(window, cx);
-                    })),
-                )
+    /// How far the list is, how far it can be, and how high the part is that is seen.
+    pub fn list_at(&self, count: usize) -> (f32, f32, f32) {
+        let list = self.list.0.borrow().base_handle.clone();
+        let see = f32::from(list.bounds().size.height);
+        let most = (LINE * count as f32 - see).max(0.);
+        ((-f32::from(list.offset().y)).clamp(0., most), most, see)
+    }
+
+    /// Over the list: that there is more of it, and a slim bar that is there while it moves.
+    fn bar(
+        &mut self,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let (at, most, see) = self.list_at(count);
+        if see <= 0. {
+            // Its height is known once it was drawn.
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+            return Vec::new();
+        }
+        if most <= 0. {
+            self.grip = None;
+            return Vec::new();
+        }
+        let now = cx.background_executor().now();
+        if (at - self.was_at).abs() > 0.5 {
+            self.was_at = at;
+            self.moved = Some(now);
+            self._fades = cx.spawn(async move |view, cx| {
+                cx.background_executor().timer(STAYS).await;
+                let _ = view.update(cx, |_, cx| cx.notify());
             });
-        div()
-            .flex_1()
-            .min_h_0()
-            .px(px(SIDE))
-            .pb(px(14.))
-            .pt(px(4.))
-            .child(
-                raised(div())
-                    .size_full()
-                    .p(px(15.))
-                    .rounded(px(14.))
-                    .bg(theme::card())
-                    .flex()
-                    .flex_col()
-                    .child(div().flex_1().min_h_0().child(self.words.clone()))
-                    .child(bar),
-            )
+        }
+        let still = self.moved.map(|m| now.saturating_duration_since(m));
+        let seen = match still {
+            _ if self.grip.is_some() => 1.,
+            Some(still) if still < STAYS => 1.,
+            Some(still) if still < STAYS + GOES && !cx.reduce_motion() => {
+                window.request_animation_frame();
+                1. - (still - STAYS).as_secs_f32() / GOES.as_secs_f32()
+            }
+            _ => 0.,
+        };
+        let (long, high) = Self::thumb(most, see);
+        let top = (long - high) * at / most;
+        let held = self.grip.is_some();
+        let thumb = div()
+            .absolute()
+            .top(px(top))
+            .right(px(2.))
+            .h(px(high))
+            .w(px(if held { 7. } else { 4. }))
+            .rounded_full()
+            .bg(theme::ink3().opacity(if held { 0.8 } else { 0.55 }))
+            .group_hover("bar", |d| d.w(px(7.)).bg(theme::ink3().opacity(0.8)));
+        let bar = div()
+            .id("bar")
+            .group("bar")
+            .absolute()
+            .top(px(BAR))
+            .right(px(2.))
+            .w(px(11.))
+            .h(px(long))
+            // Not the files under it.
+            .block_mouse_except_scroll()
+            .opacity(seen)
+            .hover(|d| d.opacity(1.))
+            .child(thumb)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, e: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    let top_of_bar = view.list.0.borrow().base_handle.bounds().top() + px(BAR);
+                    let on = f32::from(e.position.y - top_of_bar) - top;
+                    // Beside the bar's own part, that comes there.
+                    let on_it = (0. ..=high).contains(&on);
+                    view.grip = Some(if on_it { on } else { high / 2. });
+                    view.pull(e.position.y, cx);
+                }),
+            );
+        let shade = |angle, to_top: bool| {
+            let (from, to) = (theme::card(), theme::card().opacity(0.));
+            let (from, to) = (linear_color_stop(from, 0.), linear_color_stop(to, 1.));
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .h(px(30.))
+                .map(|d| if to_top { d.top_0() } else { d.bottom_0() })
+                .bg(linear_gradient(angle, from, to))
+                .into_any_element()
+        };
+        let mut over = Vec::new();
+        if at > 1. {
+            over.push(shade(180., true));
+        }
+        if at < most - 1. {
+            over.push(shade(0., false));
+        }
+        over.push(bar.into_any_element());
+        // Always: a quick press is over before the next frame.
+        over.push(self.pulling(cx).into_any_element());
+        over
+    }
+
+    /// The bar's length, and that of the part that is moved.
+    fn thumb(most: f32, see: f32) -> (f32, f32) {
+        let long = (see - 2. * BAR).max(1.);
+        (long, (long * see / (most + see)).max(28.).min(long))
+    }
+
+    /// The bar goes where the pointer is.
+    fn pull(&mut self, to: Pixels, cx: &mut Context<Self>) {
+        let Some(grip) = self.grip else { return };
+        let (_, most, see) = self.list_at(self.picks.len());
+        let (long, high) = Self::thumb(most, see);
+        let list = self.list.0.borrow().base_handle.clone();
+        let top = f32::from(to - list.bounds().top()) - BAR - grip;
+        let part = (top / (long - high).max(1.)).clamp(0., 1.);
+        list.set_offset(point(px(0.), px(-most * part)));
+        cx.notify();
+    }
+
+    /// Hears the pointer wherever it is, for while it holds the bar.
+    fn pulling(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (moves, ends) = (cx.entity().downgrade(), cx.entity().downgrade());
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase.capture() {
+                        let held = e.pressed_button == Some(MouseButton::Left);
+                        let _ = moves.update(cx, |view, cx| match held {
+                            true => view.pull(e.position.y, cx),
+                            // It was let go where this window did not hear it.
+                            false => view.let_go(cx),
+                        });
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase.capture() && e.button == MouseButton::Left {
+                        let _ = ends.update(cx, |view, cx| view.let_go(cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+    }
+
+    fn let_go(&mut self, cx: &mut Context<Self>) {
+        if self.grip.take().is_some() {
+            // From now on it fades.
+            self.was_at = f32::MIN;
+            cx.notify();
+        }
     }
 
     /// The circle of a device, and around it how far it is.
-    fn ring(&self, peer: &Peer, size: f32, behind: gpui::Hsla) -> Div {
+    fn ring(&self, peer: &Peer) -> Div {
+        let size = DISC;
         let around = |child: AnyElement| {
             let out = 6.;
             div()
@@ -824,9 +1067,11 @@ impl BoardView {
             .relative()
             .flex_none()
             .size(px(size))
-            .child(disc(peer.look, size, behind))
+            .rounded_full()
+            .shadow(vec![shadow(1., 2., 0.12)])
+            .child(disc(peer.look, size, theme::disc()))
             .children(ring)
-            .when(busy && size == DISC, |d| {
+            .when(busy, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -894,30 +1139,30 @@ impl BoardView {
     fn alone(&self, peer: &Peer, ready: bool, cx: &mut Context<Self>) -> Stateful<Div> {
         let (words, color, why) = self.state(peer, true);
         let id = peer.id;
-        let (label, weight, can) = match &peer.state {
-            PeerState::Idle => ("发送", Weight::Strong, ready),
-            PeerState::Done => ("再发一次", Weight::Plain, ready),
-            PeerState::Failed { .. } => ("重试", Weight::Strong, true),
-            _ => ("取消", Weight::Plain, true),
+        let (label, weight) = match &peer.state {
+            PeerState::Idle | PeerState::Done if !ready => ("选择文件", Weight::Plain),
+            PeerState::Idle => ("发送", Weight::Strong),
+            PeerState::Done => ("再发一次", Weight::Plain),
+            PeerState::Failed { .. } => ("重试", Weight::Strong),
+            _ => ("取消", Weight::Plain),
         };
-        let does = button("go", label, if can { weight } else { Weight::Plain })
+        let does = button("go", label, weight)
             .flex_none()
             .h(px(34.))
-            .px(px(18.))
+            .px(px(20.))
             .rounded(px(17.))
-            .when(!can, |d| d.text_color(theme::ink3()).cursor_default())
             .on_click(cx.listener(move |view, _, _, cx| view.press(id, cx)));
-        raised(div())
+        div()
             .id("alone")
-            .p(px(10.))
-            .pl(px(14.))
-            .pr(px(14.))
+            .group("peer")
+            .mx(px(ENDS))
+            .px(px(SIDE - ENDS))
+            .py(px(6.))
             .flex()
             .items_center()
             .gap(px(16.))
             .rounded(px(16.))
-            .bg(theme::card())
-            .child(self.ring(peer, 46., theme::fill2()).my(px(4.)))
+            .child(self.ring(peer))
             .child(
                 div()
                     .flex_1()
@@ -930,7 +1175,7 @@ impl BoardView {
             )
             .child(does)
             .when_some(why, |d, why| d.tooltip(tip(why)))
-            .drag_over::<Carried>(|d, _, _, _| d.border_color(theme::blue()))
+            .drag_over::<Carried>(|d, _, _, _| d.bg(theme::fill2()))
             .on_drop(cx.listener(move |view, _: &Carried, _, cx| view.dropped(id, cx)))
     }
 
@@ -943,25 +1188,25 @@ impl BoardView {
         }
     }
 
-    fn peer(&self, peer: &Peer, ready: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn peer(&self, peer: &Peer, cx: &mut Context<Self>) -> Stateful<Div> {
         let (words, color, why) = self.state(peer, false);
         let id = peer.id;
-        let calm = matches!(peer.state, PeerState::Idle | PeerState::Done);
         let open = if peer.secure { "" } else { "，未加密" };
         let all = format!("{}{open}", peer.name);
-        let can = !calm || ready;
         tap(("peer", id), format!("发送到{all}，{words}"))
             .group("peer")
             .flex_none()
             .w(px(PEER))
             .pt(px(8.))
             .px(px(4.))
+            .pb(px(4.))
             .rounded(px(14.))
             .flex()
             .flex_col()
             .items_center()
-            .when(!can, |d| d.opacity(0.45).cursor_default())
-            .child(self.ring(peer, DISC, theme::disc()))
+            .hover(|d| d.bg(theme::fill()))
+            .active(|d| d.bg(theme::fill2()))
+            .child(self.ring(peer))
             .child(
                 bold(13., 18.)
                     .mt(px(9.))
@@ -988,101 +1233,183 @@ impl BoardView {
             .on_click(cx.listener(move |view, _, _, cx| view.press(id, cx)))
     }
 
-    fn devices(&mut self, cx: &mut Context<Self>) -> Div {
+    fn devices(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let ready = self.ready(cx);
         let peers = self.board.peers.clone();
-        let base = div()
-            .relative()
-            .flex_none()
-            // Not a border: that would be drawn over the box for the PIN.
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(1.))
-                    .bg(theme::line()),
-            );
-        let title = bold(12., 16.)
-            .text_color(theme::ink2())
-            .px(px(SIDE + 4.))
-            .pt(px(11.))
-            .pb(px(4.))
-            .child("发送给");
+        let base = div().relative().flex_none().pt(px(2.)).pb(px(14.));
         match peers.as_slice() {
             [] => {
                 let (first, then) = match self.board.looking {
-                    true => ("正在寻找附近的设备…", "请在同一网络的设备上打开 LocalSend"),
-                    false => ("未找到附近设备", "请在同一网络的设备上打开 LocalSend"),
+                    true => ("正在寻找附近的设备…", "在对方设备上打开 LocalSend"),
+                    false => (
+                        "没有找到附近的设备",
+                        "对方要打开 LocalSend，并连着同一个网络",
+                    ),
                 };
-                base.px(px(SIDE + 4.))
-                    .py(px(16.))
+                let sign = div()
+                    .flex_none()
+                    .size(px(DISC))
+                    .rounded_full()
+                    .bg(theme::disc())
+                    .shadow(vec![shadow(1., 2., 0.12)])
                     .flex()
                     .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(bold(13., 20.).child(first))
-                            .child(small(12., 18.).child(then)),
-                    )
-                    .child(link("by-address", "通过 IP 添加…").on_click(
-                        cx.listener(|view, _, window, cx| view.turn(Page::Address, window, cx)),
-                    ))
+                    .justify_center()
+                    .child(glyph(NEAR, 28., theme::ink2()));
+                base.child(
+                    div()
+                        .pl(px(SIDE))
+                        .pr(px(ENDS))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(sign)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(bold(15., 20.).child(first))
+                                .child(small(12., 16.).child(then)),
+                        )
+                        .child(link("by-address", "输入 IP…").on_click(
+                            cx.listener(|view, _, window, cx| view.turn(Page::Address, window, cx)),
+                        )),
+                )
             }
-            [one] => base.p(px(SIDE)).child(self.alone(one, ready, cx)),
-            two @ [_, _] => {
-                let two: Vec<_> = two.iter().map(|p| self.peer(p, ready, cx)).collect();
-                let row = div().pb(px(14.)).flex().justify_center().gap(px(40.));
-                base.child(title).child(row.children(two))
+            [one] => base.child(self.alone(one, ready, cx)),
+            few if few.len() <= ROW => {
+                let few: Vec<_> = few.iter().map(|p| self.peer(p, cx)).collect();
+                let gap = px(Self::gap(few.len()));
+                base.child(div().flex().justify_center().gap(gap).children(few))
             }
             many => {
-                let all: Vec<_> = many.iter().map(|p| self.peer(p, ready, cx)).collect();
+                self.move_on(window, cx);
+                let all: Vec<_> = many.iter().map(|p| self.peer(p, cx)).collect();
+                let count = all.len();
                 let row = div()
                     .id("row")
                     .w_full()
-                    .px(px(SIDE - 4.))
-                    .pb(px(14.))
+                    .px(px(ENDS))
                     .flex()
                     .overflow_x_scroll()
                     .track_scroll(&self.row)
                     .children(all);
-                let clear = theme::window().opacity(0.);
-                let shade = |angle| {
-                    let (from, to) = (theme::window(), clear);
-                    let (from, to) = (linear_color_stop(from, 0.), linear_color_stop(to, 1.));
-                    let shade = div().absolute().top_0().bottom_0().w(px(28.));
-                    shade.bg(linear_gradient(angle, from, to))
-                };
-                let (at, most) = (-self.row.offset().x, self.row.max_offset().x);
-                // Before it is drawn for the first time nothing is known of its width.
-                let wide = PEER * many.len() as f32 + 2. * (SIDE - 4.);
-                let more = match most > px(0.) {
-                    true => at < most - px(1.),
-                    false => wide > WIDE,
-                };
-                base.child(title).child(
+                let (at, most) = self.row_at(count);
+                let end = |on: bool, cx: &mut Context<Self>| {
+                    let (from, to) = (theme::window(), theme::window().opacity(0.));
+                    let (from, to) = (linear_color_stop(from, 0.35), linear_color_stop(to, 1.));
+                    let (id, sign, words) = match on {
+                        true => ("on", ON, "后面的设备"),
+                        false => ("before", BACK, "前面的设备"),
+                    };
+                    let does = tap(id, words)
+                        .size(px(28.))
+                        .rounded_full()
+                        .bg(theme::disc())
+                        .border_1()
+                        .border_color(theme::line())
+                        .shadow(vec![shadow(1., 4., 0.18)])
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .occlude()
+                        .hover(|d| d.bg(theme::disc().blend(theme::fill())))
+                        .child(glyph(sign, 13., theme::ink()))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            // From where it is going, when it still is.
+                            let (at, _) = view.row_at(view.board.peers.len());
+                            let at = view.glide.as_ref().map_or(at, |g| g.to);
+                            view.glide_to(at + 3. * PEER * if on { 1. } else { -1. }, cx);
+                        }));
+                    // Beside the middle of the circles.
                     div()
-                        .relative()
-                        .child(row)
-                        .when(at > px(1.), |d| d.child(shade(90.).left_0()))
-                        .when(more, |d| d.child(shade(270.).right_0())),
-                )
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(58.))
+                        .pt(px(8. + (DISC - 28.) / 2.))
+                        .px(px(8.))
+                        .flex()
+                        .bg(linear_gradient(if on { 270. } else { 90. }, from, to))
+                        .map(|d| match on {
+                            true => d.right_0().justify_end(),
+                            false => d.left_0(),
+                        })
+                        .child(does)
+                };
+                let before = (at > 1.).then(|| end(false, cx));
+                let after = (at < most - 1.).then(|| end(true, cx));
+                base.child(div().relative().child(row).children(before).children(after))
             }
         }
-        .children(self.pin_box(&peers, cx))
+    }
+
+    /// Between a few devices.
+    fn gap(count: usize) -> f32 {
+        if count < ROW {
+            28.
+        } else {
+            4.
+        }
+    }
+
+    /// How far the row of devices is, and how far it can be.
+    fn row_at(&self, count: usize) -> (f32, f32) {
+        let most = (2. * ENDS + PEER * count as f32 - WIDE).max(0.);
+        ((-f32::from(self.row.offset().x)).clamp(0., most), most)
+    }
+
+    fn row_to(&self, at: f32) {
+        let (_, most) = self.row_at(self.board.peers.len());
+        self.row.set_offset(point(px(-at.clamp(0., most)), px(0.)));
+    }
+
+    fn glide_to(&mut self, to: f32, cx: &mut Context<Self>) {
+        let (from, most) = self.row_at(self.board.peers.len());
+        let to = to.clamp(0., most);
+        match cx.reduce_motion() {
+            true => self.row_to(to),
+            false => {
+                let began = cx.background_executor().now();
+                self.glide = Some(Glide { from, to, began });
+            }
+        }
+        cx.notify();
+    }
+
+    /// The row is a little further on its way, slower towards the end.
+    fn move_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Glide { from, to, began }) = self.glide else {
+            return;
+        };
+        let gone = cx
+            .background_executor()
+            .now()
+            .saturating_duration_since(began);
+        let part = (gone.as_secs_f32() / GLIDE.as_secs_f32()).min(1.);
+        self.row_to(from + (to - from) * (1. - (1. - part).powi(3)));
+        match part < 1. {
+            true => window.request_animation_frame(),
+            false => self.glide = None,
+        }
     }
 
     /// Where a device's circle has its middle.
-    fn middle(&self, peers: &[Peer], at: usize) -> f32 {
-        match peers.len() {
-            1 => SIDE + 1. + 14. + 23.,
-            2 => WIDE / 2. + (PEER + 40.) * (at as f32 - 0.5),
-            _ => SIDE - 4. + PEER * (at as f32 + 0.5) + f32::from(self.row.offset().x),
+    fn middle(&self, count: usize, at: usize) -> f32 {
+        match count {
+            1 => SIDE + DISC / 2.,
+            _ if count <= ROW => {
+                let from_the_middle = at as f32 - (count - 1) as f32 / 2.;
+                WIDE / 2. + (PEER + Self::gap(count)) * from_the_middle
+            }
+            _ => ENDS + PEER * (at as f32 + 0.5) - self.row_at(count).0,
         }
     }
 
-    fn pin_box(&self, peers: &[Peer], cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    /// Under the device that asks for it, over all else.
+    fn pin_box(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let peers = &self.board.peers;
         let asks =
             |p: &Peer| matches!(p.state, PeerState::Pin { id, .. } if Some(id) == self.pin_of);
         let at = peers.iter().position(asks)?;
@@ -1090,15 +1417,15 @@ impl BoardView {
         let id = self.pin_of?;
         let typed = !self.pin.read(cx).text().trim().is_empty();
         let wrong = matches!(peer.state, PeerState::Pin { wrong: true, .. }) && !typed;
-        let middle = self.middle(peers, at).clamp(30., WIDE - 30.);
-        let left = (middle - PIN / 2.).clamp(14., WIDE - PIN - 14.);
+        let middle = self.middle(peers.len(), at).clamp(30., WIDE - 30.);
+        let left = (middle - PIN / 2.).clamp(12., WIDE - PIN - 12.);
         let tail = canvas(
             |_, _, _| (),
             |bounds, _, window, _| {
                 let mut path = PathBuilder::fill();
-                path.move_to(bounds.origin);
-                path.line_to(bounds.top_right());
-                path.line_to(point(bounds.center().x, bounds.bottom()));
+                path.move_to(bounds.bottom_left());
+                path.line_to(bounds.bottom_right());
+                path.line_to(point(bounds.center().x, bounds.top()));
                 path.close();
                 if let Ok(path) = path.build() {
                     window.paint_path(path, theme::card());
@@ -1115,8 +1442,8 @@ impl BoardView {
             div()
                 .absolute()
                 .left(px(left))
-                // Its tail is just above the circle.
-                .bottom(px(if peers.len() == 1 { 90. } else { 124. }))
+                // Its tail is just below the circle, or the words under it.
+                .top(px(HEAD + if peers.len() == 1 { 76. } else { 119. }))
                 .w(px(PIN))
                 .occlude()
                 .child(
@@ -1175,7 +1502,7 @@ impl BoardView {
                 .child(
                     tail.absolute()
                         .left(px(middle - left - 8.))
-                        .bottom(px(-6.5))
+                        .top(px(-6.5))
                         .w(px(16.))
                         .h(px(7.)),
                 ),
@@ -1436,7 +1763,7 @@ fn wake() -> impl IntoElement {
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.page {
-            Page::Main => "互传",
+            Page::Main => "发送给",
             Page::Settings => "设置",
             Page::Address => "通过 IP 添加设备",
         };
@@ -1456,18 +1783,15 @@ impl Render for BoardView {
             .on_drop(cx.listener(|view, paths: &ExternalPaths, window, cx| {
                 view.take(paths.paths(), window, cx);
             }))
-            .child(self.head(title, cx))
-            .children(self.note());
+            .child(self.head(title, cx));
         match self.page {
-            Page::Main => {
-                let what = match self.picks.is_empty() {
-                    true => self.canvas(cx),
-                    false => self.files(window, cx),
-                };
-                base.child(what).child(self.devices(cx))
-            }
-            Page::Settings => base.child(self.settings(cx)),
-            Page::Address => base.child(self.by_address(cx)),
+            Page::Main => base
+                .child(self.devices(window, cx))
+                .children(self.note())
+                .child(self.tray(window, cx))
+                .children(self.pin_box(cx)),
+            Page::Settings => base.children(self.note()).child(self.settings(cx)),
+            Page::Address => base.children(self.note()).child(self.by_address(cx)),
         }
         .child(self.drop_here())
         .child(wake())

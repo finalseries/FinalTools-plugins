@@ -1,8 +1,6 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`), with an answer made up here.
 #![cfg(windows)]
 
-use std::time::{Duration, Instant};
-
 use currency::money::{COINS, CURRENCIES};
 use ft_plugin_guest::core::protocol::{HttpOutcome, RequestId};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
@@ -98,6 +96,11 @@ fn it_converts_keeps_the_rates_and_ends() {
     assert_eq!(answer(&actions), "0.5 比特币 = 62,500.00 人民币");
     let memory = run.memory();
     assert!(memory < 10 << 20, "{memory} bytes");
+    // The large line comes in the same panel.
+    let id = "large".into();
+    let actions = run.tell(|h| h.event(Event::Clicked { id }));
+    assert!(actions.iter().any(|a| matches!(a, Action::Picture(_))));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Close)));
     run.tell(|h| h.close());
 
     let actions = run.tell(|h| h.open(Some(Record::Empty)));
@@ -110,57 +113,10 @@ fn it_converts_keeps_the_rates_and_ends() {
         let kept = std::fs::read_dir(folder).unwrap();
         let mut kept: Vec<_> = kept.map(|f| f.unwrap().file_name()).collect();
         kept.sort();
-        assert_eq!(kept, ["fetched.json"], "and nothing is left over");
+        assert_eq!(
+            kept,
+            ["chosen.json", "fetched.json"],
+            "and nothing is left over"
+        );
     });
-}
-
-/// Ends the window that works in this folder, and no other.
-fn end_window(folder: &str) {
-    let all = "Get-CimInstance Win32_Process -Filter \"Name='currency-plugin.exe'\"";
-    // The whole argument, which has quotes around it when there is a space in it. FinalTools' program comes after it.
-    let quoted = folder.replace('\'', "''");
-    let is = |arg: String| format!("$_.CommandLine.Contains('--window {arg} ')");
-    let own = format!("{} -or {}", is(quoted.clone()), is(format!("\"{quoted}\"")));
-    let script = format!(
-        "$own = @({all} | Where-Object {{ {own} }}); \
-         if ($own.Count -eq 1) {{ Stop-Process -Id $own[0].ProcessId }}; $own.Count"
-    );
-    let mut shell = std::process::Command::new("powershell");
-    let out = shell.args(["-NoProfile", "-Command", &script]).output();
-    let count = String::from_utf8(out.unwrap().stdout).unwrap();
-    assert_eq!(
-        count.trim(),
-        "1",
-        "one window for all the times it was asked for"
-    );
-}
-
-#[test]
-#[ignore = "a window comes up on the screen"]
-fn the_panel_gives_way_to_the_window() {
-    let limit = Duration::from_secs(15);
-    let exe = build("currency");
-    let mut folder = String::new();
-    let mut run = Run::start(&exe, |path| {
-        folder = path.to_str().unwrap().into();
-    });
-    let actions = run.tell(|h| h.open(Some(Record::Empty)));
-    answered(&mut run, actions);
-    run.tell(|h| h.input("100 usd jpy"));
-    let id = "window".into();
-    // The panel closes itself, and the host has nothing more to tell it.
-    let began = Instant::now();
-    run.tell(|h| h.event(Event::Clicked { id }));
-    run.wait(limit, |a| matches!(a, Action::Close));
-    println!("the window was there after {:?}", began.elapsed());
-
-    // From now on it is what opens.
-    let began = Instant::now();
-    let actions = run.tell(|h| h.open(Some(Record::Empty)));
-    assert_eq!(asked(&actions), [], "the window does that itself");
-    run.tell(|h| h.input("5 eur"));
-    run.wait(limit, |a| matches!(a, Action::Close));
-    println!("and again after {:?}", began.elapsed());
-    end_window(&folder);
-    run.quit();
 }

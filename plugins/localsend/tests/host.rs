@@ -1,5 +1,5 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`), and on the other side the same code in this process, with
-//! a person who answers as told: what is typed in the panel arrives, and what is sent to it is there without a panel.
+//! a person who answers as told: what is sent to it is there without a window.
 #![cfg(windows)]
 
 use std::net::{Ipv4Addr, TcpListener};
@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use localsend::front::WINDOW;
@@ -33,30 +32,8 @@ const LONG: Duration = Duration::from_secs(60);
 /// What it may have for itself while nothing goes on.
 const IDLE: u64 = 10 << 20;
 
-/// The first tree that is as asked: among `seen`, what the plug-in did while it was told something, or to come.
-fn tree(run: &mut Run, seen: Vec<Action>, wanted: impl Fn(&Tree) -> bool) -> Tree {
-    let wanted = |a: &Action| matches!(a, Action::Ui(tree) if wanted(tree));
-    let action = seen.into_iter().find(|a| wanted(a));
-    match action.unwrap_or_else(|| run.wait(LONG, wanted)) {
-        Action::Ui(tree) => tree,
-        other => panic!("{other:?}"),
-    }
-}
-
-fn rows(tree: &Tree) -> &[ListRow] {
-    match tree.find("rows").map(|n| &n.kind) {
-        Some(Kind::List { rows }) => rows,
-        _ => &[],
-    }
-}
-
-fn click(run: &mut Run, row: &str) -> Vec<Action> {
-    let (list, row) = ("rows".into(), row.into());
-    run.tell(|h| h.event(Event::RowClicked { list, row }))
-}
-
 #[test]
-fn text_and_files_go_both_ways() {
+fn files_come_though_it_was_not_opened() {
     let _alone = alone();
     let folder = Folder::new();
     let own = folder.0.join("own");
@@ -86,28 +63,14 @@ fn text_and_files_go_both_ways() {
         only_here: Some(port),
         ..Settings::default()
     };
-    let mut run = Run::start(program(), |own| {
+    let run = Run::start(program(), |own| {
         assert!(Store::new(own.into()).keep(&settings));
     });
 
     // Asked who it is, it knows who asks.
     let here = Ipv4Addr::LOCALHOST.into();
     until("it listens", || there.meet(here, port));
-    let seen = run.tell(|h| h.open(Some(Record::Empty)));
-    let is = |r: &ListRow| r.title == "那台";
-    let found = tree(&mut run, seen, |t| rows(t).iter().any(is));
-    let row = rows(&found).iter().find(|r| is(r)).unwrap().id.clone();
-    run.tell(|h| h.input("你好"));
-    let seen = click(&mut run, &row);
-    tree(&mut run, seen, |t| {
-        rows(t).iter().any(|r| r.right == "已发送")
-    });
-    until("the text", || !lock(&person.messages).is_empty());
-    let said = ("这台".to_string(), "你好".to_string());
-    assert_eq!(lock(&person.messages)[0], said);
-    run.tell(|h| h.close());
-
-    // The other way, without a panel. A card comes up at the corner of the screen.
+    // A card comes up at the corner of the screen.
     let device = there.state().devices[0].clone();
     assert_eq!(device.alias, "这台");
     let bytes: Vec<u8> = (0..20_000_000u32).map(|i| (i ^ (i >> 8)) as u8).collect();
@@ -218,21 +181,29 @@ fn the_window_comes_and_goes_with_the_plug_in() {
     });
     let own = started_by(std::process::id(), false);
     let [own] = own[..] else { panic!("{own:?}") };
-    let windows = || started_by(own, true).len();
-    for _ in 0..2 {
-        run.tell(|h| h.open(Some(Record::Empty)));
-        let began = Instant::now();
-        let seen = click(&mut run, "window");
-        // The panel closes itself once the window is there, which the second time it is already.
-        if !seen.iter().any(|a| matches!(a, Action::Close)) {
-            run.wait(LONG, |a| matches!(a, Action::Close));
-        }
-        println!("the window was there after {:?}", began.elapsed());
-        assert_eq!(windows(), 1);
-    }
+    let windows = || started_by(own, true);
+    let began = Instant::now();
+    run.tell(|h| h.open(Some(Record::Empty)));
+    until("the window's process", || windows().len() == 1);
+    println!("the window's process was there after {:?}", began.elapsed());
+    // Chosen once more it is the same one. FinalTools says that it is closed first.
+    run.tell(|h| h.close());
+    run.tell(|h| h.open(Some(Record::Empty)));
+    run.tell(|h| h.input("你好"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(windows().len(), 1);
     let used = run.memory();
     println!("beside the window: {} KiB", used >> 10);
     assert!(used < IDLE);
+    // It goes by itself: that is said, and FinalTools hears that nothing is open any more.
+    let window = windows()[0].to_string();
+    let ended = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &window])
+        .output();
+    assert!(ended.unwrap().status.success());
+    run.wait(LONG, |a| matches!(a, Action::Close));
+    run.tell(|h| h.open(Some(Record::Empty)));
+    until("another window", || windows().len() == 1);
     run.quit();
-    until("the window is gone", || windows() == 0);
+    until("the window is gone", || windows().is_empty());
 }

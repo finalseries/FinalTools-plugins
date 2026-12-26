@@ -259,7 +259,8 @@ mod tests {
                 let rates: Vec<f64> = rates.into_iter().map(|(_, rate)| rate).collect();
                 let mean = rates.iter().sum::<f64>() / rates.len() as f64;
                 let file = std::path::Path::new(&folder).join(format!("{}.png", span.id()));
-                std::fs::write(file, crate::chart::draw(&rates, mean).unwrap()).unwrap();
+                let picture = crate::chart::draw(&rates, mean, None, crate::chart::LARGE);
+                std::fs::write(file, picture.unwrap()).unwrap();
             }
         }
     }

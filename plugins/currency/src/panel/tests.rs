@@ -16,14 +16,6 @@ struct Fake {
     now: Rc<Cell<i64>>,
     region: Option<&'static str>,
     broken: bool,
-    /// What the window was told: `leave` or `tell`, with what was in the folder for it.
-    told: Rc<RefCell<Vec<(&'static str, String)>>>,
-    /// Whether the panel is to stay, of the last time it was left.
-    stay: Rc<RefCell<Arc<AtomicBool>>>,
-}
-
-fn asked(folder: &Folder) -> String {
-    folder.take_ask().map_or(String::new(), |(text, _)| text)
 }
 
 impl Desktop for Fake {
@@ -42,16 +34,6 @@ impl Desktop for Fake {
 
     fn clock(&self, at: i64) -> String {
         format!("[{}]", at - NOW)
-    }
-
-    fn leave(&self, folder: &Folder, _: Remote, stay: Arc<AtomicBool>) -> bool {
-        self.told.borrow_mut().push(("leave", asked(folder)));
-        *self.stay.borrow_mut() = stay;
-        !self.broken
-    }
-
-    fn tell(&self, folder: &Folder) {
-        self.told.borrow_mut().push(("tell", asked(folder)));
     }
 }
 
@@ -171,7 +153,10 @@ fn height(tree: &Tree) -> f32 {
             Kind::Icon { .. } => 24.0,
             Kind::Button { .. } | Kind::Choice { .. } | Kind::Select { .. } => 28.0,
             Kind::List { rows } => rows.len().clamp(1, 6) as f32 * 44.0 + 2.0,
-            Kind::Picture { caption, .. } if caption.is_empty() => 160.0,
+            Kind::Picture { caption, large, .. } => {
+                let line = if caption.is_empty() { 0.0 } else { 4.0 + 17.0 };
+                line + if *large { 300.0 } else { 160.0 }
+            }
             Kind::Progress { .. } => 6.0,
             Kind::Actions { .. } => 0.0,
             other => panic!("{other:?}"),
@@ -336,7 +321,7 @@ fn everything_is_there_at_once_and_enter_copies_the_answer() {
         [
             "复制 669.73",
             "对调两种货币",
-            "改用大窗口",
+            "放大走势",
             "调整常用货币",
             "更新汇率"
         ]
@@ -481,13 +466,6 @@ fn an_unfinished_amount_is_not_copied() {
     );
     assert!(act(&mut panel, "copy").notices.is_empty());
     assert!(fake.copied.borrow().is_empty());
-    act(&mut panel, "window");
-    assert_eq!(
-        fake.told.take(),
-        [("leave", "$1,5".to_string())],
-        "nor there"
-    );
-    act(&mut panel, "panel");
     let tree = typed(&mut panel, "$1,500");
     assert!(tree.actions().unwrap().1[0].enabled);
 }
@@ -544,7 +522,7 @@ fn without_a_rate_of_the_own_currency_there_is_a_way_on() {
     answer_first(&mut panel, &rates_without(&["CNY"]));
     let tree = panel.drawn.clone().unwrap();
     assert_eq!(said(&tree, "answer"), "没有这种货币的汇率");
-    assert_eq!(labels(&tree), ["更新汇率", "调整常用货币", "改用大窗口"]);
+    assert_eq!(labels(&tree), ["更新汇率", "调整常用货币"]);
     let tree = act(&mut panel, "sort").tree.unwrap();
     assert_eq!(rows(&tree, "common")[0].id, "CNY");
 }
@@ -1012,57 +990,107 @@ fn a_currency_is_added_where_the_others_are() {
     panel.sorted().check().unwrap();
 }
 
-#[test]
-fn it_goes_on_in_the_window_and_from_then_on_there() {
-    let fake = Fake::default();
-    let mut panel = ready(&fake);
-    typed(&mut panel, "1.5万日元");
-    pick(&mut panel, "USD");
-    let tree = act(&mut panel, "window").tree.unwrap();
-    assert_eq!(said(&tree, "going"), "正在打开大窗口…");
-    let told = |what, ask: &str| (what, ask.to_string());
-    assert_eq!(fake.told.take(), [told("leave", "15000 JPY USD")]);
-    assert!(panel.folder.0.chosen().unwrap().window);
-    panel.close();
-
-    // What was typed in FinalTools comes just after the panel opened.
-    fake.now.set(crate::book::OLD);
-    panel.open(None);
-    assert!(look().asked.is_empty(), "the window fetches for itself");
-    panel.typed("100 usd");
-    assert_eq!(
-        fake.told.take(),
-        [told("leave", ""), told("tell", "100 usd")]
-    );
-    assert!(!fake.stay.borrow().load(Ordering::Relaxed));
-
-    // The person would rather stay, or it does not come up.
-    let sent = act(&mut panel, "panel");
-    assert!(fake.stay.borrow().load(Ordering::Relaxed));
-    assert_eq!(
-        said(&sent.tree.unwrap(), "answer"),
-        "100 美元 = 669.73 人民币"
-    );
-    assert!(!sent.asked.is_empty());
-    assert!(!panel.folder.0.chosen().unwrap().window);
-    panel.desktop = Box::new(Fake {
-        broken: true,
-        ..fake
-    });
-    let sent = act(&mut panel, "window");
-    assert_eq!(sent.notices, ["没能打开大窗口，请再试一次"]);
-    assert!(!panel.folder.0.chosen().unwrap().window && panel.leaving.is_none());
+/// The large line's picture and what is on it.
+fn line(tree: &Tree) -> (bool, &[Spot]) {
+    match tree.find("chart").map(|n| &n.kind) {
+        Some(Kind::Picture { large, spots, .. }) => (*large, spots),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
-fn what_the_window_changed_meanwhile_stays() {
+fn the_line_is_large_in_the_place_of_the_others_and_stays_so() {
     let mut panel = ready(&Fake::default());
-    let mut chosen = panel.chosen.clone();
-    chosen.add(by_code("DOGE").unwrap());
-    panel.folder.0.keep_chosen(&chosen);
-    choose(&mut panel, "span", "year");
-    let now = panel.folder.0.chosen().unwrap();
-    assert!(now.common.contains(&by_code("DOGE").unwrap()) && now.span == Span::Year);
+    let tree = typed(&mut panel, "100 usd");
+    assert_eq!(line(&tree), (false, &[][..]));
+    let sent = act(&mut panel, "large");
+    assert_eq!(sent.pictures, [CHART.0], "drawn for its place");
+    let tree = sent.tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 669.73 人民币");
+    assert!(line(&tree).0 && titles(&tree).is_empty());
+    assert!(labels(&tree).contains(&"收起走势"));
+    assert!(height(&tree) <= ROOM, "{}", height(&tree));
+
+    // The others are one line, in the order they always have.
+    let codes = |tree: &Tree| match tree.find("other").map(|n| &n.kind) {
+        Some(Kind::Choice {
+            options, chosen, ..
+        }) => {
+            let all: Vec<String> = options.iter().map(|o| o.id.clone()).collect();
+            (all, chosen.clone())
+        }
+        other => panic!("{other:?}"),
+    };
+    let (all, chosen) = codes(&tree);
+    assert_eq!((all.len(), &*chosen), (11, "CNY"));
+    let sent = choose(&mut panel, "other", "JPY");
+    assert!(sent.pictures.contains(&CHART.0));
+    let tree = sent.tree.unwrap();
+    assert_eq!(said(&tree, "answer"), "100 美元 = 16,182 日元");
+    assert_eq!(codes(&tree), (all, "JPY".into()));
+
+    // With one answer there is nothing to choose from.
+    let tree = typed(&mut panel, "100 usd jpy");
+    assert!(tree.find("other").is_none() && line(&tree).0);
+    panel.close();
+    panel.open(None);
+    let tree = look().tree.unwrap();
+    assert!(line(&tree).0, "the next time, too");
+    let tree = click(&mut panel, "large");
+    assert!(!line(&tree).0 && !titles(&tree).is_empty());
+    assert!(!panel.folder.0.chosen().unwrap().large);
+}
+
+#[test]
+fn a_press_on_the_large_line_tells_of_that_day() {
+    let mut panel = ready(&Fake::default());
+    typed(&mut panel, "100 usd");
+    let tree = act(&mut panel, "large").tree.unwrap();
+    let (whole, spots) = (said(&tree, "trend"), line(&tree).1.to_vec());
+    assert_eq!(spots.len(), 30, "one for each day");
+    let press = |panel: &mut Panel, spot: &str| {
+        let (id, spot) = ("chart".into(), spot.into());
+        panel.event(Event::SpotClicked { id, spot });
+        look()
+    };
+    let sent = press(&mut panel, &spots[29].id);
+    assert_eq!(sent.pictures, [CHART.0], "it is marked");
+    let day = said(&sent.tree.unwrap(), "trend");
+    assert!(day.ends_with("1 美元 = 6.6973 人民币"), "{day}");
+    let first = said(&press(&mut panel, &spots[0].id).tree.unwrap(), "trend");
+    assert!(first != day && first != whole);
+    // The same one again lets go of it, and so does another line.
+    let tree = press(&mut panel, &spots[0].id).tree.unwrap();
+    assert_eq!(said(&tree, "trend"), whole);
+    press(&mut panel, &spots[3].id);
+    choose(&mut panel, "other", "JPY");
+    assert_eq!(panel.marked, None);
+    press(&mut panel, "no number");
+    press(&mut panel, "4000");
+    assert_eq!(panel.marked, None);
+}
+
+#[test]
+fn the_most_in_common_use_have_room_beside_the_large_line() {
+    let mut panel = ready(&Fake::default());
+    for money in all() {
+        choose(&mut panel, "more", money.code);
+    }
+    act(&mut panel, "large");
+    let codes: Vec<&str> = CURRENCIES[..30].iter().map(|c| c.code).collect();
+    let tree = typed(&mut panel, &format!("100 usd {}", codes.join(" ")));
+    tree.check().unwrap();
+    assert!(height(&tree) <= ROOM, "{}", height(&tree));
+}
+
+/// More than a day's strip each, of the 90 days.
+#[test]
+fn many_days_have_as_many_strips_as_a_picture_may() {
+    let all = days(90);
+    assert_eq!(all.len(), MAX_SPOTS);
+    let at: Vec<usize> = all.iter().map(|s| s.id.parse().unwrap()).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]) && at[31] < 90);
+    assert!(days(0).is_empty());
 }
 
 #[test]
@@ -1102,11 +1130,18 @@ fn store_shots() {
         panel.typed(text);
         shoot(&mut panel, name, text);
     }
+    let act = |panel: &mut Panel, action: &str| {
+        let (id, action) = ("actions".into(), action.into());
+        panel.event(Event::Acted { id, action });
+    };
+    panel.typed("100 usd");
+    act(&mut panel, "large");
+    let (id, spot) = ("chart".into(), "20".into());
+    panel.event(Event::SpotClicked { id, spot });
+    shoot(&mut panel, "trend", "100 usd");
+    act(&mut panel, "large");
     panel.typed("");
-    panel.event(Event::Acted {
-        id: "actions".into(),
-        action: "sort".into(),
-    });
+    act(&mut panel, "sort");
     shoot(&mut panel, "common", "");
 }
 
@@ -1140,10 +1175,4 @@ impl Desktop for Shown {
     fn clock(&self, _: i64) -> String {
         "09:01".into()
     }
-
-    fn leave(&self, _: &Folder, _: Remote, _: Arc<AtomicBool>) -> bool {
-        false
-    }
-
-    fn tell(&self, _: &Folder) {}
 }

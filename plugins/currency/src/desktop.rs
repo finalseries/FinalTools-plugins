@@ -1,11 +1,8 @@
-//! What the panel asks of Windows: the clipboard, the time, the currency of the person's region, and the window.
+//! What the panel asks of Windows: the clipboard, the time, and the currency of the person's region.
 
 use std::mem::size_of;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ft_plugin_guest::Remote;
 use windows::Win32::Foundation::{GlobalFree, FILETIME, HANDLE, HGLOBAL, SYSTEMTIME};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SINTLSYMBOL};
 use windows::Win32::System::DataExchange::{
@@ -18,8 +15,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{w, Result, PCWSTR};
 
-use crate::beside;
-use crate::kept::Folder;
 use crate::panel::Desktop;
 
 pub struct Windows;
@@ -46,14 +41,6 @@ impl Desktop for Windows {
 
     fn clock(&self, at: i64) -> String {
         clock(at, self.now())
-    }
-
-    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool {
-        beside::leave(folder, remote, stay)
-    }
-
-    fn tell(&self, folder: &Folder) {
-        beside::tell(folder);
     }
 }
 
@@ -83,39 +70,6 @@ fn local(at: i64) -> Option<SYSTEMTIME> {
         SystemTimeToTzSpecificLocalTime(None, &world, &mut here).ok()?;
     }
     Some(here)
-}
-
-/// The window's icon, and a title bar as dark as the rest: the system's own setting may be another than FinalTools'.
-pub fn dress(window: &gpui::Window, dark: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    let handle = HasWindowHandle::window_handle(window);
-    let Ok(RawWindowHandle::Win32(handle)) = handle.map(|h| h.as_raw()) else {
-        return;
-    };
-    let window = HWND(handle.hwnd.get() as _);
-    let dark = i32::from(dark);
-    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
-    // icon is made once for a window and ends with the process.
-    unsafe {
-        let value = (&raw const dark).cast();
-        let size = size_of::<i32>() as u32;
-        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, value, size);
-        let has = SendMessageW(window, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 == 0 {
-            let png = include_bytes!("../icon.png");
-            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
-            if let Ok(icon) = icon {
-                for which in [ICON_BIG, ICON_SMALL] {
-                    let icon = LPARAM(icon.0 as isize);
-                    SendMessageW(window, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-                }
-            }
-        }
-    }
 }
 
 const CF_UNICODETEXT: u32 = 13;

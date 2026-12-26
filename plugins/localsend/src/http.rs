@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
 use std::net::{Shutdown, TcpStream};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -12,17 +13,52 @@ use rustls::{ClientConnection, ServerConnection, StreamOwned};
 /// Bytes of a request's or an answer's first lines.
 const MAX_HEAD: u64 = 32 << 10;
 
+/// A connection that [`Stop`] has too. They share it: a second handle by `try_clone` just after `connect_timeout` is at
+/// times not connected for Windows, and with it nothing can be ended.
+#[derive(Clone, Debug)]
+pub struct Tcp(Arc<TcpStream>);
+
+impl From<TcpStream> for Tcp {
+    fn from(tcp: TcpStream) -> Tcp {
+        Tcp(Arc::new(tcp))
+    }
+}
+
+impl Deref for Tcp {
+    type Target = TcpStream;
+
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+
+impl Read for Tcp {
+    fn read(&mut self, into: &mut [u8]) -> Result<usize> {
+        (&*self.0).read(into)
+    }
+}
+
+impl Write for Tcp {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize> {
+        (&*self.0).write(bytes)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 pub enum Conn {
-    Plain(TcpStream),
-    Client(Box<StreamOwned<ClientConnection, TcpStream>>),
-    Server(Box<StreamOwned<ServerConnection, TcpStream>>),
+    Plain(Tcp),
+    Client(Box<StreamOwned<ClientConnection, Tcp>>),
+    Server(Box<StreamOwned<ServerConnection, Tcp>>),
 }
 
 /// Reads ahead, so what comes after the first lines is not lost.
 pub type Wire = BufReader<Conn>;
 
 impl Conn {
-    pub fn tcp(&self) -> &TcpStream {
+    pub fn tcp(&self) -> &Tcp {
         match self {
             Conn::Plain(tcp) => tcp,
             Conn::Client(tls) => &tls.sock,
@@ -103,11 +139,11 @@ impl Write for Conn {
 pub struct Stop {
     stopped: AtomicBool,
     given: AtomicU64,
-    holds: Mutex<Vec<(u64, TcpStream)>>,
+    holds: Mutex<Vec<(u64, Tcp)>>,
 }
 
 impl Stop {
-    fn holds(&self) -> MutexGuard<'_, Vec<(u64, TcpStream)>> {
+    fn holds(&self) -> MutexGuard<'_, Vec<(u64, Tcp)>> {
         self.holds.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -124,18 +160,18 @@ impl Stop {
     }
 
     /// Has the connection until the answer is dropped. An error when it is stopped already.
-    pub fn hold(self: &Arc<Stop>, tcp: &TcpStream) -> Result<Held> {
+    pub fn hold(self: &Arc<Stop>, tcp: &Tcp) -> Result<Held> {
         let mut holds = self.holds();
         if self.stopped() {
             return Err(ErrorKind::ConnectionAborted.into());
         }
         let number = self.given.fetch_add(1, Ordering::Relaxed);
-        holds.push((number, tcp.try_clone()?));
+        holds.push((number, tcp.clone()));
         Ok(Held(self.clone(), number))
     }
 }
 
-/// The connection is a second handle of the same one, and as long as there is one it is not closed.
+/// The connection is shared, and as long as there is one it is not closed.
 #[derive(Debug)]
 pub struct Held(Arc<Stop>, u64);
 
@@ -379,6 +415,45 @@ mod tests {
         let all = Body::new(&mut from, length).all(100)?;
         assert!(from.is_empty() || from == b"next", "{from:?}");
         Ok(String::from_utf8(all).unwrap())
+    }
+
+    /// Many at once, for Windows took a second handle of about one in fifty for not connected.
+    #[test]
+    fn whoever_is_stopped_is_gone_for_the_other_side() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let (threads, times) = (16, 20);
+        let other = std::thread::spawn(move || {
+            let visit = |tcp: Result<TcpStream>| {
+                std::thread::spawn(move || {
+                    let mut tcp = tcp.unwrap();
+                    let limit = std::time::Duration::from_secs(20);
+                    tcp.set_read_timeout(Some(limit)).unwrap();
+                    assert_eq!(tcp.read(&mut [0]).unwrap(), 0, "it was left waiting");
+                })
+            };
+            let all: Vec<_> = listener
+                .incoming()
+                .take(threads * times)
+                .map(visit)
+                .collect();
+            all.into_iter().filter_map(|t| t.join().err()).count()
+        });
+        let one = move || {
+            let limit = std::time::Duration::from_secs(10);
+            let connect = |_| {
+                let tcp = Tcp::from(TcpStream::connect_timeout(&at, limit).unwrap());
+                let stop = Arc::new(Stop::default());
+                let held = stop.hold(&tcp).unwrap();
+                stop.stop();
+                // The program has it for longer than it takes to end it.
+                (tcp, held)
+            };
+            (0..times).map(connect).collect::<Vec<_>>()
+        };
+        let all: Vec<_> = (0..threads).map(|_| std::thread::spawn(one)).collect();
+        let _kept: Vec<_> = all.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(other.join().unwrap(), 0);
     }
 
     #[test]

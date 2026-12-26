@@ -9,7 +9,7 @@ use rustls::pki_types::ServerName;
 use rustls::{ClientConnection, StreamOwned};
 use socket2::{SockRef, TcpKeepalive};
 
-use crate::http::{Body, Conn, Head, Held, Stop, Wire};
+use crate::http::{Body, Conn, Head, Held, Stop, Tcp, Wire};
 use crate::proto::BASE;
 use crate::tls::{fingerprint, is_another, Identity};
 
@@ -90,7 +90,8 @@ impl Client {
 
     fn connect(&mut self) -> Result<(), Failure> {
         let at = SocketAddr::new(self.at.ip, self.at.port);
-        let mut tcp = TcpStream::connect_timeout(&at, CONNECT).map_err(|_| Failure::Unreachable)?;
+        let tcp = TcpStream::connect_timeout(&at, CONNECT).map_err(|_| Failure::Unreachable)?;
+        let mut tcp = Tcp::from(tcp);
         let held = self.stop.hold(&tcp).map_err(|_| Failure::Broken)?;
         keep_alive(&tcp);
         let limits = tcp.set_read_timeout(Some(CONNECT));
