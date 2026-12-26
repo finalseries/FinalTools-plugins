@@ -54,45 +54,66 @@ jobs:
           echo "lint: $LINT, test: $TEST"
           [[ "$LINT" == success && "$TEST" == success ]]
 
-  # The plug-ins that are for people, as tools/pack.sh lists them: one package job each.
+  # The plug-ins that are for people, as tools/pack.sh lists them, and the groups it packs them in: one package job each.
   released:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     outputs:
       plugins: ${{ steps.list.outputs.plugins }}
+      groups: ${{ steps.list.outputs.groups }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: list
         run: |
-          plugins=$(tools/pack.sh --list | jq -R -s -c 'split("\n") | map(select(. != ""))' | tr -d '\r')
+          lines='split("\n") | map(select(. != ""))'
+          plugins=$(tools/pack.sh --list | jq -R -s -c "$lines" | tr -d '\r')
+          groups=$(tools/pack.sh --groups | jq -R -s -c "$lines" | tr -d '\r')
           echo "$plugins"
-          [[ "$plugins" != "[]" ]]
+          echo "$groups"
+          [[ "$plugins" != "[]" && "$groups" != "[]" ]]
           echo "plugins=$plugins" >> "$GITHUB_OUTPUT"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
-  # The packages people get: built here from what was merged, with no cache, each on a machine of its own while the
-  # checks run. One that the checks do not pass is never signed for: `packages` below does that, after `checks`.
+  # The packages people get: built here from what was merged, with no cache, in five machines (tools/pack.sh --groups)
+  # while the checks run. One that the checks do not pass is never signed for: `packages` below does that, after `checks`.
   package:
-    name: package (${{ matrix.plugin }})
+    name: package (${{ matrix.plugins }})
     needs: released
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        plugin: ${{ fromJSON(needs.released.outputs.plugins) }}
+        plugins: ${{ fromJSON(needs.released.outputs.groups) }}
     env:
-      PLUGIN: ${{ matrix.plugin }}
+      PLUGINS: ${{ matrix.plugins }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: tools/pack.sh "$PLUGIN"
+      # One after the other, each as it would be alone: its own `cargo build -p`, so no other's features reach it, only
+      # in the same target folder, where what the two share is built once. The log folds per plug-in, and the error
+      # names the one that failed.
+      - run: |
+          mkdir -p dist/group
+          for plugin in $PLUGINS; do
+            echo "::group::$plugin"
+            started=$SECONDS
+            if ! tools/pack.sh "$plugin"; then
+              echo "::endgroup::"
+              echo "::error::$plugin: tools/pack.sh failed"
+              exit 1
+            fi
+            mv dist/packages/*.zip dist/group/
+            echo "::endgroup::"
+            echo "package $plugin: $((SECONDS - started)) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: package-${{ matrix.plugin }}
-          path: dist/packages/*.zip
+          name: package-${{ strategy.job-index }}
+          path: dist/group/*.zip
           if-no-files-found: error
           retention-days: 1
 
