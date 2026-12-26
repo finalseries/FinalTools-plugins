@@ -14,8 +14,8 @@ use gpui::{
 };
 
 use super::board::{places, At, Board, Lay};
-use super::over::{circle, has_more, lit, Over};
-use super::parts::{button, chip, faint, key, round, MORE, NEXT};
+use super::over::{circle, has_more, Over};
+use super::parts::{button, chip, faint, key, lit, round, MORE, NEXT};
 use super::theme;
 use crate::home::{self, Entity, Home, Kind};
 use crate::icons;
@@ -401,20 +401,29 @@ impl Board {
     /// One under the other, of which only what is to be seen is drawn.
     fn list(&mut self, lay: &Lay, cx: &mut Context<Self>) -> AnyElement {
         self.rows = lay.used.iter().flatten().cloned().collect();
-        let rows = cx.processor(|board: &mut Board, range: std::ops::Range<usize>, _, cx| {
-            let Some(link) = board.link.clone() else {
-                return Vec::new();
-            };
-            let view = link.view();
-            let begins = range.start;
-            let ids: Vec<String> = board.rows.get(range).unwrap_or_default().to_vec();
-            let rows = ids.iter().enumerate().map(|(at, id)| {
-                let row = view.home.get(id);
-                let row = row.map(|e| board.row(&view, e, begins + at == 0, cx));
-                div().h(px(ROW)).w_full().children(row).into_any_element()
-            });
-            rows.collect()
-        });
+        let rows = cx.processor(
+            |board: &mut Board, range: std::ops::Range<usize>, window: &mut Window, cx| {
+                let Some(link) = board.link.clone() else {
+                    return Vec::new();
+                };
+                let view = link.view();
+                let begins = range.start;
+                // The rows are drawn after it was seen whether anything moves.
+                let known = std::mem::take(&mut board.moves.any);
+                let ids: Vec<String> = board.rows.get(range).unwrap_or_default().to_vec();
+                let rows = ids.iter().enumerate().map(|(at, id)| {
+                    let row = view.home.get(id);
+                    let row = row.map(|e| board.row(&view, e, begins + at == 0, cx));
+                    div().h(px(ROW)).w_full().children(row).into_any_element()
+                });
+                let rows = rows.collect();
+                if board.moves.any && !known {
+                    window.request_animation_frame();
+                }
+                board.moves.any |= known;
+                rows
+            },
+        );
         uniform_list("table", self.rows.len(), rows)
             .flex_1()
             .min_h_0()
@@ -858,13 +867,12 @@ impl Board {
     }
 
     /// Until the house is known.
-    fn coming(&mut self, view: &View, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn coming(&mut self, view: &View, cx: &mut Context<Self>) -> Div {
         let Status::Not(trouble) = view.status else {
             // Mostly it is there before anybody could read this.
             let left = SOON.saturating_sub(self.moves.began.elapsed());
             if !left.is_zero() {
                 self.moves.any = true;
-                window.request_animation_frame();
                 return middle();
             }
             return middle().child(big("正在连接你的 Home Assistant…"));
@@ -898,7 +906,7 @@ impl Board {
         let view = link.view();
         if !view.known {
             let (part, way) = self.moves.turn(Page::Coming, None);
-            let coming = self.coming(&view, window, cx);
+            let coming = self.coming(&view, cx);
             return self.all(
                 Some(&view),
                 coming

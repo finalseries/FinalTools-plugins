@@ -91,7 +91,7 @@ impl Board {
                 }))
                 .into_any_element()
         });
-        let rows: Vec<_> = own.into_iter().chain(rows.take(4)).collect();
+        let rows: Vec<_> = own.into_iter().chain(rows).collect();
         let says = match (looks, rows.is_empty()) {
             (true, _) => "正在找这个网络里的 Home Assistant…".into(),
             (false, true) => {

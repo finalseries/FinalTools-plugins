@@ -34,6 +34,8 @@ const TWICE: Duration = Duration::from_millis(600);
 const RESTS: Duration = Duration::from_millis(250);
 /// Tiles at once. More are in the list of all, which draws only what is to be seen.
 const MOST: usize = 200;
+/// Houses to sign in to that there is room for.
+const HOUSES: usize = 4;
 /// How far Page Up and Page Down go.
 const PAGE: isize = 6;
 
@@ -127,8 +129,9 @@ pub struct Board {
 
     /// What is in the box to look for.
     pub words: String,
-    /// The address somebody signed in to, which is still in the box and nothing to look for.
-    leftover: String,
+    /// The address somebody signed in to, or what is left of it, which is still in the box and nothing to look for. And
+    /// whether some of it was taken away.
+    pub(super) leftover: (String, bool),
     /// The panel was opened by Enter with a text: it is to be done once it is known what is meant.
     entered: bool,
     /// None until the person chose: then it is what there is.
@@ -188,7 +191,7 @@ impl Board {
             address: String::new(),
             house: 0,
             words: String::new(),
-            leftover: String::new(),
+            leftover: Default::default(),
             entered: false,
             at: None,
             kind: None,
@@ -310,7 +313,7 @@ impl Board {
             if !self.folder.keep_account(&account) {
                 self.say("没能保存登录信息，下次要再登录一次", true, cx);
             }
-            self.leftover = std::mem::take(&mut self.address);
+            self.leftover = (std::mem::take(&mut self.address), false);
             (self.token, self.words) = (None, String::new());
             let line = Line::new(account, self.tools.patience, Bell::default());
             self.enter(line, cx);
@@ -359,10 +362,12 @@ impl Board {
             if !self.sign_in.is_waiting() {
                 self.sign_in.wrong(None);
             }
-        } else if self.leftover.starts_with(text) && !text.is_empty() {
-            // It is on its way out.
+        } else if self.leftover.0.starts_with(text) && !text.is_empty() {
+            // It is on its way out, as long as it gets less.
+            self.leftover.1 |= text != self.leftover.0;
+            self.leftover.0 = text.into();
         } else {
-            self.leftover.clear();
+            self.leftover = Default::default();
             self.words = text.into();
             self.to_top();
         }
@@ -452,6 +457,18 @@ impl Board {
         if let Some(id) = self.one.clone() {
             return self.key_on_one(&id, key, held, cx);
         }
+        if self.picked.is_some() && self.aim().is_none() {
+            // What the keys were at is not there any more, and nothing else was meant.
+            self.picked = None;
+            if ["enter", "space", "tab"].contains(&key) {
+                return;
+            }
+        }
+        if key == "enter" && self.leftover.1 {
+            // It is meant after all.
+            self.words = std::mem::take(&mut self.leftover).0;
+            return self.to_top();
+        }
         let typed = !self.words.is_empty();
         match key {
             "enter" if typed => self.take_first(cx),
@@ -495,7 +512,7 @@ impl Board {
         }
     }
 
-    /// Those that can be signed in to with a press: the last one, and those there are around.
+    /// Those that can be signed in to with a press: the last one, and those there are around. All of them are shown.
     pub fn houses(&self) -> Vec<(String, Address)> {
         let state = self.sign_in.state();
         let seen = state.seen.iter().flatten();
@@ -508,6 +525,7 @@ impl Board {
             };
             all.insert(0, own);
         }
+        all.truncate(HOUSES);
         all
     }
 
@@ -572,13 +590,16 @@ impl Board {
         cx.notify();
     }
 
-    /// The one that Tab is for: where the keys are, or else what Enter would take.
+    /// The one that Tab is for: where the keys are, or else what Enter would take. None if the one the keys were at is gone.
     fn aim(&self) -> Option<String> {
         let link = self.link.as_ref()?;
         let view = link.view();
         let lay = self.lay(&view.home);
-        let picked = self.picked.as_ref().filter(|p| lay.find(p).is_some());
-        picked.or(lay.first()).cloned()
+        match &self.picked {
+            Some(picked) => lay.find(picked).and(Some(picked)),
+            None => lay.first(),
+        }
+        .cloned()
     }
 
     /// Enter with words: the one the keys are at, or the first, as it is found now, which may be before it was drawn.

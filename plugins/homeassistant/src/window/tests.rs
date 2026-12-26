@@ -10,6 +10,7 @@ use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTest
 use serde_json::json;
 
 use super::board::{At, Layer, Sure};
+use super::view::Moves;
 use super::*;
 use crate::address::Address;
 use crate::house::{House, MADE, REFRESH};
@@ -495,6 +496,55 @@ fn the_keys_go_through_the_tiles(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_is_gone_is_neither_pressed_nor_is_another_one(cx: &mut TestAppContext) {
+    let (house, folder) = at_home();
+    let mut t = open(&folder, None, cx);
+    t.ready();
+    t.keys("right");
+    let picked = t.picked();
+    assert!(!picked.is_empty());
+    t.read(|b| b.picked = Some("switch.gone".into()));
+    t.keys("enter");
+    assert_eq!((t.picked(), services(&house)), (String::new(), vec![]));
+    t.typed("灯");
+    t.read(|b| b.picked = Some("switch.gone".into()));
+    t.keys("enter tab");
+    t.done();
+    assert_eq!(services(&house).len(), 0);
+}
+
+#[gpui::test]
+fn a_card_that_goes_cannot_be_pressed(cx: &mut TestAppContext) {
+    let (house, folder) = at_home();
+    let mut t = open(&folder, None, cx);
+    t.ready();
+    t.read(|b| b.moves = Moves::new(true));
+    t.read(|b| b.open("light.dim", false));
+    t.rest();
+    let at = t.cx.debug_bounds("switch-light.dim").unwrap().center();
+    t.keys("escape");
+    assert_eq!(t.read(|b| b.layer()), None);
+    t.cx.simulate_click(at, Modifiers::none());
+    t.done();
+    assert!(services(&house).is_empty());
+}
+
+#[gpui::test]
+fn no_more_houses_are_gone_through_than_are_shown(cx: &mut TestAppContext) {
+    let folder = Temporary::new();
+    let mut t = open(&folder, None, cx);
+    let seen = |at| Seen {
+        name: format!("家{at}"),
+        address: Address::read(&format!("192.168.1.{at}")).unwrap(),
+    };
+    t.read(|b| until_signed(&b.sign_in, |s| s.seen.is_some()));
+    t.read(|b| b.sign_in.state().seen = Some((1..=6).map(seen).collect()));
+    t.keys("down down down down down down");
+    assert_eq!(t.read(|b| b.house), 3);
+    assert!(t.cx.debug_bounds("house-3").is_some() && t.cx.debug_bounds("house-4").is_none());
+}
+
+#[gpui::test]
 fn a_slider_is_set_where_it_is_let_go(cx: &mut TestAppContext) {
     let (house, folder) = at_home();
     let mut t = open(&folder, None, cx);
@@ -526,11 +576,19 @@ fn a_slider_is_set_where_it_is_let_go(cx: &mut TestAppContext) {
     };
     assert_eq!(t.read(value), 25);
     assert_eq!(t.read(|b| b.layer()), Some(Layer::One));
+    // The keys have nothing to say while the pointer has it.
+    t.cx.simulate_mouse_down(at(0.9), left, none);
+    t.keys("down down");
+    t.cx.simulate_mouse_move(at(0.25), left, none);
+    t.cx.simulate_mouse_up(at(0.25), left, none);
+    t.done();
+    let data = house.state().calls[1]["service_data"].clone();
+    assert_eq!(data, json!({"brightness_pct": 25}));
     // The keys set it once, when they rest, or when the page goes.
     t.keys("up up down up escape");
     t.done();
-    assert_eq!(house.state().calls.len(), 2);
-    let data = house.state().calls[1]["service_data"].clone();
+    assert_eq!(house.state().calls.len(), 3);
+    let data = house.state().calls[2]["service_data"].clone();
     assert_eq!(data, json!({"brightness_pct": 35}));
 }
 
@@ -634,6 +692,14 @@ fn an_address_is_typed_in_finaltools_box(cx: &mut TestAppContext) {
     let words = |t: &mut Test| t.read(|b| b.words.clone());
     t.typed(&address[..address.len() - 3]);
     assert_eq!(words(&mut t), "");
+    // Written on it is something, and so is what somebody presses Enter for.
+    t.typed(&address[..3]);
+    t.keys("enter");
+    assert_eq!(words(&mut t), address[..3]);
+    t.read(|b| b.leftover = (address.clone(), false));
+    t.typed(&address[..3]);
+    t.typed(&address[..4]);
+    assert_eq!(words(&mut t), address[..4]);
     t.typed("灯");
     assert_eq!(words(&mut t), "灯");
 }

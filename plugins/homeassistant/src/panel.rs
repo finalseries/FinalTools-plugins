@@ -158,6 +158,8 @@ impl Panel {
             self.link = Some(self.desktop.link(account.clone()));
             self.account = Some(account);
             (self.token, self.looks, self.page) = (None, false, Page::List);
+            // What the panel was opened with was not meant for this house.
+            self.entered = false;
         }
         if let Some(link) = &self.link {
             let said = link.view().take_said();
@@ -446,10 +448,22 @@ impl Panel {
             Waits::Nothing => {}
             waits => {
                 let says = match waits {
+                    Waits::Person(_) if state.wrong.is_some() => {
+                        "在浏览器里打开这个网址登录。登录后这里会自己继续"
+                    }
                     Waits::Person(_) => "请在刚打开的浏览器页面里登录。登录后这里会自己继续",
                     _ => "正在连接…",
                 };
                 all.push(text("waits", TextStyle::Body, says));
+                // Without a browser the person takes the address from here.
+                if let (Waits::Person(page), Some(_)) = (waits, &state.wrong) {
+                    let page = Ui::TextField {
+                        value: page.clone(),
+                        placeholder: String::new(),
+                        masked: false,
+                    };
+                    all.push(node("page", page));
+                }
                 all.push(node("coming", Ui::Progress { value: None }));
                 all.push(actions(vec![action("give-up", "取消", "ctrl+u")]));
                 return column(all);

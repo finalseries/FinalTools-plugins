@@ -390,6 +390,47 @@ fn who_is_not_signed_in_does_it_from_the_panel() {
 }
 
 #[test]
+fn what_opened_the_panel_is_not_done_in_a_house_that_is_signed_in_to_later() {
+    let (house, folder) = (furnished(), Temporary::new());
+    let (mut panel, woken) = nobody(&house, &folder);
+    panel.event(Event::Entered {
+        text: "客厅主灯".into(),
+    });
+    until_seen(&mut panel, &woken, "我的家");
+    panel.event(Event::RowClicked {
+        list: "houses".into(),
+        row: "house-0".into(),
+    });
+    until_seen(&mut panel, &woken, "主灯");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(house.state().calls.is_empty());
+}
+
+#[test]
+fn without_a_browser_the_address_is_there_to_be_copied() {
+    let (house, folder) = (furnished(), Temporary::new());
+    let (wake, woken) = channel();
+    let mut ways = ways(Vec::new(), None).0;
+    ways.browse = Arc::new(|_| false);
+    let fake = Fake {
+        ways,
+        wake,
+        let_go: Arc::new(AtomicBool::new(true)),
+    };
+    let remote = ft_plugin_guest::Host::default().remote();
+    let mut panel = Panel::new(remote, Box::new(fake), folder.0.clone());
+    panel.draw();
+    panel.event(Event::Submitted {
+        id: "address".into(),
+        value: house.address.to_string(),
+    });
+    until_seen(&mut panel, &woken, "没能打开浏览器");
+    let tree = panel.drawn.as_ref().unwrap();
+    let page = tree.find("page").map(|n| n.kind.clone());
+    assert!(matches!(page, Some(Ui::TextField { value, .. }) if value.starts_with("http")));
+}
+
+#[test]
 fn a_token_is_pasted_where_nobody_can_read_it() {
     let (house, folder) = (furnished(), Temporary::new());
     let made = "a-token-the-person-made";

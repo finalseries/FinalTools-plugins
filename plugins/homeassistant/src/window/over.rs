@@ -10,7 +10,9 @@ use gpui::{
 };
 
 use super::board::{Asks, Board, Sure};
-use super::parts::{button, chip, faint, key, round, shadow, strong, toggle, CLOSE, STAR, STARRED};
+use super::parts::{
+    button, chip, faint, key, lit, round, shadow, strong, toggle, CLOSE, STAR, STARRED,
+};
 use super::theme;
 use super::view::SIDE;
 use crate::home::{short, Call, Dial, Entity, Kind};
@@ -136,6 +138,10 @@ impl Board {
             "pagedown" => -5,
             _ => return,
         };
+        // The pointer has the slider, until it lets go.
+        if self.pulls {
+            return;
+        }
         let line = *self.line.get_or_insert(0);
         match lines.get(line) {
             Some(Line::Dial(dial)) => {
@@ -179,7 +185,8 @@ impl Board {
     ) -> Option<AnyElement> {
         let card = match over {
             Over::Menu => {
-                let menu = self.menu_card(cx).opacity(part).bottom(px(46. + 6. * part));
+                let menu = self.menu_card(cx).children(goes.then(still));
+                let menu = menu.opacity(part).bottom(px(46. + 6. * part));
                 return Some(
                     self.behind("menu-behind", goes, cx)
                         .child(menu)
@@ -198,7 +205,8 @@ impl Board {
             .items_center()
             .justify_center()
             .child(
-                card.id("card")
+                card.children(goes.then(still))
+                    .id("card")
                     .occlude()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .relative()
@@ -612,13 +620,9 @@ fn modes(entity: &Entity, cx: &mut Context<Board>) -> Div {
         .children(modes)
 }
 
-/// How far something that is on, or is not, is on its way there.
-pub fn lit(on: bool, part: f32) -> f32 {
-    if on {
-        part
-    } else {
-        1. - part
-    }
+/// Lies over a card that goes, so that nothing of it can be pressed any more.
+fn still() -> Div {
+    div().absolute().inset_0().occlude()
 }
 
 pub fn circle(size: f32) -> Div {

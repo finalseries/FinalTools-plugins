@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::pin;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -47,14 +47,20 @@ struct Way {
     mail: Mail<Ask>,
     /// Told that there is to be a window.
     begin: OnceLock<Mutex<Sender<()>>>,
-    /// There cannot be one.
-    fails: OnceLock<()>,
+    /// There cannot be one. Held while something is asked, so that nothing is left behind in the box.
+    fails: Mutex<bool>,
 }
 
 static WAY: OnceLock<Way> = OnceLock::new();
 
 fn way() -> &'static Way {
     WAY.get_or_init(Way::default)
+}
+
+impl Way {
+    fn fails(&self) -> MutexGuard<'_, bool> {
+        self.fails.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// FinalTools has a place for the window: what draws it is made ready.
@@ -68,9 +74,11 @@ pub fn begin() {
 }
 
 pub fn ask(ask: Ask) {
-    if way().fails.get().is_none() {
+    let fails = way().fails();
+    if !*fails {
         return way().mail.send(ask);
     }
+    drop(fails);
     if let Ask::Show(begin) = ask {
         failed(&begin.remote);
     }
@@ -89,7 +97,10 @@ pub fn run() {
     let _ = way().begin.set(Mutex::new(tx));
     std::thread::spawn(|| ft_plugin_guest::run::<HomeAssistant>());
     // What draws windows takes memory, which the panel of an older FinalTools has no use for.
-    if begins.recv().is_ok() {
+    let begun = begins.recv();
+    // It begins once.
+    drop(begins);
+    if begun.is_ok() {
         start();
     }
     loop {
@@ -99,7 +110,7 @@ pub fn run() {
 
 fn start() {
     let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
-        let _ = way().fails.set(());
+        *way().fails() = true;
         // What was asked for until now is not answered by anybody else.
         let mut waits = Context::from_waker(Waker::noop());
         while let Poll::Ready(waited) = pin!(way().mail.next()).poll(&mut waits) {
@@ -181,17 +192,18 @@ impl Desk {
                 cx.new(|cx| Board::new(begin, place, cx))
             })
         });
-        let window = window.await.ok().filter(|window| {
+        self.window = window.await.ok();
+        let stands = self.window.as_ref().is_some_and(|window| {
             let stands = window.update(cx, |board, _, _| {
                 board.tell();
                 board.stands()
             });
             stands.unwrap_or(false)
         });
-        if window.is_none() {
+        if !stands {
+            self.leave(cx).await;
             failed(&remote);
         }
-        self.window = window;
     }
 
     /// The window goes, and what was pressed last is done before the connection does.

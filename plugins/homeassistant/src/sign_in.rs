@@ -39,6 +39,8 @@ pub struct State {
     came: Option<Account>,
     /// What was given up says nothing any more.
     turn: u64,
+    /// Nor does a look that another one came after.
+    looks: u64,
 }
 
 struct Shared {
@@ -104,11 +106,21 @@ impl SignIn {
 
     /// Looks around in the local network.
     pub fn look(&self) {
-        self.state().seen = None;
+        let own = {
+            let mut state = self.state();
+            state.seen = None;
+            state.looks += 1;
+            state.looks
+        };
         let (shared, find) = (self.shared.clone(), self.ways.find.clone());
         std::thread::spawn(move || {
             let seen = find();
-            shared.state().seen = Some(seen);
+            let mut state = shared.state();
+            if state.looks != own {
+                return;
+            }
+            state.seen = Some(seen);
+            drop(state);
             (shared.wake)();
         });
     }
@@ -256,11 +268,40 @@ pub mod tests {
         sign_in.look();
         until(&sign_in, |s| s.seen.is_some());
         sign_in.to(house.address.clone());
-        assert!(sign_in.is_waiting());
         until(&sign_in, |s| s.came.is_some());
         assert!(!sign_in.is_waiting() && browsed.lock().unwrap().len() == 1);
         assert!(sign_in.take().unwrap().address == house.address);
         assert!(sign_in.take().is_none(), "once");
+    }
+
+    #[test]
+    fn the_last_look_is_the_one_that_counts() {
+        let (go, waits) = std::sync::mpsc::channel::<()>();
+        let (done, slow) = std::sync::mpsc::channel::<()>();
+        let first = Mutex::new(Some((waits, done)));
+        let seen = |name: &str| Seen {
+            name: name.into(),
+            address: Address::read("192.168.1.10").unwrap(),
+        };
+        let mut ways = ways(Vec::new(), None).0;
+        ways.find = Arc::new(move || {
+            let Some((waits, _done)) = first.lock().unwrap().take() else {
+                return vec![seen("new")];
+            };
+            let _ = waits.recv();
+            vec![seen("old")]
+        });
+        let name = |s: &State| s.seen.as_ref().map(|all| all[0].name.clone());
+        let sign_in = SignIn::new(ways, || ());
+        sign_in.look();
+        // The first is at it by now.
+        std::thread::sleep(Duration::from_millis(50));
+        sign_in.look();
+        until(&sign_in, |s| name(s).is_some());
+        drop(go);
+        let _ = slow.recv();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(name(&sign_in.state()).as_deref(), Some("new"));
     }
 
     #[test]

@@ -118,9 +118,18 @@ pub fn key(name: impl Into<SharedString>) -> Div {
         .child(name.into())
 }
 
+/// How far something that is on, or is not, is on its way there.
+pub fn lit(on: bool, part: f32) -> f32 {
+    if on {
+        part
+    } else {
+        1. - part
+    }
+}
+
 pub fn toggle(id: impl Into<SharedString>, on: bool, part: f32) -> Stateful<Div> {
     let id = id.into();
-    let at = if on { part } else { 1. - part };
+    let at = lit(on, part);
     div()
         .id(id.clone())
         .debug_selector(|| id.into())
