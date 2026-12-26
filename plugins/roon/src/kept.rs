@@ -4,13 +4,49 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
 use crate::keys::Keys;
 use crate::win;
+
+/// Where the music comes from.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    YouTube,
+    #[default]
+    #[serde(other)]
+    Roon,
+}
+
+/// How YouTube is played.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Tube {
+    /// By a browser that is not seen, instead of by yt-dlp.
+    pub compat: bool,
+    /// Of a hundred.
+    pub volume: f64,
+    pub muted: bool,
+    pub shuffle: bool,
+    /// Music like it when the queue is over.
+    pub radio: bool,
+}
+
+impl Default for Tube {
+    fn default() -> Tube {
+        Tube {
+            compat: false,
+            volume: 100.0,
+            muted: false,
+            shuffle: false,
+            radio: true,
+        }
+    }
+}
 
 /// How the window is.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -39,6 +75,8 @@ pub struct Kept {
     pub shown: Option<String>,
     pub keys: Keys,
     pub look: Look,
+    pub source: Source,
+    pub tube: Tube,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
 }
@@ -49,15 +87,16 @@ impl Kept {
         serde_json::from_slice(record).unwrap_or_default()
     }
 
-    /// Something works without the window: a hotkey, or what is shown over the input box of a server that let this in.
+    /// Something works without the window: a hotkey, or what is shown over the input box, of a server that let this in or of
+    /// what goes on playing here.
     pub fn works_alone(&self) -> bool {
-        self.keys != Keys::default() || self.may_connect()
+        self.keys != Keys::default() || self.may_connect() || self.source == Source::YouTube
     }
 
-    /// Whether the server used last gave its leave.
+    /// Whether there is a server to connect to, the one used last, which gave its leave.
     pub fn may_connect(&self) -> bool {
         let server = self.server.as_ref();
-        server.is_some_and(|s| self.tokens.contains_key(s))
+        self.source == Source::Roon && server.is_some_and(|s| self.tokens.contains_key(s))
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -80,6 +119,11 @@ impl Store {
             file: folder.join("hotkeys.bin"),
             last: Arc::default(),
         }
+    }
+
+    /// Where the plug-in keeps its files.
+    pub fn folder(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new(""))
     }
 
     fn last(&self) -> std::sync::MutexGuard<'_, Option<Kept>> {
@@ -141,6 +185,12 @@ mod tests {
                 front: false,
                 lyrics: true,
             },
+            source: Source::YouTube,
+            tube: Tube {
+                compat: true,
+                volume: 30.0,
+                ..Tube::default()
+            },
             saved: 3,
         };
         assert_eq!(Kept::read(&kept.write()), kept);
@@ -151,6 +201,22 @@ mod tests {
                 .unwrap(),
             "s"
         );
+        // A source from a later version is none that is known here.
+        let later = Kept::read(b"{\"source\":\"spotify\",\"tube\":{\"volume\":5}}");
+        assert_eq!((later.source, later.tube.volume), (Source::Roon, 5.0));
+        assert!(later.tube.radio);
+    }
+
+    #[test]
+    fn with_youtube_no_server_is_connected_to() {
+        let mut kept = Kept {
+            server: Some("s".into()),
+            tokens: [("s".into(), "t".into())].into(),
+            ..Kept::default()
+        };
+        assert!(kept.may_connect() && kept.works_alone());
+        kept.source = Source::YouTube;
+        assert!(!kept.may_connect() && kept.works_alone());
     }
 
     #[test]

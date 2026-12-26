@@ -1,0 +1,392 @@
+//! YouTube Music as a server's browser: lists that are opened one after the other, in each session by itself, and what can
+//! be done with what is in them. It answers as [`crate::browse`] reads, so the search and the window are the same for both.
+
+use std::collections::HashMap;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use super::api::{tracks, Client, Found, Kind, Link, List, Wrong};
+use super::deck::Track;
+use super::Heard;
+use crate::browse::Act;
+use crate::link::Input;
+use crate::lock;
+
+/// Searched for, it is the person's own lists. Nobody can type it.
+pub const LIBRARY: &str = "\u{0}library";
+
+/// What there is to search for, as the server would call it.
+const KINDS: [(&str, Kind); 5] = [
+    ("Tracks", Kind::Song),
+    ("Videos", Kind::Video),
+    ("Albums", Kind::Album),
+    ("Artists", Kind::Artist),
+    ("Playlists", Kind::Playlist),
+];
+
+#[derive(Clone)]
+enum Node {
+    /// All of a kind that is found with these words.
+    Group(&'static str, Kind, String),
+    Track(Track),
+    List(List),
+    /// All songs of the list it is in, which is called this.
+    Whole(&'static str, Arc<Vec<Track>>),
+    Does(&'static str, Act, Arc<Vec<Track>>),
+}
+
+impl Node {
+    fn told(&self, key: String) -> Value {
+        let (title, subtitle, image, hint) = match self {
+            // How many there are is not known before it is opened.
+            Node::Group(name, ..) => (*name, "1 Results", None, "list"),
+            Node::Track(track) => {
+                // One with nothing here would be a word of the server's own.
+                let by = match track.artist.as_str() {
+                    "" => "YouTube",
+                    artist => artist,
+                };
+                (
+                    track.title.as_str(),
+                    by,
+                    track.image.as_ref(),
+                    "action_list",
+                )
+            }
+            Node::List(list) => {
+                let of = (list.title.as_str(), list.subtitle.as_str());
+                (of.0, of.1, list.image.as_ref(), "list")
+            }
+            Node::Whole(name, _) => (*name, "", None, "action_list"),
+            Node::Does(name, ..) => (*name, "", None, "action"),
+        };
+        json!({
+            "title": title, "subtitle": subtitle, "image_key": image, "hint": hint, "item_key": key,
+        })
+    }
+}
+
+/// What can be done with these.
+fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
+    let all = [
+        ("Play Now", Act::Now),
+        ("Shuffle", Act::Shuffle),
+        ("Add Next", Act::Next),
+        ("Queue", Act::Queue),
+        ("Start Radio", Act::Radio),
+    ];
+    let one = |(name, act)| Node::Does(name, act, tracks.clone());
+    all.into_iter().map(one).collect()
+}
+
+fn nodes(found: Vec<Found>) -> Vec<Node> {
+    let node = |f| match f {
+        Found::Track(track) => Node::Track(track),
+        Found::List(list) => Node::List(list),
+    };
+    found.into_iter().map(node).collect()
+}
+
+#[derive(Default)]
+struct Session {
+    /// Each with a number that none before it had, so that the key of an item is good for its own list only.
+    open: Vec<(Vec<Node>, u64)>,
+    lists: u64,
+}
+
+impl Session {
+    fn enter(&mut self, nodes: Vec<Node>) {
+        self.lists += 1;
+        self.open.push((nodes, self.lists));
+    }
+
+    fn about(&self) -> Option<Value> {
+        let (nodes, _) = self.open.last()?;
+        Some(json!({"level": self.open.len() - 1, "count": nodes.len()}))
+    }
+
+    fn load(&self, body: &Value) -> Option<Value> {
+        let (nodes, number) = self.open.last()?;
+        if body["level"].as_u64()? as usize + 1 != self.open.len() {
+            return None;
+        }
+        let number_of = |name: &str| Some(body[name].as_u64()? as usize);
+        let (from, count) = (number_of("offset")?, number_of("count")?);
+        let part = nodes.iter().enumerate().skip(from).take(count);
+        let part: Vec<Value> = part
+            .map(|(n, node)| node.told(format!("{number}:{n}")))
+            .collect();
+        Some(json!({"list": self.about()?, "items": part}))
+    }
+
+    fn picked(&self, key: &str) -> Option<Node> {
+        let (nodes, number) = self.open.last()?;
+        let (of, at) = key.split_once(':')?;
+        (of.parse() == Ok(*number)).then_some(())?;
+        nodes.get(at.parse::<usize>().ok()?).cloned()
+    }
+}
+
+#[derive(Clone)]
+pub struct Shelf {
+    client: Client,
+    /// To the thread that plays.
+    back: Sender<Input>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<Session>>>>>,
+}
+
+impl Shelf {
+    pub fn new(client: Client, back: Sender<Input>) -> Shelf {
+        Shelf {
+            client,
+            back,
+            sessions: Arc::default(),
+        }
+    }
+
+    /// Answers a request to the browser, on a thread of its own: it may take as long as the internet does.
+    pub fn call(&self, method: &'static str, body: Value, answer: Sender<Value>) {
+        let own = self.clone();
+        std::thread::spawn(move || {
+            if let Some(done) = own.answer(method, &body) {
+                let _ = answer.send(done);
+            }
+        });
+    }
+
+    fn answer(&self, method: &str, body: &Value) -> Option<Value> {
+        let name = body["multi_session_key"].as_str()?;
+        let session = lock(&self.sessions).entry(name.into()).or_default().clone();
+        let mut session = lock(&session);
+        match method {
+            "browse" => self.browse(&mut session, body),
+            "load" => session.load(body),
+            _ => None,
+        }
+    }
+
+    fn browse(&self, session: &mut Session, body: &Value) -> Option<Value> {
+        let found = if let Some(text) = body["input"].as_str() {
+            session.open.clear();
+            self.search(text)
+        } else if let Some(levels) = body["pop_levels"].as_u64() {
+            let left = session.open.len().checked_sub(levels as usize)?;
+            session.open.truncate(left);
+            let (nodes, _) = session.open.pop()?;
+            Ok(nodes)
+        } else {
+            match session.picked(body["item_key"].as_str()?)? {
+                Node::Does(_, act, tracks) => {
+                    let _ = self.back.send(Input::Tube(Heard::Do(act, tracks)));
+                    return Some(json!({"action": "none"}));
+                }
+                Node::Group(_, kind, text) => self.client.search(kind, &text).map(nodes),
+                Node::List(list) => self.list(&list),
+                Node::Track(track) => {
+                    let mut acts = acts(Arc::new(vec![track]));
+                    acts.retain(|a| !matches!(a, Node::Does(_, Act::Shuffle, _)));
+                    Ok(acts)
+                }
+                Node::Whole(_, tracks) => Ok(acts(tracks)),
+            }
+        };
+        match found {
+            Ok(nodes) => {
+                session.enter(nodes);
+                Some(json!({"action": "list", "list": session.about()?}))
+            }
+            Err(Wrong::Silent) => None,
+            Err(Wrong::SignedOut) => {
+                let _ = self.back.send(Input::Tube(Heard::SignedOut));
+                None
+            }
+            Err(Wrong::Busy) => {
+                let _ = self.back.send(Input::Tube(Heard::Busy));
+                None
+            }
+        }
+    }
+
+    fn search(&self, text: &str) -> Result<Vec<Node>, Wrong> {
+        if text == LIBRARY {
+            return self.client.library().map(nodes);
+        }
+        let Some(link) = Link::read(text) else {
+            let group = |(name, kind)| Node::Group(name, kind, text.into());
+            return Ok(KINDS.map(group).into());
+        };
+        let mut found = Vec::new();
+        if let Some(song) = link.song {
+            found.push(Node::Track(self.client.song(&song)?));
+        }
+        if let Some(list) = link.list {
+            let id = format!("VL{list}");
+            let (title, songs) = self.client.list(&id)?;
+            let image = songs.iter().find_map(|s| match s {
+                Found::Track(track) => track.image.clone(),
+                Found::List(_) => None,
+            });
+            found.push(Node::List(List {
+                kind: Kind::Playlist,
+                id,
+                title,
+                subtitle: format!("{} 首", songs.len()),
+                image,
+            }));
+        }
+        Ok(found)
+    }
+
+    fn list(&self, list: &List) -> Result<Vec<Node>, Wrong> {
+        let (_, found) = self.client.list(&list.id)?;
+        let songs = tracks(found.clone());
+        let name = match list.kind {
+            Kind::Album => "Play Album",
+            Kind::Artist => "Play Artist",
+            _ => "Play Playlist",
+        };
+        let whole = (!songs.is_empty()).then(|| Node::Whole(name, Arc::new(songs)));
+        Ok(whole.into_iter().chain(nodes(found)).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::api::tests::line;
+    use super::super::api::{Ask, Fetch};
+    use super::*;
+    use crate::finder::{Entry, Finder, Section};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::{Duration, Instant};
+
+    fn site(ask: &Ask) -> Option<(u32, Vec<u8>)> {
+        let body: Value = serde_json::from_slice(ask.body.as_ref()?).ok()?;
+        let song = |id, title| line(id, title, &[("林夜", "")], "3:00");
+        let list = |id: &str| {
+            let runs = json!({"runs": [{"text": "夜里听"}]});
+            json!({"musicTwoRowItemRenderer": {
+                "title": runs, "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
+        };
+        let answer = if ask.url.contains("/search") {
+            // One of each, of which only one is of the kind that is asked for.
+            json!([song("aaaaaaaaaaa", "月光"), list("VLPL1")])
+        } else if body["browseId"] == "FEmusic_liked_playlists" {
+            json!([list("VLLM")])
+        } else {
+            json!({"musicPlaylistShelfRenderer": [song("aaaaaaaaaaa", "月光"), song("bbbbbbbbbbb", "潮汐")]})
+        };
+        Some((200, answer.to_string().into_bytes()))
+    }
+
+    fn test() -> (Finder, Receiver<(Act, usize)>) {
+        let (orders, inputs) = channel();
+        let (say, done) = channel();
+        let fetch: Fetch = Arc::new(site);
+        let shelf = Shelf::new(Client::new(fetch, None), orders.clone());
+        std::thread::spawn(move || {
+            for input in inputs {
+                match input {
+                    Input::Call {
+                        method,
+                        body,
+                        answer,
+                    } => shelf.call(method, body, answer),
+                    Input::Tube(Heard::Do(act, tracks)) => say.send((act, tracks.len())).unwrap(),
+                    _ => {}
+                }
+            }
+        });
+        (Finder::new(orders, Arc::new(|| ())), done)
+    }
+
+    fn until<T>(mut is: impl FnMut() -> Option<T>) -> T {
+        let by = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(is) = is() {
+                return is;
+            }
+            assert!(Instant::now() < by);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn found(finder: &Finder) -> Arc<Vec<Section>> {
+        until(|| finder.found().filter(|f| !f.busy)).sections
+    }
+
+    fn opened(finder: &Finder) -> Arc<Vec<Entry>> {
+        until(|| finder.opened().filter(|o| !o.busy)).entries
+    }
+
+    #[test]
+    fn the_finder_walks_through_it_as_through_a_server() {
+        let (finder, done) = test();
+        let soon = Duration::from_secs(10);
+        finder.search("月光", super::super::OUTPUT);
+        let sections = found(&finder);
+        let kinds: Vec<_> = sections.iter().map(|s| s.kind.unwrap()).collect();
+        use crate::finder::Kind;
+        assert_eq!(kinds, [Kind::Track, Kind::Playlist, Kind::Video]);
+        let song = sections[0].entries[0].clone();
+        assert_eq!(
+            (song.title.as_str(), song.subtitle.as_str(), song.opens),
+            ("月光", "林夜", false)
+        );
+        finder.act(&song, Act::Next, super::super::OUTPUT);
+        assert_eq!(done.recv_timeout(soon), Ok((Act::Next, 1)));
+        until(|| (!finder.acting()).then_some(()));
+        let list = sections[1].entries[0].clone();
+        assert!(list.opens);
+        finder.act(&list, Act::Shuffle, super::super::OUTPUT);
+        assert_eq!(done.recv_timeout(soon), Ok((Act::Shuffle, 2)));
+        until(|| (!finder.acting()).then_some(()));
+        finder.open(&list, super::super::OUTPUT);
+        let songs = opened(&finder);
+        assert_eq!(songs.len(), 2);
+        finder.act(&songs[1], Act::Now, super::super::OUTPUT);
+        assert_eq!(done.recv_timeout(soon), Ok((Act::Now, 1)));
+    }
+
+    #[test]
+    fn an_address_and_the_own_lists_are_found() {
+        let (finder, _done) = test();
+        finder.search(
+            "https://music.youtube.com/playlist?list=PL1",
+            super::super::OUTPUT,
+        );
+        let sections = found(&finder);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].entries[0].subtitle, "2 首");
+        assert!(sections[0].entries[0].opens);
+        finder.library(super::super::OUTPUT);
+        let lists = opened(&finder);
+        assert_eq!((lists.len(), lists[0].title.as_str()), (1, "夜里听"));
+        finder.open(&lists[0], super::super::OUTPUT);
+        assert_eq!(opened(&finder).len(), 2);
+    }
+
+    #[test]
+    fn a_key_is_good_for_its_own_list_only() {
+        let (back, _) = channel();
+        let fetch: Fetch = Arc::new(site);
+        let shelf = Shelf::new(Client::new(fetch, None), back);
+        let ask = |method: &str, mut body: Value| {
+            body["multi_session_key"] = json!("a");
+            shelf.answer(method, &body)
+        };
+        assert_eq!(
+            ask("load", json!({"level": 0, "offset": 0, "count": 1})),
+            None
+        );
+        assert_eq!(
+            ask("browse", json!({"input": "x"})).unwrap()["list"]["level"],
+            0
+        );
+        assert!(ask("browse", json!({"item_key": "1:0"})).is_some());
+        assert_eq!(ask("browse", json!({"item_key": "1:0"})), None);
+        assert_eq!(ask("browse", json!({"pop_levels": 9})), None);
+        assert_eq!(ask("else", json!({})), None);
+    }
+}

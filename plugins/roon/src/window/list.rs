@@ -25,6 +25,7 @@ pub(super) fn kind(kind: Option<Kind>) -> &'static str {
         Some(Kind::Composer) => "作曲家",
         Some(Kind::Work) => "作品",
         Some(Kind::Playlist) => "歌单",
+        Some(Kind::Video) => "视频",
         Some(Kind::Other) => "其他",
     }
 }
@@ -204,6 +205,7 @@ impl Board {
                 heading("接下来")
                     .when(count > 0, |d| d.child(faint(format!("{count} 首"))))
                     .child(div().flex_1())
+                    .children(self.library_pill(cx))
                     .children(settings.map(|s| self.toggles(s, live, cx))),
             )
             .child(body)
@@ -362,9 +364,11 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let on = now.radio;
-        let words = match on {
-            true => "Roon Radio：开。队列播完后继续放类似的音乐",
-            false => "Roon Radio：队列播完后继续放类似的音乐",
+        let words = match (self.tube().is_some(), on) {
+            (false, true) => "Roon Radio：开。队列播完后继续放类似的音乐",
+            (false, false) => "Roon Radio：队列播完后继续放类似的音乐",
+            (true, true) => "相似音乐：开。队列播完后继续放类似的音乐",
+            (true, false) => "队列播完后继续放类似的音乐",
         };
         self.toggle("radio", of, on, words, "auto_radio", (!on).into(), live, cx)
     }
@@ -538,7 +542,11 @@ impl Board {
             return match (found.busy, found.failed) {
                 (true, _) => waiting().into_any_element(),
                 (_, true) => {
-                    note("没能搜索", "Roon 没有回答，按 Enter 再试一次").into_any_element()
+                    let how = match self.tube() {
+                        None => "Roon 没有回答，按 Enter 再试一次",
+                        Some(_) => "YouTube 没有回答，按 Enter 再试一次",
+                    };
+                    note("没能搜索", how).into_any_element()
                 }
                 _ if !found.sections.is_empty() => {
                     let what = kind(self.panel.as_ref().and_then(|p| p.only));
@@ -614,6 +622,7 @@ impl Board {
         });
         let back = button("back", icons::back, (30., 18.), "返回", Some(back));
         let head = match &opened.of {
+            None if opened.own => titled("我的歌单", back),
             None => titled(kind(opened.kind), back),
             Some(of) => {
                 let picture = self.small(of.image.as_ref());
@@ -665,7 +674,17 @@ impl Board {
         self.rows = Rows::Entries(entries.clone());
         let body = match (entries.is_empty(), opened.busy, opened.failed) {
             (true, true, _) => waiting().into_any_element(),
-            (true, _, true) => note("没能打开", "Roon 没有回答，返回后再试一次").into_any_element(),
+            (true, _, true) => {
+                let how = match self.tube() {
+                    None => "Roon 没有回答，返回后再试一次",
+                    Some(_) => "YouTube 没有回答，返回后再试一次",
+                };
+                note("没能打开", how).into_any_element()
+            }
+            (true, ..) if opened.own => {
+                let how = "在 YouTube Music 里建立或收藏的歌单会显示在这里";
+                note("还没有歌单", how).into_any_element()
+            }
             (true, ..) => note("里面没有内容", "可以直接播放").into_any_element(),
             _ => {
                 let count = entries.len();
@@ -693,7 +712,20 @@ impl Board {
 
     /// Before there is a zone to show.
     pub(super) fn before(&mut self, view: View, cx: &mut Context<Self>) -> AnyElement {
+        let other = match view {
+            View::Zones(_) => None,
+            _ => self.instead_of_server(cx),
+        };
+        let body = self.before_zones(view, cx);
+        let Some(other) = other else { return body };
+        let both = div().flex_1().min_h_0().flex().flex_col();
+        both.child(body).child(other).into_any_element()
+    }
+
+    fn before_zones(&mut self, view: View, cx: &mut Context<Self>) -> AnyElement {
         match view {
+            // It is there in a moment.
+            _ if self.tube().is_some() => waiting().into_any_element(),
             View::Zones(zones) if !zones.all.is_empty() => self.zones(&zones, cx),
             View::Zones(_) => {
                 note("没有播放区域", "在 Roon 的「设置 → 音频」里启用一个音箱").into_any_element()
