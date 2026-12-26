@@ -149,9 +149,13 @@ impl Kept {
     /// None for what a newer version kept, or nobody.
     pub fn read(record: &[u8]) -> Option<Kept> {
         let mut value: serde_json::Value = serde_json::from_slice(record).ok()?;
-        // It was a text for a while, which did not say whose model it is.
-        if value["first_model"].is_string() {
-            value["first_model"].take();
+        // It had another name for a while, and before that it was a text, which did not say
+        // whose model it is.
+        if let Some(value) = value.as_object_mut() {
+            let named = value.remove("model_of_first");
+            if !value.get("first_model").is_some_and(|m| m.is_array()) {
+                value.insert("first_model".into(), named.unwrap_or_default());
+            }
         }
         let version = value["v"].as_u64()?;
         let mut kept = match version {
@@ -281,6 +285,18 @@ mod tests {
         record["first_model"] = "".into();
         let read = Kept::read(&serde_json::to_vec(&record).unwrap());
         assert_eq!(Kept::read(&kept.record()), Some(kept.clone()));
+        // Under the name it had for a while, with nothing or a text under this one.
+        for before in [None, Some("")] {
+            let mut record: serde_json::Value = serde_json::from_slice(&kept.record()).unwrap();
+            let fields = record.as_object_mut().unwrap();
+            let model = fields.remove("first_model").unwrap();
+            fields.insert("model_of_first".into(), model);
+            if let Some(text) = before {
+                fields.insert("first_model".into(), text.into());
+            }
+            let read = Kept::read(&serde_json::to_vec(&record).unwrap());
+            assert_eq!(read, Some(kept.clone()));
+        }
         kept.first_model = None;
         assert_eq!(read, Some(kept));
     }
