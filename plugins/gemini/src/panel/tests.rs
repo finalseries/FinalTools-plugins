@@ -1,15 +1,38 @@
 use std::sync::{Arc, Mutex};
 
 use ft_plugin_guest::core::protocol::Header;
-use ft_plugin_guest::core::ui::{Action, Kind};
+use ft_plugin_guest::core::ui::{Action, Kind, ListRow};
 use ft_plugin_guest::{sent, Host};
 use serde_json::{json, Value};
 
 use super::*;
 
+/// A program that was started, and what it was asked.
+#[derive(Clone)]
+struct Started {
+    number: u32,
+    wish: Wish,
+    asked: Arc<Mutex<Vec<String>>>,
+    /// It is there as long as the panel holds the other.
+    held: std::sync::Weak<()>,
+}
+
+struct Speaker {
+    asked: Arc<Mutex<Vec<String>>>,
+    _held: Arc<()>,
+}
+
+impl Live for Speaker {
+    fn ask(&self, question: String) {
+        self.asked.lock().unwrap().push(question);
+    }
+}
+
 #[derive(Clone, Default)]
 struct Desk {
     apps: Vec<Who>,
+    programs: Vec<Who>,
+    started: Arc<Mutex<Vec<Started>>>,
     busy: bool,
     launch_failed: bool,
     /// What was copied and opened, in order.
@@ -19,6 +42,30 @@ struct Desk {
 impl Desktop for Desk {
     fn installed(&self, who: Who) -> bool {
         self.apps.contains(&who)
+    }
+
+    fn program(&self, who: Who) -> bool {
+        self.programs.contains(&who)
+    }
+
+    fn start(&self, number: u32, wish: Wish) -> Box<dyn Live> {
+        let (asked, held) = (Arc::default(), Arc::new(()));
+        self.started.lock().unwrap().push(Started {
+            number,
+            wish,
+            asked: Arc::clone(&asked),
+            held: Arc::downgrade(&held),
+        });
+        Box::new(Speaker { asked, _held: held })
+    }
+
+    fn now(&self) -> u64 {
+        1_798_000_000
+    }
+
+    /// Yesterday had 25 hours.
+    fn days(&self) -> [u64; 2] {
+        [35, 10].map(|hours| self.now() - hours * 3_600)
     }
 
     fn copy(&self, text: &str) -> bool {
@@ -38,6 +85,20 @@ impl Desk {
     fn did(&self) -> Vec<String> {
         std::mem::take(&mut *self.did.lock().unwrap())
     }
+
+    /// The programs that run now.
+    fn running(&self) -> Vec<Started> {
+        let all = self.started.lock().unwrap();
+        let runs = all.iter().filter(|s| s.held.strong_count() > 0);
+        runs.cloned().collect()
+    }
+
+    /// The only one that does.
+    fn runs(&self) -> Started {
+        let mut running = self.running();
+        assert_eq!(running.len(), 1);
+        running.remove(0)
+    }
 }
 
 fn desk() -> Desk {
@@ -48,6 +109,11 @@ fn desk() -> Desk {
 }
 
 fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
+    open_after(desk, kept, None)
+}
+
+/// After another panel that left something.
+fn open_after(desk: &Desk, kept: Option<&Kept>, left: Option<Left>) -> Panel {
     let bytes = kept.map(Kept::record).unwrap_or_default();
     let record = if kept.is_some() {
         RecordOutcome::Data {
@@ -57,14 +123,16 @@ fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
         RecordOutcome::Empty
     };
     let desk = Box::new(desk.clone());
-    Panel::new(Host::default().remote(), desk, Some(record), &bytes)
+    let mut panel = Panel::new(Host::default().remote(), desk, Some(record), &bytes, left);
+    panel.tend(Duration::ZERO);
+    panel
 }
 
 /// With what a newer version kept.
 fn open_unread() -> Panel {
     let record = Some(RecordOutcome::Data { size: 7 });
     let remote = Host::default().remote();
-    Panel::new(remote, Box::new(desk()), record, br#"{"v":3}"#)
+    Panel::new(remote, Box::new(desk()), record, br#"{"v":4}"#, None)
 }
 
 fn key(who: Who) -> &'static str {
@@ -81,7 +149,7 @@ fn here(who: Who) -> Kept {
     let mut kept = Kept::new(who);
     for who in Who::ALL {
         let own = kept.of_mut(who);
-        (own.way, own.key) = (Way::Here, key(who).into());
+        (own.way, own.key) = (Some(Way::Here), key(who).into());
     }
     kept
 }
@@ -100,6 +168,13 @@ fn act(panel: &mut Panel, id: &str) -> Option<Question> {
     assert!(there.is_some_and(|a| a.enabled), "{id}");
     let (id, action) = ("do".into(), id.into());
     event(panel, Event::Acted { id, action })
+}
+
+/// Has it asked another way from now on.
+fn go(panel: &mut Panel, way: &str) {
+    act(panel, "settings");
+    choose(panel, "way", way);
+    act(panel, "back");
 }
 
 /// Writes a text and presses Enter: the first action, when it is on.
@@ -216,7 +291,7 @@ fn enter_sends_to_the_gemini_app_and_the_panel_goes() {
     assert!(can(&panel, "stop"));
     // Whom it goes to is settled by now.
     choose(&mut panel, "who", "claude");
-    assert!(panel.who() == Who::Gemini && !can(&panel, "next") && !can(&panel, "way"));
+    assert!(panel.who() == Who::Gemini && !can(&panel, "who.claude") && !can(&panel, "settings"));
     assert!(panel.step(question.number, Step::Sent));
     assert!(!can(&panel, "stop"), "it is too late for that");
     assert!(!closed());
@@ -233,7 +308,7 @@ fn a_question_the_panel_is_opened_with_waits_for_the_choice_of_whom_to_ask() {
         event(panel, Event::Entered { text: "a".into() })
     };
     assert_eq!(entered(&mut panel), None);
-    assert!(can(&panel, "ask") && can(&panel, "next") && !has(&panel, "busy"));
+    assert!(can(&panel, "ask") && can(&panel, "who.grok") && !has(&panel, "busy"));
     choose(&mut panel, "who", "grok");
     assert!(desk.did().is_empty());
     act(&mut panel, "ask");
@@ -263,6 +338,7 @@ fn every_failure_keeps_the_panel_and_offers_the_browser_and_the_others() {
         Why::NoPage,
         Why::Draft,
         Why::NoNewChat,
+        Why::NoModel,
         Why::NotWritten,
         Why::NoButton,
         Why::Unsure,
@@ -276,7 +352,7 @@ fn every_failure_keeps_the_panel_and_offers_the_browser_and_the_others() {
         let page = "open https://gemini.google.com/app";
         assert_eq!(desk.did(), ["copy a", page]);
         assert!(closed());
-        act(&mut panel, "next");
+        act(&mut panel, "who.claude");
         assert!(!has(&panel, "failed"), "that was Gemini's");
         act(&mut panel, "ask");
         assert_eq!(desk.did(), ["open claude://claude.ai/new?q=a"]);
@@ -387,7 +463,7 @@ fn a_clipboard_that_is_taken_keeps_the_panel() {
 #[test]
 fn a_key_is_checked_kept_and_not_shown() {
     let mut panel = open(&desk(), None);
-    act(&mut panel, "way");
+    go(&mut panel, "here");
     assert!(has(&panel, "key") && has(&panel, "price") && has(&panel, "data"));
     let submit = |panel: &mut Panel, value: &str| {
         let (id, value) = ("key".into(), value.into());
@@ -410,11 +486,11 @@ fn a_key_is_checked_kept_and_not_shown() {
     assert!(!format!("{:?}", panel.tree()).contains("AIza"));
     let mut expected = Kept::new(Who::Gemini);
     let own = expected.of_mut(Who::Gemini);
-    (own.way, own.key) = (Way::Here, "AIza-abcdefgh".into());
+    (own.way, own.key) = (Some(Way::Here), "AIza-abcdefgh".into());
     assert_eq!(saves()[0].1, expected);
     // The bar's first action keeps one as well.
-    act(&mut panel, "next");
-    act(&mut panel, "way");
+    act(&mut panel, "who.claude");
+    go(&mut panel, "here");
     assert!(!can(&panel, "save_key"));
     let value = key(Who::Claude).to_string();
     let id = "key".into();
@@ -453,10 +529,10 @@ fn a_key_in_the_input_box_is_not_sent_as_a_question() {
 #[test]
 fn what_could_not_be_kept_is_told_once() {
     let mut panel = open(&desk(), None);
-    act(&mut panel, "way");
+    go(&mut panel, "here");
     let first = saves()[0].0;
     // It does not wait for the answer to the one before: the panel may be closed by then.
-    act(&mut panel, "next");
+    act(&mut panel, "who.claude");
     let second = saves()[0].0;
     let answer = |panel: &mut Panel, request, outcome| {
         panel.hear(ToPlugin::Saved { request, outcome }, &[]);
@@ -465,7 +541,7 @@ fn what_could_not_be_kept_is_told_once() {
     };
     assert_eq!(answer(&mut panel, first, SaveOutcome::Failed), 0);
     assert_eq!(answer(&mut panel, second, SaveOutcome::Failed), 1);
-    act(&mut panel, "next");
+    act(&mut panel, "who.grok");
     assert!(saves().is_empty());
 }
 
@@ -481,19 +557,19 @@ fn a_key_is_said_to_be_kept_when_it_is() {
         (SaveOutcome::Failed, "没有保存"),
     ] {
         let mut panel = open(&desk(), None);
-        act(&mut panel, "way");
+        go(&mut panel, "here");
         fill(&mut panel, key(Who::Gemini));
         assert!(reads(&panel, "key_there").ends_with("已填入"));
         let request = saves()[0].0;
         panel.hear(ToPlugin::Saved { request, outcome }, &[]);
         assert!(reads(&panel, "key_there").ends_with(says));
         // Who is asked has nothing to do with it.
-        act(&mut panel, "next");
+        act(&mut panel, "who.claude");
         choose(&mut panel, "who", "gemini");
         assert!(reads(&panel, "key_there").ends_with(says));
     }
     let mut panel = open_unread();
-    act(&mut panel, "way");
+    go(&mut panel, "here");
     fill(&mut panel, key(Who::Gemini));
     assert!(reads(&panel, "key_there").ends_with("没有保存"));
 }
@@ -554,8 +630,7 @@ fn a_question_is_answered_and_gone_on_with() {
         reply(&mut panel, request, 200, &answer(who, "也是"));
         let tree = format!("{:?}", panel.tree());
         assert!(
-            tree.find("晚霞呢").expect("new question")
-                < tree.find("天为什么蓝").expect("first question"),
+            tree.find("q.1").expect("new question") < tree.find("q.0").expect("first question"),
             "the newest first"
         );
         act(&mut panel, "new");
@@ -599,9 +674,12 @@ fn editing_a_follow_up_only_sends_a_changed_talk() {
         panel.hear(ToPlugin::Http { request, outcome }, &[]);
         assert!(has(&panel, "lost"));
         sent();
+        // It is what came of that question, until another is asked.
         write(&mut panel, "另外呢");
+        assert!(has(&panel, "lost") && sent().is_empty());
+        act(&mut panel, "ask");
         assert!(!has(&panel, "lost"));
-        assert_eq!(sent(), [(FromPlugin::Ui { tree: panel.tree() }, vec![])]);
+        sent();
     }
 }
 
@@ -610,7 +688,7 @@ fn the_same_question_goes_to_another_who_is_told_nothing_of_the_first() {
     let mut panel = open(&desk(), Some(&here(Who::Gemini)));
     enter(&mut panel, "天为什么蓝");
     let (gemini, ..) = asked().remove(0);
-    act(&mut panel, "next");
+    act(&mut panel, "who.claude");
     assert!(
         reads(&panel, "others").contains("Gemini"),
         "closing would lose it"
@@ -645,8 +723,92 @@ fn an_answer_that_is_not_waited_for_is_passed_over() {
     let outcome = HttpOutcome::Unreachable;
     panel.hear(ToPlugin::Http { request, outcome }, &[]);
     assert!(reads(&panel, "lost").contains("Grok") && can(&panel, "ask"));
-    write(&mut panel, "b");
-    assert!(!has(&panel, "lost"), "it was read");
+    enter(&mut panel, "b");
+    assert!(!has(&panel, "lost") && reads(&panel, "q.0") == "b");
+}
+
+/// FinalTools empties the input box when a question went, and it is the plug-in that has it then.
+#[test]
+fn a_question_without_an_answer_stays_and_enter_asks_it_again() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let chat = |panel: &Panel| panel.tree().chat().expect("a talk").clone();
+    assert!(chat(&panel).begins && chat(&panel).taken == 0);
+    enter(&mut panel, "一\n二");
+    assert_eq!((chat(&panel).taken, chat(&panel).begins), (1, false));
+    write(&mut panel, "");
+    act(&mut panel, "stop");
+    assert_eq!(reads(&panel, "q.0"), "一\n二");
+    assert_eq!(reads(&panel, "lost"), "已停止。");
+    assert!(can(&panel, "out"), "it can go elsewhere as well");
+    let turn = &chat(&panel).turns[0];
+    assert_eq!(
+        (turn.question.as_str(), &turn.answer[..]),
+        ("q.0", &["lost".to_string()][..])
+    );
+    act(&mut panel, "ask");
+    assert_eq!(chat(&panel).taken, 2);
+    let line = desk.runs();
+    assert_eq!(*line.asked.lock().unwrap(), ["一\n二"]);
+    panel.told(line.number, words("甲"));
+    panel.told(line.number, Told::Done);
+    assert!(!can(&panel, "ask"), "it has its answer");
+    let rows = listed(&panel);
+    assert_eq!(rows[1].title, "一", "one line of it names the talk");
+    // Another model is a reason to ask once more.
+    panel.told(line.number, Told::Ready(claudes()));
+    choose(&mut panel, "model", "haiku");
+    act(&mut panel, "ask");
+    assert_eq!(*desk.runs().asked.lock().unwrap(), ["一\n二"]);
+    let ids = |panel: &Panel| -> Vec<String> {
+        let turns = chat(panel).turns.into_iter();
+        turns.map(|t| t.question).collect()
+    };
+    assert_eq!(ids(&panel), ["q.0", "q.1"], "the oldest first");
+}
+
+#[test]
+fn the_talks_are_under_the_day_they_are_of() {
+    let desk = programs();
+    let mut kept = Kept::new(Who::Claude);
+    for (id, hours) in [(1, 90), (2, 36), (3, 34), (4, 11), (5, 9), (6, 1)] {
+        let turns = vec![Turn::plain("问".into(), "答".into(), String::new())];
+        let at = desk.now() - hours * 3_600;
+        let who = Who::Grok;
+        let open = None;
+        kept.remember(Past {
+            id,
+            who,
+            at,
+            turns,
+            open,
+        });
+    }
+    let mut panel = open(&desk, Some(&kept));
+    let chat = panel.tree().chat().unwrap().clone();
+    let groups = chat
+        .groups
+        .iter()
+        .map(|g| (g.from.as_str(), g.label.as_str()));
+    assert_eq!(
+        groups.collect::<Vec<_>>(),
+        [("6", "今天"), ("4", "昨天"), ("2", "更早")]
+    );
+    assert_eq!(chat.open, "new");
+    assert_eq!(listed(&panel)[1].icon, Some(looks::picture(Who::Grok)));
+    event(
+        &mut panel,
+        Event::RowClicked {
+            list: "talks".into(),
+            row: "2".into(),
+        },
+    );
+    let chat = panel.tree().chat().unwrap().clone();
+    assert!(chat.open == "2" && !chat.begins && !chat.busy);
+    assert!(!can(&panel, "ask"), "looking at it asks nothing");
+    enter(&mut panel, "还有呢");
+    let chat = panel.tree().chat().unwrap().clone();
+    assert!(chat.waiting == ["2"] && chat.busy);
 }
 
 #[test]
@@ -656,7 +818,7 @@ fn why_there_is_no_answer_stays_until_it_was_seen() {
     enter(&mut panel, "a");
     let (request, ..) = asked().remove(0);
     // To the app, and to the settings: neither shows it.
-    act(&mut panel, "way");
+    go(&mut panel, "app");
     reply(&mut panel, request, 500, &json!({}));
     write(&mut panel, "ab");
     assert!(!has(&panel, "lost") && reads(&panel, "news").contains("Claude"));
@@ -666,9 +828,9 @@ fn why_there_is_no_answer_stays_until_it_was_seen() {
     click(&mut panel, "keep_key");
     act(&mut panel, "back");
     assert!(has(&panel, "lost") && !has(&panel, "news"));
-    act(&mut panel, "way");
-    act(&mut panel, "way");
-    assert!(!has(&panel, "lost"));
+    go(&mut panel, "app");
+    go(&mut panel, "here");
+    assert!(has(&panel, "lost") && reads(&panel, "q.0") == "a");
 }
 
 #[test]
@@ -718,6 +880,14 @@ fn another_accounts_thoughts_are_not_sent() {
     change(&mut panel, "sk-ant-another0");
     reply(&mut panel, request, 200, &thought);
     enter(&mut panel, "三");
+    let (request, .., body) = asked().remove(0);
+    assert!(!body.to_string().contains("sealed") && body.to_string().contains("散射"));
+    // Nor from a talk that was only kept meanwhile.
+    reply(&mut panel, request, 200, &thought);
+    act(&mut panel, "new");
+    change(&mut panel, "sk-ant-another1");
+    take_up(&mut panel, "一");
+    enter(&mut panel, "四");
     let (.., body) = asked().remove(0);
     assert!(!body.to_string().contains("sealed") && body.to_string().contains("散射"));
 }
@@ -725,21 +895,21 @@ fn another_accounts_thoughts_are_not_sent() {
 #[test]
 fn the_settings_are_those_of_the_one_that_is_chosen() {
     let mut kept = here(Who::Claude);
-    kept.of_mut(Who::ChatGpt).way = Way::App;
+    kept.of_mut(Who::ChatGpt).way = Some(Way::App);
     kept.of_mut(Who::Grok).key.clear();
-    kept.of_mut(Who::Grok).way = Way::App;
+    kept.of_mut(Who::Grok).way = Some(Way::App);
     let mut panel = open(&desk(), Some(&kept));
     act(&mut panel, "settings");
     assert!(has(&panel, "who") && has(&panel, "way") && has(&panel, "change_key"));
     choose(&mut panel, "model", "claude-haiku-5-5");
     assert!(reads(&panel, "price").contains("Haiku"));
     // A key that is there can be taken away though it is not used; where there is none, none is asked for.
-    act(&mut panel, "next");
+    act(&mut panel, "who.chatgpt");
     assert!(has(&panel, "change_key") && reads(&panel, "data").contains("OpenAI"));
     let click = |panel: &mut Panel, id: &str| event(panel, Event::Clicked { id: id.into() });
     click(&mut panel, "change_key");
     click(&mut panel, "forget_key");
-    act(&mut panel, "next");
+    act(&mut panel, "who.grok");
     assert!(!has(&panel, "model") && !has(&panel, "key_row"));
     choose(&mut panel, "way", "here");
     assert!(has(&panel, "model") && has(&panel, "key"));
@@ -782,10 +952,12 @@ fn a_long_talk_still_fits_the_panel() {
 
 #[test]
 fn many_short_turns_fit_the_component_limit() {
-    let panel = long_talk(500, "一");
+    let panel = long_talk(900, "一");
     let tree = panel.tree();
     assert_eq!(tree.check(), Ok(()));
-    assert!(tree.find("a.499").is_some() && tree.find("older").is_some());
+    assert!(tree.find("a.899").is_some() && tree.find("older").is_some());
+    let first = &tree.chat().unwrap().turns[0];
+    assert!(first.question.is_empty() && first.answer == ["older"]);
 }
 
 fn long_talk(count: usize, text: &str) -> Panel {
@@ -818,7 +990,7 @@ fn the_whole_answer_panel_fits_one_frame_without_losing_context() {
 #[test]
 fn a_record_that_is_not_understood_is_not_written_over() {
     let mut panel = open_unread();
-    act(&mut panel, "way");
+    go(&mut panel, "here");
     assert!(has(&panel, "key") && saves().is_empty());
 }
 
@@ -875,7 +1047,7 @@ fn the_one_to_begin_with_can_be_set() {
     switch(&mut panel, true);
     assert!(is_on(&panel));
     // Another is asked now, and it is still the first the next time.
-    act(&mut panel, "next");
+    act(&mut panel, "who.grok");
     assert!(panel.who() == Who::Grok && !is_on(&panel));
     let last = saves().remove(0).1;
     let mut panel = open(&desk(), Some(&last));
@@ -891,10 +1063,612 @@ fn the_one_to_begin_with_can_be_set() {
     assert_eq!(open(&desk(), Some(&last)).who(), Who::Grok);
 }
 
+fn programs() -> Desk {
+    Desk {
+        programs: vec![Who::Claude, Who::ChatGpt, Who::Grok],
+        ..desk()
+    }
+}
+
+fn offers(all: &[(&str, &str)]) -> Vec<Offer> {
+    let offer = |(id, name): &(&str, &str)| Offer {
+        id: (*id).into(),
+        name: (*name).into(),
+    };
+    all.iter().map(offer).collect()
+}
+
+fn claudes() -> Vec<Offer> {
+    offers(&[
+        ("opus", "Opus 5.6"),
+        ("fable", "Fable 5.2"),
+        ("sonnet", "Sonnet 5.6"),
+        ("haiku", "Haiku 5.5"),
+    ])
+}
+
+fn gpts() -> Vec<Offer> {
+    offers(&[
+        ("gpt-6.3-astra", "6.3 Astra"),
+        ("gpt-6.2-astra", "6.2 Astra"),
+        ("gpt-6.2-sol", "6.2 Sol"),
+        ("gpt-6.1-terra", "6.1 Terra"),
+        ("gpt-6.1-sol", "6.1 Sol"),
+        ("gpt-6-luna", "6 Luna"),
+        ("gpt-5.6-luna", "5.6 Luna"),
+    ])
+}
+
+fn words(text: &str) -> Told {
+    Told::Words(text.into())
+}
+
+/// The models that can be chosen, and the one that is.
+fn models(panel: &Panel) -> (Vec<String>, String) {
+    match panel.tree().find("model").map(|n| n.kind.clone()) {
+        Some(Kind::Select {
+            options, chosen, ..
+        }) => (options.into_iter().map(|o| o.id).collect(), chosen),
+        _ => Default::default(),
+    }
+}
+
+/// Asks the program that runs, which answers.
+fn told(desk: &Desk, panel: &mut Panel, question: &str, text: &str) {
+    enter(panel, question);
+    let number = desk.runs().number;
+    assert!(panel.told(number, words(text)) && panel.told(number, Told::Done));
+}
+
+#[test]
+fn whoever_has_a_program_here_answers_here_until_the_person_says_otherwise() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    assert_eq!(panel.who(), Who::Claude);
+    // It is ready before anything is typed, and was asked nothing.
+    let claude = desk.runs();
+    assert_eq!(
+        (claude.wish.who, claude.wish.model.as_str()),
+        (Who::Claude, "sonnet")
+    );
+    assert!(claude.asked.lock().unwrap().is_empty());
+    assert!(reads(&panel, "does").contains("Claude Code"));
+    // The one before is gone when another is chosen, and the app has none.
+    act(&mut panel, "who.grok");
+    assert_eq!(desk.runs().wish.who, Who::Grok);
+    go(&mut panel, "app");
+    assert!(desk.running().is_empty());
+    assert_eq!(saves()[0].1.of(Who::Grok).way, Some(Way::App));
+    act(&mut panel, "who.gemini");
+    assert!(desk.running().is_empty());
+    assert!(enter(&mut panel, "a").is_some());
+    // A key that was used goes on being used.
+    let panel = open(&desk, Some(&here(Who::Claude)));
+    assert!(desk.running().is_empty() && panel.way(Who::Claude) == Way::Here);
+}
+
+#[test]
+fn an_answer_is_seen_as_it_is_written_and_gone_on_with() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let line = desk.runs();
+    // Asked before it is ready: that is for the program's thread to wait for.
+    enter(&mut panel, "天为什么蓝");
+    assert_eq!(*line.asked.lock().unwrap(), ["天为什么蓝"]);
+    assert!(panel.told(line.number, Told::Ready(claudes())));
+    assert!(has(&panel, "busy") && !can(&panel, "ask") && can(&panel, "stop"));
+    assert!(panel.told(line.number, Told::Looking));
+    assert!(reads(&panel, "waiting").contains("搜索"));
+    assert!(panel.told(line.number, words("因为")));
+    assert!(panel.told(line.number, words("**散射**")));
+    assert_eq!(reads(&panel, "a.0"), "因为**散射**");
+    assert!(!has(&panel, "busy") && !can(&panel, "next"));
+    assert!(panel.told(line.number, Told::Done));
+    assert!(!has(&panel, "waiting") && can(&panel, "copy"));
+    // The same program knows the talk.
+    enter(&mut panel, "晚霞呢");
+    assert_eq!(line.asked.lock().unwrap()[1], "晚霞呢");
+    assert!(panel.told(line.number, Told::Done));
+    assert!(reads(&panel, "lost").contains("没有写出回答"));
+    // A new talk needs one that does not.
+    act(&mut panel, "new");
+    assert!(!has(&panel, "a.0") && desk.runs().number != line.number);
+    assert!(!panel.told(line.number, words("late")));
+}
+
+#[test]
+fn another_model_is_asked_the_same_and_told_what_was_said_before() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    panel.told(desk.runs().number, Told::Ready(claudes()));
+    assert_eq!(models(&panel).1, "sonnet");
+    told(&desk, &mut panel, "一", "甲");
+    told(&desk, &mut panel, "二", "乙");
+    let sonnet = desk.runs().number;
+    enter(&mut panel, "二");
+    assert!(has(&panel, "trouble") && desk.runs().asked.lock().unwrap().len() == 2);
+    act(&mut panel, "next");
+    assert_eq!(models(&panel).1, "haiku");
+    let haiku = desk.runs();
+    assert!(haiku.number != sonnet && haiku.wish.model == "haiku");
+    assert!(!has(&panel, "trouble"));
+    act(&mut panel, "ask");
+    let asked = haiku.asked.lock().unwrap()[0].clone();
+    assert!(asked.contains("甲") && asked.ends_with("二") && !asked.contains("乙"));
+    panel.told(haiku.number, words("丙"));
+    panel.told(haiku.number, Told::Done);
+    // Whose each answer is can be seen now.
+    assert_eq!(reads(&panel, "by.1"), "Sonnet 5.6");
+    assert_eq!(reads(&panel, "by.2"), "Haiku 5.5");
+    let last = saves().remove(0).1;
+    assert_eq!(last.of(Who::Claude).pick, "haiku");
+    let _panel = open(&desk, Some(&last));
+    assert_eq!(desk.running().last().unwrap().wish.model, "haiku");
+}
+
+#[test]
+fn all_models_can_be_chosen_and_the_newest_of_each_kind_come_one_after_the_other() {
+    let desk = programs();
+    let mut kept = Kept::new(Who::ChatGpt);
+    kept.of_mut(Who::ChatGpt).pick = "gone".into();
+    let mut panel = open(&desk, Some(&kept));
+    let first = desk.runs();
+    panel.told(first.number, Told::Ready(gpts()));
+    let front = [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-terra",
+        "gpt-6-luna",
+    ];
+    let ids = |all: Vec<Offer>| all.into_iter().map(|o| o.id).collect::<Vec<_>>();
+    assert_eq!(ids(panel.front(Who::ChatGpt)), front);
+    let all = (ids(gpts()), "gpt-6.2-sol".into());
+    assert_eq!(models(&panel), all);
+    assert_eq!(desk.runs().number, first.number, "it is the one that runs");
+    act(&mut panel, "settings");
+    choose(&mut panel, "model", "gpt-6.1-sol");
+    assert_eq!(models(&panel).1, "gpt-6.1-sol");
+    assert_eq!(panel.front(Who::ChatGpt).len(), 5);
+    let (id, on) = ("deep".into(), true);
+    event(&mut panel, Event::Switched { id, on });
+    let wish = desk.runs().wish;
+    assert!(wish.deep && wish.model == "gpt-6.1-sol");
+}
+
+#[test]
+fn a_stop_ends_the_program_and_keeps_what_was_written() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "a");
+    let first = desk.runs().number;
+    panel.told(first, words("一半"));
+    act(&mut panel, "stop");
+    assert!(desk.runs().number != first && !panel.told(first, words("late")));
+    assert_eq!(reads(&panel, "a.0"), "一半");
+    assert!(has(&panel, "cut.0") && can(&panel, "ask"));
+    // Asked once more, it is not told of its half.
+    act(&mut panel, "ask");
+    assert_eq!(*desk.runs().asked.lock().unwrap(), ["a"]);
+    act(&mut panel, "stop");
+    assert!(!has(&panel, "a.1"), "there was nothing yet");
+    // One that came to its own limit can be asked the same again as well.
+    act(&mut panel, "ask");
+    let number = desk.runs().number;
+    panel.told(number, words("到这里"));
+    panel.told(number, Told::Cut);
+    assert!(has(&panel, "cut.1") && !has(&panel, "waiting"));
+    act(&mut panel, "ask");
+    assert!(has(&panel, "waiting"));
+}
+
+#[test]
+fn a_program_that_fails_says_what_to_do_and_is_started_again_for_a_question() {
+    let desk = programs();
+    for (why, says) in [
+        (Lost::SignedOut, "claude"),
+        (Lost::Spent, "额度"),
+        (Lost::Ended, "更新"),
+        (Lost::Silent, "网络"),
+        (Lost::Said("oops".into()), "oops"),
+    ] {
+        let mut panel = open(&desk, None);
+        let number = desk.runs().number;
+        assert!(!panel.told(number, Told::Lost(why.clone())));
+        assert!(reads(&panel, "lost").contains(says));
+        assert!(desk.running().is_empty(), "not again and again");
+        enter(&mut panel, "a");
+        let number = desk.runs().number;
+        panel.told(number, Told::Ready(claudes()));
+        panel.told(number, words("一半"));
+        panel.told(number, Told::Lost(why));
+        assert!(reads(&panel, "lost").contains(says) && has(&panel, "cut.0"));
+        // The question can go where it does not need the program.
+        assert!(can(&panel, "out"));
+    }
+    // One that ended while nobody waited is no news.
+    let mut panel = open(&desk, None);
+    let number = desk.runs().number;
+    panel.told(number, Told::Ready(claudes()));
+    panel.told(number, Told::Lost(Lost::Ended));
+    assert!(!has(&panel, "lost"));
+}
+
+#[test]
+fn a_question_can_go_to_the_app_and_the_talk_stays() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    assert!(!can(&panel, "out"));
+    told(&desk, &mut panel, "a", "一");
+    write(&mut panel, "");
+    act(&mut panel, "out");
+    assert_eq!(desk.did(), ["open claude://claude.ai/new?q=a"]);
+    assert!(closed() && panel.way(Who::Claude) == Way::Program);
+    // Gemini's goes by the thread, and comes back to the talk when that fails.
+    let mut panel = open(&desk, Some(&here(Who::Gemini)));
+    write(&mut panel, "b");
+    let question = act(&mut panel, "out").unwrap();
+    assert!(has(&panel, "state") && question.text == "b");
+    panel.sent(question.number, Err(Why::Draft));
+    assert!(has(&panel, "failed"));
+    let again = act(&mut panel, "ask").unwrap();
+    panel.sent(again.number, Err(Why::Draft));
+    act(&mut panel, "back");
+    assert!(!has(&panel, "failed") && can(&panel, "out") && asked().is_empty());
+}
+
+#[test]
+fn the_gemini_app_is_told_which_model() {
+    let mut panel = open(&desk(), None);
+    assert_eq!(models(&panel).1, AS_IS);
+    assert_eq!(enter(&mut panel, "a").unwrap().model, "");
+    act(&mut panel, "stop");
+    choose(&mut panel, "model", "Neon");
+    let question = act(&mut panel, "ask").unwrap();
+    assert_eq!(question.model, "Neon");
+    assert!(panel.step(question.number, Step::Choosing));
+    let last = saves().remove(0).1;
+    assert_eq!(models(&open(&desk(), Some(&last))).1, "Neon");
+    // On its page there is nobody to choose it.
+    let none = Desk::default();
+    assert!(models(&open(&none, Some(&last))).0.is_empty());
+}
+
+#[test]
+fn talks_are_there_the_next_time_and_can_be_gone_on_with() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    told(&desk, &mut panel, "天为什么蓝", "散射");
+    // The panel is closed in the middle of the next.
+    act(&mut panel, "new");
+    enter(&mut panel, "晚霞呢");
+    panel.told(desk.runs().number, words("也是"));
+    let kept = saves().remove(0).1;
+    drop(panel);
+    let mut panel = open(&desk, Some(&kept));
+    let both = [("晚霞呢", ""), ("天为什么蓝", "")];
+    assert_eq!(rows(&panel), both.map(own));
+    write(&mut panel, "a");
+    act(&mut panel, "settings");
+    assert_eq!(
+        rows(&panel),
+        both.map(own),
+        "they are there whatever else is"
+    );
+    act(&mut panel, "back");
+    act(&mut panel, "who.grok");
+    take_up(&mut panel, "天为什么蓝");
+    assert_eq!(rows(&panel)[1], own(("天为什么蓝", "当前")));
+    assert!(panel.who() == Who::Claude && reads(&panel, "a.0") == "散射");
+    enter(&mut panel, "那紫色呢");
+    let asked = desk.runs().asked.lock().unwrap()[0].clone();
+    assert!(asked.contains("散射") && asked.ends_with("那紫色呢"));
+    panel.told(desk.runs().number, words("少"));
+    panel.told(desk.runs().number, Told::Done);
+    let kept = saves().remove(0).1;
+    assert_eq!((kept.talks.len(), kept.talks[0].turns.len()), (2, 2));
+    // One can be taken away, and all of them.
+    act(&mut panel, "forget");
+    assert_eq!(rows(&panel), [own(("晚霞呢", ""))]);
+    assert!(!has(&panel, "a.0") && !can(&panel, "forget"));
+    act(&mut panel, "settings");
+    let (id, on) = ("history".into(), false);
+    event(&mut panel, Event::Switched { id, on });
+    act(&mut panel, "back");
+    told(&desk, &mut panel, "一", "二");
+    assert!(saves()[0].1.talks.is_empty());
+}
+
+/// The program that was started last.
+fn newest(desk: &Desk) -> u32 {
+    desk.running().last().expect("a program").number
+}
+
+/// The talks at the side, with what is said of each.
+fn rows(panel: &Panel) -> Vec<(String, String)> {
+    let rows = listed(panel).into_iter().filter(|r| r.id != "new");
+    rows.map(|r| (r.title, r.right)).collect()
+}
+
+fn own((title, right): (&str, &str)) -> (String, String) {
+    (title.into(), right.into())
+}
+
+fn listed(panel: &Panel) -> Vec<ListRow> {
+    let tree = panel.tree();
+    assert_eq!(tree.check(), Ok(()));
+    match tree.find("talks").map(|n| &n.kind) {
+        Some(Kind::List { rows }) => rows.clone(),
+        _ => vec![],
+    }
+}
+
+fn take_up(panel: &mut Panel, title: &str) {
+    let rows = listed(panel);
+    let row = rows.iter().find(|r| r.title == title).expect(title);
+    let (list, row) = ("talks".into(), row.id.clone());
+    event(panel, Event::RowClicked { list, row });
+}
+
+#[test]
+fn an_answer_goes_on_while_another_talk_is_looked_at() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "一");
+    let first = newest(&desk);
+    // It is at the side before there is a word of it.
+    assert_eq!(rows(&panel), [own(("一", "正在回答"))]);
+    take_up(&mut panel, "新对话");
+    assert!(has(&panel, "does") && has(&panel, "others"));
+    enter(&mut panel, "二");
+    let second = newest(&desk);
+    assert_ne!(first, second);
+    assert!(panel.told(first, words("甲")) && panel.told(second, words("乙")));
+    assert_eq!(reads(&panel, "a.0"), "乙");
+    let both = [("二", "正在回答"), ("一", "正在回答")];
+    assert_eq!(rows(&panel), both.map(own));
+    take_up(&mut panel, "一");
+    assert_eq!(reads(&panel, "a.0"), "甲");
+    assert!(panel.told(first, words("甲")) && panel.told(first, Told::Done));
+    assert_eq!(reads(&panel, "a.0"), "甲甲");
+    // The one that was left is let go once it is answered, and can still be read.
+    assert!(!panel.told(second, Told::Done) && panel.parked.is_empty());
+    assert_eq!(rows(&panel), [("二", ""), ("一", "当前")].map(own));
+    take_up(&mut panel, "二");
+    assert_eq!(reads(&panel, "a.0"), "乙");
+    assert!(!panel.talk().turns[0].cut);
+}
+
+#[test]
+fn a_talk_that_is_left_is_answered_with_a_key_too_and_says_when_it_is_not() {
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    for question in ["一", "二"] {
+        enter(&mut panel, question);
+        act(&mut panel, "new");
+    }
+    let all = asked();
+    assert_eq!(rows(&panel).len(), 2);
+    reply(&mut panel, all[0].0, 200, &answer(Who::Claude, "甲"));
+    assert!(!has(&panel, "a.0") && rows(&panel).contains(&own(("一", ""))));
+    let notices = || {
+        let all = sent().into_iter();
+        all.filter(|(m, _)| matches!(m, FromPlugin::Notify { .. }))
+            .count()
+    };
+    notices();
+    reply(&mut panel, all[1].0, 500, &Value::Null);
+    assert_eq!(notices(), 1);
+    assert!(panel.talk().lost.is_empty() && panel.parked.is_empty());
+    // The question is still there, and can be asked again.
+    assert!(rows(&panel).contains(&own(("二", "没有回答"))));
+    take_up(&mut panel, "二");
+    assert!(reads(&panel, "q.0") == "二" && has(&panel, "lost"));
+    act(&mut panel, "ask");
+    let (request, ..) = asked().remove(0);
+    reply(&mut panel, request, 200, &answer(Who::Claude, "乙"));
+    assert_eq!(rows(&panel)[0], own(("二", "当前")));
+    assert!(reads(&panel, "a.0") == "乙" && !has(&panel, "lost"));
+}
+
+/// FinalTools takes nothing to keep once the panel closes.
+#[test]
+fn a_question_is_kept_before_it_is_answered() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    told(&desk, &mut panel, "一", "甲");
+    enter(&mut panel, "二");
+    let kept = saves().remove(0).1;
+    drop(panel);
+    let mut panel = open(&desk, Some(&kept));
+    assert_eq!(rows(&panel), [own(("一", "没有回答"))]);
+    take_up(&mut panel, "一");
+    assert_eq!(
+        (reads(&panel, "a.0"), reads(&panel, "q.1")),
+        ("甲".into(), "二".into())
+    );
+    assert_eq!(reads(&panel, "lost"), LEFT);
+    act(&mut panel, "ask");
+    panel.told(desk.runs().number, words("乙"));
+    let past = saves().remove(0).1.talks.remove(0);
+    assert!(past.open.is_none() && past.turns.len() == 2);
+}
+
+#[test]
+fn the_last_words_before_the_panel_closed_are_there_the_next_time() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let close = |panel: &mut Panel| {
+        enter(panel, "一");
+        let first = newest(&desk);
+        panel.told(first, words("甲"));
+        act(panel, "new");
+        enter(panel, "二");
+        let second = newest(&desk);
+        panel.told(second, words("乙"));
+        let kept = saves().remove(0).1;
+        // Too soon to be kept.
+        panel.told(first, words("丙"));
+        panel.told(second, words("丁"));
+        assert!(saves().is_empty());
+        (kept, panel.close())
+    };
+    let (kept, left) = close(&mut panel);
+    drop(panel);
+    let mut panel = open_after(&desk, Some(&kept), left);
+    let now = saves().remove(0).1;
+    let answers = |kept: &Kept| -> Vec<String> {
+        let turns = kept.talks.iter().flat_map(|t| &t.turns);
+        let mut all: Vec<_> = turns.map(|t| t.answer.clone()).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(answers(&now), ["乙丁", "甲丙"]);
+    assert!(panel.close().is_none(), "the host has all");
+    // Not over a record that is another by now.
+    let (_, left) = close(&mut open(&desk, None));
+    let panel = open_after(&desk, Some(&now), left);
+    assert!(saves().is_empty() && answers(&panel.kept) == ["乙丁", "甲丙"]);
+}
+
+#[test]
+fn one_that_is_being_answered_stays_in_the_list_when_others_take_its_room() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "一");
+    let first = newest(&desk);
+    act(&mut panel, "new");
+    let long = "b".repeat((1 << 20) - 4);
+    panel.kept.remember(Past {
+        id: 1,
+        who: Who::Claude,
+        at: desk.now(),
+        turns: vec![Turn::plain("二".into(), long, String::new())],
+        open: None,
+    });
+    assert_eq!(panel.kept.talks.len(), 1);
+    assert_eq!(rows(&panel), [("一", "正在回答"), ("二", "")].map(own));
+    take_up(&mut panel, "一");
+    assert!(can(&panel, "stop"));
+    panel.told(first, words("甲"));
+    assert_eq!(rows(&panel)[0], own(("一", "正在回答")));
+}
+
+#[test]
+fn what_was_said_while_nothing_was_kept_is_not_kept_later() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let keep = |panel: &mut Panel, on| {
+        act(panel, "settings");
+        let id = "history".into();
+        event(panel, Event::Switched { id, on });
+        act(panel, "back");
+    };
+    let questions = |kept: &Kept| -> Vec<String> {
+        let turns = kept.talks.iter().flat_map(|t| &t.turns);
+        turns.map(|t| t.question.clone()).collect()
+    };
+    told(&desk, &mut panel, "一", "甲");
+    keep(&mut panel, false);
+    told(&desk, &mut panel, "二", "乙");
+    // One that is being answered as it is turned on again is from before that too.
+    enter(&mut panel, "三");
+    keep(&mut panel, true);
+    panel.told(desk.runs().number, words("丙"));
+    panel.told(desk.runs().number, Told::Done);
+    assert!(panel.kept.talks.is_empty() && rows(&panel).is_empty());
+    enter(&mut panel, "四");
+    assert_eq!(panel.kept.talks[0].first(), "四");
+    panel.told(desk.runs().number, words("丁"));
+    panel.told(desk.runs().number, Told::Done);
+    assert_eq!(questions(&saves().remove(0).1), ["四"]);
+    assert_eq!(panel.talk().turns.len(), 4, "the person still sees all");
+    // One that came to nothing does not take the next with it.
+    keep(&mut panel, false);
+    enter(&mut panel, "五");
+    keep(&mut panel, true);
+    act(&mut panel, "stop");
+    assert!(panel.kept.talks.is_empty());
+    told(&desk, &mut panel, "六", "己");
+    assert_eq!(questions(&panel.kept), ["六"]);
+}
+
+#[test]
+fn only_so_many_are_waited_for_and_none_that_could_not_be_found_again() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    for i in 0..=PARKED {
+        enter(&mut panel, &i.to_string());
+        panel.told(newest(&desk), words("a"));
+        act(&mut panel, "new");
+    }
+    assert_eq!(
+        (panel.parked.len(), rows(&panel).len()),
+        (PARKED, PARKED + 1)
+    );
+    assert!(panel.kept.talks[0].turns[0].cut, "what there was stays");
+    act(&mut panel, "settings");
+    let (id, on) = ("history".into(), false);
+    event(&mut panel, Event::Switched { id, on });
+    assert!(panel.parked.is_empty() && rows(&panel).is_empty());
+    act(&mut panel, "back");
+    enter(&mut panel, "b");
+    act(&mut panel, "new");
+    assert!(panel.parked.is_empty() && panel.talk().asking.is_none());
+}
+
+#[test]
+fn another_talk_beside_the_others_is_another_part() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let main = |panel: &Panel| match panel.tree().root.kind {
+        Kind::Row { children } => children[1].id.clone(),
+        _ => panic!("the talks are at the side"),
+    };
+    told(&desk, &mut panel, "一", "甲");
+    let first = main(&panel);
+    enter(&mut panel, "二");
+    let second = main(&panel);
+    assert_eq!(first, second, "it goes on");
+    panel.told(desk.runs().number, words("乙"));
+    assert_eq!(main(&panel), second, "what is written does not move it");
+    act(&mut panel, "settings");
+    let settings = main(&panel);
+    act(&mut panel, "back");
+    assert_eq!(main(&panel), second);
+    act(&mut panel, "new");
+    let mut all = vec![second, settings, main(&panel)];
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 3);
+    // Where nobody answers here, there are no talks.
+    let apps = open(&self::desk(), None);
+    assert!(matches!(apps.tree().root.kind, Kind::Column { .. }));
+}
+
+#[test]
+fn what_it_is_opened_with_is_asked_at_once_when_the_person_set_it_so() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    act(&mut panel, "settings");
+    let (id, on) = ("at_once".into(), true);
+    event(&mut panel, Event::Switched { id, on });
+    let kept = saves().remove(0).1;
+    drop(panel);
+    let mut panel = open(&desk, Some(&kept));
+    write(&mut panel, "a");
+    event(&mut panel, Event::Entered { text: "a".into() });
+    assert_eq!(*desk.runs().asked.lock().unwrap(), ["a"]);
+}
+
 const TYPED: &str = "天空为什么是蓝的";
 const ANSWER: &str = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
     - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
     傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。";
+
+const CAFE: &str = "几个方向，看哪个像你的店：\n\n\
+    - **打盹时间**：安静、慢下来\n- **猫在二楼**：好记，也顺便告诉人怎么走\n\
+    - **九条命咖啡**：俏皮一点\n\n先查一下当地有没有同名的店。";
+const SHORTER: &str = "两三个字的：\n\n- **半日猫**\n- **小憩**\n- **喵呜**\n\n\
+    我最喜欢「半日猫」：像在说坐一个下午，也不会和别家撞名。";
 
 #[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
@@ -907,35 +1681,106 @@ fn store_shots() {
         shots.take(sent());
         shots.save(name, typed);
     };
-    let mut panel = open(&desk(), None);
+    let bench = programs();
+    let mut kept = open(&bench, None).kept.clone();
+    let hour = 3_600;
+    for (id, who, ago, question) in [
+        (1, Who::Grok, 190 * hour, "这周有哪些值得看的火箭发射"),
+        (
+            2,
+            Who::ChatGpt,
+            96 * hour,
+            "把这句话翻得自然一点：We are on the same page",
+        ),
+        (3, Who::Claude, 71 * hour, "租房合同里要特别留意哪几条"),
+        (4, Who::ChatGpt, 49 * hour, "Excel 怎么把两张表按姓名合起来"),
+        (5, Who::Claude, 26 * hour, "三天两夜去京都怎么排比较不赶"),
+        (6, Who::Grok, 5 * hour, "今天大家在讨论什么"),
+        (7, Who::Claude, 2 * hour, "帮我想一个猫咖的名字"),
+    ] {
+        let mut turns = vec![Turn::plain(question.into(), CAFE.into(), String::new())];
+        if id == 7 {
+            turns.push(Turn::plain(
+                "要短一点的".into(),
+                SHORTER.into(),
+                String::new(),
+            ));
+        }
+        let at = bench.now() - ago;
+        let open = None;
+        kept.remember(Past {
+            id,
+            who,
+            at,
+            turns,
+            open,
+        });
+    }
+    let mut panel = open(&bench, Some(&kept));
+    let first = bench.runs().number;
+    panel.told(first, Told::Ready(claudes()));
     write(&mut panel, TYPED);
-    save("app", TYPED);
+    save("ask", TYPED);
+    act(&mut panel, "ask");
+    write(&mut panel, "");
+    save("thinking", "");
+    panel.told(first, Told::Looking);
+    save("looking", "");
+    let part = ANSWER.split("\n\n").next().unwrap();
+    panel.told(first, words(part));
+    save("writing", "");
+    panel.told(first, words(ANSWER.trim_start_matches(part)));
+    panel.told(first, Told::Done);
+    save("answer", "");
+    act(&mut panel, "settings");
+    save("settings", "");
+    act(&mut panel, "back");
+    let kept = panel.kept.clone();
 
+    let mut panel = open(&bench, Some(&kept));
+    panel.tend(Duration::ZERO);
+    save("claude", "");
+    let long = "    let kept = Kept::read(payload)?;\n".repeat(40);
+    save("card", &long);
+    save(
+        "lines",
+        "帮我改一下这段话：\n\n尊敬的客户，您好\n您的订单已经发出，请注意查收",
+    );
+    take_up(&mut panel, "帮我想一个猫咖的名字");
+    save("before", "");
+    enter(
+        &mut panel,
+        &format!("这段代码为什么会报错？\n\n{}", long.trim_end()),
+    );
+    write(&mut panel, "");
+    save("long", "");
+    act(&mut panel, "who.chatgpt");
+    let codex = bench.running().last().unwrap().number;
+    panel.told(codex, Told::Ready(gpts()));
+    write(&mut panel, "");
+    save("chatgpt", "");
+    act(&mut panel, "who.grok");
+    save("grok", "");
+    act(&mut panel, "who.gemini");
+    choose(&mut panel, "model", "Neon");
+    write(&mut panel, TYPED);
+    save("gemini", TYPED);
+
+    let mut panel = open(&desk(), None);
     choose(&mut panel, "who", "claude");
-    save("claude", TYPED);
-
-    act(&mut panel, "way");
-    save("key", TYPED);
+    go(&mut panel, "here");
+    save("key", "");
 
     let mut panel = open(&desk(), Some(&here(Who::Gemini)));
     enter(&mut panel, TYPED);
     let (gemini, ..) = asked().remove(0);
-    act(&mut panel, "next");
-    act(&mut panel, "ask");
-    let (claude, ..) = asked().remove(0);
+    write(&mut panel, "");
     panel.draw();
-    save("waiting", TYPED);
-
-    reply(&mut panel, claude, 200, &answer(Who::Claude, ANSWER));
-    reply(&mut panel, gemini, 200, &answer(Who::Gemini, ANSWER));
-    choose(&mut panel, "who", "gemini");
-    choose(&mut panel, "who", "claude");
-    let next = "那为什么不是紫色";
-    write(&mut panel, next);
-    save("answer", next);
-
+    save("api", "");
+    reply(&mut panel, gemini, 429, &json!({}));
+    save("lost", "");
     act(&mut panel, "settings");
-    save("settings", next);
+    save("api-settings", "");
 
     let mut panel = open(&desk(), None);
     let question = enter(&mut panel, TYPED).unwrap();

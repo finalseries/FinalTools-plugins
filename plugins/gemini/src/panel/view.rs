@@ -1,72 +1,232 @@
-//! What the panel shows. Whom to ask stays at the top; under it is one thing at a time: what Enter will do, what is on its
-//! way, what went wrong, the answers, the key that is wanted, or the settings. What can be done is in the bar of actions,
-//! whose first is always what Enter does.
+//! What the panel shows. The talks are at the side, and one of them beside it. There, whom to ask and which model stay at
+//! the top; under them is one thing at a time: what Enter will do, what is on its way, what went wrong, the answers, the key
+//! that is wanted, or the settings. What can be done is in the bar of actions, whose first is always what Enter does.
+//!
+//! The last component says what of all this is what of a talk ([`Chat`]): FinalTools draws it as one, in the colours of whom
+//! is asked.
 
-use ft_plugin_guest::core::ui::{Action, Kind, Node, RowButton, TextStyle, Tree, MAX_NODES};
+use ft_plugin_guest::core::ui::{
+    Action, Chat, ChatGroup, ChatTurn, Kind, ListRow, Node, RowButton, TextStyle, Tree, MAX_NODES,
+    MAX_SELECT, MAX_TEXT,
+};
 use ft_plugin_guest::core::wire::MAX_JSON;
 
 use super::kept::Way;
-use super::{Panel, Talk};
+use super::{looks, Asking, By, Panel, Past, Talk};
 use crate::answer;
+use crate::api::Turn;
 use crate::app::{Step, Why};
+use crate::cli;
 use crate::route::Route;
 use crate::who::Who;
 
-/// Characters of a question over its answer.
-const MAX_TITLE: usize = 200;
+/// Characters of a question as the name of its talk, more than there is room for.
+const MAX_NAME: usize = 40;
 
 impl Panel {
     pub(super) fn tree(&self) -> Tree {
+        let busy = self.sending.is_some();
         let options = Who::ALL.map(|who| option(who.id(), who.name()));
         let mut children = vec![node(
             "who",
             Kind::Choice {
-                label: "问谁".into(),
+                label: String::new(),
                 options: options.into(),
                 chosen: self.who().id().into(),
-                enabled: self.sending.is_none(),
+                enabled: !busy,
                 // The first question is typed, and then whom it is for is thought of.
                 arrows: true,
             },
         )];
+        let mut models = self.offers(self.who());
+        models.truncate(MAX_SELECT);
+        let free = !busy && self.talk().asking.is_none();
+        if models.len() > 1 {
+            let named = |id: &str| option(id, &self.label(self.who(), id));
+            children.push(node(
+                "model",
+                Kind::Select {
+                    label: String::new(),
+                    options: models.iter().map(|m| named(&m.id)).collect(),
+                    chosen: self.model(self.who()),
+                    placeholder: String::new(),
+                    enabled: free,
+                },
+            ));
+        }
+        let no_key = self.way(self.who()) == Way::Here
+            && self.kept.of(self.who()).key.is_empty()
+            && self.talk().asking.is_none();
+        let app = busy || self.failed.is_some() || !self.here();
         let mut actions = if self.setting {
             self.settings_part(&mut children)
-        } else if !self.here() {
+        } else if app {
             self.app_part(&mut children)
-        } else if self.kept.of(self.who()).key.is_empty() && self.talk().asking.is_none() {
+        } else if no_key {
             self.no_key_part(&mut children)
         } else {
             self.talk_part(&mut children)
         };
         let at = children.len();
-        let answers = !self.setting && self.here() && !self.talk().turns.is_empty();
+        let talk = self.talk();
+        let answers = !self.setting && !app && !talk.turns.is_empty();
+        let asked = talk.asking.is_some() || talk.failed.is_some();
+        let begun = answers || !self.setting && !app && asked;
         if answers {
             actions.push(action("copy", "复制最新的回答", "ctrl+shift+c", true));
-            let mut new = action("new", "清空，开始新对话", "ctrl+n", true);
-            new.danger = true;
+        }
+        if begun {
+            // Where none is kept this one is gone.
+            let (label, danger) = if self.kept.forgets {
+                ("清空，开始新对话", true)
+            } else {
+                ("开始新对话", false)
+            };
+            let mut new = action("new", label, "ctrl+n", true);
+            new.danger = danger;
             actions.push(new);
+            if talk.id.is_some() {
+                let mut forget = action("forget", "删除这段对话", "ctrl+shift+d", true);
+                forget.danger = true;
+                actions.push(forget);
+            }
         }
         self.others_part(&mut children);
         // What is always there comes after what is there for now, in the same order.
-        let free = self.sending.is_none();
-        let next = format!("换成 {}", self.after().name());
-        actions.push(action("next", &next, "ctrl+j", free));
+        if !self.setting && !app {
+            let some = !self.text.trim().is_empty() || asked || answers;
+            let out = format!("拿到 {} 里问", self.place(self.who()));
+            actions.push(action("out", &out, "ctrl+e", some));
+        }
+        if models.len() > 1 {
+            actions.push(action("next", "换下一个模型", "ctrl+j", free));
+        }
+        for (i, who) in Who::ALL.into_iter().enumerate() {
+            let (id, keys) = (format!("who.{}", who.id()), format!("ctrl+{}", i + 1));
+            let label = format!("问 {}", who.name());
+            actions.push(action(&id, &label, &keys, !busy && who != self.who()));
+        }
         if !self.setting {
-            let way = if self.here() {
-                format!("改到 {} 里问", self.place(self.who()))
-            } else {
-                "改在这里回答（API 密钥）".into()
-            };
-            actions.push(action("way", &way, "ctrl+e", free));
-            actions.push(action("settings", "设置", "ctrl+s", free));
+            actions.push(action("settings", "设置", "ctrl+s", !busy));
         }
         children.push(node("do", Kind::Actions { actions }));
-        if answers {
-            turns_part(self.talk(), self.who(), &mut children, at);
+        let (rows, groups) = self.rows(begun);
+        let mut chat = Chat {
+            who: "who".into(),
+            faces: Who::ALL.map(looks::face).into(),
+            model: String::new(),
+            groups,
+            waiting: self.waiting(&rows),
+            begins: !begun && !self.setting,
+            busy: busy || begun && talk.asking.is_some(),
+            taken: self.taken,
+            ..Chat::default()
+        };
+        if models.len() > 1 {
+            chat.model = "model".into();
         }
+        if !self.setting {
+            let id = talk.id.map(|id| id.to_string()).unwrap_or_default();
+            let there = |id: &str| rows.iter().any(|r| r.id == id);
+            if there(&id) {
+                chat.open = id;
+            } else if there("new") && !begun {
+                chat.open = "new".into();
+            }
+        }
+        if begun {
+            let beside = serde_json::to_vec(&(&rows, &chat)).unwrap().len();
+            chat.turns = self.turns_part(&mut children, at, beside);
+        }
+        children.push(node("talk", Kind::Chat(Box::new(chat))));
+        // Another id for what is to be seen from its top.
+        let part = if self.setting { "set" } else { "talk" };
+        let id = format!("{part}.{}.{}", self.who().id(), talk.view);
+        let main = node(&id, Kind::Column { children });
+        if rows.is_empty() {
+            return Tree { root: main };
+        }
+        // The host has the list of such a row stand at the side of a large panel.
+        let children = vec![node("talks", Kind::List { rows }), main];
         Tree {
-            root: node("root", Kind::Column { children }),
+            root: node("root", Kind::Row { children }),
         }
+    }
+
+    /// Those of the rows whose talks are being answered.
+    fn waiting(&self, rows: &[ListRow]) -> Vec<String> {
+        let parked = self.parked.iter().map(|(_, talk)| talk);
+        let live = parked.chain(&self.talks).filter(|t| t.asking.is_some());
+        let ids = live.filter_map(|t| t.id).map(|id| id.to_string());
+        ids.filter(|id| rows.iter().any(|r| r.id == *id)).collect()
+    }
+
+    /// All talks, after what begins a new one; and the days they are of. Those come first that are being answered and had to
+    /// make room for others where they are kept.
+    fn rows(&self, begun: bool) -> (Vec<ListRow>, Vec<ChatGroup>) {
+        let now = self.desktop.now();
+        let row = |id: String, title: &str, subtitle: String, right: &str| ListRow {
+            id,
+            icon: None,
+            title: cut(title.trim().lines().next().unwrap_or(""), MAX_NAME),
+            subtitle,
+            right: right.into(),
+            buttons: Vec::new(),
+        };
+        let keys = if begun { "Ctrl+N" } else { "" };
+        let mut rows = vec![row("new".into(), "新对话", String::new(), keys)];
+        let ([yesterday, today], mut groups) = (self.desktop.days(), Vec::<ChatGroup>::new());
+        let mut add = |mut row: ListRow, who: Who, at: u64| {
+            row.icon = Some(looks::picture(who));
+            let label = match at {
+                _ if at >= today => "今天",
+                _ if at >= yesterday => "昨天",
+                _ => "更早",
+            };
+            // They come the latest first, unless the clock was set back.
+            if groups.iter().all(|g| g.label != label) {
+                groups.push(ChatGroup {
+                    from: row.id.clone(),
+                    label: label.into(),
+                });
+            }
+            rows.push(row);
+        };
+        let live = self.parked.iter().map(|(who, talk)| (*who, talk));
+        let live: Vec<_> = live.chain(Who::ALL.into_iter().zip(&self.talks)).collect();
+        for (who, talk) in &live {
+            let (Some(id), Some(asking)) = (talk.id, &talk.asking) else {
+                continue;
+            };
+            if !self.kept.talks.iter().any(|t| t.id == id) {
+                let first = talk.turns.first().map_or(&asking.question, |t| &t.question);
+                let row = row(id.to_string(), first, who.name().into(), "正在回答");
+                add(row, *who, now.max(today));
+            }
+        }
+        let open = self.talk().id.filter(|_| self.sees(self.who()));
+        let shown = |past: &&Past| self.way(past.who) != Way::App;
+        for past in self.kept.talks.iter().filter(shown) {
+            let busy = |(_, talk): &(Who, &Talk)| talk.id == Some(past.id) && talk.asking.is_some();
+            let right = if live.iter().any(busy) {
+                "正在回答"
+            } else if open == Some(past.id) {
+                "当前"
+            } else if past.open.is_some() {
+                "没有回答"
+            } else {
+                ""
+            };
+            let age = ago(now.saturating_sub(past.at));
+            let about = format!("{} · {age}", past.who.name());
+            let row = row(past.id.to_string(), past.first(), about, right);
+            add(row, past.who, past.at);
+        }
+        // Where nobody answers here there is nothing to choose from.
+        if rows.len() == 1 && !self.here() {
+            rows.clear();
+        }
+        (rows, groups)
     }
 
     /// Where `who` is asked when it is not here.
@@ -84,6 +244,7 @@ impl Panel {
             let at = match step {
                 Step::Opening => "正在打开 Gemini…",
                 Step::Starting => "正在开新对话…",
+                Step::Choosing => "正在换模型…",
                 Step::Writing => "正在写进问题…",
                 Step::Sent => "已按下发送…",
             };
@@ -104,30 +265,36 @@ impl Panel {
         message(children, "trouble", &self.talk().trouble);
         if let Some(why) = self.failed {
             children.push(text("failed", reason(why), TextStyle::Body));
-            let how = "改用网页按 Ctrl+B；换一家按 ← → 或 Ctrl+J。";
-            children.push(text("how", how, TextStyle::Hint));
+            children.push(text("how", "改用网页按 Ctrl+B。", TextStyle::Hint));
             let again = if why == Why::Unsure {
                 "再发一次"
             } else {
                 "再试一次"
             };
-            return vec![
-                action("ask", again, "", some),
+            let here = self.here();
+            let mut actions = vec![
+                action("ask", again, "", some || here),
                 action("web", "复制问题并打开网页", "ctrl+b", some),
             ];
+            if here {
+                actions.push(action("back", "回到面板里的对话", "ctrl+d", true));
+            }
+            return actions;
         }
         let (label, does) = match self.route() {
             Route::Drive => (
                 format!("发送到 {who}"),
-                format!("Enter：在 {place}开新对话并发送。"),
+                format!("按 Enter 在 {place}开新对话并发送，用你在那里登录的账号。"),
             ),
             Route::Link(_) if self.apps[self.who() as usize] => (
                 format!("在 {who} 打开"),
-                format!("Enter：在 {place}开新对话并填好问题，到那里再按一次 Enter 才会发送。"),
+                format!("按 Enter 在 {place}开新对话并填好问题，到那里再按一次 Enter 才会发送。"),
             ),
             Route::Link(_) => (
                 format!("在 {who} 打开"),
-                format!("Enter：打开 {place}并填好问题；没有自动发送的话，在那里再按一次 Enter。"),
+                format!(
+                    "按 Enter 打开 {place}并填好问题；没有自动发送的话，在那里再按一次 Enter。"
+                ),
             ),
             Route::Paste(_) => {
                 let why = if self.who() == Who::Gemini {
@@ -137,13 +304,19 @@ impl Panel {
                 };
                 (
                     format!("复制并打开 {who}"),
-                    format!("{why}Enter：复制问题并打开 {place}，在那里按 Ctrl+V 再按 Enter。"),
+                    format!("{why}按 Enter 会复制问题并打开 {place}，在那里按 Ctrl+V 再按 Enter。"),
                 )
             }
         };
         children.push(text("does", &does, TextStyle::Hint));
-        let other = "换一家按 ← → 或 Ctrl+J；想在这里选模型、直接看回答按 Ctrl+E。";
-        children.push(text("other", other, TextStyle::Hint));
+        // Where the answer could come here, for who has not chosen this.
+        if self.kept.of(self.who()).way.is_none() {
+            if let Some(command) = cli::command(self.who()) {
+                let name = cli::name(self.who());
+                let other = format!("装好 {name}（命令 {command}）并登录，就能直接在这里看回答。");
+                children.push(text("other", &other, TextStyle::Hint));
+            }
+        }
         vec![action("ask", &label, "", some)]
     }
 
@@ -155,9 +328,8 @@ impl Panel {
         message(children, "trouble", &self.talk().trouble);
         // Why the last question has no answer, shown only where the answer would be.
         message(children, "lost", &self.talk().lost);
-        self.model_part(children);
         let model = who.model(&self.kept.of(who).model);
-        let price = format!("{}：{}。", model.name, model.price);
+        let price = format!("{}：{}。", model.label(), model.price);
         children.push(text("price", &price, TextStyle::Hint));
         children.push(text("data", who.data_use(), TextStyle::Hint));
         let typed = self
@@ -166,20 +338,6 @@ impl Panel {
             .as_ref()
             .is_some_and(|d| !d.trim().is_empty());
         vec![action("save_key", "保存密钥", "", typed)]
-    }
-
-    /// Which model answers here, from now on.
-    fn model_part(&self, children: &mut Vec<Node>) {
-        let who = self.who();
-        let options = who.models().iter();
-        let select = Kind::Select {
-            label: "模型".into(),
-            options: options.map(|m| option(m.id, &m.label())).collect(),
-            chosen: who.model(&self.kept.of(who).model).id.into(),
-            placeholder: String::new(),
-            enabled: true,
-        };
-        children.push(node("model", select));
     }
 
     fn key_part(&self, children: &mut Vec<Node>) {
@@ -228,86 +386,92 @@ impl Panel {
         children.push(node("key_row", Kind::Row { children: key }));
     }
 
-    /// Those of the one that is chosen above.
+    /// Those of the one that is chosen above, and then those of all.
     fn settings_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
         let who = self.who();
         let own = self.kept.of(who);
-        let here = own.way == Way::Here;
-        let ways = vec![
-            option("app", &self.place(who)),
-            option("here", "这里（API 密钥）"),
-        ];
+        let way = self.way(who);
+        let mut ways = Vec::new();
+        if self.programs[who as usize] {
+            ways.push(option("program", &format!("这里（{}）", cli::name(who))));
+        }
+        ways.push(option("here", "这里（API 密钥）"));
+        ways.push(option("app", &self.place(who)));
+        let chosen = match way {
+            Way::App => "app",
+            Way::Program => "program",
+            Way::Here => "here",
+        };
         children.push(node(
             "way",
             Kind::Choice {
                 label: "回答在".into(),
                 options: ways,
-                chosen: if here { "here" } else { "app" }.into(),
+                chosen: chosen.into(),
                 enabled: true,
                 arrows: false,
             },
         ));
         // A key that is there can be taken away whatever is chosen.
-        if here || !own.key.is_empty() {
+        if way == Way::Here || !own.key.is_empty() {
             let model = who.model(&own.model);
-            self.model_part(children);
             self.key_part(children);
             message(children, "trouble", &self.talk().trouble);
-            let price = format!("{}：{}。", model.name, model.price);
+            let price = format!("{}：{}。", model.label(), model.price);
             children.push(text("price", &price, TextStyle::Hint));
             children.push(text("data", who.data_use(), TextStyle::Hint));
         }
-        children.push(node(
-            "first",
-            Kind::Toggle {
-                label: format!("每次打开都先问 {}（都不开就是上次用的那一家）", who.name()),
-                on: self.kept.first == Some(who),
-                check: false,
-                enabled: true,
-            },
-        ));
+        if way == Way::Program {
+            children.push(toggle(
+                "deep",
+                "多想一会儿再回答（更慢，更费额度）",
+                own.deep,
+            ));
+        }
+        let first = format!("每次打开都先问 {}", who.name());
+        children.push(toggle("first", &first, self.kept.first == Some(who)));
+        children.push(node("line", Kind::Divider));
+        let at_once = "带着问题打开时马上提问，不等再按一次 Enter";
+        children.push(toggle("at_once", at_once, self.kept.at_once));
+        let history = "记住最近的对话（加密存在这台电脑；关掉就全部删除）";
+        children.push(toggle("history", history, !self.kept.forgets));
         vec![action("back", "返回提问", "", true)]
     }
 
     fn talk_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
         let who = self.who();
         let talk = self.talk();
-        let model = who.model(&self.kept.of(who).model).name;
         message(children, "trouble", &talk.trouble);
-        message(children, "lost", &talk.lost);
-        let mut actions = Vec::new();
-        if let Some(asking) = &talk.asking {
-            let title = short(&asking.question);
-            children.push(text("asked", &title, TextStyle::Title));
-            children.push(node("busy", Kind::Progress { value: None }));
-            let waits = format!(
-                "{} 正在回答，写完一次显示；不等了按 Ctrl+D。",
-                who.model(asking.model).name
-            );
-            children.push(text("waiting", &waits, TextStyle::Hint));
-            // Enter pressed once too often is not to throw away what is paid for.
-            actions.push(action("ask", "正在回答…", "", false));
-            actions.push(action("stop", "不等了", "ctrl+d", true));
-        } else {
-            self.model_part(children);
-            let some = !self.text.trim().is_empty();
-            let verb = if talk.turns.is_empty() {
-                "提问"
-            } else {
-                "追问"
-            };
-            actions.push(action("ask", &format!("{verb} · {model}"), "", some));
-            if talk.turns.is_empty() {
-                let does = format!("Enter：{model} 在这里回答，接着可以追问。它不会联网搜索；关掉面板，对话就没了。");
-                children.push(text("does", &does, TextStyle::Hint));
-                let other = format!(
-                    "换一家按 ← → 或 Ctrl+J；改到 {} 里问按 Ctrl+E。",
-                    self.place(who)
-                );
-                children.push(text("other", &other, TextStyle::Hint));
-            }
+        // Otherwise it is what came of the last question.
+        if talk.failed.is_none() && talk.turns.is_empty() {
+            message(children, "lost", &talk.lost);
         }
-        actions
+        if talk.asking.is_some() {
+            // Enter pressed once too often is not to throw away what is paid for.
+            return vec![
+                action("ask", "正在回答…", "", false),
+                action("stop", "停止", "ctrl+d", true),
+            ];
+        }
+        let again = self.again().is_some();
+        let some = again || !self.text.trim().is_empty();
+        let new = talk.turns.is_empty() && talk.failed.is_none();
+        let verb = match (again, talk.turns.is_empty()) {
+            (true, _) => "重新问",
+            (_, true) => "问",
+            _ => "追问",
+        };
+        if new {
+            let does = match self.way(who) {
+                Way::Program => format!(
+                    "按 Enter 提问。用 {} 登录的账号回答，需要时会上网搜索。",
+                    cli::name(who)
+                ),
+                _ => "按 Enter 提问。用你的 API 密钥回答，不会上网搜索。".into(),
+            };
+            children.push(text("does", &does, TextStyle::Hint));
+        }
+        vec![action("ask", &format!("{verb} {}", who.name()), "", some)]
     }
 
     /// What goes on with those the person does not see: closing the panel would lose it.
@@ -320,7 +484,13 @@ impl Panel {
                 .collect();
             names.join("、")
         };
-        let waiting = names(&|t| t.asking.is_some());
+        let mut waiting = names(&|t| t.asking.is_some());
+        for (who, _) in &self.parked {
+            if !waiting.contains(who.name()) {
+                let and = if waiting.is_empty() { "" } else { "、" };
+                waiting = format!("{waiting}{and}{}", who.name());
+            }
+        }
         if !waiting.is_empty() {
             let line = format!("{waiting} 还在回答；关掉面板就收不到了。");
             children.push(text("others", &line, TextStyle::Hint));
@@ -331,47 +501,103 @@ impl Panel {
             children.push(text("news", &line, TextStyle::Hint));
         }
     }
-}
 
-/// The answers, the newest first, since the panel is seen from its top.
-fn turns_part(talk: &Talk, who: Who, children: &mut Vec<Node>, at: usize) {
-    // Reserve the root and the hint for omitted answers. Only the key row has children.
-    let mut nodes = 2 + children.len();
-    for child in children.iter() {
-        if let Kind::Row { children } = &child.kind {
-            nodes += children.len();
+    /// What was asked and answered, the newest first, since a FinalTools that knows no talks shows the panel from its top;
+    /// one that does is told what is what, the oldest first. The list beside them and the talk take `beside` bytes.
+    fn turns_part(&self, children: &mut Vec<Node>, at: usize, beside: usize) -> Vec<ChatTurn> {
+        let (who, talk) = (self.who(), self.talk());
+        // Reserve the root, the list, the column, the talk and the hint for omitted answers. Rows have children, and lists
+        // have none that count.
+        let mut nodes = 5 + children.len();
+        for child in children.iter() {
+            if let Kind::Row { children } = &child.kind {
+                nodes += children.len();
+            }
         }
+        // The Ui envelope, root, list, column and hint together take less than 512 bytes, even with a 20-digit count.
+        let mut bytes = 512 + beside + serde_json::to_vec(&children).unwrap().len();
+        let tail = children.split_off(at);
+        let mixed = talk.turns.windows(2).any(|t| t[0].model != t[1].model);
+        let part = match (&talk.asking, &talk.failed) {
+            (Some(a), _) => Some((&a.question, &a.text, &a.model)),
+            (_, Some(question)) => Some((question, &String::new(), &String::new())),
+            _ => None,
+        };
+        let part = part.map(|(q, a, m)| Turn::plain(q.clone(), a.clone(), m.clone()));
+        let all: Vec<_> = talk.turns.iter().chain(&part).collect();
+        let last = all.len() - 1;
+        let mut turns = Vec::new();
+        for (i, turn) in all.into_iter().enumerate().rev() {
+            let asking = talk.asking.as_ref().filter(|_| i == talk.turns.len());
+            let shown = answer::shown(&turn.answer);
+            let start = children.len();
+            let failed = i == talk.turns.len() && asking.is_none();
+            let id = |what: &str| format!("{what}.{i}");
+            let question = plain(&turn.question);
+            children.push(text(&id("q"), &question, TextStyle::Title));
+            if mixed && !failed && asking.is_none() {
+                let model = self.label(who, &turn.model);
+                children.push(text(&id("by"), &model, TextStyle::Hint));
+            }
+            if !shown.text.is_empty() {
+                children.push(node(&id("a"), Kind::Document { text: shown.text }));
+            }
+            if let Some(asking) = asking {
+                self.asking_part(asking, children);
+            }
+            if turn.cut || shown.cut {
+                let again = self.again().is_some() || turn.question == self.text.trim();
+                let note = if turn.cut && i == last && again {
+                    "没有写完就停了；再按一次 Enter 重新问。"
+                } else if turn.cut {
+                    "没有写完就停了。"
+                } else {
+                    "太长了，只显示前面这些；「复制最新的回答」里是全部。"
+                };
+                children.push(text(&id("cut"), note, TextStyle::Hint));
+            }
+            if i == last && asking.is_none() {
+                message(children, "lost", &talk.lost);
+            }
+            let answer = children[start + 1..].iter().map(|n| n.id.clone());
+            turns.push(ChatTurn {
+                question: id("q"),
+                answer: answer.collect(),
+            });
+            // Each line can make one document block. A group in the column needs a comma instead of two brackets.
+            nodes += children.len() - start + shown.lines;
+            bytes += serde_json::to_vec(&children[start..]).unwrap().len() - 1;
+            bytes += serde_json::to_vec(turns.last().unwrap()).unwrap().len() + 1;
+            if nodes > MAX_NODES || bytes > MAX_JSON {
+                children.truncate(start);
+                let more = format!("更早的 {} 条不显示了，但追问时仍然算在内。", i + 1);
+                children.push(text("older", &more, TextStyle::Hint));
+                turns.pop();
+                turns.push(ChatTurn {
+                    question: String::new(),
+                    answer: vec!["older".into()],
+                });
+                break;
+            }
+        }
+        turns.reverse();
+        children.extend(tail);
+        turns
     }
-    // The Ui envelope, root and hint together take less than 256 bytes, even with a 20-digit count.
-    let mut bytes = 256 + serde_json::to_vec(&children).unwrap().len();
-    let tail = children.split_off(at);
-    for (i, turn) in talk.turns.iter().enumerate().rev() {
-        let shown = answer::shown(&turn.answer);
-        let start = children.len();
-        let id = |what: &str| format!("{what}.{i}");
-        // Between two of them, and under the model or what is on its way.
-        children.push(node(&id("line"), Kind::Divider));
-        children.push(text(&id("q"), &short(&turn.question), TextStyle::Title));
-        children.push(node(&id("a"), Kind::Document { text: shown.text }));
-        if turn.cut || shown.cut {
-            let note = if turn.cut {
-                format!("{} 没写完就停了。", who.name())
-            } else {
-                "太长了，只显示前面这些；「复制最新的回答」里是全部。".into()
-            };
-            children.push(text(&id("cut"), &note, TextStyle::Hint));
+
+    fn asking_part(&self, asking: &Asking, children: &mut Vec<Node>) {
+        if asking.text.is_empty() || asking.looking {
+            children.push(node("busy", Kind::Progress { value: None }));
         }
-        // Each line can make one document block. A group in the column needs a comma instead of two brackets.
-        nodes += children.len() - start + shown.lines;
-        bytes += serde_json::to_vec(&children[start..]).unwrap().len() - 1;
-        if nodes > MAX_NODES || bytes > MAX_JSON {
-            children.truncate(start);
-            let more = format!("更早的 {} 条不显示了，但追问时仍然算在内。", i + 1);
-            children.push(text("older", &more, TextStyle::Hint));
-            break;
-        }
+        let does = match &asking.by {
+            _ if asking.looking => "正在上网搜索…",
+            By::Key { .. } => "正在回答，写完一次显示…",
+            By::Program if asking.text.is_empty() => "正在想…",
+            By::Program => "正在写…",
+        };
+        let state = format!("{does} 停止按 Ctrl+D。");
+        children.push(text("waiting", &state, TextStyle::Hint));
     }
-    children.extend(tail);
 }
 
 fn reason(why: Why) -> &'static str {
@@ -381,6 +607,7 @@ fn reason(why: Why) -> &'static str {
         Why::NoPage => "Gemini 没有显示对话页面：看一下它是不是还没登录、没联网，或停在别的窗口。",
         Why::Draft => "Gemini 的输入框里有你没发出去的字，所以没有动它：发掉或删掉后再试。",
         Why::NoNewChat => "没能在 Gemini 里开新对话。没有发送。",
+        Why::NoModel => "没能在 Gemini 里换成你选的模型，没有发送：选「沿用上次的」再试。",
         Why::NotWritten => "没能把问题写进 Gemini 的输入框。没有发送。",
         Why::NoButton => {
             "问题已经写进 Gemini 的输入框，但没认出发送按钮：到 Gemini 里按 Enter 就会发送。"
@@ -389,14 +616,34 @@ fn reason(why: Why) -> &'static str {
     }
 }
 
-/// A question as one line over its answer.
-fn short(question: &str) -> String {
-    let line = |c: char| if c.is_control() { ' ' } else { c };
-    let mut out: String = question.chars().take(MAX_TITLE).map(line).collect();
-    if question.chars().nth(MAX_TITLE).is_some() {
+/// A question as a text of the panel, with its lines.
+fn plain(question: &str) -> String {
+    let fits = |c: char| if c.is_control() && c != '\n' { ' ' } else { c };
+    let mut out: String = question.chars().take(MAX_TEXT - 1).map(fits).collect();
+    if question.chars().nth(MAX_TEXT - 1).is_some() {
         out.push('…');
     }
     out
+}
+
+/// The first `most` characters of a question, in one line.
+fn cut(question: &str, most: usize) -> String {
+    let line = |c: char| if c.is_control() { ' ' } else { c };
+    let mut out: String = question.chars().take(most).map(line).collect();
+    if question.chars().nth(most).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// How long ago something was, in a word or two.
+fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "刚刚".into(),
+        60..3_600 => format!("{} 分钟前", seconds / 60),
+        3_600..86_400 => format!("{} 小时前", seconds / 3_600),
+        _ => format!("{} 天前", seconds / 86_400),
+    }
 }
 
 fn node(id: &str, kind: Kind) -> Node {
@@ -429,6 +676,18 @@ fn button(id: &str, label: &str) -> Node {
             label: label.into(),
             enabled: true,
             strong: false,
+        },
+    )
+}
+
+fn toggle(id: &str, label: &str, on: bool) -> Node {
+    node(
+        id,
+        Kind::Toggle {
+            label: label.into(),
+            on,
+            check: false,
+            enabled: true,
         },
     )
 }

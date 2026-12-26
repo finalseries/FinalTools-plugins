@@ -7,23 +7,36 @@ mod google;
 mod responses;
 
 use ft_plugin_guest::core::protocol::Header;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::who::Who;
 
 /// A question that was answered.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Turn {
     pub question: String,
     pub answer: String,
     /// The answer was cut short.
     pub cut: bool,
-    pub model: &'static str,
+    pub model: String,
     /// What the model did, as the service sent it: it is to have its own thoughts back with the next question.
+    #[serde(skip)]
     steps: Vec<Value>,
 }
 
 impl Turn {
+    /// One whose words are all there is.
+    pub fn plain(question: String, answer: String, model: String) -> Turn {
+        Turn {
+            question,
+            answer,
+            cut: false,
+            model,
+            steps: Vec::new(),
+        }
+    }
+
     /// Leaves the words alone: the thoughts are good only for the account they were made with.
     pub fn forget_steps(&mut self) {
         self.steps.clear();
@@ -110,7 +123,7 @@ pub fn request(who: Who, model: &str, turns: &[Turn], question: &str) -> Vec<u8>
 /// What an answer comes to, or why there is none, in the person's words.
 pub fn answer(
     who: Who,
-    model: &'static str,
+    model: &str,
     question: &str,
     status: u16,
     body: &[u8],
@@ -137,7 +150,7 @@ pub fn answer(
             question: question.into(),
             answer: text,
             cut,
-            model,
+            model: model.into(),
             steps,
         }),
     }
