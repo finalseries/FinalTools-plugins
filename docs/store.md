@@ -79,6 +79,12 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 
 ### 拍截图
 
+只检查面板内容时，可以先运行下面的命令，把 `currency` 换成相应的插件 ID。它会校验界面树，列出本次生成的 JSON 路径，配图也在 `target/shot-panels` 下。无需 FinalTools 仓库，也不会打开窗口或改动已有截图。要检查排版、颜色或准备上架时，仍需拍图。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -PanelsOnly -Only currency
+```
+
 截图是真的面板加虚构的内容，不会拍到任何人的文件、应用或音乐：每个插件的 `store_shots` 测试把面板带到要拍的样子，FinalTools 的窗口照画出来。
 
 ```powershell
