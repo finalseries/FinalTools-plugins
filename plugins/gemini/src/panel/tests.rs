@@ -1180,7 +1180,7 @@ fn a_model_far_down_a_long_list_can_be_the_chosen_one() {
     };
     kept.of_mut(Who::ChatGpt).offers = (0..300).map(offer).collect();
     kept.first = Some(Who::ChatGpt);
-    kept.model_of_first = Some((Who::ChatGpt, "299".into()));
+    kept.first_model = Some((Who::ChatGpt, "299".into()));
     let mut panel = open(&desk, Some(&kept));
     assert_eq!(models(&panel).1, "299");
     act(&mut panel, "settings");

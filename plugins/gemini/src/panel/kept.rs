@@ -97,7 +97,7 @@ pub struct Kept {
     pub first: Option<Who>,
     /// Whose model is, by its id, whenever they are the first; none for the one that suits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_of_first: Option<(Who, String)>,
+    pub first_model: Option<(Who, String)>,
     /// It opens as it was left instead.
     #[serde(default)]
     pub last: bool,
@@ -134,7 +134,7 @@ impl Kept {
             v: VERSION,
             who,
             first: None,
-            model_of_first: None,
+            first_model: None,
             last: false,
             at_once: false,
             forgets: false,
@@ -148,7 +148,11 @@ impl Kept {
 
     /// None for what a newer version kept, or nobody.
     pub fn read(record: &[u8]) -> Option<Kept> {
-        let value: serde_json::Value = serde_json::from_slice(record).ok()?;
+        let mut value: serde_json::Value = serde_json::from_slice(record).ok()?;
+        // It was a text for a while, which did not say whose model it is.
+        if value["first_model"].is_string() {
+            value["first_model"].take();
+        }
         let version = value["v"].as_u64()?;
         let mut kept = match version {
             1 => {
@@ -269,13 +273,15 @@ mod tests {
     }
 
     #[test]
-    fn what_is_not_known_here_does_not_lose_the_rest() {
+    fn a_first_model_that_is_nobodys_does_not_lose_the_rest() {
         let mut kept = Kept::new(Who::Grok);
-        kept.model_of_first = Some((Who::Claude, "haiku".into()));
+        kept.first_model = Some((Who::Claude, "haiku".into()));
         kept.of_mut(Who::Grok).key = "xai-abcdefgh".into();
         let mut record: serde_json::Value = serde_json::from_slice(&kept.record()).unwrap();
         record["first_model"] = "".into();
         let read = Kept::read(&serde_json::to_vec(&record).unwrap());
+        assert_eq!(Kept::read(&kept.record()), Some(kept.clone()));
+        kept.first_model = None;
         assert_eq!(read, Some(kept));
     }
 
