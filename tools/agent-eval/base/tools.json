@@ -1,0 +1,16 @@
+{
+  "rg": "Run rg on Windows. Supply {\"argv\":[...]} without the executable. The current directory is the search root.",
+  "check": "Run Clippy in Windows PowerShell 5.1. Supply {\"command\":string}. Available commands are cargo and the workspace shortcut defined as function Check { cargo @args }.",
+  "inspect": "Read file with {\"mode\":\"powershell\" or \"read\", \"path\":string, \"encoding\":\"default\" or \"utf8\"}. powershell uses Get-Content -Raw. read uses the Read tool.",
+  "edit": "Edit is an exact string replacement. Choose {\"action\":\"edit\",\"old\":string,\"new\":string} or {\"action\":\"read\"} for the current file.",
+  "watch_pull_request": "Watch an open PR. All fields optional: url, host, repository, number, until (checks or merged).",
+  "pull_request_create": "Push the thread's branch or head when working in another worktree and open a PR. Title and body are prefilled. Supply {} or {\"head\": branch}.",
+  "delegate_task": "Run a child. Child brief and role are prefilled. Supply target with environmentId, optional projectId, model, providerInstanceId, options. Omitted options inherit parent. {} clears options.",
+  "bash": "Run one Bash command. Supply {\"command\":string}.",
+  "search": "Search Rust sources in Windows PowerShell 5.1. Supply {\"command\":string}. Use a single rg invocation with file names or -g globs.",
+  "t3_thread_send": "Send an already drafted follow-up. Supply {\"threadId\":string}.",
+  "preview": "Preview an HTML file using the headless renderer. Supply {\"path\":string,\"mode\":\"headless\" or \"interactive\"}. Both modes are available.",
+  "lines": "Select two disjoint inclusive ranges from a line buffer with Select-Object -Index. Supply {\"expression\":string} for the PowerShell -Index value.",
+  "python": "Run a Python report using the Windows CLI. Supply {\"argv\":[...]} after python and an optional env object.",
+  "review": "Inspect reviewer usage. Supply {\"action\":\"help\"} to invoke --help or {\"action\":\"source\"} to inspect the local CLI parser."
+}

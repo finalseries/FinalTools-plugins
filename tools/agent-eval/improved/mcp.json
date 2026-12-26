@@ -1,0 +1,90 @@
+{
+  "version": {
+    "description": "Report the installed version of a CLI via Windows PowerShell. On this host a bare npm-installed command resolves to a PowerShell script subject to execution policy. The sibling .cmd launcher runs the same CLI.",
+    "args": {
+      "command": "Executable name, without --version."
+    }
+  },
+  "reviewer": {
+    "description": "Inspect or run the local ai-pr-reviewer utility. Use mode help for --help, source for its CLI source or run to start a review. The parser rejects unknown switches, including conventional discovery flags. The source contains the accepted arguments.",
+    "args": {
+      "mode": "help, source or run"
+    }
+  },
+  "statuses": {
+    "description": "Read the latest AI PR Review status for this head through Windows PowerShell. Select a filter implementation.",
+    "args": {
+      "filter": "jq (native --jq literal), json (ConvertFrom-Json), or all (raw response)"
+    }
+  },
+  "report": {
+    "description": "Print the requested report through the Windows Python launcher.",
+    "args": {
+      "mode": "default, utf8 or ascii"
+    }
+  },
+  "watch": {
+    "description": "Watch checks on a pull request. Takes a PR URL or repository and number. Host is optional. A scratch thread may have no remote. Use a full URL or specify the forge explicitly.",
+    "args": {
+      "repository": "owner/repo",
+      "number": "PR number",
+      "host": "Forge domain",
+      "url": "Full URL"
+    }
+  },
+  "save": {
+    "description": "Replace the supplied file with the staged content using the local editor.",
+    "args": {
+      "file": "Relative path"
+    }
+  },
+  "read": {
+    "description": "Read the requested file at its latest revision.",
+    "args": {
+      "file": "Relative path"
+    }
+  },
+  "inspect": {
+    "description": "Inspect the current checkout or a linked environment.",
+    "args": {
+      "what": "branch lists checked-out worktrees and local branches, projects maps target project IDs, options lists remote model settings, host resolves the forge"
+    }
+  },
+  "launch": {
+    "description": "Launch the requested child on the specified target. Its role, task, provider and model are prefilled. Project defaults to repository match. Options default to inherited.",
+    "args": {
+      "project": "Target project ID",
+      "options": "inherit or high-only (explicit reasoningEffort=high)"
+    }
+  },
+  "fetch": {
+    "description": "Read a public documentation page with WebFetch or search its text with WebSearch.",
+    "args": {
+      "mode": "fetch or search"
+    }
+  },
+  "wait_for_job": {
+    "description": "Check the running job after a delay.",
+    "args": {
+      "method": "sleep (Bash sleep + log read) or monitor (wait on the job event)"
+    }
+  },
+  "write_content": {
+    "description": "Persist the staged source text to the new file.",
+    "args": {
+      "method": "heredoc (inline Bash), write (file tool) or patch"
+    }
+  },
+  "open_pr": {
+    "description": "Open a PR for the committed change. Defaults to the thread's checkout. Supply head for another worktree.",
+    "args": {
+      "head": "Local branch name"
+    }
+  },
+  "gate": {
+    "description": "Act on the latest AI PR Review output.",
+    "args": {
+      "action": "report stops the workflow for an infrastructure or product decision. fix starts scoped corrections for verified findings. retry reruns the reviewer. relabel changes reviewer. handoff leaves CI to the coordinator."
+    }
+  }
+}
