@@ -37,6 +37,7 @@ pub fn places(sources: &[Source]) -> Places {
     sources.iter().map(place).collect()
 }
 
+#[derive(Clone)]
 pub struct Wanted {
     pub url: String,
     /// The source that it was visited in last.
@@ -44,6 +45,7 @@ pub struct Wanted {
 }
 
 /// The pages whose pictures are wanted.
+#[derive(Clone)]
 pub struct Look {
     pub places: Places,
     pub pages: Vec<Wanted>,
@@ -146,22 +148,30 @@ impl Icons {
     }
 }
 
-/// The pictures of the page or the site of one name: those of its shortest address, which is the nearest to the front page.
+/// The pictures of the page or the site of one name, each with the length of its address. Those of the shortest are first,
+/// which is the nearest to the front page.
 #[derive(Default)]
-struct Near {
-    length: usize,
-    ids: Vec<i64>,
-}
+struct Near(Vec<(usize, i64)>);
 
 impl Near {
     fn add(&mut self, length: usize, id: i64) {
-        if self.ids.is_empty() || length < self.length {
-            self.length = length;
-            self.ids.clear();
+        if let Some(at) = self.0.iter().position(|known| known.1 == id) {
+            if self.0[at].0 <= length {
+                return;
+            }
+            self.0.remove(at);
         }
-        if length == self.length && self.ids.len() < MAX_IDS && !self.ids.contains(&id) {
-            self.ids.push(id);
+        let at = self.0.partition_point(|known| known.0 <= length);
+        if at < MAX_IDS {
+            self.0.insert(at, (length, id));
+            self.0.truncate(MAX_IDS);
         }
+    }
+
+    /// The pictures of one address after another.
+    fn each(&self) -> impl Iterator<Item = Vec<i64>> + '_ {
+        let of = |same: &[(usize, i64)]| same.iter().map(|known| known.1).collect();
+        self.0.chunk_by(|a, b| a.0 == b.0).map(of)
     }
 }
 
@@ -192,21 +202,22 @@ fn icons(engine: Engine, db: &Database, urls: &[&str]) -> Result<Vec<Option<Icon
             site.add(url.len(), id);
         }
     })?;
-    let mut read: HashMap<&[i64], Option<Icon>> = HashMap::new();
+    let mut read: HashMap<Vec<i64>, Option<Icon>> = HashMap::new();
     let mut found = Vec::with_capacity(urls.len());
     for url in urls {
         let mut icon = None;
-        for name in [Some(*url), site(url)].into_iter().flatten() {
-            let ids = near[name].ids.as_slice();
-            if icon.is_none() && !ids.is_empty() {
-                icon = match read.get(ids) {
-                    Some(known) => known.clone(),
-                    None => {
-                        let best = best(engine, db, ids)?;
-                        read.insert(ids, best.clone());
-                        best
-                    }
-                };
+        let names = [Some(*url), site(url)].into_iter().flatten();
+        for ids in names.flat_map(|name| near[name].each()) {
+            icon = match read.get(&ids) {
+                Some(known) => known.clone(),
+                None => {
+                    let best = best(engine, db, &ids)?;
+                    read.insert(ids, best.clone());
+                    best
+                }
+            };
+            if icon.is_some() {
+                break;
             }
         }
         found.push(icon);
@@ -415,6 +426,11 @@ pub mod tests {
         map(&db, "https://a/", 1);
         map(&db, "https://none/", 2);
         map(&db, "https://null/", 3);
+        // The front page's is none, the one of a page behind it is.
+        map(&db, "https://b/", 4);
+        map(&db, "https://b/behind", 5);
+        bitmap(&db, 4, 32, b"<svg/>");
+        bitmap(&db, 5, 32, &png(32, "behind"));
         run(
             &db,
             "INSERT INTO favicon_bitmaps (icon_id, width) VALUES (3, 32)",
@@ -424,13 +440,16 @@ pub mod tests {
             ("https://a/", 0),
             ("https://none/", 0),
             ("https://null/", 0),
+            ("https://b/another", 0),
         ];
         let all = look(&places, &pages);
         let mut icons = Icons::new(folder.path().join("own"));
-        assert_eq!(marks(&icons.find(&all, &|| true)), ["", "", ""]);
+        let own = marks(&icons.find(&all, &|| true));
+        assert_eq!(own, ["", "", "", "behind"]);
         bitmap(&db, 1, 16, &png(16, "good"));
-        assert_eq!(marks(&icons.find(&all, &|| true)), ["good", "", ""]);
-        assert_eq!(marks(&icons.find(&all, &|| false)), ["", "", ""]);
+        let own = marks(&icons.find(&all, &|| true));
+        assert_eq!(own, ["good", "", "", "behind"]);
+        assert_eq!(marks(&icons.find(&all, &|| false)), ["", "", "", ""]);
     }
 
     fn firefox(folder: &Folder) -> (PathBuf, Database) {

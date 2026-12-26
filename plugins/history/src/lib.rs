@@ -142,8 +142,7 @@ mod plugin {
             let look = looks.try_iter().fold(look, Look::with);
             let found = icons.find(&look, &|| panel.strong_count() > 0);
             let Some(shown) = panel.upgrade() else { return };
-            let urls = look.pages.into_iter().map(|page| page.url);
-            lock(&shown).pictured(urls.zip(found).collect());
+            lock(&shown).pictured(look, found);
             done();
         }
     }

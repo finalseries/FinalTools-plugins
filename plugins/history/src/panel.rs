@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use ft_plugin_guest::core::protocol::{Level, PictureId};
 use ft_plugin_guest::core::ui::{
@@ -63,6 +65,8 @@ pub struct Panel {
     look: Sender<Look>,
     /// Where they are in the histories as they were read last.
     places: Places,
+    /// The ones that were told to who finds the pictures.
+    told: Places,
     pages: Option<Pages>,
     /// When they were asked for last, until they come.
     asked: Option<i64>,
@@ -87,24 +91,32 @@ pub struct Panel {
 #[derive(Default)]
 struct Icons {
     /// Those that were asked for, since the last reading or with success.
-    asked: HashSet<String>,
-    pages: HashMap<String, u32>,
+    asked: HashSet<Seen>,
+    pages: HashMap<Seen, u32>,
     /// The last one of each site.
-    sites: HashMap<String, u32>,
+    sites: HashMap<Seen, u32>,
     numbers: HashMap<Icon, u32>,
 }
+
+/// An address, and the browser's database for the pictures it was seen with: another browser may have another one.
+type Seen = (PathBuf, String);
 
 /// The number of what a page has without a picture of its own.
 const GLOBE: u32 = 0;
 
 impl Icons {
     /// The page's, or until that is known, the one of its site.
-    fn of(&self, url: &str) -> Picture {
-        let page = self.pages.get(url);
-        let known = page.or_else(|| self.sites.get(site(url)?));
+    fn of(&self, page: &Seen) -> Picture {
+        let site = || Some((page.0.clone(), site(&page.1)?.to_owned()));
+        let known = self.pages.get(page);
+        let known = known.or_else(|| self.sites.get(&site()?));
         let picture = PictureId(*known.unwrap_or(&GLOBE));
         Picture::Sent { picture }
     }
+}
+
+fn seen(places: &Places, row: &Row) -> Seen {
+    (places[row.source].1.clone(), row.url.clone())
 }
 
 struct Results {
@@ -194,6 +206,7 @@ impl Panel {
             ask,
             look,
             places: Places::default(),
+            told: Places::default(),
             pages: None,
             asked: None,
             read_at: 0,
@@ -242,24 +255,26 @@ impl Panel {
             pages: known,
             ..
         } = &mut self.icons;
-        asked.retain(|url| known.contains_key(url));
+        asked.retain(|page| known.contains_key(page));
         self.pages = Some(pages);
         self.draw()
     }
 
-    /// The pictures that were asked for, by the addresses of their pages. Nothing for one that has none.
-    pub fn pictured(&mut self, found: Vec<(String, Option<Icon>)>) {
-        for (url, icon) in found {
+    /// The pictures of the pages that were asked for, in their order. Nothing for one that has none.
+    pub fn pictured(&mut self, look: Look, found: Vec<Option<Icon>>) {
+        for (page, icon) in look.pages.into_iter().zip(found) {
             let Some(icon) = icon else { continue };
             let next = GLOBE + 1 + self.icons.numbers.len() as u32;
             let number = *self.icons.numbers.entry(icon.clone()).or_insert(next);
             if number == next {
                 self.pictures.put(&self.remote, PictureId(number), icon);
             }
-            if let Some(site) = site(&url) {
-                self.icons.sites.insert(site.into(), number);
+            let place = look.places[page.source].1.clone();
+            if let Some(site) = site(&page.url) {
+                let site = (place.clone(), site.into());
+                self.icons.sites.insert(site, number);
             }
-            self.icons.pages.insert(url, number);
+            self.icons.pages.insert((place, page.url), number);
         }
         self.draw();
     }
@@ -332,19 +347,23 @@ impl Panel {
     /// Asks for the pictures of the pages on show that were not asked for yet. Whether there are any.
     fn look(&mut self) -> bool {
         let rows = self.results.iter().flat_map(|r| &r.rows);
-        let new = rows.filter(|row| !self.icons.asked.contains(&row.url));
-        let new = new.map(|row| Wanted {
-            url: row.url.clone(),
-            source: row.source,
-        });
-        let pages: Vec<Wanted> = new.collect();
-        if pages.is_empty() {
+        let mut pages = Vec::new();
+        for row in rows {
+            if self.icons.asked.insert(seen(&self.places, row)) {
+                pages.push(Wanted {
+                    url: row.url.clone(),
+                    source: row.source,
+                });
+            }
+        }
+        let any = !pages.is_empty();
+        // After each reading it is told of the places in any case: it lets go of its copies then.
+        if !any && Arc::ptr_eq(&self.told, &self.places) {
             return false;
         }
-        let urls = pages.iter().map(|page| page.url.clone());
-        self.icons.asked.extend(urls);
         let places = self.places.clone();
-        self.look.send(Look { places, pages }).is_ok()
+        self.told = places.clone();
+        self.look.send(Look { places, pages }).is_ok() && any
     }
 
     fn open(&self, url: &str) {
@@ -417,7 +436,7 @@ impl Panel {
         }
         // The date or the time zone may have changed even when the same pages are shown, and pictures may have come.
         let row = |row: &Row| ListRow {
-            icon: Some(self.icons.of(&row.url)),
+            icon: Some(self.icons.of(&seen(&self.places, row))),
             right: when(&self.desktop.local(row.time), &today, &yesterday),
             ..row.item.clone()
         };
@@ -724,8 +743,9 @@ fn hint(id: &str, text: &str) -> Node {
 mod tests {
     use super::*;
     use ft_plugin_guest::core::protocol::FromPlugin;
+    use std::cell::RefCell;
     use std::sync::mpsc::{channel, Receiver};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use crate::pages::tests::source;
     use crate::read::Visit;
@@ -1278,8 +1298,13 @@ mod tests {
     fn each_page_is_asked_for_its_picture_once_and_has_a_globe_until_then() {
         let fake = Fake::default();
         let (mut panel, _asked, looks) = looking(&fake);
+        let last = RefCell::new(None);
         let asked = || -> Vec<(String, usize)> {
-            let pages = looks.try_iter().flat_map(|look| look.pages);
+            let Some(look) = looks.try_iter().last() else {
+                return Vec::new();
+            };
+            *last.borrow_mut() = Some(look.clone());
+            let pages = look.pages.into_iter();
             pages.map(|page| (page.url, page.source)).collect()
         };
         sent();
@@ -1302,11 +1327,10 @@ mod tests {
 
         // Two pages have one picture, which is sent once. The third takes the one of its site.
         let icon = |bytes: &[u8]| Some(Icon::from(bytes));
-        panel.pictured(vec![
-            ("https://a.b/new".into(), icon(b"one")),
-            ("https://home/".into(), None),
-            ("https://a.b/old".into(), icon(b"one")),
-        ]);
+        let mut look = last.borrow_mut().take().unwrap();
+        // Not a word of this one yet.
+        look.pages.remove(1);
+        panel.pictured(look, vec![icon(b"one"), None, icon(b"one")]);
         let next = sent();
         let pictures = next.iter().filter(|(_, bytes)| !bytes.is_empty());
         assert_eq!(
@@ -1338,7 +1362,8 @@ mod tests {
         );
         panel.close();
         sent();
-        panel.pictured(vec![("https://home/".into(), icon(b"two"))]);
+        let look = last.borrow_mut().take().unwrap();
+        panel.pictured(look, vec![None, icon(b"two")]);
         assert!(!sent()
             .iter()
             .any(|(m, _)| matches!(m, FromPlugin::Ui { .. })));
@@ -1351,14 +1376,45 @@ mod tests {
         let mut panel = Panel::new(remote, Box::new(Fake::default()), ask, look);
         sent();
         assert!(panel.loaded(pages()));
-        panel.pictured(vec![(
-            "https://home/".into(),
-            Some(Icon::from(&b"one"[..])),
-        )]);
+        let mut look = looks.try_recv().unwrap();
+        look.pages.retain(|page| page.url == "https://home/");
+        panel.pictured(look, vec![Some(Icon::from(&b"one"[..]))]);
         assert!(sent().is_empty());
         panel.opened();
         assert_eq!(shown_icons(&tree()), [GLOBE, GLOBE, 1, GLOBE]);
-        assert_eq!(looks.try_iter().count(), 1);
+        assert_eq!(looks.try_iter().count(), 0, "once");
+    }
+
+    #[test]
+    fn two_browsers_may_have_two_pictures_of_one_address() {
+        let (mut panel, _asked, looks) = looking(&Fake::default());
+        let two = || {
+            Pages::new(vec![
+                (
+                    source("Chrome", ""),
+                    Some(vec![visit("https://a.b/one", "One", NOW)]),
+                ),
+                (
+                    source("Firefox", ""),
+                    Some(vec![visit("https://a.b/two", "Two", NOW - 60)]),
+                ),
+            ])
+        };
+        panel.loaded(two());
+        let look = looks.try_recv().unwrap();
+        assert_eq!(look.pages.len(), 2);
+        // Neither has one but for its site.
+        let icon = |bytes: &[u8]| Some(Icon::from(bytes));
+        sent();
+        panel.pictured(look.clone(), vec![icon(b"one"), None]);
+        assert_eq!(shown_icons(&tree()), [1, GLOBE]);
+        panel.pictured(look, vec![None, icon(b"two")]);
+        assert_eq!(shown_icons(&tree()), [1, 2]);
+        // Read again all of them are known, and who finds them hears of the reading all the same.
+        panel.loaded(two());
+        assert!(looks.try_recv().unwrap().pages.is_empty());
+        panel.typed("one");
+        assert!(looks.try_recv().is_err(), "once");
     }
 
     #[test]
@@ -1476,9 +1532,10 @@ mod tests {
             let of = samples.iter().find(|(site, _)| url.contains(site))?;
             Some(Icon::from(sample(of.1)))
         };
-        let found = looks.try_iter().flat_map(|look| look.pages);
-        let found = found.map(|page| (icon(&page.url), page.url));
-        panel.pictured(found.map(|(icon, url)| (url, icon)).collect());
+        for look in looks.try_iter() {
+            let found = look.pages.iter().map(|page| icon(&page.url)).collect();
+            panel.pictured(look, found);
+        }
         shots.take(sent());
         shots.save("recent", "");
         panel.typed("徒步");
