@@ -167,6 +167,10 @@ fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
         id: 5,
         wrong: false,
     };
+    let wants_again = PeerState::Pin {
+        id: 6,
+        wrong: false,
+    };
     let idle = || board(vec![peer(1, PeerState::Idle)]);
     let (view, heard, cx) = hosted(board(vec![peer(1, wants)]), vec![], cx);
     typed("1234", &view, cx);
@@ -174,17 +178,31 @@ fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
     tell(&view, idle(), cx);
     assert_eq!(said(&heard), [Act::Pin(5, "1234".into())]);
     // Changed in the middle, it is still no text.
-    for text in ["134", "1x34"] {
+    for text in ["134", "1x34", "1x345"] {
         typed(text, &view, cx);
         press("enter", &view, cx);
         assert_eq!(said(&heard), [], "{text}");
         assert!(note(&view, cx).unwrap().contains("请先清空"));
     }
-    typed("1x345", &view, cx);
-    assert_eq!((said(&heard), note(&view, cx)), (vec![words("5")], None));
     // Another text in the place of all is one.
     typed("你好", &view, cx);
     assert_eq!((said(&heard), note(&view, cx)), (vec![words("你好")], None));
+
+    // Behind a text, which is then taken away before it.
+    tell(&view, board(vec![peer(1, wants_again)]), cx);
+    typed("你好1234", &view, cx);
+    press("enter", &view, cx);
+    tell(&view, idle(), cx);
+    assert_eq!(said(&heard), [Act::Pin(6, "1234".into())]);
+    for text in ["好1234", "1234", "12345", "234"] {
+        typed(text, &view, cx);
+        assert_eq!(said(&heard), [], "{text}");
+        assert!(note(&view, cx).unwrap().contains("请先清空"));
+    }
+    // The text that was to be sent still is, until there is another one.
+    typed("", &view, cx);
+    typed("5", &view, cx);
+    assert_eq!(said(&heard), [words(""), words("5")]);
 }
 
 #[gpui::test]

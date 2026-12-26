@@ -61,30 +61,35 @@ struct Typed {
     spent: String,
     /// Among that is what is not a text to be sent, as a PIN.
     apart: bool,
+    /// That was changed, so that nobody can tell what is what until it is all gone.
+    unclear: bool,
 }
 
 impl Typed {
     /// The box has this now: what of it is for what is asked now. None if nobody can tell since what was for something else
-    /// was changed: then nothing that is there counts.
+    /// was changed: then nothing that is there counts, nor what comes to it.
     fn now(&mut self, text: &str) -> Option<String> {
-        let all = std::mem::replace(&mut self.all, text.into());
-        if self.spent.starts_with(text) {
-            // It is being cleared.
-            self.spent = text.into();
+        self.all = text.into();
+        // Nothing of it is left, wherever it was.
+        if !text.contains(|c| self.spent.contains(c)) {
+            (self.spent, self.apart, self.unclear) = Default::default();
+            return Some(text.into());
         }
-        if let Some(new) = text.strip_prefix(self.spent.as_str()) {
-            self.apart &= !self.spent.is_empty();
-            return Some(new.into());
+        if !self.unclear {
+            if self.spent.starts_with(text) {
+                // It is being cleared.
+                self.spent = text.into();
+            }
+            if let Some(new) = text.strip_prefix(self.spent.as_str()) {
+                return Some(new.into());
+            }
+            if !self.apart {
+                self.spent.clear();
+                return Some(text.into());
+            }
         }
-        let first = |s: &str| s.chars().next();
-        let last = |s: &str| s.chars().next_back();
-        let other = first(&all) != first(text) && last(&all) != last(text);
-        if self.apart && !other {
-            self.spent = text.into();
-            return None;
-        }
-        (self.spent, self.apart) = Default::default();
-        Some(text.into())
+        (self.spent, self.unclear) = (text.into(), true);
+        None
     }
 
     /// Something else is asked for from here on. `apart` if one of the two is no text to be sent.

@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use windows::core::{HSTRING, PCWSTR};
@@ -243,7 +243,14 @@ const AGAIN: Duration = Duration::from_millis(30);
 #[derive(Default)]
 pub struct Choice {
     off: AtomicBool,
-    done: AtomicBool,
+    /// Held while its window is told to go, which is not to reach the one of the next choice.
+    done: Mutex<bool>,
+}
+
+impl Choice {
+    fn done(&self) -> MutexGuard<'_, bool> {
+        self.done.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// Asks for files, or for folders, in the system's own window, over the one that asks: GPUI has it only over an active one,
@@ -254,7 +261,7 @@ pub fn choose(owner: isize, folders: bool, many: bool, choice: &Choice) -> Optio
     let chosen = chosen(owner, folders, many, choice);
     // SAFETY: the reverse of `enter`; nothing that was made there is left.
     unsafe { CoUninitialize() };
-    choice.done.store(true, Ordering::Release);
+    *choice.done() = true;
     chosen.filter(|_| !choice.off.load(Ordering::Acquire))
 }
 
@@ -294,11 +301,14 @@ fn chosen(owner: isize, folders: bool, many: bool, choice: &Choice) -> Option<Ve
 /// until it is gone, on another thread.
 pub fn choose_no_more(owner: isize, choice: Arc<Choice>) {
     choice.off.store(true, Ordering::Release);
-    std::thread::spawn(move || {
-        while !choice.done.load(Ordering::Acquire) {
-            cancel(owner);
-            std::thread::sleep(AGAIN);
+    std::thread::spawn(move || loop {
+        let done = choice.done();
+        if *done {
+            return;
         }
+        cancel(owner);
+        drop(done);
+        std::thread::sleep(AGAIN);
     });
 }
 
@@ -424,7 +434,7 @@ mod tests {
         let choice = Arc::new(Choice::default());
         choose_no_more(0, choice.clone());
         assert_eq!(choose(0, false, true, &choice), None);
-        assert!(choice.done.load(Ordering::Acquire));
+        assert!(*choice.done());
     }
 
     /// The window for files is closed however early or late that is asked for.

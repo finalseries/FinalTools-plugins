@@ -277,25 +277,26 @@ pub mod tests {
     #[test]
     fn the_last_look_is_the_one_that_counts() {
         let (go, waits) = std::sync::mpsc::channel::<()>();
+        let (begun, begins) = std::sync::mpsc::channel::<()>();
         let (done, slow) = std::sync::mpsc::channel::<()>();
-        let first = Mutex::new(Some((waits, done)));
+        let first = Mutex::new(Some((begun, waits, done)));
         let seen = |name: &str| Seen {
             name: name.into(),
             address: Address::read("192.168.1.10").unwrap(),
         };
         let mut ways = ways(Vec::new(), None).0;
         ways.find = Arc::new(move || {
-            let Some((waits, _done)) = first.lock().unwrap().take() else {
+            let Some((begun, waits, _done)) = first.lock().unwrap().take() else {
                 return vec![seen("new")];
             };
+            begun.send(()).unwrap();
             let _ = waits.recv();
             vec![seen("old")]
         });
         let name = |s: &State| s.seen.as_ref().map(|all| all[0].name.clone());
         let sign_in = SignIn::new(ways, || ());
         sign_in.look();
-        // The first is at it by now.
-        std::thread::sleep(Duration::from_millis(50));
+        begins.recv().unwrap();
         sign_in.look();
         until(&sign_in, |s| name(s).is_some());
         drop(go);
