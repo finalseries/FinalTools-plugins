@@ -25,9 +25,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, px, size, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, Subscription, Task,
-    UniformListScrollHandle, Window,
+    canvas, div, px, size, Animation, AnimationExt, Bounds, Context, Entity, FocusHandle,
+    Focusable, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollHandle, Subscription, Task, UniformListScrollHandle, Window,
 };
 use line_field::{Field, Said};
 
@@ -37,10 +37,12 @@ use crate::keys::Press;
 use crate::link::{Order, Side};
 use crate::player::{Picture, Player, View};
 use crate::queue::Queued;
+use crate::rest::{Now, Rest};
+use crate::win::Frame;
 use crate::zones::Again;
 use crate::{lock, Bell, Running};
 use covers::Covers;
-pub use panel::{Place, PANEL};
+pub use panel::Place;
 use theme::Tint;
 
 pub const WIDE: f32 = 760.;
@@ -54,6 +56,44 @@ const PAUSE: Duration = Duration::from_millis(400);
 const SAID: Duration = Duration::from_secs(3);
 /// From here on a press on the volume is no click any more.
 const MOVED: f32 = 3.;
+
+/// How long it takes to unfold and to fold.
+const FOLDS: Duration = Duration::from_millis(220);
+/// From one step of it to the next. Windows shows no more than one in each of its frames.
+const STEP: Duration = Duration::from_millis(5);
+/// How long what is in the small window takes to come.
+const COMES: Duration = Duration::from_millis(200);
+/// It was time to go while the person was at it: until it is looked again.
+const BUSY: Duration = Duration::from_secs(2);
+
+/// What a window has that is not in the panel.
+pub struct Alone {
+    /// None in a test, where it has its size at once.
+    pub frame: Option<Frame>,
+    /// For one that goes by itself once nothing plays any more.
+    pub rest: Option<Rest>,
+}
+
+/// On its way from the one width to the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fold {
+    /// Where it goes to.
+    small: bool,
+    /// How much of the list is there, from 0 to 1.
+    part: f32,
+    /// How wide what plays is meanwhile, and the window. What is in it is laid out as with the list all the while.
+    left: f32,
+    edge: f32,
+}
+
+/// Fast at first, and gently to its end.
+fn eased(t: f32) -> f32 {
+    1. - (1. - t.clamp(0., 1.)).powi(3)
+}
+
+fn between(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
 
 /// What is on top of the rest.
 #[derive(Clone)]
@@ -151,6 +191,15 @@ pub struct Board {
     panel: Option<panel::Panel>,
     /// It is in front of all other windows.
     front: bool,
+    /// Where the window was last, for the next one.
+    place: Rc<Cell<Option<Bounds<Pixels>>>>,
+    frame: Option<Frame>,
+    fold: Option<Fold>,
+    folds: Option<Task<()>>,
+    rest: Option<Rest>,
+    rests: Option<Task<()>>,
+    /// Whether the pointer is on the window.
+    pointed: Box<dyn Fn() -> bool>,
     _kept: Vec<Subscription>,
 }
 
@@ -172,19 +221,11 @@ impl Board {
             cx.subscribe_in(&address, window, Self::address_said),
         ];
         if panel.is_none() {
-            kept.push(cx.observe_window_bounds(window, move |board, window, cx| {
-                place.set(Some(window.bounds()));
-                let wide = f32::from(window.viewport_size().width);
-                if wide >= LEAST {
-                    board.wide = wide;
+            kept.push(cx.observe_window_bounds(window, |board, window, cx| {
+                // What it passes on its way is no size of its own.
+                if board.fold.is_none() {
+                    board.sized(window, cx);
                 }
-                if wide < LEAST {
-                    // Nobody would see what the keys are taken for.
-                    (board.setting, board.wrong) = (None, None);
-                }
-                board.looks(wide < LEAST);
-                board.focus(window, cx);
-                cx.notify();
             }));
         }
         let look = lock(&running.player).look();
@@ -213,6 +254,13 @@ impl Board {
             list: UniformListScrollHandle::new(),
             wide: WIDE,
             front: look.front,
+            place,
+            frame: None,
+            fold: None,
+            folds: None,
+            rest: None,
+            rests: None,
+            pointed: Box::new(|| false),
             panel: panel.map(|place| panel::Panel::new(place, look.lyrics)),
             _kept: kept,
         };
@@ -221,6 +269,64 @@ impl Board {
             window.focus(&board.own, cx);
         }
         board
+    }
+
+    /// It is not in the panel.
+    pub fn stands_alone(&mut self, alone: Alone, window: &mut Window, cx: &mut Context<Self>) {
+        let Alone { frame, rest } = alone;
+        if let Some(frame) = frame {
+            self.pointed = Box::new(move || frame.is_pointed());
+        }
+        (self.frame, self.rest) = (frame, rest);
+        self.rest(window, cx);
+    }
+
+    /// The person asked for the small window: the time until it goes begins now.
+    pub fn begin_rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rest = self.rest.take().map(|_| Rest::begun());
+        self.rest(window, cx);
+    }
+
+    /// The small window goes by itself once nothing plays any more, but not while the person is at it.
+    fn rest(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let small = self.is_small(window);
+        let now = Now::of(&self.player());
+        let Some(rest) = &mut self.rest else { return };
+        self.rests = None;
+        if !small {
+            // With the list it is there to choose something.
+            *rest = Rest::begun();
+            return;
+        }
+        let Some(mut left) = rest.left(now, cx.background_executor().now()) else {
+            return;
+        };
+        if left.is_zero() {
+            if self.held.is_none() && !(self.pointed)() {
+                return window.remove_window();
+            }
+            left = BUSY;
+        }
+        self.rests = Some(cx.spawn_in(window, async move |board, cx| {
+            cx.background_executor().timer(left).await;
+            let _ = board.update_in(cx, |board, window, cx| board.rest(window, cx));
+        }));
+    }
+
+    /// It has this place and size now.
+    fn sized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.place.set(Some(window.bounds()));
+        let wide = f32::from(window.viewport_size().width);
+        if wide >= LEAST {
+            self.wide = wide;
+        } else {
+            // Nobody would see what the keys are taken for.
+            (self.setting, self.wrong) = (None, None);
+        }
+        self.looks(wide < LEAST);
+        self.focus(window, cx);
+        self.rest(window, cx);
+        cx.notify();
     }
 
     fn player(&self) -> MutexGuard<'_, Player> {
@@ -233,15 +339,19 @@ impl Board {
         player.set_look(Look { small, ..look });
     }
 
-    fn is_small(window: &Window) -> bool {
-        f32::from(window.viewport_size().width) < LEAST
+    /// Without the list, or about to be.
+    fn is_small(&self, window: &Window) -> bool {
+        match &self.fold {
+            Some(fold) => fold.small,
+            None => f32::from(window.viewport_size().width) < LEAST,
+        }
     }
 
     /// To the field that is there.
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let to = match () {
             () if self.panel.is_some() => self.own.clone(),
-            () if Self::is_small(window) || self.setting.is_some() => self.own.clone(),
+            () if self.is_small(window) || self.setting.is_some() => self.own.clone(),
             () if self.keys || self.player().shown().is_some() => self.search.focus_handle(cx),
             () if matches!(self.player().view(), View::Found { .. }) => {
                 self.address.focus_handle(cx)
@@ -307,6 +417,7 @@ impl Board {
         self.search_if_waiting();
         if self.panel.is_none() {
             self.focus(window, cx);
+            self.rest(window, cx);
         }
         cx.notify();
     }
@@ -577,7 +688,7 @@ impl Board {
     }
 
     fn widen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::is_small(window) {
+        if self.is_small(window) {
             self.fold(window, cx);
         }
     }
@@ -585,14 +696,70 @@ impl Board {
     /// With the list, or without.
     fn fold(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.over = None;
-        let high = window.viewport_size().height;
-        let wide = if Self::is_small(window) {
-            self.wide
-        } else {
-            SMALL
-        };
-        window.resize(size(px(wide), high));
+        let small = !self.is_small(window);
+        let to = if small { SMALL } else { self.wide };
+        match self.frame.filter(|_| !cx.reduce_motion()) {
+            Some(frame) if !window.is_maximized() => self.go_to(small, to, frame, window, cx),
+            _ => window.resize(size(px(to), window.viewport_size().height)),
+        }
         cx.notify();
+    }
+
+    /// The window's edge goes over the list bit by bit, which comes or goes meanwhile.
+    fn go_to(
+        &mut self,
+        small: bool,
+        to: f32,
+        frame: Frame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let edge = f32::from(window.viewport_size().width);
+        // From wherever it is, when it was on its way back.
+        let from = self.fold.unwrap_or(Fold {
+            small,
+            part: if small { 1. } else { 0. },
+            left: if small { SMALL } else { edge },
+            edge,
+        });
+        let (part, scale) = (if small { 0. } else { 1. }, window.scale_factor());
+        let points = move |wide: f32| (wide * scale).round() as i32;
+        let wide = self.wide;
+        self.fold = Some(Fold { small, ..from });
+        self.focus(window, cx);
+        self.rest(window, cx);
+        let clock = cx.background_executor().clone();
+        // The frame's part is outside of all else, since Windows tells the window of it at once.
+        self.folds = Some(cx.spawn_in(window, async move |board, cx| {
+            frame.draw_as(points(wide));
+            let began = clock.now();
+            loop {
+                let gone = clock.now().saturating_duration_since(began);
+                let t = eased(gone.as_secs_f32() / FOLDS.as_secs_f32());
+                let step = Fold {
+                    small,
+                    part: between(from.part, part, t),
+                    left: between(from.left, SMALL, t),
+                    edge: between(from.edge, to, t),
+                };
+                let stepped = board.update_in(cx, |board, _, cx| {
+                    board.fold = Some(step);
+                    cx.notify();
+                });
+                if stepped.is_err() {
+                    // It was closed meanwhile.
+                    return;
+                }
+                frame.widen(points(step.edge));
+                if gone >= FOLDS {
+                    break;
+                }
+                clock.timer(STEP).await;
+            }
+            if board.update_in(cx, |board, _, _| board.fold = None).is_ok() {
+                frame.settle();
+            }
+        }));
     }
 
     fn front(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -836,11 +1003,47 @@ impl Render for Board {
         if self.panel.is_some() {
             return self.in_panel(window, cx).into_any_element();
         }
-        let small = Self::is_small(window);
+        let small = self.is_small(window);
         let over = self.over(window, cx);
         let toast = self.toast(small);
-        let now = self.now(small, cx).into_any_element();
-        let beside = (!small).then(|| self.beside(cx).into_any_element());
+        let fold = self.fold;
+        let now = self.now(small || fold.is_some(), cx).into_any_element();
+        let (now, beside) = match fold {
+            // Each has the size it will have, and the window's edge goes over them.
+            Some(fold) => {
+                let now = div().flex_none().h_full().w(px(fold.left)).child(now);
+                let beside = div()
+                    .flex_none()
+                    .flex()
+                    .h_full()
+                    .w(px(self.wide - SMALL))
+                    .opacity(fold.part)
+                    .child(self.beside(cx));
+                (now.into_any_element(), Some(beside.into_any_element()))
+            }
+            None => {
+                let beside = (!small).then(|| self.beside(cx).into_any_element());
+                (now, beside)
+            }
+        };
+        let all = div()
+            .size_full()
+            .flex()
+            .child(now)
+            .children(beside)
+            .children(over)
+            .children(toast);
+        // In place of the panel it comes as softly as that went.
+        let all = match self.rest {
+            Some(_) => all
+                .with_animation(
+                    "comes",
+                    Animation::new(COMES).with_easing(eased),
+                    |all, t| all.opacity(t),
+                )
+                .into_any_element(),
+            None => all.into_any_element(),
+        };
         div()
             .id("window")
             .group("window")
@@ -856,10 +1059,7 @@ impl Render for Board {
             .track_focus(&self.own)
             .on_key_down(cx.listener(Self::key))
             .child(self.pointer(cx))
-            .child(now)
-            .children(beside)
-            .children(over)
-            .children(toast)
+            .child(all)
             .into_any_element()
     }
 }

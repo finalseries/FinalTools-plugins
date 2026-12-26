@@ -32,6 +32,7 @@ pub mod moo;
 mod net;
 pub mod player;
 pub mod queue;
+mod rest;
 pub mod socket;
 pub mod sood;
 pub mod strip;
