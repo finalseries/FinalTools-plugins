@@ -322,11 +322,22 @@ impl Buffer {
     }
 }
 
+// Adjacent ASCII word bytes are separate graphemes of the same class. Leave two
+// for the grapheme walk: the outer one can join a prepend or a combining mark,
+// and the inner one still establishes the word class in either direction.
+fn word_interior(bytes: impl Iterator<Item = u8>) -> usize {
+    bytes
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count()
+        .saturating_sub(2)
+}
+
 /// The next beginning of a word in a text, or the one before. `from` itself when there is none.
 pub fn word(text: &str, from: usize, forward: bool) -> usize {
     // A character as it is seen, with all that is set on it.
     let kind = |seen: &str| seen.chars().next().map_or(Class::Other, class);
     if forward {
+        let from = from + word_interior(text[from..].bytes());
         let mut rest = text[from..].grapheme_indices(true).peekable();
         let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
             return from;
@@ -338,6 +349,7 @@ pub fn word(text: &str, from: usize, forward: bool) -> usize {
         while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
         return rest.peek().map_or(text.len(), |(i, _)| from + i);
     }
+    let from = from - word_interior(text[..from].bytes().rev());
     let mut rest = text[..from].grapheme_indices(true).rev().peekable();
     while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
     let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
@@ -480,6 +492,43 @@ mod tests {
         let word = b.lines()[0].find("let").unwrap();
         assert_eq!(b.word(at(0, word + 3), false), at(0, word));
         assert_eq!(b.word(at(0, word), true), at(0, word + 6));
+    }
+
+    #[test]
+    fn word_steps_keep_the_graphemes_at_both_ends() {
+        let run = "ab_9".repeat(1024);
+        let prefix = "\u{600}a";
+        let text = format!("{prefix}{run}\u{301}\t \r\n👩‍💻!");
+        let start = prefix.len();
+        let end = start + run.len();
+        let emoji = text.find('👩').unwrap();
+
+        // The prepend makes the first 'a' part of a non-word grapheme.
+        assert_eq!(word(&text, end, false), start);
+        assert_eq!(word(&text, start, true), emoji);
+        assert_eq!(word(&text, emoji, false), start);
+        assert_eq!(word(&text, emoji, true), text.len());
+    }
+
+    #[test]
+    fn selecting_and_deleting_a_long_word_stop_at_punctuation() {
+        let run = "abc_123".repeat(100);
+        let text = format!("({run})");
+        let mut b = Buffer::new(&text);
+        let start = at(0, 1);
+        let end = at(0, 1 + run.len());
+        b.select(end, false);
+        b.select(b.word(end, false), true);
+        assert_eq!((b.anchor, b.caret), (end, start));
+        assert_eq!(b.selected(), run);
+
+        for (from, forward) in [(start, true), (end, false)] {
+            let mut b = Buffer::new(&text);
+            b.select(from, false);
+            b.delete(forward, true);
+            assert_eq!(b.text(), "()");
+            assert_eq!((b.anchor, b.caret), (start, start));
+        }
     }
 
     #[test]
