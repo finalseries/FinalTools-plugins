@@ -161,7 +161,8 @@ impl Panel {
         ids.filter(|id| rows.iter().any(|r| r.id == *id)).collect()
     }
 
-    /// All talks, after what begins a new one; and the days they are of.
+    /// All talks, after what begins a new one; and the days they are of. Those come first that are being answered and had to
+    /// make room for others where they are kept.
     fn rows(&self, begun: bool) -> (Vec<ListRow>, Vec<ChatGroup>) {
         let now = self.desktop.now();
         let row = |id: String, title: &str, subtitle: String, right: &str| ListRow {
@@ -191,12 +192,22 @@ impl Panel {
             }
             rows.push(row);
         };
-        let live = self.parked.iter().map(|(_, talk)| talk);
-        let live: Vec<_> = live.chain(&self.talks).collect();
+        let live = self.parked.iter().map(|(who, talk)| (*who, talk));
+        let live: Vec<_> = live.chain(Who::ALL.into_iter().zip(&self.talks)).collect();
+        for (who, talk) in &live {
+            let (Some(id), Some(asking)) = (talk.id, &talk.asking) else {
+                continue;
+            };
+            if !self.kept.talks.iter().any(|t| t.id == id) {
+                let first = talk.turns.first().map_or(&asking.question, |t| &t.question);
+                let row = row(id.to_string(), first, who.name().into(), "正在回答");
+                add(row, *who, now.max(today));
+            }
+        }
         let open = self.talk().id.filter(|_| self.sees(self.who()));
         let shown = |past: &&Past| self.way(past.who) != Way::App;
         for past in self.kept.talks.iter().filter(shown) {
-            let busy = |talk: &&Talk| talk.id == Some(past.id) && talk.asking.is_some();
+            let busy = |(_, talk): &(Who, &Talk)| talk.id == Some(past.id) && talk.asking.is_some();
             let right = if live.iter().any(busy) {
                 "正在回答"
             } else if open == Some(past.id) {

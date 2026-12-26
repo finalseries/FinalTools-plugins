@@ -31,7 +31,7 @@ use kept::{Kept, Open, Past, Way};
 
 /// How long another that is chosen has to stay so before its program is started.
 const STAY: Duration = Duration::from_millis(250);
-/// How often an answer is kept while it is written. Once the panel closes, FinalTools takes nothing to keep any more.
+/// How often an answer is kept while it is written. What came since is [`Left`] when the panel closes.
 const KEEP: Duration = Duration::from_secs(1);
 /// What is said of a question that was still being answered then.
 const LEFT: &str = "面板关掉时还没有回答。";
@@ -66,6 +66,13 @@ pub struct Question {
     pub text: String,
     /// A word in the name of the model that is to answer; empty for the one that is on there.
     pub model: String,
+}
+
+/// What a panel that closed had not given the host to keep, which takes nothing from then on. The next panel does it.
+pub struct Left {
+    /// What the host has, as it gives it back.
+    record: Vec<u8>,
+    kept: Kept,
 }
 
 struct Asking {
@@ -193,6 +200,7 @@ impl Panel {
         desktop: Box<dyn Desktop>,
         record: Option<RecordOutcome>,
         payload: &[u8],
+        left: Option<Left>,
     ) -> Panel {
         let mut keeps = matches!(
             record,
@@ -244,9 +252,30 @@ impl Panel {
             talks,
             parked: Vec::new(),
         };
+        // Unless something else became of the record meanwhile.
+        if let Some(left) = left.filter(|left| panel.keeps && left.record == payload) {
+            panel.kept.talks = left.kept.talks;
+            panel.save();
+        }
         looks::send(&panel.remote);
         panel.draw();
         panel
+    }
+
+    /// The panel closes: what there is of the answers that are still written, where the host does not have it yet.
+    pub fn close(&mut self) -> Option<Left> {
+        for who in Who::ALL {
+            if self.talks[who as usize].asking.is_some() {
+                self.remember(who);
+            }
+        }
+        for at in 0..self.parked.len() {
+            self.apart(at, Panel::remember);
+        }
+        (self.keeps && self.kept != self.saved).then(|| Left {
+            record: self.saved.record(),
+            kept: self.kept.clone(),
+        })
     }
 
     fn number(&mut self) -> u32 {

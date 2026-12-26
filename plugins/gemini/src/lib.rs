@@ -35,7 +35,7 @@ mod plugin {
 
     use crate::app::{send, Why};
     use crate::cli::{self, Live, Wish};
-    use crate::panel::{Desktop, Panel, Question};
+    use crate::panel::{Desktop, Left, Panel, Question};
     use crate::who::Who;
     use crate::win;
 
@@ -86,6 +86,7 @@ mod plugin {
     #[derive(Default)]
     pub struct Ask {
         open: Option<Arc<Mutex<Panel>>>,
+        left: Option<Left>,
     }
 
     fn lock(panel: &Mutex<Panel>) -> MutexGuard<'_, Panel> {
@@ -114,6 +115,7 @@ mod plugin {
         fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
             match (message, &self.open) {
                 (ToPlugin::Open { record, .. }, _) => {
+                    let left = self.left.take();
                     let panel = Arc::new_cyclic(|panel| {
                         let windows = Windows {
                             panel: panel.clone(),
@@ -121,13 +123,16 @@ mod plugin {
                             programs: Who::ALL.map(cli::find),
                         };
                         let windows = Box::new(windows);
-                        Mutex::new(Panel::new(host.remote(), windows, record, payload))
+                        Mutex::new(Panel::new(host.remote(), windows, record, payload, left))
                     });
                     // Not before there is a panel for it to tell.
                     lock(&panel).tend(Duration::ZERO);
                     self.open = Some(panel);
                 }
-                (ToPlugin::Close, _) => self.open = None,
+                (ToPlugin::Close, _) => {
+                    // The host answers a save with a failure from here on (`session.rs`), and this process goes on.
+                    self.left = self.open.take().and_then(|open| lock(&open).close());
+                }
                 (message, Some(open)) => {
                     let question = lock(open).hear(message, payload);
                     if let Some(question) = question {

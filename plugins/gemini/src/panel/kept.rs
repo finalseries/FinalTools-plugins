@@ -165,8 +165,9 @@ impl Kept {
 
     /// Puts a talk before all others, in the place of what was kept of it.
     pub fn remember(&mut self, mut past: Past) {
-        // One alone is not to take the place of all.
-        while past.turns.len() > 1 && past.size() > WORDS / 2 {
+        // One alone is not to take the place of all. The open question is the last thing said in it.
+        let last = usize::from(past.open.is_none());
+        while past.turns.len() > last && past.size() > WORDS / 2 {
             past.turns.remove(0);
         }
         // Nor one question and its answer.
@@ -276,6 +277,16 @@ mod tests {
         long.turns = vec![long.turns[0].clone(); 3];
         kept.remember(long);
         assert_eq!((kept.talks[0].id, kept.talks[0].turns.len()), (131, 1));
+        // A question is kept, however long the answer before it was.
+        let mut asked = past(132, WORDS - 1);
+        kept.remember(asked.clone());
+        assert_eq!(kept.talks[0].turns.len(), 1);
+        asked.open = Some(Open {
+            question: "c".into(),
+            why: String::new(),
+        });
+        kept.remember(asked);
+        assert_eq!((kept.talks[0].id, kept.talks[0].first()), (132, "c"));
         assert_eq!(Kept::read(&kept.record()), Some(kept));
     }
 }

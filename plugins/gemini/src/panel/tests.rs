@@ -109,6 +109,11 @@ fn desk() -> Desk {
 }
 
 fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
+    open_after(desk, kept, None)
+}
+
+/// After another panel that left something.
+fn open_after(desk: &Desk, kept: Option<&Kept>, left: Option<Left>) -> Panel {
     let bytes = kept.map(Kept::record).unwrap_or_default();
     let record = if kept.is_some() {
         RecordOutcome::Data {
@@ -118,7 +123,7 @@ fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
         RecordOutcome::Empty
     };
     let desk = Box::new(desk.clone());
-    let mut panel = Panel::new(Host::default().remote(), desk, Some(record), &bytes);
+    let mut panel = Panel::new(Host::default().remote(), desk, Some(record), &bytes, left);
     panel.tend(Duration::ZERO);
     panel
 }
@@ -127,7 +132,7 @@ fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
 fn open_unread() -> Panel {
     let record = Some(RecordOutcome::Data { size: 7 });
     let remote = Host::default().remote();
-    Panel::new(remote, Box::new(desk()), record, br#"{"v":4}"#)
+    Panel::new(remote, Box::new(desk()), record, br#"{"v":4}"#, None)
 }
 
 fn key(who: Who) -> &'static str {
@@ -1485,6 +1490,66 @@ fn a_question_is_kept_before_it_is_answered() {
     panel.told(desk.runs().number, words("乙"));
     let past = saves().remove(0).1.talks.remove(0);
     assert!(past.open.is_none() && past.turns.len() == 2);
+}
+
+#[test]
+fn the_last_words_before_the_panel_closed_are_there_the_next_time() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let close = |panel: &mut Panel| {
+        enter(panel, "一");
+        let first = newest(&desk);
+        panel.told(first, words("甲"));
+        act(panel, "new");
+        enter(panel, "二");
+        let second = newest(&desk);
+        panel.told(second, words("乙"));
+        let kept = saves().remove(0).1;
+        // Too soon to be kept.
+        panel.told(first, words("丙"));
+        panel.told(second, words("丁"));
+        assert!(saves().is_empty());
+        (kept, panel.close())
+    };
+    let (kept, left) = close(&mut panel);
+    drop(panel);
+    let mut panel = open_after(&desk, Some(&kept), left);
+    let now = saves().remove(0).1;
+    let answers = |kept: &Kept| -> Vec<String> {
+        let turns = kept.talks.iter().flat_map(|t| &t.turns);
+        let mut all: Vec<_> = turns.map(|t| t.answer.clone()).collect();
+        all.sort();
+        all
+    };
+    assert_eq!(answers(&now), ["乙丁", "甲丙"]);
+    assert!(panel.close().is_none(), "the host has all");
+    // Not over a record that is another by now.
+    let (_, left) = close(&mut open(&desk, None));
+    let panel = open_after(&desk, Some(&now), left);
+    assert!(saves().is_empty() && answers(&panel.kept) == ["乙丁", "甲丙"]);
+}
+
+#[test]
+fn one_that_is_being_answered_stays_in_the_list_when_others_take_its_room() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "一");
+    let first = newest(&desk);
+    act(&mut panel, "new");
+    let long = "b".repeat((1 << 20) - 4);
+    panel.kept.remember(Past {
+        id: 1,
+        who: Who::Claude,
+        at: desk.now(),
+        turns: vec![Turn::plain("二".into(), long, String::new())],
+        open: None,
+    });
+    assert_eq!(panel.kept.talks.len(), 1);
+    assert_eq!(rows(&panel), [("一", "正在回答"), ("二", "")].map(own));
+    take_up(&mut panel, "一");
+    assert!(can(&panel, "stop"));
+    panel.told(first, words("甲"));
+    assert_eq!(rows(&panel)[0], own(("一", "正在回答")));
 }
 
 #[test]
