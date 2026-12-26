@@ -428,6 +428,60 @@ fn a_damaged_file_may_come_again_and_a_wrong_one_is_not_kept() {
 }
 
 #[test]
+fn only_the_last_bad_checksum_ends_the_transfer() {
+    let b = Side::new("乙", Some(Answer::Yes));
+    let mut raw = Raw::new(&b);
+    let sum = hex(ring::digest::digest(&ring::digest::SHA256, b"x").as_ref());
+    let accepted = raw.accepted(&[("a.txt", 1, Some(sum)), ("b.txt", 1, None)]);
+    let a = upload(&accepted, "a.txt");
+    assert_eq!(raw.ask(&a, b"y").0, 422);
+    assert_eq!(raw.ask(&upload(&accepted, "b.txt"), b"b").0, 200);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(raw.ask(&a, b"y").0, 422);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(raw.ask(&a, b"y").0, 422);
+    assert_eq!(b.stage(), Some(failed("2 个里有 1 个没有收到")));
+}
+
+#[test]
+fn a_file_still_coming_counts_until_its_connection_breaks() {
+    use crate::client::{Failure, PIECE};
+
+    let b = Side::new("乙", Some(Answer::Yes));
+    let mut raw = Raw::new(&b);
+    let size = PIECE as u64 + 1;
+    let accepted = raw.accepted(&[("slow.bin", size, None), ("b.txt", 1, None)]);
+    let mut other = Raw::new(&b);
+    let mut pause = |_| {
+        until("the first piece is there", || {
+            b.hub.state().transfers[0].moved.load(Ordering::Relaxed) > 0
+        });
+        assert_eq!(other.ask(&upload(&accepted, "b.txt"), b"b").0, 200);
+        assert_eq!(b.stage(), Some(Stage::Moving));
+    };
+    // The source ends one byte early, closing the connection.
+    let bytes = vec![0; PIECE];
+    let mut from = bytes.as_slice();
+    let load = Load::File(&mut from, size, &mut pause);
+    let result = raw.client.ask(&upload(&accepted, "slow.bin"), load, None);
+    assert!(matches!(result, Err(Failure::Changed)));
+    assert_eq!(b.over(), failed("2 个里有 1 个没有收到"));
+    assert_eq!(b.got("slow.bin"), None);
+
+    // A late cancellation cannot change the result or end the next transfer of the same file.
+    let cancel = format!("cancel?sessionId={}", accepted.session_id);
+    let next = other.accepted(&[("slow.bin", 1, None)]);
+    assert_eq!(other.ask(&cancel, b"").0, 200);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(other.ask(&upload(&next, "slow.bin"), b"x").0, 200);
+    assert_eq!(b.over(), Stage::Done);
+    assert_eq!(
+        b.hub.state().transfers[1].stage,
+        failed("2 个里有 1 个没有收到")
+    );
+}
+
+#[test]
 fn names_cannot_lead_out_of_the_folder() {
     let b = Side::new("乙", Some(Answer::Yes));
     let mut raw = Raw::new(&b);
