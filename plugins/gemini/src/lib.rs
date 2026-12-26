@@ -78,8 +78,8 @@ mod plugin {
             since.map_or(0, |since| since.as_secs())
         }
 
-        fn midnight(&self) -> u64 {
-            self.now().saturating_sub(win::since_midnight())
+        fn days(&self) -> [u64; 2] {
+            win::days().unwrap_or_default()
         }
     }
 

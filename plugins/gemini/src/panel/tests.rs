@@ -63,8 +63,9 @@ impl Desktop for Desk {
         1_798_000_000
     }
 
-    fn midnight(&self) -> u64 {
-        self.now() - 10 * 3_600
+    /// Yesterday had 25 hours.
+    fn days(&self) -> [u64; 2] {
+        [35, 10].map(|hours| self.now() - hours * 3_600)
     }
 
     fn copy(&self, text: &str) -> bool {
@@ -734,6 +735,7 @@ fn a_question_without_an_answer_stays_and_enter_asks_it_again() {
     act(&mut panel, "stop");
     assert_eq!(reads(&panel, "q.0"), "一\n二");
     assert_eq!(reads(&panel, "lost"), "已停止。");
+    assert!(can(&panel, "out"), "it can go elsewhere as well");
     let turn = &chat(&panel).turns[0];
     assert_eq!(
         (turn.question.as_str(), &turn.answer[..]),
@@ -764,11 +766,18 @@ fn a_question_without_an_answer_stays_and_enter_asks_it_again() {
 fn the_talks_are_under_the_day_they_are_of() {
     let desk = programs();
     let mut kept = Kept::new(Who::Claude);
-    for (id, hours) in [(1, 90), (2, 40), (3, 20), (4, 11), (5, 9), (6, 1)] {
+    for (id, hours) in [(1, 90), (2, 36), (3, 34), (4, 11), (5, 9), (6, 1)] {
         let turns = vec![Turn::plain("问".into(), "答".into(), String::new())];
         let at = desk.now() - hours * 3_600;
         let who = Who::Grok;
-        kept.remember(Past { id, who, at, turns });
+        let open = None;
+        kept.remember(Past {
+            id,
+            who,
+            at,
+            turns,
+            open,
+        });
     }
     let mut panel = open(&desk, Some(&kept));
     let chat = panel.tree().chat().unwrap().clone();
@@ -866,6 +875,14 @@ fn another_accounts_thoughts_are_not_sent() {
     change(&mut panel, "sk-ant-another0");
     reply(&mut panel, request, 200, &thought);
     enter(&mut panel, "三");
+    let (request, .., body) = asked().remove(0);
+    assert!(!body.to_string().contains("sealed") && body.to_string().contains("散射"));
+    // Nor from a talk that was only kept meanwhile.
+    reply(&mut panel, request, 200, &thought);
+    act(&mut panel, "new");
+    change(&mut panel, "sk-ant-another1");
+    take_up(&mut panel, "一");
+    enter(&mut panel, "四");
     let (.., body) = asked().remove(0);
     assert!(!body.to_string().contains("sealed") && body.to_string().contains("散射"));
 }
@@ -1434,8 +1451,79 @@ fn a_talk_that_is_left_is_answered_with_a_key_too_and_says_when_it_is_not() {
     };
     notices();
     reply(&mut panel, all[1].0, 500, &Value::Null);
-    assert_eq!((notices(), rows(&panel).len()), (1, 1));
+    assert_eq!(notices(), 1);
     assert!(panel.talk().lost.is_empty() && panel.parked.is_empty());
+    // The question is still there, and can be asked again.
+    assert!(rows(&panel).contains(&own(("二", "没有回答"))));
+    take_up(&mut panel, "二");
+    assert!(reads(&panel, "q.0") == "二" && has(&panel, "lost"));
+    act(&mut panel, "ask");
+    let (request, ..) = asked().remove(0);
+    reply(&mut panel, request, 200, &answer(Who::Claude, "乙"));
+    assert_eq!(rows(&panel)[0], own(("二", "当前")));
+    assert!(reads(&panel, "a.0") == "乙" && !has(&panel, "lost"));
+}
+
+/// FinalTools takes nothing to keep once the panel closes.
+#[test]
+fn a_question_is_kept_before_it_is_answered() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    told(&desk, &mut panel, "一", "甲");
+    enter(&mut panel, "二");
+    let kept = saves().remove(0).1;
+    drop(panel);
+    let mut panel = open(&desk, Some(&kept));
+    assert_eq!(rows(&panel), [own(("一", "没有回答"))]);
+    take_up(&mut panel, "一");
+    assert_eq!(
+        (reads(&panel, "a.0"), reads(&panel, "q.1")),
+        ("甲".into(), "二".into())
+    );
+    assert_eq!(reads(&panel, "lost"), LEFT);
+    act(&mut panel, "ask");
+    panel.told(desk.runs().number, words("乙"));
+    let past = saves().remove(0).1.talks.remove(0);
+    assert!(past.open.is_none() && past.turns.len() == 2);
+}
+
+#[test]
+fn what_was_said_while_nothing_was_kept_is_not_kept_later() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let keep = |panel: &mut Panel, on| {
+        act(panel, "settings");
+        let id = "history".into();
+        event(panel, Event::Switched { id, on });
+        act(panel, "back");
+    };
+    let questions = |kept: &Kept| -> Vec<String> {
+        let turns = kept.talks.iter().flat_map(|t| &t.turns);
+        turns.map(|t| t.question.clone()).collect()
+    };
+    told(&desk, &mut panel, "一", "甲");
+    keep(&mut panel, false);
+    told(&desk, &mut panel, "二", "乙");
+    // One that is being answered as it is turned on again is from before that too.
+    enter(&mut panel, "三");
+    keep(&mut panel, true);
+    panel.told(desk.runs().number, words("丙"));
+    panel.told(desk.runs().number, Told::Done);
+    assert!(panel.kept.talks.is_empty() && rows(&panel).is_empty());
+    enter(&mut panel, "四");
+    assert_eq!(panel.kept.talks[0].first(), "四");
+    panel.told(desk.runs().number, words("丁"));
+    panel.told(desk.runs().number, Told::Done);
+    assert_eq!(questions(&saves().remove(0).1), ["四"]);
+    assert_eq!(panel.talk().turns.len(), 4, "the person still sees all");
+    // One that came to nothing does not take the next with it.
+    keep(&mut panel, false);
+    enter(&mut panel, "五");
+    keep(&mut panel, true);
+    act(&mut panel, "stop");
+    assert!(panel.kept.talks.is_empty());
+    told(&desk, &mut panel, "六", "己");
+    assert_eq!(questions(&panel.kept), ["六"]);
 }
 
 #[test]
@@ -1554,7 +1642,14 @@ fn store_shots() {
             ));
         }
         let at = bench.now() - ago;
-        kept.remember(Past { id, who, at, turns });
+        let open = None;
+        kept.remember(Past {
+            id,
+            who,
+            at,
+            turns,
+            open,
+        });
     }
     let mut panel = open(&bench, Some(&kept));
     let first = bench.runs().number;

@@ -27,12 +27,14 @@ use crate::app::{Step, Why};
 use crate::cli::{self, Live, Lost, Offer, Told, Wish};
 use crate::route::{route, web, Route};
 use crate::who::Who;
-use kept::{Kept, Past, Way};
+use kept::{Kept, Open, Past, Way};
 
 /// How long another that is chosen has to stay so before its program is started.
 const STAY: Duration = Duration::from_millis(250);
-/// How often an answer is kept while it is written.
-const KEEP: Duration = Duration::from_secs(3);
+/// How often an answer is kept while it is written. Once the panel closes, FinalTools takes nothing to keep any more.
+const KEEP: Duration = Duration::from_secs(1);
+/// What is said of a question that was still being answered then.
+const LEFT: &str = "面板关掉时还没有回答。";
 /// Models side by side.
 const FRONT: usize = 4;
 /// In the place of a model: whichever is on in the app.
@@ -53,8 +55,8 @@ pub trait Desktop: Send {
     fn browse(&self, url: &str) -> bool;
     /// In Unix seconds.
     fn now(&self) -> u64;
-    /// When this day began here, in the same.
-    fn midnight(&self) -> u64;
+    /// When yesterday and this day began here, in the same.
+    fn days(&self) -> [u64; 2];
 }
 
 /// A question for the Gemini app, which a thread is to send.
@@ -118,6 +120,8 @@ struct Talk {
     asking: Option<Asking>,
     /// The oldest first.
     turns: Vec<Turn>,
+    /// So many of them, with the one that is being asked, are from before the person had talks kept again.
+    unkept: usize,
     /// Why what the person did last came to nothing.
     trouble: String,
     /// Why the last question that was asked here has no answer. It can come while another thing is looked at, and stays
@@ -514,12 +518,16 @@ impl Panel {
                     self.kept.of_mut(who).deep = on;
                 }
                 "history" => {
-                    self.kept.forgets = !on;
                     if !on {
                         self.parked.clear();
                         self.kept.talks.clear();
                         self.talks.iter_mut().for_each(|t| t.id = None);
+                    } else if self.kept.forgets {
+                        for talk in &mut self.talks {
+                            talk.unkept = talk.turns.len() + usize::from(talk.asking.is_some());
+                        }
                     }
+                    self.kept.forgets = !on;
                 }
                 _ => {}
             },
@@ -626,6 +634,9 @@ impl Panel {
         if let Some(past) = past {
             next.id = Some(past.id);
             next.turns = past.turns;
+            if let Some(open) = past.open {
+                (next.failed, next.lost) = (Some(open.question), open.why);
+            }
         }
         let before = std::mem::replace(talk, next);
         if before.asking.is_some() {
@@ -693,11 +704,11 @@ impl Panel {
         talk.line = None;
         if let Some(part) = asking.part() {
             talk.turns.push(part);
-            self.remember(who);
         } else {
             talk.lost = "已停止。".into();
             talk.failed = Some(asking.question);
         }
+        self.remember(who);
     }
 
     /// The question that Enter asks once more, with nothing in the input box: one that has no answer or not all of it, and
@@ -716,21 +727,38 @@ impl Panel {
         (last.cut || another).then_some(&last.question)
     }
 
-    /// Keeps the talk with `who` as it is now, with what there is of an answer.
+    /// Keeps the talk with `who` as it is now, with what there is of an answer, or the question that has none.
     fn remember(&mut self, who: Who) {
         if self.kept.forgets {
             return;
         }
         let (at, new) = (self.desktop.now(), self.new_id());
         let talk = &mut self.talks[who as usize];
-        let mut turns = talk.turns.clone();
-        turns.extend(talk.asking.as_ref().and_then(Asking::part));
-        if turns.is_empty() {
+        let part = talk.asking.as_ref().and_then(Asking::part);
+        let open = match &talk.asking {
+            _ if talk.turns.len() < talk.unkept => None,
+            Some(_) if part.is_some() => None,
+            Some(asking) => Some((&asking.question, LEFT)),
+            None => talk.failed.as_ref().map(|q| (q, talk.lost.as_str())),
+        };
+        let open = open.map(|(question, why)| Open {
+            question: question.clone(),
+            why: why.into(),
+        });
+        let turns = talk.turns.iter().cloned().chain(part);
+        let turns: Vec<_> = turns.skip(talk.unkept).collect();
+        if turns.is_empty() && open.is_none() {
             return;
         }
         let id = *talk.id.get_or_insert(new);
         talk.kept = Some(Instant::now());
-        self.kept.remember(Past { id, who, at, turns });
+        self.kept.remember(Past {
+            id,
+            who,
+            at,
+            turns,
+            open,
+        });
     }
 
     fn choose(&mut self, who: Who) {
@@ -773,9 +801,12 @@ impl Panel {
         // It may be another account's.
         let parked = self.parked.iter_mut().filter(|(of, _)| *of == who);
         let talks = parked.map(|(_, talk)| talk);
-        for talk in talks.chain([&mut self.talks[who as usize]]) {
-            talk.turns.iter_mut().for_each(Turn::forget_steps);
-        }
+        let talks = talks.chain([&mut self.talks[who as usize]]);
+        let past = self.kept.talks.iter_mut().filter(|past| past.who == who);
+        let all = talks
+            .map(|talk| &mut talk.turns)
+            .chain(past.map(|p| &mut p.turns));
+        all.flatten().for_each(Turn::forget_steps);
     }
 
     /// At once, though the one before may not be answered yet: the panel can be closed at any moment, and the host saves
@@ -986,15 +1017,12 @@ impl Panel {
             By::Program
         };
         self.taken += 1;
-        let (view, new) = (self.number(), self.new_id());
-        let forgets = self.kept.forgets;
+        let view = self.number();
         let talk = self.talk_mut();
+        talk.unkept = talk.unkept.min(talk.turns.len());
         // The host shows a talk from its last question on. A new one is another thing.
         if talk.turns.is_empty() {
             talk.view = view;
-        }
-        if !forgets {
-            talk.id.get_or_insert(new);
         }
         talk.asking = Some(Asking {
             question,
@@ -1003,6 +1031,9 @@ impl Panel {
             text: String::new(),
             looking: false,
         });
+        self.remember(who);
+        // Its first words are kept at once.
+        self.talk_mut().kept = None;
     }
 
     fn answered(&mut self, request: RequestId, outcome: HttpOutcome, body: &[u8]) {
@@ -1050,15 +1081,17 @@ impl Panel {
         let talk = &mut self.talks[who as usize];
         talk.news = news;
         match turn {
-            Ok(turn) => {
-                talk.turns.push(turn);
-                self.remember(who);
-            }
+            Ok(turn) => talk.turns.push(turn),
             Err(why) => {
                 talk.lost = why;
                 talk.failed = asked;
+                // Nothing was said that is not kept.
+                if talk.failed.is_none() {
+                    return;
+                }
             }
         }
+        self.remember(who);
     }
 
     /// What came of program `number`. Whether it is still wanted.

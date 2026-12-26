@@ -253,10 +253,13 @@ pub fn send(
     if !opened {
         return Err(Why::NoNewChat);
     }
+    let is = |l: &Look| {
+        let on = l.mode.as_ref().is_some_and(|m| m.contains(model));
+        model.is_empty() || on
+    };
     if !model.is_empty() {
         let named = |l: &Look| l.mode.is_some();
         let page = until(g, CHOOSE, &mut || step(Step::Choosing), named)?.ok_or(Why::NoModel)?;
-        let is = |l: &Look| l.mode.as_ref().is_some_and(|m| m.contains(model));
         if !is(&page) {
             g.choose(model);
             until(g, CHOOSE, &mut || step(Step::Choosing), is)?.ok_or(Why::NoModel)?;
@@ -264,23 +267,29 @@ pub fn send(
     }
     // A page that has just opened still gets buttons of its own.
     let mut last: Option<Vec<Button>> = None;
+    // The person may choose another model at any time.
+    let mut right = true;
     let settled = |l: &Look| {
-        let is = empty(l) && last.as_ref() == Some(&l.buttons);
+        let same = empty(l) && last.as_ref() == Some(&l.buttons);
         last = Some(l.buttons.clone());
-        is
+        right = is(l);
+        same && right
     };
-    let before = until(g, REST, &mut || step(Step::Writing), settled)?.ok_or(Why::NoNewChat)?;
+    let before = until(g, REST, &mut || step(Step::Writing), settled)?;
+    let not = if right { Why::NoNewChat } else { Why::NoModel };
+    let before = before.ok_or(not)?;
     g.write(question);
     let mut written = false;
     let taken = until(g, TAKE, &mut || step(Step::Writing), |l| {
         written = l.place == Place::New && l.draft.as_ref().is_some_and(|d| same(d, question));
-        written && send_button(&before.buttons, &l.buttons).is_some()
+        right = is(l);
+        written && right && send_button(&before.buttons, &l.buttons).is_some()
     })?;
     let Some(taken) = taken else {
-        return Err(if written {
-            Why::NoButton
-        } else {
-            Why::NotWritten
+        return Err(match (written, right) {
+            (false, _) => Why::NotWritten,
+            (_, false) => Why::NoModel,
+            _ => Why::NoButton,
         });
     };
     let button = send_button(&before.buttons, &taken.buttons).ok_or(Why::NoButton)?;
@@ -325,6 +334,8 @@ mod tests {
         /// The models it lets be chosen.
         models: &'static [&'static str],
         chosen: u32,
+        /// The look before which the person has another model on, from 1; 0 for none.
+        drifts: (u32, Option<&'static str>),
         looks: Rc<Cell<u32>>,
         /// How many looks there had been at each thing that was done to the page.
         did: Vec<u32>,
@@ -361,6 +372,7 @@ mod tests {
             presses: true,
             models: &["Helium", "Neon"],
             chosen: 0,
+            drifts: (0, None),
             looks: Rc::default(),
             did: vec![],
             pressed: vec![],
@@ -376,6 +388,9 @@ mod tests {
 
         fn look(&mut self) -> Option<Look> {
             self.looks.set(self.looks.get() + 1);
+            if self.drifts.0 == self.looks.get() {
+                self.page.mode = self.drifts.1.map(Into::into);
+            }
             if self.loading > 0 {
                 self.loading -= 1;
                 return None;
@@ -461,6 +476,25 @@ mod tests {
         app.page.mode = None;
         assert_eq!(ask(&mut app, "Neon"), Err(Why::NoModel));
         assert!(app.pressed.is_empty() && app.chosen == 0);
+    }
+
+    #[test]
+    fn a_model_that_is_changed_on_the_way_is_not_asked() {
+        let ask = |drifts| {
+            let mut app = app(Place::Chat, "");
+            app.drifts = drifts;
+            (send(&mut app, QUESTION, "Neon", |_| true), app)
+        };
+        let press = ask((0, None)).1.did[2];
+        for mode in [None, Some("Helium")] {
+            for look in 1..=press {
+                let (done, app) = ask((look, mode));
+                let neon = app.page.mode.is_some_and(|m| m.contains("Neon"));
+                assert_eq!(app.pressed.len(), usize::from(neon), "{look}");
+                let expected = if neon { Ok(()) } else { Err(Why::NoModel) };
+                assert_eq!(done, expected, "{look}");
+            }
+        }
     }
 
     #[test]

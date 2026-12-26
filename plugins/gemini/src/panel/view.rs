@@ -22,7 +22,6 @@ use crate::who::Who;
 
 /// Characters of a question as the name of its talk, more than there is room for.
 const MAX_NAME: usize = 40;
-const DAY: u64 = 86_400;
 
 impl Panel {
     pub(super) fn tree(&self) -> Tree {
@@ -95,7 +94,7 @@ impl Panel {
         self.others_part(&mut children);
         // What is always there comes after what is there for now, in the same order.
         if !self.setting && !app {
-            let some = !self.text.trim().is_empty() || talk.asking.is_some() || answers;
+            let some = !self.text.trim().is_empty() || asked || answers;
             let out = format!("拿到 {} 里问", self.place(self.who()));
             actions.push(action("out", &out, "ctrl+e", some));
         }
@@ -162,7 +161,7 @@ impl Panel {
         ids.filter(|id| rows.iter().any(|r| r.id == *id)).collect()
     }
 
-    /// All talks, those first that nothing is kept of yet, after what begins a new one; and the days they are of.
+    /// All talks, after what begins a new one; and the days they are of.
     fn rows(&self, begun: bool) -> (Vec<ListRow>, Vec<ChatGroup>) {
         let now = self.desktop.now();
         let row = |id: String, title: &str, subtitle: String, right: &str| ListRow {
@@ -175,12 +174,12 @@ impl Panel {
         };
         let keys = if begun { "Ctrl+N" } else { "" };
         let mut rows = vec![row("new".into(), "新对话", String::new(), keys)];
-        let (midnight, mut groups) = (self.desktop.midnight(), Vec::<ChatGroup>::new());
+        let ([yesterday, today], mut groups) = (self.desktop.days(), Vec::<ChatGroup>::new());
         let mut add = |mut row: ListRow, who: Who, at: u64| {
             row.icon = Some(looks::picture(who));
             let label = match at {
-                _ if at >= midnight => "今天",
-                _ if at >= midnight.saturating_sub(DAY) => "昨天",
+                _ if at >= today => "今天",
+                _ if at >= yesterday => "昨天",
                 _ => "更早",
             };
             // They come the latest first, unless the clock was set back.
@@ -192,35 +191,24 @@ impl Panel {
             }
             rows.push(row);
         };
-        let parked = self.parked.iter().map(|(who, talk)| (*who, talk));
-        let live: Vec<_> = parked
-            .chain(Who::ALL.into_iter().zip(&self.talks))
-            .collect();
-        for (who, talk) in &live {
-            let (Some(id), Some(asking)) = (talk.id, &talk.asking) else {
-                continue;
-            };
-            if !self.kept.talks.iter().any(|t| t.id == id) {
-                let by = who.name().to_string();
-                let row = row(id.to_string(), &asking.question, by, "正在回答");
-                add(row, *who, now.max(midnight));
-            }
-        }
+        let live = self.parked.iter().map(|(_, talk)| talk);
+        let live: Vec<_> = live.chain(&self.talks).collect();
         let open = self.talk().id.filter(|_| self.sees(self.who()));
         let shown = |past: &&Past| self.way(past.who) != Way::App;
         for past in self.kept.talks.iter().filter(shown) {
-            let busy = |(_, talk): &(Who, &Talk)| talk.id == Some(past.id) && talk.asking.is_some();
+            let busy = |talk: &&Talk| talk.id == Some(past.id) && talk.asking.is_some();
             let right = if live.iter().any(busy) {
                 "正在回答"
             } else if open == Some(past.id) {
                 "当前"
+            } else if past.open.is_some() {
+                "没有回答"
             } else {
                 ""
             };
-            let title = past.turns.first().map_or("", |t| &t.question);
             let age = ago(now.saturating_sub(past.at));
             let about = format!("{} · {age}", past.who.name());
-            let row = row(past.id.to_string(), title, about, right);
+            let row = row(past.id.to_string(), past.first(), about, right);
             add(row, past.who, past.at);
         }
         // Where nobody answers here there is nothing to choose from.

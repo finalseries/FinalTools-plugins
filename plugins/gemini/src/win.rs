@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_guest::outlive;
 use windows::core::{w, Result, BOOL, BSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, FILETIME, HANDLE, HGLOBAL, HWND, LPARAM, SYSTEMTIME,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED, SAFEARRAY,
@@ -31,6 +33,10 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, CREATE_SUSPENDED,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
+};
+use windows::Win32::System::Time::{
+    FileTimeToSystemTime, SystemTimeToFileTime, TzSpecificLocalTimeToSystemTimeEx,
+    DYNAMIC_TIME_ZONE_INFORMATION,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -136,11 +142,46 @@ pub fn today() -> [u16; 3] {
     [now.wYear, now.wMonth, now.wDay]
 }
 
-/// Seconds of this day so far, on the wall.
-pub fn since_midnight() -> u64 {
+/// When yesterday and this day began on the wall, in Unix seconds.
+pub fn days() -> Result<[u64; 2]> {
     // SAFETY: it only gives a structure back.
-    let now = unsafe { GetLocalTime() };
-    u64::from(now.wHour) * 3_600 + u64::from(now.wMinute) * 60 + u64::from(now.wSecond)
+    days_at(unsafe { GetLocalTime() }, None)
+}
+
+/// The same at `now` in `zone`, or in this computer's. A day in which the clocks change has 23 or 25 hours.
+fn days_at(now: SYSTEMTIME, zone: Option<&DYNAMIC_TIME_ZONE_INFORMATION>) -> Result<[u64; 2]> {
+    /// Hundreds of nanoseconds.
+    const SECOND: u64 = 10_000_000;
+    /// From 1601 to 1970.
+    const UNIX: u64 = 11_644_473_600;
+    let ticks = |time: &SYSTEMTIME| -> Result<u64> {
+        let mut file = FILETIME::default();
+        // SAFETY: both structures live through the call.
+        unsafe { SystemTimeToFileTime(time, &mut file) }?;
+        Ok(u64::from(file.dwHighDateTime) << 32 | u64::from(file.dwLowDateTime))
+    };
+    let today = SYSTEMTIME {
+        wYear: now.wYear,
+        wMonth: now.wMonth,
+        wDay: now.wDay,
+        ..Default::default()
+    };
+    // The day before in the calendar, whatever its hours.
+    let before = ticks(&today)? - 86_400 * SECOND;
+    let before = FILETIME {
+        dwLowDateTime: before as u32,
+        dwHighDateTime: (before >> 32) as u32,
+    };
+    let mut yesterday = SYSTEMTIME::default();
+    // SAFETY: as above.
+    unsafe { FileTimeToSystemTime(&before, &mut yesterday) }?;
+    let began = |day: &SYSTEMTIME| -> Result<u64> {
+        let mut utc = SYSTEMTIME::default();
+        // SAFETY: as above; without a zone it is this computer's.
+        unsafe { TzSpecificLocalTimeToSystemTimeEx(zone.map(std::ptr::from_ref), day, &mut utc) }?;
+        Ok((ticks(&utc)? / SECOND).saturating_sub(UNIX))
+    };
+    Ok([began(&yesterday)?, began(&today)?])
 }
 
 /// Whether there is an app here that takes a question.
@@ -626,6 +667,32 @@ mod tests {
     }
 
     /// What a batch file starts is in the job as well, and ends with it.
+    #[test]
+    fn a_day_in_which_the_clocks_change_is_shorter_or_longer() {
+        let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
+        let new_york = "Eastern Standard Time".encode_utf16();
+        for (to, from) in zone.TimeZoneKeyName.iter_mut().zip(new_york) {
+            *to = from;
+        }
+        let days = |month, day| {
+            let now = SYSTEMTIME {
+                wYear: 2026,
+                wMonth: month,
+                wDay: day,
+                wHour: 9,
+                ..Default::default()
+            };
+            days_at(now, Some(&zone)).unwrap()
+        };
+        assert_eq!(days(1, 1), [1_767_157_200, 1_767_243_600]);
+        for (month, day, hours) in [(3, 9, 23), (3, 10, 24), (11, 2, 25), (11, 3, 24)] {
+            let [yesterday, today] = days(month, day);
+            assert_eq!(today - yesterday, hours * 3_600, "{month}-{day}");
+        }
+        let [yesterday, today] = super::days().unwrap();
+        assert!((22..=26).contains(&((today - yesterday) / 3_600)));
+    }
+
     #[test]
     fn a_program_ends_with_its_job_and_so_does_what_it_started() {
         use std::io::{BufRead, BufReader, Read};

@@ -209,7 +209,7 @@ pub fn start(
             }?;
             Some((Talk::start(command, back)?, tongue))
         };
-        run(&orders, wait, begin, tell);
+        run(&orders, wait, READY, begin, tell);
     });
     Box::new(Line(send))
 }
@@ -286,11 +286,12 @@ impl Drop for Talk {
     }
 }
 
-/// From the first order to the end of the program. Words are told a few times a second, not one by one: each time the panel
+/// From the first order to the end of the program, which has `start` to be ready. Words are told a few times a second, not one by one: each time the panel
 /// is drawn anew.
 fn run<S: Say>(
     orders: &Receiver<Into>,
     wait: Duration,
+    start: Duration,
     begin: impl FnOnce() -> Option<(S, Box<dyn Tongue>)>,
     mut tell: impl FnMut(Told) -> bool,
 ) {
@@ -308,7 +309,7 @@ fn run<S: Say>(
         talk.say(&line);
     }
     let (mut ready, mut busy) = (false, false);
-    let mut until = Instant::now() + READY;
+    let mut until = Instant::now() + start;
     let mut words = String::new();
     let mut last = Instant::now();
     loop {
@@ -328,7 +329,10 @@ fn run<S: Say>(
         let mut told = Vec::new();
         match order {
             Ok(Into::Said(said)) => {
-                until = Instant::now() + SILENCE;
+                // What it says before it is ready does not give it longer for that.
+                if busy {
+                    until = Instant::now() + SILENCE;
+                }
                 let mut heard = Heard::default();
                 tongue.hear(&said, &mut heard);
                 for line in &heard.say {
@@ -339,11 +343,7 @@ fn run<S: Say>(
             Ok(Into::Ask(question)) => asked = Some(question),
             Ok(Into::Closed) => told.push(Told::Lost(Lost::Ended)),
             Ok(Into::End) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {
-                if Instant::now() >= until && (!ready || busy) {
-                    told.push(Told::Lost(Lost::Silent));
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
         for told in told {
             if let Told::Words(new) = told {
@@ -368,6 +368,10 @@ fn run<S: Say>(
             if !tell(Told::Words(std::mem::take(&mut words))) {
                 return;
             }
+        }
+        if (!ready || busy) && Instant::now() >= until {
+            tell(Told::Lost(Lost::Silent));
+            return;
         }
         if ready && !busy {
             if let Some(question) = asked.take() {

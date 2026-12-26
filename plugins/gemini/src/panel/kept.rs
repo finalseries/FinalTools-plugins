@@ -49,14 +49,32 @@ pub struct Past {
     pub who: Who,
     /// When something was last said, in Unix seconds.
     pub at: u64,
-    /// The oldest first; never none.
+    /// The oldest first; none only where the first question is still open.
     pub turns: Vec<Turn>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<Open>,
+}
+
+/// The last question of a talk, when nothing came of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Open {
+    pub question: String,
+    /// Why there is no answer.
+    pub why: String,
 }
 
 impl Past {
     fn size(&self) -> usize {
         let sizes = self.turns.iter().map(|t| t.question.len() + t.answer.len());
-        sizes.sum()
+        let open = self.open.as_ref().map_or(0, |o| o.question.len());
+        sizes.sum::<usize>() + open
+    }
+
+    /// What it began with.
+    pub fn first(&self) -> &str {
+        let turn = self.turns.first().map(|t| &t.question);
+        turn.or(self.open.as_ref().map(|o| &o.question))
+            .map_or("", |q| q)
     }
 }
 
@@ -238,6 +256,7 @@ mod tests {
             who: Who::Claude,
             at: id,
             turns: vec![Turn::plain("a".into(), "b".repeat(long), String::new())],
+            open: None,
         };
         let ids = |kept: &Kept| kept.talks.iter().map(|t| t.id).collect::<Vec<_>>();
         let mut kept = Kept::new(Who::Claude);

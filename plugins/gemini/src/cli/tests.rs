@@ -284,7 +284,7 @@ fn a_question_waits_until_the_program_is_ready_and_words_come_together() {
     let (tell, told) = channel();
     let run = std::thread::spawn(move || {
         let begin = || Some((Nobody, Box::new(Echo(asked)) as Box<dyn Tongue>));
-        run(&orders, READY, begin, |t| tell.send(t).is_ok());
+        run(&orders, READY, READY, begin, |t| tell.send(t).is_ok());
     });
     let said = |word: &str| send.send(Into::Said(json!(word))).unwrap();
     // It is started for the question, long before it would be without one.
@@ -317,11 +317,34 @@ fn a_question_waits_until_the_program_is_ready_and_words_come_together() {
 }
 
 #[test]
+fn one_that_talks_but_does_not_get_ready_is_given_up() {
+    let (send, orders) = channel();
+    let (tell, told) = channel();
+    let start = Duration::from_millis(200);
+    send.send(Into::Ask("a".into())).unwrap();
+    std::thread::spawn(move || {
+        while send.send(Into::Said(Value::Null)).is_ok() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let run = std::thread::spawn(move || {
+        let begin = || Some((Nobody, Box::new(Echo(channel().0)) as Box<dyn Tongue>));
+        run(&orders, Duration::ZERO, start, begin, |t| {
+            tell.send(t).is_ok()
+        });
+    });
+    let silent = |t: &Told| *t == Told::Lost(Lost::Silent);
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !silent(&told.recv_timeout(limit - Instant::now()).unwrap()) {}
+    run.join().unwrap();
+}
+
+#[test]
 fn one_that_is_given_up_at_once_is_not_started() {
     let (send, orders) = channel();
     drop(Line(send));
     let begin = || -> Option<(Nobody, Box<dyn Tongue>)> { panic!("started") };
-    run(&orders, READY, begin, |_| true);
+    run(&orders, READY, READY, begin, |_| true);
 }
 
 #[test]
