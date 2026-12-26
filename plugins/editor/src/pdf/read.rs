@@ -56,7 +56,7 @@ impl Letter {
 #[derive(Debug, Default)]
 pub struct Text {
     pub letters: Vec<Letter>,
-    /// The first letter of each line, and its box.
+    /// The first letter of each line and the union of its letters' boxes in drawing order.
     pub lines: Vec<(usize, Rect)>,
 }
 
@@ -342,7 +342,17 @@ impl Text {
 
     /// The letter under a point.
     pub fn under(&self, p: Point) -> Option<usize> {
-        self.letters.iter().rposition(|l| l.rect.contains(p))
+        // A gap in a later line can reveal a letter drawn underneath it.
+        for (nth, &(start, rect)) in self.lines.iter().enumerate().rev() {
+            if !rect.contains(p) {
+                continue;
+            }
+            let letters = &self.letters[self.line(nth)];
+            if let Some(i) = letters.iter().rposition(|l| l.rect.contains(p)) {
+                return Some(start + i);
+            }
+        }
+        None
     }
 
     /// The word around a letter.
@@ -392,17 +402,24 @@ impl Text {
 
     /// The boxes around letters, one for each part of a line.
     pub fn boxes(&self, range: std::ops::Range<usize>) -> Vec<Rect> {
-        let mut out: Vec<Rect> = Vec::new();
-        let mut last = None;
-        for i in range {
-            let l = &self.letters[i];
-            match out.last_mut() {
-                Some(rect) if last == Some(l.line) => *rect = rect.union(l.rect),
-                _ => out.push(l.rect),
-            }
-            last = Some(l.line);
+        if range.is_empty() {
+            return Vec::new();
         }
-        out
+        let first = self.letters[range.start].line as usize;
+        let last = self.letters[range.end - 1].line as usize;
+        (first..last + 1)
+            .map(|nth| {
+                let line = self.line(nth);
+                if range.start <= line.start && line.end <= range.end {
+                    return self.lines[nth].1;
+                }
+                let start = line.start.max(range.start);
+                let end = line.end.min(range.end);
+                self.letters[start + 1..end]
+                    .iter()
+                    .fold(self.letters[start].rect, |rect, l| rect.union(l.rect))
+            })
+            .collect()
     }
 
     /// What the page says, to look for something in it.
@@ -460,4 +477,78 @@ impl Index {
 
 fn blank(text: &str) -> bool {
     text.chars().all(char::is_whitespace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn letter(x: f64, y: f64) -> Letter {
+        Letter {
+            text: "a".into(),
+            rect: Rect::new(x, y, x + 8., y + 10.),
+            origin: Point::new(x, y + 8.),
+            way: Vec2::new(1., 0.),
+            size: 10.,
+            em: 10.,
+            wide: 800.,
+            code: 97,
+            by: None,
+            color: [0.; 3],
+            hidden: false,
+            upright: false,
+            cut: false,
+            gap: false,
+            line: 0,
+        }
+    }
+
+    #[test]
+    fn selection_boxes_match_the_selected_letters_on_each_line() {
+        let mut text = Text::default();
+        assert!(text.boxes(0..0).is_empty());
+        for y in [20., 0., 10.] {
+            text.letters
+                .extend([letter(0., y), letter(6., y + 2.), letter(24., y)]);
+        }
+        text.rule();
+        assert_eq!(text.lines.len(), 3);
+        for start in 0..=text.letters.len() {
+            for end in start..=text.letters.len() {
+                let expected: Vec<_> = text.letters[start..end]
+                    .chunk_by(|a, b| a.line == b.line)
+                    .map(|line| {
+                        line.iter()
+                            .map(|l| l.rect)
+                            .reduce(|a, b| a.union(b))
+                            .unwrap()
+                    })
+                    .collect();
+                assert_eq!(text.boxes(start..end), expected, "{start}..{end}");
+            }
+        }
+    }
+
+    #[test]
+    fn hit_testing_sees_through_gaps_in_overlapping_lines() {
+        let mut text = Text::default();
+        assert_eq!(text.under(Point::ZERO), None);
+        text.letters = vec![
+            letter(7., 0.),
+            letter(0., 0.),
+            letter(4., 0.),
+            letter(16., 0.),
+        ];
+        text.rule();
+        assert_eq!(text.lines.len(), 2);
+        assert_eq!(text.under(Point::new(7., 0.)), Some(2));
+        assert_eq!(text.under(Point::new(12., 0.)), Some(0));
+        for x in -1..=25 {
+            for y in [-1., 0., 9., 10.] {
+                let p = Point::new(f64::from(x), y);
+                let expected = text.letters.iter().rposition(|l| l.rect.contains(p));
+                assert_eq!(text.under(p), expected, "{p:?}");
+            }
+        }
+    }
 }
