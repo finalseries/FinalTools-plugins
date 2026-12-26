@@ -14,6 +14,32 @@ const GEMINI_KEY: &str = "AIza-test-0123456789";
 
 type Sent = Vec<(FromPlugin, Vec<u8>)>;
 
+#[test]
+fn short_matches_cutting_the_finished_line() {
+    let cap = 2 * MAX_PROMPT;
+    for input in [
+        "",
+        "\0\t\u{85}\u{3000}",
+        " \u{2003}雪\0🌅\n山\u{a0} ",
+        "a\u{7f}\u{9f}b\u{301}c",
+        &"画🌅\t e\u{301}\u{3000}".repeat(100),
+        &format!("{} \t\u{3000}", "画".repeat(40)),
+        &format!("{} \t\u{3000}月", "画".repeat(40)),
+        &format!("{}日月", " ".repeat(cap - 1)),
+        &format!("日{}月", "\0".repeat(cap - 1)),
+        &format!("日{}月", "\u{3000}".repeat(cap - 2)),
+    ] {
+        let line = one_line(input);
+        for limit in [0, 1, 2, 3, 4, 24, 40, 120, 160, 400] {
+            let expected = match line.char_indices().nth(limit) {
+                Some((end, _)) => format!("{}…", &line[..end]),
+                None => line.clone(),
+            };
+            assert_eq!(short(input, limit), expected, "limit {limit}");
+        }
+    }
+}
+
 /// Hands the plug-in a message and checks what it sends as the host does.
 fn tell(p: &mut ImageGen, message: ToPlugin, payload: &[u8]) -> Sent {
     deliver(p, message, payload);
