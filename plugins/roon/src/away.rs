@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::Remote;
 
-use crate::kept::{Kept, Store};
+use crate::kept::{Kept, Source, Store};
 use crate::keys::{Keys, Press};
-use crate::link::{Input, Link, News, Order, Patience, Way};
+use crate::link::{Desk, Input, Link, News, Order, Patience, Way};
 use crate::player::Player;
 use crate::sood::Server;
 use crate::zones::Zones;
@@ -218,6 +218,10 @@ impl Away {
             let Some(kept) = self.store.read() else {
                 return self.say("请先打开 Roon 播放器，连接一次");
             };
+            if kept.source == Source::YouTube {
+                // What is to be played is only known while it plays.
+                return self.say("请先打开播放器，选一首歌");
+            }
             self.link = Some(self.connect(kept));
         }
         self.hold(press, by);
@@ -264,7 +268,8 @@ impl Away {
             say: self.say.clone(),
             store: self.store.clone(),
         };
-        let link = Link::new(out, Patience::default(), kept, orders.clone(), inputs);
+        let desk = Desk::new(out, kept);
+        let link = Link::new(desk, Patience::default(), orders.clone(), inputs);
         std::thread::spawn(move || {
             let _alive = alive;
             link.work();

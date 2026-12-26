@@ -19,6 +19,8 @@ pub enum Kind {
     Composer,
     Work,
     Playlist,
+    /// Of music, as YouTube has them.
+    Video,
     /// What the server does not say, or says in a way that is not known here.
     Other,
 }
@@ -33,6 +35,7 @@ impl Kind {
             "Composers" => Kind::Composer,
             "Works" | "Compositions" => Kind::Work,
             "Playlists" => Kind::Playlist,
+            "Videos" => Kind::Video,
             _ => Kind::Other,
         }
     }

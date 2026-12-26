@@ -5,21 +5,29 @@
 mod dpapi;
 use dpapi::crypt;
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::process::Child;
 use std::sync::mpsc::channel;
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Globalization::{
     LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
+    BCryptHash, CryptProtectData, CryptUnprotectData, BCRYPT_SHA1_ALG_HANDLE,
+    CRYPTPROTECT_UI_FORBIDDEN,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, VkKeyScanW, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
@@ -92,6 +100,30 @@ impl Drop for Listener {
     }
 }
 
+/// A program and all it starts. They end when this is dropped, also with this process.
+pub struct Job(#[allow(dead_code)] OwnedHandle);
+
+impl Job {
+    pub fn around(process: &Child) -> windows::core::Result<Job> {
+        // SAFETY: a job without a name, owned at once; the structure is the one its class takes; the process handle is open
+        // as long as `process`.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null())?;
+            let owned = OwnedHandle::from_raw_handle(job.0);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            )?;
+            AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+            Ok(Job(owned))
+        }
+    }
+}
+
 /// Encrypts for this Windows account.
 pub fn seal(open: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: the two pointers are to blobs that live as long as the call.
@@ -114,6 +146,14 @@ pub fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
     crypt(sealed, |from, to| unsafe {
         CryptUnprotectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to)
     })
+}
+
+/// What a site wants to have as a proof of who asks. Not for anything that is to be safe.
+pub fn sha1(bytes: &[u8]) -> Option<[u8; 20]> {
+    let mut hash = [0; 20];
+    // SAFETY: the algorithm is one that Windows always has, and both slices live through the call with their lengths.
+    let done = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, None, bytes, &mut hash) };
+    done.is_ok().then_some(hash)
 }
 
 /// Windows' sound for a warning.

@@ -18,6 +18,7 @@ use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
 use crate::link::Input;
+use crate::tube::{shelf::LIBRARY, OUTPUT};
 use crate::{lock, Bell};
 
 /// Of each kind at first, in each way to write the words.
@@ -106,6 +107,8 @@ pub struct Opened {
     /// What it is the list of; None for all of a kind.
     pub of: Option<Entry>,
     pub kind: Option<Kind>,
+    /// It is the person's own lists.
+    pub own: bool,
     pub entries: Arc<Vec<Entry>>,
     pub busy: bool,
     pub failed: bool,
@@ -209,6 +212,13 @@ impl Finder {
         (state.search, state.opened) = (None, Vec::new());
     }
 
+    /// Nor is anything known of where the lists are: another answers from here on.
+    pub fn forget(&self) {
+        self.clear();
+        // Whoever still walks in one of them does so in the one from before.
+        lock(&self.slots).clear();
+    }
+
     /// Back to the list before; false when there is none.
     pub fn back(&self) -> bool {
         lock(&self.state).opened.pop().is_some()
@@ -224,7 +234,11 @@ impl Finder {
 
     /// Searches in every way `text` can be written. What it finds comes bit by bit.
     pub fn search(&self, text: &str, output: &str) {
-        let ways = chinese::ways(text);
+        let ways = match output {
+            // The site finds a word however it is written.
+            OUTPUT => vec![text.to_string()],
+            _ => chinese::ways(text),
+        };
         let number = {
             let mut state = lock(&self.state);
             state.number += 1;
@@ -351,6 +365,17 @@ impl Finder {
         self.open_ways(None, section.kind, section.ways.clone(), output);
     }
 
+    /// Opens the person's own lists at YouTube, and nothing else.
+    pub fn library(&self, output: &str) {
+        self.clear();
+        let way = Way {
+            slot: 0,
+            text: LIBRARY.into(),
+            steps: vec![],
+        };
+        self.open_ways(None, Some(Kind::Playlist), vec![way], output);
+    }
+
     fn open_ways(&self, of: Option<Entry>, kind: Option<Kind>, ways: Vec<Way>, output: &str) {
         let number = {
             let mut state = lock(&self.state);
@@ -358,6 +383,7 @@ impl Finder {
             let number = state.number;
             state.opened.push(Opened {
                 kind,
+                own: ways.iter().any(|w| w.text == LIBRARY && w.steps.is_empty()),
                 entries: Arc::default(),
                 busy: true,
                 failed: false,
@@ -439,8 +465,10 @@ impl Finder {
                 (Ok(()), Act::Next) => ("已排到下一首".into(), false),
                 (Ok(()), Act::Queue) => ("已加入队列".into(), false),
                 (Ok(()), Act::Shuffle) => ("正在随机播放".into(), false),
+                (Ok(()), Act::Radio) if output == OUTPUT => ("正在放类似的音乐".into(), false),
                 (Ok(()), Act::Radio) => ("已开始 Roon Radio".into(), false),
                 (Err(Stop::Said(why)), _) => (why, true),
+                (Err(_), _) if output == OUTPUT => ("没有做到，请再试一次".into(), true),
                 (Err(_), _) => ("Roon 没有执行这个操作".into(), true),
             };
             {

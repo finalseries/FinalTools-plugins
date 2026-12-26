@@ -1,0 +1,930 @@
+//! Music from the site's own page, in Edge's WebView2 that every Windows 11 has. It plays whatever the site plays to anybody,
+//! with its ads, and takes the memory of a browser. The window it is in is never on the screen; but it has to be a shown one,
+//! since the page loads nothing while it takes itself for hidden. The person signs in with the same browser, in a window
+//! that is seen.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+use webview2_com::Microsoft::Web::WebView2::Win32::*;
+use webview2_com::{
+    take_pwstr, wait_with_pump, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    ExecuteScriptCompletedHandler, GetCookiesCompletedHandler, NavigationCompletedEventHandler,
+    NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+    WebMessageReceivedEventHandler,
+};
+use windows062::core::{w, Interface, Result, HSTRING, PCWSTR, PWSTR};
+use windows062::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows062::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows062::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows062::Win32::System::Threading::GetCurrentThreadId;
+use windows062::Win32::UI::HiDpi::GetDpiForSystem;
+use windows062::Win32::UI::WindowsAndMessaging::*;
+
+use super::api::{is_song, Account};
+use super::deck::Track;
+use super::{Heard, Sound, Voice, Why};
+use crate::link::Input;
+
+const SITE: &str = "https://music.youtube.com/";
+/// Google's own page, which leads back to the site.
+const SIGN_IN: &str =
+    "https://accounts.google.com/ServiceLogin?service=youtube&ltmpl=music&passive=true\
+    &continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop\
+    %26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+/// A page that did not go to the song by then is loaded anew.
+const GOES: Duration = Duration::from_secs(12);
+/// To forget who signed in.
+const FORGETS: Duration = Duration::from_secs(15);
+/// Tells how the page's player is, twice a second and when something happens. It runs in each page before the page itself.
+const TELLS: &str = r#"(() => {
+  if (window.top !== window || location.origin !== 'https://music.youtube.com') return;
+  const say = (what) => window.chrome.webview.postMessage(JSON.stringify(what));
+  const skip = () => [...document.querySelectorAll('.ytp-skip-ad-button, .ytp-ad-skip-button-modern, .ytp-ad-skip-button')]
+    .find((b) => b.offsetParent !== null);
+  let known = null;
+  const place = () => {
+    const b = skip()?.getBoundingClientRect();
+    return b && b.width > 0 ? [b.x + b.width / 2, b.y + b.height / 2] : null;
+  };
+  const tell = () => {
+    const p = document.querySelector('#movie_player');
+    if (!p || !p.getPlayerState || !p.getVideoData) return;
+    if (known !== p) {
+      known = p;
+      p.addEventListener('onError', (e) => say({ wrong: Number(e && e.data !== undefined ? e.data : e) || 0 }));
+    }
+    say({
+      id: String(p.getVideoData().video_id || ''), at: p.getCurrentTime() || 0, of: p.getDuration() || 0,
+      state: p.getPlayerState(), ad: p.classList.contains('ad-showing'), skip: place(),
+      volume: p.getVolume(), muted: !!p.isMuted(),
+    });
+  };
+  setInterval(tell, 500);
+  for (const name of ['playing', 'pause', 'seeked', 'ended']) document.addEventListener(name, tell, true);
+})();"#;
+
+enum Say {
+    Start(u64, String, f64),
+    Pause(bool),
+    Seek(f64),
+    Volume(f64, bool),
+    Skip,
+    Page(Report),
+    /// The browser is gone.
+    Broke,
+    End,
+}
+
+/// What [`TELLS`] says.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct Report {
+    id: String,
+    at: f64,
+    of: f64,
+    /// −1 before it begins, 0 at the end, 1 while it plays, 2 while it rests, 3 while it waits, 5 when it could begin.
+    state: i32,
+    ad: bool,
+    /// Where the page's own button to skip the ad is, once it has one.
+    skip: Option<(f64, f64)>,
+    volume: f64,
+    muted: bool,
+    /// The site's number for what went wrong.
+    wrong: Option<i32>,
+}
+
+pub struct Web {
+    say: Sender<Say>,
+    thread: u32,
+}
+
+impl Web {
+    /// The browser keeps its files in this folder.
+    pub fn new(folder: PathBuf, back: Sender<Input>) -> Web {
+        let ((say, said), (tell, told)) = (channel(), channel());
+        let own = say.clone();
+        std::thread::spawn(move || {
+            let mut message = MSG::default();
+            // SAFETY: `message` outlives the call. From here on the thread has a queue, so that a message sent to it
+            // arrives.
+            let thread = unsafe {
+                let _ = PeekMessageW(&mut message, None, WM_USER, WM_USER, PM_NOREMOVE);
+                GetCurrentThreadId()
+            };
+            let _ = tell.send(thread);
+            with_com(|| Work::new(folder, back, own).work(&said));
+        });
+        let thread = told.recv().unwrap_or_default();
+        Web { say, thread }
+    }
+
+    fn say(&self, say: Say) {
+        let _ = self.say.send(say);
+        // SAFETY: no pointers. The thread goes on until this one says that it is over, so the number is still its own.
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_APP, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+impl Voice for Web {
+    fn start(&mut self, run: u64, track: &Track, from: f64) {
+        self.say(Say::Start(run, track.id.clone(), from));
+    }
+
+    fn ahead(&mut self, _: Option<&Track>) {}
+
+    fn pause(&mut self, on: bool) {
+        self.say(Say::Pause(on));
+    }
+
+    fn seek(&mut self, to: f64) {
+        self.say(Say::Seek(to));
+    }
+
+    fn volume(&mut self, part: f64, muted: bool) {
+        self.say(Say::Volume(part, muted));
+    }
+
+    fn skip(&mut self) {
+        self.say(Say::Skip);
+    }
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        self.say(Say::End);
+    }
+}
+
+fn with_com(work: impl FnOnce()) {
+    // SAFETY: no pointers; undone below on the same thread, once all that was made with it is gone.
+    let here = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    work();
+    if here {
+        // SAFETY: as above.
+        unsafe { CoUninitialize() };
+    }
+}
+
+/// What is to be heard, against what the page tells.
+struct Want {
+    run: u64,
+    id: String,
+    from: f64,
+    plays: bool,
+    volume: (f64, bool),
+    /// When the page was told to go there, and that it is loaded anew already.
+    asked: Instant,
+    anew: bool,
+    /// It was seen to be at the song.
+    begun: bool,
+    /// The song is over, or cannot be played. What the page does after it is its own idea.
+    done: bool,
+}
+
+/// What to do with the page.
+#[derive(Debug, PartialEq)]
+enum Do {
+    Tell(Sound),
+    /// This, with the player as `p`.
+    Script(String),
+    Load,
+}
+
+impl Want {
+    /// The page's volume, which may be from another time.
+    fn loud(&self) -> String {
+        let (volume, muted) = self.volume;
+        let mute = if muted { "mute" } else { "unMute" };
+        format!("p.setVolume({}); p.{mute}();", (volume * 100.0).round())
+    }
+
+    fn hear(&mut self, now: &Report) -> Vec<Do> {
+        let script = |s: &str| Do::Script(s.into());
+        let mut todo = Vec::new();
+        if let Some(wrong) = now.wrong {
+            if !std::mem::replace(&mut self.done, true) {
+                todo.push(Do::Tell(Sound::Wrong(match wrong {
+                    100 | 101 | 150 => Why::Gone,
+                    _ => Why::Unplayable,
+                })));
+            }
+            return todo;
+        }
+        let (volume, muted) = self.volume;
+        if (now.volume - volume * 100.0).abs() > 1.0 || now.muted != muted {
+            todo.push(Do::Script(self.loud()));
+        }
+        if self.done {
+            if now.state == 1 {
+                todo.push(script("p.pauseVideo();"));
+            }
+        } else if now.ad {
+            let skips = now.skip.is_some();
+            todo.push(Do::Tell(Sound::Ad { skips }));
+            match (now.state, self.plays) {
+                (1, false) => todo.push(script("p.pauseVideo();")),
+                (-1 | 2 | 5, true) => todo.push(script("p.playVideo();")),
+                _ => {}
+            }
+        } else if now.id != self.id {
+            if self.begun {
+                // It went on to a song of its own.
+                self.done = true;
+                todo.extend([script("p.pauseVideo();"), Do::Tell(Sound::Over)]);
+            } else if self.asked.elapsed() > GOES && !self.anew {
+                self.anew = true;
+                todo.push(Do::Load);
+            }
+        } else {
+            match now.state {
+                0 if self.begun => {
+                    self.done = true;
+                    todo.push(Do::Tell(Sound::Over));
+                }
+                1 | 2 => {
+                    if !self.begun && self.from > 1.0 && (now.at - self.from).abs() > 3.0 {
+                        todo.push(Do::Script(format!("p.seekTo({}, true);", self.from)));
+                    }
+                    // Before that it was the page that wanted, or did not want, to begin.
+                    let first = !std::mem::replace(&mut self.begun, true);
+                    match (now.state, self.plays) {
+                        (1, false) => todo.push(script("p.pauseVideo();")),
+                        (2, true) if first => todo.push(script("p.playVideo();")),
+                        _ => {
+                            let of = Some(now.of).filter(|of| *of > 0.0);
+                            let (at, plays) = (now.at, now.state == 1);
+                            todo.push(Do::Tell(Sound::At { at, of, plays }));
+                        }
+                    }
+                }
+                -1 | 5 if self.plays => todo.push(script("p.playVideo();")),
+                _ => {}
+            }
+        }
+        todo
+    }
+}
+
+struct Work {
+    folder: PathBuf,
+    back: Sender<Input>,
+    say: Sender<Say>,
+    browser: Option<Browser>,
+    want: Option<Want>,
+    volume: (f64, bool),
+    skip: Option<(f64, f64)>,
+}
+
+impl Work {
+    fn new(folder: PathBuf, back: Sender<Input>, say: Sender<Say>) -> Work {
+        Work {
+            folder,
+            back,
+            say,
+            browser: None,
+            want: None,
+            volume: (1.0, false),
+            skip: None,
+        }
+    }
+
+    fn work(mut self, said: &Receiver<Say>) {
+        loop {
+            // The browser hands its messages to a function here, which sends them the same way.
+            while let Ok(say) = said.try_recv() {
+                if !self.does(say) {
+                    return;
+                }
+            }
+            if !pump() {
+                return;
+            }
+        }
+    }
+
+    fn tell(&self, sound: Sound) {
+        if let Some(want) = &self.want {
+            let _ = self.back.send(Input::Tube(Heard::Sound(want.run, sound)));
+        }
+    }
+
+    /// False once it is over.
+    fn does(&mut self, say: Say) -> bool {
+        match say {
+            Say::End => return false,
+            Say::Start(run, id, from) if is_song(&id) => {
+                self.want = Some(Want {
+                    run,
+                    from,
+                    plays: true,
+                    volume: self.volume,
+                    asked: Instant::now(),
+                    anew: false,
+                    begun: false,
+                    done: false,
+                    id,
+                });
+                if self.browser.is_some() {
+                    return self.go();
+                }
+                match self.open() {
+                    Ok(browser) => {
+                        self.browser = Some(browser);
+                        self.load();
+                    }
+                    Err(_) => self.tell(Sound::Wrong(Why::NoWeb)),
+                }
+            }
+            Say::Start(..) => {}
+            Say::Pause(on) => {
+                if let Some(want) = &mut self.want {
+                    want.plays = !on;
+                    self.script(if on {
+                        "p.pauseVideo();"
+                    } else {
+                        "p.playVideo();"
+                    });
+                }
+            }
+            Say::Seek(to) => {
+                if let Some(want) = &mut self.want {
+                    want.from = to;
+                    self.script(&format!("p.seekTo({to}, true);"));
+                }
+            }
+            Say::Volume(part, muted) => {
+                self.volume = (part, muted);
+                if let Some(want) = &mut self.want {
+                    want.volume = self.volume;
+                    let loud = want.loud();
+                    self.script(&loud);
+                }
+            }
+            Say::Skip => {
+                if let (Some(browser), Some(at)) = (&self.browser, self.skip.take()) {
+                    browser.click(at);
+                }
+            }
+            Say::Page(report) => {
+                self.skip = report.skip.filter(|_| report.ad);
+                let todo = self.want.as_mut().map(|w| w.hear(&report));
+                for todo in todo.into_iter().flatten() {
+                    match todo {
+                        Do::Tell(sound) => self.tell(sound),
+                        Do::Script(script) => self.script(&script),
+                        Do::Load => self.load(),
+                    }
+                }
+            }
+            Say::Broke => {
+                self.browser = None;
+                self.tell(Sound::Wrong(Why::NoWeb));
+            }
+        }
+        true
+    }
+
+    /// To the song, on the page that is there: it need not be loaded once more.
+    fn go(&self) -> bool {
+        if let Some(want) = &self.want {
+            let (id, from, loud) = (&want.id, want.from, want.loud());
+            self.script(&format!("p.loadVideoById('{id}', {from}); {loud}"));
+        }
+        true
+    }
+
+    fn load(&self) {
+        if let (Some(browser), Some(want)) = (&self.browser, &self.want) {
+            let _ = browser.go(&format!("{SITE}watch?v={}", want.id));
+        }
+    }
+
+    fn script(&self, what: &str) {
+        if let Some(browser) = &self.browser {
+            let all = "(p => { if (p && p.loadVideoById) {";
+            let end = "} })(document.querySelector('#movie_player'));";
+            browser.script(&format!("{all} {what} {end}"));
+        }
+    }
+
+    fn open(&self) -> Result<Browser> {
+        let browser = Browser::open(&self.folder, unseen()?)?;
+        browser.quiet()?;
+        let (page, broke) = (self.say.clone(), self.say.clone());
+        browser.listen(TELLS, move |report| {
+            let _ = page.send(Say::Page(report));
+        })?;
+        let mut token = 0;
+        let broken = ProcessFailedEventHandler::create(Box::new(move |_, about| {
+            let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+            if let Some(about) = about {
+                // SAFETY: called on the browser's own thread with a place that outlives the call.
+                unsafe { about.ProcessFailedKind(&mut kind)? };
+            }
+            // The others are begun anew by themselves.
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+                || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+            {
+                let _ = broke.send(Say::Broke);
+            }
+            Ok(())
+        }));
+        // SAFETY: as above.
+        unsafe { browser.view.add_ProcessFailed(&broken, &mut token)? };
+        Ok(browser)
+    }
+}
+
+/// The next message, once there is one. False at the end of all.
+fn pump() -> bool {
+    let mut message = MSG::default();
+    // SAFETY: `message` outlives the calls.
+    unsafe {
+        if GetMessageW(&mut message, None, 0, 0).0 <= 0 {
+            return false;
+        }
+        let _ = TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    true
+}
+
+/// A browser in a window. Both go when it is dropped.
+struct Browser {
+    window: HWND,
+    controller: ICoreWebView2Controller,
+    view: ICoreWebView2,
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // SAFETY: both are of this thread, and nothing uses them after this.
+        unsafe {
+            let _ = self.controller.Close();
+            let _ = DestroyWindow(self.window);
+        }
+    }
+}
+
+/// Shown, and far from every screen. It has the size of a real one: in a small one the page puts one thing over the other, and
+/// its button to skip an ad cannot be reached.
+fn unseen() -> Result<HWND> {
+    let style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    // SAFETY: a class that Windows has; no pointers that outlive the call.
+    unsafe {
+        let scale = |n: i32| n * GetDpiForSystem() as i32 / 96;
+        let window = CreateWindowExW(
+            style,
+            w!("STATIC"),
+            w!(""),
+            WS_POPUP,
+            -32000,
+            -32000,
+            scale(1280),
+            scale(800),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+        Ok(window)
+    }
+}
+
+impl Browser {
+    /// In this window, which is this one's from here on.
+    fn open(folder: &Path, window: HWND) -> Result<Browser> {
+        let made = Browser::within(folder, window);
+        if made.is_err() {
+            // SAFETY: it is of this thread, and nothing else knows it.
+            let _ = unsafe { DestroyWindow(window) };
+        }
+        made
+    }
+
+    fn within(folder: &Path, window: HWND) -> Result<Browser> {
+        let wrong =
+            |_| windows062::core::Error::from_hresult(windows062::Win32::Foundation::E_FAIL);
+        // SAFETY: the calls are made on one thread, which hands out its messages meanwhile; what is given to them outlives
+        // them or is counted by them.
+        unsafe {
+            // The same for all that use the folder at the same time: the site begins without a click, and does not rest
+            // because nobody sees it.
+            let options = CoreWebView2EnvironmentOptions::default();
+            options.set_additional_browser_arguments(
+                "--autoplay-policy=no-user-gesture-required \
+                 --disable-features=CalculateNativeWinOcclusion"
+                    .into(),
+            );
+            let options: ICoreWebView2EnvironmentOptions = options.into();
+            let (say, made) = channel();
+            let done = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
+                move |wrong, made| {
+                    let _ = say.send(wrong.map(|()| made));
+                    Ok(())
+                },
+            ));
+            let folder = HSTRING::from(folder);
+            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &done)?;
+            let environment = wait_with_pump(made).map_err(wrong)??;
+            let environment = environment.ok_or_else(windows062::core::Error::empty)?;
+            let (say, made) = channel();
+            let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                move |wrong, made| {
+                    let _ = say.send(wrong.map(|()| made));
+                    Ok(())
+                },
+            ));
+            environment.CreateCoreWebView2Controller(window, &done)?;
+            let controller = wait_with_pump(made).map_err(wrong)??;
+            let controller = controller.ok_or_else(windows062::core::Error::empty)?;
+            fit(window, &controller);
+            let view = controller.CoreWebView2()?;
+            Ok(Browser {
+                window,
+                controller,
+                view,
+            })
+        }
+    }
+
+    fn go(&self, to: &str) -> Result<()> {
+        // SAFETY: called on the browser's thread, and the text outlives the call.
+        unsafe { self.view.Navigate(&HSTRING::from(to)) }
+    }
+
+    fn script(&self, script: &str) {
+        let done = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        // SAFETY: as above.
+        let _ = unsafe { self.view.ExecuteScript(&HSTRING::from(script), &done) };
+    }
+
+    /// The person's click on what is there. The page's own buttons do nothing for one that a script makes.
+    fn click(&self, (x, y): (f64, f64)) {
+        for kind in ["mousePressed", "mouseReleased"] {
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let about = json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
+            let (what, about) = (
+                w!("Input.dispatchMouseEvent"),
+                HSTRING::from(about.to_string()),
+            );
+            // SAFETY: as above.
+            let _ = unsafe { self.view.CallDevToolsProtocolMethod(what, &about, &done) };
+        }
+    }
+
+    /// Nobody sees it, so it is not to ask anybody or open anything.
+    fn quiet(&self) -> Result<()> {
+        let no = NewWindowRequestedEventHandler::create(Box::new(|_, about| {
+            // SAFETY: called on the browser's thread.
+            about.map_or(Ok(()), |about| unsafe { about.SetHandled(true) })
+        }));
+        let mut token = 0;
+        // SAFETY: as above.
+        unsafe {
+            self.view
+                .Settings()?
+                .SetAreDefaultScriptDialogsEnabled(false)?;
+            self.view.add_NewWindowRequested(&no, &mut token)
+        }
+    }
+
+    /// Runs this in every page, and hands over what it says from the site.
+    fn listen(&self, script: &str, on: impl Fn(Report) + 'static) -> Result<()> {
+        let hears = WebMessageReceivedEventHandler::create(Box::new(move |_, about| {
+            let Some(about) = about else { return Ok(()) };
+            let (mut from, mut text) = (PWSTR::null(), PWSTR::null());
+            // SAFETY: called on the browser's thread; each text is freed by whoever takes it.
+            let (from, text) = unsafe {
+                about.Source(&mut from)?;
+                let from = take_pwstr(from);
+                about.TryGetWebMessageAsString(&mut text)?;
+                (from, take_pwstr(text))
+            };
+            if let (true, Ok(report)) = (from.starts_with(SITE), serde_json::from_str(&text)) {
+                on(report);
+            }
+            Ok(())
+        }));
+        let added =
+            AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let mut token = 0;
+        // SAFETY: as above.
+        unsafe {
+            self.view.add_WebMessageReceived(&hears, &mut token)?;
+            let script = HSTRING::from(script);
+            self.view
+                .AddScriptToExecuteOnDocumentCreated(&script, &added)
+        }
+    }
+
+    fn cookies(&self) -> Result<ICoreWebView2CookieManager> {
+        // SAFETY: as above.
+        unsafe { self.view.cast::<ICoreWebView2_2>()?.CookieManager() }
+    }
+}
+
+/// The browser fills its window.
+fn fit(window: HWND, controller: &ICoreWebView2Controller) {
+    let mut all = RECT::default();
+    // SAFETY: both are of this thread, and `all` outlives the call.
+    unsafe {
+        let _ = GetClientRect(window, &mut all);
+        let _ = controller.SetBounds(all);
+    }
+}
+
+thread_local! {
+    /// The one in the window to sign in with, which is the only window of its thread.
+    static SEEN: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
+}
+
+extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        WM_SIZE => {
+            let own = SEEN.with(|s| s.try_borrow().ok().and_then(|s| s.clone()));
+            if let Some(controller) = own {
+                fit(window, &controller);
+            }
+            LRESULT(0)
+        }
+        // The window goes with the browser in it, once this is read.
+        WM_CLOSE => {
+            // SAFETY: no pointers.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        // SAFETY: what Windows gave is given on as it is.
+        _ => unsafe { DefWindowProcW(window, message, w, l) },
+    }
+}
+
+/// In the middle of the screen.
+fn seen() -> Result<HWND> {
+    // SAFETY: the class lives as long as the process, and is registered once: the second time fails, and it is there. The
+    // texts are constants.
+    unsafe {
+        let module = GetModuleHandleW(None)?.into();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(does),
+            hInstance: module,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            lpszClassName: w!("FinalToolsSignIn"),
+            ..WNDCLASSW::default()
+        };
+        RegisterClassW(&class);
+        let scale = |n: i32| n * GetDpiForSystem() as i32 / 96;
+        let screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let (width, height) = (scale(520).min(screen.0), scale(720).min(screen.1 * 9 / 10));
+        let window = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("FinalToolsSignIn"),
+            w!("登录 Google"),
+            WS_OVERLAPPEDWINDOW,
+            (screen.0 - width) / 2,
+            (screen.1 - height) / 2,
+            width,
+            height,
+            None,
+            None,
+            Some(module),
+            None,
+        )?;
+        let _ = ShowWindow(window, SW_SHOW);
+        let _ = SetForegroundWindow(window);
+        Ok(window)
+    }
+}
+
+/// `accounts.google.com` of its address.
+fn host(address: &str) -> &str {
+    let rest = address.split_once("://").map_or("", |a| a.1);
+    rest.split('/').next().unwrap_or_default()
+}
+
+/// Opens a window for the person to sign in, and tells who did, or that it was closed.
+pub fn sign_in(folder: PathBuf, back: Sender<Input>) {
+    std::thread::spawn(move || {
+        with_com(|| {
+            let (say, came) = channel();
+            let wrong = signs(&folder, &say);
+            SEEN.with(|s| s.take());
+            let account = came.try_iter().last();
+            if wrong.is_err() && account.is_none() {
+                let _ = back.send(Input::Tube(Heard::NoWindow));
+            }
+            let _ = back.send(Input::Tube(Heard::Account(account)));
+        });
+    });
+}
+
+/// Until the person is signed in or the window is closed.
+fn signs(folder: &Path, say: &Sender<Account>) -> Result<()> {
+    let browser = Browser::open(folder, seen()?)?;
+    SEEN.with(|s| s.replace(Some(browser.controller.clone())));
+    fit(browser.window, &browser.controller);
+    let window = browser.window;
+    // Who is asked for a password should see by whom.
+    let named = SourceChangedEventHandler::create(Box::new(move |view, _| {
+        let Some(view) = view else { return Ok(()) };
+        let mut place = PWSTR::null();
+        // SAFETY: called on the window's thread; the text is freed by whoever takes it.
+        unsafe {
+            view.Source(&mut place)?;
+            let title = format!("登录 Google（{}）", host(&take_pwstr(place)));
+            SetWindowTextW(window, &HSTRING::from(title))
+        }
+    }));
+    let (cookies, say) = (browser.cookies()?, say.clone());
+    let arrived = NavigationCompletedEventHandler::create(Box::new(move |view, _| {
+        let Some(view) = view else { return Ok(()) };
+        let mut place = PWSTR::null();
+        // SAFETY: as above.
+        let place = unsafe {
+            view.Source(&mut place)?;
+            take_pwstr(place)
+        };
+        if !place.starts_with(SITE) {
+            return Ok(());
+        }
+        let say = say.clone();
+        let read = GetCookiesCompletedHandler::create(Box::new(move |_, all| {
+            let account = Account(all.map_or(Ok(vec![]), |all| pairs(&all))?);
+            if account.is_somebody() {
+                let _ = say.send(account);
+                // SAFETY: no pointers.
+                unsafe { PostQuitMessage(0) };
+            }
+            Ok(())
+        }));
+        // SAFETY: as above.
+        unsafe { cookies.GetCookies(&HSTRING::from(SITE), &read) }
+    }));
+    let mut token = 0;
+    // SAFETY: as above.
+    unsafe {
+        browser.view.add_SourceChanged(&named, &mut token)?;
+        browser.view.add_NavigationCompleted(&arrived, &mut token)?;
+    }
+    browser.go(SIGN_IN)?;
+    while pump() {}
+    Ok(())
+}
+
+fn pairs(all: &ICoreWebView2CookieList) -> Result<Vec<(String, String)>> {
+    let mut count = 0;
+    // SAFETY: called on the browser's thread; the texts are freed by whoever takes them.
+    unsafe {
+        all.Count(&mut count)?;
+        let pair = |n| {
+            let (cookie, mut name, mut value) =
+                (all.GetValueAtIndex(n)?, PWSTR::null(), PWSTR::null());
+            cookie.Name(&mut name)?;
+            let name = take_pwstr(name);
+            cookie.Value(&mut value)?;
+            Ok((name, take_pwstr(value)))
+        };
+        (0..count).map(pair).collect()
+    }
+}
+
+/// The browser forgets who signed in. Waits until it did.
+pub fn forget(folder: &Path) {
+    if !folder.is_dir() {
+        return;
+    }
+    let (done, is_done) = channel::<()>();
+    let folder = folder.to_path_buf();
+    std::thread::spawn(move || {
+        with_com(|| {
+            let forgets = || {
+                let browser = Browser::open(&folder, unseen()?)?;
+                // SAFETY: called on the browser's thread.
+                unsafe { browser.cookies()?.DeleteAllCookies()? };
+                // Closed at once it might not have come to it yet: this is answered after that.
+                let (say, answered) = channel();
+                let read = GetCookiesCompletedHandler::create(Box::new(move |_, _| {
+                    let _ = say.send(());
+                    Ok(())
+                }));
+                // SAFETY: as above.
+                unsafe { browser.cookies()?.GetCookies(&HSTRING::from(SITE), &read)? };
+                let _ = wait_with_pump(answered);
+                Result::Ok(())
+            };
+            let _ = forgets();
+        });
+        drop(done);
+    });
+    let _ = is_done.recv_timeout(FORGETS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn want() -> Want {
+        Want {
+            run: 1,
+            id: "aaaaaaaaaaa".into(),
+            from: 0.0,
+            plays: true,
+            volume: (0.5, false),
+            asked: Instant::now(),
+            anew: false,
+            begun: false,
+            done: false,
+        }
+    }
+
+    fn report(id: &str, state: i32, at: f64) -> Report {
+        Report {
+            id: id.repeat(11),
+            at,
+            of: 100.0,
+            state,
+            volume: 50.0,
+            ..Report::default()
+        }
+    }
+
+    fn at(at: f64, plays: bool) -> Do {
+        let of = Some(100.0);
+        Do::Tell(Sound::At { at, of, plays })
+    }
+
+    #[test]
+    fn a_song_begins_goes_on_and_ends() {
+        let mut want = want();
+        assert_eq!(want.hear(&report("", -1, 0.0)), []);
+        let play = Do::Script("p.playVideo();".into());
+        assert_eq!(want.hear(&report("a", -1, 0.0)), [play]);
+        assert_eq!(want.hear(&report("a", 3, 0.0)), []);
+        assert_eq!(want.hear(&report("a", 1, 2.0)), [at(2.0, true)]);
+        // The page rests by itself, as when it asks whether somebody is there.
+        assert_eq!(want.hear(&report("a", 2, 3.0)), [at(3.0, false)]);
+        assert_eq!(want.hear(&report("a", 0, 100.0)), [Do::Tell(Sound::Over)]);
+        // What it plays next is not wanted.
+        let rest = Do::Script("p.pauseVideo();".into());
+        assert_eq!(want.hear(&report("b", 1, 0.0)), [rest]);
+        assert_eq!(want.hear(&report("b", 2, 0.0)), []);
+    }
+
+    #[test]
+    fn a_page_that_went_on_by_itself_is_at_the_end() {
+        let mut want = want();
+        want.hear(&report("a", 1, 2.0));
+        let rest = Do::Script("p.pauseVideo();".into());
+        let all = [rest, Do::Tell(Sound::Over)];
+        assert_eq!(want.hear(&report("b", 1, 0.0)), all);
+    }
+
+    #[test]
+    fn it_goes_on_from_where_it_was_as_loud_as_it_was() {
+        let mut want = want();
+        (want.from, want.volume) = (40.0, (0.2, true));
+        let seek = Do::Script("p.seekTo(40, true);".into());
+        let loud = Do::Script("p.setVolume(20); p.mute();".into());
+        assert_eq!(want.hear(&report("a", 1, 0.0)), [loud, seek, at(0.0, true)]);
+    }
+
+    #[test]
+    fn an_ad_is_told_and_a_page_that_hangs_is_loaded_once_more() {
+        let mut want = want();
+        let ad = Report {
+            ad: true,
+            ..report("c", 1, 1.0)
+        };
+        assert_eq!(want.hear(&ad), [Do::Tell(Sound::Ad { skips: false })]);
+        let Some(long_ago) = Instant::now().checked_sub(GOES * 2) else {
+            return;
+        };
+        want.asked = long_ago;
+        assert_eq!(want.hear(&report("b", 2, 0.0)), [Do::Load]);
+        assert_eq!(want.hear(&report("b", 2, 0.0)), []);
+        let wrong = Report {
+            wrong: Some(150),
+            ..Report::default()
+        };
+        let gone = [Do::Tell(Sound::Wrong(Why::Gone))];
+        assert_eq!(want.hear(&wrong), gone);
+        assert_eq!(want.hear(&wrong), []);
+    }
+
+    #[test]
+    fn the_window_is_named_after_who_asks() {
+        assert_eq!(
+            host("https://accounts.google.com/x?y=https://z/"),
+            "accounts.google.com"
+        );
+        assert_eq!(host("about:blank"), "");
+    }
+}

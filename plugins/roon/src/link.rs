@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::browse;
-use crate::kept::{Kept, Look};
+use crate::kept::{Kept, Look, Source};
 use crate::keys::{Keys, Press};
 use crate::moo::{Body, Message, Verb};
 use crate::queue::{self, Queued};
+use crate::random;
 use crate::socket;
 use crate::sood::Server;
+use crate::tube;
 use crate::zones::{clean, Zones};
 
 /// Roon knows this extension by it. Another one would have to be enabled anew by everybody.
@@ -40,7 +42,7 @@ pub enum Side {
 
 impl Side {
     /// In pixels: twice what the window draws it with, for a screen at 200 %.
-    fn pixels(self) -> u32 {
+    pub(crate) fn pixels(self) -> u32 {
         match self {
             Side::Large => 512,
             Side::Small => 96,
@@ -139,12 +141,35 @@ pub enum Order {
     Address(String),
     /// Leave this server and look at which there are.
     Leave,
+    /// The music comes from there from now on.
+    Source(Source),
+    /// YouTube is played by a browser that is not seen, or not.
+    Compat(bool),
+    /// The person's own account at YouTube.
+    SignIn,
+    SignOut,
+    /// Once more what did not play.
+    Retry,
+    /// No more of the ad before the song.
+    Skip,
     Stop,
 }
 
 /// What there is to show.
 #[derive(Clone, Debug, PartialEq)]
 pub enum News {
+    /// The music comes from there from now on, and this output was chosen there. All from before is over.
+    Source {
+        source: Source,
+        output: Option<String>,
+    },
+    /// How things are with YouTube, each time that is another.
+    Tube(tube::Standing),
+    /// There is this to say.
+    Said {
+        text: String,
+        wrong: bool,
+    },
     Looking,
     /// The servers to choose from, or none, and the typed address that did not answer.
     Found {
@@ -204,6 +229,8 @@ pub enum Input {
     },
     /// From the thread that listens to connection `.0`: a message, or none at its end.
     Heard(u64, Option<Vec<u8>>),
+    /// For the source that is YouTube.
+    Tube(tube::Heard),
 }
 
 /// How long to wait for what. Shorter in tests.
@@ -245,15 +272,73 @@ pub trait Way {
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server>;
 }
 
+/// What the thread has whatever it speaks with: the way out, and what is remembered.
+pub struct Desk<W> {
+    pub way: W,
+    pub kept: Kept,
+    /// The last save went wrong. It is tried once more at the end.
+    pub unsaved: bool,
+}
+
+impl<W: Way> Desk<W> {
+    pub fn new(way: W, kept: Kept) -> Desk<W> {
+        Desk {
+            way,
+            kept,
+            unsaved: false,
+        }
+    }
+
+    pub fn save(&mut self) -> bool {
+        self.kept.saved += 1;
+        let saved = self.way.save(&self.kept);
+        self.unsaved = !saved;
+        saved
+    }
+
+    pub fn save_or_warn(&mut self) {
+        if !self.save() {
+            self.way.tell(News::Unkept);
+        }
+    }
+
+    pub fn keys(&mut self, kept: Option<bool>) {
+        let keys = self.kept.keys.clone();
+        let taken = self.way.keys(&keys);
+        self.way.tell(News::Keys { keys, taken, kept });
+    }
+
+    /// Does an order that is the same for every source; gives any other back.
+    pub fn does(&mut self, order: Order) -> Option<Order> {
+        match order {
+            Order::Keys(keys) => {
+                self.kept.keys = keys;
+                let kept = self.save();
+                self.keys(Some(kept));
+            }
+            Order::Look(look) => {
+                self.kept.look = look;
+                self.save_or_warn();
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    /// What is remembered may not be saved yet.
+    pub fn close(&mut self) {
+        if self.unsaved {
+            self.save();
+        }
+    }
+}
+
 pub struct Link<W> {
-    way: W,
+    desk: Desk<W>,
     inputs: Receiver<Input>,
     /// For the threads that listen.
     back: Sender<Input>,
     patience: Patience,
-    kept: Kept,
-    /// The last save went wrong. It is tried once more at the end.
-    unsaved: bool,
     /// The address the person typed, while it is not known to be right.
     typed: Option<String>,
     /// The person left a server: the next one is theirs to name, also when only one answers.
@@ -267,6 +352,8 @@ pub struct Link<W> {
 
 enum End {
     Stop,
+    /// The music is to come from elsewhere.
+    Switch,
     /// Start over at once.
     Again,
     /// Start over after a rest.
@@ -318,31 +405,28 @@ impl Drop for Talk {
 impl<W: Way> Link<W> {
     /// `back` leads to `inputs`.
     pub fn new(
-        way: W,
+        desk: Desk<W>,
         patience: Patience,
-        kept: Kept,
         back: Sender<Input>,
         inputs: Receiver<Input>,
     ) -> Link<W> {
         Link {
-            way,
+            desk,
             inputs,
             back,
             patience,
-            kept,
-            unsaved: false,
             typed: None,
             choosing: false,
             without_token: false,
-            connections: 0,
+            // What is still to come from a connection of one before this is not for it.
+            connections: random() as u64 >> 1,
             tries: 0,
         }
     }
 
-    /// Until it is told to stop.
-    pub fn work(mut self) {
-        self.way.tell(News::Looking);
-        self.keys(None);
+    /// Until it is told to stop; then nothing comes back. All comes back when the music is to come from elsewhere.
+    pub fn work(mut self) -> Option<(Desk<W>, Receiver<Input>)> {
+        self.desk.way.tell(News::Looking);
         loop {
             let end = match self.reach() {
                 Ok((at, connection)) => self.talk(at, connection),
@@ -352,11 +436,13 @@ impl<W: Way> Link<W> {
                 End::Later => self.rest(),
                 end => end,
             };
-            if let End::Stop = end {
-                if self.unsaved {
-                    self.save();
+            match end {
+                End::Stop => {
+                    self.desk.close();
+                    return None;
                 }
-                return;
+                End::Switch => return Some((self.desk, self.inputs)),
+                End::Again | End::Later => {}
             }
         }
     }
@@ -364,15 +450,15 @@ impl<W: Way> Link<W> {
     /// Finds a server and connects: the one used last where it was last, or where it is now, or the only one there is.
     fn reach(&mut self) -> Result<(SocketAddr, (socket::Sender, socket::Receiver)), End> {
         if let Some(typed) = &self.typed {
-            self.kept.at = resolve(typed);
+            self.desk.kept.at = resolve(typed);
         }
-        if let Some(at) = self.kept.at {
+        if let Some(at) = self.desk.kept.at {
             if let Ok(connection) = socket::connect(at) {
                 return Ok((at, connection));
             }
         }
-        let mut servers = self.way.find(self.kept.server.as_deref());
-        let wanted = |s: &Server| self.kept.server.as_ref().is_none_or(|id| *id == s.id);
+        let mut servers = self.desk.way.find(self.desk.kept.server.as_deref());
+        let wanted = |s: &Server| self.desk.kept.server.as_ref().is_none_or(|id| *id == s.id);
         let mut fitting = servers.iter().filter(|s| wanted(s));
         // Nor is an address that was typed exchanged for another in silence.
         let free = !self.choosing && self.typed.is_none();
@@ -382,7 +468,7 @@ impl<W: Way> Link<W> {
             }
         }
         servers.sort_by(|a, b| (&a.name, &a.id).cmp(&(&b.name, &b.id)));
-        self.way.tell(News::Found {
+        self.desk.way.tell(News::Found {
             servers,
             failed: self.typed.clone(),
         });
@@ -411,7 +497,7 @@ impl<W: Way> Link<W> {
                         return end;
                     }
                 }
-                Ok(Input::Heard(..) | Input::Call { .. }) => {}
+                Ok(Input::Heard(..) | Input::Call { .. } | Input::Tube(_)) => {}
                 Err(RecvTimeoutError::Timeout) => return End::Again,
                 Err(RecvTimeoutError::Disconnected) => return End::Stop,
             }
@@ -420,77 +506,55 @@ impl<W: Way> Link<W> {
 
     /// An order about which server, or none of the kind.
     fn order(&mut self, order: Order) -> Option<End> {
-        match order {
+        match self.desk.does(order)? {
             Order::Stop => return Some(End::Stop),
+            Order::Source(source) => {
+                if self.desk.kept.source == source {
+                    return None;
+                }
+                self.desk.kept.source = source;
+                self.desk.save_or_warn();
+                return Some(End::Switch);
+            }
             Order::Keep(output) => {
-                self.kept.output = Some(output.clone());
-                self.kept.shown = Some(output);
-                self.save_or_warn();
+                self.desk.kept.output = Some(output.clone());
+                self.desk.kept.shown = Some(output);
+                self.desk.save_or_warn();
                 return None;
             }
             Order::Shown(output) => {
-                if self.kept.shown.as_ref() != Some(&output) {
-                    self.kept.shown = Some(output);
-                    self.save_or_warn();
+                if self.desk.kept.shown.as_ref() != Some(&output) {
+                    self.desk.kept.shown = Some(output);
+                    self.desk.save_or_warn();
                 }
-                return None;
-            }
-            Order::Keys(keys) => {
-                self.kept.keys = keys;
-                let kept = self.save();
-                self.keys(Some(kept));
-                return None;
-            }
-            Order::Look(look) => {
-                self.kept.look = look;
-                self.save_or_warn();
                 return None;
             }
             Order::Choose(server) => {
                 self.choosing = false;
                 self.typed = None;
-                self.kept.server = Some(server.id);
-                self.kept.at = Some(server.at);
+                self.desk.kept.server = Some(server.id);
+                self.desk.kept.at = Some(server.at);
             }
             Order::Address(address) => {
                 self.choosing = false;
                 self.typed = Some(address);
-                self.kept.server = None;
+                self.desk.kept.server = None;
             }
             // Too late, or no server.
             Order::Press { .. } => {
-                self.way.tell(News::Failed);
+                self.desk.way.tell(News::Failed);
                 return None;
             }
             Order::Leave => {
                 self.choosing = true;
                 self.typed = None;
-                self.kept.server = None;
-                self.kept.at = None;
+                self.desk.kept.server = None;
+                self.desk.kept.at = None;
             }
             _ => return None,
         }
-        self.way.tell(News::Looking);
+        self.desk.way.tell(News::Looking);
         Some(End::Again)
-    }
-
-    fn save(&mut self) -> bool {
-        self.kept.saved += 1;
-        let saved = self.way.save(&self.kept);
-        self.unsaved = !saved;
-        saved
-    }
-
-    fn save_or_warn(&mut self) {
-        if !self.save() {
-            self.way.tell(News::Unkept);
-        }
-    }
-
-    fn keys(&mut self, kept: Option<bool>) {
-        let keys = self.kept.keys.clone();
-        let taken = self.way.keys(&keys);
-        self.way.tell(News::Keys { keys, taken, kept });
     }
 
     fn talk(
@@ -546,6 +610,7 @@ impl<W: Way> Link<W> {
                     }
                     None
                 }
+                Ok(Input::Tube(_)) => None,
                 Ok(Input::Heard(from, _)) if from != number => None,
                 Ok(Input::Heard(_, Some(bytes))) => {
                     (talk.heard, talk.alive_asked) = (Instant::now(), false);
@@ -553,7 +618,7 @@ impl<W: Way> Link<W> {
                     Message::decode(&bytes).and_then(|m| self.hear(&mut talk, m))
                 }
                 Ok(Input::Heard(_, None)) => {
-                    self.way.tell(News::Lost);
+                    self.desk.way.tell(News::Lost);
                     Some(End::Later)
                 }
                 Err(RecvTimeoutError::Timeout) => None,
@@ -579,7 +644,7 @@ impl<W: Way> Link<W> {
             _ => false,
         };
         if quiet > silence * 2 || late {
-            self.way.tell(News::Lost);
+            self.desk.way.tell(News::Lost);
             return Some(End::Later);
         }
         if quiet > silence && !talk.alive_asked {
@@ -596,7 +661,7 @@ impl<W: Way> Link<W> {
             }
         } else if !talk.waiting_told && talk.began.elapsed() > enable {
             talk.waiting_told = true;
-            self.way.tell(News::Waiting {
+            self.desk.way.tell(News::Waiting {
                 server: name.clone(),
             });
         }
@@ -632,17 +697,17 @@ impl<W: Way> Link<W> {
             Asked::Register => {
                 let why = message.json()["message"].as_str();
                 let why = clean(why.unwrap_or(&message.name));
-                self.way.tell(News::Refused(why));
+                self.desk.way.tell(News::Refused(why));
                 return Some(End::Later);
             }
             Asked::Zones if message.verb == Verb::Continue => {
                 talk.subscribed = true;
                 talk.zones.hear(&message.name, message.json());
-                self.way.tell(News::Zones(talk.zones.clone()));
+                self.desk.way.tell(News::Zones(talk.zones.clone()));
             }
             // The subscription is over, and with it all that is to show.
             Asked::Zones => {
-                self.way.tell(News::Lost);
+                self.desk.way.tell(News::Lost);
                 return Some(End::Later);
             }
             Asked::Picture(key, side, ask) => {
@@ -651,7 +716,7 @@ impl<W: Way> Link<W> {
                     _ => None,
                 };
                 let (key, side, ask) = (key.clone(), *side, *ask);
-                self.way.tell(News::Picture {
+                self.desk.way.tell(News::Picture {
                     key,
                     side,
                     ask,
@@ -665,25 +730,25 @@ impl<W: Way> Link<W> {
                 let (ask, zone, _) = talk.queue.clone().filter(|q| q.2 == *key)?;
                 if message.name == "Subscribed" {
                     let items = Some(queue::items(message.json()));
-                    self.way.tell(News::Queue { ask, items });
+                    self.desk.way.tell(News::Queue { ask, items });
                 } else if message.verb == Verb::Continue {
                     // What a change looks like is nowhere written. The whole is told to whoever asks anew.
                     talk.tell_queue(ask, zone);
                 } else {
                     talk.queue = None;
-                    self.way.tell(News::Queue { ask, items: None });
+                    self.desk.way.tell(News::Queue { ask, items: None });
                 }
             }
-            Asked::Moved(ask) if good => self.way.tell(News::Moved { ask: *ask }),
-            Asked::Moved(_) => self.way.tell(News::Failed),
+            Asked::Moved(ask) if good => self.desk.way.tell(News::Moved { ask: *ask }),
+            Asked::Moved(_) => self.desk.way.tell(News::Failed),
             Asked::Volume(ask) => {
                 let ask = *ask;
-                self.way.tell(News::Volume { ask, done: good });
+                self.desk.way.tell(News::Volume { ask, done: good });
                 if !good {
-                    self.way.tell(News::Failed);
+                    self.desk.way.tell(News::Failed);
                 }
             }
-            Asked::Action if !good => self.way.tell(News::Failed),
+            Asked::Action if !good => self.desk.way.tell(News::Failed),
             Asked::Action | Asked::Life => {}
         }
         None
@@ -693,10 +758,10 @@ impl<W: Way> Link<W> {
     fn met(&mut self, talk: &mut Talk, info: &Value) -> Option<End> {
         let id = info["core_id"].as_str().unwrap_or_default().to_string();
         let name = clean(info["display_name"].as_str().unwrap_or_default());
-        let another = self.kept.server.as_ref().is_some_and(|w| *w != id) && !id.is_empty();
+        let another = self.desk.kept.server.as_ref().is_some_and(|w| *w != id) && !id.is_empty();
         if id.is_empty() || another {
             // Its address belongs to something else today.
-            self.kept.at = None;
+            self.desk.kept.at = None;
             return Some(if another { End::Again } else { End::Later });
         }
         let mut me = json!({
@@ -711,7 +776,7 @@ impl<W: Way> Link<W> {
             "optional_services": [],
             "provided_services": [PAIRING, PING],
         });
-        if let (Some(token), false) = (self.kept.tokens.get(&id), self.without_token) {
+        if let (Some(token), false) = (self.desk.kept.tokens.get(&id), self.without_token) {
             me["token"] = json!(token);
             talk.token_sent = true;
         }
@@ -724,11 +789,11 @@ impl<W: Way> Link<W> {
 
     fn registered(&mut self, talk: &mut Talk, body: &Value) {
         if let (Some(token), Some((id, _))) = (body["token"].as_str(), &talk.server) {
-            self.kept.tokens.insert(id.clone(), token.into());
-            self.kept.server = Some(id.clone());
-            self.kept.at = Some(talk.at);
+            self.desk.kept.tokens.insert(id.clone(), token.into());
+            self.desk.kept.server = Some(id.clone());
+            self.desk.kept.at = Some(talk.at);
             self.typed = None;
-            self.save_or_warn();
+            self.desk.save_or_warn();
         }
         self.tries = 0;
         if talk.registered.replace(Instant::now()).is_none() {
@@ -948,8 +1013,10 @@ mod tests {
             said: say,
             servers: servers.into(),
         };
-        let link = Link::new(way, patience, kept, orders.clone(), inputs);
-        let thread = std::thread::spawn(move || link.work());
+        let mut desk = Desk::new(way, kept);
+        desk.keys(None);
+        let link = Link::new(desk, patience, orders.clone(), inputs);
+        let thread = std::thread::spawn(move || drop(link.work()));
         Running {
             orders,
             said,

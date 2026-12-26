@@ -13,6 +13,7 @@ mod over;
 mod panel;
 mod parts;
 pub mod theme;
+mod tube;
 mod words;
 
 #[cfg(test)]
@@ -32,7 +33,7 @@ use gpui::{
 use line_field::{Field, Said};
 
 use crate::finder::{Act, Entry, Finder, Section, Told};
-use crate::kept::Look;
+use crate::kept::{Look, Source};
 use crate::keys::Press;
 use crate::link::{Order, Side};
 use crate::player::{Picture, Player, View};
@@ -50,6 +51,8 @@ pub const HIGH: f32 = 500.;
 const LEAST: f32 = 560.;
 /// After the last letter, until it is searched for.
 const PAUSE: Duration = Duration::from_millis(400);
+/// YouTube counts what it is asked, and refuses all for a while when it is too much.
+const LONGER: Duration = Duration::from_millis(700);
 /// How long something is said.
 const SAID: Duration = Duration::from_secs(3);
 /// From here on a press on the volume is no click any more.
@@ -121,6 +124,8 @@ pub struct Board {
     covers: Covers,
     /// Of the connection the covers were asked for by.
     losses: u64,
+    /// What was searched for was there.
+    source: Source,
     search: Entity<Field>,
     address: Entity<Field>,
     /// The place of the keys while there is no field.
@@ -187,12 +192,16 @@ impl Board {
                 cx.notify();
             }));
         }
-        let look = lock(&running.player).look();
+        let (look, source) = {
+            let player = lock(&running.player);
+            (player.look(), player.source())
+        };
         let mut board = Board {
             finder: Finder::new(running.orders, bell),
             player: running.player,
             covers: Covers::default(),
             losses: 0,
+            source,
             search,
             address,
             own: cx.focus_handle(),
@@ -281,6 +290,7 @@ impl Board {
             self.front = look.front;
             crate::win::front(window, look.front);
         }
+        self.follow_source();
         if self.losses != losses {
             self.losses = losses;
             self.covers.lost();
@@ -425,8 +435,12 @@ impl Board {
         // Enter is for what is typed now.
         self.chosen = None;
         let number = self.typed;
+        let pause = match self.player().source() {
+            Source::YouTube => LONGER,
+            Source::Roon => PAUSE,
+        };
         cx.spawn(async move |board, cx| {
-            cx.background_executor().timer(PAUSE).await;
+            cx.background_executor().timer(pause).await;
             let _ = board.update(cx, |board, cx| {
                 if board.typed == number {
                     board.search_for(text, cx);

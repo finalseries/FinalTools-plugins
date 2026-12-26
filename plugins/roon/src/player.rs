@@ -10,12 +10,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::finder::Told;
-use crate::kept::Look;
+use crate::kept::{Look, Source};
 use crate::keys::{Keys, Press};
 use crate::link::{Input, News, Order, Side};
 use crate::lyrics::{Song as Sung, Words};
 use crate::queue::Queued;
 use crate::sood::Server;
+use crate::tube::Standing;
 use crate::zones::{near, Lines, Output, Playing, Volume, Zone, Zones};
 use crate::Bell;
 
@@ -46,6 +47,8 @@ pub struct Player {
     /// How often they were set and it was not told yet what became of it.
     sets: usize,
     look: Look,
+    source: Source,
+    tube: Standing,
     /// The song that is shown, with its zone, and how many there were: the bar of one is not the next one's.
     song: (Option<Song>, u64),
     /// The last seek bar published to FinalTools, which sends a position without a song ID.
@@ -158,6 +161,8 @@ impl Player {
             keys: None,
             sets: 0,
             look: Look::default(),
+            source: Source::default(),
+            tube: Standing::default(),
             song: (None, 0),
             strip_song: None,
             place: (0, 0.0, None),
@@ -174,6 +179,39 @@ impl Player {
     /// The output that was chosen before. Told ahead of any zones.
     pub fn choose(&mut self, output: Option<String>) {
         self.chosen = output;
+    }
+
+    /// The source from the time before.
+    pub fn from(&mut self, source: Source) {
+        self.source = source;
+    }
+
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// How things are with YouTube, while that is the source.
+    pub fn tube(&self) -> Option<Standing> {
+        (self.source == Source::YouTube).then_some(self.tube)
+    }
+
+    /// It is this computer that has something to play, which is not to end with the window.
+    pub fn plays_here(&self) -> bool {
+        self.source == Source::YouTube && self.live().is_some_and(|z| z.playing.is_some())
+    }
+
+    /// The music is to come from there.
+    pub fn switch(&mut self, source: Source) {
+        if self.source != source {
+            self.order(Order::Source(source));
+        }
+    }
+
+    /// The window to sign in with is to open. That it does is known from here on: the one with this may close at once.
+    pub fn sign_in(&mut self) {
+        if !std::mem::replace(&mut self.tube.signing, true) {
+            self.order(Order::SignIn);
+        }
     }
 
     /// It is over, and takes no hotkey any more.
@@ -252,6 +290,14 @@ impl Player {
             return;
         }
         match news {
+            News::Source { source, output } => {
+                self.view = View::Looking;
+                (self.source, self.chosen) = (source, output);
+                self.tube = Standing::default();
+                self.words = None;
+            }
+            News::Tube(standing) => self.tube = standing,
+            News::Said { text, wrong } => self.told.push(Told { text, wrong }),
             News::Looking => self.view = View::Looking,
             News::Found { servers, failed } => self.view = View::Found { servers, failed },
             News::Waiting { server } => self.view = View::Waiting(server),
@@ -320,9 +366,12 @@ impl Player {
                 }
             }
             News::Unkept => {
-                self.say("本机未能保存 Roon 设置。重新启动后可能需要重新选择设备或授权");
+                self.say("本机未能保存播放器设置。重新启动后可能需要重新选择设备或授权");
             }
-            News::Failed => self.say("Roon 没有执行这个操作"),
+            News::Failed => self.say(match self.source {
+                Source::Roon => "Roon 没有执行这个操作",
+                Source::YouTube => "没有执行这个操作",
+            }),
         }
         self.settle();
     }
@@ -1208,7 +1257,7 @@ mod tests {
         assert_eq!(t.ordered(), [Order::Press { zone, what, by }]);
         assert!(t.player.hotkey(Press::Next, by));
         assert_eq!(t.ordered(), []);
-        assert_eq!(t.player.take_told()[0].text, "Roon 里没有下一首");
+        assert_eq!(t.player.take_told()[0].text, "没有下一首");
         t.player.close();
         assert!(!t.player.hotkey(Press::Play, by));
     }
