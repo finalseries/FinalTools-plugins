@@ -101,7 +101,7 @@ base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名�
 
 插件以用户的身份运行，什么都能做，所以用户装到的程序必须就是审核过的那份源码编出来的：
 
-1. PR 合并后，CI 在 GitHub 托管的 `windows-latest` 上，从合并后的提交重新编译并打包每个插件（`tools/pack.sh`，`--locked`，不用缓存）。
+1. PR 合并后，CI 在 GitHub 托管的 `windows-latest` 上，从合并后的提交重新编译并打包每个插件（`tools/pack.sh`，`--locked`，不用缓存）。`main` 上只留最新那次提交的 CI：又有 PR 合并时，还没跑完的旧一轮会自动取消，新的一轮已包含它的改动。
 2. GitHub 为每个包的 SHA-256 与提交签一份来源证明（artifact attestation），包留在那次运行的 `packages` 里。
 3. 所有者执行 `tools/publish.ps1`。它只收有这份证明的包：由本仓库的 `ci.yml` 在 GitHub 的机器上从 `main` 编出来，一个字节都没变。
 

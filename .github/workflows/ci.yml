@@ -11,8 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  # Each commit on main gets its packages.
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # Only the newest commit of a pull request, and of main, is worth finishing: it holds everything merged before it, and
+  # tools/publish.ps1 takes no other run's packages. Rerunning an old run on main stops the newest one in the same way.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
