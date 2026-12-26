@@ -58,6 +58,8 @@ pub struct Session {
     /// Where the sender listens itself.
     back: (Address, Option<String>),
     files: BTreeMap<String, Part>,
+    /// Pending or coming, including files that may be retried.
+    remaining: usize,
     root: PathBuf,
     /// The new folders the sent ones became.
     folders: Arc<Mutex<BTreeMap<String, PathBuf>>>,
@@ -539,6 +541,7 @@ impl Visit {
                 ip: self.ip,
                 transfer,
                 back: (back, shown),
+                remaining: files.len(),
                 files,
                 root: folder(&state.settings),
                 folders: Arc::default(),
@@ -765,6 +768,9 @@ impl Drop for Told {
                 Came::Damaged if part.tries < TRIES => PartStage::Pending,
                 _ => PartStage::Lost,
             };
+            if matches!(part.stage, PartStage::Here | PartStage::Lost) {
+                open.remaining -= 1;
+            }
             let id = open.transfer;
             let mut at = None;
             if let Came::Whole(path) = &self.came {
@@ -786,12 +792,15 @@ fn finish(state: &mut crate::hub::State, anyway: bool) {
     let Slot::Open(open) = &state.slot else {
         return;
     };
-    let count = |stage| open.files.values().filter(|p| p.stage == stage).count();
-    let left = count(PartStage::Pending) + count(PartStage::Coming);
-    if left > 0 && !anyway {
+    if open.remaining > 0 && !anyway {
         return;
     }
-    let (id, all, here) = (open.transfer, open.files.len(), count(PartStage::Here));
+    let (id, all) = (open.transfer, open.files.len());
+    let here = open
+        .files
+        .values()
+        .filter(|p| p.stage == PartStage::Here)
+        .count();
     // Not by [`Slot::take`]: the answer to the last file is still to go out on its connection.
     state.slot = Slot::Free;
     let Some(transfer) = state.transfer(id) else {
