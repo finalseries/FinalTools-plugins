@@ -293,15 +293,87 @@ fn all_of_the_best_matches_can_be_seen(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_choice_follows_the_way_even_when_two_songs_look_alike(cx: &mut TestAppContext) {
+    let (_t, board, cx) = playing(cx);
+    search("月光", &board, cx);
+    let entries = board.update(cx, |b, _| {
+        let Rows::Entries(entries) = &b.rows else {
+            panic!()
+        };
+        entries.clone()
+    });
+    let (a, b) = (&entries[1], &entries[2]);
+    assert_eq!(
+        (&a.title, &a.subtitle, &a.image),
+        (&b.title, &b.subtitle, &b.image)
+    );
+    assert_ne!(a, b);
+    let old = Rows::Entries(entries.clone());
+    let rows = |items| Rows::Entries(Arc::new(items));
+    let moved = rows(vec![b.clone(), a.clone()]);
+    assert_eq!(old.chosen(&old, 2), Some(2));
+    assert_eq!(moved.chosen(&old, 2), Some(0));
+    assert_eq!(rows(vec![a.clone()]).chosen(&old, 2), None);
+    assert_eq!(rows(vec![]).chosen(&old, 2), None);
+    assert_eq!(Rows::Empty.chosen(&old, 2), None);
+}
+
+#[gpui::test]
+fn an_open_list_keeps_its_choice_across_a_reconnection(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    search("叶惠美", &board, cx);
+    cx.simulate_keystrokes("down enter");
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    cx.simulate_keystrokes("down down");
+    t.news(News::Lost, &board, cx);
+    assert!(cx.debug_bounds("play-1").is_none());
+    cx.simulate_keystrokes("enter");
+    assert!(!board.update(cx, |b, _| b.finder.acting()));
+    assert!(t.done().is_empty());
+    t.news(News::Zones(t.zones.clone()), &board, cx);
+    cx.simulate_keystrokes("enter");
+    until(&board, cx, |b| !b.finder.acting());
+    assert_eq!(t.done(), ["Play Now: 东风破"]);
+}
+
+#[gpui::test]
+fn a_menu_keeps_the_song_that_was_drawn_and_lets_go_of_its_page(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    search("叶惠美", &board, cx);
+    cx.simulate_keystrokes("down enter");
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    cx.simulate_keystrokes("down");
+    let at = at("entry-more", cx).center();
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    // The finder has moved on before the next draw.
+    let page = board.update(cx, |b, _| {
+        let opened = b.finder.opened().unwrap();
+        let Rows::Entries(rows) = &b.rows else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(rows, &opened.entries));
+        assert!(b.finder.back());
+        Arc::downgrade(rows)
+    });
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    changed(&board, cx);
+    assert!(cx.debug_bounds("after").is_some());
+    assert!(page.upgrade().is_none());
+    click("after", cx);
+    until(&board, cx, |b| !b.finder.acting());
+    assert_eq!(t.done(), ["Add Next: 晴天"]);
+}
+
+#[gpui::test]
 fn both_scripts_are_searched_and_a_song_is_played(cx: &mut TestAppContext) {
     let (t, board, cx) = playing(cx);
     search("周杰伦", &board, cx);
     let titles = board.update(cx, |b, _| {
-        let title = |r: &Row| match r {
-            Row::Entry(entry) => entry.title.clone(),
-            Row::Queued(..) => panic!(),
+        let Rows::Entries(entries) = &b.rows else {
+            panic!()
         };
-        b.rows.iter().map(title).collect::<Vec<_>>()
+        entries.iter().map(|e| e.title.clone()).collect::<Vec<_>>()
     });
     for title in ["晴天", "夜曲", "周杰伦", "周杰倫"] {
         assert!(titles.iter().any(|t| t == title), "{title} in {titles:?}");

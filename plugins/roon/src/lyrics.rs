@@ -89,8 +89,11 @@ impl Record {
 }
 
 fn line(text: &str) -> String {
-    let text: String = text.trim().chars().filter(|c| !c.is_control()).collect();
-    text.chars().take(LONG).collect()
+    text.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(LONG)
+        .collect()
 }
 
 /// `[01:02.34]`, or with three digits or none after the point, as milliseconds. What comes after it as well.
@@ -124,7 +127,10 @@ fn timed(text: &str) -> Vec<(u32, String)> {
             at.push(stamp);
             rest = after.trim_start();
         }
-        lines.extend(at.into_iter().map(|at| (at, line(rest))));
+        if !at.is_empty() {
+            let words = std::iter::repeat_n(line(rest), at.len());
+            lines.extend(at.into_iter().zip(words));
+        }
     }
     let end = i64::from(ft_plugin_guest::core::strip::MAX_LENGTH);
     for (at, _) in &mut lines {
@@ -316,6 +322,31 @@ mod tests {
         assert_eq!(timed("[00:00.10]a\n[offset:9999]")[0].0, 0);
         assert_eq!(timed(&"[00:01.00]a\n".repeat(LINES + 5)).len(), LINES);
         assert_eq!(line(&"长".repeat(LONG + 9)).chars().count(), LONG);
+    }
+
+    #[test]
+    fn repeated_times_keep_the_same_cleaned_characters() {
+        let prefix = "x".repeat(LONG - 2);
+        let text = format!("[00:02] [00:01][00:02] \u{0} {prefix}\t🟢y \n[00:02]z");
+        let cleaned = format!(" {prefix}🟢");
+        assert_eq!(
+            timed(&text),
+            [
+                (1000, cleaned.clone()),
+                (2000, cleaned.clone()),
+                (2000, cleaned),
+                (2000, "z".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn earlier_blank_lines_survive_the_limit_after_an_offset() {
+        let times = "[00:02]".repeat(LINES);
+        let read = timed(&format!("{times}x\n[00:01][00:01]\t\n[offset:1500]"));
+        assert_eq!(read.len(), LINES);
+        assert_eq!(&read[..2], &[(0, String::new()), (0, String::new())]);
+        assert!(read[2..].iter().all(|(at, text)| *at == 500 && text == "x"));
     }
 
     #[test]

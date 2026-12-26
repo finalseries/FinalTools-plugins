@@ -88,19 +88,14 @@ impl Board {
     }
 
     /// The rows are about to be drawn anew. What was chosen, for [`Self::end_rows`].
-    pub(super) fn begin_rows(&mut self) -> Option<(usize, Row)> {
-        let chosen = self.chosen;
-        let chosen = chosen.and_then(|n| Some((n, self.rows.get(n)?.clone())));
-        self.rows.clear();
-        chosen
+    pub(super) fn begin_rows(&mut self) -> Option<(usize, Rows)> {
+        let previous = std::mem::take(&mut self.rows);
+        self.chosen.map(|n| (n, previous))
     }
 
     /// What was chosen, wherever it is by now, and not what took its place.
-    pub(super) fn end_rows(&mut self, chosen: Option<(usize, Row)>) {
-        self.chosen = chosen.and_then(|(n, row)| match self.rows.get(n) == Some(&row) {
-            true => Some(n),
-            false => self.rows.iter().position(|r| *r == row),
-        });
+    pub(super) fn end_rows(&mut self, chosen: Option<(usize, Rows)>) {
+        self.chosen = chosen.and_then(|(n, previous)| self.rows.chosen(&previous, n));
     }
 
     /// Of what was found, the kinds that are to be seen, and how many of each.
@@ -228,7 +223,7 @@ impl Board {
                 // If what plays couldn't be read, all the items are next.
                 let start = usize::from(items.first().is_some_and(|i| i.first));
                 let next = &items[start..];
-                self.rows = next.iter().map(|i| Row::Queued(ask, i.id)).collect();
+                self.rows = Rows::Queued(next.iter().map(|i| (ask, i.id)).collect());
                 let count = (left.saturating_sub(1)).max(next.len() as u64);
                 (
                     match next.is_empty() {
@@ -483,17 +478,26 @@ impl Board {
             )
     }
 
-    fn entry(&mut self, n: usize, entry: &Entry, live: bool, cx: &mut Context<Self>) -> AnyElement {
-        let of = Box::new(entry.clone());
+    fn entry(
+        &mut self,
+        n: usize,
+        entries: &Arc<Vec<Entry>>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // A later page may have a different item at n. Each button keeps the page it was drawn from.
+        let entry = &entries[n];
         let picture = self.small(entry.image.as_ref());
         let act = |act: Act| {
-            let of = of.clone();
-            cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| board.act(&of, act, cx))
+            let entries = entries.clone();
+            cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.act(&entries[n], act, cx)
+            })
         };
         let menu = {
-            let of = of.clone();
+            let entries = entries.clone();
             cx.listener(move |board: &mut Board, e: &ClickEvent, _, cx| {
-                board.over = Some(Over::Entry(of.clone(), e.position()));
+                board.over = Some(Over::Entry(Box::new(entries[n].clone()), e.position()));
                 cx.notify();
             })
         };
@@ -517,7 +521,8 @@ impl Board {
         if !entry.opens {
             return row.into_any_element();
         }
-        let open = cx.listener(move |board, _: &ClickEvent, _, cx| board.open(&of, cx));
+        let entries = entries.clone();
+        let open = cx.listener(move |board, _: &ClickEvent, _, cx| board.open(&entries[n], cx));
         row.child(icon(icons::forth, 16., theme::faint()))
             .when(live, |d| d.cursor_pointer().on_click(open))
             .into_any_element()
@@ -544,6 +549,13 @@ impl Board {
                     .into_any_element(),
             };
         }
+        let entries = Arc::new(
+            sections
+                .iter()
+                .flat_map(|section| section.entries.iter().take(few).cloned())
+                .collect(),
+        );
+        let mut n = 0;
         let mut lines: Vec<AnyElement> = Vec::new();
         for (at, section) in sections.iter().enumerate() {
             let more = section.more || section.entries.len() > few;
@@ -568,12 +580,12 @@ impl Board {
                     )
                 });
             lines.push(head.mx(px(-12.)).into_any_element());
-            for entry in section.entries.iter().take(few) {
-                let n = self.rows.len();
-                self.rows.push(Row::Entry(Box::new(entry.clone())));
-                lines.push(self.entry(n, entry, live, cx));
+            for _ in section.entries.iter().take(few) {
+                lines.push(self.entry(n, &entries, live, cx));
+                n += 1;
             }
         }
+        self.rows = Rows::Entries(entries);
         div()
             .id("found")
             .flex_1()
@@ -649,9 +661,8 @@ impl Board {
                     })
             }
         };
-        let entries = opened.entries.clone();
-        let one = |e: &Entry| Row::Entry(Box::new(e.clone()));
-        self.rows = entries.iter().map(one).collect();
+        let entries = opened.entries;
+        self.rows = Rows::Entries(entries.clone());
         let body = match (entries.is_empty(), opened.busy, opened.failed) {
             (true, true, _) => waiting().into_any_element(),
             (true, _, true) => note("没能打开", "Roon 没有回答，返回后再试一次").into_any_element(),
@@ -659,7 +670,7 @@ impl Board {
             _ => {
                 let count = entries.len();
                 let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
-                    let one = |n: usize| board.entry(n, &entries[n], live, cx);
+                    let one = |n: usize| board.entry(n, &entries, live, cx);
                     range.map(one).collect::<Vec<_>>()
                 });
                 uniform_list("opened", count, rows)
