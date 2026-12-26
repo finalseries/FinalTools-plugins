@@ -1023,6 +1023,46 @@ fn how_it_went_is_told_where_it_is_not_seen() {
 }
 
 #[test]
+fn sending_a_folder_twice_shares_the_files_but_not_the_retry() {
+    let a = Side::new("甲", None);
+    let (b, c) = (Side::new("乙", None), Side::new("丙", None));
+    let one = a.file("夹/1.txt", b"one");
+    a.file("夹/2.txt", b"two");
+    a.drop(&[&a.folder.0.join("夹")]);
+    a.send_to(&b);
+    until("the first question", || !lock(&b.person.asked).is_empty());
+
+    // Choosing one of the files again adds nothing. Remove the extra file.
+    a.drop(&[&one, &a.file("other.txt", b"x")]);
+    assert_eq!(a.picks().len(), 2);
+    a.hub.act(Act::Remove(a.picks()[1].id));
+    a.send_to(&c);
+    until("the second question", || !lock(&c.person.asked).is_empty());
+    let files = |at: usize| {
+        let state = a.hub.state();
+        let Some((_, Cargo::Files(items))) = &state.transfers[at].job else {
+            panic!()
+        };
+        items.clone()
+    };
+    assert!(Arc::ptr_eq(&files(0), &files(1)));
+    a.hub.act(Act::Clear);
+
+    std::fs::write(&one, "longer").unwrap();
+    c.hub.act(Act::Answer(c.scene().cards[0].id, Answer::Yes));
+    assert!(matches!(a.over(), Stage::Failed(_)));
+    assert_eq!(c.got("夹/2.txt").unwrap(), b"two");
+    assert_eq!(files(0).as_slice(), &files(1)[..1]);
+    assert_eq!(files(1).len(), 2);
+
+    std::fs::write(&one, "one").unwrap();
+    b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
+    assert_eq!(b.over(), Stage::Done);
+    assert_eq!(b.got("夹/1.txt").unwrap(), b"one");
+    assert_eq!(b.got("夹/2.txt").unwrap(), b"two");
+}
+
+#[test]
 fn what_is_chosen_twice_is_no_other_choice() {
     let (a, b) = (Side::new("甲", None), Side::new("乙", Some(Answer::Yes)));
     let file = a.file("a.txt", b"a");

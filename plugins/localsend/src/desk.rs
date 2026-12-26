@@ -32,7 +32,22 @@ const NOTE: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 struct Picked {
     pick: Pick,
-    items: Vec<Item>,
+    items: Items,
+}
+
+#[derive(Debug)]
+enum Items {
+    Loose(Vec<Item>),
+    Folder(Arc<Vec<Item>>),
+}
+
+impl Picked {
+    fn files(&self) -> &[Item] {
+        match &self.items {
+            Items::Loose(items) => items,
+            Items::Folder(items) => items,
+        }
+    }
 }
 
 /// What only matters while the window is open.
@@ -59,11 +74,17 @@ pub struct Desk {
 impl Desk {
     /// What would be sent now: the files, or else the text.
     fn cargo(&self) -> Option<Cargo> {
-        if !self.picked.is_empty() {
-            let items = self.picked.iter().flat_map(|p| p.items.iter().cloned());
-            return Some(Cargo::Files(Arc::new(items.collect())));
+        match self.picked.as_slice() {
+            [] => (!self.words.trim().is_empty()).then(|| Cargo::Text(self.words.as_str().into())),
+            [Picked {
+                items: Items::Folder(items),
+                ..
+            }] => Some(Cargo::Files(items.clone())),
+            picked => {
+                let items = picked.iter().flat_map(Picked::files).cloned();
+                Some(Cargo::Files(Arc::new(items.collect())))
+            }
         }
-        (!self.words.trim().is_empty()).then(|| Cargo::Text(self.words.as_str().into()))
     }
 }
 
@@ -402,7 +423,9 @@ fn collect(places: Vec<PathBuf>) -> Found {
                 break;
             }
             let own = path.file_name().unwrap_or_default().to_string_lossy();
-            add(&path, format!("{name}/{own}"), deep + 1, items, found);
+            // Transfers keep these names, so allocate just the bytes they need.
+            let child = [name.as_str(), "/", &own].concat();
+            add(&path, child, deep + 1, items, found);
         }
     }
     let mut found = Found::default();
@@ -710,7 +733,7 @@ impl State {
 
     fn took(&mut self, found: Found) {
         let Found {
-            picked,
+            mut picked,
             mut more,
             left,
             ..
@@ -718,15 +741,19 @@ impl State {
         let numbers: Vec<u64> = picked.iter().map(|_| self.number()).collect();
         let Some(desk) = &mut self.desk else { return };
         desk.reading = desk.reading.saturating_sub(1);
-        let all = desk.picked.iter().flat_map(|p| &p.items);
+        let all = desk.picked.iter().flat_map(Picked::files);
         let before = desk.picked.len();
         let mut had: HashSet<PathBuf> = all.map(|i| i.path.clone()).collect();
-        for ((path, name, folder, mut items), id) in picked.into_iter().zip(numbers) {
+        for (_, _, _, items) in &mut picked {
             items.retain(|i| {
                 let new = !had.contains(&i.path);
                 more |= new && had.len() >= MAX_FILES;
                 new && had.len() < MAX_FILES && had.insert(i.path.clone())
             });
+        }
+        // Release the copied paths before trimming the lists that transfers can keep.
+        drop(had);
+        for ((path, name, folder, mut items), id) in picked.into_iter().zip(numbers) {
             if items.is_empty() {
                 continue;
             }
@@ -736,6 +763,12 @@ impl State {
                 name: clean(&name, PATH),
                 size: items.iter().fold(0u64, |sum, i| sum.saturating_add(i.size)),
                 files: folder.then_some(items.len()),
+            };
+            let items = if folder {
+                items.shrink_to_fit();
+                Items::Folder(Arc::new(items))
+            } else {
+                Items::Loose(items)
             };
             desk.picked.push(Picked { pick, items });
         }
