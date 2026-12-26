@@ -127,6 +127,8 @@ fn the_keys_of_the_input_box_play_and_choose(cx: &mut TestAppContext) {
     assert_eq!(t.ordered(), all);
     press("alt-p ctrl-alt-n win-p x ctrl-x", &board, cx);
     assert_eq!(t.ordered(), [], "these are not its own");
+    // From the words to what plays next.
+    press("tab", &board, cx);
     press("down down enter up up enter", &board, cx);
     assert_eq!(t.ordered(), [play_from(9), control("pause")]);
     press("pagedown enter", &board, cx);
@@ -177,10 +179,12 @@ fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppCon
 #[gpui::test]
 fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
     let (t, board, cx) = hosted(cx);
-    // Switched off it begins with what plays next, and says what they send before they are on.
-    assert!(cx.debug_bounds("row-0").is_some());
-    press("tab", &board, cx);
-    assert!(cx.debug_bounds("row-0").is_none());
+    // It begins with them, and nobody has to press anything.
+    assert!(cx.debug_bounds("row-0").is_none() && cx.debug_bounds("instead").is_none());
+    assert!(lock(&t.player).sung().is_some());
+    // Switched off it says what they send before they are on again.
+    click("more", cx);
+    click("lyrics", cx);
     assert!(!lock(&t.player).look().lyrics);
     click("instead", cx);
     assert!(lock(&t.player).look().lyrics);
@@ -277,6 +281,7 @@ fn roon_radio_is_in_the_row_and_after_the_last_song(cx: &mut TestAppContext) {
     let mut with = zone(1, "playing", "歌", 30);
     with["settings"] = json!({"shuffle": false, "loop": "disabled", "auto_radio": true});
     t.zones(json!([with]), &board, cx);
+    click("tab-next", cx);
     let set = |t: &Test| match &t.ordered()[..] {
         [Order::Setting { name, .. }] => *name,
         other => panic!("{other:?}"),

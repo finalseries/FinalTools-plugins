@@ -483,12 +483,6 @@ mod tests {
     #[test]
     fn the_words_are_there_when_they_are_wanted_and_are_of_this_song() {
         let (mut p, _orders) = player(json!([zone(1, "playing", "歌", 1)]));
-        assert_eq!(p.sung(), None, "nobody asked for them");
-        let look = p.look();
-        p.set_look(crate::kept::Look {
-            lyrics: true,
-            ..look
-        });
         let song = p.sung().unwrap();
         assert_eq!(song.title, "歌");
         p.learn(
@@ -502,8 +496,12 @@ mod tests {
         assert!(of(&p).unwrap().lines.is_empty());
         p.learn(p.sung().unwrap(), Words::Plain(vec!["一".into()].into()));
         assert!(p.words().is_some() && of(&p).unwrap().lines.is_empty());
-        p.set_look(look);
-        assert_eq!(p.words(), None);
+        let look = p.look();
+        p.set_look(crate::kept::Look {
+            lyrics: false,
+            ..look
+        });
+        assert_eq!((p.sung(), p.words()), (None, None));
     }
 
     #[test]

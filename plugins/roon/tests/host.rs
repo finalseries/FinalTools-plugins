@@ -15,7 +15,7 @@ use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
-use roon::kept::{Kept, Store};
+use roon::kept::{Kept, Look, Store};
 use roon::keys::{Combo, Keys};
 use serde_json::json;
 use windows::core::BOOL;
@@ -214,6 +214,11 @@ fn it_plays_searches_and_ends() {
         server: Some(ID.into()),
         at: Some(core.at()),
         tokens: [(ID.into(), TOKEN.into())].into(),
+        // No test asks lrclib.net for the words of its songs.
+        look: Look {
+            lyrics: false,
+            ..Look::default()
+        },
         ..Kept::default()
     };
     // What the server was asked for, until each connection's end, which is an empty one.

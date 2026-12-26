@@ -16,14 +16,14 @@
     "可以选音乐来源：在「更多」里从 Roon 换到 YouTube，或换回来",
     "从 YouTube 搜索并播放歌曲、视频、专辑和歌单，也可以贴上网址",
     "登录 Google 之后显示自己的歌单",
+    "歌词默认打开，不用再按一次；不想要时在「更多」里关掉",
     "两种播放方式：默认用 yt-dlp，没有广告；放不了时可以自己换成兼容模式",
     "音乐停了，小窗口过 5 秒自己关掉；暂停的话留 3 分钟，鼠标在上面时先不关",
     "输入框上方的条也一样自己收起来，再开始播放就回来",
-    "小窗口展开和收起是滑过去的，不再一下子变大",
-    "打开面板时，画面柔和地出现"
+    "小窗口滑着展开和收起，打开面板时画面柔和地出现"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，默认方式要先安装 yt-dlp 和 Deno 或 Node.js",
-  "network": "局域网里的 Roon Server；选了 YouTube 时连接 YouTube 和 Google；打开歌词后，把歌名、歌手、专辑和时长发给 lrclib.net",
+  "network": "局域网里的 Roon Server；选了 YouTube 时连接 YouTube 和 Google；歌词默认打开，把歌名、歌手、专辑和时长发给 lrclib.net，可以关掉",
   "running": "会一直在后台运行，播放音乐、连着 Roon Server、等快捷键；可以关掉",
   "cost": "免费",
   "note": "不是 Roon Labs 或 YouTube 的产品。YouTube 没有公开的接口，改版后可能要等更新",

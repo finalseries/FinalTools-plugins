@@ -432,7 +432,7 @@ impl Board {
         };
         lines.push(item("front", words, front).on_click(front_));
         if strip || panel {
-            // Said before it is switched on.
+            // Said where it is switched off and on.
             let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
             let told = told.text_color(theme::soft()).child(match panel {
                 true => "歌名、歌手、专辑和时长会发给 lrclib.net",

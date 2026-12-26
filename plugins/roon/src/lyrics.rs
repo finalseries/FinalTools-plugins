@@ -1,4 +1,4 @@
-//! The words of what plays, from lrclib.net, for whoever switched them on: Roon tells an extension none. It is told a song's
+//! The words of what plays, from lrclib.net, until the person switches them off: Roon tells an extension none. It is told a song's
 //! title, artist, album and length, and nothing about the person.
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -449,6 +449,9 @@ mod tests {
             lock(&player).news(News::Zones(all));
         };
         lock(&player).choose(Some("o1".into()));
+        let look = lock(&player).look();
+        let show = |lyrics| lock(&player).set_look(Look { lyrics, ..look });
+        show(false);
         plays("off");
         let (asks, asked) = channel();
         let get = move |url: &str| {
@@ -459,9 +462,7 @@ mod tests {
         follow(player.clone(), Arc::new(get), rings);
         let quiet = SETTLES + Duration::from_millis(300);
         assert!(asked.recv_timeout(quiet).is_err());
-        let look = lock(&player).look();
-        let lyrics = true;
-        lock(&player).set_look(Look { lyrics, ..look });
+        show(true);
         plays("passed");
         assert!(asked.recv_timeout(Duration::from_millis(850)).is_err());
         plays("a");
