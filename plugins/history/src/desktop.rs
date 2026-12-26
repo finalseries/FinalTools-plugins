@@ -1,29 +1,21 @@
-//! What the panel asks of Windows: the clipboard, the local time, a browser started, and a program's picture.
+//! What the panel asks of Windows: the clipboard, the local time and a browser started.
 
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ft_plugin_guest::outlive;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
-};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW, HICON};
 use windows_core::{w, Result, HSTRING, PWSTR};
 
 use crate::panel::{Desktop, Local};
 
 #[path = "../../../shared/clipboard_text.rs"]
 mod clipboard_text;
-#[path = "../../../shared/wic_png.rs"]
-mod wic_png;
 
 pub struct Windows;
 
@@ -117,62 +109,6 @@ fn local(time: i64) -> Result<Local> {
     })
 }
 
-/// Pixels a side: FinalTools shows 24 units, which are 48 pixels on a screen at 200%.
-const SIDE: i32 = 48;
-
-/// Makes the picture of each program and hands it to `take`, until that says no more.
-pub fn pictures<T>(programs: Vec<(T, PathBuf)>, mut take: impl FnMut(T, &[u8]) -> bool) {
-    struct Com(bool);
-    impl Drop for Com {
-        fn drop(&mut self) {
-            if self.0 {
-                // SAFETY: the other half of what made this. Every object of the thread is gone by now.
-                unsafe { CoUninitialize() };
-            }
-        }
-    }
-    if programs.is_empty() {
-        return;
-    }
-    // SAFETY: undone once, by the drop, when it succeeded.
-    let _com = Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
-    // SAFETY: COM is entered on this thread until after the factory is let go.
-    let factory = unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
-    let Ok(factory) = factory else { return };
-    for (id, exe) in programs {
-        if picture(&factory, &exe).is_ok_and(|png| !take(id, &png)) {
-            return;
-        }
-    }
-}
-
-/// The icon in a program's own file, as a PNG file. The shell is not asked for it, as File Explorer would: its part for that
-/// (`Windows.FileExplorer.Common.dll`) now and then ends the whole process when threads that used it come and go quickly, as
-/// they do when the panel is closed and opened again.
-fn picture(factory: &IWICImagingFactory, exe: &Path) -> Result<Vec<u8>> {
-    let mut path = [0; 260];
-    let name = exe.as_os_str().encode_wide();
-    // The last one stays the zero at the end.
-    if name.clone().count() >= path.len() {
-        return Err(windows_core::Error::empty());
-    }
-    for (to, from) in path.iter_mut().zip(name) {
-        *to = from;
-    }
-    // SAFETY: the path and icon storage live through the calls. The icon is destroyed once after copying.
-    let bitmap = unsafe {
-        let mut icon = [HICON::default()];
-        PrivateExtractIconsW(&path, 0, SIDE, SIDE, Some(&mut icon), None, 0);
-        if icon[0].is_invalid() {
-            return Err(windows_core::Error::empty());
-        }
-        let copied = factory.CreateBitmapFromHICON(icon[0]);
-        let _ = DestroyIcon(icon[0]);
-        copied?
-    };
-    wic_png::encode(factory, &bitmap)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,16 +145,5 @@ mod tests {
         assert_eq!(at.minute % 15, 13);
         assert!((14..=15).contains(&at.day));
         assert!(local(i64::MAX).is_err());
-    }
-
-    #[test]
-    fn a_program_has_a_picture() {
-        let exe = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("explorer.exe");
-        let mut made = Vec::new();
-        pictures(vec![(1, "C:\\none.exe".into()), (2, exe)], |id, png| {
-            made.push((id, png.starts_with(b"\x89PNG")));
-            true
-        });
-        assert_eq!(made, [(2, true)]);
     }
 }
