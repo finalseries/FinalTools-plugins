@@ -3,34 +3,50 @@
 # over everything else and without the focus; only that part of the screen is read.
 #
 #   tools\shots.ps1 -FinalTools <a FinalTools checkout> [-Only <plug-in>] [-Look light|dark]
+#   tools\shots.ps1 -PanelsOnly [-Only <plug-in>]
 #
 # They end up in target\shots\<plug-in>-<name>.png. The ones that are to be in the store go to plugins\<plug-in>\store\<name>.png
 # by hand, once they were looked at.
+[CmdletBinding(DefaultParameterSetName = 'Capture')]
 param(
-    [Parameter(Mandatory)][string]$FinalTools,
+    [Parameter(Mandatory, ParameterSetName = 'Capture')][string]$FinalTools,
+    [Parameter(Mandatory, ParameterSetName = 'Panels')][switch]$PanelsOnly,
     [string]$Only = '*',
+    [Parameter(ParameterSetName = 'Capture')]
     [ValidateSet('light', 'dark')][string]$Look = 'light'
 )
 $ErrorActionPreference = 'Stop'
-$FinalTools = (Resolve-Path -LiteralPath $FinalTools).ProviderPath
 $root = Split-Path $PSScriptRoot
-$out = Join-Path $root 'target\shots'
+if ($PanelsOnly) {
+    # Keep the last screenshots and their inputs intact.
+    $out = Join-Path $root 'target\shot-panels'
+} else {
+    $FinalTools = (Resolve-Path -LiteralPath $FinalTools).ProviderPath
+    $out = Join-Path $root 'target\shots'
+}
 New-Item -ItemType Directory -Force $out | Out-Null
 
 $ids = @(Get-ChildItem (Join-Path $root 'plugins') -Directory -Filter $Only | ForEach-Object Name)
 if (!$ids) { throw "no plug-in $Only" }
 foreach ($id in $ids) { Remove-Item (Join-Path $out "$id-*") }
-$env:FT_STORE_SHOTS = $out
+$previous = $env:FT_STORE_SHOTS
 Push-Location $root
 try {
+    $env:FT_STORE_SHOTS = $out
     cargo test --locked --lib @($ids | ForEach-Object { '-p'; $_ }) -- --ignored store_shots
     if ($LASTEXITCODE) { throw 'the panels were not written' }
+    if ($PanelsOnly) {
+        $panels = foreach ($id in $ids) { Get-ChildItem $out -Filter "$id-*.json" -File }
+        if (!$panels) { throw "no panels written for $Only" }
+        $panels | ForEach-Object FullName
+        return
+    }
     Set-Location $FinalTools
     cargo build --locked -p ft-launcher-win --example glass_gallery
     if ($LASTEXITCODE) { throw 'the gallery was not built' }
 } finally {
     Pop-Location
-    Remove-Item Env:FT_STORE_SHOTS
+    $env:FT_STORE_SHOTS = $previous
 }
 $gallery = Join-Path $FinalTools 'target\debug\examples\glass_gallery.exe'
 
