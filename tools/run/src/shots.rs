@@ -15,6 +15,8 @@ pub struct Shots {
     chip: Value,
     /// Whether its panel has the large window.
     large: bool,
+    /// Whether what is typed may have line breaks.
+    lines: bool,
     pictures: Vec<(Picture, Vec<u8>)>,
     tree: Option<Tree>,
 }
@@ -30,6 +32,7 @@ impl Shots {
             folder,
             chip: manifest["name"].clone(),
             large: manifest["large"] == true,
+            lines: manifest["lines"] == true,
             pictures: Vec::new(),
             tree: None,
         })
@@ -66,7 +69,7 @@ impl Shots {
             json!([picture, file])
         };
         let pictures: Vec<Value> = self.pictures.iter().enumerate().map(picture).collect();
-        let all = json!({ "chip": self.chip, "large": self.large, "typed": typed, "tree": tree, "pictures": pictures });
+        let all = json!({ "chip": self.chip, "large": self.large, "lines": self.lines, "typed": typed, "tree": tree, "pictures": pictures });
         let file = self.folder.join(format!("panel-{name}.json"));
         std::fs::write(file, all.to_string()).unwrap();
     }

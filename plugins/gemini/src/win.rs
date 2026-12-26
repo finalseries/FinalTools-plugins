@@ -136,6 +136,13 @@ pub fn today() -> [u16; 3] {
     [now.wYear, now.wMonth, now.wDay]
 }
 
+/// Seconds of this day so far, on the wall.
+pub fn since_midnight() -> u64 {
+    // SAFETY: it only gives a structure back.
+    let now = unsafe { GetLocalTime() };
+    u64::from(now.wHour) * 3_600 + u64::from(now.wMinute) * 60 + u64::from(now.wSecond)
+}
+
 /// Whether there is an app here that takes a question.
 pub fn installed(who: Who) -> bool {
     match who {

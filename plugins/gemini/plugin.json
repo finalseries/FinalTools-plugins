@@ -8,5 +8,6 @@
   "keywords": ["?", "？", "ai", "ask", "问"],
   "entry": "gemini.exe",
   "icon": "icon.png",
-  "large": true
+  "large": true,
+  "lines": true
 }

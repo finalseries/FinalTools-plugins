@@ -97,7 +97,7 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
 
     // The host finishes each input without a new tree. Its actions and model picker still work.
     assert!(run.tell(|h| h.input("晚霞")).is_empty());
-    let Some(Kind::Choice {
+    let Some(Kind::Select {
         options, chosen, ..
     }) = tree(&actions).find("model").map(|n| &n.kind)
     else {

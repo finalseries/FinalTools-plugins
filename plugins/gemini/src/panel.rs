@@ -11,6 +11,7 @@
 //! be gone on with after the panel was closed.
 
 mod kept;
+mod looks;
 mod view;
 
 use ft_plugin_guest::core::protocol::{
@@ -52,6 +53,8 @@ pub trait Desktop: Send {
     fn browse(&self, url: &str) -> bool;
     /// In Unix seconds.
     fn now(&self) -> u64;
+    /// When this day began here, in the same.
+    fn midnight(&self) -> u64;
 }
 
 /// A question for the Gemini app, which a thread is to send.
@@ -120,6 +123,10 @@ struct Talk {
     /// Why the last question that was asked here has no answer. It can come while another thing is looked at, and stays
     /// until it was seen.
     lost: String,
+    /// The last question, where nothing at all came of it.
+    failed: Option<String>,
+    /// Another model was chosen since the last question.
+    another: bool,
     /// The key that is being typed, while the person changes it.
     draft: Option<String>,
     /// Something came while another was looked at.
@@ -130,7 +137,8 @@ impl Talk {
     /// The person goes on: what they have read of what went wrong is over.
     fn go_on(&mut self) {
         self.trouble.clear();
-        if !self.news {
+        // Under a question it says why that has no answer, until another is asked.
+        if !self.news && self.failed.is_none() && self.turns.is_empty() {
             self.lost.clear();
         }
     }
@@ -162,6 +170,8 @@ pub struct Panel {
     /// The host has a record that may be written over.
     keeps: bool,
     next: u32,
+    /// The questions that were taken from the input box, which FinalTools empties for each.
+    taken: u32,
     /// The settings are shown.
     setting: bool,
     /// A question on its way to the Gemini app.
@@ -223,12 +233,14 @@ impl Panel {
             saving: Vec::new(),
             keeps,
             next: 0,
+            taken: 0,
             setting: false,
             sending: None,
             failed: None,
             talks,
             parked: Vec::new(),
         };
+        looks::send(&panel.remote);
         panel.draw();
         panel
     }
@@ -438,7 +450,6 @@ impl Panel {
             && self.failed.is_none()
             && self.sending.is_none()
             && talk.trouble.is_empty()
-            && talk.lost.is_empty()
             && !talk.news
             && !self.text.trim().is_empty()
             && !text.trim().is_empty()
@@ -447,7 +458,10 @@ impl Panel {
     fn write(&mut self, text: String) {
         if text != self.text {
             self.text = text;
-            self.talk_mut().go_on();
+            // FinalTools empties the box when a question went.
+            if !self.text.is_empty() {
+                self.talk_mut().go_on();
+            }
             if self.sending.is_none() {
                 self.failed = None;
             }
@@ -489,7 +503,7 @@ impl Panel {
                     "program" => Way::Program,
                     _ => Way::App,
                 }),
-                "model" | "models" => self.take(&option),
+                "model" => self.take(&option),
                 _ => {}
             },
             Event::Switched { id, on } => match id.as_str() {
@@ -590,6 +604,7 @@ impl Panel {
         } else if self.offers(who).iter().any(|o| o.id == model) {
             self.kept.of_mut(who).pick = model.into();
         }
+        self.talk_mut().another = true;
     }
 
     /// Puts another talk in the place of the one with `who`: a new one, or one that was kept. The one before is still
@@ -679,7 +694,26 @@ impl Panel {
         if let Some(part) = asking.part() {
             talk.turns.push(part);
             self.remember(who);
+        } else {
+            talk.lost = "已停止。".into();
+            talk.failed = Some(asking.question);
         }
+    }
+
+    /// The question that Enter asks once more, with nothing in the input box: one that has no answer or not all of it, and
+    /// any other once the person chose another model for it.
+    fn again(&self) -> Option<&String> {
+        let talk = self.talk();
+        if !self.text.trim().is_empty() || talk.asking.is_some() || !self.here() {
+            return None;
+        }
+        if talk.failed.is_some() {
+            return talk.failed.as_ref();
+        }
+        let model = self.model(self.who());
+        let last = talk.turns.last()?;
+        let another = talk.another && last.model != model;
+        (last.cut || another).then_some(&last.question)
     }
 
     /// Keeps the talk with `who` as it is now, with what there is of an answer.
@@ -777,9 +811,9 @@ impl Panel {
     }
 
     fn enter(&mut self) -> Option<Question> {
-        let text = self.text.trim().to_string();
+        let mut text = self.text.trim().to_string();
         if text.is_empty() {
-            return None;
+            text = self.again()?.clone();
         }
         // Pasted here instead of the field for it, it would be told to somebody.
         if self.is_key(&text) {
@@ -799,6 +833,7 @@ impl Panel {
         if text.is_empty() {
             let talk = self.talk();
             let last = talk.asking.as_ref().map(|a| &a.question);
+            let last = last.or(talk.failed.as_ref());
             text = last.or(talk.turns.last().map(|t| &t.question))?.clone();
         }
         if self.is_key(&text) {
@@ -917,6 +952,8 @@ impl Panel {
         let talk = self.talk_mut();
         talk.trouble.clear();
         talk.lost.clear();
+        talk.failed = None;
+        talk.another = false;
         let by = if way == Way::Here {
             let body = api::request(who, &model, talk.before(&question), &question);
             let request = RequestId(self.number());
@@ -948,10 +985,14 @@ impl Panel {
             }
             By::Program
         };
+        self.taken += 1;
         let (view, new) = (self.number(), self.new_id());
         let forgets = self.kept.forgets;
         let talk = self.talk_mut();
-        talk.view = view;
+        // The host shows a talk from its last question on. A new one is another thing.
+        if talk.turns.is_empty() {
+            talk.view = view;
+        }
         if !forgets {
             talk.id.get_or_insert(new);
         }
@@ -994,19 +1035,17 @@ impl Panel {
         };
         let own = &self.kept.of(who).key;
         let key_changed = !matches!(&asked.by, By::Key { key, .. } if key == own);
-        self.settle(
-            who,
-            turn.map(|mut turn| {
-                if key_changed {
-                    turn.forget_steps();
-                }
-                turn
-            }),
-        );
+        let turn = turn.map(|mut turn| {
+            if key_changed {
+                turn.forget_steps();
+            }
+            turn
+        });
+        self.settle(who, turn, Some(asked.question));
     }
 
-    /// What came of the question `who` was asked.
-    fn settle(&mut self, who: Who, turn: Result<Turn, String>) {
+    /// What came of the question `who` was asked; `asked` is that where there is nothing else of it.
+    fn settle(&mut self, who: Who, turn: Result<Turn, String>, asked: Option<String>) {
         let news = !self.sees(who);
         let talk = &mut self.talks[who as usize];
         talk.news = news;
@@ -1015,7 +1054,10 @@ impl Panel {
                 talk.turns.push(turn);
                 self.remember(who);
             }
-            Err(why) => talk.lost = why,
+            Err(why) => {
+                talk.lost = why;
+                talk.failed = asked;
+            }
         }
     }
 
@@ -1068,7 +1110,7 @@ impl Panel {
                         turn
                     });
                     let none = || format!("{} 没有写出回答：换个说法再问", who.name());
-                    self.settle(who, turn.ok_or_else(none));
+                    self.settle(who, turn.ok_or_else(none), Some(asking.question));
                 }
             }
             Told::Lost(why) => self.lose(who, why),
@@ -1090,11 +1132,13 @@ impl Panel {
         if asking.is_none() && ready {
             return;
         }
-        if let Some(part) = asking.as_ref().and_then(Asking::part) {
+        let part = asking.as_ref().and_then(Asking::part);
+        let nothing = asking.filter(|_| part.is_none()).map(|a| a.question);
+        if let Some(part) = part {
             talk.turns.push(part);
             self.remember(who);
         }
-        self.settle(who, Err(lost(who, why)));
+        self.settle(who, Err(lost(who, why)), nothing);
     }
 
     fn draw(&mut self) {

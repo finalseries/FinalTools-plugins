@@ -77,6 +77,10 @@ mod plugin {
             let since = SystemTime::now().duration_since(UNIX_EPOCH);
             since.map_or(0, |since| since.as_secs())
         }
+
+        fn midnight(&self) -> u64 {
+            self.now().saturating_sub(win::since_midnight())
+        }
     }
 
     #[derive(Default)]
