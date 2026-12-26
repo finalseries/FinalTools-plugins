@@ -1,5 +1,6 @@
 //! What documents of other kinds say, as the blocks Markdown has.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -8,6 +9,7 @@ use crate::pdf::Written;
 use crate::word::breaks::ideograph;
 use crate::word::edit::{grid, merge, Merge};
 use crate::word::model::{self, Within};
+use crate::word::pack::Targets;
 use crate::word::styles::{self, Look, Marker};
 use crate::word::Editor;
 
@@ -164,6 +166,7 @@ pub fn of_pages(pages: &[Vec<Written>]) -> Vec<Block> {
 
 struct Reader<'a> {
     editor: &'a Editor,
+    targets: OnceCell<Targets<'a>>,
     markers: HashMap<Vec<usize>, Marker>,
 }
 
@@ -178,6 +181,7 @@ struct Listed {
 pub fn of_word(editor: &Editor) -> Vec<Block> {
     let reader = Reader {
         editor,
+        targets: OnceCell::new(),
         markers: styles::markers(editor.blocks(), editor.styles(), editor.lists()),
     };
     reader.blocks(editor.blocks(), &mut Vec::new())
@@ -291,7 +295,9 @@ impl Reader<'_> {
             }
             let link = item.within.iter().find_map(|w| match &w.kind {
                 // A place in the same document has no name in the other file.
-                Within::Link { rel, .. } => self.editor.address(rel.as_ref()?),
+                Within::Link { rel: Some(id), .. } => {
+                    self.targets.get_or_init(|| self.editor.targets()).get(id)
+                }
                 _ => None,
             });
             let marks = Marks {

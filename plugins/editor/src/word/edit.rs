@@ -256,6 +256,10 @@ impl Editor {
         pack::target(&self.pack, &self.now.parts, rel)
     }
 
+    pub fn targets(&self) -> pack::Targets<'_> {
+        pack::Targets::new(&self.pack, &self.now.parts)
+    }
+
     pub fn par(&self, path: &[usize]) -> Option<&Par> {
         cut::par(&self.now.blocks, path)
     }
