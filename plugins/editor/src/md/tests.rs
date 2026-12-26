@@ -122,6 +122,40 @@ fn a_list_keeps_its_numbers_and_its_depth() {
 }
 
 #[test]
+fn changed_and_removed_definitions_in_one_save() {
+    let text = "[one][a] and [^note]\n\n[two][b]\n\n> [three][a]\n\n[a]: /old\n[b]: /keep\n\n[^note]: Details\n";
+    let new = changed(text, |blocks| {
+        let Kind::Raw(definitions) = &mut blocks[3].kind else {
+            panic!()
+        };
+        *definitions = "[a]: /new".into();
+    });
+    // Only the reference that lost its definition needs to be written out on retry.
+    assert_eq!(
+        new,
+        "[one][a] and [^note]\n\n[two](/keep)\n\n> [three][a]\n\n[a]: /new\n\n[^note]: Details\n"
+    );
+}
+
+#[test]
+fn changing_one_of_many_definitions_preserves_reference_spelling() {
+    let mut text = String::new();
+    let mut definitions = String::new();
+    for i in 0..100 {
+        text += &format!("See [section {i}][ID{i}].\n\n");
+        definitions += &format!("[id{i}]: /item-{i}\n");
+    }
+    text += &definitions;
+    let new = changed(&text, |blocks| {
+        let Kind::Raw(definitions) = &mut blocks.last_mut().unwrap().kind else {
+            panic!()
+        };
+        *definitions = definitions.replace("/item-50", "/new");
+    });
+    assert_eq!(new, text.replace("/item-50", "/new"));
+}
+
+#[test]
 fn a_definition_many_use_can_go() {
     let mut text = String::from("[a]: http://x\n");
     for i in 0..30 {
