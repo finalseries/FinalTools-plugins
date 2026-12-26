@@ -219,37 +219,57 @@ fn destination(main: &str, e: &El) -> Option<String> {
     Some(resolve(main, &target))
 }
 
+fn find_target(main: &str, rels: &El, rel: &str) -> Option<String> {
+    let e = rels.els().find(|e| e.attr("Id").as_deref() == Some(rel))?;
+    destination(main, e)
+}
+
 /// Where a relation of the document leads: the name of a part, or an address outside.
 pub fn target(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
-    let rels = relations(pack, parts)?;
-    let e = rels.els().find(|e| e.attr("Id").as_deref() == Some(rel))?;
-    destination(&pack.main, e)
+    find_target(&pack.main, &relations(pack, parts)?, rel)
 }
 
 /// The same lookup for many links in one reading of the document.
 pub struct Targets<'a> {
     main: &'a str,
-    by_id: std::collections::HashMap<String, El>,
+    rels: El,
+    first: std::cell::OnceCell<(String, Option<String>)>,
+    by_id: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
 }
 
 impl<'a> Targets<'a> {
     pub fn new(pack: &'a Pack, parts: &Parts) -> Self {
-        let mut by_id = std::collections::HashMap::new();
-        for child in relations(pack, parts).unwrap_or_default().kids {
-            let Node::El(e) = child else { continue };
-            if let Some(id) = e.attr("Id") {
-                // As in target(), the first match wins even if it has no Target.
-                by_id.entry(id).or_insert(e);
-            }
-        }
         Self {
             main: &pack.main,
-            by_id,
+            rels: relations(pack, parts).unwrap_or_default(),
+            first: Default::default(),
+            by_id: Default::default(),
         }
     }
 
     pub fn get(&self, rel: &str) -> Option<String> {
-        destination(self.main, self.by_id.get(rel)?)
+        // Even one link can span many runs in a document with thousands of relations.
+        let (first, target) = self
+            .first
+            .get_or_init(|| (rel.into(), find_target(self.main, &self.rels, rel)));
+        if first == rel {
+            return target.clone();
+        }
+        let by_id = self.by_id.get_or_init(|| {
+            let mut by_id = std::collections::HashMap::new();
+            for (i, child) in self.rels.kids.iter().enumerate() {
+                let Node::El(e) = child else { continue };
+                if let Some(id) = e.attr("Id") {
+                    // As in find_target, the first match wins even if it has no Target.
+                    by_id.entry(id).or_insert(i);
+                }
+            }
+            by_id
+        });
+        let Node::El(e) = &self.rels.kids[*by_id.get(rel)?] else {
+            return None;
+        };
+        destination(self.main, e)
     }
 }
 
@@ -420,6 +440,29 @@ mod tests {
             "<?xml version=\"1.0\" encoding='UTF-8'?><a b=\"中\"/>"
         );
         assert_eq!(decode(b"<a/>".into()).unwrap(), "<a/>");
+    }
+
+    #[test]
+    fn only_a_second_distinct_link_needs_an_index() {
+        let pack = Pack::open(new().into()).unwrap();
+        let mut parts = Parts::new();
+        let rels = r#"<Relationships>
+            <Relationship Id="a"/>
+            <Relationship Id="a" Target="ignored"/>
+            <Relationship Id="b" Target="first"/>
+            <Relationship Id="b" Target="ignored"/>
+        </Relationships>"#;
+        parts.insert(rels_of(&pack.main), rels.as_bytes().into());
+        for (first, second) in [("a", "b"), ("b", "a"), ("missing", "b")] {
+            let targets = Targets::new(&pack, &parts);
+            let expected = target(&pack, &parts, first);
+            assert_eq!(targets.get(first), expected);
+            assert_eq!(targets.get(first), expected);
+            assert!(targets.by_id.get().is_none());
+            assert_eq!(targets.get(second), target(&pack, &parts, second));
+            assert!(targets.by_id.get().is_some());
+            assert_eq!(targets.get(first), expected);
+        }
     }
 
     #[test]
