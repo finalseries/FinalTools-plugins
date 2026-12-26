@@ -251,6 +251,18 @@ fn what_plays_next_is_chosen_by_its_button_or_by_keys(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_first_readable_item_is_next_when_what_plays_is_missing(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let items = Some(crate::queue::items(&json!({"items": [
+        {}, {"queue_item_id": 8}, {"queue_item_id": 9}
+    ]})));
+    t.news(News::Queue { ask: 1, items }, &board, cx);
+    click_in("row-0", "play-from-0", cx);
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(t.ordered(), [play_from(8), play_from(8)]);
+}
+
+#[gpui::test]
 fn what_was_chosen_stays_chosen_when_the_next_song_begins(cx: &mut TestAppContext) {
     let (t, board, cx) = playing(cx);
     let queue = |ids: &[u64]| {
