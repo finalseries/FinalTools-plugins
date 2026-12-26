@@ -997,6 +997,37 @@ fn the_same_file_again_is_the_same_row() {
 }
 
 #[test]
+fn a_batch_keeps_the_first_row_and_retries_a_failed_picture_once() {
+    let panel = Panel::open();
+    let mut state = panel.plugin.shared.lock();
+    let file = |path: &str, size| crate::state::Found {
+        path: Some(path.into()),
+        name: path.into(),
+        size,
+    };
+    let mut batch = vec![file("photos/a.png", MAX_FILE_BYTES + 1)];
+    batch.extend((0..32).map(|i| file(&format!("photos/{i}.png"), 1)));
+    batch.extend([
+        file("photos/./a.png", 2),
+        file("photos/a.png", 3),
+        file("photos/A.png", 4),
+        file("photos//A.png", 5),
+        file("", 6),
+        file("", 7),
+    ]);
+    let order = state.order();
+    state.add(batch, order);
+    let files = &state.files;
+    assert_eq!(files.len(), 36);
+    assert_eq!(files[0].name, "photos/a.png");
+    assert_eq!(files[0].size, 2);
+    assert!(files[0].handed_in_again);
+    assert_eq!(files[0].phase, crate::state::Phase::Queued);
+    assert_eq!(files[33].size, 4);
+    assert_eq!((files[34].size, files[35].size), (6, 7));
+}
+
+#[test]
 fn a_picture_taken_out_leaves_nothing_behind() {
     let dir = Folder::new();
     let path = dir.file("a.png", &picture());
@@ -1040,9 +1071,12 @@ fn a_closed_panel_draws_nothing() {
 #[test]
 fn the_list_stops_at_its_limit_and_says_so() {
     let mut panel = Panel::open();
-    let paths: Vec<PathBuf> = (0..MAX_FILES + 3)
+    let mut paths: Vec<PathBuf> = (0..MAX_FILES + 3)
         .map(|i| format!("C:/none/{i}.png").into())
         .collect();
+    // Both are still known after the list fills, including the last accepted file.
+    paths.push(paths[0].clone());
+    paths.push(paths[MAX_FILES - 1].clone());
     let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     panel.drop(&paths);
     assert_eq!(panel.rows().len(), MAX_FILES);

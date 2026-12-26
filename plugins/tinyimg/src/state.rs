@@ -4,7 +4,7 @@
 //! What a picture gets is decided when it is added ([`Job`]): a picture added for this computer is never uploaded because
 //! the switch was flipped before its turn came.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::{
@@ -370,10 +370,34 @@ impl State {
     pub fn add(&mut self, found: Vec<Found>, order: Order) {
         let Order { job, replace } = order;
         let mut left_out = 0usize;
-        for f in found {
+        let mut index = None;
+        let mut scanned = 0;
+        let batch = found.len();
+        for (n, f) in found.into_iter().enumerate() {
             let path = f.path.unwrap_or_default();
-            let known = |e: &&mut Entry| e.path == path && !path.as_os_str().is_empty();
-            if let Some(entry) = self.files.iter_mut().find(known) {
+            let len = self.files.len();
+            // Small batches and repeats near the front are cheaper to scan. Pay for a
+            // temporary index only after four lists' worth of comparisons, with work left.
+            if index.is_none() && len >= 16 && scanned >= 4 * len && batch - n >= 8 {
+                let mut paths = HashMap::with_capacity(MAX_FILES.min(len + (batch - n)));
+                for (i, entry) in self.files.iter().enumerate() {
+                    if !entry.path.as_os_str().is_empty() {
+                        paths.insert(entry.path.clone(), i);
+                    }
+                }
+                index = Some(paths);
+            }
+            let known = if path.as_os_str().is_empty() {
+                None
+            } else if let Some(paths) = &index {
+                paths.get(&path).copied()
+            } else {
+                let position = self.files.iter().position(|e| e.path == path);
+                scanned += position.map_or(len, |i| i + 1);
+                position
+            };
+            if let Some(i) = known {
+                let entry = &mut self.files[i];
                 if entry.phase.finished() {
                     entry.size = f.size;
                     entry.handed_in_again = true;
@@ -384,7 +408,7 @@ impl State {
                 }
                 continue;
             }
-            if self.files.len() >= MAX_FILES {
+            if len >= MAX_FILES {
                 left_out += 1;
                 continue;
             }
@@ -395,6 +419,11 @@ impl State {
             } else {
                 Phase::Queued
             };
+            if let Some(paths) = &mut index {
+                if !path.as_os_str().is_empty() {
+                    paths.insert(path.clone(), len);
+                }
+            }
             self.files.push(Entry {
                 id: self.next_file,
                 original: path.clone(),
