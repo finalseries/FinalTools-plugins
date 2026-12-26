@@ -1208,11 +1208,14 @@ mod tests {
         );
         assert_eq!(*lock(&world.used), []);
 
-        // No answer: the key stays, through a new process too.
-        *lock(&world.outcomes) = vec![Outcome::Unsure, Outcome::Unsent, Outcome::Reset];
+        // No answer: the key stays, through a new process too. The use goes on until the outcomes are let go of, so
+        // the second press and the way back come while it does.
+        let mut held = lock(&world.outcomes);
+        *held = vec![Outcome::Unsure, Outcome::Unsent, Outcome::Reset];
         press(&hub, CODEX, "use");
         press(&hub, CODEX, "use");
         press(&hub, CODEX, "back");
+        drop(held);
         let unsure = settled(&hub);
         assert_eq!(unsure.dials()[0].title, "没有收到确认");
         let used = lock(&world.used).clone();
