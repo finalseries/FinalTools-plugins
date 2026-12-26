@@ -1104,8 +1104,8 @@ mod tests {
             .map(|l| [&*l.left, &l.right, &l.note])
             .collect();
         let wanted = [
-            ["本周", "剩 61%", "周三 12:00 重置"],
-            ["5 小时", "剩 18%", "今天 13:00 重置"],
+            ["本周", "剩 61%", "距重置5天"],
+            ["5 小时", "剩 18%", "距重置1小时"],
         ];
         assert_eq!(said, wanted);
         let rings: Vec<Ring> = claude.lines.iter().filter_map(|l| l.ring).collect();
@@ -1205,7 +1205,7 @@ mod tests {
         let now = settled(&hub);
         assert_eq!(asked(&world), [CLAUDE, GROK, GEMINI]);
         let words = [
-            "Claude 本周剩 76% · 周三 12:00 重置",
+            "Claude 本周剩 76% · 距重置5天",
             "Grok CLI 没有回应",
             "Gemini 本周剩 30%，5 小时剩 8% · a@example.com",
         ];
@@ -2115,7 +2115,7 @@ mod tests {
         let (short, long) = (300, WEEK);
         let claude = said(
             "demo.a@example.com",
-            vec![limit(short, 82.0, 3), limit(long, 64.0, 98)],
+            vec![limit(short, 82.0, 3), limit(long, 64.0, 164)],
         );
         let codex = Said {
             cards: vec![card(20)],
