@@ -1,6 +1,7 @@
 //! Blocks back to a file. What is as it was keeps its bytes; the rest is written the way the file writes such things.
 //! Every changed block is read again and compared with the screen, and then the whole file is.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
@@ -77,12 +78,14 @@ pub fn write(source: &Source, now: Vec<Block>) -> Result<Written, Unwritable> {
         let mut aligned = count == whole.blocks.len();
         let mut read = whole.blocks.iter();
         let mut wrong = Vec::new();
+        // All pieces in this pass share the same definitions. A retry may change them again.
+        let definitions_changed = whole.links != source.links;
+        let merged = LazyCell::new(|| whole.links.with(&source.links));
         for (i, piece) in pieces.iter().enumerate() {
             // With another definition a link in a kept block now leads elsewhere, which is meant. One without its
             // definition is no link any more, which is not.
-            let alone = (whole.links != source.links
-                && parse(&piece.text, &source.links) == piece.says)
-                .then(|| parse(&piece.text, &whole.links.with(&source.links)));
+            let alone = (definitions_changed && parse(&piece.text, &source.links) == piece.says)
+                .then(|| parse(&piece.text, &merged));
             let says = alone.as_ref().unwrap_or(&piece.says);
             let mut right = true;
             for block in says {
