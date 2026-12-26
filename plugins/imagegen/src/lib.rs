@@ -2214,10 +2214,13 @@ fn label<'a>(offered: &[(&str, &'a str)], value: &'a str) -> &'a str {
 /// What a text field may hold: no line break or other control character, and no longer than the host allows. A prompt
 /// too long for OpenAI is still one here, and is refused when it is to be sent.
 fn typed(s: &str) -> String {
+    typed_chars(s).collect()
+}
+
+fn typed_chars(s: &str) -> impl Iterator<Item = char> + '_ {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(2 * MAX_PROMPT)
-        .collect()
 }
 
 /// Text for one line of the panel.
@@ -2226,11 +2229,16 @@ fn one_line(s: &str) -> String {
 }
 
 fn short(s: &str, chars: usize) -> String {
-    let line = one_line(s);
-    match line.char_indices().nth(chars) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line,
+    let mut text = typed_chars(s).skip_while(|c| c.is_whitespace());
+    let mut line = String::with_capacity(s.len().min(chars.saturating_mul(4)));
+    line.extend(text.by_ref().take(chars));
+    // Spaces at the cut belong to the line only if more text follows.
+    if text.any(|c| !c.is_whitespace()) {
+        line.push('…');
+    } else {
+        line.truncate(line.trim_end().len());
     }
+    line
 }
 
 fn size_text(bytes: usize) -> String {
