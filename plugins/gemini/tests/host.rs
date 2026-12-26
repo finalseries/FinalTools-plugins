@@ -84,6 +84,37 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     let answer = tree(&actions).find("a.0").map(|n| &n.kind);
     assert!(matches!(answer, Some(Kind::Document { text }) if text == "因为**散射**"));
     println!("private memory: {} KB", run.memory() >> 10);
+
+    // The host finishes each input without a new tree. Its actions and model picker still work.
+    assert!(run.tell(|h| h.input("晚霞")).is_empty());
+    let Some(Kind::Select {
+        options, chosen, ..
+    }) = tree(&actions).find("model").map(|n| &n.kind)
+    else {
+        panic!("no model picker")
+    };
+    let model = &options.iter().find(|o| o.id != *chosen).unwrap().id;
+    let change = Event::Chosen {
+        id: "model".into(),
+        option: model.clone(),
+    };
+    let changed = run.tell(|h| h.event(change));
+    let save = changed.iter().find_map(|a| match a {
+        Action::Save { request, .. } => Some(*request),
+        _ => None,
+    });
+    let saved = run.tell(|h| h.saved(save.unwrap(), SaveOutcome::Saved));
+    assert!(tree(&saved).acts("do", "ask"));
+    assert!(run.tell(|h| h.input("晚霞呢")).is_empty());
+    let asking = run.tell(|h| h.event(enter()));
+    let body = asking.iter().find_map(|a| match a {
+        Action::Http { body, .. } => Some(body),
+        _ => None,
+    });
+    let body: serde_json::Value = serde_json::from_slice(body.unwrap()).unwrap();
+    assert_eq!(body["model"], *model);
+    assert_eq!(body["messages"][2]["content"], "晚霞呢");
+    assert!(tree(&asking).acts("do", "stop"));
     run.tell(|h| h.close());
     run.quit();
 }
