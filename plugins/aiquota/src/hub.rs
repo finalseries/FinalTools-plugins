@@ -1104,8 +1104,8 @@ mod tests {
             .map(|l| [&*l.left, &l.right, &l.note])
             .collect();
         let wanted = [
-            ["本周", "61%", "周三 12:00 重置"],
-            ["5 小时", "18%", "今天 13:00 重置"],
+            ["本周", "剩 61%", "周三 12:00 重置"],
+            ["5 小时", "剩 18%", "今天 13:00 重置"],
         ];
         assert_eq!(said, wanted);
         let rings: Vec<Ring> = claude.lines.iter().filter_map(|l| l.ring).collect();

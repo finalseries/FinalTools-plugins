@@ -222,8 +222,9 @@ pub enum Kind {
     /// A whole number the person sets by dragging, or with the arrow keys, Page Up and Down, Home and End: from `min` to
     /// `max`, by `step`. Each change is [`Event::Slid`]. `shown` draws the number at the right with `unit` after it, and it
     /// follows the pointer without waiting for the plug-in. `sounds` is for the volume of something that can be heard: how
-    /// loud it is now, 0 to 100, or none while nothing plays. It is drawn moving on the track, and a new one needs no more
-    /// than ten trees a second: the host goes from one to the next.
+    /// loud it is now, 0 to 100 of what the volume lets through, 0 while it is silent. It is a light in the filled part, as
+    /// long as that is loud, and a new one needs no more than ten trees a second: the host goes from one to the next.
+    /// `muted` is for a volume that is kept but not in force: it can be set, and is drawn grey.
     Slider {
         value: i32,
         #[serde(default)]
@@ -240,6 +241,8 @@ pub enum Kind {
         enabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sounds: Option<u8>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        muted: bool,
     },
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
     /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about. A press on one of its
@@ -947,7 +950,7 @@ mod tests {
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
-        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
+        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None, muted: false });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false, spots: vec![] });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r"}}"#).is_err(), "a component of no kind");
     }
@@ -1127,7 +1130,7 @@ mod tests {
 
     #[test]
     fn a_sliders_numbers_fit_each_other() {
-        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true, sounds: None }) }.check();
+        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true, sounds: None, muted: false }) }.check();
         for (value, min, max, step, unit) in [(0, 0, 100, 1, "%"), (100, 0, 100, 1, ""), (-5, i32::MIN, i32::MAX, i32::MAX, "毫秒"), (3, 0, 7, 50, "12345678")] {
             assert_eq!(slider(value, min, max, step, unit), Ok(()));
         }
@@ -1138,7 +1141,7 @@ mod tests {
 
     #[test]
     fn a_slider_that_is_there_and_enabled_goes_from_its_min_to_its_max() {
-        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled, sounds: None }) };
+        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled, sounds: None, muted: false }) };
         assert_eq!([-6, -5, 5, 6].map(|v| tree(true).slides_to("n", v)), [false, true, true, false]);
         assert!(!tree(false).slides_to("n", 0) && !tree(true).slides_to("m", 0));
         assert!(!Tree { root: node("n", Kind::Divider) }.slides_to("n", 0));

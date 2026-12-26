@@ -18,7 +18,9 @@ const LISTENS: Duration = Duration::from_millis(300);
 /// What was heard is silent for so long before it is said to be silent for good.
 const QUIET: Duration = Duration::from_secs(3);
 /// What is softer than this many decibels under the loudest is silence.
-const SOFTEST: f32 = 60.0;
+const SOFTEST: f32 = 48.0;
+/// Most of what plays is near the loudest: this gives it more of the way, so that music is seen to move.
+const SPREAD: f32 = 1.8;
 /// How often the sessions are listed before a wish is done, when others come each time or Windows does not answer.
 const LISTS: usize = 3;
 /// Characters of a name that are shown. Names come from other programs.
@@ -336,7 +338,8 @@ pub trait Mixer {
     fn list(&mut self) -> Option<Listing>;
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Listing>;
-    /// How loud those of the last look that play are at this moment, from 0 to 1: the devices, and each session of a program.
+    /// How loud those of the last look that play are at this moment, from 0 to 1 of what the volume shown for them lets
+    /// through: the devices, and each session of a program.
     fn peaks(&self) -> Vec<(Key, f32)> {
         Vec::new()
     }
@@ -385,13 +388,13 @@ pub fn work(
     while worker.turn(orders) {}
 }
 
-/// How loud a person hears a peak of 0 to 1, from 0 to 100: by its decibels, so that what is soft is seen as well.
+/// How loud a peak of 0 to 1 is shown, from 0 to 100: by its decibels, as a person hears it.
 fn loud(peak: f32) -> u8 {
     if peak.is_nan() {
         return 0;
     }
     let under = 20.0 * peak.min(1.0).log10();
-    (100.0 * (1.0 + under / SOFTEST)).round().max(0.0) as u8
+    (100.0 * (1.0 + under / SOFTEST).max(0.0).powf(SPREAD)).round() as u8
 }
 
 /// How loud each is, from the peaks of its sessions.
@@ -1331,7 +1334,7 @@ mod tests {
     #[test]
     fn what_is_soft_is_seen_as_well() {
         let all = [1.0, 0.5, 0.1, 0.01, 0.0011, 0.001, 0.0, 9.0, -1.0, f32::NAN].map(loud);
-        assert_eq!(all, [100, 90, 67, 33, 1, 0, 0, 100, 0, 0]);
+        assert_eq!(all, [100, 79, 38, 4, 0, 0, 0, 100, 0, 0]);
     }
 
     #[test]
@@ -1345,7 +1348,7 @@ mod tests {
         assert_eq!(at(0, &[(1, 0.0)]), None, "it was not heard yet");
         // The loudest session of a program is what it is.
         let both = [(2, 0.1), (1, 1.0), (2, 0.01)];
-        assert_eq!(at(100, &both), Some(vec![(1, 100), (2, 67)]));
+        assert_eq!(at(100, &both), Some(vec![(1, 100), (2, 38)]));
         assert_eq!(at(200, &both), None, "nothing new is nothing told");
         assert_eq!(at(300, &[(1, 1.0), (2, 0.0)]), Some(vec![(1, 100), (2, 0)]));
         assert_eq!(at(3_199, &[(1, 1.0)]), None);
@@ -1378,7 +1381,7 @@ mod tests {
             let told = told.borrow();
             let levels: Vec<_> = told.iter().map(|(_, levels)| levels.clone()).collect();
             let both = |level| vec![(1, level), (2, level)];
-            assert_eq!(levels, [both(67), both(100), both(0)]);
+            assert_eq!(levels, [both(38), both(100), both(0)]);
             assert!(told.windows(2).all(|w| w[1].0 - w[0].0 >= METER));
         }
         // What the person wishes is done meanwhile, and then looked at.

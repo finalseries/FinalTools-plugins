@@ -574,6 +574,11 @@ impl Heard {
         }
     }
 
+    fn set_to(&self) -> Option<f32> {
+        // SAFETY: a call on a live object of this thread.
+        unsafe { self.volume.as_ref()?.GetMasterVolume().ok() }
+    }
+
     /// In place of what could not be read.
     fn lost(&self) -> Session {
         Session {
@@ -749,9 +754,16 @@ impl Mixer for CoreAudio {
             let all = output.meter.as_ref();
             let all = all.and_then(|m| unsafe { m.GetPeakValue() }.ok());
             peaks.extend(all.map(|peak| (key(None), peak)));
-            let each = output.sessions.iter();
-            let each = each.filter_map(|s| Some((s.owner.clone(), s.peak()?)));
-            peaks.extend(each.map(|(owner, peak)| (key(Some(owner)), peak)));
+            for session in &output.sessions {
+                let Some(peak) = session.peak() else {
+                    continue;
+                };
+                // The slider is where the loudest of its program is set, and says that much already.
+                let own = output.sessions.iter().filter(|s| s.owner == session.owner);
+                let most = own.filter_map(Heard::set_to).fold(0.0, f32::max);
+                let part = if most > 0.0 { peak / most } else { 0.0 };
+                peaks.push((key(Some(session.owner.clone())), part));
+            }
         }
         peaks
     }

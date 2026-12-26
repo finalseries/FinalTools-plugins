@@ -104,8 +104,10 @@ Add-Type 'using System; using System.Runtime.InteropServices; public class Seen 
 foreach ($panel in Get-ChildItem -LiteralPath $folders -File -Filter 'panel-*.json') {
     $said = Join-Path $panel.DirectoryName "$($panel.BaseName).txt"
     $run = $picture = $canvas = $null
+    $icon = Join-Path $root "plugins\$($panel.Directory.Name)\icon.png"
+    $icon = if (Test-Path -LiteralPath $icon -PathType Leaf) { "`"icon=$icon`" " }
     try {
-        $run = Start-Process $gallery "shown $Look `"tree=$($panel.FullName)`" 20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
+        $run = Start-Process $gallery "shown $Look `"tree=$($panel.FullName)`" ${icon}20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
         # It says where it is once it is there; the window then takes a moment to come up.
         for ($t = 0; $t -lt 100 -and !(Get-Content -LiteralPath $said); $t++) { Start-Sleep -Milliseconds 100 }
         $at = @((Get-Content -LiteralPath $said -First 1) -split ' ' | ForEach-Object { [int]$_ })

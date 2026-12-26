@@ -177,7 +177,7 @@ fn gauge_card(state: &State, account: Account, now: u64, clock: Clock) -> GaugeC
     let limits = reading.map_or(Vec::new(), |r| r.limits(now));
     let line = |l: &&Limit| GaugeLine {
         left: cut(&l.name()),
-        right: format!("{}%", l.left),
+        right: format!("剩 {}%", l.left),
         ring: Some(ring(l)),
         note: l
             .resets

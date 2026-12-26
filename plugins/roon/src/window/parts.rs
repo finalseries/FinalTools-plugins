@@ -126,7 +126,14 @@ pub fn bar(
                             .top(px(-2.))
                             .size(px(10.))
                             .rounded_full()
-                            .bg(theme::text())
+                            // White over every colour, as the knobs of FinalTools' own.
+                            .bg(gpui::white())
+                            .shadow(vec![
+                                BoxShadow::new(px(0.), px(0.), gpui::black().opacity(0.25))
+                                    .spread_radius(px(0.75)),
+                                BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.25))
+                                    .blur_radius(px(3.)),
+                            ])
                             .invisible()
                             .group_hover(group.clone(), |s| s.visible()),
                     )
