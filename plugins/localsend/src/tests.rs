@@ -467,6 +467,18 @@ fn a_file_still_coming_counts_until_its_connection_breaks() {
     assert!(matches!(result, Err(Failure::Changed)));
     assert_eq!(b.over(), failed("2 个里有 1 个没有收到"));
     assert_eq!(b.got("slow.bin"), None);
+
+    // A late cancellation cannot change the result or end the next transfer of the same file.
+    let cancel = format!("cancel?sessionId={}", accepted.session_id);
+    let next = other.accepted(&[("slow.bin", 1, None)]);
+    assert_eq!(other.ask(&cancel, b"").0, 200);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(other.ask(&upload(&next, "slow.bin"), b"x").0, 200);
+    assert_eq!(b.over(), Stage::Done);
+    assert_eq!(
+        b.hub.state().transfers[1].stage,
+        failed("2 个里有 1 个没有收到")
+    );
 }
 
 #[test]

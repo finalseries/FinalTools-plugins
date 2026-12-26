@@ -792,6 +792,15 @@ fn finish(state: &mut crate::hub::State, anyway: bool) {
     let Slot::Open(open) = &state.slot else {
         return;
     };
+    #[cfg(test)]
+    {
+        // Compare with the original scan before either returning or dropping the session.
+        let count = |stage| open.files.values().filter(|p| p.stage == stage).count();
+        assert_eq!(
+            open.remaining,
+            count(PartStage::Pending) + count(PartStage::Coming)
+        );
+    }
     if open.remaining > 0 && !anyway {
         return;
     }
