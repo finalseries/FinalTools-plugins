@@ -62,6 +62,8 @@ impl Rest {
         }
         self.begun = true;
         let gone = |since: Instant| at.saturating_duration_since(since);
+        // Nobody may have asked in the moment it was over.
+        self.over |= self.stopped.is_some_and(|since| gone(since) >= STOPPED);
         let mut left = PAUSED.saturating_sub(gone(*self.quiet.get_or_insert(at)));
         if now == Now::Stopped {
             let stopped = *self.stopped.get_or_insert(at);
@@ -119,6 +121,10 @@ mod tests {
         assert_eq!(rest.left(Now::Paused, at(7)), NONE);
         assert_eq!(rest.left(Now::Plays, at(8)), None);
         assert_eq!(rest.left(Now::Paused, at(9)), Some(secs(180)));
+        // Also when it is not asked for until after the time is over.
+        assert_eq!(rest.left(Now::Stopped, at(20)), Some(secs(5)));
+        assert_eq!(rest.left(Now::Paused, at(26)), NONE);
+        assert_eq!(rest.left(Now::Plays, at(27)), None);
     }
 
     #[test]
