@@ -40,6 +40,8 @@ colors! {
     track 0x00000021 0xffffff33
     /// A cover that is not there.
     blank 0xe6e6ebff 0x2c2c30ff
+    /// What is on the air.
+    live 0xd92d48ff 0xff5c72ff
     selection 0x3b82f64d 0x5b8def66
 }
 

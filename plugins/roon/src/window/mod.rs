@@ -1,5 +1,6 @@
 //! The window: on the left what plays, always; on the right what plays next, and in its place what was searched for. It is
-//! as wide as both or as the left one alone.
+//! as wide as both or as the left one alone. In FinalTools' panel it is drawn by [`panel`], with the words of the song, and
+//! what is searched for is typed in FinalTools' input box.
 //!
 //! Nothing here speaks with the server. What there is to show is in [`Player`] and [`Finder`], and each change of them
 //! comes as [`Board::changed`].
@@ -9,8 +10,10 @@ pub mod icons;
 mod list;
 mod now;
 mod over;
+mod panel;
 mod parts;
 pub mod theme;
+mod words;
 
 #[cfg(test)]
 mod tests;
@@ -37,6 +40,7 @@ use crate::queue::Queued;
 use crate::zones::Again;
 use crate::{lock, Bell, Running};
 use covers::Covers;
+pub use panel::{Place, PANEL};
 use theme::Tint;
 
 pub const WIDE: f32 = 760.;
@@ -66,6 +70,8 @@ enum Held {
     /// The bar of this song, and the part of it.
     Song(u64, f32),
     Volume {
+        /// The zone it is in, unless that is the one that is shown.
+        zone: Option<String>,
         output: String,
         place: Bounds<Pixels>,
         from: Point<Pixels>,
@@ -112,6 +118,10 @@ pub struct Board {
     list: UniformListScrollHandle,
     /// How wide it is with the list.
     wide: f32,
+    /// It is in FinalTools' panel.
+    panel: Option<panel::Panel>,
+    /// It is in front of all other windows.
+    front: bool,
     _kept: Vec<Subscription>,
 }
 
@@ -120,6 +130,7 @@ impl Board {
         running: Running,
         bell: Bell,
         place: Rc<Cell<Option<Bounds<Pixels>>>>,
+        panel: Option<Place>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Board {
@@ -127,10 +138,12 @@ impl Board {
             |cx: &mut Context<Field>| Field::new("", "搜索音乐", 13., theme::field, cx).spaceless();
         let search = cx.new(search);
         let address = cx.new(|cx| Field::new("", "地址，例如 192.168.1.10", 13., theme::field, cx));
-        let kept = vec![
+        let mut kept = vec![
             cx.subscribe_in(&search, window, Self::said),
             cx.subscribe_in(&address, window, Self::address_said),
-            cx.observe_window_bounds(window, move |board, window, cx| {
+        ];
+        if panel.is_none() {
+            kept.push(cx.observe_window_bounds(window, move |board, window, cx| {
                 place.set(Some(window.bounds()));
                 let wide = f32::from(window.viewport_size().width);
                 if wide >= LEAST {
@@ -143,9 +156,9 @@ impl Board {
                 board.looks(wide < LEAST);
                 board.focus(window, cx);
                 cx.notify();
-            }),
-        ];
-        let small = lock(&running.player).look().small;
+            }));
+        }
+        let look = lock(&running.player).look();
         let board = Board {
             finder: Finder::new(running.orders, bell),
             player: running.player,
@@ -170,9 +183,11 @@ impl Board {
             sections: ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
             wide: WIDE,
+            front: look.front,
+            panel: panel.map(|place| panel::Panel::new(place, look.lyrics)),
             _kept: kept,
         };
-        match small {
+        match look.small || board.panel.is_some() {
             true => window.focus(&board.own, cx),
             false => window.focus(&board.search.focus_handle(cx), cx),
         }
@@ -197,6 +212,7 @@ impl Board {
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let lone = matches!(self.player().view(), View::Found { .. });
         let to = match () {
+            () if self.panel.is_some() => self.own.clone(),
             () if Self::is_small(window) || self.setting.is_some() => self.own.clone(),
             () if lone && !self.keys => self.address.focus_handle(cx),
             () => self.search.focus_handle(cx),
@@ -208,19 +224,37 @@ impl Board {
 
     /// Something changed at the server, or in what was found.
     pub fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (pictures, told, losses, wanted, lone) = {
+        let news = {
             let mut player = self.player();
+            (player.take_pictures(), player.take_told())
+        };
+        self.heard(news, window, cx);
+    }
+
+    /// The same with what came for all windows there are.
+    pub fn heard(
+        &mut self,
+        (pictures, told): (Vec<Picture>, Vec<Told>),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (losses, wanted, lone, look) = {
+            let player = self.player();
             let playing = player.shown().and_then(|z| z.playing.as_ref());
             let wanted = playing.and_then(|p| p.image.clone());
             let live = player.live().is_some();
             (
-                player.take_pictures(),
-                player.take_told(),
                 player.losses(),
                 wanted.map(|w| (w, live)),
                 matches!(player.view(), View::Found { .. }),
+                player.look(),
             )
         };
+        if self.panel.is_none() && self.front != look.front {
+            // It was chosen in the panel.
+            self.front = look.front;
+            crate::win::front(window, look.front);
+        }
         if self.losses != losses {
             self.losses = losses;
             self.covers.lost();
@@ -245,7 +279,7 @@ impl Board {
             self.say(told, cx);
         }
         self.search_if_waiting();
-        if lone != self.address.focus_handle(cx).is_focused(window) {
+        if self.panel.is_none() && lone != self.address.focus_handle(cx).is_focused(window) {
             self.focus(window, cx);
         }
         cx.notify();
@@ -349,32 +383,8 @@ impl Board {
                 self.chosen = None;
                 self.finder.clear();
             }
-            Said::Changed => {
-                self.typed += 1;
-                // Enter is for what is typed now.
-                self.chosen = None;
-                let number = self.typed;
-                cx.spawn(async move |board, cx| {
-                    cx.background_executor().timer(PAUSE).await;
-                    let _ = board.update(cx, |board, cx| {
-                        if board.typed == number {
-                            board.search_for(text, cx);
-                        }
-                    });
-                })
-                .detach();
-            }
-            Said::Enter => match self.chosen.and_then(|n| self.rows.get(n).cloned()) {
-                Some(row) => self.enter_row(&row, cx),
-                None if text.is_empty() => self.play_or_pause(),
-                None => {
-                    let found = self.finder.found();
-                    let same = found.is_some_and(|f| f.text == text && !f.failed);
-                    if !same && self.waits.as_ref() != Some(&text) {
-                        self.search_for(text, cx);
-                    }
-                }
-            },
+            Said::Changed => self.search_soon(text, cx),
+            Said::Enter => self.entered(text, cx),
             Said::Space => self.play_or_pause(),
             Said::Up => self.choose(-1, cx),
             Said::Down => self.choose(1, cx),
@@ -386,6 +396,38 @@ impl Board {
             }
         }
         cx.notify();
+    }
+
+    /// `text` is searched for once nothing more is typed.
+    fn search_soon(&mut self, text: String, cx: &mut Context<Self>) {
+        self.typed += 1;
+        // Enter is for what is typed now.
+        self.chosen = None;
+        let number = self.typed;
+        cx.spawn(async move |board, cx| {
+            cx.background_executor().timer(PAUSE).await;
+            let _ = board.update(cx, |board, cx| {
+                if board.typed == number {
+                    board.search_for(text, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Enter, with `text` in the field.
+    fn entered(&mut self, text: String, cx: &mut Context<Self>) {
+        match self.chosen.and_then(|n| self.rows.get(n).cloned()) {
+            Some(row) => self.enter_row(&row, cx),
+            None if text.is_empty() => self.play_or_pause(),
+            None => {
+                let found = self.finder.found();
+                let same = found.is_some_and(|f| f.text == text && !f.failed);
+                if !same && self.waits.as_ref() != Some(&text) {
+                    self.search_for(text, cx);
+                }
+            }
+        }
     }
 
     fn address_said(
@@ -414,7 +456,7 @@ impl Board {
             self.chosen = None;
         } else if !self.search.read(cx).text().is_empty() || self.finder.found().is_some() {
             self.leave_search(cx);
-        } else {
+        } else if self.panel.is_none() {
             window.remove_window();
         }
         self.focus(window, cx);
@@ -526,7 +568,10 @@ impl Board {
             player.set_look(Look { front, ..look });
             front
         };
-        crate::win::front(window, look);
+        if self.panel.is_none() {
+            self.front = look;
+            crate::win::front(window, look);
+        }
         self.over = None;
         cx.notify();
     }
@@ -626,6 +671,7 @@ impl Board {
         match &mut self.held {
             Some(Held::Song(_, part)) => *part = parts::part(bar, e.position),
             Some(Held::Volume {
+                zone,
                 output,
                 place,
                 from,
@@ -633,8 +679,9 @@ impl Board {
             }) => {
                 *moved |= f32::from(e.position.x - from.x).abs() > MOVED;
                 if *moved {
-                    let (output, part) = (output.clone(), parts::part(*place, e.position));
-                    self.player().hold(&output, part.into());
+                    let (zone, output) = (zone.clone(), output.clone());
+                    let part = parts::part(*place, e.position).into();
+                    self.player().hold_in(zone.as_deref(), &output, part);
                     self.follow(window, cx);
                 }
             }
@@ -684,13 +731,18 @@ impl Board {
             }
             Some(Held::Volume { moved: true, .. }) => self.player().let_go(),
             // A click is one step, to the side it is on.
-            Some(Held::Volume { output, place, .. }) => {
+            Some(Held::Volume {
+                zone,
+                output,
+                place,
+                ..
+            }) => {
                 let mut player = self.player();
                 let zones = player.view().zones();
                 let volume = zones.and_then(|z| z.output(&output)?.volume.as_ref());
                 if let Some(now) = volume.and_then(|v| v.part()) {
                     let up = f64::from(parts::part(place, at)) > now;
-                    player.nudge(&output, up);
+                    player.nudge_in(zone.as_deref(), &output, up);
                 }
             }
             None => return,
@@ -749,6 +801,9 @@ fn let_go_of(pictures: Vec<Arc<gpui::RenderImage>>, window: &mut Window) {
 impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.covers.next_frame();
+        if self.panel.is_some() {
+            return self.in_panel(window, cx).into_any_element();
+        }
         let small = Self::is_small(window);
         let over = self.over(window, cx);
         let toast = self.toast(small);
@@ -773,5 +828,6 @@ impl Render for Board {
             .children(beside)
             .children(over)
             .children(toast)
+            .into_any_element()
     }
 }

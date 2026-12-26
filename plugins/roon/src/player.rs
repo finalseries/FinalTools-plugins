@@ -91,6 +91,8 @@ struct Aim {
 
 /// The volume the person holds, and where they moved it.
 struct Held {
+    /// The zone it is in, unless that is the one that is shown.
+    zone: Option<String>,
     output: String,
     to: f64,
     /// When it got louder last.
@@ -536,8 +538,17 @@ impl Player {
         self.live()?.outputs.iter().find(|o| o.id == output)
     }
 
-    fn volume(&self, output: &str) -> Option<&Volume> {
-        self.own(output)?.volume.as_ref()
+    /// The same of another zone, which has it still.
+    fn volume(&self, zone: Option<&str>, output: &str) -> Option<&Volume> {
+        let Some(zone) = zone else {
+            return self.own(output)?.volume.as_ref();
+        };
+        let View::Zones(zones) = &self.view else {
+            return None;
+        };
+        let zone = zones.all.iter().find(|z| z.id == zone)?;
+        let output = zone.outputs.iter().find(|o| o.id == output)?;
+        output.volume.as_ref()
     }
 
     /// Whether a volume is on its way there.
@@ -549,10 +560,12 @@ impl Player {
     /// One step louder or quieter, unless the output left the zone since the button or the bar was drawn: another zone's
     /// volume is left alone.
     pub fn nudge(&mut self, output: &str, up: bool) {
-        if self.own(output).is_none() {
-            return;
-        }
-        let Some(volume) = self.volume(output) else {
+        self.nudge_in(None, output, up);
+    }
+
+    /// The same of an output that was drawn in this zone, which may be another than the one that is shown.
+    pub fn nudge_in(&mut self, zone: Option<&str>, output: &str, up: bool) {
+        let Some(volume) = self.volume(zone, output) else {
             return;
         };
         if volume.blind() {
@@ -574,13 +587,19 @@ impl Player {
 
     /// The person holds the volume and moved it here, as a part of all there is.
     pub fn hold(&mut self, output: &str, part: f64) {
-        let Some(to) = self.volume(output).and_then(|v| v.at(part)) else {
+        self.hold_in(None, output, part);
+    }
+
+    /// The same as with [`Self::nudge_in`].
+    pub fn hold_in(&mut self, zone: Option<&str>, output: &str, part: f64) {
+        let Some(to) = self.volume(zone, output).and_then(|v| v.at(part)) else {
             return;
         };
         match &mut self.held {
             Some(held) if held.output == output && !held.free => held.to = to,
             _ => {
                 self.held = Some(Held {
+                    zone: zone.map(String::from),
                     output: output.into(),
                     to,
                     louder: None,
@@ -594,7 +613,7 @@ impl Player {
     /// Goes on towards where the volume is held: down at once, up bit by bit. To be called again while [`Self::holds`].
     pub fn follow(&mut self) {
         let Some(held) = &self.held else { return };
-        let Some(volume) = self.volume(&held.output) else {
+        let Some(volume) = self.volume(held.zone.as_deref(), &held.output) else {
             self.held = None;
             return;
         };
@@ -637,7 +656,8 @@ impl Player {
     /// The person let go of it. Nothing gets louder from here on.
     pub fn let_go(&mut self) {
         let Some(held) = self.held.take() else { return };
-        let value = self.volume(&held.output).and_then(|v| v.value);
+        let volume = self.volume(held.zone.as_deref(), &held.output);
+        let value = volume.and_then(|v| v.value);
         // What was sent last is where it will be.
         let now = self.aims.get(&held.output).map(|a| a.to).or(value);
         if now.is_some_and(|now| held.to < now) {

@@ -3,7 +3,7 @@
 use gpui::{img, Animation, AnimationExt, MouseDownEvent, WindowControlArea};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, cover, shadow, time, tip};
+use super::parts::{bar, button, cover, plain, shadow, time, tip};
 use super::*;
 use crate::zones::{State, Zone};
 
@@ -167,11 +167,13 @@ impl Board {
                     .child(format!("−{}", time(length - at)));
                 div()
                     .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .child(bar("song", part, place, may.then_some(press))),
-                    )
+                    .child(div().flex().child(bar(
+                        "song",
+                        part,
+                        place,
+                        plain(),
+                        may.then_some(press),
+                    )))
                     .child(times)
             }
             // What has no end has no bar, and all else keeps its place.
@@ -224,7 +226,7 @@ impl Board {
     }
 
     /// What there is to say when nothing plays.
-    fn instead(&self, zone: Option<&Zone>) -> (String, String) {
+    pub(super) fn instead(&self, zone: Option<&Zone>) -> (String, String) {
         let player = self.player();
         let (title, by) = match (player.view(), zone) {
             (_, Some(zone)) if zone.outputs.len() < 2 => ("未在播放", zone.name.clone()),
@@ -304,9 +306,11 @@ impl Board {
         let outputs = zone.map_or(&[][..], |z| &z.outputs);
         // One has its own volume here. How loud several are is not one number.
         let volume = match outputs {
-            [one] => self.volume("volume", one, live, cx).into_any_element(),
+            [one] => self
+                .volume("volume", None, one, plain(), live, cx)
+                .into_any_element(),
             [] => div().flex_1().into_any_element(),
-            _ => self.all_volumes(outputs, live, cx).into_any_element(),
+            _ => self.all_volumes(None, outputs, live, cx).into_any_element(),
         };
         let name = match outputs {
             [] => "选择音箱".to_string(),

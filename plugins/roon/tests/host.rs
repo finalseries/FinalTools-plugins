@@ -1,6 +1,6 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`), against a Roon Server that is part of the test: its
-//! window comes up on the screen for a few seconds, shows what plays, does what is pressed, and ends with FinalTools.
-//! Without a window it has its hotkeys.
+//! window comes up on the screen for a few seconds, shows what plays, does what is pressed, and ends with FinalTools. The
+//! test puts it on the screen, as FinalTools does over its input window. Without a window the plug-in has its hotkeys.
 #![cfg(windows)]
 
 mod core;
@@ -12,6 +12,7 @@ use core::library::Library;
 use core::{zone, Core, ID, TOKEN};
 use ft_plugin_guest::core::protocol::SaveOutcome;
 use ft_plugin_guest::core::strip::Act;
+use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use roon::kept::{Kept, Store};
@@ -23,13 +24,14 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CHAR,
-    WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PostMessageW,
+    SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 const SOON: Duration = Duration::from_secs(20);
 
-/// The player's windows of this process: the person at this computer may have one open too.
+/// The windows of its own of this process, not the one in the panel: the person at this computer may have one open too.
 fn windows(process: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, all: LPARAM) -> BOOL {
         // SAFETY: `all` is the list below, which lives until `EnumWindows` returns.
@@ -72,26 +74,90 @@ fn post(window: HWND, message: u32, w: usize, l: isize) {
     unsafe { PostMessageW(Some(window), message, WPARAM(w), LPARAM(l)).unwrap() };
 }
 
-/// Does FinalTools' part for a while, which is to keep the records it is given.
-fn go_on(run: &mut Run, mut actions: Vec<Action>) {
-    let until = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < until {
+/// The title of what is shown over the input box. It is told once, and not again until it is another.
+#[derive(Default)]
+struct Strip(Option<String>);
+
+impl Strip {
+    fn hear(&mut self, action: &Action) {
+        if let Action::Strip(strip) = action {
+            self.0 = strip.as_ref().map(|s| s.0.title.clone());
+        }
+    }
+}
+
+/// Does FinalTools' part for a while, which is to keep the records it is given, and until the plug-in names the window that
+/// is its panel, which is put on the screen.
+fn go_on(run: &mut Run, mut actions: Vec<Action>, strip: &mut Strip) -> HWND {
+    let (until, limit) = (Duration::from_millis(500), Instant::now() + SOON);
+    let (mut until, mut named) = (Instant::now() + until, None);
+    loop {
         for action in std::mem::take(&mut actions) {
-            if let Action::Save { request, .. } = action {
-                actions.extend(run.tell(|h| h.saved(request, SaveOutcome::Saved)));
+            strip.hear(&action);
+            match action {
+                Action::Save { request, .. } => {
+                    actions.extend(run.tell(|h| h.saved(request, SaveOutcome::Saved)));
+                }
+                Action::Ui(tree) => {
+                    let Kind::Window { window, height, .. } = tree.root.kind else {
+                        panic!("{tree:?}")
+                    };
+                    let window = HWND(window as usize as *mut _);
+                    if named.is_none() {
+                        put(window, height as f32);
+                        until = Instant::now() + Duration::from_millis(500);
+                    }
+                    named = Some(window);
+                }
+                _ => {}
             }
         }
+        if let Some(window) = named.filter(|_| Instant::now() > until) {
+            return window;
+        }
+        assert!(Instant::now() < limit, "no panel in {SOON:?}");
         std::thread::sleep(Duration::from_millis(20));
         // The host looks at what came when it has something to say.
         actions.extend(run.tell(|h| h.theme(false)));
     }
 }
 
-/// Presses the big button in the middle of the left side.
-fn press_main(window: HWND) {
+fn scale(window: HWND) -> f32 {
     // SAFETY: no pointers.
-    let scale = unsafe { GetDpiForWindow(window) } as f32 / 96.;
-    let at = ((415. * scale) as isize) << 16 | (160. * scale) as isize;
+    let dpi = unsafe { GetDpiForWindow(window) };
+    dpi as f32 / 96.
+}
+
+/// Where FinalTools would have it.
+fn put(window: HWND, high: f32) {
+    assert!(!seen(window), "only FinalTools shows it");
+    let (scale, how) = (scale(window), SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let (wide, high) = ((980. * scale) as i32, (high * scale) as i32);
+    // SAFETY: no pointers.
+    unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 40, 40, wide, high, how) }.unwrap();
+}
+
+fn seen(window: HWND) -> bool {
+    // SAFETY: no pointers.
+    unsafe { IsWindowVisible(window) }.as_bool()
+}
+
+/// FinalTools closes the panel.
+fn close(run: &mut Run, window: HWND) {
+    // SAFETY: no pointers.
+    let _ = unsafe { ShowWindow(window, SW_HIDE) };
+    run.tell(|h| h.close());
+}
+
+fn is_there(window: HWND) -> bool {
+    // SAFETY: no pointers.
+    unsafe { IsWindow(Some(window)) }.as_bool()
+}
+
+/// Presses the big button under the cover.
+fn press_main(window: HWND) {
+    let scale = scale(window);
+    let at = ((437. * scale) as isize) << 16 | (204. * scale) as isize;
     for (message, button) in [(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 1), (WM_LBUTTONUP, 0)] {
         post(window, message, button, at);
     }
@@ -164,60 +230,81 @@ fn it_plays_searches_and_ends() {
     let (mut run, actions) = Run::open(&exe, Record::Data(kept.write()));
     let process = run.pid();
     let own = || windows(process).pop();
-    let window = until("window", own);
-    println!("window after {} ms", began.elapsed().as_millis());
+    let mut strip = Strip::default();
+    let window = go_on(&mut run, actions, &mut strip);
+    println!("the panel after {} ms", began.elapsed().as_millis());
     wait("get_image");
     println!("the cover after {} ms", began.elapsed().as_millis());
-    go_on(&mut run, actions);
-    // Chosen again it is the same window.
-    run.tell(|h| h.close());
+    // Opened again it is the same window.
+    close(&mut run, window);
     let actions = run.tell(|h| h.open(Some(Record::Data(kept.write()))));
     // The button is there once the window was drawn with the zone.
-    go_on(&mut run, actions);
-    assert_eq!(windows(process), [window]);
+    assert_eq!(go_on(&mut run, actions, &mut strip), window);
+    assert_eq!(own(), None);
     press_main(window);
     wait("control");
-    for unit in "专辑".encode_utf16() {
-        post(window, WM_CHAR, unit.into(), 1);
-    }
+    run.tell(|h| h.input("专辑"));
     let mut both = ["one", "other"].map(|_| next("search", &|one| one.starts_with("search ")));
     both.sort();
     assert_eq!(both, ["search 专辑", "search 專輯"]);
     println!("open: {:.1} MB", run.memory() as f64 / 1e6);
 
-    // FinalTools hears of it when the window is closed. The process stays, and what plays is still shown over its input box
-    // and can be paused there.
-    post(window, WM_CLOSE, 0, 0);
-    run.wait(SOON, |a| matches!(a, Action::Close));
-    let is_strip = |a: &Action| matches!(a, Action::Strip(Some((s, _))) if s.title == "歌");
-    run.wait(SOON, is_strip);
+    // Out of the panel into a small window of its own, and the panel closes.
+    let small = Event::Key {
+        key: "m".into(),
+        ctrl: true,
+        alt: false,
+        shift: true,
+        win: false,
+        held: false,
+    };
+    run.tell(|h| h.event(small));
+    run.wait(SOON, |a| {
+        strip.hear(a);
+        matches!(a, Action::Close)
+    });
+    let its_own = until("small window", own);
+    close(&mut run, window);
+
+    // The process stays when that is closed too, and what plays is still shown over the input box and can be paused there.
+    post(its_own, WM_CLOSE, 0, 0);
+    until("end of the small window", || own().is_none().then_some(()));
+    while strip.0.as_deref() != Some("歌") {
+        run.wait(SOON, |a| {
+            strip.hear(a);
+            matches!(a, Action::Strip(_))
+        });
+    }
     let play = Act::Pressed {
         button: "play".into(),
     };
     run.tell(|h| h.strip(play));
     wait("control");
-    until("end of the window", || own().is_none().then_some(()));
-    // What drew it goes too.
-    let closed = until("memory given back", || {
-        let memory = run.memory();
-        (memory < 80_000_000).then_some(memory)
-    });
-    println!("closed: {:.1} MB", closed as f64 / 1e6);
+    // What was in the panel goes when nobody comes back to it, and all that drew it.
+    let limit = Instant::now() + Duration::from_secs(60);
+    while is_there(window) || run.memory() >= 80_000_000 {
+        let there = is_there(window);
+        assert!(
+            Instant::now() < limit,
+            "{} bytes, the window {there}",
+            run.memory()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    println!("closed: {:.1} MB", run.memory() as f64 / 1e6);
 
     // It comes again, and ends with FinalTools.
-    run.tell(|h| h.open(Some(Record::Data(kept.write()))));
-    until("second window", own);
+    let actions = run.tell(|h| h.open(Some(Record::Data(kept.write()))));
+    let window = go_on(&mut run, actions, &mut strip);
     run.quit();
     wait("");
-    until("end of the window", || own().is_none().then_some(()));
+    assert!(!is_there(window));
 
     // Also when it was closed only just before.
-    let (mut run, _) = Run::open(&exe, Record::Data(kept.write()));
-    let process = run.pid();
-    let window = until("third window", || windows(process).pop());
+    let (mut run, actions) = Run::open(&exe, Record::Data(kept.write()));
+    let window = go_on(&mut run, actions, &mut strip);
     wait("get_image");
-    post(window, WM_CLOSE, 0, 0);
-    run.wait(SOON, |a| matches!(a, Action::Close));
+    close(&mut run, window);
     run.quit();
     wait("");
 }

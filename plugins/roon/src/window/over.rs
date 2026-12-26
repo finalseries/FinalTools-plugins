@@ -3,7 +3,7 @@
 use gpui::{point, AnyElement, ClickEvent, Modifiers, MouseDownEvent};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, shadow, tip};
+use super::parts::{bar, button, plain, shadow, tip};
 use super::*;
 use crate::keys::Combo;
 use crate::zones::{Output, State, Zone};
@@ -39,7 +39,7 @@ pub fn combo(mods: &Modifiers, key: &str) -> Result<String, &'static str> {
     Ok(combo.to_string())
 }
 
-fn sheet() -> gpui::Div {
+pub(super) fn sheet() -> gpui::Div {
     div()
         .absolute()
         .occlude()
@@ -51,7 +51,7 @@ fn sheet() -> gpui::Div {
         .shadow(shadow(gpui::black().opacity(0.28), 12., 36.))
 }
 
-fn rule() -> gpui::Div {
+pub(super) fn rule() -> gpui::Div {
     div().h(px(1.)).mx(px(8.)).my(px(6.)).bg(theme::line())
 }
 
@@ -63,6 +63,7 @@ impl Board {
     ) -> Option<impl IntoElement> {
         let over = self.over.clone()?;
         let sheet = match over {
+            Over::Devices if self.panel.is_some() => self.places(window, cx),
             Over::Devices => self.devices(window, cx),
             Over::More => self.more(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
@@ -88,7 +89,9 @@ impl Board {
     pub(super) fn volume(
         &self,
         id: &str,
+        zone: Option<&str>,
         output: &Output,
+        look: (gpui::Hsla, bool),
         live: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -98,13 +101,16 @@ impl Board {
         };
         let Some(part) = volume.part() else {
             return self
-                .all_volumes(std::slice::from_ref(output), live, cx)
+                .all_volumes(zone, std::slice::from_ref(output), live, cx)
                 .into_any_element();
         };
         let place: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let (of, at) = (output.id.clone(), place.clone());
+        let zone = zone.map(String::from);
+        let within = zone.clone();
         let press = cx.listener(move |board, e: &MouseDownEvent, _, _| {
             board.held = Some(Held::Volume {
+                zone: within.clone(),
                 output: of.clone(),
                 place: at.get(),
                 from: e.position,
@@ -115,20 +121,28 @@ impl Board {
         let wheel = cx.listener(move |board, e: &gpui::ScrollEvent, _, cx| {
             let by = e.delta.pixel_delta(px(20.)).y;
             if by != px(0.) {
-                board.player().nudge(&of, by > px(0.));
+                let mut player = board.player();
+                player.nudge_in(zone.as_deref(), &of, by > px(0.));
             }
             cx.stop_propagation();
         });
         let words = volume.shown().unwrap_or_default();
-        bar(id.to_string(), part as f32, place, live.then_some(press))
-            .when(live, |d| d.on_scroll(wheel))
-            .tooltip(tip(format!("音量 {words}")))
-            .into_any_element()
+        bar(
+            id.to_string(),
+            part as f32,
+            place,
+            look,
+            live.then_some(press),
+        )
+        .when(live, |d| d.on_scroll(wheel))
+        .tooltip(tip(format!("音量 {words}")))
+        .into_any_element()
     }
 
     /// One step quieter or louder for all of these.
     pub(super) fn all_volumes(
         &self,
+        zone: Option<&str>,
         outputs: &[Output],
         live: bool,
         cx: &mut Context<Self>,
@@ -136,11 +150,12 @@ impl Board {
         let step = |up: bool| {
             let may = |o: &&Output| o.volume.as_ref().is_some_and(|v| v.may(up));
             let able: Vec<String> = outputs.iter().filter(may).map(|o| o.id.clone()).collect();
+            let zone = zone.map(String::from);
             (live && !able.is_empty()).then(|| {
                 cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     // Those that are in the zone still. The player leaves the others alone.
                     for output in &able {
-                        board.player().nudge(output, up);
+                        board.player().nudge_in(zone.as_deref(), output, up);
                     }
                 })
             })
@@ -229,7 +244,7 @@ impl Board {
             if sleeps == Some(true) {
                 name += "（待机中）";
             }
-            let volume = self.volume(&format!("volume-{n}"), output, live, cx);
+            let volume = self.volume(&format!("volume-{n}"), None, output, plain(), live, cx);
             lines.push(
                 line()
                     .id(("output", n))
@@ -388,16 +403,27 @@ impl Board {
             board.player().order(Order::Leave);
             cx.notify();
         });
-        let mut lines = vec![
-            item("keys", "全局快捷键", false).on_click(keys),
-            item("front", "保持在最前面", front).on_click(front_),
-        ];
-        if strip {
+        let panel = self.panel.is_some();
+        let mut keys = Some(item("keys", "全局快捷键", false).on_click(keys));
+        let mut lines = Vec::new();
+        if panel {
+            let away = cx.listener(|board, _: &ClickEvent, _, cx| board.shrink(cx));
+            lines.push(item("small", "收成小窗口", false).on_click(away));
+        } else {
+            lines.extend(keys.take());
+        }
+        let words = match panel {
+            true => "小窗口保持在最前面",
+            false => "保持在最前面",
+        };
+        lines.push(item("front", words, front).on_click(front_));
+        if strip || panel {
             // Said before it is switched on.
             let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
-            let told = told
-                .text_color(theme::soft())
-                .child("歌名、歌手、专辑和时长会发给 lrclib.net，歌词显示在输入框上方");
+            let told = told.text_color(theme::soft()).child(match panel {
+                true => "歌名、歌手、专辑和时长会发给 lrclib.net",
+                false => "歌名、歌手、专辑和时长会发给 lrclib.net，歌词显示在输入框上方",
+            });
             lines.extend([
                 rule().id("rule-lyrics"),
                 item("lyrics", "显示歌词", look.lyrics).on_click(lyrics),
@@ -405,11 +431,11 @@ impl Board {
                     .debug_selector(|| "told-lyrics".into()),
             ]);
         }
-        lines.extend([
-            rule().id("rule"),
-            item("leave", "更换 Roon Server", false).on_click(leave),
-        ]);
-        let right = window.viewport_size().width - px(12. + MENU);
+        lines.push(rule().id("rule"));
+        lines.extend(keys);
+        lines.extend([item("leave", "更换 Roon Server", false).on_click(leave)]);
+        let from_right = if panel { 24. } else { 12. };
+        let right = window.viewport_size().width - px(from_right + MENU);
         menu(point(right, px(46.)), lines)
     }
 
@@ -471,7 +497,7 @@ impl Board {
     }
 }
 
-fn small(text: &str) -> gpui::Div {
+pub(super) fn small(text: &str) -> gpui::Div {
     div()
         .truncate()
         .text_size(px(11.))

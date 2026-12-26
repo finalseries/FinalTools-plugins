@@ -7,7 +7,7 @@ use gpui::{uniform_list, AnyElement, ClickEvent, ScrollStrategy, WindowControlAr
 use super::icons::{self, icon};
 use super::parts::{button, cover, time, tip};
 use super::*;
-use crate::finder::{Kind, Opened};
+use crate::finder::{Found, Kind, Opened};
 use crate::player::Items;
 use crate::sood::Server;
 use crate::zones::{Settings, Zones};
@@ -16,7 +16,7 @@ const ROW: f32 = 52.;
 /// Of each kind before all of them are asked for.
 const FEW: usize = 5;
 
-fn kind(kind: Option<Kind>) -> &'static str {
+pub(super) fn kind(kind: Option<Kind>) -> &'static str {
     match kind {
         None => "最佳匹配",
         Some(Kind::Track) => "歌曲",
@@ -36,10 +36,7 @@ impl Board {
             let live = player.live().is_some();
             (player.view().clone(), live, player.shown().is_some())
         };
-        let chosen = self
-            .chosen
-            .and_then(|n| Some((n, self.rows.get(n)?.clone())));
-        self.rows.clear();
+        let chosen = self.begin_rows();
         let lost = matches!(view, View::Lost(_)) && shown;
         let searches = self.waits.is_some() || self.finder.found().is_some();
         let body = if self.keys {
@@ -53,11 +50,7 @@ impl Board {
         } else {
             self.queue(live, cx)
         };
-        // What was chosen, wherever it is by now, and not what took its place.
-        self.chosen = chosen.and_then(|(n, row)| match self.rows.get(n) == Some(&row) {
-            true => Some(n),
-            false => self.rows.iter().position(|r| *r == row),
-        });
+        self.end_rows(chosen);
         let whole = self.keys || shown;
         div()
             .relative()
@@ -92,6 +85,30 @@ impl Board {
                 )
             })
             .child(body)
+    }
+
+    /// The rows are about to be drawn anew. What was chosen, for [`Self::end_rows`].
+    pub(super) fn begin_rows(&mut self) -> Option<(usize, Row)> {
+        let chosen = self.chosen;
+        let chosen = chosen.and_then(|n| Some((n, self.rows.get(n)?.clone())));
+        self.rows.clear();
+        chosen
+    }
+
+    /// What was chosen, wherever it is by now, and not what took its place.
+    pub(super) fn end_rows(&mut self, chosen: Option<(usize, Row)>) {
+        self.chosen = chosen.and_then(|(n, row)| match self.rows.get(n) == Some(&row) {
+            true => Some(n),
+            false => self.rows.iter().position(|r| *r == row),
+        });
+    }
+
+    /// Of what was found, the kinds that are to be seen, and how many of each.
+    fn sections(&self, found: &Found) -> (Vec<Section>, usize) {
+        let only = self.panel.as_ref().and_then(|p| p.only);
+        let of = |s: &&Section| only.is_none() || s.kind == only;
+        let sections = found.sections.iter().filter(of).cloned().collect();
+        (sections, if only.is_some() { usize::MAX } else { FEW })
     }
 
     fn top(&self, field: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -167,9 +184,10 @@ impl Board {
         let mut child = n;
         if let Some(found) = self.finder.found() {
             let mut before = 0;
-            for section in found.sections.iter() {
+            let (sections, few) = self.sections(&found);
+            for section in sections.iter() {
                 child += 1;
-                before += section.entries.len().min(FEW);
+                before += section.entries.len().min(few);
                 if n < before {
                     break;
                 }
@@ -180,17 +198,34 @@ impl Board {
 
     /// What plays next.
     fn queue(&mut self, live: bool, cx: &mut Context<Self>) -> AnyElement {
-        let (queue, settings, left) = {
+        let settings = self.player().shown().and_then(|z| z.settings);
+        let (body, count) = self.next_up(live, cx);
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                heading("接下来")
+                    .when(count > 0, |d| d.child(faint(format!("{count} 首"))))
+                    .child(div().flex_1())
+                    .children(settings.map(|s| self.toggles(s, live, cx))),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    /// The list of that, or why there is none; and how many there are.
+    pub(super) fn next_up(&mut self, live: bool, cx: &mut Context<Self>) -> (AnyElement, u64) {
+        let (queue, left) = {
             let player = self.player();
-            let zone = player.shown();
-            let settings = zone.and_then(|z| z.settings);
-            let left = zone.and_then(|z| z.queue).unwrap_or(0);
-            (player.queue().cloned(), settings, left)
+            let left = player.shown().and_then(|z| z.queue).unwrap_or(0);
+            (player.queue().cloned(), left)
         };
         let items = queue.map(|q| (q.ask, q.items));
-        let (body, count) = match items {
+        match items {
             Some((ask, Items::Told(items))) => {
-                // What plays is on the left. If it couldn't be read, all the items are next.
+                // If what plays couldn't be read, all the items are next.
                 let start = usize::from(items.first().is_some_and(|i| i.first));
                 let next = &items[start..];
                 self.rows = next.iter().map(|i| Row::Queued(ask, i.id)).collect();
@@ -210,20 +245,7 @@ impl Board {
                 0,
             ),
             _ => (waiting().into_any_element(), 0),
-        };
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
-                heading("接下来")
-                    .when(count > 0, |d| d.child(faint(format!("{count} 首"))))
-                    .child(div().flex_1())
-                    .children(settings.map(|s| self.toggles(s, live, cx))),
-            )
-            .child(body)
-            .into_any_element()
+        }
     }
 
     fn queue_rows(
@@ -234,9 +256,13 @@ impl Board {
         live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // In the panel it is said after the last what comes then.
+        let count = self.rows.len() + usize::from(self.panel.is_some());
         let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
             let one = |n: usize| {
-                let item = &items[start + n];
+                let Some(item) = items.get(start + n) else {
+                    return board.after_all(live, cx).into_any_element();
+                };
                 let id = item.id;
                 let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().play_from(ask, id);
@@ -253,7 +279,7 @@ impl Board {
             };
             range.map(one).collect::<Vec<_>>()
         });
-        uniform_list("queue", self.rows.len(), rows)
+        uniform_list("queue", count, rows)
             .track_scroll(&self.list)
             .flex_1()
             .min_h_0()
@@ -261,74 +287,100 @@ impl Board {
             .into_any_element()
     }
 
-    fn toggles(&self, now: Settings, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A button for one of the zone's settings, `size` wide.
+    #[allow(clippy::too_many_arguments)]
+    fn toggle(
+        &self,
+        id: &'static str,
+        (of, size): (&'static str, f32),
+        on: bool,
+        words: &'static str,
+        name: &'static str,
+        to: serde_json::Value,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let tint = self.tint();
-        let toggle =
-            |id: &'static str, of, on: bool, words: &'static str, name, to: serde_json::Value| {
-                let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
-                    board.player().set(name, to.clone());
-                });
-                let color = match (live, on) {
-                    (false, _) => theme::faint(),
-                    (_, true) => tint.color,
-                    (_, false) => theme::soft(),
-                };
-                div()
-                    .id(id)
-                    .debug_selector(|| id.into())
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(7.))
-                    .when(on, |d| d.bg(tint.color.opacity(0.15)))
-                    .child(icon(of, 16., color))
-                    .tooltip(tip(words))
-                    .when(live, |d| {
-                        d.when(!on, |d| d.hover(|s| s.bg(theme::fill())))
-                            .on_click(set)
-                    })
-            };
+        let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+            board.player().set(name, to.clone());
+        });
+        let color = match (live, on) {
+            (false, _) => theme::faint(),
+            (_, true) => tint.color,
+            (_, false) => theme::soft(),
+        };
+        div()
+            .id(id)
+            .debug_selector(|| id.into())
+            .size(px(size))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(size / 4.))
+            .when(on, |d| d.bg(tint.color.opacity(0.15)))
+            .child(icon(of, size * 0.58, color))
+            .tooltip(tip(words))
+            .when(live, |d| {
+                d.when(!on, |d| d.hover(|s| s.bg(theme::fill())))
+                    .on_click(set)
+            })
+    }
+
+    pub(super) fn shuffle(
+        &self,
+        now: Settings,
+        size: f32,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (on, of) = (now.shuffle, (icons::shuffle, size));
+        let words = if on {
+            "随机播放：开"
+        } else {
+            "随机播放"
+        };
+        self.toggle("shuffle", of, on, words, "shuffle", (!on).into(), live, cx)
+    }
+
+    pub(super) fn again(
+        &self,
+        now: Settings,
+        size: f32,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (of, words, to) = match now.again {
             Again::Disabled => (icons::again, "循环播放", "loop"),
             Again::Loop => (icons::again, "正在循环全部，按一下只循环这一首", "loop_one"),
             Again::LoopOne => (icons::again_one, "正在循环这一首，按一下关闭", "disabled"),
         };
-        let shuffle = match now.shuffle {
-            true => "随机播放：开",
-            false => "随机播放",
-        };
-        let radio = match now.radio {
+        let on = now.again != Again::Disabled;
+        self.toggle("loop", (of, size), on, words, "loop", to.into(), live, cx)
+    }
+
+    pub(super) fn radio(
+        &self,
+        now: Settings,
+        of: (&'static str, f32),
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let on = now.radio;
+        let words = match on {
             true => "Roon Radio：开。队列播完后继续放类似的音乐",
             false => "Roon Radio：队列播完后继续放类似的音乐",
         };
+        self.toggle("radio", of, on, words, "auto_radio", (!on).into(), live, cx)
+    }
+
+    fn toggles(&self, now: Settings, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .gap(px(4.))
-            .child(toggle(
-                "shuffle",
-                icons::shuffle,
-                now.shuffle,
-                shuffle,
-                "shuffle",
-                (!now.shuffle).into(),
-            ))
-            .child(toggle(
-                "loop",
-                of,
-                now.again != Again::Disabled,
-                words,
-                "loop",
-                to.into(),
-            ))
-            .child(toggle(
-                "radio",
-                icons::radio,
-                now.radio,
-                radio,
-                "auto_radio",
-                (!now.radio).into(),
-            ))
+            .child(self.shuffle(now, 28., live, cx))
+            .child(self.again(now, 28., live, cx))
+            .child(self.radio(now, (icons::radio, 28.), live, cx))
     }
 
     /// The round button that plays a row.
@@ -472,23 +524,29 @@ impl Board {
     }
 
     /// What was found, a few of each kind.
-    fn found(&mut self, live: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn found(&mut self, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let Some(found) = self.finder.found().filter(|_| self.waits.is_none()) else {
             return waiting().into_any_element();
         };
-        if found.sections.is_empty() {
+        let (sections, few) = self.sections(&found);
+        if sections.is_empty() {
             return match (found.busy, found.failed) {
                 (true, _) => waiting().into_any_element(),
                 (_, true) => {
                     note("没能搜索", "Roon 没有回答，按 Enter 再试一次").into_any_element()
+                }
+                _ if !found.sections.is_empty() => {
+                    let what = kind(self.panel.as_ref().and_then(|p| p.only));
+                    let none = format!("没有找到叫「{}」的{what}", found.text);
+                    note(&none, "看看「全部」里有什么").into_any_element()
                 }
                 _ => note(&format!("没有找到「{}」", found.text), "换个关键词试试")
                     .into_any_element(),
             };
         }
         let mut lines: Vec<AnyElement> = Vec::new();
-        for (at, section) in found.sections.iter().enumerate() {
-            let more = section.more || section.entries.len() > FEW;
+        for (at, section) in sections.iter().enumerate() {
+            let more = section.more || section.entries.len() > few;
             let tint = self.tint();
             let all = section.clone();
             let all = cx.listener(move |board, _: &ClickEvent, _, cx| board.open_all(&all, cx));
@@ -510,7 +568,7 @@ impl Board {
                     )
                 });
             lines.push(head.mx(px(-12.)).into_any_element());
-            for entry in section.entries.iter().take(FEW) {
+            for entry in section.entries.iter().take(few) {
                 let n = self.rows.len();
                 self.rows.push(Row::Entry(Box::new(entry.clone())));
                 lines.push(self.entry(n, entry, live, cx));
@@ -531,7 +589,12 @@ impl Board {
     }
 
     /// One list of it.
-    fn opened(&mut self, opened: Opened, live: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn opened(
+        &mut self,
+        opened: Opened,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let back = cx.listener(|board, _: &ClickEvent, _, cx| {
             board.finder.back();
             board.chosen = None;
@@ -618,7 +681,7 @@ impl Board {
     }
 
     /// Before there is a zone to show.
-    fn before(&mut self, view: View, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn before(&mut self, view: View, cx: &mut Context<Self>) -> AnyElement {
         match view {
             View::Zones(zones) | View::Lost(zones) if !zones.all.is_empty() => {
                 self.zones(&zones, cx)
@@ -708,42 +771,50 @@ impl Board {
             .when(!words.is_empty(), |d| {
                 d.child(div().px(px(8.)).text_color(theme::soft()).child(words))
             })
-            .child(
-                div()
-                    .mt(px(14.))
-                    .px(px(8.))
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .h(px(32.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .bg(theme::fill())
-                            .child(self.address.clone()),
-                    )
-                    .child(
-                        div()
-                            .id("connect")
-                            .debug_selector(|| "connect".into())
-                            .h(px(32.))
-                            .px(px(16.))
-                            .flex()
-                            .items_center()
-                            .rounded(px(8.))
-                            .bg(tint.color)
-                            .text_color(tint.on)
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(connect)
-                            .child("连接"),
-                    ),
-            )
+            // There it is typed in FinalTools' box.
+            .when(self.panel.is_some(), |d| {
+                let how = "也可以在上面的输入框里写它的地址，例如 192.168.1.10，再按 Enter";
+                let how = div().px(px(8.)).pt(px(14.)).child(how);
+                d.child(how.text_color(theme::soft()))
+            })
+            .when(self.panel.is_none(), |d| {
+                d.child(
+                    div()
+                        .mt(px(14.))
+                        .px(px(8.))
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(32.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .bg(theme::fill())
+                                .child(self.address.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("connect")
+                                .debug_selector(|| "connect".into())
+                                .h(px(32.))
+                                .px(px(16.))
+                                .flex()
+                                .items_center()
+                                .rounded(px(8.))
+                                .bg(tint.color)
+                                .text_color(tint.on)
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(connect)
+                                .child("连接"),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
     /// The keys that work in other programs.
-    fn hotkeys(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn hotkeys(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let known = self.player().keys().cloned();
         let back = cx.listener(|board, _: &ClickEvent, window, cx| {
             (board.keys, board.setting, board.wrong) = (false, None, None);
@@ -863,7 +934,7 @@ fn line() -> gpui::Div {
         .gap(px(8.))
 }
 
-fn faint(words: impl Into<gpui::SharedString>) -> gpui::Div {
+pub(super) fn faint(words: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .text_size(px(12.))
         .text_color(theme::soft())
@@ -946,7 +1017,7 @@ fn waiting() -> gpui::Div {
 }
 
 /// Something to say in place of a list.
-fn note(what: &str, how: &str) -> gpui::Div {
+pub(super) fn note(what: &str, how: &str) -> gpui::Div {
     div()
         .flex_1()
         .debug_selector(|| "note".into())

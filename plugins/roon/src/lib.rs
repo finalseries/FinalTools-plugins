@@ -49,6 +49,7 @@ use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::{RecordOutcome, RequestId, ToPlugin};
 use ft_plugin_guest::core::strip::Act;
+use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin, Remote};
 
 use app::Ask;
@@ -137,6 +138,8 @@ pub struct Begin {
     pub kept: Kept,
     /// Whether the host keeps records.
     pub keeps: bool,
+    /// Whether the window has a place in FinalTools' panel.
+    pub hosted: bool,
     pub remote: Remote,
 }
 
@@ -208,10 +211,10 @@ impl Engine {
     pub fn stay(&mut self, remote: Remote) {
         self.strips = Some(remote.clone());
         if let Some(kept) = self.store.read().filter(Kept::may_connect) {
-            let keeps = false;
             self.begin(Begin {
                 kept,
-                keeps,
+                keeps: false,
+                hosted: false,
                 remote,
             });
         }
@@ -229,6 +232,23 @@ impl Engine {
         lock(&open.running.player).watched = true;
         let _ = open.running.orders.send(Input::Order(Order::Now));
         open.running.clone()
+    }
+
+    /// What the window is for, while there is one.
+    pub fn running(&self) -> Option<Running> {
+        self.open.as_ref().map(|o| o.running.clone())
+    }
+
+    pub fn player(&self) -> Option<Arc<Mutex<Player>>> {
+        self.open.as_ref().map(|o| o.running.player.clone())
+    }
+
+    /// The panel is closed and a window stays. The host takes a record only with a panel; the file has it, and is the newer one
+    /// next time.
+    pub fn panel_closed(&self) {
+        if let Some(open) = &self.open {
+            open.keeps.store(false, Ordering::Relaxed);
+        }
     }
 
     /// The window is gone. What it was for goes with it, unless it is for the strip as well.
@@ -260,6 +280,7 @@ impl Engine {
             kept,
             keeps,
             remote,
+            ..
         } = begin;
         let ((alive, over), (alive_too, gone)) = (channel::<()>(), channel::<()>());
         let alive = (alive, alive_too);
@@ -361,12 +382,18 @@ impl Plugin for Roon {
                 let begin = Begin {
                     kept,
                     keeps: record.is_some(),
+                    hosted: host.is_hosted(),
                     remote: host.remote(),
                 };
                 app::ask(Ask::Show(self.0.clone(), Box::new(begin), host.dark()));
             }
             // What was typed after the keyword.
             ToPlugin::Input { text } => app::ask(Ask::Search(text)),
+            ToPlugin::Event {
+                event: event @ Event::Key { .. },
+            } => app::ask(Ask::Key(event)),
+            // With a window of its own the panel was none.
+            ToPlugin::Close if host.is_hosted() => app::ask(Ask::Leave),
             _ => {}
         }
     }
@@ -451,6 +478,7 @@ mod tests {
     fn begin(kept: Option<Kept>) -> Begin {
         Begin {
             keeps: kept.is_some(),
+            hosted: false,
             kept: kept.unwrap_or_default(),
             remote: Host::default().remote(),
         }

@@ -15,6 +15,8 @@ use crate::link::{Input, News};
 use crate::sood::Server;
 use crate::zones::Zones;
 
+mod panel;
+
 struct Test {
     player: Arc<Mutex<Player>>,
     inputs: Sender<Input>,
@@ -80,6 +82,14 @@ fn until(board: &Entity<Board>, cx: &mut VisualTestContext, is: impl Fn(&mut Boa
 }
 
 fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
+    open_as(None, (WIDE, HIGH), cx)
+}
+
+fn open_as(
+    place: Option<Place>,
+    (wide, high): (f32, f32),
+    cx: &mut TestAppContext,
+) -> (Test, Entity<Board>, &mut VisualTestContext) {
     let (to, inputs) = channel::<Input>();
     let (say, orders) = channel();
     let library = Arc::new(Mutex::new(Library::new(&SONGS)));
@@ -113,9 +123,9 @@ fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext
         orders: to.clone(),
     };
     let (board, cx) = cx.add_window_view(|window, cx| {
-        Board::new(running, Arc::new(|| ()), Rc::default(), window, cx)
+        Board::new(running, Arc::new(|| ()), Rc::default(), place, window, cx)
     });
-    cx.simulate_resize(size(px(WIDE), px(HIGH)));
+    cx.simulate_resize(size(px(wide), px(high)));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
     let zones = Zones::default();
@@ -132,17 +142,21 @@ fn open(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext
 /// With two zones, the first of them playing, and a queue of three.
 fn playing(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
     let (mut t, board, cx) = open(cx);
+    plays(&mut t, &board, cx);
+    (t, board, cx)
+}
+
+fn plays(t: &mut Test, board: &Entity<Board>, cx: &mut VisualTestContext) {
     let mut first = zone(1, "playing", "歌", 30);
     first["is_seek_allowed"] = json!(true);
     first["is_next_allowed"] = json!(true);
     first["queue_items_remaining"] = json!(3);
     first["outputs"][0]["can_group_with_output_ids"] = json!(["o1", "o2"]);
-    t.zones(json!([first, zone(2, "paused", "B", 40)]), &board, cx);
+    t.zones(json!([first, zone(2, "paused", "B", 40)]), board, cx);
     let items: Vec<Value> = (7..10).map(|n| json!({"queue_item_id": n})).collect();
     let items = Some(crate::queue::items(&json!({"items": items})));
-    t.news(News::Queue { ask: 1, items }, &board, cx);
+    t.news(News::Queue { ask: 1, items }, board, cx);
     assert_eq!(t.ordered(), []);
-    (t, board, cx)
 }
 
 fn at(id: &'static str, cx: &mut VisualTestContext) -> Bounds<Pixels> {
