@@ -28,12 +28,20 @@ struct Change {
     when: Instant,
 }
 
+impl Change {
+    fn bytes(&self) -> usize {
+        self.gone.len() + self.new.len()
+    }
+}
+
 pub struct Buffer {
     lines: Vec<String>,
     /// Where the selection began, and where it goes on.
     pub anchor: Place,
     pub caret: Place,
     done: Vec<Change>,
+    /// Bytes of deleted and inserted text in `done` alone.
+    held: usize,
     undone: Vec<Change>,
     /// Every text gets a number, and undo goes back to the old one: equal numbers are equal texts.
     revision: u64,
@@ -81,6 +89,7 @@ impl Buffer {
             anchor: Place::default(),
             caret: Place::default(),
             done: Vec::new(),
+            held: 0,
             undone: Vec::new(),
             revision: 0,
             next: 1,
@@ -158,6 +167,7 @@ impl Buffer {
         let end = self.put(range.clone(), &text);
         (self.anchor, self.caret) = (end, end);
         self.undone.clear();
+        self.held += gone.len() + text.len();
         let numbers = (self.revision, self.next);
         self.revision = self.next;
         self.next += 1;
@@ -186,10 +196,8 @@ impl Buffer {
             numbers,
             when: Instant::now(),
         });
-        let mut held: usize = self.done.iter().map(|c| c.gone.len() + c.new.len()).sum();
-        while held > MEMORY && self.done.len() > 1 {
-            let first = self.done.remove(0);
-            held -= first.gone.len() + first.new.len();
+        while self.held > MEMORY && self.done.len() > 1 {
+            self.held -= self.done.remove(0).bytes();
         }
     }
 
@@ -201,6 +209,7 @@ impl Buffer {
         self.put(change.from..end, &change.gone);
         (self.anchor, self.caret) = change.was;
         self.revision = change.numbers.0;
+        self.held -= change.bytes();
         self.undone.push(change);
         true
     }
@@ -213,6 +222,7 @@ impl Buffer {
         let end = self.put(change.from..end, &change.new);
         (self.anchor, self.caret) = (end, end);
         self.revision = change.numbers.1;
+        self.held += change.bytes();
         self.done.push(change);
         true
     }
@@ -416,6 +426,37 @@ mod tests {
 
     fn at(line: usize, at: usize) -> Place {
         Place { line, at }
+    }
+
+    #[test]
+    fn held_counts_only_undoable_text() {
+        let check = |b: &Buffer| {
+            let bytes: usize = b.done.iter().map(|c| c.gone.len() + c.new.len()).sum();
+            assert_eq!(b.held, bytes);
+        };
+        let mut b = Buffer::new("old");
+        b.select_all();
+        b.insert("字\r\n");
+        check(&b);
+        b.insert("a");
+        b.insert("é");
+        assert_eq!(b.done.len(), 2);
+        check(&b);
+        b.delete(false, false);
+        check(&b);
+        assert!(b.undo());
+        check(&b);
+        assert!(b.undo());
+        check(&b);
+        assert!(b.redo());
+        check(&b);
+        b.insert("!");
+        assert!(!b.redo());
+        check(&b);
+        while b.undo() {
+            check(&b);
+        }
+        assert_eq!(b.text(), "old");
     }
 
     #[test]
