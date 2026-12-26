@@ -594,6 +594,17 @@ pub fn remove(
                     return;
                 };
                 let (from, to) = ((*r1, *c1), (*r2, *c2));
+                if from == to {
+                    // Check the physical cell before cell() invalidates the table and row sources.
+                    if table.rows.get(*r1).is_none_or(|row| *c1 >= row.cells.len()) {
+                        return;
+                    }
+                    if let Some(cell) = cell(table, *r1, *c1) {
+                        remove(&mut cell.blocks, (in_a, a.1), (in_b, b.1), gone);
+                        close(&mut cell.blocks);
+                    }
+                    return;
+                }
                 for (y, x) in cells(table) {
                     if (y, x) < from || (y, x) > to {
                         continue;
@@ -601,10 +612,7 @@ pub fn remove(
                     let Some(cell) = cell(table, y, x) else {
                         continue;
                     };
-                    if from == to {
-                        remove(&mut cell.blocks, (in_a, a.1), (in_b, b.1), gone);
-                        close(&mut cell.blocks);
-                    } else if (y, x) == from {
+                    if (y, x) == from {
                         trim_cell(&mut cell.blocks, (in_a, a.1), true, gone);
                     } else if (y, x) == to {
                         trim_cell(&mut cell.blocks, (in_b, b.1), false, gone);
