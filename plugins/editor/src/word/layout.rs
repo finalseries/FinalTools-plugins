@@ -56,12 +56,35 @@ impl Shown {
         before.map_or_else(|| self.place(0), |i| i + 1)
     }
 
+    pub(super) fn place_range(&self, (a, b): (usize, usize)) -> (usize, usize) {
+        (self.place(a), self.place(b))
+    }
+
     /// The place in the paragraph of one in what is shown.
     pub fn offset(&self, at: usize) -> usize {
         let mut all = (0..at.min(self.chars.len())).rev();
         all.find(|&i| self.own[i])
             .map_or(0, |i| self.off[i] as usize + 1)
     }
+}
+
+#[test]
+fn search_ranges_in_the_shown_paragraph() {
+    let mut shown = Shown::default();
+    let look = Rc::new(Look::default());
+    shown.push("1.\t", &look, 0, 0, false);
+    shown.push("A", &look, 0, 1, true);
+    // Two hidden characters, then an object with a three-character label.
+    shown.push("[图]", &look, 3, 0, true);
+    shown.push("ni", &look, 4, 0, false);
+    shown.composing = Some((7, 9));
+    shown.push("好\nB", &look, 4, 1, true);
+
+    assert_eq!(shown.place_range((0, 1)), (3, 4));
+    assert_eq!(shown.place_range((1, 3)), (4, 4));
+    assert_eq!(shown.place_range((3, 4)), (4, 7));
+    assert_eq!(shown.place_range((4, 5)), (7, 10));
+    assert_eq!(shown.place_range((3, 7)), (4, 12));
 }
 
 pub struct Piece {

@@ -911,13 +911,15 @@ impl WordView {
             spans.into_iter().map(|(p, a, b)| (p, (a, b))).collect();
         let hits = self.hits.as_ref().map(|h| &h.2);
         let mut shots = Vec::new();
+        let mut marks = Vec::new();
         for p in self.sheet.pars.iter().filter(|p| on(p.y, p.par.h)) {
-            let place = |at: usize| p.par.shown.place(at);
+            let place = |&range| p.par.shown.place_range(range);
             let chosen = spans
                 .get(&p.path)
                 .filter(|s| s.0 < s.1 || many && self.editor.selected());
-            let chosen = chosen.map(|s| (place(s.0), place(s.1)));
+            let chosen = chosen.map(place);
             let hits = hits.and_then(|h| h.get(&p.path));
+            marks.clear();
             for l in p.par.lines.iter().filter(|l| on(p.y + l.y, l.h)) {
                 let y = p.y + l.y;
                 for &(a, b, color) in &l.backs {
@@ -930,8 +932,12 @@ impl WordView {
                         window.paint_quad(fill(rect(p.x + a, y, wide, l.h), color));
                     }
                 };
-                for &(a, b) in hits.into_iter().flatten() {
-                    mark(place(a), place(b), 0., theme::marked());
+                // Only the first visible line needs to place the paragraph's hits.
+                if let Some(hits) = hits.filter(|_| marks.is_empty()) {
+                    marks.extend(hits.iter().map(place));
+                }
+                for &(a, b) in &marks {
+                    mark(a, b, 0., theme::marked());
                 }
                 if let Some((a, b)) = chosen {
                     let color = if hits.is_some() {
