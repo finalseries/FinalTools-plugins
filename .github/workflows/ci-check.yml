@@ -88,6 +88,14 @@ jobs:
         if: inputs.shard == 'lint'
         run: tools/ci-shards.sh --check
 
+      - name: Check that the release build uses the same Rust toolchain
+        if: inputs.shard == 'lint'
+        run: |
+          if ! grep -Fxq "  RUSTUP_TOOLCHAIN: $RUSTUP_TOOLCHAIN" .github/workflows/ci.yml; then
+            echo "::error::Pin the same RUSTUP_TOOLCHAIN in ci.yml and ci-check.yml."
+            exit 1
+          fi
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: ${{ inputs.shard == 'lint' && 'lint' || format('test-{0}', inputs.shard) }}
