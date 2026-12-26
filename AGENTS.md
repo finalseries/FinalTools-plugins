@@ -1,6 +1,8 @@
 # FinalTools 插件開發
 
-`finalseries/FinalTools-plugins` 是公開倉庫，插件是用 Rust 寫的原生 Windows 程式。CI 只用 GitHub 託管的 `windows-latest`，禁止接入 MSI 或其他自架 Runner。只發布 CI 從 `main` 編出的插件包，不發布本機編的（`docs/store.md`）。
+`finalseries/FinalTools-plugins` 是公開倉庫，插件是用 Rust 寫的原生 Windows 程式。同倉庫 PR 的 lint、測試和獨立快取預熱可用 Blacksmith 的 4 vCPU Windows 2025。其餘工作只用 GitHub 託管的 `windows-latest`，禁止接入 MSI 或其他自架 Runner。只發布 CI 從 `main` 編出的插件包，不發布本機編的（`docs/store.md`）。
+
+Blacksmith 的 GitHub Actions 花費上限保持 $0，選「Block new work」。工作在第一步前被拒時，該項 PR 檢查自動改在 GitHub 執行。已開始的檢查失敗仍會擋住 PR。若服務中斷，將倉庫 Actions 變數 `BLACKSMITH_DISABLED` 設成 `true`，重新執行 CI。解除後若需重建快取，可在 `main` 手動執行「Warm Blacksmith cache」。
 
 ## 本機開發（MSI / yohan）
 

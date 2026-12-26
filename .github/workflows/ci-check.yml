@@ -1,0 +1,149 @@
+name: Windows check
+
+on:
+  workflow_call:
+    inputs:
+      shard:
+        type: string
+        required: true
+      warm:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.0
+  SHARD: ${{ inputs.shard }}
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # At the organization's $0 hard limit Blacksmith rejects jobs before the first step.
+  # Each check falls back independently, including when the limit is reached mid-matrix.
+  blacksmith:
+    if: >-
+      vars.BLACKSMITH_DISABLED != 'true' &&
+      ((inputs.warm && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.actor != 'dependabot[bot]'))
+    runs-on: blacksmith-4vcpu-windows-2025
+    continue-on-error: ${{ !inputs.warm }}
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+      passed: ${{ steps.finish.outputs.passed }}
+    steps: &verify
+      - name: Start check
+        id: start
+        run: |
+          if [[ "$PREVIOUSLY_STARTED" == true ]]; then
+            echo "::error::The Blacksmith check started and failed. See its log above."
+            exit 1
+          fi
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          if [[ "$SHARD" != lint ]]; then
+            echo "CARGO_PROFILE_DEV_DEBUG=0" >> "$GITHUB_ENV"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ inputs.shard != 'lint' && 1 || 0 }}
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          components=()
+          if [[ "$SHARD" == lint ]]; then components=(--component rustfmt,clippy); fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal "${components[@]}"
+
+      - name: Check formatting of changed Rust files
+        if: inputs.shard == 'lint'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ -n "$BASE" ]]; then
+            range="$BASE...HEAD"
+          elif [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            range="$BEFORE..$GITHUB_SHA"
+          else
+            # Manual run or initial push. Check the selected commit against its first parent.
+            parent=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -t tree /dev/null)
+            range="$parent..HEAD"
+          fi
+          # Preserve upstream vendor formatting and leave untouched modules alone.
+          git diff --name-only --diff-filter=ACMR -z "$range" -- '*.rs' ':(exclude)vendor/**' > "$RUNNER_TEMP/rust-files"
+          mapfile -d '' -t files < "$RUNNER_TEMP/rust-files"
+          if (( ${#files[@]} )); then
+            rustfmt --edition 2021 --check --config skip_children=true -- "${files[@]}"
+          else
+            echo "No changed Rust files outside vendor/."
+          fi
+
+      - name: Check that the test shards cover every crate
+        if: inputs.shard == 'lint'
+        run: tools/ci-shards.sh --check
+
+      - name: Check that the release build uses the same Rust toolchain
+        if: inputs.shard == 'lint'
+        run: |
+          if ! grep -Fxq "  RUSTUP_TOOLCHAIN: $RUSTUP_TOOLCHAIN" .github/workflows/ci.yml; then
+            echo "::error::Pin the same RUSTUP_TOOLCHAIN in ci.yml and ci-check.yml."
+            exit 1
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ inputs.shard == 'lint' && 'lint' || format('test-{0}', inputs.shard) }}
+          save-if: ${{ env.SAVE_CACHE }}
+
+      # This repository's own crates (`default-members`).
+      - if: inputs.shard == 'lint'
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - if: inputs.shard == 'lint'
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check dependencies against the base branch policy
+        if: inputs.shard == 'lint'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          git show "$BASE:deny.toml" > "$RUNNER_TEMP/deny.toml"
+          cargo deny --config "$RUNNER_TEMP/deny.toml" check
+
+      # plugins/*/tests/host.rs builds the release programs into target/plugins, where the pack finds them.
+      - name: Test the crates of the shard
+        if: inputs.shard != 'lint'
+        run: |
+          crates=$(tools/ci-shards.sh "$SHARD")
+          echo "cargo test --locked $crates"
+          cargo test --locked $crates
+          # Where a shard that has grown slow shows (tools/ci-shards.sh says what to do about it).
+          echo "test ($SHARD): $SECONDS s for $crates" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pack the plug-ins of the shard
+        if: inputs.shard != 'lint'
+        run: |
+          plugins=$(tools/ci-shards.sh --plugins "$SHARD")
+          if [[ -n "$plugins" ]]; then tools/pack.sh $plugins; else echo "No plug-in in this shard."; fi
+
+      - name: Record success
+        id: finish
+        run: echo "passed=true" >> "$GITHUB_OUTPUT"
+
+  # A rejected job has no start marker. Once it has started, a failing check must
+  # block the PR, even if the same tests might pass on a second machine.
+  hosted:
+    needs: blacksmith
+    if: >-
+      !cancelled() && !inputs.warm && needs.blacksmith.outputs.passed != 'true'
+    runs-on: windows-latest
+    env:
+      PREVIOUSLY_STARTED: ${{ needs.blacksmith.outputs.started }}
+    steps: *verify
