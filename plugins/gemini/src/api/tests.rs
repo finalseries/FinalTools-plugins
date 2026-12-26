@@ -136,17 +136,19 @@ fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
     let mut forgot = turn.clone();
     forgot.forget_steps();
 
+    // Other crates can enable serde_json's preserve_order. Spell out the plug-in's key order
+    // for the messages we make, leaving the service's steps in their own order.
     let question =
-        json!({"type": "user_input", "content": [{"type": "text", "text": turn.question}]});
-    let words = json!({"type": "model_output", "content": [{"type": "text", "text": turn.answer}]});
-    let expected = json!({"model": model, "store": false, "input": [
+        json!({"content": [{"text": turn.question, "type": "text"}], "type": "user_input"});
+    let words = json!({"content": [{"text": turn.answer, "type": "text"}], "type": "model_output"});
+    let expected = json!({"input": [
         question, reply["steps"][0], reply["steps"][1],
         question, words, question, words,
-        {"type": "user_input", "content": [{"type": "text", "text": ""}]}
-    ]});
+        {"content": [{"text": "", "type": "text"}], "type": "user_input"}
+    ], "model": model, "store": false});
     let sent = request(who, model, &[turn, other, forgot], "");
-    assert_eq!(sent, expected.to_string().as_bytes());
     assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
+    assert_eq!(std::str::from_utf8(&sent).unwrap(), expected.to_string());
 }
 
 #[test]

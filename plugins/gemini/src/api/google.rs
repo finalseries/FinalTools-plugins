@@ -16,7 +16,7 @@ pub fn headers(key: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-// Keep the field order of the JSON maps. Borrow the history so each step is written straight to the body.
+// Match the sorted JSON keys of the standalone plug-in. Borrow the history to write each step as received.
 #[derive(Serialize)]
 struct Request<'a> {
     input: Vec<Input<'a>>,
