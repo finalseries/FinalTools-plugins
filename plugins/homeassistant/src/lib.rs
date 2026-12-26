@@ -1,7 +1,8 @@
 //! Home Assistant, a FinalTools plug-in: the devices of the person's own Home Assistant, to look at and to use.
 //!
-//! What is typed in FinalTools finds a device, and Enter turns it on or off ([`panel`]). A person who wants the whole house to
-//! look at has [`window`] instead, a process of its own, which is also where they sign in. With both closed nothing runs.
+//! What is typed in FinalTools finds a device, and Enter turns it on or off. All of it is one window that stands in FinalTools'
+//! panel ([`window`]); a FinalTools from before it had a place for one gets the same things as a list of its own components
+//! ([`panel`]). When it is closed nothing runs.
 //!
 //! A thread ([`link`]) speaks with that one Home Assistant ([`socket`]) and nobody else, as the person who signed in ([`login`]).
 
@@ -16,22 +17,27 @@ extern crate self as homeassistant;
 mod house;
 
 pub mod address;
+mod app;
 pub mod home;
 pub mod http;
 mod icons;
 pub mod kept;
 pub mod link;
 pub mod login;
+#[path = "../../../shared/mail.rs"]
+mod mail;
 pub mod net;
 pub mod panel;
 mod plugin;
+pub mod sign_in;
 pub mod socket;
 mod tls;
+mod token;
 #[allow(unsafe_code)]
 pub mod win;
 pub mod window;
 
-pub use plugin::HomeAssistant;
+pub use app::run;
 
 /// Bytes nobody can guess.
 pub fn random<const N: usize>() -> [u8; N] {

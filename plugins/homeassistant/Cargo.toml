@@ -1,11 +1,11 @@
 [package]
 name = "homeassistant"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Home Assistant, the FinalTools plug-in: the devices of the person's own Home Assistant, in the panel and in a window."
+description = "Home Assistant, the FinalTools plug-in: the devices of the person's own Home Assistant, in the panel."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `homeassistant.exe`.
 [[bin]]
@@ -14,9 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
-# The window beside the panel, by itself.
+# The window that stands in the panel.
 own-window = { path = "../../crates/own-window", version = "0.0.0" }
-line-field = { path = "../../crates/line-field", version = "0.1.0" }
 shown-pictures = { path = "../../crates/shown-pictures", version = "0.1.0" }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
@@ -43,5 +42,6 @@ features = [
 [dev-dependencies]
 # FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
 ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
-# A window that is not on the screen, for `src/window/tests.rs`.
+# A window that is not on the screen, for `src/window/tests.rs`, and pictures of one.
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11", "test-support"] }

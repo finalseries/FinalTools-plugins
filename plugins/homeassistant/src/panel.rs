@@ -1,8 +1,9 @@
-//! The panel in FinalTools: a device is typed and Enter turns it on or off. With nothing typed the favourites are there, or
-//! what is in one of the areas. What needs more than a press has a page of its own, and what lets somebody in asks first.
+//! The panel for a FinalTools that has no place for the window ([`crate::window`]): a device is typed and Enter turns it on
+//! or off. With nothing typed the favourites are there, or what is in one of the areas. What needs more than a press has a page of its own, and what lets somebody in asks first.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,8 @@ use crate::icons;
 use crate::kept::{Account, Chosen, Folder};
 use crate::link::{Link, Said, Status, View};
 use crate::net::Trouble;
-use crate::win::simplified;
+use crate::sign_in::{self, SignIn, Waits, Ways};
+use crate::token;
 
 /// Rows at once. Who does not find it among them types another word.
 const MAX_ROWS: usize = 100;
@@ -30,11 +32,10 @@ const TWICE: Duration = Duration::from_millis(600);
 
 /// What the panel needs of the computer.
 pub trait Desktop: Send {
-    /// Has the window come up and closes the panel then, unless it is to `stay` by that time. Whether it was started.
-    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool;
-    /// Tells the window, if it is there, that there is something for it.
-    fn tell(&self, folder: &Folder);
-    fn browse(&self, address: &str) -> bool;
+    /// To sign in, and to show Home Assistant's own page.
+    fn ways(&self) -> Ways;
+    /// Has [`Panel::renewed`] called.
+    fn wake(&self) -> Sender<()>;
     /// True inside once Enter is not held down.
     fn let_go(&self) -> Arc<AtomicBool>;
     fn link(&self, account: Account) -> Link;
@@ -54,6 +55,9 @@ pub struct Panel {
     desktop: Box<dyn Desktop>,
     folder: Folder,
     account: Option<Account>,
+    /// As it is in its field, and as the field began.
+    address: String,
+    first: String,
     chosen: Chosen,
     pub link: Option<Link>,
     text: String,
@@ -65,8 +69,11 @@ pub struct Panel {
     /// The ids of the areas as they were drawn last, which is what the person chose from.
     areas: Vec<String>,
     said: Option<Said>,
-    /// The window is on its way, and the panel goes when it is there. True inside when the person would rather stay.
-    leaving: Option<Arc<AtomicBool>>,
+    sign_in: SignIn,
+    /// Where it is looked for them already.
+    looks: bool,
+    /// The person pastes a token.
+    token: Option<token::Page>,
     pictures: Pictures,
     /// Which of the icons are among them.
     icons: HashSet<usize>,
@@ -87,6 +94,10 @@ const ASSIST: &str = "assist";
 impl Panel {
     pub fn new(remote: Remote, desktop: Box<dyn Desktop>, folder: Folder) -> Panel {
         let account = folder.account();
+        let wake = desktop.wake();
+        let sign_in = SignIn::new(desktop.ways(), move || {
+            let _ = wake.send(());
+        });
         let mut panel = Panel {
             chosen: folder.chosen(),
             link: None,
@@ -94,23 +105,23 @@ impl Panel {
             desktop,
             folder,
             account,
+            address: String::new(),
+            first: String::new(),
             text: String::new(),
             entered: false,
             page: Page::List,
             from: None,
             areas: Vec::new(),
             said: None,
-            leaving: None,
+            sign_in,
+            looks: false,
+            token: None,
             pictures: Pictures::default(),
             icons: HashSet::new(),
             rows: Vec::new(),
             drawn: None,
             closed: false,
         };
-        // Without the window there is still the panel.
-        if panel.chosen.window && panel.leave() {
-            return panel;
-        }
         if let Some(account) = panel.account.clone() {
             panel.link = Some(panel.desktop.link(account));
         }
@@ -120,7 +131,7 @@ impl Panel {
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) -> Option<Link> {
         self.closed = true;
-        self.cancel_leave();
+        self.sign_in.give_up();
         self.link.take()
     }
 
@@ -128,15 +139,26 @@ impl Panel {
         self.text = text.into();
         self.page = Page::List;
         (self.said, self.entered) = (None, false);
-        if self.leaving.is_some() {
-            self.folder.put_ask(text, self.remote.dark());
-            self.desktop.tell(&self.folder);
-        }
         self.draw();
     }
 
-    /// Something is new in the view.
+    /// Nobody Home Assistant would let in is here.
+    fn signed_out(&self) -> bool {
+        let link = self.link.as_ref();
+        link.is_none_or(|l| l.view().status == Status::Not(Trouble::SignedOut))
+    }
+
+    /// Something is new in the view, or with who signs in.
     pub fn renewed(&mut self) {
+        if let Some(account) = self.sign_in.take() {
+            if !self.folder.keep_account(&account) {
+                let text = "没能保存登录信息，下次要再登录一次";
+                self.remote.notify(text, Level::Warning);
+            }
+            self.link = Some(self.desktop.link(account.clone()));
+            self.account = Some(account);
+            (self.token, self.looks, self.page) = (None, false, Page::List);
+        }
         if let Some(link) = &self.link {
             let said = link.view().take_said();
             self.said = said.into_iter().next_back().or(self.said.take());
@@ -154,18 +176,7 @@ impl Panel {
         if !view.known {
             return;
         }
-        let found = view.home.find(&self.text, &self.chosen.favorites, false);
-        let plain = |text: &str| simplified(&text.trim().to_lowercase());
-        let text = plain(&self.text);
-        let is_it =
-            |e: &&Entity| plain(e.name()) == text || plain(view.home.name_in_area(e)) == text;
-        let target = match found.as_slice() {
-            [only] => Some(*only),
-            _ => {
-                let mut exact = found.iter().copied().filter(is_it);
-                exact.next().filter(|_| exact.next().is_none())
-            }
-        };
+        let target = view.home.meant(&self.text, &self.chosen.favorites);
         let call = target.and_then(Entity::press);
         drop(view);
         self.entered = false;
@@ -192,31 +203,7 @@ impl Panel {
         }
     }
 
-    fn cancel_leave(&mut self) {
-        if let Some(stay) = self.leaving.take() {
-            own_window::beside::cancel_leave(&stay);
-        }
-    }
-
-    /// Whether the window is on its way.
-    fn leave(&mut self) -> bool {
-        self.cancel_leave();
-        self.folder.put_ask(&self.text, self.remote.dark());
-        let stay = Arc::new(AtomicBool::new(false));
-        let remote = self.remote.clone();
-        let leaves = self.desktop.leave(&self.folder, remote, stay.clone());
-        if leaves {
-            self.leaving = Some(stay);
-        } else {
-            let text = "没能打开大窗口，请再试一次";
-            self.remote.notify(text, Level::Error);
-        }
-        leaves
-    }
-
     fn choose(&mut self, how: impl FnOnce(&mut Chosen)) {
-        // The window may have changed it since the panel opened.
-        self.chosen = self.folder.chosen();
         how(&mut self.chosen);
         if !self.folder.keep_chosen(&self.chosen) {
             self.said = Some(Said::Wrong("没能保存，下次打开会是原来的样子".into()));
@@ -224,17 +211,39 @@ impl Panel {
     }
 
     pub fn event(&mut self, event: Event) {
+        if let Some(page) = &mut self.token {
+            if page.event(&event, &self.sign_in) == token::Do::Back {
+                self.token = None;
+            }
+            return self.draw();
+        }
         match event {
             Event::Entered { text } => {
                 self.entered = !text.trim().is_empty();
                 self.text = text;
                 self.do_entered();
             }
+            Event::Changed { id, value } if id == "address" => self.address = value,
+            Event::Submitted { id, value } if id == "address" => {
+                self.address = value;
+                self.act("typed");
+            }
             Event::Acted { action, .. } => self.act(&action),
             Event::Clicked { id } => match id.strip_prefix("do-") {
                 Some(what) => self.act_on_page(what),
                 None => self.act(&id),
             },
+            Event::RowClicked { list, row } if list == "houses" => {
+                let at = row.strip_prefix("house-").and_then(|at| at.parse().ok());
+                let address = at.and_then(|at: usize| {
+                    let state = self.sign_in.state();
+                    let seen = state.seen.as_ref()?.get(at)?;
+                    Some(seen.address.clone())
+                });
+                if let Some(address) = address {
+                    self.sign_in.to(address);
+                }
+            }
             Event::RowClicked { row, .. } if row == ASSIST => self.act(ASSIST),
             Event::RowClicked { row, .. } => {
                 if let Some(id) = self.of_row(&row) {
@@ -359,25 +368,20 @@ impl Panel {
                     link.retry();
                 }
             }
-            "window" => {
-                // Who has to sign in yet has not chosen between the two.
-                if self.leave() && self.account.is_some() {
-                    self.choose(|c| c.window = true);
-                }
-            }
-            "sign-in" => drop(self.leave()),
-            "panel" => {
-                self.cancel_leave();
-                self.choose(|c| c.window = false);
-                if self.link.is_none() {
-                    if let Some(account) = self.account.clone() {
-                        self.link = Some(self.desktop.link(account));
-                    }
-                }
+            "typed" => match sign_in::read(&self.address) {
+                Ok(address) => self.sign_in.to(address),
+                Err(wrong) => self.sign_in.wrong(Some(wrong)),
+            },
+            "again" => self.sign_in.look(),
+            "give-up" => self.sign_in.give_up(),
+            "token" => {
+                self.sign_in.give_up();
+                self.sign_in.wrong(None);
+                self.token = Some(token::Page::new(&self.address));
             }
             "browser" => {
                 let address = self.account.as_ref().map(|a| a.address.to_string());
-                if address.is_some_and(|a| !self.desktop.browse(&a)) {
+                if address.is_some_and(|a| !(self.desktop.ways().browse)(&a)) {
                     self.remote.notify("没能打开浏览器", Level::Error);
                 }
             }
@@ -407,24 +411,82 @@ impl Panel {
     }
 
     fn tree(&mut self) -> Tree {
-        if self.leaving.is_some() {
-            return column(vec![
-                text("going", TextStyle::Body, "正在打开大窗口…"),
-                node("coming", Ui::Progress { value: None }),
-                actions(vec![action("panel", "改用小面板", "ctrl+o")]),
-            ]);
+        if self.signed_out() {
+            return self.houses();
         }
         let Some(link) = self.link.take() else {
-            let hint = "在你的浏览器里登录，密码只交给你自己的 Home Assistant。之后打「ha 客厅灯」按 Enter 就能开关。";
-            return column(vec![
-                text("title", TextStyle::Title, "连接你的 Home Assistant"),
-                text("hint", TextStyle::Hint, hint),
-                actions(vec![action("sign-in", "登录", "")]),
-            ]);
+            return self.houses();
         };
         let tree = self.home(&link.view());
         self.link = Some(link);
         tree
+    }
+
+    /// To sign in: those there are, or the address of one.
+    fn houses(&mut self) -> Tree {
+        if !std::mem::replace(&mut self.looks, true) {
+            self.sign_in.look();
+            if let Some(account) = &self.account {
+                self.address = account.address.to_string();
+                self.first = self.address.clone();
+                let wrong = Trouble::SignedOut.says();
+                self.sign_in.wrong(Some(wrong.into()));
+            }
+        }
+        if let Some(page) = &self.token {
+            return page.tree(&self.sign_in);
+        }
+        let icon = self.picture("switch-on");
+        let state = self.sign_in.state();
+        let mut all = vec![text("title", TextStyle::Title, "连接你的 Home Assistant")];
+        if let Some(wrong) = &state.wrong {
+            all.push(text("wrong", TextStyle::Body, wrong));
+        }
+        match &state.waits {
+            Waits::Nothing => {}
+            waits => {
+                let says = match waits {
+                    Waits::Person(_) => "请在刚打开的浏览器页面里登录。登录后这里会自己继续",
+                    _ => "正在连接…",
+                };
+                all.push(text("waits", TextStyle::Body, says));
+                all.push(node("coming", Ui::Progress { value: None }));
+                all.push(actions(vec![action("give-up", "取消", "ctrl+u")]));
+                return column(all);
+            }
+        }
+        let seen = state.seen.as_deref();
+        let says = match seen {
+            None => "正在找这个网络里的 Home Assistant…",
+            Some([]) => "这个网络里没有找到，请填它的地址",
+            Some(_) => "点它，然后在浏览器里登录。密码只交给你自己的 Home Assistant",
+        };
+        all.push(text("hint", TextStyle::Hint, says));
+        let rows = seen.unwrap_or_default().iter().enumerate();
+        let rows = rows.take(MAX_ROWS).map(|(at, seen)| ListRow {
+            id: format!("house-{at}"),
+            icon: Some(icon),
+            title: cut(&seen.name, MAX_NAME),
+            subtitle: cut(&seen.address.place(), MAX_NAME),
+            right: "登录".into(),
+            buttons: Vec::new(),
+        });
+        let rows: Vec<_> = rows.collect();
+        if !rows.is_empty() {
+            all.push(node("houses", Ui::List { rows }));
+        }
+        let address = Ui::TextField {
+            value: self.first.clone(),
+            placeholder: sign_in::EXAMPLE.into(),
+            masked: false,
+        };
+        all.push(node("address", address));
+        all.push(actions(vec![
+            action("typed", "登录这个地址", ""),
+            action("token", "用长期访问令牌", "ctrl+t"),
+            action("again", "重新找", "ctrl+r"),
+        ]));
+        column(all)
     }
 
     fn home(&mut self, view: &View) -> Tree {
@@ -435,12 +497,6 @@ impl Panel {
             Status::Connecting => {
                 all.push(text("status", TextStyle::Hint, "正在连接 Home Assistant…"));
                 all.push(node("coming", Ui::Progress { value: None }));
-            }
-            Status::Not(Trouble::SignedOut) => {
-                return column(vec![
-                    text("status", TextStyle::Body, Trouble::SignedOut.says()),
-                    actions(vec![action("sign-in", "重新登录", "")]),
-                ]);
             }
             Status::Not(trouble) => {
                 let says = match view.known {
@@ -557,7 +613,6 @@ impl Panel {
                 buttons: Vec::new(),
             });
         }
-        own.push(action("window", "改用大窗口", "ctrl+o"));
         own.push(action("browser", "在浏览器打开", "ctrl+b"));
         if !rows.is_empty() {
             all.push(node("list", Ui::List { rows }));
@@ -724,6 +779,7 @@ impl Panel {
                 shown: true,
                 unit: dial.what.unit().into(),
                 enabled: true,
+                sounds: None,
             };
             let name = format!("{}-name", dial.what.id());
             let name = text(&name, TextStyle::Body, dial.what.name());

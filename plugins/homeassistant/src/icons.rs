@@ -21,7 +21,7 @@ icons! {
     "alarm-off" "alarm-on" "assist-off" "automation-off" "automation-on" "battery-off" "binary-off" "binary-on"
     "button-off" "climate-off" "climate-on" "cover-off" "cover-on" "door-off" "door-on" "fan-off" "fan-on"
     "humidity-off" "light-off" "light-on" "lock-off" "lock-on" "media-off" "media-on" "motion-off" "motion-on"
-    "other-off" "power-off" "scene-off" "script-off" "script-on" "sensor-off" "star-off" "star-on" "switch-off"
+    "other-off" "power-off" "scene-off" "script-off" "script-on" "sensor-off" "switch-off"
     "switch-on" "temperature-off" "window-off" "window-on"
 }
 
@@ -31,14 +31,6 @@ pub const ASSIST: &str = "assist-off";
 pub fn named(name: &str) -> (usize, &'static Icon) {
     let at = ALL.iter().position(|i| i.name == name).unwrap_or(0);
     (at, &ALL[at])
-}
-
-pub fn star(on: bool) -> &'static str {
-    if on {
-        "star-on"
-    } else {
-        "star-off"
-    }
 }
 
 pub fn of(entity: &Entity) -> &'static str {
@@ -84,7 +76,7 @@ mod tests {
     #[test]
     fn each_name_is_one_of_a_picture() {
         // One that is none would be the first.
-        for name in [ASSIST, star(true), star(false), "sensor-off", "other-off"] {
+        for name in [ASSIST, "sensor-off", "other-off"] {
             assert_eq!(named(name).1.name, name);
         }
         for icon in ALL {
