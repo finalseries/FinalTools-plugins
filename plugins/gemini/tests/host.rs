@@ -17,6 +17,11 @@ fn tree(actions: &[Action]) -> &Tree {
     tree
 }
 
+fn ask(who: &str) -> Event {
+    let (id, option) = ("who".into(), who.into());
+    Event::Chosen { id, option }
+}
+
 /// The first of the actions.
 fn enter() -> Event {
     let (id, action) = ("do".into(), "ask".into());
@@ -34,13 +39,14 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
 
     let mut record = Vec::new();
     let events = [
-        Event::Chosen {
-            id: "who".into(),
-            option: "claude".into(),
-        },
+        ask("claude"),
         Event::Acted {
             id: "do".into(),
-            action: "way".into(),
+            action: "settings".into(),
+        },
+        Event::Chosen {
+            id: "way".into(),
+            option: "here".into(),
         },
         Event::Submitted {
             id: "key".into(),
@@ -61,7 +67,7 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     let opened = tree(&actions);
     assert!(opened.find("model").is_some() && opened.find("key").is_none());
     assert!(
-        matches!(opened.find("does").map(|n| &n.kind), Some(Kind::Text { text, .. }) if text.contains("在这里回答"))
+        matches!(opened.find("does").map(|n| &n.kind), Some(Kind::Text { text, .. }) if text.contains("API 密钥"))
     );
     run.tell(|h| h.input("天为什么蓝"));
     let entered = Event::Entered {
@@ -95,7 +101,7 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
         options, chosen, ..
     }) = tree(&actions).find("model").map(|n| &n.kind)
     else {
-        panic!("no model picker")
+        panic!("no models")
     };
     let model = &options.iter().find(|o| o.id != *chosen).unwrap().id;
     let change = Event::Chosen {
@@ -128,7 +134,8 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
 #[ignore = "sends a question to the Gemini app"]
 fn a_question_reaches_the_app() {
     let exe = build("gemini");
-    let (mut run, actions) = Run::open(&exe, Record::Empty);
+    let (mut run, _) = Run::open(&exe, Record::Empty);
+    let actions = run.tell(|h| h.event(ask("gemini")));
     let does = tree(&actions).find("does").map(|n| &n.kind);
     let sends = matches!(does, Some(Kind::Text { text, .. }) if text.contains("并发送"));
     assert!(sends, "without the app it would go to the browser");
@@ -157,4 +164,49 @@ fn a_question_reaches_the_app() {
     assert_eq!((done, sending), (Action::Close, true));
     println!("sent after {} ms", began.elapsed().as_millis());
     run.quit();
+}
+
+/// The whole way, with the makers' programs of this computer and the accounts signed in there: FT_ASK_WHO names one.
+#[test]
+#[ignore = "asks the signed-in programs"]
+fn a_program_answers_in_the_panel() {
+    let exe = build("gemini");
+    let only = std::env::var("FT_ASK_WHO").ok();
+    for who in ["claude", "chatgpt", "grok"] {
+        if only.as_ref().is_some_and(|only| only != who) {
+            continue;
+        }
+        let (mut run, _) = Run::open(&exe, Record::Empty);
+        run.tell(|h| h.event(ask(who)));
+        run.tell(|h| h.input("用一句话说明天空为什么是蓝的"));
+        // As long as a person looks at it.
+        std::thread::sleep(Duration::from_secs(1));
+        let began = Instant::now();
+        run.tell(|h| h.event(enter()));
+        let (mut first, mut trees) = (None, 0);
+        let done = run.wait(Duration::from_secs(60), |action| {
+            let Action::Ui(tree) = action else {
+                return false;
+            };
+            trees += 1;
+            if tree.find("a.0").is_some() {
+                first.get_or_insert(began.elapsed());
+            }
+            tree.find("lost").is_some() || tree.acts("do", "copy")
+        });
+        let Action::Ui(tree) = done else {
+            panic!("no tree")
+        };
+        let lost = tree.find("lost").map(|n| &n.kind);
+        assert!(lost.is_none() && tree.acts("do", "copy"), "{who}: {lost:?}");
+        let answer = tree.find("a.0").map(|n| &n.kind);
+        println!(
+            "{who}: first {first:?}, all {:?}, {trees} trees",
+            began.elapsed()
+        );
+        println!("{answer:?}");
+        assert!(matches!(answer, Some(Kind::Document { .. })));
+        run.tell(|h| h.close());
+        run.quit();
+    }
 }

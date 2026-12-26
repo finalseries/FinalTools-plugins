@@ -60,6 +60,8 @@ pub const MAX_DIALS: usize = 5;
 pub const MAX_DIAL_LINES: usize = 3;
 /// Buttons of one dial.
 pub const MAX_DIAL_BUTTONS: usize = 2;
+/// Names over the rows of a talk's list.
+pub const MAX_GROUPS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -259,6 +261,10 @@ pub enum Kind {
     /// A small picture for a row, such as a logo or a sign, in a box of the same size for all of them. It is drawn in its
     /// own colours, so the plug-in sends one that goes with the person's theme.
     Icon { picture: Picture },
+    /// This panel is a talk with one of several. It has nothing of its own to show: it names, by their ids, the components of
+    /// the tree that are its parts, and a `large` panel is then drawn as a talk ([`Chat`]). Anywhere else, and in a tree that
+    /// has no such parts, it is nothing and they are drawn as they are. At most one in a tree.
+    Chat(Box<Chat>),
     Divider,
     /// A kind of a later host: drawn as a line that says so. A plug-in does not send this one.
     #[serde(other)]
@@ -380,6 +386,83 @@ pub struct DialButton {
     /// What it offers is over soon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<Glow>,
+}
+
+/// What of a panel is what of a talk. The whole window is in the colours of the one that is asked. For one farther right they
+/// come over it from left to right, and for one farther left the other way.
+///
+/// The parts stand in the tree's column itself, not deeper in it; the rows are those of the list at its side, where it has one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chat {
+    /// The [`Kind::Choice`] of whom to ask. Its options are drawn as their faces.
+    pub who: String,
+    /// One for each of its options.
+    pub faces: Vec<ChatFace>,
+    /// The [`Kind::Select`] of the model, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// Names over the rows of the list at the side, in the order of its rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ChatGroup>,
+    /// The row of that list that is this talk, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub open: String,
+    /// The rows of talks that are being answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
+    /// What was asked and answered, the oldest first. What is in the column and in none of these is drawn after them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<ChatTurn>,
+    /// Nothing is asked yet: the faces are large in the middle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub begins: bool,
+    /// The last of the turns is being answered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy: bool,
+    /// How many questions were taken from the input box: with one more the host empties it, unless something else has been
+    /// typed there since Enter or the first action.
+    #[serde(default)]
+    pub taken: u32,
+}
+
+/// One of those who can be asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFace {
+    /// The option it is.
+    pub option: String,
+    /// Its sign, square, to be seen on a light ground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
+    pub colours: ChatColours,
+}
+
+/// The colours of one, each as red, green and blue. Dark text is read on all but `edge`: the host makes one that is too dark
+/// for that lighter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatColours {
+    pub ground: [u8; 3],
+    /// Lights that drift over the ground.
+    pub lights: [[u8; 3]; 4],
+    /// What runs around the window's edge while an answer comes.
+    pub edge: [[u8; 3]; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatGroup {
+    /// The first row under it.
+    pub from: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    /// The [`Kind::Text`] that was asked: drawn as one's own words, and cut short where it is long until it is pressed. Empty
+    /// for what stands between the turns and nobody asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    /// The components that are the answer, in this order, each of them a child of the column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer: Vec<String>,
 }
 
 /// One thing that can be done on a panel.
@@ -562,6 +645,9 @@ pub enum Fault {
     Dials(String),
     /// A text area of no lines or more than [`MAX_LINES`].
     Lines(String),
+    /// A second [`Kind::Chat`], one whose `who`, `model`, rows or turns name what is not there or is of another kind, one
+    /// thing named for two parts, or faces that are not one for each option.
+    Chat(String),
     /// No actions or more than [`MAX_ACTIONS`], a second [`Kind::Actions`], a shortcut that is none, or one given twice.
     Actions(String),
 }
@@ -669,7 +755,65 @@ impl Tree {
         self.root.check(1, &mut seen, &mut count)?;
         let mut bars = Vec::new();
         self.root.bars(&mut bars);
-        bars.get(1).map_or(Ok(()), |second| Err(Fault::Actions((*second).into())))
+        if let Some(second) = bars.get(1) {
+            return Err(Fault::Actions((*second).into()));
+        }
+        let mut chats = Vec::new();
+        self.root.chats(&mut chats);
+        match chats[..] {
+            [] => Ok(()),
+            [(_, chat)] if self.has_parts(chat) => Ok(()),
+            [(id, _), ..] => Err(Fault::Chat(id.into())),
+        }
+    }
+
+    /// The talk this panel is, if it is one.
+    pub fn chat(&self) -> Option<&Chat> {
+        let mut chats = Vec::new();
+        self.root.chats(&mut chats);
+        chats.first().map(|(_, chat)| *chat)
+    }
+
+    /// Whether all that a talk names is there, and once: the parts in the column that is the talk, and the rows in the list at
+    /// its side. Without such a list it names no rows.
+    fn has_parts(&self, chat: &Chat) -> bool {
+        let (beside, column) = match &self.root.kind {
+            Kind::Row { children } => match &children[..] {
+                [Node { kind: Kind::List { rows }, .. }, Node { kind: Kind::Column { children }, .. }] => (&rows[..], children),
+                _ => (&[][..], children),
+            },
+            Kind::Column { children } => (&[][..], children),
+            _ => return false,
+        };
+        let kind = |id: &str| column.iter().find(|n| n.id == id).map(|n| &n.kind);
+        let Some(Kind::Choice { options, .. }) = kind(&chat.who) else { return false };
+        let faces = chat.faces.len() == options.len() && options.iter().zip(&chat.faces).all(|(o, f)| o.id == f.option);
+        let model = chat.model.is_empty() || matches!(kind(&chat.model), Some(Kind::Select { .. }));
+        let rows: Vec<&str> = beside.iter().map(|r| r.id.as_str()).collect();
+        let row = |id: &str| rows.contains(&id);
+        let named = chat.groups.len() <= MAX_GROUPS && chat.groups.iter().all(|g| row(&g.from) && text_ok(&g.label, MAX_TEXT));
+        let mut at = 0;
+        let in_order = chat.groups.iter().all(|g| {
+            let next = rows[at..].iter().position(|r| *r == g.from);
+            at += next.map_or(0, |n| n + 1);
+            next.is_some()
+        });
+        let waiting = chat.waiting.len() <= rows.len() && chat.waiting.iter().all(|r| row(r)) && (chat.open.is_empty() || row(&chat.open));
+        let mut parts: Vec<&str> = Vec::new();
+        for turn in &chat.turns {
+            if !turn.question.is_empty() && !matches!(kind(&turn.question), Some(Kind::Text { .. })) {
+                return false;
+            }
+            parts.extend(Some(turn.question.as_str()).filter(|q| !q.is_empty()));
+            parts.extend(turn.answer.iter().map(String::as_str));
+        }
+        parts.push(&chat.who);
+        parts.extend(Some(chat.model.as_str()).filter(|m| !m.is_empty()));
+        let many = parts.len();
+        let there = many <= MAX_NODES && parts.iter().all(|p| kind(p).is_some_and(|k| !matches!(k, Kind::Chat(_) | Kind::Actions { .. })));
+        parts.sort_unstable();
+        parts.dedup();
+        faces && model && named && in_order && waiting && there && parts.len() == many
     }
 
     /// The component with this id, if any.
@@ -843,7 +987,8 @@ impl Node {
                     return Err(Fault::Window(self.id.clone()));
                 }
             }
-            Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
+            // What it names is looked at once the whole tree has passed ([`Tree::check`]).
+            Kind::Chat(_) | Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
         }
         Ok(())
     }
@@ -853,6 +998,14 @@ impl Node {
         match &self.kind {
             Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.bars(out)),
             Kind::Actions { .. } => out.push(&self.id),
+            _ => {}
+        }
+    }
+
+    fn chats<'a>(&'a self, out: &mut Vec<(&'a str, &'a Chat)>) {
+        match &self.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.chats(out)),
+            Kind::Chat(chat) => out.push((&self.id, chat)),
             _ => {}
         }
     }
@@ -887,6 +1040,91 @@ mod tests {
 
     fn column(id: &str, children: Vec<Node>) -> Node {
         node(id, Kind::Column { children })
+    }
+
+    /// A talk with two, one question in it.
+    fn talk() -> Tree {
+        let option = |id: &str| RowButton { id: id.into(), label: id.into() };
+        let row = |id: &str| ListRow { id: id.into(), icon: None, title: id.into(), subtitle: String::new(), right: String::new(), buttons: vec![] };
+        let colours = ChatColours { ground: [255; 3], lights: [[255; 3]; 4], edge: [[0; 3]; 4] };
+        let face = |id: &str| ChatFace { option: id.into(), picture: None, colours };
+        let chat = Chat {
+            who: "who".into(),
+            faces: vec![face("a"), face("b")],
+            model: "model".into(),
+            groups: vec![ChatGroup { from: "1".into(), label: "今天".into() }, ChatGroup { from: "2".into(), label: "更早".into() }],
+            open: "1".into(),
+            waiting: vec!["2".into()],
+            turns: vec![ChatTurn { question: "q".into(), answer: vec!["d".into()] }],
+            ..Chat::default()
+        };
+        let main = column(
+            "main",
+            vec![
+                node("who", Kind::Choice { label: String::new(), options: vec![option("a"), option("b")], chosen: "a".into(), enabled: true, arrows: true }),
+                node("model", Kind::Select { label: String::new(), options: vec![option("m")], chosen: "m".into(), placeholder: String::new(), enabled: true }),
+                node("q", Kind::Text { text: "?".into(), style: TextStyle::Body }),
+                node("d", Kind::Document { text: "!".into() }),
+                node("other", Kind::List { rows: vec![row("inside")] }),
+                node("chat", Kind::Chat(Box::new(chat))),
+            ],
+        );
+        Tree { root: node("root", Kind::Row { children: vec![node("talks", Kind::List { rows: vec![row("new"), row("1"), row("2")] }), main] }) }
+    }
+
+    fn chat_of(tree: &mut Tree) -> &mut Chat {
+        let Kind::Row { children } = &mut tree.root.kind else { unreachable!() };
+        let Kind::Column { children } = &mut children[1].kind else { unreachable!() };
+        let Some(Kind::Chat(chat)) = children.last_mut().map(|n| &mut n.kind) else { unreachable!() };
+        chat
+    }
+
+    #[test]
+    fn a_talk_names_parts_that_are_there() {
+        assert_eq!(talk().check(), Ok(()));
+        assert_eq!(talk().chat().map(|c| c.who.as_str()), Some("who"));
+        let bad: [fn(&mut Chat); 16] = [
+            |c| c.who = "q".into(),
+            |c| c.model = "who".into(),
+            |c| c.model = "gone".into(),
+            |c| c.faces.reverse(),
+            |c| c.faces.truncate(1),
+            |c| c.groups.reverse(),
+            |c| c.groups[0].from = "3".into(),
+            |c| c.open = "3".into(),
+            |c| c.waiting = vec!["3".into()],
+            |c| c.turns[0].question = "d".into(),
+            |c| c.turns[0].answer = vec!["gone".into()],
+            |c| c.turns[0].answer.push(String::new()),
+            |c| c.turns[0].answer = vec!["talks".into()],
+            |c| c.turns[0].answer = vec!["main".into()],
+            |c| c.open = "inside".into(),
+            |c| c.turns[0].answer = vec!["d".into(), "d".into()],
+        ];
+        for (i, change) in bad.iter().enumerate() {
+            let mut tree = talk();
+            change(chat_of(&mut tree));
+            assert_eq!(tree.check(), Err(Fault::Chat("chat".into())), "{i}");
+        }
+        // Without a list at its side it names no rows, though a list in it has them.
+        let alone = |change: fn(&mut Chat)| {
+            let mut tree = talk();
+            let chat = chat_of(&mut tree);
+            (chat.groups, chat.open, chat.waiting) = (Vec::new(), String::new(), Vec::new());
+            change(chat);
+            let Kind::Row { children } = &mut tree.root.kind else { unreachable!() };
+            tree.root = children.remove(1);
+            tree.check()
+        };
+        assert_eq!(alone(|_| {}), Ok(()));
+        let named: [fn(&mut Chat); 3] = [|c| c.open = "inside".into(), |c| c.waiting = vec!["inside".into()], |c| c.groups = vec![ChatGroup { from: "inside".into(), label: "x".into() }]];
+        for (i, change) in named.into_iter().enumerate() {
+            assert_eq!(alone(change), Err(Fault::Chat("chat".into())), "{i}");
+        }
+        let mut two = talk();
+        let chat = chat_of(&mut two).clone();
+        two.root = column("all", vec![two.root, node("second", Kind::Chat(Box::new(chat)))]);
+        assert_eq!(two.check(), Err(Fault::Chat("chat".into())));
     }
 
     fn panel() -> Tree {

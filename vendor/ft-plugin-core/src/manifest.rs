@@ -70,6 +70,11 @@ pub struct Manifest {
     /// Whether its panel is better with more room than the launcher has, as one with a long list is.
     #[serde(default, skip_serializing_if = "is_no")]
     pub large: bool,
+    /// Whether what is typed in the input box while its panel is open may have line breaks, as a question with a piece of
+    /// code in it does. The box grows with its lines, Shift+Enter puts one in, and a long text that is pasted stands there as
+    /// a card. What the plug-in is told as the input is always the whole text.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub lines: bool,
     /// Whether it shows something at the end of the input row ([`crate::protocol::FromPlugin::Gauges`]), unless the
     /// person turns that off. Only one kept in the background does: with no panel open nothing else runs.
     #[serde(default, skip_serializing_if = "is_no")]
@@ -130,6 +135,7 @@ pub struct Plugin {
     pub hosted: bool,
     pub background: bool,
     pub large: bool,
+    pub lines: bool,
     pub gauges: bool,
     pub strip: bool,
     pub icon: Option<String>,
@@ -159,6 +165,7 @@ impl Plugin {
             hosted: self.hosted,
             background: self.background,
             large: self.large,
+            lines: self.lines,
             gauges: self.gauges,
             strip: self.strip,
             icon: self.icon.clone(),
@@ -392,6 +399,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         hosted: m.hosted,
         background: m.background,
         large: m.large,
+        lines: m.lines,
         gauges: m.gauges,
         strip: m.strip,
         icon: m.icon.clone(),
@@ -434,6 +442,7 @@ mod tests {
             hosted: true,
             background: true,
             large: true,
+            lines: true,
             gauges: true,
             strip: true,
             icon: Some("icon.png".into()),
@@ -482,7 +491,7 @@ mod tests {
         let p = decode(&encode(&good())).unwrap();
         assert_eq!(p.id, "echo");
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
-        assert_eq!((p.panel, p.hosted, p.background, p.large, p.gauges, p.strip), (true, true, true, true, true, true));
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip), (true, true, true, true, true, true, true));
         assert_eq!(p.to_manifest(), good());
     }
 
@@ -490,7 +499,7 @@ mod tests {
     fn the_smallest_manifest_has_a_panel_no_background_and_no_icon() {
         let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#;
         let p = decode(text).unwrap();
-        assert_eq!((p.panel, p.hosted, p.background, p.large, p.gauges, p.strip), (true, false, false, false, false, false));
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip), (true, false, false, false, false, false, false));
         assert_eq!(encode(&p.to_manifest()).matches("background").count(), 0, "what is as usual is not written");
         assert_eq!(encode(&p.to_manifest()).matches("large").count(), 0);
         assert_eq!(encode(&p.to_manifest()).matches("gauges").count(), 0);

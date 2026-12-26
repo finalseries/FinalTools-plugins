@@ -136,6 +136,16 @@ impl Who {
         }
     }
 
+    /// What the names of all its models begin with.
+    pub fn brand(self) -> &'static str {
+        match self {
+            Who::Gemini => "Gemini ",
+            Who::Claude => "Claude ",
+            Who::ChatGpt => "GPT-",
+            Who::Grok => "Grok ",
+        }
+    }
+
     /// Whose key it takes, as its maker calls it where keys are made.
     pub fn key_name(self) -> &'static str {
         match self {
