@@ -220,10 +220,47 @@ fn each_place_has_its_own_volume(cx: &mut TestAppContext) {
         matches!(&asked[..], [Order::Volume { output, to, .. }] if output == "o2" && *to == 41.),
         "{asked:?}"
     );
+    // Nor when it is let go beside the bar, on the place itself.
+    let from = along("other-0", 0.4, cx);
+    let beside = at("zone-0", cx).origin + point(px(60.), px(4.));
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(beside, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(beside, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("zone-0").is_some(), "it was not chosen");
+    let asked = t.ordered();
+    let volume = |o: &Order| matches!(o, Order::Volume { output, .. } if output == "o2");
+    assert!(asked.iter().all(volume), "{asked:?}");
     click("move-0", cx);
     let moved = t.ordered();
     assert!(matches!(&moved[..], [Order::Transfer { .. }]), "{moved:?}");
     assert!(cx.debug_bounds("zone-0").is_none());
+}
+
+/// Of two that play the same each has its own button.
+#[gpui::test]
+fn each_of_a_group_is_put_to_sleep_by_itself(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    let mut group = zone(1, "playing", "歌", 30);
+    let other = zone(2, "playing", "歌", 40)["outputs"][0].clone();
+    group["outputs"].as_array_mut().unwrap().push(other);
+    for output in group["outputs"].as_array_mut().unwrap() {
+        output["source_controls"] = json!([{
+            "control_key": "1", "display_name": "x", "status": "selected", "supports_standby": true,
+        }]);
+    }
+    t.zones(json!([group]), &board, cx);
+    click("devices", cx);
+    for (part, id) in [("part-0", "o1"), ("part-1", "o2")] {
+        // It is beside the other button.
+        let part = at(part, cx);
+        let power = point(part.left() - px(22.), part.center().y);
+        cx.simulate_mouse_move(power, None, Modifiers::none());
+        cx.simulate_click(power, Modifiers::none());
+        cx.run_until_parked();
+        let asked = format!("{:?}", t.ordered());
+        assert!(asked.contains(id) && asked.contains("Sleep"), "{asked}");
+    }
 }
 
 #[gpui::test]
@@ -250,14 +287,39 @@ fn roon_radio_is_in_the_row_and_after_the_last_song(cx: &mut TestAppContext) {
 fn an_address_is_typed_in_the_input_box(cx: &mut TestAppContext) {
     let remote = Host::default().remote();
     let window = Some(7);
-    let (t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
     let found = News::Found {
         servers: vec![],
         failed: None,
     };
     t.news(found, &board, cx);
     typed("192.168.1.9", &board, cx);
+    // Again, when it was not reached.
+    press("enter enter", &board, cx);
+    let address = || Order::Address("192.168.1.9".into());
+    assert_eq!(t.ordered(), [address(), address()]);
+    // Once it is there the address is nothing to search for.
+    let one = json!([zone(1, "playing", "歌", 30)]);
+    t.zones(one, &board, cx);
+    assert!(cx.debug_bounds("main").is_some() && cx.debug_bounds("kind-0").is_none());
+    assert!(lock(&t.library).searched.is_empty());
+}
+
+#[gpui::test]
+fn an_address_may_be_typed_before_it_is_asked_for(cx: &mut TestAppContext) {
+    let remote = Host::default().remote();
+    let window = Some(7);
+    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    typed("192.168.1.9", &board, cx);
+    let found = News::Found {
+        servers: vec![],
+        failed: None,
+    };
+    t.news(found, &board, cx);
     press("enter", &board, cx);
     assert_eq!(t.ordered(), [Order::Address("192.168.1.9".into())]);
+    let one = json!([zone(1, "playing", "歌", 30)]);
+    t.zones(one, &board, cx);
+    assert!(cx.debug_bounds("main").is_some());
     assert!(lock(&t.library).searched.is_empty());
 }

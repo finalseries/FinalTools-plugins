@@ -57,7 +57,8 @@ impl Sung {
             Some((told, since)) if told == position && moves => since,
             _ => now,
         };
-        self.told = Some((position, since));
+        // Since it stood still it was no longer known.
+        self.told = moves.then_some((position, since));
         let gone = now.saturating_duration_since(since).as_secs_f64().min(1.);
         ((position + gone).max(0.) * 1000.) as u32
     }
@@ -117,6 +118,13 @@ impl Sung {
 fn line_at(lines: &[(u32, String)], at: u32) -> (Option<usize>, Option<u32>) {
     let begun = lines.partition_point(|l| l.0 <= at);
     (begun.checked_sub(1), lines.get(begun).map(|l| l.0))
+}
+
+/// The milliseconds from `at` until the line of `next`, if that comes before the server has to tell the next position.
+fn due(next: u32, at: u32, position: f64) -> Option<u32> {
+    let reach = ((position + 1.).max(0.) * 1000.) as u32;
+    let next = next.saturating_sub(AHEAD);
+    (next <= reach).then(|| next.saturating_sub(at))
 }
 
 /// What is there in place of words.
@@ -184,7 +192,8 @@ impl Board {
             return div().into_any_element();
         };
         let sung = &mut panel.sung;
-        let at = sung.at(song, playing.position.unwrap_or(0.), plays);
+        let position = playing.position.unwrap_or(0.);
+        let at = sung.at(song, position, plays);
         match words {
             None => {
                 let since = *sung.waits.get_or_insert_with(Instant::now);
@@ -241,8 +250,8 @@ impl Board {
                     window.request_animation_frame();
                 }
                 // The position comes each second, and all is drawn then.
-                let due = next.map(|n| n.saturating_sub(at + AHEAD));
-                sung.next = due.filter(|d| plays && *d < 1100).map(|due| {
+                let due = next.filter(|_| plays).and_then(|n| due(n, at, position));
+                sung.next = due.map(|due| {
                     cx.spawn(async move |board, cx| {
                         let wait = Duration::from_millis(u64::from(due) + 5);
                         cx.background_executor().timer(wait).await;
@@ -434,6 +443,16 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_waited_for_only_if_it_comes_within_the_second() {
+        assert_eq!(due(10_700, 10_100, 10.), Some(400));
+        assert_eq!(due(11_200, 10_100, 10.), Some(900));
+        // The second is over before: the next position draws it.
+        for at in [10_100, 11_000] {
+            assert_eq!(due(11_201, at, 10.), None);
+        }
+    }
+
+    #[test]
     fn it_goes_on_within_the_second_and_no_further() {
         let mut sung = Sung::default();
         assert_eq!(sung.at(1, 10., true), 10_000);
@@ -442,8 +461,9 @@ mod tests {
         assert!((10_400..10_500).contains(&sung.at(1, 10., true)));
         sung.told = sung.told.map(|(p, since)| (p, since - back * 4));
         assert_eq!(sung.at(1, 10., true), 11_000);
-        // It stands still, and goes on from there.
+        // It stands still, and goes on from there, however long that was.
         assert_eq!(sung.at(1, 10., false), 10_000);
+        assert_eq!(sung.told, None);
         assert!(sung.at(1, 10., true) < 10_100);
         sung.turn(Some(3));
         assert_eq!(sung.at(2, 0., true), 0);

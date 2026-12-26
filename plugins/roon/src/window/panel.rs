@@ -50,8 +50,10 @@ pub(super) struct Panel {
     /// What FinalTools was told of the keys: see [`Board::stand`].
     told: Option<(bool, bool)>,
     pub tab: Tab,
-    /// What is typed in FinalTools' box.
+    /// What is typed in FinalTools' box to search for.
     pub query: String,
+    /// What is typed there while the server is asked for: its address, and nothing to search for once it is there.
+    address: String,
     /// Of what was found, only these.
     pub only: Option<Kind>,
     pub sung: Sung,
@@ -65,6 +67,7 @@ impl Panel {
             told: None,
             tab: if lyrics { Tab::Words } else { Tab::Next },
             query: String::new(),
+            address: String::new(),
             only: None,
             sung: Sung::default(),
         }
@@ -80,7 +83,8 @@ impl Board {
         if let Some(panel) = &mut self.panel {
             panel.place.remote = remote;
             (panel.open, panel.told) = (true, None);
-            (panel.query, panel.only) = (String::new(), None);
+            (panel.query, panel.address) = Default::default();
+            panel.only = None;
         }
         self.stand();
         cx.notify();
@@ -128,7 +132,10 @@ impl Board {
         let text = crate::zones::clean(text);
         let lone = matches!(self.player().view(), View::Found { .. });
         if let Some(panel) = &mut self.panel {
-            panel.query = text.clone();
+            (panel.query, panel.address) = match lone {
+                true => (String::new(), text.clone()),
+                false => (text.clone(), String::new()),
+            };
         }
         if text.is_empty() || lone {
             self.typed += 1;
@@ -184,8 +191,13 @@ impl Board {
             (true, "w") => self.leave(),
             (true, _) => return,
             (_, "enter") if matches!(self.player().view(), View::Found { .. }) => {
+                // Typed before it was known that there is none.
                 if !query.is_empty() {
-                    self.player().order(Order::Address(query));
+                    self.typed(&query, cx);
+                }
+                let address = self.panel.as_ref().map(|p| p.address.clone());
+                if let Some(address) = address.filter(|a| !a.is_empty()) {
+                    self.player().order(Order::Address(address));
                 }
             }
             (_, "enter") => self.entered(query, cx),
@@ -869,7 +881,9 @@ impl Board {
                 .when(outputs.len() > 1 && live, |d| d.child(own));
             let look = (tint.color, true);
             let volume = self.volume(&format!("volume-{n}"), None, output, look, live, cx);
-            let card = card(head).bg(tint.color.opacity(0.1));
+            // Each has a button and a volume of the same names.
+            let card = card(head).id(("output", n));
+            let card = card.bg(tint.color.opacity(0.1));
             lines.push(card.child(loud(output, volume)).into_any_element());
         }
         let moves = live && zone.as_ref().is_some_and(|z| z.queue != Some(0));
@@ -1038,7 +1052,8 @@ fn loud(output: &Output, volume: impl IntoElement) -> impl IntoElement {
         .flex()
         .items_center()
         .gap(px(8.))
-        .on_click(|_, _, cx| cx.stop_propagation())
+        // Nor is one that is let go beside it.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(volume)
         .children(number(output))
 }
