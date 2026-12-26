@@ -2019,12 +2019,103 @@ impl Editor {
             return 0;
         }
         self.step();
-        for (path, a, b) in all.iter().rev() {
-            self.anchor = Pos::new(path, *a);
-            self.caret = Pos::new(path, *b);
-            self.swap(with);
+        for hits in all.chunk_by(|a, b| a.0 == b.0).rev() {
+            let path = &hits[0].0;
+            if hits.len() > 1 && path.len() == 1 {
+                let par = cut::par_mut(self.blocks_mut(), path);
+                if let Some(at) = par.and_then(|p| replace_in_run(p, hits, with)) {
+                    self.caret = Pos::new(path, at);
+                    self.anchor = self.caret.clone();
+                    continue;
+                }
+            }
+            for (_, a, b) in hits.iter().rev() {
+                self.anchor = Pos::new(path, *a);
+                self.caret = Pos::new(path, *b);
+                self.swap(with);
+            }
         }
         all.len()
+    }
+}
+
+/// Rebuild a single unwrapped text run once. The last swap would leave the caret
+/// just after the first replacement.
+fn replace_in_run(par: &mut Par, hits: &[(Vec<usize>, usize, usize)], with: &str) -> Option<usize> {
+    let [item] = par.items.as_mut_slice() else {
+        return None;
+    };
+    let What::Text(text) = &mut item.what else {
+        return None;
+    };
+    if !item.within.is_empty() {
+        return None;
+    }
+    let with: String = with.chars().filter(|c| !c.is_control()).collect();
+    let mut out = String::with_capacity(text.len());
+    // find_all gives disjoint ranges in characters, in reading order.
+    let mut chars = text.chars();
+    let mut at = 0;
+    for (_, a, b) in hits {
+        out.extend(chars.by_ref().take(a - at));
+        chars.by_ref().take(b - a).for_each(drop);
+        out.push_str(&with);
+        at = *b;
+    }
+    out.push_str(chars.as_str());
+    if out.is_empty() {
+        par.items.clear();
+    } else {
+        *text = out;
+    }
+    Some(hits[0].1 + with.chars().count())
+}
+
+#[test]
+fn replace_all_keeps_the_run_and_undoes_as_one_step() {
+    let body = "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>雪🍵aAaAa</w:t></w:r></w:p>";
+    let mut editor = Editor::open(super::tests::file(body)).unwrap();
+    editor.select_all();
+    let before = editor.selection();
+    assert_eq!(editor.replace_all("aa", "猫\t&\n<"), 2);
+    assert_eq!(editor.text(), "雪🍵猫&<猫&<a\n");
+    assert_eq!(editor.caret, Pos::new(&[0], 5));
+    assert!(!editor.selected());
+    let after = editor.blocks().clone();
+    let again = Editor::open(editor.write().unwrap().into()).unwrap();
+    assert_eq!(again.text(), editor.text());
+    assert!(again.par(&[0]).unwrap().items[0].look.find("w:b").is_some());
+    assert!(editor.back(false));
+    assert_eq!(editor.selection(), before);
+    assert_eq!(editor.text(), "雪🍵aAaAa\n");
+    assert!(!editor.back(false));
+    assert!(editor.back(true));
+    assert_eq!(editor.blocks(), &after);
+    assert_eq!(editor.caret, Pos::new(&[0], 5));
+    assert!(!editor.selected());
+}
+
+#[test]
+fn replace_all_matches_individual_swaps_in_mixed_paragraphs() {
+    let body = concat!(
+        "<w:p><w:r><w:t>abab</w:t></w:r></w:p>",
+        "<w:p><w:ins w:id='1'><w:r><w:t>abab</w:t></w:r></w:ins></w:p>",
+        "<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>a</w:t></w:r><w:r><w:t>bab</w:t></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType='begin'/><w:instrText>PAGE</w:instrText>",
+        "<w:fldChar w:fldCharType='separate'/><w:t>abab</w:t><w:fldChar w:fldCharType='end'/></w:r></w:p>",
+    );
+    let bytes = super::tests::file(body);
+    for with in ["\r\n", "ab甲"] {
+        let mut editor = Editor::open(bytes.clone()).unwrap();
+        let mut expected = Editor::open(bytes.clone()).unwrap();
+        for (path, a, b) in expected.find_all("ab").into_iter().rev() {
+            expected.anchor = Pos::new(&path, a);
+            expected.caret = Pos::new(&path, b);
+            expected.swap(with);
+        }
+        assert_eq!(editor.replace_all("ab", with), 8);
+        assert_eq!(editor.blocks(), expected.blocks());
+        assert_eq!(editor.selection(), expected.selection());
     }
 }
 
