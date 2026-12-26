@@ -6,6 +6,7 @@
 #   tools/pack.sh                every plug-in
 #   tools/pack.sh <id> <id>...   only these (CI's test shards pack the ones whose programs they built)
 #   tools/pack.sh --list         the ids of the plug-ins that are for people, one per line, and nothing is built
+#   tools/pack.sh --groups       those ids in the groups CI packs them in, one group per line (see below), and nothing is built
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,6 +14,25 @@ if [[ "${1:-}" == --list ]]; then
     for manifest in plugins/*/plugin.json; do
         folder=$(dirname "$manifest")
         if [[ ! -f "$folder/UNRELEASED" ]]; then basename "$folder"; fi
+    done
+    exit
+fi
+
+# CI packs the plug-ins on main in five machines, not one each: GitHub runs 20 jobs at a time for the whole organization,
+# and the checks run beside them. Building editor takes as long as three others, so it has a machine of its own, and the
+# rest are cut, in the order of --list, into RUNS runs of about equal count: a new plug-in falls into one of those; a group
+# that would be empty is not told. The package jobs write every plug-in's seconds into their summary: when a run is
+# slower than editor for long, change RUNS or the cut.
+RUNS=4
+if [[ "${1:-}" == --groups ]]; then
+    rest=()
+    while read -r id; do
+        if [[ "$id" == editor ]]; then echo editor; else rest+=("$id"); fi
+    done < <("$0" --list)
+    for ((i = 0; i < RUNS; i++)); do
+        from=$(( i * ${#rest[@]} / RUNS ))
+        to=$(( (i + 1) * ${#rest[@]} / RUNS ))
+        if (( to > from )); then echo "${rest[@]:from:to-from}"; fi
     done
     exit
 fi
