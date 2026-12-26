@@ -2,7 +2,9 @@
 
 use gpui::{AnyElement, ClickEvent, ClipboardItem};
 
+use super::icons::{self, icon};
 use super::list::faint;
+use super::parts::tip;
 use super::*;
 use crate::kept::Source;
 use crate::tube::{Standing, Why};
@@ -29,7 +31,32 @@ pub(super) fn pill(id: &'static str, words: &'static str) -> gpui::Stateful<gpui
         .child(words)
 }
 
+pub(super) fn name(source: Source) -> &'static str {
+    match source {
+        Source::Roon => "Roon",
+        Source::YouTube => "YouTube",
+    }
+}
+
 impl Board {
+    /// Which source it is, and the way to the other one.
+    pub(super) fn source_pill(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = cx.listener(|board, _: &ClickEvent, _, cx| {
+            board.over = Some(Over::Source);
+            cx.notify();
+        });
+        let at = self.source_at.clone();
+        let place = canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| ());
+        pill("source", name(self.player().source()))
+            .relative()
+            .gap(px(3.))
+            .pr(px(7.))
+            .child(icon(icons::down, 14., theme::soft()))
+            .child(place.absolute().top_0().left_0().size_full())
+            .when(self.over.is_none(), |d| d.tooltip(tip("音乐来源")))
+            .on_click(open)
+    }
+
     /// How things are with it, while it is the source.
     pub(super) fn tube(&self) -> Option<Standing> {
         self.player().tube()

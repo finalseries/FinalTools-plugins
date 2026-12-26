@@ -3,7 +3,7 @@
 use ft_plugin_guest::Host;
 use own_window::hosted::LARGE;
 
-use super::panel::place;
+use super::panel::{place, press};
 use super::*;
 use crate::tube::{shelf::LIBRARY, Standing, Why, OUTPUT};
 
@@ -41,7 +41,7 @@ fn there(id: &'static str, cx: &mut VisualTestContext) -> bool {
 }
 
 #[gpui::test]
-fn the_source_is_chosen_in_the_menu_or_instead_of_a_server(cx: &mut TestAppContext) {
+fn the_source_is_chosen_at_its_button_or_instead_of_a_server(cx: &mut TestAppContext) {
     let remote = Host::default().remote();
     let window = Some(7);
     let (mut t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
@@ -57,9 +57,15 @@ fn the_source_is_chosen_in_the_menu_or_instead_of_a_server(cx: &mut TestAppConte
     zoned("stopped", false, &mut t, &board, cx);
     click("more", cx);
     assert!(there("compat", cx) && !there("leave", cx));
+    assert!(!there("source-roon", cx), "it has a button of its own");
+    press("escape", &board, cx);
+    click("source", cx);
+    let (button, first) = (at("source", cx), at("source-roon", cx));
+    assert!(first.top() >= button.bottom() && first.right() <= button.right());
     click("source-youtube", cx);
     assert_eq!(t.ordered(), [], "it is that already");
-    click("more", cx);
+    assert!(!there("source-roon", cx));
+    click("source", cx);
     click("source-roon", cx);
     assert_eq!(t.ordered(), [Order::Source(Source::Roon)]);
     from(Source::Roon, &t, &board, cx);

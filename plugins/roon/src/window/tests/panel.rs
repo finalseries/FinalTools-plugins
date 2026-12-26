@@ -27,7 +27,7 @@ fn hosted(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestConte
 }
 
 /// These keys, as FinalTools tells of them.
-fn press(keys: &'static str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+pub fn press(keys: &'static str, board: &Entity<Board>, cx: &mut VisualTestContext) {
     for key in keys.split(' ') {
         let k = Keystroke::parse(key).unwrap();
         let event = Event::Key {
@@ -174,6 +174,22 @@ fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppCon
     typed("", &board, cx);
     assert!(cx.debug_bounds("main").is_some() && cx.debug_bounds("kind-0").is_none());
     assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn all_of_it_has_its_place_over_finaltools_own_bar(cx: &mut TestAppContext) {
+    let (_t, _board, cx) = hosted(cx);
+    // Without that bar, with it, and with a line that FinalTools says something in.
+    for high in [LARGE.1, LARGE.1 - 40., LARGE.1 - 64.] {
+        cx.simulate_resize(size(px(LARGE.0), px(high)));
+        cx.run_until_parked();
+        let column = ["title", "by", "main", "volume", "devices"].map(|id| at(id, cx));
+        assert_eq!(column[0].size.height, px(26.), "{high}");
+        for (over, under) in column.iter().zip(&column[1..]) {
+            assert!(over.bottom() <= under.top(), "{high}: {over:?} {under:?}");
+        }
+        assert!(column[4].bottom() <= px(high - 16.), "{high}");
+    }
 }
 
 #[gpui::test]

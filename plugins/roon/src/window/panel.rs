@@ -22,8 +22,12 @@ use crate::zones::{Output, State, Zone};
 /// What plays, and the cover there.
 const LEFT: f32 = 408.;
 const COVER: f32 = 276.;
-/// The cover while it does not play.
-const LESS: f32 = 254.;
+/// The part of it the cover is while it does not play.
+const LESS: f32 = 0.92;
+/// What stands under the cover and over it, with some air. The cover gives way where that leaves less for it, as it does since
+/// FinalTools has a bar of its own under the panel.
+const REST: f32 = 300.;
+const LEAST: f32 = 160.;
 /// What is not a list of rows is no wider.
 const PAGE: f32 = 560.;
 /// From one page of rows to the next.
@@ -274,7 +278,9 @@ impl Board {
         } else if searches {
             self.results(live, cx).into_any_element()
         } else {
-            let left = self.stage(cx).into_any_element();
+            let left = self
+                .stage(window.viewport_size().height, cx)
+                .into_any_element();
             let right = self.right(live, window, cx).into_any_element();
             let both = div().size_full().flex().child(left).child(right);
             both.into_any_element()
@@ -326,8 +332,9 @@ impl Board {
             )))
             .child(div().relative().size_full().child(body))
             .when(!shown && !self.keys, |d| {
-                let more = self.more_button(cx);
-                d.child(div().absolute().top(px(11.)).right(px(20.)).child(more))
+                let line = div().absolute().top(px(11.)).right(px(20.));
+                let line = line.flex().items_center().gap(px(4.));
+                d.child(line.child(self.source_pill(cx)).child(self.more_button(cx)))
             })
             .when(lost, |d| {
                 let words = "和 Roon 的连接断开了，正在重新连接…";
@@ -356,7 +363,9 @@ impl Board {
     }
 
     /// What plays, and what is done with it most.
-    fn stage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn stage(&mut self, high: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        // All that is under it is as wide.
+        let side = (f32::from(high) - REST).clamp(LEAST, COVER).floor();
         let (zone, live) = {
             let player = self.player();
             (player.shown().cloned(), player.live().is_some())
@@ -371,7 +380,8 @@ impl Board {
             None => gpui::transparent_black(),
         };
         let picture = large.map(|l| l.picture.clone());
-        let (from, to) = if plays { (LESS, COVER) } else { (COVER, LESS) };
+        let less = side * LESS;
+        let (from, to) = if plays { (less, side) } else { (side, less) };
         let picture = cover(picture, to, 14.)
             .shadow(shadow(shade, 14., 32.))
             .with_animation(
@@ -435,6 +445,7 @@ impl Board {
             .w_full()
             .h(px(50.))
             .mt(px(14.))
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
@@ -456,13 +467,13 @@ impl Board {
             .flex_none()
             .flex()
             .flex_col()
-            .px(px((LEFT - COVER) / 2.))
+            .px(px((LEFT - side) / 2.))
             .border_r_1()
             .border_color(theme::line())
             .child(
                 div()
                     .mt(px(18.))
-                    .size(px(COVER))
+                    .size(px(side))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -476,6 +487,7 @@ impl Board {
                     .mt(px(18.))
                     .w_full()
                     .h(px(26.))
+                    .flex_none()
                     .truncate()
                     .text_size(px(19.))
                     .line_height(px(26.))
@@ -488,8 +500,10 @@ impl Board {
             .child(
                 div()
                     .id("by")
+                    .debug_selector(|| "by".into())
                     .w_full()
                     .h(px(20.))
+                    .flex_none()
                     .truncate()
                     .line_height(px(20.))
                     .text_color(theme::soft())
@@ -698,6 +712,7 @@ impl Board {
             .gap(px(4.))
             .child(tabs)
             .child(div().flex_1())
+            .child(self.source_pill(cx))
             .children(self.library_pill(cx))
             .children(radio)
             .child(self.more_button(cx));

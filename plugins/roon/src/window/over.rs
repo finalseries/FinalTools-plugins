@@ -65,6 +65,7 @@ impl Board {
         let sheet = match over {
             Over::Devices if self.panel.is_some() => self.places(window, cx),
             Over::Devices => self.devices(window, cx),
+            Over::Source => self.sources(window, cx),
             Over::More => self.more(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
         };
@@ -386,6 +387,37 @@ impl Board {
             .into_any_element()
     }
 
+    /// Where the music can come from, and where it does.
+    fn source_lines(&self, cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 3] {
+        let source = self.player().source();
+        let to = |id, of: Source, cx: &mut Context<Self>| {
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.turn_to_source(of, cx);
+            });
+            item(id, super::tube::name(of), source == of).on_click(turn)
+        };
+        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
+        let head = head.text_color(theme::soft()).child("音乐来源");
+        [
+            head.id("told-source"),
+            to("source-roon", Source::Roon, cx),
+            to("source-youtube", Source::YouTube, cx),
+        ]
+    }
+
+    /// Under the button that says which one it is.
+    fn sources(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let right = window.viewport_size().width - self.source_at.get().right();
+        let lines = self.source_lines(cx);
+        sheet()
+            .right(right)
+            .top(px(46.))
+            .w(px(168.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(lines)
+            .into_any_element()
+    }
+
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (look, strip) = {
             let player = self.player();
@@ -405,21 +437,12 @@ impl Board {
         });
         let panel = self.panel.is_some();
         let mut keys = Some(item("keys", "全局快捷键", false).on_click(keys));
-        let source = self.player().source();
-        let to = |id, words, of: Source, cx: &mut Context<Self>| {
-            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
-                board.turn_to_source(of, cx);
-            });
-            item(id, words, source == of).on_click(turn)
-        };
-        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
-        let head = head.text_color(theme::soft()).child("音乐来源");
-        let mut lines = vec![
-            head.id("told-source"),
-            to("source-roon", "Roon", Source::Roon, cx),
-            to("source-youtube", "YouTube", Source::YouTube, cx),
-            rule().id("rule-source"),
-        ];
+        let mut lines = Vec::new();
+        if !panel {
+            // In the panel it has a button of its own.
+            lines.extend(self.source_lines(cx));
+            lines.push(rule().id("rule-source"));
+        }
         if panel {
             let away = cx.listener(|board, _: &ClickEvent, _, cx| board.shrink(cx));
             lines.push(item("small", "收成小窗口", false).on_click(away));

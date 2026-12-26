@@ -103,6 +103,8 @@ fn between(from: f32, to: f32, t: f32) -> f32 {
 enum Over {
     /// Where to play.
     Devices,
+    /// Where the music comes from: in the panel, where it has a button of its own.
+    Source,
     More,
     /// What can be done with something that was found, at this place.
     Entry(Box<Entry>, Point<Pixels>),
@@ -187,6 +189,8 @@ pub struct Board {
     toasts: u64,
     /// Where the bars were drawn.
     song_bar: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the button for the source is.
+    source_at: Rc<Cell<Bounds<Pixels>>>,
     follows: Option<Task<()>>,
     sections: ScrollHandle,
     list: UniformListScrollHandle,
@@ -258,6 +262,7 @@ impl Board {
             toast: None,
             toasts: 0,
             song_bar: Rc::default(),
+            source_at: Rc::default(),
             follows: None,
             sections: ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
