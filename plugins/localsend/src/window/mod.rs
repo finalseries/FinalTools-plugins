@@ -1,8 +1,9 @@
-//! The process with the windows: the one things are sent from ([`board`]), and the cards at the corner of the screen
-//! ([`card`]). It shows what comes in on its input and says on its output what the person did; it knows nothing else, and
-//! ends with its input.
+//! What is seen: where things are sent from ([`board`]), and the cards of what comes ([`card`]). In FinalTools' panel it is in
+//! the plug-in's own process (see [`crate::app`]). Here is the process with the windows beside it: the cards at the corner of the
+//! screen, and the board as a window like any other. It shows what comes in on its input and says on its output what the
+//! person did; it knows nothing else, and ends with its input.
 
-mod board;
+pub(crate) mod board;
 mod card;
 mod field;
 mod parts;
@@ -32,7 +33,7 @@ use board::BoardView;
 use card::Cards;
 
 /// Tells the other process.
-type Say = Rc<dyn Fn(Act)>;
+pub(crate) type Say = Rc<dyn Fn(Act)>;
 
 /// From a thread to the one with the windows.
 struct Queue<T>(Arc<Mutex<Waiting<T>>>);
@@ -80,11 +81,20 @@ impl<T> Queue<T> {
 }
 
 /// Windows' own name of a window.
-fn native(window: &gpui::Window) -> Option<isize> {
+pub(crate) fn native(window: &gpui::Window) -> Option<isize> {
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
     }
+}
+
+/// The colours from now on: FinalTools', or the system's as long as that is not known. Whether they are others now.
+pub(crate) fn set_dark(dark: Option<bool>, cx: &mut AsyncApp) -> bool {
+    let own = cx.update(|cx| cx.window_appearance());
+    let own = matches!(own, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    let (was, dark) = (theme::dark(), dark.unwrap_or(own));
+    theme::set_dark(dark);
+    was != dark
 }
 
 /// Runs until the input ends.
@@ -157,13 +167,7 @@ impl Windows {
             }
             Show::Scene(scene) => *scene,
         };
-        let changed = cx.update(|cx| {
-            let own = cx.window_appearance();
-            let own = matches!(own, WindowAppearance::Dark | WindowAppearance::VibrantDark);
-            let (was, dark) = (theme::dark(), scene.dark.unwrap_or(own));
-            theme::set_dark(dark);
-            was != dark
-        });
+        let changed = set_dark(scene.dark, cx);
         let Scene { board, cards, .. } = scene;
         self.show_board(board, changed, cx).await;
         self.show_cards(cards, cx).await;
@@ -220,7 +224,8 @@ impl Windows {
             cx.open_window(options, move |window, cx| {
                 dress(window, true);
                 cx.new(|cx| {
-                    let mut view = BoardView::new(board, picks, say.clone(), closed, window, cx);
+                    let mut view =
+                        BoardView::new(board, picks, say.clone(), closed, None, window, cx);
                     view.begin(window, cx);
                     let view_of = cx.entity().downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
@@ -273,7 +278,7 @@ impl Windows {
             };
             cx.open_window(options, move |window, cx| {
                 dress(window, false);
-                cx.new(|_| Cards::new(cards, say))
+                cx.new(|_| Cards::new(cards, say, false))
             })
         });
         self.cards = opening.await.ok();

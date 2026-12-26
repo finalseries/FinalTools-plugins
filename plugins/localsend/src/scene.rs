@@ -44,6 +44,12 @@ impl Scene {
 pub struct Board {
     /// Another number brings it to the front.
     pub raised: u64,
+    /// It is FinalTools' panel and not a window of its own.
+    #[serde(default)]
+    pub hosted: bool,
+    /// The cards, while they are to be seen in the panel and not at the corner of the screen.
+    #[serde(default)]
+    pub cards: Vec<Card>,
     pub alias: String,
     pub receive: bool,
     /// Where files go, and whether that is the usual place.
@@ -202,6 +208,10 @@ pub enum Answer {
 pub enum Act {
     /// The window was closed.
     Closed,
+    /// The panel was closed a while ago, and not opened since.
+    Rested,
+    /// Whether the panel is to be seen: FinalTools hides it with itself.
+    Seen(bool),
     Take(Vec<PathBuf>),
     Remove(u64),
     Clear,

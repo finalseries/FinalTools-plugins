@@ -30,6 +30,8 @@ const COPIED: Duration = Duration::from_millis(1200);
 pub struct Cards {
     all: Vec<Card>,
     say: Say,
+    /// They are in the panel, at its corner and no higher than it, and not a window of their own.
+    inside: bool,
     /// Those on which the person agreed to be asked no more.
     always: HashSet<u64>,
     /// Those whose text was to be copied, and whether it was.
@@ -41,10 +43,11 @@ pub struct Cards {
 }
 
 impl Cards {
-    pub fn new(all: Vec<Card>, say: Say) -> Cards {
+    pub fn new(all: Vec<Card>, say: Say, inside: bool) -> Cards {
         Cards {
             all,
             say,
+            inside,
             always: HashSet::new(),
             copied: HashMap::new(),
             high: 0.,
@@ -66,7 +69,7 @@ impl Cards {
 
     /// The window is as large as what is in it, if the screen is.
     fn measured(&mut self, high: f32, window: &mut Window, cx: &mut Context<Self>) {
-        if (high - self.high).abs() < 0.5 {
+        if self.inside || (high - self.high).abs() < 0.5 {
             return;
         }
         self.high = high;
@@ -288,7 +291,11 @@ impl Cards {
             .id(("card", id))
             .role(Role::AlertDialog)
             .aria_label(card.who.clone())
+            .debug_selector(|| format!("card-{id}"))
+            .w(px(CARD))
             .relative()
+            // What is under it in the panel is not pressed through it.
+            .when(self.inside, |d| d.occlude())
             .child(body)
             .with_animation(("in", id), slow, |d, part| {
                 d.left(px(28. * (1. - part))).opacity(part)
@@ -343,7 +350,7 @@ fn apart(what: &str) -> String {
 }
 
 impl Render for Cards {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Someone who looks at an upper one is not disturbed by what only changed.
         if -self.scroll.offset().y >= self.scroll.max_offset().y - px(1.) {
             self.scroll.scroll_to_bottom();
@@ -359,7 +366,10 @@ impl Render for Cards {
         );
         div()
             .id("cards")
-            .size_full()
+            .map(|d| match self.inside {
+                true => d.w_full().max_h(window.viewport_size().height),
+                false => d.size_full(),
+            })
             .font(font())
             .flex()
             .flex_col()

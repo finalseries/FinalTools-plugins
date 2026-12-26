@@ -65,13 +65,19 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Desktop for Arc<Person> {
     fn show(&self, scene: &Scene, _: &Picks, hub: &Arc<Hub>) {
         let was = std::mem::replace(&mut *lock(&self.scene), scene.clone());
+        // Those in the panel are as good to them as those at the corner.
+        let all = |scene: &Scene| {
+            let board = scene.board.iter().flat_map(|b| b.cards.clone());
+            board.chain(scene.cards.clone()).collect::<Vec<_>>()
+        };
+        let (was, now) = (all(&was), all(scene));
         let ask = |c: &&Card| matches!(c.face, Face::Ask { .. });
-        for old in was.cards.iter().filter(ask) {
-            if scene.cards.iter().all(|c| c.id != old.id) {
+        for old in was.iter().filter(ask) {
+            if now.iter().all(|c| c.id != old.id) {
                 self.left.store(true, Ordering::Relaxed);
             }
         }
-        for card in &scene.cards {
+        for card in &now {
             let new = |of| lock(&self.seen).insert((card.id, of));
             let who = card.who.clone();
             match &card.face {

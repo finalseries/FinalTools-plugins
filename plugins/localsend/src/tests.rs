@@ -656,7 +656,7 @@ fn at_rest() -> bool {
 #[test]
 fn chosen_in_finaltools_the_window_is_there_with_what_was_typed() {
     let (a, b) = (Side::new("甲", None), Side::new("乙", None));
-    a.hub.open(Host::default().remote());
+    a.hub.open(Host::default().remote(), false);
     assert_eq!(a.board().words.1, "");
     a.hub.typed("你好".into());
     assert_eq!(a.board().words.1, "你好");
@@ -667,7 +667,7 @@ fn chosen_in_finaltools_the_window_is_there_with_what_was_typed() {
     assert_eq!(lock(&b.person.messages)[0].1, "你好");
     // Chosen once more it comes to the front, with what is in it.
     let first = a.board();
-    a.hub.open(Host::default().remote());
+    a.hub.open(Host::default().remote(), false);
     a.hub.typed(" ".into());
     let board = a.board();
     assert!(board.raised > first.raised);
@@ -685,7 +685,7 @@ fn chosen_in_finaltools_the_window_is_there_with_what_was_typed() {
 #[test]
 fn finaltools_hears_of_the_end_when_nothing_is_on_its_way() {
     let (a, b) = (Side::new("甲", None), Side::new("乙", None));
-    a.hub.open(Host::default().remote());
+    a.hub.open(Host::default().remote(), false);
     a.drop(&[&a.file("a.txt", b"a")]);
     a.send_to(&b);
     until("a question", || !lock(&b.person.asked).is_empty());
@@ -701,10 +701,92 @@ fn finaltools_hears_of_the_end_when_nothing_is_on_its_way() {
     until("all is over", at_rest);
 
     // Windows that do not come, or go by themselves, are said.
-    a.hub.open(Host::default().remote());
+    a.hub.open(Host::default().remote(), false);
     a.hub.front_gone();
     let said = |m: &(FromPlugin, Vec<u8>)| matches!(m.0, FromPlugin::Notify { .. });
     assert!(sent().iter().any(said));
+}
+
+/// FinalTools' panel, which is to be seen.
+fn panel(side: &Side) {
+    side.hub.open(Host::default().remote(), true);
+    side.hub.act(Act::Seen(true));
+}
+
+#[test]
+fn in_the_panel_the_cards_are_there_while_it_is_seen() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    panel(&b);
+    assert!(b.board().hosted);
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    assert_eq!((b.board().cards.len(), b.scene().cards.len()), (1, 0));
+    // Hidden with FinalTools it asks at the corner of the screen, and so it does once it is closed.
+    b.hub.act(Act::Seen(false));
+    assert_eq!((b.board().cards.len(), b.scene().cards.len()), (0, 1));
+    b.hub.act(Act::Seen(true));
+    assert_eq!((b.board().cards.len(), b.scene().cards.len()), (1, 0));
+    b.hub.act(Act::Closed);
+    b.hub.act(Act::Seen(false));
+    assert!(b.scene().board.is_none());
+    // The process with the cards is another one: that it ends does not close the panel.
+    panel(&b);
+    b.hub.act(Act::Answer(b.board().cards[0].id, Answer::Yes));
+    assert_eq!(a.over(), Stage::Done);
+    b.hub.front_gone();
+    assert!(b.scene().board.is_some());
+}
+
+#[test]
+fn what_is_sent_goes_on_without_the_panel_and_is_there_in_the_next() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    panel(&a);
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    a.hub.act(Act::Closed);
+    assert!(matches!(a.stage(), Some(Stage::Waiting)));
+    // Chosen once more at once, it is as it was, with how far it is.
+    panel(&a);
+    assert_eq!(a.picks().len(), 1);
+    assert!(matches!(a.peer(), PeerState::Waiting(_)));
+    // Hidden, the end of it is said at the corner.
+    a.hub.act(Act::Seen(false));
+    b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
+    assert_eq!(a.over(), Stage::Done);
+    let done = |c: &crate::scene::Card| matches!(c.face, Face::Over { out: true, .. });
+    until("a card", || a.scene().cards.iter().any(done));
+    a.hub.act(Act::Dismiss(a.scene().cards[0].id));
+    // FinalTools knows of its panel by itself.
+    a.hub.act(Act::Closed);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!at_rest());
+    // A while later it begins anew.
+    a.hub.act(Act::Rested);
+    panel(&a);
+    assert!(a.picks().is_empty());
+}
+
+#[test]
+fn folders_that_are_read_while_the_panel_opens_again_are_in_it() {
+    let a = Side::new("甲", None);
+    let file = a.file("a.txt", b"a");
+    panel(&a);
+    let read = a.hub.prepare_take(vec![file.clone()]).unwrap();
+    let late = a.hub.prepare_take(vec![a.file("b.txt", b"b")]).unwrap();
+    a.hub.act(Act::Closed);
+    read();
+    panel(&a);
+    assert_eq!(a.picks().len(), 1);
+    assert!(a.board().reading);
+    a.hub.act(Act::Closed);
+    a.hub.act(Act::Rested);
+    panel(&a);
+    late();
+    assert!(a.picks().is_empty() && !a.board().reading);
 }
 
 /// One of these is in the list, though nothing listens there.

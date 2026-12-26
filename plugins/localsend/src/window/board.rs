@@ -1,6 +1,9 @@
 //! The window: the devices to send to above, and what is to be sent below. A page for the settings and one for a device's
 //! address take its place for as long as they are needed.
 
+#[path = "board/panel.rs"]
+pub mod panel;
+
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -23,6 +26,7 @@ use super::pictures::{Picture, Pictures};
 use super::{theme, Queue, Say};
 use crate::proto::size;
 use crate::scene::{Act, Board, Meeting, Peer, PeerState, Pick};
+use panel::{Panel, Place};
 
 pub const WIDE: f32 = 440.;
 pub const HIGH: f32 = 544.;
@@ -33,8 +37,10 @@ const HEAD: f32 = 46.;
 /// A device among others.
 const PEER: f32 = 98.;
 const DISC: f32 = 56.;
-/// More devices than these are a row that is moved sideways, and what is beside its first and its last one.
-const ROW: usize = 4;
+/// Between a few devices, and between more; when these find no room either they are a row that is moved sideways.
+const APART: f32 = 28.;
+const CLOSE_BY: f32 = 4.;
+/// What is beside the first and the last one of that row.
 const ENDS: f32 = 12.;
 /// The box for a PIN.
 const PIN: f32 = 232.;
@@ -78,6 +84,12 @@ pub struct BoardView {
     pub board: Board,
     pub picks: Arc<Vec<Pick>>,
     pub page: Page,
+    /// It is FinalTools' panel, and not a window of its own.
+    panel: Option<Panel>,
+    /// The window's size when it was last drawn.
+    size: (f32, f32),
+    /// How far the settings are.
+    page_at: ScrollHandle,
     say: Say,
     closed: Rc<Cell<u64>>,
     focus: FocusHandle,
@@ -135,15 +147,23 @@ impl BoardView {
         picks: Arc<Vec<Pick>>,
         say: Say,
         closed: Rc<Cell<u64>>,
+        place: Option<Place>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BoardView {
+        let size = match place {
+            Some(_) => own_window::hosted::LARGE,
+            None => (WIDE, HIGH),
+        };
+        let panel = place.map(|place| Panel::new(place, &board, say.clone(), cx));
         let words = cx.new(|cx| Field::new("拖入文件，或输入文字", 17., Some(26.), cx));
         let address = cx.new(|cx| Field::new("例如 192.168.1.20", 15., None, cx));
         let name = cx.new(|cx| Field::new("电脑的名称", 13., None, cx));
         let pin = cx.new(|cx| Field::new("输入 PIN", 15., None, cx));
         words.update(cx, |f, cx| f.set(&board.words.1, cx));
-        name.update(cx, |f, cx| f.set(&board.alias, cx));
+        if panel.is_none() {
+            name.update(cx, |f, cx| f.set(&board.alias, cx));
+        }
         let heard = vec![
             cx.subscribe_in(&words, window, |view, _, said, window, cx| {
                 view.own_note = None;
@@ -193,6 +213,9 @@ impl BoardView {
             board,
             picks,
             page: Page::Main,
+            panel,
+            size,
+            page_at: ScrollHandle::new(),
             say,
             closed,
             focus: cx.focus_handle(),
@@ -223,6 +246,8 @@ impl BoardView {
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = match self.picks.is_empty() {
+            // The keyboard is FinalTools'.
+            _ if self.panel.is_some() => self.focus.clone(),
             _ if self.pin_of.is_some() => self.pin.read(cx).focus_handle(cx),
             true => self.words.read(cx).focus_handle(cx),
             false => self.focus.clone(),
@@ -236,7 +261,7 @@ impl BoardView {
             let words = self.board.words.1.clone();
             self.words.update(cx, |f, cx| f.set(&words, cx));
         }
-        if old.alias != self.board.alias {
+        if old.alias != self.board.alias && self.panel.is_none() {
             let alias = self.board.alias.clone();
             self.name.update(cx, |f, cx| f.set(&alias, cx));
         }
@@ -246,6 +271,7 @@ impl BoardView {
             self.turn(Page::Main, window, cx);
         }
         self.settle(window, cx);
+        self.stand(cx);
         cx.notify();
     }
 
@@ -256,7 +282,7 @@ impl BoardView {
             let _ = window.drop_image(image);
         }
         self.picks = picks;
-        if self.picks.len() <= TILES {
+        if self.picks.len() <= self.tiles() {
             self.grip = None;
         }
         if was != self.picks.is_empty() && self.page == Page::Main {
@@ -281,18 +307,28 @@ impl BoardView {
             self.page = Page::Main;
             // Its device is to be seen.
             let at = self.board.peers.iter().position(|p| asks(p) == now);
-            if let Some(at) = at.filter(|_| self.board.peers.len() > ROW) {
-                let to = ENDS + PEER * (at as f32 + 0.5) - WIDE / 2.;
-                self.glide = None;
-                self.row_to(to);
+            if let Some(at) = at {
+                self.show_peer(at);
             }
         }
+        self.asks_anew(cx);
         self.home(window, cx);
     }
 
+    /// The device at this place of the row is to be seen.
+    fn show_peer(&mut self, at: usize) {
+        if self.gap(self.board.peers.len()).is_none() {
+            self.glide = None;
+            self.row_to(ENDS + PEER * (at as f32 + 0.5) - self.lane() / 2.);
+        }
+    }
+
     fn turn(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.rename(cx);
+        if self.panel.is_none() {
+            self.rename(cx);
+        }
         self.page = page;
+        self.asks_anew(cx);
         self.grip = None;
         match page {
             Page::Main => self.home(window, cx),
@@ -310,6 +346,10 @@ impl BoardView {
         if name != self.board.alias {
             (self.say)(Act::Name(name));
         }
+        if self.panel.is_some() {
+            self.name.update(cx, |f, cx| f.set("", cx));
+            self.spent();
+        }
     }
 
     fn meet(&mut self, cx: &mut Context<Self>) {
@@ -323,6 +363,7 @@ impl BoardView {
         let pin = self.pin.read(cx).text().trim().to_owned();
         if let Some(id) = self.pin_of.filter(|_| !pin.is_empty()) {
             self.pin.update(cx, |f, cx| f.set("", cx));
+            self.spent();
             (self.say)(Act::Pin(id, pin));
         }
     }
@@ -335,6 +376,9 @@ impl BoardView {
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel.is_some() {
+            return self.leave_panel();
+        }
         self.leave(cx);
         window.remove_window();
     }
@@ -349,31 +393,33 @@ impl BoardView {
     }
 
     fn choose(&mut self, folder: bool, cx: &mut Context<Self>) {
+        self.ask_for(folder, true, Act::Take, cx);
+    }
+
+    fn choose_place(&mut self, cx: &mut Context<Self>) {
+        self.ask_for(true, false, |mut paths| Act::Folder(paths.pop()), cx);
+    }
+
+    /// Asks for files or folders in the system's own window; what comes of it is done.
+    fn ask_for(
+        &mut self,
+        folders: bool,
+        many: bool,
+        does: fn(Vec<PathBuf>) -> Act,
+        cx: &mut Context<Self>,
+    ) {
+        if self.asks_over(folders, many, does, cx) {
+            return;
+        }
         let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: !folder,
-            directories: folder,
-            multiple: true,
+            files: !folders,
+            directories: folders,
+            multiple: many,
             prompt: None,
         });
         cx.spawn(async move |view, cx| {
             if let Ok(Ok(Some(paths))) = chosen.await {
-                let _ = view.update(cx, |view, _| (view.say)(Act::Take(paths)));
-            }
-        })
-        .detach();
-    }
-
-    fn choose_place(&mut self, cx: &mut Context<Self>) {
-        let chosen = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |view, cx| {
-            if let Ok(Ok(Some(mut paths))) = chosen.await {
-                let place = paths.pop();
-                let _ = view.update(cx, |view, _| (view.say)(Act::Folder(place)));
+                let _ = view.update(cx, |view, _| (view.say)(does(paths)));
             }
         })
         .detach();
@@ -450,6 +496,7 @@ impl BoardView {
 
     fn icon(&self, id: &'static str, what: &'static str, words: &'static str) -> Stateful<Div> {
         tap(id, words)
+            .debug_selector(move || id.into())
             .size(px(32.))
             .flex()
             .items_center()
@@ -463,13 +510,10 @@ impl BoardView {
 
     fn head(&self, title: &'static str, cx: &mut Context<Self>) -> Div {
         let main = self.page == Page::Main;
-        let looking = self.board.looking;
         let back = match self.page {
             Page::Address => Page::Settings,
             _ => Page::Main,
         };
-        let again = self.icon("look", AGAIN, "重新搜索");
-        let again = again.on_click(self.act(Act::Look));
         div()
             .flex_none()
             .h(px(HEAD))
@@ -492,35 +536,34 @@ impl BoardView {
                     .window_control_area(WindowControlArea::Drag)
                     .child(title),
             )
-            .when(main, |d| {
-                d.child(match looking {
-                    true => {
-                        let around = Animation::new(Duration::from_millis(1100)).repeat();
-                        div()
-                            .size(px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(glyph(AGAIN, 16., theme::ink2()).with_animation(
-                                "looking",
-                                around,
-                                |g, part| {
-                                    let turn = gpui::percentage(part);
-                                    g.with_transformation(gpui::Transformation::rotate(turn))
-                                },
-                            ))
-                            .into_any_element()
-                    }
-                    false => again.into_any_element(),
-                })
-                .child(self.icon("settings", SETTINGS, "设置").on_click(
-                    cx.listener(|view, _, window, cx| view.turn(Page::Settings, window, cx)),
-                ))
-            })
+            .when(main, |d| d.children(self.tools(cx)))
             .child(
                 self.icon("close", CLOSE, "关闭")
                     .on_click(cx.listener(|view, _, window, cx| view.close(window, cx))),
             )
+    }
+
+    /// To look for devices once more, and the settings.
+    fn tools(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let again = match self.board.looking {
+            true => {
+                let around = Animation::new(Duration::from_millis(1100)).repeat();
+                let sign = glyph(AGAIN, 16., theme::ink2());
+                let sign = sign.with_animation("looking", around, |g, part| {
+                    g.with_transformation(gpui::Transformation::rotate(gpui::percentage(part)))
+                });
+                let place = div().size(px(32.)).flex().items_center().justify_center();
+                place.child(sign).into_any_element()
+            }
+            false => self
+                .icon("look", AGAIN, "重新搜索")
+                .on_click(self.act(Act::Look))
+                .into_any_element(),
+        };
+        let settings = self.icon("settings", SETTINGS, "设置");
+        let settings = settings
+            .on_click(cx.listener(|view, _, window, cx| view.turn(Page::Settings, window, cx)));
+        [again, settings.into_any_element()]
     }
 
     /// A line under the title, when there is something to be said.
@@ -533,6 +576,7 @@ impl BoardView {
             _ if self.board.reading => "正在读取文件夹……".into(),
             _ => return None,
         };
+        let panel = self.panel.is_some();
         Some(
             small(12., 17.)
                 .flex_none()
@@ -541,6 +585,7 @@ impl BoardView {
                 .px(px(12.))
                 .py(px(7.))
                 .rounded(px(9.))
+                .when(panel, |d| d.mx_auto().max_w(px(640.)).rounded(px(15.)))
                 .bg(theme::fill())
                 .text_color(theme::ink())
                 .child(words),
@@ -567,7 +612,10 @@ impl BoardView {
                 0.56
             };
         // The shadow around it is not to be seen through it.
-        let behind = theme::card().blend(theme::fill());
+        let behind = match self.panel {
+            Some(_) => theme::fill(),
+            None => theme::card().blend(theme::fill()),
+        };
         let base = div()
             .flex_none()
             .w(px(wide))
@@ -629,7 +677,7 @@ impl BoardView {
             .relative()
             .flex_none()
             .w(px(wide))
-            .child(raised(div()).rounded(px(12.)).child(self.picture(
+            .child(self.raised(div()).rounded(px(12.)).child(self.picture(
                 pick,
                 (wide - 2., high - 2.),
                 11.,
@@ -689,6 +737,9 @@ impl BoardView {
 
     /// A card with what is to be sent: files or a text, and under it how to add to it.
     fn tray(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.panel.is_some() {
+            return self.panel_tray(window, cx);
+        }
         let files = !self.picks.is_empty();
         let typed = !files && !self.words.read(cx).text().is_empty();
         let what = match files {
@@ -786,9 +837,11 @@ impl BoardView {
                     .text_color(theme::ink2())
                     .on_click(self.act(Act::Clear)),
             );
+        let most = self.tiles();
         // Lower while there is something to be said above.
         let less = if self.note().is_some() { 36. } else { 0. };
         let (place, gap, with_size) = match picks.len() {
+            count if self.panel.is_some() => self.tile_in_panel(count),
             1 => ((204., 204. - less), 0., true),
             2 => ((164., 176. - less), 14., true),
             3 => ((120., 176. - less), 12., true),
@@ -796,7 +849,7 @@ impl BoardView {
             _ => ((112., 98. - less / 2.), 14., false),
         };
         let held = picks.first().and_then(|p| {
-            let place = match picks.len() <= TILES {
+            let place = match picks.len() <= most {
                 true => (place.0 - 2., place.1 - 2.),
                 false => (SMALL, SMALL),
             };
@@ -810,7 +863,7 @@ impl BoardView {
                 cx.new(|_| Ghost { picture, count, at })
             })
         };
-        let body = if picks.len() <= TILES {
+        let body = if picks.len() <= most {
             let tiles: Vec<_> = picks
                 .iter()
                 .map(|pick| self.tile(pick, place, with_size, window))
@@ -961,10 +1014,12 @@ impl BoardView {
                 .into_any_element()
         };
         let mut over = Vec::new();
-        if at > 1. {
+        // Nothing can be hidden by a colour that is seen through.
+        let hides = self.panel.is_none();
+        if hides && at > 1. {
             over.push(shade(180., true));
         }
-        if at < most - 1. {
+        if hides && at < most - 1. {
             over.push(shade(0., false));
         }
         over.push(bar.into_any_element());
@@ -1065,8 +1120,10 @@ impl BoardView {
             .flex_none()
             .size(px(size))
             .rounded_full()
-            .shadow(vec![shadow(1., 2., 0.12)])
-            .child(disc(peer.look, size, theme::disc()))
+            .when(self.panel.is_none(), |d| {
+                d.shadow(vec![shadow(1., 2., 0.12)])
+            })
+            .child(disc(peer.look, size, self.seat()))
             .children(ring)
             .when(busy, |d| {
                 d.child(
@@ -1137,23 +1194,34 @@ impl BoardView {
         let (words, color, why) = self.state(peer, true);
         let id = peer.id;
         let (label, weight) = match &peer.state {
+            // What is to be sent is asked for below.
+            PeerState::Idle | PeerState::Done if !ready && self.panel.is_some() => {
+                ("发送", Weight::Plain)
+            }
             PeerState::Idle | PeerState::Done if !ready => ("选择文件", Weight::Plain),
             PeerState::Idle => ("发送", Weight::Strong),
             PeerState::Done => ("再发一次", Weight::Plain),
             PeerState::Failed { .. } => ("重试", Weight::Strong),
             _ => ("取消", Weight::Plain),
         };
+        let panel = self.panel.is_some();
         let does = button("go", label, weight)
+            .debug_selector(|| "go".into())
             .flex_none()
             .h(px(34.))
             .px(px(20.))
             .rounded(px(17.))
+            .when(panel, |d| d.h(px(38.)).px(px(30.)).rounded(px(19.)))
+            .when(panel && !ready && peer.state.calm(), |d| {
+                d.text_color(theme::ink3())
+            })
             .on_click(cx.listener(move |view, _, _, cx| view.press(id, cx)));
         div()
             .id("alone")
             .group("peer")
             .mx(px(ENDS))
             .px(px(SIDE - ENDS))
+            .when(panel, |d| d.w(px(panel::ALONE)).mx_auto())
             .py(px(6.))
             .flex()
             .items_center()
@@ -1190,7 +1258,9 @@ impl BoardView {
         let id = peer.id;
         let open = if peer.secure { "" } else { "，未加密" };
         let all = format!("{}{open}", peer.name);
+        let picked = self.panel.as_ref().is_some_and(|p| p.picked == Some(id));
         tap(("peer", id), format!("发送到{all}，{words}"))
+            .debug_selector(|| format!("peer-{id}"))
             .group("peer")
             .flex_none()
             .w(px(PEER))
@@ -1201,6 +1271,7 @@ impl BoardView {
             .flex()
             .flex_col()
             .items_center()
+            .when(picked, |d| d.bg(theme::fill2()))
             .hover(|d| d.bg(theme::fill()))
             .active(|d| d.bg(theme::fill2()))
             .child(self.ring(peer))
@@ -1233,7 +1304,10 @@ impl BoardView {
     fn devices(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let ready = self.ready(cx);
         let peers = self.board.peers.clone();
-        let base = div().relative().flex_none().pt(px(2.)).pb(px(14.));
+        let panel = self.panel.is_some();
+        let base = div().relative().flex_none();
+        let base = base.when(!panel, |d| d.pt(px(2.)).pb(px(14.)));
+        let gap = self.gap(peers.len());
         match peers.as_slice() {
             [] => {
                 let (first, then) = match self.board.looking {
@@ -1247,8 +1321,8 @@ impl BoardView {
                     .flex_none()
                     .size(px(DISC))
                     .rounded_full()
-                    .bg(theme::disc())
-                    .shadow(vec![shadow(1., 2., 0.12)])
+                    .bg(self.seat())
+                    .when(!panel, |d| d.shadow(vec![shadow(1., 2., 0.12)]))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1257,6 +1331,9 @@ impl BoardView {
                     div()
                         .pl(px(SIDE))
                         .pr(px(ENDS))
+                        .when(panel, |d| {
+                            d.pl(px(SIDE - ENDS)).w(px(panel::ALONE)).mx_auto()
+                        })
                         .py(px(6.))
                         .flex()
                         .items_center()
@@ -1275,9 +1352,9 @@ impl BoardView {
                 )
             }
             [one] => base.child(self.alone(one, ready, cx)),
-            few if few.len() <= ROW => {
+            few if gap.is_some() => {
                 let few: Vec<_> = few.iter().map(|p| self.peer(p, cx)).collect();
-                let gap = px(Self::gap(few.len()));
+                let gap = px(gap.unwrap_or_default());
                 base.child(div().flex().justify_center().gap(gap).children(few))
             }
             many => {
@@ -1303,15 +1380,15 @@ impl BoardView {
                     let does = tap(id, words)
                         .size(px(28.))
                         .rounded_full()
-                        .bg(theme::disc())
+                        .bg(self.seat())
                         .border_1()
                         .border_color(theme::line())
-                        .shadow(vec![shadow(1., 4., 0.18)])
+                        .when(!panel, |d| d.shadow(vec![shadow(1., 4., 0.18)]))
                         .flex()
                         .items_center()
                         .justify_center()
                         .occlude()
-                        .hover(|d| d.bg(theme::disc().blend(theme::fill())))
+                        .hover(|d| d.bg(self.seat().blend(theme::fill())))
                         .child(glyph(sign, 13., theme::ink()))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             // From where it is going, when it still is.
@@ -1328,32 +1405,55 @@ impl BoardView {
                         .pt(px(8. + (DISC - 28.) / 2.))
                         .px(px(8.))
                         .flex()
-                        .bg(linear_gradient(if on { 270. } else { 90. }, from, to))
                         .map(|d| match on {
                             true => d.right_0().justify_end(),
                             false => d.left_0(),
+                        })
+                        // There is room for it beside the row in the panel.
+                        .map(|d| match (panel, on) {
+                            (true, true) => d.right(px(-46.)),
+                            (true, false) => d.left(px(-46.)),
+                            (false, _) => {
+                                d.bg(linear_gradient(if on { 270. } else { 90. }, from, to))
+                            }
                         })
                         .child(does)
                 };
                 let before = (at > 1.).then(|| end(false, cx));
                 let after = (at < most - 1.).then(|| end(true, cx));
-                base.child(div().relative().child(row).children(before).children(after))
+                let side = px((self.size.0 - self.lane()) / 2.);
+                let row = div().relative().mx(side).child(row);
+                base.child(row.children(before).children(after))
             }
         }
     }
 
-    /// Between a few devices.
-    fn gap(count: usize) -> f32 {
-        if count < ROW {
-            28.
-        } else {
-            4.
+    /// Between so many devices; none when they are a row that is moved.
+    fn gap(&self, count: usize) -> Option<f32> {
+        let wide = |gap: f32| PEER * count as f32 + gap * count.saturating_sub(1) as f32;
+        let fits = |gap: &f32| wide(*gap) <= self.lane();
+        [APART, CLOSE_BY].into_iter().find(fits)
+    }
+
+    /// How wide the place for the devices is.
+    fn lane(&self) -> f32 {
+        match self.panel {
+            Some(_) => self.size.0 - 2. * panel::BESIDE,
+            None => self.size.0,
+        }
+    }
+
+    /// More files than these are a list.
+    fn tiles(&self) -> usize {
+        match self.panel {
+            Some(_) => panel::TILES,
+            None => TILES,
         }
     }
 
     /// How far the row of devices is, and how far it can be.
     fn row_at(&self, count: usize) -> (f32, f32) {
-        let most = (2. * ENDS + PEER * count as f32 - WIDE).max(0.);
+        let most = (2. * ENDS + PEER * count as f32 - self.lane()).max(0.);
         ((-f32::from(self.row.offset().x)).clamp(0., most), most)
     }
 
@@ -1394,13 +1494,17 @@ impl BoardView {
 
     /// Where a device's circle has its middle.
     fn middle(&self, count: usize, at: usize) -> f32 {
-        match count {
-            1 => SIDE + DISC / 2.,
-            _ if count <= ROW => {
-                let from_the_middle = at as f32 - (count - 1) as f32 / 2.;
-                WIDE / 2. + (PEER + Self::gap(count)) * from_the_middle
+        let (wide, before) = (self.size.0, (self.size.0 - self.lane()) / 2.);
+        match self.gap(count) {
+            _ if count == 1 && self.panel.is_some() => {
+                (wide - panel::ALONE) / 2. + SIDE - ENDS + DISC / 2.
             }
-            _ => ENDS + PEER * (at as f32 + 0.5) - self.row_at(count).0,
+            _ if count == 1 => SIDE + DISC / 2.,
+            Some(gap) => {
+                let from_the_middle = at as f32 - (count - 1) as f32 / 2.;
+                wide / 2. + (PEER + gap) * from_the_middle
+            }
+            None => before + ENDS + PEER * (at as f32 + 0.5) - self.row_at(count).0,
         }
     }
 
@@ -1414,8 +1518,20 @@ impl BoardView {
         let id = self.pin_of?;
         let typed = !self.pin.read(cx).text().trim().is_empty();
         let wrong = matches!(peer.state, PeerState::Pin { wrong: true, .. }) && !typed;
-        let middle = self.middle(peers.len(), at).clamp(30., WIDE - 30.);
-        let left = (middle - PIN / 2.).clamp(12., WIDE - PIN - 12.);
+        let wide = self.size.0;
+        let middle = self.middle(peers.len(), at).clamp(30., wide - 30.);
+        let left = (middle - PIN / 2.).clamp(12., wide - PIN - 12.);
+        // Its tail is just below the circle, or the words under it.
+        let top = match (&self.panel, peers.len()) {
+            (Some(_), 1) => panel::ZONE / 2. + DISC / 2. + 12.,
+            (Some(_), _) => panel::ZONE / 2. + 62.,
+            (None, 1) => HEAD + 76.,
+            (None, _) => HEAD + 119.,
+        };
+        let pin = match self.panel {
+            Some(_) => self.shown(&self.pin, "在上面输入 PIN", cx),
+            None => self.pin.clone().into_any_element(),
+        };
         let tail = canvas(
             |_, _, _| (),
             |bounds, _, window, _| {
@@ -1439,8 +1555,7 @@ impl BoardView {
             div()
                 .absolute()
                 .left(px(left))
-                // Its tail is just below the circle, or the words under it.
-                .top(px(HEAD + if peers.len() == 1 { 76. } else { 119. }))
+                .top(px(top))
                 .w(px(PIN))
                 .occlude()
                 .child(
@@ -1465,7 +1580,7 @@ impl BoardView {
                                 .bg(theme::fill())
                                 .border_2()
                                 .border_color(edge)
-                                .child(self.pin.clone()),
+                                .child(pin),
                         )
                         .when(wrong, |d| {
                             d.child(
@@ -1510,9 +1625,9 @@ impl BoardView {
         let board = self.board.clone();
         let on = board.receive;
         let group = || {
-            raised(div())
+            self.raised(div())
                 .rounded(px(12.))
-                .bg(theme::card())
+                .bg(self.layer())
                 .overflow_hidden()
         };
         let line = || {
@@ -1562,13 +1677,14 @@ impl BoardView {
             )
             .on_click(self.act(Act::Receive(!on)));
         let about = match on {
+            true if self.panel.is_some() => "关闭面板后仍可接收；除自动接收的设备外，都会先询问",
             true => "关闭窗口后仍可接收；除自动接收的设备外，都会先询问",
             false => "当前不会接收任何文件和文字",
         };
-        let name = line()
-            .child(div().flex_none().child("名称"))
-            .child(div().flex_1())
-            .child(
+        let name = line().child(div().flex_none().child("名称"));
+        let name = match self.panel {
+            Some(_) => name.child(self.name_in_panel(cx)),
+            None => name.child(div().flex_1()).child(
                 div()
                     .w(px(210.))
                     .h(px(30.))
@@ -1576,7 +1692,8 @@ impl BoardView {
                     .rounded(px(7.))
                     .bg(theme::fill())
                     .child(self.name.clone()),
-            );
+            ),
+        };
         let place = tap("place", format!("保存到 {}，更改", board.folder))
             .child(
                 line()
@@ -1608,6 +1725,7 @@ impl BoardView {
         let none = line().child(small(13., 18.).child("暂无设备"));
         let friends: Vec<Div> = friends.collect();
         let address = tap("address", "通过 IP 添加设备")
+            .debug_selector(|| "address".into())
             .child(
                 line()
                     .child(div().flex_1().child("通过 IP 添加设备"))
@@ -1620,7 +1738,8 @@ impl BoardView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px(px(20.))
+            .track_scroll(&self.page_at)
+            .px(px(self.beside_page()))
             .pt(px(4.))
             .pb(px(20.))
             .child(
@@ -1685,12 +1804,16 @@ impl BoardView {
             "添加",
             if can { Weight::Strong } else { Weight::Plain },
         );
+        let address = match self.panel {
+            Some(_) => self.shown(&self.address, "在上面输入 IP 地址，例如 192.168.1.20", cx),
+            None => self.address.clone().into_any_element(),
+        };
         div()
             .flex_1()
-            .px(px(20.))
+            .px(px(self.beside_page()))
             .pt(px(4.))
             .child(
-                raised(div())
+                self.raised(div())
                     .h(px(46.))
                     .pl(px(14.))
                     .pr(px(7.))
@@ -1698,8 +1821,8 @@ impl BoardView {
                     .items_center()
                     .gap(px(10.))
                     .rounded(px(12.))
-                    .bg(theme::card())
-                    .child(div().flex_1().h(px(30.)).child(self.address.clone()))
+                    .bg(self.layer())
+                    .child(div().flex_1().min_w_0().h(px(30.)).child(address))
                     .child(
                         add.h(px(32.))
                             .px(px(16.))
@@ -1759,6 +1882,11 @@ fn wake() -> impl IntoElement {
 
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = window.viewport_size();
+        self.size = (size.width.into(), size.height.into());
+        if self.panel.is_some() {
+            return self.in_panel(window, cx);
+        }
         let title = match self.page {
             Page::Main => "发送给",
             Page::Settings => "设置",
@@ -1792,6 +1920,7 @@ impl Render for BoardView {
         }
         .child(self.drop_here())
         .child(wake())
+        .into_any_element()
     }
 }
 

@@ -9,7 +9,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, RECT, SIZE};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Globalization::{NormalizationC, NormalizeString};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -23,17 +23,24 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Downloads, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetKnownFolderPath,
-    KF_FLAG_DEFAULT, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
+    DefSubclassProc, FOLDERID_Downloads, FileOpenDialog, IFileOpenDialog, IShellItemImageFactory,
+    RemoveWindowSubclass, SHCreateItemFromParsingName, SHGetKnownFolderPath, SetWindowSubclass,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR,
+    FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateIconFromResourceEx, GetWindowLongPtrW, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWL_STYLE, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
-    LR_DEFAULTCOLOR, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    WM_SETICON, WS_CAPTION, WS_POPUP,
+    AllowSetForegroundWindow, CreateIconFromResourceEx, GetWindow, GetWindowLongPtrW, PostMessageW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWL_STYLE, GW_ENABLEDPOPUP,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDCANCEL, LR_DEFAULTCOLOR, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    WINDOWPOS, WM_COMMAND, WM_NCDESTROY, WM_SETICON, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_POPUP,
 };
 
 /// Encrypts for this Windows account.
@@ -181,6 +188,105 @@ unsafe fn read(picture: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     Some((width as u32, height as u32, pixels))
 }
 
+/// Tells whether the window is to be seen, each time that changes: FinalTools shows and hides the one in its panel. `told` is
+/// called in the middle of Windows' own work on the window.
+pub fn watch(window: isize, told: Box<dyn Fn(bool)>) {
+    let window = HWND(window as _);
+    let told = Box::into_raw(Box::new(told));
+    // SAFETY: the window is this thread's and lives. `told` is given back when it goes, or here when it was not taken.
+    unsafe {
+        if !SetWindowSubclass(window, Some(watched), WATCH, told as usize).as_bool() {
+            drop(Box::from_raw(told));
+        }
+    }
+}
+
+/// Another than `own_window::hosted` has.
+const WATCH: usize = 2;
+
+unsafe extern "system" fn watched(
+    window: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    told: usize,
+) -> LRESULT {
+    let told = told as *mut Box<dyn Fn(bool)>;
+    // SAFETY: `told` lives until the window's last message, and the messages have what Windows says they have.
+    unsafe {
+        match message {
+            WM_WINDOWPOSCHANGED => {
+                let how = (*(l.0 as *const WINDOWPOS)).flags;
+                if how.contains(SWP_SHOWWINDOW) || how.contains(SWP_HIDEWINDOW) {
+                    (*told)(how.contains(SWP_SHOWWINDOW));
+                }
+            }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(window, Some(watched), WATCH);
+                (*told)(false);
+                drop(Box::from_raw(told));
+            }
+            _ => {}
+        }
+        DefSubclassProc(window, message, w, l)
+    }
+}
+
+/// Asks for files, or for folders, in the system's own window, over the one that asks: GPUI has it only over an active one,
+/// which the one in the panel never is, and it would be behind the panel. On a thread of its own; none when nothing was
+/// chosen.
+pub fn choose(owner: isize, folders: bool, many: bool) -> Option<Vec<PathBuf>> {
+    enter();
+    let chosen = chosen(owner, folders, many);
+    // SAFETY: the reverse of `enter`; nothing that was made there is left.
+    unsafe { CoUninitialize() };
+    chosen
+}
+
+fn chosen(owner: isize, folders: bool, many: bool) -> Option<Vec<PathBuf>> {
+    let mut how = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
+    if folders {
+        how |= FOS_PICKFOLDERS;
+    } else {
+        how |= FOS_FILEMUSTEXIST;
+    }
+    if many {
+        how |= FOS_ALLOWMULTISELECT;
+    }
+    // SAFETY: the thread has COM, all that is made here goes here, and each text is freed once, after it was copied.
+    unsafe {
+        let ask: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+        ask.SetOptions(ask.GetOptions().ok()? | how).ok()?;
+        ask.Show(Some(HWND(owner as _))).ok()?;
+        let chosen = ask.GetResults().ok()?;
+        let path = |at| {
+            let path = chosen.GetItemAt(at)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let copy = OsString::from_wide(path.as_wide());
+            CoTaskMemFree(Some(path.0.cast()));
+            windows::core::Result::Ok(PathBuf::from(copy))
+        };
+        (0..chosen.GetCount().ok()?)
+            .map(path)
+            .collect::<Result<_, _>>()
+            .ok()
+    }
+}
+
+/// Takes the window of [`choose`] away again, if it is there.
+pub fn choose_no_more(owner: isize) {
+    let owner = HWND(owner as _);
+    // SAFETY: no pointers; a window that is gone meanwhile hears nothing.
+    unsafe {
+        if let Ok(over) = GetWindow(owner, GW_ENABLEDPOPUP) {
+            if over != owner {
+                let cancel = WPARAM(IDCANCEL.0 as usize);
+                let _ = PostMessageW(Some(over), WM_COMMAND, cancel, LPARAM(0));
+            }
+        }
+    }
+}
+
 /// The frame Windows draws: its colours, its corners and the picture in the taskbar.
 pub fn dress(window: isize, dark: bool, round: bool) {
     let window = HWND(window as _);
@@ -208,7 +314,6 @@ pub fn dress(window: isize, dark: bool, round: bool) {
         }
         return;
     }
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
     // Made once, for every window there will be; it ends with the process.
     static ICON: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
     let icon = ICON.get_or_init(|| {

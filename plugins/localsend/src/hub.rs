@@ -166,6 +166,11 @@ pub struct State {
     pub transfers: Vec<Transfer>,
     /// The window, while it is open.
     pub desk: Option<Desk>,
+    /// The panel that was closed just now, in case the person comes back to it.
+    pub left: Option<Desk>,
+    /// The window is FinalTools' panel, and it is to be seen.
+    pub hosted: bool,
+    pub seen: bool,
     /// The cards at the corner of the screen.
     pub notes: Vec<Note>,
     pub slot: Slot,
@@ -207,8 +212,11 @@ impl State {
     }
 
     /// Tells FinalTools once there is no window, no card and nothing on its way: it may be updated then, and where the
-    /// plug-in is not to stay in the background, it ends this process.
+    /// plug-in is not to stay in the background, it ends this process. Of its own panel it knows that by itself.
     fn rest(&mut self, scene: &Scene) {
+        if self.hosted {
+            return;
+        }
         // Without the window nobody can give a PIN any more.
         let done = |t: &Transfer| t.stage.over() || matches!(t.stage, Stage::Pin(_));
         if !scene.is_empty() || !self.transfers.iter().all(done) {
@@ -226,10 +234,18 @@ impl State {
         }
     }
 
+    /// FinalTools' panel is not there after all.
+    pub(crate) fn no_panel(&mut self) {
+        self.tell("互传没能打开，请再试一次");
+        if let Some(host) = &self.host {
+            host.close();
+        }
+    }
+
     /// Whether the person sees at the device how it went with what was sent to it as `batch`: not when there is something else
     /// to be sent by now.
     fn seen_at(&self, device: &Device, batch: u64) -> bool {
-        let there = self.devices.iter().any(|d| d.same(device));
+        let there = self.devices.iter().any(|d| d.same(device)) && (self.seen || !self.hosted);
         there && self.desk.as_ref().is_some_and(|d| d.batch == batch)
     }
 
@@ -401,9 +417,10 @@ impl Hub {
         }
     }
 
-    /// The person chose the plug-in in FinalTools.
-    pub fn open(self: &Arc<Hub>, host: Remote) {
+    /// The person chose the plug-in in FinalTools, whose panel is the window if it is `hosted`.
+    pub fn open(self: &Arc<Hub>, host: Remote, hosted: bool) {
         self.change(|state| {
+            state.hosted = hosted;
             // From here on the plug-in was used.
             state.dark = Some(host.dark());
             // With the window at once: without one all would be over.
@@ -427,11 +444,12 @@ impl Hub {
 
     /// Ends everything that is on its way.
     pub fn quit(&self) {
+        // First: the panel goes too, and what is in it is not to come up at the corner of the screen now.
+        self.state().over = true;
         let service = self.service.lock();
         *service.unwrap_or_else(PoisonError::into_inner) = None;
         let mut state = self.state();
         state.host = None;
-        state.over = true;
         for transfer in &state.transfers {
             transfer.stop.stop();
         }
