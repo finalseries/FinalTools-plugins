@@ -79,11 +79,40 @@ enum Held {
     },
 }
 
-/// Something in the list that can be chosen with the keys.
-#[derive(Clone, PartialEq)]
-enum Row {
-    Queued(u64, u64),
-    Entry(Box<Entry>),
+/// What the keys act on, from the same list as the buttons on screen.
+#[derive(Default)]
+enum Rows {
+    #[default]
+    Empty,
+    Queued(Vec<(u64, u64)>),
+    Entries(Arc<Vec<Entry>>),
+}
+
+impl Rows {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Queued(items) => items.len(),
+            Self::Entries(entries) => entries.len(),
+        }
+    }
+
+    /// Keep the chosen item if it moved, including its whole way through the search.
+    fn chosen(&self, previous: &Self, n: usize) -> Option<usize> {
+        fn locate<T: PartialEq>(rows: &[T], old: &[T], n: usize) -> Option<usize> {
+            let item = old.get(n)?;
+            if rows.get(n) == Some(item) {
+                Some(n)
+            } else {
+                rows.iter().position(|row| row == item)
+            }
+        }
+        match (self, previous) {
+            (Self::Entries(rows), Self::Entries(old)) => locate(rows, old, n),
+            (Self::Queued(rows), Self::Queued(old)) => locate(rows, old, n),
+            _ => None,
+        }
+    }
 }
 
 pub struct Board {
@@ -107,7 +136,7 @@ pub struct Board {
     over: Option<Over>,
     held: Option<Held>,
     /// The rows that are there, as they were drawn last, and the one that is chosen.
-    rows: Vec<Row>,
+    rows: Rows,
     chosen: Option<usize>,
     toast: Option<Told>,
     toasts: u64,
@@ -174,7 +203,7 @@ impl Board {
             wrong: None,
             over: None,
             held: None,
-            rows: Vec::new(),
+            rows: Rows::Empty,
             chosen: None,
             toast: None,
             toasts: 0,
@@ -417,8 +446,8 @@ impl Board {
 
     /// Enter, with `text` in the field.
     fn entered(&mut self, text: String, cx: &mut Context<Self>) {
-        match self.chosen.and_then(|n| self.rows.get(n).cloned()) {
-            Some(row) => self.enter_row(&row, cx),
+        match self.chosen.filter(|&n| n < self.rows.len()) {
+            Some(n) => self.enter_row(n, cx),
             None if text.is_empty() => self.play_or_pause(),
             None => {
                 let found = self.finder.found();
@@ -472,12 +501,12 @@ impl Board {
     }
 
     fn choose(&mut self, by: isize, cx: &mut Context<Self>) {
-        let last = self.rows.len().saturating_sub(1);
+        let count = self.rows.len();
         self.chosen = match self.chosen {
-            _ if self.rows.is_empty() => None,
+            _ if count == 0 => None,
             None if by > 0 => Some(0),
             None | Some(0) if by < 0 => None,
-            Some(n) => Some(n.saturating_add_signed(by).min(last)),
+            Some(n) => Some(n.saturating_add_signed(by).min(count - 1)),
             None => None,
         };
         if let Some(n) = self.chosen {
@@ -487,11 +516,21 @@ impl Board {
     }
 
     /// A row that was chosen with the keys, and then Enter: a list opens, all else plays.
-    fn enter_row(&mut self, row: &Row, cx: &mut Context<Self>) {
-        match row {
-            Row::Queued(ask, item) => self.player().play_from(*ask, *item),
-            Row::Entry(entry) if entry.opens => self.open(entry, cx),
-            Row::Entry(entry) => self.act(entry, Act::Now, cx),
+    fn enter_row(&mut self, n: usize, cx: &mut Context<Self>) {
+        match &self.rows {
+            Rows::Empty => {}
+            Rows::Queued(items) => {
+                let (ask, item) = items[n];
+                self.player().play_from(ask, item);
+            }
+            Rows::Entries(entries) => {
+                let entries = entries.clone();
+                if entries[n].opens {
+                    self.open(&entries[n], cx);
+                } else {
+                    self.act(&entries[n], Act::Now, cx);
+                }
+            }
         }
     }
 
