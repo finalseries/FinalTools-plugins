@@ -339,7 +339,7 @@ pub trait Mixer {
     /// The volumes of those listed last. None when they are to be listed again.
     fn read(&mut self) -> Option<Listing>;
     /// How loud those of the last look that play are at this moment, from 0 to 1 of what the volume shown for them lets
-    /// through: the devices, and each session of a program.
+    /// through: the devices, and each program.
     fn peaks(&self) -> Vec<(Key, f32)> {
         Vec::new()
     }
