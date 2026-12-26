@@ -20,17 +20,27 @@ pub fn workspace() -> PathBuf {
     std::path::absolute(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
-/// The release program of `package`, built into a target folder of its own.
+/// The release program of `package`, built into a target folder of its own, the same build as tools/pack.sh's.
 pub fn build(package: &str) -> PathBuf {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let built = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    command
         .args(["build", "--locked", "--release", "--bins", "-p", package])
         .args(["--target-dir", "target/plugins"])
         .args(["--message-format", "json-render-diagnostics"])
         .current_dir(workspace())
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("cargo runs");
+        .stderr(Stdio::inherit());
+    // Cargo tells the test about its own crate (CARGO_MANIFEST_DIR, CARGO_PKG_*, OUT_DIR, ...), and the cargo run
+    // here would inherit that. A build script that reads one of them is run again, and all above it built again,
+    // when the same build is made from a shell, which has none of them: ring's does that, and localsend's and
+    // homeassistant's packages were built twice in CI. Only CARGO itself, which is the program, stays.
+    for (name, _) in std::env::vars_os() {
+        let name = name.to_string_lossy();
+        if name == "OUT_DIR" || (name.starts_with("CARGO_") && !is_cargos_setting(&name)) {
+            command.env_remove(&*name);
+        }
+    }
+    let built = command.output().expect("cargo runs");
     assert!(built.status.success(), "{package} builds");
     // Where cargo says it is, which a target chosen in its settings changes.
     let said = String::from_utf8(built.stdout).unwrap();
@@ -39,6 +49,19 @@ pub fn build(package: &str) -> PathBuf {
         .map(|(exe, _)| exe.replace(r"\\", r"\").into())
         .next_back()
         .expect("cargo names the program")
+}
+
+/// Whether `CARGO_...` is a setting of cargo's own that the one running the test was given (CARGO_HOME,
+/// CARGO_TARGET_DIR, CARGO_INCREMENTAL, CARGO_NET_*, CARGO_PROFILE_*, ...), as against what it set for the crate.
+fn is_cargos_setting(name: &str) -> bool {
+    !(name.starts_with("CARGO_PKG_")
+        || name.starts_with("CARGO_MANIFEST_")
+        || name.starts_with("CARGO_BIN_")
+        || name == "CARGO_CRATE_NAME"
+        || name == "CARGO_PRIMARY_PACKAGE"
+        || name == "CARGO_TARGET_TMPDIR"
+        || name == "CARGO_MAKEFLAGS"
+        || name.starts_with("CARGO_CFG_"))
 }
 
 /// A plug-in's process.
