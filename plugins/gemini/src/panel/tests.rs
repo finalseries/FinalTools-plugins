@@ -746,6 +746,8 @@ fn a_question_without_an_answer_stays_and_enter_asks_it_again() {
     panel.told(line.number, words("甲"));
     panel.told(line.number, Told::Done);
     assert!(!can(&panel, "ask"), "it has its answer");
+    let rows = listed(&panel);
+    assert_eq!(rows[1].title, "一", "one line of it names the talk");
     // Another model is a reason to ask once more.
     panel.told(line.number, Told::Ready(claudes()));
     choose(&mut panel, "model", "haiku");

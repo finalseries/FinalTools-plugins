@@ -168,7 +168,7 @@ impl Panel {
         let row = |id: String, title: &str, subtitle: String, right: &str| ListRow {
             id,
             icon: None,
-            title: cut(title, MAX_NAME),
+            title: cut(title.trim().lines().next().unwrap_or(""), MAX_NAME),
             subtitle,
             right: right.into(),
             buttons: Vec::new(),
