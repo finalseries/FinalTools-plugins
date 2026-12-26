@@ -1059,11 +1059,12 @@ fn the_one_to_begin_with_can_be_set() {
     let last = saves().remove(0).1;
     let mut panel = open(&desk, Some(&last));
     assert!(panel.who() == Who::Claude && models(&panel).1 == "haiku");
-    // The model was one of the other's.
+    // The model is that one's alone.
     act(&mut panel, "settings");
     choose(&mut panel, "first", "chatgpt");
-    choose(&mut panel, "first", "claude");
     assert_eq!(begins(&panel).1, "auto");
+    choose(&mut panel, "first", "claude");
+    assert_eq!(begins(&panel).1, "haiku");
     // Or it opens as it was left.
     choose(&mut panel, "first", "last");
     assert_eq!(begins(&panel), ("last".into(), String::new()));
@@ -1121,12 +1122,14 @@ fn whom_the_person_has_a_plan_with_is_the_first() {
 #[test]
 fn whom_to_ask_does_not_change_under_the_persons_hands() {
     let desk = programs();
-    let does: [fn(&mut Panel); 4] = [
+    let does: [fn(&mut Panel); 5] = [
         |panel| drop(act(panel, "settings")),
         |panel| choose(panel, "who", "grok"),
         |panel| drop(enter(panel, "a")),
+        |panel| write(panel, "a"),
         |panel| {
             write(panel, "a");
+            event(panel, Event::Entered { text: "a".into() });
             write(panel, "ab");
         },
     ];
@@ -1143,6 +1146,46 @@ fn whom_to_ask_does_not_change_under_the_persons_hands() {
     event(&mut panel, Event::Entered { text: "a".into() });
     panel.learn(Who::Gemini, Some("Pro".into()));
     assert_eq!(panel.who(), Who::Gemini);
+    // Nor when the plan is known before the host says so.
+    let mut panel = open(&desk, None);
+    write(&mut panel, "a");
+    panel.learn(Who::Gemini, Some("Pro".into()));
+    assert_eq!(panel.who(), Who::Claude);
+    event(&mut panel, Event::Entered { text: "a".into() });
+    assert_eq!(panel.who(), Who::Gemini);
+}
+
+#[test]
+fn a_model_that_is_set_for_one_is_not_anothers() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    panel.learn(Who::Claude, Some("Ultra".into()));
+    act(&mut panel, "settings");
+    choose(&mut panel, "first_model", "haiku");
+    panel.learn(Who::Gemini, Some("Pro".into()));
+    let mut kept = saves().remove(0).1;
+    let panel = open(&desk, Some(&kept));
+    assert!(panel.who() == Who::Gemini && panel.kept.of(Who::Gemini).pick.is_empty());
+    kept.first = Some(Who::Claude);
+    assert_eq!(models(&open(&desk, Some(&kept))).1, "haiku");
+}
+
+#[test]
+fn a_model_far_down_a_long_list_can_be_the_chosen_one() {
+    let desk = programs();
+    let mut kept = Kept::new(Who::ChatGpt);
+    let offer = |i: usize| Offer {
+        id: i.to_string(),
+        name: i.to_string(),
+    };
+    kept.of_mut(Who::ChatGpt).offers = (0..300).map(offer).collect();
+    kept.first = Some(Who::ChatGpt);
+    kept.first_model = Some((Who::ChatGpt, "299".into()));
+    let mut panel = open(&desk, Some(&kept));
+    assert_eq!(models(&panel).1, "299");
+    act(&mut panel, "settings");
+    assert_eq!(begins(&panel).1, "299");
+    assert_eq!(panel.tree().check(), Ok(()));
 }
 
 #[test]

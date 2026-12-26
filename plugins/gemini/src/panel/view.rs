@@ -16,7 +16,7 @@ use super::{looks, Asking, By, Panel, Past, Talk, AUTO};
 use crate::answer;
 use crate::api::Turn;
 use crate::app::{Step, Why};
-use crate::cli;
+use crate::cli::{self, Offer};
 use crate::route::Route;
 use crate::who::Who;
 
@@ -38,8 +38,7 @@ impl Panel {
                 arrows: true,
             },
         )];
-        let mut models = self.offers(self.who());
-        models.truncate(MAX_SELECT);
+        let models = some_of(self.offers(self.who()), &self.model(self.who()), MAX_SELECT);
         let free = !busy && self.talk().asking.is_none();
         if models.len() > 1 {
             let named = |id: &str| option(id, &self.label(self.who(), id));
@@ -460,12 +459,14 @@ impl Panel {
         if !self.kept.last && offers.len() > 1 {
             let suits = self.label(who, &self.model_that_suits(who));
             let mut options = vec![option(AUTO, &format!("自动（{suits}）"))];
-            let models = offers.iter().take(MAX_SELECT - 1);
-            options.extend(models.map(|m| option(&m.id, &self.label(who, &m.id))));
-            // One that is not offered any more is as good as none.
-            let set = &self.kept.first_model;
-            let there = offers.iter().any(|m| m.id == *set);
-            let chosen = if there { set } else { AUTO };
+            let set = self.first_model(who);
+            let chosen = set.as_deref().unwrap_or(AUTO);
+            let models = some_of(offers, chosen, MAX_SELECT - 1);
+            options.extend(
+                models
+                    .iter()
+                    .map(|m| option(&m.id, &self.label(who, &m.id))),
+            );
             let label = format!("{} 的模型", who.name());
             children.push(node("first_model", select(&label, options, chosen)));
         }
@@ -739,6 +740,17 @@ fn toggle(id: &str, label: &str, on: bool) -> Node {
             enabled: true,
         },
     )
+}
+
+/// No more than `most` of the models, and `chosen` with them.
+fn some_of(mut models: Vec<Offer>, chosen: &str, most: usize) -> Vec<Offer> {
+    if let Some(at) = models.iter().position(|m| m.id == chosen) {
+        if at >= most {
+            models.swap(at, most - 1);
+        }
+    }
+    models.truncate(most);
+    models
 }
 
 fn option(id: &str, label: &str) -> RowButton {

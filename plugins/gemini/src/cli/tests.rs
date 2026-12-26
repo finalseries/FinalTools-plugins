@@ -269,6 +269,8 @@ fn a_plan_is_known_by_its_name() {
     assert_eq!(claude(json!("Claude Ultra")), is("Ultra"));
     assert_eq!(claude(json!("pro")), is("Pro"));
     assert_eq!(claude(Value::Null), is(""));
+    let error = json!({"type": "control_response", "response": {"subtype": "error", "error": "x"}});
+    assert_eq!(plan_said(Who::Claude, &error), Plan::Is(None));
     let codex = |account: Value| {
         plan_said(
             Who::ChatGpt,

@@ -270,6 +270,9 @@ fn plan_said(who: Who, said: &Value) -> Plan {
     let id = said["id"].as_u64();
     let plan = match who {
         Who::Claude if said["type"] == "control_response" => {
+            if said["response"]["subtype"] != "success" {
+                return Plan::Is(None);
+            }
             &said["response"]["response"]["account"]["subscriptionType"]
         }
         Who::ChatGpt if id == Some(2) && !error => &said["result"]["account"]["planType"],

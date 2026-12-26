@@ -95,9 +95,9 @@ pub struct Kept {
     /// Who is chosen whenever the panel opens; none for one the person has a plan with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Who>,
-    /// Which model of theirs is, by its id; empty for the one that suits.
-    #[serde(default)]
-    pub first_model: String,
+    /// Whose model is, by its id, whenever they are the first; none for the one that suits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_model: Option<(Who, String)>,
     /// It opens as it was left instead.
     #[serde(default)]
     pub last: bool,
@@ -134,7 +134,7 @@ impl Kept {
             v: VERSION,
             who,
             first: None,
-            first_model: String::new(),
+            first_model: None,
             last: false,
             at_once: false,
             forgets: false,

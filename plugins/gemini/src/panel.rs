@@ -196,8 +196,20 @@ pub struct Panel {
     talks: [Talk; Who::ALL.len()],
     /// Those the person left while they were answered. Each is let go once it was, since it is kept.
     parked: Vec<(Who, Talk)>,
-    /// No plan was known when it opened, and the person has done nothing yet: whom to ask first can still change.
-    open: bool,
+    /// No plan was known when it opened, so whom to ask first can still change until the person does something.
+    opening: Opening,
+}
+
+/// What came since the panel opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opening {
+    Nothing,
+    /// A text: typed, unless the host says next that the panel was opened with it.
+    Text,
+    /// What the panel was opened with.
+    Brought,
+    /// Whom to ask is for the person to change.
+    Over,
 }
 
 impl Panel {
@@ -249,11 +261,13 @@ impl Panel {
             failed: None,
             talks,
             parked: Vec::new(),
-            open: false,
+            opening: Opening::Over,
         };
         if !panel.kept.last {
             let known = |who: Who| panel.kept.of(who).plan.is_some();
-            panel.open = panel.kept.first.is_none() && !Who::ALL.into_iter().any(known);
+            if panel.kept.first.is_none() && !Who::ALL.into_iter().any(known) {
+                panel.opening = Opening::Nothing;
+            }
             panel.kept.who = panel.first();
             panel.start_as_set();
         }
@@ -310,16 +324,38 @@ impl Panel {
             .unwrap_or_default()
     }
 
-    /// Has the first answer with the model that is set for it.
+    /// The model that is set for `who` as the first, if there still is such a one.
+    fn first_model(&self, who: Who) -> Option<String> {
+        let set = self.kept.first_model.as_ref();
+        let (_, model) = set.filter(|(of, _)| *of == who)?;
+        let there = self.offers(who).iter().any(|o| o.id == *model);
+        there.then(|| model.clone())
+    }
+
+    /// Has the first answer with the model that is set for it, or else the one that suits, whichever it was asked with last.
     fn start_as_set(&mut self) {
-        let (who, model) = (self.first(), self.kept.first_model.clone());
+        let who = self.first();
         if self.talks[who as usize].asking.is_some() {
             return;
         }
+        let model = self.first_model(who);
         if self.way(who) != Way::Here {
-            self.kept.of_mut(who).pick = model;
-        } else if who.models().iter().any(|m| m.id == model) {
+            self.kept.of_mut(who).pick = model.unwrap_or_default();
+        } else if let Some(model) = model {
             self.kept.of_mut(who).model = model;
+        }
+    }
+
+    /// Changes whom to ask to the first as it is known now, while that is not for the person to do.
+    fn settle_first(&mut self) {
+        if !matches!(self.opening, Opening::Nothing | Opening::Brought) {
+            return;
+        }
+        self.kept.who = self.first();
+        self.start_as_set();
+        // Plans are asked for in the order in which they are taken: the first there is stays.
+        if self.kept.of(self.who()).paid() {
+            self.opening = Opening::Over;
         }
     }
 
@@ -347,13 +383,8 @@ impl Panel {
         if plan.is_some() {
             own.plan = plan;
         }
-        if self.open && self.sending.is_none() {
-            self.kept.who = self.first();
-            self.start_as_set();
-            // They are asked for in the order in which they are taken: the first there is stays.
-            self.open = !self.kept.of(self.who()).paid();
-            self.tend(STAY);
-        }
+        self.settle_first();
+        self.tend(STAY);
         self.save();
         self.draw();
     }
@@ -572,8 +603,10 @@ impl Panel {
 
     fn write(&mut self, text: String) {
         if text != self.text {
-            // It is typed in, and not only what the panel was opened with.
-            self.open &= self.text.is_empty();
+            self.opening = match self.opening {
+                Opening::Nothing => Opening::Text,
+                _ => Opening::Over,
+            };
             self.text = text;
             // FinalTools empties the box when a question went.
             if !self.text.is_empty() {
@@ -586,11 +619,17 @@ impl Panel {
     }
 
     fn event(&mut self, event: Event) -> Option<Question> {
-        self.open &= matches!(event, Event::Entered { .. });
+        if !matches!(event, Event::Entered { .. }) {
+            self.opening = Opening::Over;
+        }
         match event {
             // The panel is opened with a question. Enter in the panel, the first of the actions, sends it.
             Event::Entered { text } => {
                 self.write(text);
+                if self.opening == Opening::Text {
+                    self.opening = Opening::Brought;
+                    self.settle_first();
+                }
                 if self.kept.at_once {
                     return self.enter();
                 }
@@ -625,13 +664,11 @@ impl Panel {
                 "first" => {
                     let who = Who::of(&option);
                     self.kept.last = option == "last";
-                    if self.kept.first != who {
-                        self.kept.first_model.clear();
-                    }
                     self.kept.first = who;
                 }
                 "first_model" => {
-                    self.kept.first_model = if option == AUTO { "" } else { &option }.into();
+                    let who = self.first();
+                    self.kept.first_model = (option != AUTO).then_some((who, option));
                     self.start_as_set();
                 }
                 _ => {}
@@ -999,7 +1036,7 @@ impl Panel {
     }
 
     fn carry(&mut self, text: String) -> Option<Question> {
-        self.open = false;
+        self.opening = Opening::Over;
         let who = self.who();
         match route(who, self.apps[who as usize], &text) {
             Route::Drive if self.sending.is_some() => {}
@@ -1143,7 +1180,7 @@ impl Panel {
             By::Program
         };
         self.taken += 1;
-        self.open = false;
+        self.opening = Opening::Over;
         let view = self.number();
         let talk = self.talk_mut();
         talk.unkept = talk.unkept.min(talk.turns.len());
