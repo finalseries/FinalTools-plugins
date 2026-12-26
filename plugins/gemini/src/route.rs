@@ -27,12 +27,35 @@ pub fn route(who: Who, app: bool, question: &str) -> Route {
         (Who::Claude, true) => ("claude://claude.ai/new", MAX_CLAUDE_LINK),
         _ => (web(who), MAX_LINK),
     };
-    let link = format!("{page}?q={}", encoded(question));
-    if link.len() > max || question.chars().count() > MAX_CLAUDE {
-        Route::Paste(page)
-    } else {
-        Route::Link(link)
+    const QUERY: &str = "?q=";
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    // Escaping can only make the question longer. Skip what cannot fit even as written.
+    let prefix = page.len() + QUERY.len();
+    if prefix + question.len() > max
+        || (question.len() > MAX_CLAUDE && question.chars().count() > MAX_CLAUDE)
+    {
+        return Route::Paste(page);
     }
+
+    let mut link = String::with_capacity((prefix + 3 * question.len()).min(max));
+    link.push_str(page);
+    link.push_str(QUERY);
+    for byte in question.bytes() {
+        let plain = byte.is_ascii_alphanumeric() || b"-._~".contains(&byte);
+        let width = if plain { 1 } else { 3 };
+        if link.len() + width > max {
+            return Route::Paste(page);
+        }
+        if plain {
+            link.push(byte.into());
+        } else {
+            link.push('%');
+            link.push(HEX[(byte >> 4) as usize].into());
+            link.push(HEX[(byte & 0x0f) as usize].into());
+        }
+    }
+    Route::Link(link)
 }
 
 /// The page of a new chat.
@@ -43,18 +66,6 @@ pub fn web(who: Who) -> &'static str {
         Who::ChatGpt => "https://chatgpt.com/",
         Who::Grok => "https://grok.com/",
     }
-}
-
-fn encoded(text: &str) -> String {
-    let mut out = String::with_capacity(3 * text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            out.push(byte.into());
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -84,11 +95,51 @@ mod tests {
     }
 
     #[test]
+    fn only_unreserved_bytes_pass_through() {
+        assert_eq!(
+            route(Who::Grok, true, "aZ09-._~+%/#=\0🙂"),
+            Route::Link("https://grok.com/?q=aZ09-._~%2B%25%2F%23%3D%00%F0%9F%99%82".into())
+        );
+    }
+
+    #[test]
+    fn the_byte_limit_includes_the_page_and_query_prefix() {
+        for (who, app, page, max) in [
+            (Who::ChatGpt, false, web(Who::ChatGpt), 8_000),
+            (Who::Grok, true, web(Who::Grok), 8_000),
+            (Who::Claude, false, web(Who::Claude), 8_000),
+            (Who::Claude, true, "claude://claude.ai/new", 30_000),
+        ] {
+            let room = max - page.len() - "?q=".len();
+            let question = "a".repeat(room % 9) + &"圖".repeat(room / 9);
+            assert!(matches!(route(who, app, &question), Route::Link(link) if link.len() == max));
+            assert_eq!(route(who, app, &format!("a{question}")), Route::Paste(page));
+        }
+    }
+
+    #[test]
+    fn claude_also_limits_characters_before_escaping() {
+        let question = "a".repeat(13_999) + "圖";
+        assert!(matches!(
+            route(Who::Claude, true, &question),
+            Route::Link(_)
+        ));
+        assert_eq!(
+            route(Who::Claude, true, &(question + "a")),
+            Route::Paste("claude://claude.ai/new")
+        );
+    }
+
+    #[test]
     fn what_no_link_takes_is_pasted() {
         assert_eq!(route(Who::Gemini, true, "a"), Route::Drive);
         assert_eq!(
             route(Who::Gemini, false, "a"),
             Route::Paste(web(Who::Gemini))
+        );
+        assert_eq!(
+            route(Who::ChatGpt, false, &"a".repeat(8_000)),
+            Route::Paste(web(Who::ChatGpt))
         );
         let long = "问".repeat(1_000);
         assert_eq!(route(Who::Grok, false, &long), Route::Paste(web(Who::Grok)));
