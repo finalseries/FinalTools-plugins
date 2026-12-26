@@ -567,8 +567,10 @@ impl Heard {
         // SAFETY: calls on live objects of this thread.
         unsafe {
             let peak = meter.GetPeakValue().ok().filter(|p| *p > 0.0)?;
-            let heard = !volume.GetMute().ok()?.as_bool();
-            heard.then_some(peak * volume.GetMasterVolume().ok()?)
+            if volume.GetMute().ok()?.as_bool() {
+                return None;
+            }
+            Some(peak * volume.GetMasterVolume().ok()?)
         }
     }
 

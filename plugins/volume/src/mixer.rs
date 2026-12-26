@@ -556,6 +556,8 @@ impl<'a, M: Mixer, T: FnMut(Option<Vec<Device>>, &Done) -> u64> Worker<'a, M, T>
         if let Some(levels) = self.meter.take(peaks, now) {
             (self.sound)(levels);
         }
+        // It may have taken long: what is told meanwhile has its turn before the next time.
+        let now = Instant::now();
         self.listen = match (self.meter.heard.is_empty(), self.plays) {
             (false, _) => Some(now + METER),
             (true, true) => Some(now + LISTENS),
