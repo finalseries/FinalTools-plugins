@@ -132,6 +132,13 @@ impl Buffer {
 
     fn put(&mut self, range: Range<Place>, text: &str) -> Place {
         let (from, to) = (range.start, range.end);
+        if from.line == to.line && !text.contains('\n') {
+            self.lines[from.line].replace_range(from.at..to.at, text);
+            return Place {
+                at: from.at + text.len(),
+                ..from
+            };
+        }
         let tail = self.lines[to.line].split_off(to.at);
         self.lines[from.line].truncate(from.at);
         let mut new = text.split('\n');
@@ -482,6 +489,43 @@ mod tests {
         assert_eq!(b.text(), "一二\nabc def\n\nx");
         while b.redo() {}
         assert_eq!(b.text(), last);
+    }
+
+    #[test]
+    fn replacing_and_deleting_inside_a_line_keeps_the_tail() {
+        let mut b = Buffer::new("x\n左🙂右");
+        b.select(at(1, "左🙂".len()), false);
+        b.select(at(1, "左".len()), true);
+        b.insert("e\u{301}");
+        assert_eq!(b.text(), "x\n左e\u{301}右");
+        let end = at(1, "左e\u{301}".len());
+        assert_eq!((b.anchor, b.caret), (end, end));
+        b.delete(false, false);
+        assert_eq!(b.text(), "x\n左右");
+        assert_eq!(b.caret, at(1, "左".len()));
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.selected(), "🙂");
+        assert_eq!(b.caret, at(1, "左".len()));
+        assert!(b.redo());
+        assert_eq!(b.text(), "x\n左e\u{301}右");
+        assert_eq!(b.caret, end);
+    }
+
+    #[test]
+    fn pasting_line_breaks_and_replacing_across_them() {
+        let mut b = Buffer::new("ab");
+        b.select(at(0, 1), false);
+        b.insert("x\r\n中\ry\n");
+        assert_eq!(b.lines(), ["ax", "中", "y", "b"]);
+        assert_eq!(b.caret, at(3, 0));
+        b.replace(at(0, 2)..at(3, 0), "!");
+        assert_eq!(b.text(), "ax!b");
+        assert_eq!(b.caret, at(0, 3));
+        assert!(b.undo());
+        assert_eq!(b.lines(), ["ax", "中", "y", "b"]);
+        assert!(b.undo());
+        assert_eq!(b.text(), "ab");
     }
 
     #[test]
