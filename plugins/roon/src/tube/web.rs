@@ -69,7 +69,7 @@ const TELLS: &str = r#"(() => {
     if (known !== p) {
       known = p;
       p.addEventListener('onError', (e) => say({
-        run: window.finaltoolsRun, wrong: Number(e && e.data !== undefined ? e.data : e) || 0,
+        run: window.finaltoolsRun, id: String(p.getVideoData()?.video_id || ''), wrong: Number(e && e.data !== undefined ? e.data : e) || 0,
       }));
     }
     say({
@@ -246,6 +246,10 @@ impl Want {
         let script = |s: &str| Do::Script(s.into());
         let mut todo = Vec::new();
         if let Some(wrong) = now.wrong {
+            // An error is of the song it was told of only, by its number and by its id where the page still has that.
+            if !self.is_told_of(now) || !(now.id.is_empty() || now.id == self.id) {
+                return todo;
+            }
             let why = match wrong {
                 100 | 101 | 150 => Why::Gone,
                 _ => Why::Unplayable,
@@ -254,10 +258,13 @@ impl Want {
             return todo;
         }
         // It comes all the same.
-        if matches!(now.state, 1 | 3) || now.ad {
+        if now.ad || now.id == self.id && matches!(now.state, 1 | 3) {
             self.wrong = None;
         }
-        if let Some((why, _)) = self.wrong.filter(|w| !self.done && w.1.elapsed() > SURE) {
+        // A late one of the song before may come with this one's number, so this one first has time to begin.
+        let had_time = self.begun || self.asked.elapsed() > TWICE;
+        let sure = |w: &(Why, Instant)| had_time && w.1.elapsed() > SURE;
+        if let Some((why, _)) = self.wrong.filter(sure).filter(|_| !self.done) {
             self.done = true;
             todo.push(Do::Tell(Sound::Wrong(why)));
             return todo;
@@ -283,9 +290,10 @@ impl Want {
             }
         } else if now.id != self.id {
             if self.begun {
-                // It went on to a song of its own.
+                // It went on to a song of its own, after this one or because it could not play it.
                 self.done = true;
-                todo.extend([script("p.pauseVideo();"), Do::Tell(Sound::Over)]);
+                let end = self.wrong.map_or(Sound::Over, |w| Sound::Wrong(w.0));
+                todo.extend([script("p.pauseVideo();"), Do::Tell(end)]);
             } else if self.asked.elapsed() > GOES && !self.anew {
                 self.anew = true;
                 todo.push(Do::Load);
@@ -301,24 +309,23 @@ impl Want {
             }
         } else {
             match now.state {
-                0 if self.begun => {
+                // With something wrong it is not over, and is told as that in a moment.
+                0 if self.begun && self.wrong.is_none() => {
                     self.done = true;
                     todo.push(Do::Tell(Sound::Over));
                 }
                 1 | 2 => {
                     if !self.begun && self.from > 1.0 && (now.at - self.from).abs() > 3.0 {
-                        if (now.state, self.plays) == (1, false) {
-                            todo.push(script("p.pauseVideo();"));
-                        }
                         // Where it is until then is not where the person was.
-                        match self.sought {
-                            None => {
-                                self.sought = Some(Instant::now());
-                                todo.push(Do::Script(format!("p.seekTo({}, true);", self.from)));
-                                return todo;
+                        if self.sought.is_none() {
+                            todo.push(Do::Script(format!("p.seekTo({}, true);", self.from)));
+                        }
+                        let since = self.sought.get_or_insert_with(Instant::now);
+                        if since.elapsed() < SEEKS {
+                            if (now.state, self.plays) == (1, false) {
+                                todo.push(script("p.pauseVideo();"));
                             }
-                            Some(at) if at.elapsed() < SEEKS => return todo,
-                            Some(_) => {}
+                            return todo;
                         }
                     }
                     // Before that it was the page that wanted, or did not want, to begin.
@@ -398,6 +405,7 @@ impl Work {
         match say {
             Say::End => return false,
             Say::Start(run, id, from) if is_song(&id) => {
+                self.deaf = 0;
                 self.want = Some(Want {
                     run,
                     from,
@@ -498,8 +506,11 @@ impl Work {
         }
         if let Some(want) = &self.want {
             let (id, from, loud) = (&want.id, want.from, want.loud());
-            let named = format!("window.finaltoolsRun = '{}';", want.run);
-            self.script(&format!("{named} p.loadVideoById('{id}', {from}); {loud}"));
+            // Whether or not there is a player just now: from here on the page tells of this song.
+            if let Some(browser) = &self.browser {
+                browser.script(&format!("window.finaltoolsRun = '{}';", want.run));
+            }
+            self.script(&format!("p.loadVideoById('{id}', {from}); {loud}"));
         }
     }
 
@@ -1111,17 +1122,44 @@ mod tests {
         };
         let mut want = self::want();
         want.plays = false;
-        let Some(before) = Instant::now().checked_sub(SURE * 2) else {
+        let Some(before) = Instant::now().checked_sub(TWICE * 2) else {
             return;
         };
         // It was about another, since this one comes.
         assert_eq!(want.hear(&wrong), []);
         want.hear(&report("a", 3, 0.0));
         assert_eq!(want.wrong, None);
+        // Nor is it about this one when it has another number or id.
+        for (run, id) in [("7", "a"), ("1", "b")] {
+            let other = Report {
+                run: run.into(),
+                id: id.repeat(11),
+                ..wrong.clone()
+            };
+            assert_eq!(want.hear(&other), []);
+            assert_eq!(want.wrong, None);
+        }
+        // One that breaks while it plays is not over.
+        let mut broken = self::want();
+        broken.hear(&report("a", 1, 5.0));
+        broken.hear(&wrong);
+        assert_eq!(broken.hear(&report("a", 0, 5.0)), []);
+        broken.wrong = Some((Why::Gone, before));
+        let told = [Do::Tell(Sound::Wrong(Why::Gone))];
+        assert_eq!(broken.hear(&report("a", 0, 5.0)), told);
+        // Also when the page goes on to another at once.
+        let mut broken = self::want();
+        broken.hear(&report("a", 1, 5.0));
+        broken.hear(&wrong);
+        let rest = Do::Script("p.pauseVideo();".into());
+        let told = [rest, Do::Tell(Sound::Wrong(Why::Gone))];
+        assert_eq!(broken.hear(&report("b", 1, 0.0)), told);
         // Now it does not.
         assert_eq!(want.hear(&wrong), []);
         assert_eq!(want.hear(&report("a", -1, 0.0)), []);
         want.wrong = Some((Why::Gone, before));
+        assert_eq!(want.hear(&report("a", -1, 0.0)), [], "it may still begin");
+        want.asked = before;
         let gone = [Do::Tell(Sound::Wrong(Why::Gone))];
         assert_eq!(want.hear(&report("a", -1, 0.0)), gone);
         assert_eq!(want.hear(&report("a", -1, 0.0)), []);
