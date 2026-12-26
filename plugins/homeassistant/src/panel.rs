@@ -794,6 +794,7 @@ impl Panel {
                 unit: dial.what.unit().into(),
                 enabled: true,
                 sounds: None,
+                muted: false,
             };
             let name = format!("{}-name", dial.what.id());
             let name = text(&name, TextStyle::Body, dial.what.name());

@@ -558,7 +558,7 @@ impl Heard {
         }
     }
 
-    /// The highest it went a moment ago, as loud as its volume lets it be; None while it does not play or is muted.
+    /// The highest it went a moment ago, before its volume; None while it does not play or is muted.
     fn peak(&self) -> Option<f32> {
         let (meter, volume) = (self.meter.as_ref()?, self.volume.as_ref()?);
         if !self.playing.get() {
@@ -570,8 +570,13 @@ impl Heard {
             if volume.GetMute().ok()?.as_bool() {
                 return None;
             }
-            Some(peak * volume.GetMasterVolume().ok()?)
+            Some(peak)
         }
+    }
+
+    fn set_to(&self) -> Option<f32> {
+        // SAFETY: a call on a live object of this thread.
+        unsafe { self.volume.as_ref()?.GetMasterVolume().ok() }
     }
 
     /// In place of what could not be read.
@@ -586,6 +591,29 @@ impl Heard {
             known: false,
         }
     }
+}
+
+/// How loud each program with a peak is, from 0 to 1 of what the loudest of its sessions is set to: that is where its slider
+/// is. `sessions` have an owner and their peak, and `set` says a session's volume. It is asked once for each, so that one that
+/// is changed meanwhile is the same above and below the line.
+fn parts<O: PartialEq + Copy>(
+    sessions: &[(O, Option<f32>)],
+    mut set: impl FnMut(usize) -> Option<f32>,
+) -> Vec<(O, f32)> {
+    let mut parts: Vec<(O, f32)> = Vec::new();
+    for (owner, _) in sessions.iter().filter(|(_, peak)| peak.is_some()) {
+        if parts.iter().any(|(o, _)| o == owner) {
+            continue;
+        }
+        let (mut most, mut loud) = (0.0_f32, 0.0_f32);
+        for (n, (_, peak)) in sessions.iter().enumerate().filter(|(_, s)| s.0 == *owner) {
+            let Some(at) = set(n) else { continue };
+            most = most.max(at);
+            loud = loud.max(peak.unwrap_or(0.0) * at);
+        }
+        parts.push((*owner, if most > 0.0 { loud / most } else { 0.0 }));
+    }
+    parts
 }
 
 impl Drop for Heard {
@@ -749,9 +777,14 @@ impl Mixer for CoreAudio {
             let all = output.meter.as_ref();
             let all = all.and_then(|m| unsafe { m.GetPeakValue() }.ok());
             peaks.extend(all.map(|peak| (key(None), peak)));
-            let each = output.sessions.iter();
-            let each = each.filter_map(|s| Some((s.owner.clone(), s.peak()?)));
-            peaks.extend(each.map(|(owner, peak)| (key(Some(owner)), peak)));
+            let sessions = output.sessions.iter().map(|s| (&s.owner, s.peak()));
+            let sessions: Vec<_> = sessions.collect();
+            let parts = parts(&sessions, |n| output.sessions[n].set_to());
+            peaks.extend(
+                parts
+                    .into_iter()
+                    .map(|(o, part)| (key(Some(o.clone())), part)),
+            );
         }
         peaks
     }
@@ -1186,6 +1219,30 @@ mod tests {
     /// A file of Windows' own: these are on a drive of this computer wherever the tests are run from.
     fn system(name: &str) -> String {
         format!(r"{}\{name}", std::env::var("SystemRoot").unwrap())
+    }
+
+    #[test]
+    fn each_volume_is_asked_once_and_a_part_is_never_over_one() {
+        let sessions = [
+            ("music", Some(0.5)),
+            ("game", None),
+            ("music", Some(0.4)),
+            ("music", None),
+            ("call", Some(0.8)),
+        ];
+        let mut asked = [0; 5];
+        let set = [Some(0.25), Some(1.0), Some(0.5), Some(0.5), Some(0.0)];
+        let parts = parts(&sessions, |n| {
+            asked[n] += 1;
+            set[n]
+        });
+        // The quieter of the two is louder where it comes out.
+        assert_eq!(parts, [("music", 0.4), ("call", 0.0)]);
+        assert_eq!(asked, [1, 0, 1, 1, 1], "nothing of what is not heard");
+        // One whose volume falls from 1 between two looks is as loud as it is, whatever it was before.
+        let mut falls = [1.0, 0.25].into_iter();
+        let one = super::parts(&[((), Some(0.5))], |_| falls.next());
+        assert_eq!(one, [((), 0.5)]);
     }
 
     #[test]

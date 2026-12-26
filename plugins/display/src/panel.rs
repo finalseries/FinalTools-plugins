@@ -964,6 +964,7 @@ impl Panel {
                 unit: "%".into(),
                 enabled: true,
                 sounds: None,
+                muted: false,
             };
             node(&format!("level.{id}"), slider)
         });

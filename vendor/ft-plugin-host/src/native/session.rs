@@ -1147,7 +1147,7 @@ mod tests {
 
     #[test]
     fn a_sliders_newest_number_takes_the_place_of_the_one_that_waits() {
-        let slider = |enabled| Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled, sounds: None };
+        let slider = |enabled| Kind::Slider { value: 0, min: 0, max: 100, step: 1, shown: true, unit: "%".into(), enabled, sounds: None, muted: false };
         let shown = |enabled| Tree { root: Node { id: "all".into(), kind: Kind::Column { children: ["a", "b"].map(|id| Node { id: id.into(), kind: slider(enabled) }).to_vec() } } };
         let slid = |id: &str, value, done| Event::Slid { id: id.into(), value, done };
         let told = |event| ToPlugin::Event { event };
