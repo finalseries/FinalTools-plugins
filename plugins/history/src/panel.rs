@@ -82,12 +82,10 @@ struct Results {
     from: String,
     since: i64,
     now: i64,
-    total: usize,
     rows: Vec<Row>,
 }
 
 struct Row {
-    item: ListRow,
     url: String,
     time: i64,
 }
@@ -98,10 +96,10 @@ impl Results {
         self.text == text
             && self.from == from
             && self.since == since
-            && (self.now == now || self.total < 2 || text.trim().is_empty())
+            && (self.now == now || self.rows.len() < 2 || text.trim().is_empty())
     }
 
-    fn find(pages: &Pages, text: &str, from: &str, since: i64, now: i64) -> Self {
+    fn find(pages: &Pages, text: &str, from: &str, since: i64, now: i64) -> (Self, Vec<ListRow>) {
         let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
         let found = pages.find(
             text,
@@ -114,24 +112,36 @@ impl Results {
             // The picture says which browser it was. Which of its profiles is not to be seen from that.
             let whose = clean(&source.profile);
             let told = whose.is_empty() || !several(pages, source) || from == profile(source);
-            Row {
-                item: ListRow {
-                    id: row_id(&hit.page.url),
-                    icon: icon(source),
-                    ..about(hit, if told { "" } else { &whose })
-                },
+            let item = ListRow {
+                id: row_id(&hit.page.url),
+                icon: icon(source),
+                ..about(hit, if told { "" } else { &whose })
+            };
+            let row = Row {
                 url: hit.page.url.clone(),
                 time: hit.time.div_euclid(MICROS),
-            }
+            };
+            (row, item)
         };
-        Self {
+        let (rows, mut items): (Vec<_>, Vec<_>) = found.iter().take(MAX_ROWS).map(row).unzip();
+        if found.len() > MAX_ROWS {
+            items.push(ListRow {
+                id: "more".into(),
+                icon: None,
+                title: format!("还有 {} 个网页", found.len() - MAX_ROWS),
+                subtitle: "再打一个词，范围就会缩小".into(),
+                right: String::new(),
+                buttons: Vec::new(),
+            });
+        }
+        let results = Self {
             text: text.into(),
             from: from.into(),
             since,
             now,
-            total: found.len(),
-            rows: found.iter().take(MAX_ROWS).map(row).collect(),
-        }
+            rows,
+        };
+        (results, items)
     }
 }
 
@@ -269,9 +279,18 @@ impl Panel {
         self.results.as_ref().map_or(&[], |r| &r.rows)
     }
 
+    /// The last tree owns the formatted rows in the same order, followed by "more" if needed.
+    fn visible(&self) -> &[ListRow] {
+        let list = self.drawn.as_ref().and_then(|tree| tree.find("pages"));
+        match list.map(|node| &node.kind) {
+            Some(Kind::List { rows }) => rows,
+            _ => &[],
+        }
+    }
+
     fn row(&self, id: &str) -> Option<&str> {
-        let row = self.rows().iter().find(|row| row.item.id == id)?;
-        Some(&row.url)
+        let at = self.visible().iter().position(|item| item.id == id)?;
+        self.rows().get(at).map(|row| row.url.as_str())
     }
 
     fn open(&self, url: &str) {
@@ -302,24 +321,23 @@ impl Panel {
         self.from != ALL || self.when != ALL
     }
 
-    pub fn draw(&mut self) {
-        if self.closed {
-            return;
-        }
-        let tree = self.tree();
+    fn show(&mut self, tree: Tree) {
         if self.drawn.as_ref() != Some(&tree) {
             self.pictures.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
 
-    fn tree(&mut self) -> Tree {
+    pub fn draw(&mut self) {
+        if self.closed {
+            return;
+        }
         let Some(pages) = &self.pages else {
             let bar = node("reading", Kind::Progress { value: None });
             let children = vec![bar, hint("state", "正在读取浏览器的历史记录…")];
-            return Tree {
+            return self.show(Tree {
                 root: node("all", Kind::Column { children }),
-            };
+            });
         };
         let now = self.desktop.now();
         let today = self.desktop.local(now);
@@ -333,38 +351,24 @@ impl Panel {
         let yesterday = self.desktop.local(midnight - 1);
         let narrowed = self.narrowed();
 
-        if self
+        let cached = self
             .results
             .as_ref()
-            .is_some_and(|r| !r.matches(&self.text, &self.from, since, now))
-        {
-            self.results = None;
+            .is_some_and(|r| r.matches(&self.text, &self.from, since, now));
+        let mut rows = if cached {
+            self.visible().to_vec()
+        } else {
+            let (results, rows) = Results::find(pages, &self.text, &self.from, since, now);
+            self.results = Some(results);
+            rows
+        };
+        // The date or the time zone may have changed even when the same pages are shown.
+        for (item, row) in rows.iter_mut().zip(self.rows()) {
+            item.right = when(&self.desktop.local(row.time), &today, &yesterday);
         }
-        let found = self
-            .results
-            .get_or_insert_with(|| Results::find(pages, &self.text, &self.from, since, now));
         let mut lines = Vec::new();
-        let any = !found.rows.is_empty();
+        let any = !rows.is_empty();
         if any {
-            // The date or the time zone may have changed even when the same pages are shown.
-            let mut rows: Vec<_> = found
-                .rows
-                .iter()
-                .map(|row| ListRow {
-                    right: when(&self.desktop.local(row.time), &today, &yesterday),
-                    ..row.item.clone()
-                })
-                .collect();
-            if found.total > MAX_ROWS {
-                rows.push(ListRow {
-                    id: "more".into(),
-                    icon: None,
-                    title: format!("还有 {} 个网页", found.total - MAX_ROWS),
-                    subtitle: "再打一个词，范围就会缩小".into(),
-                    right: String::new(),
-                    buttons: Vec::new(),
-                });
-            }
             lines.push(node("pages", Kind::List { rows }));
         } else {
             let state = if pages.sources.is_empty() {
@@ -444,9 +448,9 @@ impl Panel {
             action("read", read, "ctrl+r", !reading),
         ]);
         lines.push(node("actions", Kind::Actions { actions }));
-        Tree {
+        self.show(Tree {
             root: node("all", Kind::Column { children: lines }),
-        }
+        });
     }
 }
 
@@ -819,12 +823,19 @@ mod tests {
             Some(vec![older, newer]),
         )]));
         panel.typed("rust");
-        assert_eq!(titles(&tree()), ["Learn Rust", "Rust book"]);
+        let first = tree();
+        assert_eq!(titles(&first), ["Learn Rust", "Rust book"]);
+        let id = rows(&first)[0].id.clone();
         *fake.later.lock().unwrap() = 1;
         panel.draw();
         assert_eq!(titles(&tree()), ["Rust book", "Learn Rust"]);
         panel.event(acted("copy"));
-        assert_eq!(fake.did(), ["copy https://a/"]);
+        panel.event(Event::RowButton {
+            list: "pages".into(),
+            row: id,
+            button: "copy".into(),
+        });
+        assert_eq!(fake.did(), ["copy https://a/", "copy https://b/"]);
     }
 
     #[test]
@@ -999,7 +1010,8 @@ mod tests {
 
     fn tree_options(panel: &mut Panel) -> Vec<String> {
         panel.filter = true;
-        match panel.tree().find("from").map(|n| &n.kind) {
+        panel.draw();
+        match panel.drawn.as_ref().unwrap().find("from").map(|n| &n.kind) {
             Some(Kind::Select { options, .. }) => options.iter().map(|o| o.label.clone()).collect(),
             _ => Vec::new(),
         }
@@ -1203,10 +1215,12 @@ mod tests {
             .map(|n| visit(&format!("https://a/{n}?{long}"), &long, n))
             .collect();
         panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(many))]));
-        let tree = tree();
-        let rows = rows(&tree);
-        assert_eq!(rows.len(), MAX_ROWS + 1);
-        assert_eq!(rows[MAX_ROWS].title, "还有 800 个网页");
+        let items = rows(&tree());
+        assert_eq!(items.len(), MAX_ROWS + 1);
+        assert_eq!(items[MAX_ROWS].title, "还有 800 个网页");
+        panel.event(acted("filter"));
+        assert_eq!(rows(&tree()), items);
+        assert_eq!(panel.rows().len(), MAX_ROWS);
         let (list, row) = ("pages".into(), "more".into());
         panel.event(Event::RowClicked { list, row });
         assert!(sent().is_empty(), "it is no page");
