@@ -8,7 +8,7 @@ use crate::who::Who;
 
 const VERSION: u32 = 3;
 /// How many talks are kept, and bytes of all their words: the host takes no more than 8 MB.
-const TALKS: usize = 20;
+const TALKS: usize = 100;
 const WORDS: usize = 1 << 20;
 
 /// Where one of them answers.
@@ -241,22 +241,22 @@ mod tests {
         };
         let ids = |kept: &Kept| kept.talks.iter().map(|t| t.id).collect::<Vec<_>>();
         let mut kept = Kept::new(Who::Claude);
-        for id in 0..25 {
+        for id in 0..TALKS as u64 + 5 {
             kept.remember(past(id, 9));
         }
         assert_eq!(kept.talks.len(), TALKS);
-        kept.remember(past(20, 9));
-        assert_eq!((ids(&kept)[0], ids(&kept)[1]), (20, 24));
+        kept.remember(past(100, 9));
+        assert_eq!((ids(&kept)[0], ids(&kept)[1]), (100, 104));
         assert_eq!(kept.talks.len(), TALKS);
-        kept.remember(past(30, WORDS - 25));
-        assert_eq!(ids(&kept), [30, 20, 24]);
+        kept.remember(past(130, WORDS - 25));
+        assert_eq!(ids(&kept), [130, 100, 104]);
         // One that has no room takes nothing away, not even what was kept of it.
-        kept.remember(past(24, WORDS + 1));
-        assert_eq!(ids(&kept), [30, 20, 24]);
-        let mut long = past(31, WORDS / 2 - 1);
+        kept.remember(past(104, WORDS + 1));
+        assert_eq!(ids(&kept), [130, 100, 104]);
+        let mut long = past(131, WORDS / 2 - 1);
         long.turns = vec![long.turns[0].clone(); 3];
         kept.remember(long);
-        assert_eq!((kept.talks[0].id, kept.talks[0].turns.len()), (31, 1));
+        assert_eq!((kept.talks[0].id, kept.talks[0].turns.len()), (131, 1));
         assert_eq!(Kept::read(&kept.record()), Some(kept));
     }
 }

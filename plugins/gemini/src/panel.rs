@@ -36,6 +36,8 @@ const KEEP: Duration = Duration::from_secs(3);
 const FRONT: usize = 4;
 /// In the place of a model: whichever is on in the app.
 const AS_IS: &str = "as-is";
+/// Talks left behind in the middle of an answer that are waited for at once.
+const PARKED: usize = 3;
 /// Characters of a talk that a program which was not there is told of it.
 const CARRIED: usize = 40_000;
 
@@ -104,8 +106,10 @@ struct Talk {
     line: Option<Line>,
     /// The last program ended by itself: another is started only for a question.
     broken: bool,
-    /// Its own among those that are kept, once it is.
+    /// Its own among all talks, once something was asked in it, where they are kept.
     id: Option<u64>,
+    /// Another number whenever there is something else to see from its top: it was begun, or something was asked.
+    view: u32,
     /// When it was last kept.
     kept: Option<Instant>,
     asking: Option<Asking>,
@@ -165,6 +169,8 @@ pub struct Panel {
     /// Why the last one did not get there.
     failed: Option<Why>,
     talks: [Talk; Who::ALL.len()],
+    /// Those the person left while they were answered. Each is let go once it was, since it is kept.
+    parked: Vec<(Who, Talk)>,
 }
 
 impl Panel {
@@ -221,6 +227,7 @@ impl Panel {
             sending: None,
             failed: None,
             talks,
+            parked: Vec::new(),
         };
         panel.draw();
         panel
@@ -495,20 +502,17 @@ impl Panel {
                 "history" => {
                     self.kept.forgets = !on;
                     if !on {
+                        self.parked.clear();
                         self.kept.talks.clear();
                         self.talks.iter_mut().for_each(|t| t.id = None);
                     }
                 }
                 _ => {}
             },
-            Event::RowClicked { list, row } if list == "talks" => self.take_up(&row),
-            Event::RowButton { list, row, .. } if list == "talks" => {
-                let gone = |id: u64| id.to_string() == row;
-                self.kept.talks.retain(|t| !gone(t.id));
-                for talk in &mut self.talks {
-                    talk.id.take_if(|id| gone(*id));
-                }
-            }
+            Event::RowClicked { list, row } if list == "talks" => match row.parse() {
+                Ok(id) => self.take_up(id),
+                Err(_) => return self.act("new"),
+            },
             // An answer may have any link in it.
             Event::LinkClicked { link, .. } if link.starts_with("https://") => {
                 self.browse(&link, false);
@@ -552,9 +556,17 @@ impl Panel {
                 };
                 self.remote.notify(text, level);
             }
-            "new" => {
+            "new" if self.sending.is_none() => {
+                self.setting = false;
+                self.failed = None;
+                self.begin(self.who(), None);
+            }
+            "forget" => {
                 let who = self.who();
-                self.stop(who);
+                self.talk_mut().asking = None;
+                if let Some(id) = self.talk().id {
+                    self.kept.talks.retain(|t| t.id != id);
+                }
                 self.begin(who, None);
             }
             _ => {
@@ -580,31 +592,81 @@ impl Panel {
         }
     }
 
-    /// Puts another talk in the place of the one with `who`: a new one, or one that was kept.
+    /// Puts another talk in the place of the one with `who`: a new one, or one that was kept. The one before is still
+    /// waited for if it is being answered, where it can be found again.
     fn begin(&mut self, who: Who, past: Option<Past>) {
+        if self.kept.forgets || self.parked.len() >= PARKED {
+            self.stop(who);
+        }
+        let view = self.number();
         let talk = &mut self.talks[who as usize];
-        *talk = Talk {
+        let mut next = Talk {
             draft: talk.draft.take(),
             // One that knows nothing of the talk before is as good as another.
             line: talk.line.take_if(|line| !line.fed),
             broken: talk.broken,
+            view,
             ..Talk::default()
         };
         if let Some(past) = past {
-            talk.id = Some(past.id);
-            talk.turns = past.turns;
+            next.id = Some(past.id);
+            next.turns = past.turns;
+        }
+        let before = std::mem::replace(talk, next);
+        if before.asking.is_some() {
+            self.parked.push((who, before));
         }
     }
 
-    fn take_up(&mut self, id: &str) {
-        let past = self.kept.talks.iter().find(|t| t.id.to_string() == id);
-        let Some(past) = past.cloned() else { return };
-        if self.sending.is_none() {
-            let who = past.who;
-            self.stop(who);
-            self.begin(who, Some(past));
-            self.choose(who);
+    /// Shows the talk `id`: one that is there, one that was left while it was answered, or one that was kept.
+    fn take_up(&mut self, id: u64) {
+        if self.sending.is_some() {
+            return;
         }
+        let is = |talk: &Talk| talk.id == Some(id);
+        let who = if let Some(at) = self.talks.iter().position(is) {
+            Who::ALL[at]
+        } else if let Some(at) = self.parked.iter().position(|(_, talk)| is(talk)) {
+            let (who, mut parked) = self.parked.remove(at);
+            self.begin(who, None);
+            let talk = &mut self.talks[who as usize];
+            (parked.draft, parked.view) = (talk.draft.take(), talk.view);
+            *talk = parked;
+            who
+        } else if let Some(past) = self.kept.talks.iter().find(|t| t.id == id) {
+            let past = past.clone();
+            let who = past.who;
+            self.begin(who, Some(past));
+            who
+        } else {
+            return;
+        };
+        self.setting = false;
+        self.failed = None;
+        self.choose(who);
+    }
+
+    /// Does something to a talk that was left, as if it were still the one with whom it is.
+    fn apart(&mut self, at: usize, does: impl FnOnce(&mut Panel, Who)) {
+        let (who, mut talk) = self.parked.remove(at);
+        std::mem::swap(&mut self.talks[who as usize], &mut talk);
+        does(self, who);
+        std::mem::swap(&mut self.talks[who as usize], &mut talk);
+        if talk.asking.is_some() {
+            self.parked.insert(at, (who, talk));
+        } else if !talk.lost.is_empty() {
+            // Nobody sees it there.
+            self.remote.notify(&talk.lost, Level::Warning);
+        }
+    }
+
+    /// A number no other talk has.
+    fn new_id(&self) -> u64 {
+        let live = self.talks.iter().chain(self.parked.iter().map(|(_, t)| t));
+        let ids = live.filter_map(|t| t.id);
+        let ids = ids.chain(self.kept.talks.iter().map(|t| t.id));
+        let after = ids.max().map_or(0, |id| id + 1);
+        after.max(self.desktop.now())
     }
 
     /// Waits no more for the answer of `who`. What there is of it stays.
@@ -625,15 +687,14 @@ impl Panel {
         if self.kept.forgets {
             return;
         }
-        let at = self.desktop.now();
-        let after = self.kept.talks.iter().map(|t| t.id + 1).max();
+        let (at, new) = (self.desktop.now(), self.new_id());
         let talk = &mut self.talks[who as usize];
         let mut turns = talk.turns.clone();
         turns.extend(talk.asking.as_ref().and_then(Asking::part));
         if turns.is_empty() {
             return;
         }
-        let id = *talk.id.get_or_insert(after.unwrap_or(at).max(at));
+        let id = *talk.id.get_or_insert(new);
         talk.kept = Some(Instant::now());
         self.kept.remember(Past { id, who, at, turns });
     }
@@ -676,8 +737,10 @@ impl Panel {
         let who = self.who();
         self.kept.of_mut(who).key = key;
         // It may be another account's.
-        for turn in &mut self.talk_mut().turns {
-            turn.forget_steps();
+        let parked = self.parked.iter_mut().filter(|(of, _)| *of == who);
+        let talks = parked.map(|(_, talk)| talk);
+        for talk in talks.chain([&mut self.talks[who as usize]]) {
+            talk.turns.iter_mut().for_each(Turn::forget_steps);
         }
     }
 
@@ -885,7 +948,14 @@ impl Panel {
             }
             By::Program
         };
-        self.talk_mut().asking = Some(Asking {
+        let (view, new) = (self.number(), self.new_id());
+        let forgets = self.kept.forgets;
+        let talk = self.talk_mut();
+        talk.view = view;
+        if !forgets {
+            talk.id.get_or_insert(new);
+        }
+        talk.asking = Some(Asking {
             question,
             model,
             by,
@@ -895,13 +965,23 @@ impl Panel {
     }
 
     fn answered(&mut self, request: RequestId, outcome: HttpOutcome, body: &[u8]) {
-        let mine = |a: &mut Asking| matches!(&a.by, By::Key { request: r, .. } if *r == request);
-        let found = Who::ALL
-            .into_iter()
-            .zip(&mut self.talks)
-            .find_map(|(who, talk)| talk.asking.take_if(mine).map(|asked| (who, asked)));
-        // One that was not waited for.
-        let Some((who, asked)) = found else { return };
+        let mine = |talk: &Talk| {
+            let by = talk.asking.as_ref().map(|a| &a.by);
+            matches!(by, Some(By::Key { request: r, .. }) if *r == request)
+        };
+        if let Some(at) = self.talks.iter().position(mine) {
+            self.replied(Who::ALL[at], outcome, body);
+        } else if let Some(at) = self.parked.iter().position(|(_, talk)| mine(talk)) {
+            self.apart(at, |panel, who| panel.replied(who, outcome, body));
+        }
+        // Or one that was not waited for.
+    }
+
+    /// The answer of `who`, who was asked with a key.
+    fn replied(&mut self, who: Who, outcome: HttpOutcome, body: &[u8]) {
+        let Some(asked) = self.talks[who as usize].asking.take() else {
+            return;
+        };
         let turn = match outcome {
             HttpOutcome::Response { status, .. } => {
                 api::answer(who, &asked.model, &asked.question, status, body)
@@ -941,12 +1021,22 @@ impl Panel {
 
     /// What came of program `number`. Whether it is still wanted.
     pub fn told(&mut self, number: u32, told: Told) -> bool {
-        let line = |talk: &Talk| talk.line.as_ref().is_some_and(|l| l.number == number);
-        let Some(at) = self.talks.iter().position(line) else {
+        let runs = |talk: &Talk| talk.line.as_ref().is_some_and(|l| l.number == number);
+        if let Some(at) = self.talks.iter().position(runs) {
+            self.program_told(Who::ALL[at], told);
+        } else if let Some(at) = self.parked.iter().position(|(_, talk)| runs(talk)) {
+            self.apart(at, |panel, who| panel.program_told(who, told));
+        } else {
             return false;
-        };
-        let who = Who::ALL[at];
-        let talk = &mut self.talks[at];
+        }
+        self.tend(STAY);
+        self.save();
+        self.draw();
+        self.talks.iter().any(runs) || self.parked.iter().any(|(_, talk)| runs(talk))
+    }
+
+    fn program_told(&mut self, who: Who, told: Told) {
+        let talk = &mut self.talks[who as usize];
         match told {
             Told::Ready(offers) => {
                 if let Some(line) = &mut talk.line {
@@ -983,13 +1073,6 @@ impl Panel {
             }
             Told::Lost(why) => self.lose(who, why),
         }
-        self.tend(STAY);
-        self.save();
-        self.draw();
-        self.talks[at]
-            .line
-            .as_ref()
-            .is_some_and(|l| l.number == number)
     }
 
     /// The program of `who` is gone.

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use ft_plugin_guest::core::protocol::Header;
-use ft_plugin_guest::core::ui::{Action, Kind};
+use ft_plugin_guest::core::ui::{Action, Kind, ListRow};
 use ft_plugin_guest::{sent, Host};
 use serde_json::{json, Value};
 
@@ -620,8 +620,7 @@ fn a_question_is_answered_and_gone_on_with() {
         reply(&mut panel, request, 200, &answer(who, "也是"));
         let tree = format!("{:?}", panel.tree());
         assert!(
-            tree.find("晚霞呢").expect("new question")
-                < tree.find("天为什么蓝").expect("first question"),
+            tree.find("q.1").expect("new question") < tree.find("q.0").expect("first question"),
             "the newest first"
         );
         act(&mut panel, "new");
@@ -1238,20 +1237,20 @@ fn talks_are_there_the_next_time_and_can_be_gone_on_with() {
     panel.told(desk.runs().number, words("也是"));
     let kept = saves().remove(0).1;
     drop(panel);
-    let rows = |panel: &Panel| match panel.tree().find("talks").map(|n| n.kind.clone()) {
-        Some(Kind::List { rows }) => rows,
-        _ => vec![],
-    };
     let mut panel = open(&desk, Some(&kept));
-    let titles: Vec<_> = rows(&panel).into_iter().map(|r| r.title).collect();
-    assert_eq!(titles, ["晚霞呢", "天为什么蓝"]);
+    let both = [("晚霞呢", ""), ("天为什么蓝", "")];
+    assert_eq!(rows(&panel), both.map(own));
     write(&mut panel, "a");
-    assert!(rows(&panel).is_empty(), "a question is wanted");
-    write(&mut panel, "");
+    act(&mut panel, "settings");
+    assert_eq!(
+        rows(&panel),
+        both.map(own),
+        "they are there whatever else is"
+    );
+    act(&mut panel, "back");
     act(&mut panel, "who.grok");
-    let row = rows(&panel)[1].id.clone();
-    let list = "talks".into();
-    event(&mut panel, Event::RowClicked { list, row });
+    take_up(&mut panel, "天为什么蓝");
+    assert_eq!(rows(&panel)[1], own(("天为什么蓝", "当前")));
     assert!(panel.who() == Who::Claude && reads(&panel, "a.0") == "散射");
     enter(&mut panel, "那紫色呢");
     let asked = desk.runs().asked.lock().unwrap()[0].clone();
@@ -1261,17 +1260,149 @@ fn talks_are_there_the_next_time_and_can_be_gone_on_with() {
     let kept = saves().remove(0).1;
     assert_eq!((kept.talks.len(), kept.talks[0].turns.len()), (2, 2));
     // One can be taken away, and all of them.
-    act(&mut panel, "new");
-    write(&mut panel, "");
-    let (list, row, button) = ("talks".into(), rows(&panel)[0].id.clone(), "forget".into());
-    event(&mut panel, Event::RowButton { list, row, button });
-    assert_eq!(rows(&panel).len(), 1);
+    act(&mut panel, "forget");
+    assert_eq!(rows(&panel), [own(("晚霞呢", ""))]);
+    assert!(!has(&panel, "a.0") && !can(&panel, "forget"));
     act(&mut panel, "settings");
     let (id, on) = ("history".into(), false);
     event(&mut panel, Event::Switched { id, on });
     act(&mut panel, "back");
     told(&desk, &mut panel, "一", "二");
     assert!(saves()[0].1.talks.is_empty());
+}
+
+/// The program that was started last.
+fn newest(desk: &Desk) -> u32 {
+    desk.running().last().expect("a program").number
+}
+
+/// The talks at the side, with what is said of each.
+fn rows(panel: &Panel) -> Vec<(String, String)> {
+    let rows = listed(panel).into_iter().filter(|r| r.id != "new");
+    rows.map(|r| (r.title, r.right)).collect()
+}
+
+fn own((title, right): (&str, &str)) -> (String, String) {
+    (title.into(), right.into())
+}
+
+fn listed(panel: &Panel) -> Vec<ListRow> {
+    let tree = panel.tree();
+    assert_eq!(tree.check(), Ok(()));
+    match tree.find("talks").map(|n| &n.kind) {
+        Some(Kind::List { rows }) => rows.clone(),
+        _ => vec![],
+    }
+}
+
+fn take_up(panel: &mut Panel, title: &str) {
+    let rows = listed(panel);
+    let row = rows.iter().find(|r| r.title == title).expect(title);
+    let (list, row) = ("talks".into(), row.id.clone());
+    event(panel, Event::RowClicked { list, row });
+}
+
+#[test]
+fn an_answer_goes_on_while_another_talk_is_looked_at() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "一");
+    let first = newest(&desk);
+    // It is at the side before there is a word of it.
+    assert_eq!(rows(&panel), [own(("一", "正在回答"))]);
+    take_up(&mut panel, "新对话");
+    assert!(has(&panel, "does") && has(&panel, "others"));
+    enter(&mut panel, "二");
+    let second = newest(&desk);
+    assert_ne!(first, second);
+    assert!(panel.told(first, words("甲")) && panel.told(second, words("乙")));
+    assert_eq!(reads(&panel, "a.0"), "乙");
+    let both = [("二", "正在回答"), ("一", "正在回答")];
+    assert_eq!(rows(&panel), both.map(own));
+    take_up(&mut panel, "一");
+    assert_eq!(reads(&panel, "a.0"), "甲");
+    assert!(panel.told(first, words("甲")) && panel.told(first, Told::Done));
+    assert_eq!(reads(&panel, "a.0"), "甲甲");
+    // The one that was left is let go once it is answered, and can still be read.
+    assert!(!panel.told(second, Told::Done) && panel.parked.is_empty());
+    assert_eq!(rows(&panel), [("二", ""), ("一", "当前")].map(own));
+    take_up(&mut panel, "二");
+    assert_eq!(reads(&panel, "a.0"), "乙");
+    assert!(!panel.talk().turns[0].cut);
+}
+
+#[test]
+fn a_talk_that_is_left_is_answered_with_a_key_too_and_says_when_it_is_not() {
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    for question in ["一", "二"] {
+        enter(&mut panel, question);
+        act(&mut panel, "new");
+    }
+    let all = asked();
+    assert_eq!(rows(&panel).len(), 2);
+    reply(&mut panel, all[0].0, 200, &answer(Who::Claude, "甲"));
+    assert!(!has(&panel, "a.0") && rows(&panel).contains(&own(("一", ""))));
+    let notices = || {
+        let all = sent().into_iter();
+        all.filter(|(m, _)| matches!(m, FromPlugin::Notify { .. }))
+            .count()
+    };
+    notices();
+    reply(&mut panel, all[1].0, 500, &Value::Null);
+    assert_eq!((notices(), rows(&panel).len()), (1, 1));
+    assert!(panel.talk().lost.is_empty() && panel.parked.is_empty());
+}
+
+#[test]
+fn only_so_many_are_waited_for_and_none_that_could_not_be_found_again() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    for i in 0..=PARKED {
+        enter(&mut panel, &i.to_string());
+        panel.told(newest(&desk), words("a"));
+        act(&mut panel, "new");
+    }
+    assert_eq!(
+        (panel.parked.len(), rows(&panel).len()),
+        (PARKED, PARKED + 1)
+    );
+    assert!(panel.kept.talks[0].turns[0].cut, "what there was stays");
+    act(&mut panel, "settings");
+    let (id, on) = ("history".into(), false);
+    event(&mut panel, Event::Switched { id, on });
+    assert!(panel.parked.is_empty() && rows(&panel).is_empty());
+    act(&mut panel, "back");
+    enter(&mut panel, "b");
+    act(&mut panel, "new");
+    assert!(panel.parked.is_empty() && panel.talk().asking.is_none());
+}
+
+#[test]
+fn what_is_new_beside_the_talks_is_seen_from_its_top() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    let main = |panel: &Panel| match panel.tree().root.kind {
+        Kind::Row { children } => children[1].id.clone(),
+        _ => panic!("the talks are at the side"),
+    };
+    told(&desk, &mut panel, "一", "甲");
+    let first = main(&panel);
+    enter(&mut panel, "二");
+    let second = main(&panel);
+    panel.told(desk.runs().number, words("乙"));
+    assert_eq!(main(&panel), second, "what is written does not move it");
+    act(&mut panel, "settings");
+    let settings = main(&panel);
+    act(&mut panel, "back");
+    assert_eq!(main(&panel), second);
+    act(&mut panel, "new");
+    let mut all = vec![first, second, settings, main(&panel)];
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 4);
+    // Where nobody answers here, there are no talks.
+    let apps = open(&self::desk(), None);
+    assert!(matches!(apps.tree().root.kind, Kind::Column { .. }));
 }
 
 #[test]
@@ -1294,6 +1425,12 @@ const ANSWER: &str = "因为空气会把阳光**散射**开，而蓝光散射得
     - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
     傍晚阳光穿过的空气更厚，蓝光在路上就散掉了，剩下的偏红，就是晚霞。";
 
+const CAFE: &str = "几个方向，看哪个像你的店：\n\n\
+    - **打盹时间**：安静、慢下来\n- **猫在二楼**：好记，也顺便告诉人怎么走\n\
+    - **九条命咖啡**：俏皮一点\n\n先查一下当地有没有同名的店。";
+const SHORTER: &str = "两三个字的：\n\n- **半日猫**\n- **小憩**\n- **喵呜**\n\n\
+    我最喜欢「半日猫」：像在说坐一个下午，也不会和别家撞名。";
+
 #[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
 fn store_shots() {
@@ -1306,7 +1443,34 @@ fn store_shots() {
         shots.save(name, typed);
     };
     let bench = programs();
-    let mut panel = open(&bench, None);
+    let mut kept = open(&bench, None).kept.clone();
+    let hour = 3_600;
+    for (id, who, ago, question) in [
+        (1, Who::Grok, 190 * hour, "这周有哪些值得看的火箭发射"),
+        (
+            2,
+            Who::ChatGpt,
+            96 * hour,
+            "把这句话翻得自然一点：We are on the same page",
+        ),
+        (3, Who::Claude, 71 * hour, "租房合同里要特别留意哪几条"),
+        (4, Who::ChatGpt, 49 * hour, "Excel 怎么把两张表按姓名合起来"),
+        (5, Who::Claude, 26 * hour, "三天两夜去京都怎么排比较不赶"),
+        (6, Who::Grok, 5 * hour, "今天大家在讨论什么"),
+        (7, Who::Claude, 2 * hour, "帮我想一个猫咖的名字"),
+    ] {
+        let mut turns = vec![Turn::plain(question.into(), CAFE.into(), String::new())];
+        if id == 7 {
+            turns.push(Turn::plain(
+                "要短一点的".into(),
+                SHORTER.into(),
+                String::new(),
+            ));
+        }
+        let at = bench.now() - ago;
+        kept.remember(Past { id, who, at, turns });
+    }
+    let mut panel = open(&bench, Some(&kept));
     let first = bench.runs().number;
     panel.told(first, Told::Ready(claudes()));
     write(&mut panel, TYPED);
@@ -1330,6 +1494,7 @@ fn store_shots() {
     let kept = panel.kept.clone();
     let mut panel = open(&bench, Some(&kept));
     panel.tend(Duration::ZERO);
+    take_up(&mut panel, "帮我想一个猫咖的名字");
     write(&mut panel, "");
     save("before", "");
     act(&mut panel, "who.chatgpt");

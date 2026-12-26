@@ -4,8 +4,9 @@
   "name": "问 AI",
   "version": "0.4.0",
   "author": "FinalTools",
-  "description": "打一句话，直接在面板里看 Claude、ChatGPT 或 Grok 边写边答，需要时会上网搜索；用的是你电脑上 Claude Code、Codex、Grok CLI 已经登录的账号，不用密钥。换一家、换模型、追问都在同一个面板里，最近的对话会记住。也可以发到 Gemini、Claude、ChatGPT、Grok 的应用或网页，或者用你自己的 API 密钥。问题会发给你选的那一家。不是这几家公司的产品。",
+  "description": "打一句话，直接在面板里看 Claude、ChatGPT 或 Grok 边写边答，需要时会上网搜索；用的是你电脑上 Claude Code、Codex、Grok CLI 已经登录的账号，不用密钥。换一家、换模型、追问都在同一个面板里，之前的对话一直列在左边，点一下就接着问。也可以发到 Gemini、Claude、ChatGPT、Grok 的应用或网页，或者用你自己的 API 密钥。问题会发给你选的那一家。不是这几家公司的产品。",
   "keywords": ["?", "？", "ai", "ask", "问"],
   "entry": "gemini.exe",
-  "icon": "icon.png"
+  "icon": "icon.png",
+  "large": true
 }
