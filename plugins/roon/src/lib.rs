@@ -8,7 +8,7 @@
 //! wants. Once a server let it in, that thread goes on without the window, for the strip over FinalTools' input box
 //! ([`strip`]). Without either there are only the hotkeys the person set ([`away`]). It speaks with nothing but Roon Servers,
 //! the ones that answer on the local network ([`sood`]) or the one at the address the person typed; and with lrclib.net for
-//! the words of what plays, when the person switched them on ([`lyrics`]). With YouTube as the source it speaks with that, and
+//! the words of what plays, unless the person switched them off ([`lyrics`]). With YouTube as the source it speaks with that, and
 //! no server is looked for ([`source`]).
 
 #![cfg(windows)]

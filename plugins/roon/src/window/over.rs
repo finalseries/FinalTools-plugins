@@ -386,6 +386,24 @@ impl Board {
             .into_any_element()
     }
 
+    /// Where the music can come from, and where it does.
+    fn source_lines(&self, cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 3] {
+        let source = self.player().source();
+        let to = |id, of: Source, cx: &mut Context<Self>| {
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.turn_to_source(of, cx);
+            });
+            item(id, super::source::name(of), source == of).on_click(turn)
+        };
+        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
+        let head = head.text_color(theme::soft()).child("音乐来源");
+        [
+            head.id("told-source"),
+            to("source-roon", Source::Roon, cx),
+            to("source-youtube", Source::YouTube, cx),
+        ]
+    }
+
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (look, strip) = {
             let player = self.player();
@@ -405,21 +423,12 @@ impl Board {
         });
         let panel = self.panel.is_some();
         let mut keys = Some(item("keys", "全局快捷键", false).on_click(keys));
-        let source = self.player().source();
-        let to = |id, words, of: Source, cx: &mut Context<Self>| {
-            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
-                board.turn_to_source(of, cx);
-            });
-            item(id, words, source == of).on_click(turn)
-        };
-        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
-        let head = head.text_color(theme::soft()).child("音乐来源");
-        let mut lines = vec![
-            head.id("told-source"),
-            to("source-roon", "Roon", Source::Roon, cx),
-            to("source-youtube", "YouTube", Source::YouTube, cx),
-            rule().id("rule-source"),
-        ];
+        let mut lines = Vec::new();
+        if !panel {
+            // In the panel they are under the cover.
+            lines.extend(self.source_lines(cx));
+            lines.push(rule().id("rule-source"));
+        }
         if panel {
             let away = cx.listener(|board, _: &ClickEvent, _, cx| board.shrink(cx));
             lines.push(item("small", "收成小窗口", false).on_click(away));
@@ -432,7 +441,7 @@ impl Board {
         };
         lines.push(item("front", words, front).on_click(front_));
         if strip || panel {
-            // Said before it is switched on.
+            // Said where it is switched off and on.
             let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
             let told = told.text_color(theme::soft()).child(match panel {
                 true => "歌名、歌手、专辑和时长会发给 lrclib.net",

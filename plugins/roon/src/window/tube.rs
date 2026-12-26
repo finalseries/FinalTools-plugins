@@ -43,7 +43,7 @@ impl Board {
     }
 
     /// Another source answers from here on.
-    pub(super) fn follow_source(&mut self) {
+    pub(super) fn follow_source(&mut self, cx: &gpui::App) {
         let source = self.player().source();
         if std::mem::replace(&mut self.source, source) == source {
             return;
@@ -52,6 +52,7 @@ impl Board {
         self.finder.forget();
         if let Some(panel) = &mut self.panel {
             panel.only = None;
+            panel.turn.go(source, cx);
             // It is still in FinalTools' box.
             self.waits = Some(panel.query.clone()).filter(|q| !q.is_empty());
         }
