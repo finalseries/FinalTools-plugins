@@ -165,10 +165,15 @@ impl Remote {
     }
 
     /// The person pressed the plug-in's own window in the panel: FinalTools' input window comes to the front if another
-    /// program is there. Only where [`Remote::is_hosted`].
+    /// program is there. Nothing where it is not [`Remote::is_hosted`].
     pub fn front(&self) {
+        if !self.is_hosted() {
+            return;
+        }
         #[cfg(windows)]
-        process::let_come_forward();
+        if let Some(link) = self.link() {
+            link.let_come_forward();
+        }
         self.send(&FromPlugin::Front, &[]);
     }
 
