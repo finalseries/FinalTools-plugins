@@ -266,6 +266,10 @@ pub enum FromPlugin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         strip: Option<Box<Strip>>,
     },
+    /// The person pressed the plug-in's own window in the panel ([`crate::ui::Kind::Window`]) while another program was in front:
+    /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
+    /// the one that was pressed. Passed over while the panel is no such window.
+    Front,
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
@@ -451,7 +455,7 @@ impl FromPlugin {
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Front | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -576,6 +580,7 @@ mod tests {
             FromPlugin::Tool { request: RequestId(5), tool: "GMAIL_FETCH_EMAILS".into() },
             FromPlugin::Connect,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
+            FromPlugin::Front,
             FromPlugin::Close,
         ];
         for m in msgs {

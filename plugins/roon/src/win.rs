@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Globalization::{
     LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
 };
@@ -20,11 +20,14 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, VkKeyScanW, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, GetMessageW, PeekMessageW, PostThreadMessageW, SendMessageW,
-    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
-    MB_ICONWARNING, MSG, PM_NOREMOVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WM_HOTKEY, WM_QUIT, WM_SETICON, WM_USER,
+    CreateIconFromResourceEx, GetMessageW, GetWindowLongPtrW, GetWindowRect, PeekMessageW,
+    PostThreadMessageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MA_NOACTIVATE,
+    MB_ICONWARNING, MSG, PM_NOREMOVE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WM_DPICHANGED, WM_HOTKEY,
+    WM_MOUSEACTIVATE, WM_QUIT, WM_SETICON, WM_USER, WS_EX_NOACTIVATE, WS_POPUP,
 };
 
 use crate::keys::{Combo, Press};
@@ -227,6 +230,52 @@ pub fn front(window: &gpui::Window, on: bool) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     // SAFETY: the window is this thread's and lives.
     let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
+}
+
+/// Makes the window one that can stand in FinalTools' panel: without a frame or a shadow, and never active, also when it is
+/// pressed. FinalTools gives it its place. Its handle, as the number that FinalTools is told.
+pub fn stand(window: &gpui::Window) -> Option<u64> {
+    let hwnd = handle_of(window)?;
+    let flags = SWP_NOMOVE
+        | SWP_NOSIZE
+        | SWP_NOZORDER
+        | SWP_NOACTIVATE
+        | SWP_FRAMECHANGED
+        | SWP_NOOWNERZORDER;
+    // SAFETY: the window is this thread's and lives, and what is put before its procedure needs nothing but the messages.
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
+        let more = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, more | WS_EX_NOACTIVATE.0 as isize);
+        SetWindowSubclass(hwnd, Some(stands), 1, 0).ok().ok()?;
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+    }
+    Some(hwnd.0 as usize as u64)
+}
+
+unsafe extern "system" fn stands(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: the message as it came, but for the place in it, which outlives the call.
+    unsafe {
+        match message {
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // FinalTools has given it its size there already.
+            WM_DPICHANGED => {
+                let mut place = RECT::default();
+                match GetWindowRect(hwnd, &mut place) {
+                    Ok(()) => DefSubclassProc(hwnd, message, w, LPARAM(&raw const place as isize)),
+                    Err(_) => DefSubclassProc(hwnd, message, w, l),
+                }
+            }
+            _ => DefSubclassProc(hwnd, message, w, l),
+        }
+    }
 }
 
 #[cfg(test)]

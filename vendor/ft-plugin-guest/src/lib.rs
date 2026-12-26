@@ -155,6 +155,23 @@ impl Remote {
         self.send(&FromPlugin::Strip { strip }, picture);
     }
 
+    /// Whether this FinalTools has a place in its panel for a window of the plug-in's own ([`ft_plugin_core::ui::Kind::Window`]).
+    /// One from before it has not, and there the window is one like any other.
+    pub fn is_hosted(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.is_hosted());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// The person pressed the plug-in's own window in the panel: FinalTools' input window comes to the front if another
+    /// program is there. Only where [`Remote::is_hosted`].
+    pub fn front(&self) {
+        #[cfg(windows)]
+        process::let_come_forward();
+        self.send(&FromPlugin::Front, &[]);
+    }
+
     /// Calls `tool` of the service in the manifest's `app` with `arguments`, a JSON object. Only when `Open` carried `app`: a
     /// host from before it ends a plug-in that asks.
     pub fn tool(&self, request: RequestId, tool: &str, arguments: &[u8]) {

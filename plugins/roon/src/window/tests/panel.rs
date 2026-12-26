@@ -1,0 +1,263 @@
+//! The same person with FinalTools' panel, where the keyboard is FinalTools' and comes by way of messages.
+
+use ft_plugin_guest::core::protocol::FromPlugin;
+use ft_plugin_guest::core::ui::{Event, Kind as Component};
+use ft_plugin_guest::{sent, Host};
+use gpui::Keystroke;
+
+use super::*;
+use crate::lyrics::Words;
+
+/// The panel, with what [`super::plays`] has.
+fn hosted(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
+    let remote = Host::default().remote();
+    let window = Some(7);
+    let (mut t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    plays(&mut t, &board, cx);
+    (t, board, cx)
+}
+
+/// These keys, as FinalTools tells of them.
+fn press(keys: &'static str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    for key in keys.split(' ') {
+        let k = Keystroke::parse(key).unwrap();
+        let event = Event::Key {
+            key: k.key,
+            ctrl: k.modifiers.control,
+            alt: k.modifiers.alt,
+            shift: k.modifiers.shift,
+            win: k.modifiers.platform,
+            held: false,
+        };
+        board.update_in(cx, |b, window, cx| b.pressed(&event, window, cx));
+        cx.run_until_parked();
+    }
+}
+
+fn typed(text: &str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    board.update(cx, |b, cx| b.typed(text, cx));
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+}
+
+fn finds(text: &str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    typed(text, board, cx);
+    until(board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+}
+
+/// What FinalTools was told of the window since: whether Esc is for it, and whether all keys are.
+fn stood() -> Vec<(bool, bool)> {
+    let tree = |(message, _): (FromPlugin, Vec<u8>)| match message {
+        FromPlugin::Ui { tree } => match tree.root.kind {
+            Component::Window {
+                window: 7,
+                height: 592,
+                back,
+                keys,
+            } => Some((back, keys)),
+            other => panic!("{other:?}"),
+        },
+        // It was pressed, maybe behind another program.
+        FromPlugin::Front => None,
+        other => panic!("{other:?}"),
+    };
+    sent().into_iter().filter_map(tree).collect()
+}
+
+fn sings(t: &Test, words: Words, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    let song = lock(&t.player).sung().unwrap();
+    lock(&t.player).learn(song, words);
+    changed(board, cx);
+}
+
+#[gpui::test]
+fn finaltools_is_told_which_keys_are_for_the_window(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    assert_eq!(stood(), [(false, false)]);
+    let keys = |keys: Keys| News::Keys {
+        keys,
+        taken: vec![],
+        kept: None,
+    };
+    t.news(keys(Keys::default()), &board, cx);
+    assert_eq!(stood(), [], "nothing is told twice");
+    click("more", cx);
+    assert_eq!(stood(), [(true, false)]);
+    click("keys", cx);
+    assert_eq!(stood(), [], "it is still something to go back from");
+    click("key-play", cx);
+    assert_eq!(stood(), [(true, true)]);
+    press("p", &board, cx);
+    assert!(board.update(cx, |b, _| b.wrong.is_some()));
+    press("ctrl-alt-p", &board, cx);
+    let set = Keys {
+        play: "Ctrl+Alt+P".into(),
+        ..Keys::default()
+    };
+    assert_eq!(t.ordered(), [Order::Keys(set)]);
+    assert_eq!(stood(), [(true, false)]);
+    press("escape", &board, cx);
+    assert_eq!(stood(), [(false, false)]);
+    // Closed, it says nothing, and begins anew when it is opened again.
+    click("more", cx);
+    stood();
+    board.update(cx, |b, cx| b.closed(cx));
+    cx.run_until_parked();
+    assert_eq!(stood(), []);
+    board.update(cx, |b, cx| b.again_open(Host::default().remote(), cx));
+    cx.run_until_parked();
+    assert_eq!(stood(), [(false, false)]);
+    assert!(cx.debug_bounds("small").is_none(), "the menu is closed");
+}
+
+#[gpui::test]
+fn the_keys_of_the_input_box_play_and_choose(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    press("space enter ctrl-p ctrl-b ctrl-n", &board, cx);
+    let all = ["pause", "pause", "pause", "previous", "next"].map(control);
+    assert_eq!(t.ordered(), all);
+    press("alt-p ctrl-alt-n win-p x ctrl-x", &board, cx);
+    assert_eq!(t.ordered(), [], "these are not its own");
+    press("down down enter up up enter", &board, cx);
+    assert_eq!(t.ordered(), [play_from(9), control("pause")]);
+    press("pagedown enter", &board, cx);
+    assert_eq!(t.ordered(), [play_from(8)]);
+    stood();
+    press("ctrl-w", &board, cx);
+    let last = sent().pop().map(|m| m.0);
+    assert!(matches!(last, Some(FromPlugin::Close)), "{last:?}");
+}
+
+#[gpui::test]
+fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    assert!(cx.debug_bounds("main").is_none(), "it has the whole panel");
+    let kinds = |board: &Entity<Board>, cx: &mut VisualTestContext| {
+        board.update(cx, |b, _| {
+            let kind = |r: &Row| match r {
+                Row::Entry(entry) => entry.kind,
+                Row::Queued(..) => panic!(),
+            };
+            b.rows.iter().map(kind).collect::<Vec<_>>()
+        })
+    };
+    let all = kinds(&board, cx);
+    let song = crate::finder::Kind::Track;
+    assert!(all.contains(&song) && all.iter().any(|k| *k != song));
+    click("kind-1", cx);
+    let songs = kinds(&board, cx);
+    assert!(!songs.is_empty() && songs.iter().all(|k| *k == song));
+    press("down enter", &board, cx);
+    until(&board, cx, |b| !b.finder.acting());
+    assert_eq!(t.done().len(), 1);
+    // An album opens, and Esc is for the way back.
+    stood();
+    finds("叶惠美", &board, cx);
+    click("kind-0", cx);
+    press("down enter", &board, cx);
+    let opened = |b: &mut Board| b.finder.opened().is_some_and(|o| !o.busy);
+    until(&board, cx, opened);
+    assert_eq!(stood(), [(true, false)]);
+    press("escape", &board, cx);
+    assert_eq!(stood(), [(false, false)]);
+    typed("", &board, cx);
+    assert!(cx.debug_bounds("main").is_some() && cx.debug_bounds("kind-0").is_none());
+    assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    // Switched off it begins with what plays next, and says what they send before they are on.
+    assert!(cx.debug_bounds("row-0").is_some());
+    press("tab", &board, cx);
+    assert!(cx.debug_bounds("row-0").is_none());
+    assert!(!lock(&t.player).look().lyrics);
+    click("instead", cx);
+    assert!(lock(&t.player).look().lyrics);
+    assert!(cx.debug_bounds("instead").is_none(), "they are looked for");
+    let lines: Vec<_> = (0..40).map(|n| (n * 5000, format!("{n}"))).collect();
+    sings(&t, Words::Timed(lines.into()), &board, cx);
+    let to = |t: &Test| match &t.ordered()[..] {
+        [Order::Seek { to, .. }] => *to,
+        other => panic!("{other:?}"),
+    };
+    // It goes to the line that is sung, and stands there then.
+    std::thread::sleep(Duration::from_millis(500));
+    changed(&board, cx);
+    click("line-15", cx);
+    assert_eq!(to(&t), 75);
+    let words = at("timed-words", cx).center();
+    let wheel = ScrollEvent {
+        position: words,
+        delta: ScrollDelta::Lines(point(0., -3.)),
+        ..Default::default()
+    };
+    assert!(cx.debug_bounds("to-line").is_none());
+    cx.simulate_event(wheel);
+    cx.run_until_parked();
+    click("to-line", cx);
+    assert!(cx.debug_bounds("to-line").is_none());
+    sings(&t, Words::Plain(vec!["一".to_string()].into()), &board, cx);
+    assert!(cx.debug_bounds("plain-words").is_some());
+    sings(&t, Words::None, &board, cx);
+    click("instead", cx);
+    assert!(cx.debug_bounds("row-0").is_some(), "what plays next");
+    assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn each_place_has_its_own_volume(cx: &mut TestAppContext) {
+    let (t, _board, cx) = hosted(cx);
+    click("devices", cx);
+    let far = along("other-0", 0.95, cx);
+    cx.simulate_click(far, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("zone-0").is_some(), "it was not chosen");
+    let asked = t.ordered();
+    assert!(
+        matches!(&asked[..], [Order::Volume { output, to, .. }] if output == "o2" && *to == 41.),
+        "{asked:?}"
+    );
+    click("move-0", cx);
+    let moved = t.ordered();
+    assert!(matches!(&moved[..], [Order::Transfer { .. }]), "{moved:?}");
+    assert!(cx.debug_bounds("zone-0").is_none());
+}
+
+#[gpui::test]
+fn roon_radio_is_in_the_row_and_after_the_last_song(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    let mut with = zone(1, "playing", "歌", 30);
+    with["settings"] = json!({"shuffle": false, "loop": "disabled", "auto_radio": true});
+    t.zones(json!([with]), &board, cx);
+    let set = |t: &Test| match &t.ordered()[..] {
+        [Order::Setting { name, .. }] => *name,
+        other => panic!("{other:?}"),
+    };
+    for id in ["radio", "after-all"] {
+        click(id, cx);
+        assert_eq!(set(&t), "auto_radio", "{id}");
+    }
+    click("shuffle", cx);
+    assert_eq!(set(&t), "shuffle");
+    click("loop", cx);
+    assert_eq!(set(&t), "loop");
+}
+
+#[gpui::test]
+fn an_address_is_typed_in_the_input_box(cx: &mut TestAppContext) {
+    let remote = Host::default().remote();
+    let window = Some(7);
+    let (t, board, cx) = open_as(Some(Place { remote, window }), PANEL, cx);
+    let found = News::Found {
+        servers: vec![],
+        failed: None,
+    };
+    t.news(found, &board, cx);
+    typed("192.168.1.9", &board, cx);
+    press("enter", &board, cx);
+    assert_eq!(t.ordered(), [Order::Address("192.168.1.9".into())]);
+    assert!(lock(&t.library).searched.is_empty());
+}

@@ -581,7 +581,7 @@ impl Session {
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -646,6 +646,8 @@ impl Session {
             FromPlugin::Connect => Action::Connect,
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
             FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } => return Ok(None),
+            FromPlugin::Front if self.tree.as_ref().is_some_and(Tree::is_window) => Action::Front,
+            FromPlugin::Front => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -664,7 +666,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -985,6 +987,21 @@ mod tests {
         }
         let told: Vec<_> = std::iter::from_fn(|| s.hand_over()).collect();
         assert_eq!(told, [press(), Act::Sought { at: 2 }, press()].map(Outgoing::Strip));
+    }
+
+    /// The input window comes to the front for the plug-in's window in the panel, and for nothing else of its.
+    #[test]
+    fn only_its_window_in_the_panel_brings_the_input_window_to_the_front() {
+        let mut s = Session::new(Limits::default());
+        assert_eq!(ask(&mut s, FromPlugin::Front), None);
+        s.open(None);
+        assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
+        assert_eq!(ask(&mut s, FromPlugin::Front), None);
+        let window = Tree { root: Node { id: "w".into(), kind: Kind::Window { window: 7, height: 0, back: false, keys: false } } };
+        assert!(ask(&mut s, FromPlugin::Ui { tree: window }).is_some());
+        assert_eq!(ask(&mut s, FromPlugin::Front), Some(Action::Front));
+        assert!(ask(&mut s, FromPlugin::Ui { tree: tree() }).is_some());
+        assert_eq!(ask(&mut s, FromPlugin::Front), None);
     }
 
     #[test]

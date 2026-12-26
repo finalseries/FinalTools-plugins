@@ -1,0 +1,452 @@
+//! The words of what plays, in the panel: large, the line that is sung in sight and the others fainter the further they are
+//! from it. They go on by themselves until the person scrolls.
+
+use std::time::Instant;
+
+use gpui::{point, AnyElement, ClickEvent, FontWeight, ScrollEvent};
+
+use super::icons::{self, icon};
+use super::list::faint;
+use super::panel::Tab;
+use super::*;
+use crate::lyrics::Words;
+use crate::zones::State;
+
+/// A line is shown a moment before it is sung.
+const AHEAD: u32 = 200;
+/// From one line to the next.
+const GOES: Duration = Duration::from_millis(420);
+/// Where the line that is sung is, from the top.
+const AT: f32 = 0.36;
+/// After the person scrolled, until it goes on by itself.
+const RESTS: Duration = Duration::from_secs(6);
+/// By then the words are there, or nobody could be asked.
+const COMES: Duration = Duration::from_secs(15);
+
+/// How far the song is.
+#[derive(Default)]
+pub(super) struct Sung {
+    /// The song these are of.
+    song: Option<u64>,
+    /// The position the server told last, and since when it is known: it tells whole seconds.
+    told: Option<(f64, Instant)>,
+    /// The line, the one before it, and when and from where the one took the other's place.
+    line: Option<usize>,
+    before: Option<usize>,
+    since: Option<(Instant, Pixels)>,
+    /// When the person scrolled last.
+    by_hand: Option<Instant>,
+    /// Since when the words are waited for.
+    waits: Option<Instant>,
+    place: ScrollHandle,
+    /// Draws the next line when it is due.
+    next: Option<Task<()>>,
+}
+
+impl Sung {
+    /// The milliseconds into `song`, which was at `position` when the server told last.
+    fn at(&mut self, song: u64, position: f64, moves: bool) -> u32 {
+        let now = Instant::now();
+        if self.song != Some(song) {
+            *self = Sung {
+                song: Some(song),
+                ..Sung::default()
+            };
+        }
+        let since = match self.told {
+            Some((told, since)) if told == position && moves => since,
+            _ => now,
+        };
+        self.told = Some((position, since));
+        let gone = now.saturating_duration_since(since).as_secs_f64().min(1.);
+        ((position + gone).max(0.) * 1000.) as u32
+    }
+
+    /// `line` is sung now.
+    fn turn(&mut self, line: Option<usize>) {
+        if self.line != line {
+            (self.before, self.line) = (self.line, line);
+            self.since = Some((Instant::now(), self.place.offset().y));
+        }
+    }
+
+    /// How much of the way from the line before is gone, from 0 to 1.
+    fn way(&self) -> f32 {
+        let Some((since, _)) = self.since else {
+            return 1.;
+        };
+        let part = since.elapsed().as_secs_f32() / GOES.as_secs_f32();
+        1. - (1. - part.min(1.)).powi(3)
+    }
+
+    /// Scrolls to where the line is by now. False when that is not known before the lines were drawn.
+    fn follow(&mut self) -> bool {
+        if let Some(at) = self.by_hand {
+            if at.elapsed() < RESTS {
+                return true;
+            }
+            self.by_hand = None;
+            self.since = Some((Instant::now(), self.place.offset().y));
+        }
+        let Some(line) = self.place.bounds_for_item(self.line.unwrap_or(0)) else {
+            return false;
+        };
+        let (seen, most) = (self.place.bounds(), self.place.max_offset().y);
+        let to = seen.top() + seen.size.height * AT - line.center().y;
+        let to = to.min(px(0.)).max(-most);
+        let from = self.since.map_or(to, |s| s.1);
+        let now = from + (to - from) * self.way();
+        self.place.set_offset(point(px(0.), now));
+        true
+    }
+
+    /// How dark line `n` is.
+    fn shade(&self, n: usize) -> f32 {
+        let from = |line: Option<usize>| match line.map(|l| l.abs_diff(n)) {
+            Some(0) => 1.,
+            Some(1) | None => 0.42,
+            Some(2) => 0.3,
+            Some(_) => 0.2,
+        };
+        let (was, is) = (from(self.before), from(self.line));
+        was + (is - was) * self.way()
+    }
+}
+
+/// The line that is sung after so many milliseconds, and when the next one is.
+fn line_at(lines: &[(u32, String)], at: u32) -> (Option<usize>, Option<u32>) {
+    let begun = lines.partition_point(|l| l.0 <= at);
+    (begun.checked_sub(1), lines.get(begun).map(|l| l.0))
+}
+
+/// What is there in place of words.
+struct Instead {
+    of: &'static str,
+    title: &'static str,
+    how: String,
+    button: Option<(&'static str, bool)>,
+}
+
+impl Board {
+    pub(super) fn words(
+        &mut self,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (on, song, playing, plays, seeks, words) = {
+            let player = self.player();
+            let zone = player.shown();
+            (
+                player.look().lyrics,
+                player.song(),
+                zone.and_then(|z| z.playing.clone()),
+                live && zone.is_some_and(|z| z.state == State::Playing),
+                live && zone.is_some_and(|z| z.seek),
+                player.words().cloned(),
+            )
+        };
+        let Some(playing) = playing else {
+            return self.no_words(
+                Instead {
+                    of: icons::note,
+                    title: "没有在播放",
+                    how: "直接打字搜索音乐，或在「接下来」里选一首。".into(),
+                    button: Some(("看接下来放什么", false)),
+                },
+                cx,
+            );
+        };
+        if !on {
+            let how = "Roon 不把歌词给插件。打开后，会用歌名、歌手、专辑和时长到 lrclib.net 查，不发送其他资料。歌词也会显示在输入框上方。";
+            return self.no_words(
+                Instead {
+                    of: icons::words,
+                    title: "显示歌词",
+                    how: how.into(),
+                    button: Some(("打开歌词", true)),
+                },
+                cx,
+            );
+        }
+        if playing.length.filter(|l| *l > 0.).is_none() {
+            return self.no_words(
+                Instead {
+                    of: icons::radio,
+                    title: "直播没有歌词",
+                    how: "不知道直播里的歌唱到了哪里，所以不去查。".into(),
+                    button: None,
+                },
+                cx,
+            );
+        }
+        let Some(panel) = &mut self.panel else {
+            return div().into_any_element();
+        };
+        let sung = &mut panel.sung;
+        let at = sung.at(song, playing.position.unwrap_or(0.), plays);
+        match words {
+            None => {
+                let since = *sung.waits.get_or_insert_with(Instant::now);
+                let (title, how) = match since.elapsed() < COMES {
+                    true => ("正在找歌词…", ""),
+                    false => ("没能查到歌词", "lrclib.net 没有回应，下一首会再试。"),
+                };
+                self.no_words(
+                    Instead {
+                        of: icons::words,
+                        title,
+                        how: how.into(),
+                        button: None,
+                    },
+                    cx,
+                )
+            }
+            Some(Words::None) => self.no_words(
+                Instead {
+                    of: icons::note,
+                    title: "没有歌词",
+                    how: "lrclib.net 上没有这首歌的歌词，也可能是纯音乐。".into(),
+                    button: Some(("看接下来放什么", false)),
+                },
+                cx,
+            ),
+            Some(Words::Plain(lines)) => {
+                let line = |text: &String| {
+                    let line = div().text_size(px(19.)).line_height(px(35.));
+                    let line = line.text_color(theme::text().opacity(0.86));
+                    line.min_h(px(18.)).child(text.clone())
+                };
+                let how = faint("这首歌的歌词没有时间，不会跟着走").pb(px(12.));
+                div()
+                    .id("plain-words")
+                    .debug_selector(|| "plain-words".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&sung.place)
+                    .pl(px(28.))
+                    .pr(px(34.))
+                    .pt(px(8.))
+                    .pb(px(60.))
+                    .child(how)
+                    .children(lines.iter().map(line))
+                    .into_any_element()
+            }
+            Some(Words::Timed(lines)) => {
+                let (line, next) = line_at(&lines, at + AHEAD);
+                sung.turn(line);
+                let placed = sung.follow();
+                if !placed || sung.way() < 1. {
+                    window.request_animation_frame();
+                }
+                // The position comes each second, and all is drawn then.
+                let due = next.map(|n| n.saturating_sub(at + AHEAD));
+                sung.next = due.filter(|d| plays && *d < 1100).map(|due| {
+                    cx.spawn(async move |board, cx| {
+                        let wait = Duration::from_millis(u64::from(due) + 5);
+                        cx.background_executor().timer(wait).await;
+                        let _ = board.update(cx, |_, cx| cx.notify());
+                    })
+                });
+                let by_hand = sung.by_hand.is_some();
+                let place = sung.place.clone();
+                let shades: Vec<f32> = (0..lines.len()).map(|n| sung.shade(n)).collect();
+                let one = |(n, (at, text)): (usize, &(u32, String))| {
+                    let to = (at / 1000) as i32;
+                    let go = cx.listener(move |board, _: &ClickEvent, _, cx| {
+                        board.player().seek(song, to);
+                        if let Some(panel) = &mut board.panel {
+                            panel.sung.by_hand = None;
+                        }
+                        cx.notify();
+                    });
+                    let words = if text.is_empty() {
+                        "· · ·"
+                    } else {
+                        text.as_str()
+                    };
+                    div()
+                        .id(("line", n))
+                        .debug_selector(|| format!("line-{n}"))
+                        .flex_none()
+                        .ml(px(-12.))
+                        .px(px(12.))
+                        .py(px(9.))
+                        .rounded(px(12.))
+                        .text_size(px(25.))
+                        .line_height(px(35.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme::text().opacity(shades[n]))
+                        .when(seeks, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(theme::fill()))
+                                .on_click(go)
+                        })
+                        .child(words.to_string())
+                };
+                let lines: Vec<_> = lines.iter().enumerate().map(one).collect();
+                let scrolled = cx.listener(|board, _: &ScrollEvent, _, cx| {
+                    if let Some(panel) = &mut board.panel {
+                        panel.sung.by_hand = Some(Instant::now());
+                    }
+                    cx.notify();
+                });
+                let list = div()
+                    .id("timed-words")
+                    .debug_selector(|| "timed-words".into())
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&place)
+                    .on_scroll(scrolled)
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .pl(px(28.))
+                    .pr(px(30.))
+                    .pt(px(8.))
+                    .pb(px(300.))
+                    .children(lines);
+                let back = cx.listener(|board, _: &ClickEvent, _, cx| {
+                    if let Some(panel) = &mut board.panel {
+                        let sung = &mut panel.sung;
+                        sung.by_hand = None;
+                        sung.since = Some((Instant::now(), sung.place.offset().y));
+                    }
+                    cx.notify();
+                });
+                let back = by_hand.then(|| {
+                    div()
+                        .id("to-line")
+                        .debug_selector(|| "to-line".into())
+                        // Not also the line under it.
+                        .occlude()
+                        .absolute()
+                        .right(px(24.))
+                        .bottom(px(18.))
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(theme::raised())
+                        .border_1()
+                        .border_color(theme::line())
+                        .shadow(parts::shadow(gpui::black().opacity(0.2), 6., 18.))
+                        .text_size(px(12.))
+                        .on_click(back)
+                        .child(icon(icons::down, 14., theme::text()))
+                        .child("回到正在唱的")
+                });
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .children(back)
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn no_words(&self, instead: Instead, cx: &mut Context<Self>) -> AnyElement {
+        let tint = self.tint();
+        let button = instead.button.map(|(words, on)| {
+            let press = cx.listener(move |board, _: &ClickEvent, _, cx| match on {
+                true => board.lyrics(cx),
+                false => {
+                    if let Some(panel) = &mut board.panel {
+                        panel.tab = Tab::Next;
+                    }
+                    cx.notify();
+                }
+            });
+            let (back, front) = match on {
+                true => (tint.color, tint.on),
+                false => (theme::fill(), theme::text()),
+            };
+            div()
+                .id("instead")
+                .debug_selector(|| "instead".into())
+                .mt(px(8.))
+                .h(px(32.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded(px(8.))
+                .bg(back)
+                .text_color(front)
+                .hover(|s| s.opacity(0.88))
+                .on_click(press)
+                .child(words)
+        });
+        div()
+            .flex_1()
+            .min_h_0()
+            .pl(px(36.))
+            .pb(px(70.))
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .size(px(44.))
+                    .mb(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(12.))
+                    .bg(tint.color.opacity(0.13))
+                    .child(icon(instead.of, 24., tint.color)),
+            )
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(instead.title),
+            )
+            .child(
+                div()
+                    .max_w(px(380.))
+                    .line_height(px(22.))
+                    .text_color(theme::soft())
+                    .child(instead.how),
+            )
+            .children(button)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_is_sung_from_its_time_to_the_next_one_s() {
+        let lines: Vec<(u32, String)> = [1000, 5000, 5000].map(|at| (at, String::new())).into();
+        assert_eq!(line_at(&lines, 999), (None, Some(1000)));
+        assert_eq!(line_at(&lines, 1000), (Some(0), Some(5000)));
+        assert_eq!(line_at(&lines, 5000), (Some(2), None));
+        assert_eq!(line_at(&[], 5), (None, None));
+    }
+
+    #[test]
+    fn it_goes_on_within_the_second_and_no_further() {
+        let mut sung = Sung::default();
+        assert_eq!(sung.at(1, 10., true), 10_000);
+        let back = Duration::from_millis(400);
+        sung.told = sung.told.map(|(p, since)| (p, since - back));
+        assert!((10_400..10_500).contains(&sung.at(1, 10., true)));
+        sung.told = sung.told.map(|(p, since)| (p, since - back * 4));
+        assert_eq!(sung.at(1, 10., true), 11_000);
+        // It stands still, and goes on from there.
+        assert_eq!(sung.at(1, 10., false), 10_000);
+        assert!(sung.at(1, 10., true) < 10_100);
+        sung.turn(Some(3));
+        assert_eq!(sung.at(2, 0., true), 0);
+        assert_eq!(sung.line, None);
+    }
+}

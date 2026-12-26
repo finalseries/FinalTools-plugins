@@ -1,6 +1,7 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
-//! is played: `cargo run -p roon --example demo -- [light|dark] [state] [search]`. The state is one of `playing`, `paused`,
-//! `nothing`, `group`, `radio`, `choose`, `waiting`.
+//! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
+//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `plain`. With `-panel` it is as it is in FinalTools'
+//! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too.
 
 #[path = "../tests/core/mod.rs"]
 mod core;
@@ -11,9 +12,29 @@ use ft_plugin_run::shots::sample;
 use roon::app::run_alone;
 use roon::away::Times;
 use roon::kept::Kept;
+use roon::lyrics::Words;
 use roon::moo::Message;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const WORDS: [&str; 14] = [
+    "月光落在木头的栈桥",
+    "灯塔数着晚归的船",
+    "你把外套搭在栏杆上",
+    "说海风比昨天要暖",
+    "",
+    "浪花写了又擦掉的名字",
+    "我用整个夏天来念",
+    "等潮水退到很远很远",
+    "沙滩就露出旧的照片",
+    "",
+    "慢一点，再慢一点",
+    "让这首歌走到天亮之前",
+    "月光码头没有终点",
+    "只有下一班渡轮的汽笛声，隔着雾慢慢靠近我们的岸边",
+];
 
 const SONGS: [Song; 10] = [
     ("月光码头", "林夜", "潮汐以后", 254, "1"),
@@ -196,9 +217,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: usize| args.get(n).map(String::as_str);
     let (dark, state) = (
-        arg(0) == Some("dark"),
+        arg(0).is_some_and(|a| a.starts_with("dark")),
         arg(1).unwrap_or("playing").to_string(),
     );
+    let hosted = arg(0).is_some_and(|a| a.ends_with("-panel"));
     let core = Core::new();
     let mut kept = Kept {
         server: Some(ID.into()),
@@ -210,6 +232,19 @@ fn main() {
     if state == "waiting" {
         kept.tokens.clear();
     }
+    let words = match state.as_str() {
+        "words" => {
+            let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
+            let lines: Vec<_> = WORDS.iter().enumerate().map(line).collect();
+            Some(Words::Timed(lines.into()))
+        }
+        "plain" => {
+            let lines = WORDS.iter().map(|l| l.to_string());
+            Some(Words::Plain(lines.collect::<Vec<_>>().into()))
+        }
+        _ => None,
+    };
+    kept.look.lyrics = words.is_some();
     std::thread::spawn(move || loop {
         let (mut guest, register) = core.guest();
         if state == "waiting" {
@@ -225,13 +260,31 @@ fn main() {
         };
         server.work();
     });
-    let folder = std::env::temp_dir().join("roon-demo");
+    // Not one from before: what is kept there is of a server that is gone, and then the network is asked for others.
+    let folder = std::env::temp_dir().join(format!("roon-demo-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
     let begin = Begin {
         kept,
         keeps: false,
+        hosted,
         remote: ft_plugin_guest::Host::default().remote(),
     };
-    let engine = Engine::new(folder, Times::default());
+    let engine = Arc::new(Mutex::new(Engine::new(folder.clone(), Times::default())));
+    let own = engine.clone();
+    std::thread::spawn(move || {
+        while let Some(words) = &words {
+            std::thread::sleep(Duration::from_millis(200));
+            let Some(player) = own.lock().unwrap().player() else {
+                continue;
+            };
+            let mut player = player.lock().unwrap();
+            let sung = player.sung().filter(|_| player.words().is_none());
+            if let Some(song) = sung {
+                player.learn(song, words.clone());
+            }
+        }
+    });
     run_alone(engine, begin, dark, arg(2).map(Into::into));
+    let _ = std::fs::remove_dir_all(&folder);
 }

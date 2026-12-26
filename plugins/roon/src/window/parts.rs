@@ -68,7 +68,7 @@ pub fn button(
         Some(press) => round
             .hover(|s| s.bg(theme::fill()))
             .active(|s| s.opacity(0.6))
-            .tooltip(tip(words))
+            .when(!words.is_empty(), |d| d.tooltip(tip(words)))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
                 press(e, window, cx);
@@ -85,11 +85,17 @@ pub fn part(bar: Bounds<Pixels>, at: Point<Pixels>) -> f32 {
     (f32::from(at.x - bar.left()) / wide).clamp(0., 1.)
 }
 
+/// The bars of the window that is not in FinalTools' panel.
+pub fn plain() -> (Hsla, bool) {
+    (theme::text().opacity(0.75), false)
+}
+
 /// A thin bar, full up to `part`, that is easy to hit. Where it is drawn is left in `place`.
 pub fn bar(
     id: impl Into<SharedString>,
     part: f32,
     place: Rc<Cell<Bounds<Pixels>>>,
+    (fill, knob): (Hsla, bool),
     press: Option<impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>,
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
@@ -111,7 +117,20 @@ pub fn bar(
                 .bottom_0()
                 .w(gpui::relative(part.clamp(0., 1.)))
                 .rounded(px(3.))
-                .bg(theme::text().opacity(if may { 0.75 } else { 0.4 })),
+                .bg(if may { fill } else { fill.opacity(0.55) })
+                .when(may && knob, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(px(-5.))
+                            .top(px(-2.))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(theme::text())
+                            .invisible()
+                            .group_hover(group.clone(), |s| s.visible()),
+                    )
+                }),
         );
     let whole = div()
         .id(id)

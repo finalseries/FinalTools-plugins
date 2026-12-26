@@ -1,0 +1,1068 @@
+//! The window as FinalTools' panel: what plays on the left, its words or what plays next on the right, and in place of both
+//! what was searched for. FinalTools puts it under its input row ([`crate::win::stand`]) and keeps the keyboard, so what is typed and
+//! pressed comes by way of it.
+
+use ft_plugin_guest::core::ui::{Event, Kind as Component, Node, Tree};
+use ft_plugin_guest::Remote;
+use gpui::{
+    linear_color_stop, linear_gradient, Animation, AnimationExt, AnyElement, ClickEvent,
+    FontWeight, Keystroke, Modifiers, MouseDownEvent,
+};
+
+use super::icons::{self, icon};
+use super::list::{faint, kind, note};
+use super::over::{rule, sheet, small};
+use super::parts::{bar, button, cover, shadow, time, tip};
+use super::words::Sung;
+use super::*;
+use crate::finder::Kind;
+use crate::zones::{Output, State, Zone};
+
+/// Its size in FinalTools' large window, under the input row.
+pub const PANEL: (f32, f32) = (980., 592.);
+/// What plays, and the cover there.
+const LEFT: f32 = 408.;
+const COVER: f32 = 276.;
+/// The cover while it does not play.
+const LESS: f32 = 254.;
+/// What is not a list of rows is no wider.
+const PAGE: f32 = 560.;
+/// From one page of rows to the next.
+const ROWS: isize = 6;
+
+/// Where the panel is.
+pub struct Place {
+    pub remote: Remote,
+    /// See [`crate::win::stand`]; none without a FinalTools, where it has a ground of its own.
+    pub window: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Tab {
+    Words,
+    Next,
+}
+
+pub(super) struct Panel {
+    place: Place,
+    /// It is to be seen: FinalTools opened it and did not close it since.
+    open: bool,
+    /// What FinalTools was told of the keys: see [`Board::stand`].
+    told: Option<(bool, bool)>,
+    pub tab: Tab,
+    /// What is typed in FinalTools' box.
+    pub query: String,
+    /// Of what was found, only these.
+    pub only: Option<Kind>,
+    pub sung: Sung,
+}
+
+impl Panel {
+    pub fn new(place: Place, lyrics: bool) -> Panel {
+        Panel {
+            place,
+            open: true,
+            told: None,
+            tab: if lyrics { Tab::Words } else { Tab::Next },
+            query: String::new(),
+            only: None,
+            sung: Sung::default(),
+        }
+    }
+}
+
+impl Board {
+    /// FinalTools opened the panel again.
+    pub fn again_open(&mut self, remote: Remote, cx: &mut Context<Self>) {
+        self.leave_search(cx);
+        (self.over, self.keys, self.setting, self.wrong) = (None, false, None, None);
+        self.toast = None;
+        if let Some(panel) = &mut self.panel {
+            panel.place.remote = remote;
+            (panel.open, panel.told) = (true, None);
+            (panel.query, panel.only) = (String::new(), None);
+        }
+        self.stand();
+        cx.notify();
+    }
+
+    /// FinalTools closed it.
+    pub fn closed(&mut self, cx: &mut Context<Self>) {
+        self.held = None;
+        self.setting = None;
+        self.player().let_go();
+        if let Some(panel) = &mut self.panel {
+            panel.open = false;
+        }
+        cx.notify();
+    }
+
+    /// Tells FinalTools that this window is the panel, and which keys are for it: Esc while there is something to go back
+    /// from, and all of them while a hotkey is set by pressing it.
+    pub fn stand(&mut self) {
+        let back = self.over.is_some() || self.keys || self.finder.opened().is_some();
+        let keys = self.setting.is_some();
+        let Some(panel) = self.panel.as_mut().filter(|p| p.open) else {
+            return;
+        };
+        let Some(window) = panel.place.window else {
+            return;
+        };
+        if panel.told.replace((back, keys)) != Some((back, keys)) {
+            let height = PANEL.1 as u32;
+            let kind = Component::Window {
+                window,
+                height,
+                back,
+                keys,
+            };
+            let id = "window".into();
+            panel.place.remote.ui(Tree {
+                root: Node { id, kind },
+            });
+        }
+    }
+
+    /// `text` is in FinalTools' box now.
+    pub fn typed(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = crate::zones::clean(text);
+        let lone = matches!(self.player().view(), View::Found { .. });
+        if let Some(panel) = &mut self.panel {
+            panel.query = text.clone();
+        }
+        if text.is_empty() || lone {
+            self.typed += 1;
+            (self.waits, self.chosen) = (None, None);
+            self.finder.clear();
+            if let Some(panel) = &mut self.panel {
+                panel.only = None;
+            }
+        } else {
+            (self.keys, self.setting, self.over) = (false, None, None);
+            self.search_soon(text, cx);
+        }
+        cx.notify();
+    }
+
+    /// A key FinalTools' box had no use for.
+    pub fn pressed(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Event::Key {
+            key,
+            ctrl,
+            alt,
+            shift,
+            win,
+            held,
+        } = event
+        else {
+            return;
+        };
+        if let Some(press) = self.setting {
+            let modifiers = Modifiers {
+                control: *ctrl,
+                alt: *alt,
+                shift: *shift,
+                platform: *win,
+                function: false,
+            };
+            let stroke = Keystroke {
+                modifiers,
+                key: key.clone(),
+                key_char: None,
+            };
+            self.set_key(press, &stroke, window, cx);
+            return self.stand();
+        }
+        let query = self.panel.as_ref().map(|p| p.query.clone());
+        let query = query.unwrap_or_default();
+        match (ctrl, key.as_str()) {
+            _ if *alt || *win => return,
+            (true, "p") if !held => self.play_or_pause(),
+            (true, "b") => self.skip(true),
+            (true, "n") => self.skip(false),
+            (true, "m") if *shift => self.shrink(cx),
+            (true, "w") => self.leave(),
+            (true, _) => return,
+            (_, "enter") if matches!(self.player().view(), View::Found { .. }) => {
+                if !query.is_empty() {
+                    self.player().order(Order::Address(query));
+                }
+            }
+            (_, "enter") => self.entered(query, cx),
+            (_, "space") => self.play_or_pause(),
+            (_, "up") => self.choose(-1, cx),
+            (_, "down") => self.choose(1, cx),
+            (_, "pageup") => self.choose(-ROWS, cx),
+            (_, "pagedown") => self.choose(ROWS, cx),
+            (_, "escape" | "backspace") => self.escape(window, cx),
+            (_, "tab") if query.is_empty() => {
+                if let Some(panel) = &mut self.panel {
+                    panel.tab = match panel.tab {
+                        Tab::Words => Tab::Next,
+                        Tab::Next => Tab::Words,
+                    };
+                }
+            }
+            _ => return,
+        }
+        self.stand();
+        cx.notify();
+    }
+
+    /// The panel closes, and nothing else.
+    fn leave(&self) {
+        if let Some(panel) = &self.panel {
+            panel.place.remote.close();
+            // FinalTools does not say so of what the plug-in closed.
+            crate::app::ask(crate::app::Ask::Leave);
+        }
+    }
+
+    /// What plays goes on in a small window of its own.
+    pub(super) fn shrink(&mut self, cx: &mut Context<Self>) {
+        self.over = None;
+        crate::app::ask(crate::app::Ask::Small);
+        cx.notify();
+    }
+
+    fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if let Some(panel) = &mut self.panel {
+            panel.tab = tab;
+        }
+        self.chosen = None;
+        cx.notify();
+    }
+
+    pub(super) fn in_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let over = self.over(window, cx);
+        let toast = self.toast(true);
+        let (view, live, shown) = {
+            let player = self.player();
+            let live = player.live().is_some();
+            (player.view().clone(), live, player.shown().is_some())
+        };
+        let lone = matches!(view, View::Found { .. });
+        let lost = matches!(view, View::Lost(_)) && shown;
+        let chosen = self.begin_rows();
+        let typed = self.panel.as_ref().is_some_and(|p| !p.query.is_empty());
+        let searches = typed && !lone || self.waits.is_some() || self.finder.found().is_some();
+        let page = |body: AnyElement| {
+            let page = div().w(px(PAGE)).h_full().mx_auto().pt(px(12.)).flex();
+            page.flex_col().child(body).into_any_element()
+        };
+        let body = if self.keys {
+            page(self.hotkeys(cx))
+        } else if !shown {
+            page(self.before(view, cx))
+        } else if let Some(opened) = self.finder.opened() {
+            let list = self.opened(opened, live, cx);
+            let wide = div().size_full().flex().flex_col().px(px(12.));
+            wide.child(list).into_any_element()
+        } else if searches {
+            self.results(live, cx).into_any_element()
+        } else {
+            let left = self.stage(cx).into_any_element();
+            let right = self.right(live, window, cx).into_any_element();
+            let both = div().size_full().flex().child(left).child(right);
+            both.into_any_element()
+        };
+        self.end_rows(chosen);
+        self.stand();
+        let tint = self.tint().color;
+        let much = if theme::dark() { 0.14 } else { 0.1 };
+        let (from, to) = (tint.opacity(much), tint.opacity(0.));
+        let place = self.panel.as_ref().map(|p| &p.place);
+        let alone = place.is_none_or(|p| p.window.is_none());
+        let remote = place.map(|p| p.remote.clone());
+        div()
+            .id("window")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .when(alone, |d| d.bg(theme::base()))
+            .text_color(theme::text())
+            .text_size(px(13.))
+            .font_family("Microsoft YaHei UI")
+            .cursor_default()
+            .track_focus(&self.own)
+            .on_key_down(cx.listener(|board, e: &KeyDownEvent, window, cx| {
+                let k = &e.keystroke;
+                let event = Event::Key {
+                    key: k.key.clone(),
+                    ctrl: k.modifiers.control,
+                    alt: k.modifiers.alt,
+                    shift: k.modifiers.shift,
+                    win: k.modifiers.platform,
+                    held: e.is_held,
+                };
+                board.pressed(&event, window, cx);
+            }))
+            // The keyboard may be with another program, and this window cannot take it.
+            .capture_any_mouse_down(move |_: &MouseDownEvent, _, _| {
+                if let Some(remote) = remote.as_ref().filter(|_| !alone) {
+                    remote.front();
+                }
+            })
+            .child(self.pointer(cx))
+            .child(div().absolute().size_full().bg(linear_gradient(
+                135.,
+                linear_color_stop(from, 0.),
+                linear_color_stop(to, 0.6),
+            )))
+            .child(div().relative().size_full().child(body))
+            .when(!shown && !self.keys, |d| {
+                let more = self.more_button(cx);
+                d.child(div().absolute().top(px(11.)).right(px(20.)).child(more))
+            })
+            .when(lost, |d| {
+                let words = "和 Roon 的连接断开了，正在重新连接…";
+                let told = div().px(px(14.)).py(px(7.)).rounded_full();
+                let told = told.bg(theme::raised()).border_1();
+                let told = told.border_color(theme::line()).child(words);
+                let line = div().absolute().left_0().right_0().bottom(px(16.));
+                d.child(line.flex().justify_center().child(told))
+            })
+            .children(over)
+            .children(toast)
+    }
+
+    fn more_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let more = cx.listener(|board, _: &ClickEvent, _, cx| {
+            board.over = Some(Over::More);
+            cx.notify();
+        });
+        // Not over the menu that it opens.
+        let words = if self.over.is_none() { "更多" } else { "" };
+        button("more", icons::more, (32., 18.), words, Some(more))
+    }
+
+    /// What plays, and what is done with it most.
+    fn stage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (zone, live) = {
+            let player = self.player();
+            (player.shown().cloned(), player.live().is_some())
+        };
+        let zone = zone.as_ref();
+        let tint = self.tint();
+        let plays = zone.is_some_and(|z| matches!(z.state, State::Playing | State::Loading));
+        let large = self.covers.large();
+        let shade = match large {
+            Some(_) if theme::dark() => gpui::black().opacity(0.5),
+            Some(_) => tint.color.opacity(0.28),
+            None => gpui::transparent_black(),
+        };
+        let picture = large.map(|l| l.picture.clone());
+        let (from, to) = if plays { (LESS, COVER) } else { (COVER, LESS) };
+        let picture = cover(picture, to, 14.)
+            .shadow(shadow(shade, 14., 32.))
+            .with_animation(
+                ("cover", usize::from(plays)),
+                Animation::new(Duration::from_millis(360)).with_easing(|t| 1. - (1. - t).powi(3)),
+                move |cover, t| cover.size(px(from + (to - from) * t)),
+            );
+        let playing = zone.and_then(|z| z.playing.as_ref());
+        let (title, by) = match playing {
+            Some(playing) => {
+                let lines = &playing.lines;
+                let by = [&lines.line2, &lines.line3].into_iter().flatten();
+                let by: Vec<&str> = by.map(String::as_str).filter(|b| !b.is_empty()).collect();
+                let title = lines.line1.clone();
+                (title.unwrap_or("未知曲目".into()), by.join(" · "))
+            }
+            None => self.instead(zone),
+        };
+        let settings = zone.and_then(|z| z.settings);
+        let main = zone.filter(|_| live).and_then(Zone::main);
+        let (of, words) = match main {
+            Some("pause") => (icons::pause, "暂停"),
+            Some("stop") => (icons::stop, "停止"),
+            _ => (icons::play, "播放"),
+        };
+        let control = |what: &'static str| {
+            cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                board.player().control(what);
+            })
+        };
+        let back = zone.is_some_and(|z| z.previous) && live;
+        let on = zone.is_some_and(|z| z.next) && live;
+        let previous = back.then(|| control("previous"));
+        let next = on.then(|| control("next"));
+        let main = main.map(control);
+        let round = div()
+            .id("main")
+            .debug_selector(|| "main".into())
+            .size(px(50.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(if main.is_some() {
+                theme::text()
+            } else {
+                theme::faint()
+            })
+            .child(icon(of, 23., theme::pane()))
+            .when_some(main, |d, press| {
+                d.hover(|s| s.opacity(0.88))
+                    .active(|s| s.opacity(0.7))
+                    .tooltip(tip(words))
+                    .on_click(press)
+            });
+        let empty = || div().size(px(32.)).into_any_element();
+        let shuffle = settings.map(|s| self.shuffle(s, 32., live, cx).into_any_element());
+        let again = settings.map(|s| self.again(s, 32., live, cx).into_any_element());
+        let transport = div()
+            .w_full()
+            .h(px(50.))
+            .mt(px(14.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(6.))
+            .child(shuffle.unwrap_or_else(empty))
+            .child(button(
+                "previous",
+                icons::previous,
+                (40., 24.),
+                "上一首",
+                previous,
+            ))
+            .child(round)
+            .child(button("next", icons::next, (40., 24.), "下一首", next))
+            .child(again.unwrap_or_else(empty));
+        div()
+            .w(px(LEFT))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px(px((LEFT - COVER) / 2.))
+            .border_r_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .mt(px(18.))
+                    .size(px(COVER))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(picture),
+            )
+            .child(
+                div()
+                    .id("title")
+                    .debug_selector(|| "title".into())
+                    .mt(px(18.))
+                    .w_full()
+                    .h(px(26.))
+                    .truncate()
+                    .text_size(px(19.))
+                    .line_height(px(26.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(title.chars().count() > 13, |d| {
+                        d.tooltip(tip(title.clone()))
+                    })
+                    .child(title),
+            )
+            .child(
+                div()
+                    .id("by")
+                    .w_full()
+                    .h(px(20.))
+                    .truncate()
+                    .line_height(px(20.))
+                    .text_color(theme::soft())
+                    .when(by.chars().count() > 19, |d| d.tooltip(tip(by.clone())))
+                    .child(by),
+            )
+            .child(self.progress(zone, live, cx))
+            .child(transport)
+            .child(self.loudness(zone, live, cx))
+            .child(div().flex_1())
+            .child(self.place_button(zone, cx))
+    }
+
+    fn progress(
+        &self,
+        zone: Option<&Zone>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let playing = zone.and_then(|z| z.playing.as_ref());
+        let length = playing.and_then(|p| p.length).filter(|l| *l >= 1.);
+        let whole = div().w_full().h(px(32.)).mt(px(8.)).flex_none();
+        let Some(length) = length else {
+            // What has no end has no bar, and all else keeps its place.
+            let dot = div().size(px(6.)).rounded_full().bg(theme::live());
+            let on_air = div().flex().h_full().items_center().gap(px(6.));
+            let on_air = on_air.text_size(px(12.)).text_color(theme::live());
+            return whole.when(playing.is_some(), |d| {
+                d.child(on_air.child(dot).child("直播"))
+            });
+        };
+        let at = playing.and_then(|p| p.position).unwrap_or(0.);
+        let song = self.player().song();
+        let held = match self.held {
+            Some(Held::Song(of, part)) if of == song => Some(part),
+            _ => None,
+        };
+        let part = held.unwrap_or((at / length) as f32);
+        let at = held.map_or(at, |h| f64::from(h) * length).min(length);
+        let may = live && zone.is_some_and(|z| z.seek);
+        let place = self.song_bar.clone();
+        let of = place.clone();
+        let press = cx.listener(move |board, e: &MouseDownEvent, _, cx| {
+            let part = super::parts::part(of.get(), e.position);
+            board.held = Some(Held::Song(song, part));
+            cx.notify();
+        });
+        let look = (self.tint().color, true);
+        let line = bar("song", part, place, look, may.then_some(press));
+        let times = div()
+            .w_full()
+            .flex()
+            .justify_between()
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .text_color(theme::soft())
+            .child(time(at))
+            .child(format!("−{}", time(length - at)));
+        whole.child(div().flex().child(line)).child(times)
+    }
+
+    fn loudness(
+        &self,
+        zone: Option<&Zone>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let outputs = zone.map_or(&[][..], |z| &z.outputs);
+        let line = div().w_full().h(px(28.)).mt(px(12.)).flex_none();
+        let line = line.flex().items_center().gap(px(8.));
+        let look = (theme::text().opacity(0.62), true);
+        match outputs {
+            [] => line,
+            // One has its own volume here. How loud several are is not one number.
+            [one] => line
+                .child(self.mute_button(zone, live, cx))
+                .child(self.volume("volume", None, one, look, live, cx))
+                .children(number(one)),
+            _ => line
+                .child(self.mute_button(zone, live, cx))
+                .child(self.all_volumes(None, outputs, live, cx))
+                .child(faint(format!("{} 个音箱", outputs.len()))),
+        }
+    }
+
+    fn mute_button(
+        &self,
+        zone: Option<&Zone>,
+        live: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = zone.and_then(Zone::muted).filter(|_| live);
+        let (of, words) = match muted {
+            Some(true) => (icons::muted, "取消静音"),
+            _ => (icons::sound, "静音"),
+        };
+        let mute = muted.map(|muted| {
+            cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                board.player().mute(!muted);
+            })
+        });
+        div()
+            .ml(px(-6.))
+            .child(button("mute", of, (30., 18.), words, mute))
+    }
+
+    /// Where it plays, and the way to other places.
+    fn place_button(&self, zone: Option<&Zone>, cx: &mut Context<Self>) -> impl IntoElement {
+        let tint = self.tint();
+        let (name, more) = match zone {
+            None => ("选择音箱".into(), None),
+            Some(zone) => (zone.name.clone(), device(zone)),
+        };
+        let open = matches!(self.over, Some(Over::Devices));
+        div()
+            .id("devices")
+            .debug_selector(|| "devices".into())
+            .w_full()
+            .h(px(38.))
+            .mb(px(22.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::line())
+            .bg(theme::fill())
+            .when(!open, |d| d.hover(|s| s.border_color(theme::faint())))
+            .child(icon(icons::speaker, 16., tint.color))
+            .child(div().flex_none().max_w(px(150.)).truncate().child(name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme::soft())
+                    .children(more.map(|m| format!("· {m}"))),
+            )
+            .child(icon(icons::down, 16., theme::soft()))
+            .on_click(cx.listener(|board, _: &ClickEvent, _, cx| {
+                board.over = Some(Over::Devices);
+                cx.notify();
+            }))
+    }
+
+    /// The words, or what plays next.
+    fn right(
+        &mut self,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tab = self.panel.as_ref().map_or(Tab::Next, |p| p.tab);
+        let settings = self.player().shown().and_then(|z| z.settings);
+        let one = |of: Tab, id: &'static str, words: &'static str, cx: &mut Context<Self>| {
+            let on = tab == of;
+            let turn = cx.listener(move |board, _: &ClickEvent, _, cx| board.turn_to(of, cx));
+            div()
+                .id(id)
+                .debug_selector(|| id.into())
+                .h(px(28.))
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_color(if on { theme::text() } else { theme::soft() })
+                .when(on, |d| {
+                    let shade = shadow(gpui::black().opacity(0.12), 1., 3.);
+                    d.bg(theme::raised())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .shadow(shade)
+                })
+                .when(!on, |d| d.hover(|s| s.text_color(theme::text())))
+                .on_click(turn)
+                .child(words)
+        };
+        let tabs = div()
+            .p(px(3.))
+            .flex()
+            .gap(px(2.))
+            .rounded(px(9.))
+            .bg(theme::fill())
+            .child(one(Tab::Words, "tab-words", "歌词", cx))
+            .child(one(Tab::Next, "tab-next", "接下来", cx));
+        let radio = settings.map(|s| self.radio(s, (icons::on_and_on, 32.), live, cx));
+        let top = div()
+            .h(px(54.))
+            .flex_none()
+            .pl(px(28.))
+            .pr(px(20.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(tabs)
+            .child(div().flex_1())
+            .children(radio)
+            .child(self.more_button(cx));
+        let body = match tab {
+            Tab::Words => self.words(live, window, cx),
+            Tab::Next => {
+                let (list, count) = self.next_up(live, cx);
+                let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));
+                let list = div().flex_1().min_h_0().px(px(16.)).flex().child(list);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .when(count > 0, |d| d.child(line))
+                    .child(list)
+                    .into_any_element()
+            }
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(top)
+            .child(body)
+    }
+
+    /// Under the last of what plays next: what comes then.
+    pub(super) fn after_all(&self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = self.player().shown().and_then(|z| z.settings);
+        let on = settings.is_some_and(|s| s.radio);
+        let tint = self.tint();
+        let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+            board.player().set("auto_radio", (!on).into());
+        });
+        let (title, how, words) = match on {
+            true => (
+                "之后由 Roon Radio 继续",
+                "队列播完后，继续放类似的音乐",
+                "已开启",
+            ),
+            false => ("播完就停", "打开 Roon Radio，会继续放类似的音乐", "开启"),
+        };
+        let (back, front) = match on {
+            true => (tint.color.opacity(0.15), tint.color),
+            false => (theme::fill(), theme::soft()),
+        };
+        let line = div().h(px(52.)).w_full().px(px(8.)).flex().items_center();
+        let line = line.gap(px(12.)).border_t_1().border_color(theme::line());
+        if settings.is_none() {
+            return div().h(px(52.));
+        }
+        line.child(
+            div()
+                .size(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(icons::on_and_on, 20., front)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().line_height(px(18.)).child(title))
+                .child(small(how)),
+        )
+        .child(
+            div()
+                .id("after-all")
+                .debug_selector(|| "after-all".into())
+                .px(px(12.))
+                .py(px(5.))
+                .rounded_full()
+                .bg(back)
+                .text_size(px(12.))
+                .text_color(front)
+                .when(live, |d| d.hover(|s| s.opacity(0.8)).on_click(set))
+                .child(words),
+        )
+    }
+
+    /// What was searched for, with the kinds to choose from.
+    fn results(&mut self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let only = self.panel.as_ref().and_then(|p| p.only);
+        let kinds = [
+            None,
+            Some(Kind::Track),
+            Some(Kind::Album),
+            Some(Kind::Artist),
+            Some(Kind::Composer),
+            Some(Kind::Work),
+            Some(Kind::Playlist),
+        ];
+        let chip = |(n, of): (usize, Option<Kind>)| {
+            let on = only == of;
+            let choose = cx.listener(move |board, _: &ClickEvent, _, cx| {
+                if let Some(panel) = &mut board.panel {
+                    panel.only = of;
+                }
+                board.chosen = None;
+                board.sections.set_offset(Point::default());
+                cx.notify();
+            });
+            div()
+                .id(("kind", n))
+                .debug_selector(|| format!("kind-{n}"))
+                .h(px(28.))
+                .px(px(13.))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(if on { theme::text() } else { theme::fill() })
+                .text_color(if on { theme::pane() } else { theme::soft() })
+                .when(!on, |d| d.hover(|s| s.text_color(theme::text())))
+                .on_click(choose)
+                .child(if of.is_none() { "全部" } else { kind(of) })
+        };
+        let chips: Vec<_> = kinds.into_iter().enumerate().map(chip).collect();
+        let how = "按一首歌不会打断正在播放的，移上去再选怎么放";
+        let body = self.found(live, cx);
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(54.))
+                    .px(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .border_b_1()
+                    .border_color(theme::line())
+                    .children(chips)
+                    .child(div().flex_1())
+                    .child(faint(how)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(12.))
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
+    }
+
+    /// Where it plays: the outputs that play it, and the other zones, each as loud as it is.
+    pub(super) fn places(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let (zone, joinable, others, live) = {
+            let player = self.player();
+            let zone = player.shown().cloned();
+            let joinable = player.joinable().into_iter();
+            let joinable: Vec<String> = joinable.map(|(_, o)| o.id.clone()).collect();
+            let all = player.view().zones().map(|z| z.all.clone());
+            let shown = zone.as_ref().map(|z| z.id.clone());
+            let other = |z: &Zone| Some(&z.id) != shown.as_ref();
+            let others: Vec<Zone> = all.unwrap_or_default().into_iter().filter(other).collect();
+            let live = matches!(player.view(), View::Zones(_));
+            (zone, joinable, others, live)
+        };
+        let tint = self.tint();
+        let mut lines: Vec<AnyElement> = Vec::new();
+        let outputs = zone.as_ref().map_or(&[][..], |z| &z.outputs);
+        for (n, output) in outputs.iter().enumerate() {
+            let id = output.id.clone();
+            let part = cx.listener(move |board, _: &ClickEvent, _, cx| {
+                board.player().part(&id);
+                cx.notify();
+            });
+            let id = output.id.clone();
+            let sleeps = output.sleeps();
+            let power = sleeps.filter(|_| live).map(|sleeps| {
+                let words = if sleeps { "唤醒" } else { "待机" };
+                let switch = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                    board.player().sleep(&id, !sleeps);
+                });
+                button("power", icons::power, (28., 16.), words, Some(switch))
+            });
+            let does = match sleeps {
+                Some(true) => "待机中",
+                _ if outputs.len() > 1 => "一起播放中",
+                _ => "正在这里播放",
+            };
+            let own = act(("part", n), "移出", "不再一起播放", part);
+            let own = own.debug_selector(|| format!("part-{n}"));
+            let head = head(&output.name, does, tint.color)
+                .children(power)
+                .when(outputs.len() > 1 && live, |d| d.child(own));
+            let look = (tint.color, true);
+            let volume = self.volume(&format!("volume-{n}"), None, output, look, live, cx);
+            let card = card(head).bg(tint.color.opacity(0.1));
+            lines.push(card.child(loud(output, volume)).into_any_element());
+        }
+        let moves = live && zone.as_ref().is_some_and(|z| z.queue != Some(0));
+        let mut joins = 0;
+        let mut join = |output: &Output, cx: &mut Context<Self>| {
+            let (id, n) = (output.id.clone(), joins);
+            joins += 1;
+            let join = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                board.player().join(&id);
+            });
+            act(("join", n), "一起播放", "和现在的音箱放一样的音乐", join)
+                .debug_selector(|| format!("join-{n}"))
+        };
+        for (n, other) in others.iter().enumerate() {
+            let id = other.id.clone();
+            let choose = cx.listener(move |board, _: &ClickEvent, window, cx| {
+                board.over = None;
+                board.player().choose_zone(&id);
+                board.heard(Default::default(), window, cx);
+            });
+            let id = other.id.clone();
+            let transfer = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.over = None;
+                board.player().transfer(&id);
+                cx.notify();
+            });
+            let song = other.playing.as_ref().and_then(|p| p.lines.line1.clone());
+            let does = match (other.state, song) {
+                (State::Playing, Some(song)) => format!("正在播放「{song}」"),
+                (State::Playing, None) => "正在播放".into(),
+                _ => device(other).unwrap_or("未在播放".into()),
+            };
+            let can = |o: &&Output| live && joinable.contains(&o.id);
+            let one = match other.outputs.as_slice() {
+                [one] => Some(one),
+                _ => None,
+            };
+            let joins = one.filter(can).map(|one| join(one, cx));
+            let to = "把现在的音乐转到这里";
+            let to = act(("move", n), "转到这里", to, transfer);
+            let to = to.debug_selector(|| format!("move-{n}"));
+            let head = head(&other.name, &does, theme::soft())
+                .children(joins)
+                .when(moves, |d| d.child(to));
+            let volume = one.filter(|o| o.volume.is_some()).map(|one| {
+                let (id, look) = (format!("other-{n}"), (theme::text().opacity(0.5), true));
+                let volume = self.volume(&id, Some(&other.id), one, look, live, cx);
+                loud(one, volume)
+            });
+            let card = card(head)
+                .id(("zone", n))
+                .debug_selector(|| format!("zone-{n}"))
+                .children(volume)
+                .when(live, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(theme::fill()))
+                        .on_click(choose)
+                });
+            lines.push(card.into_any_element());
+            // Of a group each by itself.
+            for output in other.outputs.iter().filter(|_| other.outputs.len() > 1) {
+                if can(&output) {
+                    let name = div().flex_1().min_w_0().truncate();
+                    let line = div()
+                        .flex()
+                        .items_center()
+                        .h(px(34.))
+                        .pl(px(42.))
+                        .pr(px(8.));
+                    let line = line.child(name.child(output.name.clone()));
+                    lines.push(line.child(join(output, cx)).into_any_element());
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(note("没有播放区域", "Roon 里没有可用的音箱").into_any_element());
+        }
+        let high = window.viewport_size().height - px(96.);
+        sheet()
+            .left(px(36.))
+            .bottom(px(68.))
+            .w(px(336.))
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .child(faint("在哪里播放").text_size(px(11.5))),
+            )
+            .child(rule().mt(px(2.)))
+            .child(
+                div()
+                    .id("places")
+                    .max_h(high)
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(lines),
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .into_any_element()
+    }
+}
+
+/// How loud it is, as Roon writes it.
+fn number(output: &Output) -> Option<impl IntoElement> {
+    let volume = output.volume.as_ref()?;
+    let words = match volume.muted {
+        Some(true) => "静音".into(),
+        _ => volume.shown()?,
+    };
+    let number = div().min_w(px(28.)).flex_none().text_right();
+    Some(
+        number
+            .text_size(px(12.))
+            .text_color(theme::soft())
+            .child(words),
+    )
+}
+
+/// The device of a zone that has one with a name of its own.
+fn device(zone: &Zone) -> Option<String> {
+    match zone.outputs.as_slice() {
+        [one] => Some(one.name.clone()).filter(|n| !n.is_empty() && *n != zone.name),
+        _ => None,
+    }
+}
+
+fn head(name: &str, does: &str, color: gpui::Hsla) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(icon(icons::speaker, 18., color))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .line_height(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name.to_string()),
+                )
+                .child(small(does)),
+        )
+}
+
+fn card(head: gpui::Div) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .px(px(8.))
+        .py(px(7.))
+        .rounded(px(9.))
+        .child(head)
+}
+
+/// The volume under what it is the volume of. A press on it is for nothing else.
+fn loud(output: &Output, volume: impl IntoElement) -> impl IntoElement {
+    div()
+        .id("loud")
+        .pl(px(26.))
+        .h(px(24.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(volume)
+        .children(number(output))
+}
+
+/// Something to do with a place.
+fn act(
+    id: (&'static str, usize),
+    words: &'static str,
+    how: &'static str,
+    press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(9.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .border_1()
+        .border_color(theme::line())
+        .text_size(px(12.))
+        .hover(|s| s.bg(theme::fill()))
+        .tooltip(tip(how))
+        .on_click(move |e, window, cx| {
+            cx.stop_propagation();
+            press(e, window, cx);
+        })
+        .child(words)
+}
