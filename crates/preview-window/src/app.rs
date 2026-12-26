@@ -224,7 +224,12 @@ impl Windows {
         let mut message = MSG::default();
         // SAFETY: the structure outlives the calls.
         unsafe {
-            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            loop {
+                match GetMessageW(&mut message, None, 0, 0).0 {
+                    -1 => return Err(io::Error::last_os_error()),
+                    0 => break,
+                    _ => {}
+                }
                 if !key(&message) {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -558,15 +563,15 @@ impl App {
                 return Ok((tools, None));
             }
             let pane = Pane::new(id, self.look, self.here())?;
-            pane.prepare(&tools);
             Ok((tools, Some(pane)))
         };
         let Ok((tools, pane)) = made() else {
             // SAFETY: only asks.
             return unsafe { PostQuitMessage(1) };
         };
-        self.tools = Some(tools);
+        let tools = self.tools.insert(tools);
         if let Some(pane) = pane {
+            let lost = pane.prepare(tools).is_err();
             let open = Open {
                 pane,
                 stands: false,
@@ -578,15 +583,18 @@ impl App {
                 read: None,
             };
             self.open.insert(id, open);
+            if lost {
+                self.event(Event::Lost);
+            }
         }
     }
 
     /// Has the windows that nobody sees yet stand with the word that the file is read in them. Once the time for that has
     /// come there is none left to make them ready.
     fn stand(&mut self) {
-        let Some(tools) = &self.tools else {
+        if self.tools.is_none() {
             return;
-        };
+        }
         let screen = self.here();
         for (&id, open) in self.open.iter_mut().filter(|(_, open)| !open.stands) {
             let (Some(window), Some((subject, view))) =
@@ -597,7 +605,7 @@ impl App {
             let body = body::of(&view, subject, &self.setup.make, &window.likings);
             let around = text(window, subject, &view, self.desk.is_full());
             open.pane.show(around, Some(body));
-            let size = open.pane.wanted(screen, tools);
+            let size = open.pane.wanted(screen);
             // First there: Windows gives it the scale of that screen.
             let at = place::around(screen.work.middle(), size, screen.work);
             open.pane.put(at);
@@ -614,13 +622,17 @@ impl App {
         let Some(front) = &window.front else {
             return;
         };
-        let (Some(open), Some(tools)) = (self.open.get_mut(&id), &self.tools) else {
+        let (Some(open), Some(_)) = (self.open.get_mut(&id), &self.tools) else {
             return;
         };
         let is_new = !std::mem::replace(&mut open.seen, true);
         let stood = std::mem::replace(&mut open.stands, true);
         let pane = open.pane.clone();
-        let made = open.made.as_ref().filter(|(run, _)| *run == front.run);
+        // A different file may have taken the first one's place while the pane stood hidden.
+        let made = open
+            .made
+            .as_ref()
+            .filter(|(run, view)| *run == front.run && view.name == front.view.name);
         let mut was_complete = false;
         let kept = match (made.map(|(_, view)| &view.state), &front.view.state) {
             (Some(State::Content(_)), State::Content(content)) => {
@@ -657,7 +669,7 @@ impl App {
         let sizes = window.sizes;
         if is_new {
             let screen = self.here();
-            let size = pane.wanted(screen, tools);
+            let size = pane.wanted(screen);
             // First there: Windows gives it the scale of that screen.
             pane.put(place::around(screen.work.middle(), size, screen.work));
             if !stood {
@@ -665,7 +677,7 @@ impl App {
             }
         } else if is_content && sizes && !pane.is_theirs() {
             let screen = pane.screen();
-            let size = pane.wanted(screen, tools);
+            let size = pane.wanted(screen);
             pane.put(place::around(pane.rect().middle(), size, screen.work));
         }
         if is_content {
@@ -705,16 +717,19 @@ impl App {
                     .lost
                     .is_some_and(|at| now < at + Duration::from_secs(1));
                 self.lost = Some(now);
-                self.tools = Tools::new().ok();
-                let Some(tools) = self.tools.clone().filter(|_| !again) else {
+                self.tools = None;
+                let Some(tools) = (!again).then(Tools::new).and_then(Result::ok) else {
                     // SAFETY: only asks.
                     return unsafe { PostQuitMessage(1) };
                 };
                 for open in self.open.values() {
-                    open.pane.lose_canvas();
-                    open.pane.prepare(&tools);
+                    if open.pane.prepare(&tools).is_err() {
+                        // SAFETY: this is the one recovery attempt, even when creating a device took a long time.
+                        return unsafe { PostQuitMessage(1) };
+                    }
                     open.pane.redraw_content();
                 }
+                self.tools = Some(tools);
             }
             Event::Front => {
                 self.watch = Some(Instant::now() + SETTLED);
@@ -1148,13 +1163,87 @@ impl Drop for App {
     }
 }
 
-/// When it is now, as [`Order::Show`] counts.
-pub fn tick() -> u32 {
-    system::tick()
-}
-
 fn has_place(subject: &Subject) -> bool {
     subject.path.is_some() || !subject.id.is_empty()
+}
+
+#[cfg(test)]
+fn test_windows() -> Windows {
+    let setup = Setup {
+        config: Config::new("unused"),
+        make: Box::new(|_, _| unreachable!()),
+        opener: PathBuf::new(),
+        open: "",
+        said: Box::new(|_| {}),
+    };
+    Windows::new(setup).unwrap().0
+}
+
+#[test]
+fn canvas_creation_is_retried_once_then_quits_on_failure() {
+    for failures in [1, 2] {
+        let _windows = test_windows();
+        pane::FAIL_CANVASES.set(failures);
+        APP.with(|slot| {
+            let mut app = slot.borrow_mut();
+            let app = app.as_mut().unwrap();
+            app.make(1);
+            assert_eq!(pane::FAIL_CANVASES.get(), 0);
+            assert_eq!(app.tools.is_some(), failures == 1);
+        });
+        let mut message = MSG::default();
+        // Windows synthesizes WM_QUIT after earlier posted messages have been removed.
+        let mut quit = false;
+        for _ in 0..256 {
+            // SAFETY: only drains this test thread's own queue.
+            if !unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+                break;
+            }
+            if message.message == WM_QUIT {
+                quit = true;
+                break;
+            }
+        }
+        assert_eq!(quit, failures == 2);
+        if failures == 2 {
+            assert_eq!(message.wParam.0, 1);
+        }
+    }
+}
+
+#[test]
+fn following_before_the_first_draw_replaces_the_prepared_name() {
+    let _windows = test_windows();
+    let file = |name: &str| Subject {
+        what: crate::desk::What::File,
+        path: Some(format!(r"C:\{name}").into()),
+        name: name.into(),
+        title: name.into(),
+        size: None,
+        modified: None,
+        id: Vec::new(),
+    };
+    APP.with(|slot| {
+        let mut app = slot.borrow_mut();
+        let app = app.as_mut().unwrap();
+        // Leave both reads pending until the loading message is due.
+        let now = Instant::now();
+        app.desk.show(file("first.txt"), 1, Some(now), now);
+        let id = app.desk.active().unwrap();
+        app.make(id);
+        app.stand();
+        let pane = app.open[&id].pane.clone();
+        assert!(pane.says().contains("first.txt"));
+        app.desk.show(file("second.txt"), 1, None, now);
+        let effects = app.desk.tick(app.desk.due().unwrap());
+        app.act(effects);
+        for text in [pane.with_body(|b| b.says()).unwrap(), pane.says()] {
+            assert!(
+                text.contains("second.txt") && !text.contains("first.txt"),
+                "{text}"
+            );
+        }
+    });
 }
 
 /// All that is written around the content.

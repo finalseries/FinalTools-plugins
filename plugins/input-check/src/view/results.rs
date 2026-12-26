@@ -40,7 +40,7 @@ fn card(device: Device, state: &State) -> Div {
         .child(say::device(device))
         .child(div().text_size(px(13.)).text_color(color).child(says));
     // Short: a longer one would lie on the card beside it.
-    let fall = shadow(0., 2., 5., 0x00000018);
+    let fall = shadow(0., 2., 5., gpui::rgba(0x00000018).into());
     let line = BoxShadow {
         spread_radius: px(0.5),
         ..shadow(0., 0., 0., theme::hair())

@@ -47,8 +47,12 @@ fn dials(seen: &[Action]) -> Vec<Dial> {
 fn it_asks_when_the_person_looks_and_is_small_while_it_waits() {
     let _alone = ALONE.lock().unwrap();
     let exe = program();
-    let home = std::env::temp_dir().join(format!("aiquota-home-{}", std::process::id()));
-    std::fs::create_dir_all(&home).unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!("aiquota-home-{}-{stamp}", std::process::id()));
+    std::fs::create_dir(&home).unwrap();
     let write = |name: &str, lines: &[&str]| {
         let text = format!("@echo off\r\n{}\r\n", lines.join("\r\n"));
         std::fs::write(home.join(name), text).unwrap();
@@ -78,13 +82,14 @@ fn it_asks_when_the_person_looks_and_is_small_while_it_waits() {
     for (name, _) in &real[1..] {
         std::env::set_var(name, &home);
     }
-    let mut run = Run::start(exe, |_| ());
+    let run = std::panic::catch_unwind(|| Run::start(exe, |_| ()));
     for (name, value) in real {
         match value {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
     }
+    let mut run = run.unwrap_or_else(|error| std::panic::resume_unwind(error));
 
     // Its places are there before anybody opened it.
     let first = run.wait(LONG, |a| matches!(a, Action::Gauges(_)));
@@ -149,7 +154,7 @@ fn the_real_programs_answer() {
     let began = std::time::Instant::now();
     let mut seen = run.tell(|h| h.shown());
     let waits =
-        |a: &Action| texts(a).is_empty() || texts(a).iter().any(|t| t.ends_with("正在查询……"));
+        |a: &Action| texts(a).is_empty() || texts(a).iter().any(|t| t.contains("正在查询……"));
     if seen.last().is_none_or(waits) {
         seen.push(run.wait(LONG, |a| !waits(a)));
     }

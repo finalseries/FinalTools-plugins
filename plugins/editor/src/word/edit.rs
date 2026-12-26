@@ -47,6 +47,7 @@ pub struct Editor {
     /// Where typing would go on in the same step.
     typing: Option<(Pos, Instant)>,
     revisions: u64,
+    pub(super) part_failed: bool,
 }
 
 /// What was copied, to put it in again with all it had.
@@ -165,6 +166,7 @@ impl Editor {
             redo: Vec::new(),
             typing: None,
             revisions: 0,
+            part_failed: false,
         };
         own.reread();
         let settings = pack::kind(&own.pack, &own.now.parts, "settings");
@@ -238,10 +240,8 @@ impl Editor {
         }
         parts.insert(self.pack.main.clone(), text.into_bytes().into());
         let out = self.pack.write(&parts).ok_or("写不成 Word 文件")?;
-        match Pack::open(out.as_slice().into()) {
-            Ok(_) => Ok(out),
-            Err(why) => Err(why),
-        }
+        Pack::open(out.as_slice().into())?;
+        Ok(out)
     }
 
     /// A file inside the document, such as a picture, by the relation that leads to it.
@@ -323,12 +323,22 @@ impl Editor {
     }
 
     /// Changes other parts of the file than the document.
-    fn parts<T>(&mut self, change: impl FnOnce(&mut Now) -> Option<T>) -> Option<T> {
+    fn parts<T>(
+        &mut self,
+        before: impl FnOnce(&mut Self),
+        change: impl FnOnce(&mut Now) -> Option<T>,
+    ) -> Option<T> {
         let mut parts = (*self.now.parts).clone();
-        let done = change(&mut Now {
+        let Some(done) = change(&mut Now {
             pack: &self.pack,
             parts: &mut parts,
-        })?;
+        }) else {
+            self.part_failed = true;
+            return None;
+        };
+        // A failed edit must leave the revision and undo/redo history alone.
+        // A paste already has a step covering all of its parts.
+        before(self);
         self.now.parts = Rc::new(parts);
         self.reread();
         Some(done)
@@ -390,13 +400,10 @@ impl Editor {
         for (path, a, b) in self.spans() {
             if let Some(last) = last {
                 // Cells of one row are parted by a tab, as other programs do.
-                let row = |p: &[usize]| {
-                    let (table, _, r, _) = cut::table(&self.now.blocks, p)?;
-                    Some((table, r))
-                };
-                let cell = |p: &[usize]| cut::table(&self.now.blocks, p).map(|t| t.3);
-                let same = row(&last).is_some() && row(&last) == row(&path);
-                let beside = same && cell(&last) != cell(&path);
+                let cell = |p: &[usize]| cut::table(&self.now.blocks, p);
+                let beside = matches!((cell(&last), cell(&path)),
+                    (Some((a, _, r, c)), Some((b, _, s, d))) if a == b && r == s && c != d
+                );
                 out.push(if beside { '\t' } else { '\n' });
             }
             let text = self.par(&path).map(Par::text).unwrap_or_default();
@@ -411,12 +418,11 @@ impl Editor {
         out
     }
 
-    pub fn go(&mut self, to: Pos, extend: bool) {
-        let mut to = to;
-        if self.par(&to.path).is_none() {
+    pub fn go(&mut self, mut to: Pos, extend: bool) {
+        let Some(par) = self.par(&to.path) else {
             return;
-        }
-        to.at = to.at.min(self.len(&to.path));
+        };
+        to.at = to.at.min(par.len());
         self.caret = to;
         if !extend {
             self.anchor = self.caret.clone();
@@ -552,13 +558,11 @@ impl Editor {
         let goes_on = self.typing.take().is_some_and(|(at, last)| {
             at == self.caret && !self.selected() && time.duration_since(last) < PAUSE
         });
-        let pending = self.pending.take();
-        if goes_on && pending.is_none() {
+        if goes_on && self.pending.is_none() {
             self.changed();
         } else {
             self.step();
         }
-        self.pending = pending;
         self.take();
         self.put(first);
         let mut one = true;
@@ -677,15 +681,16 @@ impl Editor {
     }
 
     pub fn line_break(&mut self) {
+        self.step();
         self.object(What::Break(El::new("w:br")));
     }
 
     pub fn page_break(&mut self) {
+        self.step();
         self.object(What::Break(El::new("w:br").with("w:type", "page")));
     }
 
     fn object(&mut self, what: What) {
-        self.step();
         self.take();
         let (path, at) = (self.caret.path.clone(), self.caret.at);
         if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
@@ -829,9 +834,9 @@ impl Editor {
                 old.and_then(|(to, bytes)| match bytes {
                     Some(bytes) => {
                         let end = to.rsplit('.').next()?.to_owned();
-                        self.parts(|now| now.picture(&bytes, &end))
+                        self.parts(|_| {}, |now| now.picture(&bytes, &end))
                     }
-                    None => self.parts(|now| now.relate("hyperlink", &to, true)),
+                    None => self.parts(|_| {}, |now| now.relate("hyperlink", &to, true)),
                 })
             };
             moved.insert(rel, to);
@@ -965,9 +970,6 @@ impl Editor {
             None => caret.path[last] = end,
         }
         if matches!(&*all[first], Block::Par(_)) {
-            if caret.path[last] == first {
-                caret.at += at;
-            }
             cut::join(all, first - 1);
             caret.path[last] -= 1;
         }
@@ -1254,7 +1256,6 @@ impl Editor {
             Some(id) => id,
             None if heading == Heading::Text => String::new(),
             None => {
-                self.step();
                 let Some(id) = self.add_style(&name) else {
                     return;
                 };
@@ -1273,17 +1274,15 @@ impl Editor {
             .els()
             .find(|e| e.val("w:name").as_deref() == Some(name))?
             .clone();
-        let taken: Vec<String> = self.styles.paragraphs().map(|s| s.id.clone()).collect();
         let mut id = style.attr("w:styleId")?;
-        while self.styles.get(&id).is_some() || taken.contains(&id) {
+        while self.styles.get(&id).is_some() {
             id.push('1');
         }
         style.set("w:styleId", &id);
         match self.styles.default_par() {
             Some(normal) => {
-                let normal = normal.to_owned();
-                style.put(El::new("w:basedOn").with("w:val", &normal), &[]);
-                style.put(El::new("w:next").with("w:val", &normal), &[]);
+                style.put(El::new("w:basedOn").with("w:val", normal), &[]);
+                style.put(El::new("w:next").with("w:val", normal), &[]);
             }
             None => {
                 style.remove("w:basedOn");
@@ -1293,7 +1292,7 @@ impl Editor {
         let empty =
             "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>";
         let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
-        self.parts(|now| {
+        self.parts(Self::step, |now| {
             let part = now.need("styles", mime, empty)?;
             now.edit(&part, empty, |root| root.kids.push(Node::El(style)))
         })?;
@@ -1334,8 +1333,8 @@ impl Editor {
     /// Makes the paragraphs a list with dots or numbers, or no list.
     pub fn set_list(&mut self, bullets: Option<bool>) {
         let same = bullets.is_some() && self.here().list == bullets;
-        self.step();
         let Some(bullets) = bullets.filter(|_| !same) else {
+            self.step();
             let (styles, lists) = (self.styles.clone(), self.lists.clone());
             return self.layout_on(|e| {
                 e.remove("w:numPr");
@@ -1346,9 +1345,12 @@ impl Editor {
                 }
             });
         };
-        let Some(id) = self.near(bullets).or_else(|| self.add_list(bullets)) else {
-            return;
-        };
+        if let Some(id) = self.start_list(bullets, Self::step) {
+            self.apply_list(id);
+        }
+    }
+
+    fn apply_list(&mut self, id: i32) {
         self.layout_on(|e| {
             e.put(num(id, 0), PAR);
             e.remove("w:ind");
@@ -1373,7 +1375,11 @@ impl Editor {
         })
     }
 
-    fn add_list(&mut self, bullets: bool) -> Option<i32> {
+    fn start_list(&mut self, bullets: bool, before: impl FnOnce(&mut Self)) -> Option<i32> {
+        if let Some(id) = self.near(bullets) {
+            before(self);
+            return Some(id);
+        }
         let (kind, id) = self.lists.free();
         let mut new = El::new("w:abstractNum").with("w:abstractNumId", &kind.to_string());
         new.kids.push(Node::El(
@@ -1403,7 +1409,7 @@ impl Editor {
         let list = list.child(El::new("w:abstractNumId").with("w:val", &kind.to_string()));
         let empty = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>";
         let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
-        self.parts(|now| {
+        self.parts(before, |now| {
             let part = now.need("numbering", mime, empty)?;
             now.edit(&part, empty, |root| {
                 // All kinds of lists come before all lists.
@@ -1432,13 +1438,16 @@ impl Editor {
             "1." | "1、" => false,
             _ => return false,
         };
-        self.insert(" ");
         // Undo gives back what was typed.
-        self.step();
+        let Some(id) = self.start_list(bullets, |editor| {
+            editor.insert(" ");
+            editor.step();
+        }) else {
+            return false;
+        };
         self.anchor.at = 0;
         self.take();
-        self.set_list(Some(bullets));
-        self.undo.pop();
+        self.apply_list(id);
         true
     }
 
@@ -1493,7 +1502,15 @@ impl Editor {
         if to.is_empty() && old.is_none() {
             return true;
         }
-        self.step();
+        let rel = if to.is_empty() {
+            self.step();
+            None
+        } else {
+            let Some(rel) = self.parts(Self::step, |now| now.relate("hyperlink", &to, true)) else {
+                return false;
+            };
+            Some(rel)
+        };
         if !self.selected() {
             match old {
                 Some(((a, b), _)) => {
@@ -1508,10 +1525,7 @@ impl Editor {
             }
         }
         let mut wrap = None;
-        if !to.is_empty() {
-            let Some(rel) = self.parts(|now| now.relate("hyperlink", &to, true)) else {
-                return false;
-            };
+        if let Some(rel) = rel {
             let el = El::new("w:hyperlink").with("r:id", &rel).with(
                 "xmlns:r",
                 "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -1559,10 +1573,7 @@ impl Editor {
 
     /// Puts a picture in: `end` is the kind of its file, and the size is in EMU.
     pub fn picture(&mut self, bytes: &[u8], end: &str, size: (i64, i64)) -> bool {
-        self.step();
-        let Some(rel) = self.parts(|now| now.picture(bytes, end)) else {
-            self.back(false);
-            self.redo.clear();
+        let Some(rel) = self.parts(Self::step, |now| now.picture(bytes, end)) else {
             return false;
         };
         let id = self.free_id();
@@ -1573,10 +1584,6 @@ impl Editor {
             picture: Some(Picture { rel, size }),
         }));
         self.object(what);
-        // One step, not two.
-        if self.undo.len() > 1 {
-            self.undo.pop();
-        }
         true
     }
 
@@ -1702,19 +1709,20 @@ impl Editor {
         let Some((at, table, r, c)) = cut::table(&self.now.blocks, &self.caret.path) else {
             return;
         };
-        let cells = |r: usize| table.rows[r].cells.len();
-        let to = match on {
-            true if c + 1 < cells(r) => Some((r, c + 1)),
-            true if r + 1 < table.rows.len() => Some((r + 1, 0)),
-            true => None,
-            false if c > 0 => Some((r, c - 1)),
-            false if r > 0 => Some((r - 1, cells(r - 1) - 1)),
-            false => return,
-        };
-        let Some((r, c)) = to else {
-            self.add_line(Line::Below);
-            return self.go_cell(&at, r + 1, 0);
-        };
+        let (mut r, mut c) = (r, c);
+        loop {
+            (r, c) = match on {
+                true if c + 1 < table.rows[r].cells.len() => (r, c + 1),
+                true if r + 1 < table.rows.len() => (r + 1, 0),
+                true => return self.insert_line(Line::Below, true),
+                false if c > 0 => (r, c - 1),
+                false if r > 0 => (r - 1, table.rows[r - 1].cells.len() - 1),
+                false => return,
+            };
+            if r == 0 || merge(&table.rows[r].cells[c]) != Merge::On {
+                break;
+            }
+        }
         let paths = cut::paths(&table.rows[r].cells[c].blocks);
         if let (Some(first), Some(last)) = (paths.first(), paths.last()) {
             let pos = |path: &[usize], offset| Pos {
@@ -1735,8 +1743,18 @@ impl Editor {
     }
 
     pub fn add_line(&mut self, line: Line) {
+        self.insert_line(line, false);
+    }
+
+    fn insert_line(&mut self, line: Line, append: bool) {
         let Some((at, table, r, c)) = cut::table(&self.now.blocks, &self.caret.path) else {
             return;
+        };
+        // The last visible cell may be above one or more entirely merged rows.
+        let (r, c) = if append {
+            (table.rows.len() - 1, 0)
+        } else {
+            (r, c)
         };
         let place = grid(table);
         let (first, span) = place[r][c];
@@ -1952,9 +1970,7 @@ impl Editor {
             return;
         };
         all.remove(last);
-        if !matches!(all.last().map(|b| &**b), Some(Block::Par(_))) {
-            all.push(Rc::new(Block::Par(Par::new(cut::empty_props()))));
-        }
+        cut::close(all);
         let paths = cut::paths(&self.now.blocks);
         let to = paths.iter().find(|p| **p >= at).or(paths.last());
         self.caret = Pos::new(to.map_or(&[], |p| p), 0);
@@ -1993,8 +2009,7 @@ impl Editor {
         let (a, b) = self.selection();
         let place = |f: &(Vec<usize>, usize, usize)| (Pos::new(&f.0, f.1), Pos::new(&f.0, f.2));
         let i = if on {
-            let from = if self.selected() { &b } else { &a };
-            all.iter().position(|f| place(f).0 >= *from).unwrap_or(0)
+            all.iter().position(|f| place(f).0 >= b).unwrap_or(0)
         } else {
             let last = all.iter().rposition(|f| place(f).1 <= a);
             last.unwrap_or(all.len().saturating_sub(1))
@@ -2186,15 +2201,10 @@ pub fn merge(cell: &Cell) -> Merge {
 
 /// Which columns the cells of each row take: the first, and how many.
 pub fn grid(table: &Table) -> Vec<Vec<(usize, usize)>> {
-    let of = |e: Option<&El>, name| {
-        let e = e.and_then(|e| e.find(name));
-        e.and_then(|e| e.number("w:val")).unwrap_or(0).clamp(0, 100) as usize
-    };
     let row = |row: &Rc<Row>| {
-        let props = row.props.iter().find(|p| p.name == "w:trPr");
-        let mut at = of(props, "w:gridBefore");
+        let mut at = pad(row, BEFORE);
         let cells = row.cells.iter().map(|c| {
-            let span = of(Some(&c.props), "w:gridSpan").max(1);
+            let span = columns(Some(&c.props), "w:gridSpan").max(1);
             at += span;
             (at - span, span)
         });
@@ -2209,9 +2219,12 @@ const AFTER: &str = "w:gridAfter";
 
 fn pad(row: &Row, name: &str) -> usize {
     let props = row.props.iter().find(|p| p.name == "w:trPr");
+    columns(props, name)
+}
+
+fn columns(props: Option<&El>, name: &str) -> usize {
     let e = props.and_then(|p| p.find(name));
-    let n = e.and_then(|e| e.number("w:val")).unwrap_or(0);
-    n.clamp(0, 100) as usize
+    e.and_then(|e| e.number("w:val")).unwrap_or(0).clamp(0, 100) as usize
 }
 
 fn set_pad(row: &mut Row, name: &str, n: usize) {
@@ -2273,20 +2286,14 @@ fn blank(like: &Cell, on: bool) -> Cell {
 /// Makes room for a new column at `edge`, so that the table is as wide as it was.
 fn widen(table: &mut Table, edge: usize, right: bool) {
     let grid = Rc::make_mut(&mut table.grid);
-    let columns: Vec<usize> = (0..grid.kids.len())
-        .filter(|i| matches!(&grid.kids[*i], Node::El(e) if e.name == "w:gridCol"))
-        .collect();
-    let widths: Vec<i32> = columns
-        .iter()
-        .map(|i| match &grid.kids[*i] {
-            Node::El(e) => e.number("w:w").unwrap_or(1000),
-            Node::Raw(_) => 0,
-        })
+    let mut widths: Vec<i32> = grid
+        .els()
+        .filter(|e| e.name == "w:gridCol")
+        .map(|e| e.number("w:w").unwrap_or(1000))
         .collect();
     let whole: i32 = widths.iter().sum();
     let like = if right { edge.saturating_sub(1) } else { edge };
     let new = widths.get(like).or(widths.last()).copied().unwrap_or(1000);
-    let mut widths = widths;
     widths.insert(edge.min(widths.len()), new);
     let sum: i64 = widths.iter().map(|w| i64::from(*w)).sum();
     for w in &mut widths {

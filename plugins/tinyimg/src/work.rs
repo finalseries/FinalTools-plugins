@@ -25,6 +25,34 @@ const FRAME: Duration = Duration::from_millis(60);
 /// height there, and never made smaller on a finer screen.
 const LOOK: (u32, u32) = (300, 160);
 
+fn pixels(probe: Probe) -> u64 {
+    u64::from(probe.width) * u64::from(probe.height)
+}
+
+/// Compare decodes one input at a time and keeps the right crop for the left. Either file may have changed on disk.
+fn comparison_pixels(before: Probe, after: Probe) -> u64 {
+    let crop = pixels(after).min(u64::from(LOOK.0) * u64::from(LOOK.1));
+    pixels(before).max(pixels(after)) + crop
+}
+
+#[test]
+fn comparisons_fit_two_maximum_inputs_and_reserve_for_either_file() {
+    let large = Probe {
+        format: Format::Png,
+        width: 5_000,
+        height: 4_000,
+    };
+    let small = Probe {
+        width: 1,
+        height: 1,
+        ..large
+    };
+    assert_eq!(comparison_pixels(large, small), 20_000_001);
+    assert_eq!(comparison_pixels(small, large), 20_048_000);
+    assert_eq!(comparison_pixels(large, large), 20_048_000);
+    assert!(comparison_pixels(large, large) <= MAX_PIXELS_AT_ONCE);
+}
+
 pub struct Shared {
     state: Mutex<State>,
     desktop: Arc<dyn Desktop>,
@@ -145,7 +173,8 @@ impl Shared {
                 original,
                 size,
             } => {
-                let made = crate::tinify::check(body, original, size, || self.room(original));
+                let made =
+                    crate::tinify::check(body, original, size, || self.room(pixels(original)));
                 self.finish(file, made);
             }
             Task::Make { file, job } => self.make(file, &job),
@@ -204,7 +233,7 @@ impl Shared {
             Job::Cloud(key) => return self.change(|s| s.upload(file, key, &bytes)),
             Job::Local(options) => options,
         };
-        let room = self.room(probe);
+        let room = self.room(pixels(probe));
         let made = match tinyimg_core::compress(&bytes, options) {
             Ok(Outcome::Shrunk {
                 format,
@@ -264,7 +293,9 @@ impl Shared {
                 s.writing -= 1;
                 let Some(entry) = s.entry(file) else { return };
                 match gone.unwrap_or_else(|_| Err(ErrorKind::Other.into())) {
-                    Ok(()) => (entry.written, entry.phase) = (None, Phase::Small),
+                    Ok(note) => {
+                        (entry.written, entry.phase, entry.note) = (None, Phase::Small, note)
+                    }
                     Err(e) => entry.changed(&e.to_string()),
                 }
             });
@@ -308,13 +339,13 @@ impl Shared {
     /// Puts a result beside its original, or in its place.
     fn put(&self, place: &Place, made: &Made) -> std::io::Result<Put> {
         let mut note = None;
-        if let Some(original) = place.replace.as_ref() {
+        if let Some(original) = place.original.as_ref().filter(|_| place.replace) {
             let recycle = |file: &Path| self.desktop.recycle(file);
             match files::replace_original(original, &made.bytes, recycle)? {
                 Placed::Replaced(written, bin) => {
                     // The one written beside it before is not needed any more.
-                    if let Some(Err(e)) = place.before.as_ref().map(Known::remove) {
-                        note = Some(e.to_string());
+                    if let Some(before) = &place.before {
+                        note = before.remove().unwrap_or_else(|e| Some(e.to_string()));
                     }
                     let bin = Some(bin);
                     return Ok(Put { written, bin, note });
@@ -323,7 +354,11 @@ impl Shared {
             }
         }
         let before = place.before.as_ref();
-        let written = files::write(&place.path, made.format, before, &made.bytes)?;
+        let (written, cleanup) = files::write(&place.path, made.format, before, &made.bytes)?;
+        let note = match (note, cleanup) {
+            (Some(reason), Some(warning)) => Some(format!("{reason} · {warning}")),
+            (one, other) => one.or(other),
+        };
         let bin = None;
         Ok(Put { written, bin, note })
     }
@@ -331,16 +366,16 @@ impl Shared {
     fn look(&self, look: Look, before: &Path, after: &Path) {
         let both = read(before).and_then(|b| Ok((b.1, read(after)?.1)));
         let png = both.ok().and_then(|(before, after)| {
-            let probe = tinyimg_core::probe(&before).ok()?;
-            let _room = self.room(probe);
+            let original = tinyimg_core::probe(&before).ok()?;
+            let result = tinyimg_core::probe(&after).ok()?;
+            let _room = self.room(comparison_pixels(original, result));
             tinyimg_core::compare(&before, &after, LOOK.0, LOOK.1).ok()
         });
         self.change(|s| s.looked(look, png));
     }
 
     /// Waits until there is room for the picture's pixels, which it takes until the answer is dropped.
-    fn room(&self, probe: Probe) -> Room<'_> {
-        let pixels = u64::from(probe.width) * u64::from(probe.height);
+    fn room(&self, pixels: u64) -> Room<'_> {
         let state = self.lock();
         let full = |s: &mut State| s.pixels > 0 && s.pixels + pixels > MAX_PIXELS_AT_ONCE;
         let mut state = self
@@ -360,8 +395,7 @@ struct Place {
     path: PathBuf,
     /// The original as it was when it was read.
     original: Option<Known>,
-    /// The original whose place it is to take.
-    replace: Option<Known>,
+    replace: bool,
     before: Option<Known>,
 }
 
@@ -370,18 +404,15 @@ impl Place {
         Place {
             path: entry.path.clone(),
             original: entry.read.clone(),
-            replace: entry
-                .read
-                .clone()
-                .filter(|_| entry.replace && !entry.replaced()),
+            replace: entry.replace && !entry.replaced(),
             before: entry.written.clone(),
         }
     }
 
     /// The one written under other settings goes: it is not what these give. Not when it is all that is left.
-    fn leave_nothing(&self) -> std::io::Result<()> {
+    fn leave_nothing(&self) -> std::io::Result<Option<String>> {
         let Some(before) = &self.before else {
-            return Ok(());
+            return Ok(None);
         };
         if !self.original.as_ref().is_some_and(Known::untouched) {
             let why = "原图刚被改过或不见了，保留了之前的结果";

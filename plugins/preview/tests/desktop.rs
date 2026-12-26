@@ -15,9 +15,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{nap, press, says, shows, until, windows};
-use ft_plugin_guest::core::ui::{Event, Tree};
-use ft_plugin_run::host::{Action, Record};
+use common::{nap, press, says, shows, switch, tree, until, windows};
+use ft_plugin_guest::core::ui::Event;
+use ft_plugin_run::host::Record;
 use ft_plugin_run::{build, Run};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -28,13 +28,6 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// From the key to the first word of the preview.
 const AT_ONCE: Duration = Duration::from_millis(200);
 
-fn tree(run: &mut Run, enough: impl Fn(&Tree) -> bool) {
-    run.wait(
-        common::SOON,
-        |a| matches!(a, Action::Ui(tree) if enough(tree)),
-    );
-}
-
 /// The folder in a window of its own, gone with it.
 struct Folder {
     path: PathBuf,
@@ -43,15 +36,7 @@ struct Folder {
 
 impl Folder {
     fn new(files: &[(&str, &str)]) -> Folder {
-        let named = |n| format!("preview-desk-{}-{n}", std::process::id());
-        let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-        let path = folders
-            .find(|f| match std::fs::create_dir(f) {
-                Ok(()) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-                Err(e) => panic!("{}: {e}", f.display()),
-            })
-            .unwrap();
+        let path = common::folder::create("desk");
         for (name, text) in files {
             std::fs::write(path.join(name), text).unwrap();
         }
@@ -240,30 +225,19 @@ impl Plugin {
         let mut run = Run::start(&exe, |at| data = at.into());
         run.tell(|h| h.open(Some(Record::Empty)));
         let (id, value) = ("extension".to_string(), skip.to_string());
-        run.tell(|h| h.event(Event::Submitted { id, value }));
-        tree(&mut run, |t| t.find("skip").is_some());
+        let received = run.tell(|h| h.event(Event::Submitted { id, value }));
+        tree(&mut run, &received, |t| t.find("skip").is_some());
         Plugin { run, data }
     }
 
     fn settings(&self) -> String {
         std::fs::read_to_string(self.data.join("settings.json")).unwrap()
     }
-
-    fn switch(&mut self, id: &str, on: bool) {
-        let id = id.to_string();
-        self.run.tell(|h| h.event(Event::Switched { id, on }));
-    }
 }
 
 /// All the windows there are of any preview. There are none but those of the test.
 fn all() -> Vec<HWND> {
-    let mut all = Vec::new();
-    // SAFETY: only asks.
-    while let Ok(found) =
-        unsafe { FindWindowExW(None, all.last().copied(), w!("FinalTools.Preview"), None) }
-    {
-        all.push(found);
-    }
+    let mut all = common::all(None, w!("FinalTools.Preview"));
     all.retain(|w| common::is_seen(*w));
     all
 }
@@ -315,7 +289,7 @@ fn a_space_in_file_explorer_shows_the_file() {
     assert_eq!(all(), [window]);
     // Off, it is gone, and Space does nothing.
     plugin.run.tell(|h| h.open(Some(Record::Empty)));
-    plugin.switch("on", false);
+    switch(&mut plugin.run, "on", false);
     until("it closes", AT_ONCE * 2, || all().is_empty());
     folder.front();
     folder.press(VK_SPACE);
@@ -395,8 +369,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
 #[ignore = "takes the keyboard and the screen"]
 fn who_wants_it_so_leaves_the_preview_behind() {
     let mut plugin = Plugin::new("mp4");
-    plugin.switch("leave", true);
-    tree(&mut plugin.run, |_| true);
+    switch(&mut plugin.run, "leave", true);
     assert!(plugin.settings().contains(r#""leave": true"#));
     let mut folder = Folder::new(&[("a.txt", "hello"), ("b.txt", "four")]);
     let mut other = Folder::new(&[("z.txt", "z")]);
@@ -448,14 +421,7 @@ fn on_another_desktop_there_is_only_what_is_opened_there() {
 
 /// All of File Explorer's windows.
 fn explorers() -> Vec<HWND> {
-    let mut all: Vec<HWND> = Vec::new();
-    // SAFETY: only asks.
-    while let Ok(found) =
-        unsafe { FindWindowExW(None, all.last().copied(), w!("CabinetWClass"), None) }
-    {
-        all.push(found);
-    }
-    all
+    common::all(None, w!("CabinetWClass"))
 }
 
 /// With what has this name of Windows' own selected in a window of its own.

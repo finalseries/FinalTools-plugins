@@ -112,10 +112,14 @@ impl Results {
             // The picture says which browser it was. Which of its profiles is not to be seen from that.
             let whose = clean(&source.profile);
             let told = whose.is_empty() || !several(pages, source) || from == profile(source);
+            let (title, subtitle) = about(hit, if told { "" } else { &whose });
             let item = ListRow {
                 id: row_id(&hit.page.url),
                 icon: icon(source),
-                ..about(hit, if told { "" } else { &whose })
+                title,
+                subtitle,
+                right: String::new(),
+                buttons: vec![option("copy", "复制")],
             };
             let row = Row {
                 url: hit.page.url.clone(),
@@ -409,12 +413,22 @@ impl Panel {
             lines.push(node("filter", Kind::Row { children }));
         }
         if !pages.failed.is_empty() {
-            let failed = pages
-                .failed
-                .iter()
-                .map(|s| label(pages, &pages.sources[*s]));
-            let failed: Vec<String> = failed.collect();
-            lines.push(hint("failed", &format!("读取不到：{}", failed.join("、"))));
+            let mut message = String::from("读取不到：");
+            let mut room = ft_plugin_guest::core::ui::MAX_TEXT - message.chars().count();
+            for (i, &source) in pages.failed.iter().enumerate() {
+                let name = label(pages, &pages.sources[source]);
+                let len = name.chars().count() + usize::from(i != 0);
+                if len > room || (len == room && i + 1 < pages.failed.len()) {
+                    message.push('…');
+                    break;
+                }
+                if i != 0 {
+                    message.push('、');
+                }
+                message.push_str(&name);
+                room -= len;
+            }
+            lines.push(hint("failed", &message));
         }
         let action = |id: &str, label: &str, shortcut: &str, enabled| Action {
             id: id.into(),
@@ -465,7 +479,7 @@ fn after(when: &str) -> (&'static str, &'static str) {
 }
 
 /// What a row says of the page, and `whose` it is where that is to be said.
-fn about(hit: &Hit, whose: &str) -> ListRow {
+fn about(hit: &Hit, whose: &str) -> (String, String) {
     let address = clean(&shown(&hit.page.url));
     let title = clean(hit.title);
     let (title, address) = if title.is_empty() {
@@ -476,14 +490,7 @@ fn about(hit: &Hit, whose: &str) -> ListRow {
     let parts = [whose, &address].map(str::to_string);
     let parts = parts.into_iter().filter(|p| !p.is_empty());
     let subtitle = parts.collect::<Vec<_>>().join(" · ");
-    ListRow {
-        id: String::new(),
-        icon: None,
-        title,
-        subtitle,
-        right: String::new(),
-        buttons: vec![option("copy", "复制")],
-    }
+    (title, subtitle)
 }
 
 /// When that was, as people remember it, and as short as it can be. Never how long ago: the panel may stay for hours, and
@@ -1236,6 +1243,12 @@ mod tests {
         assert_eq!(says(&tree(), "state"), "历史记录是空的");
         panel.loaded(Pages::new(vec![(source("Chrome", ""), None)]));
         assert!(says(&tree(), "state").starts_with("没能读取"));
+        let profiles =
+            (0..25).map(|i| (source("Chrome", &format!("{}{i}", "名".repeat(200))), None));
+        panel.loaded(Pages::new(profiles.collect()));
+        let tree = tree();
+        assert!(says(&tree, "state").starts_with("没能读取"));
+        assert!(says(&tree, "failed").ends_with('…'));
     }
 
     /// The days of the store's pictures: the 100th day of [`Fake`] is one in December.

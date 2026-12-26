@@ -45,10 +45,6 @@ pub(crate) fn icon(data: &'static str) -> gpui::Svg {
         .text_color(theme::text())
 }
 
-pub(super) fn act(f: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + 'static) -> Act {
-    Rc::new(f)
-}
-
 #[derive(Clone)]
 pub(super) enum Face {
     Icon(&'static str),
@@ -90,7 +86,7 @@ impl Tool {
             name,
             keys,
             on: false,
-            does: Does::Act(act(f)),
+            does: Does::Act(Rc::new(f)),
         }
     }
 

@@ -70,8 +70,8 @@ impl Plugin for Guest {
     }
 }
 
-/// The one window there is.
-struct Shown(WindowHandle<View>);
+/// Installed before the asynchronous open starts. None while it is in flight.
+struct Shown(Option<WindowHandle<View>>);
 
 impl Global for Shown {}
 
@@ -92,7 +92,9 @@ pub fn run_alone(dark: bool, look: Option<String>) {
 }
 
 fn start(mail: Mail<Ask>, first: impl FnOnce(&mut App) + 'static) {
-    let platform = gpui_platform_windows::WindowsPlatform::new(false).expect("a screen");
+    let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
+        return open_failed();
+    };
     Application::with_platform(Rc::new(platform))
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
@@ -107,7 +109,7 @@ fn start(mail: Mail<Ask>, first: impl FnOnce(&mut App) + 'static) {
 }
 
 fn answer(ask: Ask, cx: &mut App) {
-    let shown = cx.try_global::<Shown>().map(|s| s.0);
+    let shown = cx.try_global::<Shown>().and_then(|s| s.0);
     match ask {
         Ask::Show(dark, panel) => {
             theme::set_dark(dark);
@@ -134,7 +136,7 @@ fn answer(ask: Ask, cx: &mut App) {
             if let Some(shown) = shown {
                 let _ = shown.update(cx, |view, window, cx| {
                     if !view.is_in_panel() {
-                        win::dress(window, dark);
+                        own_window::dress(window, dark, include_bytes!("window.png"));
                     }
                     cx.notify();
                 });
@@ -144,6 +146,10 @@ fn answer(ask: Ask, cx: &mut App) {
 }
 
 fn open(look: Option<String>, panel: Option<Remote>, cx: &mut App) {
+    if cx.try_global::<Shown>().is_some_and(|s| s.0.is_none()) {
+        return;
+    }
+    cx.set_global(Shown(None));
     let made_up = look.is_some();
     let in_panel = panel.is_some();
     // For a picture of the panel, without a FinalTools.
@@ -162,7 +168,7 @@ fn open(look: Option<String>, panel: Option<Remote>, cx: &mut App) {
     };
     let window = cx.open_window(options, move |window, cx| {
         if !in_panel {
-            win::dress(window, theme::dark());
+            own_window::dress(window, theme::dark(), include_bytes!("window.png"));
         }
         let book = Book::default();
         if let Some(look) = &look {
@@ -179,15 +185,19 @@ fn open(look: Option<String>, panel: Option<Remote>, cx: &mut App) {
     });
     cx.spawn(async move |cx| match window.await {
         Ok(window) => cx.update(|cx| {
-            cx.set_global(Shown(window));
+            cx.set_global(Shown(Some(window)));
             if !made_up && !in_panel {
                 let _ = window.update(cx, |_, window, _| window.activate_window());
             }
         }),
         Err(_) => {
+            cx.update(|cx| cx.remove_global::<Shown>());
             if let Some(remote) = lost {
                 remote.notify("没能打开检测，请再试一次", Level::Warning);
                 remote.close();
+            } else {
+                open_failed();
+                cx.update(|cx| cx.quit());
             }
         }
     })
@@ -227,9 +237,26 @@ fn stands(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
     }
 }
 
+fn open_failed() {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+    // SAFETY: both strings are static, and the application has no window yet.
+    unsafe {
+        MessageBoxW(
+            None,
+            w!("无法打开检测窗口，请重新启动插件"),
+            w!("键鼠手柄检测"),
+            MB_ICONERROR,
+        );
+    }
+}
+
 /// The threads that listen. They end with the window.
 fn tools(book: &Book, panel: Option<Remote>, window: &gpui::Window) -> Tools {
     let ear = Ear::new(book.clone());
+    if ear.is_none() {
+        book.warn(Some("无法启动键鼠检测，系统快捷键仍然有效"));
+    }
     let pads = Rc::new(Pads::new(book.clone()));
     let shaking = pads.clone();
     // Where the test has the keyboard, which for one in the panel is known once FinalTools has put it there.
@@ -279,5 +306,22 @@ fn in_panel(remote: Remote, place: Rc<Cell<Option<Place>>>, window: &gpui::Windo
             });
         }),
         come: Rc::new(move || remote.front()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn a_second_open_waits_for_the_first_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            open(Some("none".into()), None, cx);
+            open(Some("none".into()), None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        cx.update(|cx| assert!(cx.global::<Shown>().0.is_some()));
     }
 }

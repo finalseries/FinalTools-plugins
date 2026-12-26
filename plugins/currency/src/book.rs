@@ -1,6 +1,4 @@
-//! The rates of the day, the prices of the coins and the rates of the past in one: what is fetched when, what one is in
-//! another, and where that stands among the last days. The panel fetches through FinalTools and the window by itself; what
-//! is asked for and what is made of the answers is here, once.
+//! Current and historical rates for currencies and coins, including when to refresh them.
 
 use serde_json::{json, Value};
 
@@ -141,6 +139,14 @@ impl Book {
     pub fn forgive(&mut self) {
         (self.failed_rates, self.failed_prices) = (false, false);
         self.failed_past = Default::default();
+    }
+
+    pub(crate) fn retry_past(&mut self, span: Span) {
+        self.failed_past[span as usize] = false;
+    }
+
+    pub(crate) fn stale_past(&self, span: Span) -> bool {
+        self.failed_past[span as usize] && self.past[span as usize].is_some()
     }
 
     fn begin(&mut self, rates: bool, prices: bool) -> Vec<Ask> {

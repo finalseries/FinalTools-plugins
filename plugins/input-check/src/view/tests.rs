@@ -88,6 +88,11 @@ impl Desk<'_> {
         self.cx.run_until_parked();
     }
 
+    fn over_control(&mut self, x: f32, y: f32) -> bool {
+        let scale = self.cx.update(|window, _| window.scale_factor());
+        self.book.over_control(x * scale, y * scale)
+    }
+
     fn click(&mut self, x: f32, y: f32) {
         let at = point(px(x), px(y));
         self.cx
@@ -168,6 +173,9 @@ fn what_is_touched_is_shown(cx: &mut TestAppContext) {
 #[gpui::test]
 fn its_own_buttons_do_what_they_say(cx: &mut TestAppContext) {
     let mut desk = Desk::new(cx);
+    assert!(desk.over_control(PAD_TAB.0, PAD_TAB.1));
+    assert!(!desk.over_control(COPY.0, COPY.1));
+    assert!(!desk.over_control(DESK.0, DESK.1));
     desk.click(PAD_TAB.0, PAD_TAB.1);
     assert_eq!(desk.device(), Some(Device::Pad));
     assert_eq!(desk.title(), "还没有接上手柄");
@@ -175,6 +183,9 @@ fn its_own_buttons_do_what_they_say(cx: &mut TestAppContext) {
     desk.click(COPY.0, COPY.1);
     assert_eq!(desk.device(), Some(Device::Mouse));
     desk.write(|s| s.key_down(0x12, None, when()));
+    for (x, y) in [LIST, COPY, AGAIN] {
+        assert!(desk.over_control(x, y));
+    }
     desk.click(LIST.0, LIST.1);
     assert!(desk.list());
     assert_eq!(desk.device(), Some(Device::Keyboard));
@@ -201,6 +212,19 @@ fn a_pad_is_shaken(cx: &mut TestAppContext) {
     // Below the names of the sticks.
     desk.click(138., 455.);
     desk.click(802., 455.);
+    assert!(desk.over_control(138., 455.));
+    desk.book.vibrated(2, false);
+    desk.wait(20);
+    assert_eq!(
+        desk.view.update(desk.cx, |v, _| (v.shakes, v.failed_shake)),
+        (0, Some(PadId::Xbox(2)))
+    );
+    desk.book.vibrated(2, true);
+    desk.wait(20);
+    assert_eq!(
+        desk.view.update(desk.cx, |v, _| (v.shakes, v.failed_shake)),
+        (1, None)
+    );
     assert_eq!(*desk.world.shaken.borrow(), [(2, 0), (2, 1)]);
     assert_eq!(desk.device(), Some(Device::Pad));
     // Another takes its place before the window is drawn anew.

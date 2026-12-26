@@ -78,17 +78,17 @@ fn opens(scheme: PCWSTR) -> bool {
 }
 
 /// Opens an address in the person's browser, or in the Claude app when it is one of its; both go on when the plug-in ends.
-pub fn browse(url: &str) {
+pub fn browse(url: &str) -> bool {
     let known = ["https://", "http://", "claude://claude.ai/"];
     if !known.iter().any(|k| url.starts_with(k)) {
-        return;
+        return false;
     }
     let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let system = Path::new(&root).join("System32");
     let mut command = Command::new(system.join("rundll32.exe"));
     // It reads the rest of its line as the address, quotes and all.
     command.raw_arg("url.dll,FileProtocolHandler").raw_arg(url);
-    let _ = outlive(command.current_dir(system), 0).spawn();
+    outlive(command.current_dir(system), 0).spawn().is_ok()
 }
 
 /// Puts a text on the clipboard. Whether it is there.
@@ -226,8 +226,6 @@ impl Drop for Com {
 
 pub struct App {
     began: Instant,
-    /// The app was started, and is not started again.
-    started: bool,
     window: Option<HWND>,
     page: Page,
     automation: IUIAutomation,
@@ -281,7 +279,6 @@ impl App {
             }
             Ok(App {
                 began: Instant::now(),
-                started: false,
                 window: None,
                 page: Page::default(),
                 wanted: wanted.unwrap_or(automation.CreateTrueCondition()?),
@@ -340,15 +337,12 @@ impl App {
                 } else if kind == UIA_EditControlTypeId && has("ql-editor") && page.edit.is_none() {
                     // While it is empty its value is the hint that stands there.
                     let empty = has("ql-blank");
-                    draft = Some(if empty { String::new() } else { value()? });
+                    let mut content = if empty { String::new() } else { value()? };
                     // A draft that reads as nothing is still one.
-                    draft = draft.map(|d| {
-                        if !empty && d.is_empty() {
-                            " ".into()
-                        } else {
-                            d
-                        }
-                    });
+                    if !empty && content.is_empty() {
+                        content.push(' ');
+                    }
+                    draft = Some(content);
                     page.edit = Some(element);
                 } else if kind == UIA_HyperlinkControlTypeId {
                     if has("side-nav-sparkle-button") {
@@ -413,20 +407,19 @@ impl Gemini for App {
             }
             return true;
         }
-        if self.started {
-            return true;
-        }
         let Some(exe) = program() else { return false };
         let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
         // One that runs already shows its window for this, and it stays when the plug-in ends.
-        self.started = outlive(Command::new(exe).current_dir(folder), 0)
+        outlive(Command::new(exe).current_dir(folder), 0)
             .spawn()
-            .is_ok();
-        self.started
+            .is_ok()
     }
 
     fn look(&mut self) -> Option<Look> {
         for window in windows_of_the_app() {
+            if self.window.is_some_and(|chosen| chosen != window) {
+                continue;
+            }
             // A page that is changing just now is looked at again.
             if let Ok(Some((look, page))) = self.look_at(window) {
                 self.window = Some(window);

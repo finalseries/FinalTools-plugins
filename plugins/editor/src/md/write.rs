@@ -249,7 +249,6 @@ impl<'a> Writer<'a> {
             reuse: true,
             level: 0,
         };
-        self.plainly = false;
         self.pieces(now, &self.source.blocks, "", how, false, true, afresh)
     }
 

@@ -1,6 +1,8 @@
 //! What FinalTools shows over its input box: what plays, its transport, and where it plays. FinalTools draws it; this says
 //! what is on it, and does what the person does there.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +27,26 @@ const OFF: u32 = 400;
 /// At most `most` characters of it.
 fn cut(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
+}
+
+fn item_id(kind: &str, id: &str) -> String {
+    let raw = format!("{kind}-{id}");
+    if ft_plugin_guest::core::ui::is_id(&raw) {
+        return raw;
+    }
+    // IDs from the server need not fit the host alphabet or size. Resolve these against
+    // the current zones on click, so reordering cannot redirect an action.
+    let mut hash = DefaultHasher::new();
+    id.hash(&mut hash);
+    format!("{kind}.{:x}", hash.finish())
+}
+
+fn named(name: &str, fallback: &str) -> String {
+    if name.trim().is_empty() {
+        fallback.into()
+    } else {
+        cut(name, MAX_TEXT)
+    }
 }
 
 fn button(id: &str, icon: Icon, label: &str, enabled: bool) -> Button {
@@ -53,8 +75,8 @@ fn output(o: &Output, alone: bool) -> Item {
         label: "移出".into(),
     };
     Item {
-        id: format!("o-{}", o.id),
-        title: cut(&o.name, MAX_TEXT),
+        id: item_id("o", &o.id),
+        title: named(&o.name, "未命名设备"),
         on: true,
         amount,
         buttons: if alone { vec![] } else { vec![parts] },
@@ -80,8 +102,8 @@ fn other(z: &Zone, moves: bool, joins: bool) -> Item {
         buttons.push(button("move", "转到这里"));
     }
     Item {
-        id: format!("z-{}", z.id),
-        title: cut(&z.name, MAX_TEXT),
+        id: item_id("z", &z.id),
+        title: named(&z.name, "未命名区域"),
         detail: match (plays, song) {
             (true, Some(song)) => cut(&format!("正在播放「{song}」"), MAX_TEXT),
             (true, None) => "正在播放".into(),
@@ -106,7 +128,6 @@ pub fn of(player: &Player) -> Option<Strip> {
         moves,
         seeks: zone.seek,
     });
-    // Words without times are for the window: there is no telling which is sung.
     let sung = match player.words() {
         Some(Words::Timed(all)) if progress.is_some() => {
             let line = |(at, text): &(u32, String)| Line {
@@ -135,6 +156,7 @@ pub fn of(player: &Player) -> Option<Strip> {
     });
     let alone = zone.outputs.len() < 2;
     let items = zone.outputs.iter().map(|o| output(o, alone)).chain(others);
+    let mut ids = HashSet::new();
     Some(Strip {
         title: line(&lines.line1.clone().or(Some("未知曲目".into()))),
         detail: line(&lines.line2),
@@ -147,9 +169,12 @@ pub fn of(player: &Player) -> Option<Strip> {
         },
         progress,
         choice: Some(Choice {
-            label: cut(&zone.name, MAX_TEXT),
+            label: named(&zone.name, "未命名区域"),
             title: "在哪里播放".into(),
-            items: items.take(MAX_ITEMS).collect(),
+            items: items
+                .filter(|item| ids.insert(item.id.clone()))
+                .take(MAX_ITEMS)
+                .collect(),
         }),
         buttons: vec![
             button("previous", Icon::Previous, "上一首", zone.previous),
@@ -162,7 +187,25 @@ pub fn of(player: &Player) -> Option<Strip> {
 
 /// The person did this. What is not there any more is passed over by the player.
 pub fn did(player: &mut Player, act: &Act) {
-    let own = |item: &str, kind: &str| item.strip_prefix(kind).map(String::from);
+    let own = |item: &str, kind: &str| {
+        if let Some(id) = item.strip_prefix(kind).and_then(|s| s.strip_prefix('-')) {
+            return Some(id.to_owned());
+        }
+        let zones = &player.view().zones()?.all;
+        if kind == "z" {
+            zones
+                .iter()
+                .find(|z| item_id(kind, &z.id) == item)
+                .map(|z| z.id.clone())
+        } else {
+            player
+                .live()?
+                .outputs
+                .iter()
+                .find(|o| item_id(kind, &o.id) == item)
+                .map(|o| o.id.clone())
+        }
+    };
     match act {
         Act::Pressed { button } => {
             let all = ["previous", "play", "pause", "stop", "next"];
@@ -170,8 +213,12 @@ pub fn did(player: &mut Player, act: &Act) {
                 player.control(what);
             }
         }
-        Act::Sought { at } => player.seek(player.song(), (at / 1000) as i32),
-        Act::ItemPressed { item, button } => match (button.as_str(), own(item, "z-")) {
+        Act::Sought { at } => {
+            if let Some(song) = player.strip_song {
+                player.seek(song, (at / 1000) as i32);
+            }
+        }
+        Act::ItemPressed { item, button } => match (button.as_str(), own(item, "z")) {
             ("show", Some(zone)) => player.choose_zone(&zone),
             ("move", Some(zone)) => player.transfer(&zone),
             ("join", Some(zone)) => {
@@ -182,14 +229,14 @@ pub fn did(player: &mut Player, act: &Act) {
                 }
             }
             ("part", None) => {
-                if let Some(output) = own(item, "o-") {
+                if let Some(output) = own(item, "o") {
                     player.part(&output);
                 }
             }
             _ => {}
         },
         Act::ItemSet { item, value, done } => {
-            if let Some(output) = own(item, "o-") {
+            if let Some(output) = own(item, "o") {
                 player.hold(&output, f64::from(*value) / f64::from(STEPS));
                 if *done {
                     player.let_go();
@@ -219,10 +266,14 @@ impl Sent {
         now: Instant,
     ) -> Option<Option<Strip>> {
         let since = |then: Instant| now.saturating_duration_since(then).as_millis() as u32;
-        if let Some(p) = strip.as_mut().and_then(|s| s.progress.as_mut()) {
+        if let Some(p) = strip
+            .as_mut()
+            .and_then(|s| s.progress.as_mut())
+            .filter(|p| p.moves)
+        {
             // Something else changed within the second.
             match self.told {
-                Some((of, at, then)) if of == song && at == p.at && p.moves => {
+                Some((of, at, then)) if of == song && at == p.at => {
                     p.at = (p.at + since(then).min(999)).min(p.of);
                 }
                 _ => self.told = Some((song, p.at, now)),
@@ -289,10 +340,16 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
             for told in told {
                 remote.notify(&told.text, Level::Warning);
             }
+            let shown = strip
+                .as_ref()
+                .and_then(|s| s.progress)
+                .filter(|p| p.seeks)
+                .map(|_| song);
             if let Some(strip) = sent.next(strip, cover, song, Instant::now()) {
                 let cover = sent.cover.as_ref().map_or(&[][..], |c| c.as_slice());
                 remote.strip(strip.map(|s| (cover, s)));
             }
+            lock(&player).strip_song = shown;
             let rung = match holds {
                 true => rings.recv_timeout(FOLLOWS),
                 false => rings.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -519,6 +576,54 @@ mod tests {
         p.news(News::Lost);
         tell(&mut p, song("c"));
         assert!(asked().is_some());
+        p.news(News::Lost);
+        let bare = json!({"now_playing": {"three_line": {"line1": "D"}}});
+        tell(&mut p, json!([with("playing", bare)]));
+        assert!(p.cover().is_none());
+    }
+
+    #[test]
+    fn seeking_a_song_after_it_has_ended_is_ignored() {
+        let mut a = zone(1, "playing", "A", 3);
+        a["is_seek_allowed"] = json!(true);
+        let (mut p, orders) = player(json!([a]));
+        p.strip_song = Some(p.song());
+        tell(
+            &mut p,
+            json!([with("playing", json!({"is_seek_allowed": true}))]),
+        );
+        ordered(&orders);
+        let seek = Act::Sought { at: 20_000 };
+        did(&mut p, &seek);
+        assert!(ordered(&orders).is_empty());
+        p.strip_song = Some(p.song());
+        did(&mut p, &seek);
+        assert!(matches!(
+            &ordered(&orders)[..],
+            [Order::Seek { to: 20, .. }]
+        ));
+    }
+
+    #[test]
+    fn incomplete_names_and_unusual_ids_still_give_a_working_strip() {
+        let mut other = zone(2, "playing", "B", 1);
+        other["zone_id"] = json!("房间 / 2");
+        other["display_name"] = json!(" ");
+        let first =
+            json!({"display_name": "", "outputs": [{"output_id": "o1"}, {"output_id": "a/b"}]});
+        let (mut p, orders) = player(json!([with("playing", first), other]));
+        let strip = of(&p).unwrap();
+        assert!(strip.fits(0), "{strip:?}");
+        let item = strip.choice.unwrap().items[2].id.clone();
+        ordered(&orders);
+        did(
+            &mut p,
+            &Act::ItemPressed {
+                item,
+                button: "show".into(),
+            },
+        );
+        assert!(ordered(&orders).contains(&Order::Keep("o2".into())));
     }
 
     #[test]
@@ -594,6 +699,13 @@ mod tests {
         assert_eq!(
             at(sent.next(strip(60_000, "b"), None, 1, after(3_000))),
             Some(60_000)
+        );
+        let mut paused = strip(5_000, "b").unwrap();
+        paused.progress.as_mut().unwrap().moves = false;
+        sent.next(Some(paused), None, 1, after(3_000));
+        assert_eq!(
+            at(sent.next(strip(5_000, "b"), None, 1, after(5_000))),
+            Some(5_000)
         );
         let cover = Some(Arc::new(vec![1]));
         assert!(sent

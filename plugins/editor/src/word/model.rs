@@ -217,12 +217,13 @@ fn read_par(el: &El, src: &str) -> Par {
     let mut par = Par {
         src: Some(src.into()),
         attrs: el.attrs.clone(),
-        props: Rc::new(El::new("w:pPr")),
+        props: Rc::new(
+            el.find("w:pPr")
+                .cloned()
+                .unwrap_or_else(|| El::new("w:pPr")),
+        ),
         items: Vec::new(),
     };
-    if let Some(props) = el.find("w:pPr") {
-        par.props = Rc::new(props.clone());
-    }
     inline(&el.kids, &mut Vec::new(), &mut par.items);
     par
 }
@@ -426,12 +427,7 @@ fn run(e: &El, within: &[Rc<Wrap>], out: &mut Vec<Item>) {
                 };
                 object(label(kind, &text), picture)
             }
-            "w:ptab" => What::Object(Rc::new(Object {
-                xml: kid.xml(),
-                run: true,
-                label: "　".into(),
-                picture: None,
-            })),
+            "w:ptab" => object("　".into(), None),
             "w:pgNum" | "w:dayLong" | "w:dayShort" | "w:monthLong" | "w:monthShort"
             | "w:yearLong" | "w:yearShort" => object("[域]".into(), None),
             _ => mark(Pair::Keep),

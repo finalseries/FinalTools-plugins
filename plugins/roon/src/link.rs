@@ -1,7 +1,7 @@
 //! The one thread that speaks with the Roon Server: it finds the server, connects, registers this extension, listens to
 //! the zones and does what the person asks. Whatever breaks, it starts over, until it is told to stop.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -181,7 +181,7 @@ pub enum News {
         /// Whether they are remembered: none when they are the ones from before.
         kept: Option<bool>,
     },
-    /// The hotkeys are for the zone from before again, once the process starts anew.
+    /// The local copy of the settings could not be saved.
     Unkept,
     /// The server did not do something that was asked.
     Failed,
@@ -425,13 +425,13 @@ impl<W: Way> Link<W> {
             Order::Keep(output) => {
                 self.kept.output = Some(output.clone());
                 self.kept.shown = Some(output);
-                self.save_shown();
+                self.save_or_warn();
                 return None;
             }
             Order::Shown(output) => {
                 if self.kept.shown.as_ref() != Some(&output) {
                     self.kept.shown = Some(output);
-                    self.save_shown();
+                    self.save_or_warn();
                 }
                 return None;
             }
@@ -443,7 +443,7 @@ impl<W: Way> Link<W> {
             }
             Order::Look(look) => {
                 self.kept.look = look;
-                self.save();
+                self.save_or_warn();
                 return None;
             }
             Order::Choose(server) => {
@@ -481,7 +481,7 @@ impl<W: Way> Link<W> {
         saved
     }
 
-    fn save_shown(&mut self) {
+    fn save_or_warn(&mut self) {
         if !self.save() {
             self.way.tell(News::Unkept);
         }
@@ -728,7 +728,7 @@ impl<W: Way> Link<W> {
             self.kept.server = Some(id.clone());
             self.kept.at = Some(talk.at);
             self.typed = None;
-            self.save();
+            self.save_or_warn();
         }
         self.tries = 0;
         if talk.registered.replace(Instant::now()).is_none() {
@@ -883,9 +883,8 @@ fn image(key: &str, side: u32) -> Value {
 /// The address as typed, with or without a port.
 fn resolve(typed: &str) -> Option<SocketAddr> {
     let first = |found: std::io::Result<std::vec::IntoIter<SocketAddr>>| {
-        let found: BTreeSet<SocketAddr> = found.ok()?.collect();
         // An IPv4 address comes first in this order, and is where a Roon Server listens.
-        found.into_iter().next()
+        found.ok()?.min()
     };
     first(typed.to_socket_addrs()).or_else(|| first((typed, USUAL_PORT).to_socket_addrs()))
 }
@@ -1036,7 +1035,7 @@ mod tests {
         let run = run(&[server(ID, &core)], Kept::default(), HASTY);
         let (mut guest, register) = core.guest();
         let me = register.json();
-        assert_eq!(me["extension_id"], EXTENSION);
+        assert_eq!(me["extension_id"], "com.finalseries.finaltools.roon");
         assert_eq!(me["email"], "");
         assert!(me.get("token").is_none());
         run.news(News::Waiting {
@@ -1457,9 +1456,12 @@ mod tests {
         run.order(Order::Shown("unsaved".into()));
         let failed = run.saved().saved;
         run.news(News::Unkept);
+        run.order(Order::Look(Look::default()));
+        assert_eq!(run.saved().saved, failed + 1);
+        run.news(News::Unkept);
         // Tried once more at the end.
         run.order(Order::Stop);
-        assert_eq!(run.saved().saved, failed + 1);
+        assert_eq!(run.saved().saved, failed + 2);
         run.thread.join().unwrap();
         while guest.next().is_some() {}
     }
@@ -1515,9 +1517,11 @@ mod tests {
     fn the_servers_own_requests_are_answered() {
         let core = Core::new();
         let run = run(&[], known(&core), HASTY);
-        let (mut guest, _) = core.listener(json!([]));
+        let (mut guest, zones) = core.listener(json!([]));
+        assert_eq!(run.zones(), Zones::default());
         let paired = json!({"paired_core_id": ID});
-        // The numbers are those of requests of ours, which stay as they are.
+        // The last request collides with our pending subscription.
+        assert_eq!(zones.request, 2);
         let requests = [
             ("com.roonlabs.ping:1/ping", "Success", Value::Null),
             (
@@ -1542,6 +1546,12 @@ mod tests {
         }
         guest.send(Message::new(Verb::Request, "other:1/thing", 9, None));
         assert_eq!(guest.next().unwrap().name, "InvalidRequest");
+        guest.go_on(
+            &zones,
+            "Changed",
+            json!({"zones_added": [zone(1, "playing", "A", 30)]}),
+        );
+        assert_eq!(run.zones().all.len(), 1);
         run.stop(guest);
     }
 

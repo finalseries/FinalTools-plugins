@@ -143,7 +143,6 @@ pub fn answer(
     }
 }
 
-/// `Said` of a text, which may be none.
 fn answered(text: String, cut: bool, steps: &[Value]) -> Said {
     match (text.trim().is_empty(), cut) {
         (false, _) => Said::Answer {

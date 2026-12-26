@@ -252,7 +252,7 @@ pub fn send(
     g.write(question);
     let mut written = false;
     let taken = until(g, TAKE, &mut || step(Step::Writing), |l| {
-        written = l.draft.as_ref().is_some_and(|d| same(d, question));
+        written = l.place == Place::New && l.draft.as_ref().is_some_and(|d| same(d, question));
         written && send_button(&before.buttons, &l.buttons).is_some()
     })?;
     let Some(taken) = taken else {
@@ -270,7 +270,7 @@ pub fn send(
         return Err(Why::NoButton);
     }
     step(Step::Sent);
-    let left = |l: &Look| l.place == Place::Chat || l.draft.as_deref() == Some("");
+    let left = |l: &Look| l.draft.as_deref() == Some("");
     let gone = until(g, LEAVE, &mut || true, left)?;
     gone.map(|_| ()).ok_or(Why::Unsure)
 }
@@ -295,6 +295,7 @@ mod tests {
         /// What the person writes when the link is pressed.
         types: &'static str,
         takes: bool,
+        switch_chat: bool,
         /// What is new once something is written.
         shows: Vec<Button>,
         sends: bool,
@@ -329,6 +330,7 @@ mod tests {
             starts: 1,
             types: "",
             takes: true,
+            switch_chat: false,
             shows: vec![button(3, "Bericht verzenden")],
             sends: true,
             presses: true,
@@ -368,6 +370,9 @@ mod tests {
         fn write(&mut self, text: &str) {
             self.did.push(self.looks.get());
             if self.takes {
+                if self.switch_chat {
+                    self.page.place = Place::Chat;
+                }
                 self.page.draft = Some(text.replace(' ', "\u{a0}"));
                 self.page.buttons.append(&mut self.shows);
             }
@@ -394,6 +399,14 @@ mod tests {
 
     fn ask(app: &mut App) -> Result<(), Why> {
         send(app, QUESTION, |_| true)
+    }
+
+    #[test]
+    fn never_send_a_matching_draft_in_a_different_chat() {
+        let mut app = app(Place::New, "");
+        app.switch_chat = true;
+        assert_eq!(ask(&mut app), Err(Why::NotWritten));
+        assert!(app.pressed.is_empty());
     }
 
     #[test]
@@ -466,7 +479,6 @@ mod tests {
         bare.shows = vec![];
         assert_eq!(ask(&mut bare), Err(Why::NoButton));
 
-        // One alone is not it for that.
         let mut other = app(Place::New, "");
         other.shows = vec![button(3, "使用全螢幕輸入模式"), button(4, "Send feedback")];
         assert_eq!(ask(&mut other), Err(Why::NoButton));
@@ -485,25 +497,18 @@ mod tests {
     }
 
     #[test]
-    fn of_several_new_buttons_the_one_that_says_so_sends() {
-        let mut app = app(Place::New, "");
-        app.shows = vec![button(3, "提示"), button(4, "傳送訊息")];
-        assert_eq!(ask(&mut app), Ok(()));
-        assert_eq!(app.pressed, ["傳送訊息"]);
-    }
-
-    #[test]
     fn the_send_button_is_known_by_its_whole_name() {
-        for name in [
-            "傳送訊息",
-            "发送",
-            "Send message",
-            "Wyślij",
-            "Gönder",
-            "Skicka",
+        for (other, name) in [
+            ("提示", "傳送訊息"),
+            ("Expand", "傳送訊息"),
+            ("Expand", "发送"),
+            ("Expand", "Send message"),
+            ("Expand", "Wyślij"),
+            ("Expand", "Gönder"),
+            ("Expand", "Skicka"),
         ] {
             let mut known = app(Place::New, "");
-            known.shows = vec![button(3, "Expand"), button(4, name)];
+            known.shows = vec![button(3, other), button(4, name)];
             assert_eq!(ask(&mut known), Ok(()), "{name}");
             assert_eq!(known.pressed, [name]);
         }

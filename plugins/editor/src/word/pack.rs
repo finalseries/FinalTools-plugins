@@ -105,8 +105,9 @@ impl Pack {
         let part = zip.by_name(name).ok()?;
         let mut out = Vec::new();
         // The size it says it has may be a lie.
-        part.take(LARGEST).read_to_end(&mut out).ok()?;
-        Some(out)
+        let size = part.size();
+        part.take(size + 1).read_to_end(&mut out).ok()?;
+        (out.len() as u64 == size).then_some(out)
     }
 
     fn text(&self, name: &str) -> Option<String> {
@@ -283,15 +284,26 @@ pub fn kind(pack: &Pack, parts: &Parts, kind: &str) -> Option<String> {
 }
 
 impl Now<'_> {
+    fn absent(&self, name: &str) -> Option<bool> {
+        Some(
+            !self.parts.contains_key(name)
+                && archive(&self.pack.bytes)?.index_for_name(name).is_none(),
+        )
+    }
+
     pub fn text(&self, name: &str) -> Option<String> {
         text(self.pack, self.parts, name)
     }
 
     /// Changes the root element of a part. `new` is the part when there is none.
     pub fn edit(&mut self, name: &str, new: &str, change: impl FnOnce(&mut El)) -> Option<()> {
-        let text = self.text(name).unwrap_or_else(|| new.into());
+        let text = match self.text(name) {
+            Some(text) => text,
+            None if self.absent(name)? => new.into(),
+            None => return None,
+        };
         let at = xml::begin(&text)?;
-        let mut root = xml::element(&text, at)?.0;
+        let mut root = xml::root(&text)?;
         change(&mut root);
         let mut out = text[..at].to_owned();
         root.write(&mut out);
@@ -349,6 +361,9 @@ impl Now<'_> {
             return Some(there);
         }
         let part = resolve(&self.pack.main, &format!("{name}.xml"));
+        if !self.absent(&part)? {
+            return None;
+        }
         self.parts.insert(part.clone(), new.as_bytes().into());
         self.declare(&part, mime)?;
         self.relate(name, &format!("{name}.xml"), false)?;
@@ -515,6 +530,38 @@ mod tests {
             assert!(targets.by_id.get().is_some());
             assert_eq!(targets.get(first), expected);
         }
+    }
+
+    #[test]
+    fn only_absent_relationships_are_initialized() {
+        let bytes = new();
+        let mut original = archive(&bytes).unwrap();
+        let name = "word/_rels/document.xml.rels";
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..original.len() {
+            let part = original.by_index_raw(i).unwrap();
+            if part.name().unwrap() != name {
+                zip.raw_copy_file(part).unwrap();
+            }
+        }
+        let pack = Pack::open(zip.finish().unwrap().into_inner().into()).unwrap();
+        let mut parts = Parts::new();
+        let mut now = Now {
+            pack: &pack,
+            parts: &mut parts,
+        };
+        let id = now
+            .relate("hyperlink", "https://example.com", true)
+            .unwrap();
+        assert_eq!(
+            target(&pack, now.parts, &id).as_deref(),
+            Some("https://example.com")
+        );
+        now.parts.insert(name.into(), (&b"\x80"[..]).into());
+        assert!(now
+            .relate("hyperlink", "https://example.com", true)
+            .is_none());
+        assert_eq!(&*now.parts[name], b"\x80");
     }
 
     #[test]

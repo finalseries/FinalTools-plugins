@@ -292,12 +292,9 @@ impl Writer<'_> {
     fn runs(&mut self, runs: &[Inline], at: At, bold: bool) -> String {
         let mut out = String::new();
         for run in flat(runs) {
-            let link = run.marks.link.as_ref().filter(|l| outside(&l.href));
-            let marks = Marks {
-                bold: run.marks.bold || bold,
-                link: link.cloned(),
-                ..run.marks.clone()
-            };
+            let mut marks = run.marks;
+            marks.bold |= bold;
+            marks.link = marks.link.filter(|l| outside(&l.href));
             let mut inside = look(&marks, at.quote);
             match &run.what {
                 What::Text(text) => put(text, &mut inside),
@@ -311,7 +308,7 @@ impl Writer<'_> {
                 },
             }
             let run = format!("<w:r>{inside}</w:r>");
-            let rel = link.map(|l| self.relations.hyperlink(&l.href));
+            let rel = marks.link.map(|l| self.relations.hyperlink(&l.href));
             out += &match rel {
                 Some(rel) => format!("<w:hyperlink r:id=\"{rel}\">{run}</w:hyperlink>"),
                 None => run,

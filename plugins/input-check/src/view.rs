@@ -12,6 +12,7 @@ mod results;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -73,7 +74,6 @@ impl Default for Panel {
 }
 
 /// What the window does to the world, so that a test has none.
-#[derive(Clone)]
 pub struct Tools {
     /// The test has the keyboard now, or gives it back.
     pub front: Front,
@@ -115,6 +115,8 @@ pub struct View {
     copied: usize,
     just_copied: bool,
     shakes: usize,
+    failed_shake: Option<PadId>,
+    controls: Rc<RefCell<Vec<[f32; 4]>>>,
     _front: Option<Subscription>,
 }
 
@@ -159,6 +161,8 @@ impl View {
             copied: 0,
             just_copied: false,
             shakes: 0,
+            failed_shake: None,
+            controls: Rc::default(),
             _front: front,
         };
         if let Some(look) = look {
@@ -263,6 +267,15 @@ impl View {
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.state.esc;
         self.state = self.book.read();
+        if let Some((slot, ok)) = self.book.take_vibration() {
+            let id = PadId::Xbox(slot);
+            if self.state.pad().is_some_and(|p| p.id == id && p.there) {
+                self.failed_shake = (!ok).then_some(id);
+                if ok {
+                    self.shakes += 1;
+                }
+            }
+        }
         let (touched, count) = self.state.touched;
         if count != self.counted {
             self.counted = count;
@@ -326,32 +339,44 @@ impl View {
         if !self.locked {
             self.lock(window, cx);
         }
+        self.failed_shake = None;
         cx.notify();
     }
 
     /// `id` is the pad that the button was drawn for. By now another may be shown.
-    fn shake(&mut self, id: PadId, side: usize, cx: &mut Context<Self>) {
-        let mut slot = None;
+    fn shake(&mut self, id: PadId, side: usize, _: &mut Context<Self>) {
+        let PadId::Xbox(slot) = id else { return };
+        let mut current = false;
         self.book.write(|s| {
-            if let Some(pad) = s.pad_mut().filter(|p| p.there && p.id == id) {
-                if let PadId::Xbox(of) = pad.id {
-                    pad.shaken[side] = true;
-                    slot = Some(of);
-                }
-            }
-            slot.is_some()
+            current = s.pad().is_some_and(|p| p.there && p.id == id);
+            false
         });
-        if let Some(slot) = slot {
+        if current {
             (self.tools.shake)(slot, side);
-            self.shakes += 1;
-            cx.notify();
         }
     }
 
     /// Something to press. What is behind it does not hear of the click, which is no test of the mouse.
     fn pressable(&self, id: impl Into<ElementId>) -> Stateful<Div> {
+        let controls = self.controls.clone();
         div()
             .id(id)
+            .relative()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let scale = window.scale_factor();
+                        let end = bounds.bottom_right();
+                        let rect = [bounds.origin.x, bounds.origin.y, end.x, end.y];
+                        controls
+                            .borrow_mut()
+                            .push(rect.map(|p| f32::from(p) * scale));
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .inset_0(),
+            )
             .flex()
             .items_center()
             .justify_center()
@@ -368,7 +393,7 @@ impl View {
             .h(px(28.))
             .rounded(px(7.))
             .bg(theme::chosen())
-            .shadow(vec![shadow(0., 1., 3., 0x00000033)])
+            .shadow(vec![shadow(0., 1., 3., gpui::rgba(0x00000033).into())])
             .when(at.is_none(), |d| d.invisible());
         // It goes a little too far and comes back.
         let spring = SpringAnimation::new(SpringConfig::new(420., 32., 1.));
@@ -503,16 +528,13 @@ impl View {
         let restore = window.is_maximized();
         let button = |id: &'static str, area, path: &'static str| {
             let close = area == WindowControlArea::Close;
-            div()
-                .id(id)
-                .occlude()
+            self.pressable(id)
                 .window_control_area(area)
                 .w(px(46.))
                 .h(px(32.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .group(id)
                 .hover(|d| d.bg(if close { theme::close() } else { theme::well() }))
                 .child(drawing((10., 10.), 1., move |sheet, window, _| {
                     sheet.line(path, 1., theme::ink(), window);
@@ -756,6 +778,18 @@ impl View {
 
     fn metrics(&self) -> Vec<Div> {
         let state = &self.state;
+        if let Some(warning) = self.book.warning() {
+            return vec![metric(None, warning).text_color(theme::orange())];
+        }
+        if self.device == Some(Device::Pad)
+            && state
+                .pad()
+                .is_some_and(|p| p.there && self.failed_shake == Some(p.id))
+        {
+            return vec![
+                metric(None, "手柄没有接受震动指令，请检查连接后重试").text_color(theme::orange())
+            ];
+        }
         if !self.locked {
             return vec![metric(None, "「注意」只是提醒，没按过的不算坏")];
         }
@@ -805,7 +839,15 @@ impl View {
                 let seen = pad.buttons.iter().count();
                 let mut all = vec![
                     metric(Some(part(seen, pad.all().len())), "个键有反应"),
-                    rate(&pad.rate, "回报率，动一动摇杆", false),
+                    rate(
+                        &pad.rate,
+                        if pad.parts.sticks.contains(&true) {
+                            "回报率，动一动摇杆"
+                        } else {
+                            "回报率，按几下手柄键"
+                        },
+                        false,
+                    ),
                 ];
                 if let Some(battery) = say::battery(pad.battery) {
                     all.push(metric(Some(div().child(battery)), "电量"));
@@ -818,6 +860,9 @@ impl View {
 
 impl Render for View {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.controls.borrow_mut().clear();
+        let controls = self.controls.clone();
+        let book = self.book.clone();
         let font = Font {
             family: "Segoe UI Variable Display".into(),
             features: Default::default(),
@@ -858,33 +903,27 @@ impl Render for View {
             .child(self.head())
             .child(self.stage(window, cx))
             .child(self.foot(window, cx))
+            .child(
+                canvas(
+                    move |_, _, _| {
+                        book.controls(std::mem::take(&mut *controls.borrow_mut()));
+                    },
+                    |_, _, _, _| (),
+                )
+                .absolute()
+                .size_full(),
+            )
     }
 }
 
 /// A shadow outside: how far right, how far down, how soft, and its colour.
-fn shadow(x: f32, y: f32, soft: f32, color: impl IntoShade) -> BoxShadow {
+fn shadow(x: f32, y: f32, soft: f32, color: Hsla) -> BoxShadow {
     BoxShadow {
-        color: color.shade(),
+        color,
         offset: point(px(x), px(y)),
         blur_radius: px(soft),
         spread_radius: px(0.),
         inset: false,
-    }
-}
-
-trait IntoShade {
-    fn shade(self) -> Hsla;
-}
-
-impl IntoShade for u32 {
-    fn shade(self) -> Hsla {
-        gpui::rgba(self).into()
-    }
-}
-
-impl IntoShade for Hsla {
-    fn shade(self) -> Hsla {
-        self
     }
 }
 

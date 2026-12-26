@@ -42,12 +42,12 @@ pub mod zones;
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{RecordOutcome, RequestId, ToPlugin};
+use ft_plugin_guest::core::protocol::{Level, RecordOutcome, RequestId, SaveOutcome, ToPlugin};
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin, Remote};
@@ -124,6 +124,7 @@ struct Open {
     bell: Arc<Mutex<Option<Bell>>>,
     /// Whether the host keeps records, and hands them out: only since the plug-in was chosen.
     keeps: Arc<AtomicBool>,
+    latest: Arc<AtomicU32>,
 }
 
 /// What the window is for, while it is open.
@@ -152,7 +153,7 @@ struct Out {
     player: Arc<Mutex<Player>>,
     remote: Remote,
     keeps: Arc<AtomicBool>,
-    saved: u32,
+    latest: Arc<AtomicU32>,
     store: Store,
     hotkeys: Arc<Mutex<Hotkeys>>,
     away: Sender<Say>,
@@ -173,15 +174,14 @@ impl Way for Out {
 
     fn save(&mut self, kept: &Kept) -> bool {
         if self.keeps.load(Ordering::Relaxed) {
-            self.saved += 1;
-            self.remote.save(RequestId(self.saved), &kept.write());
+            let request = self.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            self.remote.save(RequestId(request), &kept.write());
         }
         self.store.write(kept)
     }
 
     fn keys(&mut self, keys: &Keys) -> Vec<Press> {
-        let hotkeys = self.hotkeys.lock();
-        hotkeys.unwrap_or_else(PoisonError::into_inner).set(keys)
+        lock(&self.hotkeys).set(keys)
     }
 
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server> {
@@ -306,11 +306,12 @@ impl Engine {
             strip::show(player.clone(), remote, rings);
             lyrics::follow(player.clone(), lyrics::internet(), rings_too);
         }
+        let latest = Arc::new(AtomicU32::new(0));
         let out = Out {
             player: player.clone(),
             remote: remote.clone(),
             keeps: keeps.clone(),
-            saved: 0,
+            latest: latest.clone(),
             store: self.store.clone(),
             hotkeys: self.hotkeys.clone(),
             away: self.away.clone(),
@@ -334,6 +335,7 @@ impl Engine {
             gone,
             bell,
             keeps,
+            latest,
         });
     }
 
@@ -386,6 +388,19 @@ impl Plugin for Roon {
                     remote: host.remote(),
                 };
                 app::ask(Ask::Show(self.0.clone(), Box::new(begin), host.dark()));
+            }
+            ToPlugin::Saved { request, outcome } if !matches!(outcome, SaveOutcome::Saved) => {
+                let engine = lock(&self.0);
+                if engine
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.latest.load(Ordering::Relaxed) == request.0)
+                {
+                    host.remote().notify(
+                        "FinalTools 未能保存 Roon 设置，重新打开后可能恢复原状",
+                        Level::Warning,
+                    );
+                }
             }
             // What was typed after the keyword.
             ToPlugin::Input { text } => app::ask(Ask::Search(text)),
@@ -490,7 +505,10 @@ mod tests {
 
     /// Closes it and waits for the end.
     fn close(roon: &mut Engine) {
-        let _ = roon.close().unwrap().recv_timeout(LAST);
+        assert_eq!(
+            roon.close().unwrap().recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     /// Waits until there is a zone to show.

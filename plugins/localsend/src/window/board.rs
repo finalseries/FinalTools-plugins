@@ -11,7 +11,7 @@ use gpui::prelude::*;
 use gpui::{
     canvas, div, img, linear_color_stop, linear_gradient, point, px, rgba, uniform_list, Animation,
     AnimationExt, AnyElement, App, ClickEvent, Context, DispatchPhase, Div, Entity, ExternalPaths,
-    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, PathBuilder, PathPromptOptions, Pixels, PlatformInput, Point, Role,
     ScrollHandle, SharedString, Stateful, Subscription, Task, Toggled, UniformListScrollHandle,
     Window, WindowControlArea,
@@ -223,8 +223,8 @@ impl BoardView {
 
     fn home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = match self.picks.is_empty() {
-            _ if self.pin_of.is_some() => self.pin.read(cx).focus(),
-            true => self.words.read(cx).focus(),
+            _ if self.pin_of.is_some() => self.pin.read(cx).focus_handle(cx),
+            true => self.words.read(cx).focus_handle(cx),
             false => self.focus.clone(),
         };
         window.focus(&focus, cx);
@@ -275,7 +275,6 @@ impl BoardView {
         if now == self.pin_of {
             return;
         }
-        let had = self.pin_of.is_some();
         self.pin_of = now;
         self.pin.update(cx, |f, cx| f.set("", cx));
         if now.is_some() {
@@ -288,9 +287,7 @@ impl BoardView {
                 self.row_to(to);
             }
         }
-        if had || now.is_some() {
-            self.home(window, cx);
-        }
+        self.home(window, cx);
     }
 
     fn turn(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -301,7 +298,7 @@ impl BoardView {
             Page::Main => self.home(window, cx),
             Page::Settings => window.focus(&self.focus, cx),
             Page::Address => {
-                let focus = self.address.read(cx).focus();
+                let focus = self.address.read(cx).focus_handle(cx);
                 window.focus(&focus, cx);
             }
         }
@@ -325,6 +322,7 @@ impl BoardView {
     fn give_pin(&mut self, cx: &mut Context<Self>) {
         let pin = self.pin.read(cx).text().trim().to_owned();
         if let Some(id) = self.pin_of.filter(|_| !pin.is_empty()) {
+            self.pin.update(cx, |f, cx| f.set("", cx));
             (self.say)(Act::Pin(id, pin));
         }
     }
@@ -797,7 +795,7 @@ impl BoardView {
             4 => ((160., 98. - less / 2.), 14., false),
             _ => ((112., 98. - less / 2.), 14., false),
         };
-        let held = picks.first().map(|p| {
+        let held = picks.first().and_then(|p| {
             let place = match picks.len() <= TILES {
                 true => (place.0 - 2., place.1 - 2.),
                 false => (SMALL, SMALL),
@@ -805,7 +803,6 @@ impl BoardView {
             let points = Self::points(place, window);
             self.pictures.get((p.id, points), &p.path)
         });
-        let held = held.flatten();
         // All of them go to a device together.
         let carried = |d: Stateful<Div>| {
             d.on_drag(Carried, move |_, at, _, cx| {

@@ -11,6 +11,7 @@ use super::*;
 struct Desk {
     apps: Vec<Who>,
     busy: bool,
+    launch_failed: bool,
     /// What was copied and opened, in order.
     did: Arc<Mutex<Vec<String>>>,
 }
@@ -27,8 +28,9 @@ impl Desktop for Desk {
         !self.busy
     }
 
-    fn browse(&self, url: &str) {
+    fn browse(&self, url: &str) -> bool {
         self.did.lock().unwrap().push(format!("open {url}"));
+        !self.launch_failed
     }
 }
 
@@ -144,7 +146,12 @@ fn asked() -> Vec<(RequestId, String, Vec<Header>, Value)> {
             url,
             headers,
             ..
-        } => Some((request, url, headers, serde_json::from_slice(&body).ok()?)),
+        } => Some((
+            request,
+            url,
+            headers,
+            serde_json::from_slice(&body).expect("JSON request body"),
+        )),
         _ => None,
     };
     sent().into_iter().filter_map(http).collect()
@@ -351,6 +358,21 @@ fn what_enter_will_do_is_said_before_and_done() {
 }
 
 #[test]
+fn a_failed_launch_keeps_the_question() {
+    let desk = Desk {
+        launch_failed: true,
+        ..Desk::default()
+    };
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "a");
+    assert_eq!(panel.text, "a");
+    assert!(reads(&panel, "trouble").contains("没能打开") && !closed());
+    choose(&mut panel, "who", "claude");
+    act(&mut panel, "ask");
+    assert!(reads(&panel, "trouble").contains("没能打开") && !closed());
+}
+
+#[test]
 fn a_clipboard_that_is_taken_keeps_the_panel() {
     let busy = Desk {
         apps: vec![],
@@ -482,6 +504,14 @@ fn an_earlier_save_that_went_well_counts_when_the_last_did_not() {
     let mut panel = open(&desk(), Some(&here(Who::Claude)));
     act(&mut panel, "settings");
     let mut fill = |key: &str| {
+        assert!(has(&panel, "change_key"));
+        event(
+            &mut panel,
+            Event::Clicked {
+                id: "change_key".into(),
+            },
+        );
+        assert!(has(&panel, "key"));
         let (id, value) = ("key".into(), key.into());
         event(&mut panel, Event::Submitted { id, value });
         saves()[0].0
@@ -502,7 +532,13 @@ fn a_question_is_answered_and_gone_on_with() {
         let mut panel = open(&desk(), Some(&here(who)));
         enter(&mut panel, "天为什么蓝");
         let (request, url, headers, _) = asked().remove(0);
-        assert_eq!(url, api::endpoint(who));
+        let expected = match who {
+            Who::Gemini => "https://generativelanguage.googleapis.com/v1beta/interactions",
+            Who::Claude => "https://api.anthropic.com/v1/messages",
+            Who::ChatGpt => "https://api.openai.com/v1/responses",
+            Who::Grok => "https://api.x.ai/v1/responses",
+        };
+        assert_eq!(url, expected);
         assert!(headers.iter().any(|h| h.value.ends_with(key(who))));
         // Neither asked again nor thrown away.
         enter(&mut panel, "天为什么蓝");
@@ -518,7 +554,8 @@ fn a_question_is_answered_and_gone_on_with() {
         reply(&mut panel, request, 200, &answer(who, "也是"));
         let tree = format!("{:?}", panel.tree());
         assert!(
-            tree.find("晚霞呢") < tree.find("天为什么蓝"),
+            tree.find("晚霞呢").expect("new question")
+                < tree.find("天为什么蓝").expect("first question"),
             "the newest first"
         );
         act(&mut panel, "new");
@@ -580,7 +617,7 @@ fn the_same_question_goes_to_another_who_is_told_nothing_of_the_first() {
     );
     act(&mut panel, "ask");
     let (claude, url, _, body) = asked().remove(0);
-    assert_eq!(url, api::endpoint(Who::Claude));
+    assert_eq!(url, "https://api.anthropic.com/v1/messages");
     assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     // The answers come in any order, each to its own talk.
     reply(&mut panel, gemini, 200, &answer(Who::Gemini, "瑞利散射"));
@@ -718,6 +755,11 @@ fn the_settings_are_those_of_the_one_that_is_chosen() {
 fn a_link_in_an_answer_opens_a_page_and_no_app() {
     let desk = desk();
     let mut panel = open(&desk, Some(&here(Who::Gemini)));
+    enter(&mut panel, "给个链接");
+    let (request, ..) = asked().remove(0);
+    let links = "[app](claude://claude.ai/new?q=x) [web](https://example.com/)";
+    reply(&mut panel, request, 200, &answer(Who::Gemini, links));
+    assert_eq!(reads(&panel, "a.0"), links);
     for link in ["claude://claude.ai/new?q=x", "https://example.com/"] {
         let (id, link) = ("a.0".into(), link.into());
         event(&mut panel, Event::LinkClicked { id, link });
@@ -736,6 +778,41 @@ fn a_long_talk_still_fits_the_panel() {
         assert!(can(&panel, "copy") && has(&panel, &format!("a.{i}")));
     }
     assert!(has(&panel, "older"));
+}
+
+#[test]
+fn many_short_turns_fit_the_component_limit() {
+    let panel = long_talk(500, "一");
+    let tree = panel.tree();
+    assert_eq!(tree.check(), Ok(()));
+    assert!(tree.find("a.499").is_some() && tree.find("older").is_some());
+}
+
+fn long_talk(count: usize, text: &str) -> Panel {
+    let who = Who::ChatGpt;
+    let mut panel = open(&desk(), Some(&here(who)));
+    let body = answer(who, text).to_string();
+    let turn = api::answer(who, who.model("").id, "first", 200, body.as_bytes()).unwrap();
+    panel.talk_mut().turns = vec![turn; count];
+    panel
+}
+
+#[test]
+fn the_whole_answer_panel_fits_one_frame_without_losing_context() {
+    use ft_plugin_guest::core::wire;
+
+    for (count, text) in [(12, "问".repeat(29_999)), (18, "\\".repeat(29_100))] {
+        let mut panel = long_talk(count, &text);
+        let tree = panel.tree();
+        assert_eq!(tree.check(), Ok(()));
+        let frame = wire::encode(&FromPlugin::Ui { tree }, &[]);
+        assert!(wire::fits(&frame), "{} bytes", frame.len());
+        assert!(has(&panel, "older") && !has(&panel, "a.0"));
+        assert_eq!(reads(&panel, &format!("a.{}", count - 1)), text);
+        panel.ask("next".into());
+        let (_, _, _, body) = asked().remove(0);
+        assert_eq!(body["input"].as_array().unwrap().len(), 2 * count + 1);
+    }
 }
 
 #[test]

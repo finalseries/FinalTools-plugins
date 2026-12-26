@@ -188,7 +188,7 @@ impl Board {
             }));
         }
         let look = lock(&running.player).look();
-        let board = Board {
+        let mut board = Board {
             finder: Finder::new(running.orders, bell),
             player: running.player,
             covers: Covers::default(),
@@ -216,9 +216,9 @@ impl Board {
             panel: panel.map(|place| panel::Panel::new(place, look.lyrics)),
             _kept: kept,
         };
-        match look.small || board.panel.is_some() {
-            true => window.focus(&board.own, cx),
-            false => window.focus(&board.search.focus_handle(cx), cx),
+        board.heard((Vec::new(), Vec::new()), window, cx);
+        if board.panel.is_some() {
+            window.focus(&board.own, cx);
         }
         board
     }
@@ -239,12 +239,14 @@ impl Board {
 
     /// To the field that is there.
     fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let lone = matches!(self.player().view(), View::Found { .. });
         let to = match () {
             () if self.panel.is_some() => self.own.clone(),
             () if Self::is_small(window) || self.setting.is_some() => self.own.clone(),
-            () if lone && !self.keys => self.address.focus_handle(cx),
-            () => self.search.focus_handle(cx),
+            () if self.keys || self.player().shown().is_some() => self.search.focus_handle(cx),
+            () if matches!(self.player().view(), View::Found { .. }) => {
+                self.address.focus_handle(cx)
+            }
+            () => self.own.clone(),
         };
         if !to.is_focused(window) {
             window.focus(&to, cx);
@@ -267,17 +269,12 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (losses, wanted, lone, look) = {
+        let (losses, wanted, look) = {
             let player = self.player();
             let playing = player.shown().and_then(|z| z.playing.as_ref());
             let wanted = playing.and_then(|p| p.image.clone());
             let live = player.live().is_some();
-            (
-                player.losses(),
-                wanted.map(|w| (w, live)),
-                matches!(player.view(), View::Found { .. }),
-                player.look(),
-            )
+            (player.losses(), wanted.map(|w| (w, live)), player.look())
         };
         if self.panel.is_none() && self.front != look.front {
             // It was chosen in the panel.
@@ -308,7 +305,7 @@ impl Board {
             self.say(told, cx);
         }
         self.search_if_waiting();
-        if self.panel.is_none() && lone != self.address.focus_handle(cx).is_focused(window) {
+        if self.panel.is_none() {
             self.focus(window, cx);
         }
         cx.notify();
@@ -406,12 +403,7 @@ impl Board {
     ) {
         let text = crate::zones::clean(field.read(cx).text());
         match said {
-            Said::Changed if text.is_empty() => {
-                self.typed += 1;
-                self.waits = None;
-                self.chosen = None;
-                self.finder.clear();
-            }
+            Said::Changed if text.is_empty() => self.clear_search(),
             Said::Changed => self.search_soon(text, cx),
             Said::Enter => self.entered(text, cx),
             Said::Space => self.play_or_pause(),
@@ -492,11 +484,15 @@ impl Board {
         cx.notify();
     }
 
-    fn leave_search(&mut self, cx: &mut Context<Self>) {
+    fn clear_search(&mut self) {
         self.typed += 1;
         self.waits = None;
         self.chosen = None;
         self.finder.clear();
+    }
+
+    fn leave_search(&mut self, cx: &mut Context<Self>) {
+        self.clear_search();
         self.search.update(cx, |field, cx| field.set("", cx));
     }
 
@@ -699,23 +695,21 @@ impl Board {
     }
 
     fn moved(&mut self, e: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.held.is_none() {
-            return;
-        }
+        let Some(held) = &mut self.held else { return };
         if e.pressed_button != Some(MouseButton::Left) {
             // It was let go of outside.
             return self.let_go(e.position, cx);
         }
         let bar = self.song_bar.get();
-        match &mut self.held {
-            Some(Held::Song(_, part)) => *part = parts::part(bar, e.position),
-            Some(Held::Volume {
+        match held {
+            Held::Song(_, part) => *part = parts::part(bar, e.position),
+            Held::Volume {
                 zone,
                 output,
                 place,
                 from,
                 moved,
-            }) => {
+            } => {
                 *moved |= f32::from(e.position.x - from.x).abs() > MOVED;
                 if *moved {
                     let (zone, output) = (zone.clone(), output.clone());
@@ -724,7 +718,6 @@ impl Board {
                     self.follow(window, cx);
                 }
             }
-            None => {}
         }
         cx.notify();
     }

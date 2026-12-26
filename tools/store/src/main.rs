@@ -32,9 +32,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+pub use self::zip::is_plain_name as is_entry_name;
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, ZipWriter};
-use ft_plugin_core::manifest::{self, Manifest, Plugin};
+use ft_plugin_core::manifest::{self, Plugin};
 use page::{Image, Page, Shot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -242,11 +243,6 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// A zip entry's name: 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no folder.
-pub fn is_entry_name(s: &str) -> bool {
-    zip::is_plain_name(s)
 }
 
 /// Pack a plug-in: `plugin.json` from `folder`, the program as the manifest's `entry`, the icon as the manifest's
@@ -527,17 +523,6 @@ pub fn verify_bytes(
     Ok((plugin, entries))
 }
 
-/// The manifest inside a package, as text, so the index copies its fields byte for byte.
-fn manifest_in(entries: &[zip::Entry]) -> Result<Manifest, String> {
-    let text = entries
-        .iter()
-        .find(|e| e.name == manifest::FILE)
-        .ok_or("no plugin.json")?;
-    let text =
-        std::str::from_utf8(&text.data).map_err(|_| "plugin.json is not UTF-8".to_string())?;
-    serde_json::from_str(text).map_err(|e| format!("plugin.json: {e}"))
-}
-
 /// The index of `zips`, each verified, with the download address each will have once released under its tag.
 pub fn index(
     zips: &[PathBuf],
@@ -564,12 +549,11 @@ pub fn index(
                 plugin.id
             ));
         }
-        // The index copies the manifest's own fields, not the checked form, so they match byte for byte.
-        let m = manifest_in(&entries).map_err(|e| format!("{}: {e}", zip.display()))?;
         // Keep only the icon's metadata for the page. Reading the zip again would also
         // inflate the entire program a second time and could observe a different package.
         let tag = package_tag(&plugin);
-        let icon = if let Some(name) = m.icon {
+        let file = package_file(&plugin);
+        let icon = if let Some(name) = plugin.icon {
             let url = format!("{RELEASES}/{tag}/{name}");
             if pages.is_some() {
                 let icon = entries
@@ -577,7 +561,7 @@ pub fn index(
                     .find(|e| e.name == name)
                     .ok_or_else(|| format!("{}: no icon", zip.display()))?;
                 icons.insert(
-                    m.id.clone(),
+                    plugin.id.clone(),
                     Image {
                         url: url.clone(),
                         size: icon.data.len() as u64,
@@ -590,24 +574,22 @@ pub fn index(
             None
         };
         drop(entries);
-        let sha256 = sha256(&bytes);
-        let file = package_file(&plugin);
         plugins.push(Entry {
-            id: m.id,
-            name: m.name,
-            version: m.version,
-            author: m.author,
-            description: m.description,
-            api: m.api,
-            keywords: m.keywords,
-            panel: m.panel,
-            background: m.background,
+            id: plugin.id,
+            name: plugin.name,
+            version: plugin.version.to_string(),
+            author: plugin.author,
+            description: plugin.description,
+            api: plugin.api,
+            keywords: plugin.keywords,
+            panel: plugin.panel,
+            background: plugin.background,
             icon,
             page: None,
             package: Package {
                 url: format!("{RELEASES}/{tag}/{file}"),
                 size: bytes.len() as u64,
-                sha256,
+                sha256: sha256(&bytes),
             },
         });
     }
@@ -773,6 +755,7 @@ mod tests {
         }
     }
 
+    const ICON_FIELD: &str = ",\n  \"icon\": \"icon.png\"";
     const MANIFEST: &str = r#"{
   "api": 2,
   "id": "echo",
@@ -896,6 +879,7 @@ mod tests {
         let (_, entries) = verify_bytes(&std::fs::read(&zip).unwrap(), None).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["plugin.json", "echo.exe", "icon.png", "LICENSE"]);
+        assert_eq!(entries[0].data, MANIFEST.as_bytes());
         let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         assert_eq!(
             archive.by_name("icon.png").unwrap().compression(),
@@ -941,26 +925,6 @@ mod tests {
                 && value["plugins"][0].get("permissions").is_none()
         );
         assert!(value["plugins"][0].get("icon").is_some());
-    }
-
-    #[test]
-    fn the_manifest_in_the_index_is_the_package_s_byte_for_byte() {
-        let s = Scratch::new("verbatim");
-        let folder = plugin_folder(&s);
-        let zip = pack(
-            &folder,
-            &s.path("echo.exe"),
-            Some(&s.path("icon.png")),
-            &[],
-            &s.path("dist"),
-        )
-        .unwrap();
-        let (_, entries) = verify_bytes(&std::fs::read(&zip).unwrap(), None).unwrap();
-        let m = manifest_in(&entries).unwrap();
-        assert_eq!(
-            manifest::encode(&m),
-            manifest::encode(&serde_json::from_str::<Manifest>(MANIFEST).unwrap())
-        );
     }
 
     /// A plug-in's `store.json` becomes its page, held to FinalTools' own rules; the icon is the package's, and the
@@ -1056,15 +1020,14 @@ mod tests {
     #[test]
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-        let mut seen = 0;
+        let s = Scratch::new("pages");
+        std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
+        let mut zips = Vec::new();
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
             if folder.join("UNRELEASED").exists() {
                 continue;
             }
-            let id = folder.file_name().unwrap().to_str().unwrap().to_string();
-            let s = Scratch::new(&format!("own-{id}"));
-            std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
             let zip = pack(
                 &folder,
                 &s.path("p.exe"),
@@ -1073,14 +1036,19 @@ mod tests {
                 &s.path("dist"),
             )
             .unwrap();
-            let zips = [zip];
-            let index = index(&zips, 1, Some((&plugins, &s.path("images")))).unwrap();
-            let expected = sha256(&std::fs::read(folder.join("icon.png")).unwrap());
-            let page = index.plugins[0].page.as_ref().expect("missing store page");
-            assert_eq!(page.icon.as_ref().unwrap().sha256, expected, "{id}");
-            seen += 1;
+            zips.push(zip);
         }
-        assert!(seen > 0);
+        zips.sort_by(|a, b| b.cmp(a));
+        let index = index(&zips, 1, Some((&plugins, &s.path("images")))).unwrap();
+        assert!(!index.plugins.is_empty());
+        assert!(index.plugins.is_sorted_by(|a, b| a.id < b.id));
+        for entry in index.plugins {
+            let page = entry
+                .page
+                .unwrap_or_else(|| panic!("{} has no store.json", entry.id));
+            let bytes = std::fs::read(plugins.join(&entry.id).join("icon.png")).unwrap();
+            assert_eq!(page.icon.unwrap().sha256, sha256(&bytes), "{}", entry.id);
+        }
     }
 
     /// The installer's reader is the one that decides: what it refuses, though the zip crate reads it, neither command
@@ -1088,9 +1056,7 @@ mod tests {
     #[test]
     fn verify_and_index_read_with_the_installers_reader() {
         let s = Scratch::new("installer-rules");
-        let good = MANIFEST
-            .replace("  \"icon\": \"icon.png\"\n", "")
-            .replace("true,\n", "true\n");
+        let good = MANIFEST.replace(ICON_FIELD, "");
         let path = s.path("echo-0.2.0.zip");
         let check = |more: &[(&str, &[u8])], zip64: bool| {
             let mut w = ZipWriter::new(File::create(&path).unwrap());
@@ -1115,6 +1081,11 @@ mod tests {
             verified
         };
         assert_eq!(check(&[("LICENSE", b"MIT")], false), Ok(()));
+        let single = index(std::slice::from_ref(&path), 1, None).unwrap();
+        assert!(single.plugins[0].icon.is_none());
+        assert!(index(&[path.clone(), path.clone()], 1, None)
+            .unwrap_err()
+            .contains("a second package of echo"));
         assert!(check(&[], true).unwrap_err().contains("zip64"));
         assert!(check(&[("ECHO.EXE", PROGRAM)], false)
             .unwrap_err()
@@ -1277,9 +1248,7 @@ mod tests {
             path
         };
         let exe = PROGRAM;
-        let good = MANIFEST
-            .replace("  \"icon\": \"icon.png\"\n", "")
-            .replace("true,\n", "true\n");
+        let good = MANIFEST.replace(ICON_FIELD, "");
         let ok = write(
             "echo-0.2.0.zip",
             &[

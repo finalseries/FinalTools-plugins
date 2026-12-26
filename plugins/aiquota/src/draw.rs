@@ -119,6 +119,7 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
     let name = account.service.name();
     let mut words = match (&limits[..], of.failure) {
         ([], Some(failure)) if !of.busy => failure.words(account.service),
+        ([], None) if !of.busy && reading.is_some() => format!("{name} 待更新"),
         ([], _) => format!("{name} 正在查询……"),
         (limits, _) => {
             let each = limits.iter().map(|l| format!("{}剩 {}%", l.name(), l.left));
@@ -292,6 +293,7 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     };
     let Some((first, rest)) = limits.split_first() else {
         (dial.label, dial.note) = match of.failure.filter(|_| !of.busy) {
+            None if !of.busy && reading.is_some() => ("待更新".into(), "请按「更新」".into()),
             None | Some(Failure::Missing) => ("正在查询……".into(), String::new()),
             Some(Failure::SignedOut) if account.added() => {
                 let signing = state.signing.is_some();
@@ -358,7 +360,12 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
 fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dial {
     let (account, outcome) = (using.account, using.outcome);
     let none = Reading::default();
-    let reading = state.kept.said.get(&account).unwrap_or(&none);
+    let reading = state
+        .kept
+        .said
+        .get(&account)
+        .filter(|r| r.mail.as_ref() == Some(&using.pending.mail))
+        .unwrap_or(&none);
     let (limits, cards) = (reading.limits(now), reading.cards(now));
     let (name, program) = (account.service.name(), account.service.program());
     let whose = format!("{name} · {}", using.pending.mail);
@@ -390,6 +397,10 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
             let note = format!("{fills}\n每周重置的时间也会跟着改变。\n用掉后不能撤回。你有 {count} 张{expires}。");
             ("使用 1 张重置卡？", note)
         }
+        Some(Outcome::Reset | Outcome::Already) if first.is_none() => (
+            "已经重置",
+            "还没有查到新的额度和重置卡数量，请稍后返回点「更新」。".into(),
+        ),
         Some(Outcome::Reset | Outcome::Already) => (
             "已经重置",
             format!("{left}重置卡还有 {} 张。", cards.len()),
@@ -423,11 +434,12 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
         strong: true,
         ..press("use", label, enabled)
     };
+    let ready = !state.now(account).busy && reading.mail.is_some();
     let buttons = match outcome {
         None if busy => vec![press("back", "取消", false), strong("正在使用……", false)],
-        None if again => vec![press("back", "取消", true), strong("再确认一次", true)],
-        None => vec![press("back", "取消", true), strong("使用重置卡", true)],
-        Some(Outcome::Unsure) => vec![press("back", "返回", true), strong("再确认一次", true)],
+        None if again => vec![press("back", "取消", true), strong("再确认一次", ready)],
+        None => vec![press("back", "取消", true), strong("使用重置卡", ready)],
+        Some(Outcome::Unsure) => vec![press("back", "返回", true), strong("再确认一次", ready)],
         Some(_) => vec![press("back", "完成", true)],
     };
     Dial {

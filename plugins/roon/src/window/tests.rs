@@ -139,6 +139,23 @@ fn open_as(
     (test, board, cx)
 }
 
+#[gpui::test]
+fn opening_on_a_quiet_player_requests_its_cover(cx: &mut TestAppContext) {
+    let (orders, inputs) = channel();
+    let mut player = Player::new(orders.clone(), Arc::new(|| ()));
+    let mut zones = Zones::default();
+    zones.hear("Subscribed", &json!({"zones": [zone(1, "paused", "A", 1)]}));
+    player.news(News::Zones(zones));
+    let running = Running {
+        player: Arc::new(Mutex::new(player)),
+        orders,
+    };
+    let (_board, _cx) = cx.add_window_view(|window, cx| {
+        Board::new(running, Arc::new(|| ()), Rc::default(), None, window, cx)
+    });
+    assert!(inputs.try_iter().any(|i| matches!(i, Input::Order(Order::Picture { side: Side::Large, key, .. }) if key == "cover of A")));
+}
+
 /// With two zones, the first of them playing, and a queue of three.
 fn playing(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
     let (mut t, board, cx) = open(cx);
@@ -427,13 +444,23 @@ fn an_album_opens_and_escape_goes_back_one_at_a_time(cx: &mut TestAppContext) {
 #[gpui::test]
 fn what_was_typed_before_there_is_a_zone_is_searched_for_then(cx: &mut TestAppContext) {
     let (mut t, board, cx) = open(cx);
-    board.update_in(cx, |b, window, cx| b.enter("月光", window, cx));
+    board.update_in(cx, |b, window, cx| {
+        assert!(b.own.is_focused(window));
+        b.enter("月光", window, cx);
+    });
     changed(&board, cx);
     assert!(lock(&t.library).searched.is_empty());
     let two = json!([zone(1, "paused", "A", 1), zone(2, "paused", "B", 1)]);
     t.zones(two, &board, cx);
     assert!(lock(&t.library).searched.is_empty());
+    board.update_in(cx, |b, window, _| assert!(b.own.is_focused(window)));
+    t.news(News::Lost, &board, cx);
+    assert!(cx.debug_bounds("plain-1").is_none());
+    t.news(News::Zones(t.zones.clone()), &board, cx);
     click("plain-1", cx);
+    board.update_in(cx, |b, window, cx| {
+        assert!(b.search.focus_handle(cx).is_focused(window))
+    });
     until(&board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
     assert_eq!(lock(&t.library).searched, ["月光"]);
     assert_eq!(t.ordered(), [Order::Keep("o2".into())]);
@@ -522,8 +549,7 @@ fn it_is_chosen_where_to_play(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn lyrics_are_switched_on_in_the_menu_which_says_what_that_sends(cx: &mut TestAppContext) {
-    let (t, board, cx) = playing(cx);
-    let _ = &t;
+    let (_t, board, cx) = playing(cx);
     click("more", cx);
     assert!(
         cx.debug_bounds("lyrics").is_none(),
@@ -556,7 +582,7 @@ fn hotkeys_are_set_by_pressing_them(cx: &mut TestAppContext) {
     click("more", cx);
     click("keys", cx);
     click("key-play", cx);
-    let wrong = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.wrong.is_some());
+    let wrong = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.wrong.take().is_some());
     for no in ["p", "ctrl-p", "ctrl-alt-;"] {
         cx.simulate_keystrokes(no);
         assert!(wrong(cx), "{no}");

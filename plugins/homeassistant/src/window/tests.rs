@@ -98,9 +98,8 @@ fn services(house: &House) -> Vec<String> {
 }
 
 /// Presses the middle of something that is drawn.
-fn click(name: &str, cx: &mut VisualTestContext) {
-    let name = name.to_owned();
-    let bounds = cx.debug_bounds(Box::leak(name.clone().into_boxed_str()));
+fn click(name: &'static str, cx: &mut VisualTestContext) {
+    let bounds = cx.debug_bounds(name);
     let bounds = bounds.unwrap_or_else(|| panic!("{name} is not there"));
     // Some of it is there only under the pointer.
     cx.simulate_mouse_move(bounds.center(), None, Modifiers::none());
@@ -127,12 +126,16 @@ fn a_person_signs_in_with_the_browser(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(fake.browsed.borrow().len(), 1);
     ready(&board, cx);
-    assert!(
-        folder.0.account()
-            == Some(crate::kept::Account {
-                address: house.address.clone(),
-                key: folder.0.account().unwrap().key,
-            })
+    let client = crate::login::tests::of(&fake.browsed.borrow()[0], "client_id").unwrap();
+    assert_eq!(
+        folder.0.account(),
+        Some(crate::kept::Account {
+            address: house.address.clone(),
+            key: Key::Refresh {
+                token: crate::house::REFRESH.into(),
+                client,
+            },
+        })
     );
     // And out again.
     board.update(cx, |b, _| b.sure = Some((Sure::SignOut, long_ago())));
@@ -360,8 +363,10 @@ fn assist_answers_and_the_panel_takes_over(cx: &mut TestAppContext) {
     let fake = Fake::default();
     let (board, cx) = fake.open(&folder, cx);
     ready(&board, cx);
+    board.update(cx, |b, _| b.sure = Some((Sure::SignOut, long_ago())));
     folder.0.put_ask("打开客厅灯", false);
     board.update_in(cx, |b, w, cx| b.take_ask(w, cx));
+    assert!(board.update(cx, |b, _| b.sure.is_none()));
     cx.simulate_keystrokes("ctrl-j");
     done(&board, cx);
     assert_eq!(house.state().calls[0]["text"], "打开客厅灯");

@@ -1107,8 +1107,7 @@ impl Layouter {
                 };
                 chain.iter().filter_map(move |s| s.el.els().find(of))
             };
-            let all: Vec<&El> = whole.chain(key.1.iter().flat_map(|n| part(n))).collect();
-            for e in all {
+            for e in whole.chain(key.1.iter().flat_map(|n| part(n))) {
                 dress.run.extend(e.find("w:rPr").cloned());
                 dress.par.extend(e.find("w:pPr").cloned());
                 let Some(cell) = e.find("w:tcPr") else {
@@ -1173,10 +1172,10 @@ impl Layouter {
         let usual = [self.twips(108), self.twips(108), 0., 0.];
         let mut pads = usual;
         for (pad, side) in pads.iter_mut().zip(sides) {
-            let all = said.iter().rev();
-            *pad = all
-                .filter_map(|p| margin(p.find("w:tblCellMar"), side))
-                .next()
+            *pad = said
+                .iter()
+                .rev()
+                .find_map(|p| margin(p.find("w:tblCellMar"), side))
                 .unwrap_or(*pad);
         }
 
@@ -1244,10 +1243,15 @@ impl Layouter {
             let mut h = self.twips(least.max(0));
             for (c, cell) in row.cells.iter().enumerate() {
                 let (a, n) = shape.spans[r][c];
-                if edit::merge(cell) == Merge::On && r > 0 {
+                let merge = edit::merge(cell);
+                if merge == Merge::On && r > 0 {
                     continue;
                 }
-                let end = shape.last(table, r, a, n);
+                let end = if merge == Merge::No {
+                    r
+                } else {
+                    shape.last(table, r, a, n)
+                };
                 let at = [r == 0, a + n >= count, end + 1 == table.rows.len(), a == 0];
                 let (dress, mut edges) =
                     self.dress(&work.styles, id.as_deref(), shape.parts(r, a, n), &own, at);
@@ -1305,9 +1309,11 @@ impl Layouter {
             };
             let dy = (at.h - b.tall).max(0.) * f32::from(b.down) / 2.;
             if dy > 0. {
-                out.pars[b.pars.0..b.pars.1]
-                    .iter_mut()
-                    .for_each(|p| p.y += dy);
+                for p in &mut out.pars[b.pars.0..b.pars.1] {
+                    p.y += dy;
+                    p.span.0 += dy;
+                    p.span.1 += dy;
+                }
                 out.rects[b.rects.0..b.rects.1]
                     .iter_mut()
                     .for_each(|r| r.y += dy);
@@ -1436,18 +1442,12 @@ impl Shape {
         while let Some(row) = self.spans.get(last + 1) {
             let on = row.iter().position(|s| *s == (a, n));
             let on = on.map(|c| edit::merge(&table.rows[last + 1].cells[c]));
-            if on != Some(Merge::On)
-                || edit::merge(&table.rows[r].cells[self.at(r, a)]) == Merge::No
-            {
+            if on != Some(Merge::On) {
                 break;
             }
             last += 1;
         }
         last
-    }
-
-    fn at(&self, r: usize, a: usize) -> usize {
-        self.spans[r].iter().position(|s| s.0 == a).unwrap_or(0)
     }
 
     /// The parts of the style that apply to a cell, the most general first.

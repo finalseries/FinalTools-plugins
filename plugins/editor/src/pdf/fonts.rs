@@ -11,7 +11,7 @@ use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 use subsetter::GlyphRemapper;
 
-use super::paper::Paper;
+use super::paper::{name, Paper};
 
 /// A family: what files may call it, how Windows knows it, and its files: plain, bold, slanted and both.
 struct Family {
@@ -466,10 +466,6 @@ impl Set {
         }
         Ok(out)
     }
-}
-
-fn name(text: &str) -> Object {
-    Object::Name(text.into())
 }
 
 /// Letters that change with those beside them or are written to the left. Here each is only put after the one before.

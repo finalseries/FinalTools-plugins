@@ -54,7 +54,6 @@ pub enum Ask {
 }
 
 /// The way from the other threads to that one.
-#[derive(Default)]
 struct Mail {
     letters: Mutex<(VecDeque<Ask>, Option<Waker>)>,
     came: Condvar,
@@ -114,10 +113,8 @@ pub fn run() {
     std::thread::spawn(|| ft_plugin_guest::run::<Roon>());
     // What draws windows takes memory, also without one. Most days begin without.
     let first = loop {
-        match MAIL.wait() {
-            show @ Ask::Show(..) => break show,
-            Ask::Theme(dark) => theme::set_dark(dark),
-            _ => {}
+        if let show @ Ask::Show(..) = MAIL.wait() {
+            break show;
         }
     };
     start(first, true);

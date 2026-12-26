@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use super::model::{glyph, Block, Par};
+use super::model::{glyph, Block};
 use super::xml::{self, El};
 
 /// The order Word's schema has for the properties of a run and of a paragraph. Word refuses files with another.
@@ -494,36 +494,26 @@ fn lay(set: &mut Set, props: &El) {
         };
     }
     if let Some(e) = props.find("w:ind") {
-        let get = |names: [&str; 2], out: &mut i32, chars: Option<&mut i32>| {
-            if let Some(n) = e.number(names[0]).or(e.number(names[1])) {
+        let value = |names: [&str; 2]| e.number(names[0]).or_else(|| e.number(names[1]));
+        let get = |names, out: &mut i32, chars: &mut i32| {
+            if let Some(n) = value(names) {
                 *out = n;
                 // One in characters that was said before is no longer meant.
-                if let Some(chars) = chars {
-                    *chars = 0;
-                }
+                *chars = 0;
             }
         };
-        get(
-            ["w:left", "w:start"],
-            &mut set.left,
-            Some(&mut set.left_chars),
-        );
-        get(
-            ["w:right", "w:end"],
-            &mut set.right,
-            Some(&mut set.right_chars),
-        );
+        get(["w:left", "w:start"], &mut set.left, &mut set.left_chars);
+        get(["w:right", "w:end"], &mut set.right, &mut set.right_chars);
         if let Some(n) = e.number("w:firstLine") {
             (set.first, set.first_chars) = (n, 0);
         }
         if let Some(n) = e.number("w:hanging") {
             (set.first, set.first_chars) = (-n, 0);
         }
-        let chars = |names: [&str; 2]| e.number(names[0]).or(e.number(names[1]));
-        if let Some(n) = chars(["w:leftChars", "w:startChars"]) {
+        if let Some(n) = value(["w:leftChars", "w:startChars"]) {
             set.left_chars = n;
         }
-        if let Some(n) = chars(["w:rightChars", "w:endChars"]) {
+        if let Some(n) = value(["w:rightChars", "w:endChars"]) {
             set.right_chars = n;
         }
         if let Some(n) = e.number("w:firstLineChars") {
@@ -852,31 +842,11 @@ pub fn markers(
     styles: &Styles,
     lists: &Lists,
 ) -> HashMap<Vec<usize>, Marker> {
-    fn each(blocks: &[Rc<Block>], path: &mut Vec<usize>, see: &mut impl FnMut(&[usize], &Par)) {
-        for (i, block) in blocks.iter().enumerate() {
-            path.push(i);
-            match &**block {
-                Block::Par(par) => see(path, par),
-                Block::Held(held) => each(&held.blocks, path, see),
-                Block::Table(table) => {
-                    for (r, row) in table.rows.iter().enumerate() {
-                        for (c, cell) in row.cells.iter().enumerate() {
-                            path.extend([r, c]);
-                            each(&cell.blocks, path, see);
-                            path.truncate(path.len() - 2);
-                        }
-                    }
-                }
-                Block::Raw(_) => {}
-            }
-            path.pop();
-        }
-    }
     let mut out = HashMap::new();
     let mut counter = Counter::default();
     // What a style says about lists is asked for once.
     let mut known: HashMap<Option<String>, Option<(i32, usize)>> = HashMap::new();
-    each(blocks, &mut Vec::new(), &mut |path, par| {
+    super::cut::visit(blocks, |path, par| {
         let own = par.props.find("w:numPr");
         let list = if own.is_some() {
             styles.set(&par.props, &[], lists).list
@@ -925,9 +895,8 @@ mod tests {
 
     #[test]
     fn numbers_as_lists_write_them() {
-        let of = |n, f| number(n, f);
-        assert_eq!(of(14, "upperRoman"), "XIV");
-        assert_eq!(of(28, "lowerLetter"), "bb");
+        assert_eq!(number(14, "upperRoman"), "XIV");
+        assert_eq!(number(28, "lowerLetter"), "bb");
         for (n, text) in [
             (1, "一"),
             (10, "十"),
@@ -936,10 +905,10 @@ mod tests {
             (105, "一百〇五"),
             (110, "一百一十"),
         ] {
-            assert_eq!(of(n, "chineseCounting"), text);
+            assert_eq!(number(n, "chineseCounting"), text);
         }
-        assert_eq!(of(3, "decimalEnclosedCircle"), "③");
-        assert_eq!(of(0, "upperRoman"), "0");
+        assert_eq!(number(3, "decimalEnclosedCircle"), "③");
+        assert_eq!(number(0, "upperRoman"), "0");
     }
 
     #[test]

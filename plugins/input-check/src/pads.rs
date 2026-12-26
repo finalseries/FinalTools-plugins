@@ -200,7 +200,19 @@ impl Thread {
     fn start(&mut self, slot: u32, side: usize) {
         if let Some(motor) = (self.shake.get_mut(slot as usize)).and_then(|s| s.get_mut(side)) {
             *motor = Some(Instant::now() + SHAKE);
-            self.drive(slot as usize);
+            let ok = self.drive(slot as usize);
+            if !ok {
+                self.shake[slot as usize][side] = None;
+            } else {
+                self.book.write(|s| {
+                    if let Some(pad) = s.pad_mut().filter(|p| p.id == PadId::Xbox(slot) && p.there)
+                    {
+                        pad.shaken[side] = true;
+                    }
+                    false
+                });
+            }
+            self.book.vibrated(slot, ok);
         }
     }
 
@@ -229,7 +241,7 @@ impl Thread {
     }
 
     /// Has the motors of a pad run that are to, and the others not.
-    fn drive(&self, slot: usize) {
+    fn drive(&self, slot: usize) -> bool {
         // The one on the right is the lighter of the two, and needs more to be felt.
         let [left, right] = self.shake[slot].map(|m| m.is_some());
         let speed = XINPUT_VIBRATION {
@@ -237,7 +249,7 @@ impl Thread {
             wRightMotorSpeed: if right { 65_535 } else { 0 },
         };
         // SAFETY: the structure outlives the call.
-        unsafe { XInputSetState(slot as u32, &speed) };
+        unsafe { XInputSetState(slot as u32, &speed) == 0 }
     }
 }
 

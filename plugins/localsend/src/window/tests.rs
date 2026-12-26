@@ -3,7 +3,8 @@
 use std::cell::RefCell;
 
 use gpui::{
-    point, Entity, EntityInputHandler, ExternalPaths, Modifiers, TestAppContext, VisualTestContext,
+    point, Entity, EntityInputHandler, ExternalPaths, Focusable, Modifiers, TestAppContext,
+    VisualTestContext,
 };
 
 use super::board::Page;
@@ -278,6 +279,10 @@ fn a_pin_is_for_the_device_that_wants_it(cx: &mut TestAppContext) {
     cx.simulate_input("12");
     cx.simulate_keystrokes("enter");
     assert_eq!(said(&heard), [Act::Pin(5, "12".into())]);
+    let wrong = PeerState::Pin { id: 5, wrong: true };
+    tell(&view, board(vec![peer(1, wrong)]), cx);
+    assert_eq!(text(&pin, cx), "");
+    cx.simulate_input("34");
     // Of another transfer nothing is typed yet.
     tell(&view, board(vec![peer(1, wants(6))]), cx);
     assert_eq!(text(&pin, cx), "");
@@ -305,7 +310,7 @@ fn the_pages_lead_back_and_the_window_closes(cx: &mut TestAppContext) {
     let name = view.update(cx, |v, _| v.name.clone());
     name.update_in(cx, |f, window, cx| {
         f.select_all(cx);
-        window.focus(&f.focus(), cx);
+        window.focus(&f.focus_handle(cx), cx);
     });
     cx.simulate_input("客厅");
     cx.simulate_keystrokes("escape");
@@ -446,7 +451,7 @@ fn a_long_word_leaves_all_as_it_is(cx: &mut TestAppContext) {
         assert_eq!(f.text(), format!("二{}", "长".repeat(199)));
     });
     // What was there is there again with one step.
-    name.update_in(cx, |f, window, cx| window.focus(&f.focus(), cx));
+    name.update_in(cx, |f, window, cx| window.focus(&f.focus_handle(cx), cx));
     view.update(cx, |v, _| v.page = Page::Settings);
     cx.run_until_parked();
     cx.simulate_keystrokes("ctrl-z");
@@ -471,6 +476,13 @@ fn the_caret_is_where_the_input_method_has_it(cx: &mut TestAppContext) {
         assert_eq!(caret(f, cx), 5..6);
         f.compose(None, "nihao", None);
         assert_eq!(caret(f, cx), 8..8);
+        f.compose(None, "😀ab", None);
+        f.compose(Some(5..6), "中", Some(0..1));
+        assert_eq!(caret(f, cx), 5..6);
+        assert_eq!(f.marked_text_range(window, cx), Some(3..7));
+        let shown = f.text_for_range(0..7, &mut None, window, cx).unwrap();
+        assert_eq!(shown, "我😀😀中b");
+        assert_eq!(f.text(), "我😀");
     });
 }
 

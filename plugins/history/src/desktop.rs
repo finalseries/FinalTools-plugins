@@ -1,37 +1,29 @@
 //! What the panel asks of Windows: the clipboard, the local time, a browser started, and a program's picture.
 
 use std::ffi::OsString;
-use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ft_plugin_guest::outlive;
-use windows::Win32::Foundation::{GlobalFree, FILETIME, HANDLE, HGLOBAL, SYSTEMTIME};
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    IWICImagingFactory, WICBitmapEncoderNoCache, WICConvertBitmapSource,
-};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+    COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::Shell::{
-    AssocQueryStringW, SHCreateMemStream, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyIcon, DestroyWindow, PrivateExtractIconsW, HICON, HWND_MESSAGE,
-    WINDOW_EX_STYLE, WINDOW_STYLE,
-};
+use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW, HICON};
 use windows_core::{w, Result, HSTRING, PWSTR};
 
 use crate::panel::{Desktop, Local};
+
+#[path = "../../../shared/clipboard_text.rs"]
+mod clipboard_text;
+#[path = "../../../shared/wic_png.rs"]
+mod wic_png;
 
 pub struct Windows;
 
@@ -42,7 +34,7 @@ impl Desktop for Windows {
     }
 
     fn copy(&self, text: &str) -> bool {
-        copy(text).is_ok()
+        clipboard_text::copy(text).is_ok()
     }
 
     fn now(&self) -> i64 {
@@ -125,62 +117,6 @@ fn local(time: i64) -> Result<Local> {
     })
 }
 
-const CF_UNICODETEXT: u32 = 13;
-
-fn copy(text: &str) -> Result<()> {
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: the memory is as long as what is written to it, and locked while it is written. The clipboard takes it over
-    // when `SetClipboardData` succeeds; otherwise it is freed here. The window, without which the clipboard takes nothing
-    // after it was emptied, and the clipboard are let go once, on this thread.
-    unsafe {
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            None,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )?;
-        let mut opened = OpenClipboard(Some(window));
-        for _ in 0..10 {
-            if opened.is_ok() {
-                break;
-            }
-            // Another program has it, for a moment.
-            std::thread::sleep(Duration::from_millis(20));
-            opened = OpenClipboard(Some(window));
-        }
-        let put = |memory: HGLOBAL| {
-            let to = GlobalLock(memory).cast::<u16>();
-            if to.is_null() {
-                return Err(windows_core::Error::from_thread());
-            }
-            to.copy_from_nonoverlapping(text.as_ptr(), text.len());
-            let _ = GlobalUnlock(memory);
-            EmptyClipboard()?;
-            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).map(|_| ())
-        };
-        let done = opened.and_then(|()| {
-            let done =
-                GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>()).and_then(|memory| {
-                    put(memory).inspect_err(|_| {
-                        let _ = GlobalFree(Some(memory));
-                    })
-                });
-            let _ = CloseClipboard();
-            done
-        });
-        let _ = DestroyWindow(window);
-        done
-    }
-}
-
 /// Pixels a side: FinalTools shows 24 units, which are 48 pixels on a screen at 200%.
 const SIDE: i32 = 48;
 
@@ -223,9 +159,8 @@ fn picture(factory: &IWICImagingFactory, exe: &Path) -> Result<Vec<u8>> {
     for (to, from) in path.iter_mut().zip(name) {
         *to = from;
     }
-    // SAFETY: calls on live objects of this thread. The icon is destroyed here, once, after it was copied; the buffer is as
-    // long as said and lives through the call.
-    unsafe {
+    // SAFETY: the path and icon storage live through the calls. The icon is destroyed once after copying.
+    let bitmap = unsafe {
         let mut icon = [HICON::default()];
         PrivateExtractIconsW(&path, 0, SIDE, SIDE, Some(&mut icon), None, 0);
         if icon[0].is_invalid() {
@@ -233,29 +168,9 @@ fn picture(factory: &IWICImagingFactory, exe: &Path) -> Result<Vec<u8>> {
         }
         let copied = factory.CreateBitmapFromHICON(icon[0]);
         let _ = DestroyIcon(icon[0]);
-        let bitmap = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &copied?)?;
-        let stream = SHCreateMemStream(None).ok_or_else(windows_core::Error::from_thread)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.ok_or_else(windows_core::Error::empty)?;
-        frame.Initialize(None)?;
-        frame.WriteSource(&bitmap, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()?;
-        let mut stat = STATSTG::default();
-        stream.Stat(&mut stat, STATFLAG_NONAME)?;
-        stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut png = vec![0u8; stat.cbSize as usize];
-        let mut read = 0;
-        let length = png.len() as u32;
-        stream
-            .Read(png.as_mut_ptr().cast(), length, Some(&mut read))
-            .ok()?;
-        png.truncate(read as usize);
-        Ok(png)
-    }
+        copied?
+    };
+    wic_png::encode(factory, &bitmap)
 }
 
 #[cfg(test)]

@@ -349,8 +349,7 @@ impl Render for Cards {
             self.scroll.scroll_to_bottom();
         }
         let me = cx.entity();
-        let cards: Vec<_> = self.all.clone();
-        let cards: Vec<_> = cards.iter().map(|c| self.card(c, cx)).collect();
+        let cards: Vec<_> = self.all.iter().map(|c| self.card(c, cx)).collect();
         let measure = canvas(
             move |bounds, window, cx| {
                 let high = f32::from(bounds.size.height);

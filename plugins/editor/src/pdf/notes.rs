@@ -7,7 +7,7 @@ use image::DynamicImage;
 use lopdf::{Dictionary, Object, ObjectId};
 
 use super::fonts::{self, Set, Style};
-use super::paper::{array, array_of, is, numbers, rect, Paper};
+use super::paper::{array, array_of, is, name, numbers, rect, Paper};
 use crate::photo;
 use crate::word::breaks;
 
@@ -62,10 +62,6 @@ pub struct Note {
     pub boxes: Vec<Rect>,
     /// What words say and how, when they can be typed on.
     pub look: Option<Look>,
-}
-
-fn name(text: &str) -> Object {
-    Object::Name(text.into())
 }
 
 /// A date as PDF files have it, in the time of Greenwich.
@@ -153,7 +149,7 @@ impl Paper {
                 continue;
             }
             let boxes = dict
-                .get(b"QuadPoints")
+                .get_deref(b"QuadPoints", &self.doc)
                 .and_then(Object::as_array)
                 .map(|all| {
                     all.as_chunks::<8>()
@@ -262,14 +258,12 @@ impl Paper {
         // It is printed, too.
         note.set("F", 4);
         note.set("M", now());
-        let id = self.add(note);
-        if let Some(mut note) = self.dict(id).cloned() {
-            note.set(
-                "NM",
-                Object::string_literal(format!("ft-{}-{}", id.0, self.leaves()[page].rev)),
-            );
-            self.put(id, note);
-        }
+        let id = self.doc.new_object_id();
+        note.set(
+            "NM",
+            Object::string_literal(format!("ft-{}-{}", id.0, self.leaves()[page].rev)),
+        );
+        self.put(id, note);
         let mut notes = self.raw(page);
         notes.push(Object::Reference(id));
         let nth = notes.len() - 1;
@@ -325,31 +319,93 @@ impl Paper {
                     points.extend([q.x, q.y]);
                 }
             }
-            let mut draw = String::from("/G gs ");
-            draw += &color(c, "rg");
-            for b in boxes {
-                let (x, y) = (b.x0 - all.x0, all.y1 - b.y1);
-                draw += &format!("{x:.2} {y:.2} {:.2} {:.2} re ", b.width(), b.height());
-            }
-            draw += "f";
-            let mut blend = Dictionary::new();
-            blend.set("Type", name("ExtGState"));
-            blend.set("BM", name("Multiply"));
-            let mut states = Dictionary::new();
-            states.set("G", blend);
-            let mut with = Dictionary::new();
-            with.set("ExtGState", states);
-            let face = p.face(page, (all.width(), all.height()), &draw, with);
-            let mut looks = Dictionary::new();
-            looks.set("N", face);
             let mut note = Dictionary::new();
             note.set("Subtype", name("Highlight"));
             note.set("Rect", array_of(p.area(page, all)));
             note.set("QuadPoints", array(points));
-            note.set("C", array(c));
-            note.set("AP", looks);
+            p.paint_mark(page, &mut note, all, boxes, c)?;
             p.add_note(page, note)
         })
+    }
+
+    /// Replies and popups refer to the mark itself. Change only its colour and appearance.
+    pub(super) fn recolor(&mut self, page: usize, mark: &Note, c: [f64; 3]) -> Result<(), String> {
+        self.change(page, |p| {
+            let notes = p.raw(page);
+            let old = notes.get(mark.nth).and_then(|n| p.note_of(n));
+            let mut note = old.ok_or("找不到这个批注")?.clone();
+            p.paint_mark(page, &mut note, mark.rect, &mark.boxes, c)?;
+            note.set("M", now());
+            p.alter(page, mark.nth, note)
+        })
+    }
+
+    fn paint_mark(
+        &mut self,
+        page: usize,
+        note: &mut Dictionary,
+        all: Rect,
+        boxes: &[Rect],
+        c: [f64; 3],
+    ) -> Result<(), String> {
+        let points = note
+            .get_deref(b"QuadPoints", &self.doc)
+            .and_then(Object::as_array);
+        if boxes.is_empty()
+            || !points.is_ok_and(|q| q.len() == boxes.len() * 8)
+            || boxes
+                .iter()
+                .chain([&all])
+                .any(|b| !b.is_finite() || b.width() <= 0. || b.height() <= 0.)
+        {
+            return Err("批注的位置不完整，不能改变颜色".into());
+        }
+        let mut draw = String::from("/G gs ");
+        let fill = is(note, b"Subtype", b"Highlight");
+        draw += &color(c, if fill { "rg" } else { "RG" });
+        for b in boxes {
+            let (x, y) = (b.x0 - all.x0, all.y1 - b.y1);
+            let (w, h) = (b.width(), b.height());
+            if fill {
+                draw += &format!("{x:.2} {y:.2} {w:.2} {h:.2} re ");
+                continue;
+            }
+            let line = (h / 16.).clamp(0.5, 2.);
+            let y = y + if is(note, b"Subtype", b"StrikeOut") {
+                h * 0.5
+            } else {
+                line
+            };
+            draw += &format!("{line:.2} w {x:.2} {y:.2} m ");
+            if is(note, b"Subtype", b"Squiggly") {
+                let steps = (w / (line * 2.)).ceil().clamp(2., 512.) as usize;
+                for i in 1..=steps {
+                    let x = x + w * i as f64 / steps as f64;
+                    let y = y + (i % 2) as f64 * line * 2.;
+                    draw += &format!("{x:.2} {y:.2} l ");
+                }
+            } else {
+                draw += &format!("{:.2} {y:.2} l ", x + w);
+            }
+            draw += "S ";
+        }
+        if fill {
+            draw += "f";
+        }
+        let mut blend = Dictionary::new();
+        blend.set("Type", name("ExtGState"));
+        blend.set("BM", name("Multiply"));
+        let mut states = Dictionary::new();
+        states.set("G", blend);
+        let mut with = Dictionary::new();
+        with.set("ExtGState", states);
+        let face = self.face(page, (all.width(), all.height()), &draw, with);
+        let mut looks = self.dict_in(note, b"AP").cloned().unwrap_or_default();
+        self.forget_face(note);
+        looks.set("N", face);
+        note.set("C", array(c));
+        note.set("AP", looks);
+        Ok(())
     }
 
     /// Words with their upper left corner at `at`, as the dictionary of a note.
@@ -451,11 +507,8 @@ impl Paper {
 
     /// What a note looked like is not needed any more.
     fn forget_face(&mut self, note: &Dictionary) {
-        let looks = self.dict_in(note, b"AP").cloned();
-        match looks
-            .as_ref()
-            .map(|l| l.get(b"N").and_then(Object::as_reference))
-        {
+        let looks = self.dict_in(note, b"AP");
+        match looks.map(|l| l.get(b"N").and_then(Object::as_reference)) {
             Some(Ok(id)) => self.drop(id),
             Some(Err(_)) => self.erase(),
             None => {}

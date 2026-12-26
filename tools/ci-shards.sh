@@ -65,19 +65,18 @@ for manifest in plugins/*/Cargo.toml; do
 done
 
 case "${1:-}" in
-    "")
-        for shard in "${SHARDS[@]}"; do echo "$shard:${crates_of[$shard]}"; done
-        ;;
-    --check)
-        listed=$(sed -n 's/^ *shard: \[\(.*\)\].*/\1/p' .github/workflows/ci.yml | tr -d ',')
-        if [[ "$listed" != "${SHARDS[*]}" ]]; then
-            echo "the workflow's shards are '$listed', this file's are '${SHARDS[*]}'" >&2
-            exit 1
-        fi
-        warm=$(sed -n 's/^ *shard: \[\(.*\)\].*/\1/p' .github/workflows/blacksmith-cache.yml | tr -d ',')
-        if [[ "$warm" != "lint $listed" ]]; then
-            echo "the Blacksmith cache matrix is '$warm', expected 'lint $listed'" >&2
-            exit 1
+    ""|--check)
+        if [[ "${1:-}" == --check ]]; then
+            listed=$(sed -n 's/^ *shard: \[\(.*\)\].*/\1/p' .github/workflows/ci.yml | tr -d ',')
+            if [[ "$listed" != "${SHARDS[*]}" ]]; then
+                echo "the workflow's shards are '$listed', this file's are '${SHARDS[*]}'" >&2
+                exit 1
+            fi
+            warm=$(sed -n 's/^ *shard: \[\(.*\)\].*/\1/p' .github/workflows/blacksmith-cache.yml | tr -d ',')
+            if [[ "$warm" != "lint $listed" ]]; then
+                echo "the Blacksmith cache matrix is '$warm', expected 'lint $listed'" >&2
+                exit 1
+            fi
         fi
         for shard in "${SHARDS[@]}"; do echo "$shard:${crates_of[$shard]}"; done
         ;;

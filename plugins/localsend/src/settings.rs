@@ -102,14 +102,17 @@ impl Store {
     /// The one that is kept, or a new one, which the other devices take for a device they do not know. The key is encrypted
     /// for the Windows account.
     pub fn identity(&self) -> Option<Identity> {
+        self.load_identity().map(|(identity, _)| identity)
+    }
+
+    pub(crate) fn load_identity(&self) -> Option<(Identity, bool)> {
         let kept = std::fs::read(self.0.join("identity.bin")).ok();
         let kept = kept.and_then(|kept| Identity::read(&win::unseal(&kept)?));
-        kept.or_else(|| {
+        kept.map(|identity| (identity, true)).or_else(|| {
             let new = Identity::new()?;
-            if let Some(sealed) = win::seal(&new.write()) {
-                self.write("identity.bin", &sealed);
-            }
-            Some(new)
+            let saved =
+                win::seal(&new.write()).is_some_and(|sealed| self.write("identity.bin", &sealed));
+            Some((new, saved))
         })
     }
 

@@ -168,21 +168,18 @@ impl Numbers {
         let there: HashSet<u32> = there.collect();
         let whole = devices.iter().map(|d| (d.output.as_str(), d.whole));
         let whole: HashMap<&str, bool> = whole.collect();
-        let gone = |(id, key): (&u32, &Key)| {
+        self.keys.retain(|id, key| {
             let may_be_there = match whole.get(key.output.as_str()) {
                 Some(whole) => !whole && self.known.contains(id),
                 None => missing,
             };
             let kept = there.contains(id) || may_be_there || wished(*id);
-            (!kept).then_some(*id)
-        };
-        let gone: Vec<u32> = self.keys.iter().filter_map(gone).collect();
-        for id in gone {
-            self.known.remove(&id);
-            if let Some(key) = self.keys.remove(&id) {
-                self.ids.remove(&key);
+            if !kept {
+                self.known.remove(id);
+                self.ids.remove(key);
             }
-        }
+            kept
+        });
     }
 
     pub fn devices(&mut self, outputs: Vec<Output>) -> Vec<Device> {

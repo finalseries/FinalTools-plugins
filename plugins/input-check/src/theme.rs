@@ -1,26 +1,8 @@
 //! The two sets of colours. There is one for the whole program, as FinalTools has one.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use gpui::{linear_color_stop, linear_gradient, rgba, Background, Hsla};
 
-static DARK: AtomicBool = AtomicBool::new(false);
-
-pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
-}
-
-pub fn dark() -> bool {
-    DARK.load(Ordering::Relaxed)
-}
-
-macro_rules! colors {
-    ($($(#[$note:meta])* $name:ident $light:literal $dark:literal)+) => {
-        $($(#[$note])* pub fn $name() -> Hsla {
-            rgba(if dark() { $dark } else { $light }).into()
-        })+
-    };
-}
+include!("../../../shared/theme.rs");
 
 /// From the first above to the second below.
 macro_rules! gradients {

@@ -32,6 +32,8 @@ pub struct Library {
     /// What was searched for, and what was done: `Play Now: a song`.
     pub searched: Vec<String>,
     pub done: Vec<String>,
+    /// Record a track by its cover when titles are ambiguous.
+    pub identify_by_cover: bool,
     /// The most it gives of a list at once.
     pub part: usize,
     /// So many songs come before the kinds.
@@ -86,6 +88,7 @@ impl Library {
             lists: 0,
             searched: Vec::new(),
             done: Vec::new(),
+            identify_by_cover: false,
             part: usize::MAX,
             direct: 0,
             headers: 0,
@@ -96,7 +99,12 @@ impl Library {
 
     fn song(&self, song: &Song) -> Item {
         // A song leads to a list of itself, and that one to what can be done with it.
-        let own = list(song.0, song.1, Some(song.4), "action_list", acts(song.0));
+        let target = if self.identify_by_cover {
+            song.4
+        } else {
+            song.0
+        };
+        let own = list(song.0, song.1, Some(song.4), "action_list", acts(target));
         list(song.0, song.1, Some(song.4), "action_list", vec![own])
     }
 
@@ -133,7 +141,14 @@ impl Library {
 
     /// As it is written, and no other way.
     fn find(&self, text: &str) -> Vec<Item> {
-        let has = |t: &str| t.to_lowercase().contains(&text.to_lowercase());
+        let text = text.to_lowercase();
+        let has = |t: &str| t.to_lowercase().contains(&text);
+        let tracks = || {
+            self.songs
+                .iter()
+                .filter(|s| has(s.0) || has(s.1))
+                .map(|s| self.song(s))
+        };
         let mut artists: Vec<&str> = Vec::new();
         for song in self.songs.iter().filter(|s| has(s.1)) {
             if !artists.contains(&song.1) {
@@ -152,14 +167,7 @@ impl Library {
                 "Albums",
                 self.albums(self.songs.iter().filter(|s| has(s.2) || has(s.1))),
             ),
-            (
-                "Tracks",
-                self.songs
-                    .iter()
-                    .filter(|s| has(s.0) || has(s.1))
-                    .map(|s| self.song(s))
-                    .collect(),
-            ),
+            ("Tracks", tracks().collect()),
         ];
         let group = |(name, items): (&str, Vec<Item>)| {
             let word = if items.len() == 1 {
@@ -177,8 +185,7 @@ impl Library {
                 list(name, &count, None, "list", items)
             })
         };
-        let songs = self.songs.iter().filter(|s| has(s.0) || has(s.1));
-        let direct = songs.take(self.direct).map(|s| self.song(s));
+        let direct = tracks().take(self.direct);
         direct.chain(groups.into_iter().filter_map(group)).collect()
     }
 

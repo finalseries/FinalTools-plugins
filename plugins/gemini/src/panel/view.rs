@@ -2,7 +2,8 @@
 //! way, what went wrong, the answers, the key that is wanted, or the settings. What can be done is in the bar of actions,
 //! whose first is always what Enter does.
 
-use ft_plugin_guest::core::ui::{Action, Kind, Node, RowButton, TextStyle, Tree};
+use ft_plugin_guest::core::ui::{Action, Kind, Node, RowButton, TextStyle, Tree, MAX_NODES};
+use ft_plugin_guest::core::wire::MAX_JSON;
 
 use super::kept::Way;
 use super::{Panel, Talk};
@@ -11,8 +12,6 @@ use crate::app::{Step, Why};
 use crate::route::Route;
 use crate::who::Who;
 
-/// Lines of all the answers together: each may be a component, of which a panel holds 2000.
-const MAX_LINES: usize = 1_500;
 /// Characters of a question over its answer.
 const MAX_TITLE: usize = 200;
 
@@ -39,6 +38,14 @@ impl Panel {
         } else {
             self.talk_part(&mut children)
         };
+        let at = children.len();
+        let answers = !self.setting && self.here() && !self.talk().turns.is_empty();
+        if answers {
+            actions.push(action("copy", "复制最新的回答", "ctrl+shift+c", true));
+            let mut new = action("new", "清空，开始新对话", "ctrl+n", true);
+            new.danger = true;
+            actions.push(new);
+        }
         self.others_part(&mut children);
         // What is always there comes after what is there for now, in the same order.
         let free = self.sending.is_none();
@@ -54,6 +61,9 @@ impl Panel {
             actions.push(action("settings", "设置", "ctrl+s", free));
         }
         children.push(node("do", Kind::Actions { actions }));
+        if answers {
+            turns_part(self.talk(), self.who(), &mut children, at);
+        }
         Tree {
             root: node("root", Kind::Column { children }),
         }
@@ -91,7 +101,7 @@ impl Panel {
         let some = !self.text.trim().is_empty();
         let who = self.who().name();
         let place = self.place(self.who());
-        self.trouble_part(children);
+        message(children, "trouble", &self.talk().trouble);
         if let Some(why) = self.failed {
             children.push(text("failed", reason(why), TextStyle::Body));
             let how = "改用网页按 Ctrl+B；换一家按 ← → 或 Ctrl+J。";
@@ -137,28 +147,14 @@ impl Panel {
         vec![action("ask", &label, "", some)]
     }
 
-    fn trouble_part(&self, children: &mut Vec<Node>) {
-        let trouble = &self.talk().trouble;
-        if !trouble.is_empty() {
-            children.push(text("trouble", trouble, TextStyle::Body));
-        }
-    }
-
-    /// Why the last question has no answer; only where the answer would be.
-    fn lost_part(&self, children: &mut Vec<Node>) {
-        let lost = &self.talk().lost;
-        if !lost.is_empty() {
-            children.push(text("lost", lost, TextStyle::Body));
-        }
-    }
-
     /// What must be there before anything is answered here. The key can be taken away in the middle of a talk, whose
     /// answers stay.
     fn no_key_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
         let who = self.who();
         self.key_part(children);
-        self.trouble_part(children);
-        self.lost_part(children);
+        message(children, "trouble", &self.talk().trouble);
+        // Why the last question has no answer, shown only where the answer would be.
+        message(children, "lost", &self.talk().lost);
         self.model_part(children);
         let model = who.model(&self.kept.of(who).model);
         let price = format!("{}：{}。", model.name, model.price);
@@ -169,9 +165,7 @@ impl Panel {
             .draft
             .as_ref()
             .is_some_and(|d| !d.trim().is_empty());
-        let mut actions = vec![action("save_key", "保存密钥", "", typed)];
-        self.turns_part(children, &mut actions);
-        actions
+        vec![action("save_key", "保存密钥", "", typed)]
     }
 
     /// Which model answers here, from now on.
@@ -258,7 +252,7 @@ impl Panel {
             let model = who.model(&own.model);
             self.model_part(children);
             self.key_part(children);
-            self.trouble_part(children);
+            message(children, "trouble", &self.talk().trouble);
             let price = format!("{}：{}。", model.name, model.price);
             children.push(text("price", &price, TextStyle::Hint));
             children.push(text("data", who.data_use(), TextStyle::Hint));
@@ -279,8 +273,8 @@ impl Panel {
         let who = self.who();
         let talk = self.talk();
         let model = who.model(&self.kept.of(who).model).name;
-        self.trouble_part(children);
-        self.lost_part(children);
+        message(children, "trouble", &talk.trouble);
+        message(children, "lost", &talk.lost);
         let mut actions = Vec::new();
         if let Some(asking) = &talk.asking {
             let title = short(&asking.question);
@@ -313,20 +307,7 @@ impl Panel {
                 children.push(text("other", &other, TextStyle::Hint));
             }
         }
-        self.turns_part(children, &mut actions);
         actions
-    }
-
-    /// The answers, and what can be done with them.
-    fn turns_part(&self, children: &mut Vec<Node>, actions: &mut Vec<Action>) {
-        let talk = self.talk();
-        if !talk.turns.is_empty() {
-            actions.push(action("copy", "复制最新的回答", "ctrl+shift+c", true));
-            let mut new = action("new", "清空，开始新对话", "ctrl+n", true);
-            new.danger = true;
-            actions.push(new);
-        }
-        turns_part(talk, self.who(), children);
     }
 
     /// What goes on with those the person does not see: closing the panel would lose it.
@@ -353,28 +334,44 @@ impl Panel {
 }
 
 /// The answers, the newest first, since the panel is seen from its top.
-fn turns_part(talk: &Talk, who: Who, children: &mut Vec<Node>) {
-    let mut lines = 0;
+fn turns_part(talk: &Talk, who: Who, children: &mut Vec<Node>, at: usize) {
+    // Reserve the root and the hint for omitted answers. Only the key row has children.
+    let mut nodes = 2 + children.len();
+    for child in children.iter() {
+        if let Kind::Row { children } = &child.kind {
+            nodes += children.len();
+        }
+    }
+    // The Ui envelope, root and hint together take less than 256 bytes, even with a 20-digit count.
+    let mut bytes = 256 + serde_json::to_vec(&children).unwrap().len();
+    let tail = children.split_off(at);
     for (i, turn) in talk.turns.iter().enumerate().rev() {
         let shown = answer::shown(&turn.answer);
-        lines += shown.lines;
-        if lines > MAX_LINES {
-            let more = format!("更早的 {} 条不显示了，但追问时仍然算在内。", i + 1);
-            children.push(text("older", &more, TextStyle::Hint));
-            return;
-        }
+        let start = children.len();
         let id = |what: &str| format!("{what}.{i}");
         // Between two of them, and under the model or what is on its way.
         children.push(node(&id("line"), Kind::Divider));
         children.push(text(&id("q"), &short(&turn.question), TextStyle::Title));
         children.push(node(&id("a"), Kind::Document { text: shown.text }));
-        let note = match (turn.cut, shown.cut) {
-            (true, _) => format!("{} 没写完就停了。", who.name()),
-            (_, true) => "太长了，只显示前面这些；「复制最新的回答」里是全部。".into(),
-            _ => continue,
-        };
-        children.push(text(&id("cut"), &note, TextStyle::Hint));
+        if turn.cut || shown.cut {
+            let note = if turn.cut {
+                format!("{} 没写完就停了。", who.name())
+            } else {
+                "太长了，只显示前面这些；「复制最新的回答」里是全部。".into()
+            };
+            children.push(text(&id("cut"), &note, TextStyle::Hint));
+        }
+        // Each line can make one document block. A group in the column needs a comma instead of two brackets.
+        nodes += children.len() - start + shown.lines;
+        bytes += serde_json::to_vec(&children[start..]).unwrap().len() - 1;
+        if nodes > MAX_NODES || bytes > MAX_JSON {
+            children.truncate(start);
+            let more = format!("更早的 {} 条不显示了，但追问时仍然算在内。", i + 1);
+            children.push(text("older", &more, TextStyle::Hint));
+            break;
+        }
     }
+    children.extend(tail);
 }
 
 fn reason(why: Why) -> &'static str {
@@ -406,6 +403,12 @@ fn node(id: &str, kind: Kind) -> Node {
     Node {
         id: id.into(),
         kind,
+    }
+}
+
+fn message(children: &mut Vec<Node>, id: &str, body: &str) {
+    if !body.is_empty() {
+        children.push(text(id, body, TextStyle::Body));
     }
 }
 

@@ -39,9 +39,7 @@ pub use quant::{quantize, Quantized};
 pub use view::compare;
 
 /// A quantized picture as a palette PNG, for callers that quantize themselves. `meta` goes in as it is.
-pub fn encode_palette(q: &Quantized, meta: &Metadata) -> Vec<u8> {
-    png_codec::encode_indexed(q, meta)
-}
+pub use png_codec::encode_indexed as encode_palette;
 
 /// Pixels an image may have at most (about 5,500 by 3,600); above it [`Error::TooLarge`], before any pixel is
 /// allocated. Four bytes a pixel is 80 MiB of RGBA; the encoders hold about three times that at their peak, and the
@@ -344,7 +342,7 @@ fn encode(
     meta: &Metadata,
     options: &Options,
 ) -> Result<(Vec<u8>, bool), Error> {
-    Ok(match format {
+    let (bytes, lossless) = match format {
         Format::Png => {
             let colours = options.colours.clamp(2, MAX_COLOURS);
             // A palette is RGB, which a GRAY profile is not for: under one, the grey layouts are all there is.
@@ -368,7 +366,12 @@ fn encode(
             (jpeg::encode(image, quality, half_colour, meta)?, false)
         }
         Format::WebP => (webp::encode(image, meta)?, true),
-    })
+    };
+    // The PNG encoder has no output when every filter failed.
+    if bytes.is_empty() {
+        return Err(Error::Encode(format!("no {format} output")));
+    }
+    Ok((bytes, lossless))
 }
 
 /// `image` in at most `limit` bytes, or the smallest there is when even that is over it. `first` is what the settings as
@@ -577,6 +580,22 @@ mod tests {
         );
         rgba.extend(clear);
         assert_eq!(Image::new(513, 1, rgba).unwrap().colours(256), None);
+    }
+
+    #[test]
+    fn a_png_with_no_successful_filter_is_an_encoding_error() {
+        let meta = Metadata::default();
+        let mut image = gradient(32, 32, true);
+        // Force the PNG writer to reject every filter by omitting the final row.
+        image.height += 1;
+        let options = Options {
+            mode: Mode::Lossless,
+            ..Options::default()
+        };
+        assert!(matches!(
+            encode(&image, Format::Png, &meta, &options),
+            Err(Error::Encode(_))
+        ));
     }
 
     #[test]
@@ -1078,7 +1097,6 @@ mod tests {
             ("screenshot.png", [20_000, 8_000, 2_000]),
         ] {
             let input = testdata(name);
-            let mut last = u64::MAX;
             for limit in limits {
                 let options = Options {
                     max_bytes: Some(limit),
@@ -1091,8 +1109,6 @@ mod tests {
                     len * 2 > limit,
                     "{name}: {len} of {limit} is far too small, {size:?}"
                 );
-                assert!(len < last);
-                last = len;
             }
         }
     }

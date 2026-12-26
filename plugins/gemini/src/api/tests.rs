@@ -109,7 +109,6 @@ fn a_question_goes_with_what_was_said_and_thought_before() {
         let turns = [read(who, &body(who, true)).unwrap()];
         let list = asked(who, 0, &turns);
         let text = serde_json::to_string(&list).unwrap();
-        assert!(text.contains("abc"), "its own thoughts come back: {text}");
         let at = |what: &str| text.find(what).unwrap();
         assert!(at("为什么") < at("abc") && at("abc") < at("散射") && at("散射") < at("那晚霞呢"));
         // Another model, and another account, are told the words alone.

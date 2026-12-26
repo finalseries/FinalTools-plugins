@@ -149,13 +149,9 @@ pub fn bar(
         .child(line);
     match press {
         None => whole,
-        Some(press) => {
-            whole
-                .cursor_pointer()
-                .on_mouse_down(MouseButton::Left, move |e, window, cx| {
-                    press(e, window, cx);
-                })
-        }
+        Some(press) => whole
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, press),
     }
 }
 

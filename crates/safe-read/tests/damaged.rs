@@ -11,14 +11,6 @@ use safe_read::kind::Format;
 const FILES: u64 = 1_000;
 const AT_ONCE: u64 = 4;
 
-/// The same numbers every time.
-fn random(state: &mut u64) -> usize {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    (*state >> 11) as usize
-}
-
 fn damaged(seed: u64) -> (String, Vec<u8>) {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let format = Format::ALL[seed as usize % Format::ALL.len()];

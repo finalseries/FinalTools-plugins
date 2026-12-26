@@ -173,6 +173,8 @@ pub struct State {
     pub dark: Option<bool>,
     /// No port could be had.
     pub deaf: bool,
+    pub(crate) unsaved: bool,
+    pub(crate) temporary_identity: bool,
     /// Which search for devices is on.
     search: Option<u64>,
     /// The way to FinalTools, from when it opened the plug-in until all of that is over.
@@ -204,17 +206,12 @@ impl State {
         self.transfers.iter_mut().find(|t| t.id == id)
     }
 
-    /// Whether the person looks at the devices.
-    fn watched(&self) -> bool {
-        self.desk.is_some()
-    }
-
     /// Tells FinalTools once there is no window, no card and nothing on its way: it may be updated then, and where the
     /// plug-in is not to stay in the background, it ends this process.
     fn rest(&mut self, scene: &Scene) {
         // Without the window nobody can give a PIN any more.
         let done = |t: &Transfer| t.stage.over() || matches!(t.stage, Stage::Pin(_));
-        if self.watched() || !scene.is_empty() || !self.transfers.iter().all(done) {
+        if !scene.is_empty() || !self.transfers.iter().all(done) {
             return;
         }
         if let Some(host) = self.host.take() {
@@ -281,7 +278,7 @@ pub struct Hub {
     pub store: Store,
     pub desktop: Box<dyn Desktop>,
     listen: Listen,
-    identity: OnceLock<Identity>,
+    identity: OnceLock<(Identity, bool)>,
     service: Mutex<Option<Service>>,
     probes: Mutex<HashSet<Address>>,
 }
@@ -327,6 +324,13 @@ impl Hub {
         out
     }
 
+    pub(crate) fn save_settings(&self, state: &mut State) {
+        state.unsaved = !self.store.keep(&state.settings);
+        if state.unsaved {
+            state.tell("设置未能保存，重新启动后可能恢复原状。");
+        }
+    }
+
     /// Until something changes, or for this long.
     pub fn wait(&self, most: Duration) -> MutexGuard<'_, State> {
         let waited = self.wake.wait_timeout(self.state(), most);
@@ -335,9 +339,9 @@ impl Hub {
 
     pub fn identity(&self) -> Option<&Identity> {
         if self.identity.get().is_none() {
-            let _ = self.identity.set(self.store.identity()?);
+            let _ = self.identity.set(self.store.load_identity()?);
         }
-        self.identity.get()
+        self.identity.get().map(|(identity, _)| identity)
     }
 
     /// What this device says of itself; none while nobody could reach it.
@@ -369,7 +373,7 @@ impl Hub {
         let mut service = service.unwrap_or_else(PoisonError::into_inner);
         let wanted = {
             let state = self.state();
-            state.settings.receive || state.watched()
+            state.settings.receive || state.desk.is_some()
         };
         if !wanted {
             *service = None;
@@ -390,7 +394,10 @@ impl Hub {
                     service.finder = finder;
                 }
             }
-            self.change(|state| state.deaf = problem);
+            self.change(|state| {
+                state.deaf = problem;
+                state.temporary_identity = self.identity.get().is_some_and(|(_, saved)| !saved);
+            });
         }
     }
 
@@ -398,10 +405,10 @@ impl Hub {
     pub fn open(self: &Arc<Hub>, host: Remote) {
         self.change(|state| {
             // From here on the plug-in was used.
-            self.store.keep(&state.settings);
             state.dark = Some(host.dark());
             // With the window at once: without one all would be over.
             state.host = Some(host);
+            self.save_settings(state);
             state.raise();
         });
         self.tend();
@@ -411,7 +418,7 @@ impl Hub {
     /// The window was closed.
     pub fn unwatched(self: &Arc<Hub>) {
         self.change(|state| {
-            if !state.watched() {
+            if state.desk.is_none() {
                 state.search = None;
             }
         });
@@ -523,7 +530,7 @@ impl Hub {
         drop(probes);
         let hub = self.clone();
         std::thread::spawn(move || {
-            hub.ask_who(at);
+            let _ = hub.ask_who(at);
             let mut probes = hub.probes.lock().unwrap_or_else(PoisonError::into_inner);
             probes.remove(&at);
         });
@@ -531,37 +538,38 @@ impl Hub {
 
     /// As [`Hub::probe`], on this thread and with TLS or without, whichever the device speaks. Whether there is one.
     pub fn meet(self: &Arc<Hub>, ip: IpAddr, port: u16) -> bool {
-        let at = |secure| Address { ip, port, secure };
-        self.ask_who(at(true)) || self.ask_who(at(false))
+        self.add_at(ip, port).is_some()
     }
 
-    fn ask_who(&self, at: Address) -> bool {
-        let (Some(identity), Some(info)) = (self.identity(), self.info()) else {
-            return false;
-        };
-        let mut client = Client::new(identity, at, None, Arc::default());
-        let body = serde_json::to_vec(&info).unwrap_or_default();
+    /// None if nobody answered, otherwise whether the device is in the list.
+    pub(crate) fn add_at(&self, ip: IpAddr, port: u16) -> Option<bool> {
+        let at = |secure| Address { ip, port, secure };
+        self.ask_who(at(true)).or_else(|| self.ask_who(at(false)))
+    }
+
+    fn ask_who(&self, at: Address) -> Option<bool> {
+        let mut client = Client::new(self.identity()?, at, None, Arc::default());
+        let body = serde_json::to_vec(&self.info()?).unwrap_or_default();
         let answer = client.ask("register", Load::Json(&body), Some(SOON));
-        let Some(answer) = answer.ok().filter(|a| a.status == 200) else {
-            return false;
-        };
-        let Ok(mut who) = serde_json::from_slice::<Info>(&answer.body) else {
-            return false;
-        };
+        let answer = answer.ok().filter(|a| a.status == 200)?;
+        let mut who = serde_json::from_slice::<Info>(&answer.body).ok()?;
         // What it has shown counts, and not what it says.
         if let Some(shown) = &client.who {
             who.fingerprint.clone_from(shown);
         }
-        self.seen(&who, at);
-        true
+        Some(self.remember(&who, at))
     }
 
     /// A device is there, at this address.
     pub fn seen(&self, who: &Info, at: Address) {
+        self.remember(who, at);
+    }
+
+    fn remember(&self, who: &Info, at: Address) -> bool {
         let own = self.identity().map(Identity::fingerprint);
         let fingerprint = clean(&who.fingerprint, 128);
         if fingerprint.is_empty() || own.as_ref() == Some(&fingerprint) {
-            return;
+            return false;
         }
         let alias = Some(clean(&who.alias, 40)).filter(|a| !a.is_empty());
         let alias = alias.unwrap_or_else(|| at.ip.to_string());
@@ -585,7 +593,7 @@ impl Hub {
                     } = state;
                     let gone = |d: &Device| !heard.contains(&d.id) && !busy(transfers, d);
                     let Some(old) = devices.iter().position(gone) else {
-                        return;
+                        return false;
                     };
                     devices.remove(old);
                 }
@@ -600,7 +608,8 @@ impl Hub {
                     fingerprint,
                 });
             }
-        });
+            true
+        })
     }
 
     /// Sends it, on a thread. `batch` is what it is sent as. `again` is the transfer this takes up once more, with the PIN
@@ -616,6 +625,8 @@ impl Hub {
             Cargo::Files(items) => items.iter().fold(0u64, |sum, i| sum.saturating_add(i.size)),
             Cargo::Text(text) => text.len() as u64,
         };
+        // Closing the window can release the listening port before the sender runs.
+        let info = self.info();
         let (id, stop) = self.change(|state| {
             let id = match &again {
                 Some((id, _)) => *id,
@@ -633,7 +644,7 @@ impl Hub {
         });
         let (hub, pin) = (self.clone(), again.map(|(_, pin)| pin));
         std::thread::spawn(move || {
-            let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop);
+            let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop, info);
             hub.change(|state| {
                 let desk = state.desk.is_some();
                 let Some(transfer) = state.transfer(id) else {
@@ -664,9 +675,10 @@ impl Hub {
         cargo: &Cargo,
         pin: Option<&str>,
         stop: &Arc<Stop>,
+        info: Option<Info>,
     ) -> Stage {
         let failed = |why: &str| Stage::Failed(why.into());
-        let (Some(identity), Some(info)) = (self.identity(), self.info()) else {
+        let (Some(identity), Some(info)) = (self.identity(), info) else {
             return failed("这台电脑现在没有连上网络");
         };
         let only = device.at.secure.then_some(device.fingerprint.as_str());
@@ -694,8 +706,9 @@ impl Hub {
         let Ok(accepted) = accepted else {
             return failed("看不懂对方的回应");
         };
+        let session = encode(&accepted.session_id);
         let end = |client: &mut Client| {
-            let path = format!("cancel?sessionId={}", encode(&accepted.session_id));
+            let path = format!("cancel?sessionId={session}");
             let _ = client.ask(&path, Load::Nothing, Some(SOON));
         };
         let known = |name: &String| offer.files.contains_key(name);
@@ -720,15 +733,12 @@ impl Hub {
         // By their places, those that did not get there.
         let (mut lost, mut unsent) = (Vec::new(), false);
         for (at, (name, token)) in accepted.files.iter().enumerate() {
-            let Some(file) = offer.files.get(name) else {
-                continue;
-            };
+            let file = &offer.files[name];
             self.change(|state| {
                 if let Some(transfer) = state.transfer(id) {
                     transfer.at_file.0 = at + 1;
                 }
             });
-            let session = encode(&accepted.session_id);
             let path = format!(
                 "upload?sessionId={session}&fileId={}&token={}",
                 encode(name),

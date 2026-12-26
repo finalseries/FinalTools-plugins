@@ -12,6 +12,9 @@
 #![cfg(windows)]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+#[path = "../tests/common/folder.rs"]
+mod folder;
 mod panel;
 mod resident;
 mod settings;

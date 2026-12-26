@@ -12,7 +12,7 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFOEXW, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -36,6 +36,7 @@ const LOOKS: usize = 10;
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
 
 pub struct Monitors {
+    pub off_ready: Box<dyn Fn(bool)>,
     /// FinalTools, which started this program.
     host: Option<u32>,
     /// The input window: the first one of FinalTools' that was seen in front, as the person may have gone to another
@@ -178,6 +179,7 @@ fn raw(min: u32, percent: i32, max: u32) -> u32 {
 impl Monitors {
     pub fn new() -> Monitors {
         Monitors {
+            off_ready: Box::new(|_| ()),
             host: parent(),
             window: None,
             places: Vec::new(),
@@ -221,12 +223,12 @@ impl Monitors {
         Some((front.0 as isize, self.window?))
     }
 
-    /// The monitor the input window is on, or the main one.
+    /// The monitor the input window is on, or zero when it is unknown.
     fn here(&mut self) -> isize {
         self.windows();
-        let window = HWND(self.window.unwrap_or(0) as *mut _);
-        // SAFETY: a window that is gone, or none, gives the main monitor.
-        unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY) }.0 as isize
+        let Some(window) = self.window else { return 0 };
+        // SAFETY: a window that is gone gives no monitor.
+        unsafe { MonitorFromWindow(HWND(window as *mut _), MONITOR_DEFAULTTONULL) }.0 as isize
     }
 }
 
@@ -288,9 +290,12 @@ impl Desk for Monitors {
             }
         }
         // With nothing known behind the one the person looks at, the others are still where they are from there.
-        let from = places.iter().find(|p| p.monitor == here);
-        let from = from.or(places.first()).map(|p| p.area);
-        let from = from.unwrap_or_default();
+        let names = match places.iter().find(|p| p.monitor == here) {
+            Some(from) => place::named(&areas, first, &from.area),
+            None => (0..areas.len())
+                .map(|i| (i, format!("屏幕 {}", i + 1)))
+                .collect(),
+        };
         let screen = |(at, place): (usize, String)| {
             let (id, plain) = (self.open[at].id, Screen::default());
             let Some(t): Option<&Target> = about[at] else {
@@ -313,10 +318,7 @@ impl Desk for Monitors {
                 hdr: t.hdr,
             }
         };
-        let screens: Vec<Screen> = place::named(&areas, first, &from)
-            .into_iter()
-            .map(screen)
-            .collect();
+        let screens: Vec<Screen> = names.into_iter().map(screen).collect();
         (self.places, self.targets, self.here) = (places, targets, here);
         let other = self.told.as_ref() != Some(&screens);
         other.then(|| self.told.insert(screens).clone())
@@ -345,7 +347,7 @@ impl Desk for Monitors {
     }
 
     fn off(&mut self) {
-        config::screens_off();
+        config::screens_off(&self.off_ready);
     }
 
     fn shown(&self) -> bool {
@@ -499,6 +501,13 @@ mod tests {
             (left == 0).then_some("yes")
         });
         assert_eq!((answer, left), (Some("yes"), 0));
+    }
+
+    #[test]
+    fn no_input_window_means_no_implicit_monitor() {
+        let mut desk = Monitors::new();
+        desk.host = None;
+        assert_eq!(desk.here(), 0);
     }
 
     /// Reads the monitors there are, if any, and changes nothing.

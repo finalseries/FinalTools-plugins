@@ -210,11 +210,7 @@ fn lines_of_a_page_that_go_on() {
     ];
     let text = plain::make(&of_pages(&pages));
     let whole = "第一行一直写到边上，到这里\n\nanother line that goes on\n\n新的\n";
-    // The short last page has its own right edge.
-    assert!(
-        whole.starts_with(text.split("\n\n新").next().unwrap()),
-        "{text}"
-    );
+    assert_eq!(text, whole);
 }
 
 #[test]
@@ -510,7 +506,12 @@ fn a_heading_goes_with_what_is_below_it(cx: &mut TestAppContext) {
         all += &par("<w:pStyle w:val=\"Heading1\"/>", "H");
         all += &(0..9).map(|_| par("", "y")).collect::<String>();
         let drawn = on_pages(&all, cx);
-        for page in said_on(&drawn) {
+        let pages = said_on(&drawn);
+        assert_eq!(
+            pages.concat(),
+            format!("{}H{}", "x".repeat(n), "y".repeat(9))
+        );
+        for page in pages {
             assert!(!page.ends_with('H'), "{n}: {page}");
         }
     }
@@ -766,7 +767,14 @@ fn a_table_longer_than_a_page_and_an_empty_file(cx: &mut TestAppContext) {
     let drawn = drawn.update(|window, _| print::pages(&editor, window));
     assert!(drawn.pages.len() > 1);
     let said = said_on(&drawn).concat();
-    assert!((0..120).all(|n| said.contains(&format!("{n};"))));
+    let numbers: String = said
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == ';')
+        .collect();
+    assert_eq!(
+        numbers,
+        (0..120).map(|n| format!("{n};")).collect::<String>()
+    );
     let none = on_pages("<w:p/>", cx);
     assert_eq!(none.pages.len(), 1);
     assert!(lacks(&none.write().unwrap().1).is_none());

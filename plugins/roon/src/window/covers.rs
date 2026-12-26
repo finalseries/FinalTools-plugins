@@ -101,9 +101,8 @@ impl Covers {
         let mut gone = Vec::new();
         while self.small.len() > MOST {
             let oldest = self.small.iter().min_by_key(|(_, s)| s.0);
-            let Some(key) = oldest.map(|o| o.0.clone()) else {
-                break;
-            };
+            let Some((key, _)) = oldest else { break };
+            let key = key.clone();
             if let Some((_, Small::Here(picture))) = self.small.remove(&key) {
                 gone.push(picture);
             }

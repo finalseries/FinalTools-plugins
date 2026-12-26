@@ -4,9 +4,7 @@
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
 use windows::Win32::System::Com::{
     CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
@@ -49,7 +47,6 @@ fn about(kind: &Kind) -> (Option<String>, Option<i32>) {
     };
     // It is not to look whether there is such a file.
     let what = SHGFI_USEFILEATTRIBUTES | SHGFI_TYPENAME | SHGFI_SYSICONINDEX;
-    let attributes: FILE_FLAGS_AND_ATTRIBUTES = attributes;
     // SAFETY: the name is NUL terminated, and the structure is as long as is said.
     let found = unsafe {
         let length = size_of::<SHFILEINFOW>() as u32;

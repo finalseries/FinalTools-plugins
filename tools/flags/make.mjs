@@ -13,11 +13,10 @@ const svgs = new URL('./node_modules/flag-icons/', import.meta.url);
 const out = new URL('flags/', plugin);
 const table = new URL('src/flags.rs', plugin);
 mkdirSync(out, { recursive: true });
-// The pictures that were made the last time.
 const before = existsSync(table) ? readFileSync(table, 'utf8').matchAll(/"\.\.\/flags\/([a-z-]+\.png)"/g) : [];
 const old = new Set([...before].map(([, name]) => name));
 
-// Twice the box of a row's icon, which is 28 wide: sharp at 200 %, and not so large that it flickers at 100 %.
+// Twice the 32 by 24 SVG frame: sharp at 200 %, and small enough to avoid flicker at 100 %.
 const WIDTH = 64;
 const frame = (inside) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 24">
 <clipPath id="r"><rect width="32" height="24" rx="4"/></clipPath><g clip-path="url(#r)">${inside}</g>

@@ -214,6 +214,7 @@ fn a_table_changes_by_the_row() {
 fn what_is_not_shown_is_source_and_stays() {
     for text in [
         "---\ntitle: a\n---\n\n# x\n",
+        "---\ntitle: a\n---\n\n[a]: /url\r\n\r\n<div>\r\ntext\r\n</div>\r\n\r\nsee [a]\r\n",
         "a <kbd>b</kbd> $x_1 \\{ y$ c[^1]\n\n[^1]: note\n",
         "[a]: http://x \"t\"\n\nsee [a] and [this][a]\n",
         "> [!NOTE]\n> text\n",

@@ -68,6 +68,45 @@ fn paste(text: &str, cx: &mut VisualTestContext) {
 }
 
 #[gpui::test]
+fn a_failed_periodic_draft_warns_and_a_retry_clears_the_warning(cx: &mut TestAppContext) {
+    let folder = Folder::new("draft-blocked");
+    let (desk, cx) = folder.open(Begin::New(Kind::Text), cx);
+    let blocked = folder.file("blocked", "");
+    desk.update(cx, |d, _| d.place = blocked.join("draft.json"));
+    cx.simulate_input("new");
+    cx.executor().advance_clock(DRAFT * 2);
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| {
+        assert!(d.alarm && d.status.contains("草稿文件夹") && !d.kept);
+        assert!(d.dirty(cx));
+        d.place = cx.global::<Shared>().store.place();
+        assert!(d.keep_latest(cx));
+        assert!(!d.alarm && d.kept && d.place.exists());
+    });
+}
+
+#[gpui::test]
+fn word_serialization_failure_leaves_the_last_good_draft(cx: &mut TestAppContext) {
+    let folder = Folder::new("draft-invalid");
+    let (desk, cx) = folder.open(Begin::New(Kind::Word), cx);
+    cx.simulate_input("good");
+    desk.update(cx, |d, cx| {
+        assert!(d.keep_latest(cx));
+        let before = fs::read(&d.place).unwrap();
+        let Page::Word(view) = &d.page else { panic!() };
+        // Word XML cannot represent U+FFFF. Reading back the serialized text fails verification.
+        view.update(cx, |v, _| v.editor.insert("\u{ffff}"));
+        assert!(d.whole(cx).is_err());
+        assert!(!d.keep_latest(cx));
+        assert!(d.alarm && d.status.contains("草稿") && d.kept && d.dirty(cx));
+        assert_eq!(fs::read(&d.place).unwrap(), before);
+        let json: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        let bytes = fs::read(d.place.with_file_name(json["file"].as_str().unwrap())).unwrap();
+        assert_eq!(Editor::open(bytes.into()).unwrap().text(), "good\n");
+    });
+}
+
+#[gpui::test]
 fn typing_and_saving_changes_only_that_place(cx: &mut TestAppContext) {
     let folder = Folder::new("type");
     let old = "标题\r\n===\r\n\r\n*  一项\r\n*  两项\r\n\r\n| a|b |\r\n|--|--|\r\n| 1|2 |\r\n";
@@ -608,6 +647,90 @@ fn a_draft_has_what_is_still_typed_on_a_pdf(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_failed_pdf_save_or_close_keeps_the_words_editable(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, HELLO};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("pdf-save-error");
+    let path = folder.0.join("a.pdf");
+    let original = sample(&[HELLO], 0);
+    fs::write(&path, &original).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    let at = view.update(cx, |v, cx| {
+        v.set_tool(Tool::Write, cx);
+        v.place_of(0, "third").unwrap().center() + gpui::point(px(0.), px(60.))
+    });
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.simulate_input("helloש");
+    desk.update(cx, |d, cx| d.keep(cx));
+    cx.simulate_keystrokes("ctrl-s");
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| {
+        assert!(d.alarm && d.dirty(cx) && d.place.exists(), "{}", d.status);
+        assert_eq!(view.read(cx).pending(cx)["text"], "helloש");
+    });
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(!desk.update_in(cx, |d, window, cx| d.may_close(window, cx)));
+    view.update(cx, |v, cx| v.turn(1, cx));
+    cx.simulate_click(
+        at + gpui::point(px(220.), px(-60.)),
+        gpui::Modifiers::default(),
+    );
+    cx.simulate_keystrokes("end backspace ctrl-s");
+    let paper = Paper::open(fs::read(&path).unwrap()).unwrap();
+    assert_eq!(paper.leaves()[0].size, (400., 300.));
+    assert_eq!(paper.notes(0)[0].look.as_ref().unwrap().text, "hello");
+    desk.update(cx, |d, cx| assert!(!d.dirty(cx) && !d.place.exists()));
+
+    // The same error while changing the note just saved.
+    view.update(cx, |v, cx| v.set_tool(Tool::Write, cx));
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("ש");
+    assert!(!desk.update_in(cx, |d, window, cx| d.may_close(window, cx)));
+    view.update(cx, |v, cx| {
+        let pending = v.pending(cx);
+        assert_eq!(pending["note"], 0);
+        assert_eq!(pending["text"], "helloש");
+        assert_eq!(v.paper.notes(0)[0].look.as_ref().unwrap().text, "hello");
+    });
+}
+
+#[gpui::test]
+fn a_failed_pdf_cover_returns_to_the_text(cx: &mut TestAppContext) {
+    use crate::pdf::tests::{sample, says, HELLO};
+    use crate::pdf::Tool;
+    cx.executor().allow_parking();
+    let folder = Folder::new("pdf-cover-error");
+    let path = folder.0.join("a.pdf");
+    fs::write(&path, sample(&[HELLO], 0)).unwrap();
+    let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
+    let view = pdf(&desk, cx);
+    view.update(cx, |v, cx| v.set_tool(Tool::Retype, cx));
+    let at = view.update(cx, |v, _| v.place_of(0, "wide").unwrap().center());
+    cx.simulate_click(at, gpui::Modifiers::default());
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("sש");
+    cx.simulate_keystrokes("ctrl-s");
+    assert!(desk.update(cx, |d, _| d.question.is_some()));
+    cx.simulate_keystrokes("enter");
+    desk.update(cx, |d, cx| {
+        assert!(
+            d.alarm && d.dirty(cx) && d.question.is_none(),
+            "{}",
+            d.status
+        );
+        assert!(view.read(cx).typing());
+        assert_eq!(view.read(cx).pending(cx)["text"], "Hello wide worldsש");
+    });
+    cx.simulate_keystrokes("end backspace ctrl-s");
+    let paper = Paper::open(fs::read(path).unwrap()).unwrap();
+    assert!(says(&paper, 0).starts_with("Hello wide worlds\n"));
+    assert!(paper.notes(0).is_empty());
+}
+
+#[gpui::test]
 fn pages_come_where_they_were_asked_for(cx: &mut TestAppContext) {
     use crate::pdf::tests::{sample, says};
     cx.executor().allow_parking();
@@ -673,6 +796,9 @@ fn the_page_that_was_chosen_stays_so(cx: &mut TestAppContext) {
     });
     // The letters of all pages that are seen are kept.
     for _ in 0..100 {
+        if view.update(cx, |v, _| v.known()) == 11 {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(10));
         cx.run_until_parked();
     }
@@ -749,7 +875,8 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let folder = Folder::new("pdf");
     let path = folder.0.join("a.pdf");
-    fs::write(&path, sample(&[HELLO, HELLO], 0)).unwrap();
+    let original = sample(&[HELLO, HELLO], 0);
+    fs::write(&path, &original).unwrap();
     let (desk, cx) = folder.open(Begin::File(path.clone()), cx);
     let view = pdf(&desk, cx);
     let place = |words: &str, cx: &mut VisualTestContext| {
@@ -801,7 +928,8 @@ fn a_pdf_is_marked_written_on_changed_and_saved(cx: &mut TestAppContext) {
     cx.simulate_input(&long);
     cx.simulate_keystrokes("ctrl-s");
     let asked = |cx: &mut VisualTestContext| desk.update(cx, |d, _| d.question.is_some());
-    assert!(asked(cx) && !fs::read(&path).unwrap().is_empty());
+    assert!(asked(cx));
+    assert_eq!(fs::read(&path).unwrap(), original);
     assert!(!view.update(cx, |v, _| says(&v.paper, 0)).contains("and on"));
     cx.simulate_keystrokes("escape");
     assert!(!asked(cx) && view.update(cx, |v, _| v.typing()));

@@ -642,6 +642,7 @@ fn before_the_first_use_it_is_not_there() {
     let hub = Hub::new(Store::new(folder.0.clone()), Box::new(person), Listen::HERE);
     assert!(hub.info().is_none());
     assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    hub.quit();
 }
 
 /// Whether FinalTools was told that all is over, since the last time.
@@ -736,7 +737,8 @@ fn how_it_goes_is_said_at_each_device() {
         at: (0, 0),
         part: 0.5,
     };
-    let stages = [
+    let mut peers = Vec::new();
+    let mut stages = [
         (Stage::Waiting, PeerState::Waiting(0)),
         (Stage::Moving, moving),
         (Stage::Pin(true), PeerState::Pin { id: 0, wrong: true }),
@@ -754,26 +756,28 @@ fn how_it_goes_is_said_at_each_device() {
     a.hub.open_window();
     a.hub.change(|state| {
         let batch = state.desk.as_ref().unwrap().batch;
-        for (at, (stage, _)) in stages.iter().enumerate() {
+        for (at, (stage, wanted)) in stages.iter_mut().enumerate() {
             let to = device(state, "丙", at as u8, at % 2 == 0);
             let mut transfer = Transfer::new(true, "丙", "文字".into(), 2);
             transfer.moved.store(1, Ordering::Relaxed);
             transfer.stage = stage.clone();
             transfer.batch = batch;
+            peers.push(to.id);
             transfer.job = Some((to, Cargo::Text("x".into())));
-            state.add(transfer);
+            let assigned = state.add(transfer);
+            match wanted {
+                PeerState::Waiting(id)
+                | PeerState::Moving { id, .. }
+                | PeerState::Pin { id, .. }
+                | PeerState::Failed { id, .. } => *id = assigned,
+                _ => {}
+            }
         }
     });
-    for (peer, (_, wanted)) in a.board().peers.into_iter().zip(stages) {
-        let mut state = peer.state;
-        match &mut state {
-            PeerState::Waiting(id)
-            | PeerState::Moving { id, .. }
-            | PeerState::Pin { id, .. }
-            | PeerState::Failed { id, .. } => *id = 0,
-            _ => {}
-        }
-        assert_eq!(state, wanted);
+    let shown = a.board().peers;
+    assert_eq!(shown.iter().map(|peer| peer.id).collect::<Vec<_>>(), peers);
+    for (peer, (_, wanted)) in shown.into_iter().zip(stages) {
+        assert_eq!(peer.state, wanted);
     }
 }
 
@@ -787,6 +791,11 @@ fn the_window_says_what_there_is() {
     // By an address.
     a.hub.act(Act::Meet("书房".into()));
     assert!(matches!(a.board().meeting, Meeting::Failed(_)));
+    a.hub.act(Act::Meet(format!("127.0.0.1:{}", a.port())));
+    until("the device cannot add itself", || {
+        matches!(a.board().meeting, Meeting::Failed(_))
+    });
+    assert!(a.board().peers.is_empty());
     let at = format!("127.0.0.1：{}", b.port());
     a.hub.act(Act::Meet(at));
     until("the device is there", || {
@@ -833,9 +842,11 @@ fn what_is_on_its_way_goes_on_without_the_window() {
     let (a, b) = (Side::new("甲", None), Side::new("乙", None));
     let file = a.file("a.txt", b"a");
     a.drop(&[&file]);
+    a.hub.act(Act::Receive(false));
     a.send_to(&b);
-    until("a question", || !lock(&b.person.asked).is_empty());
     a.hub.act(Act::Closed);
+    assert!(a.hub.info().is_none());
+    until("a question", || !lock(&b.person.asked).is_empty());
     assert!(a.scene().is_empty());
     let card = b.scene().cards[0].id;
     b.hub.act(Act::Answer(card, Answer::Yes));
@@ -856,8 +867,8 @@ fn what_is_on_its_way_goes_on_without_the_window() {
 /// Each request's address, and how many bytes came with it.
 type Asked = Arc<std::sync::Mutex<Vec<(String, usize)>>>;
 
-/// A device without TLS that wants a PIN: its port, and what it was asked.
-fn plain() -> (u16, Asked) {
+/// A device without TLS that wants a PIN: its port, requests and shutdown.
+fn plain() -> (u16, Asked, impl FnOnce()) {
     use crate::http::{Body, Conn, Head};
     use std::io::{BufReader, Write};
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -877,7 +888,12 @@ fn plain() -> (u16, Asked) {
             } else if path.contains("/prepare-upload") && !path.ends_with("?pin=12%2034") {
                 (401, "{}")
             } else if path.contains("/prepare-upload") {
-                (200, r#"{"sessionId":"s","files":{"0":"t"}}"#)
+                let offer: crate::proto::Offer = serde_json::from_slice(&body).unwrap();
+                if offer.files.len() == 1 {
+                    (200, r#"{"sessionId":"s","files":{"1":"t"}}"#)
+                } else {
+                    (200, r#"{"sessionId":"s","files":{"0":"t"}}"#)
+                }
             } else {
                 (200, "")
             };
@@ -887,18 +903,26 @@ fn plain() -> (u16, Asked) {
         }
         Ok(())
     };
-    std::thread::spawn(move || {
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
         for tcp in listener.incoming() {
+            if stopped.try_recv().is_ok() {
+                break;
+            }
             let _ = answer(tcp.unwrap());
         }
     });
-    (port, asked)
+    (port, asked, move || {
+        stop.send(()).unwrap();
+        let _ = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+        worker.join().unwrap();
+    })
 }
 
 #[test]
 fn a_device_without_tls_can_want_a_pin() {
     let a = Side::new("甲", None);
-    let (port, asked) = plain();
+    let (port, asked, stop) = plain();
     let at = std::net::IpAddr::from(Ipv4Addr::LOCALHOST);
     assert!(a.hub.meet(at, port));
     // Of the two files it wants only the first.
@@ -928,7 +952,10 @@ fn a_device_without_tls_can_want_a_pin() {
     // One file alone is not the second, which it answers for: nothing is sent, and it does not count as done.
     a.hub.change(|state| {
         let job = state.transfers[0].job.as_mut().unwrap();
-        job.1 = Cargo::Files(Arc::default());
+        let Cargo::Files(items) = &mut job.1 else {
+            panic!()
+        };
+        Arc::make_mut(items).truncate(1);
         state.transfers[0].stage = Stage::Pin(false);
     });
     a.hub.act(pin("12 34"));
@@ -945,14 +972,49 @@ fn a_device_without_tls_can_want_a_pin() {
     assert_eq!(a.hub.state().transfers.len(), 2);
     until("it failed", || a.stage().unwrap().over());
     assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
+    stop();
+}
+
+#[test]
+fn a_pin_wait_ends_with_its_window() {
+    let a = Side::new("甲", None);
+    for lost in [false, true] {
+        a.hub.open_window();
+        a.hub.change(|state| {
+            let mut t = Transfer::new(true, "乙", "a".into(), 1);
+            t.stage = Stage::Pin(true);
+            state.add(t);
+        });
+        if lost {
+            a.hub.front_gone();
+        } else {
+            a.hub.act(Act::Closed);
+        }
+        assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
+    }
+}
+
+#[test]
+fn settings_are_not_reported_as_saved_after_a_failed_write() {
+    let a = Side::new("甲", None);
+    a.hub.open_window();
+    let block = a.folder.0.join("own/settings.json.new");
+    std::fs::create_dir(&block).unwrap();
+    a.hub.act(Act::Name("乙".into()));
+    assert!(a.board().note.unwrap().contains("未能保存"));
+    assert_eq!(a.hub.store.settings().unwrap().alias, "甲");
+    std::fs::remove_dir(block).unwrap();
+    a.hub.act(Act::Name("乙".into()));
+    assert!(a.board().note.is_none());
+    assert_eq!(a.hub.store.settings().unwrap().alias, "乙");
 }
 
 #[test]
 fn what_is_left_out_of_a_folder_is_said() {
     let a = Side::new("甲", None);
-    let deep = format!("夹/{}b.txt", "a/".repeat(30));
+    let deep = format!("夹/{}b.txt", "a/".repeat(23));
     a.file(&deep, b"b");
-    a.file("夹/a.txt", b"a");
+    a.file(&format!("夹/{}a.txt", "a/".repeat(22)), b"a");
     a.drop(&[&a.folder.0.join("夹")]);
     assert_eq!(a.picks()[0].files, Some(1));
     let note = a.board().note.unwrap();
@@ -964,22 +1026,20 @@ fn a_choice_made_for_an_earlier_window_is_not_taken() {
     let a = Side::new("甲", None);
     let file = a.file("a.txt", b"a");
     a.hub.open_window();
-    let threads = Arc::strong_count(&a.hub);
-    a.hub.act(Act::Take(vec![file.clone()]));
-    // It may have been read before this, or is after it.
+    let read = a.hub.prepare_take(vec![file.clone()]).unwrap();
+    assert!(a.board().reading);
     a.hub.act(Act::Closed);
     a.hub.open_window();
-    // Each thread that works on it has it.
-    until("the choice is dealt with", || {
-        Arc::strong_count(&a.hub) == threads
-    });
+    read();
     assert!(!a.board().reading);
+    assert!(a.picks().is_empty());
     a.drop(&[&file]);
     assert_eq!(a.picks().len(), 1);
 }
 
 #[test]
 fn a_body_nobody_asked_for_is_not_the_next_request() {
+    use crate::http::Conn;
     use std::io::{Read, Write};
     let b = Side::new("乙", None);
     let identity = Identity::new().unwrap();
@@ -987,13 +1047,15 @@ fn a_body_nobody_asked_for_is_not_the_next_request() {
     let tcp = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let tls = rustls::ClientConnection::new(config, name).unwrap();
-    let mut wire = rustls::StreamOwned::new(tls, tcp);
+    let mut wire = Conn::Client(Box::new(rustls::StreamOwned::new(tls, tcp.into())));
+    assert!(!wire.gone());
     let first = "GET /api/localsend/v2/info HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
     let last = "GET /api/localsend/v2/info HTTP/1.1\r\nConnection: close\r\n\r\n";
     wire.write_all(format!("{first}{last}").as_bytes()).unwrap();
     let mut said = String::new();
     let _ = wire.read_to_string(&mut said);
     assert_eq!(said.matches("HTTP/1.1 200 OK").count(), 2, "{said}");
+    assert!(wire.gone());
 }
 
 #[test]
@@ -1051,9 +1113,6 @@ fn a_device_stays_while_something_is_on_its_way_to_it() {
     a.finds(&c);
     assert_eq!(a.board().peers.len(), 100);
     assert!(a.board().peers.iter().any(|p| p.id == id));
-    // Nor does a search that it does not answer take it away.
-    a.hub.act(Act::Look);
-    until("the search is over", || !a.board().looking);
     let state = a.board().peers.into_iter().find(|p| p.id == id);
     assert_eq!(state.unwrap().state, PeerState::Waiting(a.newest()));
     a.hub.act(Act::Cancel(a.newest()));

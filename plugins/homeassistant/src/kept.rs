@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
@@ -74,7 +73,8 @@ impl Folder {
     }
 
     pub fn account(&self) -> Option<Account> {
-        read(&win::unseal(&fs::read(self.0.join(ACCOUNT)).ok()?)?)
+        let sealed = fs::read(self.0.join(ACCOUNT)).ok()?;
+        serde_json::from_slice(&win::unseal(&sealed)?).ok()
     }
 
     pub fn keep_account(&self, account: &Account) -> bool {
@@ -90,7 +90,9 @@ impl Folder {
 
     pub fn chosen(&self) -> Chosen {
         let kept = fs::read(self.0.join(CHOSEN));
-        kept.ok().and_then(|k| read(&k)).unwrap_or_default()
+        kept.ok()
+            .and_then(|k| serde_json::from_slice(&k).ok())
+            .unwrap_or_default()
     }
 
     pub fn keep_chosen(&self, chosen: &Chosen) -> bool {
@@ -105,6 +107,11 @@ impl Folder {
         self.write(ASK, format!("{theme}\n{text}").as_bytes())
     }
 
+    pub(crate) fn ask_theme(&self) -> Option<bool> {
+        let ask = fs::read_to_string(self.0.join(ASK)).ok()?;
+        Some(ask.split_once('\n')?.0 == "dark")
+    }
+
     pub fn take_ask(&self) -> Option<(String, bool)> {
         // The panel may put another one there at any time, which is not to go with this one. One that could not be read the
         // last time is still there, until there is a newer one.
@@ -115,10 +122,6 @@ impl Folder {
         let (theme, text) = ask.split_once('\n')?;
         Some((text.into(), theme == "dark"))
     }
-}
-
-fn read<T: DeserializeOwned>(kept: &[u8]) -> Option<T> {
-    serde_json::from_slice(kept).ok()
 }
 
 #[cfg(test)]
@@ -181,7 +184,11 @@ pub mod tests {
         assert_eq!(folder.0.chosen(), chosen);
         assert_eq!(folder.0.take_ask(), None);
         folder.0.put_ask("客厅\n灯", true);
+        assert_eq!(folder.0.ask_theme(), Some(true));
         assert_eq!(folder.0.take_ask(), Some(("客厅\n灯".into(), true)));
+        folder.0.put_ask("旧问题", true);
+        folder.0.put_ask("新问题", false);
+        assert_eq!(folder.0.take_ask(), Some(("新问题".into(), false)));
         assert_eq!(folder.0.take_ask(), None);
     }
 }

@@ -42,10 +42,8 @@ impl Front {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // FinalTools ends it with this one, however that ends.
         let mut child = command.stderr(Stdio::null()).spawn()?;
-        let (to, from) = (child.stdin.take(), child.stdout.take());
-        let (Some(to), Some(from)) = (to, from) else {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        };
+        let to = child.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let from = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
         let number = self.started.fetch_add(1, Ordering::Relaxed) + 1;
         let (hub, running) = (hub.clone(), self.running.clone());
         std::thread::spawn(move || listen(child, from, number, &hub, &running));

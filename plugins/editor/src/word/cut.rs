@@ -28,17 +28,23 @@ pub fn empty_props() -> Rc<El> {
 
 /// The paragraphs in the order they are read.
 pub fn paths(blocks: &[Rc<Block>]) -> Vec<Vec<usize>> {
-    fn each(blocks: &[Rc<Block>], path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+    let mut out = Vec::new();
+    visit(blocks, |path, _| out.push(path.to_vec()));
+    out
+}
+
+pub(super) fn visit(blocks: &[Rc<Block>], mut see: impl FnMut(&[usize], &Par)) {
+    fn each(blocks: &[Rc<Block>], path: &mut Vec<usize>, see: &mut impl FnMut(&[usize], &Par)) {
         for (i, block) in blocks.iter().enumerate() {
             path.push(i);
             match &**block {
-                Block::Par(_) => out.push(path.clone()),
-                Block::Held(held) => each(&held.blocks, path, out),
+                Block::Par(par) => see(path, par),
+                Block::Held(held) => each(&held.blocks, path, see),
                 Block::Table(table) => {
                     for (r, row) in table.rows.iter().enumerate() {
                         for (c, cell) in row.cells.iter().enumerate() {
                             path.extend([r, c]);
-                            each(&cell.blocks, path, out);
+                            each(&cell.blocks, path, see);
                             path.truncate(path.len() - 2);
                         }
                     }
@@ -48,26 +54,20 @@ pub fn paths(blocks: &[Rc<Block>]) -> Vec<Vec<usize>> {
             path.pop();
         }
     }
-    let mut out = Vec::new();
-    each(blocks, &mut Vec::new(), &mut out);
-    out
+    each(blocks, &mut Vec::new(), &mut see);
 }
 
 pub fn par<'a>(blocks: &'a [Rc<Block>], path: &[usize]) -> Option<&'a Par> {
     let (&i, rest) = path.split_first()?;
     match &**blocks.get(i)? {
         Block::Par(par) if rest.is_empty() => Some(par),
-        Block::Held(held) => par_in(&held.blocks, rest),
+        Block::Held(held) => par(&held.blocks, rest),
         Block::Table(table) => {
             let [r, c, rest @ ..] = rest else { return None };
-            par_in(&table.rows.get(*r)?.cells.get(*c)?.blocks, rest)
+            par(&table.rows.get(*r)?.cells.get(*c)?.blocks, rest)
         }
         _ => None,
     }
-}
-
-fn par_in<'a>(blocks: &'a [Rc<Block>], path: &[usize]) -> Option<&'a Par> {
-    par(blocks, path)
 }
 
 /// The table around a paragraph, the innermost: the way to it, and the row and the cell.
@@ -554,7 +554,7 @@ fn trim_cell(blocks: &mut Blocks, pos: (&[usize], usize), after: bool, gone: &mu
 }
 
 /// A cell ends with a paragraph, or Word does not open the file.
-fn close(blocks: &mut Blocks) {
+pub(super) fn close(blocks: &mut Blocks) {
     if !matches!(blocks.last().map(|b| &**b), Some(Block::Par(_))) {
         blocks.push(Rc::new(Block::Par(Par::new(empty_props()))));
     }

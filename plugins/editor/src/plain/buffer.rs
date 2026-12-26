@@ -334,9 +334,7 @@ impl Buffer {
                 let mut found = found.into_iter();
                 found.find(|r| step > 0 || r.start >= from.at)
             } else {
-                let found = found.into_iter().rev();
-                let mut found = found.filter(|r| step > 0 || r.end <= from.at);
-                found.next()
+                found.into_iter().rfind(|r| step > 0 || r.end <= from.at)
             };
             if let Some(r) = hit {
                 return Some(Place { line, at: r.start }..Place { line, at: r.end });
