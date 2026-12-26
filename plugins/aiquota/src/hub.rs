@@ -911,7 +911,7 @@ mod tests {
         fn dials(&self) -> &[Dial] {
             let dials = self.tree.as_ref().and_then(|t| t.find("dials"));
             match dials.map(|n| &n.kind) {
-                Some(Kind::Dials { dials }) => dials,
+                Some(Kind::Dials { dials, .. }) => dials,
                 other => panic!("{other:?}"),
             }
         }

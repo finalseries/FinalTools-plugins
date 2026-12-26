@@ -37,7 +37,7 @@ fn dials(seen: &[Action]) -> Vec<Dial> {
         _ => None,
     });
     let of = |tree: &Tree| match &tree.find("dials")?.kind {
-        Kind::Dials { dials } => Some(dials.clone()),
+        Kind::Dials { dials, .. } => Some(dials.clone()),
         _ => None,
     };
     tree.and_then(of).unwrap_or_default()

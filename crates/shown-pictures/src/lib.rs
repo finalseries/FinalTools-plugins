@@ -65,7 +65,7 @@ pub fn shown(tree: &Tree) -> BTreeSet<u32> {
             }
             Kind::Picture { picture, .. } | Kind::Icon { picture } => add(picture),
             Kind::List { rows } => rows.iter().filter_map(|r| r.icon.as_ref()).for_each(add),
-            Kind::Dials { dials } => dials.iter().filter_map(|d| d.icon.as_ref()).for_each(add),
+            Kind::Dials { dials, .. } => dials.iter().filter_map(|d| d.icon.as_ref()).for_each(add),
             Kind::Gallery { tiles, .. } => {
                 tiles
                     .iter()

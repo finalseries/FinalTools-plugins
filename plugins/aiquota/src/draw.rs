@@ -209,7 +209,7 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
         View::Remind => remind(state.kept.remind, now, dark, clock),
         View::Card(using) => {
             let dial = card(state, using, now, dark, clock);
-            vec![node("dials", Kind::Dials { dials: vec![dial] })]
+            vec![node("dials", Kind::Dials { dials: vec![dial], stays: true })]
         }
     };
     Tree {
@@ -248,7 +248,7 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             dial
         };
         let dials = shown.iter().map(one).collect();
-        all.push(node("dials", Kind::Dials { dials }));
+        all.push(node("dials", Kind::Dials { dials, stays: false }));
     }
     let busy = shown.iter().any(|a| state.now(*a).busy);
     let failed = shown.iter().find_map(|a| {
@@ -618,7 +618,7 @@ fn remind(remind: Remind, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
         all.push(text("none", words, TextStyle::Hint));
     } else {
         let dials = each.into_iter().map(example).collect();
-        all.push(node("dials", Kind::Dials { dials }));
+        all.push(node("dials", Kind::Dials { dials, stays: false }));
     }
     let children = vec![
         text("note", "以上是示范", TextStyle::Hint),

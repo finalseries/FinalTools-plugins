@@ -755,6 +755,7 @@ fn line(
         shown: value.is_some(),
         unit: "%".into(),
         enabled: muted.is_some(),
+        sounds: None,
     };
     // The button's id says what it does, so that a press made just as the sound was muted elsewhere is not turned into the
     // opposite: that button is gone, and the press with it. It is filled for what is muted, which is seen at a glance.

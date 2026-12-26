@@ -204,8 +204,13 @@ pub enum Kind {
     },
     /// Cards of one size side by side, each about one thing of which a part is left: rings around its sign, and a number.
     /// Three or more stand; one or two lie, the rings beside the words. A press on one of its buttons is
-    /// [`Event::RowButton`], with the dial as the row.
-    Dials { dials: Vec<Dial> },
+    /// [`Event::RowButton`], with the dial as the row. `stays`: this is about one of the dials of the tree before, and the
+    /// panel stays as high as it was for that one, which the cards fill.
+    Dials {
+        dials: Vec<Dial>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        stays: bool,
+    },
     /// Rows like the input window's result rows. A press on a row is [`Event::RowClicked`]; a press on a row's
     /// button is [`Event::RowButton`].
     List { rows: Vec<ListRow> },
@@ -216,7 +221,9 @@ pub enum Kind {
     },
     /// A whole number the person sets by dragging, or with the arrow keys, Page Up and Down, Home and End: from `min` to
     /// `max`, by `step`. Each change is [`Event::Slid`]. `shown` draws the number at the right with `unit` after it, and it
-    /// follows the pointer without waiting for the plug-in.
+    /// follows the pointer without waiting for the plug-in. `sounds` is for the volume of something that can be heard: how
+    /// loud it is now, 0 to 100, or none while nothing plays. It is drawn moving on the track, and a new one needs no more
+    /// than ten trees a second: the host goes from one to the next.
     Slider {
         value: i32,
         #[serde(default)]
@@ -231,6 +238,8 @@ pub enum Kind {
         unit: String,
         #[serde(default = "yes")]
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sounds: Option<u8>,
     },
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
     /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about. A press on one of its
@@ -530,8 +539,8 @@ pub enum Fault {
     Text(String),
     /// A progress value outside 0 to 1 or not a number.
     Progress(String),
-    /// A slider whose `min` is not under its `max`, whose `value` is outside them, whose `step` is under 1 or whose `unit`
-    /// is longer than [`MAX_UNIT`] or more than one line.
+    /// A slider whose `min` is not under its `max`, whose `value` is outside them, whose `step` is under 1, whose `sounds`
+    /// is over 100 or whose `unit` is longer than [`MAX_UNIT`] or more than one line.
     Slider(String),
     /// An extension that is not 1 to 16 of lower-case ASCII letters and digits, or too many of them.
     Accept(String),
@@ -642,7 +651,7 @@ impl Tree {
 
     /// Whether dials `id` are there and `dial` of them has `button`, enabled.
     pub fn dial_has(&self, id: &str, dial: &str, button: &str) -> bool {
-        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { dials }) if dials.iter().any(|d| d.id == dial && d.buttons.iter().any(|b| b.id == button && b.enabled)))
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { dials, .. }) if dials.iter().any(|d| d.id == dial && d.buttons.iter().any(|b| b.id == button && b.enabled)))
     }
 
     /// Whether picture `id` is there and has `spot`.
@@ -744,8 +753,8 @@ impl Node {
                     }
                 }
             }
-            Kind::Slider { value, min, max, step, unit, .. } => {
-                if min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains(['\n', '\u{2028}', '\u{2029}']) {
+            Kind::Slider { value, min, max, step, unit, sounds, .. } => {
+                if sounds.is_some_and(|s| s > 100) || min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains(['\n', '\u{2028}', '\u{2029}']) {
                     return Err(Fault::Slider(self.id.clone()));
                 }
             }
@@ -802,7 +811,7 @@ impl Node {
                     return Err(Fault::Gallery(self.id.clone()));
                 }
             }
-            Kind::Dials { dials } => {
+            Kind::Dials { dials, .. } => {
                 unique(dials.iter().map(|d| d.id.as_str()))?;
                 for d in dials {
                     unique(d.buttons.iter().map(|b| b.id.as_str()))?;
@@ -938,7 +947,7 @@ mod tests {
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
-        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
+        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false, spots: vec![] });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r"}}"#).is_err(), "a component of no kind");
     }
@@ -949,7 +958,7 @@ mod tests {
         let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
         let ring = Ring { value: 100, level: Level::Info };
         let dial = |id: &str| Dial { id: id.into(), rings: vec![ring; MAX_RINGS], title: "x".into(), buttons: vec![button("a", true, glow(MAX_GLOW)), button("b", false, None)], ..Dial::default() };
-        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials }) };
+        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, stays: false }) };
         let ids = ["1", "2", "3", "4", "5", "6"];
         let all = |n: usize| tree(ids[..n].iter().map(|id| dial(id)).collect());
         assert_eq!((all(1).check(), all(MAX_DIALS).check()), (Ok(()), Ok(())));
@@ -1118,7 +1127,7 @@ mod tests {
 
     #[test]
     fn a_sliders_numbers_fit_each_other() {
-        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true }) }.check();
+        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true, sounds: None }) }.check();
         for (value, min, max, step, unit) in [(0, 0, 100, 1, "%"), (100, 0, 100, 1, ""), (-5, i32::MIN, i32::MAX, i32::MAX, "毫秒"), (3, 0, 7, 50, "12345678")] {
             assert_eq!(slider(value, min, max, step, unit), Ok(()));
         }
@@ -1129,7 +1138,7 @@ mod tests {
 
     #[test]
     fn a_slider_that_is_there_and_enabled_goes_from_its_min_to_its_max() {
-        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled }) };
+        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled, sounds: None }) };
         assert_eq!([-6, -5, 5, 6].map(|v| tree(true).slides_to("n", v)), [false, true, true, false]);
         assert!(!tree(false).slides_to("n", 0) && !tree(true).slides_to("m", 0));
         assert!(!Tree { root: node("n", Kind::Divider) }.slides_to("n", 0));

@@ -289,6 +289,46 @@ pub struct Gauge {
     /// Something of it is over soon. Drawn around the rings, over none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<Glow>,
+    /// The same as `text` and more, one thing under another: a card that is shown in place of `text`. A host from before it
+    /// shows `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<GaugeCard>,
+}
+
+/// What a gauge says while the pointer is on it. What is empty takes no room; a line that is too long is cut off.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaugeCard {
+    pub title: String,
+    /// Whose it is, in the hint style.
+    #[serde(default)]
+    pub subtitle: String,
+    /// Each limit, with how much of it is left and when it starts anew.
+    #[serde(default)]
+    pub lines: Vec<GaugeLine>,
+    /// Under them, and in the colour of the glow when there is one.
+    #[serde(default)]
+    pub foot: String,
+}
+
+/// One line of a [`GaugeCard`]: a name and a value with a bar under them, and a note under that.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GaugeLine {
+    pub left: String,
+    pub right: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring: Option<Ring>,
+    #[serde(default)]
+    pub note: String,
+}
+
+impl GaugeCard {
+    pub fn fits(&self) -> bool {
+        let lines = self.lines.iter().flat_map(|l| [&l.left, &l.right, &l.note]);
+        let mut texts = [&self.title, &self.subtitle, &self.foot].into_iter().chain(lines);
+        self.lines.len() <= MAX_GAUGE_LINES
+            && self.lines.iter().all(|l| l.ring.as_ref().is_none_or(|r| r.value <= 100))
+            && texts.all(|t| t.chars().count() <= MAX_GAUGE_TEXT && !t.chars().any(char::is_control))
+    }
 }
 
 /// That something is over soon, and how it asks to be seen for it.
@@ -359,6 +399,8 @@ pub const MAX_GLOW: u8 = 3;
 pub const MAX_GAUGE_ICON: usize = 64 << 10;
 /// Characters of what a gauge says.
 pub const MAX_GAUGE_TEXT: usize = 64;
+/// Lines of a gauge's card.
+pub const MAX_GAUGE_LINES: usize = 4;
 /// Characters in a URL.
 pub const MAX_URL: usize = 2_048;
 /// Headers on one request.
@@ -394,7 +436,7 @@ pub enum Fault {
     Wait,
     /// Over [`MAX_NOTICE`] or with a control character.
     Notice,
-    /// Over [`MAX_GAUGES`], [`MAX_RINGS`], [`MAX_GAUGE_ICON`], [`MAX_GAUGE_TEXT`], [`MAX_BADGE`] or [`MAX_GLOW`], a ring over 100, a control character,
+    /// Over [`MAX_GAUGES`], [`MAX_RINGS`], [`MAX_GAUGE_ICON`], [`MAX_GAUGE_TEXT`], [`MAX_GAUGE_LINES`], [`MAX_BADGE`] or [`MAX_GLOW`], a ring over 100, a control character,
     /// or a payload that is not as long as the icons together.
     Gauges,
     /// Not a strip the host takes ([`Strip::fits`]).
@@ -492,6 +534,7 @@ impl FromPlugin {
                         && g.text.chars().count() <= MAX_GAUGE_TEXT
                         && g.badge.chars().count() <= MAX_BADGE
                         && g.glow.is_none_or(|g| g.fits())
+                        && g.card.as_ref().is_none_or(GaugeCard::fits)
                         && !g.text.chars().chain(g.badge.chars()).any(char::is_control)
                 };
                 let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
@@ -515,7 +558,15 @@ mod tests {
     fn gauges_are_few_and_their_icons_are_the_payload() {
         let ring = |value| Ring { value, level: Level::Info };
         let glow = Glow { step: MAX_GLOW, left: 24, of: 24, look: GlowLook::Fuse };
-        let gauge = Gauge { icon: 3, rings: vec![ring(100), ring(0)], text: "每周剩 25%".into(), badge: "Y".into(), glow: Some(glow) };
+        let gauge = Gauge { icon: 3, rings: vec![ring(100), ring(0)], text: "每周剩 25%".into(), badge: "Y".into(), glow: Some(glow), card: None };
+        let line = GaugeLine { left: "本周".into(), right: "25%".into(), ring: Some(ring(25)), note: "周一 2:00 重置".into() };
+        let card = GaugeCard { title: "x".into(), subtitle: "a@b".into(), lines: vec![line.clone(); MAX_GAUGE_LINES], foot: "还剩 2 小时".into() };
+        let carded = |card: GaugeCard| FromPlugin::Gauges { gauges: vec![Gauge { card: Some(card), ..gauge.clone() }] }.check(3);
+        assert_eq!(carded(card.clone()), Ok(()));
+        assert_eq!(carded(GaugeCard { lines: vec![line.clone(); MAX_GAUGE_LINES + 1], ..card.clone() }), Err(Fault::Gauges));
+        assert_eq!(carded(GaugeCard { title: "a\nb".into(), ..card.clone() }), Err(Fault::Gauges));
+        assert_eq!(carded(GaugeCard { foot: "x".repeat(MAX_GAUGE_TEXT + 1), ..card.clone() }), Err(Fault::Gauges));
+        assert_eq!(carded(GaugeCard { lines: vec![GaugeLine { ring: Some(ring(101)), ..line }], ..card }), Err(Fault::Gauges));
         let check = |gauges: Vec<Gauge>, payload| FromPlugin::Gauges { gauges }.check(payload);
         assert_eq!(check(vec![], 0), Ok(()));
         assert_eq!(check(vec![gauge.clone(); MAX_GAUGES], 3 * MAX_GAUGES), Ok(()));
@@ -544,7 +595,7 @@ mod tests {
         }
         let json = r#"{"type":"gauges","gauges":[{"icon":3,"rings":[{"value":7}],"text":"a"}]}"#;
         let read: FromPlugin = serde_json::from_str(json).unwrap();
-        assert_eq!(read, FromPlugin::Gauges { gauges: vec![Gauge { icon: 3, rings: vec![ring(7)], text: "a".into(), badge: String::new(), glow: None }] });
+        assert_eq!(read, FromPlugin::Gauges { gauges: vec![Gauge { icon: 3, rings: vec![ring(7)], text: "a".into(), badge: String::new(), glow: None, card: None }] });
         let look = |json: &str| serde_json::from_str::<Glow>(json).unwrap().look;
         assert_eq!(look(r#"{"step":1,"left":2,"of":3}"#), GlowLook::Stripes);
         assert_eq!(look(r#"{"step":1,"left":2,"of":3,"look":"of a later host"}"#), GlowLook::Stripes);
