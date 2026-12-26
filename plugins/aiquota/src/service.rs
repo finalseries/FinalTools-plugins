@@ -109,12 +109,18 @@ impl TryFrom<String> for Account {
 
     /// Only as it is written: it is a folder's name too.
     fn try_from(text: String) -> Result<Account, String> {
-        let all = ALL.into_iter().flat_map(|service| {
-            let most = if service.takes_more() { u8::MAX } else { 1 };
-            (1..=most).map(move |number| Account { service, number })
-        });
-        let mut all = all.filter(|account| account.to_string() == text);
-        all.next().ok_or(text)
+        let (command, number) = match text.split_once('-') {
+            None => (text.as_str(), 1),
+            // Parsing a u8 alone would also accept a plus sign or leading zeros.
+            Some((command, suffix)) => match suffix.parse::<u8>() {
+                Ok(number @ 2..) if !suffix.starts_with(['+', '0']) => (command, number),
+                _ => return Err(text),
+            },
+        };
+        ALL.into_iter()
+            .find(|service| service.command() == command && (number == 1 || service.takes_more()))
+            .map(|service| Account { service, number })
+            .ok_or(text)
     }
 }
 
@@ -301,9 +307,40 @@ mod tests {
             ("agy-2", true)
         );
         for bad in [
-            "", "agy-1", "agy-02", "agy-0", "agy-256", "claude-2", "..", "agy-2/..",
+            "",
+            "AGY",
+            " agy",
+            "agy ",
+            "agy-",
+            "agy-1",
+            "agy-02",
+            "agy-0",
+            "agy-256",
+            "agy-+2",
+            "agy--2",
+            "agy-２",
+            "agy- 2",
+            "agy-2 ",
+            "agy-2-3",
+            "agy-2x",
+            "claude-2",
+            "grok-2",
+            "..",
+            "agy-2/..",
+            r"accounts\codex-2",
         ] {
-            assert_eq!(read(bad), None, "{bad}");
+            assert_eq!(Account::try_from(bad.to_string()), Err(bad.to_string()));
+        }
+    }
+
+    #[test]
+    fn every_account_name_round_trips() {
+        for service in ALL {
+            let most = if service.takes_more() { u8::MAX } else { 1 };
+            for number in 1..=most {
+                let account = Account { service, number };
+                assert_eq!(Account::try_from(account.to_string()), Ok(account));
+            }
         }
     }
 
