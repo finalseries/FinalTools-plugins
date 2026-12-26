@@ -97,24 +97,50 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
 
+      # A pull request runs the shards of the crates it changes and of those depending on them (tools/ci-affected.sh);
+      # a change it cannot place, and every push to main, runs them all.
+      - name: Is this shard affected?
+        id: affected
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -z "$BASE" ]]; then
+            echo "Not a pull request: every shard runs."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit
+          fi
+          # On its own, so that a script that fails fails the step instead of skipping the shard.
+          tools/ci-affected.sh "$BASE" > "$RUNNER_TEMP/affected"
+          echo "Shards to run: $(tr '\n' ' ' < "$RUNNER_TEMP/affected")"
+          if grep -qx -e all -e "$SHARD" "$RUNNER_TEMP/affected"; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Shard $SHARD is not affected: no crate it tests changed, nor any crate they depend on. Shards to run: $(tr '\n' ' ' < "$RUNNER_TEMP/affected")" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.affected.outputs.run == 'true'
         with:
           shared-key: test-${{ matrix.shard }}
           save-if: ${{ env.SAVE_CACHE }}
 
       # plugins/*/tests/host.rs builds the release programs into target/plugins, where the pack finds them.
       - name: Test the crates of the shard
+        if: steps.affected.outputs.run == 'true'
         run: |
           crates=$(tools/ci-shards.sh "$SHARD")
           echo "cargo test --locked $crates"
           cargo test --locked $crates
 
       - name: Pack the plug-ins of the shard
+        if: steps.affected.outputs.run == 'true'
         run: |
           plugins=$(tools/ci-shards.sh --plugins "$SHARD")
           if [[ -n "$plugins" ]]; then tools/pack.sh $plugins; else echo "No plug-in in this shard."; fi

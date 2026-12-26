@@ -7,6 +7,7 @@
 #   tools/ci-shards.sh                 every shard and its crates: <shard>: <crate> <crate>...
 #   tools/ci-shards.sh <shard>         the crates of that shard, as `-p <crate>` arguments for cargo
 #   tools/ci-shards.sh --plugins <shard>  the plug-ins among them, for tools/pack.sh
+#   tools/ci-shards.sh --shard-of <crate>  the shard a crate is in
 #   tools/ci-shards.sh --check         that the workflow's matrix lists these shards, and every crate has one
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -22,6 +23,12 @@ shard_of() {
         *) echo plugins ;;
     esac
 }
+
+# Needs no cargo: tools/ci-affected.sh asks it for crate after crate.
+if [[ "${1:-}" == --shard-of ]]; then
+    shard_of "${2:?a crate}"
+    exit
+fi
 
 # The crates cargo tests from the root, one per line: <name> <manifest path>.
 members() {
