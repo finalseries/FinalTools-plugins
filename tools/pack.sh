@@ -10,11 +10,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ "${1:-}" == --list ]]; then
+# The ids of the plug-ins that are for people, one per line.
+released() {
     for manifest in plugins/*/plugin.json; do
         folder=$(dirname "$manifest")
         if [[ ! -f "$folder/UNRELEASED" ]]; then basename "$folder"; fi
     done
+}
+if [[ "${1:-}" == --list ]]; then
+    released
     exit
 fi
 
@@ -28,7 +32,7 @@ if [[ "${1:-}" == --groups ]]; then
     rest=()
     while read -r id; do
         if [[ "$id" == editor ]]; then echo editor; else rest+=("$id"); fi
-    done < <("$0" --list)
+    done < <(released)
     for ((i = 0; i < RUNS; i++)); do
         from=$(( i * ${#rest[@]} / RUNS ))
         to=$(( (i + 1) * ${#rest[@]} / RUNS ))
