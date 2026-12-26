@@ -309,7 +309,8 @@ impl Board {
             })
             .child(self.pointer(cx))
             .child(div().absolute().size_full().bg(linear_gradient(
-                135.,
+                // From below, so that there is no edge under the input row.
+                45.,
                 linear_color_stop(from, 0.),
                 linear_color_stop(to, 0.6),
             )))
