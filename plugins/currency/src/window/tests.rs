@@ -310,6 +310,13 @@ fn what_was_pressed_counts_until_other_currencies_are_typed(cx: &mut TestAppCont
     );
     write("", &board, cx);
     assert_eq!(answered(&board, cx), "100 美元 = 0.05 以太坊");
+    // Typed once more after another pair, it is as it is typed.
+    write("100 usd cny", &board, cx);
+    press("ctrl-s", &board, cx);
+    assert!(answered(&board, cx).starts_with("100 人民币 = "));
+    write("100 usd thb", &board, cx);
+    write("100 usd cny", &board, cx);
+    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
 }
 
 #[gpui::test]
@@ -354,6 +361,8 @@ fn what_is_in_common_use_is_changed_in_the_list(cx: &mut TestAppContext) {
     assert_eq!(common(&folder)[0], "DOGE", "now it is in front");
     press("ctrl-d", &board, cx);
     assert!(!common(&folder).contains(&"DOGE"));
+    press("ctrl-d", &board, cx);
+    assert!(!common(&folder).contains(&"DOGE"), "to take out is no more");
     write("xyz", &board, cx);
     press("down enter ctrl-d", &board, cx);
     assert_eq!(common(&folder).len(), 13);
@@ -361,6 +370,18 @@ fn what_is_in_common_use_is_changed_in_the_list(cx: &mut TestAppContext) {
     press("escape", &board, cx);
     assert!(board.update(cx, |b, _| b.editing.is_none()));
     assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
+}
+
+#[gpui::test]
+fn of_two_the_one_with_the_frame_comes_into_common_use(cx: &mut TestAppContext) {
+    for (keys, code) in [("ctrl-d", "SEK"), ("tab ctrl-d", "NOK")] {
+        let (fake, folder) = (Fake::new(), Temporary::new());
+        let (board, cx) = fake.open(&folder, cx);
+        write("7 nok sek", &board, cx);
+        press(keys, &board, cx);
+        assert_eq!(common(&folder).len(), 13);
+        assert_eq!(common(&folder).last(), Some(&code));
+    }
 }
 
 #[gpui::test]

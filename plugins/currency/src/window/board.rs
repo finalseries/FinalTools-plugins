@@ -70,8 +70,8 @@ pub struct Board {
     /// What is in FinalTools' box, and the currencies in it.
     text: String,
     named: Named,
-    /// The two that were chosen by pressing, and what was typed then: that does not count again.
-    settled: Option<((Money, Money), Named)>,
+    /// The two that were chosen by pressing, and whether they still count over what is typed: until other currencies are.
+    settled: Option<((Money, Money), bool)>,
     pub from: Money,
     pub to: Money,
     many: f64,
@@ -212,6 +212,9 @@ impl Board {
             // What an unfinished word stands for is in the list, to be chosen from.
             self.into = named.0.len() < 2 || named.1.len() > 1;
             self.named = named;
+            if let Some((_, over)) = &mut self.settled {
+                *over = false;
+            }
             self.scroll.set_offset(Default::default());
         }
         let two = self.two();
@@ -224,7 +227,7 @@ impl Board {
     fn two(&self) -> (Money, Money) {
         let common = &self.chosen.common;
         let before = match &self.settled {
-            Some((two, named)) if *named == self.named => return *two,
+            Some((two, true)) => return *two,
             Some((two, _)) => *two,
             None => (common[1], common[0]),
         };
@@ -397,12 +400,17 @@ impl Board {
         let own = &self.chosen.common;
         let one = match self.editing {
             Some(_) => self.at,
-            None => [self.from, self.to].into_iter().find(|m| !own.contains(m)),
+            None => {
+                let (first, other) = self.framed();
+                [first, other].into_iter().find(|m| !own.contains(m))
+            }
         };
         let Some(one) = one else {
             return;
         };
         match own.contains(&one) {
+            // It is not there to be taken out.
+            false if take && self.editing.is_some() => {}
             false => self.add(one, cx),
             true if take => self.choose(|c| c.remove(one), cx),
             true => self.choose(|c| c.put_first(one), cx),
@@ -512,7 +520,7 @@ impl Board {
 
     fn settle(&mut self, two: (Money, Money), cx: &mut Context<Self>) {
         (self.from, self.to) = two;
-        self.settled = Some((two, self.named.clone()));
+        self.settled = Some((two, true));
         (self.hover, self.pinned) = (None, None);
         self.fetch_due();
         cx.notify();

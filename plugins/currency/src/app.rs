@@ -75,7 +75,10 @@ pub fn run() {
     let _ = way().begin.set(Mutex::new(tx));
     std::thread::spawn(|| ft_plugin_guest::run::<Currency>());
     // What draws windows takes memory, which the panel of an older FinalTools has no use for.
-    if begins.recv().is_ok() {
+    let begun = begins.recv();
+    // It begins once.
+    drop(begins);
+    if begun.is_ok() {
         start();
     }
     loop {
@@ -155,15 +158,16 @@ impl Desk {
                 cx.new(|cx| Board::new(begin, stand, cx))
             })
         });
-        let window = window.await.ok().filter(|window| {
+        self.window = window.await.ok();
+        let stands = self.window.as_ref().is_some_and(|window| {
             let stands = window.update(cx, |board, _, _| board.stand());
             stands.unwrap_or(false)
         });
-        if window.is_none() {
+        if !stands {
+            self.leave(cx);
             remote.notify("没能打开汇率换算，请再试一次", Level::Warning);
             remote.close();
         }
-        self.window = window;
     }
 
     /// The window goes, and with it all that it had fetched and shown.
