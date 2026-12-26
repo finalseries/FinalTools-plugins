@@ -123,6 +123,33 @@ fn a_question_goes_with_what_was_said_and_thought_before() {
 }
 
 #[test]
+fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
+    let who = Who::Gemini;
+    let model = who.models()[0].id;
+    let mut reply = body(who, false);
+    reply["steps"][0]["extra"] = json!([null, {}, [], "", true, 1.5]);
+    let mut turn = read(who, &reply).unwrap();
+    assert!(turn.cut);
+    turn.question = "問\n\"🌐\"\0".into();
+    let mut other = turn.clone();
+    other.model = who.models()[1].id;
+    let mut forgot = turn.clone();
+    forgot.forget_steps();
+
+    let question =
+        json!({"type": "user_input", "content": [{"type": "text", "text": turn.question}]});
+    let words = json!({"type": "model_output", "content": [{"type": "text", "text": turn.answer}]});
+    let expected = json!({"model": model, "store": false, "input": [
+        question, reply["steps"][0], reply["steps"][1],
+        question, words, question, words,
+        {"type": "user_input", "content": [{"type": "text", "text": ""}]}
+    ]});
+    let sent = request(who, model, &[turn, other, forgot], "");
+    assert_eq!(sent, expected.to_string().as_bytes());
+    assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
+}
+
+#[test]
 fn a_key_goes_where_each_looks_for_it() {
     for (who, name, value) in [
         (Who::Gemini, "x-goog-api-key", "k"),
