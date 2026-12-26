@@ -423,6 +423,30 @@ fn it_is_chosen_where_to_play(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn lyrics_are_switched_on_in_the_menu_which_says_what_that_sends(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let _ = &t;
+    click("more", cx);
+    assert!(
+        cx.debug_bounds("lyrics").is_none(),
+        "without a strip there is no place for them"
+    );
+    board.update(cx, |b, cx| {
+        b.over = None;
+        b.player().want_covers();
+        cx.notify();
+    });
+    for on in [true, false] {
+        click("more", cx);
+        let (menu, told) = (at("lyrics", cx), at("told-lyrics", cx));
+        assert!(told.top() >= menu.bottom() && told.size.height > px(16.));
+        click("lyrics", cx);
+        assert_eq!(board.update(cx, |b, _| b.player().look().lyrics), on);
+        assert!(cx.debug_bounds("lyrics").is_none());
+    }
+}
+
+#[gpui::test]
 fn hotkeys_are_set_by_pressing_them(cx: &mut TestAppContext) {
     let (t, board, cx) = playing(cx);
     let keys = |keys: Keys| News::Keys {

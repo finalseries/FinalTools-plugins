@@ -531,6 +531,18 @@ impl Board {
         cx.notify();
     }
 
+    /// The words over FinalTools' input box, or none. Whoever switches them on is told what that sends.
+    fn lyrics(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut player = self.player();
+            let look = player.look();
+            let lyrics = !look.lyrics;
+            player.set_look(Look { lyrics, ..look });
+        }
+        self.over = None;
+        cx.notify();
+    }
+
     /// Keys that work wherever the caret is.
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;

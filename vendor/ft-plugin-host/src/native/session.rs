@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use ft_plugin_core::manifest;
 use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, ToolOutcome, WriteOutcome};
+use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
@@ -31,6 +32,7 @@ pub(crate) enum Outgoing {
     Own(ToPlugin),
     Theme(bool),
     Shown,
+    Strip(Act),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,6 +341,11 @@ impl Session {
         }
     }
 
+    pub(crate) fn strip(&mut self, act: Act) {
+        self.queue.retain(|o| !matches!(o, Outgoing::Strip(was) if was.gives_way(&act)));
+        self.queue.push_back(Outgoing::Strip(act));
+    }
+
     pub(crate) fn input(&mut self, text: &str) {
         if self.open {
             self.text(Typed::Input, ToPlugin::Input { text: text.to_string() });
@@ -563,6 +570,9 @@ impl Session {
             });
             return Ok(Some(Action::Gauges(taken.collect())));
         }
+        if let FromPlugin::Strip { strip } = message {
+            return Ok(Some(Action::Strip(strip.map(|s| (s, payload.to_vec())))));
+        }
         if !self.told {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
@@ -571,7 +581,7 @@ impl Session {
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -635,7 +645,7 @@ impl Session {
             FromPlugin::Connect if self.app.is_none() || !self.taken || !std::mem::take(&mut self.may_show) => return Ok(None),
             FromPlugin::Connect => Action::Connect,
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
-            FromPlugin::Gauges { .. } => return Ok(None),
+            FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -654,7 +664,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -954,6 +964,27 @@ mod tests {
         s.shown();
         s.shown();
         assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Shown), None), "once is enough");
+    }
+
+    /// So is its strip. What the person does on it waits for its turn, and of a drag only where it is by then.
+    #[test]
+    fn a_strip_passes_with_a_panel_and_without_and_is_told_what_was_done() {
+        use ft_plugin_core::strip::Strip;
+        let mut s = Session::new(Limits::default());
+        let strip = |picture| Box::new(Strip { picture, title: "a".into(), ..Strip::default() });
+        assert_eq!(s.receive(FromPlugin::Strip { strip: Some(strip(2)) }, &[7, 8]), Ok(Some(Action::Strip(Some((strip(2), vec![7, 8]))))));
+        s.open(None);
+        assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
+        assert_eq!(s.receive(FromPlugin::Strip { strip: None }, &[]), Ok(Some(Action::Strip(None))));
+        assert_eq!(s.receive(FromPlugin::Strip { strip: Some(strip(2)) }, &[7]), Err(Fault::Message(protocol::Fault::Strip)));
+        assert_eq!(s.receive(FromPlugin::Strip { strip: None }, &[7]), Err(Fault::Message(protocol::Fault::Strip)));
+        s.done();
+        let press = || Act::Pressed { button: "next".into() };
+        for act in [Act::Sought { at: 1 }, press(), Act::Sought { at: 2 }, press()] {
+            s.strip(act);
+        }
+        let told: Vec<_> = std::iter::from_fn(|| s.hand_over()).collect();
+        assert_eq!(told, [press(), Act::Sought { at: 2 }, press()].map(Outgoing::Strip));
     }
 
     #[test]

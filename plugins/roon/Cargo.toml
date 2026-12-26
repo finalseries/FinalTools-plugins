@@ -1,6 +1,6 @@
 [package]
 name = "roon"
-version = "0.5.0"
+version = "0.6.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -31,6 +31,7 @@ features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
+    "Win32_Networking_WinHttp",
     "Win32_Security_Cryptography",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Threading",

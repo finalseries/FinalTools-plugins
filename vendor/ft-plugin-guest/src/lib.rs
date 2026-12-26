@@ -9,6 +9,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RequestId, ToPlugin};
+use ft_plugin_core::strip::{Act, Strip};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::wire;
 
@@ -27,15 +28,18 @@ pub trait Plugin: Default {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
 
     /// The process runs, and nothing was asked of it yet: for a background plug-in FinalTools may just have started. The time
-    /// for the first [`Remote::gauges`].
+    /// for the first [`Remote::gauges`] and the first [`Remote::strip`].
     fn started(&mut self, _host: &mut Host) {}
 
     /// The person changed the theme. For a plug-in with a window of its own; a panel's colours are the host's.
     fn theme(&mut self, _dark: bool, _host: &mut Host) {}
 
-    /// The input window came up with this plug-in's gauges ([`Remote::gauges`]) in it. What they show may be old by now:
+    /// The input window came up with this plug-in's gauges ([`Remote::gauges`]) or its strip ([`Remote::strip`]). What they show may be old by now:
     /// a thread sees to that, and sends them again.
     fn shown(&mut self, _host: &mut Host) {}
+
+    /// The person did this on the plug-in's strip ([`Remote::strip`]). What it changes is sent with the next strip.
+    fn strip(&mut self, _act: Act, _host: &mut Host) {}
 
     /// The process ends when this returns, and soon in any case.
     fn quit(&mut self, _host: &mut Host) {}
@@ -128,6 +132,27 @@ impl Remote {
         let icons = gauges.iter().flat_map(|(icon, ..)| icon.iter().copied()).collect::<Vec<u8>>();
         let gauges = gauges.iter().map(|(icon, gauge)| Gauge { icon: icon.len() as u32, ..gauge.clone() }).collect();
         self.send(&FromPlugin::Gauges { gauges }, &icons);
+    }
+
+    /// Whether this FinalTools shows a strip ([`Remote::strip`]): one from before there were any does not, and nothing has to be
+    /// kept ready for it.
+    pub fn takes_strip(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_strip());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// What the plug-in shows over the input window, replacing what it showed before, with its picture (PNG or JPEG, 104 pixels
+    /// wide for a 200 % screen) or none, whose length is filled in here; `None` takes the strip away. Passed over by a FinalTools
+    /// from before there were any.
+    pub fn strip(&self, strip: Option<(&[u8], Strip)>) {
+        if !self.takes_strip() {
+            return;
+        }
+        let picture = strip.as_ref().map_or(&[][..], |(picture, _)| picture);
+        let strip = strip.as_ref().map(|(picture, strip)| Box::new(Strip { picture: picture.len() as u32, ..strip.clone() }));
+        self.send(&FromPlugin::Strip { strip }, picture);
     }
 
     /// Calls `tool` of the service in the manifest's `app` with `arguments`, a JSON object. Only when `Open` carried `app`: a
