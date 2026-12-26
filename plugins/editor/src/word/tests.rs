@@ -500,6 +500,61 @@ fn rows_and_columns() {
 }
 
 #[test]
+fn replacing_in_a_nested_cell_keeps_its_look_and_closes_the_outer_cell() {
+    let inner = table(&[
+        &[
+            "<w:gridSpan w:val=\"2\"/>|甲",
+            "<w:vMerge w:val=\"restart\"/>|乙",
+        ],
+        &["<w:gridSpan w:val=\"2\"/>|丙", "<w:vMerge/>|Open"],
+    ]);
+    let rich = "<w:p><w:r><w:rPr><w:b/><w:vanish/></w:rPr><w:t>Op</w:t></w:r><w:r><w:t>en</w:t></w:r></w:p>";
+    let inner = inner.replace(&p("Open"), rich);
+    let old = format!(
+        "<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{}{inner}</w:tc></w:tr></w:tbl><w:p/>",
+        p("前")
+    );
+    let mut editor = open(&old);
+    assert!(editor.par(&[0, 0, 0, 2]).is_none());
+    assert_eq!(editor.replace_all("open", "完成"), 1);
+    assert_eq!(editor.caret, Pos::new(&[0, 0, 0, 1, 1, 1, 0], 2));
+    assert_eq!(editor.par(&[0, 0, 0, 2]).unwrap().len(), 0);
+    let new = old
+        .replace("Op</w:t></w:r><w:r><w:t>en", "完成")
+        .replace("</w:tbl></w:tc>", "</w:tbl><w:p></w:p></w:tc>");
+    assert_eq!(body(&editor), new);
+    assert!(editor.back(false));
+    assert_eq!(body(&editor), old);
+    assert!(editor.back(true));
+    assert_eq!(body(&editor), new);
+}
+
+#[test]
+fn removing_between_paragraphs_in_one_cell_and_across_cells() {
+    let old = table(&[&["甲乙", "丙丁", "戊己"]]).replace(&p("甲乙"), &(p("甲乙") + &p("一二")));
+    let mut editor = open(&(old + &p("后")));
+    editor.go(Pos::new(&[0, 0, 0, 1], 1), false);
+    editor.go(Pos::new(&[0, 0, 0, 0], 1), true);
+    editor.delete(true, false);
+    assert_eq!(editor.text(), "甲二\n丙丁\n戊己\n后\n");
+    editor.go(Pos::new(&[0, 0, 2, 0], 1), true);
+    editor.delete(true, false);
+    assert_eq!(editor.text(), "甲\n\n己\n后\n");
+}
+
+#[test]
+fn removing_in_a_missing_cell_leaves_the_table_source_intact() {
+    let editor = open(&table(&[&["甲"]]));
+    let mut blocks = editor.blocks().as_ref().clone();
+    for path in [[0, 1, 0, 0], [0, 0, 1, 0]] {
+        let mut gone = Vec::new();
+        cut::remove(&mut blocks, (&path, 0), (&path, 1), &mut gone);
+        assert!(gone.is_empty());
+        assert_eq!(&blocks, editor.blocks().as_ref());
+    }
+}
+
+#[test]
 fn a_new_table_and_what_is_deleted_around_it() {
     let mut editor = open(&(p("前") + &p("后")));
     editor.go(Pos::new(&[0], 1), false);
