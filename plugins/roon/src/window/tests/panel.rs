@@ -135,11 +135,10 @@ fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppCon
     assert!(cx.debug_bounds("main").is_none(), "it has the whole panel");
     let kinds = |board: &Entity<Board>, cx: &mut VisualTestContext| {
         board.update(cx, |b, _| {
-            let kind = |r: &Row| match r {
-                Row::Entry(entry) => entry.kind,
-                Row::Queued(..) => panic!(),
+            let Rows::Entries(entries) = &b.rows else {
+                panic!()
             };
-            b.rows.iter().map(kind).collect::<Vec<_>>()
+            entries.iter().map(|e| e.kind).collect::<Vec<_>>()
         })
     };
     let all = kinds(&board, cx);
