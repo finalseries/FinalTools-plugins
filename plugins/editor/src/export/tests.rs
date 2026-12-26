@@ -290,6 +290,40 @@ fn numbers_of_more_levels_are_those_of_their_own() {
 }
 
 #[test]
+fn word_links_use_the_first_relation_for_each_id() {
+    let pack = Pack::open(pack::new().into()).unwrap();
+    let mut parts = Parts::new();
+    let ids = ["a", "b", "c", "absent", "a"];
+    let body = ids.map(|id| {
+        format!(r#"<w:p><w:hyperlink r:id="{id}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p>"#)
+    });
+    let main = pack::text(&pack, &parts, &pack.main).unwrap();
+    let main = main.replacen("<w:p/>", &body.concat(), 1);
+    parts.insert(pack.main.clone(), main.into_bytes().into());
+    let rels = r#"<Relationships>
+        <Relationship Id="a" Target="../media/a"/>
+        <Relationship Id="a" Target="ignored"/>
+        <Relationship Id="b"/>
+        <Relationship Id="b" Target="ignored"/>
+        <Relationship Id="c" Target="https://a.b/?x=1&amp;y=2" TargetMode="External"/>
+    </Relationships>"#;
+    parts.insert(
+        "word/_rels/document.xml.rels".into(),
+        rels.as_bytes().into(),
+    );
+    let editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+    let blocks = of_word(&editor);
+    assert_eq!(blocks.len(), ids.len());
+    for (block, id) in blocks.iter().zip(ids) {
+        let md::Kind::Paragraph(runs) = &block.kind else {
+            panic!("expected a paragraph");
+        };
+        let href = runs[0].marks.link.as_ref().map(|l| l.href.as_str());
+        assert_eq!(href, editor.address(id).as_deref(), "{id}");
+    }
+}
+
+#[test]
 fn a_new_page_or_column_within_a_paragraph_parts_words() {
     let brk = |kind: &str| format!("<w:r><w:br w:type=\"{kind}\"/></w:r>");
     let word = |w: &str| format!("<w:r><w:t>{w}</w:t></w:r>");

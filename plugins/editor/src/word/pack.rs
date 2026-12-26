@@ -207,16 +207,50 @@ pub fn text(pack: &Pack, parts: &Parts, name: &str) -> Option<String> {
     decode(bytes(pack, parts, name)?.to_vec())
 }
 
-/// Where a relation of the document leads: the name of a part, or an address outside.
-pub fn target(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
-    let rels = xml::root(&text(pack, parts, &rels_of(&pack.main))?)?;
-    let mut all = rels.els();
-    let e = all.find(|e| e.attr("Id").as_deref() == Some(rel))?;
+fn relations(pack: &Pack, parts: &Parts) -> Option<El> {
+    xml::root(&text(pack, parts, &rels_of(&pack.main))?)
+}
+
+fn destination(main: &str, e: &El) -> Option<String> {
     let target = e.attr("Target")?;
     if e.attr("TargetMode").as_deref() == Some("External") {
         return Some(target);
     }
-    Some(resolve(&pack.main, &target))
+    Some(resolve(main, &target))
+}
+
+/// Where a relation of the document leads: the name of a part, or an address outside.
+pub fn target(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
+    let rels = relations(pack, parts)?;
+    let e = rels.els().find(|e| e.attr("Id").as_deref() == Some(rel))?;
+    destination(&pack.main, e)
+}
+
+/// The same lookup for many links in one reading of the document.
+pub struct Targets<'a> {
+    main: &'a str,
+    by_id: std::collections::HashMap<String, El>,
+}
+
+impl<'a> Targets<'a> {
+    pub fn new(pack: &'a Pack, parts: &Parts) -> Self {
+        let mut by_id = std::collections::HashMap::new();
+        for child in relations(pack, parts).unwrap_or_default().kids {
+            let Node::El(e) = child else { continue };
+            if let Some(id) = e.attr("Id") {
+                // As in target(), the first match wins even if it has no Target.
+                by_id.entry(id).or_insert(e);
+            }
+        }
+        Self {
+            main: &pack.main,
+            by_id,
+        }
+    }
+
+    pub fn get(&self, rel: &str) -> Option<String> {
+        destination(self.main, self.by_id.get(rel)?)
+    }
 }
 
 /// The part a relation of a kind leads to, such as `styles`.
