@@ -100,7 +100,7 @@ pub fn headers(who: Who, key: &str) -> Vec<Header> {
 /// The body that asks `question` after `turns`. The service is asked to keep nothing, so all that was said goes along.
 pub fn request(who: Who, model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
     let body = match who {
-        Who::Gemini => google::request(model, turns, question),
+        Who::Gemini => return google::request(model, turns, question),
         Who::Claude => anthropic::request(model, turns, question),
         Who::ChatGpt | Who::Grok => responses::request(model, turns, question),
     };
