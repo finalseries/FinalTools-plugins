@@ -16,6 +16,11 @@ lto = true
 opt-level = 3
 strip = true
 
+# Keep symbols in our crates. Omit dependency debug information from dev and test builds
+# so that each worktree and CI shard has less to write and link. Release is independent.
+[profile.dev.package."*"]
+debug = 0
+
 # The tests compress real pictures, which takes minutes without optimization. The checks of a debug build stay.
 [profile.dev.package.tinyimg-core]
 opt-level = 3
