@@ -46,6 +46,8 @@ pub struct Buffer {
     /// Every text gets a number, and undo goes back to the old one: equal numbers are equal texts.
     revision: u64,
     next: u64,
+    /// End of the last change in `done`, independent of where the caret has moved.
+    last_end: Option<Place>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +95,7 @@ impl Buffer {
             undone: Vec::new(),
             revision: 0,
             next: 1,
+            last_end: None,
         }
     }
 
@@ -178,9 +181,10 @@ impl Buffer {
         let numbers = (self.revision, self.next);
         self.revision = self.next;
         self.next += 1;
+        let previous_end = self.last_end.replace(end);
         // Letters typed one after the other are undone together, up to a word's end.
         if let Some(last) = self.done.last_mut() {
-            let on = after(last.from, &last.new) == range.start
+            let on = previous_end.unwrap_or_else(|| after(last.from, &last.new)) == range.start
                 && gone.is_empty()
                 && last.gone.is_empty()
                 && last.when.elapsed() < REST
@@ -212,6 +216,8 @@ impl Buffer {
         let Some(change) = self.done.pop() else {
             return false;
         };
+        // The preceding change's end is only needed if typing resumes here.
+        self.last_end = None;
         let end = after(change.from, &change.new);
         self.put(change.from..end, &change.gone);
         (self.anchor, self.caret) = change.was;
@@ -227,6 +233,7 @@ impl Buffer {
         };
         let end = after(change.from, &change.gone);
         let end = self.put(change.from..end, &change.new);
+        self.last_end = Some(end);
         (self.anchor, self.caret) = (end, end);
         self.revision = change.numbers.1;
         self.held += change.bytes();
@@ -593,6 +600,50 @@ mod tests {
         }
         assert_eq!(seen, ["hi yo\n", "hi yo", "hi ", ""]);
         assert_eq!(b.revision(), 0);
+    }
+
+    #[test]
+    fn typing_tracks_the_end_of_the_whole_change() {
+        let mut b = Buffer::new("left|right");
+        b.select(at(0, 4), false);
+        for (text, steps) in [
+            ("字\r\n🦊", 1),
+            ("e\u{301}", 1),
+            ("\n縮排", 1),
+            ("\r", 2),
+            ("a\nb\n", 3),
+            ("文", 4),
+        ] {
+            b.insert(text);
+            assert_eq!(b.done.len(), steps);
+            let last = b.done.last().unwrap();
+            assert_eq!(b.last_end, Some(after(last.from, &last.new)));
+        }
+        b.done.last_mut().unwrap().when -= REST;
+        b.insert("x");
+        assert!(b.undo());
+        assert_eq!(b.text(), "left字\n🦊e\u{301}\n縮排\na\nb\n文|right");
+    }
+
+    #[test]
+    fn typing_after_a_jump_undo_or_redo_uses_the_change_end() {
+        let mut b = Buffer::new("");
+        b.insert("甲\n乙");
+        let end = b.caret;
+        b.select(at(0, 0), false);
+        b.insert("x");
+        assert!(b.undo());
+        assert_eq!(b.caret, at(0, 0));
+        b.select(end, false);
+        b.insert("丙");
+        assert!(!b.redo());
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(b.redo());
+        b.insert("丁");
+        assert_eq!(b.text(), "甲\n乙丙丁");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
     }
 
     #[test]
