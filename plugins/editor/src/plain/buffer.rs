@@ -364,7 +364,25 @@ pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
     let one = |c: char| if c == 'ς' { 'σ' } else { c };
     let what: String = what.chars().map(one).collect();
     let small = |c: char| c.to_lowercase().map(one);
-    let low: String = line.chars().flat_map(small).collect();
+    let mut low = String::with_capacity(line.len());
+    let mut same_boundaries = true;
+    for c in line.chars() {
+        if c.is_ascii() {
+            low.push(c.to_ascii_lowercase());
+            continue;
+        }
+        for (i, letter) in small(c).enumerate() {
+            same_boundaries &= i == 0 && letter.len_utf8() == c.len_utf8();
+            low.push(letter);
+        }
+    }
+    // Match offsets are already line offsets if every character kept its byte boundaries.
+    if same_boundaries {
+        return low
+            .match_indices(&what)
+            .map(|(i, m)| i..i + m.len())
+            .collect();
+    }
     if !low.contains(&what) {
         return Vec::new();
     }
@@ -480,6 +498,14 @@ mod tests {
         let word = b.lines()[0].find("let").unwrap();
         assert_eq!(b.word(at(0, word + 3), false), at(0, word));
         assert_eq!(b.word(at(0, word), true), at(0, word + 6));
+    }
+
+    #[test]
+    fn search_keeps_original_byte_ranges() {
+        assert_eq!(found("字ÉΣςσΣσ", "ςσ"), [5..9, 9..13]);
+        // Two dotted I expansions cancel the Kelvin sign's shrinkage in the total byte count.
+        assert_eq!(found("İİKİİK", "k"), [4..7, 11..14]);
+        assert!(found("İİK", "i").is_empty());
     }
 
     #[test]
