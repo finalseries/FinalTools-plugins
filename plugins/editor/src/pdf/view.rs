@@ -145,9 +145,11 @@ pub struct PdfView {
     pub finding: String,
     pub(super) hits: Rc<Vec<(usize, usize, usize)>>,
     /// What the hits are of.
-    hit_key: (String, u64, usize),
+    hit_key: Option<(String, u64)>,
+    /// Pages read or read again since the last search, in that revision of the paper.
+    pending: Vec<usize>,
     /// It goes on to the next one when all pages are read.
-    waiting: Option<bool>,
+    waiting: Option<(String, bool)>,
     /// The pages beside the document.
     pub panel: bool,
     pub(super) panel_scroll: f32,
@@ -216,7 +218,8 @@ impl PdfView {
             marker: MARKERS[0],
             finding: String::new(),
             hits: Rc::default(),
-            hit_key: Default::default(),
+            hit_key: None,
+            pending: Vec::new(),
             waiting: None,
             panel: true,
             panel_scroll: 0.,
@@ -250,6 +253,11 @@ impl PdfView {
         match result {
             Ok(done) => {
                 cx.emit(Changed);
+                // Removing a page or undoing an edit can leave no more reads to wait for.
+                if self.waiting.is_some() {
+                    let view = cx.entity();
+                    cx.defer(move |cx| view.update(cx, Self::resume_find));
+                }
                 Some(done)
             }
             Err(why) => {
@@ -1153,15 +1161,47 @@ impl PdfView {
             .all(|l| self.indexes.contains_key(&l.rev))
     }
 
-    pub(super) fn look_for(&mut self) {
-        let key = (
-            self.finding.clone(),
-            self.paper.revision(),
-            self.indexes.len(),
-        );
-        if self.hit_key == key {
+    pub(super) fn indexed(&mut self, rev: u64, index: Index, page: Option<usize>) {
+        self.indexes.insert(rev, index);
+        if let Some((query, revision)) = &self.hit_key {
+            if *revision != self.paper.revision() {
+                // Even if an undo restores the old revision before the next paint,
+                // this page number belongs to a different arrangement.
+                self.hit_key = None;
+            } else if !query.is_empty() {
+                self.pending.extend(page);
+            }
+        }
+    }
+
+    pub(super) fn look_for(&mut self, cx: &mut Context<Self>) {
+        self.cancel_changed_search(cx);
+        let revision = self.paper.revision();
+        if matches!(&self.hit_key, Some((q, r)) if q == &self.finding && *r == revision) {
+            if self.pending.is_empty() {
+                return;
+            }
+            self.pending.sort_unstable();
+            self.pending.dedup();
+            let hits = Rc::make_mut(&mut self.hits);
+            for page in self.pending.drain(..) {
+                let index = &self.indexes[&self.paper.leaves()[page].rev];
+                let found = index
+                    .find(&self.finding)
+                    .into_iter()
+                    .map(|(a, b)| (page, a, b));
+                if hits.last().is_none_or(|h| h.0 < page) {
+                    hits.extend(found);
+                } else {
+                    // A late page, or a fresh reading of one already shown.
+                    let from = hits.partition_point(|h| h.0 < page);
+                    let to = hits.partition_point(|h| h.0 <= page);
+                    hits.splice(from..to, found);
+                }
+            }
             return;
         }
+        self.pending.clear();
         let mut hits = Vec::new();
         if !self.finding.is_empty() {
             for (page, leaf) in self.paper.leaves().iter().enumerate() {
@@ -1172,18 +1212,26 @@ impl PdfView {
             }
         }
         self.hits = hits.into();
-        self.hit_key = key;
+        self.hit_key = Some((self.finding.clone(), revision));
+    }
+
+    fn cancel_changed_search(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.waiting, Some((query, _)) if query != &self.finding) {
+            self.waiting = None;
+            // Clear the waiting message without reporting a failed search.
+            self.tell("", false, cx);
+        }
     }
 
     /// Goes to the next place that is looked for. While pages are still read it says [`Found`] when it knows.
     pub fn find(&mut self, on: bool, cx: &mut Context<Self>) -> Option<Option<(usize, usize)>> {
         cx.notify();
         if !self.all_read() {
-            self.waiting = Some(on);
+            self.waiting = Some((self.finding.clone(), on));
             return None;
         }
         self.waiting = None;
-        self.look_for();
+        self.look_for(cx);
         let hits = self.hits.clone();
         if hits.is_empty() {
             return Some(None);
@@ -1207,12 +1255,17 @@ impl PdfView {
         Some(Some((nth + 1, hits.len())))
     }
 
-    /// A page was read.
-    pub(super) fn read(&mut self, cx: &mut Context<Self>) {
-        if let Some(on) = self.waiting.filter(|_| self.all_read()) {
-            if let Some(found) = self.find(on, cx) {
-                cx.emit(Found(found));
-            }
+    /// After an index arrives or the set of pages changes.
+    pub(super) fn resume_find(&mut self, cx: &mut Context<Self>) {
+        self.cancel_changed_search(cx);
+        let Some((_, on)) = &self.waiting else {
+            return;
+        };
+        if !self.all_read() {
+            return;
+        }
+        if let Some(found) = self.find(*on, cx) {
+            cx.emit(Found(found));
         }
     }
 
@@ -1857,5 +1910,155 @@ impl Render for PdfView {
             .on_key_down(cx.listener(Self::key))
             .children(self.panel.then(|| self.panel_box(cx)))
             .child(sheets)
+    }
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+    use crate::pdf::press::Done;
+    use crate::pdf::tests::{sample, HELLO};
+    use gpui::TestAppContext;
+
+    fn open(cx: &mut TestAppContext) -> Entity<PdfView> {
+        let paper = Paper::open(sample(&[HELLO, "", HELLO, HELLO], 0)).unwrap();
+        cx.new(|cx| PdfView::new(paper, cx))
+    }
+
+    fn delivery(v: &mut PdfView, page: usize) -> Done {
+        let rev = v.paper.leaves()[page].rev;
+        let index = v.text(page).index();
+        Done::Read(rev, Text::default(), index)
+    }
+
+    fn check(v: &mut PdfView, cx: &mut Context<PdfView>) {
+        v.look_for(cx);
+        let mut expected = Vec::new();
+        for (page, leaf) in v.paper.leaves().iter().enumerate() {
+            if let Some(index) = v.indexes.get(&leaf.rev) {
+                for (a, b) in index.find(&v.finding) {
+                    expected.push((page, a, b));
+                }
+            }
+        }
+        assert_eq!(*v.hits, expected);
+    }
+
+    #[gpui::test]
+    fn batches_replace_reread_pages_in_document_order(cx: &mut TestAppContext) {
+        open(cx).update(cx, |v, cx| {
+            v.finding = "o".into();
+            check(v, cx);
+            for batch in [&[3, 1][..], &[2, 0, 2], &[3, 2, 1, 0]] {
+                for &page in batch {
+                    let done = delivery(v, page);
+                    v.came(done, cx);
+                }
+                check(v, cx);
+            }
+            assert!(v.hits.len() > 3);
+            let rev = v.paper.leaves()[2].rev;
+            v.came(Done::Read(rev, Text::default(), Index::default()), cx);
+            check(v, cx);
+            let done = delivery(v, 2);
+            v.came(done, cx);
+            check(v, cx);
+            for query in ["", "  ", "world  second", "o"] {
+                v.finding = query.into();
+                check(v, cx);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn late_indexes_follow_edits_and_undo_between_paints(cx: &mut TestAppContext) {
+        open(cx).update(cx, |v, cx| {
+            v.finding = "o".into();
+            check(v, cx);
+            let first = delivery(v, 0);
+            let last = delivery(v, 3);
+            let middle = delivery(v, 2);
+            v.came(first, cx);
+            v.paper.shift(3, 0).unwrap();
+            v.came(last, cx);
+            v.paper.back(false).unwrap();
+            check(v, cx);
+            v.paper.back(true).unwrap();
+            check(v, cx);
+            v.paper.remove(3).unwrap();
+            check(v, cx);
+            v.came(middle, cx);
+            check(v, cx);
+            v.paper.back(false).unwrap();
+            check(v, cx);
+            let old = delivery(v, 0);
+            v.paper.turn(0, 1).unwrap();
+            v.came(old, cx);
+            check(v, cx);
+            let rotated = delivery(v, 0);
+            v.came(rotated, cx);
+            check(v, cx);
+            v.paper.back(false).unwrap();
+            check(v, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn deleting_the_last_unread_page_completes_a_waiting_jump(cx: &mut TestAppContext) {
+        let view = open(cx);
+        view.update(cx, |v, cx| {
+            v.finding = "hello".into();
+            for page in [0, 3, 2] {
+                let done = delivery(v, page);
+                v.came(done, cx);
+            }
+            check(v, cx);
+            assert_eq!(v.find(true, cx), None);
+            v.here = 1;
+            v.remove_page(cx);
+        });
+        view.update(cx, |v, cx| {
+            assert!(v.waiting.is_none());
+            assert_eq!(v.sel, Some(((1, 0), (1, 5))));
+            check(v, cx);
+        });
+    }
+
+    #[gpui::test]
+    fn waiting_jump_uses_latest_query_and_final_batch_before_paint(cx: &mut TestAppContext) {
+        let view = open(cx);
+        let (send, messages) = std::sync::mpsc::channel();
+        let _watch = cx.update(|cx| {
+            cx.subscribe(&view, move |_, told: &Told, _| {
+                send.send((told.what.clone(), told.alarm)).unwrap();
+            })
+        });
+        view.update(cx, |v, cx| {
+            v.finding = "wide".into();
+            assert_eq!(v.find(true, cx), None);
+            v.finding.clear();
+            check(v, cx);
+            assert!(v.waiting.is_none());
+            v.finding = "world".into();
+            assert_eq!(v.find(true, cx), None);
+            v.finding = "hello".into();
+            let last = delivery(v, 3);
+            v.came(last, cx);
+            assert!(v.waiting.is_none());
+            check(v, cx);
+            assert_eq!(v.find(false, cx), None);
+            for page in [2, 0, 0, 1] {
+                assert!(v.sel.is_none());
+                let done = delivery(v, page);
+                v.came(done, cx);
+            }
+            assert_eq!(v.sel, Some(((3, 0), (3, 5))));
+            assert_eq!(*v.hits, [(0, 0, 5), (2, 0, 5), (3, 0, 5)]);
+            assert_eq!(v.find(true, cx), Some(Some((1, 3))));
+            assert_eq!(v.find(false, cx), Some(Some((3, 3))));
+        });
+        // Both closing the search and typing a different query dismiss the waiting message.
+        let cleared = messages.try_iter().collect::<Vec<_>>();
+        assert_eq!(cleared, [("".into(), false), ("".into(), false)]);
     }
 }

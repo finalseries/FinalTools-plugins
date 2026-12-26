@@ -115,12 +115,12 @@ impl PdfView {
                 }
             }
             Done::Read(rev, text, index) => {
-                let near = self.paper.leaves().iter().position(|l| l.rev == rev);
-                if near.is_some_and(|n| self.near.contains(&n)) {
+                let page = self.paper.leaves().iter().position(|l| l.rev == rev);
+                if page.is_some_and(|n| self.near.contains(&n)) {
                     self.texts.entry(rev).or_insert_with(|| text.into());
                 }
-                self.indexes.insert(rev, index);
-                self.read(cx);
+                self.indexed(rev, index, page);
+                self.resume_find(cx);
                 cx.emit(Moved);
             }
         }
@@ -222,7 +222,7 @@ impl PdfView {
                 })
             });
         }
-        self.look_for();
+        self.look_for(cx);
         self.shots.now += 1;
         let sharp = window.scale_factor();
         let even = |n: f32| (n * sharp).round() / sharp;
