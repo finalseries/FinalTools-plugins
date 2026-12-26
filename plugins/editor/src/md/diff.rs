@@ -48,8 +48,18 @@ fn reach(ways: &[Vec<isize>], d: isize, k: isize, n: isize, m: isize) -> (isize,
 const OFF: isize = isize::MIN / 2;
 
 fn between<T: PartialEq>(a: &[T], b: &[T]) -> Vec<(usize, usize)> {
-    if a.is_empty() || b.is_empty() {
+    // Each edit can close the length gap by at most one.
+    if a.is_empty() || b.is_empty() || a.len().abs_diff(b.len()) > MOST {
         return Vec::new();
+    }
+    // With one element left, a match costs exactly the gap. Myers takes the first one.
+    if let [x] = a {
+        let pair = b.iter().position(|y| x == y).map(|j| (0, j));
+        return pair.into_iter().collect();
+    }
+    if let [y] = b {
+        let pair = a.iter().position(|x| x == y).map(|i| (i, 0));
+        return pair.into_iter().collect();
     }
     let (n, m) = (a.len() as isize, b.len() as isize);
     let most = (a.len() + b.len()).min(MOST) as isize;
@@ -88,4 +98,30 @@ fn back(ways: &[Vec<isize>], d: isize, mut k: isize, n: isize, m: isize) -> Vec<
     }
     out.reverse();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_element_keeps_the_first_match_between_common_ends() {
+        let short = b"axb";
+        let long = b"acxxdb";
+        assert_eq!(matches(short, long), [(0, 0), (1, 2), (2, 5)]);
+        assert_eq!(matches(long, short), [(0, 0), (2, 1), (5, 2)]);
+        assert_eq!(matches(short, b"acdb"), [(0, 0), (2, 3)]);
+        assert_eq!(matches(b"acdb", short), [(0, 0), (3, 2)]);
+    }
+
+    #[test]
+    fn a_single_match_is_kept_up_to_the_edit_limit() {
+        let mut long = vec![0; MOST + 1];
+        long[1] = 1;
+        assert_eq!(matches(&long, &[1]), [(1, 0)]);
+        assert_eq!(matches(&[1], &long), [(0, 1)]);
+        long.push(0);
+        assert!(matches(&long, &[1]).is_empty());
+        assert!(matches(&[1], &long).is_empty());
+    }
 }
