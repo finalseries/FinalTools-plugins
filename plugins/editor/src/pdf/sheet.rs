@@ -222,7 +222,7 @@ impl PdfView {
                 })
             });
         }
-        self.look_for();
+        self.look_for(cx);
         self.shots.now += 1;
         let sharp = window.scale_factor();
         let even = |n: f32| (n * sharp).round() / sharp;
