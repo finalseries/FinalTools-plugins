@@ -16,6 +16,7 @@ use crate::sood::Server;
 use crate::zones::Zones;
 
 mod panel;
+mod tube;
 
 struct Test {
     player: Arc<Mutex<Player>>,

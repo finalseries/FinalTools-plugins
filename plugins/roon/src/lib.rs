@@ -1,12 +1,15 @@
 //! Roon 播放器, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
 //! volumes, without Roon's own program open.
 //!
+//! Or, when the person switched to it, YouTube, played on this computer ([`tube`]).
+//!
 //! It has a window of its own ([`app`], [`window`]). One thread speaks with the server as long as that is open
 //! ([`link::Link`]) and tells the [`player::Player`] what it heard, which the window draws and hands back what the person
 //! wants. Once a server let it in, that thread goes on without the window, for the strip over FinalTools' input box
 //! ([`strip`]). Without either there are only the hotkeys the person set ([`away`]). It speaks with nothing but Roon Servers,
 //! the ones that answer on the local network ([`sood`]) or the one at the address the person typed; and with lrclib.net for
-//! the words of what plays, when the person switched them on ([`lyrics`]).
+//! the words of what plays, when the person switched them on ([`lyrics`]). With YouTube as the source it speaks with that, and
+//! no server is looked for ([`source`]).
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -35,7 +38,9 @@ pub mod queue;
 mod rest;
 pub mod socket;
 pub mod sood;
+pub mod source;
 pub mod strip;
+pub mod tube;
 #[allow(unsafe_code)]
 mod win;
 pub mod window;
@@ -57,9 +62,10 @@ use app::Ask;
 use away::{Hotkeys, Say, Times};
 use kept::{Kept, Store};
 use keys::{Keys, Press};
-use link::{Input, Link, News, Order, Patience, Way};
+use link::{Desk, Input, News, Order, Way};
 use player::Player;
 use sood::Server;
+use tube::Tools;
 
 /// How long the end waits for what the person pressed last; FinalTools gives two seconds.
 const LAST: Duration = Duration::from_millis(500);
@@ -254,7 +260,14 @@ impl Engine {
 
     /// The window is gone. What it was for goes with it, unless it is for the strip as well.
     pub fn window_closed(&mut self) {
-        let stays = self.strips.is_some() && self.store.read().is_some_and(|k| k.may_connect());
+        let (plays, signs) = self.player().map_or((false, false), |player| {
+            let player = lock(&player);
+            let signs = player.tube().is_some_and(|t| t.signing);
+            (player.plays_here(), signs)
+        });
+        let connects = || self.store.read().is_some_and(|k| k.may_connect());
+        // Who signs in just now is still to be heard of.
+        let stays = signs || self.strips.is_some() && (plays || connects());
         if !stays {
             self.close();
         } else if let Some(open) = &self.open {
@@ -298,7 +311,9 @@ impl Engine {
             }
         });
         let mut player = Player::new(orders.clone(), rung);
-        player.looks(newest(&self.store, kept.clone()).look);
+        let newest_kept = newest(&self.store, kept.clone());
+        player.looks(newest_kept.look);
+        player.from(newest_kept.source);
         if self.strips.is_some() {
             player.want_covers();
         }
@@ -326,8 +341,8 @@ impl Engine {
             // The connection before this one may have saved something on its way out.
             let _ = freed.recv();
             let kept = newest(&store, kept);
-            lock(&out.player).choose(kept.output.clone());
-            Link::new(out, Patience::default(), kept, back, inputs).work();
+            let folder = store.folder().to_path_buf();
+            source::work(Desk::new(out, kept), &back, inputs, || Tools::new(&folder));
         });
         let running = Running { player, orders };
         self.open = Some(Open {

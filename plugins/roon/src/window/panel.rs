@@ -223,7 +223,7 @@ impl Board {
     }
 
     /// The panel closes, and nothing else.
-    fn leave(&self) {
+    pub(super) fn leave(&self) {
         if let Some(panel) = &self.panel {
             panel.place.remote.close();
             // FinalTools does not say so of what the plug-in closed.
@@ -512,6 +512,14 @@ impl Board {
         let playing = zone.and_then(|z| z.playing.as_ref());
         let length = playing.and_then(|p| p.length).filter(|l| *l >= 1.);
         let whole = div().w_full().h(px(32.)).mt(px(8.)).flex_none();
+        if let Some(words) = self.no_bar(zone) {
+            let line = div().h_full().flex().items_center().text_size(px(12.));
+            let line = line
+                .text_color(theme::soft())
+                .justify_between()
+                .child(words);
+            return whole.child(line.children(self.skip_pill(cx)));
+        }
         let Some(length) = length else {
             // What has no end has no bar, and all else keeps its place.
             let dot = div().size(px(6.)).rounded_full().bg(theme::live());
@@ -560,6 +568,9 @@ impl Board {
         let outputs = zone.map_or(&[][..], |z| &z.outputs);
         let line = div().w_full().h(px(28.)).mt(px(12.)).flex_none();
         let line = line.flex().items_center().gap(px(8.));
+        if let Some(ways) = self.ways_out(cx) {
+            return line.child(ways);
+        }
         let look = (theme::text().opacity(0.62), true);
         match outputs {
             [] => line,
@@ -687,6 +698,7 @@ impl Board {
             .gap(px(4.))
             .child(tabs)
             .child(div().flex_1())
+            .children(self.library_pill(cx))
             .children(radio)
             .child(self.more_button(cx));
         let body = match tab {
@@ -723,13 +735,12 @@ impl Board {
         let set = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
             board.player().set("auto_radio", (!on).into());
         });
-        let (title, how, words) = match on {
-            true => (
-                "之后由 Roon Radio 继续",
-                "队列播完后，继续放类似的音乐",
-                "已开启",
-            ),
-            false => ("播完就停", "打开 Roon Radio，会继续放类似的音乐", "开启"),
+        let after = "队列播完后，继续放类似的音乐";
+        let (title, how, words) = match (on, self.tube().is_some()) {
+            (true, false) => ("之后由 Roon Radio 继续", after, "已开启"),
+            (true, true) => ("之后继续放相似音乐", after, "已开启"),
+            (false, false) => ("播完就停", "打开 Roon Radio，会继续放类似的音乐", "开启"),
+            (false, true) => ("播完就停", "打开后，会继续放类似的音乐", "开启"),
         };
         let (back, front) = match on {
             true => (tint.color.opacity(0.15), tint.color),
@@ -774,15 +785,12 @@ impl Board {
     /// What was searched for, with the kinds to choose from.
     fn results(&mut self, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let only = self.panel.as_ref().and_then(|p| p.only);
-        let kinds = [
-            None,
-            Some(Kind::Track),
-            Some(Kind::Album),
-            Some(Kind::Artist),
-            Some(Kind::Composer),
-            Some(Kind::Work),
-            Some(Kind::Playlist),
-        ];
+        let own = match self.tube() {
+            None => &[Kind::Composer, Kind::Work, Kind::Playlist][..],
+            Some(_) => &[Kind::Playlist, Kind::Video],
+        };
+        let kinds = [Kind::Track, Kind::Album, Kind::Artist];
+        let kinds = kinds.iter().chain(own).copied().map(Some);
         let chip = |(n, of): (usize, Option<Kind>)| {
             let on = only == of;
             let choose = cx.listener(move |board, _: &ClickEvent, _, cx| {
@@ -807,7 +815,12 @@ impl Board {
                 .on_click(choose)
                 .child(if of.is_none() { "全部" } else { kind(of) })
         };
-        let chips: Vec<_> = kinds.into_iter().enumerate().map(chip).collect();
+        let chips: Vec<_> = [None]
+            .into_iter()
+            .chain(kinds)
+            .enumerate()
+            .map(chip)
+            .collect();
         let how = "按一首歌不会打断正在播放的，移上去再选怎么放";
         let body = self.found(live, cx);
         div()

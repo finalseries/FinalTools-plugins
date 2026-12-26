@@ -144,7 +144,8 @@ impl Board {
             Some(Held::Song(of, part)) if of == song => Some(part),
             _ => None,
         };
-        let middle = match length {
+        let no_bar = self.no_bar(zone);
+        let middle = match length.filter(|_| no_bar.is_none()) {
             Some(length) => {
                 let part = held.unwrap_or((at / length) as f32);
                 let at = held.map_or(at, |h| f64::from(h) * length).min(length);
@@ -185,7 +186,9 @@ impl Board {
                 .justify_center()
                 .text_size(px(11.))
                 .text_color(theme::soft())
-                .when(playing.is_some(), |d| d.child("直播")),
+                .gap(px(10.))
+                .when(playing.is_some(), |d| d.child(no_bar.unwrap_or("直播")))
+                .children(self.skip_pill(cx)),
         };
         div()
             .w_full()
@@ -229,6 +232,9 @@ impl Board {
     pub(super) fn instead(&self, zone: Option<&Zone>) -> (String, String) {
         let player = self.player();
         let (title, by) = match (player.view(), zone) {
+            (_, Some(_)) if player.tube().is_some() => {
+                ("想听什么？", "搜索音乐，或粘贴 YouTube 链接".into())
+            }
             (_, Some(zone)) if zone.outputs.len() < 2 => ("未在播放", zone.name.clone()),
             (_, Some(_)) => ("未在播放", String::new()),
             (View::Zones(zones), None) if zones.all.is_empty() => {
@@ -345,21 +351,24 @@ impl Board {
                 board.over = Some(Over::Devices);
                 cx.notify();
             }));
-        div()
+        let line = div()
             .w_full()
             .h(px(32.))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .when(!outputs.is_empty(), |d| {
-                d.child(
-                    div()
-                        .ml(px(-6.))
-                        .child(button("mute", of, (30., 18.), words, mute)),
-                )
-            })
-            .child(volume)
-            .when(zones > 0, |d| d.child(pill))
+            .gap(px(8.));
+        if let Some(ways) = self.ways_out(cx) {
+            return line.child(ways);
+        }
+        line.when(!outputs.is_empty(), |d| {
+            d.child(
+                div()
+                    .ml(px(-6.))
+                    .child(button("mute", of, (30., 18.), words, mute)),
+            )
+        })
+        .child(volume)
+        .when(zones > 0, |d| d.child(pill))
     }
 }

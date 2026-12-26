@@ -405,7 +405,21 @@ impl Board {
         });
         let panel = self.panel.is_some();
         let mut keys = Some(item("keys", "全局快捷键", false).on_click(keys));
-        let mut lines = Vec::new();
+        let source = self.player().source();
+        let to = |id, words, of: Source, cx: &mut Context<Self>| {
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.turn_to_source(of, cx);
+            });
+            item(id, words, source == of).on_click(turn)
+        };
+        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
+        let head = head.text_color(theme::soft()).child("音乐来源");
+        let mut lines = vec![
+            head.id("told-source"),
+            to("source-roon", "Roon", Source::Roon, cx),
+            to("source-youtube", "YouTube", Source::YouTube, cx),
+            rule().id("rule-source"),
+        ];
         if panel {
             let away = cx.listener(|board, _: &ClickEvent, _, cx| board.shrink(cx));
             lines.push(item("small", "收成小窗口", false).on_click(away));
@@ -433,7 +447,39 @@ impl Board {
         }
         lines.push(rule().id("rule"));
         lines.extend(keys);
-        lines.extend([item("leave", "更换 Roon Server", false).on_click(leave)]);
+        match self.tube() {
+            None => lines.push(item("leave", "更换 Roon Server", false).on_click(leave)),
+            Some(now) => {
+                let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                    board.over = None;
+                    board.player().order(Order::Compat(!now.compat));
+                    cx.notify();
+                });
+                let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
+                let told = told.text_color(theme::soft());
+                let told = told.child("用看不见的网页播放，可能有广告。默认方式放不了时再打开");
+                let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                    if !now.signed {
+                        return board.sign_in(cx);
+                    }
+                    board.over = None;
+                    board.finder.clear();
+                    board.player().order(Order::SignOut);
+                    cx.notify();
+                });
+                let words = if now.signed {
+                    "退出 Google 登录"
+                } else {
+                    "登录 Google"
+                };
+                lines.extend([
+                    item("sign", words, false).on_click(sign),
+                    rule().id("rule-compat"),
+                    item("compat", "兼容播放模式", now.compat).on_click(compat),
+                    told.id("told-compat"),
+                ]);
+            }
+        }
         let from_right = if panel { 24. } else { 12. };
         let right = window.viewport_size().width - px(from_right + MENU);
         menu(point(right, px(46.)), lines)

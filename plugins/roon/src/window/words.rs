@@ -166,7 +166,7 @@ impl Board {
             );
         };
         if !on {
-            let how = "Roon 不把歌词给插件。打开后，会用歌名、歌手、专辑和时长到 lrclib.net 查，不发送其他资料。歌词也会显示在输入框上方。";
+            let how = "歌词来自 lrclib.net。打开后，会用歌名、歌手、专辑和时长去查，不发送其他资料。歌词也会显示在输入框上方。";
             return self.no_words(
                 Instead {
                     of: icons::words,

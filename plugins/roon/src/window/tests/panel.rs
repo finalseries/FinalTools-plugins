@@ -9,7 +9,7 @@ use own_window::hosted::LARGE;
 use super::*;
 use crate::lyrics::Words;
 
-fn place(remote: ft_plugin_guest::Remote, window: Option<u64>) -> Place {
+pub fn place(remote: ft_plugin_guest::Remote, window: Option<u64>) -> Place {
     Place {
         remote,
         window,

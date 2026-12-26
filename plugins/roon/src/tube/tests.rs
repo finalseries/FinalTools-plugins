@@ -1,0 +1,571 @@
+//! The thread against a site and a voice that are made up here.
+
+use super::*;
+use crate::kept::{Kept, Source};
+use crate::keys::{Keys, Press};
+use crate::sood::Server;
+use crate::tests::Folder;
+use api::tests::line;
+use serde_json::json;
+use std::thread::JoinHandle;
+
+const SOON: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq)]
+enum Told {
+    Start(u64, String, f64),
+    Ahead(Option<String>),
+    Pause(bool),
+    Seek(f64),
+    Volume(f64, bool),
+    Skip,
+    Gone,
+    SignIn,
+    Forget,
+}
+
+/// Says what it was told, and that it is the web's.
+struct Fake(bool, Sender<(bool, Told)>);
+
+impl Fake {
+    fn say(&self, told: Told) {
+        let _ = self.1.send((self.0, told));
+    }
+}
+
+impl Voice for Fake {
+    fn start(&mut self, run: u64, track: &Track, from: f64) {
+        self.say(Told::Start(run, track.id.clone(), from));
+    }
+
+    fn ahead(&mut self, track: Option<&Track>) {
+        self.say(Told::Ahead(track.map(|t| t.id.clone())));
+    }
+
+    fn pause(&mut self, on: bool) {
+        self.say(Told::Pause(on));
+    }
+
+    fn seek(&mut self, to: f64) {
+        self.say(Told::Seek(to));
+    }
+
+    fn volume(&mut self, part: f64, muted: bool) {
+        self.say(Told::Volume(part, muted));
+    }
+
+    fn skip(&mut self) {
+        self.say(Told::Skip);
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.say(Told::Gone);
+    }
+}
+
+struct Out(Sender<News>, Arc<Mutex<Vec<Kept>>>);
+
+impl Way for Out {
+    fn tell(&mut self, news: News) {
+        let _ = self.0.send(news);
+    }
+
+    fn save(&mut self, kept: &Kept) -> bool {
+        lock(&self.1).push(kept.clone());
+        true
+    }
+
+    fn keys(&mut self, _: &Keys) -> Vec<Press> {
+        vec![]
+    }
+
+    fn find(&mut self, _: Option<&str>) -> Vec<Server> {
+        panic!("no server is looked for")
+    }
+}
+
+struct Run {
+    orders: Sender<Input>,
+    news: Receiver<News>,
+    voice: Receiver<(bool, Told)>,
+    saved: Arc<Mutex<Vec<Kept>>>,
+    file: PathBuf,
+    /// The number of the song it was given last.
+    run: u64,
+    work: Option<JoinHandle<bool>>,
+    _folder: Folder,
+}
+
+fn track(id: &str) -> Track {
+    Track {
+        id: id.repeat(11),
+        title: id.into(),
+        length: Some(100.0),
+        ..Track::default()
+    }
+}
+
+/// Two songs are like any other.
+fn site(ask: &api::Ask) -> Option<(u32, Vec<u8>)> {
+    if ask.url.starts_with("https://i.ytimg.com/") {
+        return Some((200, b"a cover".to_vec()));
+    }
+    let song = |id: &str| line(&id.repeat(11), id, &[("林夜", "")], "3:00");
+    let answer = json!([song("y"), song("z")]);
+    Some((200, answer.to_string().into_bytes()))
+}
+
+impl Run {
+    fn new(kept: Kept) -> Run {
+        Run::at_site(kept, Arc::new(site))
+    }
+
+    fn at_site(kept: Kept, fetch: Fetch) -> Run {
+        Run::patient(kept, fetch, (NATIVE, WEB))
+    }
+
+    fn patient(kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+        let folder = Folder::new();
+        let file = folder.0.join("account.bin");
+        let ((orders, inputs), (tell, news), (say, voice)) = (channel(), channel(), channel());
+        let saved: Arc<Mutex<Vec<Kept>>> = Arc::default();
+        let make = |web: bool| -> Make {
+            let say = say.clone();
+            Box::new(move |_| Box::new(Fake(web, say.clone())))
+        };
+        let (signs, forgets) = (say.clone(), say.clone());
+        // With this in the folder the browser cannot forget.
+        let stuck = folder.0.join("stuck");
+        let tools = Tools {
+            fetch,
+            native: make(false),
+            web: make(true),
+            sign_in: Box::new(move |_| drop(signs.send((true, Told::SignIn)))),
+            forget: Box::new(move || {
+                let _ = forgets.send((true, Told::Forget));
+                !stuck.exists()
+            }),
+            patience,
+            file: file.clone(),
+        };
+        let desk = Desk::new(Out(tell, saved.clone()), kept);
+        let tube = Tube::new(desk, tools, orders.clone(), inputs);
+        let work = Some(std::thread::spawn(move || tube.work().is_some()));
+        Run {
+            orders,
+            news,
+            voice,
+            saved,
+            file,
+            run: 0,
+            work,
+            _folder: folder,
+        }
+    }
+
+    /// Without music like it, which most of these are not about.
+    fn plain() -> Run {
+        let mut kept = Kept::default();
+        kept.tube.radio = false;
+        Run::new(kept)
+    }
+
+    fn order(&self, order: Order) {
+        self.orders.send(Input::Order(order)).unwrap();
+    }
+
+    fn control(&self, what: &'static str) {
+        let zone = OUTPUT.into();
+        self.order(Order::Control { zone, what });
+    }
+
+    fn does(&self, act: Act, ids: &[&str]) {
+        let tracks = ids.iter().map(|i| track(i)).collect();
+        self.hears(Heard::Do(act, Arc::new(tracks)));
+    }
+
+    fn hears(&self, heard: Heard) {
+        self.orders.send(Input::Tube(heard)).unwrap();
+    }
+
+    fn sound(&self, sound: Sound) {
+        self.hears(Heard::Sound(self.run, sound));
+    }
+
+    fn at(&self, at: f64, plays: bool) {
+        let of = Some(100.0);
+        self.sound(Sound::At { at, of, plays });
+    }
+
+    /// The next song that is given to a voice: the web's or not, which, and from where.
+    fn started(&mut self) -> (bool, String, f64) {
+        loop {
+            let (web, told) = self.voice.recv_timeout(SOON).unwrap();
+            if let Told::Start(run, id, from) = told {
+                assert!(run > self.run);
+                self.run = run;
+                return (web, id[..1].into(), from);
+            }
+        }
+    }
+
+    fn told(&self, what: Told) {
+        while self.voice.recv_timeout(SOON).unwrap().1 != what {}
+    }
+
+    fn news<T>(&self, is: impl Fn(News) -> Option<T>) -> T {
+        loop {
+            if let Some(is) = is(self.news.recv_timeout(SOON).unwrap()) {
+                return is;
+            }
+        }
+    }
+
+    fn zone(&self, is: impl Fn(&Zone) -> bool) -> Zone {
+        self.news(|news| match news {
+            News::Zones(mut zones) => Some(zones.all.remove(0)).filter(&is),
+            _ => None,
+        })
+    }
+
+    fn stands(&self, is: impl Fn(&Standing) -> bool) -> Standing {
+        self.news(|news| match news {
+            News::Tube(standing) => Some(standing).filter(&is),
+            _ => None,
+        })
+    }
+
+    fn end(&mut self) {
+        self.order(Order::Stop);
+        assert!(!self.work.take().unwrap().join().unwrap());
+    }
+}
+
+#[test]
+fn songs_are_played_one_after_the_other() {
+    let mut run = Run::plain();
+    let empty = run.zone(|_| true);
+    assert_eq!((empty.playing, empty.state), (None, State::Stopped));
+    assert!(!empty.play && !empty.next && !empty.previous);
+    run.order(Order::Queue {
+        zone: OUTPUT.into(),
+        ask: 4,
+    });
+    run.does(Act::Now, &["a", "b", "c"]);
+    assert_eq!(run.started(), (false, "a".into(), 0.0));
+    run.told(Told::Ahead(Some("b".repeat(11))));
+    let loads = run.zone(|z| z.playing.is_some());
+    assert_eq!((loads.state, loads.queue), (State::Loading, Some(3)));
+    let queue = run.news(|n| match n {
+        News::Queue { ask: 4, items } => items.filter(|i| i.len() == 3),
+        _ => None,
+    });
+    assert!(queue[0].first && !queue[1].first);
+    run.at(10.7, true);
+    let plays = run.zone(|z| z.state == State::Playing);
+    assert_eq!(plays.playing.unwrap().position, Some(10.0));
+    assert_eq!(plays.left, Some(290.0));
+    run.sound(Sound::Over);
+    assert_eq!(run.started().1, "b");
+    // What the song before still says is not for this one.
+    run.hears(Heard::Sound(run.run - 1, Sound::Over));
+    run.order(Order::PlayFrom {
+        zone: OUTPUT.into(),
+        item: queue[2].id,
+    });
+    assert_eq!(run.started().1, "c");
+    run.control("previous");
+    assert_eq!(run.started().1, "b");
+    // Some seconds in it is this one again.
+    run.at(20.0, true);
+    run.control("previous");
+    run.told(Told::Seek(0.0));
+    run.control("next");
+    assert_eq!(run.started().1, "c");
+    run.sound(Sound::Over);
+    let over = run.zone(|z| z.state == State::Stopped);
+    assert!(over.play && !over.next);
+    run.control("play");
+    assert_eq!(run.started(), (false, "c".into(), 0.0));
+    run.end();
+    run.told(Told::Gone);
+}
+
+#[test]
+fn it_rests_and_goes_on_and_obeys_before_it_is_heard() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(1.0, true);
+    run.zone(|z| z.state == State::Playing);
+    run.control("playpause");
+    run.told(Told::Pause(true));
+    assert!(run.zone(|z| z.state == State::Paused).play);
+    // This was on its way.
+    run.at(2.0, true);
+    run.order(Order::Seek {
+        zone: OUTPUT.into(),
+        to: 50,
+    });
+    run.told(Told::Seek(50.0));
+    let sought = run.zone(|z| z.playing.as_ref().unwrap().position != Some(1.0));
+    assert_eq!(sought.state, State::Paused);
+    assert_eq!(sought.playing.unwrap().position, Some(50.0));
+    run.at(2.5, false);
+    run.at(50.0, false);
+    run.control("play");
+    run.told(Told::Pause(false));
+    let goes_on = run.zone(|_| true);
+    assert_eq!(goes_on.playing.unwrap().position, Some(50.0));
+    // Orders for a server that was left do nothing.
+    run.order(Order::Control {
+        zone: "z1".into(),
+        what: "next",
+    });
+    run.end();
+}
+
+#[test]
+fn songs_that_cannot_be_played_are_passed_over_and_all_else_is_told() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a", "b"]);
+    run.started();
+    run.sound(Sound::Wrong(Why::Gone));
+    let said = run.news(|n| match n {
+        News::Said { text, wrong: true } => Some(text),
+        _ => None,
+    });
+    assert_eq!(said, "已跳过「a」：这首歌现在不能播放");
+    assert_eq!(run.started().1, "b");
+    // It is the last.
+    run.sound(Sound::Wrong(Why::Gone));
+    let standing = run.stands(|s| s.trouble.is_some());
+    assert_eq!(standing.trouble, Some(Why::Gone));
+    run.does(Act::Now, &["c", "d"]);
+    run.started();
+    run.at(30.0, true);
+    run.sound(Sound::Wrong(Why::NoProgram));
+    run.told(Told::Gone);
+    let standing = run.stands(|s| s.trouble.is_some());
+    assert_eq!(standing.trouble, Some(Why::NoProgram));
+    run.order(Order::Retry);
+    assert_eq!(run.started(), (false, "c".into(), 30.0));
+    assert_eq!(run.stands(|_| true).trouble, None);
+    // The person goes to the other way.
+    run.sound(Sound::Wrong(Why::Refused));
+    run.order(Order::Compat(true));
+    assert_eq!(run.started(), (true, "c".into(), 30.0));
+    assert!(lock(&run.saved).last().unwrap().tube.compat);
+    run.sound(Sound::Ad { skips: false });
+    assert!(!run.stands(|s| s.ad).skips);
+    run.sound(Sound::Ad { skips: true });
+    assert!(run.stands(|s| s.skips).compat);
+    run.order(Order::Skip);
+    run.told(Told::Skip);
+    run.at(30.0, true);
+    assert_eq!(run.stands(|s| !s.ad).trouble, None);
+    run.end();
+}
+
+#[test]
+fn a_paused_song_waits_for_the_person_when_the_way_is_another() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(12.0, true);
+    run.control("pause");
+    run.told(Told::Pause(true));
+    run.order(Order::Compat(true));
+    run.told(Told::Gone);
+    run.stands(|s| s.compat);
+    assert!(run.voice.try_recv().is_err());
+    run.control("play");
+    assert_eq!(run.started(), (true, "a".into(), 12.0));
+    run.end();
+}
+
+#[test]
+fn music_like_it_goes_on_after_the_last() {
+    let mut run = Run::new(Kept::default());
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.zone(|z| z.queue == Some(3));
+    run.sound(Sound::Over);
+    assert_eq!(run.started().1, "y");
+    let off = Order::Setting {
+        zone: OUTPUT.into(),
+        name: "auto_radio",
+        to: false.into(),
+    };
+    run.order(off);
+    run.zone(|z| !z.settings.unwrap().radio);
+    run.sound(Sound::Over);
+    assert_eq!(run.started().1, "z");
+    run.sound(Sound::Over);
+    run.zone(|z| z.state == State::Stopped);
+    run.end();
+}
+
+#[test]
+fn a_site_that_wants_a_rest_is_told_once_and_the_account_stays() {
+    let mut run = Run::at_site(Kept::default(), Arc::new(|_| Some((429, vec![]))));
+    let account = Account(vec![("SAPISID".into(), "x".into())]);
+    run.hears(Heard::Account(Some(account)));
+    run.stands(|s| s.signed);
+    run.does(Act::Now, &["a"]);
+    run.started();
+    let busy = |n| match n {
+        News::Said { text, .. } if text.contains("过几分钟") => Some(()),
+        _ => None,
+    };
+    run.news(busy);
+    run.at(1.0, true);
+    run.zone(|z| z.state == State::Playing);
+    // Nothing like it is had, so it ends and does not wait for ever.
+    run.sound(Sound::Over);
+    run.zone(|z| z.state == State::Stopped && z.play);
+    run.end();
+    assert!(run.news.try_iter().all(|n| busy(n).is_none()));
+    assert!(run.file.exists());
+}
+
+#[test]
+fn music_like_it_that_is_late_is_not_played_once_it_is_not_wanted() {
+    let (go, gone) = channel::<()>();
+    let gone = Mutex::new(gone);
+    let slow = move |ask: &api::Ask| {
+        let _ = lock(&gone).recv();
+        site(ask)
+    };
+    let mut run = Run::at_site(Kept::default(), Arc::new(slow));
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(1.0, true);
+    run.zone(|z| z.state == State::Playing);
+    run.sound(Sound::Over);
+    run.zone(|z| z.state == State::Loading);
+    run.order(Order::Setting {
+        zone: OUTPUT.into(),
+        name: "auto_radio",
+        to: false.into(),
+    });
+    run.zone(|z| z.state == State::Stopped);
+    drop(go);
+    std::thread::sleep(Duration::from_millis(200));
+    run.control("play");
+    let zone = run.zone(|z| z.state == State::Loading);
+    assert_eq!((run.started().1.as_str(), zone.queue), ("a", Some(1)));
+    run.end();
+}
+
+#[test]
+fn a_voice_that_falls_silent_while_it_plays_is_told() {
+    let mut kept = Kept::default();
+    kept.tube.radio = false;
+    let short = Duration::from_millis(500);
+    let mut run = Run::patient(kept, Arc::new(site), (SOON, short));
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(7.0, true);
+    let standing = run.stands(|s| s.trouble.is_some());
+    assert_eq!(standing.trouble, Some(Why::Silent));
+    run.order(Order::Retry);
+    assert_eq!(run.started(), (false, "a".into(), 7.0));
+    // Who paused it may stay away for long.
+    run.at(7.0, true);
+    run.control("pause");
+    run.zone(|z| z.state == State::Paused);
+    std::thread::sleep(short * 3);
+    run.control("play");
+    run.told(Told::Pause(false));
+    run.end();
+}
+
+#[test]
+fn the_volume_is_remembered_once_it_rests() {
+    let mut run = Run::plain();
+    for to in [30.0, 20.0] {
+        let output = OUTPUT.into();
+        run.order(Order::Volume { output, to, ask: 3 });
+        run.news(|n| (n == News::Volume { ask: 3, done: true }).then_some(()));
+    }
+    let on = true;
+    run.order(Order::Mute {
+        output: OUTPUT.into(),
+        on,
+    });
+    let zone = run.zone(|z| z.muted() == Some(true));
+    let volume = zone.outputs[0].volume.clone().unwrap();
+    assert_eq!(
+        (volume.part(), volume.shown()),
+        (Some(0.2), Some("20".into()))
+    );
+    assert!(lock(&run.saved).is_empty());
+    run.does(Act::Now, &["a"]);
+    run.told(Told::Volume(0.2, true));
+    run.end();
+    let saved = lock(&run.saved);
+    assert_eq!(saved.len(), 1);
+    assert_eq!((saved[0].tube.volume, saved[0].tube.muted), (20.0, true));
+}
+
+#[test]
+fn an_account_is_kept_sealed_until_the_person_leaves() {
+    let mut run = Run::plain();
+    run.order(Order::SignIn);
+    run.order(Order::SignIn);
+    run.told(Told::SignIn);
+    run.stands(|s| s.signing);
+    let secret = "a secret of the person";
+    let account = Account(vec![("SAPISID".into(), secret.into())]);
+    run.hears(Heard::Account(Some(account.clone())));
+    let standing = run.stands(|s| !s.signing);
+    assert!(standing.signed);
+    let bytes = std::fs::read(&run.file).unwrap();
+    assert!(!bytes.windows(8).any(|w| w == &secret.as_bytes()[..8]));
+    assert!(read(&run.file).unwrap() == account);
+    // Closed without it, all is as it was.
+    run.order(Order::SignIn);
+    run.told(Told::SignIn);
+    run.hears(Heard::Account(None));
+    assert!(run.stands(|s| !s.signing).signed);
+    // Nobody is told to be signed out who may not be.
+    let stuck = run.file.with_file_name("stuck");
+    std::fs::write(&stuck, "").unwrap();
+    run.order(Order::SignOut);
+    run.told(Told::Forget);
+    run.news(|n| matches!(n, News::Said { wrong: true, .. }).then_some(()));
+    assert!(run.stands(|_| true).signed && run.file.exists());
+    std::fs::remove_file(&stuck).unwrap();
+    run.order(Order::SignOut);
+    run.told(Told::Forget);
+    assert!(!run.stands(|s| !s.signed).signing);
+    assert!(!run.file.exists());
+    run.end();
+    // Nowhere else is there anything of it.
+    let saved = lock(&run.saved).clone();
+    assert!(!saved.iter().any(|k| format!("{k:?}").contains(secret)));
+}
+
+#[test]
+fn covers_come_and_the_source_can_be_left() {
+    let mut run = Run::plain();
+    let key = format!("https://i.ytimg.com/vi/{}", "a".repeat(11));
+    let side = Side::Small;
+    for (key, ask) in [(key, 1), ("a server's".into(), 2)] {
+        run.order(Order::Picture { key, side, ask });
+        let picture = run.news(|n| match n {
+            News::Picture {
+                ask: of, picture, ..
+            } if of == ask => Some(picture),
+            _ => None,
+        });
+        assert_eq!(picture.is_some(), ask == 1);
+    }
+    run.order(Order::Source(Source::YouTube));
+    run.order(Order::Source(Source::Roon));
+    // It gives back what it had.
+    assert!(run.work.take().unwrap().join().unwrap());
+}
