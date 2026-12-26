@@ -131,7 +131,13 @@ impl Image {
     pub fn colours(&self, limit: usize) -> Option<Vec<[u8; 4]>> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
+        let mut previous = None;
         for p in self.pixels() {
+            // Flat areas only need one hash lookup per run of identical RGBA pixels.
+            if previous == Some(p) {
+                continue;
+            }
+            previous = Some(p);
             if seen.insert(p) {
                 out.push(p);
                 if out.len() > limit {
@@ -552,6 +558,26 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+
+    #[test]
+    fn colour_runs_preserve_first_seen_order_and_the_exact_limit() {
+        let clear = [0, 0, 0, 0];
+        let hidden = [9, 8, 7, 0];
+        let alpha = [9, 8, 7, 1];
+        let pixels = [clear, clear, hidden, hidden, clear, alpha, alpha, hidden];
+        let image = Image::new(4, 2, pixels.concat()).unwrap();
+        assert_eq!(image.colours(0), None);
+        assert_eq!(image.colours(3), Some(vec![clear, hidden, alpha]));
+
+        let palette: Vec<_> = (0..=255).rev().map(|r| [r, 0, 0, 255]).collect();
+        let mut rgba: Vec<_> = palette.iter().flat_map(|&p| [p, p]).flatten().collect();
+        assert_eq!(
+            Image::new(512, 1, rgba.clone()).unwrap().colours(256),
+            Some(palette)
+        );
+        rgba.extend(clear);
+        assert_eq!(Image::new(513, 1, rgba).unwrap().colours(256), None);
+    }
 
     #[test]
     fn a_lossless_png_rewrite_keeps_every_pixel_and_is_smaller() {
