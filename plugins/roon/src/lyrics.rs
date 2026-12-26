@@ -255,6 +255,9 @@ pub fn follow(player: Arc<Mutex<Player>>, get: Get, rings: Receiver<()>) {
                 }
                 wait = (tries < TRIES).then_some(left);
                 next = Some((song, at, tries));
+            } else {
+                // Asked for again, it is asked anew.
+                next = None;
             }
             let rung = match wait {
                 Some(left) => rings.recv_timeout(left),

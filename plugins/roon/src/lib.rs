@@ -238,6 +238,8 @@ impl Engine {
             self.close();
         } else if let Some(open) = &self.open {
             *lock(&open.bell) = None;
+            // Without a panel the host takes no record; the file has it, and is the newer one next time.
+            open.keeps.store(false, Ordering::Relaxed);
             let mut player = lock(&open.running.player);
             player.watched = false;
             player.take_pictures();

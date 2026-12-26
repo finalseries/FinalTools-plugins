@@ -522,6 +522,41 @@ mod tests {
     }
 
     #[test]
+    fn another_zone_brings_its_own_cover_at_once() {
+        let (tx, orders) = channel();
+        let mut p = Player::new(tx, Arc::new(|| ()));
+        p.choose(Some("o1".into()));
+        p.want_covers();
+        let bare = json!({"now_playing": {"three_line": {"line1": "C"}}});
+        let mut third = zone(3, "paused", "C", 1);
+        third["now_playing"] = bare["now_playing"].clone();
+        let zones = json!([zone(1, "playing", "A", 1), zone(2, "paused", "B", 1), third]);
+        tell(&mut p, zones);
+        let show = |p: &mut Player, zone: &str| {
+            let (item, button) = (format!("z-{zone}"), "show".into());
+            did(p, &Act::ItemPressed { item, button });
+        };
+        // No news from the server in between: these zones say nothing by themselves.
+        ordered(&orders);
+        show(&mut p, "z2");
+        let asked = ordered(&orders).into_iter().find_map(|o| match o {
+            Order::Picture { key, ask, .. } => Some((key, ask)),
+            _ => None,
+        });
+        let (key, ask) = asked.unwrap();
+        assert_eq!(key, "cover of B");
+        p.news(News::Picture {
+            key,
+            side: Side::Small,
+            ask,
+            picture: Some(b"B".to_vec()),
+        });
+        assert_eq!(p.cover().unwrap().as_slice(), b"B");
+        show(&mut p, "z3");
+        assert_eq!(p.cover(), None, "it has none");
+    }
+
+    #[test]
     fn it_is_sent_only_when_finaltools_would_have_it_wrong() {
         let start = Instant::now();
         let after = |ms| start + Duration::from_millis(ms);
