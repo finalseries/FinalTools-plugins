@@ -12,6 +12,7 @@ mod now;
 mod over;
 mod panel;
 mod parts;
+mod source;
 pub mod theme;
 mod tube;
 mod words;
@@ -103,8 +104,6 @@ fn between(from: f32, to: f32, t: f32) -> f32 {
 enum Over {
     /// Where to play.
     Devices,
-    /// Where the music comes from: in the panel, where it has a button of its own.
-    Source,
     More,
     /// What can be done with something that was found, at this place.
     Entry(Box<Entry>, Point<Pixels>),
@@ -189,8 +188,6 @@ pub struct Board {
     toasts: u64,
     /// Where the bars were drawn.
     song_bar: Rc<Cell<Bounds<Pixels>>>,
-    /// Where the button for the source is.
-    source_at: Rc<Cell<Bounds<Pixels>>>,
     follows: Option<Task<()>>,
     sections: ScrollHandle,
     list: UniformListScrollHandle,
@@ -262,7 +259,6 @@ impl Board {
             toast: None,
             toasts: 0,
             song_bar: Rc::default(),
-            source_at: Rc::default(),
             follows: None,
             sections: ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
@@ -275,7 +271,7 @@ impl Board {
             rest: None,
             rests: None,
             pointed: Box::new(|| false),
-            panel: panel.map(|place| panel::Panel::new(place, look.lyrics)),
+            panel: panel.map(|place| panel::Panel::new(place, look.lyrics, source)),
             _kept: kept,
         };
         board.heard((Vec::new(), Vec::new()), window, cx);
@@ -405,7 +401,7 @@ impl Board {
             self.front = look.front;
             crate::win::front(window, look.front);
         }
-        self.follow_source();
+        self.follow_source(cx);
         if self.losses != losses {
             self.losses = losses;
             self.covers.lost();
@@ -453,6 +449,11 @@ impl Board {
                 let _ = board.update_in(cx, |board, window, cx| {
                     // A song later, it is the wrong one.
                     if board.covers.wanted(&key, ask) {
+                        if let Some(panel) = &mut board.panel {
+                            if board.covers.large().is_none() {
+                                panel.turn.shown(cx);
+                            }
+                        }
                         let_go_of(board.covers.show(large), window);
                         cx.notify();
                     }
@@ -471,7 +472,11 @@ impl Board {
     }
 
     fn tint(&self) -> Tint {
-        theme::tint(self.covers.large().and_then(|l| l.hue))
+        theme::tint(match self.covers.large() {
+            Some(large) => large.hue,
+            // It is told by the colour too where the music is to come from.
+            None => self.panel.as_ref().map(|_| source::hue(self.source)),
+        })
     }
 
     fn say(&mut self, told: Told, cx: &mut Context<Self>) {

@@ -1,6 +1,7 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
-//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `plain`. With `-panel` it is as it is in FinalTools'
+//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `plain`, `youtube` (a wide picture),
+//! `youtube-song` (a square one). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too.
 
 #[path = "../tests/core/mod.rs"]
@@ -11,9 +12,12 @@ use core::{Core, Guest, ID, TOKEN};
 use ft_plugin_run::shots::sample;
 use roon::app::run_alone;
 use roon::away::Times;
-use roon::kept::Kept;
+use roon::kept::{Kept, Source};
+use roon::link::News;
 use roon::lyrics::Words;
 use roon::moo::Message;
+use roon::tube::{Standing, OUTPUT};
+use roon::zones::Zones;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -74,6 +78,29 @@ fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
         });
     }
     zone
+}
+
+/// What YouTube says when it plays the first song, of which there is a wide picture or only a cover.
+fn tube(wide: bool) -> [News; 3] {
+    let mut zone = zone(0, "这台电脑", "playing", Some(0));
+    zone["zone_id"] = json!(OUTPUT);
+    zone["outputs"][0]["output_id"] = json!(OUTPUT);
+    zone["outputs"][0]["display_name"] = json!("这台电脑");
+    if wide {
+        zone["now_playing"]["image_key"] = json!("wide");
+    }
+    let mut zones = Zones::default();
+    zones.hear("Subscribed", &json!({"zones": [zone]}));
+    let (source, output) = (Source::YouTube, Some(OUTPUT.to_string()));
+    let standing = Standing {
+        signed: true,
+        ..Standing::default()
+    };
+    [
+        News::Source { source, output },
+        News::Tube(standing),
+        News::Zones(zones),
+    ]
 }
 
 fn zones(state: &str) -> Value {
@@ -233,7 +260,7 @@ fn main() {
         kept.tokens.clear();
     }
     let words = match state.as_str() {
-        "words" => {
+        "words" | "youtube" | "youtube-song" => {
             let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
             let lines: Vec<_> = WORDS.iter().enumerate().map(line).collect();
             Some(Words::Timed(lines.into()))
@@ -245,6 +272,11 @@ fn main() {
         _ => None,
     };
     kept.look.lyrics = words.is_some();
+    let mut tube = match state.as_str() {
+        "youtube" => Some(tube(true)),
+        "youtube-song" => Some(tube(false)),
+        _ => None,
+    };
     std::thread::spawn(move || loop {
         let (mut guest, register) = core.guest();
         if state == "waiting" {
@@ -273,6 +305,16 @@ fn main() {
     let engine = Arc::new(Mutex::new(Engine::new(folder.clone(), Times::default())));
     let own = engine.clone();
     std::thread::spawn(move || {
+        // It goes there from the server, for the way to be seen.
+        while tube.is_some() {
+            std::thread::sleep(Duration::from_secs(4));
+            let Some(player) = own.lock().unwrap().player() else {
+                continue;
+            };
+            for news in tube.take().into_iter().flatten() {
+                player.lock().unwrap().news(news);
+            }
+        }
         while let Some(words) = &words {
             std::thread::sleep(Duration::from_millis(200));
             let Some(player) = own.lock().unwrap().player() else {

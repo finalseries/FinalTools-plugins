@@ -183,12 +183,21 @@ fn all_of_it_has_its_place_over_finaltools_own_bar(cx: &mut TestAppContext) {
     for high in [LARGE.1, LARGE.1 - 40., LARGE.1 - 64.] {
         cx.simulate_resize(size(px(LARGE.0), px(high)));
         cx.run_until_parked();
-        let column = ["title", "by", "main", "volume", "devices"].map(|id| at(id, cx));
-        assert_eq!(column[0].size.height, px(26.), "{high}");
+        let column = [
+            "cover",
+            "source-roon",
+            "title",
+            "by",
+            "main",
+            "volume",
+            "devices",
+        ]
+        .map(|id| at(id, cx));
+        assert_eq!(column[2].size.height, px(26.), "{high}");
         for (over, under) in column.iter().zip(&column[1..]) {
             assert!(over.bottom() <= under.top(), "{high}: {over:?} {under:?}");
         }
-        assert!(column[4].bottom() <= px(high - 16.), "{high}");
+        assert!(column[6].bottom() <= px(high - 16.), "{high}");
     }
 }
 

@@ -12,6 +12,8 @@ use image::{Frame, Rgba, RgbaImage};
 const MOST: usize = 240;
 /// The glow's size. It is drawn four times as large, which nobody sees.
 pub const GLOW: (u32, u32) = (110, 110);
+/// The size of what is beside it.
+const SIDES: (u32, u32) = (192, 108);
 
 /// What plays.
 #[derive(Clone)]
@@ -19,6 +21,8 @@ pub struct Large {
     pub key: String,
     pub picture: Arc<RenderImage>,
     pub glow: Arc<RenderImage>,
+    /// For beside it in a place as wide as YouTube's pictures. None for one that is wide itself.
+    pub sides: Option<Arc<RenderImage>>,
     /// See [`super::theme::tint`].
     pub hue: Option<(f32, f32)>,
 }
@@ -139,7 +143,10 @@ impl Covers {
     /// Shows this one from now on. The pictures of the one before are given back as in [`Self::came`].
     pub fn show(&mut self, large: Option<Large>) -> Vec<Arc<RenderImage>> {
         let old = std::mem::replace(&mut self.large, large);
-        old.map_or_else(Vec::new, |old| vec![old.picture, old.glow])
+        old.map_or_else(Vec::new, |old| {
+            let both = [old.picture, old.glow].into_iter();
+            both.chain(old.sides).collect()
+        })
     }
 }
 
@@ -153,6 +160,7 @@ pub fn large(key: String, bytes: &[u8]) -> Option<Large> {
     Some(Large {
         key,
         glow: drawn(glow(&picture)),
+        sides: sides(&picture).map(drawn),
         hue: hue(&picture),
         picture: drawn(picture),
     })
@@ -198,6 +206,16 @@ fn glow(picture: &RgbaImage) -> RgbaImage {
         pixel.0[3] = (part * part * (3. - 2. * part) * 255.) as u8;
     }
     glow
+}
+
+/// The cover without shapes, in its own colours.
+fn sides(picture: &RgbaImage) -> Option<RgbaImage> {
+    if picture.width() * 2 > picture.height() * 3 {
+        return None;
+    }
+    let few = imageops::thumbnail(picture, 8, 8);
+    let (wide, high) = SIDES;
+    Some(imageops::resize(&few, wide, high, FilterType::CatmullRom))
 }
 
 fn rgb(Rgba([r, g, b, _]): Rgba<u8>) -> gpui::Rgba {
@@ -264,6 +282,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_cover_that_is_not_wide_needs_something_beside_it() {
+        let of = |wide, high| RgbaImage::from_pixel(wide, high, Rgba([200, 30, 30, 255]));
+        assert!(sides(&of(1280, 720)).is_none());
+        let sides = sides(&of(500, 500)).unwrap();
+        assert_eq!(sides.dimensions(), SIDES);
+        assert_eq!(sides.get_pixel(3, 3), &Rgba([200, 30, 30, 255]));
+    }
+
+    #[test]
     fn a_picture_is_read_or_left() {
         let photo = include_bytes!("../../../../testdata/photo.jpg");
         assert!(small(photo).is_some() && large("k".into(), photo).is_some());
@@ -322,6 +349,6 @@ mod tests {
         let photo = include_bytes!("../../../../testdata/photo.jpg");
         assert!(covers.show(large("a".into(), photo)).is_empty());
         assert!(covers.want(None).is_none());
-        assert_eq!(covers.show(None).len(), 2, "both are let go of");
+        assert_eq!(covers.show(None).len(), 3, "all are let go of");
     }
 }
