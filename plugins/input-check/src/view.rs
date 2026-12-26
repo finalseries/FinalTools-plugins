@@ -1,20 +1,26 @@
 //! The window: a line that says what was found, the device below it, and what was counted.
+//!
+//! In FinalTools' panel the test is locked or not. Locked, every key is the test's, and Esc held for two seconds gives the
+//! keyboard back; then the results of all three stand side by side, and Esc is FinalTools' and closes the panel. In a window of its
+//! own it is locked while that is in front, and Esc held closes it.
 
 mod keyboard;
 mod list;
 mod mouse;
 mod pad;
+mod results;
 #[cfg(test)]
 mod tests;
 
 use std::rc::Rc;
 use std::time::Duration;
 
+use ft_plugin_guest::core::ui::Event;
 use gpui::prelude::*;
 use gpui::{
     canvas, div, ease_out_quint, point, px, Animation, AnimationExt, AnyElement, BoxShadow,
-    ClipboardItem, Context, Div, ElementId, Font, FontFallbacks, FontWeight, Hsla, SharedString,
-    SpringAnimation, SpringConfig, Stateful, Subscription, Window, WindowControlArea,
+    ClipboardItem, Context, Div, ElementId, Font, FontFallbacks, FontWeight, Hsla, MouseDownEvent,
+    SharedString, SpringAnimation, SpringConfig, Stateful, Subscription, Window, WindowControlArea,
 };
 
 use crate::book::Book;
@@ -24,21 +30,56 @@ use crate::state::{Device, PadId, Rate, State, HOLD};
 use crate::svg::Sheet;
 use crate::theme;
 
-const TOP: f32 = 52.;
-const HEAD: f32 = 112.;
-const FOOT: f32 = 72.;
+/// What FinalTools has room for under the input row.
+pub const PANEL: (f32, f32) = (980., 592.);
+const TOP: f32 = 50.;
+const HEAD: f32 = 104.;
+const FOOT: f32 = 66.;
 /// How wide one of the three at the top is.
 const TAB: f32 = 92.;
 
+/// The lock, and the ring around it that fills while Esc is held.
+const RING: &str = "M13 1.500C19.351 1.500 24.500 6.649 24.500 13S19.351 24.500 13 24.500S1.500 19.351 1.500 13S6.649 1.500 13 1.500";
+const LOCK: &str = "M10.100 12h5.800Q17.500 12 17.500 13.600v3.300Q17.500 18.500 15.900 18.500h-5.800Q8.500 18.500 8.500 16.900v-3.300Q8.500 12 10.100 12z";
+const SHUT: &str =
+    "M10.500 12.500V10C10.500 8.600 11.600 7.500 13 7.500S15.500 8.600 15.500 10V12.500";
+const OPEN: &str =
+    "M15.500 12.500V9C15.500 7.600 16.600 6.500 18 6.500S20.500 7.600 20.500 9V10.500";
+
+/// How long FinalTools may take to put the window in its panel, and itself in front.
+const COMES: Duration = Duration::from_secs(3);
+
 type Front = Rc<dyn Fn(&Window, bool)>;
+
+/// FinalTools, when the window stands in its panel.
+#[derive(Clone)]
+pub struct Panel {
+    /// Whether the keyboard is with FinalTools' input window, and this one is to be seen in it.
+    pub holds: Rc<dyn Fn(&Window) -> bool>,
+    /// Tells it that this window is the panel, and whether all keys are for it.
+    pub tell: Rc<dyn Fn(bool)>,
+    /// Brings its input window to the front: this one never has the keyboard.
+    pub come: Rc<dyn Fn()>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        Panel {
+            holds: Rc::new(|_| true),
+            tell: Rc::new(|_| ()),
+            come: Rc::new(|| ()),
+        }
+    }
+}
 
 /// What the window does to the world, so that a test has none.
 #[derive(Clone)]
 pub struct Tools {
-    /// The window came to the front, or left it.
+    /// The test has the keyboard now, or gives it back.
     pub front: Front,
     /// Has a pad's left or right motor run for a moment.
     pub shake: Rc<dyn Fn(u32, usize)>,
+    pub panel: Option<Panel>,
 }
 
 impl Default for Tools {
@@ -46,6 +87,7 @@ impl Default for Tools {
         Tools {
             front: Rc::new(|_, _| ()),
             shake: Rc::new(|_, _| ()),
+            panel: None,
         }
     }
 }
@@ -57,16 +99,23 @@ pub struct View {
     state: State,
     /// The device that is shown. None at the start.
     device: Option<Device>,
+    /// All keys are the test's. Always so in a window of its own, which has them while it is in front.
+    locked: bool,
+    /// How often it was locked.
+    locks: usize,
+    /// Its contents are made up, and it stands in nothing.
+    made_up: bool,
     /// Its list instead of its picture.
     list: bool,
     /// How many touches were dealt with.
     counted: u64,
-    /// Esc was held long enough. The window closes when it goes up: to whoever is in front then, it would go on.
+    /// Esc was held long enough. The keyboard is given back, or the window closes, when it goes up: to whoever has the
+    /// keyboard then, it would go on.
     leaving: bool,
     copied: usize,
     just_copied: bool,
     shakes: usize,
-    _front: Subscription,
+    _front: Option<Subscription>,
 }
 
 impl View {
@@ -77,12 +126,14 @@ impl View {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> View {
-        let front = cx.observe_window_activation(window, |view: &mut View, window, cx| {
-            view.leaving = false;
-            (view.tools.front)(window, window.is_window_active());
-            cx.notify();
+        let front = tools.panel.is_none().then(|| {
+            (tools.front)(window, window.is_window_active());
+            cx.observe_window_activation(window, |view: &mut View, window, cx| {
+                view.leaving = false;
+                (view.tools.front)(window, window.is_window_active());
+                cx.notify();
+            })
         });
-        (tools.front)(window, window.is_window_active());
         let news = book.clone();
         cx.spawn_in(window, async move |view, cx| loop {
             news.news().await;
@@ -99,6 +150,9 @@ impl View {
             book,
             tools,
             device: None,
+            locked: true,
+            locks: 0,
+            made_up: look.is_some(),
             list: false,
             counted: 0,
             leaving: false,
@@ -115,9 +169,94 @@ impl View {
                 _ => None,
             };
             view.list = look.contains("list");
+            view.locked = !look.contains("open");
             view.counted = view.state.touched.1;
+        } else if view.is_in_panel() {
+            view.lock(window, cx);
         }
         view
+    }
+
+    pub fn is_in_panel(&self) -> bool {
+        self.tools.panel.is_some()
+    }
+
+    /// All keys are the test's, as soon as FinalTools has the keyboard, and until something else has it.
+    fn lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.tools.panel.clone() else {
+            return;
+        };
+        (self.locked, self.leaving, self.list) = (true, false, false);
+        self.locks += 1;
+        (panel.tell)(true);
+        if self.locks > 1 {
+            // Its own button may have been pressed while another program is in front.
+            (panel.come)();
+        }
+        let lock = self.locks;
+        cx.spawn_in(window, async move |view, cx| {
+            let (mut hears, mut waited) = (false, Duration::ZERO);
+            loop {
+                let goes_on = view.update_in(cx, |view, window, cx| {
+                    if !view.locked || view.locks != lock {
+                        return false;
+                    }
+                    match (panel.holds)(window) {
+                        true if !hears => {
+                            hears = true;
+                            (view.tools.front)(window, true);
+                        }
+                        // Another program was gone to, or FinalTools never came.
+                        false if hears || waited >= COMES => {
+                            view.unlock(window, cx);
+                            return false;
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+                if !goes_on.unwrap_or(false) {
+                    return;
+                }
+                let rest = Duration::from_millis(if hears { 100 } else { 15 });
+                cx.background_executor().timer(rest).await;
+                waited += rest;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The keyboard is the person's again, and what was found stays to be read.
+    fn unlock(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(panel) = self.tools.panel.clone().filter(|_| self.locked) else {
+            return;
+        };
+        (self.locked, self.leaving) = (false, false);
+        (self.tools.front)(window, false);
+        (panel.tell)(false);
+        cx.notify();
+    }
+
+    /// A key that came by FinalTools. While the test is locked none does but what no finger pressed, as on a keyboard on the
+    /// screen: an Esc of that kind is a way out too.
+    pub fn pressed(&mut self, key: &Event, window: &mut Window, cx: &mut Context<Self>) {
+        let Event::Key {
+            key,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            held: false,
+        } = key
+        else {
+            return;
+        };
+        match (self.locked, key.as_str()) {
+            (false, "enter") => self.lock(window, cx),
+            (true, "escape") => self.unlock(window, cx),
+            _ => {}
+        }
     }
 
     /// There is something new.
@@ -127,7 +266,7 @@ impl View {
         let (touched, count) = self.state.touched;
         if count != self.counted {
             self.counted = count;
-            match touched {
+            match touched.filter(|_| self.locked) {
                 // The wheel turns the list.
                 Some(Device::Mouse) if self.list => {}
                 Some(device) => self.show(device),
@@ -147,6 +286,7 @@ impl View {
                 })
                 .detach();
             }
+            None if self.leaving && self.is_in_panel() => self.unlock(window, cx),
             None if self.leaving => window.remove_window(),
             _ => {}
         }
@@ -177,12 +317,15 @@ impl View {
         cx.notify();
     }
 
-    fn again(&mut self, cx: &mut Context<Self>) {
+    fn again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.book.write(|s| {
             s.forget();
             true
         });
         (self.device, self.list) = (None, false);
+        if !self.locked {
+            self.lock(window, cx);
+        }
         cx.notify();
     }
 
@@ -255,6 +398,13 @@ impl View {
             .bg(theme::well())
             .child(thumb)
             .children(tabs);
+        let key = |name| {
+            div()
+                .px(px(5.))
+                .rounded(px(4.))
+                .bg(theme::well())
+                .child(name)
+        };
         let esc = div()
             .absolute()
             .left(px(18.))
@@ -266,14 +416,19 @@ impl View {
             .line_height(px(18.))
             .text_color(theme::dim())
             .child("按住")
-            .child(
-                div()
-                    .px(px(5.))
-                    .rounded(px(4.))
-                    .bg(theme::well())
-                    .child("Esc"),
-            )
+            .child(key("Esc"))
             .child("两秒关闭");
+        if self.is_in_panel() {
+            return div()
+                .relative()
+                .flex_none()
+                .h(px(TOP))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.padlock(key, cx))
+                .when(self.locked, |d| d.child(tabs));
+        }
         div()
             .relative()
             .flex_none()
@@ -290,6 +445,57 @@ impl View {
             .child(esc)
             .child(tabs)
             .child(self.caption(window))
+    }
+
+    /// Whether the keys are the test's, and how to change that: by key, or by pressing this.
+    fn padlock(&self, key: impl Fn(&'static str) -> Div, cx: &Context<Self>) -> Stateful<Div> {
+        let locked = self.locked;
+        let held = match self.state.esc.filter(|_| locked) {
+            Some(_) if self.leaving => 1.,
+            Some(since) => (since.elapsed().as_secs_f32() / HOLD.as_secs_f32()).min(1.),
+            None => 0.,
+        };
+        let picture = drawing((26., 26.), 1., move |sheet, window, _| {
+            sheet.disc((13., 13.), 13., theme::well(), window);
+            if held > 0. {
+                sheet.line_to(RING, held, 2.5, theme::blue(), window);
+            }
+            let shackle = if locked { SHUT } else { OPEN };
+            sheet.line(shackle, 1.5, theme::ink(), window);
+            sheet.fill(LOCK, theme::ink(), window);
+        });
+        let says = div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::ink())
+            .child(if locked { "已锁定" } else { "已解锁" });
+        let lock = self
+            .pressable("lock")
+            .absolute()
+            .left(px(14.))
+            .top(px(9.))
+            .h(px(32.))
+            .pl(px(3.))
+            .pr(px(12.))
+            .gap(px(5.))
+            .rounded(px(16.))
+            .text_size(px(12.5))
+            .line_height(px(18.))
+            .text_color(theme::dim())
+            .hover(|d| d.bg(theme::well()))
+            .child(picture)
+            .child(says.ml(px(3.)).mr(px(7.)));
+        let lock = match locked {
+            true => lock.child("按住").child(key("Esc")).child("两秒解锁"),
+            false => lock
+                .child(key("Esc"))
+                .child("关闭面板")
+                .child(key("Enter").ml(px(7.)))
+                .child("继续"),
+        };
+        lock.on_click(cx.listener(|view, _, window, cx| match view.locked {
+            true => view.unlock(window, cx),
+            false => view.lock(window, cx),
+        }))
     }
 
     /// The three buttons of the window. Windows itself does what they do.
@@ -334,14 +540,21 @@ impl View {
     }
 
     fn headline(&self) -> Headline {
+        if !self.locked {
+            return say::results(&self.state);
+        }
+        let ends = match self.is_in_panel() {
+            true => "就解锁",
+            false => "就关闭窗口",
+        };
         match self.device {
             None => say::start(),
             Some(Device::Keyboard) if self.state.esc.is_some() => Headline {
                 mark: Mark::None,
                 title: "Esc 有反应".into(),
                 under: match self.leaving {
-                    true => "松开，就关闭窗口".into(),
-                    false => "继续按住，就关闭窗口".into(),
+                    true => format!("松开，{ends}"),
+                    false => format!("继续按住，{ends}"),
                 },
             },
             Some(device) => say::headline(device, &self.state),
@@ -377,7 +590,7 @@ impl View {
         let head = div()
             .flex_none()
             .h(px(HEAD))
-            .pt(px(26.))
+            .pt(px(20.))
             .flex()
             .flex_col()
             .items_center()
@@ -395,7 +608,7 @@ impl View {
 
     /// Lets the headline and the device come up a little when there are others than before.
     fn enter(&self, what: &'static str, element: Div) -> impl IntoElement {
-        let id = format!("{what} {:?} {}", self.device, self.list);
+        let id = format!("{what} {:?} {} {}", self.device, self.list, self.locked);
         let soft = Animation::new(Duration::from_millis(340)).with_easing(ease_out_quint());
         element
             .relative()
@@ -407,16 +620,20 @@ impl View {
     fn stage(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let size = window.viewport_size();
         let (w, h) = (f32::from(size.width), f32::from(size.height));
-        // As it was drawn, in a window of 940 to 620.
-        let scale = (w / 940.)
-            .min((h - TOP - HEAD - FOOT) / 384.)
-            .clamp(0.7, 1.6);
+        // As it was drawn, in a window of 940 to 592.
+        let room = h - TOP - HEAD - FOOT;
+        let scale = (w / 940.).min(room / 372.).clamp(0.7, 1.6);
+        // The keyboard is as wide as there is room, and leaves some above and below.
+        let broad = (w / 940.).min(room / 300.).clamp(0.7, 1.6);
         let shown: AnyElement = match self.device {
+            _ if !self.locked => {
+                results::results(&self.state, w - 56., room - 12.).into_any_element()
+            }
             None => self.start(scale, cx).into_any_element(),
             Some(device) if self.list && self.has_results() => {
                 list::list(device, &self.state).into_any_element()
             }
-            Some(Device::Keyboard) => keyboard::keyboard(&self.state, scale).into_any_element(),
+            Some(Device::Keyboard) => keyboard::keyboard(&self.state, broad).into_any_element(),
             Some(Device::Mouse) => mouse::stage(&self.state.mouse, scale).into_any_element(),
             Some(Device::Pad) => self.pad_stage(scale, cx).into_any_element(),
         };
@@ -485,15 +702,19 @@ impl View {
                 button("again", "重新开始")
                     .text_color(theme::dim())
                     .hover(|d| d.bg(theme::well()))
-                    .on_click(cx.listener(|view, _, _, cx| view.again(cx))),
+                    .on_click(cx.listener(|view, _, window, cx| view.again(window, cx))),
             )
             .child(
-                button("list", list)
+                button("list", if self.locked { list } else { "继续检测" })
                     .bg(theme::well())
                     .hover(|d| d.bg(theme::hair()))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.list ^= true;
-                        cx.notify();
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        if view.locked {
+                            view.list ^= true;
+                            cx.notify();
+                        } else {
+                            view.lock(window, cx);
+                        }
                     })),
             )
             .child(
@@ -522,7 +743,7 @@ impl View {
                     .gap(gap)
                     .children(self.metrics()),
             )
-            .when(self.has_results(), |d| d.child(buttons))
+            .when(!self.locked || self.has_results(), |d| d.child(buttons))
     }
 
     /// Whether there is a device that something can be said of.
@@ -535,7 +756,14 @@ impl View {
 
     fn metrics(&self) -> Vec<Div> {
         let state = &self.state;
+        if !self.locked {
+            return vec![metric(None, "「注意」只是提醒，没按过的不算坏")];
+        }
         match self.device {
+            None if self.is_in_panel() => vec![metric(
+                None,
+                "锁定时，所有按键都归检测，不会打字，也不会切换窗口。不记录内容，不联网",
+            )],
             None => vec![metric(None, "只在这个窗口最前面时检测，不记录内容，不联网")],
             Some(Device::Keyboard) => {
                 let mut all = vec![
@@ -600,17 +828,31 @@ impl Render for View {
             weight: FontWeight::NORMAL,
             style: Default::default(),
         };
+        if self.locked && self.state.esc.is_some() && !self.leaving && self.is_in_panel() {
+            // The ring around the lock goes on.
+            window.request_animation_frame();
+        }
+        let come = self.tools.panel.as_ref().map(|p| p.come.clone());
         div()
             .size_full()
             .flex()
             .flex_col()
             .font(font)
-            .bg(theme::page())
+            .when(come.is_none(), |d| d.bg(theme::page()))
+            .when(come.is_some() && self.made_up, |d| d.bg(theme::base()))
+            // The keyboard may be with another program, and this window cannot take it.
+            .capture_any_mouse_down(move |_: &MouseDownEvent, _, _| {
+                if let Some(come) = &come {
+                    come();
+                }
+            })
             .text_color(theme::ink())
             // Not of one at a button, which keeps it to itself.
             .on_any_mouse_down(cx.listener(|view, _, _, cx| {
-                view.show(Device::Mouse);
-                cx.notify();
+                if view.locked {
+                    view.show(Device::Mouse);
+                    cx.notify();
+                }
             }))
             .child(self.top(window, cx))
             .child(self.head())

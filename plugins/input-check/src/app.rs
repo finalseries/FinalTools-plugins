@@ -1,31 +1,38 @@
-//! The program: what FinalTools asks of it, and its window.
+//! The program: what FinalTools asks of it, and its window, which stands in FinalTools' panel. A FinalTools from before it had a
+//! place for one gets a window like any other.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 
-use ft_plugin_guest::core::protocol::ToPlugin;
-use ft_plugin_guest::{Host, Plugin};
+use ft_plugin_guest::core::protocol::{Level, ToPlugin};
+use ft_plugin_guest::core::ui::{Event, Kind, Node, Tree};
+use ft_plugin_guest::{Host, Plugin, Remote};
 use gpui::prelude::*;
 use gpui::{
-    px, size, App, Application, Bounds, Global, QuitMode, TitlebarOptions, Window, WindowBounds,
-    WindowHandle, WindowOptions,
+    px, size, App, Application, Bounds, Global, QuitMode, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 use crate::book::Book;
 use crate::ear::Ear;
 use crate::mail::Mail;
 use crate::pads::Pads;
-use crate::view::{Tools, View};
+use crate::view::{Panel, Tools, View, PANEL};
+use crate::win::{self, Place};
 use crate::{demo, theme};
 
 pub const TITLE: &str = "键鼠手柄检测";
 
 /// What another thread asks of the one with the window.
 enum Ask {
-    /// The plug-in was chosen, and FinalTools is dark or not.
-    Show(bool),
+    /// The plug-in was chosen, and FinalTools is dark or not. With a panel for its window, the way to it.
+    Show(bool, Option<Remote>),
     Theme(bool),
+    /// A key that FinalTools had no use for.
+    Key(Event),
+    /// The panel was closed.
+    Leave,
 }
 
 static MAIL: Mutex<Option<Mail<Ask>>> = Mutex::new(None);
@@ -44,9 +51,17 @@ impl Guest {
 
 impl Plugin for Guest {
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
-        // A `close` comes before another `open`: the window stays.
-        if let ToPlugin::Open { .. } = message {
-            Guest::send(Ask::Show(host.dark()));
+        match message {
+            // Without a panel a `close` comes before another `open`: the window stays.
+            ToPlugin::Open { .. } => {
+                let panel = host.is_hosted().then(|| host.remote());
+                Guest::send(Ask::Show(host.dark(), panel));
+            }
+            ToPlugin::Event {
+                event: event @ Event::Key { .. },
+            } => Guest::send(Ask::Key(event)),
+            ToPlugin::Close if host.is_hosted() => Guest::send(Ask::Leave),
+            _ => {}
         }
     }
 
@@ -72,7 +87,7 @@ pub fn run() {
 pub fn run_alone(dark: bool, look: Option<String>) {
     start(Mail::default(), move |cx| {
         theme::set_dark(dark);
-        open(look, cx);
+        open(look, None, cx);
     });
 }
 
@@ -81,7 +96,7 @@ fn start(mail: Mail<Ask>, first: impl FnOnce(&mut App) + 'static) {
     Application::with_platform(Rc::new(platform))
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
-            cx.set_reduce_motion(!moves());
+            cx.set_reduce_motion(!win::moves());
             first(cx);
             cx.spawn(async move |cx| loop {
                 let ask = mail.next().await;
@@ -94,18 +109,33 @@ fn start(mail: Mail<Ask>, first: impl FnOnce(&mut App) + 'static) {
 fn answer(ask: Ask, cx: &mut App) {
     let shown = cx.try_global::<Shown>().map(|s| s.0);
     match ask {
-        Ask::Show(dark) => {
+        Ask::Show(dark, panel) => {
             theme::set_dark(dark);
-            let there = shown.map(|w| w.update(cx, |_, window, _| window.activate_window()));
+            let there = shown.filter(|_| panel.is_none());
+            let there = there.map(|w| w.update(cx, |_, window, _| window.activate_window()));
             if !there.is_some_and(|w| w.is_ok()) {
-                open(None, cx);
+                open(None, panel, cx);
             }
         }
+        Ask::Key(key) => {
+            if let Some(shown) = shown {
+                let _ = shown.update(cx, |view, window, cx| view.pressed(&key, window, cx));
+            }
+        }
+        // The program ends with its window.
+        Ask::Leave => match shown {
+            Some(shown) => {
+                let _ = shown.update(cx, |_, window, _| window.remove_window());
+            }
+            None => cx.quit(),
+        },
         Ask::Theme(dark) => {
             theme::set_dark(dark);
             if let Some(shown) = shown {
-                let _ = shown.update(cx, |_, window, cx| {
-                    dress(window);
+                let _ = shown.update(cx, |view, window, cx| {
+                    if !view.is_in_panel() {
+                        win::dress(window, dark);
+                    }
                     cx.notify();
                 });
             }
@@ -113,110 +143,141 @@ fn answer(ask: Ask, cx: &mut App) {
     }
 }
 
-fn open(look: Option<String>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(940.), px(620.)), cx);
+fn open(look: Option<String>, panel: Option<Remote>, cx: &mut App) {
     let made_up = look.is_some();
-    let options = WindowOptions {
+    let in_panel = panel.is_some();
+    // For a picture of the panel, without a FinalTools.
+    let bare = look.as_ref().is_some_and(|l| l.contains("panel"));
+    let wide = if bare || in_panel {
+        PANEL
+    } else {
+        (940., 620.)
+    };
+    let bounds = Bounds::centered(None, size(px(wide.0), px(wide.1)), cx);
+    let lost = panel.clone();
+    let options = if in_panel {
+        stands(bounds)
+    } else {
+        framed(bounds, made_up, bare)
+    };
+    let window = cx.open_window(options, move |window, cx| {
+        if !in_panel {
+            win::dress(window, theme::dark());
+        }
+        let book = Book::default();
+        if let Some(look) = &look {
+            demo::fill(&book, look);
+        }
+        let tools = match panel {
+            _ if made_up => Tools {
+                panel: bare.then(Panel::default),
+                ..Tools::default()
+            },
+            panel => tools(&book, panel, window),
+        };
+        cx.new(|cx| View::new(book, tools, look.as_deref(), window, cx))
+    });
+    cx.spawn(async move |cx| match window.await {
+        Ok(window) => cx.update(|cx| {
+            cx.set_global(Shown(window));
+            if !made_up && !in_panel {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            }
+        }),
+        Err(_) => {
+            if let Some(remote) = lost {
+                remote.notify("没能打开检测，请再试一次", Level::Warning);
+                remote.close();
+            }
+        }
+    })
+    .detach();
+}
+
+/// A window of its own.
+fn framed(bounds: Bounds<gpui::Pixels>, made_up: bool, bare: bool) -> WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(800.), px(560.))),
-        titlebar: Some(TitlebarOptions {
+        titlebar: (!bare).then(|| TitlebarOptions {
             title: Some(TITLE.into()),
             appears_transparent: true,
             ..Default::default()
         }),
         focus: !made_up,
         ..Default::default()
-    };
-    let window = cx.open_window(options, move |window, cx| {
-        dress(window);
-        let book = Book::default();
-        if let Some(look) = &look {
-            demo::fill(&book, look);
-        }
-        let tools = match made_up {
-            true => Tools::default(),
-            false => tools(&book),
-        };
-        cx.new(|cx| View::new(book, tools, look.as_deref(), window, cx))
-    });
-    cx.spawn(async move |cx| {
-        if let Ok(window) = window.await {
-            cx.update(|cx| {
-                cx.set_global(Shown(window));
-                if !made_up {
-                    let _ = window.update(cx, |_, window, _| window.activate_window());
-                }
-            });
-        }
-    })
-    .detach();
+    }
+}
+
+/// Without a frame or a ground: FinalTools' own shows through. It is shown, placed and hidden by FinalTools.
+fn stands(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        // It is never active, and as lively as one that is.
+        inactive_frame_interval: None,
+        ..Default::default()
+    }
 }
 
 /// The threads that listen. They end with the window.
-fn tools(book: &Book) -> Tools {
+fn tools(book: &Book, panel: Option<Remote>, window: &gpui::Window) -> Tools {
     let ear = Ear::new(book.clone());
     let pads = Rc::new(Pads::new(book.clone()));
     let shaking = pads.clone();
-    Tools {
-        front: Rc::new(move |window, front| {
-            let own = handle_of(window).filter(|_| front);
-            if let Some(ear) = &ear {
-                ear.front(own);
-            }
-            pads.front(own);
-        }),
-        shake: Rc::new(move |slot, side| shaking.shake(slot, side)),
-    }
-}
-
-fn handle_of(window: &Window) -> Option<HWND> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
-        _ => None,
-    }
-}
-
-/// Whether the person has Windows' animations on.
-fn moves() -> bool {
-    use windows::core::BOOL;
-    use windows::Win32::UI::WindowsAndMessaging::*;
-    let mut on = BOOL(1);
-    let to = Some((&raw mut on).cast());
-    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
-    // SAFETY: the setting is a BOOL, which outlives the call.
-    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, how) };
-    on.as_bool()
-}
-
-/// The icon, and a frame as dark as the rest: the system's own setting may be another than FinalTools'.
-fn dress(window: &Window) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    let Some(hwnd) = handle_of(window) else {
-        return;
-    };
-    let dark = i32::from(theme::dark());
-    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
-    // icon is made once for a window and ends with the process.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of_val(&dark) as u32,
-        );
-        let has = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 == 0 {
-            let png = include_bytes!("window.png");
-            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
-            if let Ok(icon) = icon {
-                for which in [ICON_BIG, ICON_SMALL] {
-                    let icon = LPARAM(icon.0 as isize);
-                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-                }
-            }
+    // Where the test has the keyboard, which for one in the panel is known once FinalTools has put it there.
+    let place: Rc<Cell<Option<Place>>> = Rc::default();
+    let hosted = panel.is_some();
+    let at = place.clone();
+    let front = move |window: &gpui::Window, front: bool| {
+        let own = win::handle_of(window).map(|own| Place::new(own, own));
+        let place = if hosted { at.get() } else { own };
+        let place = place.filter(|_| front);
+        if let Some(ear) = &ear {
+            ear.front(place);
         }
+        pads.front(place);
+    };
+    Tools {
+        front: Rc::new(front),
+        shake: Rc::new(move |slot, side| shaking.shake(slot, side)),
+        panel: panel.map(|remote| in_panel(remote, place, window)),
+    }
+}
+
+fn in_panel(remote: Remote, place: Rc<Cell<Option<Place>>>, window: &gpui::Window) -> Panel {
+    let own = win::stand(window);
+    let told = remote.clone();
+    Panel {
+        holds: Rc::new(move |window| {
+            if !place.get().is_some_and(Place::holds) {
+                place.set(win::handle_of(window).and_then(win::stands_in));
+            }
+            place.get().is_some()
+        }),
+        tell: Rc::new(move |keys| {
+            let Some(window) = own else {
+                return;
+            };
+            told.ui(Tree {
+                root: Node {
+                    id: "window".into(),
+                    kind: Kind::Window {
+                        window,
+                        height: PANEL.1 as u32,
+                        back: false,
+                        keys,
+                    },
+                },
+            });
+        }),
+        come: Rc::new(move || remote.front()),
     }
 }

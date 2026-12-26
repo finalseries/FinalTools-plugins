@@ -38,6 +38,8 @@ pub fn down(above: Hsla, below: Hsla) -> Background {
 }
 
 colors! {
+    /// FinalTools' own ground, where it is not there to show through.
+    base 0xffffffff 0x1f1f1fff
     ink 0x1d1d1fff 0xf5f5f7ff
     dim 0x6a6a70ff 0xa1a1a8ff
     /// Under what can be pressed.

@@ -1,21 +1,27 @@
 //! All that was and was not tried, line by line.
 
 use gpui::prelude::*;
-use gpui::{div, px, BoxShadow, FontWeight, Stateful};
+use gpui::{div, px, BoxShadow, Div, FontWeight, Stateful};
 
 use super::shadow;
 use crate::say::{self, Verdict};
 use crate::state::{Device, State};
 use crate::theme;
 
-pub fn list(device: Device, state: &State) -> Stateful<gpui::Div> {
+/// The lines alone. `close` is for a narrow list with little room above and below.
+pub fn rows(device: Device, state: &State, close: bool) -> impl Iterator<Item = Div> {
+    let (side, above, high) = if close {
+        (16., 3., 43.)
+    } else {
+        (20., 8., 46.)
+    };
     let rows = say::rows(device, state).into_iter().enumerate();
-    let rows = rows.map(|(n, row)| {
+    rows.map(move |(n, row)| {
         div()
             .flex_none()
-            .mx(px(20.))
-            .py(px(8.))
-            .min_h(px(46.))
+            .mx(px(side))
+            .py(px(above))
+            .min_h(px(high))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -52,7 +58,10 @@ pub fn list(device: Device, state: &State) -> Stateful<gpui::Div> {
                     })
                     .child(row.verdict.word()),
             )
-    });
+    })
+}
+
+pub fn list(device: Device, state: &State) -> Stateful<Div> {
     let fall = BoxShadow {
         spread_radius: px(-14.),
         ..shadow(0., 14., 40., theme::shade())
@@ -72,5 +81,5 @@ pub fn list(device: Device, state: &State) -> Stateful<gpui::Div> {
         .shadow(vec![fall, line])
         .overflow_y_scroll()
         .occlude()
-        .children(rows)
+        .children(rows(device, state, false))
 }

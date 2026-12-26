@@ -13,6 +13,12 @@ use crate::state::{button, Pad, Report, When};
 struct World {
     front: Rc<Cell<Option<bool>>>,
     shaken: Rc<RefCell<Vec<(u32, usize)>>>,
+    /// FinalTools has the keyboard, and this window in its panel.
+    holds: Rc<Cell<bool>>,
+    /// What FinalTools was told: whether all keys are the test's.
+    told: Rc<RefCell<Vec<bool>>>,
+    /// How often it was asked to come to the front.
+    came: Rc<Cell<u32>>,
 }
 
 struct Desk<'a> {
@@ -31,16 +37,37 @@ fn when() -> When {
 
 impl Desk<'_> {
     fn new(cx: &mut TestAppContext) -> Desk<'_> {
+        Desk::open(false, cx)
+    }
+
+    /// In FinalTools' panel, which did not put it there yet.
+    fn in_panel(cx: &mut TestAppContext) -> Desk<'_> {
+        Desk::open(true, cx)
+    }
+
+    fn open(in_panel: bool, cx: &mut TestAppContext) -> Desk<'_> {
         let (book, world) = (Book::default(), World::default());
         let (front, shaken) = (world.front.clone(), world.shaken.clone());
         let tools = Tools {
             front: Rc::new(move |_, on| front.set(Some(on))),
             shake: Rc::new(move |slot, side| shaken.borrow_mut().push((slot, side))),
+            panel: in_panel.then(|| {
+                let (holds, told, came) =
+                    (world.holds.clone(), world.told.clone(), world.came.clone());
+                Panel {
+                    holds: Rc::new(move |_| holds.get()),
+                    tell: Rc::new(move |keys| told.borrow_mut().push(keys)),
+                    come: Rc::new(move || came.set(came.get() + 1)),
+                }
+            }),
         };
         let own = book.clone();
         let (view, cx) = cx.add_window_view(|window, cx| View::new(own, tools, None, window, cx));
-        cx.simulate_resize(gpui::size(px(940.), px(620.)));
-        cx.update(|window, _| window.activate_window());
+        let size = if in_panel { PANEL } else { (940., 620.) };
+        cx.simulate_resize(gpui::size(px(size.0), px(size.1)));
+        if !in_panel {
+            cx.update(|window, _| window.activate_window());
+        }
         cx.run_until_parked();
         Desk {
             book,
@@ -80,6 +107,30 @@ impl Desk<'_> {
 
     fn list(&mut self) -> bool {
         self.view.update(self.cx, |v, _| v.list)
+    }
+
+    fn locked(&mut self) -> bool {
+        self.view.update(self.cx, |v, _| v.locked)
+    }
+
+    /// A key that FinalTools tells of.
+    fn key(&mut self, key: &str, held: bool) {
+        let key = Event::Key {
+            key: key.into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            held,
+        };
+        self.view
+            .update_in(self.cx, |v, window, cx| v.pressed(&key, window, cx));
+        self.wait(20);
+    }
+
+    fn holds(&mut self, holds: bool) {
+        self.world.holds.set(holds);
+        self.wait(120);
     }
 }
 
@@ -204,6 +255,117 @@ fn esc_that_went_up_just_in_time_does_not_close(cx: &mut TestAppContext) {
     assert_eq!(desk.cx.windows().len(), 1);
 }
 
+#[gpui::test]
+fn in_the_panel_it_listens_once_finaltools_has_put_it_there(cx: &mut TestAppContext) {
+    let mut desk = Desk::in_panel(cx);
+    assert!(desk.locked());
+    assert_eq!(*desk.world.told.borrow(), [true]);
+    desk.wait(500);
+    assert_eq!(desk.world.front.get(), None, "it is not to be seen yet");
+    desk.holds(true);
+    assert_eq!(desk.world.front.get(), Some(true));
+    desk.write(|s| s.key_down(0x1e, None, when()));
+    assert_eq!(desk.device(), Some(Device::Keyboard));
+    // Another program is gone to.
+    desk.holds(false);
+    assert_eq!(desk.world.front.get(), Some(false));
+    assert!(!desk.locked());
+    assert_eq!(*desk.world.told.borrow(), [true, false]);
+    assert_eq!(desk.title(), "测过的都正常");
+    // It does not take the keyboard again by itself.
+    desk.holds(true);
+    assert!(!desk.locked());
+    desk.key("enter", true);
+    assert!(!desk.locked(), "one that is held is no answer");
+    desk.key("enter", false);
+    assert!(desk.locked());
+    desk.wait(200);
+    assert_eq!(desk.world.front.get(), Some(true));
+    assert_eq!(desk.device(), Some(Device::Keyboard), "it goes on there");
+}
+
+#[gpui::test]
+fn it_gives_up_when_finaltools_does_not_come(cx: &mut TestAppContext) {
+    let mut desk = Desk::in_panel(cx);
+    for _ in 0..250 {
+        desk.wait(15);
+    }
+    assert!(!desk.locked());
+    assert_eq!(desk.title(), "还没有测过什么");
+    assert_ne!(desk.world.front.get(), Some(true));
+}
+
+#[gpui::test]
+fn in_the_panel_esc_that_is_held_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    use crate::keys::ESC;
+    let mut desk = Desk::in_panel(cx);
+    desk.holds(true);
+    desk.write(|s| s.key_down(ESC, None, when()));
+    desk.write(|s| s.key_up(ESC, when()));
+    assert!(desk.locked());
+    desk.write(|s| s.key_down(ESC, None, when()));
+    desk.wait(2100);
+    assert!(desk.locked(), "not while it is held");
+    let under = desk.view.update(desk.cx, |v, _| v.headline().under);
+    assert_eq!(under, "松开，就解锁");
+    desk.write(|s| s.key_up(ESC, when()));
+    assert!(!desk.locked());
+    assert_eq!(desk.world.front.get(), Some(false));
+    assert_eq!(desk.cx.windows().len(), 1);
+    // What came late shows nothing any more, and neither does a click.
+    desk.write(|s| s.wheel(120, when()));
+    desk.click(DESK.0, DESK.1);
+    assert_eq!(desk.device(), Some(Device::Keyboard));
+    // One that no finger pressed comes by FinalTools.
+    desk.key("enter", false);
+    assert!(desk.locked());
+    desk.key("escape", false);
+    assert!(!desk.locked());
+}
+
+#[gpui::test]
+fn in_the_panel_the_lock_and_the_buttons_can_be_pressed(cx: &mut TestAppContext) {
+    const LOCK: (f32, f32) = (60., 25.);
+    let foot = |x: f32| (x + 40., 555.);
+    let mut desk = Desk::in_panel(cx);
+    desk.holds(true);
+    desk.write(|s| s.key_down(0x1e, None, when()));
+    desk.write(|s| s.key_up(0x1e, when()));
+    desk.click(LOCK.0, LOCK.1);
+    assert!(!desk.locked());
+    assert_eq!(
+        desk.device(),
+        Some(Device::Keyboard),
+        "no test of the mouse"
+    );
+    // Beside the buttons.
+    desk.click(DESK.0, DESK.1);
+    assert_eq!(desk.world.came.get(), 1);
+    let copy = foot(COPY.0);
+    desk.click(copy.0, copy.1);
+    let copied = desk.cx.read_from_clipboard().and_then(|c| c.text());
+    assert!(copied.unwrap().contains("【键盘】"));
+    assert!(!desk.locked());
+    let go_on = foot(LIST.0 - 10.);
+    desk.click(go_on.0, go_on.1);
+    assert!(desk.locked() && !desk.list());
+    assert_eq!(desk.world.came.get(), 2, "it has the keyboard again");
+    desk.wait(200);
+    desk.click(LOCK.0, LOCK.1);
+    let again = foot(AGAIN.0 - 4.);
+    desk.click(again.0, again.1);
+    assert!(desk.locked());
+    assert_eq!(desk.device(), None);
+    assert!(!desk.book.read().keys.seen(0x1e));
+}
+
+#[test]
+fn the_paths_of_the_lock_are_whole() {
+    for path in [RING, LOCK, SHUT, OPEN] {
+        assert!(crate::svg::tests::is_whole(path), "{path}");
+    }
+}
+
 /// Every view is drawn, with all sizes of window.
 #[gpui::test]
 fn all_of_it_is_drawn(cx: &mut TestAppContext) {
@@ -218,13 +380,26 @@ fn all_of_it_is_drawn(cx: &mut TestAppContext) {
         "pad,other",
         "pad,list",
         "pad,none",
+        "start,panel",
+        "keyboard,panel",
+        "open,panel",
+        "open,fine,panel",
     ] {
         let book = Book::default();
         crate::demo::fill(&book, look);
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            View::new(book, Tools::default(), Some(look), window, cx)
-        });
-        for (w, h) in [(800., 560.), (940., 620.), (2560., 1400.), (300., 200.)] {
+        let tools = Tools {
+            panel: look.contains("panel").then(Panel::default),
+            ..Tools::default()
+        };
+        let (_, cx) =
+            cx.add_window_view(|window, cx| View::new(book, tools, Some(look), window, cx));
+        for (w, h) in [
+            (800., 560.),
+            (940., 620.),
+            PANEL,
+            (2560., 1400.),
+            (300., 200.),
+        ] {
             cx.simulate_resize(gpui::size(px(w), px(h)));
             cx.run_until_parked();
         }

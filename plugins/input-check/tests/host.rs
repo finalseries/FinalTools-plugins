@@ -1,62 +1,89 @@
-//! The release program run by FinalTools' own host (`ft-plugin-run`), with a window on the screen for a few seconds.
+//! The release program run by FinalTools' own host (`ft-plugin-run`), with its window on the screen for a few seconds. The test
+//! puts it there, as FinalTools does under its input row. No input window is behind it, so nothing here has the keyboard.
 #![cfg(windows)]
 
 use std::time::{Duration, Instant};
 
-use ft_plugin_run::host::Record;
+use ft_plugin_guest::core::ui::{Event, Kind};
+use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsWindow, IsWindowVisible, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+};
 
-/// The windows with the plug-in's name.
-fn windows() -> Vec<HWND> {
-    unsafe extern "system" fn each(window: HWND, all: LPARAM) -> BOOL {
-        // SAFETY: `all` is the list below, which lives until `EnumWindows` returns.
-        unsafe { (*(all.0 as *mut Vec<HWND>)).push(window) };
-        TRUE
+const SOON: Duration = Duration::from_secs(20);
+
+/// The window that the plug-in says is its panel, and whether all keys are for it.
+fn named(action: &Action) -> Option<(HWND, bool)> {
+    let Action::Ui(tree) = action else {
+        return None;
+    };
+    match tree.root.kind {
+        Kind::Window {
+            window,
+            height: 592,
+            back: false,
+            keys,
+        } => Some((HWND(window as usize as *mut _), keys)),
+        _ => panic!("{tree:?}"),
     }
-    let mut all: Vec<HWND> = Vec::new();
-    // SAFETY: the list outlives the call, and only `each` touches it meanwhile.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)).unwrap() };
-    all.retain(|window| {
-        let mut title = [0; 200];
-        // SAFETY: a window that is gone has no title.
-        let (len, seen) = unsafe {
-            (
-                GetWindowTextW(*window, &mut title),
-                IsWindowVisible(*window),
-            )
-        };
-        let title = String::from_utf16_lossy(&title[..len as usize]);
-        seen.as_bool() && title == input_check::app::TITLE
-    });
-    all
+}
+
+/// Until it says so again, or has in `before`.
+fn told(run: &mut Run, before: &[Action]) -> (HWND, bool) {
+    let last = before.iter().rev().find_map(named);
+    last.unwrap_or_else(|| named(&run.wait(SOON, |a| named(a).is_some())).unwrap())
+}
+
+fn press(run: &mut Run, key: &str) -> Vec<Action> {
+    let key = Event::Key {
+        key: key.into(),
+        ctrl: false,
+        alt: false,
+        shift: false,
+        win: false,
+        held: false,
+    };
+    run.tell(|h| h.event(key))
+}
+
+fn seen(window: HWND) -> bool {
+    // SAFETY: no pointers.
+    unsafe { IsWindowVisible(window) }.as_bool()
 }
 
 #[test]
-fn a_window_opens_once_and_ends_when_told() {
+fn it_stands_in_the_panel_and_ends_with_it() {
     let exe = build("input-check");
-    // The person at this computer may have one open.
-    let others = windows();
-    let own = || -> Vec<HWND> {
-        let all = windows().into_iter();
-        all.filter(|w| !others.contains(w)).collect()
-    };
     let began = Instant::now();
-    let (mut run, _) = Run::open(&exe, Record::Empty);
-    while own().is_empty() {
-        assert!(began.elapsed().as_secs() < 20, "no window in 20 seconds");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    println!("window after {} ms", began.elapsed().as_millis());
-    let first = own();
-    // Chosen again it is the same window.
-    run.tell(|h| h.close());
-    run.tell(|h| h.open(Some(Record::Empty)));
-    std::thread::sleep(Duration::from_millis(500));
-    assert_eq!((own(), first.len()), (first, 1));
+    let (mut run, actions) = Run::open(&exe, Record::Empty);
+    let (window, keys) = told(&mut run, &actions);
+    println!("the panel after {} ms", began.elapsed().as_millis());
+    assert!(keys, "every key is to be tested");
+    assert!(!seen(window), "only FinalTools shows it");
+    let how = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    // SAFETY: no pointers.
+    unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 40, 40, 980, 592, how) }.unwrap();
+    // The keyboard never came to it: it takes no keys any more, and shows what there is.
+    assert_eq!(told(&mut run, &[]), (window, false));
     println!("{:.1} MB", run.memory() as f64 / 1e6);
+
+    // Enter goes on with it, and has FinalTools come to the front.
+    let mut actions = press(&mut run, "enter");
+    if !actions.iter().any(|a| matches!(a, Action::Front)) {
+        actions.push(run.wait(SOON, |a| matches!(a, Action::Front)));
+    }
+    // Esc that no finger pressed is a way out.
+    let actions = press(&mut run, "escape");
+    let mut last = told(&mut run, &actions);
+    while last.1 {
+        last = told(&mut run, &[]);
+    }
+    assert_eq!(last, (window, false));
+
+    run.tell(|h| h.close());
     run.quit();
-    assert!(own().is_empty());
+    // SAFETY: no pointers.
+    assert!(!unsafe { IsWindow(Some(window)) }.as_bool());
 }

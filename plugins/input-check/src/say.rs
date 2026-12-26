@@ -157,6 +157,32 @@ pub fn start() -> Headline {
     )
 }
 
+/// Whether something of it was tried.
+pub fn tried(device: Device, state: &State) -> bool {
+    match device {
+        Device::Keyboard => state.keys.iter().next().is_some(),
+        Device::Mouse => state.mouse.touched(),
+        Device::Pad => state.known_pad().is_some_and(Pad::touched),
+    }
+}
+
+/// About all three, once the keyboard was given back.
+pub fn results(state: &State) -> Headline {
+    let tried = Device::ALL.into_iter().filter(|d| tried(*d, state));
+    let all: Vec<_> = tried.flat_map(|d| rows(d, state)).collect();
+    let bad = all.iter().filter(|r| r.verdict == Verdict::Look).count();
+    let under = "检测停下了，键盘已经还给电脑";
+    match (all.is_empty(), bad) {
+        (true, _) => say(
+            Mark::None,
+            "还没有测过什么",
+            "按 Enter 或「继续检测」，再碰一下设备",
+        ),
+        (_, 0) => say(Mark::Done, "测过的都正常", under),
+        (_, n) => say(Mark::Look, format!("有 {n} 个地方要注意"), under),
+    }
+}
+
 pub fn headline(device: Device, state: &State) -> Headline {
     match device {
         Device::Keyboard => keyboard(state),
@@ -630,6 +656,27 @@ mod tests {
         assert_eq!(rows(Device::Pad, &state)[0].name, "右摇杆");
         state.pad_left(id);
         assert!(text(&state).contains("【手柄】右摇杆松手后"));
+    }
+
+    #[test]
+    fn the_results_are_of_all_three() {
+        let (mut state, mut t) = (State::default(), Clock::new());
+        assert_eq!(results(&state).title, "还没有测过什么");
+        state.pad_came(Pad::xbox(0));
+        assert!(!tried(Device::Pad, &state), "it only came");
+        assert_eq!(results(&state).mark, Mark::None);
+        press(&mut state, &mut t, 0x1e, 100.);
+        let fine = results(&state);
+        assert_eq!(
+            (fine.mark, fine.title.as_str()),
+            (Mark::Done, "测过的都正常")
+        );
+        press(&mut state, &mut t, 0x1e, 10.);
+        state.button(Button::Left, true, t.after(100.));
+        state.button(Button::Left, false, t.after(50.));
+        state.button(Button::Left, true, t.after(9.));
+        assert_eq!(results(&state).title, "有 2 个地方要注意");
+        assert!(tried(Device::Mouse, &state) && !tried(Device::Pad, &state));
     }
 
     #[test]

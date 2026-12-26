@@ -1,5 +1,5 @@
 //! Listens to the keyboard, the mouse and the pads that XInput does not know, on a thread of its own, and only while the window
-//! is in front.
+//! is in front, or in the panel of FinalTools' window that is.
 //!
 //! Keys come by a hook, for the system would act on some of them: the Windows key, Alt+Tab, the volume. While the window is in
 //! front all of them end here, and what goes up is only kept from others if it went down here. A hook that is slow slows every
@@ -25,8 +25,9 @@ use crate::book::Book;
 use crate::hid::Reader;
 use crate::keys;
 use crate::state::{Button, Pad, PadId, When};
+use crate::win::Place;
 
-/// The window that is in front, as `wParam`, or none.
+/// The window that has the keyboard, as `wParam`, or none, and the plug-in's own, as `lParam`.
 const FRONT: u32 = WM_APP;
 const TICK: usize = 1;
 
@@ -47,29 +48,30 @@ impl Ear {
         rx.recv().ok().flatten().map(Ear)
     }
 
-    pub fn front(&self, window: Option<HWND>) {
-        let ours = window.map_or(0, |w| w.0 as usize);
-        self.post(FRONT, ours);
+    pub fn front(&self, place: Option<Place>) {
+        let (front, own) = place.map_or((0, 0), |p| (p.front, p.own));
+        self.post(FRONT, front as usize, own);
     }
 
-    fn post(&self, message: u32, what: usize) {
+    fn post(&self, message: u32, what: usize, more: isize) {
         let to = Some(HWND(self.0 as _));
         // SAFETY: a message without pointers. Posting to a window that is gone fails.
-        let _ = unsafe { PostMessageW(to, message, WPARAM(what), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(to, message, WPARAM(what), LPARAM(more)) };
     }
 }
 
 impl Drop for Ear {
     fn drop(&mut self) {
-        self.post(WM_CLOSE, 0);
+        self.post(WM_CLOSE, 0, 0);
     }
 }
 
 /// What the thread has, for the procedures that Windows calls on it.
 struct Thread {
     book: Book,
+    /// The window that messages come to.
     own: HWND,
-    front: Option<HWND>,
+    front: Option<Place>,
     hook: Option<HHOOK>,
     pads: HashMap<isize, Reader>,
     /// In eights, as Windows wants raw input.
@@ -154,7 +156,10 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     match message {
         FRONT => {
-            let front = (what.0 != 0).then_some(HWND(what.0 as _));
+            let front = (what.0 != 0).then_some(Place {
+                own: more.0,
+                front: what.0 as isize,
+            });
             with(|t| t.set_front(front));
         }
         WM_INPUT => {
@@ -210,11 +215,10 @@ unsafe extern "system" fn key(code: i32, what: WPARAM, about: LPARAM) -> LRESULT
 
 impl Thread {
     fn in_front(&self) -> bool {
-        // SAFETY: only asks.
-        self.front.is_some() && Some(unsafe { GetForegroundWindow() }) == self.front
+        self.front.is_some_and(Place::holds)
     }
 
-    fn set_front(&mut self, front: Option<HWND>) {
+    fn set_front(&mut self, front: Option<Place>) {
         if self.front == front {
             return;
         }
@@ -325,7 +329,8 @@ impl Thread {
         if !kept {
             return false;
         }
-        if let Some(code) = code {
+        // Held from before, as the Enter that began the test may be, it only repeats itself.
+        if let Some(code) = code.filter(|_| !held) {
             let other = keys::on_board(code)
                 .is_none()
                 .then(|| keys::beside(virtual_key).unwrap_or_else(|| format!("键 {code:X}")));
@@ -426,7 +431,9 @@ impl Thread {
     fn over_ours(&self) -> bool {
         let mut at = POINT::default();
         // SAFETY: only asks; the point outlives the call.
-        unsafe { GetCursorPos(&mut at).is_ok() && Some(WindowFromPoint(at)) == self.front }
+        let under = unsafe { (GetCursorPos(&mut at).is_ok()).then(|| WindowFromPoint(at)) };
+        self.front
+            .is_some_and(|p| under.is_some_and(|u| u.0 as isize == p.own))
     }
 
     fn device(&mut self, device: HANDLE, came: bool) {
