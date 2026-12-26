@@ -187,11 +187,12 @@ impl Board {
             let left = zone.and_then(|z| z.queue).unwrap_or(0);
             (player.queue().cloned(), settings, left)
         };
-        let items = queue.as_ref().map(|q| (q.ask, &q.items));
+        let items = queue.map(|q| (q.ask, q.items));
         let (body, count) = match items {
             Some((ask, Items::Told(items))) => {
-                // What plays is on the left.
-                let next: Vec<Queued> = items.iter().filter(|i| !i.first).cloned().collect();
+                // What plays is on the left. If it couldn't be read, all the items are next.
+                let start = usize::from(items.first().is_some_and(|i| i.first));
+                let next = &items[start..];
                 self.rows = next.iter().map(|i| Row::Queued(ask, i.id)).collect();
                 let count = (left.saturating_sub(1)).max(next.len() as u64);
                 (
@@ -199,7 +200,7 @@ impl Board {
                         true => {
                             note("后面没有歌曲了", "搜索音乐，把喜欢的加进来").into_any_element()
                         }
-                        false => self.queue_rows(ask, next, live, cx),
+                        false => self.queue_rows(ask, items, start, live, cx),
                     },
                     count,
                 )
@@ -228,13 +229,14 @@ impl Board {
     fn queue_rows(
         &mut self,
         ask: u64,
-        items: Vec<Queued>,
+        items: Arc<Vec<Queued>>,
+        start: usize,
         live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
             let one = |n: usize| {
-                let item = &items[n];
+                let item = &items[start + n];
                 let id = item.id;
                 let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().play_from(ask, id);
