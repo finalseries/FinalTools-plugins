@@ -85,11 +85,16 @@ impl Deck {
 
     /// This one now. What was to come comes after it.
     pub fn play_one(&mut self, track: Track) {
-        let at = (self.at + 1).min(self.items.len());
-        // With no room left the oldest gives way.
+        // With no room left the oldest gives way, or the last when none was played yet.
         if self.items.len() >= MOST {
-            self.items.pop();
+            if self.at > 0 {
+                self.items.remove(0);
+                self.at -= 1;
+            } else {
+                self.items.pop();
+            }
         }
+        let at = (self.at + 1).min(self.items.len());
         self.insert(at, vec![track]);
         self.at = at.min(self.items.len().saturating_sub(1));
         self.forget();
@@ -113,10 +118,11 @@ impl Deck {
 
     /// Where it goes on by itself, or for the person who wants the next one.
     fn after(&self, pressed: bool) -> Option<usize> {
+        self.current()?;
         match self.again {
             Again::LoopOne if !pressed => Some(self.at),
             _ if self.at + 1 < self.items.len() => Some(self.at + 1),
-            Again::Loop | Again::LoopOne if !self.items.is_empty() => Some(0),
+            Again::Loop | Again::LoopOne => Some(0),
             _ => None,
         }
     }
@@ -227,8 +233,29 @@ mod tests {
     }
 
     #[test]
+    fn with_no_room_left_what_is_wanted_now_is_played_from_anywhere() {
+        let all: Vec<Track> = (0..MOST).map(|n| track(&n.to_string())).collect();
+        for at in [0, 1, MOST - 1] {
+            let mut deck = Deck::default();
+            deck.play_all(all.clone(), false);
+            assert!(deck.jump(deck.items[at].id));
+            let next = deck.left().get(1).map(|i| i.track.id.clone());
+            deck.play_one(track("now"));
+            assert_eq!(deck.current().unwrap().track.id, "now");
+            assert_eq!(deck.left().get(1).map(|i| i.track.id.clone()), next);
+            assert!(deck.previous() && deck.items.len() <= MOST);
+            assert_eq!(deck.current().unwrap().track.id, at.to_string());
+        }
+    }
+
+    #[test]
     fn it_goes_on_as_it_is_set() {
         let mut deck = Deck::default();
+        for again in [Again::Disabled, Again::Loop, Again::LoopOne] {
+            deck.again = again;
+            assert!(deck.ahead().is_none() && !deck.has_next() && !deck.next(false));
+        }
+        deck.again = Again::Disabled;
         deck.play_all(tracks("a b"), false);
         assert!(deck.next(false) && !deck.has_next());
         assert_eq!(deck.ahead(), None);

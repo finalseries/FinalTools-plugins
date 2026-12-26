@@ -275,7 +275,7 @@ mod tests {
         } else if body["browseId"] == "FEmusic_liked_playlists" {
             json!([list("VLLM")])
         } else {
-            json!([song("aaaaaaaaaaa", "月光"), song("bbbbbbbbbbb", "潮汐")])
+            json!({"musicPlaylistShelfRenderer": [song("aaaaaaaaaaa", "月光"), song("bbbbbbbbbbb", "潮汐")]})
         };
         Some((200, answer.to_string().into_bytes()))
     }

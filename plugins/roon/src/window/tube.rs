@@ -76,7 +76,7 @@ impl Board {
                 self.list = UniformListScrollHandle::new();
                 self.finder.library(&output);
             }
-            _ => self.sign_in(cx),
+            _ => return self.sign_in(cx),
         }
         cx.notify();
     }

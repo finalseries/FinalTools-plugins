@@ -15,6 +15,8 @@ use crate::zones::clean;
 const SITE: &str = "https://music.youtube.com";
 /// Songs of one list. The window shows no more.
 const MOST: usize = 500;
+/// And parts it comes in. There are a hundred songs in each.
+const PARTS: usize = 20;
 /// Between the parts of a line.
 const DOT: &str = " • ";
 /// Who asks much is told to go away for a while, and for longer when they go on asking.
@@ -118,14 +120,14 @@ pub struct Link {
 impl Link {
     /// None for what is no address of YouTube's.
     pub fn read(text: &str) -> Option<Link> {
-        let text = text.trim();
+        let text = text.trim().split('#').next()?;
         let rest = text
             .strip_prefix("https://")
             .or(text.strip_prefix("http://"));
         let (host, path) = rest.unwrap_or(text).split_once('/')?;
         let (path, query) = path.split_once('?').unwrap_or((path, ""));
         let part = |name: &str| {
-            let mut all = query.split('#').next()?.split('&');
+            let mut all = query.split('&');
             let own = all.find_map(|p| p.strip_prefix(name)?.strip_prefix('='))?;
             is_id(own).then(|| own.to_string())
         };
@@ -300,28 +302,20 @@ impl Client {
         let answer = self.ask("browse", json!({"browseId": id}))?;
         let head = first(&answer, "musicResponsiveHeaderRenderer");
         let title = clean(&text(&head["title"]));
-        let mut found = read(&answer);
+        // The page has more than what was asked for: songs and lists that the site thinks of.
+        let shelf = match id.starts_with("VL") {
+            true => first(&answer, "musicPlaylistShelfRenderer"),
+            false => first(&answer, "musicShelfRenderer"),
+        };
+        let mut found = read(shelf);
+        found.retain(|f| matches!(f, Found::Track(_)));
         if id.starts_with("UC") {
-            found.retain(|f| !matches!(f, Found::List(l) if l.kind != Kind::Album));
+            let albums = read(&answer).into_iter();
+            found.extend(albums.filter(|f| matches!(f, Found::List(l) if l.kind == Kind::Album)));
             return Ok(((title, found), true));
         }
-        let mut whole = true;
-        let mut token = on(first(&answer, "musicPlaylistShelfRenderer"));
-        // Under a list are others that the site thinks of.
+        let whole = self.read_on(on(shelf), &mut found)?;
         found.retain(|f| matches!(f, Found::Track(_)));
-        while let Some(next) = token.take().filter(|_| found.len() < MOST) {
-            // Some of it is better than nothing.
-            let Ok(more) = self.ask("browse", json!({"continuation": next})) else {
-                whole = false;
-                break;
-            };
-            let some = read(&more);
-            if some.is_empty() {
-                break;
-            }
-            found.extend(some);
-            token = on(&more);
-        }
         found.truncate(MOST);
         if id.starts_with("MPRE") {
             // What all songs of an album have is said once, above them.
@@ -338,6 +332,27 @@ impl Client {
         Ok(((title, found), whole))
     }
 
+    /// The parts of a list that come after the first, from this one on. Tells whether that was all; some of it is better than
+    /// nothing, but for what the person has to know of.
+    fn read_on(&self, mut next: Option<String>, found: &mut Vec<Found>) -> Result<bool, Wrong> {
+        let mut asked = Vec::new();
+        while let Some(token) = next.take().filter(|_| found.len() < MOST) {
+            if asked.len() == PARTS || asked.contains(&token) {
+                return Ok(false);
+            }
+            let more = match self.ask("browse", json!({"continuation": token})) {
+                Ok(more) => more,
+                Err(Wrong::Silent) => return Ok(false),
+                Err(wrong) => return Err(wrong),
+            };
+            // There may be nothing in one that can be played, and something in the next.
+            found.extend(read(&more));
+            next = on(&more);
+            asked.push(token);
+        }
+        Ok(true)
+    }
+
     /// The lists of the person who signed in.
     pub fn library(&self) -> Result<Vec<Found>, Wrong> {
         let answer = self.ask("browse", json!({"browseId": "FEmusic_liked_playlists"}))?;
@@ -345,18 +360,7 @@ impl Client {
             return Err(Wrong::SignedOut);
         }
         let mut found = read(&answer);
-        let mut token = on(first(&answer, "gridRenderer"));
-        while let Some(next) = token.take().filter(|_| found.len() < MOST) {
-            let Ok(more) = self.ask("browse", json!({"continuation": next})) else {
-                break;
-            };
-            let some = read(&more);
-            if some.is_empty() {
-                break;
-            }
-            found.extend(some);
-            token = on(&more);
-        }
+        self.read_on(on(first(&answer, "gridRenderer")), &mut found)?;
         found.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Playlist));
         Ok(found)
     }
@@ -747,18 +751,62 @@ pub mod tests {
 
     #[test]
     fn a_long_list_is_read_to_its_end() {
-        let more = json!({"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "T"}}}});
+        let more = |token: &str| json!({"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": token}}}});
         let part = |id: &str, more: Value| json!([line(id, "歌", &[("人", "")], "3:00"), more]);
-        let whole = json!({"musicPlaylistShelfRenderer": {"contents": part("aaaaaaaaaaa", more.clone())}, "z": square("VLx", "别的歌单")});
-        let next = json!({"onResponseReceivedActions": part("bbbbbbbbbbb", more)});
+        let whole = json!({"musicPlaylistShelfRenderer": {"contents": part("aaaaaaaaaaa", more("1"))}, "a": [square("VLx", "别的歌单"), line("xxxxxxxxxxx", "推荐", &[], "")]});
+        let next = json!({"onResponseReceivedActions": part("bbbbbbbbbbb", more("2"))});
+        // None of these can be played.
+        let none = json!({"onResponseReceivedActions": [line("", "x", &[], ""), more("3")]});
         let last = json!({"onResponseReceivedActions": part("ccccccccccc", Value::Null)});
-        let (client, asked) = client(vec![(200, whole), (200, next), (200, last)]);
+        let (client, asked) = client(vec![
+            (200, whole.clone()),
+            (200, next.clone()),
+            (200, none),
+            (200, last),
+        ]);
         let ids: Vec<String> = tracks(client.list("VLPL1").unwrap().1)
             .into_iter()
             .map(|t| t.id)
             .collect();
         assert_eq!(ids, ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"]);
+        assert_eq!(lock(&asked).len(), 4);
+        // One that leads to itself has an end, and is not taken for all there is.
+        let (client, asked) = self::client(vec![
+            (200, whole.clone()),
+            (200, next.clone()),
+            (200, next.clone()),
+            (200, whole.clone()),
+        ]);
+        assert_eq!(client.list("VLPL1").unwrap().1.len(), 3);
         assert_eq!(lock(&asked).len(), 3);
+        client.list("VLPL1").unwrap();
+        assert!(lock(&asked).len() > 3);
+        // What the person has to know of is told, and not that there is less.
+        for (status, wrong) in [(429, Wrong::Busy), (401, Wrong::SignedOut)] {
+            let signed = |answers| {
+                let client = self::client(answers).0;
+                client.sign(Some(Account(vec![("SAPISID".into(), "own".into())])));
+                client
+            };
+            let client = signed(vec![(200, whole.clone()), (status, json!({}))]);
+            assert_eq!(client.list("VLPL1").as_ref(), Err(&wrong));
+            let page = json!({"gridRenderer": [square("VLLM", "喜欢"), more("1")]});
+            let client = signed(vec![(200, page), (status, json!({}))]);
+            assert_eq!(client.library(), Err(wrong));
+        }
+    }
+
+    #[test]
+    fn an_artist_has_the_songs_of_the_shelf_and_the_albums() {
+        let page = json!({
+            "a": [line("xxxxxxxxxxx", "别的", &[], ""), square("MPREb_1", "专辑"), square("VLx", "歌单"), square("UC2", "人")],
+            "musicShelfRenderer": [line("aaaaaaaaaaa", "歌", &[("人", "")], "3:00")],
+        });
+        let (client, _) = client(vec![(200, page)]);
+        let (_, found) = client.list("UC1").unwrap();
+        assert!(
+            matches!(&found[..], [Found::Track(t), Found::List(l)] if t.id == "aaaaaaaaaaa" && l.id == "MPREb_1")
+        );
     }
 
     #[test]
@@ -767,7 +815,7 @@ pub mod tests {
             "title": runs(&[("潮汐以后", "")]), "straplineTextOne": runs(&[("林夜", "")]),
             "thumbnail": pictured(&format!("{GOOGLE}/cover=w60-h60-s-l90-rj")),
         });
-        let page = json!({"head": {"musicResponsiveHeaderRenderer": head}, "x": [line("abcdefghijk", "月光", &[], "3:51"), square("MPREb_2", "另一张")]});
+        let page = json!({"head": {"musicResponsiveHeaderRenderer": head}, "x": {"musicShelfRenderer": [line("abcdefghijk", "月光", &[], "3:51")]}, "y": square("MPREb_2", "另一张")});
         let (client, _) = client(vec![(200, page)]);
         let (title, found) = client.list("MPREb_1").unwrap();
         let songs = tracks(found.clone());
@@ -839,7 +887,12 @@ pub mod tests {
 
     #[test]
     fn what_was_found_is_not_asked_for_again() {
-        let one = |id: &str| (200, json!([line(id, "歌", &[("人", "")], "3:00")]));
+        let one = |id: &str| {
+            (
+                200,
+                json!({"musicPlaylistShelfRenderer": [line(id, "歌", &[("人", "")], "3:00")]}),
+            )
+        };
         let (client, asked) = client(vec![
             one("aaaaaaaaaaa"),
             one("bbbbbbbbbbb"),
@@ -910,6 +963,14 @@ pub mod tests {
         );
         assert_eq!(
             read(" https://youtu.be/abcdefghijk?si=x "),
+            song("abcdefghijk", "")
+        );
+        assert_eq!(
+            read("https://youtu.be/abcdefghijk#t=30"),
+            song("abcdefghijk", "")
+        );
+        assert_eq!(
+            read("https://youtube.com/live/abcdefghijk#x?list=PL1"),
             song("abcdefghijk", "")
         );
         assert_eq!(

@@ -161,8 +161,10 @@ pub struct Tools {
     pub web: Make,
     /// Opens the window to sign in with.
     pub sign_in: Box<dyn Fn(Sender<Input>) + Send>,
-    /// The browser is to know nobody any more.
-    pub forget: Box<dyn Fn() + Send>,
+    /// The browser is to know nobody any more. False when it still may.
+    pub forget: Box<dyn Fn() -> bool + Send>,
+    /// How long nothing may be heard of a voice, [`NATIVE`] and [`WEB`].
+    pub patience: (Duration, Duration),
     /// The account's file.
     pub file: PathBuf,
 }
@@ -177,6 +179,7 @@ impl Tools {
             web: Box::new(move |back| Box::new(web::Web::new(own.clone(), back))),
             sign_in: Box::new(move |back| web::sign_in(signs.clone(), back)),
             forget: Box::new(move || web::forget(&web)),
+            patience: (NATIVE, WEB),
             file: folder.join("account.bin"),
         }
     }
@@ -320,7 +323,7 @@ impl<W: Way> Tube<W> {
         self.stand();
         self.tell();
         let end = loop {
-            let ticks = self.state == State::Loading || self.moved.is_some();
+            let ticks = self.waits() || self.moved.is_some();
             let next = match ticks {
                 true => self.inputs.recv_timeout(Duration::from_secs(1)),
                 false => (self.inputs.recv()).map_err(|_| RecvTimeoutError::Disconnected),
@@ -361,11 +364,20 @@ impl<W: Way> Tube<W> {
             self.moved = None;
             self.desk.save_or_warn();
         }
-        let patience = if self.standing.compat { WEB } else { NATIVE };
-        // While it waits for more songs it is not the voice that is silent.
-        if self.state == State::Loading && self.run.is_some() && self.heard.elapsed() > patience {
+        let (native, web) = self.tools.patience;
+        // Only to begin takes that long.
+        let patience = match self.standing.compat || self.state == State::Playing {
+            true => web,
+            false => native,
+        };
+        if self.waits() && self.heard.elapsed() > patience {
             self.wrong(Why::Silent);
         }
+    }
+
+    /// Something is to be heard of the voice. While it waits for more songs it is not the voice that is silent.
+    fn waits(&self) -> bool {
+        self.run.is_some() && matches!(self.state, State::Loading | State::Playing)
     }
 
     fn order(&mut self, order: Order) -> Option<End> {
@@ -483,6 +495,13 @@ impl<W: Way> Tube<W> {
         }
         if name != "loop" {
             self.desk.save_or_warn();
+        }
+        if !self.radio() {
+            // What is on its way is not wanted any more, nor waited for.
+            self.more = None;
+            if std::mem::take(&mut self.dry) {
+                self.rest(0.0);
+            }
         }
         self.changed();
     }
@@ -652,13 +671,18 @@ impl<W: Way> Tube<W> {
     }
 
     fn sign_out(&mut self) {
-        let gone = std::fs::remove_file(&self.tools.file);
-        self.client.sign(None);
-        self.standing.signed = false;
         let web = self.standing.compat && self.voice.take().is_some();
-        (self.tools.forget)();
-        if gone.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
-            let text = "没能删除登录记录，请再试一次".into();
+        let forgot = (self.tools.forget)();
+        let gone = match std::fs::remove_file(&self.tools.file) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if forgot && gone {
+            self.client.sign(None);
+            self.standing.signed = false;
+        } else {
+            // The person stays signed in, and can do it once more.
+            let text = "没能删除登录记录，还没有退出，请再试一次".into();
             self.desk.way.tell(News::Said { text, wrong: true });
         }
         match web {

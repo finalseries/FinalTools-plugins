@@ -51,7 +51,8 @@ enum Say {
     Pause(bool),
     Seek(f64),
     Volume(f64, bool),
-    Came(String, Result<Song, Why>),
+    /// From the fetching with this number.
+    Came(u64, Result<Song, Why>),
     /// What the sound with this number tells of itself.
     Event(u64, i32),
 }
@@ -123,12 +124,15 @@ struct Work {
     ahead: Option<String>,
     volume: (f64, bool),
     songs: Vec<(String, Load)>,
+    /// Counts what was fetched. A song may be fetched, let go of and fetched again.
+    fetches: u64,
     broke: Option<Instant>,
 }
 
 enum Load {
     /// Dropped, it is not fetched any more.
     Fetched {
+        number: u64,
         _by: Arc<Mutex<Option<Job>>>,
     },
     Here(Song),
@@ -147,6 +151,7 @@ impl Work {
             ahead: None,
             volume: (1.0, false),
             songs: Vec::new(),
+            fetches: 0,
             sound: None,
             broke: None,
         }
@@ -189,7 +194,7 @@ impl Work {
                         sound.volume(part, muted);
                     }
                 }
-                Ok(Say::Came(id, song)) => self.came(&id, song),
+                Ok(Say::Came(number, song)) => self.came(number, song),
                 Ok(Say::Event(run, event)) if run == self.run => self.event(event),
                 Ok(Say::Event(..)) => {}
                 Err(RecvTimeoutError::Timeout) => self.tell_place(),
@@ -217,15 +222,19 @@ impl Work {
             _ => None,
         };
         if let Some(id) = wanted.cloned() {
-            let by = fetch(id.clone(), self.say.clone());
-            self.songs.push((id, Load::Fetched { _by: by }));
+            self.fetches += 1;
+            let number = self.fetches;
+            let by = fetch(id.clone(), number, self.say.clone());
+            self.songs.push((id, Load::Fetched { number, _by: by }));
         }
     }
 
-    fn came(&mut self, id: &str, song: Result<Song, Why>) {
-        let Some(own) = self.songs.iter_mut().find(|s| s.0 == id) else {
+    fn came(&mut self, number: u64, song: Result<Song, Why>) {
+        let is = |load: &Load| matches!(load, Load::Fetched { number: n, .. } if *n == number);
+        let Some(own) = self.songs.iter_mut().find(|s| is(&s.1)) else {
             return;
         };
+        let id = own.0.clone();
         match song {
             Ok(song) => {
                 own.1 = Load::Here(song);
@@ -488,7 +497,7 @@ fn command(program: &Path, folders: &[PathBuf], id: &str) -> Command {
 }
 
 /// Fetches a song on a thread of its own, as long as what it gives back is held.
-fn fetch(id: String, say: Sender<Say>) -> Arc<Mutex<Option<Job>>> {
+fn fetch(id: String, number: u64, say: Sender<Say>) -> Arc<Mutex<Option<Job>>> {
     let holds: Arc<Mutex<Option<Job>>> = Arc::default();
     let held = Arc::downgrade(&holds);
     std::thread::spawn(move || {
@@ -502,7 +511,7 @@ fn fetch(id: String, say: Sender<Say>) -> Arc<Mutex<Option<Job>>> {
                 }
             }),
         };
-        let _ = say.send(Say::Came(id, song));
+        let _ = say.send(Say::Came(number, song));
     });
     holds
 }
@@ -689,6 +698,23 @@ mod tests {
         let words: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
         let last = "https://music.youtube.com/watch?v=-abcdefghij";
         assert_eq!(words[words.len() - 2..], ["--", last]);
+    }
+
+    #[test]
+    fn what_was_let_go_of_says_nothing_of_the_same_song_fetched_again() {
+        let ((back, heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(back, say, None);
+        (work.run, work.id) = (3, "a".into());
+        let _by = Arc::default();
+        work.songs
+            .push(("a".into(), Load::Fetched { number: 2, _by }));
+        work.came(1, Err(Why::Refused));
+        assert!(heard.try_recv().is_err() && work.songs.len() == 1);
+        work.came(2, Err(Why::Refused));
+        assert!(matches!(
+            heard.try_recv(),
+            Ok(Input::Tube(Heard::Sound(3, Sound::Wrong(Why::Refused))))
+        ));
     }
 
     #[test]

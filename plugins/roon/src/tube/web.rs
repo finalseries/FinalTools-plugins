@@ -42,6 +42,10 @@ const SIGN_IN: &str =
 const GOES: Duration = Duration::from_secs(12);
 /// To forget who signed in.
 const FORGETS: Duration = Duration::from_secs(15);
+/// A page that is at another song after this is told once more, before it is loaded anew.
+const TWICE: Duration = Duration::from_secs(3);
+/// It has gone to the place in the song by then, or goes on from where it is.
+const SEEKS: Duration = Duration::from_secs(5);
 /// Tells how the page's player is, twice a second and when something happens. It runs in each page before the page itself.
 const TELLS: &str = r#"(() => {
   if (window.top !== window || location.origin !== 'https://music.youtube.com') return;
@@ -58,11 +62,15 @@ const TELLS: &str = r#"(() => {
     if (!p || !p.getPlayerState || !p.getVideoData) return;
     if (known !== p) {
       known = p;
-      p.addEventListener('onError', (e) => say({ wrong: Number(e && e.data !== undefined ? e.data : e) || 0 }));
+      p.addEventListener('onError', (e) => say({
+        id: String(p.getVideoData()?.video_id || window.finaltoolsSong || new URLSearchParams(location.search).get('v') || ''),
+        wrong: Number(e && e.data !== undefined ? e.data : e) || 0,
+      }));
     }
     say({
       id: String(p.getVideoData().video_id || ''), at: p.getCurrentTime() || 0, of: p.getDuration() || 0,
       state: p.getPlayerState(), ad: p.classList.contains('ad-showing'), skip: place(),
+      film: p.querySelector('video')?.currentTime || 0,
       volume: p.getVolume(), muted: !!p.isMuted(),
     });
   };
@@ -94,6 +102,8 @@ struct Report {
     ad: bool,
     /// Where the page's own button to skip the ad is, once it has one.
     skip: Option<(f64, f64)>,
+    /// Where the film is that is seen, which may be the ad.
+    film: f64,
     volume: f64,
     muted: bool,
     /// The site's number for what went wrong.
@@ -184,6 +194,11 @@ struct Want {
     anew: bool,
     /// It was seen to be at the song.
     begun: bool,
+    /// When it was told to go to the place it is to begin at, and to the song once more.
+    sought: Option<Instant>,
+    twice: bool,
+    /// Where the ad was.
+    film: Option<f64>,
     /// The song is over, or cannot be played. What the page does after it is its own idea.
     done: bool,
 }
@@ -194,6 +209,8 @@ enum Do {
     Tell(Sound),
     /// This, with the player as `p`.
     Script(String),
+    /// To the song, on the page that is there.
+    Go,
     Load,
 }
 
@@ -205,11 +222,18 @@ impl Want {
         format!("p.setVolume({}); p.{mute}();", (volume * 100.0).round())
     }
 
+    /// Whether the page is as loud as it is to be.
+    fn fits(&self, now: &Report) -> bool {
+        let (volume, muted) = self.volume;
+        (now.volume - volume * 100.0).abs() <= 1.0 && now.muted == muted
+    }
+
     fn hear(&mut self, now: &Report) -> Vec<Do> {
         let script = |s: &str| Do::Script(s.into());
         let mut todo = Vec::new();
         if let Some(wrong) = now.wrong {
-            if !std::mem::replace(&mut self.done, true) {
+            // What went wrong with the song before is no matter any more.
+            if now.id == self.id && !std::mem::replace(&mut self.done, true) {
                 todo.push(Do::Tell(Sound::Wrong(match wrong {
                     100 | 101 | 150 => Why::Gone,
                     _ => Why::Unplayable,
@@ -217,8 +241,7 @@ impl Want {
             }
             return todo;
         }
-        let (volume, muted) = self.volume;
-        if (now.volume - volume * 100.0).abs() > 1.0 || now.muted != muted {
+        if !self.fits(now) {
             todo.push(Do::Script(self.loud()));
         }
         if self.done {
@@ -226,8 +249,12 @@ impl Want {
                 todo.push(script("p.pauseVideo();"));
             }
         } else if now.ad {
-            let skips = now.skip.is_some();
-            todo.push(Do::Tell(Sound::Ad { skips }));
+            // One that hangs is not told, so that it is missed.
+            let goes = self.film.replace(now.film) != Some(now.film);
+            if goes || !self.plays {
+                let skips = now.skip.is_some();
+                todo.push(Do::Tell(Sound::Ad { skips }));
+            }
             match (now.state, self.plays) {
                 (1, false) => todo.push(script("p.pauseVideo();")),
                 (-1 | 2 | 5, true) => todo.push(script("p.playVideo();")),
@@ -241,6 +268,15 @@ impl Want {
             } else if self.asked.elapsed() > GOES && !self.anew {
                 self.anew = true;
                 todo.push(Do::Load);
+            } else {
+                if now.state == 1 {
+                    // It is the song before, unless the page has gone on since it said so.
+                    let other = format!("p.getVideoData().video_id !== '{}'", self.id);
+                    todo.push(Do::Script(format!("if ({other}) p.pauseVideo();")));
+                }
+                if self.asked.elapsed() > TWICE && !std::mem::replace(&mut self.twice, true) {
+                    todo.push(Do::Go);
+                }
             }
         } else {
             match now.state {
@@ -250,7 +286,16 @@ impl Want {
                 }
                 1 | 2 => {
                     if !self.begun && self.from > 1.0 && (now.at - self.from).abs() > 3.0 {
-                        todo.push(Do::Script(format!("p.seekTo({}, true);", self.from)));
+                        // Where it is until then is not where the person was.
+                        match self.sought {
+                            None => {
+                                self.sought = Some(Instant::now());
+                                todo.push(Do::Script(format!("p.seekTo({}, true);", self.from)));
+                                return todo;
+                            }
+                            Some(at) if at.elapsed() < SEEKS => return todo,
+                            Some(_) => {}
+                        }
                     }
                     // Before that it was the page that wanted, or did not want, to begin.
                     let first = !std::mem::replace(&mut self.begun, true);
@@ -280,6 +325,10 @@ struct Work {
     want: Option<Want>,
     volume: (f64, bool),
     skip: Option<(f64, f64)>,
+    /// The page has its player, which can be told what to do.
+    ready: bool,
+    /// Nothing of the page is heard, until it is as loud as it is to be.
+    hushed: bool,
 }
 
 impl Work {
@@ -292,6 +341,8 @@ impl Work {
             want: None,
             volume: (1.0, false),
             skip: None,
+            ready: false,
+            hushed: false,
         }
     }
 
@@ -328,11 +379,15 @@ impl Work {
                     asked: Instant::now(),
                     anew: false,
                     begun: false,
+                    sought: None,
+                    twice: false,
+                    film: None,
                     done: false,
                     id,
                 });
                 if self.browser.is_some() {
-                    return self.go();
+                    self.go();
+                    return true;
                 }
                 match self.open() {
                     Ok(browser) => {
@@ -374,11 +429,17 @@ impl Work {
             }
             Say::Page(report) => {
                 self.skip = report.skip.filter(|_| report.ad);
+                self.ready = true;
+                let fits = self.want.as_ref().is_some_and(|w| w.fits(&report));
+                if self.hushed && fits && report.wrong.is_none() {
+                    self.hushed = !self.hush(false);
+                }
                 let todo = self.want.as_mut().map(|w| w.hear(&report));
                 for todo in todo.into_iter().flatten() {
                     match todo {
                         Do::Tell(sound) => self.tell(sound),
                         Do::Script(script) => self.script(&script),
+                        Do::Go => self.go(),
                         Do::Load => self.load(),
                     }
                 }
@@ -391,16 +452,28 @@ impl Work {
         true
     }
 
-    /// To the song, on the page that is there: it need not be loaded once more.
-    fn go(&self) -> bool {
+    /// To the song, on the page that is there if it has come so far: it need not be loaded once more.
+    fn go(&mut self) {
+        if !self.ready {
+            return self.load();
+        }
         if let Some(want) = &self.want {
             let (id, from, loud) = (&want.id, want.from, want.loud());
-            self.script(&format!("p.loadVideoById('{id}', {from}); {loud}"));
+            let named = format!("window.finaltoolsSong = '{id}';");
+            self.script(&format!("{named} p.loadVideoById('{id}', {from}); {loud}"));
         }
-        true
     }
 
-    fn load(&self) {
+    /// The whole browser, whatever the page's own volume is.
+    fn hush(&self, on: bool) -> bool {
+        let done = self.browser.as_ref().map(|b| b.hush(on));
+        done.is_some_and(|d| d.is_ok())
+    }
+
+    fn load(&mut self) {
+        self.ready = false;
+        // The page begins as loud as it was the last time, or as it likes.
+        self.hushed = self.hush(true);
         if let (Some(browser), Some(want)) = (&self.browser, &self.want) {
             let _ = browser.go(&format!("{SITE}watch?v={}", want.id));
         }
@@ -554,6 +627,11 @@ impl Browser {
                 view,
             })
         }
+    }
+
+    fn hush(&self, on: bool) -> Result<()> {
+        // SAFETY: called on the browser's thread.
+        unsafe { self.view.cast::<ICoreWebView2_8>()?.SetIsMuted(on) }
     }
 
     fn go(&self, to: &str) -> Result<()> {
@@ -796,12 +874,20 @@ fn pairs(all: &ICoreWebView2CookieList) -> Result<Vec<(String, String)>> {
     }
 }
 
-/// The browser forgets who signed in. Waits until it did.
-pub fn forget(folder: &Path) {
-    if !folder.is_dir() {
-        return;
+/// The browser forgets who signed in. Waits until it did; false when it still may know.
+pub fn forget(folder: &Path) -> bool {
+    if !folder.exists() || clears(folder) {
+        return true;
     }
-    let (done, is_done) = channel::<()>();
+    // It cannot be asked, as when WebView2 is gone. Then all it knows goes. The one that played may hold it for a moment yet.
+    (0..10).any(|n| {
+        std::thread::sleep(Duration::from_millis(100 * n));
+        std::fs::remove_dir_all(folder).is_ok() || !folder.exists()
+    })
+}
+
+fn clears(folder: &Path) -> bool {
+    let (done, is_done) = channel();
     let folder = folder.to_path_buf();
     std::thread::spawn(move || {
         with_com(|| {
@@ -811,20 +897,19 @@ pub fn forget(folder: &Path) {
                 unsafe { browser.cookies()?.DeleteAllCookies()? };
                 // Closed at once it might not have come to it yet: this is answered after that.
                 let (say, answered) = channel();
-                let read = GetCookiesCompletedHandler::create(Box::new(move |_, _| {
-                    let _ = say.send(());
+                let read = GetCookiesCompletedHandler::create(Box::new(move |wrong, all| {
+                    let left = wrong.and_then(|()| all.map_or(Ok(vec![]), |all| pairs(&all)));
+                    let _ = say.send(left.is_ok_and(|left| !Account(left).is_somebody()));
                     Ok(())
                 }));
                 // SAFETY: as above.
                 unsafe { browser.cookies()?.GetCookies(&HSTRING::from(SITE), &read)? };
-                let _ = wait_with_pump(answered);
-                Result::Ok(())
+                Result::Ok(wait_with_pump(answered).unwrap_or(false))
             };
-            let _ = forgets();
+            let _ = done.send(forgets().unwrap_or(false));
         });
-        drop(done);
     });
-    let _ = is_done.recv_timeout(FORGETS);
+    is_done.recv_timeout(FORGETS).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -841,6 +926,9 @@ mod tests {
             asked: Instant::now(),
             anew: false,
             begun: false,
+            sought: None,
+            twice: false,
+            film: None,
             done: false,
         }
     }
@@ -893,7 +981,60 @@ mod tests {
         (want.from, want.volume) = (40.0, (0.2, true));
         let seek = Do::Script("p.seekTo(40, true);".into());
         let loud = Do::Script("p.setVolume(20); p.mute();".into());
-        assert_eq!(want.hear(&report("a", 1, 0.0)), [loud, seek, at(0.0, true)]);
+        assert_eq!(want.hear(&report("a", 1, 0.0)), [loud, seek]);
+        // Until it is there it does not say so, and is not sent there again.
+        let quiet = |at| Report {
+            volume: 20.0,
+            muted: true,
+            ..report("a", 1, at)
+        };
+        assert_eq!(want.hear(&quiet(0.5)), []);
+        assert_eq!(want.hear(&quiet(40.2)), [at(40.2, true)]);
+        assert_eq!(
+            want.hear(&quiet(3.0)),
+            [at(3.0, true)],
+            "the person went back"
+        );
+        // One that cannot be gone to is played from where it is.
+        let mut want = self::want();
+        want.from = 40.0;
+        want.hear(&report("a", 1, 0.0));
+        let Some(long_ago) = Instant::now().checked_sub(SEEKS * 2) else {
+            return;
+        };
+        want.sought = Some(long_ago);
+        assert_eq!(want.hear(&report("a", 1, 6.0)), [at(6.0, true)]);
+    }
+
+    #[test]
+    fn the_song_before_is_not_heard_and_not_taken_for_this_one() {
+        let mut want = want();
+        let wrong = Report {
+            wrong: Some(150),
+            ..report("b", 0, 0.0)
+        };
+        assert_eq!(want.hear(&wrong), []);
+        assert!(!want.done);
+        let rest =
+            Do::Script("if (p.getVideoData().video_id !== 'aaaaaaaaaaa') p.pauseVideo();".into());
+        assert_eq!(want.hear(&report("b", 1, 9.0)), [rest]);
+        let Some(before) = Instant::now().checked_sub(TWICE * 2) else {
+            return;
+        };
+        want.asked = before;
+        assert_eq!(want.hear(&report("b", 2, 9.0)), [Do::Go]);
+        assert_eq!(want.hear(&report("b", 2, 9.0)), []);
+        assert_eq!(want.hear(&report("a", 1, 0.0)), [at(0.0, true)]);
+    }
+
+    #[test]
+    fn a_page_is_heard_once_it_is_as_loud_as_it_is_to_be() {
+        let mut want = want();
+        assert!(want.fits(&report("", -1, 0.0)));
+        want.volume.1 = true;
+        assert!(!want.fits(&report("", -1, 0.0)));
+        want.volume = (0.2, false);
+        assert!(!want.fits(&report("", -1, 0.0)));
     }
 
     #[test]
@@ -904,15 +1045,19 @@ mod tests {
             ..report("c", 1, 1.0)
         };
         assert_eq!(want.hear(&ad), [Do::Tell(Sound::Ad { skips: false })]);
+        // One that hangs is not told.
+        assert_eq!(want.hear(&ad), []);
+        let goes = Report { film: 1.5, ..ad };
+        assert_eq!(want.hear(&goes), [Do::Tell(Sound::Ad { skips: false })]);
         let Some(long_ago) = Instant::now().checked_sub(GOES * 2) else {
             return;
         };
-        want.asked = long_ago;
+        (want.asked, want.twice) = (long_ago, true);
         assert_eq!(want.hear(&report("b", 2, 0.0)), [Do::Load]);
         assert_eq!(want.hear(&report("b", 2, 0.0)), []);
         let wrong = Report {
             wrong: Some(150),
-            ..Report::default()
+            ..report("a", 0, 0.0)
         };
         let gone = [Do::Tell(Sound::Wrong(Why::Gone))];
         assert_eq!(want.hear(&wrong), gone);

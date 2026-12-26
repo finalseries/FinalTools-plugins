@@ -123,6 +123,10 @@ impl Run {
     }
 
     fn at_site(kept: Kept, fetch: Fetch) -> Run {
+        Run::patient(kept, fetch, (NATIVE, WEB))
+    }
+
+    fn patient(kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
         let folder = Folder::new();
         let file = folder.0.join("account.bin");
         let ((orders, inputs), (tell, news), (say, voice)) = (channel(), channel(), channel());
@@ -132,12 +136,18 @@ impl Run {
             Box::new(move |_| Box::new(Fake(web, say.clone())))
         };
         let (signs, forgets) = (say.clone(), say.clone());
+        // With this in the folder the browser cannot forget.
+        let stuck = folder.0.join("stuck");
         let tools = Tools {
             fetch,
             native: make(false),
             web: make(true),
             sign_in: Box::new(move |_| drop(signs.send((true, Told::SignIn)))),
-            forget: Box::new(move || drop(forgets.send((true, Told::Forget)))),
+            forget: Box::new(move || {
+                let _ = forgets.send((true, Told::Forget));
+                !stuck.exists()
+            }),
+            patience,
             file: file.clone(),
         };
         let desk = Desk::new(Out(tell, saved.clone()), kept);
@@ -422,6 +432,58 @@ fn a_site_that_wants_a_rest_is_told_once_and_the_account_stays() {
 }
 
 #[test]
+fn music_like_it_that_is_late_is_not_played_once_it_is_not_wanted() {
+    let (go, gone) = channel::<()>();
+    let gone = Mutex::new(gone);
+    let slow = move |ask: &api::Ask| {
+        let _ = lock(&gone).recv();
+        site(ask)
+    };
+    let mut run = Run::at_site(Kept::default(), Arc::new(slow));
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(1.0, true);
+    run.zone(|z| z.state == State::Playing);
+    run.sound(Sound::Over);
+    run.zone(|z| z.state == State::Loading);
+    run.order(Order::Setting {
+        zone: OUTPUT.into(),
+        name: "auto_radio",
+        to: false.into(),
+    });
+    run.zone(|z| z.state == State::Stopped);
+    drop(go);
+    std::thread::sleep(Duration::from_millis(200));
+    run.control("play");
+    let zone = run.zone(|z| z.state == State::Loading);
+    assert_eq!((run.started().1.as_str(), zone.queue), ("a", Some(1)));
+    run.end();
+}
+
+#[test]
+fn a_voice_that_falls_silent_while_it_plays_is_told() {
+    let mut kept = Kept::default();
+    kept.tube.radio = false;
+    let short = Duration::from_millis(500);
+    let mut run = Run::patient(kept, Arc::new(site), (SOON, short));
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(7.0, true);
+    let standing = run.stands(|s| s.trouble.is_some());
+    assert_eq!(standing.trouble, Some(Why::Silent));
+    run.order(Order::Retry);
+    assert_eq!(run.started(), (false, "a".into(), 7.0));
+    // Who paused it may stay away for long.
+    run.at(7.0, true);
+    run.control("pause");
+    run.zone(|z| z.state == State::Paused);
+    std::thread::sleep(short * 3);
+    run.control("play");
+    run.told(Told::Pause(false));
+    run.end();
+}
+
+#[test]
 fn the_volume_is_remembered_once_it_rests() {
     let mut run = Run::plain();
     for to in [30.0, 20.0] {
@@ -469,6 +531,14 @@ fn an_account_is_kept_sealed_until_the_person_leaves() {
     run.told(Told::SignIn);
     run.hears(Heard::Account(None));
     assert!(run.stands(|s| !s.signing).signed);
+    // Nobody is told to be signed out who may not be.
+    let stuck = run.file.with_file_name("stuck");
+    std::fs::write(&stuck, "").unwrap();
+    run.order(Order::SignOut);
+    run.told(Told::Forget);
+    run.news(|n| matches!(n, News::Said { wrong: true, .. }).then_some(()));
+    assert!(run.stands(|_| true).signed);
+    std::fs::remove_file(&stuck).unwrap();
     run.order(Order::SignOut);
     run.told(Told::Forget);
     assert!(!run.stands(|s| !s.signed).signing);
