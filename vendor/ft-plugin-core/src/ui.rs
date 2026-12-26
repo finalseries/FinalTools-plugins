@@ -205,7 +205,7 @@ pub enum Kind {
     /// Cards of one size side by side, each about one thing of which a part is left: rings around its sign, and a number.
     /// Three or more stand; one or two lie, the rings beside the words. A press on one of its buttons is
     /// [`Event::RowButton`], with the dial as the row. `stays`: this is about one of the dials of the tree before, and the
-    /// panel stays as high as it was for that one, which the cards fill.
+    /// panel stays as high as it was for that one, which the cards fill (the first that say so, where several do).
     Dials {
         dials: Vec<Dial>,
         #[serde(default, skip_serializing_if = "is_false")]
