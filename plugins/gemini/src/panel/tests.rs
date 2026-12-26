@@ -1145,6 +1145,14 @@ fn a_stop_ends_the_program_and_keeps_what_was_written() {
     assert_eq!(*desk.runs().asked.lock().unwrap(), ["a"]);
     act(&mut panel, "stop");
     assert!(!has(&panel, "a.1"), "there was nothing yet");
+    // One that came to its own limit can be asked the same again as well.
+    act(&mut panel, "ask");
+    let number = desk.runs().number;
+    panel.told(number, words("到这里"));
+    panel.told(number, Told::Cut);
+    assert!(has(&panel, "cut.1") && !has(&panel, "waiting"));
+    act(&mut panel, "ask");
+    assert!(has(&panel, "waiting"));
 }
 
 #[test]

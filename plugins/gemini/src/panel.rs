@@ -971,10 +971,10 @@ impl Panel {
                     self.remember(who);
                 }
             }
-            Told::Done => {
+            Told::Done | Told::Cut => {
                 if let Some(asking) = talk.asking.take() {
                     let turn = asking.part().map(|mut turn| {
-                        turn.cut = false;
+                        turn.cut = told == Told::Cut;
                         turn
                     });
                     let none = || format!("{} 没有写出回答：换个说法再问", who.name());

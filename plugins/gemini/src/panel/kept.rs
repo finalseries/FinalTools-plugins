@@ -151,6 +151,10 @@ impl Kept {
         while past.turns.len() > 1 && past.size() > WORDS / 2 {
             past.turns.remove(0);
         }
+        // Nor one question and its answer.
+        if past.size() > WORDS {
+            return;
+        }
         self.talks.retain(|t| t.id != past.id);
         self.talks.insert(0, past);
         self.talks.truncate(TALKS);
@@ -246,6 +250,13 @@ mod tests {
         assert_eq!(kept.talks.len(), TALKS);
         kept.remember(past(30, WORDS - 25));
         assert_eq!(ids(&kept), [30, 20, 24]);
+        // One that has no room takes nothing away, not even what was kept of it.
+        kept.remember(past(24, WORDS + 1));
+        assert_eq!(ids(&kept), [30, 20, 24]);
+        let mut long = past(31, WORDS / 2 - 1);
+        long.turns = vec![long.turns[0].clone(); 3];
+        kept.remember(long);
+        assert_eq!((kept.talks[0].id, kept.talks[0].turns.len()), (31, 1));
         assert_eq!(Kept::read(&kept.record()), Some(kept));
     }
 }

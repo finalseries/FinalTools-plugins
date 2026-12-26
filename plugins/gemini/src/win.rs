@@ -17,6 +17,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -26,7 +29,8 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::{SafeArrayDestroy, CF_UNICODETEXT};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, CREATE_SUSPENDED,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -66,7 +70,20 @@ fn program() -> Option<PathBuf> {
 pub struct Job(#[allow(dead_code)] OwnedHandle);
 
 impl Job {
-    pub fn around(process: &Child) -> io::Result<Job> {
+    /// Starts it in a job of its own. It does nothing before it is in there: one that is started through a batch file
+    /// starts another at once, which would stay outside.
+    pub fn start(command: &mut Command, flags: u32) -> io::Result<(Child, Job)> {
+        let mut process = command.creation_flags(flags | CREATE_SUSPENDED.0).spawn()?;
+        match Job::around(&process).and_then(|job| resume(process.id()).map(|()| job)) {
+            Ok(job) => Ok((process, job)),
+            Err(why) => {
+                let _ = process.kill();
+                Err(why)
+            }
+        }
+    }
+
+    fn around(process: &Child) -> io::Result<Job> {
         // SAFETY: a job without a name, owned at once; the structure is the one its class takes; the process handle is open
         // as long as `process`.
         unsafe {
@@ -86,8 +103,30 @@ impl Job {
     }
 }
 
-pub fn creation_flags(command: &mut Command, flags: u32) {
-    command.creation_flags(flags);
+/// Lets a process go on that was started suspended, and so has one thread.
+fn resume(process: u32) -> io::Result<()> {
+    // SAFETY: each handle is owned at once, and the structure says how long it is.
+    unsafe {
+        let threads = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?;
+        let _owned = OwnedHandle::from_raw_handle(threads.0);
+        let mut thread = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut more = Thread32First(threads, &mut thread);
+        while more.is_ok() {
+            if thread.th32OwnerProcessID == process {
+                let handle = OpenThread(THREAD_SUSPEND_RESUME, false, thread.th32ThreadID)?;
+                let _owned = OwnedHandle::from_raw_handle(handle.0);
+                return match ResumeThread(handle) {
+                    u32::MAX => Err(io::Error::last_os_error()),
+                    _ => Ok(()),
+                };
+            }
+            more = Thread32Next(threads, &mut thread);
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
 }
 
 /// The day on the wall: year, month and day.
@@ -430,8 +469,8 @@ impl App {
 }
 
 impl App {
-    /// Chooses in the list that `button` opens, and leaves it closed.
-    fn choose_in(&self, window: HWND, button: &IUIAutomationElement, model: &str) -> Result<()> {
+    /// Chooses in the list that `button` opens, and leaves it closed. Whether there was one to choose.
+    fn choose_in(&self, window: HWND, button: &IUIAutomationElement, model: &str) -> Result<bool> {
         // SAFETY: calls of COM objects this holds.
         unsafe {
             let list = button.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
@@ -455,15 +494,17 @@ impl App {
                 Ok(false)
             };
             // A page that is changing just now is looked at again.
-            while !chosen().unwrap_or(false) && began.elapsed() < LIST {
+            let mut done = chosen().unwrap_or(false);
+            while !done && began.elapsed() < LIST {
                 std::thread::sleep(PAUSE);
+                done = chosen().unwrap_or(false);
             }
             // It closes by itself once one was chosen, but for a moment.
             std::thread::sleep(PAUSE);
             if list.CurrentExpandCollapseState()? != ExpandCollapseState_Collapsed {
                 list.Collapse()?;
             }
-            Ok(())
+            Ok(done)
         }
     }
 }
@@ -577,6 +618,29 @@ mod tests {
         println!("{seen:?} in {} ms", began.elapsed().as_millis());
     }
 
+    /// What a batch file starts is in the job as well, and ends with it.
+    #[test]
+    fn a_program_ends_with_its_job_and_so_does_what_it_started() {
+        use std::io::{BufRead, BufReader, Read};
+        let mut command = Command::new("cmd");
+        // The inner one says a word and then waits for far longer than this test does.
+        command
+            .raw_arg("/d /c cmd /d /c \"echo here& ping -n 60 127.0.0.1 >nul& echo late\"")
+            .stdout(std::process::Stdio::piped());
+        let (mut process, job) = Job::start(&mut command, 0x0800_0000).unwrap();
+        let mut said = BufReader::new(process.stdout.take().unwrap());
+        let mut line = String::new();
+        said.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "here");
+        let began = Instant::now();
+        drop(job);
+        // All that hold the other end are gone when it ends.
+        let mut rest = String::new();
+        said.read_to_string(&mut rest).unwrap();
+        assert!(rest.is_empty() && began.elapsed() < Duration::from_secs(20));
+        process.wait().unwrap();
+    }
+
     /// Opens the list of models in the Gemini app and chooses the one that is on, so that nothing changes.
     #[test]
     #[ignore = "opens a list in the Gemini app"]
@@ -586,9 +650,9 @@ mod tests {
         let known = ["Helium", "Neon", "Carbon"];
         let on = known.into_iter().find(|m| mode.contains(m)).unwrap();
         let (window, button) = (app.window.unwrap(), app.page.mode.clone().unwrap());
-        for model in [on, "nobody"] {
+        for (model, there) in [(on, true), ("nobody", false)] {
             let began = Instant::now();
-            app.choose_in(window, &button, model).unwrap();
+            assert_eq!(app.choose_in(window, &button, model).ok(), Some(there));
             println!("{model} in {} ms", began.elapsed().as_millis());
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(app.look().unwrap().mode.as_ref(), Some(&mode));

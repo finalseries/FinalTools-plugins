@@ -132,7 +132,10 @@ impl Grok {
             let offers = models.into_iter().flatten().filter_map(offer).collect();
             heard.told.push(Told::Ready(offers));
         } else if id == 9 + self.asked {
-            heard.told.push(Told::Done);
+            heard.told.push(match result["stopReason"].as_str() {
+                Some("end_turn") => Told::Done,
+                _ => Told::Cut,
+            });
         }
     }
 }

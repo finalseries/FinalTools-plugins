@@ -98,7 +98,10 @@ impl Tongue for Codex {
             ("turn/completed", _) => {
                 let error = &params["turn"]["error"];
                 heard.told.push(match error["codexErrorInfo"].as_str() {
-                    _ if error.is_null() => Told::Done,
+                    _ if error.is_null() => match params["turn"]["status"].as_str() {
+                        Some("interrupted") => Told::Cut,
+                        _ => Told::Done,
+                    },
                     Some("unauthorized") => Told::Lost(Lost::SignedOut),
                     Some("usageLimitExceeded" | "rateLimitExceeded") => Told::Lost(Lost::Spent),
                     _ => Told::Lost(wrong(error["message"].as_str().unwrap_or_default())),

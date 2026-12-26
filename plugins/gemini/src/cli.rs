@@ -15,7 +15,7 @@ mod grok;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,8 @@ pub enum Told {
     Looking,
     Words(String),
     Done,
+    /// It came to a limit of its own before it had said all.
+    Cut,
     /// It ends with this.
     Lost(Lost),
 }
@@ -214,7 +216,6 @@ pub fn start(
 
 fn command_in(program: &Path, folder: &Path) -> Command {
     let mut command = Command::new(program);
-    win::creation_flags(&mut command, CREATE_NO_WINDOW);
     command.current_dir(folder).stderr(Stdio::null());
     command
 }
@@ -222,21 +223,27 @@ fn command_in(program: &Path, folder: &Path) -> Command {
 /// The process: its end is that of all it started.
 struct Talk {
     process: Child,
-    input: ChildStdin,
+    /// To the thread that writes: a program that does not read is not to hold up a stop.
+    input: Sender<String>,
     _job: win::Job,
 }
 
 impl Talk {
     fn start(mut command: Command, tell: Sender<Into>) -> Option<Talk> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut process = command.spawn().ok()?;
-        // Until it is in there it could start another that is not; it has no time to.
-        let job = win::Job::around(&process);
-        let (input, output) = (process.stdin.take(), process.stdout.take());
-        let (Ok(job), Some(input), Some(output)) = (job, input, output) else {
-            let _ = process.kill();
-            return None;
-        };
+        let (mut process, job) = win::Job::start(&mut command, CREATE_NO_WINDOW).ok()?;
+        let (mut stdin, output) = (process.stdin.take()?, process.stdout.take()?);
+        let (input, lines) = channel::<String>();
+        let failed = tell.clone();
+        std::thread::spawn(move || {
+            for line in lines {
+                let said = stdin.write_all(line.as_bytes());
+                if said.and_then(|()| stdin.flush()).is_err() {
+                    let _ = failed.send(Into::Closed);
+                    return;
+                }
+            }
+        });
         std::thread::spawn(move || {
             let mut output = BufReader::new(output);
             loop {
@@ -264,13 +271,12 @@ impl Talk {
 
 /// Where what is said goes.
 trait Say {
-    fn say(&mut self, what: &Value) -> bool;
+    fn say(&mut self, what: &Value);
 }
 
 impl Say for Talk {
-    fn say(&mut self, what: &Value) -> bool {
-        let said = self.input.write_all(format!("{what}\n").as_bytes());
-        said.and_then(|()| self.input.flush()).is_ok()
+    fn say(&mut self, what: &Value) {
+        let _ = self.input.send(format!("{what}\n"));
     }
 }
 
@@ -349,7 +355,7 @@ fn run<S: Say>(
             }
             match told {
                 Told::Ready(_) => ready = true,
-                Told::Done => busy = false,
+                Told::Done | Told::Cut => busy = false,
                 _ => {}
             }
             let lost = matches!(told, Told::Lost(_));

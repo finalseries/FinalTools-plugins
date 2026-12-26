@@ -117,7 +117,11 @@ impl Tongue for Claude {
                 if !self.words.any {
                     self.words.add(words, heard);
                 }
-                heard.told.push(Told::Done);
+                heard.told.push(if said["stop_reason"] == "max_tokens" {
+                    Told::Cut
+                } else {
+                    Told::Done
+                });
             }
             _ => {}
         }

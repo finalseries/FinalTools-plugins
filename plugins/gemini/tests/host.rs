@@ -197,6 +197,8 @@ fn a_program_answers_in_the_panel() {
         let Action::Ui(tree) = done else {
             panic!("no tree")
         };
+        let lost = tree.find("lost").map(|n| &n.kind);
+        assert!(lost.is_none() && tree.acts("do", "copy"), "{who}: {lost:?}");
         let answer = tree.find("a.0").map(|n| &n.kind);
         println!(
             "{who}: first {first:?}, all {:?}, {trees} trees",

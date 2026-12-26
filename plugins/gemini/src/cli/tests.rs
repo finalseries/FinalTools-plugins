@@ -139,6 +139,9 @@ fn codex_is_understood() {
     ];
     let told = [words("一"), Told::Looking, words("\n\n二"), Told::Done];
     assert_eq!(hear(&mut codex, &lines).told, told);
+    let mut stopped = done(Value::Null);
+    stopped["params"]["turn"]["status"] = json!("interrupted");
+    assert_eq!(hear(&mut codex, &[stopped]).told, [Told::Cut]);
     let asks = json!({"id": 0, "method": "item/commandExecution/requestApproval", "params": {}});
     let heard = hear(&mut codex, &[asks]);
     assert_eq!(
@@ -187,6 +190,14 @@ fn the_grok_cli_is_understood() {
         hear(&mut grok, &lines).told,
         [Told::Looking, words("一"), Told::Done]
     );
+    for (reason, told) in [
+        ("max_tokens", Told::Cut),
+        ("max_turn_requests", Told::Cut),
+        ("end_turn", Told::Done),
+    ] {
+        let done = json!({"id": 10, "result": {"stopReason": reason}});
+        assert_eq!(hear(&mut grok, &[done]).told, [told]);
+    }
     let may = json!({"id": 5, "method": "session/request_permission", "params": {}});
     let said = hear(&mut grok, &[may]).say;
     assert_eq!(said[0]["result"]["outcome"]["outcome"], "cancelled");
@@ -215,12 +226,32 @@ fn a_question_is_no_command_and_names_no_file() {
     }
 }
 
+/// A folder of a test's own, which was not there before and is gone after it.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new() -> Folder {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let since = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("ft-ask-{}-{since}-{next}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        Folder(folder)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct Nobody;
 
 impl Say for Nobody {
-    fn say(&mut self, _: &Value) -> bool {
-        true
-    }
+    fn say(&mut self, _: &Value) {}
 }
 
 /// One that answers what it hears: the word itself, or its end.
@@ -302,20 +333,34 @@ fn one_that_is_not_there_says_so() {
         deep: false,
         wait: Duration::ZERO,
     };
-    let folder = std::env::temp_dir().join("ft-ask-test");
-    let _live = start("nobody.exe".into(), folder.clone(), wish, move |t| {
+    let folder = Folder::new();
+    let _live = start("nobody.exe".into(), folder.0.clone(), wish, move |t| {
         tell.send(t).is_ok()
     });
     let first = told.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(first, Told::Lost(Lost::Ended));
-    let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A program that never reads what it is told does not hold up its end.
+#[test]
+fn one_that_does_not_read_can_be_stopped() {
+    let folder = Folder::new();
+    let mut command = command_in(Path::new("ping"), &folder.0);
+    command.args(["-n", "60", "127.0.0.1"]);
+    let (tell, _heard) = channel();
+    let mut talk = Talk::start(command, tell).unwrap();
+    let began = Instant::now();
+    // Far more than the pipe holds.
+    talk.say(&json!("问".repeat(1 << 20)));
+    drop(talk);
+    assert!(began.elapsed() < Duration::from_secs(10));
 }
 
 /// The programs of this computer, with the accounts signed in there: it uses a little of what their plans give.
 #[test]
 #[ignore = "asks the signed-in programs"]
 fn the_programs_answer() {
-    let folder = std::env::temp_dir().join("ft-ask-live");
+    let folder = Folder::new();
     let only = std::env::var("FT_ASK_WHO").ok();
     for who in Who::ALL {
         if only.as_ref().is_some_and(|o| o != who.id()) {
@@ -330,7 +375,9 @@ fn the_programs_answer() {
             wait: Duration::ZERO,
         };
         let began = Instant::now();
-        let live = start(program, folder.clone(), wish, move |t| tell.send(t).is_ok());
+        let live = start(program, folder.0.clone(), wish, move |t| {
+            tell.send(t).is_ok()
+        });
         let hear = |until: &dyn Fn(&Told) -> bool| loop {
             let told = told.recv_timeout(Duration::from_secs(60)).unwrap();
             println!("{} {} ms: {told:?}", who.id(), began.elapsed().as_millis());
