@@ -62,6 +62,14 @@ cargo clippy --all-targets -- -D warnings
 cargo deny check                       # 许可证与来源（deny.toml 与 FinalTools 相同）
 ```
 
+反复调试宿主交互时，可先用 Cargo 为集成测试编好的程序，省去另一次发行版编译。在 PowerShell 中用子进程限定开关的作用范围：
+
+```powershell
+cmd /c "set FT_QUICK_HOST=1&& cargo test --locked -p currency --test host -- --nocapture"
+```
+
+把 `currency` 换成要调试的插件。调试版的速度、内存占用和断言与发行版不同。改动消息、请求或宿主后，提交前仍要在不开此开关的情况下跑上面的宿主测试。设置了 `CI` 时始终编译发行版。
+
 插件里不能有 git 依赖；新的依赖要在 `deny.toml` 的许可证允许清单内。
 
 ## 许可证

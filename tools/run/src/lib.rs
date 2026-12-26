@@ -20,8 +20,17 @@ pub fn workspace() -> PathBuf {
     std::path::absolute(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
 }
 
-/// The release program of `package`, built into a target folder of its own, the same build as tools/pack.sh's.
+/// The release program of `package`, built as in tools/pack.sh. For a local first pass only,
+/// FT_QUICK_HOST=1 runs the binary Cargo already built for this integration test.
 pub fn build(package: &str) -> PathBuf {
+    if std::env::var_os("CI").is_none() && std::env::var("FT_QUICK_HOST").as_deref() == Ok("1") {
+        let key = format!("CARGO_BIN_EXE_{package}-plugin");
+        let exe = std::env::var_os(&key)
+            .unwrap_or_else(|| panic!("run the host test with Cargo for {key}"));
+        eprintln!("FT_QUICK_HOST=1: using {key}, skipping the release build");
+        return exe.into();
+    }
+
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut command = Command::new(cargo);
     command
