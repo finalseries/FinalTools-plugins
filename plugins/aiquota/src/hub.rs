@@ -823,8 +823,10 @@ mod tests {
     use super::*;
     use crate::service::{Card, Limit};
     use crate::testing::{lock, Folder, World};
-    use ft_plugin_guest::core::protocol::{FromPlugin, Gauge, Glow, GlowLook};
-    use ft_plugin_guest::core::ui::{Dial, Kind, Tree};
+    use ft_plugin_guest::core::protocol::{
+        FromPlugin, Gauge, Glow, GlowLook, Ring, MAX_GAUGE_TEXT,
+    };
+    use ft_plugin_guest::core::ui::{Dial, DialLine, Kind, Tree};
     use ft_plugin_guest::sent;
     use std::os::windows::fs::OpenOptionsExt;
     use std::time::Instant;
@@ -966,6 +968,11 @@ mod tests {
         settled(hub)
     }
 
+    fn lines(dial: &Dial) -> Vec<String> {
+        let line = |l: &DialLine| format!("{} {}", l.left, l.right);
+        dial.lines.iter().map(line).collect()
+    }
+
     fn press(hub: &Arc<Hub>, account: Account, button: &str) {
         let (list, row, button) = ("dials".into(), account.to_string(), button.into());
         hub.event(&Event::RowButton { list, row, button });
@@ -1003,6 +1010,123 @@ mod tests {
             }
         }
         panic!("the dials did not return");
+    }
+
+    /// The logos FinalTools has after each step, of which none may be a blank square: it lets go of what a tree does not show,
+    /// and of all of them with the panel.
+    #[test]
+    fn every_way_back_to_a_page_brings_its_logos() {
+        let folder = Folder::new();
+        let world = world(&[
+            (CODEX, Ok(with_card(24.0, &[("a", DAY)]))),
+            (CLAUDE, Ok(said("c@example.com", vec![week(50.0)]))),
+            (GROK, Ok(said("", vec![week(76.0)]))),
+            (GEMINI, Ok(said("g@example.com", vec![week(87.0)]))),
+        ]);
+        let hub = hub(&folder, &world);
+        let wait = || {
+            let by = Instant::now() + Duration::from_secs(20);
+            while hub.state().now.values().any(|of| of.busy) {
+                assert!(Instant::now() < by);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let mut screen = shown_pictures::Screen::default();
+        let mut sees = |logos: usize| {
+            wait();
+            screen.take(&sent());
+            assert!(screen.blank().is_empty());
+            assert_eq!(screen.pictures().count(), logos);
+        };
+        let clicked = |id: &str| hub.event(&Event::Clicked { id: id.into() });
+        hub.open();
+        sees(4);
+        press(&hub, CODEX, "card");
+        sees(1);
+        press(&hub, CODEX, "back");
+        sees(4);
+        for _ in 0..2 {
+            clicked("edit");
+            sees(4);
+            clicked("remind");
+            sees(1);
+            // Another theme, on a page with one of them, and then on one with all.
+            hub.theme();
+            sees(1);
+            clicked("edit");
+            sees(4);
+            clicked("done");
+            sees(4);
+            hub.theme();
+            sees(4);
+        }
+        // The panel goes in the middle of a card, and comes again with nothing kept for it.
+        press(&hub, CODEX, "card");
+        sees(1);
+        hub.close();
+        hub.look(true);
+        wait();
+        assert_eq!(seen().tree, None);
+        screen = shown_pictures::Screen::default();
+        hub.open();
+        wait();
+        screen.take(&sent());
+        assert_eq!((screen.blank(), screen.pictures().count()), (vec![], 4));
+    }
+
+    #[test]
+    fn a_gauge_says_each_limit_on_a_line_of_its_card() {
+        let folder = Folder::new();
+        let five = Limit::new(300, 18.0, Some(NOW + 3_600));
+        let long = Limit::new(WEEK, 61.0, Some(NOW + 5 * DAY));
+        let mail = format!("{}\n@example.com", "a".repeat(100));
+        let world = world(&[
+            (CLAUDE, Ok(said("a@example.com", vec![five, long]))),
+            (CODEX, Ok(with_card(24.0, &[("x", DAY)]))),
+            (GROK, Err(Failure::Silent)),
+            (GEMINI, Ok(said(&mail, vec![week(87.0)]))),
+        ]);
+        let hub = hub(&folder, &world);
+        let first = settled(&hub);
+        let card = |seen: &Seen, k: usize| seen.gauges[k].card.clone().unwrap();
+        assert_eq!(card(&first, 0).foot, "正在查询……");
+        hub.look(false);
+        let now = settled(&hub);
+        assert!(now.gauges.iter().all(|g| g.card.as_ref().unwrap().fits()));
+        let claude = card(&now, 0);
+        assert_eq!(
+            [&*claude.title, &claude.subtitle],
+            ["Claude", "a@example.com"]
+        );
+        let said: Vec<_> = claude
+            .lines
+            .iter()
+            .map(|l| [&*l.left, &l.right, &l.note])
+            .collect();
+        let wanted = [
+            ["本周", "61%", "周三 12:00 重置"],
+            ["5 小时", "18%", "今天 13:00 重置"],
+        ];
+        assert_eq!(said, wanted);
+        let rings: Vec<Ring> = claude.lines.iter().filter_map(|l| l.ring).collect();
+        assert_eq!(rings, now.gauges[0].rings);
+        assert_eq!(claude.foot, "");
+        assert_eq!(card(&now, 1).foot, "重置卡还剩 24 小时");
+        let grok = card(&now, 2);
+        assert_eq!((grok.lines.len(), &*grok.foot), (0, "Grok CLI 没有回应"));
+        // It has room for so much of an address, and for one line.
+        let mail = card(&now, 3).subtitle;
+        assert_eq!(mail.chars().count(), MAX_GAUGE_TEXT);
+        assert!(mail.ends_with("a…"));
+
+        world.now.store(NOW + 3_000, Ordering::Relaxed);
+        lock(&world.says).insert(CODEX, Err(Failure::Unknown));
+        lock(&world.says).insert(GEMINI, Err(Failure::Unknown));
+        let old = click(&hub, "again");
+        let foot = "重置卡还剩 23 小时 · 今天 12:00 查到";
+        assert_eq!(card(&old, 1).foot, foot);
+        let foot = "没有从 Antigravity CLI 查到额度，这是今天 12:00 的";
+        assert_eq!(card(&old, 3).foot, foot);
     }
 
     fn asked(world: &World) -> Vec<Account> {
@@ -1335,12 +1459,13 @@ mod tests {
         };
         assert_eq!(dial.title, "使用 1 张重置卡？");
         assert_eq!(dial.subtitle, "ChatGPT · a@example.com");
-        assert!(dial.note.contains("从 24% 恢复到 100%"), "{}", dial.note);
-        assert!(
-            dial.note.ends_with("你有 2 张，这张明天 12:00 到期。"),
-            "{}",
-            dial.note
-        );
+        let wanted = [
+            "本周额度 24% → 100%",
+            "重置卡 2 张 → 1 张",
+            "这张到期 明天 12:00",
+        ];
+        assert_eq!(lines(dial), wanted);
+        assert_eq!(dial.note, "用掉后不能撤回，每周重置的时间也会改变");
         assert_eq!(*lock(&world.used), []);
 
         let querying = lock(&world.asked);
@@ -1362,7 +1487,10 @@ mod tests {
         assert!(!hub.state().now(CODEX).busy);
         drop(held);
         let unsure = settled(&hub);
-        assert_eq!(unsure.dials()[0].title, "没有收到确认");
+        let dial = &unsure.dials()[0];
+        assert_eq!(dial.title, "没有收到确认");
+        assert_eq!(lines(dial)[0], "重置卡 不知道有没有用掉");
+        assert_eq!(dial.note, "再按一次只会确认同一张，不会多用一张");
         let used = lock(&world.used).clone();
         assert_eq!(used.len(), 1, "a second press does nothing");
         assert_eq!(used[0].card.as_deref(), Some("soon"));
@@ -1373,20 +1501,24 @@ mod tests {
         let unsent = settled(&hub);
         let dial = &unsent.dials()[0];
         assert_eq!(dial.title, "这次没有问成");
-        assert!(dial.note.contains("还是不知道"), "{}", dial.note);
+        assert_eq!(lines(dial), ["重置卡 还是不知道有没有用掉"]);
         assert_eq!(store.read().unwrap().pending, used);
 
         let next = self::hub(&folder, &world);
         next.open();
         settled(&next);
         press(&next, CODEX, "card");
-        assert_eq!(settled(&next).dials()[0].title, "再确认一次？");
+        let again = settled(&next);
+        let dial = &again.dials()[0];
+        assert_eq!(dial.title, "再确认一次？");
+        let wanted = ["上次 没有收到 Codex 的确认", "这张到期 明天 12:00"];
+        assert_eq!(lines(dial), wanted);
         lock(&world.says).insert(CODEX, Ok(with_card(100.0, &[("later", 9 * DAY)])));
         press(&next, CODEX, "use");
         let done = settled(&next);
         let dial = &done.dials()[0];
         assert_eq!(dial.title, "已经重置");
-        assert_eq!(dial.note, "本周额度现在还剩 100%。\n重置卡还有 1 张。");
+        assert_eq!(lines(dial), ["本周额度 100%", "重置卡 还有 1 张"]);
         assert_eq!((dial.id.as_str(), dial.rings[0].value), ("codex", 100));
         let used = lock(&world.used).clone();
         assert!(
@@ -1415,7 +1547,9 @@ mod tests {
         press(&next, CODEX, "card");
         *lock(&world.outcomes) = vec![Outcome::Nothing];
         press(&next, CODEX, "use");
-        assert_eq!(settled(&next).dials()[0].title, "现在用不了");
+        let nothing = settled(&next);
+        assert_eq!(nothing.dials()[0].title, "现在用不了");
+        assert_eq!(lines(&nothing.dials()[0])[1], "重置卡 没有用掉");
         assert_ne!(lock(&world.used)[4].key, used[0].key);
     }
 
@@ -1460,11 +1594,8 @@ mod tests {
             let seen = settled(&hub);
             let dial = &seen.dials()[0];
             assert_eq!(dial.title, "已经重置");
-            assert!(
-                dial.note.contains("更新") && !dial.note.contains(['%', '张']),
-                "{}",
-                dial.note
-            );
+            assert!(dial.note.contains("更新"), "{}", dial.note);
+            assert_eq!(lines(dial), ["新的额度 还没有查到"]);
             assert!(dial.rings.is_empty() && seen.gauges[0].rings.is_empty());
             let kept = Store::new(folder.0.clone()).read().unwrap();
             assert!(kept.pending.is_empty() && !kept.said.contains_key(&CODEX));
@@ -1489,9 +1620,10 @@ mod tests {
             let dial = &seen.dials()[0];
             assert_eq!(dial.title, "已经重置");
             if mail == Some("a@example.com") {
-                assert!(dial.note.contains("100%") && dial.note.contains("0 张"));
+                assert_eq!(lines(dial), ["本周额度 100%", "重置卡 没有了"]);
             } else {
-                assert!(dial.rings.is_empty() && !dial.note.contains(['%', '张']));
+                assert!(dial.rings.is_empty());
+                assert_eq!(lines(dial), ["新的额度 还没有查到"]);
             }
         }
     }
