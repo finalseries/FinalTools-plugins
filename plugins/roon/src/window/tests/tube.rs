@@ -92,6 +92,19 @@ fn the_arrows_go_from_one_source_to_the_other(cx: &mut TestAppContext) {
     board.update(cx, |b, cx| b.typed("", cx));
     press("left", &board, cx);
     assert_eq!(t.ordered(), [Order::Source(Source::Roon)]);
+    // The address of a server is typed too.
+    from(Source::Roon, &t, &board, cx);
+    let found = News::Found {
+        servers: vec![],
+        failed: None,
+    };
+    t.news(found, &board, cx);
+    board.update(cx, |b, cx| b.typed("192.168.1.5", cx));
+    press("right", &board, cx);
+    assert_eq!(t.ordered(), []);
+    board.update(cx, |b, cx| b.typed("", cx));
+    press("right", &board, cx);
+    assert_eq!(t.ordered(), [Order::Source(Source::YouTube)]);
 }
 
 #[gpui::test]

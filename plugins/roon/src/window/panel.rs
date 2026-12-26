@@ -181,7 +181,9 @@ impl Board {
         }
         let query = self.panel.as_ref().map(|p| p.query.clone());
         let query = query.unwrap_or_default();
-        let plain = query.is_empty() && self.over.is_none() && !self.keys;
+        let panel = self.panel.as_ref();
+        let empty = panel.is_some_and(|p| p.query.is_empty() && p.address.is_empty());
+        let plain = empty && self.over.is_none() && !self.keys;
         let plain = plain && self.finder.opened().is_none() && !held;
         match (ctrl, key.as_str()) {
             _ if *alt || *win => return,
@@ -751,12 +753,10 @@ impl Board {
             .children(self.library_pill(cx))
             .children(radio)
             .child(self.more_button(cx));
-        let body = match tab {
-            _ if before.is_some() => {
-                before.map_or_else(|| div().into_any_element(), |view| self.before(view, cx))
-            }
-            Tab::Words => self.words(live, window, cx),
-            Tab::Next => {
+        let body = match (before, tab) {
+            (Some(view), _) => self.before(view, cx),
+            (None, Tab::Words) => self.words(live, window, cx),
+            (None, Tab::Next) => {
                 let (list, count) = self.next_up(live, cx);
                 let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));
                 let list = div().flex_1().min_h_0().px(px(16.)).flex().child(list);
