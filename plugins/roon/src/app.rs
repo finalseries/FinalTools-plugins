@@ -184,7 +184,7 @@ impl Desk {
                 let Some((_, engine, remote)) = self.window.take() else {
                     return;
                 };
-                lock(&engine).close();
+                lock(&engine).window_closed();
                 // Until then FinalTools does not take a newer version of itself or of this.
                 remote.close();
                 self.strip(cx).await;
@@ -253,7 +253,7 @@ impl Desk {
                     "没能打开窗口，请再试一次",
                     ft_plugin_guest::core::protocol::Level::Warning,
                 );
-                lock(&engine).close();
+                lock(&engine).window_closed();
                 remote.close();
                 self.strip(cx).await;
             }

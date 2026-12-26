@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use core::library::Library;
 use core::{zone, Core, ID, TOKEN};
 use ft_plugin_guest::core::protocol::SaveOutcome;
+use ft_plugin_guest::core::strip::Act;
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use roon::kept::{Kept, Store};
@@ -184,10 +185,17 @@ fn it_plays_searches_and_ends() {
     assert_eq!(both, ["search 专辑", "search 專輯"]);
     println!("open: {:.1} MB", run.memory() as f64 / 1e6);
 
-    // FinalTools hears of it when the window is closed, the server is left, and the process stays.
+    // FinalTools hears of it when the window is closed. The process stays, and what plays is still shown over its input box
+    // and can be paused there.
     post(window, WM_CLOSE, 0, 0);
     run.wait(SOON, |a| matches!(a, Action::Close));
-    wait("");
+    let is_strip = |a: &Action| matches!(a, Action::Strip(Some((s, _))) if s.title == "歌");
+    run.wait(SOON, is_strip);
+    let play = Act::Pressed {
+        button: "play".into(),
+    };
+    run.tell(|h| h.strip(play));
+    wait("control");
     until("end of the window", || own().is_none().then_some(()));
     // What drew it goes too.
     let closed = until("memory given back", || {
@@ -199,7 +207,6 @@ fn it_plays_searches_and_ends() {
     // It comes again, and ends with FinalTools.
     run.tell(|h| h.open(Some(Record::Data(kept.write()))));
     until("second window", own);
-    wait("get_image");
     run.quit();
     wait("");
     until("end of the window", || own().is_none().then_some(()));

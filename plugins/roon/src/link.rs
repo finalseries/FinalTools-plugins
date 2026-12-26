@@ -27,6 +27,8 @@ const PAIRING: &str = "com.roonlabs.pairing:1";
 const PING: &str = "com.roonlabs.ping:1";
 /// The first port a Roon Server tries, for an address typed without one.
 const USUAL_PORT: u16 = 9330;
+/// After so many attempts for nothing they are made less often, until the person looks.
+const TRIES: u32 = 20;
 /// How large a cover is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
@@ -130,6 +132,8 @@ pub enum Order {
     Keys(Keys),
     /// How the window is to be the next time.
     Look(Look),
+    /// The person looks: no longer rest between two attempts.
+    Now,
     Choose(Server),
     /// A server's address as typed.
     Address(String),
@@ -207,6 +211,8 @@ pub enum Input {
 pub struct Patience {
     /// Between two attempts.
     pub rest: Duration,
+    /// The same after [`TRIES`] of them: the server may be off, or the computer elsewhere, for days.
+    pub long: Duration,
     /// Until a server without an answer to the registration is taken to wait for the person.
     pub enable: Duration,
     /// Until a server that was sent a token and says nothing is asked again without it: one whose leave was taken back
@@ -221,6 +227,7 @@ impl Default for Patience {
     fn default() -> Patience {
         Patience {
             rest: Duration::from_secs(3),
+            long: Duration::from_secs(30),
             enable: Duration::from_millis(700),
             token: Duration::from_secs(5),
             silence: Duration::from_secs(10),
@@ -254,6 +261,8 @@ pub struct Link<W> {
     /// Leave the token out of the next registration.
     without_token: bool,
     connections: u64,
+    /// Attempts since a server was there, or the person looked.
+    tries: u32,
 }
 
 enum End {
@@ -326,6 +335,7 @@ impl<W: Way> Link<W> {
             choosing: false,
             without_token: false,
             connections: 0,
+            tries: 0,
         }
     }
 
@@ -381,12 +391,21 @@ impl<W: Way> Link<W> {
 
     /// Lets some time go by, unless the person wants something.
     fn rest(&mut self) -> End {
-        let by = Instant::now() + self.patience.rest;
+        self.tries += 1;
+        let rest = match self.tries > TRIES {
+            true => self.patience.long,
+            false => self.patience.rest,
+        };
+        let by = Instant::now() + rest;
         loop {
             match self
                 .inputs
                 .recv_timeout(by.saturating_duration_since(Instant::now()))
             {
+                Ok(Input::Order(Order::Now)) => {
+                    self.tries = 0;
+                    return End::Again;
+                }
                 Ok(Input::Order(order)) => {
                     if let Some(end) = self.order(order) {
                         return end;
@@ -711,6 +730,7 @@ impl<W: Way> Link<W> {
             self.typed = None;
             self.save();
         }
+        self.tries = 0;
         if talk.registered.replace(Instant::now()).is_none() {
             talk.ask(
                 TRANSPORT,
@@ -880,6 +900,7 @@ mod tests {
     const SOON: Duration = Duration::from_secs(10);
     const HASTY: Patience = Patience {
         rest: Duration::from_millis(50),
+        long: Duration::from_millis(200),
         enable: Duration::from_millis(100),
         token: Duration::from_millis(1500),
         silence: Duration::from_secs(30),

@@ -372,8 +372,13 @@ impl Board {
     }
 
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let front = self.player().look().front;
+        let (look, strip) = {
+            let player = self.player();
+            (player.look(), player.has_strip())
+        };
+        let front = look.front;
         let front_ = cx.listener(|board, _: &ClickEvent, window, cx| board.front(window, cx));
+        let lyrics = cx.listener(|board, _: &ClickEvent, _, cx| board.lyrics(cx));
         let keys = cx.listener(|board, _: &ClickEvent, _, cx| {
             (board.over, board.keys) = (None, true);
             cx.notify();
@@ -383,12 +388,27 @@ impl Board {
             board.player().order(Order::Leave);
             cx.notify();
         });
-        let lines = vec![
+        let mut lines = vec![
             item("keys", "全局快捷键", false).on_click(keys),
             item("front", "保持在最前面", front).on_click(front_),
+        ];
+        if strip {
+            // Said before it is switched on.
+            let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
+            let told = told
+                .text_color(theme::soft())
+                .child("歌名、歌手、专辑和时长会发给 lrclib.net，歌词显示在输入框上方");
+            lines.extend([
+                rule().id("rule-lyrics"),
+                item("lyrics", "显示歌词", look.lyrics).on_click(lyrics),
+                told.id("told-lyrics")
+                    .debug_selector(|| "told-lyrics".into()),
+            ]);
+        }
+        lines.extend([
             rule().id("rule"),
             item("leave", "更换 Roon Server", false).on_click(leave),
-        ];
+        ]);
         let right = window.viewport_size().width - px(12. + MENU);
         menu(point(right, px(46.)), lines)
     }

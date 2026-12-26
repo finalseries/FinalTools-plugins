@@ -35,20 +35,31 @@ Roon 的迷你播放器，有自己的窗口：左边是正在播放的歌曲，
 | Ctrl+Shift+M | 收起或展开 |
 | Esc | 退回一步，最后关掉窗口 |
 
+## 输入框上方的条
+
+叫出 FinalTools 时，输入框上方有一条正在播放的音乐：封面、歌名、上一首 / 播放 / 下一首、进度，以及在哪里播放。不占用输入框，照样直接打字。
+
+- 按封面或歌名打开窗口；按音箱的名字展开清单，可以换音箱、一起播放、把音乐搬过去和调音量。
+- 没有正在播放的歌曲，或没有连上 Roon Server 时，没有这一条。
+- **歌词**：窗口的「更多 → 显示歌词」打开后，第二行跟着唱到的地方显示。一开始是关着的，因为 Roon 不提供歌词，要到 [lrclib.net](https://lrclib.net) 查。那里没有带时间的歌词时，第二行还是专辑名。直播没有歌词。
+- 要支持这一条的 FinalTools，并打开「已安装」里的「在后台运行」。旧版的 FinalTools 里没有这一条，其他功能照常。
+
 ## 全局快捷键
 
 「更多 → 全局快捷键」可以给「播放 / 暂停」「上一首」「下一首」各设一个：按一下右边的格子，再按下要用的键，例如 `Ctrl+Alt+P`。一开始都是空的；Backspace 清除。
 
 - 要有 Ctrl、Alt、Shift、Win 里的至少两个，再加一个字母、数字、F1 到 F24、方向键、Space、Home、End、PageUp、PageDown、Insert 或 Delete。
 - 被别的程序占用的会写在旁边，换一个就好。
-- 控制的是窗口最后显示的区域。没有打开窗口时，按下才去连 Roon Server，一分钟没有再按就断开。八秒内连不上就放弃，不会过一阵子才突然开始播放。
-- 要靠 FinalTools「已安装」里的「在后台运行」。关掉它，快捷键就只在窗口开着时有效。没有设快捷键时，后台什么也不做，也不连线。
+- 控制的是窗口最后显示的区域。没有连着 Roon Server 时，按下才去连，一分钟没有再按就断开。八秒内连不上就放弃，不会过一阵子才突然开始播放。
+- 要靠 FinalTools「已安装」里的「在后台运行」。关掉它，快捷键就只在窗口开着时有效。没有设快捷键，也没有在 Roon 里启用过时，后台什么也不做，也不连线。
 
 ## 它连接什么
 
-- 打开窗口时，向局域网询问有哪些 Roon Server（UDP 9003，组播和广播），然后只和选中的那一台连线（明文 WebSocket，这是 Roon 扩展的连接方式）。不连接互联网。
-- 关掉窗口就断线，插件留在后台等快捷键。在「已安装」里关掉「在后台运行」，关掉窗口后插件就结束。
-- 记住的有：用过的 Roon Server 的编号、地址和它发的授权码，选中的设备，以及快捷键。由 FinalTools 加密保存，随插件一起移除。设了快捷键时，插件自己的文件夹里另有一份，同样按 Windows 账户加密，因为没有打开窗口时 FinalTools 不会把记录交给插件。
+- 打开窗口时，向局域网询问有哪些 Roon Server（UDP 9003，组播和广播），然后只和选中的那一台连线（明文 WebSocket，这是 Roon 扩展的连接方式）。
+- 在 Roon 里启用之后，为了输入框上方的条，FinalTools 开着时就和那一台保持连线，关掉窗口也不断开。断了会重连，连不上时越试越慢，最后每 30 秒一次。旧版的 FinalTools 没有这一条，关掉窗口就断线。
+- 只有打开了「显示歌词」才连接互联网：每首歌向 lrclib.net 查一次（HTTPS），发出去的是歌名、歌手、专辑和时长，没有别的。停留不到一秒就切走的歌不查。查到的只留在内存里。
+- 在「已安装」里关掉「在后台运行」，关掉窗口后插件就结束。
+- 记住的有：用过的 Roon Server 的编号、地址和它发的授权码，选中的设备，窗口的样子、要不要歌词，以及快捷键。由 FinalTools 加密保存，随插件一起移除。设了快捷键，或在 Roon 里启用之后，插件自己的文件夹里另有一份，同样按 Windows 账户加密，因为没有打开窗口时 FinalTools 不会把记录交给插件。
 
 ## 开发
 
@@ -71,8 +82,10 @@ cargo run -p roon --example demo -- light playing   # 只看窗口，用虚构�
 | `src/zones.rs` | 播放区域、设备与音量 |
 | `src/keys.rs` | 快捷键：哪个做什么，怎么读打进去的字 |
 | `src/away.rs` | 快捷键按下之后：有窗口就交给窗口，没有就自己连线、执行、离开 |
-| `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶。只有这里有 `unsafe` |
+| `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶。只有这里和 `src/net.rs` 有 `unsafe` |
+| `src/strip.rs` | 输入框上方的条：上面有什么，按下之后做什么。画它的是 FinalTools |
+| `src/lyrics.rs`、`src/net.rs` | 歌词：向 lrclib.net 问什么、怎么读，以及用 Windows 自带的 WinHTTP 去问 |
 | `src/app.rs` | 程序本身：FinalTools 说的话交给窗口。第一次打开窗口才启动 GPUI，关掉时把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
 | `src/window/` | 窗口：`now.rs` 左边，`list.rs` 右边，`over.rs` 音箱清单和菜单，`covers.rs` 封面和它的颜色 |
 
-依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测。
+依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。

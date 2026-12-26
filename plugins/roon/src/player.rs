@@ -4,6 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -12,6 +13,7 @@ use crate::finder::Told;
 use crate::kept::Look;
 use crate::keys::{Keys, Press};
 use crate::link::{Input, News, Order, Side};
+use crate::lyrics::{Song as Sung, Words};
 use crate::queue::Queued;
 use crate::sood::Server;
 use crate::zones::{near, Lines, Output, Playing, Volume, Zone, Zones};
@@ -54,7 +56,26 @@ pub struct Player {
     /// How often the server was lost. What was asked for before does not come.
     losses: u64,
     told: Vec<Told>,
+    /// The window is open, which takes the pictures and what there is to say.
+    pub watched: bool,
+    /// The cover for the strip over FinalTools' input box, while there is to be one.
+    cover: Option<Cover>,
+    /// The words of this song, as [`crate::lyrics::follow`] found them.
+    words: Option<(Sung, Words)>,
     closed: bool,
+}
+
+/// The requests for the strip's covers begin here: the window counts its own from 1.
+const COVERS: u64 = 1 << 63;
+
+#[derive(Default)]
+struct Cover {
+    /// The one that is there, until the next is.
+    here: Option<Arc<Vec<u8>>>,
+    /// Of what plays, and the number it was asked for with while it is waited for.
+    key: Option<String>,
+    ask: Option<u64>,
+    asks: u64,
 }
 
 type Song = (String, Lines, Option<f64>);
@@ -89,7 +110,7 @@ pub struct Queue {
 #[derive(Clone)]
 pub enum Items {
     Waited,
-    Told(std::sync::Arc<Vec<Queued>>),
+    Told(Arc<Vec<Queued>>),
     /// The server does not tell them.
     None,
 }
@@ -138,6 +159,9 @@ impl Player {
             pictures: Vec::new(),
             losses: 0,
             told: Vec::new(),
+            watched: false,
+            cover: None,
+            words: None,
             closed: false,
         }
     }
@@ -150,6 +174,71 @@ impl Player {
     /// It is over, and takes no hotkey any more.
     pub fn close(&mut self) {
         self.closed = true;
+        (self.bell)();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// From now on the cover of what plays is there for the strip.
+    pub fn want_covers(&mut self) {
+        self.cover.get_or_insert_default();
+    }
+
+    /// Whether there is to be a strip.
+    pub fn has_strip(&self) -> bool {
+        self.cover.is_some()
+    }
+
+    /// The strip's, as the server sent it.
+    pub fn cover(&self) -> Option<Arc<Vec<u8>>> {
+        self.cover.as_ref()?.here.clone()
+    }
+
+    /// The song whose words are wanted. None while they are switched off, and for a stream.
+    pub fn sung(&self) -> Option<Sung> {
+        let playing = self.live()?.playing.as_ref()?;
+        Sung::of(playing).filter(|_| self.look.lyrics)
+    }
+
+    /// The words of what plays, once they are known.
+    pub fn words(&self) -> Option<&Words> {
+        let (of, words) = self.words.as_ref()?;
+        (self.sung()? == *of).then_some(words)
+    }
+
+    /// These are the words of that song.
+    pub fn learn(&mut self, song: Sung, words: Words) {
+        self.words = Some((song, words));
+        (self.bell)();
+    }
+
+    fn follow_cover(&mut self) {
+        if self.cover.is_none() {
+            return;
+        }
+        let playing = self.live().and_then(|z| z.playing.as_ref());
+        let (live, key) = (self.live().is_some(), playing.and_then(|p| p.image.clone()));
+        let Some(cover) = &mut self.cover else { return };
+        if !live {
+            // What was on its way does not come.
+            if cover.ask.take().is_some() {
+                cover.key = None;
+            }
+        } else if cover.key != key {
+            cover.key = key.clone();
+            cover.ask = None;
+            match key {
+                Some(key) => {
+                    let ask = COVERS + cover.asks;
+                    (cover.asks, cover.ask) = (cover.asks + 1, Some(ask));
+                    let side = Side::Small;
+                    self.order(Order::Picture { key, side, ask });
+                }
+                None => cover.here = None,
+            }
+        }
     }
 
     pub fn news(&mut self, news: News) {
@@ -198,7 +287,16 @@ impl Player {
                 side,
                 ask,
                 picture,
-            } => self.pictures.push((key, side, ask, picture)),
+            } => match &mut self.cover {
+                Some(cover) if ask >= COVERS => {
+                    if cover.ask == Some(ask) {
+                        (cover.ask, cover.here) = (None, picture.map(Arc::new));
+                    }
+                }
+                // Nobody would take it.
+                Some(_) if !self.watched => {}
+                _ => self.pictures.push((key, side, ask, picture)),
+            },
             News::Moved { ask } => {
                 if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) {
                     self.order(Order::Keep(output.clone()));
@@ -252,6 +350,7 @@ impl Player {
             }
         }
         self.count_songs();
+        self.follow_cover();
         (self.bell)();
     }
 
@@ -327,6 +426,7 @@ impl Player {
         if self.look != look {
             self.look = look;
             self.order(Order::Look(look));
+            (self.bell)();
         }
     }
 

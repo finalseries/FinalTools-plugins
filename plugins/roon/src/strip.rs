@@ -1,0 +1,570 @@
+//! What FinalTools shows over its input box: what plays, its transport, and where it plays. FinalTools draws it; this says
+//! what is on it, and does what the person does there.
+
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ft_plugin_guest::core::protocol::Level;
+use ft_plugin_guest::core::strip::{
+    Act, Amount, Button, Choice, Icon, Item, ItemButton, Line, Progress, Strip, MAX_ITEMS,
+    MAX_LABEL, MAX_LENGTH, MAX_TEXT, STEPS,
+};
+use ft_plugin_guest::Remote;
+
+use crate::lock;
+use crate::lyrics::Words;
+use crate::player::Player;
+use crate::zones::{Output, State, Zone};
+
+/// While a volume is held it is followed this often.
+const FOLLOWS: Duration = Duration::from_millis(100);
+/// The server tells whole seconds, about when they begin. This far from what FinalTools counted, it is told anew.
+const OFF: u32 = 400;
+
+/// At most `most` characters of it.
+fn cut(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
+fn button(id: &str, icon: Icon, label: &str, enabled: bool) -> Button {
+    Button {
+        id: id.into(),
+        icon,
+        label: label.into(),
+        strong: false,
+        enabled,
+    }
+}
+
+/// One of the outputs that play it.
+fn output(o: &Output, alone: bool) -> Item {
+    let volume = o.volume.as_ref();
+    let part = volume.and_then(|v| Some((v, v.part()?)));
+    let amount = part.map(|(v, part)| Amount {
+        value: (part * f64::from(STEPS)).round() as u16,
+        text: match v.muted {
+            Some(true) => "静音".into(),
+            _ => cut(&v.shown().unwrap_or_default(), MAX_LABEL),
+        },
+    });
+    let parts = ItemButton {
+        id: "part".into(),
+        label: "移出".into(),
+    };
+    Item {
+        id: format!("o-{}", o.id),
+        title: cut(&o.name, MAX_TEXT),
+        on: true,
+        amount,
+        buttons: if alone { vec![] } else { vec![parts] },
+        ..Item::default()
+    }
+}
+
+/// Another zone: to be shown when it plays something of its own, or to go on in; and to play along.
+fn other(z: &Zone, moves: bool, joins: bool) -> Item {
+    let button = |id: &str, label: &str| ItemButton {
+        id: id.into(),
+        label: label.into(),
+    };
+    let plays = z.state == State::Playing;
+    let song = z.playing.as_ref().and_then(|p| p.lines.line1.as_ref());
+    let mut buttons = Vec::new();
+    if joins {
+        buttons.push(button("join", "一起播放"));
+    }
+    if plays {
+        buttons.push(button("show", "切换"));
+    } else if moves {
+        buttons.push(button("move", "转到这里"));
+    }
+    Item {
+        id: format!("z-{}", z.id),
+        title: cut(&z.name, MAX_TEXT),
+        detail: match (plays, song) {
+            (true, Some(song)) => cut(&format!("正在播放「{song}」"), MAX_TEXT),
+            (true, None) => "正在播放".into(),
+            _ => String::new(),
+        },
+        buttons,
+        ..Item::default()
+    }
+}
+
+/// What there is to show now; None while nothing is played, or there is no telling. The progress is as the server told it.
+pub fn of(player: &Player) -> Option<Strip> {
+    let zone = player.live()?;
+    let playing = zone.playing.as_ref()?;
+    let lines = &playing.lines;
+    let line = |l: &Option<String>| cut(l.as_deref().unwrap_or_default(), MAX_TEXT);
+    let moves = zone.state == State::Playing;
+    let ms = |s: f64| (s.max(0.0) * 1000.0).min(f64::from(MAX_LENGTH)) as u32;
+    let progress = playing.length.filter(|l| *l > 0.0).map(|length| Progress {
+        at: ms(playing.position.unwrap_or(0.0)),
+        of: ms(length),
+        moves,
+        seeks: zone.seek,
+    });
+    // Words without times are for the window: there is no telling which is sung.
+    let sung = match player.words() {
+        Some(Words::Timed(all)) if progress.is_some() => {
+            let line = |(at, text): &(u32, String)| Line {
+                at: *at,
+                text: text.clone(),
+            };
+            all.iter().map(line).collect()
+        }
+        _ => vec![],
+    };
+    let (main, icon, label) = match zone.main() {
+        Some("pause") => ("pause", Icon::Pause, "暂停"),
+        Some("stop") => ("stop", Icon::Stop, "停止"),
+        _ => ("play", Icon::Play, "播放"),
+    };
+    let main = Button {
+        strong: true,
+        ..button(main, icon, label, zone.main().is_some())
+    };
+    let joinable = player.joinable();
+    let zones = player.view().zones();
+    let all = zones.iter().flat_map(|z| &z.all);
+    let others = all.filter(|z| z.id != zone.id).map(|z| {
+        let joins = matches!(&z.outputs[..], [one] if joinable.iter().any(|j| j.1.id == one.id));
+        other(z, zone.queue != Some(0), joins)
+    });
+    let alone = zone.outputs.len() < 2;
+    let items = zone.outputs.iter().map(|o| output(o, alone)).chain(others);
+    Some(Strip {
+        title: line(&lines.line1.clone().or(Some("未知曲目".into()))),
+        detail: line(&lines.line2),
+        text: line(&lines.line3),
+        lines: sung,
+        note: if progress.is_none() && moves {
+            "直播".into()
+        } else {
+            String::new()
+        },
+        progress,
+        choice: Some(Choice {
+            label: cut(&zone.name, MAX_TEXT),
+            title: "在哪里播放".into(),
+            items: items.take(MAX_ITEMS).collect(),
+        }),
+        buttons: vec![
+            button("previous", Icon::Previous, "上一首", zone.previous),
+            main,
+            button("next", Icon::Next, "下一首", zone.next),
+        ],
+        ..Strip::default()
+    })
+}
+
+/// The person did this. What is not there any more is passed over by the player.
+pub fn did(player: &mut Player, act: &Act) {
+    let own = |item: &str, kind: &str| item.strip_prefix(kind).map(String::from);
+    match act {
+        Act::Pressed { button } => {
+            let all = ["previous", "play", "pause", "stop", "next"];
+            if let Some(what) = all.into_iter().find(|w| w == button) {
+                player.control(what);
+            }
+        }
+        Act::Sought { at } => player.seek(player.song(), (at / 1000) as i32),
+        Act::ItemPressed { item, button } => match (button.as_str(), own(item, "z-")) {
+            ("show", Some(zone)) => player.choose_zone(&zone),
+            ("move", Some(zone)) => player.transfer(&zone),
+            ("join", Some(zone)) => {
+                let all = player.view().zones();
+                let zone = all.and_then(|z| z.all.iter().find(|z| z.id == zone));
+                if let Some([one]) = zone.map(|z| &z.outputs[..]) {
+                    player.join(&one.id.clone());
+                }
+            }
+            ("part", None) => {
+                if let Some(output) = own(item, "o-") {
+                    player.part(&output);
+                }
+            }
+            _ => {}
+        },
+        Act::ItemSet { item, value, done } => {
+            if let Some(output) = own(item, "o-") {
+                player.hold(&output, f64::from(*value) / f64::from(STEPS));
+                if *done {
+                    player.let_go();
+                }
+            }
+        }
+    }
+}
+
+/// What was sent last, and when: FinalTools counts on from there.
+#[derive(Default)]
+struct Sent {
+    strip: Option<Strip>,
+    cover: Option<Arc<Vec<u8>>>,
+    at: Option<Instant>,
+    /// The position the server told last, and since when it is known.
+    told: Option<(u64, u32, Instant)>,
+}
+
+impl Sent {
+    /// Whether `strip` is to be sent at `now`, with its progress counted on to then. `song` tells one from the next.
+    fn next(
+        &mut self,
+        mut strip: Option<Strip>,
+        cover: Option<Arc<Vec<u8>>>,
+        song: u64,
+        now: Instant,
+    ) -> Option<Option<Strip>> {
+        let since = |then: Instant| now.saturating_duration_since(then).as_millis() as u32;
+        if let Some(p) = strip.as_mut().and_then(|s| s.progress.as_mut()) {
+            // Something else changed within the second.
+            match self.told {
+                Some((of, at, then)) if of == song && at == p.at && p.moves => {
+                    p.at = (p.at + since(then).min(999)).min(p.of);
+                }
+                _ => self.told = Some((song, p.at, now)),
+            }
+        } else {
+            self.told = None;
+        }
+        // Where FinalTools has it by now.
+        let counted = |s: &Strip| {
+            let gone = self.at.map_or(0, since);
+            let p = s.progress?;
+            Some(if p.moves {
+                p.at.saturating_add(gone).min(p.of)
+            } else {
+                p.at
+            })
+        };
+        let same = match (&self.strip, &strip) {
+            (Some(was), Some(is)) => {
+                let still = |s: &Strip| Strip {
+                    progress: s.progress.map(|p| Progress { at: 0, ..p }),
+                    ..s.clone()
+                };
+                let near = match (counted(was), is.progress) {
+                    (Some(was), Some(is)) => was.abs_diff(is.at) <= OFF,
+                    _ => true,
+                };
+                near && still(was) == still(is)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let pictured = match (&self.cover, &cover) {
+            (Some(was), Some(is)) => Arc::ptr_eq(was, is),
+            (None, None) => true,
+            _ => false,
+        };
+        if same && (pictured || strip.is_none()) {
+            return None;
+        }
+        (self.strip, self.cover, self.at) = (strip.clone(), cover, Some(now));
+        Some(strip)
+    }
+}
+
+/// Shows what `player` has, each time it `rings`, until it is closed. Without a window it says what went wrong as well.
+pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
+    std::thread::spawn(move || {
+        let mut sent = Sent::default();
+        loop {
+            let (strip, cover, song, told, holds) = {
+                let mut player = lock(&player);
+                if player.is_closed() {
+                    break;
+                }
+                player.follow();
+                let told = match player.watched {
+                    true => vec![],
+                    false => player.take_told(),
+                };
+                let cover = player.cover();
+                (of(&player), cover, player.song(), told, player.holds())
+            };
+            for told in told {
+                remote.notify(&told.text, Level::Warning);
+            }
+            if let Some(strip) = sent.next(strip, cover, song, Instant::now()) {
+                let cover = sent.cover.as_ref().map_or(&[][..], |c| c.as_slice());
+                remote.strip(strip.map(|s| (cover, s)));
+            }
+            let rung = match holds {
+                true => rings.recv_timeout(FOLLOWS),
+                false => rings.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match rung {
+                Err(RecvTimeoutError::Disconnected) => break,
+                _ => while rings.try_recv().is_ok() {},
+            }
+        }
+        remote.strip(None);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::zone;
+    use crate::link::{Input, News, Order, Side};
+    use crate::zones::Zones;
+    use serde_json::{json, Value};
+    use std::sync::mpsc::channel;
+
+    fn player(zones: Value) -> (Player, Receiver<Input>) {
+        let (tx, orders) = channel();
+        let mut player = Player::new(tx, Arc::new(|| ()));
+        player.choose(Some("o1".into()));
+        tell(&mut player, zones);
+        (player, orders)
+    }
+
+    fn tell(player: &mut Player, zones: Value) {
+        let mut all = Zones::default();
+        all.hear("Subscribed", &json!({"zones": zones}));
+        player.news(News::Zones(all));
+    }
+
+    fn ordered(orders: &Receiver<Input>) -> Vec<Order> {
+        let order = |i| match i {
+            Input::Order(order) => Some(order),
+            _ => None,
+        };
+        orders.try_iter().filter_map(order).collect()
+    }
+
+    /// Zone 1 with this instead.
+    fn with(state: &str, more: Value) -> Value {
+        let mut zone = zone(1, state, "歌", 30);
+        for (key, value) in more.as_object().unwrap() {
+            zone[key] = value.clone();
+        }
+        zone
+    }
+
+    #[test]
+    fn it_shows_what_plays_and_where() {
+        let volume = json!({"type": "number", "min": 0, "max": 100, "value": 25, "step": 1, "is_muted": false});
+        let zone1 = json!({"outputs": [{"output_id": "o1", "display_name": "书房", "volume": volume,
+            "can_group_with_output_ids": ["o1", "o2"]}]});
+        let (mut p, orders) = player(json!([
+            with("playing", zone1),
+            zone(2, "paused", "B", 3),
+            zone(3, "playing", "C", 3)
+        ]));
+        let s = of(&p).unwrap();
+        assert!(s.fits(0), "{s:?}");
+        assert_eq!(s.title, "歌");
+        let progress = s.progress.unwrap();
+        assert!(progress.moves && progress.of > 0);
+        let choice = s.choice.unwrap();
+        let of_items: Vec<_> = choice
+            .items
+            .iter()
+            .map(|i| {
+                let buttons: Vec<_> = i.buttons.iter().map(|b| b.id.as_str()).collect();
+                (
+                    i.id.as_str(),
+                    i.on,
+                    i.amount.as_ref().map(|a| a.value),
+                    buttons,
+                )
+            })
+            .collect();
+        assert_eq!(
+            of_items,
+            [
+                ("o-o1", true, Some(250), vec![]),
+                ("z-z2", false, None, vec!["join", "move"]),
+                ("z-z3", false, None, vec!["show"]),
+            ]
+        );
+        ordered(&orders);
+        let press = |item: &str, button: &str| Act::ItemPressed {
+            item: item.into(),
+            button: button.into(),
+        };
+        did(
+            &mut p,
+            &Act::Pressed {
+                button: "pause".into(),
+            },
+        );
+        did(
+            &mut p,
+            &Act::Pressed {
+                button: "eject".into(),
+            },
+        );
+        did(&mut p, &press("z-z2", "join"));
+        did(&mut p, &press("z-z3", "show"));
+        let done = ordered(&orders);
+        assert!(
+            matches!(&done[0], Order::Control { zone, what: "pause" } if zone == "z1"),
+            "{done:?}"
+        );
+        assert_eq!(done[1], Order::Group(vec!["o1".into(), "o2".into()]));
+        assert_eq!(done[2], Order::Keep("o3".into()));
+    }
+
+    #[test]
+    fn the_words_are_there_when_they_are_wanted_and_are_of_this_song() {
+        let (mut p, _orders) = player(json!([zone(1, "playing", "歌", 1)]));
+        assert_eq!(p.sung(), None, "nobody asked for them");
+        let look = p.look();
+        p.set_look(crate::kept::Look {
+            lyrics: true,
+            ..look
+        });
+        let song = p.sung().unwrap();
+        assert_eq!(song.title, "歌");
+        p.learn(
+            song.clone(),
+            Words::Timed(vec![(1_000, "一".into())].into()),
+        );
+        let s = of(&p).unwrap();
+        assert!(s.fits(0));
+        assert_eq!((s.lines.len(), s.lines[0].at), (1, 1_000));
+        tell(&mut p, json!([zone(1, "playing", "下一首", 1)]));
+        assert!(of(&p).unwrap().lines.is_empty());
+        p.learn(p.sung().unwrap(), Words::Plain(vec!["一".into()].into()));
+        assert!(p.words().is_some() && of(&p).unwrap().lines.is_empty());
+        p.set_look(look);
+        assert_eq!(p.words(), None);
+    }
+
+    #[test]
+    fn there_is_none_without_music_or_a_server() {
+        let (mut p, _orders) = player(json!([with("stopped", json!({"now_playing": null}))]));
+        assert_eq!(of(&p), None);
+        tell(&mut p, json!([zone(1, "playing", "歌", 1)]));
+        assert!(of(&p).is_some());
+        p.news(News::Lost);
+        assert_eq!(of(&p), None);
+    }
+
+    #[test]
+    fn a_volume_that_is_dragged_ends_where_it_is_let_go() {
+        let volume = json!({"type": "number", "min": 0, "max": 100, "value": 50, "step": 1, "is_muted": false});
+        let zone1 =
+            json!({"outputs": [{"output_id": "o1", "display_name": "书房", "volume": volume}]});
+        let (mut p, orders) = player(json!([with("playing", zone1)]));
+        ordered(&orders);
+        did(
+            &mut p,
+            &Act::ItemSet {
+                item: "o-o1".into(),
+                value: 200,
+                done: true,
+            },
+        );
+        let done = ordered(&orders);
+        assert!(
+            matches!(&done[..], [Order::Volume { to, .. }] if *to == 20.0),
+            "{done:?}"
+        );
+        assert!(!p.holds());
+    }
+
+    #[test]
+    fn a_cover_is_asked_for_once_and_stays_until_the_next_is_there() {
+        let (tx, orders) = channel();
+        let mut p = Player::new(tx, Arc::new(|| ()));
+        p.choose(Some("o1".into()));
+        p.want_covers();
+        let song = |image: &str| {
+            json!([with(
+                "playing",
+                json!({"now_playing": {"image_key": image, "length": 9, "three_line": {"line1": image}}})
+            )])
+        };
+        let asked = || {
+            ordered(&orders).into_iter().find_map(|o| match o {
+                Order::Picture {
+                    key,
+                    side: Side::Small,
+                    ask,
+                } => Some((key, ask)),
+                _ => None,
+            })
+        };
+        tell(&mut p, song("a"));
+        let (key, ask) = asked().unwrap();
+        tell(&mut p, song("a"));
+        assert_eq!((key.as_str(), asked()), ("a", None));
+        let came = |p: &mut Player, key: &str, ask, of: &[u8]| {
+            p.news(News::Picture {
+                key: key.into(),
+                side: Side::Small,
+                ask,
+                picture: Some(of.to_vec()),
+            })
+        };
+        came(&mut p, "a", ask, b"A");
+        assert_eq!(p.cover().unwrap().as_slice(), b"A");
+        assert!(p.take_pictures().is_empty(), "it is not the window's");
+        tell(&mut p, song("b"));
+        let (_, later) = asked().unwrap();
+        came(&mut p, "a", ask, b"late");
+        assert_eq!(p.cover().unwrap().as_slice(), b"A");
+        came(&mut p, "b", later, b"B");
+        assert_eq!(p.cover().unwrap().as_slice(), b"B");
+        // One that was on its way when the server went is asked for again.
+        tell(&mut p, song("c"));
+        assert!(asked().is_some());
+        p.news(News::Lost);
+        tell(&mut p, song("c"));
+        assert!(asked().is_some());
+    }
+
+    #[test]
+    fn it_is_sent_only_when_finaltools_would_have_it_wrong() {
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let strip = |at: u32, title: &str| {
+            Some(Strip {
+                title: title.into(),
+                progress: Some(Progress {
+                    at,
+                    of: 100_000,
+                    moves: true,
+                    seeks: true,
+                }),
+                ..Strip::default()
+            })
+        };
+        let mut sent = Sent::default();
+        let at = |s: Option<Option<Strip>>| s.map(|s| s.unwrap().progress.unwrap().at);
+        assert_eq!(
+            at(sent.next(strip(5_000, "a"), None, 1, start)),
+            Some(5_000)
+        );
+        // The first came in the middle of a second.
+        assert_eq!(
+            at(sent.next(strip(6_000, "a"), None, 1, after(300))),
+            Some(6_000)
+        );
+        assert_eq!(sent.next(strip(7_000, "a"), None, 1, after(1_290)), None);
+        assert_eq!(sent.next(strip(8_000, "a"), None, 1, after(2_400)), None);
+        // Another thing changed half a second later.
+        assert_eq!(
+            at(sent.next(strip(8_000, "b"), None, 1, after(2_900))),
+            Some(8_500)
+        );
+        // The person put it elsewhere.
+        assert_eq!(
+            at(sent.next(strip(60_000, "b"), None, 1, after(3_000))),
+            Some(60_000)
+        );
+        let cover = Some(Arc::new(vec![1]));
+        assert!(sent
+            .next(strip(60_000, "b"), cover.clone(), 1, after(3_001))
+            .is_some());
+        assert_eq!(sent.next(None, cover.clone(), 1, after(3_002)), Some(None));
+        assert_eq!(sent.next(None, None, 1, after(3_003)), None);
+    }
+}

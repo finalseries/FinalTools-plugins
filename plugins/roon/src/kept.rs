@@ -20,6 +20,8 @@ pub struct Look {
     pub small: bool,
     /// In front of all other windows.
     pub front: bool,
+    /// The words of what plays, which are asked for on the internet: only once the person said so.
+    pub lyrics: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -47,13 +49,24 @@ impl Kept {
         serde_json::from_slice(record).unwrap_or_default()
     }
 
+    /// Something works without the window: a hotkey, or what is shown over the input box of a server that let this in.
+    pub fn works_alone(&self) -> bool {
+        self.keys != Keys::default() || self.may_connect()
+    }
+
+    /// Whether the server used last gave its leave.
+    pub fn may_connect(&self) -> bool {
+        let server = self.server.as_ref();
+        server.is_some_and(|s| self.tokens.contains_key(s))
+    }
+
     pub fn write(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
     }
 }
 
-/// The same in a file of the plug-in's folder: FinalTools hands the record over when it is chosen, and a hotkey works without
-/// that. Encrypted for the Windows account, as the record is. It is there only while there are hotkeys.
+/// The same in a file of the plug-in's folder: FinalTools hands the record over when it is chosen, and a hotkey and the strip
+/// work without that. Encrypted for the Windows account, as the record is. It is there only while one of them can.
 #[derive(Clone)]
 pub struct Store {
     file: PathBuf,
@@ -75,7 +88,7 @@ impl Store {
 
     pub fn read(&self) -> Option<Kept> {
         if let Some(last) = &*self.last() {
-            return Some(last.clone()).filter(|l| l.keys != Keys::default());
+            return Some(last.clone()).filter(Kept::works_alone);
         }
         let open = win::unseal(&std::fs::read(&self.file).ok()?)?;
         serde_json::from_slice(&open).ok()
@@ -87,7 +100,7 @@ impl Store {
         let mut last = self.last();
         *last = Some(kept.clone());
         let new = self.file.with_extension("new");
-        let wanted = kept.keys != Keys::default();
+        let wanted = kept.works_alone();
         if !wanted {
             // Of the second one there is something only when a write was cut off.
             let gone = [&self.file, &new].map(|file| match std::fs::remove_file(file) {
@@ -126,6 +139,7 @@ mod tests {
             look: Look {
                 small: true,
                 front: false,
+                lyrics: true,
             },
             saved: 3,
         };
