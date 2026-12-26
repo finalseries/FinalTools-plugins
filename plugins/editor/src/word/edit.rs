@@ -357,7 +357,19 @@ impl Editor {
         if a.path == b.path {
             return vec![(a.path, a.at, b.at)];
         }
-        let paths = cut::paths(&self.now.blocks);
+        // Paths are ordered by top-level block first. Restore that index after
+        // walking just the slice, then trim nested paths at either end.
+        let blocks = self.now.blocks.as_slice();
+        let (start, blocks) = match (a.path.first(), b.path.first()) {
+            (Some(&i), Some(&j)) if j < blocks.len() => (i, &blocks[i..=j]),
+            _ => (0, blocks),
+        };
+        let mut paths = cut::paths(blocks);
+        if start != 0 {
+            for path in &mut paths {
+                path[0] += start;
+            }
+        }
         let within = paths.into_iter().filter(|p| *p >= a.path && *p <= b.path);
         within
             .map(|p| {
@@ -420,30 +432,46 @@ impl Editor {
     }
 
     fn beside(&self, from: &Pos, on: bool, word: bool) -> Pos {
-        let len = self.len(&from.path);
+        let par = self.par(&from.path);
+        let len = par.map_or(0, Par::len);
         if on && from.at < len || !on && from.at > 0 {
             if !word {
                 return Pos::new(&from.path, if on { from.at + 1 } else { from.at - 1 });
             }
-            let text = self.par(&from.path).map(Par::text).unwrap_or_default();
+            let text = par.map(Par::text).unwrap_or_default();
             return Pos::new(&from.path, next_word(&text, from.at, on));
+        }
+        let next = |i: usize| i.checked_add_signed(if on { 1 } else { -1 });
+        if let [i] = from.path[..] {
+            if par.is_none() {
+                return from.clone();
+            }
+            let Some(j) = next(i).filter(|&j| j < self.now.blocks.len()) else {
+                return from.clone();
+            };
+            if let Some(par) = self.par(&[j]) {
+                return Pos::new(&[j], if on { 0 } else { par.len() });
+            }
         }
         let paths = cut::paths(&self.now.blocks);
         let Some(i) = paths.iter().position(|p| *p == from.path) else {
             return from.clone();
         };
-        let next = if on {
-            i.checked_add(1)
-        } else {
-            i.checked_sub(1)
-        };
-        match next.and_then(|i| paths.get(i)) {
+        match next(i).and_then(|i| paths.get(i)) {
             Some(path) => Pos::new(path, if on { 0 } else { self.len(path) }),
             None => from.clone(),
         }
     }
 
     pub fn edge(&mut self, end: bool, extend: bool) {
+        let i = if end {
+            self.now.blocks.len().saturating_sub(1)
+        } else {
+            0
+        };
+        if self.par(&[i]).is_some() {
+            return self.go(Pos::new(&[i], if end { usize::MAX } else { 0 }), extend);
+        }
         let paths = cut::paths(&self.now.blocks);
         let path = if end { paths.last() } else { paths.first() };
         if let Some(path) = path {
@@ -2253,6 +2281,49 @@ fn latin_name_of_chinese(name: &str) -> bool {
         "noto sans sc",
     ];
     known.iter().any(|k| name.starts_with(k))
+}
+
+#[test]
+fn adjacent_paragraphs_and_document_edges() {
+    let mut editor = Editor::open(super::tests::file(
+        "<w:p/><w:p><w:r><w:t>字🍵</w:t></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p>",
+    ))
+    .unwrap();
+    editor.go(Pos::new(&[2], 0), false);
+    editor.sideways(false, true, true);
+    assert_eq!(editor.caret, Pos::new(&[1], 2));
+    assert_eq!(editor.spans(), [(vec![1], 2, 2), (vec![2], 0, 0)]);
+    editor.sideways(true, false, true);
+    assert_eq!(editor.caret, Pos::new(&[2], 0));
+    editor.edge(true, false);
+    editor.edge(false, true);
+    assert_eq!(editor.anchor, Pos::new(&[2], 3));
+    assert_eq!(editor.caret, Pos::new(&[0], 0));
+
+    let missing = Pos::new(&[3], 0);
+    assert_eq!(editor.beside(&missing, false, false), missing);
+    editor.caret = missing;
+    assert_eq!(editor.spans(), [(vec![2], 3, 3)]);
+}
+
+#[test]
+fn reverse_selection_inside_a_table_and_content_control() {
+    let mut editor = Editor::open(super::tests::file(
+        "<w:p/><w:tbl><w:tr><w:tc><w:p/><w:sdt><w:sdtContent>\
+         <w:p><w:r><w:t>ab</w:t></w:r></w:p><w:p><w:r><w:t>cd</w:t></w:r></w:p>\
+         </w:sdtContent></w:sdt><w:p/></w:tc></w:tr></w:tbl>",
+    ))
+    .unwrap();
+    editor.edge(true, false);
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 0, 2], 0));
+    editor.sideways(false, false, false);
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 0, 1, 1], 2));
+    editor.go(Pos::new(&[1, 0, 0, 1, 0], 1), true);
+    assert_eq!(editor.selected_text(), "b\ncd");
+    editor.bold();
+    assert!(editor.here().look.bold);
+    editor.go(Pos::new(&[1, 0, 0, 1, 0], 0), false);
+    assert!(!editor.here().look.bold);
 }
 
 /// Where the next word begins, or this one or the last.
