@@ -352,21 +352,36 @@ pub fn word(text: &str, from: usize, forward: bool) -> usize {
 
 /// Where a line has `what`, which is in small letters.
 pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
+    let ranges = |text: &str, needle: &str| {
+        text.match_indices(needle)
+            .map(|(i, m)| i..i + m.len())
+            .collect()
+    };
     if what.is_empty() {
         return Vec::new();
     }
     if line.is_ascii() {
-        let low = line.to_ascii_lowercase();
-        let all = low.match_indices(what).map(|(i, m)| i..i + m.len());
-        return all.collect();
+        return ranges(&line.to_ascii_lowercase(), what);
     }
     // A sigma at the end of a word has a small letter of its own.
     let one = |c: char| if c == 'ς' { 'σ' } else { c };
     let what: String = what.chars().map(one).collect();
     let small = |c: char| c.to_lowercase().map(one);
+    // Search unchanged text in place. Otherwise copy the unchanged prefix just once.
+    let changes = |c: char| {
+        if c.is_ascii() {
+            c.is_ascii_uppercase()
+        } else {
+            small(c).ne([c])
+        }
+    };
+    let Some(first) = line.find(changes) else {
+        return ranges(line, &what);
+    };
     let mut low = String::with_capacity(line.len());
+    low.push_str(&line[..first]);
     let mut same_boundaries = true;
-    for c in line.chars() {
+    for c in line[first..].chars() {
         if c.is_ascii() {
             low.push(c.to_ascii_lowercase());
             continue;
@@ -378,10 +393,7 @@ pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
     }
     // Match offsets are already line offsets if every character kept its byte boundaries.
     if same_boundaries {
-        return low
-            .match_indices(&what)
-            .map(|(i, m)| i..i + m.len())
-            .collect();
+        return ranges(&low, &what);
     }
     if !low.contains(&what) {
         return Vec::new();
@@ -498,6 +510,16 @@ mod tests {
         let word = b.lines()[0].find("let").unwrap();
         assert_eq!(b.word(at(0, word + 3), false), at(0, word));
         assert_eq!(b.word(at(0, word), true), at(0, word + 6));
+    }
+
+    #[test]
+    fn search_after_an_unchanged_prefix() {
+        assert_eq!(found("中文abc中文", "中文"), [0..6, 9..15]);
+        assert!(found("中文abc中文", "字").is_empty());
+        assert_eq!(found("字abC字abc", "abc"), [3..6, 9..12]);
+        assert_eq!(found("字σςΣσ", "ςσ"), [3..7, 7..11]);
+        assert_eq!(found("字İi字İi", "i"), [5..6, 11..12]);
+        assert_eq!(found("字K字k", "k"), [3..6, 9..10]);
     }
 
     #[test]
