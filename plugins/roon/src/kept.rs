@@ -57,7 +57,8 @@ pub struct Look {
     /// In front of all other windows.
     pub front: bool,
     /// The words of what plays, which are asked for on the internet, until the person switches them off. By another name than
-    /// up to 0.7, where they were off until switched on and every record said so, whether or not anybody had chosen it.
+    /// up to 0.7, where they were off until switched on and every record said so, whether or not anybody had chosen it: they
+    /// are on after the update for everybody, as was decided for this plug-in, and what is new in 0.8 says so.
     #[serde(rename = "words")]
     pub lyrics: bool,
 }
