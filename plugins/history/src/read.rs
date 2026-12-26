@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::browsers::Engine;
-use crate::sqlite::{Database, Failed};
+use crate::sqlite::{Database, Failed, Row};
 
 /// A page, with the last time it was visited, in millionths of a second since 1970.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,27 +129,75 @@ fn pages(engine: Engine, db: &Database) -> Result<Vec<Visit>, Failed> {
     // Hidden ones are what a page brought along: frames, and the stops on the way to another.
     let sql = match engine {
         Engine::Chromium => {
-            "SELECT url, title, last_visit_time, visit_count FROM urls \
-             WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time DESC"
+            if let Some(pages) = chromium_scan(db)? {
+                return Ok(pages);
+            }
+            format!("SELECT {COLUMNS} {VISIBLE} ORDER BY last_visit_time DESC")
         }
-        Engine::Firefox => {
-            "SELECT url, title, last_visit_date, visit_count FROM moz_places \
+        Engine::Firefox => "SELECT url, title, last_visit_date, visit_count FROM moz_places \
              WHERE hidden = 0 AND last_visit_date > 0 ORDER BY last_visit_date DESC"
-        }
+            .to_owned(),
     };
     let mut pages = Vec::new();
     db.each(&format!("{sql} LIMIT {MAX}"), |row| {
-        let url = row.text(0);
-        if url.len() <= MAX_URL && is_page(&url) {
-            pages.push(Visit {
-                title: row.text(1),
-                time: since_1970(engine, row.number(2)),
-                count: row.number(3).try_into().unwrap_or(0),
-                url,
-            });
-        }
+        add(&mut pages, engine, row)
     })?;
     Ok(pages)
+}
+
+const COLUMNS: &str = "url, title, last_visit_time, visit_count";
+const VISIBLE: &str = "FROM urls WHERE hidden = 0 AND last_visit_time > 0";
+
+/// Chromium normally has no index by time. When all the rows fit, sorting the visits avoids
+/// moving addresses and titles through SQLite's temporary tree. Leave indexed order (including
+/// ties) and the selection of the newest MAX from a larger history to SQLite.
+fn chromium_scan(db: &Database) -> Result<Option<Vec<Visit>>, Failed> {
+    let exists = |sql: &str| {
+        let mut found = false;
+        db.each(sql, |_| found = true).map(|()| found)
+    };
+    // Older SQLite versions without table-valued pragmas can still use the ordered query.
+    let indexed = "SELECT 1 FROM pragma_index_list('urls') AS i, pragma_index_info(i.name) AS c \
+                   WHERE c.name = 'last_visit_time' COLLATE NOCASE LIMIT 1";
+    if exists(indexed).unwrap_or(true)
+        || exists(&format!("SELECT 1 {VISIBLE} LIMIT 1 OFFSET {MAX}"))?
+    {
+        return Ok(None);
+    }
+
+    // A live file can grow after the probe. Count before filtering URLs and never copy the extra row.
+    let mut pages = Vec::new();
+    let mut rows = 0;
+    let mut integers = true;
+    let sql = format!(
+        "SELECT {COLUMNS}, typeof(last_visit_time) = 'integer' {VISIBLE} LIMIT {}",
+        MAX + 1
+    );
+    db.each(&sql, |row| {
+        rows += 1;
+        integers &= row.number(4) != 0;
+        if rows <= MAX && integers {
+            add(&mut pages, Engine::Chromium, row);
+        }
+    })?;
+    if rows > MAX || !integers {
+        return Ok(None);
+    }
+    // Keep the table scan order for visits at the same time, as SQLite's unindexed sort does.
+    pages.sort_by_key(|page| std::cmp::Reverse(page.time));
+    Ok(Some(pages))
+}
+
+fn add(pages: &mut Vec<Visit>, engine: Engine, row: &Row) {
+    let url = row.text(0);
+    if url.len() <= MAX_URL && is_page(&url) {
+        pages.push(Visit {
+            title: row.text(1),
+            time: since_1970(engine, row.number(2)),
+            count: row.number(3).try_into().unwrap_or(0),
+            url,
+        });
+    }
 }
 
 /// What can be opened again: not a browser's own pages, nor an extension's.
@@ -262,6 +310,84 @@ mod tests {
         assert_eq!(read, pages);
         assert!(!own.exists());
         drop(db);
+    }
+
+    #[test]
+    fn chromium_matches_sqlite_for_ties_and_unusual_values() {
+        let folder = Folder::new();
+        let file = folder.path().join("History");
+        let db = make(
+            &file,
+            &[
+                CHROMIUM,
+                "CREATE INDEX urls_url_index ON urls(url)",
+                "INSERT INTO urls VALUES
+                    ('https://z/', NULL, 7, 0, -1),
+                    ('https://old/', 'Old', 1, 0, NULL),
+                    ('file:///a', 'A', 7, 0, 4294967296),
+                    ('http://new/', 'New', 9, 0, 3),
+                    ('chrome://settings/', '', 8, 0, 1),
+                    ('https://' || hex(zeroblob(4096)), '', 8, 0, 1)",
+            ],
+        );
+        let compare = || {
+            let mut expected = Vec::new();
+            db.each(
+                "SELECT url, title, last_visit_time, visit_count FROM urls
+                 WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time DESC LIMIT 200000",
+                |row| add(&mut expected, Engine::Chromium, row),
+            )
+            .unwrap();
+            assert_eq!(pages(Engine::Chromium, &db).unwrap(), expected);
+        };
+        compare();
+        // Integer conversion alone loses the order of fractional times.
+        db.each(
+            "INSERT INTO urls VALUES ('https://later/', '', 7.5, 0, 1)",
+            |_| (),
+        )
+        .unwrap();
+        compare();
+        db.each("DELETE FROM urls WHERE last_visit_time = 7.5", |_| ())
+            .unwrap();
+        db.each("CREATE INDEX by_time ON urls(last_visit_time)", |_| ())
+            .unwrap();
+        compare();
+    }
+
+    #[test]
+    fn chromium_limits_raw_rows_before_filtering_addresses() {
+        let folder = Folder::new();
+        let file = folder.path().join("History");
+        let db = make(
+            &file,
+            &[
+                CHROMIUM,
+                "INSERT INTO urls VALUES
+                    ('https://first/', '', 7, 0, 1),
+                    ('https://second/', '', 7, 0, 1),
+                    ('https://hidden/', '', 9, 1, 1),
+                    ('https://never/', '', 0, 0, 1)",
+                &format!(
+                    "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < {})
+                          INSERT INTO urls SELECT 'chrome://settings/', '', 8, 0, 1 FROM s",
+                    MAX - 2
+                ),
+            ],
+        );
+        let first = visit("https://first/", "", since_1970(Engine::Chromium, 7), 1);
+        let second = visit("https://second/", "", first.time, 1);
+        assert_eq!(
+            pages(Engine::Chromium, &db).unwrap(),
+            [first.clone(), second]
+        );
+        // A newer row at the end displaces the second tie, even though its URL is discarded.
+        db.each(
+            "INSERT INTO urls VALUES ('about:blank', '', 10, 0, 1)",
+            |_| (),
+        )
+        .unwrap();
+        assert_eq!(pages(Engine::Chromium, &db).unwrap(), [first]);
     }
 
     #[test]
