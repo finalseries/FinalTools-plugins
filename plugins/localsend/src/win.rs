@@ -7,6 +7,9 @@ use dpapi::crypt;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
@@ -233,18 +236,29 @@ unsafe extern "system" fn watched(
     }
 }
 
+/// Between two words to the window for files that it is to go.
+const AGAIN: Duration = Duration::from_millis(30);
+
+/// A choice of files, which can be called off from another thread at any time.
+#[derive(Default)]
+pub struct Choice {
+    off: AtomicBool,
+    done: AtomicBool,
+}
+
 /// Asks for files, or for folders, in the system's own window, over the one that asks: GPUI has it only over an active one,
 /// which the one in the panel never is, and it would be behind the panel. On a thread of its own; none when nothing was
 /// chosen.
-pub fn choose(owner: isize, folders: bool, many: bool) -> Option<Vec<PathBuf>> {
+pub fn choose(owner: isize, folders: bool, many: bool, choice: &Choice) -> Option<Vec<PathBuf>> {
     enter();
-    let chosen = chosen(owner, folders, many);
+    let chosen = chosen(owner, folders, many, choice);
     // SAFETY: the reverse of `enter`; nothing that was made there is left.
     unsafe { CoUninitialize() };
-    chosen
+    choice.done.store(true, Ordering::Release);
+    chosen.filter(|_| !choice.off.load(Ordering::Acquire))
 }
 
-fn chosen(owner: isize, folders: bool, many: bool) -> Option<Vec<PathBuf>> {
+fn chosen(owner: isize, folders: bool, many: bool, choice: &Choice) -> Option<Vec<PathBuf>> {
     let mut how = FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR;
     if folders {
         how |= FOS_PICKFOLDERS;
@@ -258,6 +272,9 @@ fn chosen(owner: isize, folders: bool, many: bool) -> Option<Vec<PathBuf>> {
     unsafe {
         let ask: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
         ask.SetOptions(ask.GetOptions().ok()? | how).ok()?;
+        if choice.off.load(Ordering::Acquire) {
+            return None;
+        }
         ask.Show(Some(HWND(owner as _))).ok()?;
         let chosen = ask.GetResults().ok()?;
         let path = |at| {
@@ -273,8 +290,19 @@ fn chosen(owner: isize, folders: bool, many: bool) -> Option<Vec<PathBuf>> {
     }
 }
 
-/// Takes the window of [`choose`] away again, if it is there.
-pub fn choose_no_more(owner: isize) {
+/// Takes the window of [`choose`] away again. It may be only on its way, and hears nothing until it is there: it is told
+/// until it is gone, on another thread.
+pub fn choose_no_more(owner: isize, choice: Arc<Choice>) {
+    choice.off.store(true, Ordering::Release);
+    std::thread::spawn(move || {
+        while !choice.done.load(Ordering::Acquire) {
+            cancel(owner);
+            std::thread::sleep(AGAIN);
+        }
+    });
+}
+
+fn cancel(owner: isize) {
     let owner = HWND(owner as _);
     // SAFETY: no pointers; a window that is gone meanwhile hears nothing.
     unsafe {
@@ -389,6 +417,57 @@ mod tests {
         assert_eq!(composed("\u{1112}\u{1161}\u{11ab}"), "한");
         assert_eq!(composed("照片 1.jpg"), "照片 1.jpg");
         assert_eq!(composed(""), "");
+    }
+
+    #[test]
+    fn a_choice_that_was_called_off_is_not_asked_for() {
+        let choice = Arc::new(Choice::default());
+        choose_no_more(0, choice.clone());
+        assert_eq!(choose(0, false, true, &choice), None);
+        assert!(choice.done.load(Ordering::Acquire));
+    }
+
+    /// The window for files is closed however early or late that is asked for.
+    #[test]
+    #[ignore = "opens the system's window for files"]
+    fn a_choice_is_called_off_at_any_time() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE, WINDOW_EX_STYLE,
+            WS_VISIBLE,
+        };
+        // SAFETY: a plain window of this thread's, whose messages are taken here.
+        let owner = unsafe {
+            let (kind, look) = (windows::core::w!("STATIC"), WS_POPUP | WS_VISIBLE);
+            let style = WINDOW_EX_STYLE::default();
+            CreateWindowExW(
+                style, kind, None, look, 0, 0, 200, 200, None, None, None, None,
+            )
+        };
+        let owner = owner.unwrap().0 as isize;
+        for wait in [0, 1, 5, 20, 60, 150, 400, 1500] {
+            let choice = Arc::new(Choice::default());
+            let own = choice.clone();
+            let asks = std::thread::spawn(move || choose(owner, false, true, &own));
+            let began = std::time::Instant::now();
+            let mut told = false;
+            while !asks.is_finished() {
+                assert!(began.elapsed() < Duration::from_secs(20), "after {wait}");
+                if !told && began.elapsed() >= Duration::from_millis(wait) {
+                    told = true;
+                    choose_no_more(owner, choice.clone());
+                }
+                let mut message = MSG::default();
+                // SAFETY: `message` outlives both calls.
+                unsafe {
+                    while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&message);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(told, "it was not there for {wait}");
+            assert_eq!(asks.join().unwrap(), None);
+        }
     }
 
     #[test]

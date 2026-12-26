@@ -26,7 +26,7 @@ use super::pictures::{Picture, Pictures};
 use super::{theme, Queue, Say};
 use crate::proto::size;
 use crate::scene::{Act, Board, Meeting, Peer, PeerState, Pick};
-use panel::{Panel, Place};
+use panel::{Panel, Place, TOO_LONG};
 
 pub const WIDE: f32 = 440.;
 pub const HIGH: f32 = 544.;
@@ -100,7 +100,7 @@ pub struct BoardView {
     /// The transfer the PIN is typed for.
     pin_of: Option<u64>,
     /// What the window itself has to say.
-    own_note: Option<&'static str>,
+    pub(super) own_note: Option<&'static str>,
     pictures: Pictures,
     row: ScrollHandle,
     glide: Option<Glide>,
@@ -173,7 +173,7 @@ impl BoardView {
                         (view.say)(Act::Words(text));
                     }
                     Said::Files(paths) => view.take(paths, window, cx),
-                    Said::Full => view.own_note = Some("这段文字太长了，请存成文件再发。"),
+                    Said::Full => view.own_note = Some(TOO_LONG),
                     Said::Enter => {}
                 }
                 cx.notify();
@@ -372,7 +372,7 @@ impl BoardView {
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.rename(cx);
         self.closed.set(self.board.raised);
-        (self.say)(Act::Closed);
+        (self.say)(Act::Closed(self.board.raised));
     }
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {

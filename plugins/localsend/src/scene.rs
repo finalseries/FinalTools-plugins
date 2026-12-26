@@ -206,8 +206,8 @@ pub enum Answer {
 /// From the windows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Act {
-    /// The window was closed.
-    Closed,
+    /// The window was closed, which had this number. One that was opened since stays.
+    Closed(u64),
     /// The panel was closed a while ago, and not opened since.
     Rested,
     /// Whether the panel is to be seen: FinalTools hides it with itself.

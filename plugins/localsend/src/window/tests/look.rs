@@ -17,12 +17,14 @@ async fn wait(millis: u64, cx: &mut AsyncApp) {
 }
 
 /// Made-up files: two pictures of this repository's, and one that is only a name.
-fn files(folder: &std::path::Path) -> Vec<Pick> {
+/// That one is in a folder of its own, which is new and goes in the end.
+fn files(own: &std::path::Path) -> Vec<Pick> {
     let samples = PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../tools/shots/samples"
     ));
-    let paper = folder.join("行程.pdf");
+    std::fs::create_dir(own).unwrap();
+    let paper = own.join("行程.pdf");
     std::fs::write(&paper, "").unwrap();
     let all = [
         ("夜色.jpg", samples.join("cover-1.jpg"), 4_823_000),
@@ -93,7 +95,9 @@ impl Shown {
 }
 
 async fn all(folder: PathBuf, cx: &mut AsyncApp) {
-    let picks = Arc::new(files(&folder));
+    let own = format!("localsend-look-{}", std::process::id());
+    let own = std::env::temp_dir().join(own);
+    let picks = Arc::new(files(&own));
     let first = devices(PeerState::Idle, PeerState::Idle);
     let window = cx.update(|cx| {
         cx.open_window(hosted::options(LARGE, cx), |window, cx| {
@@ -155,6 +159,7 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
     shown.shoot("window-dark", true, idle(), cx).await;
     shown.shoot("moving", true, moving(), cx).await;
     shown.shoot("ask", false, ask(), cx).await;
+    std::fs::remove_dir_all(own).unwrap();
 }
 
 /// `FT_LOOK=<folder> cargo test -p localsend --lib -- --ignored pictures`

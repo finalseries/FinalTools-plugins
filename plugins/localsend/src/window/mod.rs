@@ -243,7 +243,7 @@ impl Windows {
                 let _ = board.update(cx, |_, window, _| window.activate_window());
             }
             Some(_) => {}
-            None => (self.say)(Act::Closed),
+            None => (self.say)(Act::Closed(raised)),
         }
     }
 

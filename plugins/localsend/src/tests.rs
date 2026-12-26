@@ -629,7 +629,7 @@ fn nothing_is_taken_when_that_is_off() {
     assert!(!b.hub.store.settings().unwrap().receive);
     b.hub.open_window();
     assert!(b.hub.info().is_some());
-    b.hub.act(Act::Closed);
+    b.hub.close();
     assert!(b.hub.info().is_none());
     b.hub.act(Act::Receive(true));
     assert!(b.hub.info().is_some());
@@ -678,7 +678,7 @@ fn chosen_in_finaltools_the_window_is_there_with_what_was_typed() {
     a.send_to(&b);
     until("another", || lock(&b.person.messages).len() == 2);
     assert!(!at_rest());
-    a.hub.act(Act::Closed);
+    a.hub.close();
     until("all is over", at_rest);
 }
 
@@ -689,7 +689,7 @@ fn finaltools_hears_of_the_end_when_nothing_is_on_its_way() {
     a.drop(&[&a.file("a.txt", b"a")]);
     a.send_to(&b);
     until("a question", || !lock(&b.person.asked).is_empty());
-    a.hub.act(Act::Closed);
+    a.hub.close();
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!at_rest(), "it is still being sent");
     b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
@@ -728,7 +728,7 @@ fn in_the_panel_the_cards_are_there_while_it_is_seen() {
     assert_eq!((b.board().cards.len(), b.scene().cards.len()), (0, 1));
     b.hub.act(Act::Seen(true));
     assert_eq!((b.board().cards.len(), b.scene().cards.len()), (1, 0));
-    b.hub.act(Act::Closed);
+    b.hub.close();
     b.hub.act(Act::Seen(false));
     assert!(b.scene().board.is_none());
     // The process with the cards is another one: that it ends does not close the panel.
@@ -747,7 +747,7 @@ fn what_is_sent_goes_on_without_the_panel_and_is_there_in_the_next() {
     a.drop(&[&file]);
     a.send_to(&b);
     until("a question", || !lock(&b.person.asked).is_empty());
-    a.hub.act(Act::Closed);
+    a.hub.close();
     assert!(matches!(a.stage(), Some(Stage::Waiting)));
     // Chosen once more at once, it is as it was, with how far it is.
     panel(&a);
@@ -761,7 +761,7 @@ fn what_is_sent_goes_on_without_the_panel_and_is_there_in_the_next() {
     until("a card", || a.scene().cards.iter().any(done));
     a.hub.act(Act::Dismiss(a.scene().cards[0].id));
     // FinalTools knows of its panel by itself.
-    a.hub.act(Act::Closed);
+    a.hub.close();
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert!(!at_rest());
     // A while later it begins anew.
@@ -777,12 +777,12 @@ fn folders_that_are_read_while_the_panel_opens_again_are_in_it() {
     panel(&a);
     let read = a.hub.prepare_take(vec![file.clone()]).unwrap();
     let late = a.hub.prepare_take(vec![a.file("b.txt", b"b")]).unwrap();
-    a.hub.act(Act::Closed);
+    a.hub.close();
     read();
     panel(&a);
     assert_eq!(a.picks().len(), 1);
     assert!(a.board().reading);
-    a.hub.act(Act::Closed);
+    a.hub.close();
     a.hub.act(Act::Rested);
     panel(&a);
     late();
@@ -926,7 +926,7 @@ fn what_is_on_its_way_goes_on_without_the_window() {
     a.drop(&[&file]);
     a.hub.act(Act::Receive(false));
     a.send_to(&b);
-    a.hub.act(Act::Closed);
+    a.hub.close();
     assert!(a.hub.info().is_none());
     until("a question", || !lock(&b.person.asked).is_empty());
     assert!(a.scene().is_empty());
@@ -1049,7 +1049,7 @@ fn a_device_without_tls_can_want_a_pin() {
         .contains("/cancel?sessionId=s"));
     // While nobody looks there is nowhere to ask for it.
     let device = a.hub.state().devices[0].clone();
-    a.hub.act(Act::Closed);
+    a.hub.close();
     a.hub.send(device, Cargo::Text("你好".into()), 0, None);
     assert_eq!(a.hub.state().transfers.len(), 2);
     until("it failed", || a.stage().unwrap().over());
@@ -1070,7 +1070,7 @@ fn a_pin_wait_ends_with_its_window() {
         if lost {
             a.hub.front_gone();
         } else {
-            a.hub.act(Act::Closed);
+            a.hub.close();
         }
         assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
     }
@@ -1110,7 +1110,7 @@ fn a_choice_made_for_an_earlier_window_is_not_taken() {
     a.hub.open_window();
     let read = a.hub.prepare_take(vec![file.clone()]).unwrap();
     assert!(a.board().reading);
-    a.hub.act(Act::Closed);
+    a.hub.close();
     a.hub.open_window();
     read();
     assert!(!a.board().reading);
@@ -1282,7 +1282,7 @@ fn only_the_last_address_is_answered() {
     tell(first, failed());
     assert_eq!(a.board().meeting, Meeting::Met(1));
     // Another window did not ask at all.
-    a.hub.act(Act::Closed);
+    a.hub.close();
     a.hub.open_window();
     tell(second, failed());
     assert_eq!(a.board().meeting, Meeting::None);

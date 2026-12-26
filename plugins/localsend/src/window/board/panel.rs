@@ -30,6 +30,8 @@ const PAGE: f32 = 560.;
 const PAD: f32 = 12.;
 /// Characters of a text.
 const LONGEST: usize = 50_000;
+pub(super) const TOO_LONG: &str = "这段文字太长了，请存成文件再发。";
+const UNCLEAR: &str = "输入框里还有之前填的内容，请先清空再输入。";
 /// How far the arrows move a page, and how many files the keys for that.
 const STEP: f32 = 48.;
 const LINES: f32 = 6.;
@@ -57,28 +59,38 @@ enum For {
 struct Typed {
     all: String,
     spent: String,
+    /// Among that is what is not a text to be sent, as a PIN.
+    apart: bool,
 }
 
 impl Typed {
-    /// The box has this now: what of it is for what is asked now.
-    fn now(&mut self, text: &str) -> String {
-        self.all = text.into();
+    /// The box has this now: what of it is for what is asked now. None if nobody can tell since what was for something else
+    /// was changed: then nothing that is there counts.
+    fn now(&mut self, text: &str) -> Option<String> {
+        let all = std::mem::replace(&mut self.all, text.into());
         if self.spent.starts_with(text) {
             // It is being cleared.
             self.spent = text.into();
         }
-        match text.strip_prefix(self.spent.as_str()) {
-            Some(new) => new.into(),
-            None => {
-                self.spent.clear();
-                text.into()
-            }
+        if let Some(new) = text.strip_prefix(self.spent.as_str()) {
+            self.apart &= !self.spent.is_empty();
+            return Some(new.into());
         }
+        let first = |s: &str| s.chars().next();
+        let last = |s: &str| s.chars().next_back();
+        let other = first(&all) != first(text) && last(&all) != last(text);
+        if self.apart && !other {
+            self.spent = text.into();
+            return None;
+        }
+        (self.spent, self.apart) = Default::default();
+        Some(text.into())
     }
 
-    /// Something else is asked for.
-    fn turn(&mut self) {
+    /// Something else is asked for from here on. `apart` if one of the two is no text to be sent.
+    fn turn(&mut self, apart: bool) {
         self.spent = self.all.clone();
+        self.apart = !self.spent.is_empty() && (self.apart || apart);
     }
 }
 
@@ -98,7 +110,9 @@ pub(super) struct Panel {
     /// The device chosen with the keys.
     pub picked: Option<u64>,
     /// The system's window for files is open.
-    asking: bool,
+    asking: Option<Arc<win::Choice>>,
+    /// How often it was opened again: what was asked for before is not for this time.
+    times: u64,
     cards: Entity<Cards>,
 }
 
@@ -115,7 +129,8 @@ impl Panel {
             before: String::new(),
             pasted: false,
             picked: None,
-            asking: false,
+            asking: None,
+            times: 0,
             cards: cx.new(|_| Cards::new(cards, say, true)),
         }
     }
@@ -140,6 +155,7 @@ impl BoardView {
     ) {
         let Some(panel) = &mut self.panel else { return };
         panel.place.remote = remote;
+        panel.times += 1;
         (panel.open, panel.told, panel.asks) = (true, None, For::Words);
         (panel.typed, panel.away, panel.picked) = Default::default();
         (panel.before, panel.pasted) = Default::default();
@@ -156,8 +172,8 @@ impl BoardView {
         self.grip = None;
         if let Some(panel) = &mut self.panel {
             panel.open = false;
-            if let Some(own) = native(window).filter(|_| panel.asking) {
-                win::choose_no_more(own);
+            if let (Some(own), Some(choice)) = (native(window), &panel.asking) {
+                win::choose_no_more(own, choice.clone());
             }
         }
         cx.notify();
@@ -168,8 +184,9 @@ impl BoardView {
         if let Some(panel) = &self.panel {
             panel.place.remote.close();
             // FinalTools does not say so of what the plug-in closed.
-            app::ask(Ask::Leave);
-            (self.say)(Act::Closed);
+            let raised = self.board.raised;
+            app::ask(Ask::Leave(Some(raised)));
+            (self.say)(Act::Closed(raised));
         }
     }
 
@@ -204,7 +221,7 @@ impl BoardView {
     /// What was typed so far was for what is done now.
     pub(super) fn spent(&mut self) {
         if let Some(panel) = &mut self.panel {
-            panel.typed.turn();
+            panel.typed.turn(true);
         }
     }
 
@@ -220,7 +237,7 @@ impl BoardView {
         if panel.asks == now {
             // Of another transfer, maybe.
             if now == For::Pin {
-                panel.typed.turn();
+                panel.typed.turn(true);
             }
             return;
         }
@@ -228,7 +245,7 @@ impl BoardView {
             panel.away = Some(panel.typed.clone());
         }
         panel.asks = now;
-        panel.typed.turn();
+        panel.typed.turn(true);
         if now == For::Words {
             match panel.away.take() {
                 // As if nothing had been between.
@@ -245,7 +262,8 @@ impl BoardView {
     pub fn typed(&mut self, text: &str, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.panel else { return };
         let new = panel.typed.now(text);
-        self.own_note = None;
+        self.own_note = new.is_none().then_some(UNCLEAR);
+        let new = new.unwrap_or_default();
         let field = match panel.asks {
             For::Pin => &self.pin,
             For::Name => &self.name,
@@ -255,26 +273,32 @@ impl BoardView {
                     panel.before.clear();
                 }
                 let all = panel.before.clone() + &new;
-                return self.write(&all, cx);
+                self.write(&all, cx);
+                return;
             }
         };
         field.update(cx, |f, cx| f.set(&new, cx));
         cx.notify();
     }
 
-    /// This is the text to be sent now.
-    fn write(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// This is the text to be sent now, unless it is too long: then it stays as it was, and that is told.
+    fn write(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        if text.chars().count() > LONGEST {
+            self.own_note = Some(TOO_LONG);
+            return false;
+        }
         if text != self.words.read(cx).text() {
             self.words.update(cx, |f, cx| f.set(text, cx));
             (self.say)(Act::Words(text.into()));
         }
-        cx.notify();
+        true
     }
 
     fn empty(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
             (panel.before, panel.pasted) = Default::default();
-            panel.typed.turn();
+            panel.typed.turn(false);
         }
         self.write("", cx);
     }
@@ -297,12 +321,12 @@ impl BoardView {
         let all = self.words.read(cx).text().to_owned() + &text;
         if text.trim().is_empty() {
             self.own_note = Some("剪贴板里没有文件或文字。");
-        } else if all.chars().count() > LONGEST {
-            self.own_note = Some("这段文字太长了，请存成文件再发。");
-        } else if let Some(panel) = &mut self.panel {
-            (panel.before, panel.pasted) = (all.clone(), true);
-            panel.typed.turn();
-            self.write(&all, cx);
+        } else if self.write(&all, cx) {
+            if let Some(panel) = &mut self.panel {
+                (panel.before, panel.pasted) = (all, true);
+                // It is before the pasted one, and cannot be changed there any more.
+                panel.typed.turn(true);
+            }
         }
         cx.notify();
     }
@@ -383,14 +407,14 @@ impl BoardView {
         self.show_peer(at);
     }
 
-    /// The device Enter sends to: the one that was chosen, or the only one there is. Which one is not guessed.
+    /// The device Enter sends to: the one that was chosen, or the only one there is. Which one is not guessed, nor is another
+    /// one taken for a chosen one that is away.
     fn aimed(&self) -> Option<&Peer> {
-        let picked = self.panel.as_ref()?.picked;
-        let chosen = self.board.peers.iter().find(|p| Some(p.id) == picked);
-        chosen.or(match self.board.peers.as_slice() {
-            [one] => Some(one),
+        match (self.panel.as_ref()?.picked, self.board.peers.as_slice()) {
+            (Some(picked), all) => all.iter().find(|p| p.id == picked),
+            (None, [one]) => Some(one),
             _ => None,
-        })
+        }
     }
 
     fn enter(&mut self, cx: &mut Context<Self>) {
@@ -423,22 +447,27 @@ impl BoardView {
             return false;
         };
         // By a key it may be asked for while it is there.
-        if std::mem::replace(&mut panel.asking, true) {
+        if panel.asking.is_some() {
             return true;
         }
+        let (choice, times) = (Arc::new(win::Choice::default()), panel.times);
+        panel.asking = Some(choice.clone());
         let came = Queue::new();
         let to = came.clone();
-        std::thread::spawn(move || to.put(Some(win::choose(own as isize, folders, many))));
+        std::thread::spawn(move || {
+            to.put(Some(win::choose(own as isize, folders, many, &choice)));
+        });
         cx.spawn(async move |view, cx| {
             let paths = came.next().await.flatten();
             let _ = view.update(cx, |view, _| {
                 let Some(panel) = &mut view.panel else { return };
-                panel.asking = false;
-                // The keyboard is where it was.
-                if panel.open {
-                    panel.place.remote.front();
+                panel.asking = None;
+                if !panel.open || panel.times != times {
+                    return;
                 }
-                if let Some(paths) = paths.filter(|_| panel.open) {
+                // The keyboard is where it was.
+                panel.place.remote.front();
+                if let Some(paths) = paths {
                     (view.say)(does(paths));
                 }
             });
@@ -753,18 +782,18 @@ mod tests {
     #[test]
     fn what_was_typed_for_one_thing_is_not_for_the_next() {
         let mut typed = Typed::default();
-        assert_eq!(typed.now("你好"), "你好");
-        typed.turn();
-        assert_eq!(typed.now("你好12"), "12");
-        assert_eq!(typed.now("你好"), "");
+        assert_eq!(typed.now("你好").as_deref(), Some("你好"));
+        typed.turn(true);
+        assert_eq!(typed.now("你好12").as_deref(), Some("12"));
+        assert_eq!(typed.now("你好").as_deref(), Some(""));
         // Taken back further, it is not there again with the next letter.
-        assert_eq!(typed.now("你"), "");
-        assert_eq!(typed.now("你3"), "3");
+        assert_eq!(typed.now("你").as_deref(), Some(""));
+        assert_eq!(typed.now("你3").as_deref(), Some("3"));
         // Another text in place of it all.
-        assert_eq!(typed.now("45"), "45");
-        assert_eq!(typed.now("4"), "4");
-        typed.turn();
-        assert_eq!(typed.now(""), "");
-        assert_eq!(typed.now("4"), "4");
+        assert_eq!(typed.now("45").as_deref(), Some("45"));
+        assert_eq!(typed.now("4").as_deref(), Some("4"));
+        typed.turn(true);
+        assert_eq!(typed.now("").as_deref(), Some(""));
+        assert_eq!(typed.now("4").as_deref(), Some("4"));
     }
 }

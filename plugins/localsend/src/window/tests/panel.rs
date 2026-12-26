@@ -89,6 +89,10 @@ fn page(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Page {
     view.update(cx, |v, _| v.page)
 }
 
+fn note(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Option<&'static str> {
+    view.update(cx, |v, _| v.own_note)
+}
+
 fn words(words: &str) -> Act {
     Act::Words(words.into())
 }
@@ -144,6 +148,56 @@ fn a_text_with_lines_is_pasted_with_a_button(cx: &mut TestAppContext) {
     cx.write_to_clipboard(ClipboardItem::new_string("长".repeat(50_001)));
     press("alt-v", &view, cx);
     assert_eq!(said(&heard), []);
+    // Nor can more be typed behind it, and what was there stays.
+    cx.write_to_clipboard(ClipboardItem::new_string("长".repeat(49_996)));
+    press("alt-v", &view, cx);
+    assert_eq!(said(&heard).len(), 1);
+    typed("a", &view, cx);
+    assert_eq!(said(&heard).len(), 1, "50000 in all");
+    typed("ab", &view, cx);
+    assert_eq!(said(&heard), []);
+    assert_eq!(note(&view, cx), Some("这段文字太长了，请存成文件再发。"));
+    typed("b", &view, cx);
+    assert_eq!((said(&heard).len(), note(&view, cx)), (1, None));
+}
+
+#[gpui::test]
+fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
+    let wants = PeerState::Pin {
+        id: 5,
+        wrong: false,
+    };
+    let idle = || board(vec![peer(1, PeerState::Idle)]);
+    let (view, heard, cx) = hosted(board(vec![peer(1, wants)]), vec![], cx);
+    typed("1234", &view, cx);
+    press("enter", &view, cx);
+    tell(&view, idle(), cx);
+    assert_eq!(said(&heard), [Act::Pin(5, "1234".into())]);
+    // Changed in the middle, it is still no text.
+    for text in ["134", "1x34"] {
+        typed(text, &view, cx);
+        press("enter", &view, cx);
+        assert_eq!(said(&heard), [], "{text}");
+        assert!(note(&view, cx).unwrap().contains("请先清空"));
+    }
+    typed("1x345", &view, cx);
+    assert_eq!((said(&heard), note(&view, cx)), (vec![words("5")], None));
+    // Another text in the place of all is one.
+    typed("你好", &view, cx);
+    assert_eq!((said(&heard), note(&view, cx)), (vec![words("你好")], None));
+}
+
+#[gpui::test]
+fn a_chosen_device_that_is_away_is_not_another_one(cx: &mut TestAppContext) {
+    let peers = |all: &[u64]| all.iter().map(|id| peer(*id, PeerState::Idle)).collect();
+    let (view, heard, cx) = hosted(board(peers(&[1, 2])), vec![pick(1)], cx);
+    press("down", &view, cx);
+    tell(&view, board(peers(&[2])), cx);
+    press("enter", &view, cx);
+    assert_eq!(said(&heard), []);
+    tell(&view, board(peers(&[1, 2])), cx);
+    press("enter", &view, cx);
+    assert_eq!(said(&heard), [Act::Send(1)]);
 }
 
 #[gpui::test]
@@ -253,7 +307,7 @@ fn it_closes_and_opens_again(cx: &mut TestAppContext) {
     typed("甲", &view, cx);
     stood();
     press("ctrl-w", &view, cx);
-    assert_eq!(said(&heard), [Act::Closed]);
+    assert_eq!(said(&heard), [Act::Closed(1)]);
     let closes = |m: &(FromPlugin, Vec<u8>)| matches!(m.0, FromPlugin::Close);
     assert!(sent().iter().any(closes));
     view.update_in(cx, |v, window, cx| v.closed(window, cx));

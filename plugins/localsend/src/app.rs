@@ -41,8 +41,8 @@ pub enum Ask {
     Typed(String),
     /// A key pressed there that the box has no use for.
     Key(Event),
-    /// The panel was closed, by FinalTools or by the plug-in.
-    Leave,
+    /// The panel was closed: by FinalTools, or by the plug-in while it had this number.
+    Leave(Option<u64>),
     /// It was closed for so many times, and not opened since.
     Rest(u64),
     /// The process is about to end. The other end is dropped once nothing draws any more.
@@ -177,7 +177,13 @@ impl Desk {
                         .update(cx, |b, window, cx| b.pressed(&key, window, cx));
                 }
             }
-            Ask::Leave => self.leave(cx),
+            Ask::Leave(raised) => {
+                let own = self.panel.as_ref().map(|p| p.raised);
+                // It may have been opened again since.
+                if raised.is_none() || raised >= own {
+                    self.leave(cx);
+                }
+            }
             Ask::Rest(closed) => {
                 let rests = |p: &mut Stand| !p.open && p.closed == closed;
                 if let Some(panel) = self.panel.take_if(rests) {
@@ -279,7 +285,7 @@ impl Desk {
         let Some(window) = window else {
             self.panel = None;
             hub.change(|state| state.no_panel());
-            self.act(Act::Closed);
+            self.act(Act::Closed(raised));
             return self.strip(cx).await;
         };
         self.panel = Some(Stand {

@@ -494,6 +494,12 @@ impl Hub {
         self.look(false);
     }
 
+    /// The window that is open now is closed.
+    pub fn close(self: &Arc<Hub>) {
+        self.change(State::close_desk);
+        self.unwatched();
+    }
+
     /// What was typed in FinalTools after the keyword is what the window has to send.
     pub fn typed(&self, text: String) {
         if text.trim().is_empty() {
@@ -516,8 +522,13 @@ impl Hub {
             });
         }
         match act {
-            Act::Closed => {
-                self.change(State::close_desk);
+            Act::Closed(raised) => {
+                let still = |state: &State| state.desk.as_ref().is_some_and(|d| d.raised == raised);
+                self.change(|state| {
+                    if still(state) {
+                        state.close_desk();
+                    }
+                });
                 self.unwatched();
             }
             Act::Rested => self.change(|state| state.left = None),

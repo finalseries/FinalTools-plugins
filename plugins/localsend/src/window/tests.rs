@@ -319,7 +319,7 @@ fn the_pages_lead_back_and_the_window_closes(cx: &mut TestAppContext) {
     met.alias = "客厅".into();
     tell(&view, met, cx);
     cx.simulate_keystrokes("escape");
-    assert_eq!(said(&heard), [Act::Closed]);
+    assert_eq!(said(&heard), [Act::Closed(1)]);
 }
 
 #[gpui::test]

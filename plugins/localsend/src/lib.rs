@@ -43,7 +43,6 @@ use ft_plugin_guest::{Host, Plugin};
 
 use app::Ask;
 use hub::{Hub, Listen};
-use scene::Act;
 use settings::Store;
 
 /// How long what draws the panel has to let go when the process ends. FinalTools waits a little longer.
@@ -84,8 +83,8 @@ impl Plugin for LocalSend {
             } => app::ask(Ask::Key(event)),
             // It goes on with what is on its way.
             ToPlugin::Close if host.is_hosted() => {
-                app::ask(Ask::Leave);
-                self.0.act(Act::Closed);
+                app::ask(Ask::Leave(None));
+                self.0.close();
             }
             // With a window of its own a `Close` comes before another `Open`: the window stays.
             ToPlugin::Open { .. } => self.0.open(host.remote(), false),
