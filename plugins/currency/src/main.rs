@@ -3,7 +3,7 @@
 
 #[cfg(windows)]
 fn main() {
-    ft_plugin_guest::run::<currency::Currency>();
+    currency::run();
 }
 
 #[cfg(not(windows))]

@@ -127,8 +127,20 @@ impl Folder {
     }
 
     /// What was kept by a version that gave it to FinalTools.
-    pub fn chosen_before(record: &[u8]) -> Option<Chosen> {
+    fn chosen_before(record: &[u8]) -> Option<Chosen> {
         Chosen::from_json(&serde_json::from_slice(record).ok()?)
+    }
+
+    /// What the person chose, or what one has who chose nothing in the region of `own`. `record` is what a version that did
+    /// not have a folder gave FinalTools to keep. With whether that is to be let go of: it is in the folder by now, or no good.
+    pub fn begin(&self, record: Option<&[u8]>, own: Option<&str>) -> (Chosen, bool) {
+        let kept = self.chosen();
+        let record = record.filter(|r| !r.is_empty());
+        let before = record.filter(|_| kept.is_none());
+        let before = before.and_then(Folder::chosen_before);
+        let done = before.as_ref().is_none_or(|b| self.keep_chosen(b));
+        let chosen = before.or(kept).unwrap_or(Chosen::new(own));
+        (chosen, record.is_some() && done)
     }
 
     pub fn keep_chosen(&self, chosen: &Chosen) -> bool {
