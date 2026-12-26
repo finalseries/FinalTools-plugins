@@ -97,7 +97,7 @@ pub struct Kept {
     pub first: Option<Who>,
     /// Whose model is, by its id, whenever they are the first; none for the one that suits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_model: Option<(Who, String)>,
+    pub model_of_first: Option<(Who, String)>,
     /// It opens as it was left instead.
     #[serde(default)]
     pub last: bool,
@@ -134,7 +134,7 @@ impl Kept {
             v: VERSION,
             who,
             first: None,
-            first_model: None,
+            model_of_first: None,
             last: false,
             at_once: false,
             forgets: false,
@@ -266,6 +266,17 @@ mod tests {
         let mut kept = Kept::new(Who::Grok);
         kept.of_mut(Who::Grok).model = "gone".into();
         assert_eq!(Kept::read(&kept.record()), Some(Kept::new(Who::Grok)));
+    }
+
+    #[test]
+    fn what_is_not_known_here_does_not_lose_the_rest() {
+        let mut kept = Kept::new(Who::Grok);
+        kept.model_of_first = Some((Who::Claude, "haiku".into()));
+        kept.of_mut(Who::Grok).key = "xai-abcdefgh".into();
+        let mut record: serde_json::Value = serde_json::from_slice(&kept.record()).unwrap();
+        record["first_model"] = "".into();
+        let read = Kept::read(&serde_json::to_vec(&record).unwrap());
+        assert_eq!(read, Some(kept));
     }
 
     #[test]

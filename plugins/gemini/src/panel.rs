@@ -326,7 +326,7 @@ impl Panel {
 
     /// The model that is set for `who` as the first, if there still is such a one.
     fn first_model(&self, who: Who) -> Option<String> {
-        let set = self.kept.first_model.as_ref();
+        let set = self.kept.model_of_first.as_ref();
         let (_, model) = set.filter(|(of, _)| *of == who)?;
         let there = self.offers(who).iter().any(|o| o.id == *model);
         there.then(|| model.clone())
@@ -668,7 +668,7 @@ impl Panel {
                 }
                 "first_model" => {
                     let who = self.first();
-                    self.kept.first_model = (option != AUTO).then_some((who, option));
+                    self.kept.model_of_first = (option != AUTO).then_some((who, option));
                     self.start_as_set();
                 }
                 _ => {}
