@@ -152,8 +152,19 @@ const VISIBLE: &str = "FROM urls WHERE hidden = 0 AND last_visit_time > 0";
 /// moving addresses and titles through SQLite's temporary tree. Leave indexed order (including
 /// ties) and the selection of the newest MAX from a larger history to SQLite.
 fn chromium_scan(db: &Database) -> Result<Option<Vec<Visit>>, Failed> {
-    // Two separate endpoint lookups avoid scanning up to MAX rows just to decide.
-    // Gaps and hidden rows can only make this upper bound conservative.
+    // A view can hide a time index (and its tie order). A column named rowid can
+    // hide the integer key, making the two endpoint lookups scans instead.
+    // When the schema can't be checked, keep the original ordered query.
+    let eligible = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'urls' COLLATE NOCASE
+        AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('urls') WHERE name = 'rowid' COLLATE NOCASE)
+        AND NOT EXISTS (SELECT 1 FROM pragma_index_list('urls') AS i, pragma_index_info(i.name) AS c
+                        WHERE c.name = 'last_visit_time' COLLATE NOCASE)";
+    let mut can_scan = false;
+    if db.each(eligible, |_| can_scan = true).is_err() || !can_scan {
+        return Ok(None);
+    }
+
+    // Gaps and hidden rows only make the true rowid span conservative.
     let mut fits = false;
     let bounds = db.each(
         "SELECT (SELECT min(rowid) FROM urls), (SELECT max(rowid) FROM urls)",
@@ -162,14 +173,6 @@ fn chromium_scan(db: &Database) -> Result<Option<Vec<Visit>>, Failed> {
         },
     );
     if bounds.is_err() || !fits {
-        return Ok(None);
-    }
-
-    // Older SQLite versions without table-valued pragmas can still use the ordered query.
-    let indexed = "SELECT 1 FROM pragma_index_list('urls') AS i, pragma_index_info(i.name) AS c \
-                   WHERE c.name = 'last_visit_time' COLLATE NOCASE LIMIT 1";
-    let mut by_time = false;
-    if db.each(indexed, |_| by_time = true).is_err() || by_time {
         return Ok(None);
     }
 
@@ -320,6 +323,17 @@ mod tests {
         drop(db);
     }
 
+    fn assert_chromium_order(db: &Database) {
+        let mut expected = Vec::new();
+        db.each(
+            "SELECT url, title, last_visit_time, visit_count FROM urls
+             WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time DESC LIMIT 200000",
+            |row| add(&mut expected, Engine::Chromium, row),
+        )
+        .unwrap();
+        assert_eq!(pages(Engine::Chromium, db).unwrap(), expected);
+    }
+
     #[test]
     fn chromium_matches_sqlite_for_ties_and_unusual_values() {
         let folder = Folder::new();
@@ -338,29 +352,58 @@ mod tests {
                     ('https://' || hex(zeroblob(4096)), '', 8, 0, 1)",
             ],
         );
-        let compare = || {
-            let mut expected = Vec::new();
-            db.each(
-                "SELECT url, title, last_visit_time, visit_count FROM urls
-                 WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time DESC LIMIT 200000",
-                |row| add(&mut expected, Engine::Chromium, row),
-            )
-            .unwrap();
-            assert_eq!(pages(Engine::Chromium, &db).unwrap(), expected);
-        };
-        compare();
+        assert_chromium_order(&db);
         // Integer conversion alone loses the order of fractional times.
         db.each(
             "INSERT INTO urls VALUES ('https://later/', '', 7.5, 0, 1)",
             |_| (),
         )
         .unwrap();
-        compare();
+        assert_chromium_order(&db);
         db.each("DELETE FROM urls WHERE last_visit_time = 7.5", |_| ())
             .unwrap();
         db.each("CREATE INDEX by_time ON urls(last_visit_time)", |_| ())
             .unwrap();
-        compare();
+        assert_chromium_order(&db);
+    }
+
+    #[test]
+    fn chromium_uses_sqlite_order_when_a_view_hides_the_time_index() {
+        let folder = Folder::new();
+        let db = make(
+            &folder.path().join("History"),
+            &[
+                CHROMIUM,
+                "INSERT INTO urls VALUES
+                    ('https://b/', '', 7, 0, 1),
+                    ('https://a/', '', 7, 0, 1)",
+                "ALTER TABLE urls RENAME TO history",
+                "CREATE INDEX by_time ON history(last_visit_time)",
+                "CREATE VIEW urls AS SELECT rowid AS rowid, * FROM history",
+            ],
+        );
+        assert_eq!(chromium_scan(&db).unwrap(), None);
+        assert_chromium_order(&db);
+        db.each("DROP VIEW urls", |_| ()).unwrap();
+        db.each("CREATE VIEW urls AS SELECT * FROM history", |_| ())
+            .unwrap();
+        assert_eq!(chromium_scan(&db).unwrap(), None);
+        assert_chromium_order(&db);
+    }
+
+    #[test]
+    fn chromium_skips_the_probe_when_a_column_shadows_rowid() {
+        let folder = Folder::new();
+        let db = make(
+            &folder.path().join("History"),
+            &[
+                CHROMIUM,
+                "ALTER TABLE urls ADD COLUMN RowId INTEGER DEFAULT 0",
+                "INSERT INTO urls (url, last_visit_time) VALUES ('https://a/', 7)",
+            ],
+        );
+        assert_eq!(chromium_scan(&db).unwrap(), None);
+        assert_eq!(pages(Engine::Chromium, &db).unwrap().len(), 1);
     }
 
     #[test]
