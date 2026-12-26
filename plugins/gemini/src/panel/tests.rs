@@ -528,6 +528,47 @@ fn a_question_is_answered_and_gone_on_with() {
 }
 
 #[test]
+fn editing_a_follow_up_only_sends_a_changed_talk() {
+    for who in Who::ALL {
+        let mut panel = open(&desk(), Some(&here(who)));
+        enter(&mut panel, "天为什么蓝");
+        let (request, ..) = asked().remove(0);
+        reply(&mut panel, request, 200, &answer(who, "散射"));
+        act(&mut panel, "ask");
+        assert!(has(&panel, "trouble"));
+        sent();
+
+        let mut shown = panel.tree();
+        for text in ["晚", "晚霞", "晚霞呢", " \u{3000}", " 追", " 追问 "] {
+            write(&mut panel, text);
+            let next = panel.tree();
+            if next == shown {
+                assert!(sent().is_empty());
+            } else {
+                shown = next;
+                let update = FromPlugin::Ui {
+                    tree: shown.clone(),
+                };
+                assert_eq!(sent(), [(update, vec![])]);
+            }
+        }
+        assert!(shown.acts("do", "ask") && !has(&panel, "trouble"));
+        act(&mut panel, "ask");
+        let (request, .., body) = asked().remove(0);
+        assert!(body.to_string().contains("追问"));
+        write(&mut panel, "另外");
+        assert!(sent().is_empty());
+        let outcome = HttpOutcome::Unreachable;
+        panel.hear(ToPlugin::Http { request, outcome }, &[]);
+        assert!(has(&panel, "lost"));
+        sent();
+        write(&mut panel, "另外呢");
+        assert!(!has(&panel, "lost"));
+        assert_eq!(sent(), [(FromPlugin::Ui { tree: panel.tree() }, vec![])]);
+    }
+}
+
+#[test]
 fn the_same_question_goes_to_another_who_is_told_nothing_of_the_first() {
     let mut panel = open(&desk(), Some(&here(Who::Gemini)));
     enter(&mut panel, "天为什么蓝");

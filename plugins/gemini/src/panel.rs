@@ -188,8 +188,12 @@ impl Panel {
     /// What a message comes to; a question that is to be sent to the Gemini app is given back.
     pub fn hear(&mut self, message: ToPlugin, payload: &[u8]) -> Option<Question> {
         let mut question = None;
+        let mut redraw = true;
         match message {
-            ToPlugin::Input { text } => self.write(text),
+            ToPlugin::Input { text } => {
+                redraw = !self.same_talk_after_edit(&text);
+                self.write(text);
+            }
             ToPlugin::Event { event } => question = self.event(event),
             ToPlugin::Http { request, outcome } => self.answered(request, outcome, payload),
             ToPlugin::Saved { request, outcome } => self.was_saved(request, outcome),
@@ -199,8 +203,22 @@ impl Panel {
             self.talk_mut().news = false;
         }
         self.save();
-        self.draw();
+        if redraw {
+            self.draw();
+        }
         question
+    }
+
+    /// The host keeps the last tree. In a talk the draft only enables Enter, but editing can also clear a warning.
+    fn same_talk_after_edit(&self, text: &str) -> bool {
+        let talk = self.talk();
+        self.sees(self.who())
+            && !talk.turns.is_empty()
+            && talk.trouble.is_empty()
+            && talk.lost.is_empty()
+            && !talk.news
+            && !self.text.trim().is_empty()
+            && !text.trim().is_empty()
     }
 
     fn write(&mut self, text: String) {
