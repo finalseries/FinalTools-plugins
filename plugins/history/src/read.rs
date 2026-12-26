@@ -152,16 +152,24 @@ const VISIBLE: &str = "FROM urls WHERE hidden = 0 AND last_visit_time > 0";
 /// moving addresses and titles through SQLite's temporary tree. Leave indexed order (including
 /// ties) and the selection of the newest MAX from a larger history to SQLite.
 fn chromium_scan(db: &Database) -> Result<Option<Vec<Visit>>, Failed> {
-    let exists = |sql: &str| {
-        let mut found = false;
-        db.each(sql, |_| found = true).map(|()| found)
-    };
+    // Two separate endpoint lookups avoid scanning up to MAX rows just to decide.
+    // Gaps and hidden rows can only make this upper bound conservative.
+    let mut fits = false;
+    let bounds = db.each(
+        "SELECT (SELECT min(rowid) FROM urls), (SELECT max(rowid) FROM urls)",
+        |row| {
+            fits = row.number(0).abs_diff(row.number(1)) < u64::from(MAX);
+        },
+    );
+    if bounds.is_err() || !fits {
+        return Ok(None);
+    }
+
     // Older SQLite versions without table-valued pragmas can still use the ordered query.
     let indexed = "SELECT 1 FROM pragma_index_list('urls') AS i, pragma_index_info(i.name) AS c \
                    WHERE c.name = 'last_visit_time' COLLATE NOCASE LIMIT 1";
-    if exists(indexed).unwrap_or(true)
-        || exists(&format!("SELECT 1 {VISIBLE} LIMIT 1 OFFSET {MAX}"))?
-    {
+    let mut by_time = false;
+    if db.each(indexed, |_| by_time = true).is_err() || by_time {
         return Ok(None);
     }
 
@@ -363,11 +371,10 @@ mod tests {
             &file,
             &[
                 CHROMIUM,
-                "INSERT INTO urls VALUES
-                    ('https://first/', '', 7, 0, 1),
-                    ('https://second/', '', 7, 0, 1),
-                    ('https://hidden/', '', 9, 1, 1),
-                    ('https://never/', '', 0, 0, 1)",
+                // Expired rows can leave a large starting ID even when the remaining rows fit.
+                "INSERT INTO urls (rowid, url, title, last_visit_time) VALUES
+                    (1000001, 'https://first/', '', 7),
+                    (1000002, 'https://second/', '', 7)",
                 &format!(
                     "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < {})
                           INSERT INTO urls SELECT 'chrome://settings/', '', 8, 0, 1 FROM s",
@@ -377,6 +384,19 @@ mod tests {
         );
         let first = visit("https://first/", "", since_1970(Engine::Chromium, 7), 1);
         let second = visit("https://second/", "", first.time, 1);
+        assert_eq!(
+            chromium_scan(&db).unwrap(),
+            Some(vec![first.clone(), second.clone()])
+        );
+        // Even if some rows are ineligible, a larger span leaves selection to SQLite.
+        db.each(
+            "INSERT INTO urls VALUES
+                ('https://hidden/', '', 9, 1, 1),
+                ('https://never/', '', 0, 0, 1)",
+            |_| (),
+        )
+        .unwrap();
+        assert_eq!(chromium_scan(&db).unwrap(), None);
         assert_eq!(
             pages(Engine::Chromium, &db).unwrap(),
             [first.clone(), second]
@@ -388,6 +408,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pages(Engine::Chromium, &db).unwrap(), [first]);
+    }
+
+    #[test]
+    fn sparse_chromium_ids_leave_ties_to_sqlite_without_overflow() {
+        let folder = Folder::new();
+        let db = make(
+            &folder.path().join("History"),
+            &[
+                CHROMIUM,
+                "INSERT INTO urls (rowid, url, title, last_visit_time) VALUES
+                    (-9223372036854775808, 'https://first/', '', 7),
+                    (9223372036854775807, 'https://second/', '', 7)",
+            ],
+        );
+        assert_eq!(chromium_scan(&db).unwrap(), None);
+        let time = since_1970(Engine::Chromium, 7);
+        assert_eq!(
+            pages(Engine::Chromium, &db).unwrap(),
+            [
+                visit("https://first/", "", time, 1),
+                visit("https://second/", "", time, 1)
+            ]
+        );
     }
 
     #[test]
