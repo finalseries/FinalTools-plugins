@@ -1683,14 +1683,14 @@ impl Editor {
             self.add_line(Line::Below);
             return self.go_cell(&at, r + 1, 0);
         };
-        self.go_cell(&at, r, c);
-        let end = self.caret.path.clone();
-        let cell = at.len() + 2;
-        let last = cut::paths(&self.now.blocks)
-            .into_iter()
-            .rfind(|p| p.len() > cell && p[..cell] == end[..cell]);
-        if let Some(last) = last {
-            self.go(Pos::new(&last, usize::MAX), true);
+        let paths = cut::paths(&table.rows[r].cells[c].blocks);
+        if let (Some(first), Some(last)) = (paths.first(), paths.last()) {
+            let pos = |path: &[usize], offset| Pos {
+                path: [at.as_slice(), &[r, c], path].concat(),
+                at: offset,
+            };
+            self.go(pos(first, 0), false);
+            self.go(pos(last, usize::MAX), true);
         }
     }
 

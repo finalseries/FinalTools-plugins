@@ -453,6 +453,52 @@ fn shape(editor: &Editor, block: usize) -> String {
 }
 
 #[test]
+fn next_cell_selects_the_whole_cell_in_reading_order() {
+    let inside = table(&[&["x", "yz"]]);
+    let mixed = format!(
+        "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>{inside}{}",
+        p("甲"),
+        p("乙丙")
+    );
+    let outer = table(&[&["a", "middle", "b"]]).replace(&p("middle"), &mixed);
+    let mut editor = open(&(p("前") + &outer + &p("后")));
+    // A selection across cells moves from its caret, even when it points back.
+    editor.go(Pos::new(&[1, 0, 2, 0], 1), false);
+    editor.go(Pos::new(&[1, 0, 0, 0], 0), true);
+    editor.next_cell(true);
+    assert_eq!(editor.anchor, Pos::new(&[1, 0, 1, 0, 0], 0));
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 1, 2], 2));
+    assert_eq!(editor.selected_text(), "甲\nx\tyz\n乙丙");
+
+    editor.go(Pos::new(&[1, 0, 1, 1, 0, 0, 0], 1), false);
+    editor.next_cell(true);
+    assert_eq!(editor.selected_text(), "yz");
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 1, 1, 0, 1, 0], 2));
+    editor.next_cell(false);
+    assert_eq!(editor.selected_text(), "x");
+    assert_eq!(editor.revision(), 0);
+}
+
+#[test]
+fn next_cell_crosses_rows_by_cell_and_stops_at_the_first() {
+    let mut editor = open(&table(&[
+        &["a", "<w:gridSpan w:val=\"2\"/>|bc"],
+        &["d", "e", "f"],
+    ]));
+    editor.go(Pos::new(&[0, 1, 0, 0], 0), false);
+    editor.next_cell(false);
+    assert_eq!(editor.selected_text(), "bc");
+    editor.next_cell(true);
+    assert_eq!(editor.selected_text(), "d");
+    editor.next_cell(false);
+    editor.next_cell(false);
+    assert_eq!(editor.selected_text(), "a");
+    editor.next_cell(false);
+    assert_eq!(editor.anchor, Pos::new(&[0, 0, 0, 0], 0));
+    assert_eq!(editor.caret, Pos::new(&[0, 0, 0, 0], 1));
+}
+
+#[test]
 fn rows_and_columns() {
     let span = "<w:gridSpan w:val=\"2\"/>|";
     let (begin, on) = ("<w:vMerge w:val=\"restart\"/>|", "<w:vMerge/>|");
@@ -488,13 +534,20 @@ fn rows_and_columns() {
     assert_eq!(shape(&editor, 0), "a,b+/c,f,g");
     editor.back(false);
     assert_eq!(body(&editor), old);
+    // The continuation of the vertical merge is an empty cell.
+    editor.go(Pos::new(&[0, 1, 2, 0], 1), false);
+    editor.next_cell(true);
+    assert_eq!(editor.caret, Pos::new(&[0, 2, 0, 0], 0));
+    assert!(!editor.selected());
     // Tab in the last cell.
     editor.go(Pos::new(&[0, 2, 2, 0], 0), false);
     editor.next_cell(true);
     assert_eq!(shape(&editor, 0), "a,b+/c,d,e/^,f,g/,,");
     assert_eq!(editor.caret, Pos::new(&[0, 3, 0, 0], 0));
+    assert!(!editor.selected());
     editor.next_cell(false);
     assert_eq!(editor.caret.path, [0, 2, 2, 0]);
+    assert_eq!(editor.selected_text(), "g");
     editor.remove_table();
     assert_eq!(body(&editor), p("后"));
 }
