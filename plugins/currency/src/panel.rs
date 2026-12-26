@@ -3,9 +3,8 @@
 //! top, which says how the question was read, too. Enter copies it. Under it is whether that is much or little these days,
 //! and then the same amount in everything else in common use, currencies and coins: one that is clicked is the answer.
 //!
-//! All of it is to be seen at once. The host gives a large panel 592 of height, and gave it 528 at first; the tests hold what is
-//! shown to the smaller. A
-//! host from before large panels scrolls it.
+//! Large panels are 592 pixels tall. Tests also cover the original height of 528 pixels.
+//! Older hosts scroll the panel.
 //!
 //! Who wants to know how it went rather than what it is in everything else has the line large in the place of those: it is
 //! the same panel, and Ctrl+O changes between the two.
@@ -130,6 +129,7 @@ pub struct Panel {
     open: bool,
     chosen: Chosen,
     book: Book,
+    cache_failed: bool,
     /// The number of the last request made.
     last: u32,
     /// The requests that are out.
@@ -170,6 +170,7 @@ impl Panel {
             open: false,
             chosen: Chosen::new(None),
             book: Book::default(),
+            cache_failed: false,
             last: 0,
             asked: Vec::new(),
             text: String::new(),
@@ -205,6 +206,7 @@ impl Panel {
             self.chosen = kept.unwrap_or(Chosen::new(own.as_deref()));
         }
         self.book = Book::from_json(&self.folder.fetched());
+        self.cache_failed = false;
         self.open = true;
         self.text.clear();
         self.sorting = false;
@@ -273,7 +275,7 @@ impl Panel {
         let came = self.book.answered(ask, body, self.desktop.now());
         self.fetch(came.next);
         if came.new {
-            self.folder.keep_fetched(&self.book.to_json());
+            self.cache_failed = !self.folder.keep_fetched(&self.book.to_json());
         }
         self.draw();
     }
@@ -298,7 +300,11 @@ impl Panel {
         match event {
             Event::Acted { action, .. } => match action.as_str() {
                 "copy" => self.copy(),
-                "add" => self.add(),
+                "add" => {
+                    if let Some(new) = self.new_one() {
+                        self.add_one(new);
+                    }
+                }
                 "sort" => self.sorting = true,
                 "done" => self.sorting = false,
                 "fetch" => {
@@ -310,7 +316,7 @@ impl Panel {
             Event::Clicked { id } => self.pressed(&id),
             Event::Chosen { id, option } if id == "span" => {
                 if let Some(span) = Span::of_id(&option) {
-                    self.book.forgive();
+                    self.book.retry_past(span);
                     self.choose(|c| c.span = span);
                 }
             }
@@ -377,12 +383,6 @@ impl Panel {
         new.filter(|_| self.chosen.common.len() < MAX_COMMON)
     }
 
-    fn add(&mut self) {
-        if let Some(new) = self.new_one() {
-            self.add_one(new);
-        }
-    }
-
     fn add_one(&mut self, new: Money) {
         if self.chosen.common.contains(&new) || self.chosen.common.len() >= MAX_COMMON {
             return;
@@ -409,9 +409,8 @@ impl Panel {
                 self.flags.len() - 1
             } else {
                 let spare = |m: &Money| !shown.contains(m);
-                let Some(place) = self.flags.iter().position(spare) else {
-                    return;
-                };
+                let slot = self.flags.iter().position(spare);
+                let place = slot.expect("shown has at most FLAG_PLACES distinct flags");
                 self.flags[place] = money;
                 place
             };
@@ -551,7 +550,11 @@ impl Panel {
     fn state(&self, warn: bool) -> String {
         let pairs: Vec<_> = self.pairs.iter().map(|p| (p.from, p.to)).collect();
         let clock = |at| self.desktop.clock(at);
-        self.book.state(&pairs, self.coins, warn, &clock)
+        let mut state = self.book.state(&pairs, self.coins, warn, &clock);
+        if self.cache_failed {
+            state.push_str(" · 最新数据未能缓存");
+        }
+        state
     }
 
     fn answer(&mut self) -> Tree {
@@ -671,7 +674,7 @@ impl Panel {
         // What is marked is so on this line, not on the next one.
         let same = matches!(&trend, Ok(t) if t.rates() == self.charted.0);
         self.marked = self.marked.filter(|m| large && same && *m < points);
-        let says = match (&trend, self.marked) {
+        let mut says = match (&trend, self.marked) {
             (Ok(trend), Some(at)) => {
                 let (when, rate) = &trend.points[at];
                 let (from, to) = (pair.from.name, pair.to.name);
@@ -683,13 +686,20 @@ impl Panel {
             },
             (Err(why), _) => why.says("按 Ctrl+R "),
         };
+        if self.book.stale_past(span)
+            && matches!(&trend, Ok(t) if matches!(t.kind, crate::book::Kind::Days | crate::book::Kind::Weeks))
+        {
+            says.push_str(" · 走势未更新，显示上次的历史数据");
+        }
         let children = vec![text("trend", TextStyle::Body, &says), node("span", choice)];
         let line = node("past", Kind::Row { children });
         let (picture, spots) = match trend {
-            Ok(trend) => (
-                self.chart(&trend),
-                if large { days(points) } else { Vec::new() },
-            ),
+            Ok(trend) => {
+                let Some(picture) = self.chart(&trend) else {
+                    return vec![line];
+                };
+                (picture, if large { days(points) } else { Vec::new() })
+            }
             // What is under it stays where it is.
             Err(NoTrend::Coming) => (NO_CHART, Vec::new()),
             Err(_) => return vec![line],
@@ -706,16 +716,15 @@ impl Panel {
         vec![line, node("chart", picture)]
     }
 
-    fn chart(&mut self, trend: &Trend) -> PictureId {
+    fn chart(&mut self, trend: &Trend) -> Option<PictureId> {
         let shown = (trend.rates(), self.marked, self.chosen.large);
         if self.charted != shown {
             let size = if shown.2 { chart::LARGE } else { chart::SMALL };
-            if let Some(png) = chart::draw(&shown.0, trend.mean, shown.1, size) {
-                self.pictures.put(&self.remote, CHART, png);
-            }
+            let png = chart::draw(&shown.0, trend.mean, shown.1, size)?;
+            self.pictures.put(&self.remote, CHART, png);
             self.charted = shown;
         }
-        CHART
+        Some(CHART)
     }
 
     /// The others under the large line, where there is room for one line of them. They keep their places when another of
@@ -868,18 +877,22 @@ impl Panel {
 const MORE: &str = "more";
 const ORDER_ROW: &str = "order";
 
-/// The large line of `count` rates in as many strips as a picture may have, each for the rate in its middle.
+/// Keep both endpoints selectable when there are more rates than strips.
 fn days(count: usize) -> Vec<Spot> {
     let strips = count.min(MAX_SPOTS);
     let width = 1.0 / strips.max(1) as f32;
     let strip = |i: usize| {
         let x = i as f32 * width;
+        let at = match i {
+            0 => 0,
+            _ if i + 1 == strips => count - 1,
+            _ => chart::nearest(count, x + width / 2.0, chart::LARGE),
+        };
         Spot {
-            id: chart::nearest(count, x + width / 2.0, chart::LARGE).to_string(),
+            id: at.to_string(),
             x,
             y: 0.0,
-            // Not over the picture's edge by what is lost in the numbers.
-            width: width * 0.999,
+            width: ((i + 1) as f32 * width).min(1.0) - x,
             height: 1.0,
             round: false,
         }
@@ -914,14 +927,12 @@ fn button(id: &str, label: &str) -> RowButton {
 }
 
 fn press(id: &str, label: &str) -> Node {
-    let label = label.into();
-    let (enabled, strong) = (true, false);
     node(
         id,
         Kind::Button {
-            label,
-            enabled,
-            strong,
+            label: label.into(),
+            enabled: true,
+            strong: false,
         },
     )
 }

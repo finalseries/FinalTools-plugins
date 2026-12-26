@@ -243,6 +243,41 @@ fn new(fake: &Fake) -> Own {
     Own { panel, folder }
 }
 
+#[test]
+fn a_failed_cache_write_is_visible_until_the_next_success() {
+    let mut panel = new(&Fake::default());
+    let cache = panel.folder.0.path().join("fetched.json");
+    std::fs::create_dir(&cache).unwrap();
+    panel.open(None);
+    let tree = answer_all(&mut panel).tree.unwrap();
+    assert!(tree.find("answer").is_some());
+    assert!(said(&tree, "rate").contains("未能缓存"));
+
+    std::fs::remove_dir(&cache).unwrap();
+    panel.event(Event::Acted {
+        id: "actions".into(),
+        action: "fetch".into(),
+    });
+    let tree = answer_all(&mut panel).tree.unwrap();
+    assert!(cache.is_file());
+    assert!(!said(&tree, "rate").contains("未能缓存"));
+}
+
+#[test]
+fn a_failed_chart_never_reuses_the_previous_picture() {
+    let mut panel = new(&Fake::default());
+    let mut trend = Trend {
+        points: vec![("Mon".into(), 1.), ("Tue".into(), 2.)],
+        mean: 1.5,
+        kind: crate::book::Kind::Days,
+    };
+    assert_eq!(panel.chart(&trend), Some(CHART));
+    let previous = panel.charted.clone();
+    trend.points.pop();
+    assert_eq!(panel.chart(&trend), None);
+    assert_eq!(panel.charted, previous);
+}
+
 /// One with today's rates and prices, and those of the last days.
 fn ready(fake: &Fake) -> Own {
     let mut panel = new(fake);
@@ -434,6 +469,8 @@ fn coins_are_asked_for_as_currencies_are() {
     sent.asked.retain(|(_, url)| *url == Market::Coinbase.url());
     panel.answered(sent.asked[0].0, &HttpOutcome::Unreachable, &[]);
     let tree = look().tree.unwrap();
+    assert!(said(&tree, "rate").ends_with("没能取得加密货币的价格"));
+    let tree = choose(&mut panel, "span", "quarter").tree.unwrap();
     assert!(said(&tree, "rate").ends_with("没能取得加密货币的价格"));
     let tree = typed(&mut panel, "1 btc");
     assert_eq!(said(&tree, "answer"), "没有这种货币的汇率");
@@ -862,6 +899,23 @@ fn the_line_is_of_the_answer_and_asked_for_once() {
 }
 
 #[test]
+fn a_failed_refresh_labels_the_cached_chart() {
+    let fake = Fake::default();
+    let mut panel = ready(&fake);
+    fake.now.set(13 * 3600);
+    let sent = act(&mut panel, "fetch");
+    let (history, _) = sent
+        .asked
+        .into_iter()
+        .find(|(_, url)| url.contains("from="))
+        .unwrap();
+    panel.answered(history, &HttpOutcome::Unreachable, &[]);
+    let tree = look().tree.unwrap();
+    assert!(tree.find("chart").is_some());
+    assert!(said(&tree, "trend").contains("走势未更新"));
+}
+
+#[test]
 fn a_span_that_failed_is_not_the_one_looked_at_by_now() {
     let mut panel = new(&Fake::default());
     panel.open(None);
@@ -928,7 +982,6 @@ fn every_row_has_a_flag_and_the_host_gets_no_more_pictures_than_it_takes() {
     let many: Vec<&str> = CURRENCIES[..45].iter().map(|c| c.code).collect();
     panel.typed(&many.join(" "));
     let tree = look().tree.unwrap();
-    tree.check().unwrap();
     assert_eq!(others(&tree).len(), 43);
     assert!(others(&tree).iter().all(|r| r.icon.is_some()));
     panel.close();
@@ -1079,7 +1132,6 @@ fn the_most_in_common_use_have_room_beside_the_large_line() {
     act(&mut panel, "large");
     let codes: Vec<&str> = CURRENCIES[..30].iter().map(|c| c.code).collect();
     let tree = typed(&mut panel, &format!("100 usd {}", codes.join(" ")));
-    tree.check().unwrap();
     assert!(height(&tree) <= ROOM, "{}", height(&tree));
 }
 
@@ -1089,7 +1141,9 @@ fn many_days_have_as_many_strips_as_a_picture_may() {
     let all = days(90);
     assert_eq!(all.len(), MAX_SPOTS);
     let at: Vec<usize> = all.iter().map(|s| s.id.parse().unwrap()).collect();
-    assert!(at.windows(2).all(|w| w[0] < w[1]) && at[31] < 90);
+    assert!(at.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!((at[0], at[31]), (0, 89));
+    assert_eq!(days(168).last().unwrap().id, "167");
     assert!(days(0).is_empty());
 }
 

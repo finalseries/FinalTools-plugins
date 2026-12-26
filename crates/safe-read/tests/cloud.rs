@@ -6,7 +6,8 @@ mod common;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,10 +16,13 @@ use common::*;
 use safe_read::facts::{About, Count, Counting, Fact, Tree};
 use safe_read::{Action, Reason, State, Why};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS};
+use windows::Win32::Foundation::{
+    HANDLE, NTSTATUS, STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE, STATUS_SUCCESS,
+};
 use windows::Win32::Storage::CloudFilters::*;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_READ_ATTRIBUTES,
 };
 
 const RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
@@ -128,7 +132,7 @@ struct Online {
     cloud: Arc<Cloud>,
     key: CF_CONNECTION_KEY,
     /// There is one at a time: with two at once a computer that had none before once did not find what it needed.
-    _alone: Option<MutexGuard<'static, ()>>,
+    _alone: MutexGuard<'static, ()>,
 }
 
 impl Online {
@@ -143,15 +147,6 @@ impl Online {
         static ALONE: Mutex<()> = Mutex::new(());
         // Nothing is wrong with it after a test that failed.
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut online = Online::make(files, lists)?;
-        online._alone = Some(alone);
-        Ok(online)
-    }
-
-    fn make(
-        files: &[(&str, Way)],
-        lists: CF_POPULATION_POLICY_PRIMARY,
-    ) -> windows::core::Result<Online> {
         let at = |step: &'static str| move |e: &windows::core::Error| println!("{step}: {e}");
         let folder = Folder::new("cloud");
         for parent in files
@@ -214,7 +209,7 @@ impl Online {
             folder,
             cloud,
             key,
-            _alone: None,
+            _alone: alone,
         };
         for (name, _) in files {
             online.place(name).inspect_err(at("placed"))?;
@@ -285,10 +280,23 @@ impl Drop for Online {
     }
 }
 
-/// Brings the first part of a file, as another program that reads it would.
+/// Opening for data access can fetch the whole file. Request only the first page.
 fn read_some(path: &Path) {
-    let mut some = vec![0; 1_000];
-    std::io::Read::read_exact(&mut std::fs::File::open(path).unwrap(), &mut some).unwrap();
+    let file = std::fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .open(path)
+        .unwrap();
+    // SAFETY: the file stays open for the synchronous call.
+    unsafe {
+        CfHydratePlaceholder(
+            HANDLE(file.as_raw_handle()),
+            0,
+            4096,
+            CF_HYDRATE_FLAG_NONE,
+            None,
+        )
+        .unwrap();
+    }
 }
 
 #[test]

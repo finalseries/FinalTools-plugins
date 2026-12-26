@@ -89,9 +89,7 @@ fn once(
         let copy = Copy::of(file, own, wants).map_err(|_| GIVEN_UP)?;
         // The log is worked in as it is opened, which takes writing. Closed before the copy goes: an open file stays.
         let db = Database::open(&uri(&copy.file, ""), true)?;
-        let pages = pages(engine, &db);
-        drop(db);
-        pages
+        pages(engine, &db)
     } else {
         pages(engine, &Database::open(&uri(file, "?immutable=1"), false)?)
     }

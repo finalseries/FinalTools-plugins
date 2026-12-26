@@ -53,7 +53,6 @@ pub fn glyph(what: &'static str, size: f32, color: Hsla) -> Svg {
 /// Letters as Windows has them, and Chinese ones that go with them.
 pub fn font() -> Font {
     Font {
-        family: "Segoe UI Variable Text".into(),
         fallbacks: Some(FontFallbacks::from_fonts(vec![
             "Segoe UI".into(),
             "Microsoft YaHei UI".into(),

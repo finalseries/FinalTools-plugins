@@ -7,12 +7,10 @@ use ft_plugin_core::protocol::{FileId, FromPlugin};
 use ft_plugin_core::ui::{Picture, Tree};
 use serde_json::{json, Value};
 
-/// Where they go.
 pub const FOLDER: &str = "FT_STORE_SHOTS";
 
 pub struct Shots {
     folder: PathBuf,
-    id: &'static str,
     /// The plug-in's name, which the input window has on its chip.
     chip: Value,
     /// Whether its panel has the large window.
@@ -24,12 +22,12 @@ pub struct Shots {
 impl Shots {
     /// None without a folder in [`FOLDER`]: there is nothing to do then.
     pub fn of(id: &'static str) -> Option<Shots> {
-        let folder = std::env::var_os(FOLDER)?.into();
+        let folder = PathBuf::from(std::env::var_os(FOLDER)?).join(id);
+        std::fs::create_dir_all(&folder).unwrap();
         let manifest = crate::workspace().join(format!("plugins/{id}/plugin.json"));
         let manifest: Value = serde_json::from_slice(&std::fs::read(manifest).unwrap()).unwrap();
         Some(Shots {
             folder,
-            id,
             chip: manifest["name"].clone(),
             large: manifest["large"] == true,
             pictures: Vec::new(),
@@ -58,18 +56,18 @@ impl Shots {
         self.pictures.push((picture, bytes));
     }
 
-    /// The panel as it is now, with `typed` in the input window: `<id>-<name>.json`, and its pictures beside it.
+    /// The panel with `typed` in the input window, and its pictures beside it in the plug-in's folder.
     pub fn save(&self, name: &str, typed: &str) {
         let tree = self.tree.as_ref().expect("a panel");
         assert_eq!(tree.check(), Ok(()));
         let picture = |(number, (picture, bytes)): (usize, &(Picture, Vec<u8>))| {
-            let file = format!("{}-{name}.{number}.img", self.id);
+            let file = format!("panel-{name}.{number}.img");
             std::fs::write(self.folder.join(&file), bytes).unwrap();
             json!([picture, file])
         };
         let pictures: Vec<Value> = self.pictures.iter().enumerate().map(picture).collect();
         let all = json!({ "chip": self.chip, "large": self.large, "typed": typed, "tree": tree, "pictures": pictures });
-        let file = self.folder.join(format!("{}-{name}.json", self.id));
+        let file = self.folder.join(format!("panel-{name}.json"));
         std::fs::write(file, all.to_string()).unwrap();
     }
 }

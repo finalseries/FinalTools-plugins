@@ -410,16 +410,15 @@ impl Desk {
         }
         let count = first.len();
         let there = |k: &String| first.iter().any(|f| font_name(f) == font_name(k));
-        let rest = known.iter().filter(|k| !there(k)).cloned();
-        let all: Vec<String> = first.iter().cloned().chain(rest).collect();
+        let rest = known.iter().filter(|k| !there(k));
         let mut out = Vec::new();
-        for (i, name) in all.into_iter().enumerate() {
+        for (i, name) in first.iter().chain(rest).enumerate() {
             if i == count {
                 out.push(line());
             }
-            let on = font_name(now) == font_name(&name);
+            let on = font_name(now) == font_name(name);
             let font = name.clone();
-            let shown = font_name(&name).to_owned();
+            let shown = font_name(name).to_owned();
             let row = self.choice(("font", i), shown, on, cx, move |d, _, cx| {
                 d.word(cx, |e| e.font(&font))
             });

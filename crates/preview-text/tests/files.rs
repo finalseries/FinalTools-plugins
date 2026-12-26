@@ -7,7 +7,7 @@ mod common;
 use std::fs;
 use std::time::Duration;
 
-use common::{content, failed, settled, why, Folder};
+use common::{content, failed, random, settled, why, Folder};
 use preview_text::encoding::{Chosen, Encoding};
 use preview_text::LIMIT;
 use safe_read::{Reason, State, Unit, View, Why};
@@ -44,10 +44,7 @@ fn text_is_handed_over_as_it_is() {
     for (name, bytes) in files {
         let view = preview.show(folder.file(name, bytes));
         assert_eq!(content(&view), *bytes, "{name}");
-        let State::Content(content) = &view.state else {
-            panic!()
-        };
-        assert_eq!(content.partial, None, "{name}");
+        assert_eq!(partial(&view), None, "{name}");
     }
 }
 
@@ -162,14 +159,6 @@ fn the_file_is_afterwards_as_it_was_before() {
     assert!(before == about(&path));
     // And nothing holds it.
     fs::remove_file(&path).unwrap();
-}
-
-/// The same numbers every time.
-fn random(state: &mut u64) -> usize {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    (*state >> 11) as usize
 }
 
 fn damaged(seed: u64) -> (String, Vec<u8>) {

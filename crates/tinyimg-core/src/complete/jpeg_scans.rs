@@ -46,7 +46,6 @@ pub(super) fn check(bytes: &[u8]) -> Check<()> {
     let mut dc: [Option<Huffman>; 4] = Default::default();
     let mut ac: [Option<Huffman>; 4] = Default::default();
     let mut restart = 0usize;
-    let mut scans = 0usize;
     loop {
         if *bytes.get(at).ok_or(CUT)? != 0xFF {
             return Err("JPEG segment does not start with a marker");
@@ -63,7 +62,11 @@ pub(super) fn check(bytes: &[u8]) -> Check<()> {
                     return Err("bytes after EOI");
                 }
                 let frame = frame.ok_or("JPEG without a frame")?;
-                if scans == 0 || frame.components.iter().any(|c| c.known.iter().any(|&k| k != Some(0))) {
+                if frame
+                    .components
+                    .iter()
+                    .any(|c| c.known.iter().any(|&k| k != Some(0)))
+                {
                     return Err("JPEG ends before all its scans");
                 }
                 return Ok(());
@@ -76,7 +79,10 @@ pub(super) fn check(bytes: &[u8]) -> Check<()> {
             0x01 => continue,
             _ => {}
         }
-        let len = usize::from(u16::from_be_bytes([*bytes.get(at).ok_or(CUT)?, *bytes.get(at + 1).ok_or(CUT)?]));
+        let len = usize::from(u16::from_be_bytes([
+            *bytes.get(at).ok_or(CUT)?,
+            *bytes.get(at + 1).ok_or(CUT)?,
+        ]));
         if len < 2 {
             return Err("JPEG segment length under 2");
         }
@@ -95,7 +101,9 @@ pub(super) fn check(bytes: &[u8]) -> Check<()> {
             }
             0xC4 => define_tables(segment, &mut dc, &mut ac)?,
             0xDD => {
-                let [hi, lo] = segment else { return Err("JPEG restart interval of a wrong length") };
+                let [hi, lo] = segment else {
+                    return Err("JPEG restart interval of a wrong length");
+                };
                 restart = usize::from(u16::from_be_bytes([*hi, *lo]));
             }
             0xDC => return Err("a JPEG whose height comes after its first scan (DNL)"),
@@ -113,7 +121,6 @@ pub(super) fn check(bytes: &[u8]) -> Check<()> {
                     }
                 }
                 scan(frame, segment, &bytes[start..at], &dc, &ac, restart)?;
-                scans += 1;
             }
             _ => {}
         }
@@ -145,15 +152,23 @@ struct Frame {
 
 impl Frame {
     fn parse(s: &[u8], progressive: bool) -> Check<Frame> {
-        let [precision, h1, h0, w1, w0, count, rest @ ..] = s else { return Err("JPEG frame header cut short") };
+        let [precision, h1, h0, w1, w0, count, rest @ ..] = s else {
+            return Err("JPEG frame header cut short");
+        };
         if *precision != 8 {
             return Err("a JPEG of other than 8-bit samples");
         }
-        let (height, width) = (u32::from(u16::from_be_bytes([*h1, *h0])), u32::from(u16::from_be_bytes([*w1, *w0])));
+        let (height, width) = (
+            u32::from(u16::from_be_bytes([*h1, *h0])),
+            u32::from(u16::from_be_bytes([*w1, *w0])),
+        );
         if height == 0 || width == 0 {
             return Err("a JPEG without a height or width in its frame");
         }
-        if width > MAX_SIDE || height > MAX_SIDE || u64::from(width) * u64::from(height) > MAX_PIXELS {
+        if width > MAX_SIDE
+            || height > MAX_SIDE
+            || u64::from(width) * u64::from(height) > MAX_PIXELS
+        {
             return Err("a JPEG over the size limits");
         }
         let count = usize::from(*count);
@@ -163,7 +178,10 @@ impl Frame {
         let mut sampling = Vec::with_capacity(count);
         for c in rest.as_chunks::<3>().0 {
             let (h, v) = (usize::from(c[1] >> 4), usize::from(c[1] & 15));
-            if !(1..=4).contains(&h) || !(1..=4).contains(&v) || sampling.iter().any(|&(id, _, _)| id == c[0]) {
+            if !(1..=4).contains(&h)
+                || !(1..=4).contains(&v)
+                || sampling.iter().any(|&(id, _, _)| id == c[0])
+            {
                 return Err("JPEG frame component with a wrong sampling or a repeated id");
             }
             sampling.push((c[0], h, v));
@@ -185,11 +203,20 @@ impl Frame {
                     down: (height * v).div_ceil(v_max).div_ceil(8),
                     stride,
                     known: [None; 64],
-                    nonzero: if progressive { vec![0; stride * mcus_down * v] } else { Vec::new() },
+                    nonzero: if progressive {
+                        vec![0; stride * mcus_down * v]
+                    } else {
+                        Vec::new()
+                    },
                 }
             })
             .collect();
-        Ok(Frame { progressive, components, mcus_across, mcus_down })
+        Ok(Frame {
+            progressive,
+            components,
+            mcus_across,
+            mcus_down,
+        })
     }
 }
 
@@ -233,7 +260,12 @@ impl Huffman {
             }
             code <<= 1;
         }
-        Ok(Huffman { fast, max_code, offset, values: values.to_vec() })
+        Ok(Huffman {
+            fast,
+            max_code,
+            offset,
+            values: values.to_vec(),
+        })
     }
 
     fn decode(&self, bits: &mut Bits) -> Check<u8> {
@@ -247,14 +279,22 @@ impl Huffman {
             let code = i32::from(peek >> (16 - len));
             if code <= self.max_code[len] {
                 bits.consume(len as u32)?;
-                return self.values.get((code + self.offset[len]) as usize).copied().ok_or(BAD_CODE);
+                return self
+                    .values
+                    .get((code + self.offset[len]) as usize)
+                    .copied()
+                    .ok_or(BAD_CODE);
             }
         }
         Err(BAD_CODE)
     }
 }
 
-fn define_tables(mut s: &[u8], dc: &mut [Option<Huffman>; 4], ac: &mut [Option<Huffman>; 4]) -> Check<()> {
+fn define_tables(
+    mut s: &[u8],
+    dc: &mut [Option<Huffman>; 4],
+    ac: &mut [Option<Huffman>; 4],
+) -> Check<()> {
     const WRONG: &str = "JPEG Huffman table segment of a wrong length";
     while let [class_id, rest @ ..] = s {
         let (class, id) = (class_id >> 4, usize::from(class_id & 15));
@@ -287,7 +327,13 @@ struct Bits<'a> {
 
 impl<'a> Bits<'a> {
     fn new(data: &'a [u8]) -> Bits<'a> {
-        Bits { data, at: 0, buffer: 0, count: 0, made_up: 0 }
+        Bits {
+            data,
+            at: 0,
+            buffer: 0,
+            count: 0,
+            made_up: 0,
+        }
     }
 
     fn fill(&mut self) {
@@ -349,7 +395,9 @@ impl<'a> Bits<'a> {
             return Err("JPEG scan data padded with other than 1-bits");
         }
         (self.buffer, self.count, self.made_up) = (0, 0, 0);
-        while self.data.get(self.at) == Some(&0xFF) && matches!(self.data.get(self.at + 1), Some(0xFF) | None) {
+        while self.data.get(self.at) == Some(&0xFF)
+            && matches!(self.data.get(self.at + 1), Some(0xFF) | None)
+        {
             self.at += 1;
         }
         match (self.data.get(self.at), self.data.get(self.at + 1)) {
@@ -376,7 +424,9 @@ impl<'a> Bits<'a> {
         self.end_of_segment()?;
         match self.data.get(self.at..) {
             Some([]) | None => Ok(()),
-            Some([0xFF, 0xD0..=0xD7, ..]) => Err("a JPEG restart marker after the scan's last interval"),
+            Some([0xFF, 0xD0..=0xD7, ..]) => {
+                Err("a JPEG restart marker after the scan's last interval")
+            }
             Some(_) => Err(EXTRA),
         }
     }
@@ -391,18 +441,32 @@ enum Kind {
     AcRefine,
 }
 
-fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac: &[Option<Huffman>; 4], restart: usize) -> Check<()> {
+fn scan(
+    frame: &mut Frame,
+    s: &[u8],
+    data: &[u8],
+    dc: &[Option<Huffman>; 4],
+    ac: &[Option<Huffman>; 4],
+    restart: usize,
+) -> Check<()> {
     const WRONG: &str = "JPEG scan header of a wrong length";
     let count = usize::from(*s.first().ok_or(WRONG)?);
     if !(1..=4).contains(&count) || s.len() != 1 + 2 * count + 3 {
         return Err(WRONG);
     }
-    let (ss, se, ah, al) = (usize::from(s[1 + 2 * count]), usize::from(s[2 + 2 * count]), s[3 + 2 * count] >> 4, s[3 + 2 * count] & 15);
+    let (ss, se, ah, al) = (
+        usize::from(s[1 + 2 * count]),
+        usize::from(s[2 + 2 * count]),
+        s[3 + 2 * count] >> 4,
+        s[3 + 2 * count] & 15,
+    );
     let kind = match (frame.progressive, ss, ah) {
         (false, _, _) if ss == 0 && se == 63 && ah == 0 && al == 0 => Kind::Sequential,
         (false, _, _) => return Err("JPEG sequential scan with a spectral or bit range"),
         (true, 0, _) if se != 0 => return Err("JPEG progressive scan mixes DC and AC"),
-        (true, _, _) if se > 63 || ss > se || al > 13 || (ah != 0 && ah != al + 1) => return Err("JPEG progressive scan with a wrong range"),
+        (true, _, _) if se > 63 || ss > se || al > 13 || (ah != 0 && ah != al + 1) => {
+            return Err("JPEG progressive scan with a wrong range")
+        }
         (true, 0, 0) => Kind::DcFirst,
         (true, 0, _) => Kind::DcRefine,
         (true, _, _) if count != 1 => return Err("JPEG AC scan of more than one component"),
@@ -412,15 +476,24 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
     // The scan's components, their tables, and what the scan sends of each.
     let mut units: Vec<(usize, Option<&Huffman>, Option<&Huffman>)> = Vec::with_capacity(count);
     for pair in s[1..1 + 2 * count].as_chunks::<2>().0 {
-        let c = frame.components.iter().position(|c| c.id == pair[0]).ok_or("JPEG scan of a component not in the frame")?;
+        let c = frame
+            .components
+            .iter()
+            .position(|c| c.id == pair[0])
+            .ok_or("JPEG scan of a component not in the frame")?;
         if units.iter().any(|u| u.0 == c) {
             return Err("JPEG scan repeats a component");
         }
-        let (d, a) = match (dc.get(usize::from(pair[1] >> 4)), ac.get(usize::from(pair[1] & 15))) {
+        let (d, a) = match (
+            dc.get(usize::from(pair[1] >> 4)),
+            ac.get(usize::from(pair[1] & 15)),
+        ) {
             (Some(d), Some(a)) => (d.as_ref(), a.as_ref()),
             _ => return Err(NO_TABLE),
         };
-        if (matches!(kind, Kind::Sequential | Kind::DcFirst) && d.is_none()) || (matches!(kind, Kind::Sequential | Kind::AcFirst | Kind::AcRefine) && a.is_none()) {
+        if (matches!(kind, Kind::Sequential | Kind::DcFirst) && d.is_none())
+            || (matches!(kind, Kind::Sequential | Kind::AcFirst | Kind::AcRefine) && a.is_none())
+        {
             return Err(NO_TABLE);
         }
         let known = &mut frame.components[c].known;
@@ -437,14 +510,24 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
         }
         units.push((c, d, a));
     }
-    if count > 1 && units.iter().map(|u| frame.components[u.0].h * frame.components[u.0].v).sum::<usize>() > 10 {
+    if count > 1
+        && units
+            .iter()
+            .map(|u| frame.components[u.0].h * frame.components[u.0].v)
+            .sum::<usize>()
+            > 10
+    {
         return Err("JPEG MCU of more than 10 blocks");
     }
     let mut bits = Bits::new(data);
     let mut eob_run = 0u32;
     let mut spare = 0u64;
     let mcus_across = frame.mcus_across;
-    let mcus = if count == 1 { frame.components[units[0].0].across * frame.components[units[0].0].down } else { mcus_across * frame.mcus_down };
+    let mcus = if count == 1 {
+        frame.components[units[0].0].across * frame.components[units[0].0].down
+    } else {
+        mcus_across * frame.mcus_down
+    };
     for m in 0..mcus {
         if restart > 0 && m > 0 && m % restart == 0 {
             // G.1.2.2: an end-of-band run counts blocks of its own restart interval only.
@@ -482,7 +565,16 @@ fn scan(frame: &mut Frame, s: &[u8], data: &[u8], dc: &[Option<Huffman>; 4], ac:
 
 /// One block's codes in a scan of `kind` over the zig-zag positions `ss..=se`.
 #[allow(clippy::too_many_arguments)]
-fn block(kind: Kind, bits: &mut Bits, dc: Option<&Huffman>, ac: Option<&Huffman>, nonzero: &mut u64, eob_run: &mut u32, ss: usize, se: usize) -> Check<()> {
+fn block(
+    kind: Kind,
+    bits: &mut Bits,
+    dc: Option<&Huffman>,
+    ac: Option<&Huffman>,
+    nonzero: &mut u64,
+    eob_run: &mut u32,
+    ss: usize,
+    se: usize,
+) -> Check<()> {
     match kind {
         Kind::Sequential => {
             dc_difference(bits, dc.ok_or(NO_TABLE)?)?;
@@ -545,7 +637,14 @@ fn sequential_ac(bits: &mut Bits, table: &Huffman) -> Check<()> {
 /// size, with ZRL for sixteen zeros, but `SSSS` = 0 with `RRRR` = n below 15 is EOBn (Table G.1): this block's band
 /// ends and so do the bands of the next 2^n - 1 + (n appended bits) blocks, which carry no bits at all. Positions
 /// found non-zero are recorded for the refinement scans.
-fn first_ac(bits: &mut Bits, table: &Huffman, nonzero: &mut u64, eob_run: &mut u32, ss: usize, se: usize) -> Check<()> {
+fn first_ac(
+    bits: &mut Bits,
+    table: &Huffman,
+    nonzero: &mut u64,
+    eob_run: &mut u32,
+    ss: usize,
+    se: usize,
+) -> Check<()> {
     if *eob_run > 0 {
         *eob_run -= 1;
         return Ok(());
@@ -595,7 +694,14 @@ fn first_ac(bits: &mut Bits, table: &Huffman, nonzero: &mut u64, eob_run: &mut u
 ///
 /// Any other `SSSS` is not a refinement symbol, and running past the band's end before a symbol is done is
 /// refused.
-fn refine_ac(bits: &mut Bits, table: &Huffman, nonzero: &mut u64, eob_run: &mut u32, ss: usize, se: usize) -> Check<()> {
+fn refine_ac(
+    bits: &mut Bits,
+    table: &Huffman,
+    nonzero: &mut u64,
+    eob_run: &mut u32,
+    ss: usize,
+    se: usize,
+) -> Check<()> {
     let has_history = |nonzero: u64, k: usize| nonzero & (1 << k) != 0;
     let mut next = ss;
     if *eob_run == 0 {

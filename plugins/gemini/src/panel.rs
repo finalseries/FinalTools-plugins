@@ -29,7 +29,7 @@ pub trait Desktop: Send {
     /// Whether there is an app here that takes a question.
     fn installed(&self, who: Who) -> bool;
     fn copy(&self, text: &str) -> bool;
-    fn browse(&self, url: &str);
+    fn browse(&self, url: &str) -> bool;
 }
 
 /// A question for the Gemini app, which a thread is to send.
@@ -237,7 +237,7 @@ impl Panel {
             Event::Entered { text } => self.write(text),
             Event::Acted { action, .. } => return self.act(&action),
             Event::Clicked { id } => match id.as_str() {
-                "get_key" => self.desktop.browse(self.who().keys()),
+                "get_key" => self.browse(self.who().keys(), false),
                 "change_key" => self.talk_mut().draft = Some(String::new()),
                 "keep_key" => {
                     self.talk_mut().draft = None;
@@ -272,7 +272,7 @@ impl Panel {
             }
             // An answer may have any link in it.
             Event::LinkClicked { link, .. } if link.starts_with("https://") => {
-                self.desktop.browse(&link);
+                self.browse(&link, false);
             }
             _ => {}
         }
@@ -400,8 +400,6 @@ impl Panel {
         }
     }
 
-    // The question.
-
     fn enter(&mut self) -> Option<Question> {
         let text = self.text.trim().to_string();
         if text.is_empty() {
@@ -424,10 +422,7 @@ impl Panel {
                 self.sending = Some((number, Step::Opening));
                 return Some(Question { number, text });
             }
-            Route::Link(link) => {
-                self.desktop.browse(&link);
-                self.remote.close();
-            }
+            Route::Link(link) => self.browse(&link, true),
             Route::Paste(page) => self.paste(page),
         }
         None
@@ -439,14 +434,21 @@ impl Panel {
             || Who::of_key(text).is_some() && text.len() >= 20 && api::key_ok(text)
     }
 
+    fn browse(&mut self, page: &str, close: bool) {
+        if !self.desktop.browse(page) {
+            self.talk_mut().trouble = "没能打开应用或网页，请再试一次".into();
+        } else if close {
+            self.remote.close();
+        }
+    }
+
     fn paste(&mut self, page: &str) {
         let text = self.text.trim();
         if text.is_empty() {
             return;
         }
         if self.desktop.copy(text) {
-            self.desktop.browse(page);
-            self.remote.close();
+            self.browse(page, true);
         } else {
             self.talk_mut().trouble = "没复制成：剪贴板被别的程序占用，再试一次".into();
         }

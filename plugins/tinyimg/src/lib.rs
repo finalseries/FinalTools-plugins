@@ -90,11 +90,13 @@ impl TinyImg {
             }
             Event::Clicked { id } => match id.as_str() {
                 "choose" if state.choosing.is_none() => {
+                    let opening = state.opening;
                     state.choosing = Some(state.order());
                     drop(state);
                     self.aside(move |shared, desktop| {
                         let chosen = desktop.choose();
-                        if let Some(order) = shared.change(|s| s.dialog_closed(chosen.is_empty())) {
+                        let order = shared.change(|s| s.dialog_closed(opening, chosen.is_empty()));
+                        if let Some(order) = order {
                             take_in(shared, chosen, order);
                         }
                     });
@@ -105,19 +107,21 @@ impl TinyImg {
                     // What is there now is meant, and not what another program puts there meanwhile.
                     let at = self.desktop.clipboard();
                     self.aside(move |shared, desktop| {
-                        let Some(copied) = desktop.copied(at) else {
-                            let why = "没有添加：剪贴板正被占用，或内容刚变了，请再试一次";
-                            return shared.lock().warn(why);
+                        let why = match desktop.copied(at) {
+                            Some(paths) if !paths.is_empty() => {
+                                return take_in(shared, paths, order)
+                            }
+                            Some(_) => "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C",
+                            None => "没有添加：剪贴板正被占用，或内容刚变了，请再试一次",
                         };
-                        if copied.is_empty() {
-                            let how = "没有已复制的图片：先在资源管理器里选中图片，按 Ctrl+C";
-                            shared.lock().warn(how);
+                        let state = shared.lock();
+                        if state.open && state.opening == order.opening {
+                            state.warn(why);
                         }
-                        take_in(shared, copied, order);
                     });
                 }
                 "copy" => {
-                    let files: Vec<PathBuf> = state.results().iter().map(|f| (*f).into()).collect();
+                    let files: Vec<PathBuf> = state.results().map(Path::to_path_buf).collect();
                     drop(state);
                     let copies = self.copies.clone();
                     let asked = copies.ask(&*self.desktop);
@@ -147,7 +151,7 @@ impl TinyImg {
                 "change_key" => state.change_key(),
                 id => {
                     if let Some(level) = Level::ALL.into_iter().find(|l| l.id() == id) {
-                        state.set_level(level);
+                        state.settings.level = level;
                     }
                 }
             },
@@ -230,13 +234,12 @@ impl Copies {
 fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
     let (mut found, mut others, mut gone) = (Vec::new(), 0, 0);
     for path in paths {
-        let is_file = |m: &std::fs::Metadata| m.is_file();
         if !files::is_picture(&path) {
             others += 1;
             continue;
         }
         match std::fs::metadata(&path) {
-            Ok(meta) if is_file(&meta) => found.push(Found {
+            Ok(meta) if meta.is_file() => found.push(Found {
                 name: path
                     .file_name()
                     .unwrap_or_default()
@@ -250,7 +253,7 @@ fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
         }
     }
     shared.change(|s| {
-        if !s.open {
+        if !s.open || s.opening != order.opening {
             return;
         }
         if others > 0 {

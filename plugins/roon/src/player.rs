@@ -48,6 +48,8 @@ pub struct Player {
     look: Look,
     /// The song that is shown, with its zone, and how many there were: the bar of one is not the next one's.
     song: (Option<Song>, u64),
+    /// The last seek bar published to FinalTools, which sends a position without a song ID.
+    pub(crate) strip_song: Option<u64>,
     /// How many are to be played, how far this one is, and how long all take. With another number, and from the start
     /// again, it is the same song after it or before it.
     place: (u64, f64, Option<f64>),
@@ -157,6 +159,7 @@ impl Player {
             sets: 0,
             look: Look::default(),
             song: (None, 0),
+            strip_song: None,
             place: (0, 0.0, None),
             pictures: Vec::new(),
             losses: 0,
@@ -227,6 +230,7 @@ impl Player {
             // What was on its way does not come.
             if cover.ask.take().is_some() {
                 cover.key = None;
+                cover.here = None;
             }
         } else if cover.key != key {
             cover.key = key.clone();
@@ -316,7 +320,7 @@ impl Player {
                 }
             }
             News::Unkept => {
-                self.say("没能保存现在的播放区域。重新启动后，快捷键可能还是控制之前那个");
+                self.say("本机未能保存 Roon 设置。重新启动后可能需要重新选择设备或授权");
             }
             News::Failed => self.say("Roon 没有执行这个操作"),
         }
@@ -941,27 +945,29 @@ mod tests {
         assert!(next(song("B", 6, None, 0.)));
     }
 
+    fn volume(value: f64, limit: i32) -> Value {
+        let mut told = zone(1, "playing", "A", 30);
+        told["outputs"][0]["volume"]["value"] = json!(value);
+        told["outputs"][0]["volume"]["soft_limit"] = json!(limit);
+        json!({"zones": [told]})
+    }
+
+    fn sent(t: &Test) -> Vec<f64> {
+        let to = |o| match o {
+            Order::Volume { to, .. } => Some(to),
+            _ => None,
+        };
+        t.ordered().into_iter().filter_map(to).collect()
+    }
+
     #[test]
     fn one_volume_at_a_time_and_never_over_the_limit() {
         let mut t = test(None);
-        let at = |value: f64| {
-            let mut told = zone(1, "playing", "A", 30);
-            told["outputs"][0]["volume"]["value"] = json!(value);
-            told["outputs"][0]["volume"]["soft_limit"] = json!(50);
-            json!({"zones": [told]})
-        };
-        let sent = |t: &Test| -> Vec<f64> {
-            let to = |o| match o {
-                Order::Volume { to, .. } => Some(to),
-                _ => None,
-            };
-            t.ordered().into_iter().filter_map(to).collect()
-        };
-        t.told("Subscribed", at(49.));
+        t.told("Subscribed", volume(49., 50));
         t.player.nudge("o1", true);
         t.player.nudge("o1", true);
         assert_eq!(sent(&t), [50.]);
-        t.told("Subscribed", at(50.));
+        t.told("Subscribed", volume(50., 50));
         t.player.nudge("o1", true);
         assert_eq!(sent(&t), [0.; 0]);
         t.player.nudge("o1", false);
@@ -976,33 +982,20 @@ mod tests {
     #[test]
     fn a_volume_that_is_held_goes_down_at_once_and_up_bit_by_bit() {
         let mut t = test(None);
-        let at = |value: f64| {
-            let mut told = zone(1, "playing", "A", 30);
-            told["outputs"][0]["volume"]["value"] = json!(value);
-            told["outputs"][0]["volume"]["soft_limit"] = json!(60);
-            json!({"zones": [told]})
-        };
-        let sent = |t: &Test| -> Vec<f64> {
-            let to = |o| match o {
-                Order::Volume { to, .. } => Some(to),
-                _ => None,
-            };
-            t.ordered().into_iter().filter_map(to).collect()
-        };
-        t.told("Subscribed", at(30.));
+        t.told("Subscribed", volume(30., 60));
         // A bar's end is the limit, not all there is.
         t.player.hold("o1", 1.);
         assert_eq!(sent(&t), [33.]);
         t.player.follow();
         assert_eq!(sent(&t), [0.; 0]);
-        t.told("Subscribed", at(33.));
+        t.told("Subscribed", volume(33., 60));
         assert_eq!(sent(&t), [0.; 0], "not so soon");
         std::thread::sleep(AT_ONCE);
         t.player.follow();
         assert_eq!(sent(&t), [36.]);
         // Let go: that was the last.
         t.player.let_go();
-        t.told("Subscribed", at(36.));
+        t.told("Subscribed", volume(36., 60));
         std::thread::sleep(AT_ONCE);
         t.player.follow();
         assert_eq!((sent(&t), t.player.holds()), (vec![], false));
@@ -1012,9 +1005,9 @@ mod tests {
         t.player.hold("o1", 0.1);
         t.player.let_go();
         assert_eq!(sent(&t), [0.; 0]);
-        t.told("Subscribed", at(15.));
+        t.told("Subscribed", volume(15., 60));
         assert_eq!(sent(&t), [6.]);
-        t.told("Subscribed", at(6.));
+        t.told("Subscribed", volume(6., 60));
         t.player.let_go();
         assert!(!t.player.holds());
     }

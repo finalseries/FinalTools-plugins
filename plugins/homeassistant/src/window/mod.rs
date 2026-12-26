@@ -74,9 +74,8 @@ fn program() -> Option<(std::time::SystemTime, u64)> {
 
 fn open(folder: Folder, host: PathBuf, cx: &mut App) {
     // The theme is in what the panel left, and the first picture is to have it.
-    if let Some((text, dark)) = folder.take_ask() {
+    if let Some(dark) = folder.ask_theme() {
         theme::set_dark(dark);
-        folder.put_ask(&text, dark);
     }
     let (at, was) = (place(&folder), program());
     let tools = Tools {
@@ -117,6 +116,7 @@ fn open(folder: Folder, host: PathBuf, cx: &mut App) {
             }
             board.listening = listening;
             board.take_ask(window, cx);
+            dress(window, theme::dark(), ICON);
             window.activate_window();
             true
         });

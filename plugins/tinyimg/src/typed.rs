@@ -120,9 +120,8 @@ mod tests {
             "200", "0", "0k", "5px", "abc", "1.2.3k", ".k", "-5", "70%", "1e3", "70.5",
         ] {
             let typed = parse(text);
-            assert_eq!(typed.unknown.as_deref(), Some(text));
             let nothing = Typed {
-                unknown: typed.unknown.clone(),
+                unknown: Some(text.into()),
                 ..Typed::default()
             };
             assert_eq!(typed, nothing);

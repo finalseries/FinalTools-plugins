@@ -140,6 +140,23 @@ fn enter_that_opens_the_panel_does_only_what_is_surely_meant() {
 }
 
 #[test]
+fn direct_entry_uses_the_unique_exact_match_even_when_it_ranks_second() {
+    let mut t = Test::new();
+    t.house
+        .set("light.main", "off", json!({"friendly_name": "主灯"}));
+    t.house
+        .set("switch.main", "off", json!({"friendly_name": "客厅主灯"}));
+    let text = "客厅主灯";
+    t.wait(|v| {
+        let found = v.home.find(text, &[], false);
+        found.len() == 2 && found[0].name() == "主灯"
+    });
+    t.panel.event(Event::Entered { text: text.into() });
+    t.done();
+    assert_eq!(t.calls(), [r#"turn_on "switch.main" {}"#]);
+}
+
+#[test]
 fn a_lock_is_opened_by_two_presses_and_not_by_a_key_held_down() {
     let mut t = Test::new();
     t.let_go.store(false, Ordering::Relaxed);
@@ -306,9 +323,31 @@ fn no_icon_is_blank_after_a_word_that_found_nothing() {
 }
 
 #[test]
+fn closing_the_panel_cancels_its_pending_window_handoff() {
+    let mut t = Test::new();
+    t.act("window");
+    let pending = t.panel.leaving.clone().unwrap();
+    t.panel.close();
+    assert!(pending.load(Ordering::Relaxed));
+}
+
+#[test]
 fn a_sentence_goes_to_assist_and_a_refusal_is_shown() {
     let mut t = Test::new();
     t.panel.typed("把灯都关了");
+    let Ui::Actions { actions } = &t
+        .panel
+        .drawn
+        .as_ref()
+        .unwrap()
+        .find("actions")
+        .unwrap()
+        .kind
+    else {
+        panic!("missing actions")
+    };
+    assert_eq!(actions[0].id, ASSIST);
+    assert_eq!(actions[0].shortcut, "ctrl+j");
     t.act("assist");
     t.wait(|v| !v.thinking);
     assert!(t.seen().contains("Assist：已打开客厅灯"));

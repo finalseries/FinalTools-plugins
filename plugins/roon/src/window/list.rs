@@ -694,9 +694,7 @@ impl Board {
     /// Before there is a zone to show.
     pub(super) fn before(&mut self, view: View, cx: &mut Context<Self>) -> AnyElement {
         match view {
-            View::Zones(zones) | View::Lost(zones) if !zones.all.is_empty() => {
-                self.zones(&zones, cx)
-            }
+            View::Zones(zones) if !zones.all.is_empty() => self.zones(&zones, cx),
             View::Zones(_) => {
                 note("没有播放区域", "在 Roon 的「设置 → 音频」里启用一个音箱").into_any_element()
             }

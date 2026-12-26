@@ -57,6 +57,14 @@ impl Drop for Folder {
     }
 }
 
+/// The same numbers every time.
+pub fn random(state: &mut u64) -> usize {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    (*state >> 11) as usize
+}
+
 /// A PNG of `size` bytes, to who only looks at the beginning. Every `fill` is another content.
 pub fn png(size: usize, fill: u8) -> Vec<u8> {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();

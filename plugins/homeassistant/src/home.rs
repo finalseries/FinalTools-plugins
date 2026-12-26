@@ -101,44 +101,32 @@ impl Kind {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    fn labels(self) -> (&'static str, &'static str) {
         match self {
-            Kind::Light => "灯",
-            Kind::Switch => "开关",
-            Kind::Fan => "风扇",
-            Kind::Climate => "空调",
-            Kind::Cover => "窗帘和门",
-            Kind::Media => "播放器",
-            Kind::Lock => "锁",
-            Kind::Alarm => "警报",
-            Kind::Scene => "场景",
-            Kind::Script => "脚本",
-            Kind::Button => "按钮",
-            Kind::Automation => "自动化",
-            Kind::Binary => "门窗和感应",
-            Kind::Sensor => "传感器",
-            Kind::Other => "其他",
+            Kind::Light => ("light", "灯"),
+            Kind::Switch => ("switch", "开关"),
+            Kind::Fan => ("fan", "风扇"),
+            Kind::Climate => ("climate", "空调"),
+            Kind::Cover => ("cover", "窗帘和门"),
+            Kind::Media => ("media", "播放器"),
+            Kind::Lock => ("lock", "锁"),
+            Kind::Alarm => ("alarm", "警报"),
+            Kind::Scene => ("scene", "场景"),
+            Kind::Script => ("script", "脚本"),
+            Kind::Button => ("button", "按钮"),
+            Kind::Automation => ("automation", "自动化"),
+            Kind::Binary => ("binary", "门窗和感应"),
+            Kind::Sensor => ("sensor", "传感器"),
+            Kind::Other => ("other", "其他"),
         }
     }
 
     pub fn id(self) -> &'static str {
-        match self {
-            Kind::Light => "light",
-            Kind::Switch => "switch",
-            Kind::Fan => "fan",
-            Kind::Climate => "climate",
-            Kind::Cover => "cover",
-            Kind::Media => "media",
-            Kind::Lock => "lock",
-            Kind::Alarm => "alarm",
-            Kind::Scene => "scene",
-            Kind::Script => "script",
-            Kind::Button => "button",
-            Kind::Automation => "automation",
-            Kind::Binary => "binary",
-            Kind::Sensor => "sensor",
-            Kind::Other => "other",
-        }
+        self.labels().0
+    }
+
+    pub fn name(self) -> &'static str {
+        self.labels().1
     }
 
     pub fn of_id(id: &str) -> Option<Kind> {
@@ -846,7 +834,7 @@ impl Home {
         for (id, new) in event["a"].as_object().into_iter().flatten() {
             let mut entity = Entity {
                 id: id.clone(),
-                state: state(&new["s"]).unwrap_or_default(),
+                state: new["s"].as_str().unwrap_or_default().to_owned(),
                 attributes: wanted(&new["a"]).collect(),
                 ..Entity::default()
             };
@@ -858,8 +846,8 @@ impl Home {
                 continue;
             };
             let new = &change["+"];
-            if let Some(state) = state(&new["s"]) {
-                entity.state = state;
+            if let Some(state) = new["s"].as_str() {
+                state.clone_into(&mut entity.state);
             }
             entity.attributes.extend(wanted(&new["a"]));
             for gone in change["-"]["a"].as_array().into_iter().flatten() {
@@ -1016,10 +1004,6 @@ fn order(e: &Entity) -> (bool, Kind, String) {
 fn ordered(mut all: Vec<&Entity>) -> Vec<&Entity> {
     all.sort_by_key(|e| order(e));
     all
-}
-
-fn state(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_owned)
 }
 
 fn wanted(attributes: &Value) -> impl Iterator<Item = (String, Value)> + '_ {
@@ -1386,15 +1370,13 @@ pub mod tests {
     #[test]
     fn a_moment_is_told_by_this_computers_clock() {
         let at = |text| time(text);
+        let local = crate::win::clock(1_798_187_400).unwrap();
+        assert_eq!(at("2026-12-25T08:30:00+00:00").unwrap(), local);
+        assert_eq!(at("2026-12-25T16:30:00.123+08:00").unwrap(), local);
         assert_eq!(
-            at("2026-12-25T08:30:00+00:00"),
-            crate::win::clock(1_798_187_400)
+            at("2024-02-29T00:00:00Z").unwrap(),
+            crate::win::clock(1_709_164_800).unwrap()
         );
-        assert_eq!(
-            at("2026-12-25T16:30:00.123+08:00"),
-            crate::win::clock(1_798_187_400)
-        );
-        assert_eq!(at("2024-02-29T00:00:00Z"), crate::win::clock(1_709_164_800));
         for no in [
             "",
             "2026-12-25",

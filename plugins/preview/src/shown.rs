@@ -279,8 +279,11 @@ impl Running {
 
     /// False if the process does not listen.
     pub fn tell(&mut self, order: &Order) -> bool {
+        if self.input.try_send(encode(order)).is_err() {
+            return false;
+        }
         self.orders += 1;
-        self.input.try_send(encode(order)).is_ok()
+        true
     }
 
     /// Whether it has not ended.

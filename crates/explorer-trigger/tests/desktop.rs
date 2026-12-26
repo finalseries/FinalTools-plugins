@@ -9,13 +9,16 @@
 //! No other program that shows files on Space may run.
 #![cfg(windows)]
 
+#[path = "../../../shared/keyboard_observer.rs"]
+mod observer;
+
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use explorer_trigger::{Act, Options, Trigger, What};
+use observer::{look_out, SOMEBODY};
 use windows::core::{w, Interface, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
@@ -264,33 +267,6 @@ fn input_method_off() {
     nap(50);
 }
 
-/// A key came from a keyboard, not from here.
-static SOMEBODY: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "system" fn look(code: i32, what: WPARAM, key: LPARAM) -> LRESULT {
-    // SAFETY: Windows hands over such a structure with every key.
-    let flags = unsafe { (*(key.0 as *const KBDLLHOOKSTRUCT)).flags };
-    if code >= 0 && !flags.contains(LLKHF_INJECTED) {
-        SOMEBODY.store(true, Ordering::Relaxed);
-    }
-    // SAFETY: as it came.
-    unsafe { CallNextHookEx(None, code, what, key) }
-}
-
-fn look_out() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        std::thread::spawn(|| {
-            // SAFETY: called on this thread, which has messages for as long as the tests run.
-            unsafe {
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(look), None, 0).unwrap();
-                let mut message = MSG::default();
-                while GetMessageW(&mut message, None, 0, 0).as_bool() {}
-            }
-        });
-    });
-}
-
 /// Files, windows of File Explorer that show them, and what the trigger says.
 struct Desk {
     folder: PathBuf,
@@ -319,19 +295,13 @@ impl Desk {
             })
             .unwrap();
         let file = |name: &str| std::fs::write(folder.join(name), name).unwrap();
-        for name in ["a", "a/sub", "b", "c", "d", "bare"] {
+        for name in ["a", "a/sub", "b", "c"] {
             std::fs::create_dir(folder.join(name)).unwrap();
         }
         for name in ["alpha.txt", "b one.txt", "b two.md", "c.png", "d.zip"] {
             file(&format!("a/{name}"));
         }
-        for name in [
-            "a/sub/inner.txt",
-            "b/b1.txt",
-            "b/b2.txt",
-            "c/c1.txt",
-            "d/d1.txt",
-        ] {
+        for name in ["a/sub/inner.txt", "b/b1.txt", "b/b2.txt", "c/c1.txt"] {
             file(name);
         }
         let (act, acts) = channel();
@@ -1064,8 +1034,7 @@ fn places_and_tabs_are_followed() {
     }
     nap(800);
     mouse(MOUSEEVENTF_LEFTUP);
-    nap(700);
-    nap(800);
+    nap(1_500);
     drop(pad);
     for tab in tabs() {
         if !before.contains(&tab.window) && tab.is_of(&desk.folder.join("a")) {
@@ -1405,7 +1374,6 @@ fn typing_is_not_held_up() {
             }
             assert!(came, "a key is missing");
         }
-        times.sort_unstable();
         times
     };
     let (mut without, mut with) = (Vec::new(), Vec::new());
@@ -1433,7 +1401,7 @@ fn typing_is_not_held_up() {
 #[ignore = "takes the keyboard and the screen"]
 fn the_desktop_is_a_list_too() {
     let mut desk = Desk::new();
-    let tab = desk.open("a");
+    let _tab = desk.open("a");
     desk.shell(&[VK_LWIN, VK_D]);
     nap(900);
     let class = class(front());
@@ -1448,7 +1416,6 @@ fn the_desktop_is_a_list_too() {
     toggle_desktop();
     desk.mine.pop();
     nap(900);
-    let _ = tab;
     // What the person has there is nobody's business.
     let (Some((Act::Show(_, 1, _), after)), Some((Act::Close, _))) = (said, closed) else {
         panic!("it does not open and close");

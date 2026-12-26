@@ -13,17 +13,22 @@ const BETWEEN: u32 = 4;
 /// left the same part of `before`, brought to the same size when `after` has fewer pixels. Both the way round a viewer
 /// shows them, each by its own EXIF.
 pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
-    let (old, new) = (shown(before)?, shown(after)?);
-    // The whole of it, as the result was made: a part cut out first would start and end between two pixels.
-    let old = if (old.width, old.height) == (new.width, new.height) {
-        old
-    } else {
-        resize::to(&old, new.width, new.height)
-    };
+    // Keep only the result's crop while decoding the original. Two full inputs can exceed the panel's pixel budget.
+    let new = shown(after)?;
+    let target = (new.width, new.height);
     let (w, h) = (width.clamp(1, new.width), height.clamp(1, new.height));
     let (x, y) = busiest(&new, w, h);
     let part = |image: &Image| pixels(crop(image, x, y, w, h));
-    let (left, right) = (part(&old)?, part(&new)?);
+    let right = part(&new)?;
+    drop(new);
+    let old = shown(before)?;
+    // The whole of it, as the result was made: a part cut out first would start and end between two pixels.
+    let left = if (old.width, old.height) == target {
+        part(&old)?
+    } else {
+        part(&resize::to(&old, target.0, target.1))?
+    };
+    drop(old);
     let mut both = RgbaImage::new(2 * w + BETWEEN, h);
     image::imageops::replace(&mut both, &left, 0, 0);
     image::imageops::replace(&mut both, &right, i64::from(w + BETWEEN), 0);

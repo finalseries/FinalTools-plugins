@@ -288,6 +288,7 @@ impl Away {
             }
             News::Lost => link.zones = None,
             News::Failed => self.say("Roon 没有执行这个操作"),
+            News::Unkept => self.say("本机未能保存 Roon 设置，重新启动后可能需要重新授权"),
             News::Found { .. } => self.give_up(TOO_LATE),
             News::Waiting { .. } => {
                 self.give_up("要先在 Roon 的「设置 → 扩展」里启用 FinalTools");

@@ -1,19 +1,23 @@
 //! What is asked of Windows itself: hotkeys, a file that only this Windows account can read, a sound, and what GPUI does
 //! not do for a window.
 
+#[path = "../../../shared/dpapi.rs"]
+mod dpapi;
+use dpapi::crypt;
+
 use std::sync::mpsc::channel;
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Globalization::{
     LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -110,28 +114,6 @@ pub fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
     crypt(sealed, |from, to| unsafe {
         CryptUnprotectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to)
     })
-}
-
-fn crypt(
-    from: &[u8],
-    call: impl Fn(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> windows::core::Result<()>,
-) -> Option<Vec<u8>> {
-    let from = CRYPT_INTEGER_BLOB {
-        cbData: from.len().try_into().ok()?,
-        // Only read.
-        pbData: from.as_ptr().cast_mut(),
-    };
-    let mut to = CRYPT_INTEGER_BLOB::default();
-    call(&from, &mut to).ok()?;
-    if to.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: on success `to` is a block of that length, allocated for the caller, who frees it once with `LocalFree`.
-    unsafe {
-        let made = std::slice::from_raw_parts(to.pbData, to.cbData as usize).to_vec();
-        LocalFree(Some(HLOCAL(to.pbData.cast())));
-        Some(made)
-    }
 }
 
 /// Windows' sound for a warning.
@@ -333,6 +315,6 @@ mod tests {
         assert!(!sealed.windows(5).any(|w| w == b"token"));
         assert_eq!(unseal(&sealed).unwrap(), b"token");
         assert_eq!(unseal(b"something else"), None);
-        assert_eq!(unseal(&seal(b"").unwrap()).unwrap_or_default(), b"");
+        assert_eq!(unseal(&seal(b"").unwrap()).unwrap(), b"");
     }
 }

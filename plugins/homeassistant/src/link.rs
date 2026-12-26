@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -203,7 +202,6 @@ impl Shared {
 /// The connection. It ends when this is dropped.
 pub struct Link {
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Link {
@@ -230,11 +228,8 @@ impl Link {
             wake: Box::new(wake),
         });
         let own = shared.clone();
-        let thread = std::thread::spawn(move || work(&own, &account, patience));
-        Link {
-            shared,
-            thread: Some(thread),
-        }
+        std::thread::spawn(move || work(&own, &account, patience));
+        Link { shared }
     }
 
     pub fn view(&self) -> MutexGuard<'_, View> {
@@ -308,22 +303,16 @@ impl Link {
             self.retry();
         }
     }
+}
 
-    /// Ends it, and waits until nothing more is told.
-    fn end(&mut self) {
+impl Drop for Link {
+    fn drop(&mut self) {
+        // Signal the worker without waiting for a pending lookup to finish.
         held(&self.shared.signal).0 = true;
         self.shared.signalled.notify_all();
         if let Some(sender) = held(&self.shared.line).sender.take() {
             sender.close();
         }
-        // The thread may be in the middle of finding the house, which takes as long as it takes.
-        self.thread = None;
-    }
-}
-
-impl Drop for Link {
-    fn drop(&mut self) {
-        self.end();
     }
 }
 
@@ -345,15 +334,14 @@ fn work(shared: &Shared, account: &Account, patience: Patience) {
             let mut line = held(&shared.line);
             line.sender = None;
             line.since = None;
-            let open = std::mem::take(&mut line.open);
-            open.into_values()
-                .filter(|a| matches!(a, Asked::Call(..) | Asked::Assist))
-                .count()
+            std::mem::take(&mut line.open)
+                .into_values()
+                .any(|a| matches!(a, Asked::Call(..) | Asked::Assist))
         };
         shared.change(|view| {
             view.status = Status::Not(trouble);
             view.set.clear();
-            if lost > 0 {
+            if lost {
                 let why = "连接断了，不知道有没有执行，看看设备的状态";
                 view.said.push(Said::Wrong(why.into()));
             }
@@ -410,7 +398,7 @@ fn enter(shared: &Shared, account: &Account) -> Result<Receiver, Trouble> {
         ..Line::default()
     };
     // Each of them first, since the states are to be shown in their places.
-    for one in LISTS {
+    for (_, one) in RENEWED {
         list(&mut line, one);
     }
     for (event, _) in RENEWED {
@@ -431,8 +419,6 @@ enum List {
     Devices,
     Areas,
 }
-
-const LISTS: [List; 3] = [List::Entities, List::Devices, List::Areas];
 
 /// What says that a list is another one now.
 const RENEWED: [(&str, List); 3] = [
@@ -561,13 +547,18 @@ fn answered(shared: &Shared, asked: Asked, message: &Value) {
             }
         }),
         Asked::Assist => shared.change(|view| {
-            let speech = result["response"]["speech"]["plain"]["speech"].as_str();
-            view.said
-                .push(match speech.filter(|s| good && !s.is_empty()) {
-                    Some(speech) => Said::Assist(speech.into()),
-                    None if good => Said::Assist("好了".into()),
-                    None => Said::Wrong(format!("Assist 没有执行，{why}")),
-                });
+            let response = &result["response"];
+            let speech = response["speech"]["plain"]["speech"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty());
+            let said = if !good {
+                Said::Wrong(format!("Assist 没有执行，{why}"))
+            } else if response["response_type"] == "error" {
+                Said::Wrong(format!("Assist 没有执行，{}", speech.unwrap_or(why)))
+            } else {
+                Said::Assist(speech.unwrap_or("好了").into())
+            };
+            view.said.push(said);
         }),
         // Without a list all is there, only not in its place.
         Asked::Lists | Asked::Devices | Asked::Areas | Asked::Entities | Asked::Listen => {}
@@ -667,6 +658,12 @@ pub mod tests {
         let answer = Said::Assist("已打开客厅灯".into());
         assert_eq!(link.view().take_said(), [answer]);
         assert_eq!(house.state().calls[2]["text"], "打开客厅灯");
+        let error = json!({"success":true,"result":{"response":{"response_type":"error"}}});
+        answered(&link.shared, Asked::Assist, &error);
+        assert!(matches!(
+            link.view().take_said().as_slice(),
+            [Said::Wrong(_)]
+        ));
     }
 
     #[test]
@@ -770,12 +767,17 @@ pub mod tests {
     }
 
     #[test]
-    fn it_ends_at_once_and_tells_nothing_more() {
+    fn drop_returns_promptly_and_the_worker_releases_the_connection() {
         let house = furnished();
         let link = link(&house);
         until(&link, |v| v.known);
+        let shared = Arc::downgrade(&link.shared);
         let start = Instant::now();
         drop(link);
         assert!(start.elapsed() < Duration::from_millis(200));
+        while shared.strong_count() != 0 {
+            assert!(start.elapsed() < LONG, "worker still holds the connection");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

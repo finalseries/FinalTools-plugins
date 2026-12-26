@@ -85,6 +85,7 @@ dependencies = [
  "ft-plugin-run",
  "serde",
  "serde_json",
+ "shown-pictures",
  "time",
  "windows 0.101.0",
 ]
@@ -1000,6 +1001,7 @@ dependencies = [
  "hayro",
  "image",
  "lopdf",
+ "own-window",
  "pulldown-cmark",
  "raw-window-handle",
  "serde_json",
@@ -2627,6 +2629,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "image",
+ "own-window",
  "raw-window-handle",
  "windows 0.101.0",
 ]

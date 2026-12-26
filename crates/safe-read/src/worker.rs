@@ -620,7 +620,16 @@ fn preview(
                 };
             }
             Err(Stop::Drive(at)) => return drive(&at),
-            Err(stop) => return stopped(stop, pipe),
+            Err(Stop::Online(file)) => {
+                found(&file, pipe);
+                return End::Online;
+            }
+            Err(Stop::Elsewhere(target)) => return End::Elsewhere(target),
+            Err(Stop::Empty(file)) => {
+                found(&file, pipe);
+                return End::Empty;
+            }
+            Err(Stop::Failed(reason)) => return End::Failed(reason),
         };
         found(&file, pipe);
         let extension = file.at.extension();
@@ -669,23 +678,6 @@ fn too_large(size: u64, limit: Limit) -> Reason {
 fn found(file: &Surveyed, pipe: &Pipe) {
     let path = path_to_bytes(&file.at.path());
     pipe.send(&Said::Found(Mark::of(file)), &path);
-}
-
-fn stopped(stop: Stop, pipe: &Pipe) -> End {
-    match stop {
-        Stop::Online(file) => {
-            found(&file, pipe);
-            End::Online
-        }
-        Stop::Elsewhere(target) => End::Elsewhere(target),
-        Stop::Empty(file) => {
-            found(&file, pipe);
-            End::Empty
-        }
-        Stop::Failed(reason) => End::Failed(reason),
-        // What becomes of these is up to `preview`.
-        Stop::Shortcut(_) | Stop::Folder(_) | Stop::Drive(_) => End::Unsupported,
-    }
 }
 
 /// What a file that failed was like.
@@ -770,8 +762,8 @@ fn by_kind(
     let format = kind::by_head(&input.head, extension);
     let Some(format) = format else {
         // By the extension alone; what it holds is then found to be damaged, and not something else.
+        let of = extension.and_then(Format::of_extension);
         let named = extension.and_then(|e| {
-            let of = Format::of_extension(e);
             let takes = |d: &&&dyn Decoder| {
                 d.extensions().contains(&e) || of.is_some_and(|f| d.formats().contains(&f))
             };
@@ -780,7 +772,6 @@ fn by_kind(
         // Every file of the formats Windows may lack something for begins as `by_head` knows. This one does not, whatever its
         // extension says: its content is not what it should be, and to blame Windows would be wrong. `End::NoSupport` is for
         // files that are of the format. The decoder is not asked, since it could not tell.
-        let of = extension.and_then(Format::of_extension);
         if let (Some(decoder), Some(format)) = (named, of) {
             if decoder.formats().contains(&format) && !decoder.has_support(format) {
                 return Err(Problem::Damaged);

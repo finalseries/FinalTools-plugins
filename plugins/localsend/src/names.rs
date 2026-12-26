@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 /// Of one name, in the units Windows counts, UTF-16's. It takes 255; a number and `.part` may come behind.
 const LONGEST: usize = 180;
 const ENDING: usize = 24;
-/// Folders inside each other.
-const DEEPEST: usize = 24;
+/// Components of a relative path, including the file name.
+pub(crate) const DEEPEST: usize = 24;
 
 /// The folders and the name in `name`, each a name Windows takes. What leads elsewhere is left out: `..`, a drive, the
 /// root. There is always one at the end.

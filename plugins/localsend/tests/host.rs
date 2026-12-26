@@ -11,7 +11,7 @@ use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use localsend::front::WINDOW;
 use localsend::hub::{Cargo, Hub, Item, Listen, Stage};
-use localsend::scene::{Answer, Card, Face, Look, Scene, Show};
+use localsend::scene::{Card, Face, Look, Scene, Show};
 use localsend::settings::{Settings, Store, Trusted};
 use localsend::testing::{lock, until, Folder, Person};
 
@@ -43,9 +43,7 @@ fn files_come_though_it_was_not_opened() {
         alias: "那台".into(),
         ..Settings::default()
     });
-    let person = Arc::new(Person::default());
-    *lock(&person.answer) = Some(Answer::Yes);
-    let there = Hub::new(store, Box::new(person.clone()), Listen::HERE);
+    let there = Hub::new(store, Box::new(Arc::new(Person::default())), Listen::HERE);
     let known = Trusted {
         fingerprint: there.identity().unwrap().fingerprint(),
         alias: "那台".into(),
@@ -185,13 +183,14 @@ fn the_window_comes_and_goes_with_the_plug_in() {
     let began = Instant::now();
     run.tell(|h| h.open(Some(Record::Empty)));
     until("the window's process", || windows().len() == 1);
+    let first = windows()[0];
     println!("the window's process was there after {:?}", began.elapsed());
     // Chosen once more it is the same one. FinalTools says that it is closed first.
     run.tell(|h| h.close());
     run.tell(|h| h.open(Some(Record::Empty)));
     run.tell(|h| h.input("你好"));
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(windows().len(), 1);
+    assert_eq!(windows(), [first]);
     let used = run.memory();
     println!("beside the window: {} KiB", used >> 10);
     assert!(used < IDLE);

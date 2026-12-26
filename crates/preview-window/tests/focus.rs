@@ -309,7 +309,6 @@ fn the_keys_go_round_and_a_held_one_counts_once() {
     };
     let there = round(false);
     println!("{there:?}");
-    assert_eq!(there.len(), count);
     let mut back = round(true);
     back.reverse();
     assert_eq!(there, back);

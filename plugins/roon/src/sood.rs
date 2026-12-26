@@ -147,7 +147,7 @@ mod tests {
         let packet = question(0x0123_4567_89ab_cdef_0011_2233_4455_6677);
         assert_eq!(&packet[..23], b"SOOD\x02Q\x10query_service_id");
         assert_eq!(packet[23..25], [0, 36]);
-        assert_eq!(packet[25..61], *SERVICE.as_bytes());
+        assert_eq!(packet[25..61], *b"00720724-5143-4a9b-abac-0e50cba674bb");
         let number = b"\x04_tid\x00\x2401234567-89ab-cdef-0011-223344556677";
         assert_eq!(packet[61..], *number);
     }

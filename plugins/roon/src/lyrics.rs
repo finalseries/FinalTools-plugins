@@ -16,7 +16,7 @@ const AT: &str = "https://lrclib.net/api/";
 /// Two of the same song differ by no more, in seconds.
 const NEAR: f64 = 3.0;
 /// Somebody who goes through songs is not after the words of each.
-const SETTLES: Duration = Duration::from_millis(700);
+const SETTLES: Duration = Duration::from_secs(1);
 /// When there was no telling, it asks once more after this, and so often in all.
 const AGAIN: Duration = Duration::from_secs(20);
 const TRIES: u32 = 3;
@@ -202,12 +202,15 @@ pub fn find(song: &Song, get: &Get) -> Option<Words> {
         _ => return plain,
     };
     let fits = |r: &&Record| r.duration.is_some_and(|d| (d - song.seconds).abs() <= NEAR);
-    let mut words = found.iter().filter(fits).map(Record::words);
-    let timed = words.find(|w| matches!(w, Words::Timed(_)));
-    let mut words = found.iter().filter(fits).map(Record::words);
-    let any = || words.find(|w| *w != Words::None);
-    let plain = plain.filter(|p| *p != Words::None);
-    Some(timed.or(plain).or_else(any).unwrap_or(Words::None))
+    let mut best = plain.unwrap_or(Words::None);
+    for words in found.iter().filter(fits).map(Record::words) {
+        match words {
+            Words::Timed(_) => return Some(words),
+            Words::Plain(_) if best == Words::None => best = words,
+            _ => {}
+        }
+    }
+    Some(best)
 }
 
 /// The words of the songs before, the latest last.
@@ -382,6 +385,15 @@ mod tests {
                 Some(Words::Plain(vec!["自己的".into()].into()))
             );
         }
+        let near = json!([
+            {"duration": 201.0, "plainLyrics": "A"},
+            {"duration": 200.0, "plainLyrics": "B"},
+        ]);
+        let (get, _) = answers(vec![Some((200, json!({}))), Some((200, near))]);
+        assert_eq!(
+            find(&song(), &get),
+            Some(Words::Plain(vec!["A".into()].into()))
+        );
         let (get, _) = answers(vec![Some((404, json!({}))), Some((200, json!([])))]);
         assert_eq!(find(&song(), &get), Some(Words::None));
         // No telling is not that there are none.
@@ -428,8 +440,7 @@ mod tests {
     fn only_the_words_of_a_song_that_stays_are_asked_for_and_once() {
         let (orders, _orders) = channel();
         let (ring, rings) = channel();
-        let ring = Mutex::new(ring);
-        let bell = Arc::new(move || ring.lock().unwrap().send(()).unwrap_or_default());
+        let bell = Arc::new(move || ring.send(()).unwrap_or_default());
         let player = Arc::new(Mutex::new(Player::new(orders, bell)));
         let plays = |song: &str| {
             let mut all = Zones::default();
@@ -440,9 +451,8 @@ mod tests {
         lock(&player).choose(Some("o1".into()));
         plays("off");
         let (asks, asked) = channel();
-        let asks = Mutex::new(asks);
         let get = move |url: &str| {
-            asks.lock().unwrap().send(url.to_string()).unwrap();
+            asks.send(url.to_string()).unwrap();
             let words = json!({"syncedLyrics": "[00:01.00]一"});
             Some((200, words.to_string().into_bytes()))
         };
@@ -453,6 +463,7 @@ mod tests {
         let lyrics = true;
         lock(&player).set_look(Look { lyrics, ..look });
         plays("passed");
+        assert!(asked.recv_timeout(Duration::from_millis(850)).is_err());
         plays("a");
         let known = || {
             let by = Instant::now() + Duration::from_secs(10);

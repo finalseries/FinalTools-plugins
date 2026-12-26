@@ -21,8 +21,6 @@ pub struct Pictures {
     kept: BTreeMap<u32, Arc<[u8]>>,
     /// The numbers the last tree shows.
     shown: BTreeSet<u32>,
-    /// Those FinalTools has in their newest state.
-    there: BTreeSet<u32>,
 }
 
 impl Pictures {
@@ -30,7 +28,6 @@ impl Pictures {
     /// it.
     pub fn put(&mut self, remote: &Remote, id: PictureId, bytes: impl Into<Arc<[u8]>>) {
         self.kept.insert(id.0, bytes.into());
-        self.there.remove(&id.0);
         if self.shown.contains(&id.0) {
             self.send(remote, id.0);
         }
@@ -38,21 +35,18 @@ impl Pictures {
 
     /// Sends `tree`, and ahead of it the pictures it shows that are not there.
     pub fn show(&mut self, remote: &Remote, tree: Tree) {
-        self.shown = shown(&tree);
-        self.there.retain(|id| self.shown.contains(id));
-        for id in self.shown.clone() {
-            if !self.there.contains(&id) {
-                self.send(remote, id);
-            }
+        let next = shown(&tree);
+        for &id in next.difference(&self.shown) {
+            self.send(remote, id);
         }
+        self.shown = next;
         remote.ui(tree);
     }
 
-    fn send(&mut self, remote: &Remote, id: u32) {
+    fn send(&self, remote: &Remote, id: u32) {
         if let Some(bytes) = self.kept.get(&id) {
             let picture = PictureId(id);
             remote.send(&FromPlugin::Picture { picture }, bytes);
-            self.there.insert(id);
         }
     }
 }
@@ -71,6 +65,7 @@ pub fn shown(tree: &Tree) -> BTreeSet<u32> {
             }
             Kind::Picture { picture, .. } | Kind::Icon { picture } => add(picture),
             Kind::List { rows } => rows.iter().filter_map(|r| r.icon.as_ref()).for_each(add),
+            Kind::Dials { dials } => dials.iter().filter_map(|d| d.icon.as_ref()).for_each(add),
             Kind::Gallery { tiles, .. } => {
                 tiles
                     .iter()
@@ -178,7 +173,7 @@ mod tests {
         assert_eq!(told(), (vec![2], true), "the first is still there");
         pictures.show(&remote, tree(&[]));
         assert_eq!(told(), (vec![], true));
-        pictures.show(&remote, tree(&[1, 2]));
+        pictures.show(&remote, tree(&[2, 1]));
         assert_eq!(told(), (vec![1, 2], true));
     }
 
@@ -198,6 +193,8 @@ mod tests {
                 [(1, Some(&bytes[..]))]
             );
         }
+        pictures.show(&remote, tree(&[1]));
+        assert_eq!(told(), (vec![], true), "the replacement was already sent");
         pictures.show(&remote, tree(&[]));
         pictures.put(&remote, PictureId(1), *b"now");
         pictures.show(&remote, tree(&[1]));

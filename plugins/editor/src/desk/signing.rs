@@ -363,10 +363,10 @@ impl Desk {
                 .child(words)
                 .into_any_element()
         };
-        let markers = |now: Option<[f64; 3]>, cx: &mut Context<Self>| -> Vec<AnyElement> {
+        let markers = |cx: &mut Context<Self>| -> Vec<AnyElement> {
             let dots = MARKERS.iter().enumerate().map(|(i, &color)| {
                 let act = on(Rc::new(move |v, cx| v.mark(color, cx)));
-                self.round(("marker", i), shade(color), now == Some(color), cx, act)
+                self.round(("marker", i), shade(color), false, cx, act)
             });
             dots.collect()
         };
@@ -375,11 +375,11 @@ impl Desk {
                 all.push(words("copy", "复制", Rc::new(|v, cx| v.copy(cx)), cx));
                 if free {
                     all.push(part());
-                    all.extend(markers(None, cx));
+                    all.extend(markers(cx));
                 }
             }
             Chosen::Note(NoteKind::Mark, _) => {
-                all.extend(markers(None, cx));
+                all.extend(markers(cx));
                 all.push(part());
             }
             Chosen::Note(_, Some(look)) | Chosen::Typing(look) => {
@@ -415,7 +415,6 @@ impl Desk {
                     let act = on(Rc::new(move |v, cx| v.restyle(|l| l.color = color, cx)));
                     self.round(("ink", i), shade(color), same, cx, act)
                 });
-                let dots: Vec<_> = dots.collect();
                 all.extend(dots);
                 all.push(part());
             }

@@ -10,24 +10,24 @@ use std::time::UNIX_EPOCH;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::Gdi::{DeleteObject, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, IWICBitmap,
-    IWICImagingFactory, WICBitmapEncoderNoCache, WICBitmapUsePremultipliedAlpha,
-    WICConvertBitmapSource,
+    CLSID_WICImagingFactory, IWICBitmap, IWICImagingFactory, WICBitmapUsePremultipliedAlpha,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
+    CoCreateInstance, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHCreateMemStream, SHDefExtractIconW,
-    SIIGBF_ICONONLY,
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHDefExtractIconW, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 use windows_core::{Result, HSTRING};
 
+use crate::com::Com;
 use crate::kept::{Kept, Stamp};
 use crate::mixer::Icon;
+
+#[path = "../../../shared/wic_png.rs"]
+mod wic_png;
 
 /// Pixels a side. FinalTools shows 24 units, which are 48 pixels on a screen at 200%. Of a program that has no larger one
 /// Windows gives a small icon in the middle of nothing when more is asked for.
@@ -100,30 +100,13 @@ struct Maker {
 
 impl Maker {
     fn new() -> Option<Maker> {
-        let _com = Com::enter();
+        // The shell wants an apartment of its own.
+        let _com = Com::enter(COINIT_APARTMENTTHREADED);
         // SAFETY: COM is entered on this thread until after the factory is let go.
         let factory =
             unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) };
         let factory = factory.ok()?;
         Some(Maker { factory, _com })
-    }
-}
-
-struct Com(bool);
-
-impl Com {
-    fn enter() -> Com {
-        // SAFETY: on this thread, undone once by the drop when it succeeded. The shell wants an apartment of its own.
-        Com(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: the other half of `enter`. Every object of the thread is gone: this was made before them.
-            unsafe { CoUninitialize() };
-        }
     }
 }
 
@@ -137,31 +120,7 @@ fn png(factory: &IWICImagingFactory, icon: &Icon) -> Result<Vec<u8>> {
             inside(factory, &expanded(file), number)?
         }
     };
-    // SAFETY: calls on live objects of this thread; the buffer is as long as said and lives through the call.
-    unsafe {
-        let bitmap = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &bitmap)?;
-        let stream = SHCreateMemStream(None).ok_or_else(windows_core::Error::from_thread)?;
-        let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
-        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
-        let mut frame = None;
-        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut())?;
-        let frame = frame.ok_or_else(windows_core::Error::empty)?;
-        frame.Initialize(None)?;
-        frame.WriteSource(&bitmap, std::ptr::null())?;
-        frame.Commit()?;
-        encoder.Commit()?;
-        let mut stat = STATSTG::default();
-        stream.Stat(&mut stat, STATFLAG_NONAME)?;
-        stream.Seek(0, STREAM_SEEK_SET, None)?;
-        let mut png = vec![0u8; stat.cbSize as usize];
-        let mut read = 0;
-        let length = png.len() as u32;
-        stream
-            .Read(png.as_mut_ptr().cast(), length, Some(&mut read))
-            .ok()?;
-        png.truncate(read as usize);
-        Ok(png)
-    }
+    wic_png::encode(factory, &bitmap)
 }
 
 /// What File Explorer shows for a file or an app.

@@ -27,7 +27,10 @@ impl Drag {
     fn at(&self, x: Pixels) -> i32 {
         let part = (x - self.track.left()) / self.track.size.width.max(px(1.));
         let (min, max) = (self.dial.min, self.dial.max);
-        let value = part.clamp(0., 1.) * (max - min) as f32;
+        if x >= self.track.right() {
+            return max;
+        }
+        let value = part.max(0.) * (max - min) as f32;
         let step = self.dial.step.max(1);
         let value = (value / step as f32).round() as i32 * step;
         (min + value).min(max)
@@ -35,6 +38,24 @@ impl Drag {
 }
 
 type Act = fn(&Entity) -> Option<Call>;
+
+#[test]
+fn the_last_fan_step_reaches_full_speed() {
+    let drag = Drag {
+        entity: "fan.bedroom".into(),
+        dial: Dial {
+            what: What::Speed,
+            value: 0,
+            min: 0,
+            max: 100,
+            step: 33,
+        },
+        track: Bounds::new(gpui::point(px(10.), px(0.)), gpui::size(px(100.), px(10.))),
+    };
+    assert_eq!(drag.at(px(10.)), 0);
+    assert_eq!(drag.at(px(76.)), 66);
+    assert_eq!(drag.at(px(110.)), 100);
+}
 
 impl Board {
     /// The pointer is there with the slider.

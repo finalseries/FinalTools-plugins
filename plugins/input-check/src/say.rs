@@ -224,6 +224,14 @@ fn keyboard(state: &State) -> Headline {
     }
 }
 
+const MOUSE_BUTTONS: [Button; 5] = [
+    Button::Left,
+    Button::Right,
+    Button::Middle,
+    Button::Forward,
+    Button::Back,
+];
+
 fn mouse(mouse: &Mouse) -> Headline {
     let bad = mouse.buttons.bad();
     if let Some((button, press)) = bad.first() {
@@ -233,15 +241,9 @@ fn mouse(mouse: &Mouse) -> Headline {
         let under = format!("一直往一个方向滚，中间反了 {} 次", mouse.slips);
         return say(Mark::Look, "滚轮有时会往回跳", under);
     }
-    let all = [
-        Button::Left,
-        Button::Right,
-        Button::Middle,
-        Button::Back,
-        Button::Forward,
-    ];
     let wheel = mouse.up > 0 && mouse.down > 0;
-    if all.iter().all(|b| mouse.buttons.seen(*b)) && wheel && mouse.rate.hertz().is_some() {
+    let all = MOUSE_BUTTONS.into_iter().all(|b| mouse.buttons.seen(b));
+    if all && wheel && mouse.rate.hertz().is_some() {
         return say(Mark::Done, "鼠标没有问题", "每个键和滚轮都有反应");
     }
     if mouse.touched() {
@@ -291,23 +293,35 @@ fn pad(pad: Option<&Pad>) -> Headline {
     if !pad.there {
         return say(Mark::None, "手柄断开了", "刚才测到的还在，重新接上可以继续");
     }
+    let has_stick = pad.parts.sticks.contains(&true);
     if !pad.touched() {
         let under = match pad.parts.triggers {
             true => "扳机也要按到底",
             false => "按到哪个，哪个就亮起来",
         };
-        return say(Mark::None, "每个键按一下，两个摇杆各转一圈", under);
+        let title = match pad.parts.sticks {
+            [true, true] => "每个键按一下，两个摇杆各转一圈",
+            [false, false] => "每个键按一下",
+            _ => "每个键按一下，摇杆转一圈",
+        };
+        return say(Mark::None, title, under);
     }
     let sticks = (pad.sticks.iter().zip(pad.parts.sticks))
         .all(|(s, has)| !has || s.off().is_some() && s.error().is_some());
     let triggers = !pad.parts.triggers || pad.triggers.iter().all(Trigger::whole);
     if sticks && triggers && pad.all().iter().all(|b| pad.buttons.seen(*b)) {
-        let under = "每个键都有反应，摇杆松手后会回到中间";
+        let under = if has_stick {
+            "每个键都有反应，摇杆松手后会回到中间"
+        } else {
+            "每个键都有反应"
+        };
         return say(Mark::Done, "手柄没有问题", under);
     }
-    let under = match pad.parts.triggers {
-        true => "其余的键也按一下，扳机按到底，摇杆转一圈再松手",
-        false => "其余的键也按一下，摇杆转一圈再松手",
+    let under = match (has_stick, pad.parts.triggers) {
+        (true, true) => "其余的键也按一下，扳机按到底，摇杆转一圈再松手",
+        (true, false) => "其余的键也按一下，摇杆转一圈再松手",
+        (false, true) => "其余的键也按一下，扳机按到底再松手",
+        (false, false) => "其余的键也按一下",
     };
     say(Mark::None, "到目前为止都正常", under)
 }
@@ -372,14 +386,7 @@ fn keyboard_rows(state: &State) -> Vec<Row> {
 fn mouse_rows(mouse: &Mouse) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut later = Vec::new();
-    let all = [
-        Button::Left,
-        Button::Right,
-        Button::Middle,
-        Button::Forward,
-        Button::Back,
-    ];
-    for button in all {
+    for button in MOUSE_BUTTONS {
         let name = mouse_button(button);
         match mouse.buttons.get(button) {
             Some(press) if press.extra > 0 => rows.push(twice_row(name.into(), press)),
@@ -445,9 +452,11 @@ fn pad_rows(pad: &Pad) -> Vec<Row> {
             }
         }
     }
-    let name = |b: u8| pad_button(b);
     let bad = pad.buttons.bad();
-    rows.extend(bad.iter().map(|(b, press)| twice_row(name(*b), press)));
+    rows.extend(
+        bad.iter()
+            .map(|(b, press)| twice_row(pad_button(*b), press)),
+    );
     rows.append(&mut later);
     let all = pad.all();
     let fine = pad.buttons.iter().filter(|(_, p)| p.extra == 0).count();
@@ -463,7 +472,7 @@ fn pad_rows(pad: &Pad) -> Vec<Row> {
         .filter(|b| !pad.buttons.seen(*b))
         .collect();
     if !left.is_empty() {
-        let names: Vec<_> = left.iter().take(6).map(|b| name(*b)).collect();
+        let names: Vec<_> = left.iter().take(6).map(|b| pad_button(*b)).collect();
         let more = if left.len() > 6 { " 等" } else { "" };
         let under = format!("{}{more}", names.join("、"));
         rows.push(row(format!("{} 个键", left.len()), under, Verdict::Untried));
@@ -607,6 +616,43 @@ mod tests {
         let bad = headline(Device::Mouse, &state);
         assert_eq!(bad.title, "后退侧键按一次，有时会出两次");
         assert_eq!(rows(Device::Mouse, &state)[0].verdict, Verdict::Look);
+    }
+
+    #[test]
+    fn a_partial_push_counts_without_testing_drift() {
+        let (mut state, mut t) = (State::default(), Clock::new());
+        state.pad_came(Pad::xbox(0));
+        for x in [0.4, 0., 0.] {
+            let mut r = Report::default();
+            r.sticks[0].0 = x;
+            state.pad_says(PadId::Xbox(0), r, 1, t.after(1000.));
+        }
+        assert_eq!(state.touched.0, Some(Device::Pad));
+        assert!(text(&state).contains("【手柄】"));
+        assert!(state.pad().unwrap().sticks[0].off().is_none());
+    }
+
+    #[test]
+    fn a_button_only_pad_has_no_stick_instructions_or_results() {
+        let (mut state, mut t) = (State::default(), Clock::new());
+        let id = PadId::Other(1);
+        let parts = crate::state::Parts {
+            buttons: 2,
+            cross: false,
+            sticks: [false; 2],
+            triggers: false,
+        };
+        state.pad_came(Pad::new(id, parts));
+        for buttons in [0, 1, 3] {
+            let r = Report {
+                buttons: buttons << button::OTHER,
+                ..Report::default()
+            };
+            state.pad_says(id, r, 1, t.after(50.));
+            let h = headline(Device::Pad, &state);
+            assert!(!h.title.contains("摇杆") && !h.under.contains("摇杆"));
+            assert_eq!(h.mark == Mark::Done, buttons == 3);
+        }
     }
 
     #[test]

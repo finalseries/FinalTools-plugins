@@ -352,9 +352,8 @@ mod tests {
     #[test]
     fn what_holds_no_more_is_forgotten_also_if_nothing_is_asked_after_it() {
         let (hung, (said, hear)) = (Hung::default(), channel());
-        let said = Mutex::new(said);
         let mut reader = Reader::new(hung.clone(), move |s| {
-            let _ = said.lock().unwrap().send(s);
+            let _ = said.send(s);
         });
         let (now, soon) = (Instant::now(), Duration::from_secs(5));
         reader.ask(Ask::Press(1, LIST), now);
@@ -371,9 +370,8 @@ mod tests {
     #[test]
     fn one_that_hangs_is_left_and_at_most_so_many_of_them() {
         let (hung, (said, hear)) = (Hung::default(), channel());
-        let said = Mutex::new(said);
         let mut reader = Reader::new(hung.clone(), move |s| {
-            let _ = said.lock().unwrap().send(s);
+            let _ = said.send(s);
         });
         let mut now = Instant::now();
         let soon = Duration::from_secs(5);

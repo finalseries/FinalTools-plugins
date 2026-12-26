@@ -20,12 +20,14 @@ gpui_platform_windows = { version = "=0.3.0", default-features = false, features
 image = { version = "0.25", default-features = false }
 raw-window-handle = "0.6"
 
+[target.'cfg(windows)'.dependencies]
+own-window = { path = "../../crates/own-window", version = "0.0.0" }
+
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
 features = [
     "Win32_Devices_HumanInterfaceDevice",
     "Win32_Foundation",
-    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_LibraryLoader",

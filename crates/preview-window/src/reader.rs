@@ -8,7 +8,7 @@ use windows::core::{implement, IUnknown, Result, BSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::SAFEARRAY;
-use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayPutElement};
+use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
@@ -224,7 +224,12 @@ impl IRawElementProviderFragment_Impl for Line_Impl {
                 return none();
             }
             for (n, part) in id.iter().enumerate() {
-                SafeArrayPutElement(array, &(n as i32), std::ptr::from_ref(part).cast())?;
+                if let Err(error) =
+                    SafeArrayPutElement(array, &(n as i32), std::ptr::from_ref(part).cast())
+                {
+                    let _ = SafeArrayDestroy(array);
+                    return Err(error);
+                }
             }
             Ok(array)
         }

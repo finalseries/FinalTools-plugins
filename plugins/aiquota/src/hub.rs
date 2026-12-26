@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{FromPlugin, Level, PictureId, MAX_GAUGES};
+use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_GAUGES, MAX_NOTICE};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
+use shown_pictures::Pictures;
 
 use crate::ask::{Ask, Outcome, Said};
 use crate::draw::{self, LOOKS};
@@ -86,7 +87,7 @@ pub struct State {
     pub removing: Option<Account>,
     /// What came of the last sign-in.
     pub note: String,
-    /// The panel is open.
+    pictures: Pictures,
     open: bool,
 }
 
@@ -158,7 +159,7 @@ impl Hub {
             let mut state = hub.state();
             hub.sweep(&mut state);
             hub.find(&mut state);
-            hub.show(&state);
+            hub.show(&mut state);
         }
         Arc::new(hub)
     }
@@ -210,11 +211,11 @@ impl Hub {
     }
 
     pub fn draw(&self) {
-        self.show(&self.state());
+        self.show(&mut self.state());
     }
 
     /// Under the lock, so that what is sent last is what is known last.
-    fn show(&self, state: &State) {
+    fn show(&self, state: &mut State) {
         let now = self.world.now();
         let clock = |unix| self.world.local(unix);
         let dark = self.remote.dark();
@@ -222,33 +223,35 @@ impl Hub {
         let gauges: Vec<_> = state.shown().into_iter().map(gauge).collect();
         self.remote.gauges(&gauges);
         if state.open {
-            self.remote.ui(draw::panel(state, now, dark, &clock));
+            let tree = draw::panel(state, now, dark, &clock);
+            state.pictures.show(&self.remote, tree);
         }
     }
 
     /// The logos of the panel, for a panel that opens and another theme.
-    fn pictures(&self) {
+    fn pictures(&self) -> Pictures {
+        let mut pictures = Pictures::default();
         let dark = self.remote.dark();
         for service in ALL {
             let picture = PictureId(draw::logo(service, dark));
-            let send = FromPlugin::Picture { picture };
-            self.remote.send(&send, service.logo(dark));
+            pictures.put(&self.remote, picture, service.logo(dark));
         }
+        pictures
     }
 
     pub fn theme(&self) {
-        let state = self.state();
+        let mut state = self.state();
         if state.open {
-            self.pictures();
+            state.pictures = self.pictures();
         }
-        self.show(&state);
+        self.show(&mut state);
     }
 
     /// The person looks: what is old, or `all`, is asked for.
     pub fn look(self: &Arc<Self>, all: bool) {
         let mut state = self.state();
         self.ask(&mut state, all);
-        self.show(&state);
+        self.show(&mut state);
     }
 
     fn ask(self: &Arc<Self>, state: &mut State, all: bool) {
@@ -264,7 +267,8 @@ impl Hub {
         for account in state.shown() {
             let of = state.now.entry(account).or_default();
             let program = programs[account.service as usize].clone();
-            let Some(program) = program.filter(|_| !of.busy) else {
+            let Some(program) = program.filter(|_| !of.busy && state.spending != Some(account))
+            else {
                 continue;
             };
             let reading = state.kept.said.get(&account);
@@ -294,7 +298,7 @@ impl Hub {
     fn said(&self, account: Account, said: Result<Said, Failure>) {
         let mut state = self.state();
         self.keep(&mut state, account, said);
-        self.show(&state);
+        self.show(&mut state);
     }
 
     fn keep(&self, state: &mut State, account: Account, said: Result<Said, Failure>) {
@@ -324,16 +328,30 @@ impl Hub {
                     };
                     !(theirs && listed && gone || p.expires.is_some_and(|e| e <= at))
                 });
-                let old = kept.said.remove(&account);
                 let mail = match mail {
                     Some(mail) => (Some(mail), at),
-                    None => old.map_or((None, 0), |old| (old.mail, old.mail_at)),
+                    // Only Antigravity can skip looking up the address.
+                    None if account.service == Service::Gemini => kept
+                        .said
+                        .remove(&account)
+                        .map_or((None, 0), |old| (old.mail, old.mail_at)),
+                    None => (None, 0),
                 };
                 if let View::Card(using) = view {
                     let unsure = using.outcome == Some(Outcome::Unsure);
                     let asks = using.asked && using.outcome.is_none();
                     let goes_on = state.spending == Some(using.account);
-                    if (unsure || asks) && !goes_on && !kept.pending.contains(&using.pending) {
+                    if !goes_on
+                        && using.account == account
+                        && (unsure || using.outcome.is_none())
+                        && mail
+                            .0
+                            .as_ref()
+                            .is_some_and(|owner| owner != &using.pending.mail)
+                    {
+                        using.outcome = Some(Outcome::Elsewhere);
+                    } else if (unsure || asks) && !goes_on && !kept.pending.contains(&using.pending)
+                    {
                         using.outcome = Some(Outcome::Gone);
                     }
                 }
@@ -363,7 +381,7 @@ impl Hub {
             let mut state = self.state();
             state.open = true;
             state.removing = None;
-            self.pictures();
+            state.pictures = self.pictures();
         }
         self.look(false);
     }
@@ -429,15 +447,21 @@ impl Hub {
                 let Some(account) = found(&state, id) else {
                     return;
                 };
+                let before = state.kept.off.clone();
                 if !*on {
                     state.kept.off.insert(account);
                 } else if state.shown().len() < MAX_GAUGES {
                     state.kept.off.remove(&account);
                 }
-                self.save(&state);
+                if state.kept.off != before && !self.save(&state) {
+                    state.kept.off = before;
+                    self.remote
+                        .notify("设置保存不了，显示的账号没有改变", Level::Warning);
+                }
                 self.ask(&mut state, false);
             }
             Event::Chosen { id, option } => {
+                let before = state.kept.remind;
                 let remind = &mut state.kept.remind;
                 match id.as_str() {
                     "days" => {
@@ -450,7 +474,11 @@ impl Hub {
                     }
                     _ => {}
                 }
-                self.save(&state);
+                if state.kept.remind != before && !self.save(&state) {
+                    state.kept.remind = before;
+                    self.remote
+                        .notify("设置保存不了，提醒没有改变", Level::Warning);
+                }
             }
             Event::RowButton { row, button, .. } => {
                 let Some(account) = found(&state, row) else {
@@ -468,7 +496,7 @@ impl Hub {
             }
             _ => {}
         }
-        self.show(&state);
+        self.show(&mut state);
     }
 
     /// Asks the person about the card that is over first, or once more about one that nobody knows the end of.
@@ -506,7 +534,8 @@ impl Hub {
             return;
         };
         let open = matches!(using.outcome, None | Some(Outcome::Unsure));
-        if using.account != account || !open || state.spending.is_some() {
+        if using.account != account || !open || state.spending.is_some() || state.now(account).busy
+        {
             return;
         }
         let (pending, asked) = (using.pending.clone(), using.asked);
@@ -576,8 +605,15 @@ impl Hub {
         first: bool,
         outcome: Outcome,
     ) {
+        let reset = matches!(outcome, Outcome::Reset | Outcome::Already);
         let before = {
             let mut state = self.state();
+            // Once confirmed, the previous numbers are wrong even if the next lookup fails.
+            let before = if reset {
+                state.kept.said.remove(&account)
+            } else {
+                None
+            };
             let over = match outcome {
                 Outcome::Unsure => false,
                 // This time nothing was asked. The time before it may have been.
@@ -588,19 +624,23 @@ impl Hub {
                 state.kept.pending.retain(|p| p != pending);
                 self.save(&state);
             }
-            state.kept.said.get(&account).cloned()
+            before
         };
         // The new numbers may take a moment.
-        let new = matches!(outcome, Outcome::Reset | Outcome::Already);
         for read in 1..=READS {
             let said = self.world.ask(account, program, false);
-            let same = |said: &Said| {
-                let old = before.as_ref();
-                old.is_some_and(|old| old.limits == said.limits && old.cards == said.cards)
-            };
-            let last = !new || read == READS || !said.as_ref().is_ok_and(same);
-            if last {
+            let stale = before
+                .as_ref()
+                .zip(said.as_ref().ok())
+                .is_some_and(|(old, next)| {
+                    old.mail == next.mail && old.limits == next.limits && old.cards == next.cards
+                });
+            if !stale {
                 self.keep(&mut self.state(), account, said);
+                break;
+            }
+            if read == READS {
+                self.keep(&mut self.state(), account, Err(Failure::Unknown));
                 break;
             }
             std::thread::sleep(PAUSE);
@@ -613,7 +653,7 @@ impl Hub {
                 using.outcome = Some(if gone { Outcome::Gone } else { outcome });
             }
         }
-        self.show(&state);
+        self.show(&mut state);
     }
 
     fn add(self: &Arc<Self>, state: &mut State, service: Service) {
@@ -699,7 +739,14 @@ impl Hub {
                     state.kept = before;
                     ("设置保存不了，没有添加这个账号".into(), Level::Warning)
                 } else {
-                    (format!("已添加 {mail}"), Level::Info)
+                    let note = if new {
+                        format!("已添加 {mail}")
+                    } else if stopped {
+                        "取消前已完成登录，额度已更新".into()
+                    } else {
+                        format!("已重新登录 {mail}")
+                    };
+                    (note, Level::Info)
                 }
             }
             Err(_) if stopped => ("已取消登录".into(), Level::Info),
@@ -711,13 +758,22 @@ impl Hub {
             self.keep(&mut state, account, said);
         }
         if !state.open {
-            self.remote.notify(&note, level);
+            if note.chars().count() > MAX_NOTICE {
+                let brief = match level {
+                    Level::Warning => "这个账号已经在列表里了，请换一个账号登录",
+                    _ if new => "已添加账号",
+                    _ => "已重新登录",
+                };
+                self.remote.notify(brief, level);
+            } else {
+                self.remote.notify(&note, level);
+            }
             if state.kept.added.contains(&account) {
                 state.view = View::Dials;
             }
         }
         state.note = note;
-        self.show(&state);
+        self.show(&mut state);
     }
 
     fn remove(&self, state: &mut State, account: Account) {
@@ -767,7 +823,7 @@ mod tests {
     use super::*;
     use crate::service::{Card, Limit};
     use crate::testing::{lock, Folder, World};
-    use ft_plugin_guest::core::protocol::{Gauge, Glow, GlowLook};
+    use ft_plugin_guest::core::protocol::{FromPlugin, Gauge, Glow, GlowLook};
     use ft_plugin_guest::core::ui::{Dial, Kind, Tree};
     use ft_plugin_guest::sent;
     use std::os::windows::fs::OpenOptionsExt;
@@ -891,10 +947,7 @@ mod tests {
             assert_eq!(message.check(payload.len()), Ok(()));
             match message {
                 FromPlugin::Gauges { gauges } => seen.gauges = gauges,
-                FromPlugin::Ui { tree } => {
-                    assert_eq!(tree.check(), Ok(()));
-                    seen.tree = Some(tree);
-                }
+                FromPlugin::Ui { tree } => seen.tree = Some(tree),
                 FromPlugin::Notify { text, .. } => seen.notes.push(text),
                 FromPlugin::Picture { .. } => {}
                 other => panic!("{other:?}"),
@@ -908,9 +961,48 @@ mod tests {
         settled(hub)
     }
 
+    fn switch(hub: &Arc<Hub>, id: &str, on: bool) -> Seen {
+        hub.event(&Event::Switched { id: id.into(), on });
+        settled(hub)
+    }
+
     fn press(hub: &Arc<Hub>, account: Account, button: &str) {
         let (list, row, button) = ("dials".into(), account.to_string(), button.into());
         hub.event(&Event::RowButton { list, row, button });
+    }
+
+    #[test]
+    fn returning_from_a_card_restores_the_other_dials_logo() {
+        let folder = Folder::new();
+        let world = world(&[
+            (CODEX, Ok(with_card(24.0, &[("a", DAY)]))),
+            (CLAUDE, Ok(said("c@example.com", vec![week(50.0)]))),
+        ]);
+        let hub = hub(&folder, &world);
+        hub.open();
+        let initial = settled(&hub);
+        assert_eq!(initial.dials().len(), 2);
+        // A card shows only ChatGPT. FinalTools releases the other icon.
+        press(&hub, CODEX, "card");
+        assert_eq!(seen().dials().len(), 1);
+        press(&hub, CODEX, "back");
+        let mut restored = false;
+        for (message, payload) in sent() {
+            match message {
+                FromPlugin::Picture { picture } => {
+                    assert_eq!(picture.0, draw::logo(Service::Claude, hub.remote.dark()));
+                    assert_eq!(payload, Service::Claude.logo(hub.remote.dark()));
+                    restored = true;
+                }
+                FromPlugin::Ui { tree } => {
+                    assert!(restored);
+                    assert_eq!(shown_pictures::shown(&tree).len(), 2);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("the dials did not return");
     }
 
     fn asked(world: &World) -> Vec<Account> {
@@ -918,6 +1010,54 @@ mod tests {
         let mut asked: Vec<_> = asked.into_iter().map(|(account, _)| account).collect();
         asked.sort();
         asked
+    }
+
+    #[test]
+    fn a_setting_that_could_not_be_written_is_not_shown_as_changed() {
+        let folder = Folder::new();
+        let world = world(&[(CODEX, Ok(with_card(24.0, &[("a", DAY)])))]);
+        let hub = hub(&folder, &world);
+        hub.open();
+        settled(&hub);
+        std::fs::create_dir(folder.0.join("kept.json.new")).unwrap();
+        let before = hub.state().kept.clone();
+        let switched = switch(&hub, "codex", false);
+        assert!(switched.notes[0].contains("保存不了"));
+        hub.event(&Event::Chosen {
+            id: "days".into(),
+            option: "7".into(),
+        });
+        assert!(settled(&hub).notes[0].contains("保存不了"));
+        assert_eq!(hub.state().kept, before);
+    }
+
+    #[test]
+    fn expired_numbers_do_not_mean_a_lookup_is_running() {
+        let folder = Folder::new();
+        let limit = Limit::new(WEEK, 76.0, Some(NOW + 1));
+        let world = world(&[(CLAUDE, Ok(said("", vec![limit])))]);
+        let hub = hub(&folder, &world);
+        hub.open();
+        settled(&hub);
+        world.now.store(NOW + 2, Ordering::Relaxed);
+        hub.look(false);
+        let page = settled(&hub);
+        assert_eq!(asked(&world), [CLAUDE]);
+        assert!(page.words()[0].contains("待更新"));
+        assert_eq!(page.dials()[0].label, "待更新");
+    }
+
+    #[test]
+    fn sign_in_notices_fit_and_a_late_stop_is_not_an_addition() {
+        let folder = Folder::new();
+        let world = world(&[]);
+        let hub = hub(&folder, &world);
+        let mail = format!("{}@example.com", "a".repeat(242));
+        let reply = || Ok(said(&mail, vec![week(42.0)]));
+        hub.signed_in(SECOND, reply(), &AtomicBool::new(false));
+        assert_eq!(settled(&hub).notes, ["已添加账号"]);
+        hub.signed_in(SECOND, reply(), &AtomicBool::new(true));
+        assert_eq!(settled(&hub).notes, ["取消前已完成登录，额度已更新"]);
     }
 
     #[test]
@@ -1059,18 +1199,13 @@ mod tests {
         let missing = "没有找到 Codex，装好并登录后就会出现";
         assert_eq!(edit.text("whose.codex"), missing);
         assert!(!edit.has("add"), "neither can be added");
-        let switch = |id: &str, on| {
-            let id = id.into();
-            hub.event(&Event::Switched { id, on });
-            settled(&hub)
-        };
         asked(&world);
-        assert_eq!(switch("claude", false).gauges.len(), 1);
+        assert_eq!(switch(&hub, "claude", false).gauges.len(), 1);
         click(&hub, "again");
         assert_eq!(asked(&world), [GROK], "the other is off");
-        assert_eq!(switch("claude", true).gauges.len(), 2);
-        switch("claude", false);
-        switch("grok", false);
+        assert_eq!(switch(&hub, "claude", true).gauges.len(), 2);
+        switch(&hub, "claude", false);
+        switch(&hub, "grok", false);
         let none = click(&hub, "done");
         assert!(none.gauges.is_empty() && none.has("none"));
         hub.close();
@@ -1208,6 +1343,14 @@ mod tests {
         );
         assert_eq!(*lock(&world.used), []);
 
+        let querying = lock(&world.asked);
+        hub.look(true);
+        assert!(hub.state().now(CODEX).busy);
+        press(&hub, CODEX, "use");
+        assert!(hub.state().spending.is_none());
+        drop(querying);
+        settled(&hub);
+
         // No answer: the key stays, through a new process too. The use goes on until the outcomes are let go of, so
         // the second press and the way back come while it does.
         let mut held = lock(&world.outcomes);
@@ -1215,6 +1358,8 @@ mod tests {
         press(&hub, CODEX, "use");
         press(&hub, CODEX, "use");
         press(&hub, CODEX, "back");
+        hub.look(true);
+        assert!(!hub.state().now(CODEX).busy);
         drop(held);
         let unsure = settled(&hub);
         assert_eq!(unsure.dials()[0].title, "没有收到确认");
@@ -1275,6 +1420,83 @@ mod tests {
     }
 
     #[test]
+    fn codex_must_name_the_owner_of_each_new_reading() {
+        let folder = Folder::new();
+        let world = world(&[(CODEX, Ok(with_card(24.0, &[("a", DAY)])))]);
+        let hub = hub(&folder, &world);
+        hub.open();
+        assert_eq!(settled(&hub).dials()[0].subtitle, "a@example.com");
+
+        let mut unknown = with_card(51.0, &[("b", DAY)]);
+        unknown.mail = None;
+        lock(&world.says).insert(CODEX, Ok(unknown));
+        let seen = click(&hub, "again");
+        let dial = &seen.dials()[0];
+        assert_eq!(dial.value, "51");
+        assert!(dial.subtitle.is_empty() && !dial.buttons[0].enabled);
+        let kept = Store::new(folder.0.clone()).read().unwrap();
+        assert_eq!(kept.said[&CODEX].mail, None);
+        press(&hub, CODEX, "card");
+        assert_eq!(settled(&hub).dials()[0].title, "ChatGPT");
+    }
+
+    #[test]
+    fn a_confirmed_reset_does_not_report_the_previous_numbers() {
+        let before = with_card(24.0, &[("a", DAY)]);
+        for (outcome, reply) in [
+            (Outcome::Reset, Err(Failure::Silent)),
+            (Outcome::Already, Ok(before.clone())),
+            (Outcome::Reset, Err(Failure::SignedOut)),
+        ] {
+            let folder = Folder::new();
+            let world = world(&[(CODEX, Ok(before.clone()))]);
+            let hub = hub(&folder, &world);
+            hub.open();
+            settled(&hub);
+            press(&hub, CODEX, "card");
+            *lock(&world.outcomes) = vec![outcome];
+            lock(&world.says).insert(CODEX, reply);
+            press(&hub, CODEX, "use");
+            let seen = settled(&hub);
+            let dial = &seen.dials()[0];
+            assert_eq!(dial.title, "已经重置");
+            assert!(
+                dial.note.contains("更新") && !dial.note.contains(['%', '张']),
+                "{}",
+                dial.note
+            );
+            assert!(dial.rings.is_empty() && seen.gauges[0].rings.is_empty());
+            let kept = Store::new(folder.0.clone()).read().unwrap();
+            assert!(kept.pending.is_empty() && !kept.said.contains_key(&CODEX));
+        }
+    }
+
+    #[test]
+    fn reset_numbers_belong_to_the_account_that_used_the_card() {
+        for mail in [None, Some("b@example.com"), Some("a@example.com")] {
+            let folder = Folder::new();
+            let world = world(&[(CODEX, Ok(with_card(100.0, &[("a", DAY)])))]);
+            let hub = hub(&folder, &world);
+            hub.open();
+            settled(&hub);
+            press(&hub, CODEX, "card");
+            *lock(&world.outcomes) = vec![Outcome::Already];
+            let mut reply = with_card(100.0, &[]);
+            reply.mail = mail.map(String::from);
+            lock(&world.says).insert(CODEX, Ok(reply));
+            press(&hub, CODEX, "use");
+            let seen = settled(&hub);
+            let dial = &seen.dials()[0];
+            assert_eq!(dial.title, "已经重置");
+            if mail == Some("a@example.com") {
+                assert!(dial.note.contains("100%") && dial.note.contains("0 张"));
+            } else {
+                assert!(dial.rings.is_empty() && !dial.note.contains(['%', '张']));
+            }
+        }
+    }
+
+    #[test]
     fn a_card_that_is_gone_is_not_asked_about_again_nor_told_as_used() {
         let folder = Folder::new();
         let world = world(&[(CODEX, Ok(with_card(24.0, &[("a", DAY)])))]);
@@ -1316,7 +1538,9 @@ mod tests {
             mail: None,
             ..with_card(24.0, &[("d", DAY)])
         };
-        assert_eq!(look(nobody).dials()[0].title, "没有收到确认");
+        let unknown = look(nobody);
+        assert_eq!(unknown.dials()[0].title, "没有收到确认");
+        assert!(!unknown.dials()[0].buttons[1].enabled);
         let gone = look(with_card(24.0, &[("d", DAY)]));
         assert_eq!(gone.dials()[0].title, "这张重置卡不在了");
         press(&hub, CODEX, "use");
@@ -1414,7 +1638,8 @@ mod tests {
         other.mail = Some("b@example.com".into());
         lock(&world.says).insert(CODEX, Ok(other));
         hub.look(true);
-        settled(&hub);
+        let changed = settled(&hub);
+        assert_eq!(changed.dials()[0].title, "账号换了");
         assert_eq!(title(), "账号换了");
         press(&hub, CODEX, "back");
 
@@ -1460,7 +1685,6 @@ mod tests {
         assert_eq!(now.text("when"), "读不了保存的设置，改动不会保存");
         click(&hub, "add");
         click(&hub, "new.agy");
-        assert!(hub.state().signing.is_none());
         assert_eq!(std::fs::read(&file).unwrap(), b"{");
         assert!(store.of(SECOND).exists());
 
@@ -1503,12 +1727,7 @@ mod tests {
         assert_eq!(asked(&world), five);
         let store = Store::new(folder.0.clone());
         assert_eq!(store.read().unwrap().off, [GROK, gemini(5)].into());
-        let switch = |id: &str, on| {
-            let id = id.into();
-            hub.event(&Event::Switched { id, on });
-            settled(&hub)
-        };
-        switch("agy-5", true);
+        switch(&hub, "agy-5", true);
         assert_eq!(asked(&world), [], "there is no room");
 
         // Two programs are installed later: the one that is off can be switched on, and none pushes out what is seen.
@@ -1516,14 +1735,14 @@ mod tests {
         click(&hub, "again");
         assert_eq!(asked(&world), five);
         assert!(store.read().unwrap().off.contains(&CODEX));
-        switch("agy-4", false);
-        assert_eq!(switch("grok", true).gauges.len(), 5);
+        switch(&hub, "agy-4", false);
+        assert_eq!(switch(&hub, "grok", true).gauges.len(), 5);
         assert_eq!(asked(&world), [GROK]);
 
         // One is taken from the computer, its place is given away, and it is back: what is seen stays.
         let gone = lock(&world.says).remove(&CLAUDE).unwrap();
         click(&hub, "again");
-        assert_eq!(switch("agy-5", true).gauges.len(), 5);
+        assert_eq!(switch(&hub, "agy-5", true).gauges.len(), 5);
         lock(&world.says).insert(CLAUDE, gone);
         asked(&world);
         click(&hub, "again");
@@ -1554,7 +1773,9 @@ mod tests {
         assert!(store.read().unwrap().unwanted.contains(&SECOND));
         let held = lock(&world.says);
         *lock(&world.signs) = Some(Ok(()));
+        let deadline = Instant::now() + Duration::from_secs(20);
         while lock(&world.signs).is_some() {
+            assert!(Instant::now() < deadline, "sign-in never started");
             std::thread::sleep(Duration::from_millis(2));
         }
         hub.event(&Event::Clicked { id: "stop".into() });

@@ -5,7 +5,8 @@
 #   tools\shots.ps1 -FinalTools <a FinalTools checkout> [-Only <plug-in>] [-Look light|dark]
 #   tools\shots.ps1 -PanelsOnly [-Only <plug-in>]
 #
-# They end up in target\shots\<plug-in>-<name>.png. The ones that are to be in the store go to plugins\<plug-in>\store\<name>.png
+# They end up in target\shots\<plug-in>-<name>.png (use -- before a hyphenated name).
+# The ones that are to be in the store go to plugins\<plug-in>\store\<name>.png
 # by hand, once they were looked at.
 [CmdletBinding(DefaultParameterSetName = 'Capture')]
 param(
@@ -26,27 +27,47 @@ if ($PanelsOnly) {
 }
 New-Item -ItemType Directory -Force $out | Out-Null
 
-$ids = @(Get-ChildItem (Join-Path $root 'plugins') -Directory -Filter $Only | ForEach-Object Name)
+$ids = @(Get-ChildItem -LiteralPath (Join-Path $root 'plugins') -Directory -Filter $Only | ForEach-Object Name)
 if (!$ids) { throw "no plug-in $Only" }
-foreach ($id in $ids) { Remove-Item (Join-Path $out "$id-*") }
+
+function Get-ShotPath($panel) {
+    $id = $panel.Directory.Name
+    $name = $panel.BaseName.Substring('panel-'.Length)
+    # IDs never contain --. Keep a-b/c and a/b-c distinct in the flat output.
+    if ($name.Contains('-')) { return Join-Path $out "$id--$name.png" }
+    Join-Path $out "$id-$name.png"
+}
+
+# Shots::of gives each plug-in a folder. Only its previous panels identify its PNGs in the shared output.
+$folders = foreach ($id in $ids) {
+    $folder = New-Item -ItemType Directory -Force (Join-Path $out $id)
+    foreach ($file in Get-ChildItem -LiteralPath $folder.FullName -File -Filter 'panel-*') {
+        if ($file.Extension -eq '.json') {
+            $png = Get-ShotPath $file
+            if (Test-Path -LiteralPath $png -PathType Leaf) { Remove-Item -LiteralPath $png }
+        } elseif ($file.Name -notmatch '\.\d+\.img$') { continue }
+        Remove-Item -LiteralPath $file.FullName
+    }
+    $folder.FullName
+}
 $previous = $env:FT_STORE_SHOTS
-Push-Location $root
+Push-Location -LiteralPath $root
 try {
     $env:FT_STORE_SHOTS = $out
     cargo test --locked --lib @($ids | ForEach-Object { '-p'; $_ }) -- --ignored store_shots
     if ($LASTEXITCODE) { throw 'the panels were not written' }
     if ($PanelsOnly) {
-        $panels = foreach ($id in $ids) { Get-ChildItem $out -Filter "$id-*.json" -File }
+        $panels = Get-ChildItem -LiteralPath $folders -Filter "panel-*.json" -File
         if (!$panels) { throw "no panels written for $Only" }
         $panels | ForEach-Object FullName
         return
     }
-    Set-Location $FinalTools
+    Set-Location -LiteralPath $FinalTools
     cargo build --locked -p ft-launcher-win --example glass_gallery
     if ($LASTEXITCODE) { throw 'the gallery was not built' }
 } finally {
-    Pop-Location
     $env:FT_STORE_SHOTS = $previous
+    Pop-Location
 }
 $gallery = Join-Path $FinalTools 'target\debug\examples\glass_gallery.exe'
 
@@ -80,29 +101,35 @@ Add-Type 'using System; using System.Runtime.InteropServices; public class Seen 
         return filled;
     }
 }'
-foreach ($panel in Get-ChildItem $out -Filter '*.json' | Where-Object { $ids -contains $_.Name.Split('-')[0] }) {
-    $said = Join-Path $out "$($panel.BaseName).txt"
-    $run = Start-Process $gallery "shown $Look `"tree=$($panel.FullName)`" 20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
+foreach ($panel in Get-ChildItem -LiteralPath $folders -File -Filter 'panel-*.json') {
+    $said = Join-Path $panel.DirectoryName "$($panel.BaseName).txt"
+    $run = $picture = $canvas = $null
     try {
+        $run = Start-Process $gallery "shown $Look `"tree=$($panel.FullName)`" 20" -PassThru -WindowStyle Hidden -RedirectStandardOutput $said
         # It says where it is once it is there; the window then takes a moment to come up.
-        for ($t = 0; $t -lt 100 -and !(Get-Content $said); $t++) { Start-Sleep -Milliseconds 100 }
-        $at = @((Get-Content $said -First 1) -split ' ' | ForEach-Object { [int]$_ })
+        for ($t = 0; $t -lt 100 -and !(Get-Content -LiteralPath $said); $t++) { Start-Sleep -Milliseconds 100 }
+        $at = @((Get-Content -LiteralPath $said -First 1) -split ' ' | ForEach-Object { [int]$_ })
         if ($at.Count -ne 4) { throw "$($panel.Name) was not drawn" }
         Start-Sleep -Milliseconds 1800
         $picture = New-Object System.Drawing.Bitmap $at[2], $at[3]
         $canvas = [System.Drawing.Graphics]::FromImage($picture)
         # Never what somebody has open behind it or over it.
-        $alone = [Seen]::Only($run.Id, $at)
+        if (![Seen]::Only($run.Id, $at)) { throw "$($panel.Name): its window was gone or covered" }
         $canvas.CopyFromScreen($at[0], $at[1], 0, 0, $picture.Size)
-        if (!$alone -or ![Seen]::Only($run.Id, $at)) {
+        if (![Seen]::Only($run.Id, $at)) {
             throw "$($panel.Name): its window was gone or covered while its picture was taken"
         }
-        $picture.Save((Join-Path $out "$($panel.BaseName).png"))
-        $canvas.Dispose()
-        $picture.Dispose()
+        $png = Get-ShotPath $panel
+        $picture.Save($png)
+        $png
     } finally {
-        if (!$run.HasExited) { $run.Kill(); $run.WaitForExit() }
-        Remove-Item $said
+        if ($canvas) { $canvas.Dispose() }
+        if ($picture) { $picture.Dispose() }
+        try {
+            if ($run -and !$run.HasExited) { $run.Kill(); $run.WaitForExit() }
+        } finally {
+            if ($run) { $run.Dispose() }
+            if (Test-Path -LiteralPath $said) { Remove-Item -LiteralPath $said }
+        }
     }
 }
-Get-ChildItem $out -Filter '*.png' | ForEach-Object FullName

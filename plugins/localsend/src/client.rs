@@ -88,7 +88,7 @@ impl Client {
         }
     }
 
-    fn connect(&mut self) -> Result<(), Failure> {
+    fn connect(&mut self) -> Result<&mut (Wire, Held), Failure> {
         let at = SocketAddr::new(self.at.ip, self.at.port);
         let tcp = TcpStream::connect_timeout(&at, CONNECT).map_err(|_| Failure::Unreachable)?;
         let mut tcp = Tcp::from(tcp);
@@ -115,8 +115,8 @@ impl Client {
             Conn::Plain(tcp)
         };
         self.who = conn.certificate().map(fingerprint);
-        self.open = Some((BufReader::with_capacity(16 << 10, conn), held));
-        Ok(())
+        let wire = BufReader::with_capacity(16 << 10, conn);
+        Ok(self.open.insert((wire, held)))
     }
 
     /// `patience` is how long the device may take before it answers; none for as long as it wants, for it asks a person.
@@ -126,13 +126,12 @@ impl Client {
         load: Load,
         patience: Option<Duration>,
     ) -> Result<Answer, Failure> {
-        if self.open.is_none() {
-            self.connect()?;
-        }
-        let Some((wire, _)) = &mut self.open else {
-            return Err(Failure::Broken);
+        let at = self.at;
+        let (wire, _) = match &mut self.open {
+            Some(open) => open,
+            None => self.connect()?,
         };
-        let answer = exchange(wire, self.at, path, load, patience);
+        let answer = exchange(wire, at, path, load, patience);
         if !matches!(answer, Ok((_, false))) {
             self.open = None;
         }

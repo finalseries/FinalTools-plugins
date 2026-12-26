@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_NOTICE};
+use ft_plugin_guest::core::protocol::{Level, PictureId};
 use ft_plugin_guest::core::ui::{
     is_id, Action, Event, Kind as Ui, ListRow, Node, Picture, RowButton, TextStyle, Tree,
-    MAX_ROW_BUTTONS, MAX_SELECT,
+    MAX_SELECT,
 };
 use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
@@ -120,6 +120,7 @@ impl Panel {
     /// Nothing is drawn from here on: the next tree would be the next panel's.
     pub fn close(&mut self) -> Option<Link> {
         self.closed = true;
+        self.cancel_leave();
         self.link.take()
     }
 
@@ -158,9 +159,14 @@ impl Panel {
         let text = plain(&self.text);
         let is_it =
             |e: &&Entity| plain(e.name()) == text || plain(view.home.name_in_area(e)) == text;
-        let same = found.iter().filter(|e| is_it(e)).count();
-        let sure = found.len() == 1 || same == 1;
-        let call = found.first().filter(|_| sure).and_then(|e| e.press());
+        let target = match found.as_slice() {
+            [only] => Some(*only),
+            _ => {
+                let mut exact = found.iter().copied().filter(is_it);
+                exact.next().filter(|_| exact.next().is_none())
+            }
+        };
+        let call = target.and_then(Entity::press);
         drop(view);
         self.entered = false;
         if let Some(call) = call {
@@ -186,8 +192,15 @@ impl Panel {
         }
     }
 
+    fn cancel_leave(&mut self) {
+        if let Some(stay) = self.leaving.take() {
+            own_window::beside::cancel_leave(&stay);
+        }
+    }
+
     /// Whether the window is on its way.
     fn leave(&mut self) -> bool {
+        self.cancel_leave();
         self.folder.put_ask(&self.text, self.remote.dark());
         let stay = Arc::new(AtomicBool::new(false));
         let remote = self.remote.clone();
@@ -354,9 +367,7 @@ impl Panel {
             }
             "sign-in" => drop(self.leave()),
             "panel" => {
-                if let Some(stay) = self.leaving.take() {
-                    stay.store(true, Ordering::Relaxed);
-                }
+                self.cancel_leave();
                 self.choose(|c| c.window = false);
                 if self.link.is_none() {
                     if let Some(account) = self.account.clone() {
@@ -481,8 +492,7 @@ impl Panel {
             }
             Page::One(id) => {
                 if let Some(entity) = view.home.get(id) {
-                    let entity = entity.clone();
-                    self.one(view, &entity, &mut all);
+                    self.one(view, entity, &mut all);
                     return column(all);
                 }
                 self.page = Page::List;
@@ -526,21 +536,18 @@ impl Panel {
         }
         let first = self.rows.first().and_then(|(_, id)| home.get(id));
         let mut own = Vec::new();
-        if words.is_empty() {
-            own.push(action("window", "改用大窗口", "ctrl+o"));
-        } else {
+        if !words.is_empty() {
             let label = first.map(|e| match e.press() {
                 Some(call) => format!("{} {}", call.label, cut(e.name(), 30)),
                 None => format!("查看 {}", cut(e.name(), 30)),
             });
             own.push(match label {
                 Some(label) => action("first", &label, ""),
-                None => action(ASSIST, "让 Assist 执行", ""),
+                None => action(ASSIST, "让 Assist 执行", "ctrl+j"),
             });
             if first.is_some() {
                 own.push(action(ASSIST, "让 Assist 执行这句话", "ctrl+j"));
             }
-            own.push(action("window", "改用大窗口", "ctrl+o"));
             rows.push(ListRow {
                 id: ASSIST.into(),
                 icon: Some(self.picture(icons::ASSIST)),
@@ -550,6 +557,7 @@ impl Panel {
                 buttons: Vec::new(),
             });
         }
+        own.push(action("window", "改用大窗口", "ctrl+o"));
         own.push(action("browser", "在浏览器打开", "ctrl+b"));
         if !rows.is_empty() {
             all.push(node("list", Ui::List { rows }));
@@ -646,7 +654,6 @@ impl Panel {
             _ => {}
         }
         buttons.push(option("more", "更多"));
-        buttons.truncate(MAX_ROW_BUTTONS);
         let area = view.home.area_of(entity).to_owned();
         let more = entity.more();
         let about = match (area.is_empty(), more) {
@@ -781,8 +788,6 @@ fn cut(text: &str, most: usize) -> String {
     }
     out
 }
-
-const _: () = assert!(MAX_NAME < MAX_NOTICE);
 
 fn action(id: &str, label: &str, shortcut: &str) -> Action {
     Action {

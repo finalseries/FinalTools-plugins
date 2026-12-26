@@ -394,15 +394,9 @@ impl Desk {
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
         for (&id, window) in &mut self.windows {
-            if window
-                .next
-                .as_ref()
-                .is_some_and(|n| now > n.since + PATIENCE)
-            {
-                if let Some(next) = window.next.take() {
-                    let view = loading(&next.subject);
-                    effects.extend(turn(id, window, next, view, &self.rules.likings));
-                }
+            if let Some(next) = window.next.take_if(|n| now > n.since + PATIENCE) {
+                let view = loading(&next.subject);
+                effects.extend(turn(id, window, next, view, &self.rules.likings));
             }
             if window.next.is_some() {
                 // What is seen stays until there is something of that.

@@ -41,7 +41,6 @@ impl Service {
         }
     }
 
-    /// Its command.
     pub fn command(self) -> &'static str {
         match self {
             Service::Claude => "claude",
@@ -127,7 +126,6 @@ impl TryFrom<String> for Account {
 /// One of a plan's limits: so much in so long.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {
-    /// How long it goes over.
     pub minutes: u32,
     /// Percent that are left.
     pub left: u8,

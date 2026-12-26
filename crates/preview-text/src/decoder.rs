@@ -3,7 +3,6 @@
 use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
 use safe_read::Unit;
 
-use crate::encoding::Encoding;
 use crate::kind::Kind;
 
 /// So much of a file is shown, from its beginning.
@@ -45,7 +44,9 @@ impl Decoder for Text {
             Kind::Other if input.extension() == Some("ts") => return Err(Problem::Unsupported),
             Kind::Other => return Err(Problem::Damaged),
             Kind::Utf32 => return Err(Problem::Encoding),
-            Kind::Marked(_) if Encoding::is_only_mark(input.head()) => return Err(Problem::NoText),
+            Kind::Marked(encoding) if encoding.mark() == input.head() => {
+                return Err(Problem::NoText)
+            }
             Kind::Marked(_) | Kind::Wide(_) | Kind::Plain => {}
         }
         let size = input.size();

@@ -2,6 +2,10 @@
 //! network needs. Windows has a client too, but its connection cannot be ended while a thread waits on it without
 //! waiting for the server's leave, which a Roon Server does not give.
 
+#[path = "../../../shared/server_frame.rs"]
+mod server_frame;
+use server_frame::read;
+
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Result, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -108,7 +112,7 @@ impl Sender {
 
     fn frame(&self, kind: u8, data: &[u8]) -> Result<()> {
         let mask = (crate::random() as u32).to_be_bytes();
-        let frame = frame(kind, data, Some(mask));
+        let frame = frame(kind, data, mask);
         let mut stream = self.stream.lock().unwrap_or_else(PoisonError::into_inner);
         let sent = stream.write_all(&frame);
         if sent.is_err() {
@@ -152,58 +156,22 @@ impl Receiver {
     }
 }
 
-fn frame(kind: u8, data: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+fn frame(kind: u8, data: &[u8], mask: [u8; 4]) -> Vec<u8> {
     let mut frame = vec![0x80 | kind];
-    let masked = if mask.is_some() { 0x80 } else { 0 };
     match data.len() {
-        length @ ..126 => frame.push(masked | length as u8),
+        length @ ..126 => frame.push(0x80 | length as u8),
         length @ ..0x1_0000 => {
-            frame.push(masked | 126);
+            frame.push(0x80 | 126);
             frame.extend((length as u16).to_be_bytes());
         }
         length => {
-            frame.push(masked | 127);
+            frame.push(0x80 | 127);
             frame.extend((length as u64).to_be_bytes());
         }
     }
-    match mask {
-        Some(mask) => {
-            frame.extend(mask);
-            frame.extend(data.iter().zip(mask.iter().cycle()).map(|(d, m)| d ^ m));
-        }
-        None => frame.extend(data),
-    }
+    frame.extend(mask);
+    frame.extend(data.iter().zip(mask.iter().cycle()).map(|(d, m)| d ^ m));
     frame
-}
-
-/// One frame from the server: whether it is its message's last, its kind and its data, `most` bytes of it.
-fn read(stream: &mut impl Read, most: usize) -> Result<(bool, u8, Vec<u8>)> {
-    let mut two = [0; 2];
-    stream.read_exact(&mut two)?;
-    let (last, kind) = (two[0] & 0x80 != 0, two[0] & 0x0f);
-    if two[0] & 0x70 != 0 || two[1] & 0x80 != 0 {
-        return Err(broken("a frame nobody agreed to"));
-    }
-    let length = match two[1] {
-        126 => {
-            let mut length = [0; 2];
-            stream.read_exact(&mut length)?;
-            u16::from_be_bytes(length).into()
-        }
-        127 => {
-            let mut length = [0; 8];
-            stream.read_exact(&mut length)?;
-            u64::from_be_bytes(length)
-        }
-        length => length.into(),
-    };
-    if kind >= CLOSE && (!last || length > 125) {
-        return Err(broken("too much for its kind"));
-    }
-    let length = usize::try_from(length).ok().filter(|l| *l <= most);
-    let mut data = vec![0; length.ok_or(broken("too long"))?];
-    stream.read_exact(&mut data)?;
-    Ok((last, kind, data))
 }
 
 /// What the server answers to `key` when it speaks WebSocket.
@@ -308,17 +276,18 @@ mod tests {
 
     #[test]
     fn messages_of_every_length_go_both_ways() {
+        let lengths = [0, 125, 126, 60_000, 65_535, 65_536, 70_000];
         let (listener, at) = listener();
         let server = std::thread::spawn(move || {
             let mut client = server::agree(&listener);
-            for _ in 0..4 {
+            for _ in lengths {
                 let message = client.message().unwrap();
                 client.send(&message);
             }
             client.send(&vec![7; 70_000]);
         });
         let (sender, mut receiver) = connect(at).unwrap();
-        for length in [0, 125, 126, 60_000] {
+        for length in lengths {
             let message: Vec<u8> = (0..length).map(|i| i as u8).collect();
             sender.send(&message).unwrap();
             assert_eq!(receiver.message().unwrap(), message);
@@ -391,9 +360,9 @@ mod tests {
         let began = std::time::Instant::now();
         sender.close();
         assert!(waiting.join().unwrap());
-        assert!(began.elapsed() < Duration::from_secs(5));
         assert!(sender.send(b"x").is_err());
         server.join().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

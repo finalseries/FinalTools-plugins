@@ -42,8 +42,7 @@ use windows::Win32::Storage::Packaging::Appx::{
     GetApplicationUserModelId, APPLICATION_USER_MODEL_ID_MAX_LENGTH,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-    COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -52,6 +51,7 @@ use windows_core::{
     implement, Interface, Ref, Result, BOOL, GUID, HRESULT, HSTRING, PCWSTR, PWSTR,
 };
 
+use crate::com::Com;
 use crate::icons::expanded;
 use crate::mixer::{
     self, Device, Done, Icon, Key, Listing, Marks, Mixer, Order, Output, Owner, Session,
@@ -63,28 +63,10 @@ pub fn work(
     to: Sender<Order>,
     tell: impl FnMut(Option<Vec<Device>>, &Done) -> u64,
 ) {
-    let _com = Com::enter();
+    let _com = Com::enter(COINIT_MULTITHREADED);
     let marks = Arc::new(Marks::new(to));
     let mut audio = CoreAudio::new(marks.clone());
     mixer::work(&mut audio, &marks, orders, tell);
-}
-
-struct Com(bool);
-
-impl Com {
-    fn enter() -> Com {
-        // SAFETY: on this thread, undone once by the drop when it succeeded.
-        Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
-    }
-}
-
-impl Drop for Com {
-    fn drop(&mut self) {
-        if self.0 {
-            // SAFETY: the other half of `enter`. Every object of the thread is gone: this was made before them.
-            unsafe { CoUninitialize() };
-        }
-    }
 }
 
 /// What Windows calls when something changed.
@@ -360,10 +342,6 @@ impl Kept {
             self.instance = self.control.as_ref().and_then(instance);
         }
     }
-
-    fn is_over(&self) -> bool {
-        is_over(&self.session)
-    }
 }
 
 fn is_over(session: &IAudioSessionControl) -> bool {
@@ -623,7 +601,7 @@ impl CoreAudio {
         self.gather();
         self.came.retain_mut(|k| {
             k.ask();
-            !k.is_over()
+            !is_over(&k.session)
         });
         let devices = match &mut self.devices {
             Some(devices) => devices,
@@ -1143,6 +1121,10 @@ unsafe fn text(from: PWSTR) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/audio.rs"]
+mod probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
@@ -1296,12 +1278,17 @@ mod tests {
     #[test]
     fn listing_and_letting_go_twice_is_fine_with_or_without_a_device() {
         let (to, orders) = channel();
-        let _com = Com::enter();
+        let _com = Com::enter(COINIT_MULTITHREADED);
         let marks = Arc::new(Marks::new(to));
         for _ in 0..2 {
             let mut audio = CoreAudio::new(marks.clone());
             // Devices may come and go meanwhile.
-            for listing in [audio.list(), audio.list()].into_iter().flatten() {
+            let listings = [audio.list(), audio.list()];
+            assert!(
+                listings.iter().any(Option::is_some) || !probe::available(),
+                "Windows answered, but both listings failed"
+            );
+            for listing in listings.into_iter().flatten() {
                 let outputs = &listing.outputs;
                 assert!(outputs.iter().filter(|o| o.default).count() <= 1);
                 assert!(outputs
@@ -1342,7 +1329,7 @@ mod tests {
     #[ignore = "does nothing by itself"]
     fn another_program_that_plays() {
         if std::env::var_os(OTHER).is_some() {
-            let _com = Com::enter();
+            let _com = Com::enter(COINIT_MULTITHREADED);
             let _playing = play();
             let _ = std::io::stdin().read_line(&mut String::new());
         }
@@ -1352,7 +1339,7 @@ mod tests {
     #[test]
     #[ignore = "needs a playback device"]
     fn what_is_set_is_heard_and_read_back() {
-        let _com = Com::enter();
+        let _com = Com::enter(COINIT_MULTITHREADED);
         let playing = play();
         let path = program_of(std::process::id()).unwrap().unwrap().path;
         let me = Owner::Program(file_of(&path).unwrap());
@@ -1484,7 +1471,7 @@ mod tests {
         // Only that one is left among those listed. Once it is over there is nothing to set.
         let over = (0..30).any(|_| {
             std::thread::sleep(Duration::from_millis(100));
-            audio.came[others].is_over()
+            is_over(&audio.came[others].session)
         });
         assert!(over);
         assert!(!audio.set(&key, 0.5));

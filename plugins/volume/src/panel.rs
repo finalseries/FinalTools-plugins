@@ -284,6 +284,7 @@ impl Panel {
             name,
             at,
             muted: self.is_muted(id),
+            program: !self.typed.name.is_empty(),
         })
     }
 
@@ -483,6 +484,7 @@ struct Target<'a> {
     name: &'a str,
     at: i32,
     muted: bool,
+    program: bool,
 }
 
 impl Target<'_> {
@@ -509,6 +511,9 @@ impl Target<'_> {
     fn has(&self, does: Does) -> bool {
         let silent = self.muted && self.at > 0;
         match does {
+            // A program shows the loudest session and is silent only when all are muted.
+            // Neither tells us that an exact level or an unmute already holds for every session.
+            Does::To(_) | Does::Muted(false) if self.program => false,
             Does::Muted(muted) => self.muted == muted,
             _ => self.after(does) == self.at && !silent,
         }
@@ -1007,16 +1012,17 @@ mod tests {
 
     /// The slider of one with the number `id` is put on `value`. What the number of the wish is, and the first line then.
     fn put(p: &mut Panel, rx: &Receiver<Order>, id: u32, value: i32) -> (u64, String) {
+        let number = p.last + 1;
         p.event(Event::Slid {
             id: format!("volume.{id}"),
             value,
             done: true,
         });
-        let number = p.last;
+        assert_eq!(p.last, number);
         let change = Change::Percent(value);
         // Just that is asked for, whether it was a key or the pointer.
         let asked = Order::Set { id, change, number };
-        assert_eq!(rx.try_iter().last(), Some(asked));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [asked]);
         (number, drawn().unwrap()[0].clone())
     }
 
@@ -1041,22 +1047,23 @@ mod tests {
             look(&mut p, 0, 0, false);
             let (mut at, mut is) = (0, 0);
             let mut waiting = Vec::new();
-            for press in 1.. {
+            loop {
                 at += 1;
-                waiting.push((put(&mut p, &rx, 1, at).0, at));
+                let (number, last) = put(&mut p, &rx, 1, at);
+                waiting.push((number, at));
                 if waiting.len() <= behind {
                     continue;
                 }
                 let (n, value) = waiting.remove(0);
                 let before = std::mem::replace(&mut is, (value + step / 2) / step * step);
-                let shown = look(&mut p, is, n, is == before);
+                let shown = look(&mut p, is, n, is == before).unwrap_or(last);
                 if is != before {
-                    // It moved as soon as half a step was made up.
-                    assert_eq!(press, step - step / 2 + behind as i32, "{step} {behind}");
+                    let value = if waiting.is_empty() { is } else { at };
+                    assert_eq!(shown, format!("扬声器 {value}% [静音 mute.1]"));
                     break;
                 }
                 let line = format!("实际 {is}% · 扬声器 {at}% [静音 mute.1]");
-                assert!(shown.is_none_or(|s| s == line));
+                assert_eq!(shown, line);
             }
         }
     }
@@ -1361,6 +1368,23 @@ mod tests {
         let shown = drawn().unwrap()[0].clone();
         assert_eq!(shown.matches('|').count(), MAX_SELECT - 1);
         assert!(shown.contains(&format!("|*设备{count} · 默认>")), "{shown}");
+    }
+
+    #[test]
+    fn an_exact_request_goes_to_all_sessions_even_when_the_summary_matches() {
+        let (mut p, rx) = panel();
+        let set = |id, change, number| Order::Set { id, change, number };
+        found(&mut p, Some(speakers(80)), 0);
+        for text in ["web 80", "web 恢复"] {
+            p.event(Event::Entered { text: text.into() });
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                set(4, Change::Percent(80), 1),
+                set(4, Change::Muted(false), 2)
+            ]
+        );
     }
 
     #[test]

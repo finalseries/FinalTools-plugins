@@ -725,8 +725,7 @@ fn a_failed_one_keeps_its_prompt_and_its_shape() {
     let all = presses(&mut p, 1);
     fail(&mut p, &all[0]);
     look(&mut p, 0);
-    let prompt = p.jobs[0].prompt.clone();
-    assert_eq!(words(&p, "asked"), format!("提示词：{prompt}"));
+    assert_eq!(words(&p, "asked"), "提示词：一只猫");
     pick(&mut p, "lane", "openai");
     change(&mut p, "key", KEY);
     let again = asked(&retry(&mut p));
@@ -775,7 +774,8 @@ fn pictures_dropped_go_along_and_say_what_made_them() {
         "旧图.png",
         &picture::with_origin(png(8, 8), &origin),
     );
-    drop_file(&mut p, 2, "b.jpg", &[0xff, 0xd8, 0xff, 0]);
+    let jpeg = jpg(8, 8);
+    drop_file(&mut p, 2, "b.jpg", &jpeg);
     assert!(rows(&p, "references")[0].subtitle.contains("提示词"));
     press(&mut p, "references", 0, "reuse");
     assert_eq!(
@@ -818,7 +818,9 @@ fn pictures_dropped_go_along_and_say_what_made_them() {
     assert_eq!(all[0].url, "https://api.openai.com/v1/images/edits");
     let images = all[0].body["images"].as_array().unwrap();
     assert_eq!(images.len(), 2);
-    assert_eq!(images[1]["image_url"], "data:image/jpeg;base64,/9j/AA==");
+    let mut expected = String::from("data:image/jpeg;base64,");
+    base64::encode_into(&jpeg, &mut expected);
+    assert_eq!(images[1]["image_url"], expected);
 
     drop_file(&mut p, 3, "c.webp", b"not a picture");
     let out = click(&mut p, "generate");
@@ -848,6 +850,17 @@ fn pictures_dropped_go_along_and_say_what_made_them() {
         1,
         "one too large is not read"
     );
+}
+
+#[test]
+fn incomplete_references_never_leave_the_panel() {
+    let mut p = ready();
+    for bytes in [&b"\x89PNG"[..], &[0xff, 0xd8, 0xff, 0], &png(8, 8)[..40]] {
+        p.references.clear();
+        drop_file(&mut p, 1, "a.png", bytes);
+        assert!(matches!(p.references[0].state, Loaded::Failed(_)));
+        assert!(asked(&click(&mut p, "generate")).is_empty());
+    }
 }
 
 #[test]
@@ -1023,27 +1036,43 @@ fn a_picture_of_another_kind_is_saved_as_what_it_is() {
 }
 
 #[test]
+fn changes_go_out_before_close_even_if_the_first_save_is_pending() {
+    let mut p = ready();
+    let first = p.saving.unwrap();
+    let (latest, record) = record_in(&pick(&mut p, "shape", "1x1")).unwrap();
+    assert_ne!(first, latest);
+    tell(&mut p, ToPlugin::Close, &[]);
+    let (again, _) = open(
+        RecordOutcome::Data {
+            size: record.len() as u64,
+        },
+        &record,
+    );
+    assert_eq!(again.record(), record);
+    assert_eq!(again.record(), p.record());
+}
+
+#[test]
 fn the_record_brings_back_the_key_the_settings_and_the_list() {
     let mut p = ready();
     let save = p.saving.expect("the key is saved as soon as it is taken");
-    assert!(
-        record_in(&pick(&mut p, "shape", "1x1")).is_none()
-            && record_in(&click(&mut p, "settings")).is_none()
-            && record_in(&pick(&mut p, "quality", "low")).is_none(),
-        "one save at a time"
-    );
+    assert!(record_in(&pick(&mut p, "shape", "1x1")).is_some());
+    assert!(record_in(&click(&mut p, "settings")).is_none());
+    assert!(record_in(&pick(&mut p, "quality", "low")).is_some());
     let all = presses(&mut p, 1);
     make(&mut p, all[0].request, &png(64, 48), 1);
-    // What changed meanwhile goes out with the answer.
+    let latest = p.saving.unwrap();
     let out = tell(
         &mut p,
         ToPlugin::Saved {
             request: save,
-            outcome: SaveOutcome::Saved,
+            outcome: SaveOutcome::Failed,
         },
         &[],
     );
-    let (_, record) = record_in(&out).expect("the newest state");
+    assert!(notices(&out).is_empty() && record_in(&out).is_none());
+    assert_eq!(p.saving, Some(latest));
+    let record = p.last_record.clone();
 
     let (mut again, out) = open(
         RecordOutcome::Data {
@@ -1158,11 +1187,27 @@ fn a_record_that_cannot_be_read_is_left_alone_or_replaced() {
         },
         &[],
     );
-    assert_eq!(p.saved, record);
+    assert!(p.saving.is_none());
+    assert_eq!(p.last_record, record);
     assert!(
         record_in(&pick(&mut p, "shape", "2x3")).is_none(),
         "nothing new"
     );
+}
+
+#[test]
+fn the_oldest_job_written_last_does_not_displace_a_newer_picture() {
+    let mut p = ready();
+    let image = png(8, 8);
+    let first = presses(&mut p, 1)[0].request;
+    for file in 1..=MAX_ENTRIES as u32 {
+        let request = presses(&mut p, 1)[0].request;
+        make(&mut p, request, &image, file);
+    }
+    let ids = |p: &ImageGen| p.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    let newer = ids(&p);
+    make(&mut p, first, &image, 100);
+    assert_eq!(ids(&p), newer);
 }
 
 /// Fifty kept, their pictures' numbers used again, the bytes held within their limit.
@@ -1317,8 +1362,6 @@ fn a_key_stays_until_another_is_in_or_it_is_deleted() {
         (kept(&p).as_str(), asked(&click(&mut p, "generate")).len()),
         (KEY, 1)
     );
-    click(&mut p, "settings");
-    click(&mut p, "settings");
     click(&mut p, "change_key");
     change(&mut p, "key", "sk-another-key");
     click(&mut p, "forget_key");
@@ -1343,10 +1386,11 @@ fn typing_a_prompt_and_looking_at_pictures_save_nothing() {
     assert!(!p.changed && p.saving.is_none());
     click(&mut p, "settings");
     assert!(!p.changed && p.saving.is_none());
-    pick(&mut p, "model", MODELS[1].0);
-    assert!(p.saving.is_some());
-    pick(&mut p, "model", MODELS[0].0);
-    assert!(p.changed, "remembered while a save is on its way");
+    let original = p.record();
+    let (first, _) = record_in(&pick(&mut p, "model", MODELS[1].0)).unwrap();
+    let (second, restored) = record_in(&pick(&mut p, "model", MODELS[0].0)).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(restored, original, "undo must supersede a pending save");
 }
 
 /// The request to this address: its number, its delay and its body.
@@ -1377,6 +1421,7 @@ fn signed_in(access: &str, refresh: &str) -> ImageGen {
     let tokens = chatgpt::tests::tokens("acc-1", access, refresh);
     let out = answer(&mut p, ask, 200, vec![], &tokens);
     let (save, record) = record_in(&out).expect("saved at once");
+    assert!(p.session.is_some());
     assert_eq!(Record::decode(&record).unwrap().session, p.session);
     tell(
         &mut p,
@@ -1442,6 +1487,7 @@ fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
     // Asked every five seconds and no longer than the code is good for, were every silence as long as it may be.
     let (mut asked, mut seconds) = (0, 0);
     while let Some((ask, after, _)) = sent_to(&out, chatgpt::DEVICE_TOKEN) {
+        assert!(asked < 180, "polling after the code expired");
         assert_eq!(after, Some(5));
         asked += 1;
         seconds += if asked % 2 == 0 {
@@ -1476,6 +1522,7 @@ fn signing_in_shows_a_code_and_waits_until_it_is_typed() {
         let mut out = answer(&mut p, ask, 200, date(0), CODE);
         let (mut asked, mut now) = (0, 0);
         while let Some((ask, ..)) = sent_to(&out, chatgpt::DEVICE_TOKEN) {
+            assert!(asked < times, "polling beyond {times} replies");
             asked += 1;
             now += 5 + took;
             out = answer(&mut p, ask, 403, date(now), b"{}");
@@ -1560,7 +1607,9 @@ fn a_token_that_ran_out_is_renewed_once_for_all() {
     .unwrap();
     assert!(String::from_utf8(body).unwrap().contains("rt-1"));
     for a in &all[1..6] {
-        assert!(asked(&answer(&mut p, a.request, 401, vec![], b"{}")).is_empty());
+        let waiting = answer(&mut p, a.request, 401, vec![], b"{}");
+        assert!(asked(&waiting).is_empty());
+        assert!(sent_to(&waiting, chatgpt::TOKEN).is_none());
     }
     assert_eq!(
         (p.active(), p.places_taken()),
@@ -1619,12 +1668,13 @@ fn nothing_more_is_sent_for_an_account_signed_out() {
     );
     click(&mut p, "sign_out");
     assert!(asked(&answer(&mut p, all[1].request, 429, vec![], busy)).is_empty());
-    if let Some(s) = signed_in("at-9", "rt-9").session {
-        p.session = Some(Session {
-            account: "acc-2".into(),
-            ..s
-        });
-    }
+    let session = signed_in("at-9", "rt-9")
+        .session
+        .expect("alternate account");
+    p.session = Some(Session {
+        account: "acc-2".into(),
+        ..session
+    });
     assert!(asked(&answer(&mut p, all[2].request, 429, vec![], busy)).is_empty());
     let failed = |s: &&TileState| **s == TileState::Failed;
     assert_eq!(states(&p).iter().filter(failed).count(), 2);
@@ -2027,9 +2077,6 @@ fn a_late_press_is_about_what_was_there() {
     for a in presses(&mut p, 3) {
         make(&mut p, a.request, &png(8, 8), 1);
     }
-    for e in &mut p.entries {
-        (e.writing, e.file) = (None, Some("a.png".into()));
-    }
     look(&mut p, 1);
     let late = id_of(&p, "remove").unwrap();
     press(&mut p, &late);
@@ -2142,7 +2189,5 @@ fn store_shots() {
     shots.file(FileId(9), sample("made-1.jpg"));
     shots.take(change(&mut p, "prompt", "换成黑色，刻度改成蓝色"));
     shots.take(click(&mut p, "generate"));
-    let tree = p.tree();
-    shots.take([(FromPlugin::Ui { tree }, vec![])]);
     shots.save("reference", "");
 }

@@ -15,6 +15,9 @@ pub mod typed;
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
+mod com;
+#[cfg(windows)]
+#[allow(unsafe_code)]
 mod core_audio;
 #[cfg(windows)]
 #[allow(unsafe_code)]

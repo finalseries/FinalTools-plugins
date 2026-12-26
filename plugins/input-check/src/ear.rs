@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -228,7 +229,7 @@ impl Thread {
             let _ = unsafe { UnhookWindowsHookEx(hook) };
         }
         self.pads.values_mut().for_each(Reader::let_go);
-        self.register(front.is_some());
+        let registered = self.register(front.is_some());
         if front.is_none() {
             self.book.write(|s| {
                 s.let_go();
@@ -242,11 +243,17 @@ impl Thread {
             let module = GetModuleHandleW(None).ok().map(Into::into);
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), module, 0).ok()
         };
+        self.book.warn(match (self.hook.is_some(), registered) {
+            (true, true) => None,
+            (false, true) => Some("无法检测键盘，系统快捷键仍然有效"),
+            (true, false) => Some("无法检测鼠标和部分手柄，请重新打开窗口"),
+            (false, false) => Some("无法检测键鼠和部分手柄，系统快捷键仍然有效"),
+        });
     }
 
     /// Mice, joysticks and gamepads, by the numbers of the HID usage tables.
     /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-rawinputdevice>
-    fn register(&self, on: bool) {
+    fn register(&self, on: bool) -> bool {
         let devices = [2, 4, 5].map(|usage| RAWINPUTDEVICE {
             usUsagePage: 1,
             usUsage: usage,
@@ -259,7 +266,8 @@ impl Thread {
         });
         // SAFETY: the size is the structure's, and the window and the timer are this thread's.
         unsafe {
-            let _ = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32);
+            let registered =
+                RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32).is_ok();
             match on {
                 true => {
                     SetTimer(Some(self.own), TICK, 100, None);
@@ -268,6 +276,7 @@ impl Thread {
                     let _ = KillTimer(Some(self.own), TICK);
                 }
             }
+            registered
         }
     }
 
@@ -431,9 +440,16 @@ impl Thread {
     fn over_ours(&self) -> bool {
         let mut at = POINT::default();
         // SAFETY: only asks; the point outlives the call.
-        let under = unsafe { (GetCursorPos(&mut at).is_ok()).then(|| WindowFromPoint(at)) };
-        self.front
-            .is_some_and(|p| under.is_some_and(|u| u.0 as isize == p.own))
+        let Some(front) = self.front else {
+            return false;
+        };
+        let front = HWND(front.own as *mut _);
+        unsafe {
+            GetCursorPos(&mut at).is_ok()
+                && WindowFromPoint(at) == front
+                && ScreenToClient(front, &mut at).as_bool()
+                && !self.book.over_control(at.x as f32, at.y as f32)
+        }
     }
 
     fn device(&mut self, device: HANDLE, came: bool) {
@@ -470,22 +486,16 @@ mod tests {
     #[test]
     fn up_too_early_is_the_price_of_never_held_for_good() {
         let (down, up) = (false, true);
-        // The number pad's Enter was held from before, repeats itself and goes up: the system has to hear that.
-        let mut repeats = System::default();
-        repeats.key(down, false);
-        repeats.key(down, true);
-        repeats.key(up, true);
-        assert!(!repeats.0, "held for good");
-        // The main Enter was, and the number pad's is pressed and let go. In front, the hook gets the same two events with the
-        // same state of the system, so it cannot but do the same.
-        let mut other = System::default();
-        other.key(down, false);
-        other.key(down, true);
-        other.key(up, true);
-        assert!(!other.0, "up early");
+        // A held number pad Enter repeats and goes up. The hook sees the same events when the main Enter is held
+        // and the number pad Enter is tapped. Releasing early in the second case keeps the first from sticking.
+        let mut system = System::default();
+        system.key(down, false);
+        system.key(down, true);
+        system.key(up, true);
+        assert!(!system.0, "held for good");
         // The main one goes up at last: nothing is left held, and the system heard no key go down in front.
-        other.key(up, true);
-        assert_eq!((other.0, other.1), (false, 1));
+        system.key(up, true);
+        assert_eq!((system.0, system.1), (false, 1));
     }
 
     /// Two keys of one number, as the two Enter keys are, in all orders of eight events, with the window coming to the front

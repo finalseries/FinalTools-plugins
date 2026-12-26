@@ -58,7 +58,11 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     run.tell(|h| h.close());
 
     let actions = run.tell(|h| h.open(Some(Record::Data(record))));
-    assert!(tree(&actions).find("does").is_some(), "no key is asked for");
+    let opened = tree(&actions);
+    assert!(opened.find("model").is_some() && opened.find("key").is_none());
+    assert!(
+        matches!(opened.find("does").map(|n| &n.kind), Some(Kind::Text { text, .. }) if text.contains("在这里回答"))
+    );
     run.tell(|h| h.input("天为什么蓝"));
     let entered = Event::Entered {
         text: "天为什么蓝".into(),
@@ -131,10 +135,10 @@ fn a_question_reaches_the_app() {
     let began = Instant::now();
     let question = "测试：请只回复“收到”";
     run.tell(|h| h.input(question));
-    run.tell(|h| h.event(enter()));
+    let immediate = run.tell(|h| h.event(enter()));
     // The panel closes for the browser as well, but there is nothing to stop then.
     let mut sending = false;
-    let done = run.wait(Duration::from_secs(60), |action| {
+    let mut finished = |action: &Action| {
         if let Action::Ui(tree) = action {
             sending |= tree.find("state").is_some();
             for id in ["state", "failed"] {
@@ -145,7 +149,11 @@ fn a_question_reaches_the_app() {
         }
         let failed = matches!(action, Action::Ui(tree) if tree.find("failed").is_some());
         failed || matches!(action, Action::Close)
-    });
+    };
+    let done = immediate
+        .into_iter()
+        .find(&mut finished)
+        .unwrap_or_else(|| run.wait(Duration::from_secs(60), finished));
     assert_eq!((done, sending), (Action::Close, true));
     println!("sent after {} ms", began.elapsed().as_millis());
     run.quit();

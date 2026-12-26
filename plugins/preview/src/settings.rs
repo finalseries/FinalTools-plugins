@@ -284,28 +284,13 @@ fn write(file: &Path, settings: &Settings, damaged: Option<&String>) -> io::Resu
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A folder of the test's own, removed with it.
     struct Folder(PathBuf);
 
     impl Folder {
         fn new() -> Folder {
-            // Never a name of this process's again: one that was just removed cannot be made for a moment while
-            // another program still has it open, and Windows says then that access is denied.
-            static NUMBER: AtomicU64 = AtomicU64::new(0);
-            let named = |n| format!("preview-settings-{}-{n}", std::process::id());
-            let numbers = std::iter::from_fn(|| Some(NUMBER.fetch_add(1, Ordering::Relaxed)));
-            let mut folders = numbers.map(|n| std::env::temp_dir().join(named(n)));
-            Folder(
-                folders
-                    .find(|f| match std::fs::create_dir(f) {
-                        Ok(()) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-                        Err(e) => panic!("{}: {e}", f.display()),
-                    })
-                    .unwrap(),
-            )
+            Folder(crate::folder::create("settings"))
         }
 
         fn with(text: &str) -> Folder {

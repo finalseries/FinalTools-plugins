@@ -240,6 +240,7 @@ impl Board {
             theme::set_dark(dark);
             if !text.trim().is_empty() && !self.signed_out() {
                 self.search.update(cx, |f, cx| f.set(text.trim(), cx));
+                self.search_changed();
             }
         }
         // The panel may have changed it.
@@ -354,6 +355,12 @@ impl Board {
         self.search.read(cx).text().trim().to_owned()
     }
 
+    fn search_changed(&mut self) {
+        self.sure = None;
+        self.cards.set_offset(Default::default());
+        self.to_top();
+    }
+
     fn search_said(
         &mut self,
         _: &Entity<Field>,
@@ -362,11 +369,7 @@ impl Board {
         cx: &mut Context<Self>,
     ) {
         match said {
-            Typed::Changed => {
-                self.sure = None;
-                self.cards.set_offset(Default::default());
-                self.to_top();
-            }
+            Typed::Changed => self.search_changed(),
             Typed::Enter if self.sure.is_some() => self.confirm(window, cx),
             Typed::Enter => {
                 let words = self.words(cx);
@@ -1008,14 +1011,14 @@ impl Board {
                 }))
             });
             let more = found.len().saturating_sub(MOST_CARDS);
-            let shown: Vec<home::Entity> = found.into_iter().take(MOST_CARDS).cloned().collect();
+            let shown = found.into_iter().take(MOST_CARDS);
             let room = width - SIDE - 2. * PAD;
             let cols = ((room + GAP) / (CARD + GAP)).floor().max(1.) as u16;
             // Beside its area's name an entity needs no more of it.
             let short = matches!(now, At::Area(_)) && words.is_empty();
             // What is only read is as high as it needs, below what is used.
             let used = |e: &&home::Entity| !short || e.kind() < Kind::Binary;
-            let (used, read): (Vec<_>, Vec<_>) = shown.iter().partition(used);
+            let (used, read): (Vec<_>, Vec<_>) = shown.partition(used);
             let grids = [used, read].into_iter().filter(|g| !g.is_empty());
             let grids = grids.map(|all| {
                 let cards: Vec<_> = all

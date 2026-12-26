@@ -107,6 +107,12 @@ enum Then {
 /// A place to save to, and what was there when it was chosen ([`file::seen`]).
 type Target = (PathBuf, Option<u64>);
 
+enum Settlement {
+    Idle,
+    Finished,
+    Blocked,
+}
+
 /// How to save, with what the person has agreed to so far.
 #[derive(Default)]
 struct Order {
@@ -391,6 +397,12 @@ impl Desk {
         // The buttons show what the caret is in.
         self.watch
             .push(cx.subscribe(&view, |_, _, _: &Moved, cx| cx.notify()));
+        self.watch.push(
+            cx.subscribe(&view, |desk, _, _: &crate::word::view::PartFailed, cx| {
+                desk.warn("无法更新 Word 文件中的相关内容，修改未完成");
+                cx.notify();
+            }),
+        );
         self.page = Page::Word(view);
         self.count = Default::default();
         self.seen = self.revision(cx);
@@ -494,15 +506,21 @@ impl Desk {
         .detach();
     }
 
-    /// What is typed on a page of a PDF becomes part of it. Tells whether something was typed.
-    fn settle(&mut self, cx: &mut Context<Self>) -> bool {
-        match &self.page {
-            Page::Pdf(view) => view.update(cx, |v, cx| {
-                let typing = v.typing();
-                v.settle(cx);
-                typing
-            }),
-            _ => false,
+    /// Only a successful edit needs a deferred write, after the view's change notification.
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Settlement {
+        let Page::Pdf(view) = &self.page else {
+            return Settlement::Idle;
+        };
+        let typing = view.read(cx).typing();
+        if !view.update(cx, |v, cx| v.settled(cx)) {
+            self.closing = false;
+            return Settlement::Blocked;
+        }
+        if typing {
+            self.focus_page(window, cx);
+            Settlement::Finished
+        } else {
+            Settlement::Idle
         }
     }
 
@@ -670,8 +688,7 @@ impl Desk {
             view.update(cx, |v, cx| v.go_on(&draft.typing, window, cx));
         }
         self.say("恢复了没有保存的修改，还没有写进文件");
-        self.keep(cx);
-        if self.kept {
+        if self.keep_latest(cx) && self.kept {
             Store::unkeep(place);
         }
     }
@@ -733,20 +750,41 @@ impl Desk {
 
     /// Keeps what is not saved as a draft.
     pub fn keep(&mut self, cx: &mut Context<Self>) {
+        self.keep_latest(cx);
+    }
+
+    /// `kept` may still refer to a previous draft when this attempt fails.
+    pub(crate) fn keep_latest(&mut self, cx: &mut Context<Self>) -> bool {
+        const FAILED: &str = "最新修改没有存成草稿";
+        if let Err(why) = self.write_draft(cx) {
+            self.warn(format!("{FAILED}：{why}"));
+            cx.notify();
+            return false;
+        }
+        if self.alarm && self.status.starts_with(FAILED) {
+            self.say("");
+            cx.notify();
+        }
+        true
+    }
+
+    fn write_draft(&mut self, cx: &App) -> Result<(), String> {
         if !self.dirty(cx) {
-            return self.unkeep();
+            self.unkeep();
+            return Ok(());
         }
         let body = match self.whole(cx) {
             Ok((Body::Text(text), _)) if hash(text.as_bytes()) == self.saved => {
-                return self.unkeep()
+                self.unkeep();
+                return Ok(());
             }
             Ok((body, _)) => body,
-            Err(_) => match &self.page {
+            Err(why) => match &self.page {
                 Page::Rich { view, .. } => {
                     let root = view.read(cx).editor().document().root().to_json();
                     Body::Tree(root.to_string())
                 }
-                _ => return,
+                _ => return Err(why),
             },
         };
         // Beside the file and not in it: the person has not said yet that it is to be there.
@@ -761,9 +799,11 @@ impl Desk {
             kind: self.kind,
             body,
         };
-        if cx.global::<Shared>().store.keep(&self.place, &draft) {
-            self.kept = true;
+        if !cx.global::<Shared>().store.keep(&self.place, &draft) {
+            return Err("写不进草稿文件夹，请手动保存文件".into());
         }
+        self.kept = true;
+        Ok(())
     }
 
     fn unkeep(&mut self) {
@@ -802,16 +842,12 @@ impl Desk {
         if matches!(self.page, Page::Start) {
             return;
         }
-        if self.settle(cx) {
-            // The view tells what came of it when this is over.
-            self.focus_page(window, cx);
-            return cx.defer_in(window, |desk, window, cx| desk.write(order, window, cx));
-        }
-        let refused = matches!(&self.page, Page::Pdf(view) if view.read(cx).refused());
-        if refused && self.question.is_some() {
-            // What was typed did not go in, and there is a question about it.
-            self.closing = false;
-            return;
+        match self.settle(window, cx) {
+            Settlement::Blocked => return,
+            Settlement::Finished => {
+                return cx.defer_in(window, |desk, window, cx| desk.write(order, window, cx));
+            }
+            Settlement::Idle => {}
         }
         let (body, lost) = match self.whole(cx) {
             Ok(whole) => whole,
@@ -1010,13 +1046,17 @@ impl Desk {
             Then::Nothing => {
                 self.closing = false;
                 if let Page::Pdf(view) = &self.page {
-                    let view = view.clone();
                     view.update(cx, |v, cx| v.uncover(window, cx));
                 }
             }
             Then::Cover => {
                 if let Page::Pdf(view) = &self.page {
-                    view.update(cx, |v, cx| v.cover(cx));
+                    view.update(cx, |v, cx| {
+                        v.cover(cx);
+                        if v.refused() {
+                            v.uncover(window, cx);
+                        }
+                    });
                 }
             }
             Then::Drop(nth) => {
@@ -1047,11 +1087,8 @@ impl Desk {
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.settle(cx) {
-            self.focus_page(window, cx);
-            if matches!(&self.page, Page::Pdf(view) if view.read(cx).refused()) {
-                return false;
-            }
+        if matches!(self.settle(window, cx), Settlement::Blocked) {
+            return false;
         }
         if !self.differs(cx) {
             self.unkeep();
@@ -1783,7 +1820,6 @@ impl Desk {
         let Page::Rich { view, .. } = &self.page else {
             return;
         };
-        let view = view.clone();
         let copied = view.update(cx, |v, cx| rich::copy(v, cx));
         if copied && cut {
             rich::press("Backspace", window, cx);

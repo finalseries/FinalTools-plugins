@@ -44,8 +44,8 @@ mod plugin {
             win::copy(text)
         }
 
-        fn browse(&self, url: &str) {
-            win::browse(url);
+        fn browse(&self, url: &str) -> bool {
+            win::browse(url)
         }
     }
 

@@ -17,8 +17,6 @@ use crate::settings::folder;
 
 /// Transfers that may be on their way at once.
 const MOST: usize = 20;
-/// Folders inside each other that are looked into.
-const DEEPEST: usize = 24;
 /// Characters of a path.
 const PATH: usize = 120;
 /// Names in a question.
@@ -148,6 +146,19 @@ impl State {
             ..Desk::default()
         });
         desk.raised = raised;
+    }
+
+    fn words(&mut self, text: String, launcher: bool) {
+        let batch = self.number();
+        let Some(desk) = &mut self.desk else { return };
+        if launcher {
+            desk.begun = (batch, text.clone());
+        }
+        desk.words = text;
+        // Under files it waits, and what was sent of those still stands.
+        if desk.picked.is_empty() {
+            desk.batch = batch;
+        }
     }
 
     /// The devices, and how it goes with what has this number.
@@ -369,7 +380,15 @@ pub fn scene(state: &State) -> Scene {
         looking: state.looking(),
         reading: desk.reading > 0,
         deaf: state.deaf,
-        note: desk.note.clone(),
+        note: desk.note.clone().or_else(|| {
+            if state.unsaved {
+                Some("设置未能保存，重新启动后可能恢复原状。".into())
+            } else if state.temporary_identity {
+                Some("设备身份未能保存，重新启动后其他设备可能需要重新确认。".into())
+            } else {
+                None
+            }
+        }),
         words: desk.begun.clone(),
         meeting: desk.meeting.clone(),
     });
@@ -396,7 +415,9 @@ fn collect(places: Vec<PathBuf>) -> Found {
     fn add(path: &Path, name: String, deep: usize, items: &mut Vec<Item>, found: &mut Found) {
         // Not what a link leads to: it may be a folder that this one is in.
         let about = match path.symlink_metadata() {
-            Ok(about) if about.is_file() || (about.is_dir() && deep < DEEPEST) => about,
+            Ok(about) if about.is_file() || (about.is_dir() && deep < crate::names::DEEPEST) => {
+                about
+            }
             _ => return found.left += 1,
         };
         if about.is_file() {
@@ -438,7 +459,7 @@ fn collect(places: Vec<PathBuf>) -> Found {
         let name = name.unwrap_or_else(|| "磁盘".into());
         let mut items = Vec::new();
         let folder = path.is_dir();
-        add(&path, name.clone(), 0, &mut items, &mut found);
+        add(&path, name.clone(), 1, &mut items, &mut found);
         if !items.is_empty() {
             found.picked.push((path, name, folder, items));
         }
@@ -468,16 +489,7 @@ impl Hub {
         if text.trim().is_empty() {
             return;
         }
-        self.change(|state| {
-            let batch = state.number();
-            let Some(desk) = &mut state.desk else { return };
-            desk.words.clone_from(&text);
-            desk.begun = (batch, text);
-            // Under files it waits, and what was sent of those still stands.
-            if desk.picked.is_empty() {
-                desk.batch = batch;
-            }
-        });
+        self.change(|state| state.words(text, true));
     }
 
     /// What the person did in the window or at a card. What needs a while goes to a thread.
@@ -492,10 +504,14 @@ impl Hub {
         }
         match act {
             Act::Closed => {
-                self.change(|state| state.desk = None);
+                self.change(State::close_desk);
                 self.unwatched();
             }
-            Act::Take(paths) => self.take(paths),
+            Act::Take(paths) => {
+                if let Some(read) = self.prepare_take(paths) {
+                    std::thread::spawn(read);
+                }
+            }
             Act::Remove(id) => self.change(|state| {
                 if let Some(desk) = &mut state.desk {
                     desk.picked.retain(|p| p.pick.id != id);
@@ -508,16 +524,7 @@ impl Hub {
                 }
                 state.picked();
             }),
-            Act::Words(words) => self.change(|state| {
-                let batch = state.number();
-                if let Some(desk) = &mut state.desk {
-                    desk.words = words;
-                    // Under files it waits, and what was sent of those still stands.
-                    if desk.picked.is_empty() {
-                        desk.batch = batch;
-                    }
-                }
-            }),
+            Act::Words(words) => self.change(|state| state.words(words, false)),
             Act::Send(device) => {
                 let cargo = {
                     let state = self.state();
@@ -539,23 +546,23 @@ impl Hub {
             Act::Meet(address) => self.meet_at(&address),
             Act::Name(name) => self.change(|state| {
                 state.settings.name(&name);
-                self.store.keep(&state.settings);
+                self.save_settings(state);
             }),
             Act::Receive(on) => {
                 self.change(|state| {
                     state.settings.receive = on;
-                    self.store.keep(&state.settings);
+                    self.save_settings(state);
                 });
                 self.tend();
             }
             Act::Folder(folder) => self.change(|state| {
                 state.settings.folder = folder;
-                self.store.keep(&state.settings);
+                self.save_settings(state);
             }),
             Act::Forget(fingerprint) => self.change(|state| {
                 let trusted = &mut state.settings.trusted;
                 trusted.retain(|t| t.fingerprint != fingerprint);
-                self.store.keep(&state.settings);
+                self.save_settings(state);
             }),
             Act::Answer(id, answer) => self.change(|state| {
                 let Some(note) = state.note(id) else { return };
@@ -589,7 +596,8 @@ impl Hub {
     /// was told that it is here; to show it at once might go on for ever.
     pub fn front_gone(self: &Arc<Hub>) {
         self.change(|state| {
-            if state.desk.take().is_some() {
+            if state.desk.is_some() {
+                state.close_desk();
                 state.tell("互传窗口没能打开，或者中途关掉了，请再打开一次");
             }
             state.notes.retain_mut(|note| {
@@ -633,19 +641,21 @@ impl Hub {
         self.change(|state| state.notes.retain(|n| n.id != id));
     }
 
-    /// Adds files, and folders with what is in them, to what is to be sent from this window.
-    fn take(self: &Arc<Hub>, places: Vec<PathBuf>) {
+    /// Bind the selection to this window before a worker reads the files.
+    pub(crate) fn prepare_take(
+        self: &Arc<Hub>,
+        places: Vec<PathBuf>,
+    ) -> Option<impl FnOnce() + Send + 'static> {
         if places.is_empty() {
-            return;
+            return None;
         }
         let window = self.change(|state| {
             let desk = state.desk.as_mut()?;
             desk.reading += 1;
             Some(desk.id)
-        });
-        let Some(window) = window else { return };
+        })?;
         let hub = self.clone();
-        std::thread::spawn(move || {
+        Some(move || {
             let found = collect(places);
             hub.change(|state| {
                 // Another window starts with nothing chosen.
@@ -653,7 +663,7 @@ impl Hub {
                     state.took(found);
                 }
             });
-        });
+        })
     }
 
     fn meet_at(self: &Arc<Hub>, typed: &str) {
@@ -666,9 +676,12 @@ impl Hub {
         meeting(self, Meeting::Asking);
         let hub = self.clone();
         std::thread::spawn(move || {
-            let how = match hub.meet(ip, port) {
-                true => Meeting::Met(hub.state().number()),
-                false => Meeting::Failed(format!("{ip} 没有回应。请看对方有没有打开 LocalSend。")),
+            let how = match hub.add_at(ip, port) {
+                Some(true) => Meeting::Met(hub.state().number()),
+                Some(false) => {
+                    Meeting::Failed("设备未能加入，请检查是否为本机或设备列表已满。".into())
+                }
+                None => Meeting::Failed(format!("{ip} 没有回应。请看对方有没有打开 LocalSend。")),
             };
             meeting(&hub, how);
         });
@@ -722,6 +735,15 @@ impl Hub {
 }
 
 impl State {
+    fn close_desk(&mut self) {
+        self.desk = None;
+        for transfer in &mut self.transfers {
+            if matches!(transfer.stage, Stage::Pin(_)) {
+                transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
+            }
+        }
+    }
+
     /// Whether another transfer can begin now, or why not.
     fn room(&self) -> Result<(), String> {
         let count = self.transfers.iter().filter(|t| !t.stage.over()).count();

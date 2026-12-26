@@ -603,7 +603,7 @@ fn counted_in(kept: &Value, mail: &str, now: u64) -> Option<Vec<Card>> {
 /// The cards, and whether that is each there is by its id.
 fn codex_cards(answer: &Value) -> (Vec<Card>, bool) {
     let cards = &answer["rateLimitResetCredits"];
-    let count = cards["availableCount"].as_u64().unwrap_or(0);
+    let told = cards["availableCount"].as_u64();
     let listed = cards["credits"].as_array().into_iter().flatten();
     let listed = listed.filter(|c| c["status"] == "available").map(|c| Card {
         id: c["id"].as_str().map(Into::into),
@@ -612,10 +612,9 @@ fn codex_cards(answer: &Value) -> (Vec<Card>, bool) {
     let mut all: Vec<_> = listed.take(MOST_CARDS as usize).collect();
     // It may say how many there are and not which.
     if cards["credits"].is_null() {
-        all.resize(count.min(MOST_CARDS) as usize, Card::default());
+        all.resize(told.unwrap_or(0).min(MOST_CARDS) as usize, Card::default());
     }
     let few = all.len() < MOST_CARDS as usize;
-    let told = cards["availableCount"].as_u64();
     let each = told.is_none_or(|told| told == all.len() as u64);
     let listed = cards["credits"].is_array() && few && each && all.iter().all(|c| c.id.is_some());
     (all, listed)
@@ -848,14 +847,19 @@ set /p x="#;
         command.stdout(Stdio::piped());
         let (mut process, job) = start(&mut command).unwrap();
         let mut output = process.stdout.take().unwrap();
-        output.read_exact(&mut [0; 8]).unwrap();
+        let (report, receive) = channel();
+        std::thread::spawn(move || {
+            report.send(output.read_exact(&mut [0; 8])).unwrap();
+            let _ = output.read_to_end(&mut Vec::new());
+            let _ = report.send(Ok(()));
+        });
+        let limit = Duration::from_secs(20);
+        receive.recv_timeout(limit).expect("ping started").unwrap();
         drop(job);
-        let began = Instant::now();
-        let _ = output.read_to_end(&mut Vec::new());
-        assert!(
-            began.elapsed() < Duration::from_secs(20),
-            "the ping is gone"
-        );
+        receive
+            .recv_timeout(limit)
+            .expect("the ping is gone")
+            .unwrap();
     }
 
     /// Stand-ins: no real card is ever used by a test.
@@ -921,7 +925,6 @@ findstr "^" >"%~dp0heard.txt""#
         assert_eq!(redeem("exit"), Outcome::Unsure);
 
         // Somebody else by now, and one that cannot be asked.
-        std::fs::remove_file(folder.0.join("heard.txt")).unwrap();
         let other = Pending {
             mail: "b@example.com".into(),
             ..card.clone()

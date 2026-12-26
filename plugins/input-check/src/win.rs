@@ -1,7 +1,6 @@
 //! What is asked of Windows about windows: the one in FinalTools' panel, the input window it stands in, and one of its own.
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -120,35 +119,6 @@ pub fn moves() -> bool {
     // SAFETY: the setting is a BOOL, which outlives the call.
     let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, how) };
     on.as_bool()
-}
-
-/// The icon, and a frame as dark as the rest: the system's own setting may be another than FinalTools'.
-pub fn dress(window: &gpui::Window, dark: bool) {
-    let Some(hwnd) = handle_of(window) else {
-        return;
-    };
-    let dark = i32::from(dark);
-    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
-    // icon is made once for a window and ends with the process.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of_val(&dark) as u32,
-        );
-        let has = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 == 0 {
-            let png = include_bytes!("window.png");
-            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
-            if let Ok(icon) = icon {
-                for which in [ICON_BIG, ICON_SMALL] {
-                    let icon = LPARAM(icon.0 as isize);
-                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

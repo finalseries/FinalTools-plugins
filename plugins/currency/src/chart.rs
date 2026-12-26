@@ -95,12 +95,10 @@ impl Picture {
         };
         let under = f64::from(there[3]) / 255.0 * (1.0 - part);
         let all = part + under;
-        if all > 0.0 {
-            for (old, new) in there.iter_mut().zip(colour) {
-                *old = ((f64::from(new) * part + f64::from(*old) * under) / all).round() as u8;
-            }
-            there[3] = (all * 255.0).round() as u8;
+        for (old, new) in there.iter_mut().zip(colour) {
+            *old = ((f64::from(new) * part + f64::from(*old) * under) / all).round() as u8;
         }
+        there[3] = (all * 255.0).round() as u8;
     }
 
     /// All pieces as one shape: where two of them meet it is not darker.

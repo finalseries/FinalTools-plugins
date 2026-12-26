@@ -1,11 +1,15 @@
-//! What is asked of Windows itself. Only this file has `unsafe`.
+//! What is asked of Windows itself. This module contains the Windows calls that require `unsafe`.
+
+#[path = "../../../shared/dpapi.rs"]
+mod dpapi;
+use dpapi::crypt;
 
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use windows::core::{Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, RECT, SIZE};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, RECT, SIZE};
 use windows::Win32::Globalization::{NormalizationC, NormalizeString};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -17,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
@@ -47,28 +51,6 @@ pub fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
     crypt(sealed, |from, to| unsafe {
         CryptUnprotectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to)
     })
-}
-
-fn crypt(
-    from: &[u8],
-    call: impl Fn(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> Result<()>,
-) -> Option<Vec<u8>> {
-    let from = CRYPT_INTEGER_BLOB {
-        cbData: from.len().try_into().ok()?,
-        // Only read.
-        pbData: from.as_ptr().cast_mut(),
-    };
-    let mut to = CRYPT_INTEGER_BLOB::default();
-    call(&from, &mut to).ok()?;
-    if to.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: on success `to` is a block of that length, allocated for the caller, who frees it once with `LocalFree`.
-    unsafe {
-        let made = std::slice::from_raw_parts(to.pbData, to.cbData as usize).to_vec();
-        LocalFree(Some(HLOCAL(to.pbData.cast())));
-        Some(made)
-    }
 }
 
 /// The person's folder for downloads.

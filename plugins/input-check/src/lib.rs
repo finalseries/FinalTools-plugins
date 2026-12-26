@@ -9,6 +9,7 @@ pub mod say;
 pub mod state;
 
 mod book;
+#[path = "../../../shared/mail.rs"]
 mod mail;
 
 #[cfg(windows)]

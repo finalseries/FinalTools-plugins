@@ -83,19 +83,17 @@ impl Conn {
         }
         let gone = match self {
             Conn::Plain(tcp) => came(tcp.peek(&mut [0])),
-            Conn::Client(tls) => {
-                let read = came(tls.conn.read_tls(&mut tls.sock));
-                let state = tls.conn.process_new_packets();
-                read || state.map_or(true, |state| state.peer_has_closed())
-            }
-            Conn::Server(tls) => {
-                let read = came(tls.conn.read_tls(&mut tls.sock));
-                let state = tls.conn.process_new_packets();
-                read || state.map_or(true, |state| state.peer_has_closed())
-            }
+            Conn::Client(tls) => tls_gone(&mut tls.conn, &mut tls.sock),
+            Conn::Server(tls) => tls_gone(&mut tls.conn, &mut tls.sock),
         };
         self.tcp().set_nonblocking(false).is_err() || gone
     }
+}
+
+fn tls_gone<D>(conn: &mut rustls::ConnectionCommon<D>, sock: &mut Tcp) -> bool {
+    let read = came(conn.read_tls(sock));
+    let state = conn.process_new_packets();
+    read || state.map_or(true, |state| state.peer_has_closed())
 }
 
 /// Whether what a look at a connection gave means its end.
@@ -413,7 +411,7 @@ mod tests {
     fn body(text: &str, length: Length) -> Result<String> {
         let mut from = text.as_bytes();
         let all = Body::new(&mut from, length).all(100)?;
-        assert!(from.is_empty() || from == b"next", "{from:?}");
+        assert_eq!(from, b"next");
         Ok(String::from_utf8(all).unwrap())
     }
 

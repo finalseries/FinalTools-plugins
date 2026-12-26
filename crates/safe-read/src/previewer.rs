@@ -377,7 +377,16 @@ impl<S: FnMut(View)> Driver<S> {
             let _ = tell.send(Told::Started(worker));
         };
         let thread = std::thread::Builder::new().name("worker-starter".into());
-        self.starting = thread.spawn(start).is_ok();
+        self.starter(thread.spawn(start).map(drop));
+    }
+
+    fn starter(&mut self, result: io::Result<()>) {
+        match result {
+            Ok(()) => self.starting = true,
+            Err(error) => {
+                self.take(Told::Started(Err(error)));
+            }
+        }
     }
 
     fn measure(&mut self, now: Instant) {
@@ -445,6 +454,32 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_starter_reports_the_file_and_stops_trying_for_a_spare() {
+        let (tell, _told) = channel();
+        let (show, shown) = channel();
+        let mut driver = Driver::new(Config::new("unused"), tell, |view| show.send(view).unwrap());
+        driver.take(Told::Select(1, Selected::File("a.txt".into())));
+        assert!(matches!(
+            shown.try_recv().unwrap().state,
+            crate::State::Loading
+        ));
+        assert!(driver.order.is_some());
+        driver.starter(Err(io::Error::other("no thread")));
+        assert!(!driver.starting && driver.order.is_none());
+        let crate::State::Card(card) = shown.try_recv().unwrap().state else {
+            panic!("no failure card");
+        };
+        assert_eq!(
+            card.why,
+            Some(crate::Why::Failed(crate::Reason::Unreadable))
+        );
+        assert!(driver.ahead);
+        driver.starter(Err(io::Error::other("no spare")));
+        assert!(!driver.starting && !driver.ahead);
+        assert!(shown.try_recv().is_err());
+    }
 
     #[test]
     fn what_nobody_takes_does_not_pile_up() {

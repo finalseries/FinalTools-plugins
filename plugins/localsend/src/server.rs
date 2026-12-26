@@ -243,11 +243,9 @@ impl Visit {
             200 => "OK",
             204 => "No Content",
             400 => "Bad Request",
-            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
-            413 => "Content Too Large",
             422 => "Unprocessable Content",
             _ => "Internal Server Error",
         };
@@ -532,7 +530,7 @@ impl Visit {
                     fingerprint: fingerprint.clone(),
                     alias: who.clone(),
                 });
-                self.hub.store.keep(&state.settings);
+                self.hub.save_settings(state);
             }
             let transfer = state.add(transfer);
             state.follow(card, transfer, &who, look, shown.is_some());

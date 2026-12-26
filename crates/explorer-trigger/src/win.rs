@@ -381,13 +381,9 @@ pub fn now() -> Now {
     }
 }
 
-fn is_down(key: VIRTUAL_KEY) -> bool {
+pub fn is_down(key: VIRTUAL_KEY) -> bool {
     // SAFETY: only asks.
     unsafe { GetAsyncKeyState(key.0.into()) < 0 }
-}
-
-pub fn is_key_down(key: u16) -> bool {
-    is_down(VIRTUAL_KEY(key))
 }
 
 /// Ctrl, Shift, Alt, Windows: which of them are down, also when only Windows holds them down (sticky keys).

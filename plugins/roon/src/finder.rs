@@ -206,7 +206,6 @@ impl Finder {
     /// Nothing is searched for.
     pub fn clear(&self) {
         let mut state = lock(&self.state);
-        state.number += 1;
         (state.search, state.opened) = (None, Vec::new());
     }
 
@@ -850,18 +849,21 @@ pub mod tests {
         let play = |then: &[Song]| {
             let (finder, library) = with(&[song("1"), song("2")]);
             let first = search(&finder, "歌").sections[0].entries[0].clone();
-            *lock(&library) = Library::new(then);
+            let mut changed = Library::new(then);
+            changed.identify_by_cover = true;
+            *lock(&library) = changed;
             let told = act(&finder, &first, Act::Now);
-            let done = lock(&library).done.len();
+            let done = lock(&library).done.clone();
             (told.first().map(|t| t.text.contains("重新搜索")), done)
         };
-        assert_eq!(play(&[song("2"), song("1")]), (None, 1));
-        assert_eq!(play(&[song("2")]), (Some(false), 0));
+        let correct = (None, vec![String::from("Play Now: 1")]);
+        assert_eq!(play(&[song("2"), song("1")]), correct);
+        assert_eq!(play(&[song("2")]), (Some(false), vec![]));
         // Any of the two may be it.
         let twice = [song("2"), song("1"), song("1")];
-        assert_eq!(play(&twice), (Some(true), 0));
+        assert_eq!(play(&twice), (Some(true), vec![]));
         // More was found than before.
-        assert_eq!(play(&[song("1"), song("2"), song("3")]), (None, 1));
+        assert_eq!(play(&[song("1"), song("2"), song("3")]), correct);
     }
 
     #[test]
@@ -910,7 +912,6 @@ pub mod tests {
         act(&finder, &album, Act::Shuffle);
         assert_eq!(lock(&library).done.pop().unwrap(), "Shuffle: 叶惠美");
         // One that is there no more.
-        lock(&library).done.clear();
         *lock(&library) = Library::new(&SONGS[4..]);
         let told = act(&finder, &songs[0], Act::Now);
         assert!(told[0].wrong && lock(&library).done.is_empty());

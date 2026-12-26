@@ -126,9 +126,11 @@ fn name() -> String {
 
 /// The caret went elsewhere: the buttons may have to show something else.
 pub struct Moved;
+pub(crate) struct PartFailed;
 
 impl EventEmitter<Changed> for WordView {}
 impl EventEmitter<Moved> for WordView {}
+impl EventEmitter<PartFailed> for WordView {}
 
 /// Reads a picture that is in a document or was copied.
 pub fn format(name: &str) -> Option<ImageFormat> {
@@ -196,6 +198,9 @@ impl WordView {
         }
         let before = self.editor.revision();
         let out = change(&mut self.editor);
+        if std::mem::take(&mut self.editor.part_failed) {
+            cx.emit(PartFailed);
+        }
         if self.editor.revision() != before {
             cx.emit(Changed);
         }
@@ -408,10 +413,8 @@ impl WordView {
             Some((q, at)) => {
                 let to = Pos::new(&q.path, q.par.shown.offset(at));
                 // Between two rows the nearest text may be the one it comes from.
-                if to == *caret && by > 0. {
-                    self.beside(true)
-                } else if to == *caret {
-                    self.beside(false)
+                if to == *caret {
+                    self.beside(by > 0.)
                 } else {
                     Some(to)
                 }
@@ -677,9 +680,6 @@ impl WordView {
 
     fn tab(&mut self, back: bool, cx: &mut Context<Self>) {
         if self.table().is_some() {
-            if self.locked {
-                return;
-            }
             self.edit(cx, |e| e.next_cell(!back));
             return;
         }
@@ -1035,7 +1035,6 @@ impl WordView {
         cx.notify();
     }
 
-    /// Where the buttons of the table around the caret go: over its left corner, as far as that is on the screen.
     pub fn wide(&self) -> f32 {
         self.bounds.size.width.into()
     }
