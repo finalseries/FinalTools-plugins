@@ -550,27 +550,7 @@ impl Loaded {
         below.set("CIDToGIDMap", paper.add_stream(Dictionary::new(), glyphs));
         let below = paper.add(below);
 
-        // So that it can be copied and found.
-        let mut map = String::from(
-            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo \
-             << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n\
-             /CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
-        );
-        let all: Vec<_> = (1u16..).zip(&self.letters).collect();
-        for part in all.chunks(100) {
-            map += &format!("{} beginbfchar\n", part.len());
-            for (n, (c, ..)) in part {
-                let units = c
-                    .encode_utf16(&mut [0; 2])
-                    .iter()
-                    .map(|u| format!("{u:04X}"))
-                    .collect::<String>();
-                map += &format!("<{n:04X}> <{units}>\n");
-            }
-            map += "endbfchar\n";
-        }
-        map += "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
-        let map = paper.add_stream(Dictionary::new(), map.into_bytes());
+        let map = paper.add_stream(Dictionary::new(), to_unicode(&self.letters));
 
         let mut font = Dictionary::new();
         font.set("Type", name("Font"));
@@ -581,6 +561,44 @@ impl Loaded {
         font.set("ToUnicode", map);
         Some(paper.add(font))
     }
+}
+
+/// Map the numbers in the text to UTF-16 so it can be copied and found.
+fn to_unicode(letters: &[(char, u16, f64)]) -> Vec<u8> {
+    use std::io::Write;
+
+    fn hex(n: u16) -> [u8; 4] {
+        const DIGITS: &[u8] = b"0123456789ABCDEF";
+        [12, 8, 4, 0].map(|shift| DIGITS[usize::from((n >> shift) & 15)])
+    }
+
+    const START: &[u8] = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo \
+        << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n\
+        /CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n";
+    const END: &[u8] = b"endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+
+    // 14 bytes per line, four more for a surrogate pair, and up to 26 per block.
+    let pairs = letters.iter().filter(|(c, ..)| c.len_utf16() == 2).count();
+    let body = 14 * letters.len() + 4 * pairs + 26 * letters.len().div_ceil(100);
+    let mut map = Vec::with_capacity(START.len() + body + END.len());
+    map.extend_from_slice(START);
+    let mut cid = 0u16;
+    for part in letters.chunks(100) {
+        writeln!(map, "{} beginbfchar", part.len()).unwrap();
+        for (c, ..) in part {
+            cid = cid.wrapping_add(1);
+            map.push(b'<');
+            map.extend(hex(cid));
+            map.extend_from_slice(b"> <");
+            for &unit in c.encode_utf16(&mut [0; 2]).iter() {
+                map.extend(hex(unit));
+            }
+            map.extend_from_slice(b">\n");
+        }
+        map.extend_from_slice(b"endbfchar\n");
+    }
+    map.extend_from_slice(END);
+    map
 }
 
 /// Text as PDF files have it beside what is drawn.
@@ -628,6 +646,68 @@ fn letter(b: u8) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_unicode_matches_formatted_bytes_through_the_last_cid() {
+        use std::fmt::Write;
+
+        let chars = "\0\n<>()\\&Aé中ﬁ\u{d7ff}\u{e000}\u{ffff}\u{10000}🦀\u{10ffff}";
+        let letters: Vec<_> = chars
+            .chars()
+            .cycle()
+            .take(usize::from(u16::MAX))
+            .map(|c| (c, 7, 0.5))
+            .collect();
+        for n in [0, 1, 99, 100, 101, 200, 201, 65534, 65535] {
+            let mut expected = String::from(
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo \
+                 << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n\
+                 /CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+            );
+            for start in (0..n).step_by(100) {
+                let end = n.min(start + 100);
+                writeln!(expected, "{} beginbfchar", end - start).unwrap();
+                for cid in start + 1..=end {
+                    let c = letters[cid - 1].0;
+                    write!(expected, "<{cid:04X}> <").unwrap();
+                    for unit in c.to_string().encode_utf16() {
+                        write!(expected, "{unit:04X}").unwrap();
+                    }
+                    expected += ">\n";
+                }
+                expected += "endbfchar\n";
+            }
+            expected += "endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+            assert!(to_unicode(&letters[..n]) == expected.as_bytes(), "{n} CIDs");
+        }
+    }
+
+    #[test]
+    fn to_unicode_round_trips_an_embedded_font() {
+        use crate::pdf::made::{Drawn, Thing, Words};
+
+        let text = "PDF <&> (\\) café 123 PDF";
+        let line = Thing::Words {
+            base: 30.,
+            size: 10.,
+            font: ("Courier New".into(), false, false),
+            color: 0,
+            letters: text
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (c, 10. + i as f64 * 6.))
+                .collect(),
+        };
+        let page = Drawn {
+            pages: vec![vec![line]],
+            sizes: vec![(300., 60.)],
+            pictures: vec![],
+        };
+        let (bytes, missing) = page.write().unwrap();
+        assert!(missing.letters.is_empty());
+        let paper = Paper::open(bytes).unwrap();
+        assert_eq!(Words::of(&paper).read()[0][0].text, text);
+    }
 
     #[test]
     fn texts_without_a_mark_of_their_encoding() {
