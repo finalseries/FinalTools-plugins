@@ -320,14 +320,8 @@ impl Now<'_> {
                 n += 1;
             }
             id = format!("rId{n}");
-            let mut rel = El::new("Relationship")
-                .with("Id", &id)
-                .with("Type", &kind)
-                .with("Target", target);
-            if outside {
-                rel.set("TargetMode", "External");
-            }
-            root.kids.push(Node::El(rel));
+            root.kids
+                .push(Node::El(relation(&id, &kind, target, outside)));
         })?;
         Some(id)
     }
@@ -363,6 +357,11 @@ impl Now<'_> {
 
     /// Puts a picture into the file, and gives the relation that leads to it.
     pub fn picture(&mut self, bytes: &[u8], end: &str) -> Option<String> {
+        let name = self.picture_part(bytes, end)?;
+        self.relate("image", &name, false)
+    }
+
+    fn picture_part(&mut self, bytes: &[u8], end: &str) -> Option<String> {
         let mime = match end {
             "png" => "image/png",
             "jpeg" => "image/jpeg",
@@ -399,7 +398,60 @@ impl Now<'_> {
                 root.kids.insert(0, Node::El(e));
             }
         })?;
-        self.relate("image", &name, false)
+        Some(name)
+    }
+}
+
+fn relation(id: &str, kind: &str, target: &str, outside: bool) -> El {
+    let mut rel = El::new("Relationship")
+        .with("Id", id)
+        .with("Type", kind)
+        .with("Target", target);
+    if outside {
+        rel.set("TargetMode", "External");
+    }
+    rel
+}
+
+/// Only for a new document. Links and pictures share the numbers after styles (rId1).
+#[derive(Default)]
+pub struct NewRelations {
+    ids: BTreeMap<String, String>,
+    entries: Vec<Node>,
+}
+
+impl NewRelations {
+    pub fn hyperlink(&mut self, href: &str) -> String {
+        self.add("hyperlink", href, true)
+    }
+
+    pub fn picture(&mut self, now: &mut Now, bytes: &[u8], end: &str) -> Option<String> {
+        let name = now.picture_part(bytes, end)?;
+        Some(self.add("image", &name, false))
+    }
+
+    fn add(&mut self, kind: &str, target: &str, outside: bool) -> String {
+        // Picture names start with media/ and cannot be external addresses.
+        if let Some(id) = self.ids.get(target) {
+            return id.clone();
+        }
+        let id = format!("rId{}", self.entries.len() + 2);
+        let rel = relation(&id, &format!("{RELS}/{kind}"), target, outside);
+        // As in Now::relate, match the target as it was written (XML drops some characters).
+        self.ids
+            .entry(rel.attr("Target").unwrap())
+            .or_insert_with(|| id.clone());
+        self.entries.push(Node::El(rel));
+        id
+    }
+
+    pub fn write(self, now: &mut Now) -> Option<()> {
+        if self.entries.is_empty() {
+            return Some(());
+        }
+        now.edit(&rels_of(&now.pack.main), "", |root| {
+            root.kids.extend(self.entries)
+        })
     }
 }
 

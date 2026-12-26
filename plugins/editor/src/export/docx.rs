@@ -41,6 +41,7 @@ impl At {
 
 struct Writer<'a> {
     now: Now<'a>,
+    relations: pack::NewRelations,
     images: Images<'a>,
     out: String,
     /// The kinds of lists, and the lists: all of the first come before all of the second.
@@ -61,6 +62,7 @@ pub fn make(blocks: &[Block], images: Images) -> Result<Vec<u8>, String> {
             pack: &pack,
             parts: &mut parts,
         },
+        relations: pack::NewRelations::default(),
         images,
         out: String::new(),
         kinds: String::new(),
@@ -72,18 +74,20 @@ pub fn make(blocks: &[Block], images: Images) -> Result<Vec<u8>, String> {
     writer.blocks(blocks, At::default());
     let Writer {
         mut now,
+        relations,
         out,
         kinds,
         lists,
         count,
         ..
     } = writer;
+    let styles = pack::kind(&pack, now.parts, "styles").ok_or(WRONG)?;
+    relations.write(&mut now).ok_or(WRONG)?;
     if count > 0 {
         let head = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n";
         let all = format!("{head}<w:numbering xmlns:w=\"{W}\">{kinds}{lists}</w:numbering>");
         now.need("numbering", NUMBERING, &all).ok_or(WRONG)?;
     }
-    let styles = pack::kind(&pack, now.parts, "styles").ok_or(WRONG)?;
     let whole = now.text(&styles).ok_or(WRONG)?;
     let whole = whole.replace("</w:styles>", &(headings() + "</w:styles>"));
     now.parts.insert(styles, whole.into_bytes().into());
@@ -307,7 +311,7 @@ impl Writer<'_> {
                 },
             }
             let run = format!("<w:r>{inside}</w:r>");
-            let rel = link.and_then(|l| self.now.relate("hyperlink", &l.href, true));
+            let rel = link.map(|l| self.relations.hyperlink(&l.href));
             out += &match rel {
                 Some(rel) => format!("<w:hyperlink r:id=\"{rel}\">{run}</w:hyperlink>"),
                 None => run,
@@ -318,7 +322,7 @@ impl Writer<'_> {
 
     fn image(&mut self, src: &str, at: At) -> Option<String> {
         let (bytes, end, (w, h)) = photo::ready(&(self.images)(src)?)?;
-        let rel = self.now.picture(&bytes, end)?;
+        let rel = self.relations.picture(&mut self.now, &bytes, end)?;
         // A pixel is 9525 of these, and a twentieth of a point 635. No wider than the text, and no higher than a page.
         let (w, h) = (i64::from(w) * 9525, i64::from(h) * 9525);
         let most = (i64::from(at.room()) * 635, 13_000 * 635);
@@ -381,5 +385,63 @@ fn put(text: &str, out: &mut String) {
                 *out += &format!("<w:t xml:space=\"preserve\">{}</w:t>", escape(part));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::md::Source;
+    use crate::word::Editor;
+
+    #[test]
+    fn docx_relationships_follow_first_use_across_links_and_pictures() {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(2, 1)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let href = "https://example.org/?a=1&b=2";
+        let source = Source::new(&format!(
+            "1. [first]({href}) [![pic](a.png)](mailto:a@b.c) ![again](a.png) [last]({href})"
+        ));
+        let bytes = make(&source.blocks, &|_| Some(png.get_ref().clone())).unwrap();
+        let pack = Pack::open(bytes.into()).unwrap();
+        let parts = Parts::new();
+        let main = pack::text(&pack, &parts, &pack.main).unwrap();
+        assert_eq!(main.matches(r#"r:id="rId2""#).count(), 2);
+        assert_eq!(main.matches(r#"r:embed="rId3""#).count(), 2);
+        assert!(main.contains(r#"r:id="rId4""#));
+        let targets = [
+            "word/styles.xml",
+            href,
+            "word/media/image1.png",
+            "mailto:a@b.c",
+            "word/numbering.xml",
+        ];
+        for (n, expected) in targets.iter().enumerate() {
+            let id = format!("rId{}", n + 1);
+            assert_eq!(pack::target(&pack, &parts, &id).as_deref(), Some(*expected));
+        }
+    }
+
+    #[test]
+    fn editing_an_exported_link_leaves_its_other_use_alone() {
+        let source = Source::new("[a](https://example.org) [b](https://example.org)");
+        let bytes = make(&source.blocks, &|_| None).unwrap();
+        let mut editor = Editor::open(bytes.into()).unwrap();
+        assert!(editor.set_link("https://example.org/?x=1&y=2"));
+        let editor = Editor::open(editor.write().unwrap().into()).unwrap();
+        let blocks = super::super::blocks::of_word(&editor);
+        let Kind::Paragraph(runs) = &blocks[0].kind else {
+            panic!()
+        };
+        let links: Vec<_> = runs
+            .iter()
+            .filter_map(|r| r.marks.link.as_ref().map(|l| l.href.as_str()))
+            .collect();
+        assert_eq!(
+            links,
+            ["https://example.org/?x=1&y=2", "https://example.org"]
+        );
     }
 }
