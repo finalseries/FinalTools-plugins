@@ -495,6 +495,22 @@ mod tests {
     }
 
     #[test]
+    fn letters_that_are_longer_when_small_and_marks_on_letters() {
+        assert_eq!(found("İ ABC ẞabc", "abc"), [3..6, 10..13]);
+        assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
+        assert!(found("İ", "i").is_empty());
+        assert_eq!(found("İİi İi", &"İi".to_lowercase()), [2..5, 6..9]);
+        let half = "İ".repeat(100_000);
+        let what = format!("{half}i").to_lowercase();
+        let line = format!("{half}{half}i");
+        assert_eq!(found(&line, &what), vec![half.len()..line.len()]);
+        // An accent that is a character of its own stays on its letter.
+        let text = "e\u{301}te\u{301} x";
+        assert_eq!(word(text, 0, true), text.len() - 1);
+        assert_eq!(word(text, text.len() - 2, false), 0);
+    }
+
+    #[test]
     fn word_steps_keep_the_graphemes_at_both_ends() {
         let run = "ab_9".repeat(1024);
         let prefix = "\u{600}a";
@@ -529,22 +545,6 @@ mod tests {
             assert_eq!(b.text(), "()");
             assert_eq!((b.anchor, b.caret), (start, start));
         }
-    }
-
-    #[test]
-    fn letters_that_are_longer_when_small_and_marks_on_letters() {
-        assert_eq!(found("İ ABC ẞabc", "abc"), [3..6, 10..13]);
-        assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
-        assert!(found("İ", "i").is_empty());
-        assert_eq!(found("İİi İi", &"İi".to_lowercase()), [2..5, 6..9]);
-        let half = "İ".repeat(100_000);
-        let what = format!("{half}i").to_lowercase();
-        let line = format!("{half}{half}i");
-        assert_eq!(found(&line, &what), vec![half.len()..line.len()]);
-        // An accent that is a character of its own stays on its letter.
-        let text = "e\u{301}te\u{301} x";
-        assert_eq!(word(text, 0, true), text.len() - 1);
-        assert_eq!(word(text, text.len() - 2, false), 0);
     }
 
     #[test]
