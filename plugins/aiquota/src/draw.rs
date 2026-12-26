@@ -54,6 +54,20 @@ fn when(unix: u64, now: u64, clock: Clock) -> Option<String> {
     })
 }
 
+/// How long it is until `resets`, without spaces, for the narrowest dial has just room for it: 距重置6天20时, 距重置3时20分, 距重置5分钟.
+fn until(resets: u64, now: u64) -> String {
+    let minutes = resets.saturating_sub(now).div_ceil(60);
+    let (days, hours, rest) = (minutes / 1_440, minutes / 60 % 24, minutes % 60);
+    let left = match (days, hours, rest) {
+        (0, 0, _) => format!("{rest}分钟"),
+        (0, _, 0) => format!("{hours}小时"),
+        (0, ..) => format!("{hours}时{rest}分"),
+        (_, 0, _) => format!("{days}天"),
+        _ => format!("{days}天{hours}时"),
+    };
+    format!("距重置{left}")
+}
+
 fn ring(limit: &Limit) -> Ring {
     Ring {
         value: limit.left,
@@ -149,10 +163,12 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
     }
     let old = reading.filter(|r| !limits.is_empty() && now.saturating_sub(r.at) > OLD);
     let old = old.and_then(|r| when(r.at, now, clock));
-    let resets = || when(limits.first()?.resets?, now, clock);
     let more = more.or_else(|| match &old {
         Some(at) => Some(format!("{at} 查到")),
-        None => resets().map(|at| format!("{at} 重置")),
+        None => limits
+            .first()
+            .and_then(|l| l.resets)
+            .map(|at| until(at, now)),
     });
     // The address last: it is what may have no room.
     let mail = reading.and_then(|r| r.mail.clone());
@@ -179,10 +195,7 @@ fn gauge_card(state: &State, account: Account, now: u64, clock: Clock) -> GaugeC
         left: cut(&l.name()),
         right: format!("剩 {}%", l.left),
         ring: Some(ring(l)),
-        note: l
-            .resets
-            .and_then(|r| when(r, now, clock))
-            .map_or(String::new(), |r| format!("{r} 重置")),
+        note: l.resets.map_or(String::new(), |r| until(r, now)),
     };
     let failed = of.failure.filter(|_| !of.busy).map(|f| f.words(service));
     let foot = if limits.is_empty() {
@@ -389,10 +402,9 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     dial.label = format!("{}剩余", first.name());
     let old = reading.filter(|r| now.saturating_sub(r.at) > OLD && !of.busy);
     dial.pale = old.is_some();
-    let resets = first.resets.and_then(|r| when(r, now, clock));
     dial.note = match old.and_then(|r| when(r.at, now, clock)) {
         Some(at) => format!("{at} 的数据"),
-        None => resets.map_or(String::new(), |r| format!("{r} 重置")),
+        None => first.resets.map_or(String::new(), |r| until(r, now)),
     };
     let line = |l: &&Limit| DialLine {
         left: l.name(),
@@ -774,6 +786,20 @@ mod tests {
         assert_eq!(said(-day), "昨天 12:00");
         assert_eq!(said(-2 * day), "12 月 23 日");
         assert_eq!(when(now, now, &|_| None), None);
+    }
+
+    #[test]
+    fn a_reset_is_said_as_the_time_until_it() {
+        let day = 24 * HOUR;
+        let said = |after: u64| until(1_000 + after, 1_000);
+        assert_eq!(said(6 * day + 20 * HOUR + 59), "距重置6天20时");
+        assert_eq!(said(5 * day + 59 * 60), "距重置5天");
+        assert_eq!(said(day), "距重置1天");
+        assert_eq!(said(day - 60), "距重置23时59分");
+        assert_eq!(said(3 * HOUR + 20 * 60), "距重置3时20分");
+        assert_eq!(said(HOUR), "距重置1小时");
+        assert_eq!(said(HOUR - 60), "距重置59分钟");
+        assert_eq!(said(1), "距重置1分钟");
     }
 
     #[test]
