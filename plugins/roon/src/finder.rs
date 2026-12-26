@@ -23,6 +23,9 @@ use crate::{lock, Bell};
 
 /// Of each kind at first, in each way to write the words.
 const FIRST: usize = 20;
+
+/// Said once something is at the end of the queue.
+pub const QUEUED: &str = "已加入队列";
 /// Of one list. Who has not seen it by then searches for it better.
 const MOST: usize = 500;
 /// A search asks services on the internet too.
@@ -128,8 +131,9 @@ struct State {
     number: u64,
     search: Option<Search>,
     opened: Vec<Opened>,
-    /// Something is about to be played.
+    /// Something is about to be played, and so many songs are on their way to the end of the queue.
     acting: bool,
+    adding: usize,
     told: Vec<Told>,
 }
 
@@ -175,11 +179,18 @@ pub struct Finder {
     bell: Bell,
     slots: Arc<Mutex<Vec<Arc<Slot>>>>,
     state: Arc<Mutex<State>>,
+    /// Its sessions are called this. Two that are used at the same time have each their own.
+    name: &'static str,
 }
 
 impl Finder {
     pub fn new(orders: Sender<Input>, bell: Bell) -> Finder {
+        Finder::named("finaltools", orders, bell)
+    }
+
+    pub fn named(name: &'static str, orders: Sender<Input>, bell: Bell) -> Finder {
         Finder {
+            name,
             orders,
             bell,
             slots: Arc::default(),
@@ -199,6 +210,11 @@ impl Finder {
 
     pub fn opened(&self) -> Option<Opened> {
         lock(&self.state).opened.last().cloned()
+    }
+
+    /// How many lists were opened one after the other.
+    pub fn depth(&self) -> usize {
+        lock(&self.state).opened.len()
     }
 
     /// What there is to say since the last time.
@@ -448,10 +464,17 @@ impl Finder {
         change(&|o| (o.busy, o.failed) = (false, !good && o.entries.is_empty()));
     }
 
-    /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done.
+    /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done, but for one more
+    /// song at the end of the queue: many are put there one after the other.
     pub fn act(&self, entry: &Entry, act: Act, output: &str) {
-        if std::mem::replace(&mut lock(&self.state).acting, true) {
-            return;
+        let adds = act == Act::Queue;
+        {
+            let mut state = lock(&self.state);
+            if adds {
+                state.adding += 1;
+            } else if std::mem::replace(&mut state.acting, true) {
+                return;
+            }
         }
         let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());
         std::thread::spawn(move || {
@@ -463,7 +486,7 @@ impl Finder {
                 // What plays is seen.
                 (Ok(()), Act::Now) => (String::new(), false),
                 (Ok(()), Act::Next) => ("已排到下一首".into(), false),
-                (Ok(()), Act::Queue) => ("已加入队列".into(), false),
+                (Ok(()), Act::Queue) => (QUEUED.into(), false),
                 (Ok(()), Act::Shuffle) => ("正在随机播放".into(), false),
                 (Ok(()), Act::Radio) if output == OUTPUT => ("正在放类似的音乐".into(), false),
                 (Ok(()), Act::Radio) => ("已开始 Roon Radio".into(), false),
@@ -473,7 +496,11 @@ impl Finder {
             };
             {
                 let mut state = lock(&finder.state);
-                state.acting = false;
+                if adds {
+                    state.adding -= 1;
+                } else {
+                    state.acting = false;
+                }
                 if !text.is_empty() {
                     state.told.push(Told { text, wrong });
                 }
@@ -484,7 +511,8 @@ impl Finder {
 
     /// Something is about to be played.
     pub fn acting(&self) -> bool {
-        lock(&self.state).acting
+        let state = lock(&self.state);
+        state.acting || state.adding > 0
     }
 
     /// The session, once nobody else walks in it.
@@ -510,8 +538,8 @@ impl Finder {
         Walk {
             orders: &self.orders,
             session: match n {
-                0 => "finaltools".into(),
-                n => format!("finaltools-{n}"),
+                0 => self.name.into(),
+                n => format!("{}-{n}", self.name),
             },
             output,
             place,

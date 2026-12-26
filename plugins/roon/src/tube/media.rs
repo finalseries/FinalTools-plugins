@@ -1,0 +1,343 @@
+//! Windows' own player, Media Foundation, with what is in memory: a song, and the film to it, which has a picture and no
+//! sound. The film goes after the song, whose clock is the one that counts.
+
+use std::ffi::c_void;
+
+use windows::core::{implement, s, w, IUnknown, Interface, BSTR, HRESULT};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows::Win32::UI::Shell::SHCreateMemStream;
+
+use crate::stage;
+
+/// Further apart than this the film is put to where the song is; nearer, it goes a little faster or slower until it is.
+const APART: f64 = 0.6;
+const NEAR: f64 = 0.04;
+/// So much faster or slower. Without a sound of its own nobody hears it.
+const PACE: f64 = 0.06;
+
+/// Where to say what a player tells of itself.
+type Hears = Box<dyn Fn(i32) + Send + Sync>;
+
+/// Media Foundation itself. Looked for when it is wanted: some editions of Windows come without it, and this program would
+/// not even start there if it named the library.
+pub struct Media {
+    library: HMODULE,
+}
+
+impl Media {
+    /// Once on the thread that is to use it.
+    pub fn start() -> Option<Media> {
+        type Start = unsafe extern "system" fn(u32, u32) -> HRESULT;
+        // SAFETY: a library of Windows' own, from its own folder; the function is of the type it is written down as.
+        unsafe {
+            let library =
+                LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let start = GetProcAddress(library, s!("MFStartup"))?;
+            let start: Start = std::mem::transmute(start);
+            start(MF_VERSION, MFSTARTUP_LITE).is_ok().then_some(())?;
+            Some(Media { library })
+        }
+    }
+
+    /// What a film is drawn with.
+    fn graphics(&self) -> windows::core::Result<IMFDXGIDeviceManager> {
+        type Create =
+            unsafe extern "system" fn(*mut u32, *mut Option<IMFDXGIDeviceManager>) -> HRESULT;
+        let (mut token, mut made, mut device) = (0, None, None::<ID3D11Device>);
+        // SAFETY: the function is of the type it is written down as, and what is written to outlives the calls.
+        unsafe {
+            let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+            let device = device.ok_or_else(windows::core::Error::empty)?;
+            // It is used by threads of Media Foundation's.
+            let _ = device
+                .cast::<ID3D11Multithread>()?
+                .SetMultithreadProtected(true);
+            let create = GetProcAddress(self.library, s!("MFCreateDXGIDeviceManager"));
+            let create: Create =
+                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
+            create(&mut token, &mut made).ok()?;
+            let made = made.ok_or_else(windows::core::Error::empty)?;
+            made.ResetDevice(&device, token)?;
+            Ok(made)
+        }
+    }
+
+    fn attributes(&self) -> windows::core::Result<IMFAttributes> {
+        type Create = unsafe extern "system" fn(*mut Option<IMFAttributes>, u32) -> HRESULT;
+        let mut made = None;
+        // SAFETY: the function is of the type it is written down as, and `made` outlives the call.
+        unsafe {
+            let create = GetProcAddress(self.library, s!("MFCreateAttributes"));
+            let create: Create =
+                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
+            create(&mut made, 4).ok()?;
+        }
+        made.ok_or_else(windows::core::Error::empty)
+    }
+
+    fn stream(&self, of: &IStream) -> windows::core::Result<IMFByteStream> {
+        type Create = unsafe extern "system" fn(*mut c_void, *mut Option<IMFByteStream>) -> HRESULT;
+        let mut made = None;
+        // SAFETY: as above. `of` is only borrowed, and what is made holds it by itself.
+        unsafe {
+            let create = GetProcAddress(self.library, s!("MFCreateMFByteStreamOnStream"));
+            let create: Create =
+                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
+            create(of.as_raw(), &mut made).ok()?;
+        }
+        made.ok_or_else(windows::core::Error::empty)
+    }
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        type Stop = unsafe extern "system" fn() -> HRESULT;
+        // SAFETY: as above. The library stays loaded: threads of its own may be on their way out.
+        unsafe {
+            if let Some(stop) = GetProcAddress(self.library, s!("MFShutdown")) {
+                let stop: Stop = std::mem::transmute(stop);
+                let _ = stop();
+            }
+        }
+    }
+}
+
+/// Plays one thing. Silent once it is dropped.
+struct Engine(IMFMediaEngineEx);
+
+#[implement(IMFMediaEngineNotify)]
+struct Ear(Hears);
+
+impl IMFMediaEngineNotify_Impl for Ear_Impl {
+    fn EventNotify(&self, event: u32, _: usize, _: u32) -> windows::core::Result<()> {
+        (self.0)(event as i32);
+        Ok(())
+    }
+}
+
+impl Engine {
+    /// `film` is what a picture is drawn with and to. Without it there is none.
+    fn new(
+        media: &Media,
+        data: &[u8],
+        film: Option<(&IMFDXGIDeviceManager, &IUnknown)>,
+        hears: Hears,
+    ) -> windows::core::Result<Engine> {
+        // SAFETY: COM and Media Foundation were started on this thread, or the calls fail. The stream copies the data, and
+        // each thing made here is counted by whoever holds it.
+        unsafe {
+            let class = &CLSID_MFMediaEngineClassFactory;
+            let factory: IMFMediaEngineClassFactory =
+                CoCreateInstance(class, None, CLSCTX_INPROC_SERVER)?;
+            let about = media.attributes()?;
+            let ear: IMFMediaEngineNotify = Ear(hears).into();
+            about.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &ear)?;
+            let flags = match film {
+                None => MF_MEDIA_ENGINE_AUDIOONLY,
+                Some((graphics, to)) => {
+                    let format = DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32;
+                    about.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, graphics)?;
+                    about.SetUnknown(&MF_MEDIA_ENGINE_PLAYBACK_VISUAL, to)?;
+                    about.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, format)?;
+                    MF_MEDIA_ENGINE_FORCEMUTE
+                }
+            };
+            let engine: IMFMediaEngineEx =
+                factory.CreateInstance(flags.0 as u32, &about)?.cast()?;
+            let engine = Engine(engine);
+            let stream = SHCreateMemStream(Some(data)).ok_or_else(windows::core::Error::empty)?;
+            let stream = media.stream(&stream)?;
+            // The name tells what is in it.
+            let name = BSTR::from(if film.is_some() {
+                "film.mp4"
+            } else {
+                "song.m4a"
+            });
+            engine.0.SetSourceFromByteStream(&stream, &name)?;
+            Ok(engine)
+        }
+    }
+
+    fn pause(&self, on: bool) {
+        // SAFETY: the engine is alive as long as this. One that cannot do it says so in an event.
+        let _ = unsafe {
+            match on {
+                true => self.0.Pause(),
+                false => self.0.Play(),
+            }
+        };
+    }
+
+    fn seek(&self, to: f64) {
+        // SAFETY: as above.
+        let _ = unsafe { self.0.SetCurrentTime(to) };
+    }
+
+    /// From here on it has something to play.
+    fn is_ready(&self) -> bool {
+        // SAFETY: as above.
+        i32::from(unsafe { self.0.GetReadyState() }) >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0
+    }
+
+    fn at(&self) -> f64 {
+        // SAFETY: as above.
+        unsafe { self.0.GetCurrentTime() }.max(0.0)
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // SAFETY: nothing is asked of it after this.
+        let _ = unsafe { self.0.Shutdown() };
+    }
+}
+
+/// One song.
+pub struct Machine(Engine);
+
+impl Machine {
+    pub fn new(media: &Media, song: &[u8], hears: Hears) -> windows::core::Result<Machine> {
+        Engine::new(media, song, None, hears).map(Machine)
+    }
+
+    pub fn pause(&self, on: bool) {
+        self.0.pause(on);
+    }
+
+    pub fn seek(&self, to: f64) {
+        self.0.seek(to);
+    }
+
+    pub fn volume(&self, part: f64, muted: bool) {
+        let engine = &self.0 .0;
+        // SAFETY: as above.
+        let _ = unsafe { engine.SetVolume(part).and(engine.SetMuted(muted)) };
+    }
+
+    /// Where it is, how long it is, and whether it goes on. None while it is not known.
+    pub fn place(&self) -> Option<(f64, Option<f64>, bool)> {
+        let engine = &self.0 .0;
+        // SAFETY: as above.
+        let (of, rests) = unsafe { (engine.GetDuration(), engine.IsPaused().as_bool()) };
+        let of = Some(of).filter(|t| t.is_finite() && *t > 0.0);
+        self.0.is_ready().then(|| (self.0.at(), of, !rests))
+    }
+}
+
+/// The film to a song, in [`stage`].
+pub struct Film {
+    engine: Engine,
+    goes: Option<bool>,
+    /// It was put somewhere, and is not there yet.
+    sought: bool,
+    drawn: bool,
+}
+
+impl Film {
+    pub fn new(media: &Media, film: &[u8], hears: Hears) -> windows::core::Result<Film> {
+        let to: IUnknown = stage::visual()
+            .ok_or_else(windows::core::Error::empty)?
+            .cast()?;
+        let graphics = media.graphics()?;
+        let engine = Engine::new(media, film, Some((&graphics, &to)), hears)?;
+        Ok(Film {
+            engine,
+            goes: None,
+            sought: false,
+            drawn: false,
+        })
+    }
+
+    /// What it told of itself. True once there is something to be seen.
+    pub fn hears(&mut self, event: i32) -> bool {
+        if event == MF_MEDIA_ENGINE_EVENT_SEEKED.0 {
+            self.sought = false;
+        }
+        let first = event == MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY.0;
+        if first || event == MF_MEDIA_ENGINE_EVENT_FORMATCHANGE.0 {
+            let (mut wide, mut high) = (0, 0);
+            // SAFETY: the engine is alive as long as this, and the places outlive the calls.
+            unsafe {
+                let engine = &self.engine.0;
+                let known = engine.GetNativeVideoSize(Some(&mut wide), Some(&mut high));
+                if known.is_ok() && wide > 0 && high > 0 {
+                    let all = RECT {
+                        left: 0,
+                        top: 0,
+                        right: wide as i32,
+                        bottom: high as i32,
+                    };
+                    let _ = engine.UpdateVideoStream(None, Some(&all), None);
+                    stage::drawn(wide as f32, high as f32);
+                    self.drawn = true;
+                }
+            }
+        }
+        self.drawn
+    }
+
+    /// The song is there, and goes on or not. While nobody watches the film rests, and it is put to the song's place after.
+    pub fn follow(&mut self, at: f64, plays: bool, watched: bool) {
+        if !self.engine.is_ready() {
+            return;
+        }
+        if !watched {
+            if self.goes.replace(false) != Some(false) {
+                self.engine.pause(true);
+            }
+            return;
+        }
+        let engine = &self.engine;
+        let off = engine.at() - at;
+        if !self.sought {
+            if off.abs() > APART {
+                self.sought = true;
+                engine.seek(at);
+            } else {
+                let pace = match off {
+                    _ if off.abs() < NEAR => 1.0,
+                    _ if off > 0.0 => 1.0 - PACE,
+                    _ => 1.0 + PACE,
+                };
+                // It forgets it when it begins.
+                // SAFETY: as above.
+                unsafe {
+                    if engine.0.GetPlaybackRate() != pace {
+                        let _ = engine.0.SetPlaybackRate(pace);
+                    }
+                }
+            }
+        }
+        if self.goes.replace(plays) != Some(plays) {
+            engine.pause(!plays);
+        }
+    }
+
+    /// The song was put there.
+    pub fn seek(&mut self, to: f64) {
+        self.sought = true;
+        self.engine.seek(to);
+    }
+}

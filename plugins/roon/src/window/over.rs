@@ -66,6 +66,7 @@ impl Board {
             Over::Devices if self.panel.is_some() => self.places(window, cx),
             Over::Devices => self.devices(window, cx),
             Over::More => self.more(window, cx),
+            Over::Who => self.who_sheet(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
         };
         let away = cx.listener(|board, _: &MouseDownEvent, _, cx| {
@@ -467,9 +468,9 @@ impl Board {
                 let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
                 let told = told.text_color(theme::soft());
                 let told = told.child("用看不见的网页播放，可能有广告。默认方式放不了时再打开");
-                let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, window, cx| {
                     if !now.signed {
-                        return board.sign_in(cx);
+                        return board.sign_in(window, cx);
                     }
                     board.over = None;
                     board.finder.clear();
@@ -561,7 +562,11 @@ pub(super) fn small(text: &str) -> gpui::Div {
         .child(text.to_string())
 }
 
-fn item(id: &'static str, words: &'static str, ticked: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn item(
+    id: &'static str,
+    words: &'static str,
+    ticked: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(|| id.into())

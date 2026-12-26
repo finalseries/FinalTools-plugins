@@ -1,16 +1,21 @@
 //! YouTube as a source. It is spoken with as with a Roon Server: the same orders come in, and the same news of one zone, its
 //! queue and its covers go out, so that the window, the strip and the hotkeys need not know the difference. What is played
 //! is kept here ([`deck`]), found on the site ([`api`], [`shelf`]), and heard through one of two voices: yt-dlp and Windows'
-//! own player ([`native`]), or the site's own page in a browser that is not seen ([`web`]).
+//! own player ([`native`]), or the site's own page in a browser that is not seen ([`web`]). What has a film shows it in the
+//! place of the cover ([`crate::stage`]), and where the person wants to see one, a song is played as in its film.
 
 pub mod api;
 pub mod deck;
+mod kit;
+#[allow(unsafe_code)]
+mod media;
 #[allow(unsafe_code)]
 mod native;
 pub mod shelf;
 #[allow(unsafe_code)]
 mod web;
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -21,11 +26,14 @@ use serde_json::Value;
 use crate::browse::Act;
 use crate::link::{Desk, Input, News, Order, Side, Way};
 use crate::queue::{self, Queued};
+use crate::stage::Nest;
 use crate::zones::{Again, Lines, Output, Playing, Settings, State, Volume, Zone, Zones};
 use crate::{lock, net, random, win};
+pub use api::Who;
 use api::{Account, Client, Fetch, Wrong};
 use deck::{Deck, Track};
 use shelf::Shelf;
+pub use web::{close_page, move_page};
 
 /// The one output there is, and its zone.
 pub const OUTPUT: &str = "youtube";
@@ -50,10 +58,8 @@ const ONCE: Duration = Duration::from_secs(10);
 /// Why nothing is to be heard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// No yt-dlp.
+    /// No yt-dlp, and none to be had.
     NoProgram,
-    /// yt-dlp has nothing to run the page's JavaScript with.
-    NoRuntime,
     /// YouTube does not want to be asked this way.
     Refused,
     /// Not this song, which others may be: a private one, one for other countries or for those who signed in.
@@ -70,8 +76,7 @@ pub enum Why {
 impl Why {
     pub fn text(self) -> &'static str {
         match self {
-            Why::NoProgram => "播放 YouTube 需要先安装 yt-dlp",
-            Why::NoRuntime => "yt-dlp 还需要 Deno 或 Node.js",
+            Why::NoProgram => "没能下载播放组件，请检查网络",
             Why::Refused => "YouTube 没有给出这首歌",
             Why::Gone => "这首歌现在不能播放",
             Why::TooLong => "这段太长，只有兼容模式能放",
@@ -101,6 +106,8 @@ pub enum Sound {
     Ad {
         skips: bool,
     },
+    /// There is a film to be seen, or none any more.
+    Film(bool),
     /// It was played to the end.
     Over,
     Wrong(Why),
@@ -116,6 +123,8 @@ pub trait Voice: Send {
     fn seek(&mut self, to: f64);
     /// A part of all there is.
     fn volume(&mut self, part: f64, muted: bool);
+    /// Whether a film would be seen. It need not be drawn for nobody.
+    fn watch(&mut self, _: bool) {}
     /// The person does not want to hear the rest of what comes before the song.
     fn skip(&mut self) {}
 }
@@ -132,8 +141,15 @@ pub enum Heard {
         ask: u64,
         picture: Option<Vec<u8>>,
     },
+    /// The film to the song with this id, or that there is none.
+    Film(String, Option<Track>),
+    /// So much of the programs that fetch songs is here, of a hundred. None once they are.
+    Fetches(Option<u8>),
     /// The person signed in, or closed the window for it.
     Account(Option<Account>),
+    /// Whose page it is that asks them.
+    Asks(String),
+    Who(Who),
     /// There is no window to sign in with.
     NoWindow,
     /// The site does not know the account any more.
@@ -143,16 +159,29 @@ pub enum Heard {
 }
 
 /// How things are, besides what a zone tells.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Standing {
     pub compat: bool,
     pub signed: bool,
     /// The window for it is open.
     pub signing: bool,
+    /// And has a page of this host.
+    pub asks: String,
+    /// Once it is known.
+    pub who: Option<Who>,
     pub trouble: Option<Why>,
     /// Something is played before the song, and it can be skipped.
     pub ad: bool,
     pub skips: bool,
+    /// So much of what fetches songs is here, of a hundred, while it is not all.
+    pub fetches: Option<u8>,
+    /// Songs are played as in their films, where they have one, and one is looked for just now.
+    pub films: bool,
+    pub looks: bool,
+    /// What plays is a film by itself.
+    pub is_film: bool,
+    /// One is to be seen.
+    pub film: bool,
 }
 
 type Make = Box<dyn Fn(Sender<Input>) -> Box<dyn Voice> + Send>;
@@ -162,8 +191,8 @@ pub struct Tools {
     pub fetch: Fetch,
     pub native: Make,
     pub web: Make,
-    /// Opens the window to sign in with.
-    pub sign_in: Box<dyn Fn(Sender<Input>) + Send>,
+    /// Opens the window to sign in with, in another one or by itself.
+    pub sign_in: Box<dyn Fn(Option<Nest>, Sender<Input>) + Send>,
     /// The browser is to know nobody any more. False when it still may.
     pub forget: Box<dyn Fn() -> bool + Send>,
     /// How long nothing may be heard of a voice, [`NATIVE`] and [`WEB`].
@@ -176,11 +205,12 @@ impl Tools {
     pub fn new(folder: &Path) -> Tools {
         let web = folder.join("web");
         let (own, signs) = (web.clone(), web.clone());
+        let kit = Arc::new(kit::Kit::new(folder.join("tools")));
         Tools {
             fetch: Arc::new(|a| net::ask(&a.url, &a.headers, a.body.as_deref())),
-            native: Box::new(|back| Box::new(native::Native::new(back))),
+            native: Box::new(move |back| Box::new(native::Native::new(kit.clone(), back))),
             web: Box::new(move |back| Box::new(web::Web::new(own.clone(), back))),
-            sign_in: Box::new(move |back| web::sign_in(signs.clone(), back)),
+            sign_in: Box::new(move |nest, back| web::sign_in(signs.clone(), nest, back)),
             forget: Box::new(move || web::forget(&web)),
             patience: (NATIVE, WEB),
             file: folder.join("account.bin"),
@@ -228,6 +258,15 @@ pub struct Tube<W> {
     heard: Instant,
     /// The voice has come to the song.
     begun: bool,
+    /// The films to songs, by the songs' ids, and those that are looked for.
+    films: HashMap<String, Option<Track>>,
+    looked: HashSet<String>,
+    /// The song begins once it is known whether it has one.
+    awaits: bool,
+    /// It is played as in its film, and is a song by itself.
+    as_film: bool,
+    /// There is somebody to see it.
+    watched: bool,
     /// Songs in a row that could not be played.
     passed: usize,
     /// More songs are on their way: the number of the request, and the song they are to be like.
@@ -288,6 +327,7 @@ impl<W: Way> Tube<W> {
         Tube {
             standing: Standing {
                 compat: desk.kept.tube.compat,
+                films: desk.kept.tube.film,
                 signed: client.is_signed_in(),
                 ..Standing::default()
             },
@@ -311,6 +351,11 @@ impl<W: Way> Tube<W> {
             sought: None,
             heard: now,
             begun: false,
+            films: HashMap::new(),
+            looked: HashSet::new(),
+            awaits: false,
+            as_film: false,
+            watched: false,
             passed: 0,
             more: None,
             dry: false,
@@ -325,6 +370,7 @@ impl<W: Way> Tube<W> {
     pub fn work(mut self) -> Option<(Desk<W>, Receiver<Input>)> {
         self.stand();
         self.tell();
+        self.ask_who();
         let end = loop {
             let ticks = self.waits() || self.moved.is_some();
             let next = match ticks {
@@ -426,17 +472,26 @@ impl<W: Way> Tube<W> {
                 self.desk.kept.tube.compat = on;
                 self.desk.save_or_warn();
                 self.voice = None;
+                self.standing.fetches = None;
                 self.go_on();
             }
+            Order::Watch(on) => {
+                self.watched = on;
+                if let Some(voice) = &mut self.voice {
+                    voice.watch(on);
+                }
+            }
+            Order::Film(on) if self.standing.films != on => self.film(on),
             Order::Retry if self.standing.trouble.is_some() => self.go_on(),
             Order::Skip => {
                 if let Some(voice) = &mut self.voice {
                     voice.skip();
                 }
             }
-            Order::SignIn if !self.standing.signing => {
+            Order::SignIn(nest) if !self.standing.signing => {
                 self.standing.signing = true;
-                (self.tools.sign_in)(self.back.clone());
+                self.standing.asks.clear();
+                (self.tools.sign_in)(nest, self.back.clone());
                 self.stand();
             }
             Order::SignOut => self.sign_out(),
@@ -541,10 +596,23 @@ impl<W: Way> Tube<W> {
         let now = Instant::now();
         (self.state, self.wants, self.dry) = (State::Loading, true, false);
         self.begun = false;
+        (self.awaits, self.as_film) = (false, false);
+        (self.standing.is_film, self.standing.film) = (track.film, false);
         (self.at, self.of) = (from, track.length);
         (self.ordered, self.heard, self.sought) = (now, now, None);
         (self.standing.trouble, self.standing.ad) = (None, false);
         self.standing.skips = false;
+        let Some(own) = self.as_heard(&track) else {
+            self.awaits = true;
+            // The one before is not to go on meanwhile.
+            if let Some(voice) = &mut self.voice {
+                voice.pause(true);
+            }
+            self.stand();
+            return self.changed();
+        };
+        self.as_film = own.film && !track.film;
+        self.of = own.length.or(track.length);
         let voice = self.voice.get_or_insert_with(|| {
             let make = match self.standing.compat {
                 true => &self.tools.web,
@@ -552,11 +620,107 @@ impl<W: Way> Tube<W> {
             };
             make(self.back.clone())
         });
-        let own = self.desk.kept.tube;
-        voice.volume(own.volume / 100.0, own.muted);
-        voice.start(self.runs, &track, from);
+        let loud = self.desk.kept.tube;
+        voice.volume(loud.volume / 100.0, loud.muted);
+        voice.watch(self.watched);
+        voice.start(self.runs, &own, from);
         self.stand();
         self.changed();
+    }
+
+    /// The song as it is to be heard: by itself, or as in its film. None while that is looked for.
+    fn as_heard(&mut self, track: &Track) -> Option<Track> {
+        if track.film || !self.standing.films {
+            return Some(track.clone());
+        }
+        match self.films.get(&track.id) {
+            Some(film) => Some(film.clone().unwrap_or(track.clone())),
+            None => {
+                self.look_for_film(track);
+                None
+            }
+        }
+    }
+
+    fn look_for_film(&mut self, track: &Track) {
+        if !self.looked.insert(track.id.clone()) {
+            return;
+        }
+        let (client, back, track) = (self.client.clone(), self.back.clone(), track.clone());
+        std::thread::spawn(move || {
+            // Without an answer the song is played by itself.
+            let film = match client.film(&track) {
+                Err(Wrong::Busy) => {
+                    let _ = back.send(Input::Tube(Heard::Busy));
+                    None
+                }
+                film => film.unwrap_or_default(),
+            };
+            let _ = back.send(Input::Tube(Heard::Film(track.id, film)));
+        });
+    }
+
+    /// Songs are to be played as in their films from here on, or by themselves.
+    fn film(&mut self, on: bool) {
+        self.standing.films = on;
+        self.desk.kept.tube.film = on;
+        self.desk.save_or_warn();
+        let current = self.deck.current().map(|i| i.track.clone());
+        if let Some(track) = current.filter(|t| !t.film) {
+            if !on && (self.as_film || self.awaits) {
+                self.go_on();
+            } else if on {
+                // It goes on until there is one.
+                match self.films.contains_key(&track.id) {
+                    true => self.film_is_known(&track.id),
+                    false => {
+                        self.standing.looks = true;
+                        self.look_for_film(&track);
+                    }
+                }
+            }
+        }
+        self.stand();
+        self.changed();
+    }
+
+    /// It was looked for a film to this song.
+    fn film_is_known(&mut self, id: &str) {
+        self.standing.looks = false;
+        let is_current = self.deck.current().is_some_and(|i| i.track.id == id);
+        if !is_current || !self.standing.films {
+            return self.stand();
+        }
+        if self.awaits {
+            // It may have been told to rest meanwhile.
+            let wants = self.wants;
+            self.begin(self.at);
+            if !wants {
+                self.control("pause");
+            }
+        } else if self.films.get(id).is_some_and(Option::is_some) {
+            if !self.as_film {
+                self.go_on();
+            }
+        } else {
+            let text = "没有找到这首歌的 MV，继续放歌曲".into();
+            self.desk.way.tell(News::Said { text, wrong: false });
+        }
+        self.stand();
+    }
+
+    /// Who signed in, for the person to see that it is them.
+    fn ask_who(&self) {
+        if !self.standing.signed {
+            return;
+        }
+        let (client, back) = (self.client.clone(), self.back.clone());
+        std::thread::spawn(move || {
+            // That it is nobody any more is told once something is wanted that needs them.
+            if let Ok(who) = client.who() {
+                let _ = back.send(Input::Tube(Heard::Who(who)));
+            }
+        });
     }
 
     /// The voice is another, or did not do it: the same song from where it was, if it is to be heard.
@@ -564,7 +728,8 @@ impl<W: Way> Tube<W> {
         let wanted = self.wants || self.standing.trouble.is_some();
         self.run = None;
         (self.standing.trouble, self.standing.ad) = (None, false);
-        self.standing.skips = false;
+        (self.standing.skips, self.standing.film) = (false, false);
+        self.awaits = false;
         if wanted && !self.dry && self.deck.current().is_some() {
             self.begin(self.at);
         } else {
@@ -576,9 +741,17 @@ impl<W: Way> Tube<W> {
     fn rest(&mut self, at: f64) {
         (self.run, self.wants, self.state, self.at) = (None, false, State::Stopped, at);
         (self.standing.ad, self.standing.skips) = (false, false);
+        (self.standing.film, self.awaits) = (false, false);
     }
 
     fn wrong(&mut self, why: Why) {
+        if self.as_film && why.is_the_songs() {
+            // The film is what cannot be played, and the song may be.
+            if let Some(track) = self.deck.current().map(|i| i.track.clone()) {
+                self.films.insert(track.id, None);
+                return self.begin(self.at);
+            }
+        }
         self.passed += 1;
         if why.is_the_songs() && self.passed <= PASSED {
             let title = self.deck.current().map(|i| i.track.title.clone());
@@ -636,12 +809,34 @@ impl<W: Way> Tube<W> {
                 ask,
                 picture,
             }),
+            Heard::Film(id, film) => {
+                self.looked.remove(&id);
+                self.films.insert(id.clone(), film);
+                self.film_is_known(&id);
+                // It may be the one that comes next.
+                self.changed();
+            }
+            Heard::Fetches(part) => {
+                self.heard = Instant::now();
+                self.standing.fetches = part.filter(|_| !self.standing.compat);
+                self.stand();
+            }
+            Heard::Asks(host) => {
+                self.standing.asks = host;
+                self.stand();
+            }
+            Heard::Who(who) => {
+                self.standing.who = self.standing.signed.then_some(who);
+                self.stand();
+            }
             Heard::Account(account) => {
                 self.standing.signing = false;
+                self.standing.asks.clear();
                 if let Some(account) = account {
                     let kept = write(&self.tools.file, &account);
                     self.client.sign(Some(account));
-                    self.standing.signed = true;
+                    (self.standing.signed, self.standing.who) = (true, None);
+                    self.ask_who();
                     let text = match kept {
                         true => "已登录 YouTube",
                         false => "已登录 YouTube，但没能保存，下次要重新登录",
@@ -658,7 +853,7 @@ impl<W: Way> Tube<W> {
             Heard::SignedOut => {
                 let _ = std::fs::remove_file(&self.tools.file);
                 self.client.sign(None);
-                self.standing.signed = false;
+                (self.standing.signed, self.standing.who) = (false, None);
                 let text = "需要重新登录 Google 才能看到你的歌单".into();
                 self.desk.way.tell(News::Said { text, wrong: true });
                 self.stand();
@@ -684,7 +879,7 @@ impl<W: Way> Tube<W> {
             };
         if gone {
             self.client.sign(None);
-            self.standing.signed = false;
+            (self.standing.signed, self.standing.who) = (false, None);
         } else {
             // The person stays signed in, and can do it once more.
             let text = "没能删除登录记录，还没有退出，请再试一次".into();
@@ -732,6 +927,10 @@ impl<W: Way> Tube<W> {
                 if before != (true, skips) {
                     self.stand();
                 }
+            }
+            Sound::Film(seen) => {
+                self.standing.film = seen;
+                self.stand();
             }
             Sound::Over => {
                 if self.deck.next(false) {
@@ -820,16 +1019,17 @@ impl<W: Way> Tube<W> {
     /// The deck is another.
     fn changed(&mut self) {
         self.fill();
-        let ahead = self.deck.ahead();
+        let ahead = self.deck.ahead().cloned();
+        let ahead = ahead.and_then(|track| self.as_heard(&track));
         if let Some(voice) = &mut self.voice {
-            voice.ahead(ahead);
+            voice.ahead(ahead.as_ref());
         }
         self.tell();
         self.tell_queue(false);
     }
 
     fn stand(&mut self) {
-        self.desk.way.tell(News::Tube(self.standing));
+        self.desk.way.tell(News::Tube(self.standing.clone()));
     }
 
     fn tell(&mut self) {

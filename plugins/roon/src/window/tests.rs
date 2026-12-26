@@ -55,7 +55,11 @@ impl Test {
         let quiet = |o: &Order| {
             matches!(
                 o,
-                Order::Picture { .. } | Order::Queue { .. } | Order::Shown(_) | Order::Look(_)
+                Order::Picture { .. }
+                    | Order::Queue { .. }
+                    | Order::Shown(_)
+                    | Order::Look(_)
+                    | Order::Watch(_)
             )
         };
         self.orders.try_iter().filter(|o| !quiet(o)).collect()

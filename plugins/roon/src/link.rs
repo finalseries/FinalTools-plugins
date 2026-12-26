@@ -16,6 +16,7 @@ use crate::queue::{self, Queued};
 use crate::random;
 use crate::socket;
 use crate::sood::Server;
+use crate::stage::Nest;
 use crate::tube;
 use crate::zones::{clean, Zones};
 
@@ -36,6 +37,8 @@ const TRIES: u32 = 20;
 pub enum Side {
     /// What plays.
     Large,
+    /// One of the covers of the person's own lists.
+    Middle,
     /// One in a list.
     Small,
 }
@@ -45,6 +48,7 @@ impl Side {
     pub(crate) fn pixels(self) -> u32 {
         match self {
             Side::Large => 512,
+            Side::Middle => 224,
             Side::Small => 96,
         }
     }
@@ -145,8 +149,12 @@ pub enum Order {
     Source(Source),
     /// YouTube is played by a browser that is not seen, or not.
     Compat(bool),
-    /// The person's own account at YouTube.
-    SignIn,
+    /// Songs of YouTube's are played as in their films, or not.
+    Film(bool),
+    /// Whether a film would be seen just now.
+    Watch(bool),
+    /// The person's own account at YouTube. The page for it is in this window, or in one of its own.
+    SignIn(Option<Nest>),
     SignOut,
     /// Once more what did not play.
     Retry,

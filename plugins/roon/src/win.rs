@@ -20,7 +20,7 @@ use windows::Win32::Globalization::{
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
     BCryptHash, CryptProtectData, CryptUnprotectData, BCRYPT_SHA1_ALG_HANDLE,
-    CRYPTPROTECT_UI_FORBIDDEN,
+    BCRYPT_SHA256_ALG_HANDLE, CRYPTPROTECT_UI_FORBIDDEN,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::JobObjects::{
@@ -155,6 +155,15 @@ pub fn sha1(bytes: &[u8]) -> Option<[u8; 20]> {
     done.is_ok().then_some(hash)
 }
 
+/// What tells whether a file is the one its makers published, in small letters.
+pub fn sha256(bytes: &[u8]) -> Option<String> {
+    let mut hash = [0; 32];
+    // SAFETY: as above.
+    let done = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) };
+    let hash = hash.iter().map(|b| format!("{b:02x}")).collect();
+    done.is_ok().then_some(hash)
+}
+
 /// Windows' sound for a warning.
 pub fn beep() {
     // SAFETY: no pointers.
@@ -200,7 +209,7 @@ pub fn digit(sign: char) -> Option<char> {
     (held == 1 && key.is_ascii_digit()).then_some(key.into())
 }
 
-fn handle_of(window: &gpui::Window) -> Option<HWND> {
+pub(crate) fn handle_of(window: &gpui::Window) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),

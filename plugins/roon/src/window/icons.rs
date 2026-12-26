@@ -26,6 +26,9 @@ icons! {
     radio r##"<circle cx="12" cy="12" r="2"/><path d="M8.300 15.700a5.200 5.200 0 0 1 0-7.400M15.700 8.300a5.200 5.200 0 0 1 0 7.400M5.500 18.500a9.200 9.200 0 0 1 0-13M18.500 5.500a9.200 9.200 0 0 1 0 13" fill="none" stroke="#000" stroke-width="1.700" stroke-linecap="round"/>"##
     on_and_on r##"<path d="M8 8.300c-2.300 0-4 1.700-4 3.700s1.700 3.700 4 3.700c3.300 0 4.700-7.400 8-7.400 2.300 0 4 1.700 4 3.700s-1.700 3.700-4 3.700c-3.300 0-4.700-7.400-8-7.400z" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/>"##
     down r##"<path d="m7 9.500 5 5 5-5" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/>"##
+    up r##"<path d="m7 14.500 5-5 5 5" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/>"##
+    lock r##"<path d="M8 10.500V8a4 4 0 0 1 8 0v2.500" fill="none" stroke="#000" stroke-width="1.800"/><rect x="5.500" y="10.500" width="13" height="9.500" rx="2.200"/>"##
+    queue r##"<path d="M4 6h15M4 11.500h15M4 17h6.500M17 13.500v7.500M13.250 17.250h7.500" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round"/>"##
     words r##"<path d="M4 7h16M4 12h11M4 17h13" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round"/>"##
     sound r##"<path d="M4 9.500v5h3.200l4.800 4v-13l-4.800 4z"/><path d="M15 9.200a4 4 0 0 1 0 5.600M17.400 6.800a7.400 7.400 0 0 1 0 10.400" fill="none" stroke="#000" stroke-width="1.600" stroke-linecap="round"/>"##
     muted r##"<path d="M4 9.500v5h3.200l4.800 4v-13l-4.800 4z"/><path d="m15.500 9.700 4.600 4.600m0-4.600-4.600 4.600" fill="none" stroke="#000" stroke-width="1.600" stroke-linecap="round"/>"##
@@ -36,7 +39,7 @@ icons! {
     tick r##"<path d="m6 12.500 4 4 8-9" fill="none" stroke="#000" stroke-width="2.600" stroke-linecap="round" stroke-linejoin="round"/>"##
     beside r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500" fill="none" stroke="#000" stroke-width="1.600"/><path d="M12 5v14" stroke="#000" stroke-width="1.600"/>"##
     close r##"<path d="m6.500 6.500 11 11m0-11-11 11" stroke="#000" stroke-width="1.700" stroke-linecap="round"/>"##
-    up_next r##"<path d="M4 6h12M4 11h8M4 16h6M14 16h7M17.500 12.500v7" fill="none" stroke="#000" stroke-width="1.700" stroke-linecap="round"/>"##
+    up_next r##"<path d="M12.500 6H20M4 12h16M4 18h16M3.500 6h5.500M6.500 3.300 9.200 6 6.500 8.700" fill="none" stroke="#000" stroke-width="1.700" stroke-linecap="round" stroke-linejoin="round"/>"##
     forth r##"<path d="m9 6 6 6-6 6" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/>"##
     back r##"<path d="m15 6-6 6 6 6" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/>"##
     plus r##"<path d="M12 6v12M6 12h12" stroke="#000" stroke-width="1.800" stroke-linecap="round"/>"##

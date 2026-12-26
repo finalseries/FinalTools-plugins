@@ -1,5 +1,5 @@
 //! What is fetched from the internet, which is the words of a song ([`crate::lyrics`]) and what YouTube is asked
-//! ([`crate::tube`]). By Windows' own WinHTTP: it has the person's proxy and certificates.
+//! ([`crate::tube`]), with the programs that takes. By Windows' own WinHTTP: it has the person's proxy and certificates.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -41,6 +41,22 @@ pub fn ask(
     url: &str,
     headers: &[(&'static str, String)],
     body: Option<&[u8]>,
+) -> Option<(u32, Vec<u8>)> {
+    all(url, headers, body, MOST, &mut |_| ())
+}
+
+/// The same as [`get`] for a file, of which there may be `most`. `on` is told how much of it is there, of a hundred, each time
+/// that is more.
+pub fn fetch(url: &str, most: usize, on: &mut dyn FnMut(u8)) -> Option<(u32, Vec<u8>)> {
+    all(url, &[], None, most, on)
+}
+
+fn all(
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: Option<&[u8]>,
+    most: usize,
+    on: &mut dyn FnMut(u8),
 ) -> Option<(u32, Vec<u8>)> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
     let (agent, host) = (HSTRING::from(AGENT), HSTRING::from(host));
@@ -89,6 +105,13 @@ pub fn ask(
         let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
         let to = Some((&raw mut status).cast());
         WinHttpQueryHeaders(request.0, what, none, to, &mut size, null_mut()).ok()?;
+        // Not every answer says so.
+        let mut whole = 0u32;
+        let what = WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER;
+        let to = Some((&raw mut whole).cast());
+        size = size_of::<u32>() as u32;
+        let _ = WinHttpQueryHeaders(request.0, what, none, to, &mut size, null_mut());
+        let mut told = 0;
         let mut body = Vec::new();
         let mut part = vec![0u8; 64 << 10];
         loop {
@@ -99,8 +122,14 @@ pub fn ask(
                 return Some((status, body));
             }
             body.extend_from_slice(&part[..came as usize]);
-            if body.len() > MOST {
+            if body.len() > most {
                 return None;
+            }
+            let there = (body.len() as u64 * 100).checked_div(whole.into());
+            let there = there.map_or(0, |t| t.min(100) as u8);
+            if there > told {
+                told = there;
+                on(there);
             }
         }
     }

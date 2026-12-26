@@ -1,6 +1,6 @@
 # Roon 播放器
 
-Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌曲，右边是歌词，或接下来放什么。可以搜索并播放、暂停、切歌、拖动进度和音量、选在哪个音箱播放。没有 Roon 也能用：把音乐来源换成 YouTube，就在这台电脑上播放，见「从 YouTube 播放」。也可以收成一个小窗口，或设全局快捷键，不打开面板就暂停和切歌。
+Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌曲，右边是歌词，或接下来放什么。可以搜索并播放、暂停、切歌、拖动进度和音量、选在哪个音箱播放。没有 Roon 也能用：把音乐来源换成 YouTube，就在这台电脑上播放，有 MV 就放 MV，见「从 YouTube 播放」。也可以收成一个小窗口，或设全局快捷键，不打开面板就暂停和切歌。
 
 在 FinalTools 打 `roon`（或 `音乐`）再按 Enter、按固定的图标，或按输入框上方那一条的封面，打开的都是同一个面板。需要插件接口版本 2 的 FinalTools；从 Roon 播放时还要有同一个局域网里开着的 Roon Server。旧版的 FinalTools 还不能把插件的窗口放进面板，会另开一个窗口，见「小窗口」。
 
@@ -23,7 +23,7 @@ Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌
 | 歌词 | 跟着唱到的地方走，唱到的一句最深。按一句就跳到那里；自己滚动之后停六秒再继续跟，也可以按「回到正在唱的」。只有不带时间的歌词时，整首列出来，不会跟着走。默认就会查和显示，不想要时在「更多」里关掉「显示歌词」，见「它连接什么」 |
 | 音量 | 按一下横条走一格，也可以拖动或滚动滚轮。往小拖马上变小；往大拖是慢慢变大，手一放开就停，免得一不小心突然变得很响。不会超过在 Roon 里设的舒适上限和安全上限。有几个音箱一起播放时是「小声一点」「大声一点」，在音箱清单里可以各调各的，没有在看的音箱也可以；固定音量的设备不能调 |
 | 音箱 | 左下角写着在哪里播放，按一下是清单：按名字切换过去看，「一起播放」和「移出」决定哪些音箱放一样的音乐，「转到这里」把现在的音乐搬过去，支持的设备可以待机或唤醒。选过会记住，记的是设备，所以在 Roon 里重新分组后仍然跟着它。只有一个区域，或只有一个在播放时，直接显示它。选中的设备不见了，就重新让你选，不会自动去控制另一个 |
-| 搜索 | 直接在输入框打字，停下来就开始找；**简体和繁体一起找**，打哪一种都行。结果分成歌曲、专辑、艺术家、作曲家、作品和歌单，也可以只看其中一种。清空输入框就回到正在播放。指着一首，右边有「下一首播放」「更多」和播放键；按专辑或艺术家是打开它。按一首歌本身不会播放，免得误按打断正在听的 |
+| 搜索 | 直接在输入框打字，停下来就开始找；**简体和繁体一起找**，打哪一种都行。结果分成歌曲、专辑、艺术家、作曲家、作品和歌单，也可以只看其中一种。清空输入框就回到正在播放。每首歌最右边是「加到队列最后」，按了会变成勾；指着一首，封面上是播放键，右边还有「下一首播放」和「更多」；按专辑或艺术家是打开它。按一首歌本身不会播放，免得误按打断正在听的 |
 | 接下来 | 最多 100 首，按一首的播放键就从它开始。最后一行写着播完之后怎样：由 Roon Radio 继续，还是停下 |
 | 随机、循环、Roon Radio | 随机和循环在播放键两边，Roon Radio 是右上方的 ∞ |
 | 音乐来源 | 封面下面并排写着 Roon 和 YouTube，有颜色、字比较大的是现在的来源，按另一个就换过去。小窗口里在「更多」 |
@@ -36,7 +36,7 @@ Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌
 | ↑ ↓、Enter | 在清单里选一行；歌曲是播放，专辑和艺术家是打开 |
 | PageUp、PageDown | 在清单里一次走六行 |
 | ← → | 没有打字时换音乐来源：← 是 Roon，→ 是 YouTube |
-| Tab | 没有打字时，在歌词和接下来之间切换 |
+| Tab | 没有打字时，在歌词、接下来和歌单（只有 YouTube 有）之间切换 |
 | Ctrl+Shift+M | 收成小窗口 |
 | Ctrl+W | 关掉面板 |
 | Esc | 关掉打开的清单、菜单或专辑，没有这些时关掉面板 |
@@ -46,26 +46,25 @@ Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌
 按封面下面的「YouTube」，或者按 →；还没有连上 Roon Server 时也可以按「改听 YouTube」。面板会变成横的大画面，播放键、音量和播放位置排成一行，歌词在右边；只有方形封面的歌，两边用模糊的封面填满。按键、小窗口、输入框上方的条和歌词都和 Roon 一样，音乐从这台电脑放出来。随时可以换回去，两边的设置各自记住。
 
 - **搜索**：在输入框打字，结果分成歌曲、视频、专辑、艺术家和歌单。也可以贴上 YouTube 的网址，是歌或歌单都行。不用登录就能搜索和播放。
-- **我的歌单**：按一下，在打开的窗口里登录 Google，之后就显示你在 YouTube Music 里建立和收藏的歌单。登录窗口是 Google 自己的网页，插件看不到密码。「更多 → 退出 Google 登录」会删掉登录记录。
+- **MV**：歌曲有官方 MV 时，封面的位置就放 MV，声音也是 MV 里的；找不到就放歌曲本身。不想看时按画面右下的「MV」，以后都只放歌曲，再按一次打开。关上面板、收成小窗口或只剩输入框上方的条时，只留声音，画面不再播放；再打开面板，从现在的地方接着放。
+- **歌单**：按右边的「歌单」，里面是你在 YouTube Music 里建立和收藏的歌单；这时接下来的歌曲收成下面的一条，按一下展开。要先登录 Google。
+- **登录**：按右上角的「登录」，Google 的登录页就在面板里打开，上面写着现在是哪个网站，← 或 Esc 取消。那是 Google 自己的网页，插件看不到密码。登录后那里是你的头像，按它可以退出，登录记录会一起删掉。小窗口放不下登录页，会另开一个窗口。
 - **相似音乐**：∞ 打开时，队列播完后继续放类似的歌。
 
 播放有两种方式，由你自己换，插件不会自动换：
 
 | | 默认 | 兼容模式 |
 | --- | --- | --- |
-| 怎么放 | 用 yt-dlp 取得声音，由 Windows 播放 | 用一个看不见的网页（WebView2）放 YouTube Music 自己的播放器 |
-| 要先装 | [yt-dlp](https://github.com/yt-dlp/yt-dlp)，以及 Deno 或 Node.js | 不用，Windows 11 自带 WebView2 |
-| 第一首 | 大约 12 到 15 秒，其中一半是 YouTube 要求的等待；后面的歌会提前取好，接着就放 | 大约 3 秒，但可能先放广告 |
+| 怎么放 | 用 yt-dlp 取得声音和 MV，由 Windows 播放 | 用一个看不见的网页（WebView2）放 YouTube Music 自己的播放器 |
+| 要先装 | 不用。第一次播放时自动下载 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 和 [QuickJS](https://github.com/quickjs-ng/quickjs)，约 25 MB | 不用，Windows 11 自带 WebView2 |
+| 第一首 | 大约 12 到 15 秒，其中一半是 YouTube 要求的等待，MV 的画面再晚几秒；后面的歌会提前取好，接着就放 | 大约 3 秒，但可能先放广告 |
 | 广告 | 没有 | 和在网页上听一样，网站允许跳过时会出现「跳过广告」 |
-| 内存 | 一两首歌的大小 | 一个浏览器的大小 |
-| YouTube 改版时 | 可能要更新 yt-dlp 才能继续用 | 一般不受影响 |
+| 内存 | 一两首歌的大小，放 MV 时再加上画面，通常几十 MB | 一个浏览器的大小 |
+| YouTube 改版时 | 要等 yt-dlp 更新；插件每天看一次有没有新版，放不了时最快一小时再看一次 | 一般不受影响 |
 
-默认方式放不了时，画面上会写原因，旁边有「复制安装命令」「兼容模式」和「重试」。安装命令是：
+默认方式放不了时，画面上会写原因，旁边有「兼容模式」和「重试」。
 
-```powershell
-winget install yt-dlp.yt-dlp
-winget install DenoLand.Deno      # 已经有 Node.js 就不用装
-```
+yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着常更新。它们从各自作者的 GitHub 发布页下载，SHA-256 和那里公布的（QuickJS 是写在插件里的）一样才会使用，放在插件自己的文件夹的 `tools` 里，随插件一起移除。下载不到，而电脑上已经装了 yt-dlp 时，就用那一个。
 
 - YouTube 没有公开给这种用途的接口，这里用的是 YouTube Music 网页自己用的那一个，随时可能改变；自动取得声音也可能不符合 YouTube 的服务条款，用不用由你决定。登录的账号只用来读歌单和推荐相似的歌，默认方式取得声音时不会带上账号。
 - 短时间内搜索太多次，YouTube 会暂时不接受这个网络的请求。插件会停一分钟再问，并告诉你过几分钟再试。
@@ -105,7 +104,7 @@ winget install DenoLand.Deno      # 已经有 Node.js 就不用装
 - 打开面板时，向局域网询问有哪些 Roon Server（UDP 9003，组播和广播），然后只和选中的那一台连线（明文 WebSocket，这是 Roon 扩展的连接方式）。
 - 在 Roon 里启用之后，为了输入框上方的条，FinalTools 开着时就和那一台保持连线，关掉面板也不断开。断了会重连，连不上时越试越慢，最后每 30 秒一次。旧版的 FinalTools 没有这一条，关掉窗口就断线。
 - 「显示歌词」默认打开：播放时向 lrclib.net（HTTPS）发送歌名、歌手、专辑和时长，不发送其他资料，来源是 Roon 或 YouTube 都一样。在「更多」里关掉后就不再查；来源是 Roon 时，关掉后完全不连接互联网。从 0.7.0 或更早的版本更新后也会打开，以前关着的要再关一次。停留不到一秒就切走的歌不查。没有找到带时间的歌词时，还会按歌名和歌手搜索。查询失败会间隔 20 秒重试，连同首次最多三次。最近 60 首的查询结果只留在内存里。
-- 来源是 YouTube 时不找 Roon Server。搜索、歌单和相似音乐问 music.youtube.com，封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。默认方式由 yt-dlp 连接 YouTube；兼容模式和登录窗口是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
+- 来源是 YouTube 时不找 Roon Server。搜索、歌单、相似音乐和你的头像、名字问 music.youtube.com，找 MV 问 www.youtube.com（不带账号，只有歌名和歌手），封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。默认方式由 yt-dlp 连接 YouTube，这两个组件从 github.com 下载，用默认方式播放时每天看一次新版；兼容模式和登录页是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
 - 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。退出登录时两边的登录记录都删掉。
 - 在「已安装」里关掉「在后台运行」，关掉面板后插件就结束。
 - 记住的有：用过的 Roon Server 的编号、地址和它发的授权码，选中的设备，窗口的样子、要不要歌词，以及快捷键。由 FinalTools 加密保存，随插件一起移除。设了快捷键，或在 Roon 里启用之后，插件自己的文件夹里另有一份，同样按 Windows 账户加密，因为没有打开面板时 FinalTools 不会把记录交给插件。
@@ -115,7 +114,7 @@ winget install DenoLand.Deno      # 已经有 Node.js 就不用装
 ```sh
 cargo test -p roon --lib            # 逻辑和窗口的测试，用测试里的 Roon Server 和虚构的 YouTube，不连互联网
 cargo test -p roon --test host      # 编译发行版程序，用 FinalTools 自己的宿主运行
-cargo run -p roon --example demo -- light-panel words   # 只看面板（light 是小窗口），用虚构的 Roon Server；状态见文件开头
+cargo run -p roon --example demo -- light-panel words   # 只看面板（light 是小窗口），用虚构的 Roon Server；状态见文件开头，`real` 会连接真的 YouTube
 ```
 
 | 文件 | |
@@ -125,7 +124,8 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/moo.rs` | 消息的格式 |
 | `src/link.rs` | 和 Roon Server 来往的那个线程：连接、注册、订阅、执行、重连 |
 | `src/source.rs` | 音乐从哪里来：在同一个线程上，从 Roon Server 换到 YouTube，或换回来 |
-| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`native.rs` 默认的播放方式，`web.rs` 兼容模式和登录窗口 |
+| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`native.rs` 默认的播放方式，`kit.rs` 下载它要的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页 |
+| `src/stage.rs` | 面板里放 MV 的地方，两种播放方式都把画面交给它 |
 | `src/player.rs` | 正在播放什么、有哪些音箱，以及按下之后请 Roon Server 做什么 |
 | `src/browse.rs`、`src/finder.rs` | 搜索：问什么、怎么读结果；每种写法各用一个浏览会话，同时找再合起来 |
 | `src/chinese.rs` | 一个词的简体和繁体写法。字由 Windows 转换，一个简体字对几个繁体字的（发、后、干……）另有一张表 |
@@ -133,11 +133,11 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/zones.rs` | 播放区域、设备与音量 |
 | `src/keys.rs` | 快捷键：哪个做什么，怎么读打进去的字 |
 | `src/away.rs` | 快捷键按下之后：有窗口就交给窗口，没有就自己连线、执行、离开 |
-| `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶、展开时的宽度，以及鼠标在不在小窗口上。只有这里、`src/net.rs` 和 `src/tube/` 的两种播放方式有 `unsafe` |
+| `src/win.rs` | 向 Windows 要的：注册快捷键、加密、简繁转换、窗口的图标和置顶、展开时的宽度，以及鼠标在不在小窗口上。只有这里、`src/net.rs`、`src/stage.rs` 和 `src/tube/` 的播放方式有 `unsafe` |
 | `src/strip.rs` | 输入框上方的条：上面有什么，按下之后做什么。画它的是 FinalTools |
 | `src/rest.rs` | 不再播放之后，小窗口和输入框上方的条还留多久 |
 | `src/lyrics.rs`、`src/net.rs` | 歌词：向 lrclib.net 问什么、怎么读，以及用 Windows 自带的 WinHTTP 去问 |
 | `src/app.rs` | 程序本身：FinalTools 说的话交给面板或小窗口。第一次打开才启动 GPUI；面板关上后窗口藏着留半分钟，再打开马上就有，之后把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
-| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`tube.rs` 只有 YouTube 才有的，`covers.rs` 封面和它的颜色 |
+| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`tube.rs` 只有 YouTube 才有的，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。YouTube Music 的接口没有说明，依据的是对网站回应的实测。

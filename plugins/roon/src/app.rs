@@ -356,7 +356,10 @@ impl Desk {
                 let stand = (!quiet).then(|| hosted::stand(window, cx)).flatten();
                 let panel = Place {
                     remote: of,
-                    window: stand.as_ref().map(|s| s.handle()),
+                    window: match &stand {
+                        Some(stand) => Some(stand.handle()),
+                        None => crate::win::handle_of(window).map(|h| h.0 as usize as u64),
+                    },
                     stand,
                 };
                 cx.new(|cx| Board::new(running, bell(), place, Some(panel), window, cx))

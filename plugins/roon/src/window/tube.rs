@@ -1,16 +1,12 @@
 //! What only YouTube has: the way to it and back, the person's own lists, and what to do when nothing is to be heard.
 
-use gpui::{AnyElement, ClickEvent, ClipboardItem};
+use gpui::{AnyElement, ClickEvent};
 
 use super::list::faint;
 use super::*;
 use crate::kept::Source;
-use crate::tube::{Standing, Why};
+use crate::tube::Standing;
 use crate::zones::{State, Zone};
-
-/// Windows' own way to get programs, which has both.
-const GET_PROGRAM: &str = "winget install yt-dlp.yt-dlp";
-const GET_RUNTIME: &str = "winget install DenoLand.Deno";
 
 /// A few words to press.
 pub(super) fn pill(id: &'static str, words: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -50,25 +46,29 @@ impl Board {
         }
         self.clear_search();
         self.finder.forget();
+        self.lists.forget();
         if let Some(panel) = &mut self.panel {
             panel.only = None;
+            if source != Source::YouTube && panel.tab == super::panel::Tab::Lists {
+                panel.tab = super::panel::Tab::Next;
+            }
             panel.turn.go(source, cx);
             // It is still in FinalTools' box.
             self.waits = Some(panel.query.clone()).filter(|q| !q.is_empty());
         }
     }
 
-    /// The person's own lists, or the way to them.
+    /// The person's own lists, or the way to them, in the small window.
     pub(super) fn library_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let words = match self.tube()? {
             Standing { signing: true, .. } => "正在登录…",
             _ => "我的歌单",
         };
-        let open = cx.listener(|board, _: &ClickEvent, _, cx| board.library(cx));
+        let open = cx.listener(|board, _: &ClickEvent, window, cx| board.library(window, cx));
         Some(pill("library", words).on_click(open))
     }
 
-    fn library(&mut self, cx: &mut Context<Self>) {
+    fn library(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(standing) = self.tube() else { return };
         let output = self.player().output().map(String::from);
         match output {
@@ -77,32 +77,26 @@ impl Board {
                 self.list = UniformListScrollHandle::new();
                 self.finder.library(&output);
             }
-            _ => return self.sign_in(cx),
-        }
-        cx.notify();
-    }
-
-    /// In a window of its own, which the panel would be in the way of.
-    pub(super) fn sign_in(&mut self, cx: &mut Context<Self>) {
-        self.over = None;
-        self.player().sign_in();
-        if self.panel.is_some() {
-            self.leave();
+            _ => return self.sign_in(window, cx),
         }
         cx.notify();
     }
 
     /// What is said in the place of the bar while there is none.
-    pub(super) fn no_bar(&self, zone: Option<&Zone>) -> Option<&'static str> {
+    pub(super) fn no_bar(&self, zone: Option<&Zone>) -> Option<gpui::SharedString> {
         let (standing, zone) = (self.tube()?, zone?);
         let playing = zone.playing.as_ref()?;
         match standing {
             Standing {
                 trouble: Some(why), ..
-            } => Some(why.text()),
-            Standing { ad: true, .. } => Some("广告之后就是这首歌"),
-            _ if zone.state == State::Loading => Some("正在准备…"),
-            _ => playing.length.is_none().then_some(""),
+            } => Some(why.text().into()),
+            Standing { ad: true, .. } => Some("广告之后就是这首歌".into()),
+            Standing {
+                fetches: Some(part),
+                ..
+            } => Some(format!("第一次使用，正在下载播放组件 {part}%").into()),
+            _ if zone.state == State::Loading => Some("正在准备…".into()),
+            _ => playing.length.is_none().then_some("".into()),
         }
     }
 
@@ -117,7 +111,7 @@ impl Board {
     pub(super) fn ways_out(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Standing {
             compat,
-            trouble: Some(why),
+            trouble: Some(_),
             ..
         } = self.tube()?
         else {
@@ -130,19 +124,6 @@ impl Board {
             });
             pill(id, words).on_click(press)
         };
-        let command = match why {
-            Why::NoProgram => Some(GET_PROGRAM),
-            Why::NoRuntime => Some(GET_RUNTIME),
-            _ => None,
-        };
-        let copy = command.map(|command| {
-            let copy = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
-                let text = "已复制。在终端里粘贴运行，装好后按「重试」".into();
-                board.say(Told { text, wrong: false }, cx);
-            });
-            pill("copy-command", "复制安装命令").on_click(copy)
-        });
         let words = if compat {
             "默认模式"
         } else {
@@ -151,7 +132,7 @@ impl Board {
         let other = order("other-way", words, Order::Compat(!compat), cx);
         let again = order("retry", "重试", Order::Retry, cx);
         let line = div().w_full().flex().justify_center().gap(px(8.));
-        let line = line.children(copy).child(other).child(again);
+        let line = line.child(other).child(again);
         Some(line.into_any_element())
     }
 

@@ -21,6 +21,8 @@ pub struct Track {
     pub length: Option<f64>,
     /// See [`super::api::picture`].
     pub image: Option<String>,
+    /// It has a picture that moves. Of a song without one YouTube shows the cover.
+    pub film: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

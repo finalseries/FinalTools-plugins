@@ -16,6 +16,7 @@ use crate::link::{Input, News, Order, Side};
 use crate::lyrics::{Song as Sung, Words};
 use crate::queue::Queued;
 use crate::sood::Server;
+use crate::stage::Nest;
 use crate::tube::Standing;
 use crate::zones::{near, Lines, Output, Playing, Volume, Zone, Zones};
 use crate::Bell;
@@ -192,7 +193,7 @@ impl Player {
 
     /// How things are with YouTube, while that is the source.
     pub fn tube(&self) -> Option<Standing> {
-        (self.source == Source::YouTube).then_some(self.tube)
+        (self.source == Source::YouTube).then(|| self.tube.clone())
     }
 
     /// It is this computer that has something to play, which is not to end with the window.
@@ -208,9 +209,9 @@ impl Player {
     }
 
     /// The window to sign in with is to open. That it does is known from here on: the one with this may close at once.
-    pub fn sign_in(&mut self) {
+    pub fn sign_in(&mut self, nest: Option<Nest>) {
         if !std::mem::replace(&mut self.tube.signing, true) {
-            self.order(Order::SignIn);
+            self.order(Order::SignIn(nest));
         }
     }
 

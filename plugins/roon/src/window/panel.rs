@@ -38,10 +38,12 @@ pub struct Place {
 pub(super) enum Tab {
     Words,
     Next,
+    /// The person's own, which only YouTube has.
+    Lists,
 }
 
 pub(super) struct Panel {
-    place: Place,
+    pub place: Place,
     /// It is to be seen: FinalTools opened it and did not close it since.
     open: bool,
     /// What FinalTools was told of the keys: see [`Board::stand`].
@@ -77,6 +79,9 @@ impl Board {
     /// FinalTools opened the panel again.
     pub fn again_open(&mut self, remote: Remote, cx: &mut Context<Self>) {
         self.leave_search(cx);
+        // They may be others by now.
+        self.lists.clear();
+        self.folded = true;
         (self.over, self.keys, self.setting, self.wrong) = (None, false, None, None);
         self.toast = None;
         if let Some(panel) = &mut self.panel {
@@ -94,6 +99,9 @@ impl Board {
         self.held = None;
         self.setting = None;
         self.player().let_go();
+        self.leave_page();
+        self.show_film(None);
+        self.watch(false);
         if let Some(panel) = &mut self.panel {
             panel.open = false;
         }
@@ -104,6 +112,7 @@ impl Board {
     /// from, and all of them while a hotkey is set by pressing it.
     pub fn stand(&mut self) {
         let back = self.over.is_some() || self.keys || self.finder.opened().is_some();
+        let back = back || self.signs || self.in_lists() && self.lists.depth() > 1;
         let keys = self.setting.is_some();
         let Some(panel) = self.panel.as_mut().filter(|p| p.open) else {
             return;
@@ -212,14 +221,17 @@ impl Board {
             (_, "right") if plain => self.turn_to_source(Source::YouTube, cx),
             (_, "pageup") => self.choose(-ROWS, cx),
             (_, "pagedown") => self.choose(ROWS, cx),
+            (_, "escape") if self.signs => self.leave_page(),
             (_, "escape" | "backspace") => self.escape(window, cx),
             (_, "tab") if query.is_empty() => {
-                if let Some(panel) = &mut self.panel {
-                    panel.tab = match panel.tab {
-                        Tab::Words => Tab::Next,
-                        Tab::Next => Tab::Words,
-                    };
-                }
+                let lists = self.tube().is_some();
+                let tab = self.panel.as_ref().map_or(Tab::Next, |p| p.tab);
+                let to = match tab {
+                    Tab::Words => Tab::Next,
+                    Tab::Next if lists => Tab::Lists,
+                    Tab::Next | Tab::Lists => Tab::Words,
+                };
+                self.turn_to(to, cx);
             }
             _ => return,
         }
@@ -248,6 +260,7 @@ impl Board {
             panel.tab = tab;
         }
         self.chosen = None;
+        self.follow_lists(cx);
         cx.notify();
     }
 
@@ -276,7 +289,10 @@ impl Board {
             let page = div().w(px(PAGE)).h_full().mx_auto().pt(px(12.)).flex();
             page.flex_col().child(body).into_any_element()
         };
-        let body = if self.keys {
+        (self.filmed, self.has_place) = (false, false);
+        let body = if self.signs {
+            self.page(window, cx)
+        } else if self.keys {
             page(self.hotkeys(cx))
         } else if !shown && !stays {
             page(self.before(view, cx))
@@ -289,9 +305,9 @@ impl Board {
         } else {
             let left = self.stage(shape, cx).into_any_element();
             let before = (!shown).then_some(view);
-            let right = self.right(before, live, window, cx);
             // As wide as it will be all the while, so that no line of the words breaks anew.
             let wide = window.viewport_size().width - px(then.left);
+            let right = self.right(before, live, wide.into(), window, cx);
             let right = div().w(wide).h_full().flex_none().flex().child(right);
             let right = right.opacity(self.came(cx));
             let right = div()
@@ -305,6 +321,10 @@ impl Board {
         };
         self.end_rows(chosen);
         self.stand();
+        if !self.filmed {
+            self.show_film(None);
+        }
+        self.watch(self.has_place);
         let tint = self.tint().color;
         let much = if theme::dark() { 0.14 } else { 0.1 };
         let (from, to) = (tint.opacity(much), tint.opacity(0.));
@@ -312,6 +332,7 @@ impl Board {
         let alone = place.is_none_or(|p| p.window.is_none());
         let remote = place.map(|p| p.remote.clone());
         let stand = place.and_then(|p| p.stand.clone());
+        let signs = self.signs;
         let all = div()
             .id("window")
             .relative()
@@ -337,7 +358,7 @@ impl Board {
             }))
             // The keyboard may be with another program, and this window cannot take it.
             .capture_any_mouse_down(move |_: &MouseDownEvent, _, _| {
-                if let Some(remote) = remote.as_ref().filter(|_| !alone) {
+                if let Some(remote) = remote.as_ref().filter(|_| !alone && !signs) {
                     remote.front();
                 }
             })
@@ -551,10 +572,34 @@ impl Board {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(picture),
+                    .relative()
+                    .child(picture)
+                    .children(self.film_over(shape, cx)),
             )
             .child(self.source_names(shape.broad, cx).mt(px(10.)))
             .child(under)
+    }
+
+    /// Puts the film over the cover once it is known where that is.
+    fn film_over(&mut self, shape: Shape, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let open = self.panel.as_ref().is_some_and(|p| p.open);
+        let seen = self.tube().is_some_and(|t| t.film);
+        self.has_place = open && self.tube().is_some() && shape.broad >= 1.;
+        self.filmed = seen && self.has_place;
+        let me = cx.entity();
+        self.filmed.then(|| {
+            canvas(
+                move |bounds, window, cx| {
+                    let at = super::lists::spot(bounds, 12., window);
+                    me.update(cx, |board, _| board.show_film(Some(at)));
+                },
+                |_, _, _, _| (),
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        })
     }
 
     fn progress(
@@ -704,11 +749,13 @@ impl Board {
         &mut self,
         before: Option<View>,
         live: bool,
+        wide: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let tab = self.panel.as_ref().map_or(Tab::Next, |p| p.tab);
         let settings = self.player().shown().and_then(|z| z.settings);
+        let lists = self.tube().is_some();
         let one = |of: Tab, id: &'static str, words: &'static str, cx: &mut Context<Self>| {
             let on = tab == of;
             let turn = cx.listener(move |board, _: &ClickEvent, _, cx| board.turn_to(of, cx));
@@ -716,7 +763,7 @@ impl Board {
                 .id(id)
                 .debug_selector(|| id.into())
                 .h(px(28.))
-                .px(px(16.))
+                .px(px(if lists { 12. } else { 16. }))
                 .flex()
                 .items_center()
                 .rounded(px(7.))
@@ -738,24 +785,29 @@ impl Board {
             .rounded(px(9.))
             .bg(theme::fill())
             .child(one(Tab::Words, "tab-words", "歌词", cx))
-            .child(one(Tab::Next, "tab-next", "接下来", cx));
-        let radio = settings.map(|s| self.radio(s, (icons::on_and_on, 32.), live, cx));
+            .child(one(Tab::Next, "tab-next", "接下来", cx))
+            .when(lists, |d| d.child(one(Tab::Lists, "tab-lists", "歌单", cx)));
+        // It is about what comes after all that plays next, and said under that too.
+        let radio = settings.filter(|_| !lists || tab == Tab::Next);
+        let radio = radio.map(|s| self.radio(s, (icons::on_and_on, 32.), live, cx));
+        let who = self.who(cx);
         let top = div()
             .h(px(54.))
             .flex_none()
-            .pl(px(28.))
+            .pl(px(if lists { 20. } else { 28. }))
             .pr(px(20.))
             .flex()
             .items_center()
             .gap(px(4.))
             .child(tabs)
             .child(div().flex_1())
-            .children(self.library_pill(cx))
             .children(radio)
+            .children(who)
             .child(self.more_button(cx));
         let body = match (before, tab) {
             (Some(view), _) => self.before(view, cx),
             (None, Tab::Words) => self.words(live, window, cx),
+            (None, Tab::Lists) => self.my_lists(wide, live, cx),
             (None, Tab::Next) => {
                 let (list, count) = self.next_up(live, cx);
                 let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));

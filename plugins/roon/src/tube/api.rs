@@ -62,6 +62,13 @@ impl Account {
     }
 }
 
+/// The person who signed in, as others see them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Who {
+    pub name: String,
+    pub image: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Song,
@@ -242,13 +249,8 @@ impl Client {
             ("Content-Type", "application/json".into()),
             ("Origin", SITE.into()),
         ];
-        let account = {
-            let about = lock(&self.about);
-            if about.rests.is_some_and(|until| Instant::now() < until) {
-                return Err(Wrong::Busy);
-            }
-            about.account.clone()
-        };
+        self.may_ask()?;
+        let account = lock(&self.about).account.clone();
         if let Some((account, proof)) = account.as_ref().and_then(|a| Some((a, a.proof(now)?))) {
             let cookies: Vec<String> = account
                 .0
@@ -267,9 +269,21 @@ impl Client {
             headers,
             body: Some(body.to_string().into_bytes()),
         };
-        match (self.fetch)(&ask) {
+        self.answer(&ask, account.is_some())
+    }
+
+    fn may_ask(&self) -> Result<(), Wrong> {
+        let rests = lock(&self.about).rests;
+        match rests.is_some_and(|until| Instant::now() < until) {
+            true => Err(Wrong::Busy),
+            false => Ok(()),
+        }
+    }
+
+    fn answer(&self, ask: &Ask, signed: bool) -> Result<Value, Wrong> {
+        match (self.fetch)(ask) {
             Some((200, answer)) => serde_json::from_slice(&answer).map_err(|_| Wrong::Silent),
-            Some((401, _)) if account.is_some() => Err(Wrong::SignedOut),
+            Some((401, _)) if signed => Err(Wrong::SignedOut),
             // It says so to those who signed in as well, and knows them all the same.
             Some((403 | 429, _)) => {
                 lock(&self.about).rests = Some(Instant::now() + REST);
@@ -386,6 +400,41 @@ impl Client {
         Ok(tracks(read(&self.ask("next", body)?)))
     }
 
+    /// The film to this song: the same song, heard and seen as in that. None when there is none.
+    pub fn film(&self, song: &Track) -> Result<Option<Track>, Wrong> {
+        self.may_ask()?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let version = version(now.map_or(0, |n| n.as_secs())).replacen('1', "2", 1);
+        // YouTube itself, which finds films better than its music does. It is not told who asks.
+        let body = json!({
+            "context": {"client": {"clientName": "WEB", "clientVersion": version, "hl": "zh-CN"}},
+            "query": format!("{} {} MV", song.artist, song.title),
+            // Videos only.
+            "params": "EgIQAQ==",
+        });
+        let ask = Ask {
+            url: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false".into(),
+            headers: vec![("Content-Type", "application/json".into())],
+            body: Some(body.to_string().into_bytes()),
+        };
+        Ok(film(&self.answer(&ask, false)?, song))
+    }
+
+    /// Who signed in: the name, and the picture as a key for [`Self::picture`].
+    pub fn who(&self) -> Result<Who, Wrong> {
+        let answer = self.ask("account/account_menu", json!({}))?;
+        let own = first(&answer, "activeAccountHeaderRenderer");
+        let name = clean(&text(&own["accountName"]));
+        match name.is_empty() {
+            true if knows(&answer) => Err(Wrong::Silent),
+            true => Err(Wrong::SignedOut),
+            false => Ok(Who {
+                name,
+                image: image(&own["accountPhoto"]),
+            }),
+        }
+    }
+
     /// A cover. `key` is what [`Track::image`] and [`List::image`] have.
     pub fn picture(&self, key: &str, side: Side) -> Option<Vec<u8>> {
         picture(key, side).into_iter().find_map(|url| {
@@ -451,6 +500,9 @@ fn on(of: &Value) -> Option<String> {
 }
 
 fn text(of: &Value) -> String {
+    if let Some(whole) = of["simpleText"].as_str() {
+        return whole.into();
+    }
     let runs = of["runs"].as_array().into_iter().flatten();
     runs.filter_map(|r| r["text"].as_str()).collect()
 }
@@ -521,6 +573,7 @@ fn row(of: &Value) -> Option<Found> {
             album: album.unwrap_or_default(),
             length: length(&text(fixed)).or(second.split(DOT).find_map(length)),
             image: image(&of["thumbnail"]),
+            film: is_film(of),
         }));
     }
     list(
@@ -553,7 +606,120 @@ fn next(of: &Value) -> Option<Found> {
         album: album(by).unwrap_or_default(),
         length: length(&text(&of["lengthText"])),
         image: image(&of["thumbnail"]),
+        film: is_film(of),
     }))
+}
+
+/// Whether something to play has a picture that moves. Of one that is not known it is not told.
+fn is_film(of: &Value) -> bool {
+    let kind = first(of, "musicVideoType").as_str();
+    kind.is_some_and(|k| k != "MUSIC_VIDEO_TYPE_ATV")
+}
+
+/// The film the musicians made to a song, among what YouTube found for it. None rather than another's.
+fn film(answer: &Value, song: &Track) -> Option<Track> {
+    fn look<'a>(of: &'a Value, found: &mut Vec<&'a Value>) {
+        match of {
+            Value::Object(all) => all.iter().for_each(|(name, value)| {
+                if name == "videoRenderer" {
+                    found.push(value);
+                } else {
+                    look(value, found);
+                }
+            }),
+            Value::Array(all) => all.iter().for_each(|v| look(v, found)),
+            _ => {}
+        }
+    }
+    let plain = |text: &str| {
+        let text = crate::win::in_script(&text.to_lowercase(), true);
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    // Of 「Lover (Remix)」 and 「晴天 - Live」 what comes before.
+    let name = |text: &str| {
+        let end = text.find(['(', '（', '[', '【']).filter(|n| *n > 0);
+        let own = text[..end.unwrap_or(text.len())].split(" - ").next();
+        plain(own.unwrap_or_default())
+    };
+    let (title, artist) = (name(&song.title), plain(&song.artist));
+    let own = plain(&song.title);
+    let mut found = Vec::new();
+    look(answer, &mut found);
+    let worth = |of: &Value| {
+        let (called, by) = (text(&of["title"]), text(&of["ownerText"]));
+        let called = plain(&called);
+        let has = |words: &[&str]| words.iter().any(|w| called.contains(w) && !own.contains(w));
+        let badges = of["ownerBadges"].to_string();
+        let artists = badges.contains("BADGE_STYLE_TYPE_VERIFIED_ARTIST");
+        let says = has(&["musicvideo", "mv", "official", "官方", "完整版"]);
+        let films = has(&["musicvideo", "mv"]);
+        let named = !title.is_empty() && called.contains(&title);
+        // One in another language, which only the musicians themselves may call it by.
+        let theirs = artists && films && !artist.is_empty() && plain(&by).contains(&artist);
+        let other = has(&[
+            "live",
+            "现场",
+            "演唱会",
+            "cover",
+            "翻唱",
+            "karaoke",
+            "伴奏",
+            "卡拉ok",
+            "lyric",
+            "歌词",
+            "动态歌词",
+            "teaser",
+            "预告",
+            "reaction",
+            "reacts",
+            "dance",
+            "舞蹈",
+            "practice",
+            "behind",
+            "花絮",
+            "making",
+            "audio",
+            "音频",
+            "sped",
+            "slowed",
+            "8d",
+            "hour",
+            "小时",
+            "remix",
+            "instrumental",
+            "tutorial",
+            "教学",
+            "shorts",
+            "visualizer",
+            "visualiser",
+        ]);
+        // What is far longer is a film with the song in it, and what is far shorter a part of one.
+        let fits = match (length(&text(&of["lengthText"])), song.length) {
+            (Some(film), Some(song)) => (0.7..2.5).contains(&(film / song)),
+            (Some(_), None) => true,
+            // Live just now.
+            (None, _) => false,
+        };
+        let known = artists || badges.contains("BADGE_STYLE_TYPE_VERIFIED");
+        let right = fits && !other && (named || theirs) && (artists || says && known);
+        right.then_some(u8::from(films) * 2 + u8::from(artists) * 2 + u8::from(named))
+    };
+    let mut best: Option<(u8, &Value)> = None;
+    for of in found {
+        // Among those as good, YouTube's own first.
+        if let Some(worth) = worth(of).filter(|w| best.is_none_or(|b| *w > b.0)) {
+            best = Some((worth, of));
+        }
+    }
+    let of = best?.1;
+    Some(Track {
+        id: of["videoId"].as_str().filter(|i| is_song(i))?.into(),
+        length: length(&text(&of["lengthText"])),
+        film: true,
+        ..song.clone()
+    })
 }
 
 fn list(to: &Value, title: String, subtitle: &str, image: Option<String>) -> Option<List> {
@@ -603,7 +769,7 @@ fn picture(key: &str, side: Side) -> Vec<String> {
         // The others have black bars. Not every film has the large one.
         let sizes = match side {
             Side::Large => &["hq720.jpg", "mqdefault.jpg"][..],
-            Side::Small => &["mqdefault.jpg"],
+            Side::Middle | Side::Small => &["mqdefault.jpg"],
         };
         return sizes.iter().map(|s| format!("{key}/{s}")).collect();
     }
@@ -617,6 +783,69 @@ fn picture(key: &str, side: Side) -> Vec<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// What YouTube has of one that was found: `badge` is its owner's.
+    pub fn video(id: &str, title: &str, by: &str, badge: &str, length: &str) -> Value {
+        json!({"videoRenderer": {
+            "videoId": id.repeat(11),
+            "title": {"runs": [{"text": title}]},
+            "ownerText": {"runs": [{"text": by}]},
+            "ownerBadges": [{"metadataBadgeRenderer": {"style": badge}}],
+            "lengthText": {"simpleText": length},
+        }})
+    }
+
+    #[test]
+    fn a_song_has_the_film_its_musicians_made() {
+        const ARTIST: &str = "BADGE_STYLE_TYPE_VERIFIED_ARTIST";
+        const KNOWN: &str = "BADGE_STYLE_TYPE_VERIFIED";
+        let song = Track {
+            id: "s".repeat(11),
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            length: Some(269.0),
+            ..Track::default()
+        };
+        let of = |all: &[Value]| film(&json!({ "contents": all }), &song).map(|f| f.id);
+        let own = video(
+            "a",
+            "周杰倫 Jay Chou【晴天 Sunny Day】-Official Music Video",
+            "周杰倫 Jay Chou",
+            ARTIST,
+            "4:43",
+        );
+        let found = film(&json!([own]), &song).unwrap();
+        // It is shown as the song it is to.
+        assert_eq!(
+            (found.title, found.film, found.length),
+            ("晴天".into(), true, Some(283.0))
+        );
+        for other in [
+            video(
+                "b",
+                "周杰倫 晴天 Live 演唱会",
+                "周杰倫 Jay Chou",
+                ARTIST,
+                "4:43",
+            ),
+            video("b", "晴天 MV", "somebody", "", "4:43"),
+            video("b", "晴天 MV 歌词", "KKBOX", KNOWN, "4:43"),
+            video("b", "晴天 Official MV", "周杰倫 Jay Chou", ARTIST, "59:00"),
+            video(
+                "b",
+                "稻香 Official Lyric Video",
+                "周杰倫 Jay Chou",
+                ARTIST,
+                "3:43",
+            ),
+        ] {
+            assert_eq!(of(std::slice::from_ref(&other)), None, "{other}");
+            assert_eq!(of(&[other, own.clone()]), Some("a".repeat(11)));
+        }
+        let labels = video("c", "晴天 Official MV", "杰威爾音樂", KNOWN, "4:29");
+        assert_eq!(of(std::slice::from_ref(&labels)), Some("c".repeat(11)));
+        assert_eq!(of(&[labels, own]), Some("a".repeat(11)));
+    }
 
     const GOOGLE: &str = "https://yt3.googleusercontent.com";
 
@@ -685,6 +914,7 @@ pub mod tests {
             album: "潮汐".into(),
             length: Some(3831.0),
             image: Some(format!("{GOOGLE}/abcdefghijk")),
+            film: false,
         };
         assert_eq!(read(&answer), [Found::Track(expected)]);
         // What cannot be played has no id, and what leads nowhere is nothing.
