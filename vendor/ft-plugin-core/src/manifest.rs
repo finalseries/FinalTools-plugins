@@ -60,6 +60,10 @@ pub struct Manifest {
     /// own.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub panel: bool,
+    /// Whether a plug-in without a panel puts its window where a panel would be ([`crate::ui::Kind::Window`]). A host from
+    /// before this passes it over, and the window is one like any other there.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub hosted: bool,
     /// Whether it is kept running with FinalTools, unless the person turns that off.
     #[serde(default, skip_serializing_if = "is_no")]
     pub background: bool,
@@ -123,6 +127,7 @@ pub struct Plugin {
     pub amounts: Vec<String>,
     pub entry: String,
     pub panel: bool,
+    pub hosted: bool,
     pub background: bool,
     pub large: bool,
     pub gauges: bool,
@@ -132,6 +137,11 @@ pub struct Plugin {
 }
 
 impl Plugin {
+    /// Whether choosing it opens a panel in this host: one it describes, or one with its own window in it.
+    pub fn opens_panel(&self) -> bool {
+        self.panel || self.hosted
+    }
+
     /// The manifest this plug-in decodes from again.
     pub fn to_manifest(&self) -> Manifest {
         Manifest {
@@ -146,6 +156,7 @@ impl Plugin {
             entry: self.entry.clone(),
             permissions: Value::Null,
             panel: self.panel,
+            hosted: self.hosted,
             background: self.background,
             large: self.large,
             gauges: self.gauges,
@@ -378,6 +389,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         amounts: m.amounts.clone(),
         entry: m.entry.clone(),
         panel: m.panel,
+        hosted: m.hosted,
         background: m.background,
         large: m.large,
         gauges: m.gauges,
@@ -419,6 +431,7 @@ mod tests {
             entry: "echo.exe".into(),
             permissions: Value::Null,
             panel: true,
+            hosted: true,
             background: true,
             large: true,
             gauges: true,
@@ -469,7 +482,7 @@ mod tests {
         let p = decode(&encode(&good())).unwrap();
         assert_eq!(p.id, "echo");
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
-        assert_eq!((p.panel, p.background, p.large, p.gauges, p.strip), (true, true, true, true, true));
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.gauges, p.strip), (true, true, true, true, true, true));
         assert_eq!(p.to_manifest(), good());
     }
 
@@ -477,7 +490,7 @@ mod tests {
     fn the_smallest_manifest_has_a_panel_no_background_and_no_icon() {
         let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#;
         let p = decode(text).unwrap();
-        assert_eq!((p.panel, p.background, p.large, p.gauges, p.strip), (true, false, false, false, false));
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.gauges, p.strip), (true, false, false, false, false, false));
         assert_eq!(encode(&p.to_manifest()).matches("background").count(), 0, "what is as usual is not written");
         assert_eq!(encode(&p.to_manifest()).matches("large").count(), 0);
         assert_eq!(encode(&p.to_manifest()).matches("gauges").count(), 0);

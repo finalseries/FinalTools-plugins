@@ -27,7 +27,8 @@ pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 pub enum ToProcess {
     /// The first message. `data_dir` is the plug-in's own folder, there already. `gauges`: this host takes
     /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it. `strip`: so
-    /// with [`crate::protocol::FromPlugin::Strip`].
+    /// with [`crate::protocol::FromPlugin::Strip`]. `hosted`: so with [`crate::ui::Kind::Window`] and
+    /// [`crate::protocol::FromPlugin::Front`]. `host`: the number of the host's process, which alone is then let come to the front.
     Hello {
         api: u32,
         data_dir: String,
@@ -36,6 +37,10 @@ pub enum ToProcess {
         gauges: bool,
         #[serde(default)]
         strip: bool,
+        #[serde(default)]
+        hosted: bool,
+        #[serde(default)]
+        host: u32,
     },
     /// The person changed the theme.
     Theme { dark: bool },
@@ -142,7 +147,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, hosted: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

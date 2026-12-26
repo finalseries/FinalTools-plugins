@@ -52,6 +52,8 @@ pub enum Action {
     /// Show this over the input window with the bytes of its picture, in place of the one before, or nothing. With a panel open or
     /// not.
     Strip(Option<(Box<Strip>, Vec<u8>)>),
+    /// The panel, a window of the plug-in's own, was pressed behind another program: the input window comes to the front.
+    Front,
     /// The plug-in is done with its panel: close it.
     Close,
 }

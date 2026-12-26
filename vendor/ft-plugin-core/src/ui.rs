@@ -159,6 +159,23 @@ pub enum Kind {
         #[serde(default = "yes")]
         enabled: bool,
     },
+    /// A window of the plug-in's own as the whole panel: only the root of a tree. For what the components cannot draw; for the
+    /// person it is the panel, for the host puts it there, moves it with the input window and shows and hides it. `window` is
+    /// its handle, of the plug-in's own process, top-level and without a frame. The host's ground shows where it is transparent. It is
+    /// never active and never has the keyboard: what is typed in the input box is told as for any panel, and the keys the box has
+    /// no use for as [`Event::Key`]. `height` is what it takes under the input row, in logical units, unless the manifest
+    /// says `large`. With `back` Esc, and Backspace on the empty box, are told too instead of closing the panel: there is
+    /// something in the plug-in to go back from. With `keys` every key is told, and the box takes none, for a plug-in that asks for
+    /// a shortcut: only Alt+F4 is still the host's.
+    Window {
+        window: u64,
+        #[serde(default)]
+        height: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        back: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        keys: bool,
+    },
     /// Text of any number of lines the person edits, `lines` of them in sight. Its breaks are `\n` alone, both ways. Each
     /// change is [`Event::Changed`]; Enter is a new line, and Ctrl+Enter is [`Event::Submitted`] on a panel without
     /// [`Kind::Actions`], whose first action it is otherwise.
@@ -465,6 +482,24 @@ pub enum Event {
     /// Enter in the input box, with the text there; and the Enter or click that opened the panel, when text followed the
     /// keyword. The same text was told as [`crate::protocol::ToPlugin::Input`] before.
     Entered { text: String },
+    /// A key pressed in the input box over the plug-in's own window ([`Kind::Window`]) that the box has no use for: the arrows up
+    /// and down, Page Up and Down, Enter, Tab, F1 to F24 and what is held with Ctrl or Alt and edits no text; on the empty box
+    /// Left, Right, Home, End, Delete and Space too; and Esc and Backspace as `back` says. `key` is in lower case: `up`,
+    /// `pagedown`, `enter`, `space`, `f5`, `l`. `held`: it repeats while it is held down. Every key while the tree says `keys`, and
+    /// only then one with the Windows key, `win`.
+    Key {
+        key: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ctrl: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        alt: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        shift: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        win: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        held: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +541,8 @@ pub enum Fault {
     Choice(String),
     /// More tiles than [`MAX_TILES`], no columns or more than [`MAX_COLUMNS`], or a `chosen` that is none of the tiles.
     Gallery(String),
+    /// A window of no handle, or one that is not the whole tree.
+    Window(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
     /// No dials or more than [`MAX_DIALS`]; one with more rings, lines or buttons than it may have, a ring over 100, or a
@@ -547,6 +584,11 @@ fn text_ok(s: &str, max: usize) -> bool {
 }
 
 impl Tree {
+    /// Whether the panel is a window of the plug-in's own.
+    pub fn is_window(&self) -> bool {
+        matches!(self.root.kind, Kind::Window { .. })
+    }
+
     /// Whether slider `id` is there, enabled, and reaches `value`. What the person set on an older tree counts no more
     /// otherwise. By its range alone: a number between two steps is a slider's too, for a tree may say one and the keys go
     /// on from there.
@@ -782,6 +824,11 @@ impl Node {
                 let fits = |from: f32, long: f32| (0.0..1.0).contains(&from) && long > 0.0 && from + long <= 1.0;
                 if spots.len() > MAX_SPOTS || !spots.iter().all(|s| fits(s.x, s.width) && fits(s.y, s.height)) {
                     return Err(Fault::Spots(self.id.clone()));
+                }
+            }
+            Kind::Window { window, .. } => {
+                if *window == 0 || depth > 1 {
+                    return Err(Fault::Window(self.id.clone()));
                 }
             }
             Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
@@ -1030,6 +1077,20 @@ mod tests {
         assert_eq!(gallery(vec![tile("a"), tile("a")], 2, "").check(), Err(Fault::Duplicate("a".into())));
         let plain: Tree = serde_json::from_str(r#"{"root":{"id":"g","kind":"gallery","columns":2,"tiles":[{"id":"a"}]}}"#).unwrap();
         assert_eq!(plain.root.kind, Kind::Gallery { tiles: vec![Tile { id: "a".into(), picture: None, label: String::new(), state: TileState::Ready }], columns: 2, chosen: String::new() });
+    }
+
+    #[test]
+    fn a_window_is_the_whole_panel() {
+        let window = |window| node("w", Kind::Window { window, height: 300, back: false, keys: false });
+        let alone = Tree { root: window(7) };
+        assert_eq!(alone.check(), Ok(()));
+        assert!(alone.is_window());
+        assert_eq!(Tree { root: window(0) }.check(), Err(Fault::Window("w".into())));
+        assert_eq!(Tree { root: column("c", vec![window(7)]) }.check(), Err(Fault::Window("w".into())));
+        let short: Kind = serde_json::from_str(r#"{"kind":"window","window":7}"#).unwrap();
+        assert_eq!(short, Kind::Window { window: 7, height: 0, back: false, keys: false });
+        let key = Event::Key { key: "up".into(), ctrl: false, alt: false, shift: false, win: false, held: false };
+        assert_eq!(serde_json::to_string(&key).unwrap(), r#"{"kind":"key","key":"up"}"#);
     }
 
     #[test]

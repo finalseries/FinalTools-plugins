@@ -23,6 +23,9 @@ pub(crate) struct Link {
     dark: AtomicBool,
     gauges: bool,
     strip: bool,
+    hosted: bool,
+    /// The host's process.
+    host: u32,
     quitting: Arc<AtomicBool>,
 }
 
@@ -63,6 +66,21 @@ impl Link {
         self.strip
     }
 
+    pub(crate) fn is_hosted(&self) -> bool {
+        self.hosted
+    }
+
+    /// The one that is in front, or was pressed last, has this to give, here to the host alone. Until the person does something else.
+    pub(crate) fn let_come_forward(&self) {
+        // Neither no number nor the one that means every process.
+        if !matches!(self.host, 0 | u32::MAX) {
+            // SAFETY: a call by value. Refused, the host's window stays behind, and nothing depends on it.
+            unsafe {
+                AllowSetForegroundWindow(self.host);
+            }
+        }
+    }
+
     pub(crate) fn quitting(&self) -> bool {
         self.quitting.load(Ordering::Relaxed)
     }
@@ -75,6 +93,11 @@ extern "system" {
     fn GetStdHandle(which: u32) -> Handle;
     fn SetStdHandle(which: u32, handle: Handle) -> i32;
     fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn AllowSetForegroundWindow(process: u32) -> i32;
 }
 
 /// Takes one of the two pipes for this module alone: what the plug-in or a crate of its prints goes nowhere instead of
@@ -105,9 +128,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, hosted, host: of_host, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, hosted, host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();

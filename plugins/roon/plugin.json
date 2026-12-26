@@ -2,13 +2,15 @@
   "api": 2,
   "id": "roon",
   "name": "Roon 播放器",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": "FinalTools",
-  "description": "Roon 的迷你播放器：看正在播放的歌曲和封面，搜索并播放，简体和繁体一起找；暂停、切歌、拖动进度和音量，看接下来放什么，选在哪个音箱播放，或让几个音箱一起播放。叫出 FinalTools 时，正在播放的音乐就在输入框上方，可以直接暂停、切歌和换音箱，也可以显示歌词（要自己打开，会把歌名、歌手、专辑和时长发给 lrclib.net 查找）。窗口可以收成小小一块，也可以一直在最前面。可以设全局快捷键，不打开窗口就暂停和切歌。为此会在后台运行，并和 Roon Server 保持连线。需要局域网里有 Roon Server，第一次使用要在 Roon 的扩展设置里启用。不是 Roon Labs 的产品。",
+  "description": "Roon 的播放器，就在 FinalTools 的面板里：看正在播放的歌曲、封面和歌词，搜索并播放，简体和繁体一起找；暂停、切歌、拖动进度和音量，看接下来放什么，选在哪个音箱播放，或让几个音箱一起播放。叫出 FinalTools 时，正在播放的音乐就在输入框上方，可以直接暂停、切歌和换音箱。歌词要自己打开，会把歌名、歌手、专辑和时长发给 lrclib.net 查找。可以收成一直在最前面的小窗口，也可以设全局快捷键，不打开面板就暂停和切歌。为此会在后台运行，并和 Roon Server 保持连线。需要局域网里有 Roon Server，第一次使用要在 Roon 的扩展设置里启用。不是 Roon Labs 的产品。",
   "keywords": ["roon", "音乐"],
   "entry": "roon.exe",
   "background": true,
   "strip": true,
   "panel": false,
+  "hosted": true,
+  "large": true,
   "icon": "icon.png"
 }

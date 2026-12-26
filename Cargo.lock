@@ -4116,7 +4116,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
