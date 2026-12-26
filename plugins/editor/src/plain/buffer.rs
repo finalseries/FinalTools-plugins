@@ -201,12 +201,12 @@ impl Buffer {
         let Some(change) = self.done.pop() else {
             return false;
         };
+        // The preceding change's end is only needed if typing resumes here.
+        self.last_end = None;
         let end = after(change.from, &change.new);
         self.put(change.from..end, &change.gone);
         (self.anchor, self.caret) = change.was;
         self.revision = change.numbers.0;
-        // The preceding change's end is only needed if typing resumes here.
-        self.last_end = None;
         self.undone.push(change);
         true
     }
