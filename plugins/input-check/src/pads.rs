@@ -4,13 +4,13 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::XboxController::*;
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use crate::book::Book;
 use crate::state::{button, Battery, Pad, PadId, Report, When};
+use crate::win::Place;
 
 const SLOTS: usize = XUSER_MAX_COUNT as usize;
 /// To ask for a pad that is not there takes long, and is done this often.
@@ -19,8 +19,8 @@ const BATTERY: Duration = Duration::from_secs(10);
 const SHAKE: Duration = Duration::from_millis(400);
 
 enum Ask {
-    /// The window, if it is in front.
-    Front(Option<isize>),
+    /// Where the test has the keyboard, if it does.
+    Front(Option<Place>),
     /// A pad, and which of its motors.
     Shake(u32, usize),
 }
@@ -35,8 +35,8 @@ impl Pads {
         Pads(tx)
     }
 
-    pub fn front(&self, window: Option<HWND>) {
-        let _ = self.0.send(Ask::Front(window.map(|w| w.0 as isize)));
+    pub fn front(&self, place: Option<Place>) {
+        let _ = self.0.send(Ask::Front(place));
     }
 
     pub fn shake(&self, slot: u32, side: usize) {
@@ -69,9 +69,11 @@ impl Drop for Beat {
 
 struct Thread {
     book: Book,
-    front: Option<isize>,
+    front: Option<Place>,
     /// The number of the last report of each pad that is there.
     last: [Option<u32>; SLOTS],
+    /// Those that were asked since the test has the keyboard.
+    asked: [bool; SLOTS],
     /// Until when each motor runs.
     shake: [[Option<Instant>; 2]; SLOTS],
     looked: Option<Instant>,
@@ -86,6 +88,7 @@ impl Thread {
             book,
             front: None,
             last: [None; SLOTS],
+            asked: [false; SLOTS],
             shake: [[None; 2]; SLOTS],
             looked: None,
             battery: None,
@@ -118,6 +121,7 @@ impl Thread {
                 Ok(Ask::Front(front)) => {
                     self.front = front;
                     self.looked = None;
+                    self.asked = [false; SLOTS];
                     self.beat = front.and_then(|_| Beat::new());
                     if front.is_none() {
                         self.still();
@@ -140,8 +144,8 @@ impl Thread {
     fn ask(&mut self) {
         let now = Instant::now();
         self.stop(now);
-        // SAFETY: only asks. The window that comes to the front next is told of later than what is done there.
-        if Some(unsafe { GetForegroundWindow() }.0 as isize) != self.front {
+        // The window that comes to the front next is told of later than what is done there.
+        if !self.front.is_some_and(Place::holds) {
             return;
         }
         let due = |last: Option<Instant>, each| last.is_none_or(|l| now - l >= each);
@@ -166,6 +170,7 @@ impl Thread {
         let mut state = XINPUT_STATE::default();
         // SAFETY: the structure outlives the call.
         if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+            self.asked[slot] = false;
             if self.last[slot].take().is_some() {
                 self.book.write(|s| s.pad_left(id));
             }
@@ -180,8 +185,12 @@ impl Thread {
         let at = Instant::now();
         let tick = (at - self.began).as_millis() as u32;
         let says = report(&state.Gamepad);
-        self.book
-            .write(|s| s.pad_says(id, says, reports, When { at, tick }));
+        let when = When { at, tick };
+        let first = !std::mem::replace(&mut self.asked[slot], true);
+        self.book.write(|s| match first {
+            true => s.pad_is(id, says, when),
+            false => s.pad_says(id, says, reports, when),
+        });
         if battery {
             let level = level(slot as u32);
             self.book.write(|s| s.battery(id, level));

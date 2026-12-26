@@ -23,7 +23,7 @@ impl Hand {
 }
 
 /// `look` is a device, and after it with `,` between them: `fine` for one without faults, `other` for a pad that is no
-/// Xbox pad, `list` for the list.
+/// Xbox pad, `list` for the list. `open` is what is seen once the keyboard was given back, and `panel` as it is in FinalTools.
 pub fn fill(book: &Book, look: &str) {
     let has = |what: &str| look.split(',').any(|w| w == what);
     let began = Instant::now() - Duration::from_secs(60);
@@ -38,6 +38,12 @@ pub fn fill(book: &Book, look: &str) {
             mouse(s, &mut hand, has("fine"));
         } else if has("pad") {
             pad(s, &mut hand, has("fine"), has("other"));
+        } else if has("open") {
+            keyboard(s, &mut hand, has("fine"));
+            mouse(s, &mut hand, has("fine"));
+            if has("fine") {
+                pad(s, &mut hand, true, false);
+            }
         }
         true
     });
