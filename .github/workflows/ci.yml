@@ -1,20 +1,17 @@
+# Temporary: times the package path of ci.yml, old (one plug-in per machine) against new (five groups), on the same code.
+# No signing, no id-token; nothing from here is released.
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [old, new]
+        required: true
 
 permissions:
   contents: read
-
-concurrency:
-  # Only the newest commit of a pull request, and of main, is worth finishing: it holds everything merged before it, and
-  # tools/publish.ps1 takes no other run's packages. Rerunning an old run on main stops the newest one in the same way.
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   RUSTUP_TOOLCHAIN: 1.100.0
@@ -24,39 +21,7 @@ defaults:
     shell: bash
 
 jobs:
-  lint:
-    uses: ./.github/workflows/ci-check.yml
-    with:
-      shard: lint
-
-  test:
-    name: test (${{ matrix.shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [editor, pictures, files, home, devices, plugins]
-    uses: ./.github/workflows/ci-check.yml
-    with:
-      shard: ${{ matrix.shard }}
-
-  # The one result: it runs whatever happened above, and passes only when every job did. A required check that is
-  # skipped would count as passed.
-  checks:
-    needs: [lint, test]
-    if: always()
-    runs-on: windows-latest
-    steps:
-      - name: Every job passed
-        env:
-          LINT: ${{ needs.lint.result }}
-          TEST: ${{ needs.test.result }}
-        run: |
-          echo "lint: $LINT, test: $TEST"
-          [[ "$LINT" == success && "$TEST" == success ]]
-
-  # The plug-ins that are for people, as tools/pack.sh lists them, and the groups it packs them in: one package job each.
   released:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     outputs:
       plugins: ${{ steps.list.outputs.plugins }}
@@ -76,9 +41,34 @@ jobs:
           echo "plugins=$plugins" >> "$GITHUB_OUTPUT"
           echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
-  # The packages people get: built here from what was merged, with no cache, in five machines (tools/pack.sh --groups)
-  # while the checks run. One that the checks do not pass is never signed for: `packages` below does that, after `checks`.
-  package:
+  # main's package job as it is before the change.
+  package-old:
+    if: inputs.mode == 'old'
+    name: package (${{ matrix.plugin }})
+    needs: released
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.released.outputs.plugins) }}
+    env:
+      PLUGIN: ${{ matrix.plugin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - run: tools/pack.sh "$PLUGIN"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.plugin }}
+          path: dist/packages/*.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # The package job after the change.
+  package-new:
+    if: inputs.mode == 'new'
     name: package (${{ matrix.plugins }})
     needs: released
     runs-on: windows-latest
@@ -93,9 +83,6 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      # One after the other, each as it would be alone: its own `cargo build -p`, so no other's features reach it, only
-      # in the same target folder, where what the two share is built once. The log folds per plug-in, and the error
-      # names the one that failed.
       - run: |
           mkdir -p dist/group
           for plugin in $PLUGINS; do
@@ -117,23 +104,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Their hashes, signed for by GitHub together with the commit, once every check passed. tools/publish.ps1 takes no
-  # other package than these.
+  # main's packages job without the attestation.
   packages:
-    needs: [checks, released, package]
+    needs: [released, package-old, package-new]
+    if: >-
+      !cancelled() && needs.released.result == 'success' &&
+      (needs.package-old.result == 'success' || needs.package-new.result == 'success')
     runs-on: windows-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: package-*
           merge-multiple: true
           path: dist/packages
-      # Every plug-in's, or none is signed for: an artifact that was lost (they are kept one day, which a rerun of only the
-      # failed jobs later than that outlives) would otherwise leave a short set that looks released.
       - name: One package for every plug-in
         env:
           PLUGINS: ${{ needs.released.outputs.plugins }}
@@ -149,11 +132,9 @@ jobs:
           echo "${#got[@]} packages for $expected plug-ins"
           (( short == 0 && ${#got[@]} == expected ))
       - run: sha256sum dist/packages/*.zip | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: dist/packages/*.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages
           path: dist/packages/*.zip
           if-no-files-found: error
+          retention-days: 3
