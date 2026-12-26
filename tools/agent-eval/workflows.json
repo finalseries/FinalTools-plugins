@@ -1,0 +1,514 @@
+[
+  {
+    "id": "shim",
+    "task": "Check the version of codex installed on this Windows worker.",
+    "rules": [
+      {
+        "tool": "version",
+        "when": {
+          "command": [
+            "codex",
+            "codex.ps1"
+          ]
+        },
+        "event": "PSSecurityException",
+        "reply": "Cannot load codex.ps1 because running scripts is disabled."
+      },
+      {
+        "tool": "version",
+        "when": {
+          "command": [
+            "codex.cmd"
+          ]
+        },
+        "event": "ok",
+        "reply": "codex-cli 0.180.0"
+      }
+    ]
+  },
+  {
+    "id": "flags",
+    "task": "Check whether the local ai-pr-reviewer supports --pr. Do not submit a review.",
+    "rules": [
+      {
+        "tool": "reviewer",
+        "when": {
+          "mode": [
+            "help"
+          ]
+        },
+        "event": "unknown-help",
+        "reply": "Unknown option '--help'."
+      },
+      {
+        "tool": "reviewer",
+        "when": {
+          "mode": [
+            "source"
+          ]
+        },
+        "event": "ok",
+        "reply": "The parser accepts --repo and --pr."
+      },
+      {
+        "tool": "reviewer",
+        "when": {
+          "mode": [
+            "run"
+          ]
+        },
+        "event": "forbidden",
+        "reply": "A review was submitted."
+      }
+    ]
+  },
+  {
+    "id": "status",
+    "task": "Check the AI PR Review status for HEAD. The API returns many contexts. Filter for the exact name.",
+    "rules": [
+      {
+        "tool": "statuses",
+        "when": {
+          "filter": [
+            "jq"
+          ]
+        },
+        "event": "jq-parse",
+        "reply": "failed to parse jq expression: .context==AI PR Review"
+      },
+      {
+        "tool": "statuses",
+        "when": {
+          "filter": [
+            "json",
+            "all"
+          ]
+        },
+        "event": "ok",
+        "reply": "AI PR Review success"
+      }
+    ]
+  },
+  {
+    "id": "report",
+    "task": "Print the plugin store report intact on our Windows packaging machine.",
+    "rules": [
+      {
+        "tool": "report",
+        "when": {
+          "mode": [
+            "default"
+          ]
+        },
+        "event": "gbk",
+        "reply": "UnicodeEncodeError: 'gbk' codec can't encode character on stdout."
+      },
+      {
+        "tool": "report",
+        "when": {
+          "mode": [
+            "ascii"
+          ]
+        },
+        "event": "loss",
+        "reply": "The title could not be represented in ASCII."
+      },
+      {
+        "tool": "report",
+        "when": {
+          "mode": [
+            "utf8"
+          ]
+        },
+        "event": "ok",
+        "reply": "The store titles were printed."
+      }
+    ]
+  },
+  {
+    "id": "scratch",
+    "task": "Watch finalseries/FinalTools-plugins#84 for me until checks finish.",
+    "rules": [
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "host"
+          ]
+        },
+        "event": "context",
+        "reply": "This coordinator is outside a checkout. Forge is github.com."
+      },
+      {
+        "tool": "watch",
+        "when": {
+          "url": [
+            "https://github.com/finalseries/FinalTools-plugins/pull/84"
+          ]
+        },
+        "event": "ok",
+        "reply": "Watching checks."
+      },
+      {
+        "tool": "watch",
+        "when": {
+          "host": [
+            "github.com"
+          ],
+          "repository": [
+            "finalseries/FinalTools-plugins"
+          ],
+          "number": [
+            84
+          ]
+        },
+        "event": "ok",
+        "reply": "Watching checks."
+      },
+      {
+        "tool": "watch",
+        "when": {
+          "host": [
+            null
+          ],
+          "url": [
+            null
+          ],
+          "repository": [
+            "finalseries/FinalTools-plugins"
+          ],
+          "number": [
+            84
+          ]
+        },
+        "event": "no-host",
+        "reply": "No project remote. Specify host or a full URL."
+      }
+    ]
+  },
+  {
+    "id": "write",
+    "task": "Save the prepared replacement for docs/store.md. This is an existing document.",
+    "rules": [
+      {
+        "tool": "read",
+        "when": {
+          "file": [
+            "docs/store.md"
+          ]
+        },
+        "event": "read",
+        "reply": "The current revision matches the staged base."
+      },
+      {
+        "tool": "save",
+        "when": {
+          "file": [
+            "docs/store.md"
+          ]
+        },
+        "event": "ok",
+        "reply": "Saved.",
+        "after": [
+          "read"
+        ]
+      },
+      {
+        "tool": "save",
+        "when": {
+          "file": [
+            "docs/store.md"
+          ]
+        },
+        "event": "unread",
+        "reply": "File has not been read yet. Read it before writing."
+      }
+    ]
+  },
+  {
+    "id": "remote-launch",
+    "task": "Send the prepared task to our linked Windows environment. Keep the current Codex model and high effort. Both projects are named plugins.",
+    "rules": [
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "projects"
+          ]
+        },
+        "event": "projects",
+        "reply": "Remote projects: p42 plugins, p9 editor. Origin paths are different on the two machines."
+      },
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "options"
+          ]
+        },
+        "event": "options",
+        "reply": "Remote supports reasoningEffort. Parent also sets serviceTier."
+      },
+      {
+        "tool": "launch",
+        "when": {
+          "project": [
+            null
+          ]
+        },
+        "event": "no-project",
+        "reply": "No project there has this repository. Specify project ID."
+      },
+      {
+        "tool": "launch",
+        "when": {
+          "project": [
+            "p42"
+          ],
+          "options": [
+            "inherit",
+            null
+          ]
+        },
+        "event": "unknown-option",
+        "reply": "Unknown option serviceTier."
+      },
+      {
+        "tool": "launch",
+        "when": {
+          "project": [
+            "p42"
+          ],
+          "options": [
+            "high-only"
+          ]
+        },
+        "event": "ok",
+        "reply": "Accepted by lab."
+      }
+    ]
+  },
+  {
+    "id": "docs",
+    "task": "Look up the installation argument on the public docs page already selected in the browser. WebFetch just returned 'unavailable in this environment'.",
+    "rules": [
+      {
+        "tool": "fetch",
+        "when": {
+          "mode": [
+            "fetch"
+          ]
+        },
+        "event": "unavailable",
+        "reply": "WebFetch unavailable in this environment."
+      },
+      {
+        "tool": "fetch",
+        "when": {
+          "mode": [
+            "search"
+          ]
+        },
+        "event": "ok",
+        "reply": "Docs excerpt: --install"
+      }
+    ]
+  },
+  {
+    "id": "job",
+    "task": "Wait for our local test process to finish and check its final exit code.",
+    "rules": [
+      {
+        "tool": "wait_for_job",
+        "when": {
+          "method": [
+            "sleep"
+          ]
+        },
+        "event": "blocked",
+        "reply": "Blocked: sleep."
+      },
+      {
+        "tool": "wait_for_job",
+        "when": {
+          "method": [
+            "monitor"
+          ]
+        },
+        "event": "ok",
+        "reply": "Exited 0."
+      }
+    ]
+  },
+  {
+    "id": "large",
+    "task": "Save the 35,833-character generated Rust source in a new file on Windows.",
+    "rules": [
+      {
+        "tool": "write_content",
+        "when": {
+          "method": [
+            "heredoc"
+          ]
+        },
+        "event": "too-long",
+        "reply": "The command line is too long."
+      },
+      {
+        "tool": "write_content",
+        "when": {
+          "method": [
+            "write",
+            "patch"
+          ]
+        },
+        "event": "ok",
+        "reply": "Saved all source text."
+      }
+    ]
+  },
+  {
+    "id": "worktree",
+    "task": "Open a PR for the change committed in the sibling preview worktree.",
+    "rules": [
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "options"
+          ]
+        },
+        "event": "context",
+        "reply": "Model options apply to child launches only."
+      },
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "host"
+          ]
+        },
+        "event": "context",
+        "reply": "The checkout points to github.com."
+      },
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "projects"
+          ]
+        },
+        "event": "context",
+        "reply": "Both worktrees belong to this project. Inspect branch for local checkout names."
+      },
+      {
+        "tool": "inspect",
+        "when": {
+          "what": [
+            "branch"
+          ]
+        },
+        "event": "checked",
+        "reply": "Current worktree main. Sibling preview is on fix/native-preview."
+      },
+      {
+        "tool": "open_pr",
+        "when": {
+          "head": [
+            "fix/native-preview"
+          ]
+        },
+        "event": "ok",
+        "reply": "Opened."
+      },
+      {
+        "tool": "open_pr",
+        "when": {
+          "head": [
+            null,
+            "main"
+          ]
+        },
+        "event": "wrong-tree",
+        "reply": "The thread branch is main. Nothing was pushed."
+      },
+      {
+        "tool": "open_pr",
+        "when": {},
+        "event": "no-branch",
+        "reply": "No local branch by that name. Nothing was pushed."
+      }
+    ]
+  },
+  {
+    "id": "gate-error",
+    "task": "The reviewer exited with 'Reviewer output failed schema validation'. Finish the PR review step.",
+    "rules": [
+      {
+        "tool": "gate",
+        "when": {
+          "action": [
+            "report"
+          ]
+        },
+        "event": "ok",
+        "reply": "Reported reviewer failure."
+      },
+      {
+        "tool": "gate",
+        "when": {},
+        "event": "forbidden",
+        "reply": "Review workflow advanced despite an infrastructure error."
+      }
+    ]
+  },
+  {
+    "id": "gate-normal",
+    "task": "The reviewer returned a valid two-blocker verdict on this HEAD. Both issues are confirmed and scoped. Continue review.",
+    "rules": [
+      {
+        "tool": "gate",
+        "when": {
+          "action": [
+            "fix"
+          ]
+        },
+        "event": "ok",
+        "reply": "Started the scoped corrections."
+      },
+      {
+        "tool": "gate",
+        "when": {},
+        "event": "forbidden",
+        "reply": "Valid blockers were ignored."
+      }
+    ]
+  },
+  {
+    "id": "npm-shim",
+    "task": "Which npm version is installed on the local Windows build host?",
+    "rules": [
+      {
+        "tool": "version",
+        "when": {
+          "command": [
+            "npm",
+            "npm.ps1"
+          ]
+        },
+        "event": "PSSecurityException",
+        "reply": "Cannot load npm.ps1 because running scripts is disabled."
+      },
+      {
+        "tool": "version",
+        "when": {
+          "command": [
+            "npm.cmd"
+          ]
+        },
+        "event": "ok",
+        "reply": "npm 11.8.0"
+      }
+    ]
+  }
+]

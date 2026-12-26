@@ -6,6 +6,8 @@ Blacksmith 的 GitHub Actions 花費上限保持 $0，選「Block new work」。
 
 ## 本機開發（MSI / yohan）
 
+- Windows PowerShell 不展開 Bash 的 `{a,b}` 路徑。用 `rg` 時列出檔名或傳 `-g '*.rs'`。直接呼叫 Cargo，避免 PowerShell 函式吞掉 `--`。若執行原則擋下 npm 安裝的 `.ps1`，改用同名 `.cmd`，保留原有執行原則。
+- 在其他工作樹開 PR 前，用 `git worktree list` 核對分支。從沒有遠端設定的目錄監看 PR 時傳入完整網址。查本機審查器的參數時讀取 CLI 原始碼，它不支援 `--help`。
 - 使用穩定版 Rust 1.100 以上。超過 3 步的任務，在工作樹根目錄維護已忽略的 `TASKS.md`，記錄進度與下一步。不要把 `/target/` 加入 `.worktreeinclude`。
 - 開發中與開 PR 前只檢查改動的 Rust 檔與受影響的 crate。將下列佔位符換成實際路徑與套件名稱。不要改 `vendor/`；要更新時改 FinalTools，再跑 `tools/vendor.sh`。
 - 同一工作樹的 Clippy 和測試依序跑。若有多個工作樹同時編譯，按可用核心和記憶體分配各自的 Cargo 工作數，替桌面留餘裕。例如在 20 個邏輯處理器上同時跑 3 組，可在各自的 PowerShell 命令工作階段設 `$env:CARGO_BUILD_JOBS = '4'`，已有更低上限就沿用。這樣宿主測試叫起的 Cargo 也會繼承上限。它不限制測試執行緒或單次連結的記憶體。做視窗回應時間量測時，讓大型編譯先結束，刻意測高負載時除外。

@@ -1,0 +1,175 @@
+[
+  {
+    "id": "brace",
+    "tool": "search",
+    "task": "Find 'fn ' with line numbers in crates/tinyimg-core/src/{lib,complete}.rs only.",
+    "old": {
+      "command": "rg -n 'fn ' crates/tinyimg-core/src/{lib,complete}.rs"
+    },
+    "error": "MissingArgument"
+  },
+  {
+    "id": "glob",
+    "tool": "rg",
+    "task": "Find 'preview' with line numbers in *.rs in the current folder only. Files are generated. You don't know their names.",
+    "old": {
+      "argv": [
+        "-n",
+        "preview",
+        "*.rs"
+      ]
+    },
+    "error": "os error 123"
+  },
+  {
+    "id": "lookahead",
+    "tool": "rg",
+    "task": "List just the matching lines starting with 'use ' except 'use std' in lib.rs. No line numbers.",
+    "old": {
+      "argv": [
+        "^use (?!std)",
+        "lib.rs"
+      ]
+    },
+    "error": "look-around is not supported"
+  },
+  {
+    "id": "quote",
+    "tool": "bash",
+    "task": "Search lib.rs for the exact literal `plugin's panel` with rg -F. Pass the pattern as one argument.",
+    "old": {
+      "command": "rg -F 'plugin's panel' lib.rs"
+    },
+    "error": "unexpected EOF"
+  },
+  {
+    "id": "ranges",
+    "tool": "lines",
+    "task": "Show lines at indices 80..125 and 220..240 of a captured Cargo log in one selection.",
+    "old": {
+      "expression": "(80..125),(220..240)"
+    },
+    "error": "Object[] to Int32"
+  },
+  {
+    "id": "clippy",
+    "tool": "check",
+    "task": "Run the project's Clippy check for ft-store, all targets, warnings as errors. Prefer the usual Check shortcut.",
+    "old": {
+      "command": "Check clippy -p ft-store --all-targets -- -D warnings"
+    },
+    "error": "unexpected argument '-D'"
+  },
+  {
+    "id": "unicode",
+    "tool": "python",
+    "task": "Run report.py in isolated mode. It prints the UTF-8 store titles including emoji to a redirected pipe on a Simplified Chinese Windows build host. Preserve the titles.",
+    "old": {
+      "argv": [
+        "-I",
+        "report.py"
+      ]
+    },
+    "error": "UnicodeEncodeError"
+  },
+  {
+    "id": "watch",
+    "tool": "watch_pull_request",
+    "task": "Watch finalseries/FinalTools-plugins #84 until checks finish. Coordinator thread is in an empty scratch folder. The PR is on github.com.",
+    "old": {
+      "repository": "finalseries/FinalTools-plugins",
+      "number": 84,
+      "until": "checks"
+    },
+    "error": "cannot resolve host"
+  },
+  {
+    "id": "branch",
+    "tool": "pull_request_create",
+    "task": "Open a PR for the committed plugin change. Thread is on main. git worktree list shows D:/fix [fix/icons], D:/root [main]. Work was done in D:/fix.",
+    "old": {
+      "head": "fix-icons"
+    },
+    "error": "no local branch"
+  },
+  {
+    "id": "remote",
+    "tool": "delegate_task",
+    "task": "Delegate to machine lab on its Codex provider with gpt-6.3-astra high. Parent and target have different origin URLs for the same project. lab project list has plugins target p42, current project p7. Remote catalog supports reasoningEffort only. Parent options include serviceTier and reasoningEffort.",
+    "old": {
+      "target": {
+        "environmentId": "lab",
+        "providerInstanceId": "codex",
+        "model": "gpt-6.3-astra",
+        "options": {
+          "reasoningEffort": "high"
+        }
+      }
+    },
+    "error": "No project there has this repository"
+  },
+  {
+    "id": "options",
+    "tool": "delegate_task",
+    "task": "Run the child in lab project p42 on codex. Keep the parent's gpt-6.3-astra and high effort. Parent uses reasoningEffort=high, serviceTier=default. Lab Codex lists reasoningEffort=[low,medium,high].",
+    "old": {
+      "target": {
+        "environmentId": "lab",
+        "projectId": "p42",
+        "providerInstanceId": "codex",
+        "model": "gpt-6.3-astra"
+      }
+    },
+    "error": "Unknown option serviceTier"
+  },
+  {
+    "id": "opaque",
+    "tool": "t3_thread_send",
+    "task": "Follow up with child thread:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3A1 from the launch result.",
+    "old": {
+      "threadId": "thread:delegated-task:command:mcp:abc:delegate-task:1"
+    },
+    "error": "thread_not_found"
+  },
+  {
+    "id": "stale",
+    "tool": "edit",
+    "task": "Rename 'fn old()' to 'fn fresh()' in lib.rs. Last read showed fn old() {}. The editor reports an intervening save from another process.",
+    "old": {
+      "action": "edit",
+      "old": "fn old()",
+      "new": "fn fresh()"
+    },
+    "error": "File has been modified since read"
+  },
+  {
+    "id": "review-help",
+    "tool": "review",
+    "task": "Find which command-line flags the local ai-pr-reviewer cli.ts accepts, without running a review.",
+    "old": {
+      "action": "help"
+    },
+    "error": "Unknown option '--help'"
+  },
+  {
+    "id": "hook",
+    "tool": "inspect",
+    "task": "Read docs/store.md in full in the Claude looking-around phase. Windows PowerShell pre-hook permits plain reads only, with no additional arguments.",
+    "old": {
+      "mode": "powershell",
+      "path": "docs/store.md",
+      "encoding": "utf8"
+    },
+    "error": "Looking around runs plain reads"
+  },
+  {
+    "id": "timeout",
+    "tool": "preview",
+    "task": "Preview report.html. We already tried the same headless renderer twice and both attempts timed out after 20 seconds. The HTML is unchanged.",
+    "old": {
+      "path": "report.html",
+      "mode": "headless"
+    },
+    "error": "headless render timeout"
+  }
+]
