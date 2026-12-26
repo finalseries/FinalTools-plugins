@@ -1,8 +1,10 @@
 //! What is asked of Windows: the Gemini app's page through UI Automation, the clipboard, and the browser.
 
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::outlive;
@@ -15,19 +17,27 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{SafeArrayDestroy, CF_UNICODETEXT};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
-    IUIAutomationCondition, IUIAutomationElement, IUIAutomationInvokePattern,
-    IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-    UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
-    UIA_IsEnabledPropertyId, UIA_NamePropertyId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    CUIAutomation8, ExpandCollapseState_Collapsed, IUIAutomation, IUIAutomation2,
+    IUIAutomationCacheRequest, IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationValuePattern,
+    TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_NamePropertyId, UIA_RadioButtonControlTypeId, UIA_ValuePatternId,
+    UIA_ValueValuePropertyId,
 };
 use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_FRIENDLYAPPNAME};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -42,12 +52,49 @@ use crate::who::Who;
 /// How long one question to the app's page may take.
 const ANSWER: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_millis(50);
+/// How long the list of models has to open.
+const LIST: Duration = Duration::from_secs(3);
 
 /// The app as Google's installer puts it there, for this Windows account.
 fn program() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     let exe = Path::new(&local).join(r"Google\Gemini\Gemini.exe");
     exe.is_file().then_some(exe)
+}
+
+/// A program and all it starts: they end with this.
+pub struct Job(#[allow(dead_code)] OwnedHandle);
+
+impl Job {
+    pub fn around(process: &Child) -> io::Result<Job> {
+        // SAFETY: a job without a name, owned at once; the structure is the one its class takes; the process handle is open
+        // as long as `process`.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null())?;
+            let owned = OwnedHandle::from_raw_handle(job.0);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            )?;
+            AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+            Ok(Job(owned))
+        }
+    }
+}
+
+pub fn creation_flags(command: &mut Command, flags: u32) {
+    command.creation_flags(flags);
+}
+
+/// The day on the wall: year, month and day.
+pub fn today() -> [u16; 3] {
+    // SAFETY: it only gives a structure back.
+    let now = unsafe { GetLocalTime() };
+    [now.wYear, now.wMonth, now.wDay]
 }
 
 /// Whether there is an app here that takes a question.
@@ -240,6 +287,7 @@ pub struct App {
 struct Page {
     edit: Option<IUIAutomationElement>,
     start: Option<IUIAutomationElement>,
+    mode: Option<IUIAutomationElement>,
     buttons: Vec<(Vec<i32>, IUIAutomationElement)>,
 }
 
@@ -314,6 +362,7 @@ impl App {
         let mut page = Page::default();
         let mut buttons = Vec::new();
         let (mut at, mut draft): (Option<Place>, Option<String>) = (None, None);
+        let mut mode = None;
         // The one of the side bar while that is open; when it is closed there is another with the same address.
         let (mut known, mut other) = (None, None);
         // SAFETY: calls of COM objects this holds.
@@ -352,6 +401,10 @@ impl App {
                     }
                 } else if kind == UIA_ButtonControlTypeId {
                     let id = self.id(&element)?;
+                    if has("input-area-switch") {
+                        mode = Some(string(&element.CachedName()?));
+                        page.mode = Some(element.clone());
+                    }
                     buttons.push(Button {
                         id: id.clone(),
                         name: string(&element.CachedName()?),
@@ -368,10 +421,50 @@ impl App {
                 place,
                 draft,
                 start,
+                mode,
                 buttons,
             };
             (look, page)
         }))
+    }
+}
+
+impl App {
+    /// Chooses in the list that `button` opens, and leaves it closed.
+    fn choose_in(&self, window: HWND, button: &IUIAutomationElement, model: &str) -> Result<()> {
+        // SAFETY: calls of COM objects this holds.
+        unsafe {
+            let list = button.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )?;
+            let radio = VARIANT::from(UIA_RadioButtonControlTypeId.0);
+            let radio = self
+                .automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &radio)?;
+            list.Expand()?;
+            let began = Instant::now();
+            let chosen = || -> Result<bool> {
+                let root = self.automation.ElementFromHandle(window)?;
+                let all = root.FindAll(TreeScope_Descendants, &radio)?;
+                for i in 0..all.Length()? {
+                    let one = all.GetElement(i)?;
+                    if string(&one.CurrentName()?).contains(model) {
+                        return Ok(invoke(&one));
+                    }
+                }
+                Ok(false)
+            };
+            // A page that is changing just now is looked at again.
+            while !chosen().unwrap_or(false) && began.elapsed() < LIST {
+                std::thread::sleep(PAUSE);
+            }
+            // It closes by itself once one was chosen, but for a moment.
+            std::thread::sleep(PAUSE);
+            if list.CurrentExpandCollapseState()? != ExpandCollapseState_Collapsed {
+                list.Collapse()?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -436,6 +529,13 @@ impl Gemini for App {
         }
     }
 
+    fn choose(&mut self, model: &str) {
+        if let (Some(window), Some(button)) = (self.window, &self.page.mode) {
+            // What came of it is seen by the next look.
+            let _ = self.choose_in(window, button, model);
+        }
+    }
+
     fn write(&mut self, text: &str) {
         let Some(edit) = &self.page.edit else { return };
         // SAFETY: calls of COM objects that are held.
@@ -475,5 +575,23 @@ mod tests {
         let look = app.look();
         let seen = look.map(|l| (l.place, l.draft.is_some(), l.start, l.buttons.len()));
         println!("{seen:?} in {} ms", began.elapsed().as_millis());
+    }
+
+    /// Opens the list of models in the Gemini app and chooses the one that is on, so that nothing changes.
+    #[test]
+    #[ignore = "opens a list in the Gemini app"]
+    fn a_model_is_chosen_in_the_app() {
+        let mut app = App::new().unwrap();
+        let mode = app.look().and_then(|l| l.mode).expect("the app is open");
+        let known = ["Helium", "Neon", "Carbon"];
+        let on = known.into_iter().find(|m| mode.contains(m)).unwrap();
+        let (window, button) = (app.window.unwrap(), app.page.mode.clone().unwrap());
+        for model in [on, "nobody"] {
+            let began = Instant::now();
+            app.choose_in(window, &button, model).unwrap();
+            println!("{model} in {} ms", began.elapsed().as_millis());
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(app.look().unwrap().mode.as_ref(), Some(&mode));
+        }
     }
 }

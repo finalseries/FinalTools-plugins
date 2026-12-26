@@ -131,7 +131,7 @@ fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
     assert!(turn.cut);
     turn.question = "問\n\"🌐\"\0".into();
     let mut other = turn.clone();
-    other.model = who.models()[1].id;
+    other.model = who.models()[1].id.into();
     let mut forgot = turn.clone();
     forgot.forget_steps();
 

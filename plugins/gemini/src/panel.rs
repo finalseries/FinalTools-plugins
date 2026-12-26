@@ -1,13 +1,14 @@
-//! The panel: whom a question goes to, what became of it, and the answers of the APIs.
+//! The panel: whom a question goes to, what became of it, and the answers that come here.
 //!
-//! Whom to ask is what a person decides from one question to the next, so it is always there, with the model where the
-//! answer comes here. How each is asked, in its app or here with a key, is chosen once and kept for each, on the lower half
-//! that the settings take.
+//! Whom to ask, and which model, is what a person decides from one question to the next, so both are always there. How each is
+//! asked is chosen once and kept for each, in the settings; until it is, one whose maker's program is on this computer answers
+//! here by that ([`crate::cli`]), and any other in its app or on its page.
 //!
-//! Nothing is sent before Enter is pressed in the panel, also when it was opened with a question: only here can be seen who
-//! gets it, and another be chosen.
+//! Nothing is sent before Enter is pressed in the panel, also when it was opened with a question, unless the person set it
+//! so: only here can be seen who gets it, and another be chosen. What can be made ready without asking is, meanwhile.
 //!
-//! Each has a talk of its own. What one was told and answered is never given to another.
+//! Each has a talk of its own. What one was told and answered is never given to another. The talks are kept, so that one can
+//! be gone on with after the panel was closed.
 
 mod kept;
 mod view;
@@ -18,18 +19,37 @@ use ft_plugin_guest::core::protocol::{
 };
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::Remote;
+use std::time::{Duration, Instant};
 
 use crate::api::{self, Turn};
 use crate::app::{Step, Why};
+use crate::cli::{self, Live, Lost, Offer, Told, Wish};
 use crate::route::{route, web, Route};
 use crate::who::Who;
-use kept::{Kept, Way};
+use kept::{Kept, Past, Way};
+
+/// How long another that is chosen has to stay so before its program is started.
+const STAY: Duration = Duration::from_millis(250);
+/// How often an answer is kept while it is written.
+const KEEP: Duration = Duration::from_secs(3);
+/// Models side by side.
+const FRONT: usize = 4;
+/// In the place of a model: whichever is on in the app.
+const AS_IS: &str = "as-is";
+/// Characters of a talk that a program which was not there is told of it.
+const CARRIED: usize = 40_000;
 
 pub trait Desktop: Send {
     /// Whether there is an app here that takes a question.
     fn installed(&self, who: Who) -> bool;
+    /// Whether its maker's program is here.
+    fn program(&self, who: Who) -> bool;
+    /// Starts that program. [`Panel::told`] hears what comes of it, by `number`, on another thread.
+    fn start(&self, number: u32, wish: Wish) -> Box<dyn Live>;
     fn copy(&self, text: &str) -> bool;
     fn browse(&self, url: &str) -> bool;
+    /// In Unix seconds.
+    fn now(&self) -> u64;
 }
 
 /// A question for the Gemini app, which a thread is to send.
@@ -37,18 +57,57 @@ pub trait Desktop: Send {
 pub struct Question {
     pub number: u32,
     pub text: String,
+    /// A word in the name of the model that is to answer; empty for the one that is on there.
+    pub model: String,
 }
 
 struct Asking {
-    request: RequestId,
     question: String,
-    model: &'static str,
-    key: String,
+    model: String,
+    by: By,
+    /// What has come of the answer.
+    text: String,
+    /// It searches the web.
+    looking: bool,
 }
 
-/// What was said with one of them since the panel opened.
+enum By {
+    Key { request: RequestId, key: String },
+    Program,
+}
+
+impl Asking {
+    /// What there is of the answer, if anything, as one that was cut short.
+    fn part(&self) -> Option<Turn> {
+        let text = self.text.trim();
+        (!text.is_empty()).then(|| {
+            let mut turn = Turn::plain(self.question.clone(), text.into(), self.model.clone());
+            turn.cut = true;
+            turn
+        })
+    }
+}
+
+/// A program that runs for one of the talks.
+struct Line {
+    number: u32,
+    live: Box<dyn Live>,
+    wish: Wish,
+    ready: bool,
+    /// It was asked something, and so knows the talk.
+    fed: bool,
+}
+
+/// What was said with one of them since the panel opened, or since a talk was begun or taken up again.
 #[derive(Default)]
 struct Talk {
+    line: Option<Line>,
+    /// The last program ended by itself: another is started only for a question.
+    broken: bool,
+    /// Its own among those that are kept, once it is.
+    id: Option<u64>,
+    /// When it was last kept.
+    kept: Option<Instant>,
     asking: Option<Asking>,
     /// The oldest first.
     turns: Vec<Turn>,
@@ -71,6 +130,13 @@ impl Talk {
             self.lost.clear();
         }
     }
+
+    /// What was said before `question`, which may have been asked already: then it is asked anew.
+    fn before(&self, question: &str) -> &[Turn] {
+        let again = self.turns.iter().rev();
+        let again = again.take_while(|t| t.question == question).count();
+        &self.turns[..self.turns.len() - again]
+    }
 }
 
 pub struct Panel {
@@ -78,6 +144,8 @@ pub struct Panel {
     desktop: Box<dyn Desktop>,
     /// Whose app is here, as [`Who::ALL`] has them.
     apps: [bool; Who::ALL.len()],
+    /// Whose program is.
+    programs: [bool; Who::ALL.len()],
     /// What is in the input box.
     text: String,
     kept: Kept,
@@ -123,10 +191,14 @@ impl Panel {
             remote.notify("之前的设置已损坏，密钥要重新填", Level::Warning);
         }
         let apps = Who::ALL.map(|who| desktop.installed(who));
+        let programs = Who::ALL.map(|who| desktop.program(who));
         let mut kept = kept.unwrap_or_else(|| {
-            // Whoever's app is here is who the person uses.
-            let first = Who::ALL.into_iter().zip(apps).find(|(_, app)| *app);
-            Kept::new(first.map(|(who, _)| who).unwrap_or_default())
+            // Whoever's program or app is here is who the person uses.
+            let of = |here: [bool; Who::ALL.len()]| {
+                let mut all = Who::ALL.into_iter().zip(here);
+                all.find(|(_, here)| *here).map(|(who, _)| who)
+            };
+            Kept::new(of(programs).or(of(apps)).unwrap_or_default())
         });
         kept.who = kept.first.unwrap_or(kept.who);
         let talks = Who::ALL.map(|who| Talk {
@@ -135,6 +207,7 @@ impl Panel {
         });
         let mut panel = Panel {
             apps,
+            programs,
             remote,
             desktop,
             text: String::new(),
@@ -170,9 +243,147 @@ impl Panel {
         &mut self.talks[self.kept.who as usize]
     }
 
+    fn way(&self, who: Who) -> Way {
+        match self.kept.of(who).way {
+            Some(way) if way != Way::Program => way,
+            _ if self.programs[who as usize] => Way::Program,
+            _ => Way::App,
+        }
+    }
+
     /// Whether the one that is chosen answers here.
     fn here(&self) -> bool {
-        self.kept.of(self.who()).way == Way::Here
+        self.way(self.who()) != Way::App
+    }
+
+    /// The models that can be chosen for `who` as it is asked now, or none where that is not for here to say.
+    fn offers(&self, who: Who) -> Vec<Offer> {
+        let own = self.kept.of(who);
+        let known = |models: &[(&str, &str)]| {
+            let offer = |(id, name): &(&str, &str)| Offer {
+                id: (*id).into(),
+                name: (*name).into(),
+            };
+            models.iter().map(offer).collect()
+        };
+        match self.way(who) {
+            Way::App if who == Who::Gemini && self.apps[who as usize] => known(&[
+                (AS_IS, "沿用上次的"),
+                ("Helium", "Helium"),
+                ("Neon", "Neon"),
+                ("Carbon", "Carbon"),
+            ]),
+            Way::App => Vec::new(),
+            Way::Program if !own.offers.is_empty() => own.offers.clone(),
+            Way::Program if who == Who::Claude => {
+                known(&[("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")])
+            }
+            // It would not start with one it does not have.
+            Way::Program if who == Who::Grok => Vec::new(),
+            _ => {
+                let models = who.models().iter();
+                let short = |name: &'static str| name.trim_start_matches(who.brand());
+                known(&models.map(|m| (m.id, short(m.name))).collect::<Vec<_>>())
+            }
+        }
+    }
+
+    /// The model `who` answers with as it is asked now.
+    fn model(&self, who: Who) -> String {
+        let own = self.kept.of(who);
+        if self.way(who) == Way::Here {
+            return own.model.clone();
+        }
+        let offers = self.offers(who);
+        if offers.iter().any(|o| o.id == own.pick) {
+            return own.pick.clone();
+        }
+        // Good enough for a question in passing, and quick.
+        let quick = offers.iter().find(|o| match who {
+            Who::Claude => o.id == "sonnet",
+            Who::ChatGpt => o.id.ends_with("-sol"),
+            _ => false,
+        });
+        let first = quick.or(offers.first());
+        first.map(|o| o.id.clone()).unwrap_or_default()
+    }
+
+    /// Those that stand side by side: of a long list the newest of each kind, and the one that is chosen.
+    fn front(&self, who: Who) -> Vec<Offer> {
+        let mut offers = self.offers(who);
+        if offers.len() <= FRONT {
+            return offers;
+        }
+        let kind = |o: &Offer| match who {
+            Who::ChatGpt => o.id.rsplit('-').next().unwrap_or_default().to_string(),
+            _ => o.id.clone(),
+        };
+        let (mut kinds, chosen) = (Vec::new(), self.model(who));
+        offers.retain(|o| {
+            let new = kinds.len() < FRONT && !kinds.contains(&kind(o));
+            if new {
+                kinds.push(kind(o));
+            }
+            new || o.id == chosen
+        });
+        offers
+    }
+
+    /// What a person calls a model.
+    fn label(&self, who: Who, model: &str) -> String {
+        let offers = self.offers(who);
+        let known = offers.iter().find(|o| o.id == model).map(|o| &o.name);
+        let known = known.map(|name| match who {
+            Who::ChatGpt | Who::Grok => format!("{}{name}", who.brand()),
+            _ => name.clone(),
+        });
+        let priced = || who.models().iter().find(|m| m.id == model);
+        known
+            .or_else(|| priced().map(|m| m.name.trim_start_matches("Claude ").into()))
+            .unwrap_or_else(|| if model.is_empty() { who.name() } else { model }.into())
+    }
+
+    fn wish(&self, who: Who, wait: Duration) -> Wish {
+        Wish {
+            who,
+            model: self.model(who),
+            deep: self.kept.of(who).deep,
+            wait,
+        }
+    }
+
+    /// Has the program ready of the one that is chosen, as it is to answer, and ends those nobody waits for.
+    pub fn tend(&mut self, wait: Duration) {
+        for who in Who::ALL {
+            let wish = self.wish(who, wait);
+            let talk = &self.talks[who as usize];
+            if talk.asking.is_some() {
+                continue;
+            }
+            let program = who == self.who() && self.way(who) == Way::Program;
+            let wanted = program && !talk.broken && self.sending.is_none();
+            let same = |l: &Line| (&l.wish.model, l.wish.deep) == (&wish.model, wish.deep);
+            if talk.line.as_ref().is_some_and(|l| !wanted || !same(l)) {
+                self.talks[who as usize].line = None;
+            }
+            if wanted && self.talks[who as usize].line.is_none() {
+                self.start(wish);
+            }
+        }
+    }
+
+    fn start(&mut self, wish: Wish) {
+        let number = self.number();
+        let live = self.desktop.start(number, wish.clone());
+        let talk = &mut self.talks[wish.who as usize];
+        talk.broken = false;
+        talk.line = Some(Line {
+            number,
+            live,
+            wish,
+            ready: false,
+            fed: false,
+        });
     }
 
     /// Whether the talk with `who` is what the person sees.
@@ -202,6 +413,7 @@ impl Panel {
         if self.sees(self.who()) {
             self.talk_mut().news = false;
         }
+        self.tend(STAY);
         self.save();
         if redraw {
             self.draw();
@@ -213,7 +425,11 @@ impl Panel {
     fn same_talk_after_edit(&self, text: &str) -> bool {
         let talk = self.talk();
         self.sees(self.who())
-            && !talk.turns.is_empty()
+            && !(talk.turns.is_empty() && talk.asking.is_none())
+            // One that was cut short says what Enter does with the same question.
+            && talk.turns.last().is_none_or(|t| !t.cut)
+            && self.failed.is_none()
+            && self.sending.is_none()
             && talk.trouble.is_empty()
             && talk.lost.is_empty()
             && !talk.news
@@ -234,7 +450,12 @@ impl Panel {
     fn event(&mut self, event: Event) -> Option<Question> {
         match event {
             // The panel is opened with a question. Enter in the panel, the first of the actions, sends it.
-            Event::Entered { text } => self.write(text),
+            Event::Entered { text } => {
+                self.write(text);
+                if self.kept.at_once {
+                    return self.enter();
+                }
+            }
             Event::Acted { action, .. } => return self.act(&action),
             Event::Clicked { id } => match id.as_str() {
                 "get_key" => self.browse(self.who().keys(), false),
@@ -256,19 +477,37 @@ impl Panel {
             Event::Submitted { id, value } if id == "key" => self.take_key(value.trim()),
             Event::Chosen { id, option } => match id.as_str() {
                 "who" => self.choose(Who::of(&option).unwrap_or(self.who())),
-                "way" => self.go(if option == "here" {
-                    Way::Here
-                } else {
-                    Way::App
+                "way" => self.go(match option.as_str() {
+                    "here" => Way::Here,
+                    "program" => Way::Program,
+                    _ => Way::App,
                 }),
-                "model" => {
+                "model" | "models" => self.take(&option),
+                _ => {}
+            },
+            Event::Switched { id, on } => match id.as_str() {
+                "first" => self.kept.first = on.then_some(self.who()),
+                "at_once" => self.kept.at_once = on,
+                "deep" => {
                     let who = self.who();
-                    self.kept.of_mut(who).model = who.model(&option).id.into();
+                    self.kept.of_mut(who).deep = on;
+                }
+                "history" => {
+                    self.kept.forgets = !on;
+                    if !on {
+                        self.kept.talks.clear();
+                        self.talks.iter_mut().for_each(|t| t.id = None);
+                    }
                 }
                 _ => {}
             },
-            Event::Switched { id, on } if id == "first" => {
-                self.kept.first = on.then_some(self.who());
+            Event::RowClicked { list, row } if list == "talks" => self.take_up(&row),
+            Event::RowButton { list, row, .. } if list == "talks" => {
+                let gone = |id: u64| id.to_string() == row;
+                self.kept.talks.retain(|t| !gone(t.id));
+                for talk in &mut self.talks {
+                    talk.id.take_if(|id| gone(*id));
+                }
             }
             // An answer may have any link in it.
             Event::LinkClicked { link, .. } if link.starts_with("https://") => {
@@ -281,23 +520,28 @@ impl Panel {
 
     fn act(&mut self, action: &str) -> Option<Question> {
         match action {
+            "ask" if self.failed.is_some() && self.here() => return self.send_out(),
             "ask" => return self.enter(),
-            "back" => self.setting = false,
+            "out" => return self.send_out(),
+            "back" => {
+                self.setting = false;
+                self.failed = None;
+            }
             "settings" => self.setting = true,
             "save_key" => {
                 let key = self.talk().draft.clone().unwrap_or_default();
                 self.take_key(key.trim());
             }
-            "stop" => {
-                if self.here() {
-                    self.talk_mut().asking = None;
-                } else {
-                    self.sending = None;
+            "stop" if self.sending.is_some() => self.sending = None,
+            "stop" => self.stop(self.who()),
+            "web" => self.paste(web(self.who())),
+            "next" => {
+                let front = self.front(self.who());
+                let at = front.iter().position(|o| o.id == self.model(self.who()));
+                if let Some(next) = at.and_then(|at| front.get((at + 1) % front.len())) {
+                    self.take(&next.id);
                 }
             }
-            "web" => self.paste(web(self.who())),
-            "next" => self.choose(self.after()),
-            "way" => self.go(if self.here() { Way::App } else { Way::Here }),
             "copy" => {
                 let last = self.talk().turns.last();
                 let copied = last.is_some_and(|t| self.desktop.copy(&t.answer));
@@ -309,20 +553,89 @@ impl Panel {
                 self.remote.notify(text, level);
             }
             "new" => {
-                let talk = self.talk_mut();
-                talk.asking = None;
-                talk.turns.clear();
-                talk.trouble.clear();
-                talk.lost.clear();
+                let who = self.who();
+                self.stop(who);
+                self.begin(who, None);
             }
-            _ => {}
+            _ => {
+                let who = action.strip_prefix("who.").and_then(Who::of);
+                self.choose(who.unwrap_or(self.who()));
+            }
         }
         None
     }
 
-    /// Who comes after the one that is chosen.
-    fn after(&self) -> Who {
-        Who::ALL[(self.who() as usize + 1) % Who::ALL.len()]
+    /// The model that answers from now on. Not while one does.
+    fn take(&mut self, model: &str) {
+        let who = self.who();
+        if self.talk().asking.is_some() || self.sending.is_some() {
+            return;
+        }
+        self.talk_mut().go_on();
+        self.failed = None;
+        if self.way(who) == Way::Here {
+            self.kept.of_mut(who).model = who.model(model).id.into();
+        } else if self.offers(who).iter().any(|o| o.id == model) {
+            self.kept.of_mut(who).pick = model.into();
+        }
+    }
+
+    /// Puts another talk in the place of the one with `who`: a new one, or one that was kept.
+    fn begin(&mut self, who: Who, past: Option<Past>) {
+        let talk = &mut self.talks[who as usize];
+        *talk = Talk {
+            draft: talk.draft.take(),
+            // One that knows nothing of the talk before is as good as another.
+            line: talk.line.take_if(|line| !line.fed),
+            broken: talk.broken,
+            ..Talk::default()
+        };
+        if let Some(past) = past {
+            talk.id = Some(past.id);
+            talk.turns = past.turns;
+        }
+    }
+
+    fn take_up(&mut self, id: &str) {
+        let past = self.kept.talks.iter().find(|t| t.id.to_string() == id);
+        let Some(past) = past.cloned() else { return };
+        if self.sending.is_none() {
+            let who = past.who;
+            self.stop(who);
+            self.begin(who, Some(past));
+            self.choose(who);
+        }
+    }
+
+    /// Waits no more for the answer of `who`. What there is of it stays.
+    fn stop(&mut self, who: Who) {
+        let talk = &mut self.talks[who as usize];
+        let Some(asking) = talk.asking.take() else {
+            return;
+        };
+        talk.line = None;
+        if let Some(part) = asking.part() {
+            talk.turns.push(part);
+            self.remember(who);
+        }
+    }
+
+    /// Keeps the talk with `who` as it is now, with what there is of an answer.
+    fn remember(&mut self, who: Who) {
+        if self.kept.forgets {
+            return;
+        }
+        let at = self.desktop.now();
+        let after = self.kept.talks.iter().map(|t| t.id + 1).max();
+        let talk = &mut self.talks[who as usize];
+        let mut turns = talk.turns.clone();
+        turns.extend(talk.asking.as_ref().and_then(Asking::part));
+        if turns.is_empty() {
+            return;
+        }
+        let id = *talk.id.get_or_insert(after.unwrap_or(at).max(at));
+        talk.kept = Some(Instant::now());
+        self.kept.remember(Past { id, who, at, turns });
     }
 
     fn choose(&mut self, who: Who) {
@@ -336,7 +649,7 @@ impl Panel {
     fn go(&mut self, way: Way) {
         if self.sending.is_none() {
             let who = self.who();
-            self.kept.of_mut(who).way = way;
+            self.kept.of_mut(who).way = Some(way);
             self.failed = None;
             self.talk_mut().go_on();
         }
@@ -414,16 +727,49 @@ impl Panel {
             self.ask(text);
             return None;
         }
-        match self.route() {
+        self.carry(text)
+    }
+
+    /// Takes a question to the app or the page of the one that is chosen, which goes on being asked as it is.
+    fn send_out(&mut self) -> Option<Question> {
+        let mut text = self.text.trim().to_string();
+        if text.is_empty() {
+            let talk = self.talk();
+            let last = talk.asking.as_ref().map(|a| &a.question);
+            text = last.or(talk.turns.last().map(|t| &t.question))?.clone();
+        }
+        if self.is_key(&text) {
+            return None;
+        }
+        self.carry(text)
+    }
+
+    fn carry(&mut self, text: String) -> Option<Question> {
+        let who = self.who();
+        match route(who, self.apps[who as usize], &text) {
             Route::Drive if self.sending.is_some() => {}
             Route::Drive => {
                 self.failed = None;
                 let number = self.number();
                 self.sending = Some((number, Step::Opening));
-                return Some(Question { number, text });
+                let mut model = self.model(who);
+                if self.here() || model == AS_IS {
+                    model.clear();
+                }
+                return Some(Question {
+                    number,
+                    text,
+                    model,
+                });
             }
             Route::Link(link) => self.browse(&link, true),
-            Route::Paste(page) => self.paste(page),
+            Route::Paste(page) => {
+                if self.desktop.copy(&text) {
+                    self.browse(page, true);
+                } else {
+                    self.talk_mut().trouble = "没复制成：剪贴板被别的程序占用，再试一次".into();
+                }
+            }
         }
         None
     }
@@ -442,6 +788,7 @@ impl Panel {
         }
     }
 
+    /// Copies the question and opens the page, whatever else there is to send it with.
     fn paste(&mut self, page: &str) {
         let text = self.text.trim();
         if text.is_empty() {
@@ -488,51 +835,76 @@ impl Panel {
 
     fn ask(&mut self, question: String) {
         let who = self.who();
-        let own = self.kept.of(who);
-        let (key, model) = (own.key.clone(), who.model(&own.model).id);
+        let (way, model) = (self.way(who), self.model(who));
+        let key = self.kept.of(who).key.clone();
         // Without a key the panel is asking for one.
-        if self.talk().asking.is_some() || key.is_empty() {
+        if self.talk().asking.is_some() || way == Way::Here && key.is_empty() {
             return;
         }
         self.setting = false;
-        // The box keeps what was asked, and Enter in it once more would be paid for once more.
-        let talk = self.talk_mut();
-        if talk.turns.last().is_some_and(|t| t.question == question) {
-            talk.trouble = "输入框里还是刚才的问题：改成要追问的话，再按 Enter".into();
+        // The box keeps what was asked, and Enter in it once more would be paid for once more. Another model is a reason to.
+        let last = self.talk().turns.last();
+        let last = last.filter(|t| t.question == question);
+        let again = last.is_some();
+        if last.is_some_and(|t| !t.cut && t.model == model) {
+            self.talk_mut().trouble =
+                "输入框里还是刚才的问题：改成要追问的话再按 Enter，或换一个模型重新问".into();
             return;
         }
+        let talk = self.talk_mut();
         talk.trouble.clear();
         talk.lost.clear();
-        let body = api::request(who, model, &talk.turns, &question);
-        let request = RequestId(self.number());
-        let http = FromPlugin::Http {
-            request,
-            method: Method::Post,
-            url: api::endpoint(who).into(),
-            headers: api::headers(who, &key),
-            wait: Some(MAX_WAIT),
-            after: None,
+        let by = if way == Way::Here {
+            let body = api::request(who, &model, talk.before(&question), &question);
+            let request = RequestId(self.number());
+            let http = FromPlugin::Http {
+                request,
+                method: Method::Post,
+                url: api::endpoint(who).into(),
+                headers: api::headers(who, &key),
+                wait: Some(MAX_WAIT),
+                after: None,
+            };
+            self.remote.send(&http, &body);
+            By::Key { request, key }
+        } else {
+            // It would remember the answer that is not wanted.
+            talk.line.take_if(|line| again && line.fed);
+            self.tend(Duration::ZERO);
+            if self.talk().line.is_none() {
+                self.start(self.wish(who, Duration::ZERO));
+            }
+            let talk = self.talk_mut();
+            let text = match &talk.line {
+                Some(line) if line.fed => question.clone(),
+                _ => carried(talk.before(&question), &question),
+            };
+            if let Some(line) = &mut talk.line {
+                line.fed = true;
+                line.live.ask(text);
+            }
+            By::Program
         };
-        self.remote.send(&http, &body);
         self.talk_mut().asking = Some(Asking {
-            request,
             question,
             model,
-            key,
+            by,
+            text: String::new(),
+            looking: false,
         });
     }
 
     fn answered(&mut self, request: RequestId, outcome: HttpOutcome, body: &[u8]) {
-        let mine = |talk: &mut Talk| talk.asking.take_if(|a| a.request == request);
+        let mine = |a: &mut Asking| matches!(&a.by, By::Key { request: r, .. } if *r == request);
         let found = Who::ALL
             .into_iter()
             .zip(&mut self.talks)
-            .find_map(|(who, talk)| mine(talk).map(|asked| (who, asked)));
+            .find_map(|(who, talk)| talk.asking.take_if(mine).map(|asked| (who, asked)));
         // One that was not waited for.
         let Some((who, asked)) = found else { return };
         let turn = match outcome {
             HttpOutcome::Response { status, .. } => {
-                api::answer(who, asked.model, &asked.question, status, body)
+                api::answer(who, &asked.model, &asked.question, status, body)
             }
             HttpOutcome::TooLarge => Err("回答太大了，收不下".into()),
             _ => Err(format!(
@@ -540,24 +912,152 @@ impl Panel {
                 who.name()
             )),
         };
-        let key_changed = self.kept.of(who).key != asked.key;
+        let own = &self.kept.of(who).key;
+        let key_changed = !matches!(&asked.by, By::Key { key, .. } if key == own);
+        self.settle(
+            who,
+            turn.map(|mut turn| {
+                if key_changed {
+                    turn.forget_steps();
+                }
+                turn
+            }),
+        );
+    }
+
+    /// What came of the question `who` was asked.
+    fn settle(&mut self, who: Who, turn: Result<Turn, String>) {
         let news = !self.sees(who);
         let talk = &mut self.talks[who as usize];
         talk.news = news;
         match turn {
-            Ok(mut turn) => {
-                if key_changed {
-                    turn.forget_steps();
-                }
+            Ok(turn) => {
                 talk.turns.push(turn);
+                self.remember(who);
             }
             Err(why) => talk.lost = why,
         }
     }
 
+    /// What came of program `number`. Whether it is still wanted.
+    pub fn told(&mut self, number: u32, told: Told) -> bool {
+        let line = |talk: &Talk| talk.line.as_ref().is_some_and(|l| l.number == number);
+        let Some(at) = self.talks.iter().position(line) else {
+            return false;
+        };
+        let who = Who::ALL[at];
+        let talk = &mut self.talks[at];
+        match told {
+            Told::Ready(offers) => {
+                if let Some(line) = &mut talk.line {
+                    line.ready = true;
+                }
+                if !offers.is_empty() {
+                    self.kept.of_mut(who).offers = offers;
+                }
+            }
+            Told::Looking => {
+                if let Some(asking) = &mut talk.asking {
+                    asking.looking = true;
+                }
+            }
+            Told::Words(words) => {
+                if let Some(asking) = &mut talk.asking {
+                    asking.looking = false;
+                    asking.text.push_str(&words);
+                }
+                // The panel can be closed at any moment.
+                if talk.kept.is_none_or(|at| at.elapsed() >= KEEP) {
+                    self.remember(who);
+                }
+            }
+            Told::Done => {
+                if let Some(asking) = talk.asking.take() {
+                    let turn = asking.part().map(|mut turn| {
+                        turn.cut = false;
+                        turn
+                    });
+                    let none = || format!("{} 没有写出回答：换个说法再问", who.name());
+                    self.settle(who, turn.ok_or_else(none));
+                }
+            }
+            Told::Lost(why) => self.lose(who, why),
+        }
+        self.tend(STAY);
+        self.save();
+        self.draw();
+        self.talks[at]
+            .line
+            .as_ref()
+            .is_some_and(|l| l.number == number)
+    }
+
+    /// The program of `who` is gone.
+    fn lose(&mut self, who: Who, why: Lost) {
+        let talk = &mut self.talks[who as usize];
+        let ready = talk.line.take().is_some_and(|l| l.ready);
+        talk.broken = true;
+        if !ready && matches!(why, Lost::Ended | Lost::Said(_)) {
+            // It may have been for a model it does not have any more: the next is started without one.
+            self.kept.of_mut(who).offers.clear();
+        }
+        let talk = &mut self.talks[who as usize];
+        let asking = talk.asking.take();
+        // One that nobody asked, and that did answer once, is started again when it is.
+        if asking.is_none() && ready {
+            return;
+        }
+        if let Some(part) = asking.as_ref().and_then(Asking::part) {
+            talk.turns.push(part);
+            self.remember(who);
+        }
+        self.settle(who, Err(lost(who, why)));
+    }
+
     fn draw(&mut self) {
         self.remote.ui(self.tree());
     }
+}
+
+/// Why the program of `who` gave no answer, and what to do about it.
+fn lost(who: Who, why: Lost) -> String {
+    let program = cli::name(who);
+    match why {
+        Lost::SignedOut => format!(
+            "{program} 还没有登录：在终端运行 {} 登录一次，再回来问",
+            cli::command(who).unwrap_or_default()
+        ),
+        Lost::Spent => format!("{} 的额度暂时用完了：等它恢复，或按 ← → 换一家", who.name()),
+        Lost::Ended => format!("{program} 没能启动，或中途退出了：把它更新到最新版再问"),
+        Lost::Silent => format!("等了很久，{program} 都没有反应：检查网络后再问"),
+        Lost::Said(words) if words.is_empty() => {
+            format!("{program} 出错了，没有说明原因：再问一次")
+        }
+        Lost::Said(words) => format!("{program}：{words}"),
+    }
+}
+
+/// `question` for a program that was not there for what was said before: the latest of it, as far as there is room.
+fn carried(before: &[Turn], question: &str) -> String {
+    let mut left = CARRIED;
+    let mut said = Vec::new();
+    for turn in before.iter().rev() {
+        let one = format!("[User]\n{}\n\n[You]\n{}\n\n", turn.question, turn.answer);
+        let long = one.chars().count();
+        if long > left {
+            break;
+        }
+        left -= long;
+        said.push(one);
+    }
+    if said.is_empty() {
+        return question.into();
+    }
+    said.reverse();
+    format!(
+        "Our conversation so far:\n\n{}Go on with it. My next message:\n\n{question}",
+        said.concat()
+    )
 }
 
 #[cfg(test)]

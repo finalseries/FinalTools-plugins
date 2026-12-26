@@ -2,16 +2,23 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::Turn;
+use crate::cli::Offer;
 use crate::who::Who;
 
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
+/// How many talks are kept, and bytes of all their words: the host takes no more than 8 MB.
+const TALKS: usize = 20;
+const WORDS: usize = 1 << 20;
 
 /// Where one of them answers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Way {
-    #[default]
+    /// In its own app, or on its page.
     App,
+    /// In the panel, by its maker's program that is signed in on this computer.
+    Program,
     /// In the panel, with a key.
     #[serde(rename = "api")]
     Here,
@@ -19,19 +26,56 @@ pub enum Way {
 
 /// What is kept for one of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Own {
-    pub way: Way,
+    /// None until the person chose: what is there is taken then.
+    pub way: Option<Way>,
     pub key: String,
+    /// Which answers with the key.
     pub model: String,
+    /// Which answers in the program, or in the app: empty for whichever is on there.
+    pub pick: String,
+    /// The program's is to think for longer.
+    pub deep: bool,
+    /// What the program offered when it was last asked, so that it can be shown at once.
+    pub offers: Vec<Offer>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A talk that can be gone on with.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Past {
+    /// Its own for as long as it is kept.
+    pub id: u64,
+    pub who: Who,
+    /// When something was last said, in Unix seconds.
+    pub at: u64,
+    /// The oldest first; never none.
+    pub turns: Vec<Turn>,
+}
+
+impl Past {
+    fn size(&self) -> usize {
+        let sizes = self.turns.iter().map(|t| t.question.len() + t.answer.len());
+        sizes.sum()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
     v: u32,
     pub who: Who,
     /// Who is chosen whenever the panel opens; none for the one it was left at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Who>,
+    /// What the panel is opened with is asked at once.
+    #[serde(default)]
+    pub at_once: bool,
+    /// No talk is kept.
+    #[serde(default)]
+    pub forgets: bool,
+    /// The latest first.
+    #[serde(default)]
+    pub talks: Vec<Past>,
     gemini: Own,
     claude: Own,
     chatgpt: Own,
@@ -56,6 +100,9 @@ impl Kept {
             v: VERSION,
             who,
             first: None,
+            at_once: false,
+            forgets: false,
+            talks: Vec::new(),
             gemini: own(Who::Gemini),
             claude: own(Who::Claude),
             chatgpt: own(Who::ChatGpt),
@@ -66,29 +113,55 @@ impl Kept {
     /// None for what a newer version kept, or nobody.
     pub fn read(record: &[u8]) -> Option<Kept> {
         let value: serde_json::Value = serde_json::from_slice(record).ok()?;
-        let mut kept = match value["v"].as_u64() {
-            Some(1) => {
+        let version = value["v"].as_u64()?;
+        let mut kept = match version {
+            1 => {
                 let first: First = serde_json::from_value(value).ok()?;
                 let mut kept = Kept::new(Who::Gemini);
                 kept.gemini = Own {
-                    way: first.to,
+                    way: Some(first.to),
                     key: first.key,
                     model: first.model,
+                    ..Own::default()
                 };
                 kept
             }
-            Some(v) if v == u64::from(VERSION) => serde_json::from_value(value).ok()?,
+            2 | 3 => serde_json::from_value(value).ok()?,
             _ => return None,
         };
+        kept.v = VERSION;
         for who in Who::ALL {
             let own = kept.of_mut(who);
             own.model = who.model(&own.model).id.into();
+            // Before there were three ways, the app was what nobody had to choose.
+            if version < 3 && (own.way == Some(Way::App) || own.key.is_empty()) {
+                own.way = None;
+            }
         }
         Some(kept)
     }
 
     pub fn record(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    /// Puts a talk before all others, in the place of what was kept of it.
+    pub fn remember(&mut self, mut past: Past) {
+        // One alone is not to take the place of all.
+        while past.turns.len() > 1 && past.size() > WORDS / 2 {
+            past.turns.remove(0);
+        }
+        self.talks.retain(|t| t.id != past.id);
+        self.talks.insert(0, past);
+        self.talks.truncate(TALKS);
+        let mut left = WORDS;
+        let fits = self.talks.iter().take_while(|talk| {
+            let fits = talk.size() <= left;
+            left = left.saturating_sub(talk.size());
+            fits
+        });
+        let fits = fits.count();
+        self.talks.truncate(fits);
     }
 
     pub fn of(&self, who: Who) -> &Own {
@@ -120,18 +193,59 @@ mod tests {
         let kept = Kept::read(first).unwrap();
         assert_eq!(kept.who, Who::Gemini);
         let own = kept.of(Who::Gemini);
-        assert_eq!((own.way, own.key.as_str()), (Way::Here, "AIza-abcdefgh"));
+        assert_eq!(
+            (own.way, own.key.as_str()),
+            (Some(Way::Here), "AIza-abcdefgh")
+        );
         assert_eq!(own.model, "gemini-4-neon");
         assert_eq!(kept.of(Who::Claude), Kept::new(Who::Gemini).of(Who::Claude));
         assert_eq!(Kept::read(&kept.record()), Some(kept));
     }
 
     #[test]
+    fn a_key_the_second_version_answered_with_still_does_and_nothing_else_was_chosen() {
+        let second = br#"{"v":2,"who":"claude","first":"grok",
+            "gemini":{"way":"app","key":"","model":"gemini-helium"},
+            "claude":{"way":"api","key":"sk-ant-abcdefgh","model":"claude-haiku-5-5"},
+            "chatgpt":{"way":"api","key":"","model":"gpt-6-luna"},
+            "grok":{"way":"app","key":"xai-abcdefgh","model":"grok-4.7"}}"#;
+        let kept = Kept::read(second).unwrap();
+        assert_eq!((kept.who, kept.first), (Who::Claude, Some(Who::Grok)));
+        let ways = Who::ALL.map(|who| kept.of(who).way);
+        assert_eq!(ways, [None, Some(Way::Here), None, None]);
+        assert_eq!(kept.of(Who::Claude).model, "claude-haiku-5-5");
+        assert_eq!(kept.of(Who::Grok).key, "xai-abcdefgh");
+        assert_eq!(Kept::read(&kept.record()), Some(kept));
+    }
+
+    #[test]
     fn a_newer_ones_is_not_read_and_a_model_that_went_is_replaced() {
-        assert_eq!(Kept::read(br#"{"v":3}"#), None);
+        assert_eq!(Kept::read(br#"{"v":4}"#), None);
         assert_eq!(Kept::read(b"?"), None);
         let mut kept = Kept::new(Who::Grok);
         kept.of_mut(Who::Grok).model = "gone".into();
         assert_eq!(Kept::read(&kept.record()), Some(Kept::new(Who::Grok)));
+    }
+
+    #[test]
+    fn the_latest_talks_are_kept_as_far_as_there_is_room() {
+        let past = |id: u64, long: usize| Past {
+            id,
+            who: Who::Claude,
+            at: id,
+            turns: vec![Turn::plain("a".into(), "b".repeat(long), String::new())],
+        };
+        let ids = |kept: &Kept| kept.talks.iter().map(|t| t.id).collect::<Vec<_>>();
+        let mut kept = Kept::new(Who::Claude);
+        for id in 0..25 {
+            kept.remember(past(id, 9));
+        }
+        assert_eq!(kept.talks.len(), TALKS);
+        kept.remember(past(20, 9));
+        assert_eq!((ids(&kept)[0], ids(&kept)[1]), (20, 24));
+        assert_eq!(kept.talks.len(), TALKS);
+        kept.remember(past(30, WORDS - 25));
+        assert_eq!(ids(&kept), [30, 20, 24]);
+        assert_eq!(Kept::read(&kept.record()), Some(kept));
     }
 }
