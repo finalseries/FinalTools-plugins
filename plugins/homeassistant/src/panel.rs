@@ -564,8 +564,9 @@ impl Panel {
     /// What there is to choose from, and which one it is.
     fn places(&self, home: &Home) -> (Vec<RowButton>, String) {
         let mut all = vec![option(FAVORITES, "收藏")];
+        let overview = std::cell::LazyCell::new(|| home.overview());
         for (at, area) in home.areas.iter().enumerate().take(MAX_SELECT - 4) {
-            let (warm, lights) = home.glance(area);
+            let (warm, lights) = overview.glance(home, area);
             let mut name = cut(&area.name, MAX_NAME);
             if let Some(warm) = warm {
                 name += &format!("　{warm}");

@@ -494,7 +494,13 @@ impl Board {
         img(picture.clone()).flex_none().size(px(size))
     }
 
-    fn side(&mut self, view: &View, now: &At, cx: &mut Context<Self>) -> Div {
+    fn side(
+        &mut self,
+        view: &View,
+        overview: &home::Overview<'_>,
+        now: &At,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let home = &view.home;
         let searching = !self.words(cx).is_empty();
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -508,7 +514,7 @@ impl Board {
                 let head = faint(head).flex_none().px(px(10.)).pt(px(10.)).pb(px(2.));
                 rows.push(head.into_any_element());
             }
-            let (name, more) = self.sums_up(home, &place);
+            let (name, more) = self.sums_up(home, overview, &place);
             let on = place == *now && !searching;
             let row = div()
                 .id(("place", at))
@@ -560,7 +566,12 @@ impl Board {
     }
 
     /// The name of a place, and how it is there at a glance.
-    fn sums_up(&self, home: &Home, at: &At) -> (SharedString, String) {
+    fn sums_up(
+        &self,
+        home: &Home,
+        overview: &home::Overview<'_>,
+        at: &At,
+    ) -> (SharedString, String) {
         let count = |many: usize| match many {
             0 => String::new(),
             many => many.to_string(),
@@ -570,24 +581,31 @@ impl Board {
                 let Some(area) = home.area(id) else {
                     return Default::default();
                 };
-                let (warm, lights) = home.glance(area);
+                let (warm, lights) = overview.glance(home, area);
                 let lights = (lights > 0).then(|| format!("{lights} 灯亮"));
                 let more: Vec<String> = warm.into_iter().chain(lights).collect();
                 (area.name.clone().into(), more.join(" · "))
             }
             At::All => {
-                let own = home.all().filter(|e| self.aside || !e.aside);
-                ("所有实体".into(), count(own.count()))
-            }
-            at => {
-                let name = match at {
-                    At::Favorites => "收藏",
-                    At::Nowhere => "没有区域",
-                    At::Started => "场景和脚本",
-                    _ => "传感器",
+                let many = if self.aside {
+                    home.count()
+                } else {
+                    overview.visible
                 };
-                (name.into(), count(self.within(home, at).len()))
+                ("所有实体".into(), count(many))
             }
+            At::Favorites => {
+                let many = self
+                    .chosen
+                    .favorites
+                    .iter()
+                    .filter(|id| home.get(id).is_some())
+                    .count();
+                ("收藏".into(), count(many))
+            }
+            At::Nowhere => ("没有区域".into(), count(overview.nowhere)),
+            At::Started => ("场景和脚本".into(), count(overview.started)),
+            At::Sensors => ("传感器".into(), count(overview.sensors)),
         }
     }
 
@@ -626,13 +644,20 @@ impl Board {
         found
     }
 
-    fn head(&self, view: &View, now: &At, words: &str, cx: &mut Context<Self>) -> Div {
+    fn head(
+        &self,
+        view: &View,
+        overview: &home::Overview<'_>,
+        now: &At,
+        words: &str,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let title: SharedString = match words {
-            "" => self.sums_up(&view.home, now).0,
+            "" => self.sums_up(&view.home, overview, now).0,
             words => format!("找「{words}」").into(),
         };
         let dark = match now {
-            At::Area(id) if words.is_empty() => lit(&view.home, id).is_empty(),
+            At::Area(id) if words.is_empty() => overview.lights(id) == 0,
             _ => true,
         };
         div()
@@ -945,8 +970,9 @@ impl Board {
         let view = link.view();
         let words = self.words(cx);
         let now = self.now(&view.home);
-        let side = self.side(&view, &now, cx);
-        let head = self.head(&view, &now, &words, cx);
+        let overview = view.home.overview();
+        let side = self.side(&view, &overview, &now, cx);
+        let head = self.head(&view, &overview, &now, &words, cx);
         let mut found = match words.as_str() {
             "" => self.within(&view.home, &now),
             words => self.found(&view.home, &now, words),
