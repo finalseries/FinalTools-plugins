@@ -722,11 +722,41 @@ fn plain(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
-/// What is before and after each word for that somebody else sings along, of a text in small letters.
+/// What tells nothing of which song it is.
+const NOISE: [&str; 13] = [
+    "official",
+    "music",
+    "video",
+    "mv",
+    "m",
+    "v",
+    "hd",
+    "4k",
+    "hq",
+    "the",
+    "官方",
+    "完整版",
+    "高清",
+];
+
+/// What is before and after each word for that somebody else sings along, of a text in small letters. Without anybody after
+/// it, it is a word like any other: 「No Small Feat」.
 fn by_guests(text: &str) -> Vec<String> {
+    let text = format!(" {text}");
+    let text = text.replace(" feat.", " feat. ").replace(" ft.", " ft. ");
+    let mut parts = vec![String::new()];
     let words: Vec<&str> = text.split_whitespace().collect();
-    let parts = words.split(|w| matches!(*w, "feat" | "feat." | "ft" | "ft." | "featuring"));
-    parts.map(|p| p.join(" ")).collect()
+    for (n, word) in words.iter().enumerate() {
+        let is_guests = matches!(*word, "feat" | "feat." | "ft" | "ft." | "featuring");
+        let tells = |w: &&str| !NOISE.contains(&plain(w).as_str());
+        if is_guests && words[n + 1..].iter().any(tells) {
+            parts.push(String::new());
+        } else if let Some(part) = parts.last_mut() {
+            part.push_str(word);
+            part.push(' ');
+        }
+    }
+    parts
 }
 
 /// Each of 「周杰伦, 费玉清」 and 「A & B feat. C」.
@@ -739,22 +769,6 @@ fn musicians(all: &str) -> Vec<String> {
 /// Whether a film that is called this is to a song with this title, and not only to one with that in it: 「Love Story」 is not
 /// 「Love」. Titles have the musicians, what kind of film it is and often the name in another language around it.
 fn is_named(called: &str, title: &str, by: &[String]) -> bool {
-    /// What tells nothing of which song it is.
-    const NOISE: [&str; 13] = [
-        "official",
-        "music",
-        "video",
-        "mv",
-        "m",
-        "v",
-        "hd",
-        "4k",
-        "hq",
-        "the",
-        "官方",
-        "完整版",
-        "高清",
-    ];
     /// Marks within a title, and none between it and what is around it: 「Hello, Goodbye」 is not 「Hello」.
     const WITHIN: &str = "&.-,!?，！？、…";
     let whole = plain(title);
@@ -768,7 +782,8 @@ fn is_named(called: &str, title: &str, by: &[String]) -> bool {
     let within = |c: char| WITHIN.contains(c) || title.contains(c);
     let marks = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !within(c);
     let parts = called.split(marks).flat_map(|p| p.split(" - "));
-    let mut parts = parts.flat_map(by_guests);
+    // A title may have that word too.
+    let mut parts = parts.flat_map(|p| [vec![p.into()], by_guests(p)].concat());
     // A title may have such words too.
     parts.any(|part| is_part(&part, &whole, by, &NOISE) || is_part(&part, &whole, by, &[]))
 }
@@ -877,6 +892,19 @@ pub mod tests {
     }
 
     #[test]
+    fn everybody_who_sings_is_known() {
+        for all in [
+            "A & B feat. C",
+            "A, B ft.C",
+            "A、B featuring C",
+            "A/B feat C",
+        ] {
+            assert_eq!(musicians(all), ["a", "b", "c"], "{all}");
+        }
+        assert_eq!(musicians("Little Feat"), ["littlefeat"]);
+    }
+
+    #[test]
     fn a_film_is_named_after_its_song() {
         let is = |called: &str, title: &str, by: &str| is_named(called, title, &musicians(by));
         for (called, title, by) in [
@@ -916,7 +944,12 @@ pub mod tests {
                 "Uptown Funk",
                 "Mark Ronson",
             ),
+            ("Mark Ronson - Uptown Funk feat.Bruno Mars", "Uptown Funk", "Mark Ronson"),
+            ("Mark Ronson - Uptown Funk ft.Bruno Mars", "Uptown Funk", "Mark Ronson"),
             ("Somebody - Real Features", "Real Features", "Somebody"),
+            ("Somebody - No Small Feat", "No Small Feat", "Somebody"),
+            ("Somebody - No Small Feat MV", "No Small Feat", "Somebody"),
+            ("Somebody - Feat of Clay", "Feat of Clay", "Somebody"),
             (
                 "The Beatles - Hello, Goodbye (Official Video)",
                 "Hello, Goodbye",
@@ -938,6 +971,12 @@ pub mod tests {
             ("Taylor Swift - Love Story", "Love", "Taylor Swift"),
             ("周杰倫 - 晴天娃娃", "晴天", "周杰倫"),
             ("The Beatles - Hello, Goodbye", "Hello", "The Beatles"),
+            ("Somebody - No Small Feat", "No Small", "Somebody"),
+            (
+                "Somebody - No Small Feat Official Video",
+                "No Small",
+                "Somebody",
+            ),
             ("林夜【你好，再見】MV", "你好", "林夜"),
             ("周杰倫 Jay Chou【稻香 Rice Field】", "晴天", "周杰倫"),
             ("Queen Official Video", "", "Queen"),
