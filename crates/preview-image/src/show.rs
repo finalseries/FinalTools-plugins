@@ -7,6 +7,7 @@ use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
 
 use crate::color::{Described, Dots, Paint, Space};
 use crate::file::File;
+use crate::film::{self, Of};
 use crate::marks::{self, Marks};
 use crate::part::{bytes_of, Sheet};
 use crate::plan::{self, Costs};
@@ -14,7 +15,8 @@ use crate::send::Send;
 use crate::turn::{noted, Turn};
 use crate::wic;
 
-/// Shows all formats of pictures there are here. Of one that moves it shows the first picture.
+/// Shows all formats of pictures there are here. Of one that moves it shows the first picture, and then the others as they are
+/// asked for.
 pub struct Pictures;
 
 impl Decoder for Pictures {
@@ -60,6 +62,20 @@ impl Decoder for Pictures {
     }
 }
 
+/// How large the pictures of one that moves are, if they are not too large to do so. The first one is as large as the others.
+fn moving(
+    held: (u32, u32),
+    size: (u32, u32),
+    bytes: u64,
+    each: f64,
+) -> Result<Option<(u32, u32)>, Problem> {
+    if u64::from(size.0) * u64::from(size.1) > plan::MOVING {
+        return Ok(None);
+    }
+    let other = plan::moving(size, bytes, film::costs(each)).map_err(Problem::Over)?;
+    Ok(Some((held.0.min(other.0), held.1.min(other.1))))
+}
+
 // As measured.
 const HEIC: Costs = Costs {
     base: 62 << 20,
@@ -95,7 +111,7 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         // A byte for each dot of what may be smaller than the whole.
         each: (w * h) as f64 / (f64::from(size.0) * f64::from(size.1)),
     };
-    let held = plan::held(size, bytes, costs, 4).map_err(Problem::Over)?;
+    let mut held = plan::held(size, bytes, costs, 4).map_err(Problem::Over)?;
     let list = decoder.palette().map_err(|_| Problem::Damaged)?;
     let mut colours = [[0, 0, 0, 255_u8]; 256];
     for (to, [r, g, b]) in colours.iter_mut().zip(list.as_chunks::<3>().0) {
@@ -138,6 +154,13 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         Some(Err(_)) => (false, false),
         None => (false, true),
     };
+    let mut plays = false;
+    if moves {
+        // Each of them may be as large as the whole.
+        if let Some(other) = moving(held, size, bytes, 1.0)? {
+            (held, plays) = (other, true);
+        }
+    }
     let profile = decoder.icc_profile().map(<[u8]>::to_vec);
     let described = profile.map_or(Described::Nothing, Described::Icc);
     let mut one = Vec::new();
@@ -179,19 +202,117 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     if let Problem::Reading(fault) = failed.why() {
         return Err(fault.into());
     }
-    (any && is_all && ends)
-        .then_some(())
-        .ok_or(Problem::Damaged)
+    drop(decoder);
+    if !(any && is_all && ends) {
+        return Err(Problem::Damaged);
+    }
+    if plays {
+        film::play(input, out, sheet, Of::Gif, false)?;
+    }
+    Ok(())
+}
+
+/// The rows of a PNG as they are seen, whatever it has them as.
+pub struct Rows {
+    /// How many numbers there are of a dot, and how many bytes in each.
+    parts: usize,
+    each: usize,
+    pub dots: Dots,
+    row: Vec<u8>,
+    wide: Vec<u8>,
+}
+
+impl Rows {
+    pub fn new<R: std::io::BufRead + std::io::Seek>(
+        reader: &png::Reader<R>,
+        described: &Described,
+    ) -> Rows {
+        let (colour, depth) = reader.output_color_type();
+        let deep = depth == png::BitDepth::Sixteen;
+        // A profile for gray is for nothing else, and one for colours not for gray.
+        let profile = described.profile();
+        let is_gray = profile.is_none_or(|p| p.space() == Some(Space::Gray));
+        let (parts, dots) = match (colour, deep) {
+            (png::ColorType::Grayscale, false) if is_gray => (1, Dots::Gray),
+            (png::ColorType::Grayscale, true) if is_gray => (1, Dots::Gray16),
+            (png::ColorType::Grayscale, false) => (1, Dots::Rgb),
+            (png::ColorType::Grayscale, true) => (1, Dots::Rgb16),
+            (png::ColorType::GrayscaleAlpha, false) if is_gray => (2, Dots::GrayClear),
+            (png::ColorType::GrayscaleAlpha, true) if is_gray => (2, Dots::GrayClear16),
+            (png::ColorType::GrayscaleAlpha, false) => (2, Dots::Rgba),
+            (png::ColorType::GrayscaleAlpha, true) => (2, Dots::Rgba16),
+            (png::ColorType::Rgba, false) => (4, Dots::Rgba),
+            (png::ColorType::Rgba, true) => (4, Dots::Rgba16),
+            (_, false) => (3, Dots::Rgb),
+            (_, true) => (3, Dots::Rgb16),
+        };
+        Rows {
+            parts,
+            each: if deep { 2 } else { 1 },
+            dots,
+            row: Vec::new(),
+            wide: Vec::new(),
+        }
+    }
+
+    pub fn is_clear(&self) -> bool {
+        self.dots.is_clear()
+    }
+
+    /// As a [`Paint`] takes it.
+    pub fn plain(&mut self, from: &[u8]) -> &[u8] {
+        let (row, wide, each) = (&mut self.row, &mut self.wide, self.each);
+        row.clear();
+        row.extend_from_slice(from);
+        if each == 2 {
+            // The upper half is first in the file.
+            row.as_chunks_mut::<2>().0.iter_mut().for_each(|n| {
+                *n = u16::from_be_bytes(*n).to_ne_bytes();
+            });
+        }
+        if self.parts * each != self.dots.bytes() {
+            // Gray, as three colours that are the same.
+            wide.clear();
+            for gray in row.chunks_exact(self.parts * each) {
+                wide.extend_from_slice(&gray[..each]);
+                wide.extend_from_slice(&gray[..each]);
+                wide.extend_from_slice(gray);
+            }
+            std::mem::swap(row, wide);
+        }
+        row
+    }
 }
 
 /// <https://www.w3.org/TR/png-3/>
 fn png(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     let marks = marks::png(input)?;
+    let bytes = input.size();
+    let mut plays = None;
+    if marks.moves {
+        plays = moving(marks.size, marks.size, bytes, marks.dot as f64)?;
+    }
+    let sheet = |held: (u32, u32)| Sheet {
+        size: marks.size,
+        held: plays.map_or(held, |p| (p.0.min(held.0), p.1.min(held.1))),
+        turn: marks.turn,
+        format: Format::Png,
+        count: 1,
+        which: 1,
+        moves: marks.moves,
+    };
     if marks.waits {
+        if let Some(held) = plays {
+            // There is room for all of one, so that it is no different from the others.
+            let of = Of::Png(&marks.described);
+            let shown = film::play(input, out, sheet(held), of, true);
+            if out.has_begun() || shown != Err(Problem::Damaged) {
+                return shown;
+            }
+        }
         // It takes Windows a part of the memory.
         return wic::show(input, Format::Png, marks, out);
     }
-    let bytes = input.size();
     let (file, failed) = File::new(input);
     let limits = png::Limits { bytes: 64 << 20 };
     let mut decoder = png::Decoder::new_with_limits(file, limits);
@@ -199,71 +320,30 @@ fn png(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     decoder.set_ignore_iccp_chunk(true);
     decoder.set_transformations(png::Transformations::EXPAND);
     let mut reader = decoder.read_info().map_err(|_| failed.why())?;
-    let size = reader.info().size();
-    let (colour, depth) = reader.output_color_type();
-    let deep = depth == png::BitDepth::Sixteen;
-    // A profile for gray is for nothing else, and one for colours not for gray.
-    let is_gray = marks
-        .described
-        .profile()
-        .is_none_or(|p| p.space() == Some(Space::Gray));
-    let (parts, dots) = match (colour, deep) {
-        (png::ColorType::Grayscale, false) if is_gray => (1, Dots::Gray),
-        (png::ColorType::Grayscale, true) if is_gray => (1, Dots::Gray16),
-        (png::ColorType::Grayscale, false) => (1, Dots::Rgb),
-        (png::ColorType::Grayscale, true) => (1, Dots::Rgb16),
-        (png::ColorType::GrayscaleAlpha, false) if is_gray => (2, Dots::GrayClear),
-        (png::ColorType::GrayscaleAlpha, true) if is_gray => (2, Dots::GrayClear16),
-        (png::ColorType::GrayscaleAlpha, false) => (2, Dots::Rgba),
-        (png::ColorType::GrayscaleAlpha, true) => (2, Dots::Rgba16),
-        (png::ColorType::Rgba, false) => (4, Dots::Rgba),
-        (png::ColorType::Rgba, true) => (4, Dots::Rgba16),
-        (_, false) => (3, Dots::Rgb),
-        (_, true) => (3, Dots::Rgb16),
-    };
-    let held = plan::held(size, bytes, marks.costs, bytes_of(dots.is_clear()));
-    let sheet = Sheet {
-        size,
-        held: held.map_err(Problem::Over)?,
-        turn: marks.turn,
-        format: Format::Png,
-        count: 1,
-        which: 1,
-        moves: marks.moves,
-    };
-    let each = if deep { 2 } else { 1 };
-    let mut send = Send::new(out, sheet, Paint::new(dots, &marks.described), false);
-    let (mut row, mut wide) = (Vec::new(), Vec::new());
+    let size = marks.size;
+    let mut rows = Rows::new(&reader, &marks.described);
+    let held = plan::held(size, bytes, marks.costs, bytes_of(rows.is_clear()));
+    let sheet = sheet(held.map_err(Problem::Over)?);
+    let paint = Paint::new(rows.dots, &marks.described);
+    let mut send = Send::new(out, sheet, paint, false);
     let mut count = 0;
     while let Ok(Some(next)) = reader.next_row() {
-        row.clear();
-        row.extend_from_slice(next.data());
-        if deep {
-            // The upper half is first in the file.
-            row.as_chunks_mut::<2>().0.iter_mut().for_each(|n| {
-                *n = u16::from_be_bytes(*n).to_ne_bytes();
-            });
-        }
-        if parts * each != dots.bytes() {
-            // Gray, as three colours that are the same.
-            let grays = row.chunks_exact(parts * each);
-            wide.clear();
-            for gray in grays {
-                wide.extend_from_slice(&gray[..each]);
-                wide.extend_from_slice(&gray[..each]);
-                wide.extend_from_slice(gray);
-            }
-            std::mem::swap(&mut row, &mut wide);
-        }
-        send.row(&row);
+        send.row(rows.plain(next.data()));
         count += 1;
     }
     let any = send.end();
     if let Problem::Reading(fault) = failed.why() {
         return Err(fault.into());
     }
-    let is_all = any && count == size.1 && !marks.is_cut;
-    is_all.then_some(()).ok_or(Problem::Damaged)
+    drop(reader);
+    // One that moves may be whole up to where it is not.
+    if !(any && count == size.1 && (plays.is_some() || !marks.is_cut)) {
+        return Err(Problem::Damaged);
+    }
+    match plays {
+        Some(_) => film::play(input, out, sheet, Of::Png(&marks.described), false),
+        None => Ok(()),
+    }
 }
 
 /// <https://www.rfc-editor.org/rfc/rfc9649>
@@ -298,6 +378,15 @@ fn webp(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     if let Err(limit) = least {
         return Err(Problem::Over(limit));
     }
+    let mut held = held;
+    let mut plays = false;
+    if moves {
+        let each = decoding * film::at_once(size) as f64;
+        // Nothing comes back in these.
+        if let Some(other) = moving(held, size, bytes, each - 4.0)? {
+            (held, plays) = (other, true);
+        }
+    }
     let turn = match decoder.exif_metadata() {
         Ok(Some(notes)) => noted(&notes),
         _ => Turn::NONE,
@@ -327,5 +416,9 @@ fn webp(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     let row = size.0 as usize * bytes_of(dots.is_clear());
     all.chunks_exact(row).for_each(|row| send.row(row));
     send.end();
+    drop(all);
+    if plays {
+        film::play(input, out, sheet, Of::WebP(&described), false)?;
+    }
     Ok(())
 }

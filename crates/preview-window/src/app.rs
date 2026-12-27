@@ -8,6 +8,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -21,6 +22,10 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CancelWaitableTimer, CreateWaitableTimerExW, SetWaitableTimer,
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -141,8 +146,44 @@ impl Drop for Apartment {
 pub struct Windows {
     hub: HWND,
     hook: HWINEVENTHOOK,
+    timer: Option<Rc<Timer>>,
     /// Goes after all that needs it.
     _apartment: Apartment,
+}
+
+/// Goes off when it is to, and not up to a sixty-fourth of a second later as those that send messages: that is half of the
+/// time a picture of a film is seen.
+struct Timer(OwnedHandle);
+
+impl Timer {
+    /// None before Windows 10 1803.
+    fn new() -> Option<Timer> {
+        let how = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+        // SAFETY: what comes of it is owned from here on.
+        unsafe {
+            let timer = CreateWaitableTimerExW(None, None, how, TIMER_ALL_ACCESS.0).ok()?;
+            Some(Timer(OwnedHandle::from_raw_handle(timer.0)))
+        }
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    /// Once, after so long, or not at all.
+    fn set(&self, wait: Option<Duration>) {
+        // SAFETY: the timer is there, and the number outlives the call.
+        unsafe {
+            let _ = match wait {
+                // In units of 100 ns; less than 0 counts from now.
+                Some(wait) => {
+                    let wait = i64::try_from(wait.as_nanos() / 100).unwrap_or(i64::MAX - 1);
+                    SetWaitableTimer(self.handle(), &-(wait + 1), 0, None, None, false)
+                }
+                None => CancelWaitableTimer(self.handle()),
+            };
+        }
+    }
 }
 
 const SOON: Duration = Duration::from_millis(10);
@@ -206,16 +247,18 @@ impl Windows {
             (hub, hook)
         };
         // From here on it is taken down again, whatever fails.
+        let timer = Timer::new().map(Rc::new);
         let windows = Windows {
             hub,
             hook,
+            timer: timer.clone(),
             _apartment: apartment,
         };
         let number = hub.0 as isize;
         pane::set_hub(number);
         let (words, heard) = channel();
         let remote = Remote { words, hub: number };
-        let app = App::new(setup, remote.clone(), heard)?;
+        let app = App::new(setup, remote.clone(), heard, timer)?;
         APP.with(|a| *a.borrow_mut() = Some(app));
         Ok((windows, remote))
     }
@@ -226,10 +269,26 @@ impl Windows {
         // SAFETY: the structure outlives the calls.
         unsafe {
             loop {
-                match GetMessageW(&mut message, None, 0, 0).0 {
-                    -1 => return Err(io::Error::last_os_error()),
-                    0 => break,
-                    _ => {}
+                if let Some(timer) = &self.timer {
+                    if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                        let (all, any) = (QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                        let timer = [timer.handle()];
+                        match MsgWaitForMultipleObjectsEx(Some(&timer), INFINITE, all, any) {
+                            WAIT_OBJECT_0 => turn(),
+                            WAIT_FAILED => return Err(io::Error::last_os_error()),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    if message.message == WM_QUIT {
+                        break;
+                    }
+                } else {
+                    match GetMessageW(&mut message, None, 0, 0).0 {
+                        -1 => return Err(io::Error::last_os_error()),
+                        0 => break,
+                        _ => {}
+                    }
                 }
                 if !key(&message) {
                     let _ = TranslateMessage(&message);
@@ -375,6 +434,7 @@ struct App {
     setup: Setup,
     remote: Remote,
     heard: Receiver<Word>,
+    timer: Option<Rc<Timer>>,
     desk: Desk,
     /// Not before there is something to be seen.
     tools: Option<Rc<Tools>>,
@@ -406,7 +466,12 @@ struct App {
 }
 
 impl App {
-    fn new(setup: Setup, remote: Remote, heard: Receiver<Word>) -> io::Result<App> {
+    fn new(
+        setup: Setup,
+        remote: Remote,
+        heard: Receiver<Word>,
+        timer: Option<Rc<Timer>>,
+    ) -> io::Result<App> {
         let (ends, ended) = channel::<Previewer>();
         std::thread::Builder::new()
             .name("ends".into())
@@ -416,6 +481,7 @@ impl App {
             setup,
             remote,
             heard,
+            timer,
             desk: Desk::default(),
             tools: None,
             look: system::look(),
@@ -717,6 +783,9 @@ impl App {
         let is_card = matches!(front.view.state, State::Card(_));
         let around = text(window, &front.subject, &front.view, self.desk.is_full());
         pane.show(around, body);
+        if !kept && pane.is_least() {
+            pane.with_body(|body| body.least(true));
+        }
         // How far a count is, is not read aloud all the time: what it comes to is.
         let is_complete = pane.with_body(|b| b.is_complete()).unwrap_or(true);
         if !(kept && is_card) || is_complete && !was_complete {
@@ -783,6 +852,11 @@ impl App {
             Event::Moving(id, moves) => {
                 if let Some(open) = self.open.get(&id).filter(|_| !moves) {
                     open.pane.left();
+                }
+            }
+            Event::Least(id, is) => {
+                if let Some(open) = self.open.get(&id) {
+                    open.pane.with_body(|body| body.least(is));
                 }
             }
             Event::Hand(id, hand) => {
@@ -880,11 +954,15 @@ impl App {
         if did == Did::Nothing {
             return false;
         }
+        if did == Did::Frame {
+            open.pane.redraw_content();
+            return false;
+        }
         open.pane.measure();
         open.pane.renew();
         open.pane.redraw_content();
         match did {
-            Did::Nothing | Did::Redraw => {}
+            Did::Nothing | Did::Frame | Did::Redraw => {}
             Did::Like(what, how) => {
                 self.desk.like(id, &what, how);
                 (self.setup.said)(Said::Like(what, how));
@@ -1320,9 +1398,14 @@ impl App {
             due.push(open.pane.with_body(|b| b.due()).flatten());
         }
         let hub = Some(system::window(self.remote.hub));
+        let due = due.into_iter().flatten().min();
+        if let Some(timer) = &self.timer {
+            timer.set(due.map(|due| due.saturating_duration_since(now)));
+        }
+        // The other one goes off also while Windows has a loop of its own, as when a window is moved.
         // SAFETY: the window is this thread's.
         unsafe {
-            match due.into_iter().flatten().min() {
+            match due {
                 Some(due) => {
                     let wait = due.saturating_duration_since(now).as_millis() as u32;
                     SetTimer(hub, 1, wait.max(1), None);

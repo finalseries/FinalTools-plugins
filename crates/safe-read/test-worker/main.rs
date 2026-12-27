@@ -30,7 +30,7 @@ fn main() {
         }
         _ => {}
     }
-    safe_read::worker::run(&[&bytes::Bytes, &text::Text, &naughty::Naughty])
+    safe_read::worker::run(&[&bytes::Bytes, &text::Text, &naughty::Naughty, &film::Moving])
 }
 
 #[cfg(windows)]
@@ -109,6 +109,58 @@ mod text {
 
         fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
             super::bytes::all(input, out)
+        }
+    }
+}
+
+/// Pictures of eight bytes: how many were made before this one, and one of the file's own bytes a little further on each
+/// time. After the word `film` the file says what goes wrong, and with which one.
+#[cfg(windows)]
+mod film {
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem, Shown};
+
+    pub struct Moving;
+
+    impl Decoder for Moving {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["film"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let head = String::from_utf8_lossy(input.head()).into_owned();
+            let mut words = head.split_whitespace().skip(1);
+            let how = words.next().unwrap_or_default().to_owned();
+            let at: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            out.part(&0_u64.to_le_bytes(), 1, Some(1));
+            // Until it was written anew.
+            let mut byte = [0];
+            while how == "slow" && byte != [9] {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                input.read_at(8 << 20, &mut byte)?;
+            }
+            input.keep(64 << 20)?;
+            out.moves(input, 20_000)?;
+            let asks = out.asks();
+            for n in 1.. {
+                asks.take(|| input.rest());
+                match how.as_str() {
+                    "hang" if n == at => loop {
+                        std::hint::spin_loop();
+                    },
+                    "exit" if n == at => std::process::exit(3),
+                    "damaged" if n == at => return Err(Problem::Damaged),
+                    _ => {}
+                }
+                let mut byte = [0];
+                input.read_at((n << 20) % input.size().max(1), &mut byte)?;
+                let part = n | u64::from(byte[0]) << 32;
+                out.part(&part.to_le_bytes(), 1, Some(1));
+                out.frame(Shown {
+                    time: 20_000,
+                    ..Shown::default()
+                });
+            }
+            Ok(Extent::Whole)
         }
     }
 }

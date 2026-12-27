@@ -57,6 +57,7 @@ enum Ask {
     /// A piece from there on, into this.
     Read(u64, Vec<u8>),
     Check,
+    Rest,
 }
 
 struct Told {
@@ -107,6 +108,11 @@ impl Source {
     /// Whether it is still as it was, now that all is read.
     pub fn check(&mut self) -> Result<(), Fault> {
         self.ask(Ask::Check)?.result.map(|_| ())
+    }
+
+    /// Closes it until more is asked of it.
+    pub fn rest(&mut self) {
+        let _ = self.ask(Ask::Rest);
     }
 
     fn ask(&mut self, ask: Ask) -> Result<Told, Fault> {
@@ -169,6 +175,10 @@ impl Holder {
             let (result, into) = match asked.try_recv() {
                 Ok(Ask::Read(offset, mut into)) => (self.read(offset, &mut into), into),
                 Ok(Ask::Check) => (self.check().map(|()| 0), Vec::new()),
+                Ok(Ask::Rest) => {
+                    self.let_go();
+                    (Ok(0), Vec::new())
+                }
                 Err(TryRecvError::Empty) => {
                     self.wait(wake);
                     continue;

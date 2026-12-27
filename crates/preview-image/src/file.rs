@@ -1,6 +1,6 @@
 //! The file for a decoder that reads on from where it is.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::rc::Rc;
 
@@ -59,5 +59,49 @@ impl Seek for File<'_, '_> {
         };
         self.at = to.ok_or(io::ErrorKind::InvalidInput)?;
         Ok(self.at)
+    }
+}
+
+/// The same for one that is begun anew again and again, while others look into the file as well.
+pub struct Tape<'c, 'a, 'b> {
+    input: &'c RefCell<&'a mut Input<'b>>,
+    at: u64,
+    failed: Failed,
+}
+
+impl<'c, 'a, 'b> Tape<'c, 'a, 'b> {
+    pub fn new(input: &'c RefCell<&'a mut Input<'b>>) -> (BufReader<Tape<'c, 'a, 'b>>, Failed) {
+        let failed = Failed::default();
+        let tape = Tape {
+            input,
+            at: 0,
+            failed: failed.clone(),
+        };
+        (BufReader::with_capacity(PIECE, tape), failed)
+    }
+
+    /// As [`File`] does it, from the same place.
+    fn file<T>(&mut self, how: impl FnOnce(&mut File) -> io::Result<T>) -> io::Result<T> {
+        let mut input = self.input.borrow_mut();
+        let mut file = File {
+            input: &mut input,
+            at: self.at,
+            failed: self.failed.clone(),
+        };
+        let did = how(&mut file);
+        self.at = file.at;
+        did
+    }
+}
+
+impl Read for Tape<'_, '_, '_> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.file(|file| file.read(into))
+    }
+}
+
+impl Seek for Tape<'_, '_, '_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.file(|file| file.seek(to))
     }
 }

@@ -244,6 +244,18 @@ pub fn look() -> Look {
     }
 }
 
+/// Whether the person wants to see things move by themselves in windows.
+pub fn animates() -> bool {
+    let mut is = windows::core::BOOL::from(true);
+    // SAFETY: what is written outlives the call, and is as long as it is to be.
+    unsafe {
+        let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+        let to = Some((&raw mut is).cast());
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, none);
+    }
+    is.as_bool()
+}
+
 /// <https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getsyscolor> says which goes on which.
 fn contrasted() -> Look {
     let of = |index| {

@@ -2,7 +2,7 @@
 //! clock and their memory. Whoever asks something of it does not wait, and what is asked last is done first. Nor does the
 //! thread itself wait for a worker to start, which a virus scanner may make long.
 
-use std::io;
+use std::io::{self, Read};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -11,7 +11,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::process::{read_frame, write_frame};
+use ft_plugin_core::process::{write_frame, MAX_FRAME};
 use ft_plugin_core::wire;
 
 use crate::problems::Log;
@@ -19,13 +19,15 @@ use crate::session::{Effect, Look, Selected, Session};
 use crate::view::View;
 use crate::watch::Watch;
 use crate::win::{self, Job};
-use crate::worker::{path_to_bytes, Said};
+use crate::worker::{path_to_bytes, Order, Said, MAX_PART};
 
 /// Between two looks at the worker's memory.
 const MEASURE: Duration = Duration::from_millis(100);
 /// What a worker may reserve. Decoders reserve much that they never use, so this is far above the budget: it only stops
 /// one gone wild before the next look.
 const RESERVED: usize = 2 << 30;
+/// How much of what it says may be on its way. What moves is several megabytes a picture, thirty times a second.
+const ROOM: u32 = 1 << 20;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -55,12 +57,17 @@ impl Config {
 
 enum Told {
     Select(u64, Selected),
-    Again { choice: u64, fetch: bool },
+    Again {
+        choice: u64,
+        fetch: bool,
+    },
     Close,
     End,
     Started(io::Result<Worker>),
     Worker(u64, Heard),
     Looked(u64, Look),
+    /// More pictures are asked for, in this run.
+    Next(u64, u32),
 }
 
 enum Heard {
@@ -208,8 +215,12 @@ struct Driver<S> {
 
 impl<S: FnMut(View)> Driver<S> {
     fn new(config: Config, tell: Sender<Told>, show: S) -> Driver<S> {
+        let next = tell.clone();
+        let ask = move |run, more| {
+            let _ = next.send(Told::Next(run, more));
+        };
         Driver {
-            session: Session::new(config.budget),
+            session: Session::new(config.budget, Arc::new(ask)),
             log: config.problems.clone().map(Log::new),
             config,
             tell,
@@ -266,10 +277,12 @@ impl<S: FnMut(View)> Driver<S> {
             .session
             .due()
             .map(|due| due.saturating_duration_since(now));
-        let wait = match (&self.worker, due) {
-            (Some(_), due) => due.map_or(MEASURE, |due| due.min(MEASURE)),
-            (None, Some(due)) => due,
-            (None, None) => return told.recv().map(Some).map_err(Into::into),
+        // One that rests makes nothing, and nor does whoever looks after it.
+        let works = self.worker.is_some() && self.session.is_busy();
+        let wait = match (works, due) {
+            (true, due) => due.map_or(MEASURE, |due| due.min(MEASURE)),
+            (false, Some(due)) => due,
+            (false, None) => return told.recv().map(Some).map_err(Into::into),
         };
         told.recv_timeout(wait).map(Some)
     }
@@ -295,6 +308,7 @@ impl<S: FnMut(View)> Driver<S> {
             }
             Told::Worker(number, heard) => self.heard(number, heard, now),
             Told::Looked(run, look) => self.session.looked(run, look, now),
+            Told::Next(run, more) => self.session.next(run, more, now),
         };
         self.act(effects);
         true
@@ -345,6 +359,11 @@ impl<S: FnMut(View)> Driver<S> {
                     self.watch = Watch::start(path, mark, tell).ok();
                 }
                 Effect::Unwatch => self.watch = None,
+                Effect::Next(more) => {
+                    if let Some((_, worker)) = &self.worker {
+                        let _ = worker.input.send(wire::encode(&Order::Next(more), &[]));
+                    }
+                }
                 Effect::Log(problem) => {
                     if let Some(log) = &self.log {
                         log.add(&problem);
@@ -400,12 +419,33 @@ impl<S: FnMut(View)> Driver<S> {
     }
 }
 
+/// As `ft_plugin_core::process::read_frame`, but the room for a part is there from the first. That is little enough to give
+/// to whatever says it is so long.
+fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+    let mut head = [0; 4];
+    if from.read(&mut head[..1])? == 0 {
+        return Ok(None);
+    }
+    from.read_exact(&mut head[1..])?;
+    let length = u32::from_le_bytes(head) as usize;
+    if length > MAX_FRAME {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut frame = Vec::with_capacity(length.min(MAX_PART + 1_024));
+    from.take(length as u64).read_to_end(&mut frame)?;
+    if frame.len() != length {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(frame))
+}
+
 fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let (output, end) = win::pipe(ROOM)?;
     let mut process = Command::new(&config.worker)
         .args(&config.arguments)
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(end))
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
@@ -413,8 +453,8 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
     let job = Job::around(&process, RESERVED).inspect_err(|_| {
         let _ = process.kill();
     })?;
-    let pipes = process.stdin.take().zip(process.stdout.take());
-    let (mut pipe, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
+    let mut pipe = process.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+    let mut output = std::fs::File::from(output);
     let (input, orders) = channel::<Vec<u8>>();
     let gone = tell.clone();
     let write = move || {
