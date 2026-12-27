@@ -31,7 +31,7 @@ mod webp;
 
 use std::fmt;
 
-pub use complete::check_complete;
+pub use complete::{check_complete, decode_complete};
 pub use decode::{decode, probe, sniff, Decoded, Metadata, Probe};
 #[doc(hidden)]
 pub use png_codec::candidates as png_candidates;
