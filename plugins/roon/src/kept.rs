@@ -51,6 +51,15 @@ impl Default for Tube {
     }
 }
 
+/// This computer as one of Roon's speakers.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct Speaker {
+    pub on: bool,
+    /// What Roon knows it by: with another one it would have to be enabled there anew. None until it was on once.
+    pub id: Option<[u8; 6]>,
+}
+
 /// How the window is.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
@@ -93,6 +102,7 @@ pub struct Kept {
     pub look: Look,
     pub source: Source,
     pub tube: Tube,
+    pub here: Speaker,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
 }
@@ -206,6 +216,10 @@ mod tests {
                 compat: true,
                 volume: 30.0,
                 ..Tube::default()
+            },
+            here: Speaker {
+                on: true,
+                id: Some([2, 1, 0, 9, 8, 7]),
             },
             saved: 3,
         };

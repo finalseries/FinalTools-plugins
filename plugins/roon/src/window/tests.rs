@@ -10,6 +10,7 @@ use super::*;
 use crate::core::library::Library;
 use crate::core::zone;
 use crate::finder::tests::SONGS;
+use crate::here::Standing;
 use crate::keys::Keys;
 use crate::link::{Input, News};
 use crate::sood::Server;
@@ -550,6 +551,25 @@ fn it_is_chosen_where_to_play(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("part-1").is_none() && cx.debug_bounds("keys").is_none());
     assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn this_computer_is_made_a_speaker_in_the_list(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    click("devices", cx);
+    click("here", cx);
+    assert_eq!(t.ordered(), [Order::Here(true)]);
+    for standing in [Standing::Silent, Standing::Known, Standing::On] {
+        t.news(News::Here(Some(standing)), &board, cx);
+        // Only its own button switches it off.
+        click("here", cx);
+        assert_eq!(t.ordered(), []);
+    }
+    click("here-off", cx);
+    assert_eq!(t.ordered(), [Order::Here(false)]);
+    assert!(cx.debug_bounds("here-off").is_none());
+    t.news(News::Lost, &board, cx);
+    assert!(cx.debug_bounds("here").is_none(), "there is no server");
 }
 
 #[gpui::test]
