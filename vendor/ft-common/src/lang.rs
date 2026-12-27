@@ -68,6 +68,19 @@ pub fn gap() -> &'static str {
     crate::tr!("", " ")
 }
 
+/// Sentences put together, the empty ones left out.
+pub fn sentences<S: AsRef<str>>(parts: impl IntoIterator<Item = S>) -> String {
+    let mut all = String::new();
+    for part in parts {
+        let part = part.as_ref();
+        if !all.is_empty() && !part.is_empty() {
+            all.push_str(gap());
+        }
+        all.push_str(part);
+    }
+    all
+}
+
 /// A text of the interface in both languages. It reads as the `str` of the language in use, and is equal to what reads
 /// the same there, a text or a string.
 #[derive(Clone, Copy, Debug)]
@@ -242,6 +255,18 @@ macro_rules! tr {
     }};
 }
 
+/// `tr!` for a wide text of a Windows call, a `PCWSTR`. The crate that uses it depends on `windows`.
+#[macro_export]
+macro_rules! wtr {
+    ($zh:literal, $en:literal) => {{
+        const { $crate::lang::check($zh, $en) };
+        match $crate::lang::current() {
+            $crate::lang::Lang::Zh => windows::core::w!($zh),
+            $crate::lang::Lang::En => windows::core::w!($en),
+        }
+    }};
+}
+
 /// `tr!` for a text with values in it: `trf!("第 {n} 项", "Item {n}")`. Values after the two texts go to both; where
 /// the languages need different ones, `trf!(zh: ("{n} 项"), en: ("{}", count(n, "item", "items")))`.
 #[macro_export]
@@ -273,6 +298,8 @@ mod tests {
         assert_eq!(with(Lang::En, all), ("Hello", "Hello".into(), "one", "“x” 2".into()));
         assert_eq!(current(), Lang::Zh, "`with` ends with its closure");
         assert_eq!((gap(), with(Lang::En, gap)), ("", " "));
+        let put = || sentences(["", "A.", "", "B."]);
+        assert_eq!((put(), with(Lang::En, put)), ("A.B.".into(), "A. B.".into()));
     }
 
     #[test]
