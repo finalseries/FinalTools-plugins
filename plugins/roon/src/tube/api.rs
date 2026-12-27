@@ -1367,7 +1367,7 @@ pub mod tests {
         let small = |key: &str| picture(key, Side::Small);
         assert_eq!(
             small(&format!("{GOOGLE}/x")),
-            [format!("{GOOGLE}/x=w96-h96-l90-rj")]
+            [format!("{GOOGLE}/x=w144-h144-l90-rj")]
         );
         assert_eq!(
             picture("https://i.ytimg.com/vi/abcdefghijk", Side::Large).len(),

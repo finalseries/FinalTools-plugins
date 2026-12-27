@@ -1,5 +1,5 @@
 //! What FinalTools shows over its input box: what plays, its transport, and where it plays. FinalTools draws it; this says
-//! what is on it, and does what the person does there.
+//! what is on it, and does what the person does there. As blocks it is in [`crate::blocks`].
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -14,11 +14,12 @@ use ft_plugin_guest::core::strip::{
 };
 use ft_plugin_guest::Remote;
 
+use crate::link::Order;
 use crate::lock;
 use crate::lyrics::Words;
 use crate::player::Player;
 use crate::rest::{Now, Rest};
-use crate::zones::{Output, State, Zone};
+use crate::zones::{Output, Playing, State, Zone};
 
 /// While a volume is held it is followed this often.
 const FOLLOWS: Duration = Duration::from_millis(100);
@@ -26,11 +27,11 @@ const FOLLOWS: Duration = Duration::from_millis(100);
 const OFF: u32 = 400;
 
 /// At most `most` characters of it.
-fn cut(text: &str, most: usize) -> String {
+pub(crate) fn cut(text: &str, most: usize) -> String {
     text.chars().take(most).collect()
 }
 
-fn item_id(kind: &str, id: &str) -> String {
+pub(crate) fn item_id(kind: &str, id: &str) -> String {
     let raw = format!("{kind}-{id}");
     if ft_plugin_guest::core::ui::is_id(&raw) {
         return raw;
@@ -42,7 +43,7 @@ fn item_id(kind: &str, id: &str) -> String {
     format!("{kind}.{:x}", hash.finish())
 }
 
-fn named(name: &str, fallback: &str) -> String {
+pub(crate) fn named(name: &str, fallback: &str) -> String {
     if name.trim().is_empty() {
         fallback.into()
     } else {
@@ -115,22 +116,31 @@ fn other(z: &Zone, moves: bool, joins: bool) -> Item {
     }
 }
 
-/// What there is to show now; None while nothing is played, or there is no telling. The progress is as the server told it.
-pub fn of(player: &Player) -> Option<Strip> {
-    let zone = player.live()?;
+pub(crate) fn title(playing: &Playing) -> String {
+    cut(
+        playing.lines.line1.as_deref().unwrap_or("未知曲目"),
+        MAX_TEXT,
+    )
+}
+
+/// As the server told it.
+pub(crate) fn progress(zone: &Zone) -> Option<Progress> {
     let playing = zone.playing.as_ref()?;
-    let lines = &playing.lines;
-    let line = |l: &Option<String>| cut(l.as_deref().unwrap_or_default(), MAX_TEXT);
-    let moves = zone.state == State::Playing;
     let ms = |s: f64| (s.max(0.0) * 1000.0).min(f64::from(MAX_LENGTH)) as u32;
-    let progress = playing.length.filter(|l| *l > 0.0).map(|length| Progress {
+    let length = playing.length.filter(|l| *l > 0.0)?;
+    Some(Progress {
         at: ms(playing.position.unwrap_or(0.0)),
         of: ms(length),
-        moves,
+        moves: zone.state == State::Playing,
         seeks: zone.seek,
-    });
-    let sung = match player.words() {
-        Some(Words::Timed(all)) if progress.is_some() => {
+    })
+}
+
+/// The words of what plays, when it is known when each is sung.
+pub(crate) fn sung(player: &Player) -> Vec<Line> {
+    let zone = player.live();
+    match player.words() {
+        Some(Words::Timed(all)) if zone.and_then(progress).is_some() => {
             let line = |(at, text): &(u32, String)| Line {
                 at: *at,
                 text: text.clone(),
@@ -138,7 +148,17 @@ pub fn of(player: &Player) -> Option<Strip> {
             all.iter().map(line).collect()
         }
         _ => vec![],
-    };
+    }
+}
+
+/// What there is to show now on a FinalTools that takes no blocks; None while nothing is played, or there is no telling.
+pub fn of(player: &Player) -> Option<Strip> {
+    let zone = player.live()?;
+    let playing = zone.playing.as_ref()?;
+    let lines = &playing.lines;
+    let line = |l: &Option<String>| cut(l.as_deref().unwrap_or_default(), MAX_TEXT);
+    let moves = zone.state == State::Playing;
+    let progress = progress(zone);
     let (main, icon, label) = match zone.main() {
         Some("pause") => ("pause", Icon::Pause, "暂停"),
         Some("stop") => ("stop", Icon::Stop, "停止"),
@@ -159,10 +179,10 @@ pub fn of(player: &Player) -> Option<Strip> {
     let items = zone.outputs.iter().map(|o| output(o, alone)).chain(others);
     let mut ids = HashSet::new();
     Some(Strip {
-        title: line(&lines.line1.clone().or(Some("未知曲目".into()))),
+        title: title(playing),
         detail: line(&lines.line2),
         text: line(&lines.line3),
-        lines: sung,
+        lines: sung(player),
         note: if progress.is_none() && moves {
             "直播".into()
         } else {
@@ -186,6 +206,29 @@ pub fn of(player: &Player) -> Option<Strip> {
     })
 }
 
+/// The output of a zone that has only one.
+fn only(player: &Player, zone: &str) -> Option<String> {
+    let zone = player.view().zones()?.all.iter().find(|z| z.id == zone)?;
+    match &zone.outputs[..] {
+        [one] => Some(one.id.clone()),
+        _ => None,
+    }
+}
+
+/// The person did this with another zone.
+fn elsewhere(player: &mut Player, what: &str, zone: &str) {
+    match what {
+        "show" => player.choose_zone(zone),
+        "move" => player.transfer(zone),
+        "join" => {
+            if let Some(output) = only(player, zone) {
+                player.join(&output);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The person did this. What is not there any more is passed over by the player.
 pub fn did(player: &mut Player, act: &Act) {
     let own = |item: &str, kind: &str| {
@@ -193,7 +236,7 @@ pub fn did(player: &mut Player, act: &Act) {
             return Some(id.to_owned());
         }
         let zones = &player.view().zones()?.all;
-        if kind == "z" {
+        if ["z", "zdown", "zup", "show", "move", "join"].contains(&kind) {
             zones
                 .iter()
                 .find(|z| item_id(kind, &z.id) == item)
@@ -211,7 +254,36 @@ pub fn did(player: &mut Player, act: &Act) {
         Act::Pressed { button } => {
             let all = ["previous", "play", "pause", "stop", "next"];
             if let Some(what) = all.into_iter().find(|w| w == button) {
-                player.control(what);
+                return player.control(what);
+            }
+            let zone = player.live();
+            if button == "mute" {
+                let muted = zone.and_then(|z| z.muted());
+                return player.mute(muted == Some(false));
+            }
+            // Of blocks: the volume of all that play it, or what was pressed in the row of one.
+            if let Some(up) = ["down", "up"].iter().position(|w| w == button) {
+                let outputs = zone.iter().flat_map(|z| &z.outputs);
+                let ids: Vec<String> = outputs.map(|o| o.id.clone()).collect();
+                return ids.iter().for_each(|id| player.nudge(id, up == 1));
+            }
+            for (kind, up) in [("down", false), ("up", true)] {
+                if let Some(output) = own(button, kind) {
+                    return player.nudge(&output, up);
+                }
+                if let Some(zone) = own(button, &format!("z{kind}")) {
+                    if let Some(output) = only(player, &zone) {
+                        return player.nudge_in(Some(&zone), &output, up);
+                    }
+                }
+            }
+            if let Some(output) = own(button, "part") {
+                return player.part(&output);
+            }
+            for kind in ["show", "move", "join"] {
+                if let Some(zone) = own(button, kind) {
+                    return elsewhere(player, kind, &zone);
+                }
             }
         }
         Act::Sought { at } => {
@@ -220,15 +292,7 @@ pub fn did(player: &mut Player, act: &Act) {
             }
         }
         Act::ItemPressed { item, button } => match (button.as_str(), own(item, "z")) {
-            ("show", Some(zone)) => player.choose_zone(&zone),
-            ("move", Some(zone)) => player.transfer(&zone),
-            ("join", Some(zone)) => {
-                let all = player.view().zones();
-                let zone = all.and_then(|z| z.all.iter().find(|z| z.id == zone));
-                if let Some([one]) = zone.map(|z| &z.outputs[..]) {
-                    player.join(&one.id.clone());
-                }
-            }
+            (what, Some(zone)) => elsewhere(player, what, &zone),
             ("part", None) => {
                 if let Some(output) = own(item, "o") {
                     player.part(&output);
@@ -237,13 +301,35 @@ pub fn did(player: &mut Player, act: &Act) {
             _ => {}
         },
         Act::ItemSet { item, value, done } => {
-            if let Some(output) = own(item, "o") {
-                player.hold(&output, f64::from(*value) / f64::from(STEPS));
+            // Rounded on the way: what is a step here may be a hair less there.
+            let part = f64::from(value.saturating_add(1)) / f64::from(STEPS);
+            let zone = own(item, "z");
+            let output = match &zone {
+                Some(zone) => only(player, zone),
+                None => own(item, "main").or_else(|| own(item, "o")),
+            };
+            if let Some(output) = output {
+                player.hold_in(zone.as_deref(), &output, part);
                 if *done {
                     player.let_go();
+                    // Who sets how loud it is wants to hear it.
+                    let all = player.view().zones();
+                    let volume = all.and_then(|z| z.output(&output)?.volume.as_ref());
+                    if volume.and_then(|v| v.muted) == Some(true) {
+                        let on = false;
+                        player.order(Order::Mute { output, on });
+                    }
                 }
             }
         }
+    }
+}
+
+/// Where the progress is said, in the fields or in the blocks.
+fn clock(strip: &mut Strip) -> &mut Option<Progress> {
+    match &mut strip.layout {
+        Some(layout) => &mut layout.progress,
+        None => &mut strip.progress,
     }
 }
 
@@ -269,7 +355,7 @@ impl Sent {
         let since = |then: Instant| now.saturating_duration_since(then).as_millis() as u32;
         if let Some(p) = strip
             .as_mut()
-            .and_then(|s| s.progress.as_mut())
+            .and_then(|s| clock(s).as_mut())
             .filter(|p| p.moves)
         {
             // Something else changed within the second.
@@ -285,7 +371,7 @@ impl Sent {
         // Where FinalTools has it by now.
         let counted = |s: &Strip| {
             let gone = self.at.map_or(0, since);
-            let p = s.progress?;
+            let p = s.clock()?;
             Some(if p.moves {
                 p.at.saturating_add(gone).min(p.of)
             } else {
@@ -294,11 +380,12 @@ impl Sent {
         };
         let same = match (&self.strip, &strip) {
             (Some(was), Some(is)) => {
-                let still = |s: &Strip| Strip {
-                    progress: s.progress.map(|p| Progress { at: 0, ..p }),
-                    ..s.clone()
+                let still = |s: &Strip| {
+                    let mut s = s.clone();
+                    clock(&mut s).iter_mut().for_each(|p| p.at = 0);
+                    s
                 };
-                let near = match (counted(was), is.progress) {
+                let near = match (counted(was), is.clock()) {
                     (Some(was), Some(is)) => was.abs_diff(is.at) <= OFF,
                     _ => true,
                 };
@@ -331,6 +418,7 @@ fn wait(holds: bool, left: Option<Duration>) -> Option<Duration> {
 /// Shows what `player` has, each time it `rings`, until it is closed. Without a window it says what went wrong as well.
 pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
     std::thread::spawn(move || {
+        let blocks = remote.takes_blocks();
         let (mut sent, mut rest) = (Sent::default(), Rest::default());
         loop {
             let (strip, cover, song, told, wait) = {
@@ -345,7 +433,11 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                 };
                 let cover = player.cover();
                 let left = rest.left(Now::of(&player), Instant::now());
-                let strip = of(&player).filter(|_| left != Some(Duration::ZERO));
+                let strip = match blocks {
+                    true => crate::blocks::of(&player),
+                    false => of(&player),
+                };
+                let strip = strip.filter(|_| left != Some(Duration::ZERO));
                 let wait = wait(player.holds(), left);
                 (strip, cover, player.song(), told, wait)
             };
@@ -354,12 +446,18 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
             }
             let shown = strip
                 .as_ref()
-                .and_then(|s| s.progress)
+                .and_then(|s| s.clock())
                 .filter(|p| p.seeks)
                 .map(|_| song);
             if let Some(strip) = sent.next(strip, cover, song, Instant::now()) {
-                let cover = sent.cover.as_ref().map_or(&[][..], |c| c.as_slice());
-                remote.strip(strip.map(|s| (cover, s)));
+                let cover = sent.cover.as_ref().map(|c| c.as_slice());
+                match strip {
+                    Some(Strip {
+                        layout: Some(layout),
+                        ..
+                    }) => remote.blocks(*layout, &[cover.unwrap_or(crate::blocks::ICON)]),
+                    strip => remote.strip(strip.map(|s| (cover.unwrap_or_default(), s))),
+                }
             }
             lock(&player).strip_song = shown;
             let rung = match wait {

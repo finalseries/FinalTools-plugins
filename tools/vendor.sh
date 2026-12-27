@@ -7,7 +7,7 @@ commit=$(git -C "$from" rev-parse --verify "${2:-origin/main}^{commit}")
 cd "$(dirname "$0")/.."
 
 take() { git -C "$from" archive "$commit" "$@"; }
-crates=(ft-plugin-core ft-plugin-guest ft-plugin-host ft-win-common)
+crates=(ft-common ft-plugin-core ft-plugin-guest ft-plugin-host ft-win-common)
 # Made whole beside the old one, which stays until then.
 new=$(mktemp -d ./vendor.new.XXXXXX)
 trap 'rm -rf "$new"' EXIT
@@ -30,7 +30,7 @@ Copied unchanged by \`tools/vendor.sh\` from FinalTools (<https://github.com/fin
 $(printf -- '- `crates/%s`: `Cargo.toml` and `src/`.\n' "${crates[@]}")
 - \`crates/ft-plugin-store/src/zip.rs\` and \`page.rs\`, for \`ft-store\`.
 
-A plug-in depends on \`ft-plugin-guest\`, and through it on \`ft-plugin-core\`. \`ft-plugin-host\` and \`ft-win-common\` run the
+A plug-in depends on \`ft-plugin-guest\`, and through it on \`ft-plugin-core\`. \`ft-plugin-host\`, \`ft-common\` and \`ft-win-common\` run the
 plug-ins in tests; nothing that ships has them in it.
 
 When FinalTools changes one of them, run the script again. Do not edit the copies.

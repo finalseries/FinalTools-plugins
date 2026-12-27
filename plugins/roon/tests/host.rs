@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use core::library::Library;
 use core::{zone, Core, ID, TOKEN};
+use ft_plugin_guest::core::blocks::{Kind as Block, Style};
 use ft_plugin_guest::core::protocol::SaveOutcome;
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::{Event, Kind};
@@ -81,7 +82,18 @@ struct Strip(Option<String>);
 impl Strip {
     fn hear(&mut self, action: &Action) {
         if let Action::Strip(strip) = action {
-            self.0 = strip.as_ref().map(|s| s.0.title.clone());
+            self.0 = strip.as_ref().map(|s| {
+                let layout = s.0.layout.as_ref().expect("blocks, for this host");
+                let mut title = String::new();
+                layout.root.visit(&mut |n| {
+                    if let Block::Text { text, style } = &n.kind {
+                        if *style == Style::Title {
+                            title.clone_from(text);
+                        }
+                    }
+                });
+                title
+            });
         }
     }
 }

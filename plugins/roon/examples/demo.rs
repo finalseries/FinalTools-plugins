@@ -4,6 +4,9 @@
 //! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
+//!
+//! Started by FinalTools as a plug-in, with a `demo.txt` in its data folder, it is only the strip over the input box, of the
+//! state in that file. `steps` is one whose volume goes by steps.
 
 #[path = "../tests/core/mod.rs"]
 mod core;
@@ -139,6 +142,11 @@ fn zones(state: &str) -> Value {
             zone(1, "厨房", "stopped", None),
             zone(3, "书房", "paused", Some(3))
         ]),
+        "steps" => {
+            let mut steps = zone(0, "客厅", "playing", Some(0));
+            steps["outputs"][0]["volume"] = json!({"type": "incremental", "is_muted": false});
+            others(steps)
+        }
         "group" => {
             let mut group = zone(0, "客厅", "playing", Some(0));
             group["display_name"] = json!("客厅 + 1");
@@ -154,6 +162,18 @@ fn zones(state: &str) -> Value {
         }
         _ => others(zone(0, "客厅", "playing", Some(0))),
     }
+}
+
+/// No larger than `side`, as a server gives it.
+fn fitted(picture: &[u8], side: u32) -> Vec<u8> {
+    let whole = image::load_from_memory(picture).unwrap();
+    if whole.width().max(whole.height()) <= side {
+        return picture.into();
+    }
+    let small = whole.resize(side, side, image::imageops::FilterType::Triangle);
+    let mut out = std::io::Cursor::new(vec![]);
+    small.write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+    out.into_inner()
 }
 
 struct Server {
@@ -212,8 +232,9 @@ impl Server {
                 }
                 "get_image" => {
                     let key = body["image_key"].as_str().unwrap_or_default();
-                    self.guest
-                        .picture(&request, &sample(&format!("cover-{key}.jpg")));
+                    let side = body["width"].as_u64().unwrap_or(512) as u32;
+                    let picture = fitted(&sample(&format!("cover-{key}.jpg")), side);
+                    self.guest.picture(&request, &picture);
                 }
                 method @ ("browse" | "load") => match self.library.answer(method, &body) {
                     Some(answer) => self.guest.complete(&request, "Success", Some(answer)),
@@ -260,7 +281,103 @@ impl Server {
     }
 }
 
+/// Its words again and again, whatever else is found for the song.
+fn sing(player: &Mutex<roon::player::Player>, words: &Words) {
+    let mut player = player.lock().unwrap();
+    if let Some(song) = player.sung().filter(|_| player.words() != Some(words)) {
+        player.learn(song, words.clone());
+    }
+}
+
+fn timed() -> Words {
+    let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
+    Words::Timed(
+        WORDS
+            .iter()
+            .enumerate()
+            .map(line)
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
+fn serve(core: Core, state: String) {
+    std::thread::spawn(move || loop {
+        let (mut guest, register) = core.guest();
+        if state == "waiting" {
+            while guest.next().is_some() {}
+            continue;
+        }
+        guest.registered(&register);
+        let mut library = Library::new(&SONGS);
+        library.own = OWN.into();
+        let mut server = Server {
+            guest,
+            library,
+            zones: zones(&state),
+            told: None,
+        };
+        server.work();
+    });
+}
+
+/// The strip alone, in FinalTools.
+struct OnStrip(Arc<Mutex<Engine>>);
+
+impl Default for OnStrip {
+    fn default() -> OnStrip {
+        let folder = std::env::current_dir().unwrap();
+        let state = std::fs::read_to_string(folder.join("demo.txt")).unwrap();
+        let (state, core) = (state.trim().to_string(), Core::new());
+        let mut kept = Kept {
+            server: Some(ID.into()),
+            at: Some(core.at()),
+            tokens: [(ID.into(), TOKEN.into())].into(),
+            output: Some("o0".into()),
+            ..Kept::default()
+        };
+        kept.look.lyrics = true;
+        roon::kept::Store::new(folder.clone()).write(&kept);
+        let words = match state.as_str() {
+            "plain" => Words::Plain(vec![WORDS[0].into()].into()),
+            "wordless" => Words::None,
+            _ => timed(),
+        };
+        serve(core, state);
+        let engine = Arc::new(Mutex::new(Engine::new(folder, Times::default())));
+        let own = engine.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(player) = own.lock().unwrap().player() {
+                sing(&player, &words);
+            }
+        });
+        OnStrip(engine)
+    }
+}
+
+impl ft_plugin_guest::Plugin for OnStrip {
+    fn started(&mut self, host: &mut ft_plugin_guest::Host) {
+        self.0.lock().unwrap().stay(host.remote());
+    }
+
+    fn strip(&mut self, act: ft_plugin_guest::core::strip::Act, _: &mut ft_plugin_guest::Host) {
+        self.0.lock().unwrap().strip(&act);
+    }
+
+    fn handle(
+        &mut self,
+        _: ft_plugin_guest::core::protocol::ToPlugin,
+        _: &[u8],
+        _: &mut ft_plugin_guest::Host,
+    ) {
+    }
+}
+
 fn main() {
+    if std::path::Path::new("demo.txt").exists() {
+        ft_plugin_guest::run::<OnStrip>();
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: usize| args.get(n).map(String::as_str);
     let (dark, state) = (
@@ -287,11 +404,7 @@ fn main() {
         kept.tube.muted = true;
     }
     let words = match state.as_str() {
-        "words" | "youtube" | "youtube-tv" | "youtube-song" | "youtube-nobody" => {
-            let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
-            let lines: Vec<_> = WORDS.iter().enumerate().map(line).collect();
-            Some(Words::Timed(lines.into()))
-        }
+        "words" | "youtube" | "youtube-tv" | "youtube-song" | "youtube-nobody" => Some(timed()),
         "plain" => {
             let lines = WORDS.iter().map(|l| l.to_string());
             Some(Words::Plain(lines.collect::<Vec<_>>().into()))
@@ -306,23 +419,7 @@ fn main() {
         "youtube-nobody" => Some(tube(false, false, false)),
         _ => None,
     };
-    std::thread::spawn(move || loop {
-        let (mut guest, register) = core.guest();
-        if state == "waiting" {
-            while guest.next().is_some() {}
-            continue;
-        }
-        guest.registered(&register);
-        let mut library = Library::new(&SONGS);
-        library.own = OWN.into();
-        let mut server = Server {
-            guest,
-            library,
-            zones: zones(&state),
-            told: None,
-        };
-        server.work();
-    });
+    serve(core, state);
     // Not one from before: what is kept there is of a server that is gone, and then the network is asked for others.
     let folder = match arg(3).filter(|_| real) {
         Some(own) => own.into(),
