@@ -40,6 +40,8 @@ pub struct Content {
     pub coming: bool,
     /// It ended, and this is not all.
     pub partial: Option<Partial>,
+    /// By what the file begins with. None for what no format can be told by, such as text.
+    pub format: Option<Format>,
 }
 
 /// What a format counts to say how much of a file is shown.
@@ -198,8 +200,10 @@ impl Partial {
             Unit::Bytes => reason::size(n),
         };
         let part = match self.total {
+            // There is some of each, and not all of that.
+            Some(total) if total == self.shown => "内容不完整".into(),
             // Rounded they are the same.
-            Some(total) if total != self.shown && of(total) == of(self.shown) => {
+            Some(total) if of(total) == of(self.shown) => {
                 format!("只显示了一部分：{} / {total} 字节", self.shown)
             }
             Some(total) => format!("只显示了一部分：{} / {}", of(self.shown), of(total)),
@@ -259,6 +263,7 @@ mod tests {
             why,
         };
         assert_eq!(of(Some(9), None).text(), "只显示了一部分：5 / 9");
+        assert_eq!(of(Some(5), None).text(), "内容不完整");
         let bytes = |total| Partial {
             shown: 8 << 20,
             unit: Unit::Bytes,

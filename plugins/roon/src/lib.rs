@@ -3,6 +3,8 @@
 //!
 //! Or, when the person switched to it, YouTube, played on this computer ([`tube`]).
 //!
+//! This computer can be one of the server's speakers as well ([`here`]).
+//!
 //! It has a window of its own ([`app`], [`window`]). One thread speaks with the server as long as that is open
 //! ([`link::Link`]) and tells the [`player::Player`] what it heard, which the window draws and hands back what the person
 //! wants. Once a server let it in, that thread goes on without the window, for the strip over FinalTools' input box
@@ -27,6 +29,7 @@ pub mod blocks;
 pub mod browse;
 mod chinese;
 pub mod finder;
+pub mod here;
 pub mod kept;
 pub mod keys;
 pub mod link;

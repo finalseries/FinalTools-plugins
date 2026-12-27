@@ -9,6 +9,7 @@ use super::over::{rule, sheet, small};
 use super::panel::{card, head, loud};
 use super::parts::button;
 use super::*;
+use crate::here::Standing as Where;
 use crate::tube::tv::{Unlinked, DIGITS};
 use crate::tube::{Linking, Standing, HERE};
 use crate::zones::Zone;
@@ -36,6 +37,64 @@ impl Board {
             Some(_) => shape.left - super::source::EDGE - 336.,
         };
         sheet.left(px(left)).bottom(px(68.)).w(px(336.))
+    }
+
+    /// Whether this computer is one of Roon's speakers, and what is still to be done for that in Roon.
+    pub(super) fn here_line(&self, cx: &mut Context<Self>) -> AnyElement {
+        let standing = self.player().here();
+        let on = standing.is_some();
+        let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+            board.player().speak_here(!on);
+            cx.notify();
+        });
+        let (words, does): (_, String) = match standing {
+            None => ("让这台电脑也能播放", "不用打开 Roon，也不用另外安装".into()),
+            Some(Where::Asks) => (HERE, "正在连接".into()),
+            Some(Where::Silent) => (
+                HERE,
+                "先在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」".into(),
+            ),
+            Some(Where::Known) => {
+                let name = crate::here::name();
+                (
+                    HERE,
+                    format!("在 Roon 的「设置 → 音频」里启用「{name}」就能播放"),
+                )
+            }
+            Some(Where::On) => (HERE, "已经是 Roon 的音箱，在清单里选它".into()),
+        };
+        let of = if on { icons::speaker } else { icons::plus };
+        let color = match standing {
+            Some(Where::On) => self.tint().color,
+            _ => theme::soft(),
+        };
+        let does = div()
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(theme::soft())
+            .child(does);
+        let line = div().id("here").debug_selector(|| "here".into());
+        let line = line.flex().items_center().gap(px(8.));
+        let line = line.px(px(8.)).py(px(6.)).rounded(px(9.));
+        let line = line.child(icon(of, 18., color)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().child(words))
+                .child(does),
+        );
+        if !on {
+            let line = line.cursor_pointer().hover(|s| s.bg(theme::fill()));
+            return line.on_click(turn).into_any_element();
+        }
+        let away = button(
+            "here-off",
+            icons::close,
+            (26., 14.),
+            "这台电脑不再是 Roon 的音箱",
+            Some(turn),
+        );
+        line.child(away).into_any_element()
     }
 
     /// What it is heard on.

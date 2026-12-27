@@ -23,7 +23,11 @@ pub fn work<W: Way>(
         };
         desk.way.tell(News::Source { source, output });
         let next = match source {
-            Source::Roon => Link::new(desk, Patience::default(), back.clone(), inputs).work(),
+            Source::Roon => {
+                let mut link = Link::new(desk, Patience::default(), back.clone(), inputs);
+                link.stays = true;
+                link.work()
+            }
             Source::YouTube => Tube::new(desk, tools(), back.clone(), inputs).work(),
         };
         match next {

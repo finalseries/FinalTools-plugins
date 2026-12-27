@@ -21,6 +21,8 @@ pub struct Look {
     /// Around what has the focus.
     pub mark: Color,
     pub dark: bool,
+    /// The person picked these for contrast: there are to be no others.
+    pub contrast: bool,
 }
 
 pub const LIGHT: Look = Look {
@@ -35,6 +37,7 @@ pub const LIGHT: Look = Look {
     on_on: Color(0xFF, 0xFF, 0xFF),
     mark: Color(0x1A, 0x1A, 0x1A),
     dark: false,
+    contrast: false,
 };
 
 pub const DARK: Look = Look {
@@ -49,26 +52,28 @@ pub const DARK: Look = Look {
     on_on: Color(0x00, 0x00, 0x00),
     mark: Color(0xF5, 0xF5, 0xF5),
     dark: true,
+    contrast: false,
 };
+
+/// How well the one can be seen on the other, from 1 to 21.
+/// <https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio>
+pub fn contrast(a: Color, b: Color) -> f64 {
+    let part = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let light = |c: Color| 0.2126 * part(c.0) + 0.7152 * part(c.1) + 0.0722 * part(c.2);
+    let (a, b) = (light(a) + 0.05, light(b) + 0.05);
+    a.max(b) / a.min(b)
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// <https://www.w3.org/TR/WCAG22/#dfn-contrast-ratio>
-    fn contrast(a: Color, b: Color) -> f64 {
-        let part = |c: u8| {
-            let c = f64::from(c) / 255.0;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let light = |c: Color| 0.2126 * part(c.0) + 0.7152 * part(c.1) + 0.0722 * part(c.2);
-        let (a, b) = (light(a) + 0.05, light(b) + 0.05);
-        a.max(b) / a.min(b)
-    }
 
     #[test]
     fn all_that_is_written_can_be_read() {

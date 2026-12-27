@@ -127,7 +127,7 @@ impl Stage {
             config.ahead = false;
             let setup = Setup {
                 config,
-                make: Box::new(|content, _| Box::new(Shown::of(content))),
+                make: Box::new(|new| Box::new(Shown::of(new.content))),
                 opener: WORKER.into(),
                 open: "--open",
                 said: Box::new(move |s| {

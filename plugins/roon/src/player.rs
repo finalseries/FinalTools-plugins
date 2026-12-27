@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::finder::Told;
+use crate::here;
 use crate::kept::{Look, Source};
 use crate::keys::{Keys, Press};
 use crate::link::{Input, News, Order, Side};
@@ -50,6 +51,7 @@ pub struct Player {
     look: Look,
     source: Source,
     tube: Standing,
+    here: Option<here::Standing>,
     /// The song that is shown, with its zone, and how many there were: the bar of one is not the next one's.
     song: (Option<Song>, u64),
     /// The last seek bar published to FinalTools, which sends a position without a song ID.
@@ -164,6 +166,7 @@ impl Player {
             look: Look::default(),
             source: Source::default(),
             tube: Standing::default(),
+            here: None,
             song: (None, 0),
             strip_song: None,
             place: (0, 0.0, None),
@@ -194,6 +197,17 @@ impl Player {
     /// How things are with YouTube, while that is the source.
     pub fn tube(&self) -> Option<Standing> {
         (self.source == Source::YouTube).then(|| self.tube.clone())
+    }
+
+    /// How it is with this computer as one of Roon's speakers, if it is to be one.
+    pub fn here(&self) -> Option<here::Standing> {
+        self.here
+    }
+
+    /// This computer is to be a speaker, or not. That is so from here on.
+    pub fn speak_here(&mut self, on: bool) {
+        self.here = on.then_some(here::Standing::Asks);
+        self.order(Order::Here(on));
     }
 
     /// It is this computer that has something to play, which is not to end with the window.
@@ -304,8 +318,9 @@ impl Player {
                 self.view = View::Looking;
                 (self.source, self.chosen) = (source, output);
                 self.tube = Standing::default();
-                self.words = None;
+                (self.words, self.here) = (None, None);
             }
+            News::Here(standing) => self.here = standing,
             News::Tube(standing) => self.tube = standing,
             News::Said { text, wrong } => self.told.push(Told { text, wrong }),
             News::Looking => self.view = View::Looking,

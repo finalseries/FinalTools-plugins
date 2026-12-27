@@ -467,7 +467,7 @@ impl<W: Way> Tube<W> {
                 }) => self.shelf.call(method, body, answer),
                 Ok(Input::Tube(heard)) => self.hear(heard),
                 // From a server that was left.
-                Ok(Input::Heard(..)) | Err(RecvTimeoutError::Timeout) => {}
+                Ok(Input::Heard(..) | Input::Here(..)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break End::Stop,
             }
             self.look_at_the_time();

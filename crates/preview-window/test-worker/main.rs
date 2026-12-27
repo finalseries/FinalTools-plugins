@@ -107,7 +107,8 @@ mod does {
                     _ => shown.push(word),
                 }
             }
-            out.part(shown.join(" ").as_bytes(), n as u64, Some(input.size()));
+            let shown = shown.join(" ");
+            out.part(shown.as_bytes(), shown.len() as u64, Some(input.size()));
             Ok(extent)
         }
     }

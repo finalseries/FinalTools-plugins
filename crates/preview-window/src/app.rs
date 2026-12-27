@@ -4,6 +4,7 @@
 //! Windows calls the procedures of the windows also from loops of its own, as while a window is moved. So nothing is done in
 //! them: they write down what happened, and the hub, a window that nobody sees, has it done one after another.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -27,7 +28,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{self, Did, Make, Motion};
+use crate::body::{self, Did, Make, Menu, Motion};
 use crate::canvas::Tools;
 use crate::card::brief;
 use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, FIRST, MOST};
@@ -157,8 +158,6 @@ const ALOUD: Duration = Duration::from_millis(300);
 /// not the one that was picked.
 const COMES: Duration = Duration::from_secs(1);
 const PICKED: Duration = Duration::from_secs(5);
-/// Of one notch of the wheel, in units.
-const NOTCH: f32 = 72.0;
 
 impl Windows {
     pub fn new(setup: Setup) -> io::Result<(Windows, Remote)> {
@@ -293,6 +292,34 @@ fn turn() {
             }
         }
     });
+    menus();
+}
+
+/// Has the person choose, if that is wanted. As long as they do, all the rest goes on.
+fn menus() {
+    let with = |how: &mut dyn FnMut(&mut App)| {
+        APP.with(|app| {
+            if let Ok(mut app) = app.try_borrow_mut() {
+                if let Some(app) = app.as_mut() {
+                    how(app);
+                }
+            }
+        });
+    };
+    let mut wanted = None;
+    with(&mut |app| wanted = app.wanted());
+    let Some((id, pane, menu)) = wanted else {
+        return;
+    };
+    let chosen = pane.choose(&menu);
+    with(&mut |app| {
+        // Not if there is something else to be seen by now.
+        let is_same = app.chooses.take() == Some(id);
+        if let Some(n) = chosen.filter(|_| is_same) {
+            app.body(id, |body| body.chose(n));
+            app.turn();
+        }
+    });
 }
 
 /// Whether this message was a key for a preview, and is done.
@@ -300,7 +327,7 @@ fn key(message: &MSG) -> bool {
     if ![WM_KEYDOWN, WM_KEYUP].contains(&message.message) {
         return false;
     }
-    APP.with(|app| {
+    let done = APP.with(|app| {
         let mut app = app.try_borrow_mut();
         let app = app.as_mut().ok().and_then(|app| app.as_mut());
         app.is_some_and(|app| {
@@ -308,7 +335,9 @@ fn key(message: &MSG) -> bool {
             app.turn();
             done
         })
-    })
+    });
+    menus();
+    done
 }
 
 /// One window, and what of it is not in the window itself.
@@ -320,6 +349,9 @@ struct Open {
     seen: bool,
     /// What its body was made of.
     made: Option<(u64, View)>,
+    /// The file that was of, and what is kept of a content there was, with the file that was.
+    load: Load,
+    kept: Option<(Load, Box<dyn Any>)>,
     /// Until when a word is seen on its last line.
     word: Option<Instant>,
     /// When it is read aloud, and what was last.
@@ -364,6 +396,9 @@ struct App {
     enter: Option<(Id, Focus, Option<Button>)>,
     /// When something could not be drawn last.
     lost: Option<Instant>,
+    /// The person is to choose something, and in which window they do.
+    menu: Option<(Id, Menu)>,
+    chooses: Option<Id>,
     /// Whether there was a window when all was done last: a key may close one before the rest is.
     had: bool,
 }
@@ -395,6 +430,8 @@ impl App {
             opening: None,
             enter: None,
             lost: None,
+            menu: None,
+            chooses: None,
             had: false,
         })
     }
@@ -445,7 +482,12 @@ impl App {
                 }
                 Word::Opened(id, how, came) => self.opened(id, how, came),
                 // SAFETY: only asks.
-                Word::End => unsafe { PostQuitMessage(0) },
+                Word::End => unsafe {
+                    if self.chooses.take().is_some() {
+                        let _ = EndMenu();
+                    }
+                    PostQuitMessage(0);
+                },
             }
         }
     }
@@ -526,6 +568,7 @@ impl App {
     }
 
     fn gone(&mut self, id: Id) {
+        self.stop_choosing(id);
         let Some(open) = self.open.remove(&id) else {
             return;
         };
@@ -577,6 +620,8 @@ impl App {
                 stands: false,
                 seen: false,
                 made: None,
+                load: 0,
+                kept: None,
                 word: None,
                 aloud: None,
                 was: String::new(),
@@ -602,7 +647,7 @@ impl App {
             else {
                 continue;
             };
-            let body = body::of(&view, subject, &self.setup.make, &window.likings);
+            let body = body::of(&view, subject, &self.setup.make, &window.likings, None);
             let around = text(window, subject, &view, self.desk.is_full());
             open.pane.show(around, Some(body));
             let size = open.pane.wanted(screen);
@@ -649,8 +694,17 @@ impl App {
             (Some(before), now) => before == now,
             (None, _) => false,
         };
+        if !kept {
+            if let Some(keeps) = pane.with_body(|body| body.keep()).flatten() {
+                open.kept = Some((open.load, keeps));
+            }
+        }
+        open.load = front.load;
         let make = &self.setup.make;
-        let body = (!kept).then(|| body::of(&front.view, &front.subject, make, &window.likings));
+        let before = open.kept.as_ref();
+        let before = before.map(|(load, kept)| (kept.as_ref(), *load == front.load));
+        let body =
+            (!kept).then(|| body::of(&front.view, &front.subject, make, &window.likings, before));
         if open.made.as_ref().is_some_and(|(run, _)| *run != front.run) {
             // What was said was about what was seen then.
             open.word = None;
@@ -686,6 +740,26 @@ impl App {
         if is_new {
             pane.appear();
         }
+        if !kept {
+            self.stop_choosing(id);
+        }
+    }
+
+    /// What there is to choose from, if there is something, and where.
+    fn wanted(&mut self) -> Option<(Id, Rc<Pane>, Menu)> {
+        let (id, menu) = self.menu.take()?;
+        let pane = self.open.get(&id)?.pane.clone();
+        self.chooses = Some(id);
+        Some((id, pane, menu))
+    }
+
+    /// What there was to choose from in this window is not there any more.
+    fn stop_choosing(&mut self, id: Id) {
+        self.menu.take_if(|(of, _)| *of == id);
+        if self.chooses.take_if(|of| *of == id).is_some() {
+            // SAFETY: only for the menu of this thread.
+            let _ = unsafe { EndMenu() };
+        }
     }
 
     /// Something on the last line, for a while.
@@ -708,8 +782,13 @@ impl App {
                     open.pane.left();
                 }
             }
-            Event::Wheel(id, notches) => {
-                self.body(id, |body| body.scrolled(-notches * NOTCH));
+            Event::Hand(id, hand) => {
+                self.body(id, |body| body.hand(hand));
+            }
+            Event::Drawn(id) => {
+                if let Some(open) = self.open.get(&id) {
+                    open.pane.renew();
+                }
             }
             Event::Lost => {
                 let now = Instant::now();
@@ -772,19 +851,32 @@ impl App {
         self.act(effects);
     }
 
-    fn body(&mut self, id: Id, how: impl FnOnce(&mut dyn body::Body) -> Did) {
-        let Some(open) = self.open.get(&id) else {
-            return;
+    /// Whether anything came of it.
+    fn body(&mut self, id: Id, how: impl FnOnce(&mut dyn body::Body) -> Did) -> bool {
+        let Some(open) = self.open.get_mut(&id) else {
+            return false;
         };
-        match open.pane.with_body(how).unwrap_or(Did::Nothing) {
-            Did::Nothing => {}
-            Did::Redraw => open.pane.redraw_content(),
+        let did = open.pane.with_body(how).unwrap_or(Did::Nothing);
+        if did == Did::Nothing {
+            return false;
+        }
+        open.pane.renew();
+        open.pane.redraw_content();
+        match did {
+            Did::Nothing | Did::Redraw => {}
             Did::Like(what, how) => {
-                open.pane.redraw_content();
                 self.desk.like(id, &what, how);
                 (self.setup.said)(Said::Like(what, how));
             }
+            Did::Say(says) => self.say(id, &says),
+            Did::Menu(menu) => self.menu = Some((id, menu)),
+            Did::Aloud(says) => {
+                open.pane.name_content();
+                open.was = open.pane.says();
+                open.pane.announce(&says);
+            }
         }
+        true
     }
 
     fn press(&mut self, id: Id, button: Button) {
@@ -827,6 +919,9 @@ impl App {
             }
             Button::Open => self.open_file(id, How::Open),
             Button::With => self.open_file(id, How::With),
+            Button::Own(n) => {
+                self.body(id, |body| body.press(n.into()));
+            }
             Button::Least => pane.make_least(),
             Button::Most => pane.turn_most(),
             Button::Close => self.close(id),
@@ -855,10 +950,13 @@ impl App {
         }
         // SAFETY: only asks.
         let held = |key: VIRTUAL_KEY| unsafe { GetKeyState(key.0.into()) } < 0;
-        if held(VK_CONTROL) || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
+        if held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
             return false;
         }
         let again = message.lParam.0 & (1 << 30) != 0;
+        if held(VK_CONTROL) {
+            return focus != Focus::Field && self.typed(id, code, true, again);
+        }
         let key = match code {
             VK_SPACE => Key::Space,
             VK_RETURN => Key::Enter,
@@ -866,7 +964,10 @@ impl App {
             VK_F5 => Key::F5,
             VK_F11 => Key::F11,
             VK_TAB => Key::Tab,
-            _ => return focus == Focus::Content && self.moves(id, code),
+            _ => {
+                return focus == Focus::Content
+                    && (self.moves(id, code) || self.typed(id, code, false, again))
+            }
         };
         if key == Key::Enter && !again {
             self.enter = Some(place);
@@ -905,6 +1006,18 @@ impl App {
             }
             Does::Theirs => return false,
             Does::Nothing => {}
+        }
+        true
+    }
+
+    /// Whether the key has a character on it.
+    fn typed(&mut self, id: Id, code: VIRTUAL_KEY, ctrl: bool, again: bool) -> bool {
+        let Some(key) = keys::character(code.0) else {
+            return false;
+        };
+        // What a letter does is done once, however long it is held.
+        if !(again && key.is_ascii_uppercase()) {
+            self.body(id, |body| body.typed(key, ctrl));
         }
         true
     }
@@ -1104,10 +1217,17 @@ impl App {
             }
             if open.aloud.is_some_and(|at| now >= at) {
                 open.aloud = None;
+                // How large it is seen is known only since it was drawn.
+                open.pane.name_content();
                 let says = open.pane.says();
                 let run = open.made.as_ref().map(|(run, _)| *run);
-                let rows = open.pane.with_body(|b| b.rows()).unwrap_or_default();
                 // Of a card that was read, only what is new on it.
+                let is_card = |(_, view): &(u64, View)| matches!(view.state, State::Card(_));
+                let rows = if open.made.as_ref().is_some_and(is_card) {
+                    open.pane.with_body(|b| b.rows()).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let is_new = |says: &String| !open.was.contains(says.as_str());
                 let mut new = rows.into_iter().map(|(says, _)| brief(says));
                 let new: Vec<_> = new.by_ref().filter(is_new).collect();
@@ -1124,7 +1244,12 @@ impl App {
             }
         }
         for id in ticks {
-            self.body(id, |body| body.tick(now));
+            if self.body(id, |body| body.tick(now)) {
+                // What it says may be something else now, and is read aloud then.
+                if let Some(open) = self.open.get_mut(&id) {
+                    open.aloud.get_or_insert(now + ALOUD);
+                }
+            }
         }
     }
 
@@ -1171,7 +1296,7 @@ fn has_place(subject: &Subject) -> bool {
 fn test_windows() -> Windows {
     let setup = Setup {
         config: Config::new("unused"),
-        make: Box::new(|_, _| unreachable!()),
+        make: Box::new(|_| unreachable!()),
         opener: PathBuf::new(),
         open: "",
         said: Box::new(|_| {}),

@@ -27,6 +27,13 @@ pub enum Limit {
     Bytes(u64),
     /// Of the memory that showing it takes.
     Memory(u64),
+    /// Of a picture that is so wide and high: of its bytes, and of the dots one stored like it may have.
+    Picture {
+        width: u32,
+        height: u32,
+        bytes: u64,
+        dots: u64,
+    },
 }
 
 impl Reason {
@@ -122,6 +129,16 @@ fn too_large(size: u64, limit: Limit) -> String {
             "文件太大：{size}，显示它需要的内存超过上限 {}",
             self::size(limit)
         ),
+        Limit::Picture {
+            width,
+            height,
+            bytes,
+            dots,
+        } => format!(
+            "文件太大：{size}，{width} × {height} 像素；这种图片的上限是 {}、{} 万像素",
+            self::size(bytes),
+            dots / 10_000
+        ),
     }
 }
 
@@ -145,7 +162,7 @@ pub fn size(bytes: u64) -> String {
 mod tests {
     use super::*;
 
-    pub(crate) const ALL: [Reason; 10] = [
+    pub(crate) const ALL: [Reason; 11] = [
         Reason::InUse,
         Reason::NoPermission,
         Reason::NotFound,
@@ -158,6 +175,15 @@ mod tests {
         Reason::TooLarge {
             size: 5_000,
             limit: Limit::Memory(256 << 20),
+        },
+        Reason::TooLarge {
+            size: 5_000,
+            limit: Limit::Picture {
+                width: 20_000,
+                height: 15_000,
+                bytes: 400_000_000,
+                dots: 256_000_000,
+            },
         },
         Reason::Unreadable,
         Reason::TimedOut,

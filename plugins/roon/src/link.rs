@@ -2,13 +2,14 @@
 //! the zones and does what the person asks. Whatever breaks, it starts over, until it is told to stop.
 
 use std::collections::BTreeMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::browse;
+use crate::here::{self, Here};
 use crate::kept::{Kept, Look, Source};
 use crate::keys::{Keys, Press};
 use crate::moo::{Body, Message, Verb};
@@ -153,6 +154,8 @@ pub enum Order {
     Film(bool),
     /// Whether a film would be seen just now.
     Watch(bool),
+    /// This computer is one of Roon's speakers, or not.
+    Here(bool),
     /// YouTube is heard on this TV, or on this computer.
     Place(Option<u64>),
     /// Link the TV that shows this code, or forget how that went the last time.
@@ -176,6 +179,8 @@ pub enum News {
         source: Source,
         output: Option<String>,
     },
+    /// How it is with this computer as one of Roon's speakers; none when it is not to be one.
+    Here(Option<here::Standing>),
     /// How things are with YouTube, each time that is another.
     Tube(tube::Standing),
     /// There is this to say.
@@ -242,6 +247,8 @@ pub enum Input {
     },
     /// From the thread that listens to connection `.0`: a message, or none at its end.
     Heard(u64, Option<Vec<u8>>),
+    /// From this computer as a speaker, the one with this number.
+    Here(u64, here::Standing),
     /// For the source that is YouTube.
     Tube(tube::Heard),
 }
@@ -361,6 +368,16 @@ pub struct Link<W> {
     connections: u64,
     /// Attempts since a server was there, or the person looked.
     tries: u32,
+    /// This stays, and so may be a speaker.
+    pub stays: bool,
+    speaker: Option<Speaker>,
+}
+
+/// This computer as a speaker of the server there.
+struct Speaker {
+    number: u64,
+    of: IpAddr,
+    _here: Here,
 }
 
 enum End {
@@ -434,6 +451,8 @@ impl<W: Way> Link<W> {
             // What is still to come from a connection of one before this is not for it.
             connections: random() as u64 >> 1,
             tries: 0,
+            stays: false,
+            speaker: None,
         }
     }
 
@@ -510,6 +529,7 @@ impl<W: Way> Link<W> {
                         return end;
                     }
                 }
+                Ok(Input::Here(from, standing)) => self.speaks(from, standing),
                 Ok(Input::Heard(..) | Input::Call { .. } | Input::Tube(_)) => {}
                 Err(RecvTimeoutError::Timeout) => return End::Again,
                 Err(RecvTimeoutError::Disconnected) => return End::Stop,
@@ -540,6 +560,12 @@ impl<W: Way> Link<W> {
                     self.desk.kept.shown = Some(output);
                     self.desk.save_or_warn();
                 }
+                return None;
+            }
+            Order::Here(on) => {
+                self.desk.kept.here.on = on;
+                self.desk.save_or_warn();
+                self.be_speaker(self.desk.kept.at.map(|at| at.ip()));
                 return None;
             }
             Order::Choose(server) => {
@@ -621,6 +647,10 @@ impl<W: Way> Link<W> {
                     if talk.registered.is_some() {
                         talk.ask(browse::SERVICE, method, Some(body), Asked::Call(answer));
                     }
+                    None
+                }
+                Ok(Input::Here(from, standing)) => {
+                    self.speaks(from, standing);
                     None
                 }
                 Ok(Input::Tube(_)) => None,
@@ -800,6 +830,43 @@ impl<W: Way> Link<W> {
         None
     }
 
+    /// This computer becomes a speaker of the server there, or stops being one, as the person wants.
+    fn be_speaker(&mut self, of: Option<IpAddr>) {
+        if !self.stays {
+            return;
+        }
+        let of = of.filter(|_| self.desk.kept.here.on);
+        let Some(of) = of else {
+            self.speaker = None;
+            return self.desk.way.tell(News::Here(None));
+        };
+        if self.speaker.as_ref().is_some_and(|s| s.of == of) {
+            return;
+        }
+        // The one before goes first: the server takes the two for the same.
+        self.speaker = None;
+        let id = self.desk.kept.here.id.unwrap_or_else(|| {
+            let id = here::new_id();
+            self.desk.kept.here.id = Some(id);
+            self.desk.save_or_warn();
+            id
+        });
+        self.desk.way.tell(News::Here(Some(here::Standing::Asks)));
+        let (number, back) = (random() as u64, self.back.clone());
+        let on = move |standing| drop(back.send(Input::Here(number, standing)));
+        self.speaker = Some(Speaker {
+            number,
+            of,
+            _here: here::start(of, id, here::name(), on),
+        });
+    }
+
+    fn speaks(&mut self, from: u64, standing: here::Standing) {
+        if self.speaker.as_ref().is_some_and(|s| s.number == from) {
+            self.desk.way.tell(News::Here(Some(standing)));
+        }
+    }
+
     fn registered(&mut self, talk: &mut Talk, body: &Value) {
         if let (Some(token), Some((id, _))) = (body["token"].as_str(), &talk.server) {
             self.desk.kept.tokens.insert(id.clone(), token.into());
@@ -809,6 +876,7 @@ impl<W: Way> Link<W> {
             self.desk.save_or_warn();
         }
         self.tries = 0;
+        self.be_speaker(Some(talk.at.ip()));
         if talk.registered.replace(Instant::now()).is_none() {
             talk.ask(
                 TRANSPORT,
@@ -1020,6 +1088,10 @@ mod tests {
     }
 
     fn run(servers: &[Server], kept: Kept, patience: Patience) -> Running {
+        run_as(false, servers, kept, patience)
+    }
+
+    fn run_as(stays: bool, servers: &[Server], kept: Kept, patience: Patience) -> Running {
         let (orders, inputs) = channel();
         let (say, said) = channel();
         let way = Test {
@@ -1028,7 +1100,8 @@ mod tests {
         };
         let mut desk = Desk::new(way, kept);
         desk.keys(None);
-        let link = Link::new(desk, patience, orders.clone(), inputs);
+        let mut link = Link::new(desk, patience, orders.clone(), inputs);
+        link.stays = stays;
         let thread = std::thread::spawn(move || drop(link.work()));
         Running {
             orders,
@@ -1101,6 +1174,49 @@ mod tests {
             output: None,
             saved: 1,
             ..Kept::default()
+        }
+    }
+
+    #[test]
+    fn this_computer_is_a_speaker_when_the_person_wants_that() {
+        let core = Core::new();
+        let on = |s| match s {
+            Said::News(News::Here(standing)) => Some(standing),
+            _ => None,
+        };
+        let run = run_as(true, &[], known(&core), HASTY);
+        let (mut guest, register) = core.guest();
+        guest.registered(&register);
+        assert_eq!(run.until(on), None, "nobody asked for it");
+        run.order(Order::Here(true));
+        let id = run.until(|s| match s {
+            Said::Saved(kept) if kept.here.on => kept.here.id,
+            _ => None,
+        });
+        assert_eq!(id[0] & 3, 2, "its own, and of one device");
+        assert_eq!(run.until(on), Some(here::Standing::Asks));
+        run.order(Order::Here(false));
+        let kept = run.until(|s| match s {
+            Said::Saved(kept) if !kept.here.on => Some(kept),
+            _ => None,
+        });
+        assert_eq!(kept.here.id, Some(id), "Roon knows it by that");
+        while run.until(on).is_some() {}
+        run.stop(guest);
+        // The next time it is one at once, as the same; but not for a single hotkey.
+        let mut kept = known(&core);
+        (kept.here.on, kept.here.id) = (true, Some(id));
+        for stays in [true, false] {
+            let run = run_as(stays, &[], kept.clone(), HASTY);
+            let (mut guest, register) = core.guest();
+            guest.registered(&register);
+            let first = run.until(|s| match s {
+                Said::News(News::Here(standing)) => Some(standing),
+                Said::Saved(_) if !stays => Some(None),
+                _ => None,
+            });
+            assert_eq!(first, stays.then_some(here::Standing::Asks));
+            run.stop(guest);
         }
     }
 

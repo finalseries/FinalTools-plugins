@@ -2,6 +2,7 @@
 //! there in a fifth of the time the card's driver takes, and with a quarter of its memory. A format that moves may want the
 //! other; only this file would know.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use windows::core::{w, Interface, Result};
@@ -26,7 +27,9 @@ pub(crate) struct Tools {
     drawing: ID2D1Device,
     title: IDWriteTextFormat,
     plain: IDWriteTextFormat,
-    writing: IDWriteFactory,
+    pub writing: IDWriteFactory,
+    /// For [`crate::code`], in the size it was asked for last.
+    pub code: RefCell<Option<(f32, IDWriteTextFormat)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,7 @@ impl Tools {
                 title: format(18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 plain: format(14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 writing,
+                code: RefCell::default(),
                 device,
             }))
         }
@@ -185,7 +189,11 @@ impl Canvas {
     }
 
     pub fn painter<'a>(&'a self, look: &'a Look) -> Painter<'a> {
-        Painter { canvas: self, look }
+        Painter {
+            canvas: self,
+            look,
+            brushes: RefCell::default(),
+        }
     }
 }
 
@@ -193,9 +201,30 @@ impl Canvas {
 pub struct Painter<'a> {
     canvas: &'a Canvas,
     pub look: &'a Look,
+    brushes: RefCell<Vec<(Color, ID2D1SolidColorBrush)>>,
 }
 
 impl Painter<'_> {
+    pub(crate) fn tools(&self) -> &Tools {
+        &self.canvas.tools
+    }
+
+    pub(crate) fn context(&self) -> &ID2D1DeviceContext {
+        &self.canvas.context
+    }
+
+    /// One for each colour as long as this is there, for what has many of the same.
+    pub(crate) fn brush(&self, with: Color) -> Option<ID2D1SolidColorBrush> {
+        let mut brushes = self.brushes.borrow_mut();
+        if let Some((_, brush)) = brushes.iter().find(|(of, _)| *of == with) {
+            return Some(brush.clone());
+        }
+        // SAFETY: only makes one.
+        let brush = unsafe { self.context().CreateSolidColorBrush(&color(with), None) }.ok()?;
+        brushes.push((with, brush.clone()));
+        Some(brush)
+    }
+
     pub fn fill(&self, area: Area, with: Color) {
         // SAFETY: between `BeginDraw` and `EndDraw`, which says what went wrong.
         unsafe {
@@ -229,6 +258,51 @@ impl Painter<'_> {
         self.fill(inside, self.look.back);
         let w = inside.w * full.clamp(0.0, 1.0);
         self.fill(Area { w, ..inside }, self.look.on);
+    }
+
+    /// How many dots of the screen a unit is.
+    pub fn scale(&self) -> f32 {
+        self.canvas.dpi / 96.0
+    }
+
+    /// Dots for those of the screen, one for one, from there on: four bytes each, blue first, and nothing is seen through
+    /// them. They are not kept.
+    pub fn dots(&self, at: (i32, i32), width: u32, dots: &[u8]) {
+        let height = (dots.len() / 4).checked_div(width as usize).unwrap_or(0) as u32;
+        assert_eq!(dots.len(), width as usize * height as usize * 4);
+        if dots.is_empty() {
+            return;
+        }
+        let size = D2D_SIZE_U { width, height };
+        let how = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: FORMAT,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let (x, y) = (at.0 as f32, at.1 as f32);
+        let at = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + width as f32,
+            bottom: y + height as f32,
+        };
+        // SAFETY: as in `fill`; there are as many as was seen above.
+        unsafe {
+            let context = &self.canvas.context;
+            let target: &ID2D1RenderTarget = context;
+            let from = Some(dots.as_ptr().cast());
+            if let Ok(bitmap) = target.CreateBitmap(size, from, width * 4, &how) {
+                context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+                let exact = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                context.DrawBitmap(&bitmap, Some(&at), 1.0, exact, None, None);
+                context.SetUnitMode(D2D1_UNIT_MODE_DIPS);
+                // Otherwise all of a window's would be there at once until the end.
+                let _ = context.Flush(None, None);
+            }
+        }
     }
 
     pub(crate) fn picture(&self, picture: &Picture, area: Area) {
