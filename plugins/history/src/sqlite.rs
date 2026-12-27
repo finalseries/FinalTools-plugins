@@ -59,6 +59,18 @@ impl Database {
 
     /// Each row of what `sql` asks for.
     pub fn each(&self, sql: &str, mut row: impl FnMut(&Row)) -> Result<(), Failed> {
+        self.try_each(sql, |found| {
+            row(found);
+            Ok(())
+        })
+    }
+
+    /// Stops at the first error from SQLite or the reader.
+    pub(crate) fn try_each(
+        &self,
+        sql: &str,
+        mut row: impl FnMut(&Row) -> Result<(), Failed>,
+    ) -> Result<(), Failed> {
         let sql = CString::new(sql).map_err(|_| Failed(-1))?;
         let mut statement = null_mut();
         // SAFETY: the database is open, and the text lives through the call.
@@ -71,7 +83,7 @@ impl Database {
         loop {
             // SAFETY: the statement was made above and lives until `found` goes.
             match unsafe { sqlite3_step(found.0) } {
-                ROW => row(&found),
+                ROW => row(&found)?,
                 DONE => return Ok(()),
                 other => return Err(Failed(other)),
             }
@@ -125,7 +137,7 @@ impl Row {
 
 impl Drop for Row {
     fn drop(&mut self) {
-        // SAFETY: from `each`, finished here alone. A null one is nothing to it.
+        // SAFETY: from `try_each`, finished here alone. A null one is nothing to it.
         unsafe { sqlite3_finalize(self.0) };
     }
 }

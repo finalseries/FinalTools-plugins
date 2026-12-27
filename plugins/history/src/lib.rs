@@ -125,6 +125,10 @@ mod plugin {
                 let all: Vec<_> = sources.into_iter().enumerate().map(one).collect();
                 all.into_iter().filter_map(|one| one.join().ok()).collect()
             });
+            // Skip the merge after close, without keeping the panel alive during it.
+            if panel.strong_count() == 0 {
+                return;
+            }
             let pages = Pages::new(read);
             let Some(shown) = panel.upgrade() else { return };
             if !lock(&shown).loaded(pages) {
