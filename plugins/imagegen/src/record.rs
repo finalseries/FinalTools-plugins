@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{Lane, Settings, ACCOUNT_MODEL};
 use crate::chatgpt::Session;
 use crate::picture::Origin;
+use crate::ImageGen;
 
 pub const MAX_ENTRIES: usize = 50;
 
@@ -34,7 +35,7 @@ pub struct Entry {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Head {
+struct Head<E = HeadEntry> {
     v: u32,
     /// Left out by the versions that knew no other way than the key.
     #[serde(default = "key_lane")]
@@ -53,7 +54,7 @@ struct Head {
     gemini_model: String,
     #[serde(default)]
     resolution: String,
-    entries: Vec<HeadEntry>,
+    entries: Vec<E>,
 }
 
 /// Version 1 knew OpenAI alone. It leaves a record of version 2 as it is, so going back to it loses no key.
@@ -64,59 +65,90 @@ fn key_lane() -> Lane {
 }
 
 #[derive(Serialize, Deserialize)]
-struct HeadEntry {
+struct HeadEntry<O = Origin, F = String> {
     #[serde(flatten)]
-    origin: Origin,
+    origin: O,
     #[serde(skip_serializing_if = "Option::is_none")]
-    file: Option<String>,
+    file: Option<F>,
     thumb: usize,
 }
 
-impl Record {
-    /// The bytes the host keeps; the oldest entries are left out when they would not fit.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut entries = &self.entries[..self.entries.len().min(MAX_ENTRIES)];
-        loop {
-            let bytes = self.encode_with(entries);
-            if bytes.len() <= MAX_RECORD || entries.is_empty() {
-                return bytes;
-            }
-            entries = &entries[..entries.len() - 1];
-        }
+impl<E: Serialize> Head<E> {
+    fn write(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.extend_from_slice(&[0; 4]);
+        serde_json::to_writer(&mut *out, self).expect("record fields serialize to JSON");
+        let len = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&len.to_le_bytes());
     }
+}
 
-    fn encode_with(&self, entries: &[Entry]) -> Vec<u8> {
-        let head = Head {
+impl ImageGen {
+    /// Borrow the gallery until the host's bytes are ready, newest first.
+    pub(super) fn record(&self) -> Vec<u8> {
+        let entries = &self.entries[..self.entries.len().min(MAX_ENTRIES)];
+        let mut head = Head {
             v: VERSION,
             lane: self.lane,
             session: self.session.clone(),
-            key: self.key.clone(),
+            key: self.openai.key.clone(),
             model: self.settings.model.clone(),
             size: self.settings.shape.clone(),
             quality: self.settings.quality.clone(),
             account_quality: Some(self.settings.account_quality.clone()),
-            gemini_key: self.gemini_key.clone(),
+            gemini_key: self.gemini.key.clone(),
             gemini_model: self.settings.gemini_model.clone(),
             resolution: self.settings.resolution.clone(),
             entries: entries
                 .iter()
                 .map(|e| HeadEntry {
-                    origin: e.origin.clone(),
-                    file: e.file.clone(),
+                    origin: &e.origin,
+                    file: e.file.as_deref(),
                     thumb: e.thumb.as_ref().map_or(0, Vec::len),
                 })
                 .collect(),
         };
-        let json = serde_json::to_vec(&head).unwrap_or_default();
-        let mut out = (json.len() as u32).to_le_bytes().to_vec();
-        out.extend_from_slice(&json);
-        for thumb in entries.iter().filter_map(|e| e.thumb.as_ref()) {
-            out.extend_from_slice(thumb);
+        // Leave room for the rest of the JSON. Only the actual byte count decides what fits.
+        let estimate = head
+            .entries
+            .iter()
+            .map(|e| e.origin.prompt.len() + e.thumb + 256)
+            .sum::<usize>()
+            + 512;
+        let mut out = Vec::with_capacity(estimate.min(MAX_RECORD));
+        head.write(&mut out);
+        let mut total = out.len() + head.entries.iter().map(|e| e.thumb).sum::<usize>();
+        if total > MAX_RECORD {
+            // Removing an item from a compact JSON array removes its bytes and one comma
+            // unless it was alone. Measure only the discarded items, then rewrite the head once.
+            while total > MAX_RECORD {
+                let Some(oldest) = head.entries.pop() else {
+                    break;
+                };
+                out.clear();
+                serde_json::to_writer(&mut out, &oldest).expect("entry fields serialize to JSON");
+                total -= out.len() + oldest.thumb + usize::from(!head.entries.is_empty());
+            }
+            head.write(&mut out);
+        }
+        for entry in &entries[..head.entries.len()] {
+            if let Some(thumb) = &entry.thumb {
+                out.extend_from_slice(thumb);
+            }
         }
         out
     }
+}
 
-    /// None for bytes [`Record::encode`] did not write.
+impl Record {
+    #[cfg(test)]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut panel = ImageGen::default();
+        panel.restore(self.clone(), &mut ft_plugin_guest::Host::default());
+        panel.record()
+    }
+
+    /// None for bytes [`ImageGen::record`] did not write.
     pub fn decode(bytes: &[u8]) -> Option<Record> {
         let (length, rest) = bytes.split_first_chunk::<4>()?;
         let (json, mut thumbs) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
@@ -201,6 +233,46 @@ mod tests {
         ] {
             assert_eq!(Record::decode(&r.encode()), Some(r));
         }
+    }
+
+    #[test]
+    fn borrowed_entries_write_the_same_json_and_thumbnail_bytes() {
+        let mut r = record(vec![entry(3, 2), entry(2, 0), entry(1, 1)]);
+        r.entries[0].origin.prompt = "雪🌄\n\"entries\":[]}\0\\".into();
+        r.entries[1].file = Some("猫\"\\\t.png".into());
+        r.entries[1].origin.created = None;
+        let bytes = r.encode();
+        let (length, rest) = bytes.split_first_chunk::<4>().unwrap();
+        let (json, thumbs) = rest.split_at(u32::from_le_bytes(*length) as usize);
+        let owned: Head = serde_json::from_slice(json).unwrap();
+        assert_eq!(serde_json::to_vec(&owned).unwrap(), json);
+        assert_eq!(thumbs, [3, 3, 1]);
+        assert_eq!(Record::decode(&bytes), Some(r.clone()));
+        r.entries[1].thumb = Some(Vec::new());
+        assert_eq!(r.encode(), bytes);
+    }
+
+    #[test]
+    fn the_longest_prefix_that_fits_is_kept_even_at_the_last_byte() {
+        let mut r = record(vec![entry(1, 8_000_000), entry(2, 0)]);
+        r.entries[1].origin.prompt = "雪🌄\n\"\\\0".into();
+        // The thumbnail length stays seven decimal digits throughout.
+        let exact = 8_000_000 + MAX_RECORD - r.encode().len();
+        for size in [exact - 1, exact, exact + 1] {
+            r.entries[0].thumb.as_mut().unwrap().resize(size, 1);
+            let bytes = r.encode();
+            if size <= exact {
+                assert_eq!(bytes.len(), MAX_RECORD + size - exact);
+                assert_eq!(Record::decode(&bytes).unwrap(), r);
+            } else {
+                assert_eq!(Record::decode(&bytes).unwrap().entries, r.entries[..1]);
+            }
+            let mut longer = r.clone();
+            longer.entries.extend([entry(3, 1), entry(4, 1000)]);
+            assert!(longer.encode() == bytes);
+        }
+        r.entries[0].thumb.as_mut().unwrap().resize(MAX_RECORD, 1);
+        assert_eq!(r.encode(), record(vec![]).encode());
     }
 
     #[test]
