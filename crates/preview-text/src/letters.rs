@@ -1,0 +1,346 @@
+//! The characters, words and lines of a text, as somebody goes through it.
+
+use std::ops::Range;
+use std::sync::atomic::AtomicBool;
+
+use preview_window::body::{Letters, Unit};
+use unicode_segmentation::UnicodeSegmentation;
+use windows::core::{w, HSTRING};
+use windows::Data::Text::WordsSegmenter;
+use windows::Win32::Foundation::LPARAM;
+use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
+
+use crate::character::{show, Characters};
+use crate::doc::Doc;
+use crate::find::scan;
+
+/// So many characters around it are looked at to tell a word that is not between spaces.
+const AROUND: usize = 64;
+
+impl Letters for Doc {
+    fn end(&self) -> usize {
+        self.end()
+    }
+
+    fn text(&self, part: Range<usize>, most: usize) -> String {
+        let mut text = String::new();
+        if part.is_empty() {
+            return text;
+        }
+        let mut n = self.line_of(part.start);
+        let mut start = part.start;
+        while start < part.end && text.len() < most {
+            let (line, _) = self.line(n);
+            let next = self.next(n);
+            let end = part.end.min(line.end);
+            for one in Characters(self.text(start.min(end)..end)) {
+                if text.len() >= most {
+                    break;
+                }
+                show(one, &mut text);
+            }
+            let has_end = part.end > line.end && self.ends(n);
+            if has_end && text.len() < most {
+                text.push('\n');
+            }
+            (start, n) = (next, n + 1);
+        }
+        text
+    }
+
+    fn unit(&self, unit: Unit, at: usize) -> Range<usize> {
+        let at = self.text(0..self.end()).floor_char_boundary(at);
+        let n = self.line_of(at);
+        let ((line, _), next) = (self.line(n), self.next(n));
+        if unit == Unit::Line {
+            return line.start..next;
+        }
+        // What ends a line is one, with what is not shown before it.
+        if at >= line.end {
+            return line.end..next;
+        }
+        let text = self.text(line.clone());
+        let at = at - line.start;
+        let one = if unit == Unit::Word {
+            with_spaces(text, at)
+        } else {
+            character(text, at)
+        };
+        line.start + one.start..line.start + one.end
+    }
+
+    fn find(
+        &self,
+        what: &str,
+        part: Range<usize>,
+        last: bool,
+        exact: bool,
+    ) -> Option<Range<usize>> {
+        let mut found = None;
+        scan(self, what, exact, part, &AtomicBool::new(false), |one| {
+            found = Some(one);
+            last
+        });
+        found
+    }
+}
+
+fn character(text: &str, at: usize) -> Range<usize> {
+    let mut start = 0;
+    for one in Characters(text) {
+        let end = start + one.len();
+        if at < end {
+            return start..end;
+        }
+        start = end;
+    }
+    start..start
+}
+
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\u{3000}')
+}
+
+/// The word there, or the spaces: it begins and ends with a character.
+pub(crate) fn word(text: &str, at: usize) -> Range<usize> {
+    let (before, after) = text.split_at(at);
+    let Some(first) = after.chars().next() else {
+        return at..at;
+    };
+    let is_other = |c| is_space(c) != is_space(first);
+    let start = before.rfind(is_other).map_or(0, |n| {
+        n + before[n..].chars().next().map_or(0, char::len_utf8)
+    });
+    let end = after.find(is_other).map_or(text.len(), |n| at + n);
+    let one = if is_space(first) {
+        start..end
+    } else {
+        let one = within(&text[start..end], at - start);
+        start + one.start..start + one.end
+    };
+    // A space with a mark on it is no space.
+    let start = character(text, one.start).start;
+    let last = character(text, one.end.saturating_sub(1).max(start));
+    start..last.end.max(start)
+}
+
+/// With the spaces behind it, so that each begins where the one before it ends.
+fn with_spaces(text: &str, at: usize) -> Range<usize> {
+    let mut one = word(text, at);
+    if text[one.clone()].starts_with(is_space) && one.start > 0 {
+        one.start = word(text, character(text, one.start - 1).start).start;
+    } else if text[one.end..].starts_with(is_space) {
+        one.end = word(text, one.end).end;
+    }
+    one
+}
+
+/// The word in what has no spaces.
+fn within(text: &str, at: usize) -> Range<usize> {
+    let has_no_spaces = |c: &char| {
+        matches!(u32::from(*c), 0x3005..=0x3007
+            | 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF)
+    };
+    if text[at..].chars().next().filter(has_no_spaces).is_some() {
+        if let Some(word) = by_windows(text, at) {
+            return word;
+        }
+    }
+    let whole = text
+        .split_word_bound_indices()
+        .find(|(start, one)| at < start + one.len());
+    let Some((start, one)) = whole else {
+        return at..text.len();
+    };
+    // `a.b` and `a:b` are one for who writes a text, and two for who writes a program. 1.5 is one for both.
+    let bytes = one.as_bytes();
+    let is_digit = |n: Option<usize>| n.and_then(|n| bytes.get(n)).is_some_and(u8::is_ascii_digit);
+    let mut from = 0;
+    for (n, _) in one.match_indices(['.', ':']) {
+        if bytes[n] == b'.' && is_digit(n.checked_sub(1)) && is_digit(Some(n + 1)) {
+            continue;
+        }
+        for end in [n, n + 1] {
+            if (from..end).contains(&(at - start)) {
+                return start + from..start + end;
+            }
+            from = end;
+        }
+    }
+    start + from..start + one.len()
+}
+
+/// What Windows takes for a word in languages that are written without spaces.
+fn by_windows(text: &str, at: usize) -> Option<Range<usize>> {
+    let before = text[..at].char_indices().rev().take(AROUND).last();
+    let from = before.map_or(at, |(n, _)| n);
+    let end = text[at..].char_indices().nth(AROUND);
+    let text = &text[from..end.map_or(text.len(), |(n, _)| at + n)];
+    let is_japanese = text.contains(|c| ('ぁ'..='ヺ').contains(&c));
+    let language = if is_japanese { "ja" } else { "zh-Hans" };
+    let units = |text: &str| text.encode_utf16().count();
+    let of = units(&text[..at - from]) as u32;
+    let whole: Vec<u16> = text.encode_utf16().collect();
+    // Not every Windows has the words of who writes it the other way.
+    let whole = if is_japanese {
+        whole
+    } else {
+        simplified(whole)
+    };
+    let words = WordsSegmenter::CreateWithLanguage(&HSTRING::from(language)).ok()?;
+    let word = words.GetTokenAt(&HSTRING::from_wide(&whole), of).ok()?;
+    let word = word.SourceTextSegment().ok()?;
+    let word = word.StartPosition..word.StartPosition.checked_add(word.Length)?;
+    if !word.contains(&of) {
+        return None;
+    }
+    let byte = |unit: u32| {
+        let mut units = 0;
+        let mut all = text.char_indices();
+        let found = all.find(|(_, c)| {
+            units += c.len_utf16() as u32;
+            units > unit
+        });
+        from + found.map_or(text.len(), |(n, _)| n)
+    };
+    Some(byte(word.start)..byte(word.end))
+}
+
+/// The same in the simplified letters of Chinese, one for one, or as it was.
+#[allow(unsafe_code)]
+fn simplified(text: Vec<u16>) -> Vec<u16> {
+    let mut to = vec![0; text.len()];
+    // SAFETY: it is told how much there is, and how much room for it.
+    let count = unsafe {
+        let how = LCMAP_SIMPLIFIED_CHINESE;
+        LCMapStringEx(
+            w!("zh-CN"),
+            how,
+            &text,
+            Some(&mut to),
+            None,
+            None,
+            LPARAM(0),
+        )
+    };
+    if count as usize == text.len() {
+        to
+    } else {
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::LONGEST;
+
+    #[track_caller]
+    fn word_at(text: &str, what: &str) {
+        let start = text.find(what).unwrap();
+        for (n, _) in what.char_indices() {
+            assert_eq!(&text[word(text, start + n)], what, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_word_is_what_a_person_takes_for_one() {
+        word_at("let some_name = 1;", "some_name");
+        word_at("let some_name = 1;", "=");
+        word_at("a  \t b", "  \t ");
+        word_at("self.page.get", "page");
+        word_at("self.page.get", ".");
+        word_at("std::mem", "mem");
+        word_at("x = 1.5e3;", "1.5e3");
+        word_at("v1.x", "v1");
+        word_at("don't do", "don't");
+        word_at("naïve e\u{301}te\u{301} b", "e\u{301}te\u{301}");
+        word_at("a 👨‍👩‍👧 b", "👨‍👩‍👧");
+        assert_eq!(word("", 0), 0..0);
+        assert_eq!(word("ab", 2), 2..2);
+    }
+
+    #[test]
+    fn windows_knows_the_words_without_spaces() {
+        // However much there is of it, and whatever this Windows knows.
+        let text = "我们使用电脑工作，".repeat(2_000);
+        let at = text.len() / 2;
+        assert!(word(&text, at).contains(&at));
+        let has = |language: &str| {
+            let words = WordsSegmenter::CreateWithLanguage(&HSTRING::from(language));
+            let is = words.and_then(|words| words.ResolvedLanguage());
+            is.is_ok_and(|is| is.to_string_lossy().starts_with(&language[..2]))
+        };
+        if !has("zh-Hans") || !has("ja") {
+            eprintln!("this Windows does not know them");
+            return;
+        }
+        word_at("今天我們使用電腦工作，明天休息。", "電腦");
+        word_at("今天我们使用电脑工作，明天休息。", "电脑");
+        word_at("今天我们使用电脑工作，明天休息。", "，");
+        word_at("a中文b", "中文");
+        word_at("これは日本語です", "日本語");
+    }
+
+    #[test]
+    fn each_begins_where_the_one_before_it_ends() {
+        let long = "ab ".repeat(LONGEST / 3) + "abcdef";
+        let text = format!("  let a.b = \"中文字 👨‍👩‍👧\";\r\n\n\te\u{301}\0x \r{long}\n最後");
+        let doc = Doc::new(text.clone());
+        for unit in [Unit::Character, Unit::Word, Unit::Line] {
+            // The last ones are enough of the long line.
+            let mut at = 0;
+            while at < 80 {
+                let one = doc.unit(unit, at);
+                assert_eq!(one.start, at, "{unit:?}");
+                for n in one.clone() {
+                    assert_eq!(doc.unit(unit, n), one, "{unit:?} {n}");
+                }
+                at = one.end;
+            }
+            at = doc.end();
+            while at > doc.end() - 40 {
+                let one = doc.unit(unit, at - 1);
+                assert_eq!(one.end, at, "{unit:?}");
+                at = one.start;
+            }
+        }
+        let start = text.find("ab ").unwrap();
+        let shown = doc.line(doc.line_of(start)).0.end;
+        // What is not shown is one with the end of its line.
+        assert_eq!(doc.unit(Unit::Character, shown + 1), shown..text.len() - 6);
+        assert_eq!(doc.unit(Unit::Line, 0), 0..text.find('\n').unwrap() + 1);
+    }
+
+    #[test]
+    fn it_says_what_is_seen() {
+        let doc = Doc::new("a\tb\r\n\u{202E}\0c\rd".into());
+        let all = doc.end();
+        let says = |part, most| Letters::text(&doc, part, most);
+        assert_eq!(says(0..all, usize::MAX), "a\tb\n[U+202E]␀c\nd");
+        assert_eq!(says(3..5, usize::MAX), "\n");
+        assert_eq!(says(0..3, usize::MAX), "a\tb");
+        assert_eq!(says(0..all, 2), "a\t");
+        assert_eq!(says(2..2, usize::MAX), "");
+        let long = Doc::new("a".repeat(LONGEST + 9));
+        assert_eq!(
+            Letters::text(&long, 0..long.end(), usize::MAX).len(),
+            LONGEST
+        );
+    }
+
+    #[test]
+    fn a_screen_reader_can_look_for_something() {
+        let doc = Doc::new("ab Ab ab".into());
+        let find = |last, exact| Letters::find(&doc, "Ab", 0..8, last, exact);
+        assert_eq!(
+            [find(false, false), find(true, false)],
+            [Some(0..2), Some(6..8)]
+        );
+        assert_eq!(
+            [find(false, true), find(true, true)],
+            [Some(3..5), Some(3..5)]
+        );
+        assert_eq!(Letters::find(&doc, "ab", 1..7, false, true), None);
+    }
+}

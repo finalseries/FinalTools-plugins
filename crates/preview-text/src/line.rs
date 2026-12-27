@@ -35,6 +35,17 @@ pub(crate) struct Room {
     pub size: (f32, f32),
 }
 
+/// Which place in a row is meant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Near {
+    /// The nearest between two characters, or at the ends.
+    Edge,
+    /// The same but for the end of the row, which is where the next one begins.
+    Within,
+    /// Where the character begins that is there.
+    Under,
+}
+
 /// One of the characters, or what is seen in its place.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cell {
@@ -215,18 +226,134 @@ impl Line {
 
     /// Where a row begins in the line, unless it is none of its text.
     pub fn start(&self, row: &Row) -> Option<usize> {
-        let cell = match row {
-            Row::Cells(cells) => cells.start,
-            Row::Of(n) => {
-                let start = self.within[*n].start;
-                self.cells.partition_point(|c| c.shown as usize <= start)
+        (!matches!(row, Row::Left(_))).then(|| self.of_row(row).start)
+    }
+
+    /// Has everything up to that byte measured.
+    pub fn reach_at(&mut self, at: usize, text: &str, pen: &dyn Pen) {
+        while !self.is_done && self.end() <= at {
+            self.go_on(text, pen);
+        }
+    }
+
+    /// The cell that begins there, or has that byte in it. One more than there are at the end.
+    pub fn cell_of(&self, at: usize) -> usize {
+        self.cells.partition_point(|c| c.end as usize <= at)
+    }
+
+    /// Where that one begins.
+    fn begin(&self, cell: usize) -> usize {
+        cell.checked_sub(1)
+            .map_or(0, |n| self.cells[n].end as usize)
+    }
+
+    /// How far from the left edge of the row that byte is seen.
+    pub fn x_of(&self, row: &Row, at: usize) -> f32 {
+        let cell = self.cell_of(at);
+        match row {
+            Row::Cells(cells) => {
+                let cells = cells.start..cell.clamp(cells.start, cells.end);
+                cells.fold(0.0, |x, n| x + self.width(n, x))
             }
-            Row::Left(_) => return None,
+            Row::Of(_) => self.laid.as_ref().map_or(0.0, |laid| {
+                laid.place(&self.shown, self.places(&(0..cell)).end).0 / self.size().0
+            }),
+            Row::Left(_) => 0.0,
+        }
+    }
+
+    fn size(&self) -> (f32, f32) {
+        self.room.map_or((1.0, 1.0), |room| room.size)
+    }
+
+    pub fn at_x(&self, row: &Row, x: f32, near: Near) -> usize {
+        let is_under = near == Near::Under;
+        let (cell, cells) = match row {
+            Row::Cells(cells) => {
+                let mut left = 0.0;
+                let is_left = |n: &usize| {
+                    let wide = self.width(*n, left);
+                    left += wide;
+                    x < if is_under { left } else { left - wide / 2.0 }
+                };
+                (
+                    cells.clone().find(is_left).unwrap_or(cells.end),
+                    cells.clone(),
+                )
+            }
+            Row::Of(n) => {
+                let (size, high) = self.size();
+                let within = &self.within[*n];
+                let hit = self.laid.as_ref().map_or(within.start, |laid| {
+                    laid.at(&self.shown, (x * size, (*n as f32 + 0.5) * high), is_under)
+                });
+                let cell = |at: usize| self.cells.partition_point(|c| c.shown as usize <= at);
+                let cells = cell(within.start)..cell(within.end);
+                (cell(hit).clamp(cells.start, cells.end), cells)
+            }
+            Row::Left(_) => return self.range.len(),
         };
-        Some(
-            cell.checked_sub(1)
-                .map_or(0, |n| self.cells[n].end as usize),
-        )
+        let last = cells.end - usize::from(near != Near::Edge && !cells.is_empty());
+        self.begin(cell.min(last.max(cells.start)))
+    }
+
+    /// Where these are in the row, from its left edge: the number of each, how far it is and how wide. They come one after
+    /// another.
+    pub fn areas(&self, row: &Row, parts: &[Range<usize>]) -> Vec<(usize, f32, f32)> {
+        let mut all = Vec::new();
+        match row {
+            Row::Cells(cells) => {
+                let (mut n, mut x) = (cells.start, 0.0);
+                for (part, range) in parts.iter().enumerate() {
+                    let end = self.cell_of(range.end).min(cells.end);
+                    let start = self.cell_of(range.start);
+                    while n < start.min(end) {
+                        x += self.width(n, x);
+                        n += 1;
+                    }
+                    let left = x;
+                    while n < end {
+                        x += self.width(n, x);
+                        n += 1;
+                    }
+                    if x > left {
+                        all.push((part, left, x - left));
+                    }
+                }
+            }
+            Row::Of(n) => {
+                let (within, (size, high)) = (&self.within[*n], self.size());
+                let shown = |range: &Range<usize>| {
+                    let cells = self.cell_of(range.start)..self.cell_of(range.end);
+                    let shown = self.places(&cells);
+                    let start = shown.start.max(within.start);
+                    start..shown.end.min(within.end).max(start)
+                };
+                let shown: Vec<_> = parts.iter().map(shown).collect();
+                if let Some(laid) = &self.laid {
+                    // One that ends with the row may be said to be in the next one as well.
+                    let top = *n as f32 * high;
+                    let pieces = laid.areas(&self.shown, &shown).into_iter();
+                    let here = pieces.filter(|p| (p.area.y - top).abs() < high / 2.0);
+                    all.extend(here.map(|p| (p.part, p.area.x / size, p.area.w / size)));
+                }
+            }
+            Row::Left(_) => {}
+        }
+        all
+    }
+
+    /// How many bytes of the line are in the row.
+    pub fn of_row(&self, row: &Row) -> Range<usize> {
+        match row {
+            Row::Cells(cells) => self.begin(cells.start)..self.begin(cells.end),
+            Row::Of(n) => {
+                let within = &self.within[*n];
+                let cell = |at: usize| self.cells.partition_point(|c| c.shown as usize <= at);
+                self.begin(cell(within.start))..self.begin(cell(within.end))
+            }
+            Row::Left(_) => self.range.len()..self.range.len(),
+        }
     }
 
     /// What is seen in a row.
@@ -264,23 +391,28 @@ impl Line {
         !self.is_done
     }
 
-    /// What there is of `spans` in these cells, in what is shown, and what is written out as `signs`.
+    /// What there is of `spans` in these cells, in what is shown, and what is written out as `signs`. `over` goes over both:
+    /// parts of the text one after another, that begin and end with characters.
     pub fn colours<C: Copy + PartialEq>(
         &self,
         cells: Range<usize>,
         spans: &[Span],
         colour: impl Fn(Class) -> C,
         signs: C,
+        over: &[(Range<usize>, C)],
     ) -> Vec<(Range<usize>, C)> {
         let mut all: Vec<(Range<usize>, C)> = Vec::new();
+        let mut over = over.iter().peekable();
         let mut spans = spans.iter().peekable();
         for n in cells {
             let at = self.places(&(n..n + 1));
-            let start =
-                self.range.start + n.checked_sub(1).map_or(0, |n| self.cells[n].end as usize);
+            let start = self.range.start + self.begin(n);
             while spans.next_if(|span| span.end as usize <= start).is_some() {}
             let span = spans.peek().filter(|span| span.start as usize <= start);
+            while over.next_if(|(range, _)| range.end <= start).is_some() {}
+            let over = over.peek().filter(|(range, _)| range.start <= start);
             let with = match span {
+                _ if over.is_some() => over.map_or(signs, |(_, colour)| *colour),
                 _ if self.cells[n].written => signs,
                 Some(span) => colour(span.class),
                 None => continue,
@@ -540,13 +672,61 @@ pub(crate) mod tests {
             span(11, 13, Class::Text),
             span(13, 14, Class::Word),
         ];
-        let colours = line.colours(0..5, &spans, Some, None);
+        let colours = line.colours(0..5, &spans, Some, None, &[]);
         let of = |n: usize| (&line.shown[colours[n].0.clone()], colours[n].1);
         assert_eq!(of(0), ("a", Some(Class::Note)));
         assert_eq!(of(1), ("␀", None));
         assert_eq!(of(2), ("b", Some(Class::Text)));
         assert_eq!(of(3), ("c", Some(Class::Word)));
         assert_eq!(of(4), ("␀", None));
-        assert_eq!(line.colours(2..3, &spans, Some, None).len(), 1);
+        assert_eq!(line.colours(2..3, &spans, Some, None, &[]).len(), 1);
+        // What is selected has a colour of its own.
+        let over = [(10..12, Some(Class::Name)), (14..15, Some(Class::Gone))];
+        let colours = line.colours(0..5, &spans, Some, None, &over);
+        let of = |n: usize| (&line.shown[colours[n].0.clone()], colours[n].1);
+        assert_eq!(of(0), ("a␀", Some(Class::Name)));
+        assert_eq!(of(1), ("b", Some(Class::Text)));
+        assert_eq!(of(3), ("␀", Some(Class::Gone)));
+    }
+
+    #[test]
+    fn places_are_where_they_are_seen() {
+        let text = "ab\tc\0中d";
+        let ruler = Ruler::default();
+        let mut line = line(text, None);
+        line.reach(99.0, text, &ruler);
+        let row = line.row(0, text, &ruler).unwrap();
+        let places = [0, 1, 2, 3, 4, 5, 8, 9];
+        let x = [0.0, 0.5, 1.0, 2.0, 2.5, 3.5, 4.5, 5.0];
+        for (at, x) in places.into_iter().zip(x) {
+            assert_eq!(line.x_of(&row, at), x);
+            assert_eq!(line.at_x(&row, x, Near::Edge), at);
+            assert_eq!(line.at_x(&row, x + 0.2, Near::Edge), at);
+        }
+        assert_eq!(line.at_x(&row, 99.0, Near::Within), 8);
+        assert_eq!(line.at_x(&row, -1.0, Near::Edge), 0);
+        assert_eq!(line.at_x(&row, 1.9, Near::Edge), 3);
+        assert_eq!(line.at_x(&row, 1.9, Near::Under), 2);
+        assert_eq!(line.at_x(&row, 99.0, Near::Under), 8);
+        // Never a part of a character.
+        assert_eq!(line.x_of(&row, 6), 3.5);
+        let parts = [0..1, 2..4, 8..9];
+        let areas = line.areas(&row, &parts);
+        assert_eq!(areas, [(0, 0.0, 0.5), (1, 1.0, 1.5), (2, 4.5, 0.5)]);
+        // And in each of several rows.
+        let rows: Vec<_> = {
+            line.fit(room(Some(1.5)));
+            (0..line.count(text, &ruler))
+                .map(|n| line.row(n, text, &ruler).unwrap())
+                .collect()
+        };
+        let whole = [0..text.len(); 1];
+        for row in &rows {
+            let of = line.of_row(row);
+            assert_eq!(line.areas(row, &whole).len(), 1);
+            assert_eq!(line.at_x(row, -1.0, Near::Edge), of.start);
+            assert_eq!(line.at_x(row, 99.0, Near::Edge), of.end);
+            assert!(line.at_x(row, 99.0, Near::Within) < of.end);
+        }
     }
 }

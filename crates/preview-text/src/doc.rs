@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use memchr::{memchr2, memchr2_iter};
+use memchr::{memchr, memchr2, memchr2_iter};
 
 use crate::character::Characters;
 use crate::encoding::{Chosen, Encoding};
@@ -31,11 +31,29 @@ pub(crate) struct Doc {
     pub broken: bool,
 }
 
+/// A byte of a line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub line: usize,
+    pub at: usize,
+}
+
+/// What is to be on the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Copied {
+    pub text: String,
+    /// Some of it is not shown, and not in it.
+    pub cut: bool,
+    /// There was a character in it that no clipboard has, and there is another one in its place.
+    pub nul: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Long {
     line: usize,
-    /// Where what is shown of it ends.
+    /// Where what is shown of it ends, and where the line does.
     end: u32,
+    stop: u32,
     /// How many characters come after that.
     left: usize,
 }
@@ -101,6 +119,7 @@ impl Doc {
                     doc.long.push(Long {
                         line: doc.lines,
                         end: (end - rest.0.len()) as u32,
+                        stop: end as u32,
                         left: rest.count(),
                     });
                 }
@@ -139,6 +158,90 @@ impl Doc {
             Ok(n) => (start..self.long[n].end as usize, self.long[n].left),
             Err(_) => (start..end(start), 0),
         }
+    }
+
+    /// Where the text ends.
+    pub fn end(&self) -> usize {
+        self.text.len()
+    }
+
+    pub fn has_long(&self) -> bool {
+        !self.long.is_empty()
+    }
+
+    /// The line with that byte in it, or in what ends it.
+    pub fn line_of(&self, at: usize) -> usize {
+        let block = self.starts.partition_point(|start| *start as usize <= at);
+        let first = block.saturating_sub(1) * EVERY;
+        let last = (first + EVERY).min(self.lines).saturating_sub(1);
+        let mut line = first;
+        while line < last && self.next(line) <= at {
+            line += 1;
+        }
+        line
+    }
+
+    /// Where the line after it begins, or would.
+    pub fn next(&self, line: usize) -> usize {
+        let (range, _) = self.line(line);
+        let end = match self.long.binary_search_by_key(&line, |long| long.line) {
+            Ok(n) => self.long[n].stop as usize,
+            Err(_) => range.end,
+        };
+        after(self.text.as_bytes(), end).min(self.text.len())
+    }
+
+    /// Whether something ends that line, and not only the text.
+    pub fn ends(&self, line: usize) -> bool {
+        let next = self.next(line);
+        next > self.line(line).0.start && self.text[..next].ends_with(['\r', '\n'])
+    }
+
+    /// Where that is in its line. What is not shown is at the end of what is.
+    pub fn place(&self, at: usize) -> Place {
+        let line = self.line_of(at);
+        let (range, _) = self.line(line);
+        let at = at.clamp(range.start, range.end) - range.start;
+        Place { line, at }
+    }
+
+    pub fn offset(&self, place: Place) -> usize {
+        self.line(place.line).0.start + place.at
+    }
+
+    /// Where the first part of that range ends that is not shown, if there is one.
+    pub fn hidden(&self, range: &Range<usize>) -> Option<usize> {
+        let n = self
+            .long
+            .partition_point(|long| long.stop as usize <= range.start);
+        let long = self.long.get(n)?;
+        ((long.end as usize) < range.end).then_some(long.stop as usize)
+    }
+
+    /// That part of the text as it is in the file, but for what is not shown.
+    pub fn copy(&self, range: Range<usize>) -> Copied {
+        let mut text = String::new();
+        let mut at = range.start;
+        let from = self
+            .long
+            .partition_point(|long| long.stop as usize <= range.start);
+        let mut cut = false;
+        for long in &self.long[from..] {
+            let (end, stop) = (long.end as usize, long.stop as usize);
+            if end >= range.end {
+                break;
+            }
+            text.push_str(&self.text[at..end.max(at)]);
+            at = stop.min(range.end);
+            cut = true;
+        }
+        text.push_str(&self.text[at..range.end]);
+        // Whoever pastes it would have nothing of what comes after one.
+        let nul = memchr(0, text.as_bytes()).is_some();
+        if nul {
+            text = text.replace('\0', "\u{FFFD}");
+        }
+        Copied { text, cut, nul }
     }
 
     /// What is coloured in that part of the text.
@@ -207,6 +310,49 @@ mod tests {
                 assert!(is == left && doc.text(range) == shown, "{one} {n}");
             }
         }
+    }
+
+    #[test]
+    fn places_are_in_lines() {
+        let text: String = (0..100)
+            .map(|n| "ab".repeat(n % 3) + ["\n", "\r\n"][n % 2])
+            .collect();
+        let doc = Doc::new(text.clone());
+        let mut line = 0;
+        for at in 0..text.len() {
+            while doc.next(line) <= at {
+                line += 1;
+            }
+            assert_eq!(doc.line_of(at), line, "{at}");
+            let place = doc.place(at);
+            assert_eq!(place.line, line);
+            assert_eq!(doc.offset(place), at.min(doc.line(line).0.end));
+        }
+        assert_eq!(doc.place(text.len()), Place { line: 99, at: 0 });
+        assert_eq!(Doc::default().place(0), Place::default());
+        assert_eq!(Doc::default().next(0), 0);
+    }
+
+    #[test]
+    fn what_is_copied_is_what_is_in_the_file() {
+        let long = "é".repeat(LONGEST);
+        let doc = Doc::new(format!("a\tb\r\n{long}xyz\r\u{202E}\0c\n"));
+        let end = doc.end();
+        let tail = 5 + long.len();
+        let copy = |range| {
+            let copied = doc.copy(range);
+            (copied.text, copied.cut, copied.nul)
+        };
+        assert_eq!(copy(0..5), ("a\tb\r\n".into(), false, false));
+        let whole = format!("a\tb\r\n{long}\r\u{202E}\u{FFFD}c\n");
+        assert_eq!(copy(0..end), (whole, true, true));
+        assert_eq!(copy(tail - 2..tail), ("é".into(), false, false));
+        assert_eq!(copy(tail..tail + 4), ("\r".into(), true, false));
+        assert_eq!(copy(tail + 1..tail + 2), (String::new(), true, false));
+        assert_eq!(copy(tail + 3..tail + 4), ("\r".into(), false, false));
+        assert_eq!(doc.hidden(&(0..tail)), None);
+        assert_eq!(doc.hidden(&(tail - 2..tail + 1)), Some(tail + 3));
+        assert_eq!(doc.hidden(&(tail + 3..end)), None);
     }
 
     #[test]
