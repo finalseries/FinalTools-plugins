@@ -424,7 +424,10 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
         Some(at) => format!("{at} 的数据"),
         None => {
             let when = first.resets.map(|r| until(r, now));
-            let both = when.into_iter().chain(pace(first, now));
+            // Not of old numbers, also while they are asked for again.
+            let fresh = reading.is_some_and(|r| now.saturating_sub(r.at) <= OLD);
+            let pace = pace(first, now).filter(|_| fresh);
+            let both = when.into_iter().chain(pace);
             both.collect::<Vec<_>>().join("\n")
         }
     };

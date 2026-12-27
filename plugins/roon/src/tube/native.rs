@@ -579,7 +579,12 @@ fn fetch(
             read(
                 command(programs, folders, &of.id, what),
                 hold,
-                &|words| kit.note(words),
+                // One that was stopped has nothing to say of what went wrong.
+                &|words| {
+                    if held.strong_count() > 0 && !words.trim().is_empty() {
+                        kit.note(words);
+                    }
+                },
                 &mut |song| {
                     sounds.set(true);
                     let _ = say.send(Say::Came(number, Ok(song)));
@@ -587,6 +592,18 @@ fn fetch(
             )
         };
         let folders = folders();
+        // Most often it is over a moment later.
+        let once_more = |programs: &Programs, got: Result<Song, Why>| match got {
+            Err(why) if why.passes() && !sounds.get() => {
+                std::thread::sleep(ONCE_MORE);
+                match held.strong_count() {
+                    // Nobody waits for it any more.
+                    0 => Err(why),
+                    _ => try_once(programs, &folders),
+                }
+            }
+            got => got,
+        };
         let file = match programs() {
             Ok(programs) => match try_once(&programs, &folders) {
                 // YouTube is another than it was, and so may yt-dlp be.
@@ -594,21 +611,13 @@ fn fetch(
                     Ok(programs) => try_once(&programs, &folders),
                     Err(why) => Err(why),
                 },
-                // Most often it is over a moment later.
-                Err(why) if why.passes() && !sounds.get() => {
-                    std::thread::sleep(ONCE_MORE);
-                    match held.strong_count() {
-                        // Nobody waits for it any more.
-                        0 => Err(why),
-                        _ => try_once(&programs, &folders),
-                    }
-                }
-                file => file,
+                got => once_more(&programs, got),
             },
             Err(why) => match installed(&folders) {
                 Some(program) => {
                     let runtime = None;
-                    try_once(&Programs { program, runtime }, &folders)
+                    let programs = Programs { program, runtime };
+                    once_more(&programs, try_once(&programs, &folders))
                 }
                 None => Err(why),
             },
