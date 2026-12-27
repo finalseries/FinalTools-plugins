@@ -292,6 +292,52 @@ fn what_is_behind_one_that_is_damaged_is_not_seen_and_that_is_said() {
     }
 }
 
+/// What the numbers of a WebP say of where it ends and where its pictures are.
+#[test]
+fn a_webp_is_what_is_within_its_length_and_its_size() {
+    let folder = Folder::new();
+    let of = |at, colour| Step {
+        at,
+        dots: Dots::new((8, 8), |_, _| colour),
+        time: 50,
+        goes: 0,
+        over: false,
+    };
+    let steps = [RED, GREEN, BLUE].map(|c| of((0, 0), c));
+    let whole = make::webp_film((8, 8), &steps, 0);
+    // One more behind its end is no part of it.
+    let more = [&whole[..], &make::webp_step(&of((0, 0), YELLOW))].concat();
+    let (_shows, first, film) = film(&folder.file("more.webp", more));
+    for n in 1..7 {
+        let next = next(&film).unwrap();
+        assert!(!next.lost);
+        is(next.dots, &[[RED, GREEN, BLUE][n % 3]; 64], &format!("{n}"));
+    }
+    assert!(first.view.notes().is_empty());
+
+    // It ends before it says so, though after a picture that is whole.
+    let last = make::webp_step(&steps[2]).len();
+    let cut = &whole[..whole.len() - last];
+    // And one with a picture that is not within the whole.
+    let out = make::webp_film(
+        (8, 8),
+        &[of((0, 0), RED), of((0, 0), GREEN), of((2, 0), BLUE)],
+        0,
+    );
+    for (name, content) in [("cut.webp", cut), ("out.webp", &out)] {
+        let (_shows, _, film) = self::film(&folder.file(name, content));
+        let seen: Vec<Moved> = (0..5).map(|_| next(&film).unwrap()).collect();
+        assert!(seen[1..].iter().all(|s| s.lost), "{name}");
+        for (n, seen) in seen.into_iter().filter(|s| s.dots.is_some()).enumerate() {
+            is(
+                seen.dots,
+                &[[GREEN, RED][n % 2]; 64],
+                &format!("{name} {n}"),
+            );
+        }
+    }
+}
+
 #[test]
 fn one_that_does_not_move_or_is_too_large_to_is_a_picture() {
     let folder = Folder::new();

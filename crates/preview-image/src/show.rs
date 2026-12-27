@@ -214,11 +214,10 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
 
 /// The rows of a PNG as they are seen, whatever it has them as.
 pub struct Rows {
-    paint: Paint,
     /// How many numbers there are of a dot, and how many bytes in each.
     parts: usize,
     each: usize,
-    dots: Dots,
+    pub dots: Dots,
     row: Vec<u8>,
     wide: Vec<u8>,
 }
@@ -248,7 +247,6 @@ impl Rows {
             (_, true) => (3, Dots::Rgb16),
         };
         Rows {
-            paint: Paint::new(dots, described),
             parts,
             each: if deep { 2 } else { 1 },
             dots,
@@ -262,7 +260,7 @@ impl Rows {
     }
 
     /// As a [`Paint`] takes it.
-    fn plain(&mut self, from: &[u8]) -> &[u8] {
+    pub fn plain(&mut self, from: &[u8]) -> &[u8] {
         let (row, wide, each) = (&mut self.row, &mut self.wide, self.each);
         row.clear();
         row.extend_from_slice(from);
@@ -283,11 +281,6 @@ impl Rows {
             std::mem::swap(row, wide);
         }
         row
-    }
-
-    pub fn row(&mut self, from: &[u8], to: &mut Vec<u8>) {
-        self.plain(from);
-        self.paint.row(&self.row, to);
     }
 }
 

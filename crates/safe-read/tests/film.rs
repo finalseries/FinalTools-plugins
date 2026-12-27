@@ -20,10 +20,11 @@ fn preview() -> Preview {
     Preview::with(config)
 }
 
+/// One process starts after another: what comes while [`film`] waits is its own.
+static ONE: Mutex<()> = Mutex::new(());
+
 /// What moves, and the process it is made by.
 fn film(preview: &Preview, path: &Path) -> (Film, u32) {
-    // One after another: what comes while this waits is its own.
-    static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let before = processes();
     preview.select(path);
@@ -166,7 +167,12 @@ fn it_ends_with_its_preview() {
         next(&film);
         film.want(2);
         if how == 0 {
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             preview.select(&other);
+            preview.until(
+                SOON,
+                |v| matches!(&v.state, State::Content(c) if c.film.is_none() && !c.coming),
+            );
         } else {
             preview.previewer.close();
         }
@@ -178,6 +184,25 @@ fn it_ends_with_its_preview() {
             !processes().contains(&id)
         });
     }
+}
+
+#[test]
+fn one_that_is_too_long_to_keep_does_not_go_on_if_it_changed_while_the_first_was_made() {
+    let folder = Folder::new("film");
+    let mut bytes = b"film slow ".to_vec();
+    bytes.resize(70 << 20, 7);
+    let path = folder.file("a.film", &bytes);
+    let preview = preview();
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    preview.select(&path);
+    std::thread::sleep(Duration::from_millis(500));
+    bytes.fill(9);
+    std::fs::write(&path, &bytes).unwrap();
+    let view = preview.until(SOON, |v| matches!(&v.state, State::Content(c) if !c.coming));
+    let State::Content(content) = &view.state else {
+        unreachable!();
+    };
+    assert!(view.changed && content.film.is_none(), "{view:?}");
 }
 
 /// One that is kept in memory and one that is too long for that, both while it is played and while it rests.

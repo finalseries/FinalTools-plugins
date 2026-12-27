@@ -228,7 +228,7 @@ pub fn play(
         Of::Png(described) => Box::new(Png::new(&input, described)?),
         Of::WebP(described) => {
             let k = at_once(sheet.size);
-            Box::new(WebP::new(&input, described, &asks, k)?)
+            Box::new(WebP::new(&input, described, &asks, k, sheet.size)?)
         }
     };
     // How many of this round were seen, and which round it is.
@@ -420,6 +420,7 @@ struct Png<'c, 'a, 'b> {
     reader: png::Reader<BufReader<Tape<'c, 'a, 'b>>>,
     failed: Failed,
     rows: Rows,
+    paint: Paint,
     /// How many there are, and how many were seen.
     count: u32,
     at: u32,
@@ -435,8 +436,10 @@ impl<'c, 'a, 'b> Png<'c, 'a, 'b> {
         let info = reader.info();
         let moves = info.animation_control.ok_or(Problem::Damaged)?;
         let another = info.frame_control.is_none();
+        let rows = Rows::new(&reader, described);
         Ok(Png {
-            rows: Rows::new(&reader, described),
+            paint: Paint::new(rows.dots, described),
+            rows,
             input,
             reader,
             failed,
@@ -508,7 +511,8 @@ impl Reel for Png<'_, '_, '_> {
         let over = frame.blend_op == png::BlendOp::Over;
         let mut row = Vec::new();
         for (y, dots) in dots.chunks_exact(from).take(area.h).enumerate() {
-            self.rows.row(&dots[..read.line_size], &mut row);
+            self.paint
+                .row(self.rows.plain(&dots[..read.line_size]), &mut row);
             screen.put(area, y, &row, self.rows.is_clear(), over);
         }
         let by = match frame.delay_den {
@@ -541,6 +545,9 @@ struct WebP<'c, 'a, 'b> {
     described: Arc<Described>,
     asks: Arc<Asks>,
     at_once: usize,
+    size: (u32, u32),
+    /// Where the file says that it ends, which may be before it does or, if some of it is missing, after.
+    end: u64,
     plays: u32,
     /// Where the first one is, the next one to decode with its number, and what is behind the one that is seen.
     first: u64,
@@ -582,12 +589,17 @@ impl<'c, 'a, 'b> WebP<'c, 'a, 'b> {
         described: &Described,
         asks: &Arc<Asks>,
         at_once: usize,
+        size: (u32, u32),
     ) -> Result<WebP<'c, 'a, 'b>, Problem> {
+        let mut length = [0; 4];
+        input.borrow_mut().read_at(4, &mut length)?;
         let mut film = WebP {
             input,
             described: Arc::new(described.clone()),
             asks: asks.clone(),
             at_once,
+            size,
+            end: u64::from(u32::from_le_bytes(length)) + 8,
             plays: 1,
             first: 12,
             next: (12, 0),
@@ -606,14 +618,20 @@ impl<'c, 'a, 'b> WebP<'c, 'a, 'b> {
         Ok(film)
     }
 
-    /// The next piece of that kind from there on. It is damaged if its end is not there.
+    /// The next piece of that kind from there on. It is damaged if its end is not there, and so is a file that ends before
+    /// it says so. What is behind that end is no part of it.
     fn find(&self, kind: &[u8; 4], mut at: u64) -> Result<Option<Piece>, Problem> {
         let mut input = self.input.borrow_mut();
-        let end = input.size();
+        let there = input.size();
+        let end = self.end.min(there);
         loop {
             let mut head = [0; 8];
-            if input.read_at(at, &mut head)? < 8 {
-                return Ok(None);
+            if at + 8 > end || input.read_at(at, &mut head)? < 8 {
+                return if self.end > there {
+                    Err(Problem::Damaged)
+                } else {
+                    Ok(None)
+                };
             }
             let [a, b, c, d, length @ ..] = head;
             let length = u64::from(u32::from_le_bytes(length));
@@ -641,10 +659,11 @@ impl<'c, 'a, 'b> WebP<'c, 'a, 'b> {
         let number = self.next.1;
         let made = Made::default();
         let mut behind = self.next.0;
+        let mut next = self.next;
         let bytes = match found {
             Ok(Some((at, length))) if (24..=KEPT).contains(&length) => {
                 behind = at + length + (length & 1);
-                self.next = (behind, number + 1);
+                next = (behind, number + 1);
                 let mut bytes = vec![0; length as usize];
                 let read = self.input.borrow_mut().read_at(at, &mut bytes)?;
                 (read == bytes.len()).then_some(bytes)
@@ -655,11 +674,11 @@ impl<'c, 'a, 'b> WebP<'c, 'a, 'b> {
         match bytes {
             Some(bytes) => {
                 let (to, asks) = (made.clone(), self.asks.clone());
-                let described = self.described.clone();
+                let (described, size) = (self.described.clone(), self.size);
                 std::thread::Builder::new()
                     .name("decode".into())
                     .spawn(move || {
-                        let decode = || decode(&bytes, &described);
+                        let decode = || decode(&bytes, &described, size);
                         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode));
                         let made = made.unwrap_or(Err(Problem::Damaged));
                         *to.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
@@ -677,12 +696,14 @@ impl<'c, 'a, 'b> WebP<'c, 'a, 'b> {
             behind,
             made,
         });
+        // Not before: if anything went wrong up to here this one is still to come.
+        self.next = next;
         Ok(())
     }
 }
 
 /// A picture as a file of its own, for a decoder that knows such ones: <https://www.rfc-editor.org/rfc/rfc9649#section-2.7>
-fn decode(piece: &[u8], described: &Described) -> Result<Picture, Problem> {
+fn decode(piece: &[u8], described: &Described, size: (u32, u32)) -> Result<Picture, Problem> {
     let (head, inside) = piece.split_at_checked(HEAD).ok_or(Problem::Damaged)?;
     let number = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], 0]);
     let (w, h) = (number(6) + 1, number(9) + 1);
@@ -692,6 +713,9 @@ fn decode(piece: &[u8], described: &Described) -> Result<Picture, Problem> {
         w: w as usize,
         h: h as usize,
     };
+    if area.x + area.w > size.0 as usize || area.y + area.h > size.1 as usize {
+        return Err(Problem::Damaged);
+    }
     let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
     if inside.starts_with(b"ALPH") {
         file.extend(b"VP8X\x0A\0\0\0\x10\0\0\0");

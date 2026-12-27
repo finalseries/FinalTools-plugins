@@ -226,7 +226,10 @@ impl Out<'_> {
             input.strict = true;
         }
         let changed = input.source.changed();
-        input.strict &= !changed;
+        // What comes would be of another one than what is seen.
+        if input.strict && changed {
+            return Err(Fault::Replaced);
+        }
         self.moves = true;
         win::full_speed();
         self.asks.began.store(true, Ordering::Relaxed);

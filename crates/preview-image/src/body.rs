@@ -154,8 +154,8 @@ impl Play {
             self.runs = Runs::Paused(self.seen(now));
             return false;
         }
-        // After the last one comes the first.
-        self.last = false;
+        // After the last one comes the first. One that was stopped while it was seen is the last still.
+        self.last &= self.runs != Runs::Ended;
         self.go(now);
         true
     }
@@ -816,6 +816,22 @@ mod tests {
             while film.add(frame(1)) {}
             while film.next().is_some() {}
         }
+    }
+
+    #[test]
+    fn the_last_one_is_the_last_also_after_it_was_stopped() {
+        let (film, now) = (film(), Instant::now());
+        let mut play = Play::new(film.clone(), now, true);
+        let last = safe_read::Frame {
+            last: true,
+            ..frame(33)
+        };
+        assert!(film.add(last) && film.add(frame(33)));
+        assert!(play.next(now + 40 * MS, &one()).is_some());
+        assert!(!play.turn(now + 50 * MS) && play.turn(now + 900 * MS));
+        assert_eq!(play.due(), Some(now + 923 * MS));
+        assert!(play.next(now + 923 * MS, &one()).is_none());
+        assert_eq!((play.due(), play.says()), (None, "播放结束"));
     }
 
     #[test]
