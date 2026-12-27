@@ -163,6 +163,7 @@ fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
     let (mut looked, mut leaves) = (Instant::now(), false);
     loop {
         let waiting = out.waiting()?;
+        desk.holds(waiting);
         let mut fill = Fill::Nothing;
         let free = if leaves { 0 } else { out.size - waiting };
         if free == 0 {

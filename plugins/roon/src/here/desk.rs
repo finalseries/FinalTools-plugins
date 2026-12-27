@@ -365,16 +365,18 @@ impl Shared {
         }
     }
 
+    /// An output has `waiting` frames in hand still: what it had before them was heard, also when it goes away right now.
+    pub fn holds(&self, waiting: u32) {
+        lock(&self.desk).holds(waiting);
+    }
+
     /// Fills the room of an output for this rate, which has `waiting` frames in hand; and how much of it. Without room it
     /// only tells whether that is to be heard.
     pub fn fill(&self, rate: u32, waiting: u32, to: &mut [Frame]) -> (Fill, usize) {
         let mut desk = lock(&self.desk);
         let desk = &mut *desk;
         desk.rate = rate;
-        // What is not in hand any more was heard.
-        let kept = waiting as usize + desk.again;
-        desk.hand.drain(..desk.hand.len().saturating_sub(kept));
-        desk.waiting = kept as u32;
+        desk.holds(waiting);
         if desk.again > 0 && desk.runs && !desk.cut && !desk.closed {
             let from = desk.hand.len() - desk.again;
             let count = desk.again.min(to.len());
@@ -480,6 +482,12 @@ impl Shared {
 }
 
 impl Desk {
+    fn holds(&mut self, waiting: u32) {
+        let kept = waiting as usize + self.again;
+        self.hand.drain(..self.hand.len().saturating_sub(kept));
+        self.waiting = kept as u32;
+    }
+
     /// As the tape has it; but it is not over when another song is on its way.
     fn next(&mut self) -> Next {
         match self.tape.next() {
@@ -697,7 +705,10 @@ mod tests {
         let more = test.fill(300, 290).1;
         assert_eq!((more.len(), more[0], more[49]), (50, 482.0, 531.0));
         assert_eq!(test.fill(10, 340).1[0], 532.0);
-        // One that has nothing more in hand is not made up for.
+        // What was heard before it went away is not heard again.
+        test.desk.holds(4);
+        assert_eq!(test.desk.wanted(), Some(RATE));
+        assert_eq!(test.fill(10, 0).1, [538.0, 539.0, 540.0, 541.0]);
         test.fill(0, 0);
         test.desk.pause(0);
         test.desk.go(0);
