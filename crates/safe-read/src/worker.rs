@@ -3,14 +3,14 @@
 //! breaks its decoder.
 
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::process::{read_frame, write_frame};
+use ft_plugin_core::process::read_frame;
 use ft_plugin_core::wire;
 use serde::{Deserialize, Serialize};
 
@@ -228,6 +228,7 @@ impl Out<'_> {
         let changed = input.source.changed();
         input.strict &= !changed;
         self.moves = true;
+        win::full_speed();
         self.asks.began.store(true, Ordering::Relaxed);
         self.pipe.say(&Said::End(End::Moves { time, changed }));
         Ok(())
@@ -441,9 +442,16 @@ impl Pipe {
     }
 
     fn send(&self, said: &Said, payload: &[u8]) {
-        let frame = wire::encode(said, payload);
+        // What a part says is written as it is, and not put behind the rest first.
+        let head = wire::encode(said, &[]);
+        let length = (head.len() + payload.len()) as u32;
+        let head = [&length.to_le_bytes()[..], &head].concat();
         let mut to = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if write_frame(&mut *to, &frame).is_err() {
+        if to
+            .write_all(&head)
+            .and_then(|()| to.write_all(payload))
+            .is_err()
+        {
             // Nobody listens any more.
             std::process::exit(0);
         }

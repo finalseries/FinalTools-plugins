@@ -780,6 +780,9 @@ fn a_film_takes_as_long_as_it_says() {
         let by = since + time * 2;
         let mut most = 0;
         while !shown.says().contains("播放结束") && Instant::now() < by {
+            // SAFETY: only asks.
+            let is = unsafe { IsWindow(Some(shown.window)) };
+            assert!(is.as_bool(), "somebody closed the window");
             most = memory().max(most);
             nap(100);
         }

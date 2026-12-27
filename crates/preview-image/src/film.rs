@@ -12,7 +12,7 @@ use crate::color::{Described, Dots, Paint};
 use crate::file::{Failed, Tape};
 use crate::part::{bytes_of, Sheet};
 use crate::plan::{Costs, KEPT};
-use crate::send::Send;
+use crate::send::{self, Send};
 use crate::show::Rows;
 
 /// Shorter than this nobody means it: it is seen for [`USUAL`] then.
@@ -63,7 +63,11 @@ impl Screen {
         }
     }
 
-    fn show(&self, out: &mut Out, sheet: Sheet) {
+    /// `between`: called now and then meanwhile.
+    fn show(&self, out: &mut Out, sheet: Sheet, between: &mut dyn FnMut()) {
+        if sheet.held == sheet.size {
+            return send::all(out, &sheet, &self.dots, between);
+        }
         let paint = Paint::new(Dots::Bgra, &Described::Nothing);
         let mut send = Send::new(out, sheet, paint, false);
         let rows = self.dots.chunks_exact(self.size.0 * 4);
@@ -168,6 +172,9 @@ trait Reel {
     /// Whether there is another one after that.
     fn has_more(&mut self) -> Result<bool, Problem>;
 
+    /// Begins with those that were asked for since, if they can be made while another one is handed over.
+    fn begin_more(&mut self) {}
+
     /// From the first one on again, and never more than so many of them, if it is said how many.
     fn rewind(&mut self, most: Option<u32>) -> Result<(), Problem>;
 
@@ -231,7 +238,7 @@ pub fn play(
         time = reel.next(&mut screen)?.ok_or(Problem::Damaged)?;
         count = 1;
         if first {
-            screen.show(out, sheet);
+            screen.show(out, sheet, &mut || {});
         }
         if !reel.has_more()? {
             return Ok(());
@@ -281,7 +288,7 @@ pub fn play(
         };
         match made {
             Some((time, _)) => {
-                screen.show(out, sheet);
+                screen.show(out, sheet, &mut || reel.begin_more());
                 out.frame(shown(time));
             }
             // The one before it was the last.
@@ -761,6 +768,20 @@ impl Reel for WebP<'_, '_, '_> {
             screen.put(picture.area, y, row, picture.clear, picture.over);
         }
         Ok(Some(picture.time))
+    }
+
+    fn begin_more(&mut self) {
+        let mut wanted = 0;
+        self.asks.wait(|more| {
+            wanted = self.at_once.min(more as usize);
+            true
+        });
+        while self.coming.len() < wanted && !self.stuck {
+            // What is wrong is found again when it is this one's turn.
+            if self.begin().is_err() {
+                break;
+            }
+        }
     }
 
     fn rewind(&mut self, most: Option<u32>) -> Result<(), Problem> {
