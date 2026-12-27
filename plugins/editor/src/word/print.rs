@@ -261,7 +261,6 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
         pages: cuts.iter().map(|_| Vec::new()).collect(),
         pictures: Vec::new(),
     };
-    let mut media = editor.media_reader();
     let ends = ends(&rows, &cuts);
     let on = |y: f32| on(&cuts, y);
     let down = |n: usize| cuts[n].page.top - cuts[n].at;
@@ -276,6 +275,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
             out.pages[n].push(Thing::Fill { area, color });
         });
     }
+    let mut media = editor.media_reader();
     let mut rels: Vec<String> = Vec::new();
     for p in &sheet.pars {
         let shown = &p.par.shown;
