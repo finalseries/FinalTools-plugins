@@ -211,9 +211,8 @@ pub struct Board {
     /// The film over the cover, and whether it was said that it is seen.
     film: Option<Stage>,
     watched: bool,
-    /// There is one in what is drawn just now, or a place for one.
+    /// There is one in what is drawn just now.
     filmed: bool,
-    has_place: bool,
     /// How wide it is with the list.
     wide: f32,
     /// It is in FinalTools' panel.
@@ -295,7 +294,6 @@ impl Board {
             film: None,
             watched: false,
             filmed: false,
-            has_place: false,
             wide: WIDE,
             front: look.front,
             place,

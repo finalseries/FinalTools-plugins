@@ -167,6 +167,11 @@ fn square(picture: RgbaImage) -> RgbaImage {
 
 pub fn large(key: String, bytes: &[u8]) -> Option<Large> {
     let picture = read(bytes)?;
+    // Only one that is about as wide as a film has a place of its own.
+    let picture = match is_wide(&picture) {
+        true => picture,
+        false => square(picture),
+    };
     Some(Large {
         key,
         glow: drawn(glow(&picture)),
@@ -218,9 +223,13 @@ fn glow(picture: &RgbaImage) -> RgbaImage {
     glow
 }
 
+fn is_wide(picture: &RgbaImage) -> bool {
+    picture.width() * 2 > picture.height() * 3
+}
+
 /// The cover without shapes, in its own colours.
 fn sides(picture: &RgbaImage) -> Option<RgbaImage> {
-    if picture.width() * 2 > picture.height() * 3 {
+    if is_wide(picture) {
         return None;
     }
     let few = imageops::thumbnail(picture, 8, 8);

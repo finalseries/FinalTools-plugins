@@ -343,11 +343,8 @@ fn a_film_is_for_who_has_the_panel_open(cx: &mut TestAppContext) {
     zoned("playing", true, &mut t, &board, cx);
     let watched = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.watched);
     assert!(watched(cx), "one may come at any time");
-    // What was searched for is in its place.
+    // What was searched for is in its place for a moment only.
     board.update(cx, |b, cx| b.typed("月光", cx));
-    cx.run_until_parked();
-    assert!(!watched(cx));
-    board.update(cx, |b, cx| b.typed("", cx));
     cx.run_until_parked();
     assert!(watched(cx));
     board.update(cx, |b, cx| b.closed(cx));

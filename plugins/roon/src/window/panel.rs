@@ -289,7 +289,7 @@ impl Board {
             let page = div().w(px(PAGE)).h_full().mx_auto().pt(px(12.)).flex();
             page.flex_col().child(body).into_any_element()
         };
-        (self.filmed, self.has_place) = (false, false);
+        self.filmed = false;
         let body = if self.signs {
             self.page(window, cx)
         } else if self.keys {
@@ -324,7 +324,9 @@ impl Board {
         if !self.filmed {
             self.show_film(None);
         }
-        self.watch(self.has_place);
+        // What is over it is gone in a moment, and the film is to be there then.
+        let open = self.panel.as_ref().is_some_and(|p| p.open);
+        self.watch(open && self.tube().is_some());
         let tint = self.tint().color;
         let much = if theme::dark() { 0.14 } else { 0.1 };
         let (from, to) = (tint.opacity(much), tint.opacity(0.));
@@ -584,8 +586,7 @@ impl Board {
     fn film_over(&mut self, shape: Shape, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let open = self.panel.as_ref().is_some_and(|p| p.open);
         let seen = self.tube().is_some_and(|t| t.film);
-        self.has_place = open && self.tube().is_some() && shape.broad >= 1.;
-        self.filmed = seen && self.has_place;
+        self.filmed = open && seen && shape.broad >= 1.;
         let me = cx.entity();
         self.filmed.then(|| {
             canvas(

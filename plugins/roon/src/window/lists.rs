@@ -11,7 +11,7 @@ use super::parts::{button, cover, tip};
 use super::tube::pill;
 use super::*;
 use crate::stage::{Frame as Spot, Nest, Stage};
-use crate::tube::{close_page, move_page, Standing};
+use crate::tube::{close_page, move_page, next_page, Standing};
 
 /// Covers beside each other, the room between them, and beside all of them.
 const ACROSS: usize = 3;
@@ -433,7 +433,11 @@ impl Board {
     pub(super) fn sign_in(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.over = None;
         let frame = Self::page_at(window);
-        let nest = self.own_window().map(|window| Nest { window, frame });
+        let nest = self.own_window().map(|window| Nest {
+            window,
+            frame,
+            ask: next_page(),
+        });
         self.player().sign_in(nest);
         if nest.is_some() {
             self.signs = true;
@@ -474,7 +478,7 @@ impl Board {
         if let Some(own) = self.own_window() {
             let frame = Self::page_at(window);
             if self.page_was.replace(frame) != Some(frame) {
-                move_page(Nest { window: own, frame });
+                move_page(own, frame);
             }
         }
         let back = cx.listener(|board, _: &ClickEvent, _, _| board.leave_page());

@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,7 @@ use super::api::{is_song, Account};
 use super::deck::Track;
 use super::{Heard, Sound, Voice, Why};
 use crate::link::Input;
-use crate::stage::{self, Nest};
+use crate::stage::{self, Frame, Nest};
 
 const ESCAPE: u32 = 0x1b;
 const SITE: &str = "https://music.youtube.com/";
@@ -863,7 +864,7 @@ fn seen(nest: Option<Nest>) -> Result<HWND> {
             ..WNDCLASSW::default()
         };
         RegisterClassW(&class);
-        if let Some(Nest { window, frame }) = nest {
+        if let Some(Nest { window, frame, .. }) = nest {
             return CreateWindowExW(
                 WS_EX_NOPARENTNOTIFY,
                 SIGNS,
@@ -905,9 +906,22 @@ fn seen(nest: Option<Nest>) -> Result<HWND> {
 /// The class of the window to sign in with, by which it is found in another.
 const SIGNS: PCWSTR = w!("FinalToolsSignIn");
 
+/// How often a page to sign in with was asked for in another window, and up to which of them they are not wanted any more. A
+/// page takes a while to be there, and the person may be gone by then.
+static PAGES: AtomicU64 = AtomicU64::new(0);
+static LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// The number for the next one.
+pub fn next_page() -> u64 {
+    PAGES.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn is_left(nest: Option<Nest>) -> bool {
+    nest.is_some_and(|n| n.ask <= LEFT.load(Ordering::SeqCst))
+}
+
 /// The page to sign in with is to be there in this window from here on.
-pub fn move_page(nest: Nest) {
-    let Nest { window, frame } = nest;
+pub fn move_page(window: isize, frame: Frame) {
     let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     // SAFETY: no pointers that outlive the calls. A window that is gone does nothing.
     unsafe {
@@ -918,12 +932,14 @@ pub fn move_page(nest: Nest) {
     }
 }
 
-/// The person does not want to sign in there any more. False when there is no such page.
-pub fn close_page(window: isize) -> bool {
+/// The person does not want to sign in there any more, also when the page is not there yet.
+pub fn close_page(window: isize) {
+    LEFT.store(PAGES.load(Ordering::SeqCst), Ordering::SeqCst);
     // SAFETY: as above.
     unsafe {
-        let page = FindWindowExW(Some(HWND(window as _)), None, SIGNS, None);
-        page.is_ok_and(|page| PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok())
+        if let Ok(page) = FindWindowExW(Some(HWND(window as _)), None, SIGNS, None) {
+            let _ = PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -941,7 +957,7 @@ pub fn sign_in(folder: PathBuf, nest: Option<Nest>, back: Sender<Input>) {
             let wrong = signs(&folder, nest, &say, &back);
             SEEN.with(|s| s.take());
             let account = came.try_iter().last();
-            if wrong.is_err() && account.is_none() {
+            if wrong.is_err() && account.is_none() && !is_left(nest) {
                 let _ = back.send(Input::Tube(Heard::NoWindow));
             }
             let _ = back.send(Input::Tube(Heard::Account(account)));
@@ -956,7 +972,14 @@ fn signs(
     say: &Sender<Account>,
     back: &Sender<Input>,
 ) -> Result<()> {
+    if is_left(nest) {
+        return Ok(());
+    }
     let browser = Browser::open(folder, seen(nest)?, false)?;
+    // What closes the window may have been read while the browser was made. From here on it ends what is below.
+    if is_left(nest) {
+        return Ok(());
+    }
     SEEN.with(|s| s.replace(Some(browser.controller.clone())));
     fit(browser.window, &browser.controller);
     let window = browser.window;
@@ -1124,6 +1147,21 @@ mod tests {
     fn at(at: f64, plays: bool) -> Do {
         let of = Some(100.0);
         Do::Tell(Sound::At { at, of, plays })
+    }
+
+    #[test]
+    fn a_page_that_is_not_wanted_any_more_does_not_come() {
+        let nest = || {
+            Some(Nest {
+                window: 0,
+                frame: Frame::default(),
+                ask: next_page(),
+            })
+        };
+        let first = nest();
+        assert!(!is_left(first) && !is_left(None));
+        close_page(0);
+        assert!(is_left(first) && !is_left(nest()));
     }
 
     #[test]

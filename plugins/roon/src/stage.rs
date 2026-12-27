@@ -34,6 +34,8 @@ pub struct Nest {
     /// Its handle.
     pub window: isize,
     pub frame: Frame,
+    /// Which time it was asked for ([`crate::tube::next_page`]).
+    pub ask: u64,
 }
 
 /// What is there of the film.

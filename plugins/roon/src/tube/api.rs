@@ -631,33 +631,25 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
             _ => {}
         }
     }
-    let plain = |text: &str| {
-        let text = crate::win::in_script(&text.to_lowercase(), true);
-        text.chars()
-            .filter(|c| c.is_alphanumeric())
-            .collect::<String>()
-    };
     // Of 「Lover (Remix)」 and 「晴天 - Live」 what comes before.
-    let name = |text: &str| {
-        let end = text.find(['(', '（', '[', '【']).filter(|n| *n > 0);
-        let own = text[..end.unwrap_or(text.len())].split(" - ").next();
-        plain(own.unwrap_or_default())
-    };
-    let (title, artist) = (name(&song.title), plain(&song.artist));
+    let end = song.title.find(['(', '（', '[', '【']).filter(|n| *n > 0);
+    let title = &song.title[..end.unwrap_or(song.title.len())];
+    let title = plain(title.split(" - ").next().unwrap_or_default());
+    let by = musicians(&song.artist);
     let own = plain(&song.title);
     let mut found = Vec::new();
     look(answer, &mut found);
     let worth = |of: &Value| {
-        let (called, by) = (text(&of["title"]), text(&of["ownerText"]));
+        let (called, owner) = (text(&of["title"]), plain(&text(&of["ownerText"])));
+        // Others have songs of the same name, and the same musicians have other songs.
+        let theirs = |of: &str| by.iter().any(|b| of.contains(b.as_str()));
+        let right = is_named(&called, &title, &by) && (theirs(&owner) || theirs(&plain(&called)));
         let called = plain(&called);
         let has = |words: &[&str]| words.iter().any(|w| called.contains(w) && !own.contains(w));
         let badges = of["ownerBadges"].to_string();
         let artists = badges.contains("BADGE_STYLE_TYPE_VERIFIED_ARTIST");
         let says = has(&["musicvideo", "mv", "official", "官方", "完整版"]);
         let films = has(&["musicvideo", "mv"]);
-        let named = !title.is_empty() && called.contains(&title);
-        // One in another language, which only the musicians themselves may call it by.
-        let theirs = artists && films && !artist.is_empty() && plain(&by).contains(&artist);
         let other = has(&[
             "live",
             "现场",
@@ -703,8 +695,8 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
             (None, _) => false,
         };
         let known = artists || badges.contains("BADGE_STYLE_TYPE_VERIFIED");
-        let right = fits && !other && (named || theirs) && (artists || says && known);
-        right.then_some(u8::from(films) * 2 + u8::from(artists) * 2 + u8::from(named))
+        let right = right && fits && !other && (artists || says && known);
+        right.then_some(u8::from(films) + u8::from(artists))
     };
     let mut best: Option<(u8, &Value)> = None;
     for of in found {
@@ -720,6 +712,85 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
         film: true,
         ..song.clone()
     })
+}
+
+/// Only its letters and digits, small and in the simplified writing.
+fn plain(text: &str) -> String {
+    // Titles of songs have the letters 「ㄧ」 and 「⼀」 for the number, which look the same.
+    let text = text.to_lowercase().replace(['\u{3127}', '\u{2f00}'], "一");
+    let text = crate::win::in_script(&text, true);
+    text.chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Each of 「周杰伦, 费玉清」 and 「A & B feat. C」.
+fn musicians(all: &str) -> Vec<String> {
+    let all = all.to_lowercase();
+    let all = all.replace(" feat. ", ",").replace(" ft. ", ",");
+    let each = all.split([',', '，', '、', '&', '/', ';', '·']).map(plain);
+    each.filter(|m| !m.is_empty()).collect()
+}
+
+/// Whether a film that is called this is to a song with this title, and not only to one with that in it: 「Love Story」 is not
+/// 「Love」. Titles have the musicians, what kind of film it is and often the name in another language around it.
+fn is_named(called: &str, title: &str, by: &[String]) -> bool {
+    /// What tells nothing of which song it is.
+    const NOISE: [&str; 13] = [
+        "official",
+        "music",
+        "video",
+        "mv",
+        "m",
+        "v",
+        "hd",
+        "4k",
+        "hq",
+        "the",
+        "官方",
+        "完整版",
+        "高清",
+    ];
+    if title.is_empty() {
+        return false;
+    }
+    let called = crate::win::in_script(&called.to_lowercase(), true);
+    // The parts of 「don't」 belong together.
+    let called = called.replace(['\'', '’'], "");
+    let marks =
+        |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '&' | '.' | '-');
+    let parts = called.split(marks).flat_map(|p| p.split(" - "));
+    let mut parts = parts.flat_map(|p| p.split(" feat").flat_map(|p| p.split(" ft")));
+    // A title may have such words too.
+    parts.any(|part| is_part(part, title, by, &NOISE) || is_part(part, title, by, &[]))
+}
+
+/// Whether this is the title, without who sings and these words, or has it beside the name in another language.
+fn is_part(part: &str, title: &str, by: &[String], noise: &[&str]) -> bool {
+    // The words of one script that are beside each other, and all of the part.
+    let (mut runs, mut whole) = (Vec::<(bool, String)>::new(), String::new());
+    for word in part.split_whitespace() {
+        let mut word = plain(word);
+        // Who sings is often written right before it.
+        for own in by.iter().filter(|b| !b.is_ascii()) {
+            word = match word.strip_prefix(own.as_str()) {
+                Some(rest) if word != title => rest.into(),
+                _ => word,
+            };
+        }
+        if word.is_empty() || noise.contains(&word.as_str()) {
+            continue;
+        }
+        whole.push_str(&word);
+        match runs.last_mut() {
+            // In Chinese a space is between names, and else between the words of one.
+            Some((true, run)) if word.is_ascii() => run.push_str(&word),
+            _ => runs.push((word.is_ascii(), word)),
+        }
+    }
+    let bare = |run: &str| {
+        let mut own = by.iter().filter(|b| b.is_ascii());
+        run == title || own.any(|b| run.strip_prefix(b.as_str()) == Some(title))
+    };
+    bare(&whole) || runs.iter().any(|(_, run)| bare(run))
 }
 
 fn list(to: &Value, title: String, subtitle: &str, image: Option<String>) -> Option<List> {
@@ -796,6 +867,54 @@ pub mod tests {
     }
 
     #[test]
+    fn a_film_is_named_after_its_song() {
+        let is =
+            |called: &str, title: &str, by: &str| is_named(called, &plain(title), &musicians(by));
+        for (called, title, by) in [
+            ("Taylor Swift - Love Story", "Love Story", "Taylor Swift"),
+            (
+                "Ed Sheeran Perfect (Official Music Video)",
+                "Perfect",
+                "Ed Sheeran",
+            ),
+            (
+                "林俊傑 JJ Lin - 修煉愛情 Practice Love (華納official 官方完整版MV)",
+                "修煉愛情",
+                "林俊傑",
+            ),
+            ("周杰倫晴天 MV", "晴天", "周杰倫"),
+            (
+                "周杰倫 Jay Chou【給我一首歌的時間 Give me the Time of One Song】-Official Music Video",
+                "給我\u{3127}首歌的時間",
+                "周杰倫",
+            ),
+            ("BTS (방탄소년단) 'Dynamite' Official MV", "Dynamite", "BTS"),
+            ("Guns N' Roses - Don't Cry", "Don't Cry", "Guns N' Roses"),
+            ("米津玄師 MV「Lemon」", "Lemon", "米津玄師"),
+            (
+                "Mark Ronson - Uptown Funk (Official Video) ft. Bruno Mars",
+                "Uptown Funk",
+                "Mark Ronson & Bruno Mars",
+            ),
+            (
+                "Queen - The Show Must Go On",
+                "The Show Must Go On",
+                "Queen",
+            ),
+        ] {
+            assert!(is(called, title, by), "{called}");
+        }
+        for (called, title, by) in [
+            ("Taylor Swift - Love Story", "Love", "Taylor Swift"),
+            ("周杰倫 - 晴天娃娃", "晴天", "周杰倫"),
+            ("周杰倫 Jay Chou【稻香 Rice Field】", "晴天", "周杰倫"),
+            ("Queen Official Video", "", "Queen"),
+        ] {
+            assert!(!is(called, title, by), "{called}");
+        }
+    }
+
+    #[test]
     fn a_song_has_the_film_its_musicians_made() {
         const ARTIST: &str = "BADGE_STYLE_TYPE_VERIFIED_ARTIST";
         const KNOWN: &str = "BADGE_STYLE_TYPE_VERIFIED";
@@ -842,7 +961,7 @@ pub mod tests {
             assert_eq!(of(std::slice::from_ref(&other)), None, "{other}");
             assert_eq!(of(&[other, own.clone()]), Some("a".repeat(11)));
         }
-        let labels = video("c", "晴天 Official MV", "杰威爾音樂", KNOWN, "4:29");
+        let labels = video("c", "周杰倫 晴天 Official MV", "杰威爾音樂", KNOWN, "4:29");
         assert_eq!(of(std::slice::from_ref(&labels)), Some("c".repeat(11)));
         assert_eq!(of(&[labels, own]), Some("a".repeat(11)));
     }

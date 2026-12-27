@@ -190,9 +190,10 @@ impl Engine {
         };
     }
 
-    fn seek(&self, to: f64) {
+    /// Whether it goes there. It says so once it is.
+    fn seek(&self, to: f64) -> bool {
         // SAFETY: as above.
-        let _ = unsafe { self.0.SetCurrentTime(to) };
+        unsafe { self.0.SetCurrentTime(to) }.is_ok()
     }
 
     /// From here on it has something to play.
@@ -313,8 +314,7 @@ impl Film {
         let off = engine.at() - at;
         if !self.sought {
             if off.abs() > APART {
-                self.sought = true;
-                engine.seek(at);
+                self.sought = engine.seek(at);
             } else {
                 let pace = match off {
                     _ if off.abs() < NEAR => 1.0,
@@ -337,7 +337,13 @@ impl Film {
 
     /// The song was put there.
     pub fn seek(&mut self, to: f64) {
-        self.sought = true;
-        self.engine.seek(to);
+        self.sought = self.engine.seek(to);
+    }
+
+    /// The same song begins once more, here. The film rests until that is heard.
+    pub fn again(&mut self, from: f64) {
+        self.engine.pause(true);
+        self.goes = Some(false);
+        self.seek(from);
     }
 }

@@ -22,7 +22,8 @@ const MOST: usize = 100 << 20;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// One that does not do it any more may have been mended since.
 const HOUR: Duration = Duration::from_secs(60 * 60);
-/// The mark of when it was looked for a new one last.
+/// The mark of when it was looked for a new one last. It has something in it: an empty one that is written empty stays as old
+/// as it was.
 const LOOKED: &str = "looked";
 
 /// Gets what is at an address, and tells the part of it that is there, of a hundred.
@@ -39,6 +40,8 @@ pub struct Programs {
 pub struct Kit {
     folder: PathBuf,
     get: Get,
+    /// What QuickJS is to be.
+    runtime: String,
     /// Whoever comes while they are fetched waits for them.
     one: Mutex<()>,
 }
@@ -54,13 +57,15 @@ impl Kit {
                 let (status, all) = net::fetch(url, MOST, on)?;
                 (status == 200).then_some(all)
             }),
+            RUNTIME_HASH.into(),
         )
     }
 
-    fn by(folder: PathBuf, get: Get) -> Kit {
+    fn by(folder: PathBuf, get: Get, runtime: String) -> Kit {
         Kit {
             folder,
             get,
+            runtime,
             one: Mutex::new(()),
         }
     }
@@ -68,11 +73,11 @@ impl Kit {
     /// The two, fetched first when they are not there. `on` is told how much of them is there meanwhile.
     pub fn programs(&self, on: &mut dyn FnMut(u8)) -> Result<Programs, Why> {
         let _one = self.one.lock().unwrap_or_else(PoisonError::into_inner);
-        let runtime = named(&self.folder, "qjs", RUNTIME_HASH);
-        if !runtime.is_file() {
+        let runtime = named(&self.folder, "qjs", &self.runtime);
+        if !is_whole(&runtime) {
             on(0);
             let whole = (self.get)(RUNTIME, &mut |part| on(scaled(part, 0, SMALL)));
-            self.keep(whole, RUNTIME_HASH, &runtime)
+            self.keep(whole, &self.runtime, &runtime)
                 .ok_or(Why::NoProgram)?;
         }
         let program = match self.newest() {
@@ -99,21 +104,22 @@ impl Kit {
         if age.is_ok_and(|age| age < if failed { HOUR } else { DAY }) {
             return false;
         }
+        // One that does not come is not asked for again at once either.
+        let _ = std::fs::create_dir_all(&self.folder);
+        let _ = std::fs::write(self.folder.join(LOOKED), b"1");
         let before = self.newest();
         let now = self.renew(&mut |_| ());
         now.is_some() && now != before
     }
 
-    /// The yt-dlp that came last.
+    /// The yt-dlp that came last and is still what it was then.
     fn newest(&self) -> Option<PathBuf> {
         let all = std::fs::read_dir(&self.folder).ok()?.flatten();
-        let own = all.filter(|f| {
-            let name = f.file_name();
-            let name = name.to_string_lossy();
-            name.starts_with("yt-dlp-") && name.ends_with(".exe")
-        });
+        let own = all.filter(|f| f.file_name().to_string_lossy().starts_with("yt-dlp-"));
         let when = |f: &std::fs::DirEntry| f.metadata().and_then(|m| m.modified()).ok();
-        own.max_by_key(when).map(|f| f.path())
+        let mut own: Vec<_> = own.map(|f| (when(&f), f.path())).collect();
+        own.sort();
+        own.into_iter().rev().map(|f| f.1).find(|f| is_whole(f))
     }
 
     /// The yt-dlp its makers published last, which may be here already.
@@ -121,12 +127,12 @@ impl Kit {
         let sums = (self.get)(&format!("{PROGRAMS}{SUMS}"), &mut |_| ())?;
         let hash = hash_of(&String::from_utf8_lossy(&sums), PROGRAM)?;
         let to = named(&self.folder, "yt-dlp", &hash);
-        if !to.is_file() {
+        if !is_whole(&to) {
             let whole = (self.get)(&format!("{PROGRAMS}{PROGRAM}"), on);
             self.keep(whole, &hash, &to)?;
             self.sweep(&to);
         }
-        let _ = std::fs::write(self.folder.join(LOOKED), b"");
+        let _ = std::fs::write(self.folder.join(LOOKED), b"1");
         Some(to)
     }
 
@@ -155,9 +161,18 @@ fn scaled(part: u8, from: u8, to: u8) -> u8 {
     from + (u16::from(part.min(100)) * u16::from(to - from) / 100) as u8
 }
 
-/// Each has some of its hash in its name, so that a new one never takes the place of one that runs.
+/// Each has its hash in its name, so that a new one never takes the place of one that runs, and that it can be told whether
+/// it still is what it was.
 fn named(folder: &Path, name: &str, hash: &str) -> PathBuf {
-    folder.join(format!("{name}-{}.exe", &hash[..12]))
+    folder.join(format!("{name}-{hash}.exe"))
+}
+
+/// Whether it is what its name says.
+fn is_whole(file: &Path) -> bool {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let hash = name.strip_suffix(".exe").and_then(|n| n.rsplit_once('-'));
+    let Some((_, hash)) = hash else { return false };
+    std::fs::read(file).is_ok_and(|all| win::sha256(&all).as_deref() == Some(hash))
 }
 
 /// What a list of hashes says of this file.
@@ -188,8 +203,8 @@ mod tests {
 
     fn kit(folder: &Path, makers: &Arc<Mutex<Makers>>) -> Kit {
         let makers = makers.clone();
-        // The other is known by its hash, which nothing made up has.
-        std::fs::write(named(folder, "qjs", RUNTIME_HASH), b"js").unwrap();
+        let runtime = win::sha256(b"js").unwrap();
+        std::fs::write(named(folder, "qjs", &runtime), b"js").unwrap();
         Kit::by(
             folder.into(),
             Box::new(move |url, on| {
@@ -205,8 +220,12 @@ mod tests {
                             .into_bytes(),
                     );
                 }
-                url.ends_with(PROGRAM).then(|| makers.program.clone())
+                match url {
+                    RUNTIME => Some(b"js".into()),
+                    _ => url.ends_with(PROGRAM).then(|| makers.program.clone()),
+                }
             }),
+            runtime,
         )
     }
 
@@ -242,6 +261,43 @@ mod tests {
         assert!(!first.program.exists());
         old(&folder.0);
         assert!(!kit.is_renewed(true), "it is the same");
+    }
+
+    #[test]
+    fn what_is_broken_is_fetched_once_more() {
+        let folder = Folder::new();
+        let makers = Arc::new(Mutex::new(Makers {
+            program: b"one".into(),
+            ..Makers::default()
+        }));
+        let kit = kit(&folder.0, &makers);
+        let first = kit.programs(&mut |_| ()).unwrap();
+        std::fs::write(&first.program, b"half").unwrap();
+        assert_eq!(kit.programs(&mut |_| ()), Ok(first.clone()));
+        assert_eq!(std::fs::read(&first.program).unwrap(), b"one");
+        let runtime = first.runtime.clone().unwrap();
+        std::fs::write(&runtime, b"half").unwrap();
+        assert_eq!(kit.programs(&mut |_| ()), Ok(first));
+        assert_eq!(std::fs::read(&runtime).unwrap(), b"js");
+    }
+
+    #[test]
+    fn makers_that_do_not_answer_are_left_alone_for_a_while() {
+        let folder = Folder::new();
+        let makers = Arc::new(Mutex::new(Makers {
+            program: b"one".into(),
+            ..Makers::default()
+        }));
+        let kit = kit(&folder.0, &makers);
+        let first = kit.programs(&mut |_| ()).unwrap();
+        old(&folder.0);
+        crate::lock(&makers).sum = Some("no hash".into());
+        assert!(!kit.is_renewed(true));
+        let asked = crate::lock(&makers).asked.len();
+        assert!(!kit.is_renewed(true) && !kit.is_renewed(false));
+        assert_eq!(crate::lock(&makers).asked.len(), asked);
+        // The one that is here does until then.
+        assert_eq!(kit.programs(&mut |_| panic!()), Ok(first));
     }
 
     #[test]

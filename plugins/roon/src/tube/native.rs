@@ -51,7 +51,7 @@ enum Say {
     Came(u64, Result<Song, Why>),
     /// The same of the film, which comes after its sound or not at all.
     Film(u64, Option<Song>),
-    /// What the sound of the song with this number tells of itself, and what the film does.
+    /// What the sound of the song with this number tells of itself, and what the film with this one does.
     Event(u64, i32),
     Seen(u64, i32),
 }
@@ -134,6 +134,8 @@ struct Work {
     /// Go before what they are made with.
     sound: Option<Machine>,
     film: Option<Film>,
+    /// Counts films.
+    films: u64,
     /// None on a Windows that has none.
     media: Option<Media>,
     kit: Arc<Kit>,
@@ -165,8 +167,9 @@ struct Load {
 }
 
 enum Reel {
-    /// There is none, or a player has it already.
     None,
+    /// The player has it.
+    Given,
     /// It was not asked for, since nobody would have seen it.
     Rests,
     Comes,
@@ -209,6 +212,7 @@ impl Work {
             fetches: 0,
             sound: None,
             film: None,
+            films: 0,
             broke: None,
             seen: false,
             watched: false,
@@ -224,7 +228,12 @@ impl Work {
             match next {
                 Ok(Say::End) => return,
                 Ok(Say::Start { run, of, from }) => {
-                    (self.sound, self.film, self.seen) = (None, None, false);
+                    self.sound = None;
+                    match &mut self.film {
+                        // Once more from here on, and it need not be fetched again.
+                        Some(film) if self.of == of => film.again(from),
+                        _ => self.drop_film(),
+                    }
                     (self.run, self.of, self.from, self.plays) = (run, of, from, true);
                     self.broke = None;
                     self.fetch();
@@ -263,7 +272,7 @@ impl Work {
                 Ok(Say::Came(number, song)) => self.came(number, song),
                 Ok(Say::Event(run, event)) if run == self.run => self.event(event),
                 Ok(Say::Film(number, film)) => self.film_came(number, film),
-                Ok(Say::Seen(run, event)) if run == self.run => self.see(event),
+                Ok(Say::Seen(film, event)) if film == self.films => self.see(event),
                 Ok(Say::Event(..) | Say::Seen(..)) => {}
                 Err(RecvTimeoutError::Timeout) => self.tell_place(),
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -275,13 +284,35 @@ impl Work {
         let _ = self.back.send(Input::Tube(Heard::Sound(self.run, sound)));
     }
 
+    /// The player gives it back: it is fetched once more when it is to be seen again.
+    fn drop_film(&mut self) {
+        (self.film, self.seen) = (None, false);
+        for load in &mut self.loads {
+            if matches!(load.film, Reel::Given) {
+                load.film = Reel::Rests;
+            }
+        }
+    }
+
     /// Fetches what plays, and after that what comes then. All else is let go of.
     fn fetch(&mut self) {
+        if !self.watched {
+            for load in &mut self.loads {
+                if load.song.is_some() && matches!(load.film, Reel::Comes) {
+                    // Nobody would see it. What still comes of it is not for this any more.
+                    self.fetches += 1;
+                    (load.number, load.film) = (self.fetches, Reel::Rests);
+                    load._by = Arc::default();
+                }
+            }
+        }
         let (of, ahead) = (&self.of, &self.ahead);
         self.loads
             .retain(|l| l.of == *of || Some(&l.of) == ahead.as_ref());
         // The first that is not whole has the way for itself.
-        for of in [Some(of), ahead.as_ref()].into_iter().flatten().cloned() {
+        let both = [Some(of), ahead.as_ref()].into_iter().flatten();
+        // Before the first song there is none.
+        for of in both.filter(|of| !of.id.is_empty()).cloned() {
             let own = self.loads.iter().position(|l| l.of == of);
             let what = match own.map(|n| &self.loads[n]) {
                 None if of.film && self.watched => What::Both,
@@ -372,7 +403,13 @@ impl Work {
 
     /// Plays the film to it, if that is here. Without one the song is heard all the same.
     fn roll(&mut self) {
-        if self.sound.is_none() || self.film.is_some() {
+        if self.sound.is_none() {
+            return;
+        }
+        if self.film.is_some() {
+            if self.seen {
+                self.tell(Sound::Film(true));
+            }
             return;
         }
         let own = self.loads.iter_mut().find(|l| l.of == self.of);
@@ -380,11 +417,12 @@ impl Work {
             return;
         };
         // The player has one of its own, and films are large.
-        let Reel::Here(film) = std::mem::replace(&mut own.film, Reel::None) else {
+        let Reel::Here(film) = std::mem::replace(&mut own.film, Reel::Given) else {
             return;
         };
-        let (run, say) = (self.run, self.say.clone());
-        let hears = Box::new(move |event| drop(say.send(Say::Seen(run, event))));
+        self.films += 1;
+        let (number, say) = (self.films, self.say.clone());
+        let hears = Box::new(move |event| drop(say.send(Say::Seen(number, event))));
         let media = self.media.as_ref();
         self.film = media.and_then(|m| Film::new(m, &film, hears).ok());
         self.tell_place();
@@ -561,14 +599,16 @@ fn fetch(
                 None => Err(why),
             },
         };
-        let _ = match sounds {
+        match sounds {
             // Without it the sound goes on by itself.
-            true => say.send(Say::Film(number, file.ok())),
+            true => drop(say.send(Say::Film(number, file.ok()))),
             false => {
                 let _ = say.send(Say::Came(number, file));
-                say.send(Say::Film(number, None))
+                if what == What::Both {
+                    let _ = say.send(Say::Film(number, None));
+                }
             }
-        };
+        }
         kit.is_renewed(false);
     });
     holds
@@ -646,7 +686,8 @@ fn read(
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break false,
         }
-        if let Some(at) = cut.as_mut().and_then(|c| c.find(&file)) {
+        let next = cut.as_mut().and_then(|c| c.find(&file));
+        if let Some(at) = next.filter(|at| *at <= MOST) {
             cut = None;
             let mut song = std::mem::take(&mut file);
             file = song.split_off(at);
@@ -893,6 +934,18 @@ mod tests {
     }
 
     #[test]
+    fn nothing_is_fetched_before_there_is_a_song() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        work.watched = true;
+        work.fetch();
+        assert!(work.loads.is_empty());
+        work.of = wanted("one", true);
+        work.fetch();
+        assert_eq!(work.loads.len(), 1);
+    }
+
+    #[test]
     fn what_was_let_go_of_says_nothing_of_the_same_song_fetched_again() {
         let ((back, heard), (say, _said)) = (channel(), channel());
         let mut work = Work::new(kit(), back, say, None);
@@ -938,6 +991,47 @@ mod tests {
         assert_eq!(own.lacks(true), Some(What::Film));
         own.film = Reel::Comes;
         assert_eq!(own.lacks(true), None);
+    }
+
+    #[test]
+    fn a_film_nobody_would_see_is_not_fetched_to_its_end() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        work.of = wanted("a", true);
+        work.loads.push(load(&work.of, 1));
+        work.fetches = 1;
+        // The song itself is still wanted.
+        work.fetch();
+        assert!(work.loads[0].number == 1 && matches!(work.loads[0].film, Reel::Comes));
+        work.loads[0].song = Some(Arc::default());
+        let job = Arc::downgrade(&work.loads[0]._by);
+        work.fetch();
+        assert!(job.upgrade().is_none() && matches!(work.loads[0].film, Reel::Rests));
+        // What of it was on its way is too late.
+        work.film_came(1, Some(Arc::default()));
+        assert!(matches!(work.loads[0].film, Reel::Rests));
+    }
+
+    #[test]
+    fn a_film_the_player_gave_back_is_there_to_be_fetched_again() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        let mut given = load(&wanted("a", true), 1);
+        (given.song, given.film) = (Some(Arc::default()), Reel::Given);
+        assert_eq!(given.lacks(true), None);
+        work.loads.push(given);
+        work.drop_film();
+        assert_eq!(work.loads[0].lacks(true), Some(What::Film));
+    }
+
+    #[test]
+    fn a_song_without_its_film_says_nothing_of_one() {
+        let (back, _heard) = channel();
+        let (say, said) = channel();
+        // Nothing is fetched, and so there is only that.
+        let _by = fetch(wanted("a", true), What::Song, 4, kit(), back, say);
+        let told: Vec<_> = said.iter().collect();
+        assert!(matches!(told[..], [Say::Came(4, _)]));
     }
 
     #[test]
