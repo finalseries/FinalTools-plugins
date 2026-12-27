@@ -61,7 +61,7 @@ pub struct Paper {
     /// Why it may only be looked at.
     pub locked: Option<&'static str>,
     leaves: Vec<Leaf>,
-    /// Belongs to these leaves only. All changes, including undo, go through leaves_mut.
+    /// Cached between changes. Pages can change in a step or when swapping one back.
     widest: OnceLock<f32>,
     done: Vec<Step>,
     undone: Vec<Step>,
@@ -182,9 +182,12 @@ impl Paper {
     }
 
     pub(super) fn widest(&self) -> f32 {
-        *self
-            .widest
-            .get_or_init(|| self.leaves.iter().map(|l| l.size.0).fold(1., f64::max) as f32)
+        let measure = || self.leaves.iter().map(|l| l.size.0).fold(1., f64::max) as f32;
+        if self.now.is_some() {
+            // A step can change the pages again after asking for their width.
+            return measure();
+        }
+        *self.widest.get_or_init(measure)
     }
 
     /// Which change was the last one. Taken back, it is the one before again.
@@ -206,6 +209,7 @@ impl Paper {
         if let Some(why) = self.locked {
             return Err(why.into());
         }
+        self.widest.take();
         let nth = self.number();
         self.now = Some(Step {
             nth,
@@ -230,6 +234,7 @@ impl Paper {
 
     /// Puts what a step has in the place of what is, which it has then.
     fn swap(&mut self, step: &mut Step) {
+        self.widest.take();
         for (id, object) in step.objects.iter_mut().rev() {
             let now = self.doc.objects.remove(id);
             if let Some(object) = std::mem::replace(object, now) {
@@ -238,7 +243,7 @@ impl Paper {
         }
         // The other way round the last must be the first again.
         step.objects.reverse();
-        std::mem::swap(self.leaves_mut(), &mut step.leaves);
+        std::mem::swap(&mut self.leaves, &mut step.leaves);
     }
 
     fn history(&mut self, redo: bool) -> &mut Vec<Step> {
@@ -395,7 +400,6 @@ impl Paper {
     }
 
     pub(super) fn leaves_mut(&mut self) -> &mut Vec<Leaf> {
-        self.widest.take();
         &mut self.leaves
     }
 
@@ -420,7 +424,7 @@ impl Paper {
 
     /// A page was changed.
     pub(super) fn renew(&mut self, nth: usize) -> Result<(), String> {
-        self.leaves_mut()[nth] = self.leaf(self.leaves[nth].id)?;
+        self.leaves[nth] = self.leaf(self.leaves[nth].id)?;
         Ok(())
     }
 

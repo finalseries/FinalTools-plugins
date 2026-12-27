@@ -172,6 +172,27 @@ fn notes_are_put_moved_and_taken_away() {
 }
 
 #[test]
+fn widest_page_tracks_edits_within_a_step_and_after_rollback() {
+    let mut paper = Paper::open(sample(&[""], 0)).unwrap();
+    assert_eq!(paper.widest(), 400.);
+    let rotate = |p: &mut Paper| {
+        assert_eq!(p.widest(), 400.);
+        p.page(0, |d| d.set("Rotate", 90));
+        p.renew(0)?;
+        assert_eq!(p.widest(), 300.);
+        Ok(())
+    };
+    let failed = paper.change(0, |p| {
+        rotate(p)?;
+        Err::<(), _>("cancel".into())
+    });
+    assert!(failed.is_err());
+    assert_eq!(paper.widest(), 400.);
+    paper.change(0, rotate).unwrap();
+    assert_eq!(paper.widest(), 300.);
+}
+
+#[test]
 fn words_are_drawn_where_they_are_said_to_be() {
     let mut paper = Paper::open(sample(&[""], 90)).unwrap();
     let look = Look {
