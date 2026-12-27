@@ -30,6 +30,7 @@ impl Desk {
             field,
             with,
             nth,
+            ..
         } = self.entry.as_ref()?;
         let boxed = |field: &Entity<PlainView>, most: f32, cx: &App| {
             div()

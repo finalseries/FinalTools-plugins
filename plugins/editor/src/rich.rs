@@ -782,15 +782,62 @@ pub fn all(editor: &Editor, what: &str) -> Vec<(usize, usize)> {
     hits
 }
 
-/// The next of them after the selection or before it: which one, from 1, and how many there are.
-pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<(Selection, usize, usize)> {
+/// Only the open find bar owns these positions. Revisions are local to a view.
+pub struct Matches {
+    view: gpui::EntityId,
+    revision: u64,
+    what: String,
+    hits: Vec<(usize, usize)>,
+}
+
+pub fn find(
+    editor: &Editor,
+    view: gpui::EntityId,
+    what: &str,
+    forward: bool,
+    cache: &mut Option<Matches>,
+) -> Option<(Selection, usize, usize)> {
+    let revision = editor.revision();
+    if let Some(saved) = cache {
+        if saved.view == view && saved.revision == revision && saved.what == what {
+            return next(editor, &saved.hits, forward);
+        }
+    }
+    *cache = None;
     let hits = all(editor, what);
+    let result = next(editor, &hits, forward);
+    // Keep at most 256 KiB of positions on 64-bit Windows and 4 KiB of query text.
+    // Denser results are still searched in full.
+    if hits.capacity() <= 16_384 && what.len() <= 4096 {
+        *cache = Some(Matches {
+            view,
+            revision,
+            what: what.into(),
+            hits,
+        });
+    }
+    result
+}
+
+/// The next hit after the selection or before it, its one-based index and the total.
+fn next(
+    editor: &Editor,
+    hits: &[(usize, usize)],
+    forward: bool,
+) -> Option<(Selection, usize, usize)> {
     let now = editor.selection().bounds(editor.document());
     let nth = if forward {
-        hits.iter().position(|h| h.0 >= now.end.0).unwrap_or(0)
+        let after = hits.partition_point(|h| h.0 < now.end.0);
+        if after == hits.len() {
+            0
+        } else {
+            after
+        }
     } else {
-        let before = hits.iter().rposition(|h| h.1 <= now.start.0);
-        before.unwrap_or(hits.len().saturating_sub(1))
+        let before = hits.partition_point(|h| h.1 <= now.start.0);
+        before
+            .checked_sub(1)
+            .unwrap_or(hits.len().saturating_sub(1))
     };
     let &(from, to) = hits.get(nth)?;
     let hit = Selection::Text {
