@@ -61,7 +61,7 @@ impl Kit {
         )
     }
 
-    fn by(folder: PathBuf, get: Get, runtime: String) -> Kit {
+    pub(super) fn by(folder: PathBuf, get: Get, runtime: String) -> Kit {
         Kit {
             folder,
             get,

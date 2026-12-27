@@ -918,9 +918,10 @@ mod tests {
         assert!(words(What::Film).contains(&FILM.into()));
     }
 
-    /// One that gets nothing.
+    /// One that gets nothing, and has no folder to put it into: it would be in a file.
     fn kit() -> Arc<Kit> {
-        Arc::new(Kit::new("Z:\\none".into()))
+        let folder = std::env::current_exe().unwrap().join("none");
+        Arc::new(Kit::by(folder, Box::new(|_, _| None), String::new()))
     }
 
     fn load(of: &Wanted, number: u64) -> Load {

@@ -99,16 +99,16 @@ struct Run {
 }
 
 /// One without its thread, to be told what comes late.
-fn made(fetch: impl Fn(&api::Ask) -> Option<(u32, Vec<u8>)> + Send + Sync + 'static) -> Tube<Out> {
+fn made(folder: &Folder) -> Tube<Out> {
     let silent = || -> Make { Box::new(|_| Box::new(Fake(false, channel().0))) };
     let tools = Tools {
-        fetch: Arc::new(fetch),
+        fetch: Arc::new(films),
         native: silent(),
         web: silent(),
         sign_in: Box::new(|_, _| ()),
         forget: Box::new(|| true),
         patience: (NATIVE, WEB),
-        file: "Z:\\none\\account.bin".into(),
+        file: folder.0.join("account.bin"),
     };
     let (orders, inputs) = channel();
     let desk = Desk::new(Out(channel().0, Arc::default()), Kept::default());
@@ -709,7 +709,8 @@ fn a_film_that_could_not_be_asked_for_is_not_taken_for_none() {
     assert_eq!(run.started().1, "f", "it is heard by itself");
     run.end();
     // A while later.
-    let mut tube = made(films);
+    let folder = Folder::new();
+    let mut tube = made(&folder);
     tube.standing.films = true;
     tube.hear(Heard::Film("f".repeat(11), Err(api::Wrong::Silent)));
     assert!(tube.is_unasked(&"f".repeat(11)) && tube.films.is_empty());
@@ -724,7 +725,8 @@ fn a_film_that_could_not_be_asked_for_is_not_taken_for_none() {
 
 #[test]
 fn what_comes_late_is_not_taken_for_this_person_or_song() {
-    let mut tube = made(films);
+    let folder = Folder::new();
+    let mut tube = made(&folder);
     let who = |name: &str| Who {
         name: name.into(),
         image: None,

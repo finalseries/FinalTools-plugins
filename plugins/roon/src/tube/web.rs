@@ -923,23 +923,27 @@ fn is_left(nest: Option<Nest>) -> bool {
 /// The page to sign in with is to be there in this window from here on.
 pub fn move_page(window: isize, frame: Frame) {
     let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-    // SAFETY: no pointers that outlive the calls. A window that is gone does nothing.
-    unsafe {
-        if let Ok(page) = FindWindowExW(Some(HWND(window as _)), None, SIGNS, None) {
-            let (left, top, wide, high) = (frame.left, frame.top, frame.wide, frame.high);
-            let _ = SetWindowPos(page, None, left, top, wide, high, flags);
-        }
+    if let Some(page) = page_in(window) {
+        let (left, top, wide, high) = (frame.left, frame.top, frame.wide, frame.high);
+        // SAFETY: no pointers. A window that is gone does nothing.
+        let _ = unsafe { SetWindowPos(page, None, left, top, wide, high, flags) };
     }
+}
+
+/// The page to sign in that is in this window.
+fn page_in(window: isize) -> Option<HWND> {
+    // In no window would be among all there are, and that one is somebody else's.
+    let window = (window != 0).then_some(HWND(window as _))?;
+    // SAFETY: the name outlives the call. In a window that is gone there is none.
+    unsafe { FindWindowExW(Some(window), None, SIGNS, None) }.ok()
 }
 
 /// The person does not want to sign in there any more, also when the page is not there yet.
 pub fn close_page(window: isize) {
     LEFT.store(PAGES.load(Ordering::SeqCst), Ordering::SeqCst);
-    // SAFETY: as above.
-    unsafe {
-        if let Ok(page) = FindWindowExW(Some(HWND(window as _)), None, SIGNS, None) {
-            let _ = PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0));
-        }
+    if let Some(page) = page_in(window) {
+        // SAFETY: no pointers. A window that is gone does nothing.
+        let _ = unsafe { PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0)) };
     }
 }
 

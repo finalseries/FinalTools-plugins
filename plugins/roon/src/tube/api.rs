@@ -634,7 +634,7 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
     // Of 「Lover (Remix)」 and 「晴天 - Live」 what comes before.
     let end = song.title.find(['(', '（', '[', '【']).filter(|n| *n > 0);
     let title = &song.title[..end.unwrap_or(song.title.len())];
-    let title = plain(title.split(" - ").next().unwrap_or_default());
+    let title = title.split(" - ").next().unwrap_or_default();
     let by = musicians(&song.artist);
     let own = plain(&song.title);
     let mut found = Vec::new();
@@ -643,7 +643,7 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
         let (called, owner) = (text(&of["title"]), plain(&text(&of["ownerText"])));
         // Others have songs of the same name, and the same musicians have other songs.
         let theirs = |of: &str| by.iter().any(|b| of.contains(b.as_str()));
-        let right = is_named(&called, &title, &by) && (theirs(&owner) || theirs(&plain(&called)));
+        let right = is_named(&called, title, &by) && (theirs(&owner) || theirs(&plain(&called)));
         let called = plain(&called);
         let has = |words: &[&str]| words.iter().any(|w| called.contains(w) && !own.contains(w));
         let badges = of["ownerBadges"].to_string();
@@ -749,18 +749,23 @@ fn is_named(called: &str, title: &str, by: &[String]) -> bool {
         "完整版",
         "高清",
     ];
-    if title.is_empty() {
+    /// Marks within a title, and none between it and what is around it: 「Hello, Goodbye」 is not 「Hello」.
+    const WITHIN: &str = "&.-,!?，！？、…";
+    let whole = plain(title);
+    if whole.is_empty() {
         return false;
     }
     let called = crate::win::in_script(&called.to_lowercase(), true);
     // The parts of 「don't」 belong together.
     let called = called.replace(['\'', '’'], "");
-    let marks =
-        |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !matches!(c, '&' | '.' | '-');
+    let called = called.replace(" feat ", " feat. ").replace(" ft ", " ft. ");
+    // What the title has itself, as 「24/7」 does, does not end it.
+    let within = |c: char| WITHIN.contains(c) || title.contains(c);
+    let marks = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !within(c);
     let parts = called.split(marks).flat_map(|p| p.split(" - "));
-    let mut parts = parts.flat_map(|p| p.split(" feat").flat_map(|p| p.split(" ft")));
+    let mut parts = parts.flat_map(|p| p.split(" feat.").flat_map(|p| p.split(" ft.")));
     // A title may have such words too.
-    parts.any(|part| is_part(part, title, by, &NOISE) || is_part(part, title, by, &[]))
+    parts.any(|part| is_part(part, &whole, by, &NOISE) || is_part(part, &whole, by, &[]))
 }
 
 /// Whether this is the title, without who sings and these words, or has it beside the name in another language.
@@ -868,8 +873,7 @@ pub mod tests {
 
     #[test]
     fn a_film_is_named_after_its_song() {
-        let is =
-            |called: &str, title: &str, by: &str| is_named(called, &plain(title), &musicians(by));
+        let is = |called: &str, title: &str, by: &str| is_named(called, title, &musicians(by));
         for (called, title, by) in [
             ("Taylor Swift - Love Story", "Love Story", "Taylor Swift"),
             (
@@ -896,6 +900,16 @@ pub mod tests {
                 "Uptown Funk",
                 "Mark Ronson & Bruno Mars",
             ),
+            ("Mark Ronson - Uptown Funk ft Bruno Mars", "Uptown Funk", "Mark Ronson"),
+            (
+                "The Beatles - Hello, Goodbye (Official Video)",
+                "Hello, Goodbye",
+                "The Beatles",
+            ),
+            ("ABBA - Mamma Mia! Official MV", "Mamma Mia", "ABBA"),
+            ("Oh, Pretty Woman! | Roy Orbison", "Oh, Pretty Woman", "Roy Orbison"),
+            ("Shawn - 24/7 [MV]", "24/7", "Shawn"),
+            ("林夜【你好，再見】MV", "你好，再見", "林夜"),
             (
                 "Queen - The Show Must Go On",
                 "The Show Must Go On",
@@ -907,6 +921,8 @@ pub mod tests {
         for (called, title, by) in [
             ("Taylor Swift - Love Story", "Love", "Taylor Swift"),
             ("周杰倫 - 晴天娃娃", "晴天", "周杰倫"),
+            ("The Beatles - Hello, Goodbye", "Hello", "The Beatles"),
+            ("林夜【你好，再見】MV", "你好", "林夜"),
             ("周杰倫 Jay Chou【稻香 Rice Field】", "晴天", "周杰倫"),
             ("Queen Official Video", "", "Queen"),
         ] {
