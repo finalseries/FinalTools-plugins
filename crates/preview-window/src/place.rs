@@ -147,13 +147,15 @@ pub fn reachable(at: Rect, work: Rect, dpi: u32) -> Rect {
     }
 }
 
-/// How the parts of a window share its inside, from the top: the name, the buttons, what there is to say, the content, what
-/// the content has of its own if it has any, and one line about where the file is.
+/// How the parts of a window share its inside, from the top: the name, the buttons, what there is to say, what the person
+/// writes in as long as that is there, the content, what the content has of its own if it has any, and one line about where the
+/// file is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub name: Rect,
     pub tools: Rect,
     pub notes: Rect,
+    pub field: Rect,
     pub content: Rect,
     pub own: Rect,
     pub status: Rect,
@@ -168,6 +170,7 @@ const NAME: i32 = 36;
 const TOOLS: i32 = 40;
 const NOTE: i32 = 22;
 const STATUS: i32 = 26;
+const FIELD: i32 = 40;
 
 /// The height of all but the content, in dots.
 pub fn chrome(notes: i32, action: bool, own: bool, dpi: u32) -> i32 {
@@ -180,11 +183,12 @@ fn noted(notes: i32, action: bool, dpi: u32) -> i32 {
     units(text.max(if action { TOOLS } else { 0 }), dpi)
 }
 
-pub fn layout(inside: Size, notes: i32, action: bool, own: bool, dpi: u32) -> Layout {
+pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dpi: u32) -> Layout {
     let (name, tools, status) = (units(NAME, dpi), units(TOOLS, dpi), units(STATUS, dpi));
     let bar = if own { units(BAR, dpi) } else { 0 };
     // The content has some room however much there is to say.
-    let free = (inside.h - name - tools - bar - status).max(0);
+    let field = if field { units(FIELD, dpi) } else { 0 };
+    let free = (inside.h - name - tools - field - bar - status).max(0);
     let most = (free * 2 / 3).min((free - units(40, dpi)).max(0));
     let noted = noted(notes, action, dpi).min(most);
     let row = |y, h| Rect {
@@ -197,9 +201,10 @@ pub fn layout(inside: Size, notes: i32, action: bool, own: bool, dpi: u32) -> La
         name: row(0, name),
         tools: row(name, tools),
         notes: row(name + tools, noted),
-        content: row(name + tools + noted, free - noted),
-        own: row(name + tools + free, bar),
-        status: row(name + tools + free + bar, status),
+        field: row(name + tools + noted, field),
+        content: row(name + tools + noted + field, free - noted),
+        own: row(name + tools + field + free, bar),
+        status: row(name + tools + field + free + bar, status),
     }
 }
 
@@ -326,12 +331,19 @@ mod tests {
             let inside = at(units(LEAST.w - 16, dpi), units(LEAST.h - 8, dpi));
             for n in 0..24 {
                 let (notes, action, own) = (n / 4, n % 2 == 0, n / 2 % 2 == 0);
-                let all = layout(inside, notes, action, own, dpi);
-                assert_eq!(all.name.h, units(36, dpi));
-                assert!(all.content.h >= units(40, dpi), "{notes}");
-                assert_eq!(all.status.y + all.status.h, inside.h);
-                assert_eq!(all.content.y + all.content.h, all.own.y);
-                assert_eq!(all.own.y + all.own.h, all.status.y);
+                for field in [false, true] {
+                    let all = layout(inside, notes, action, own, field, dpi);
+                    assert_eq!(all.name.h, units(36, dpi));
+                    // With a line to write in there is a little less.
+                    let least = if field { 24 } else { 40 };
+                    assert!(all.content.h >= units(least, dpi), "{notes}");
+                    assert_eq!(all.status.y + all.status.h, inside.h);
+                    assert_eq!(all.notes.y + all.notes.h, all.field.y);
+                    assert_eq!(all.field.y + all.field.h, all.content.y);
+                    assert_eq!(all.field.h > 0, field);
+                    assert_eq!(all.content.y + all.content.h, all.own.y);
+                    assert_eq!(all.own.y + all.own.h, all.status.y);
+                }
             }
             // Seven buttons and the two that are always there.
             assert!(inside.w >= units(7 * BUTTON, dpi));

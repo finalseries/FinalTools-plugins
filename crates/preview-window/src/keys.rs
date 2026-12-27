@@ -5,6 +5,7 @@ pub enum Key {
     Space,
     Enter,
     Esc,
+    F3,
     F5,
     F11,
     Tab,
@@ -54,6 +55,9 @@ pub enum Does {
     Reload,
     Next,
     Before,
+    /// The next one of what is looked for, and the one before.
+    Find,
+    FindBefore,
     /// It is for whatever has the focus.
     Theirs,
     Nothing,
@@ -64,7 +68,9 @@ pub fn down(key: Key, focus: Focus, layers: Layers, again: bool, shift: bool) ->
     match (key, focus) {
         (Key::Tab, _) if shift => Does::Before,
         (Key::Tab, _) => Does::Next,
-        (Key::Space | Key::Enter, Focus::Field) => Does::Theirs,
+        (Key::F3, _) | (Key::Enter, Focus::Field) if shift => Does::FindBefore,
+        (Key::F3, _) | (Key::Enter, Focus::Field) => Does::Find,
+        (Key::Space, Focus::Field) => Does::Theirs,
         // The button itself knows when it was let go of.
         (Key::Space, Focus::Button) => Does::Theirs,
         _ if again || (shift && key != Key::F5) => Does::Nothing,
@@ -111,6 +117,18 @@ mod tests {
         assert_eq!(entered(Focus::Content), Does::Open);
         assert_eq!(entered(Focus::Button), Does::Press);
         assert_eq!(entered(Focus::Field), Does::Theirs);
+        assert_eq!(first(Key::Enter, Focus::Field, NONE), Does::Find);
+    }
+
+    #[test]
+    fn f3_looks_for_the_next_wherever_the_focus_is() {
+        for focus in [Focus::Content, Focus::Button, Focus::Field] {
+            assert_eq!(first(Key::F3, focus, NONE), Does::Find);
+            // As long as it is held.
+            assert_eq!(down(Key::F3, focus, NONE, true, true), Does::FindBefore);
+        }
+        let shifted = down(Key::Enter, Focus::Field, NONE, false, true);
+        assert_eq!(shifted, Does::FindBefore);
     }
 
     #[test]

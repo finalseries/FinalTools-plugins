@@ -7,14 +7,19 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::ops::Range;
 use std::rc::Rc;
 
 use windows::core::{w, Owned, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_CONTROL;
+use windows::Win32::UI::Accessibility::{
+    CAccPropServices, IAccPropServices, Name_Property_GUID, PROPID_ACC_NAME,
+};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, GetSystemMetricsForDpi, SystemParametersInfoForDpi,
@@ -25,7 +30,7 @@ use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{Body, Hand, Menu, Own, NOTCH, OWN};
+use crate::body::{Body, Field, Hand, Menu, Own, BESIDE, NOTCH, OWN};
 use crate::canvas::{Canvas, Painter, Tools};
 use crate::desk::Id;
 use crate::keys::Focus;
@@ -41,6 +46,8 @@ const CONTENT: PCWSTR = w!("FinalTools.Preview.Content");
 /// In the order Tab goes through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Button {
+    /// Beside the line to write in, with this number.
+    Beside(u8),
     /// Of the content's own, with this number.
     Own(u8),
     /// What can be done about what is seen: look again, have it brought here.
@@ -57,7 +64,11 @@ pub(crate) enum Button {
     Close,
 }
 
-const ALL: [Button; 11 + OWN] = [
+const ALL: [Button; 11 + OWN + BESIDE] = [
+    Button::Beside(0),
+    Button::Beside(1),
+    Button::Beside(2),
+    Button::Beside(3),
     Button::Own(0),
     Button::Own(1),
     Button::Own(2),
@@ -86,6 +97,10 @@ pub(crate) enum Event {
     /// It was moved or its size changed by the person, or that begins.
     Moving(Id, bool),
     Hand(Id, Hand),
+    /// Something else is written in the field.
+    Written(Id),
+    /// A screen reader wants that part of the text seen, or selected as well.
+    Go(Id, Range<usize>, bool),
     /// The content was drawn: what is written beside it may be about how.
     Drawn(Id),
     /// The canvas has to be another one.
@@ -168,6 +183,9 @@ pub(crate) struct Pane {
     body: RefCell<Option<Box<dyn Body>>>,
     /// The buttons that has, and what is written beside them.
     own: RefCell<(Vec<Own>, String)>,
+    /// Where the person writes, if the content has something like that, and what is around it.
+    edit: Cell<HWND>,
+    field: RefCell<Option<Field>>,
     /// Where the fingers were last, and how far from each other.
     fingers: Cell<(POINT, u64)>,
     canvas: RefCell<Option<Canvas>>,
@@ -243,6 +261,8 @@ impl Pane {
             message: RefCell::default(),
             body: RefCell::default(),
             own: RefCell::default(),
+            edit: Cell::default(),
+            field: RefCell::default(),
             fingers: Cell::default(),
             canvas: RefCell::default(),
             keyboard: Cell::new(false),
@@ -309,7 +329,8 @@ impl Pane {
             }
             let content = child(CONTENT, WS_VISIBLE.0)?;
             pane.content.set(content);
-            let _ = pane.reader.set(Reader::new(content));
+            let _ = pane.reader.set(Reader::new(id, content));
+            pane.edit.set(child(w!("EDIT"), ES_AUTOHSCROLL as u32)?);
             // No key is for an input method where nothing is written.
             let _ = ImmAssociateContext(content, HIMC::default());
             for (_, button) in pane.buttons.borrow().iter() {
@@ -358,7 +379,13 @@ impl Pane {
     /// The font, the colours and all that comes with the scale of the screen.
     fn dress(&self) {
         let (dpi, look) = (self.dpi.get(), self.look.get());
-        *self.fonts.borrow_mut() = fonts(dpi);
+        let fonts = fonts(dpi);
+        if let Some(fonts) = &fonts {
+            let font = WPARAM(fonts.text.0 as usize);
+            // SAFETY: the window is this thread's, and has another font before this one is let go of.
+            unsafe { SendMessageW(self.edit.get(), WM_SETFONT, Some(font), Some(LPARAM(1))) };
+        }
+        *self.fonts.borrow_mut() = fonts;
         set(
             self.window.get(),
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -384,6 +411,17 @@ impl Pane {
     pub fn redraw_content(&self) {
         // SAFETY: the window is this thread's.
         let _ = unsafe { InvalidateRect(Some(self.content.get()), None, false) };
+    }
+
+    /// Has the content find out what can only be told by measuring.
+    pub fn measure(&self) {
+        let look = self.look.get();
+        if let (Some(body), Some(canvas)) = (
+            self.body.borrow_mut().as_mut(),
+            self.canvas.borrow().as_ref(),
+        ) {
+            body.measure(&canvas.painter(&look));
+        }
     }
 
     pub fn with_body<T>(&self, how: impl FnOnce(&mut dyn Body) -> T) -> Option<T> {
@@ -422,8 +460,11 @@ impl Pane {
     /// The buttons the content has of its own, what is written beside them and what it says of itself, as they are now. Whether
     /// more is to be drawn for that than one line.
     pub fn renew(&self) -> bool {
-        let own = self.with_body(|body| ((body.buttons(), body.line()), body.notes()));
-        let (own, notes) = own.unwrap_or_default();
+        let own = self.with_body(|body| {
+            let own = (body.buttons(), body.line());
+            (own, body.notes(), body.field())
+        });
+        let (own, notes, field) = own.unwrap_or_default();
         let notes = [self.notes.borrow().clone(), notes].concat();
         let is_noted = self.text.borrow().notes != notes;
         if is_noted {
@@ -438,7 +479,18 @@ impl Pane {
         }
         let changed = now.0 != before.0;
         drop(now);
-        let changed = changed || had != self.has_own() || is_noted;
+        let before = std::mem::replace(&mut *self.field.borrow_mut(), field);
+        let field = self.field.borrow();
+        if before.as_ref().map(|f| &f.says) != field.as_ref().map(|f| &f.says) {
+            self.redraw_part(self.layout().field);
+        }
+        let of = |field: &Option<Field>| field.as_ref().map(|f| f.buttons.clone());
+        let is_field = of(&before) != of(&field);
+        drop(field);
+        let changed = changed || had != self.has_own() || is_noted || is_field;
+        if is_field {
+            self.name_content();
+        }
         if changed {
             self.label();
             self.arrange();
@@ -455,21 +507,25 @@ impl Pane {
     /// What the content is called for who does not see it: all that is written there.
     pub fn name_content(&self) {
         let says = {
-            let (text, body) = (self.text.borrow(), self.body.borrow());
-            let mut says = body.as_ref().map(|b| b.says()).unwrap_or_default();
-            if !says.contains(&text.name) {
-                says = format!("{}。{says}", text.name);
-            }
-            for note in &text.notes {
-                says = format!("{says}。{note}");
-            }
-            if text.pinned {
-                says.push_str("。已固定");
-            }
-            says
+            let body = self.body.borrow();
+            self.named(body.as_ref().map(|b| b.says()).unwrap_or_default())
         };
         // Who reads the window aloud hears of each new name.
         title(self.content.get(), &says);
+    }
+
+    fn named(&self, mut says: String) -> String {
+        let text = self.text.borrow();
+        if !says.contains(&text.name) {
+            says = format!("{}。{says}", text.name);
+        }
+        for note in &text.notes {
+            says = format!("{says}。{note}");
+        }
+        if text.pinned {
+            says.push_str("。已固定");
+        }
+        says
     }
 
     /// In place of where the file is, until it is something else or None.
@@ -504,12 +560,19 @@ impl Pane {
     fn label(&self) {
         let text = self.text.borrow().clone();
         let own = self.own.borrow().0.len();
+        let beside = self
+            .field
+            .borrow()
+            .as_ref()
+            .map(|field| field.buttons.len());
         title(self.window.get(), &text.name);
         // SAFETY: the windows are this thread's.
         let focus = unsafe { GetFocus() };
+        self.show_field(beside.is_some(), focus);
         for (button, window) in self.buttons.borrow().iter().copied() {
             let there = match button {
                 Button::Own(n) => usize::from(n) < own,
+                Button::Beside(n) => beside.is_some_and(|count| usize::from(n) < count),
                 Button::Act => text.act.is_some(),
                 Button::Pin => !text.pinned,
                 Button::Least => text.pinned,
@@ -529,15 +592,100 @@ impl Pane {
         self.tell_tip();
     }
 
+    fn show_field(&self, there: bool, focus: HWND) {
+        let edit = self.edit.get();
+        // SAFETY: the windows are this thread's.
+        unsafe {
+            if there == (GetWindowLongPtrW(edit, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0) {
+                return;
+            }
+            if there {
+                let field = self.field.borrow();
+                let _ = call_it(edit, field.as_ref().map_or("", |field| field.name));
+            } else {
+                if focus == edit {
+                    self.focus_content();
+                }
+                // Nothing of it is left there.
+                title(edit, "");
+            }
+            let _ = ShowWindow(edit, if there { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+
+    /// What is written in the field.
+    pub fn written(&self) -> String {
+        text_of(self.edit.get())
+    }
+
+    /// Only so much of it was taken.
+    pub fn write(&self, text: &str) {
+        let edit = self.edit.get();
+        title(edit, text);
+        let end = text.encode_utf16().count();
+        // SAFETY: the window is this thread's.
+        unsafe {
+            SendMessageW(
+                edit,
+                EM_SETSEL,
+                Some(WPARAM(end)),
+                Some(LPARAM(end as isize)),
+            )
+        };
+    }
+
+    /// Whatever is written there is replaced by what is written next.
+    pub fn focus_field(&self) {
+        let edit = self.edit.get();
+        // SAFETY: the window is this thread's.
+        unsafe {
+            let _ = SetFocus(Some(edit));
+            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    /// The frame around the line to write in, that line, and where it is said what came of it.
+    fn parts_of_field(&self, at: Rect) -> [Rect; 3] {
+        let dpi = self.dpi.get();
+        let gap = units(12, dpi);
+        let beside = self.field.borrow().as_ref().map_or(0, |f| f.buttons.len()) as i32;
+        let right = at.w - units(4, dpi) - beside * units(place::OWN, dpi) - gap;
+        // As wide as the longest there is, so that nothing moves with what is found.
+        let says = units(118, dpi).min((right - gap) / 2).max(0);
+        let h = units(28, dpi).min(at.h);
+        let frame = Rect {
+            x: gap,
+            y: at.y + (at.h - h) / 2,
+            w: (right - says - 2 * gap).max(0),
+            h,
+        };
+        let fonts = self.fonts.borrow();
+        let high = fonts.as_ref().map_or(h, |fonts| height(*fonts.text)).min(h);
+        let sign = units(30, dpi);
+        let edit = Rect {
+            x: frame.x + sign,
+            y: frame.y + (h - high) / 2,
+            w: (frame.w - sign - units(6, dpi)).max(0),
+            h: high,
+        };
+        let says = Rect {
+            x: right - says,
+            w: says,
+            ..at
+        };
+        [frame, edit, says]
+    }
+
     /// What a button does, how it is now, and its key.
     fn name_of(&self, button: Button) -> String {
         let text = self.text.borrow();
         let full = self.before.get().is_some();
         // SAFETY: only asks.
         let most = unsafe { IsZoomed(self.window.get()) }.as_bool();
-        let own = self.own.borrow();
+        let (own, field) = (self.own.borrow(), self.field.borrow());
         let name = match button {
             Button::Own(n) => own.0.get(usize::from(n)).map_or("", |own| &own.name),
+            Button::Beside(n) => beside(&field, n).map_or("", |own| &own.name),
             Button::Act => text.act.unwrap_or_default(),
             Button::Pin if text.full => "固定：已达 6 个上限，请先关闭一个",
             Button::Pin => "固定：保留这个窗口，之后不能取消，只能关闭",
@@ -568,6 +716,7 @@ impl Pane {
             text.notes.len() as i32,
             text.act.is_some(),
             self.has_own(),
+            self.field.borrow().is_some(),
             self.dpi.get(),
         )
     }
@@ -581,6 +730,7 @@ impl Pane {
         let mut left = gap;
         let own = units(place::OWN, dpi);
         let mut own_right = layout.own.w - gap;
+        let mut beside = own_right;
         for (button, window) in self.buttons.borrow().iter().rev().copied() {
             // SAFETY: the windows are this thread's.
             let there = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
@@ -593,6 +743,15 @@ impl Pane {
                     Rect {
                         x: own_right,
                         y: layout.own.y + (layout.own.h - own) / 2,
+                        w: own,
+                        h: own,
+                    }
+                }
+                Button::Beside(_) => {
+                    beside -= own;
+                    Rect {
+                        x: beside,
+                        y: layout.field.y + (layout.field.h - own) / 2,
                         w: own,
                         h: own,
                     }
@@ -631,7 +790,12 @@ impl Pane {
             let there = unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0;
             let tool = !matches!(
                 button,
-                Button::Close | Button::Most | Button::Least | Button::Act | Button::Own(_)
+                Button::Close
+                    | Button::Most
+                    | Button::Least
+                    | Button::Act
+                    | Button::Own(_)
+                    | Button::Beside(_)
             );
             if there && tool {
                 let h = size.min(layout.tools.h);
@@ -647,6 +811,10 @@ impl Pane {
                 );
                 left += size;
             }
+        }
+        if layout.field.h > 0 {
+            let [_, edit, _] = self.parts_of_field(layout.field);
+            put(self.edit.get(), edit);
         }
         put(self.content.get(), layout.content);
         self.tell_tip();
@@ -699,7 +867,9 @@ impl Pane {
                 .iter()
                 .map(|(_, h)| *h)
                 .filter(|h| IsWindowVisible(*h).as_bool());
-            let ring: Vec<HWND> = [self.content.get()].into_iter().chain(there).collect();
+            let edit = Some(self.edit.get()).filter(|h| IsWindowVisible(*h).as_bool());
+            let ring = [self.content.get()].into_iter().chain(edit).chain(there);
+            let ring: Vec<HWND> = ring.collect();
             let at = ring.iter().position(|h| *h == GetFocus()).unwrap_or(0);
             let step = if back { ring.len() - 1 } else { 1 };
             let _ = SetFocus(Some(ring[(at + step) % ring.len()]));
@@ -1008,6 +1178,9 @@ impl Pane {
             };
             let rows = body.rows().into_iter();
             reader.set(rows.map(|(says, at)| (says, place(at))).collect());
+            let script = body.script();
+            let name = script.as_ref().map(|_| self.named(body.says()));
+            reader.read(script, name.unwrap_or_default(), place);
         }
         if body.due().is_some() || body.line() != self.own.borrow().1 {
             told(Event::Drawn(self.id));
@@ -1023,7 +1196,7 @@ impl Pane {
         };
         let gap = units(12, dpi);
         let above = Rect {
-            h: layout.content.y,
+            h: layout.field.y,
             ..layout.name
         };
         paint(to, above, look.back, |dc| {
@@ -1073,7 +1246,30 @@ impl Pane {
                 write(dc, &note, at, *fonts.text, look.text);
                 y += at.h;
             }
-            line(dc, layout.content.y - 1, layout.name.w, look.line);
+            if layout.field.h == 0 {
+                line(dc, layout.content.y - 1, layout.name.w, look.line);
+            }
+        });
+        paint(to, layout.field, look.back, |dc| {
+            let [edge, _, says] = self.parts_of_field(layout.field);
+            // SAFETY: only asks.
+            let has_focus = unsafe { GetFocus() } == self.edit.get();
+            let (thick, with) = if has_focus {
+                (units(2, dpi), look.mark)
+            } else {
+                (1, look.quiet)
+            };
+            frame(dc, edge, thick, with);
+            let sign = Rect {
+                w: units(30, dpi),
+                ..edge
+            };
+            write_in_the_middle(dc, "\u{E721}", sign, *fonts.signs, look.quiet);
+            let field = self.field.borrow();
+            let what = field.as_ref().map_or("", |field| &field.says);
+            let what = measured(*fonts.text, |width| shorten(what, says.w, width));
+            write(dc, &what, says, *fonts.text, look.text);
+            line(dc, layout.content.y - 1, layout.field.w, look.line);
         });
         paint(to, layout.own, look.back, |dc| {
             let own = self.own.borrow();
@@ -1124,6 +1320,7 @@ impl Pane {
                 let own = self.own.borrow();
                 own.0.get(usize::from(n)).is_some_and(|own| own.on)
             }
+            Button::Beside(n) => beside(&self.field.borrow(), n).is_some_and(|own| own.on),
             _ => false,
         };
         let dim = button == Button::Pin && text.full;
@@ -1143,7 +1340,7 @@ impl Pane {
                 let sign = self.sign(button);
                 let font = match button {
                     // Those of the font are in the part for private use.
-                    Button::Own(_) if sign.is_ascii() => *fonts.text,
+                    Button::Own(_) | Button::Beside(_) if sign.is_ascii() => *fonts.text,
                     Button::Least | Button::Most | Button::Close => *fonts.small,
                     _ => *fonts.signs,
                 };
@@ -1165,6 +1362,7 @@ impl Pane {
                 let own = self.own.borrow();
                 own.0.get(usize::from(n)).map_or("", |own| own.sign)
             }
+            Button::Beside(n) => beside(&self.field.borrow(), n).map_or("", |own| own.sign),
             Button::Act => "",
             Button::Pin => "\u{E718}",
             Button::Top => "\u{E74A}",
@@ -1322,6 +1520,29 @@ impl Pane {
                     self.draw_button(button, item);
                 }
                 Some(LRESULT(1))
+            }
+            WM_COMMAND if l.0 == self.edit.get().0 as isize => {
+                match (w.0 >> 16) as u32 {
+                    EN_CHANGE => told(Event::Written(self.id)),
+                    EN_SETFOCUS | EN_KILLFOCUS => {
+                        self.redraw_part(self.layout().field);
+                        self.redraw_status();
+                    }
+                    _ => {}
+                }
+                DONE
+            }
+            WM_CTLCOLOREDIT => {
+                let look = self.look.get();
+                let dc = HDC(w.0 as _);
+                // SAFETY: the context is that of the line to write in, for as long as it is drawn.
+                let brush = unsafe {
+                    SetTextColor(dc, reference(look.text));
+                    SetBkColor(dc, reference(look.back));
+                    SetDCBrushColor(dc, reference(look.back));
+                    GetStockObject(DC_BRUSH)
+                };
+                Some(LRESULT(brush.0 as isize))
             }
             WM_COMMAND if (w.0 >> 16) as u32 == BN_CLICKED => {
                 let all = self.buttons.borrow();
@@ -1770,6 +1991,37 @@ fn measured<T>(font: HFONT, how: impl FnOnce(&dyn Fn(&str) -> i32) -> T) -> T {
     }
 }
 
+fn height(font: HFONT) -> i32 {
+    // SAFETY: the context is as it was in the end, and let go of.
+    unsafe {
+        let dc = GetDC(None);
+        let before = SelectObject(dc, font.into());
+        let mut about = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut about);
+        SelectObject(dc, before);
+        ReleaseDC(None, dc);
+        about.tmHeight
+    }
+}
+
+fn beside(field: &Option<Field>, n: u8) -> Option<&Own> {
+    field.as_ref()?.buttons.get(usize::from(n))
+}
+
+/// Gives a window that has no other name one for who does not see it.
+fn call_it(window: HWND, name: &str) -> windows::core::Result<()> {
+    let name = HSTRING::from(name);
+    // SAFETY: the name outlives the calls. It is Windows' until the window is gone, or has another.
+    unsafe {
+        let names: IAccPropServices =
+            CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER)?;
+        for what in [PROPID_ACC_NAME, Name_Property_GUID] {
+            names.SetHwndPropStr(window, OBJID_CLIENT.0 as u32, CHILDID_SELF, what, &name)?;
+        }
+    }
+    Ok(())
+}
+
 /// Draws a part of the window aside and has it seen at once.
 fn paint(to: HDC, at: Rect, back: Color, how: impl FnOnce(HDC)) {
     if at.w <= 0 || at.h <= 0 {
@@ -1791,8 +2043,12 @@ fn paint(to: HDC, at: Rect, back: Color, how: impl FnOnce(HDC)) {
     }
 }
 
-fn fill(dc: HDC, at: RECT, Color(r, g, b): Color) {
-    let color = COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
+fn reference(Color(r, g, b): Color) -> COLORREF {
+    COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16)
+}
+
+fn fill(dc: HDC, at: RECT, with: Color) {
+    let color = reference(with);
     // SAFETY: the brush is let go of.
     unsafe {
         let brush = Owned::new(CreateSolidBrush(color));
@@ -1834,14 +2090,7 @@ fn write_in_the_middle(dc: HDC, text: &str, at: Rect, font: HFONT, with: Color) 
     write_so(dc, text, at, font, with, DT_CENTER);
 }
 
-fn write_so(
-    dc: HDC,
-    text: &str,
-    at: Rect,
-    font: HFONT,
-    Color(r, g, b): Color,
-    how: DRAW_TEXT_FORMAT,
-) {
+fn write_so(dc: HDC, text: &str, at: Rect, font: HFONT, with: Color, how: DRAW_TEXT_FORMAT) {
     if text.is_empty() {
         return;
     }
@@ -1850,10 +2099,7 @@ fn write_so(
     // SAFETY: the context has the font only as long as this.
     unsafe {
         let before = SelectObject(dc, font.into());
-        SetTextColor(
-            dc,
-            COLORREF(u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16),
-        );
+        SetTextColor(dc, reference(with));
         DrawTextW(dc, &mut text, &mut to_rect(at), how);
         SelectObject(dc, before);
     }
@@ -1959,6 +2205,15 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
                 DefWindowProcW(window, message, w, l)
             }
             WM_GESTURE if pane.fingers(l) => LRESULT(0),
+            WM_SETCURSOR if l.0 as u32 & 0xFFFF == HTCLIENT => {
+                let body = pane.body.try_borrow();
+                let is_text = body.is_ok_and(|b| b.as_ref().is_some_and(|b| b.script().is_some()));
+                if !is_text {
+                    return DefWindowProcW(window, message, w, l);
+                }
+                SetCursor(LoadCursorW(None, IDC_IBEAM).ok());
+                LRESULT(1)
+            }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 pane.redraw_content();
                 pane.redraw_status();
@@ -2008,7 +2263,13 @@ extern "system" fn button_procedure(
         let done = DefSubclassProc(window, message, w, l);
         match message {
             // The keys are for the content again: the next Space is not to press it once more.
-            WM_LBUTTONUP if GetFocus() == window => pane.focus_content(),
+            WM_LBUTTONUP if GetFocus() == window => {
+                if matches!(button, Button::Beside(_)) {
+                    let _ = SetFocus(Some(pane.edit.get()));
+                } else {
+                    pane.focus_content();
+                }
+            }
             WM_SETFOCUS | WM_KILLFOCUS => pane.redraw_status(),
             _ => {}
         }

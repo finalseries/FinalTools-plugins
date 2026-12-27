@@ -4,6 +4,8 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::ffi::OsStr;
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use safe_read::{Content, State, View};
@@ -79,8 +81,57 @@ pub struct Menu {
     pub now: Option<usize>,
 }
 
+/// A line to write in, above the content for as long as the content has it. Esc closes it ([`Body::close_layer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// What is to be written there, for who does not see it.
+    pub name: &'static str,
+    /// What is written in it, as far as it is taken.
+    pub text: String,
+    /// What came of it, in a few words beside it.
+    pub says: String,
+    /// Up to [`BESIDE`], beside it. The first one is pressed as number [`OWN`].
+    pub buttons: Vec<Own>,
+}
+
 /// No content has more buttons.
 pub const OWN: usize = 8;
+/// And no more beside a [`Field`].
+pub const BESIDE: usize = 4;
+
+/// What a text can be gone through by. Each begins where the one before it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Character,
+    Word,
+    /// With what ends it.
+    Line,
+}
+
+/// A text for a screen reader to go through. Places are in bytes of it.
+pub trait Letters: Send + Sync {
+    fn end(&self) -> usize;
+
+    /// What is seen of that part, up to about so many bytes of it.
+    fn text(&self, part: Range<usize>, most: usize) -> String;
+
+    /// The one with this byte in it, that there has to be.
+    fn unit(&self, unit: Unit, at: usize) -> Range<usize>;
+
+    /// The first place in that part where this is written, or the last one.
+    fn find(&self, what: &str, part: Range<usize>, last: bool, exact: bool)
+        -> Option<Range<usize>>;
+}
+
+/// The text a content is, as it is now.
+#[derive(Clone)]
+pub struct Script {
+    pub letters: Arc<dyn Letters>,
+    /// What is selected. Nothing where it begins and ends at the same place.
+    pub picked: Range<usize>,
+    /// What is seen of it, row by row, and where.
+    pub rows: Vec<(Range<usize>, Area)>,
+}
 
 /// Of one notch of the wheel, in units.
 pub const NOTCH: f32 = 72.0;
@@ -99,6 +150,10 @@ pub enum Did {
     Aloud(String),
     /// The person is to choose: [`Body::chose`] hears of it.
     Menu(Menu),
+    /// This is to be on the clipboard, and then the other to be said.
+    Copy(String, String),
+    /// The person is to write in the [`Field`], in place of what is there.
+    Field,
 }
 
 pub trait Body {
@@ -139,6 +194,15 @@ pub trait Body {
         Did::Nothing
     }
 
+    /// The same with Shift held, which selects where there is something to select.
+    fn stretch(&mut self, motion: Motion) -> Did {
+        self.moved(motion)
+    }
+
+    /// Called after whatever the person did came to something, before anything else happens: for what can only be told by
+    /// measuring letters.
+    fn measure(&mut self, _to: &Painter) {}
+
     /// What it does with the mouse. By itself it is moved up and down.
     fn hand(&mut self, hand: Hand) -> Did {
         match hand {
@@ -159,13 +223,38 @@ pub trait Body {
         Vec::new()
     }
 
-    /// The button with this number was pressed.
+    /// The button with this number was pressed: below it, or from [`OWN`] on beside its field.
     fn press(&mut self, _button: usize) -> Did {
         Did::Nothing
     }
 
     /// The one with this number was chosen of the last [`Menu`].
     fn chose(&mut self, _choice: usize) -> Did {
+        Did::Nothing
+    }
+
+    /// There only as long as the person writes in it.
+    fn field(&self) -> Option<Field> {
+        None
+    }
+
+    /// That is written in the field now.
+    fn written(&mut self, _text: &str) -> Did {
+        Did::Nothing
+    }
+
+    /// To the next one of what is looked for, or the one before: F3 anywhere, and Enter in the field.
+    fn find(&mut self, _back: bool) -> Did {
+        Did::Nothing
+    }
+
+    /// The text it is, if it is one.
+    fn script(&self) -> Option<Script> {
+        None
+    }
+
+    /// A screen reader wants that part of the text seen, or selected.
+    fn go(&mut self, _part: Range<usize>, _select: bool) -> Did {
         Did::Nothing
     }
 
