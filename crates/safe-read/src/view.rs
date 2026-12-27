@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::facts::{About, Fact, Picture};
+use crate::film::Film;
 use crate::kind::Format;
 use crate::reason::{self, Reason};
 
@@ -42,6 +43,8 @@ pub struct Content {
     pub partial: Option<Partial>,
     /// By what the file begins with. None for what no format can be told by, such as text.
     pub format: Option<Format>,
+    /// What comes after that, one picture in place of the other, if it moves.
+    pub film: Option<Film>,
 }
 
 /// What a format counts to say how much of a file is shown.

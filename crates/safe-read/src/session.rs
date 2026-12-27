@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::facts::{About, Count, Counting, Drive, Fact, Halt, Picture, Tree};
+use crate::film::{Ask, Film, Frame};
 use crate::kind::Format;
 use crate::location::{extension, visible};
 use crate::problems::Problem;
@@ -70,6 +71,8 @@ pub(crate) enum Effect {
         mark: Mark,
     },
     Unwatch,
+    /// Have the worker make so many more pictures.
+    Next(u32),
     Log(Problem),
 }
 
@@ -102,6 +105,39 @@ pub(crate) struct Session {
     /// For the card, if there is to be one.
     kind: Fact<String>,
     icon: Option<Picture>,
+    /// How more pictures are asked for, of a file that moves.
+    ask: Ask,
+    /// The content is there and moves, so its worker is as well.
+    moves: Option<Moves>,
+}
+
+/// The pictures after the first one.
+struct Moves {
+    film: Film,
+    /// What came of the next one.
+    parts: Vec<Arc<[u8]>>,
+    bytes: u64,
+    work: Work,
+}
+
+/// What the worker is at when it makes them.
+#[derive(Clone, Copy)]
+enum Work {
+    /// None is asked for, however long: nothing is expected of it.
+    Rest,
+    /// As those of [`Phase`]: each picture has all of that time for itself.
+    Working(Instant, Duration),
+    Waiting(Instant, Duration),
+}
+
+impl Work {
+    fn due(self) -> Option<Instant> {
+        match self {
+            Work::Rest => None,
+            Work::Working(since, before) => Some(since + WORK.saturating_sub(before)),
+            Work::Waiting(since, _) => Some(since + SILENCE),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -120,9 +156,11 @@ enum Phase {
 }
 
 impl Session {
-    pub fn new(budget: u64) -> Session {
+    pub fn new(budget: u64, ask: Ask) -> Session {
         Session {
             budget,
+            ask,
+            moves: None,
             chosen: None,
             choice: 0,
             run: 0,
@@ -160,11 +198,12 @@ impl Session {
             return Vec::new();
         };
         let run = self.run + 1;
+        self.stop_moving();
         *self = Session {
             run,
             chosen: self.chosen.take(),
             choice: self.choice,
-            ..Session::new(self.budget)
+            ..Session::new(self.budget, self.ask.clone())
         };
         let mut effects = vec![];
         match chosen {
@@ -214,9 +253,10 @@ impl Session {
     }
 
     pub fn close(&mut self) -> Vec<Effect> {
+        self.stop_moving();
         *self = Session {
             run: self.run + 1,
-            ..Session::new(self.budget)
+            ..Session::new(self.budget, self.ask.clone())
         };
         vec![Effect::Stop, Effect::Unwatch]
     }
@@ -227,15 +267,27 @@ impl Session {
 
     fn reads(&self, run: u64) -> bool {
         run == self.run
-            && matches!(
-                self.phase,
-                Phase::Working(..) | Phase::Waiting(..) | Phase::Fetching | Phase::Telling(..)
-            )
+            && (self.moves.is_some()
+                || matches!(
+                    self.phase,
+                    Phase::Working(..) | Phase::Waiting(..) | Phase::Fetching | Phase::Telling(..)
+                ))
+    }
+
+    /// Whether the worker has anything to do.
+    pub fn is_busy(&self) -> bool {
+        match &self.moves {
+            Some(moves) => !matches!(moves.work, Work::Rest),
+            None => self.reads(self.run),
+        }
     }
 
     pub fn said(&mut self, run: u64, said: Said, payload: &[u8], now: Instant) -> Vec<Effect> {
         if !self.reads(run) {
             return Vec::new();
+        }
+        if self.moves.is_some() {
+            return self.moved(said, payload, now);
         }
         let beside = self.counts() && matches!(said, Said::Kind(_) | Said::Icon(_));
         if let Phase::Telling(_, heard) = &mut self.phase {
@@ -291,8 +343,88 @@ impl Session {
             // The disk takes its time, and this is known without it.
             Said::Kind(_) | Said::Icon(_) => self.kind(said, payload),
             Said::Count(_) | Said::Counted(_) | Said::Drives(_) | Said::Bin(_) | Said::Done => {}
+            // Nobody asked for one.
+            Said::Strip | Said::Frame(_) => {}
         }
         Vec::new()
+    }
+
+    /// More pictures are asked for. The film counts them; whoever has one of another run gets none.
+    pub fn next(&mut self, run: u64, more: u32, now: Instant) -> Vec<Effect> {
+        let Some(moves) = self.moves.as_mut().filter(|_| run == self.run) else {
+            return Vec::new();
+        };
+        if let Work::Rest = moves.work {
+            moves.work = Work::Working(now, Duration::ZERO);
+        }
+        vec![Effect::Next(more)]
+    }
+
+    /// What the worker says of one that moves.
+    fn moved(&mut self, said: Said, payload: &[u8], now: Instant) -> Vec<Effect> {
+        let (budget, held) = (self.budget, self.held);
+        let Some(moves) = &mut self.moves else {
+            return Vec::new();
+        };
+        match (said, moves.work) {
+            (Said::Waiting, Work::Working(since, before)) => {
+                moves.work = Work::Waiting(now, before + (now - since));
+            }
+            (Said::Working, Work::Waiting(_, before)) => moves.work = Work::Working(now, before),
+            (Said::Strip, _) => {
+                moves.bytes += payload.len() as u64;
+                if held + moves.film.bytes() + moves.bytes > budget {
+                    return self.too_much(now);
+                }
+                moves.parts.push(payload.into());
+            }
+            (Said::Frame(shown), _) => {
+                let frame = Frame {
+                    parts: std::mem::take(&mut moves.parts),
+                    time: Duration::from_micros(shown.time),
+                    last: shown.last,
+                    lost: shown.lost,
+                };
+                moves.bytes = 0;
+                if !moves.film.add(frame) {
+                    return self.moved_badly(Reason::Unreadable);
+                }
+                moves.work = if moves.film.is_waited_for() {
+                    Work::Working(now, Duration::ZERO)
+                } else {
+                    Work::Rest
+                };
+            }
+            (Said::End(end), _) => {
+                let (why, changed) = match end {
+                    End::Part { why, changed } => (why, changed),
+                    End::Failed(why) => (Some(why), false),
+                    _ => (None, false),
+                };
+                self.stop_moving();
+                let mut effects = vec![Effect::Stop];
+                effects.extend(why.map(|why| self.log(why)));
+                if changed && !self.view.changed {
+                    self.view.changed = true;
+                    effects.push(self.show());
+                }
+                return effects;
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// No more pictures come. The one that is seen stays, and whoever shows it says so.
+    fn moved_badly(&mut self, why: Reason) -> Vec<Effect> {
+        self.stop_moving();
+        vec![Effect::Stop, self.log(why)]
+    }
+
+    fn stop_moving(&mut self) {
+        if let Some(moves) = self.moves.take() {
+            moves.film.end();
+        }
     }
 
     fn kind(&mut self, said: Said, payload: &[u8]) {
@@ -406,6 +538,17 @@ impl Session {
             End::Part { why, changed } => {
                 return self.content_ended(Some(self.part(why)), changed, now);
             }
+            End::Moves { time, changed } => {
+                let film = Film::new(self.run, Duration::from_micros(time), self.ask.clone());
+                self.content().film = Some(film.clone());
+                self.moves = Some(Moves {
+                    film,
+                    parts: Vec::new(),
+                    bytes: 0,
+                    work: Work::Rest,
+                });
+                return self.content_ended(None, changed, now);
+            }
             End::Failed(reason) => {
                 if let State::Content(_) = self.view.state {
                     return self.failed(reason, now);
@@ -496,7 +639,9 @@ impl Session {
         (content.partial, content.coming) = (partial, false);
         self.view.changed |= changed;
         self.phase = Phase::Watching(now);
-        let mut effects = vec![self.show(), Effect::Stop];
+        let mut effects = vec![self.show()];
+        // What moves is made as it is seen.
+        effects.extend(self.moves.is_none().then_some(Effect::Stop));
         effects.extend(why.map(|why| self.log(why)));
         if let Some((path, mark)) = self.found.clone() {
             let run = self.run;
@@ -536,6 +681,9 @@ impl Session {
         if !self.reads(run) {
             return Vec::new();
         }
+        if self.moves.is_some() {
+            return self.moved_badly(Reason::Unreadable);
+        }
         if let Phase::Telling(..) = self.phase {
             return self.finish(Halt::Broken);
         }
@@ -551,7 +699,9 @@ impl Session {
 
     /// How much memory the worker has in use.
     pub fn uses(&mut self, run: u64, memory: u64, now: Instant) -> Vec<Effect> {
-        if !self.reads(run) || memory + self.held <= self.budget {
+        let moves = self.moves.as_ref();
+        let moves = moves.map_or(0, |m| m.film.bytes() + m.bytes);
+        if !self.reads(run) || memory + self.held + moves <= self.budget {
             return Vec::new();
         }
         if let Phase::Telling(..) = self.phase {
@@ -563,7 +713,11 @@ impl Session {
     fn too_much(&mut self, now: Instant) -> Vec<Effect> {
         let limit = Limit::Memory(self.budget);
         let size = self.found.as_ref().map_or(0, |(_, mark)| mark.size);
-        self.failed(Reason::TooLarge { size, limit }, now)
+        let why = Reason::TooLarge { size, limit };
+        if self.moves.is_some() {
+            return self.moved_badly(why);
+        }
+        self.failed(why, now)
     }
 
     pub fn looked(&mut self, run: u64, look: Look, now: Instant) -> Vec<Effect> {
@@ -585,7 +739,8 @@ impl Session {
 
     /// When [`Session::tick`] has something to say though nothing happens.
     pub fn due(&self) -> Option<Instant> {
-        match self.phase {
+        let next = self.moves.as_ref().and_then(|m| m.work.due());
+        let phase = match self.phase {
             Phase::Working(since, before) => Some(since + WORK.saturating_sub(before)),
             Phase::Waiting(since, _) => Some(since + SILENCE),
             Phase::Telling(since, heard) => {
@@ -594,7 +749,8 @@ impl Session {
             }
             Phase::Watching(at) if self.is_network() && !self.view.gone => Some(at + UNHEARD),
             _ => None,
-        }
+        };
+        phase.into_iter().chain(next).min()
     }
 
     fn is_network(&self) -> bool {
@@ -604,6 +760,17 @@ impl Session {
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         if self.due().is_none_or(|due| now < due) {
             return Vec::new();
+        }
+        if let Some(moves) = &self.moves {
+            match moves.work {
+                Work::Working(..) if moves.work.due() <= Some(now) => {
+                    return self.moved_badly(Reason::Unreadable);
+                }
+                Work::Waiting(..) if moves.work.due() <= Some(now) => {
+                    return self.moved_badly(Reason::TimedOut);
+                }
+                _ => {}
+            }
         }
         match self.phase {
             Phase::Working(..) => self.failed(Reason::Unreadable, now),
@@ -653,7 +820,7 @@ mod tests {
 
     impl Test {
         fn new() -> Test {
-            let session = Session::new(1_000);
+            let session = Session::new(1_000, Arc::new(|_, _| {}));
             let now = Instant::now();
             Test { session, now }
         }
@@ -816,6 +983,132 @@ mod tests {
         };
         assert_eq!(content.parts.len(), 250);
         assert!(content.partial.is_some());
+    }
+
+    /// One whose first picture is there, and how many were asked for.
+    fn moving() -> (Test, Film) {
+        let mut test = Test::found(false);
+        test.part();
+        let effects = test.say(Said::End(End::Moves {
+            time: 20_000,
+            changed: false,
+        }));
+        assert!(!effects.contains(&Effect::Stop), "its worker is needed");
+        let State::Content(content) = &test.session.view.state else {
+            panic!("no content");
+        };
+        let film = content.film.clone().unwrap();
+        assert!(!content.coming && film.time() == Duration::from_millis(20));
+        (test, film)
+    }
+
+    impl Test {
+        fn next(&mut self, film: &Film, most: u32) -> Vec<Effect> {
+            film.want(most);
+            self.session.next(self.session.run, most, self.now)
+        }
+
+        fn frame(&mut self) -> Vec<Effect> {
+            let mut effects = self.say(Said::Strip);
+            effects.extend(self.say(Said::Frame(crate::worker::Shown::default())));
+            effects
+        }
+    }
+
+    #[test]
+    fn what_moves_has_ten_seconds_for_each_picture_and_any_time_in_between() {
+        let (mut test, film) = moving();
+        assert!(!test.session.is_busy() && test.session.due().is_none());
+        assert!(test.pass(1_000.0).is_empty(), "nobody asked for any");
+        for _ in 0..3 {
+            assert_eq!(test.next(&film, 1), [Effect::Next(1)]);
+            assert!(test.session.is_busy());
+            assert!(test.pass(9.0).is_empty());
+            assert!(test.frame().is_empty());
+            assert!(!test.session.is_busy());
+            assert_eq!(film.next().unwrap().parts.len(), 1);
+            assert!(test.pass(60.0).is_empty());
+        }
+        // The disk has eight.
+        test.next(&film, 1);
+        test.say(Said::Waiting);
+        assert!(test.pass(7.0).is_empty());
+        test.say(Said::Working);
+        test.say(Said::Waiting);
+        let effects = test.pass(8.0);
+        assert!(effects.contains(&Effect::Stop) && film.is_over());
+        // What is seen stays as it is.
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Show(_))));
+        assert_eq!(test.partial(), None);
+
+        let (mut test, film) = moving();
+        test.next(&film, 2);
+        assert!(test.pass(9.0).is_empty());
+        test.frame();
+        assert!(test.pass(9.0).is_empty(), "the second has its own ten");
+        assert!(test.pass(1.0).contains(&Effect::Stop));
+        assert!(!film.is_over(), "one is there still");
+        assert!(film.next().is_some() && film.is_over());
+    }
+
+    #[test]
+    fn what_moves_is_still_watched_and_ends_with_its_file() {
+        let (mut test, film) = moving();
+        let run = test.session.run;
+        let effects = test.session.looked(run, Look::Gone, test.now);
+        assert!(matches!(&effects[..], [Effect::Show(view)] if view.gone));
+        assert!(!film.is_over());
+        // One it has nothing more of.
+        test.next(&film, 1);
+        let reason = Reason::NotFound;
+        assert!(test.say(Said::End(End::Failed(reason))).len() == 2 && film.is_over());
+        for how in 0..3 {
+            let (mut test, film) = moving();
+            let run = test.session.run;
+            film.want(1);
+            match how {
+                0 => drop(test.choose("b")),
+                1 => drop(test.session.close()),
+                _ => assert!(test.session.broke(run, test.now).contains(&Effect::Stop)),
+            }
+            assert!(film.is_over(), "{how}");
+            assert!(test.session.next(run, 1, test.now).is_empty());
+        }
+    }
+
+    #[test]
+    fn pictures_that_were_not_asked_for_or_are_too_many_end_it() {
+        let (mut test, film) = moving();
+        assert!(test.frame().contains(&Effect::Stop) && film.is_over());
+        // As much as there is room for beside the first one, which is 4 long, and then a little more.
+        let (mut test, film) = moving();
+        let run = test.session.run;
+        test.next(&film, 2);
+        let mut part = |length| {
+            let part = vec![0; length];
+            test.session.said(run, Said::Strip, &part, test.now)
+        };
+        assert!(part(996).is_empty());
+        assert!(part(1).contains(&Effect::Stop) && film.is_over());
+        // One that is seen counts as long as it is, and no longer.
+        let (mut test, film) = moving();
+        let run = test.session.run;
+        for _ in 0..50 {
+            test.next(&film, 1);
+            assert!(test
+                .session
+                .said(run, Said::Strip, &[0; 400], test.now)
+                .is_empty());
+            assert!(test
+                .say(Said::Frame(crate::worker::Shown::default()))
+                .is_empty());
+            assert!(film.next().is_some());
+        }
+        assert!(test.session.uses(run, 596, test.now).is_empty());
+        assert!(test
+            .session
+            .uses(run, 597, test.now)
+            .contains(&Effect::Stop));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //!   what it is ([`kind`]) and hands it to a [`worker::Decoder`].
 //! - [`Previewer`]: where the preview is shown. It starts the workers, ends the ones that are late, grew too large or are
 //!   not wanted any more, and says what to show ([`View`]). None of its calls waits.
+//! - [`Film`]: the pictures of a file that moves, for which its worker stays: each is made when it is asked for.
 //! - [`facts`]: what is said of what has no content to show, or not yet: a folder and what is in it ([`count`]), a drive, a
 //!   shortcut ([`shortcut`]). The worker finds that out as well, and goes on with it once the card is seen.
 //! - [`problems`]: what went wrong, without a word on which file.
@@ -17,6 +18,7 @@
 
 pub mod count;
 pub mod facts;
+mod film;
 pub mod kind;
 pub mod location;
 mod previewer;
@@ -36,6 +38,7 @@ mod watch;
 mod win;
 pub mod worker;
 
+pub use film::{Film, Frame};
 pub use previewer::{Config, Previewer};
 pub use reason::Reason;
 pub use session::{Place, Selected};
