@@ -439,6 +439,12 @@ impl Song {
         Some(self.tell(now))
     }
 
+    /// The TV shows it just now.
+    fn is_shown(&self, event: &Event) -> bool {
+        let same = event.what["videoId"].as_str() == Some(&self.id);
+        event.name == "nowPlaying" && same && !self.is_old(event)
+    }
+
     /// It is about a song from before, and comes late.
     fn is_old(&self, event: &Event) -> bool {
         let number = event.what["cpn"].as_str();
@@ -543,6 +549,7 @@ impl Tv {
             song: Song::default(),
             owed: Owed::default(),
             unsure: false,
+            ends: false,
             tries: 0,
             again: None,
             asked: Instant::now(),
@@ -612,6 +619,8 @@ struct Work {
     owed: Owed,
     /// The connection is another, and it was not heard yet that the TV still plays the song.
     unsure: bool,
+    /// All that is still wanted is that the TV is silent.
+    ends: bool,
     /// How often the connection was lost without a word from the TV, and when it is made anew.
     tries: u32,
     again: Option<Instant>,
@@ -757,7 +766,7 @@ impl Work {
 
     /// Tells the TV what the person wants. While it is not reached, or may show something else by now, that waits.
     fn pay(&mut self) {
-        if self.unsure {
+        if self.unsure || self.ends {
             return;
         }
         if let Some(to) = self.owed.to {
@@ -817,7 +826,7 @@ impl Work {
         if let Some(sound) = sound {
             self.sound(sound);
         }
-        let shows = event.name == "nowPlaying" && self.song.ours && !self.song.left;
+        let shows = self.song.is_shown(event);
         self.unsure &= !shows;
         let rests = !begun && self.song.goes && !self.song.wants;
         if rests {
@@ -852,6 +861,7 @@ impl Work {
 
     /// The TV is to be silent, unless it shows what somebody chose there.
     fn leave(&mut self, said: &Receiver<Say>) {
+        self.ends = true;
         if self.run != 0 && !self.song.left && (self.again.is_some() || self.unsure) {
             self.find(said);
         }
@@ -1303,12 +1313,38 @@ mod tests {
     }
 
     #[test]
+    fn a_song_from_before_does_not_say_that_the_tv_plays_this_one() {
+        let fake = fake();
+        let (mut tv, heard) = plays(&fake);
+        tv.start(2, &track("b"), 0.0);
+        assert!(fake.told.recv_timeout(SOON).unwrap().contains("videoId=b "));
+        fake.says(shows("b"));
+        fake.says(state(1, 0.0, "2"));
+        sound(&heard, |s| Some(s) == at(0.0, true));
+        *lock(&fake.says) = None;
+        is_asked_again(&fake);
+        tv.pause(true);
+        fake.says(still("a", 90.0));
+        let volume = json!({"volume": "20", "muted": "false"});
+        fake.says(event("onVolumeChanged", volume));
+        sound(&heard, |s| matches!(s, Sound::Volume { .. }));
+        assert!(fake.told.try_recv().is_err());
+        let mut now = still("b", 9.0);
+        now.what["cpn"] = "2".into();
+        fake.says(now);
+        fake.is_told("pause");
+    }
+
+    #[test]
     fn the_tv_is_silent_in_the_end_without_a_connection_too() {
         for (id, stops) in [("a", true), ("other", false)] {
             let fake = fake();
-            let (tv, _heard) = plays(&fake);
+            let (mut tv, _heard) = plays(&fake);
             *lock(&fake.says) = None;
             is_asked_again(&fake);
+            // Nobody wants that any more once it ends.
+            tv.seek(50.0);
+            tv.pause(false);
             let ends = std::thread::spawn(move || drop(tv));
             // Asked once more, as the answer did not come.
             fake.is_told("getNowPlaying");
