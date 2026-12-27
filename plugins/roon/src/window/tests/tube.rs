@@ -6,7 +6,8 @@ use own_window::hosted::LARGE;
 use super::panel::{place, press};
 use super::*;
 use crate::stage::Nest;
-use crate::tube::{shelf::LIBRARY, Standing, Why, OUTPUT};
+use crate::tube::tv::Unlinked;
+use crate::tube::{shelf::LIBRARY, Linking, Standing, Why, OUTPUT};
 
 /// The panel with YouTube as the source, and nothing to play yet.
 fn tube(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
@@ -434,4 +435,90 @@ fn what_was_searched_for_elsewhere_is_searched_for_anew(cx: &mut TestAppContext)
     let ways = crate::chinese::ways("周杰伦").len();
     assert!(ways > 1);
     assert_eq!(lock(&t.library).searched.len(), 1 + ways);
+}
+
+/// Heard on the first of two TVs, or here.
+fn with_tvs(tv: Option<u64>) -> Standing {
+    Standing {
+        tvs: vec![(4, "小米 电视".into()), (5, "卧室".into())],
+        tv,
+        ..Standing::default()
+    }
+}
+
+#[gpui::test]
+fn where_youtube_is_heard_is_chosen_from_this_computer_and_the_tvs(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    stands(Standing::default(), &t, &board, cx);
+    click("devices", cx);
+    assert!(there("place-0", cx) && there("link", cx) && !there("place-1", cx));
+    click("place-0", cx);
+    assert_eq!(t.ordered(), [], "it is heard there already");
+    stands(with_tvs(None), &t, &board, cx);
+    click("place-2", cx);
+    assert_eq!(t.ordered(), [Order::Place(Some(5))]);
+    assert!(!there("place-0", cx), "it is done");
+    stands(with_tvs(Some(5)), &t, &board, cx);
+    click("devices", cx);
+    assert!(at("place-2", cx).size.height > at("place-1", cx).size.height);
+    let place = at("place-1", cx);
+    cx.simulate_mouse_move(place.center(), None, Modifiers::none());
+    click("unlink", cx);
+    assert_eq!(
+        t.ordered(),
+        [Order::Unlink(4)],
+        "and it is not chosen by that"
+    );
+    click("place-0", cx);
+    assert_eq!(t.ordered(), [Order::Place(None)]);
+    // What to do when it does not answer.
+    let off = Standing {
+        trouble: Some(Why::NoScreen),
+        ..with_tvs(Some(5))
+    };
+    stands(off, &t, &board, cx);
+    assert!(!there("other-way", cx));
+    click("play-here", cx);
+    assert_eq!(t.ordered(), [Order::Place(None)]);
+}
+
+#[gpui::test]
+fn the_code_of_a_tv_is_typed_or_pasted(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    stands(Standing::default(), &t, &board, cx);
+    click("devices", cx);
+    click("link", cx);
+    assert_eq!(t.ordered(), [Order::Link(None)]);
+    assert!(there("code", cx) && !there("place-0", cx));
+    let whole = |code: &str| Order::Link(Some(code.into()));
+    // Space plays and rests otherwise, and the arrows change the source.
+    press("1 2 space x left 3 4 backspace", &board, cx);
+    assert_eq!(t.ordered(), []);
+    press("4 5 6 7 8 9 0 1 2", &board, cx);
+    assert_eq!(t.ordered(), [whole("123456789012")]);
+    press("3 backspace enter", &board, cx);
+    assert_eq!(t.ordered(), [], "it is asked for");
+    let turn = |linking| Standing {
+        linking,
+        ..Standing::default()
+    };
+    let wrong = Linking::Wrong(Unlinked::Silent);
+    stands(turn(wrong), &t, &board, cx);
+    press("enter", &board, cx);
+    assert_eq!(t.ordered(), [whole("123456789012")]);
+    stands(turn(Linking::Wrong(Unlinked::Code)), &t, &board, cx);
+    // Another code from the start, as the TV writes it.
+    let text = gpui::ClipboardItem::new_string(" 987 654 321 098\n".into());
+    cx.update(|_, cx| cx.write_to_clipboard(text));
+    press("ctrl-v", &board, cx);
+    assert_eq!(t.ordered(), [whole("987654321098")]);
+    press("escape", &board, cx);
+    assert_eq!(t.ordered(), [Order::Link(None)], "not any more");
+    assert!(there("place-0", cx));
+    click("link", cx);
+    press("1", &board, cx);
+    stands(turn(Linking::Linked), &t, &board, cx);
+    assert!(!there("code", cx) && !there("place-0", cx));
 }

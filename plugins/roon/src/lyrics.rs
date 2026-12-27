@@ -142,7 +142,7 @@ fn timed(text: &str) -> Vec<(u32, String)> {
 }
 
 /// As it goes into an address.
-fn written(text: &str) -> String {
+pub fn written(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
         match byte {

@@ -95,6 +95,9 @@ impl Board {
                 fetches: Some(part),
                 ..
             } => Some(format!("第一次使用，正在下载播放组件 {part}%").into()),
+            Standing { tv: Some(_), .. } if zone.state == State::Loading => {
+                Some("正在电视上打开…".into())
+            }
             _ if zone.state == State::Loading => Some("正在准备…".into()),
             _ => playing.length.is_none().then_some("".into()),
         }
@@ -111,6 +114,7 @@ impl Board {
     pub(super) fn ways_out(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Standing {
             compat,
+            tv,
             trouble: Some(_),
             ..
         } = self.tube()?
@@ -129,7 +133,10 @@ impl Board {
         } else {
             "兼容模式"
         };
-        let other = order("other-way", words, Order::Compat(!compat), cx);
+        let other = match tv {
+            Some(_) => order("play-here", "在这台电脑上放", Order::Place(None), cx),
+            None => order("other-way", words, Order::Compat(!compat), cx),
+        };
         let again = order("retry", "重试", Order::Retry, cx);
         let line = div().w_full().flex().justify_center().gap(px(8.));
         let line = line.child(other).child(again);

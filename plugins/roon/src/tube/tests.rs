@@ -22,6 +22,8 @@ enum Told {
     Gone,
     SignIn,
     Forget,
+    /// The voice that comes is for the TV of this name.
+    Tv(String),
 }
 
 /// Says what it was told, and that it is the web's.
@@ -105,6 +107,9 @@ fn made(folder: &Folder) -> Tube<Out> {
         fetch: Arc::new(films),
         native: silent(),
         web: silent(),
+        tv: Box::new(|_, _| Box::new(Fake(false, channel().0))),
+        link: Arc::new(linked),
+        tvs: folder.0.join("tvs.bin"),
         sign_in: Box::new(|_, _| ()),
         forget: Box::new(|| true),
         patience: (NATIVE, WEB),
@@ -113,6 +118,19 @@ fn made(folder: &Folder) -> Tube<Out> {
     let (orders, inputs) = channel();
     let desk = Desk::new(Out(channel().0, Arc::default()), Kept::default());
     Tube::new(desk, tools, orders, inputs)
+}
+
+/// There are two TVs with such codes, and nobody there with the others.
+fn linked(code: &str) -> Result<Screen, Unlinked> {
+    match code {
+        "1" | "2" | "3" => Ok(Screen {
+            id: code.parse().unwrap(),
+            // The third is the first once more.
+            key: if code == "2" { "two" } else { "one" }.into(),
+            name: "小米 电视".into(),
+        }),
+        _ => Err(Unlinked::Code),
+    }
 }
 
 fn track(id: &str) -> Track {
@@ -165,13 +183,19 @@ impl Run {
             let say = say.clone();
             Box::new(move |_| Box::new(Fake(web, say.clone())))
         };
-        let (signs, forgets) = (say.clone(), say.clone());
+        let (signs, forgets, tvs) = (say.clone(), say.clone(), say.clone());
         // With this in the folder the browser cannot forget.
         let stuck = folder.0.join("stuck");
         let tools = Tools {
             fetch,
             native: make(false),
             web: make(true),
+            tv: Box::new(move |screen, _| {
+                let _ = tvs.send((false, Told::Tv(screen.name.clone())));
+                Box::new(Fake(false, tvs.clone()))
+            }),
+            link: Arc::new(linked),
+            tvs: folder.0.join("tvs.bin"),
             sign_in: Box::new(move |_, _| drop(signs.send((true, Told::SignIn)))),
             forget: Box::new(move || {
                 let _ = forgets.send((true, Told::Forget));
@@ -744,4 +768,126 @@ fn what_comes_late_is_not_taken_for_this_person_or_song() {
     tube.standing.looks = true;
     tube.hear(Heard::Film("n".repeat(11), Ok(None)));
     assert!(tube.standing.looks);
+}
+
+fn tv_said(run: &Run, part: f64, muted: bool) {
+    run.sound(Sound::Volume { part, muted });
+}
+
+fn loud(zone: &Zone) -> Option<f64> {
+    zone.outputs[0].volume.as_ref()?.value
+}
+
+#[test]
+fn a_tv_is_linked_with_its_code_and_plays_on_from_there() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    assert!(!run.started().0);
+    run.at(40.0, true);
+    run.order(Order::Link(Some("0".into())));
+    run.stands(|s| s.linking == Linking::Asks);
+    run.stands(|s| s.linking == Linking::Wrong(Unlinked::Code) && s.tv.is_none());
+    run.order(Order::Link(None));
+    run.stands(|s| s.linking == Linking::No);
+    run.order(Order::Link(Some("1".into())));
+    run.told(Told::Gone);
+    run.told(Told::Tv("小米 电视".into()));
+    let (_, told) = run.voice.recv_timeout(SOON).unwrap();
+    let Told::Start(number, _, from) = told else {
+        panic!("{told:?} before the song: how loud it is here is not for the TV")
+    };
+    assert_eq!(from, 40.0);
+    run.run = number;
+    let stands = run.stands(|s| s.linking == Linking::Linked && s.tv.is_some());
+    assert_eq!(stands.tvs, [(1, "小米 电视".to_string())]);
+    run.at(41.0, true);
+    let zone = run.zone(|z| z.state == State::Playing && z.name != HERE);
+    assert_eq!(
+        (zone.name.as_str(), zone.id.as_str()),
+        ("小米 电视", OUTPUT)
+    );
+    assert_eq!(loud(&zone), None);
+    // The same one again is no other, and the next has the same name.
+    run.order(Order::Link(Some("3".into())));
+    run.stands(|s| s.linking == Linking::Linked && s.tvs.len() == 1);
+    run.order(Order::Link(Some("2".into())));
+    run.told(Told::Tv("小米 电视 2".into()));
+    run.started();
+    let stands = run.stands(|s| s.tv == Some(2));
+    assert_eq!(stands.tvs.len(), 2);
+    // Without the TV it is this computer again.
+    run.order(Order::Unlink(2));
+    assert_eq!(run.started(), (false, "a".into(), 41.0));
+    run.stands(|s| s.tv.is_none() && s.tvs.len() == 1);
+    run.order(Order::Place(Some(2)));
+    run.order(Order::Place(Some(1)));
+    run.told(Told::Tv("小米 电视".into()));
+    // They are there the next time, but nothing begins to play on one by itself.
+    let file = run.file.with_file_name("tvs.bin");
+    let sealed = std::fs::read(&file).unwrap();
+    assert!(
+        !sealed.windows(3).any(|w| w == b"one"),
+        "whoever has it plays on it"
+    );
+    let mut tube = made(&run._folder);
+    assert_eq!((tube.standing.tvs.len(), tube.standing.tv), (1, None));
+    tube.linked(Err(Unlinked::Silent));
+    assert_eq!(tube.standing.linking, Linking::Wrong(Unlinked::Silent));
+    run.end();
+}
+
+#[test]
+fn how_loud_the_tv_is_has_nothing_to_do_with_this_computer() {
+    let mut run = Run::plain();
+    run.order(Order::Link(Some("1".into())));
+    run.stands(|s| s.tv.is_some());
+    run.does(Act::Now, &["a"]);
+    run.started();
+    let volume = |to| Order::Volume {
+        output: OUTPUT.into(),
+        to,
+        ask: 1,
+    };
+    // It is not known how loud it is, so that nobody moved it either.
+    run.order(volume(90.0));
+    tv_said(&run, 0.2, false);
+    run.zone(|z| loud(z) == Some(20.0));
+    run.order(volume(30.0));
+    run.told(Told::Volume(0.3, false));
+    // On its way there.
+    tv_said(&run, 0.25, false);
+    run.order(Order::Mute {
+        output: OUTPUT.into(),
+        on: true,
+    });
+    run.told(Told::Volume(0.3, true));
+    let zone = run.zone(|z| z.muted() == Some(true));
+    assert_eq!(loud(&zone), Some(30.0));
+    // Nor is it what the browser is for.
+    run.order(Order::Compat(true));
+    run.stands(|s| s.compat);
+    let before = Kept::default().tube;
+    run.order(Order::Place(None));
+    run.told(Told::Gone);
+    run.told(Told::Volume(before.volume / 100.0, false));
+    assert!(run.started().0, "it is for this computer");
+    run.end();
+    let saved = lock(&run.saved).last().unwrap().tube;
+    assert_eq!((saved.volume, saved.muted), (before.volume, before.muted));
+}
+
+#[test]
+fn a_tv_that_is_off_is_said_and_the_song_goes_on_here() {
+    let mut run = Run::plain();
+    run.order(Order::Link(Some("1".into())));
+    run.stands(|s| s.tv.is_some());
+    run.does(Act::Now, &["a", "b"]);
+    run.started();
+    run.sound(Sound::Wrong(Why::NoScreen));
+    run.stands(|s| s.trouble == Some(Why::NoScreen) && s.tv.is_some());
+    run.told(Told::Gone);
+    run.order(Order::Place(None));
+    assert_eq!(run.started(), (false, "a".into(), 0.0));
+    run.stands(|s| s.trouble.is_none() && s.tv.is_none());
+    run.end();
 }

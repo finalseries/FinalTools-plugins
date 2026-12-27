@@ -1,8 +1,9 @@
 //! YouTube as a source. It is spoken with as with a Roon Server: the same orders come in, and the same news of one zone, its
 //! queue and its covers go out, so that the window, the strip and the hotkeys need not know the difference. What is played
 //! is kept here ([`deck`]), found on the site ([`api`], [`shelf`]), and heard through one of two voices: yt-dlp and Windows'
-//! own player ([`native`]), or the site's own page in a browser that is not seen ([`web`]). What has a film shows it in the
-//! place of the cover ([`crate::stage`]), and where the person wants to see one, a song is played as in its film.
+//! own player ([`native`]), or the site's own page in a browser that is not seen ([`web`]). A third one is a TV that the person
+//! linked ([`tv`]). What has a film shows it in the place of the cover ([`crate::stage`]), and where the person wants to see
+//! one, a song is played as in its film.
 
 pub mod api;
 pub mod deck;
@@ -12,6 +13,7 @@ mod media;
 #[allow(unsafe_code)]
 mod native;
 pub mod shelf;
+pub mod tv;
 #[allow(unsafe_code)]
 mod web;
 
@@ -33,10 +35,13 @@ pub use api::Who;
 use api::{Account, Client, Fetch, Wrong};
 use deck::{Deck, Track};
 use shelf::Shelf;
+use tv::{Screen, Site, Unlinked};
 pub use web::{close_page, move_page, next_page};
 
-/// The one output there is, and its zone.
+/// The one output there is, and its zone, wherever it is heard.
 pub const OUTPUT: &str = "youtube";
+/// What it is called while that is here.
+pub const HERE: &str = "这台电脑";
 /// Threads that fetch covers.
 const PAINTERS: usize = 4;
 /// Pressed later than this, the button for the one before starts the song anew.
@@ -72,6 +77,10 @@ pub enum Why {
     NoWeb,
     /// It plays, and cannot be made as loud as it is to be.
     NoSound,
+    /// The TV is off, or shows something else than YouTube.
+    NoScreen,
+    /// The TV was linked, and does not know of it any more.
+    Unlinked,
     Silent,
 }
 
@@ -84,6 +93,8 @@ impl Why {
             Why::TooLong => "这段太长，只有兼容模式能放",
             Why::Unplayable => "这首歌放不出来",
             Why::NoSound => "兼容模式没有声音，请重试",
+            Why::NoScreen => "电视没有回应，请打开电视上的 YouTube",
+            Why::Unlinked => "电视不认得这台电脑了，请重新连接电视",
             Why::NoWeb => "没有找到 WebView2，兼容模式不能用",
             Why::Silent => "YouTube 没有回应",
         }
@@ -110,6 +121,11 @@ pub enum Sound {
     },
     /// There is a film to be seen, or none any more.
     Film(bool),
+    /// How loud it is, where that is not decided here.
+    Volume {
+        part: f64,
+        muted: bool,
+    },
     /// It was played to the end.
     Over,
     Wrong(Why),
@@ -147,6 +163,8 @@ pub enum Heard {
     Film(String, Result<Option<Track>, Wrong>),
     /// So much of the programs that fetch songs is here, of a hundred. None once they are.
     Fetches(Option<u8>),
+    /// What became of a TV's code, for the request with this number.
+    Linked(u64, Result<Screen, Unlinked>),
     /// The person signed in, or closed the window for it.
     Account(Option<Account>),
     /// Whose page it is that asks them.
@@ -159,6 +177,16 @@ pub enum Heard {
     SignedOut,
     /// The site was asked too much, and says no to all for a while.
     Busy,
+}
+
+/// How far it is with a TV's code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Linking {
+    #[default]
+    No,
+    Asks,
+    Wrong(Unlinked),
+    Linked,
 }
 
 /// How things are, besides what a zone tells.
@@ -185,23 +213,33 @@ pub struct Standing {
     pub is_film: bool,
     /// One is to be seen.
     pub film: bool,
+    /// The TVs that were linked, by number and name, and the one it is heard on, if not here.
+    pub tvs: Vec<(u64, String)>,
+    pub tv: Option<u64>,
+    pub linking: Linking,
 }
 
 type Make = Box<dyn Fn(Sender<Input>) -> Box<dyn Voice> + Send>;
+type MakeOn = Box<dyn Fn(&Screen, Sender<Input>) -> Box<dyn Voice> + Send>;
+type Link = Arc<dyn Fn(&str) -> Result<Screen, Unlinked> + Send + Sync>;
 
 /// What it works with. Others in tests.
 pub struct Tools {
     pub fetch: Fetch,
     pub native: Make,
     pub web: Make,
+    pub tv: MakeOn,
+    /// The TV with this code.
+    pub link: Link,
     /// Opens the window to sign in with, in another one or by itself.
     pub sign_in: Box<dyn Fn(Option<Nest>, Sender<Input>) + Send>,
     /// The browser is to know nobody any more. False when it still may.
     pub forget: Box<dyn Fn() -> bool + Send>,
     /// How long nothing may be heard of a voice, [`NATIVE`] and [`WEB`].
     pub patience: (Duration, Duration),
-    /// The account's file.
+    /// The account's file, and that of the TVs.
     pub file: PathBuf,
+    pub tvs: PathBuf,
 }
 
 impl Tools {
@@ -209,14 +247,20 @@ impl Tools {
         let web = folder.join("web");
         let (own, signs) = (web.clone(), web.clone());
         let kit = Arc::new(kit::Kit::new(folder.join("tools")));
+        let fetch: Fetch = Arc::new(|a| net::ask(&a.url, &a.headers, a.body.as_deref()));
+        let site = Site::new(fetch.clone());
+        let links = site.clone();
         Tools {
-            fetch: Arc::new(|a| net::ask(&a.url, &a.headers, a.body.as_deref())),
+            fetch,
             native: Box::new(move |back| Box::new(native::Native::new(kit.clone(), back))),
             web: Box::new(move |back| Box::new(web::Web::new(own.clone(), back))),
+            tv: Box::new(move |screen, back| Box::new(tv::Tv::new(site.clone(), screen, back))),
+            link: Arc::new(move |code| tv::link(&links, code)),
             sign_in: Box::new(move |nest, back| web::sign_in(signs.clone(), nest, back)),
             forget: Box::new(move || web::forget(&web)),
             patience: (NATIVE, WEB),
             file: folder.join("account.bin"),
+            tvs: folder.join("tvs.bin"),
         }
     }
 }
@@ -231,6 +275,18 @@ fn read(file: &Path) -> Option<Account> {
 fn write(file: &Path, account: &Account) -> bool {
     let open = serde_json::to_vec(&account.0).unwrap_or_default();
     let sealed = win::seal(&open);
+    sealed.is_some_and(|sealed| std::fs::write(file, sealed).is_ok())
+}
+
+/// Whoever reads it can play something on these TVs.
+fn read_tvs(file: &Path) -> Vec<Screen> {
+    let open = std::fs::read(file).ok().and_then(|all| win::unseal(&all));
+    let all = open.and_then(|open| serde_json::from_slice(&open).ok());
+    all.unwrap_or_default()
+}
+
+fn write_tvs(file: &Path, all: &[Screen]) -> bool {
+    let sealed = win::seal(&serde_json::to_vec(all).unwrap_or_default());
     sealed.is_some_and(|sealed| std::fs::write(file, sealed).is_ok())
 }
 
@@ -287,6 +343,12 @@ pub struct Tube<W> {
     moved: Option<Instant>,
     /// When it was said that the site is asked too much.
     busy: Option<Instant>,
+    tvs: Vec<Screen>,
+    /// How loud the TV is, and whether muted, as far as it told, and when it was told to be.
+    loud: Option<(f64, bool)>,
+    louder: Option<Instant>,
+    /// Counts the codes that were asked for.
+    links: u64,
 }
 
 enum End {
@@ -331,8 +393,10 @@ impl<W: Way> Tube<W> {
         let mut deck = Deck::default();
         deck.set_shuffle(desk.kept.tube.shuffle);
         let now = Instant::now();
+        let tvs = read_tvs(&tools.tvs);
         Tube {
             standing: Standing {
+                tvs: names(&tvs),
                 compat: desk.kept.tube.compat,
                 films: desk.kept.tube.film,
                 signed: client.is_signed_in(),
@@ -372,6 +436,10 @@ impl<W: Way> Tube<W> {
             told: None,
             moved: None,
             busy: None,
+            tvs,
+            loud: None,
+            louder: None,
+            links: 0,
         }
     }
 
@@ -424,7 +492,8 @@ impl<W: Way> Tube<W> {
         }
         let (native, web) = self.tools.patience;
         // Only to begin takes that long.
-        let patience = match self.standing.compat || self.state == State::Playing {
+        let soon = self.standing.compat || self.standing.tv.is_some();
+        let patience = match soon || self.state == State::Playing {
             true => web,
             false => native,
         };
@@ -465,13 +534,11 @@ impl<W: Way> Tube<W> {
             }
             Order::Unqueue => self.queue = None,
             Order::Volume { output, to, ask } if output == OUTPUT => {
-                self.desk.kept.tube.volume = to.clamp(0.0, 100.0);
-                self.loud();
+                self.loud(Some(to.clamp(0.0, 100.0)), None);
                 self.desk.way.tell(News::Volume { ask, done: true });
             }
             Order::Mute { output, on } if output == OUTPUT => {
-                self.desk.kept.tube.muted = on;
-                self.loud();
+                self.loud(None, Some(on));
             }
             Order::Picture { key, side, ask } => {
                 let _ = self.pictures.send((key, side, ask));
@@ -480,9 +547,24 @@ impl<W: Way> Tube<W> {
                 self.standing.compat = on;
                 self.desk.kept.tube.compat = on;
                 self.desk.save_or_warn();
-                self.voice = None;
-                self.standing.fetches = None;
-                self.go_on();
+                if self.standing.tv.is_some() {
+                    // It is for when it is heard here again.
+                    self.stand();
+                } else {
+                    self.voice = None;
+                    self.standing.fetches = None;
+                    self.go_on();
+                }
+            }
+            Order::Place(tv) => self.move_to(tv),
+            Order::Link(code) => self.link(code),
+            Order::Unlink(tv) => {
+                if self.standing.tv == Some(tv) {
+                    self.move_to(None);
+                }
+                self.tvs.retain(|s| s.id != tv);
+                self.keep_tvs();
+                self.stand();
             }
             Order::Watch(on) => {
                 self.watched = on;
@@ -587,13 +669,97 @@ impl<W: Way> Tube<W> {
         self.tell();
     }
 
-    fn loud(&mut self) {
-        let own = self.desk.kept.tube;
+    /// So loud, and muted or not, where that is to be another.
+    fn loud(&mut self, to: Option<f64>, muted: Option<bool>) {
+        if self.standing.tv.is_some() {
+            // What it is here is not for the TV, nor the other way round.
+            if let (Some(voice), Some(own)) = (&mut self.voice, &mut self.loud) {
+                *own = (to.unwrap_or(own.0), muted.unwrap_or(own.1));
+                voice.volume(own.0 / 100.0, own.1);
+                self.louder = Some(Instant::now());
+            }
+            return self.tell();
+        }
+        let own = &mut self.desk.kept.tube;
+        own.volume = to.unwrap_or(own.volume);
+        own.muted = muted.unwrap_or(own.muted);
         if let Some(voice) = &mut self.voice {
             voice.volume(own.volume / 100.0, own.muted);
         }
         self.moved = Some(Instant::now());
         self.tell();
+    }
+
+    /// The same song goes on there from here on: on this TV, or on this computer.
+    fn move_to(&mut self, tv: Option<u64>) {
+        let known = tv.is_none_or(|tv| self.tvs.iter().any(|s| s.id == tv));
+        if !known || self.standing.tv == tv {
+            return;
+        }
+        self.voice = None;
+        (self.standing.tv, self.standing.fetches) = (tv, None);
+        (self.loud, self.louder) = (None, None);
+        self.go_on();
+        self.tell();
+    }
+
+    /// Asks which TV has this code. None forgets what became of the last one.
+    fn link(&mut self, code: Option<String>) {
+        self.links += 1;
+        self.standing.linking = match code {
+            None => Linking::No,
+            Some(code) => {
+                let (link, back, ask) = (self.tools.link.clone(), self.back.clone(), self.links);
+                std::thread::spawn(move || {
+                    let _ = back.send(Input::Tube(Heard::Linked(ask, link(&code))));
+                });
+                Linking::Asks
+            }
+        };
+        self.stand();
+    }
+
+    fn linked(&mut self, screen: Result<Screen, Unlinked>) {
+        let mut screen = match screen {
+            Ok(screen) => screen,
+            Err(why) => {
+                self.standing.linking = Linking::Wrong(why);
+                return self.stand();
+            }
+        };
+        self.standing.linking = Linking::Linked;
+        if let Some(before) = self.tvs.iter().position(|s| s.key == screen.key) {
+            screen.id = self.tvs.remove(before).id;
+        }
+        let name = screen.name.clone();
+        let is_free = |name: &str| self.tvs.iter().all(|s| s.name != name);
+        if !is_free(&name) {
+            let mut others = (2..).map(|n| format!("{name} {n}"));
+            screen.name = others.find(|n| is_free(n)).unwrap_or(name);
+        }
+        let (id, name) = (screen.id, screen.name.clone());
+        self.tvs.push(screen);
+        let kept = self.keep_tvs();
+        let text = match kept {
+            true => format!("已连接电视「{name}」"),
+            false => format!("已连接电视「{name}」，但没能保存，下次要重新连接"),
+        };
+        let wrong = !kept;
+        self.desk.way.tell(News::Said { text, wrong });
+        // Whoever links one wants to hear it there.
+        self.move_to(Some(id));
+        self.stand();
+    }
+
+    fn keep_tvs(&mut self) -> bool {
+        self.standing.tvs = names(&self.tvs);
+        write_tvs(&self.tools.tvs, &self.tvs)
+    }
+
+    /// Where it is heard.
+    fn place(&self) -> &str {
+        let tv = self.tvs.iter().find(|s| Some(s.id) == self.standing.tv);
+        tv.map_or(HERE, |s| &s.name)
     }
 
     /// Plays the song the deck is at.
@@ -624,15 +790,19 @@ impl<W: Way> Tube<W> {
         };
         self.as_film = own.film && !track.film;
         self.of = own.length.or(track.length);
+        let tv = self.tvs.iter().find(|s| Some(s.id) == self.standing.tv);
         let voice = self.voice.get_or_insert_with(|| {
-            let make = match self.standing.compat {
-                true => &self.tools.web,
-                false => &self.tools.native,
+            let make = match (tv, self.standing.compat) {
+                (Some(tv), _) => return (self.tools.tv)(tv, self.back.clone()),
+                (None, true) => &self.tools.web,
+                (None, false) => &self.tools.native,
             };
             make(self.back.clone())
         });
-        let loud = self.desk.kept.tube;
-        voice.volume(loud.volume / 100.0, loud.muted);
+        if tv.is_none() {
+            let loud = self.desk.kept.tube;
+            voice.volume(loud.volume / 100.0, loud.muted);
+        }
         voice.watch(self.watched);
         voice.start(self.runs, &own, from);
         self.stand();
@@ -844,9 +1014,12 @@ impl<W: Way> Tube<W> {
             }
             Heard::Fetches(part) => {
                 self.heard = Instant::now();
-                self.standing.fetches = part.filter(|_| !self.standing.compat);
+                let here = !self.standing.compat && self.standing.tv.is_none();
+                self.standing.fetches = part.filter(|_| here);
                 self.stand();
             }
+            Heard::Linked(ask, screen) if ask == self.links => self.linked(screen),
+            Heard::Linked(..) => {}
             Heard::Asks(host) => {
                 self.standing.asks = host;
                 self.stand();
@@ -898,7 +1071,8 @@ impl<W: Way> Tube<W> {
     }
 
     fn sign_out(&mut self) {
-        let web = self.standing.compat && self.voice.take().is_some();
+        let here = self.standing.tv.is_none();
+        let web = here && self.standing.compat && self.voice.take().is_some();
         let forgot = (self.tools.forget)();
         // As long as the browser may know the person, the file says so, also after the next start.
         let gone = forgot
@@ -961,6 +1135,13 @@ impl<W: Way> Tube<W> {
             Sound::Film(seen) => {
                 self.standing.film = seen;
                 self.stand();
+            }
+            Sound::Volume { part, muted } => {
+                // It tells of each step it was led through.
+                if self.standing.tv.is_some() && self.louder.is_none_or(|at| at.elapsed() > OBEYS) {
+                    self.loud = Some((part * 100.0, muted));
+                    self.tell();
+                }
             }
             Sound::Over => {
                 if self.deck.next(false) {
@@ -1078,23 +1259,28 @@ impl<W: Way> Tube<W> {
         let left = self.deck.left();
         let after: f64 = left.iter().skip(1).filter_map(|i| i.track.length).sum();
         let plays = matches!(self.state, State::Playing | State::Loading);
-        let volume = Volume {
+        let loud = match self.standing.tv {
+            Some(_) => self.loud,
+            None => Some((own.volume, own.muted)),
+        };
+        let volume = loud.map(|(value, muted)| Volume {
             kind: Some("number".into()),
             min: Some(0.0),
             max: Some(100.0),
-            value: Some(own.volume),
+            value: Some(value),
             step: Some(1.0),
-            muted: Some(own.muted),
+            muted: Some(muted),
             ..Volume::default()
-        };
+        });
+        let name = self.place();
         Zone {
             id: OUTPUT.into(),
-            name: "这台电脑".into(),
+            name: name.into(),
             state: self.state,
             outputs: vec![Output {
                 id: OUTPUT.into(),
-                name: "这台电脑".into(),
-                volume: Some(volume),
+                name: name.into(),
+                volume,
                 fitting: vec![],
                 sources: vec![],
             }],
@@ -1140,6 +1326,10 @@ impl<W: Way> Tube<W> {
             self.desk.way.tell(News::Queue { ask, items });
         }
     }
+}
+
+fn names(tvs: &[Screen]) -> Vec<(u64, String)> {
+    tvs.iter().map(|s| (s.id, s.name.clone())).collect()
 }
 
 fn lines(track: &Track) -> Lines {

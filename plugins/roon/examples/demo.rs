@@ -1,7 +1,7 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
 //! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `plain`, `youtube` (a wide picture),
-//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in). With `-panel` it is as it is in FinalTools'
+//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 
@@ -92,12 +92,14 @@ fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
     zone
 }
 
-/// What YouTube says when it plays the first song, of which there is a wide picture or only a cover.
-fn tube(wide: bool, signed: bool) -> [News; 3] {
-    let mut zone = zone(0, "这台电脑", "playing", Some(0));
+/// What YouTube says when it plays the first song, of which there is a wide picture or only a cover, here or on a TV.
+fn tube(wide: bool, signed: bool, tv: bool) -> [News; 3] {
+    let tvs = [(1, "小米 电视".to_string()), (2, "卧室 电视".to_string())];
+    let place = if tv { &tvs[0].1 } else { "这台电脑" };
+    let mut zone = zone(0, place, "playing", Some(0));
     zone["zone_id"] = json!(OUTPUT);
     zone["outputs"][0]["output_id"] = json!(OUTPUT);
-    zone["outputs"][0]["display_name"] = json!("这台电脑");
+    zone["outputs"][0]["display_name"] = json!(place);
     if wide {
         zone["now_playing"]["image_key"] = json!("wide");
     }
@@ -110,6 +112,8 @@ fn tube(wide: bool, signed: bool) -> [News; 3] {
             name: "林夜".into(),
             image: Some("4".into()),
         }),
+        tv: tv.then_some(1),
+        tvs: if tv { tvs.into() } else { vec![] },
         ..Standing::default()
     };
     [
@@ -283,7 +287,7 @@ fn main() {
         kept.tube.muted = true;
     }
     let words = match state.as_str() {
-        "words" | "youtube" | "youtube-song" | "youtube-nobody" => {
+        "words" | "youtube" | "youtube-tv" | "youtube-song" | "youtube-nobody" => {
             let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
             let lines: Vec<_> = WORDS.iter().enumerate().map(line).collect();
             Some(Words::Timed(lines.into()))
@@ -296,9 +300,10 @@ fn main() {
     };
     kept.look.lyrics = words.is_some();
     let mut tube = match state.as_str() {
-        "youtube" => Some(tube(true, true)),
-        "youtube-song" => Some(tube(false, true)),
-        "youtube-nobody" => Some(tube(false, false)),
+        "youtube" => Some(tube(true, true, false)),
+        "youtube-tv" => Some(tube(true, true, true)),
+        "youtube-song" => Some(tube(false, true, false)),
+        "youtube-nobody" => Some(tube(false, false, false)),
         _ => None,
     };
     std::thread::spawn(move || loop {

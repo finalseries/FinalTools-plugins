@@ -10,6 +10,8 @@ use windows::Win32::Networking::WinHttp::*;
 
 /// Milliseconds for finding the server, for a connection to it, and for the next bytes to go or to come.
 const WAIT: i32 = 8_000;
+/// The same for the next bytes of an answer that is told bit by bit, in which something comes twice a minute.
+const FOLLOWS: i32 = 75_000;
 /// Many times as long as the longest answer.
 const MOST: usize = 4 << 20;
 const AGENT: &str = concat!("FinalTools-roon/", env!("CARGO_PKG_VERSION"));
@@ -51,6 +53,16 @@ pub fn fetch(url: &str, most: usize, on: &mut dyn FnMut(u8)) -> Option<(u32, Vec
     all(url, &[], None, most, on)
 }
 
+/// What is at an address whose answer goes on for minutes, each part as it comes, for as long as `on` wants more. The status,
+/// once it is over.
+pub fn follow(
+    url: &str,
+    headers: &[(&'static str, String)],
+    on: &mut dyn FnMut(&[u8]) -> bool,
+) -> Option<u32> {
+    go(url, headers, None, true, &mut |_, part| on(part))
+}
+
 fn all(
     url: &str,
     headers: &[(&'static str, String)],
@@ -58,6 +70,30 @@ fn all(
     most: usize,
     on: &mut dyn FnMut(u8),
 ) -> Option<(u32, Vec<u8>)> {
+    let (mut told, mut all, mut fits) = (0, Vec::new(), true);
+    let status = go(url, headers, body, false, &mut |whole, part| {
+        all.extend_from_slice(part);
+        fits = all.len() <= most;
+        let there = (all.len() as u64 * 100).checked_div(whole.into());
+        let there = there.map_or(0, |t| t.min(100) as u8);
+        if there > told {
+            told = there;
+            on(there);
+        }
+        fits
+    })?;
+    fits.then_some((status, all))
+}
+
+/// Asks, and hands over each part of the answer with how long all of it is, if that was said. With `slow` they are whatever is
+/// there by then.
+fn go(
+    url: &str,
+    headers: &[(&'static str, String)],
+    body: Option<&[u8]>,
+    slow: bool,
+    on: &mut dyn FnMut(u32, &[u8]) -> bool,
+) -> Option<u32> {
     let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
     let (agent, host) = (HSTRING::from(AGENT), HSTRING::from(host));
     let path = HSTRING::from(format!("/{path}"));
@@ -78,10 +114,12 @@ fn all(
         let access = WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
         let none = PCWSTR::null();
         let session = Handle::new(WinHttpOpen(&agent, access, none, none, 0))?;
-        WinHttpSetTimeouts(session.0, WAIT, WAIT, WAIT, WAIT).ok()?;
-        // Smaller answers where the server has them. Without it they come as they are.
+        let comes = if slow { FOLLOWS } else { WAIT };
+        WinHttpSetTimeouts(session.0, WAIT, WAIT, WAIT, comes).ok()?;
+        // Smaller answers where the server has them. Without it they come as they are, and at once.
         let packed = WINHTTP_DECOMPRESSION_FLAG_GZIP.to_ne_bytes();
-        let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_DECOMPRESSION, Some(&packed));
+        let packs = WINHTTP_OPTION_DECOMPRESSION;
+        let _ = !slow && WinHttpSetOption(Some(session.0), packs, Some(&packed)).is_ok();
         let port = INTERNET_DEFAULT_HTTPS_PORT;
         let connection = Handle::new(WinHttpConnect(session.0, &host, port, 0))?;
         let secure = WINHTTP_FLAG_SECURE;
@@ -111,25 +149,20 @@ fn all(
         let to = Some((&raw mut whole).cast());
         size = size_of::<u32>() as u32;
         let _ = WinHttpQueryHeaders(request.0, what, none, to, &mut size, null_mut());
-        let mut told = 0;
-        let mut body = Vec::new();
         let mut part = vec![0u8; 64 << 10];
         loop {
+            // As much as there is: a read waits until all it has room for came.
+            let mut room = part.len() as u32;
+            if slow {
+                WinHttpQueryDataAvailable(request.0, &mut room).ok()?;
+                room = room.min(part.len() as u32);
+            }
             let mut came = 0;
-            let room = part.len() as u32;
-            WinHttpReadData(request.0, part.as_mut_ptr().cast(), room, &mut came).ok()?;
-            if came == 0 {
-                return Some((status, body));
+            if room > 0 {
+                WinHttpReadData(request.0, part.as_mut_ptr().cast(), room, &mut came).ok()?;
             }
-            body.extend_from_slice(&part[..came as usize]);
-            if body.len() > most {
-                return None;
-            }
-            let there = (body.len() as u64 * 100).checked_div(whole.into());
-            let there = there.map_or(0, |t| t.min(100) as u8);
-            if there > told {
-                told = there;
-                on(there);
+            if came == 0 || !on(whole, &part[..came as usize]) {
+                return Some(status);
             }
         }
     }
