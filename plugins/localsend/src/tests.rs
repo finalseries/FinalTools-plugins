@@ -351,7 +351,10 @@ impl Raw {
     }
 
     fn ask(&mut self, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
-        let answer = self.client.ask(path, Load::Json(body), None).unwrap();
+        let answer = self
+            .client
+            .ask(path, Load::Json(body.to_vec()), None)
+            .unwrap();
         (answer.status, answer.body)
     }
 

@@ -45,7 +45,8 @@ pub enum Failure {
 /// What goes with a request.
 pub enum Load<'a> {
     Nothing,
-    Json(&'a [u8]),
+    // Release the request after writing it, even if a person takes a long time to answer.
+    Json(Vec<u8>),
     /// So many bytes, and who is told how many of them went.
     File(&'a mut dyn Read, u64, &'a mut dyn FnMut(u64)),
 }
@@ -160,7 +161,7 @@ fn exchange(
     let mut sent = to.write_all(head.as_bytes());
     match load {
         Load::Nothing => {}
-        Load::Json(text) => sent = sent.and_then(|()| to.write_all(text)),
+        Load::Json(text) => sent = sent.and_then(|()| to.write_all(&text)),
         Load::File(from, mut left, tell) => {
             let mut piece = vec![0; PIECE];
             while left > 0 && sent.is_ok() {
