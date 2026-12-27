@@ -1,4 +1,4 @@
-//! The plug-in's program. FinalTools starts it without arguments, and it starts itself again for the other three roles
+//! The plug-in's program. FinalTools starts it without arguments, and it starts itself again for the other four roles
 //! (`lib.rs`).
 #![windows_subsystem = "windows"]
 
@@ -9,6 +9,7 @@ fn main() {
         Some(preview::READ) => safe_read::worker::run(preview::DECODERS),
         Some(preview::SHOW) => preview::show(arguments.get(1).map(Into::into)),
         Some(preview::OPEN) => preview::open(&arguments[1..]),
+        Some(preview::COPY) => preview::copy(),
         _ => ft_plugin_guest::run::<preview::Preview>(),
     }
 }

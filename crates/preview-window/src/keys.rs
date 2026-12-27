@@ -10,6 +10,20 @@ pub enum Key {
     Tab,
 }
 
+/// The character on a key of this number, whatever the keyboard or an input method makes of it: a digit, a capital letter,
+/// `+` or `-`. <https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes>
+pub fn character(code: u16) -> Option<char> {
+    const DIGITS: u16 = b'0' as u16;
+    Some(match code {
+        0x30..=0x39 | 0x41..=0x5A => char::from(code as u8),
+        // Of the keys beside the others.
+        0x60..=0x69 => char::from((code - 0x60 + DIGITS) as u8),
+        0x6B | 0xBB => '+',
+        0x6D | 0xBD => '-',
+        _ => return None,
+    })
+}
+
 /// What has the focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Focus {
@@ -113,6 +127,19 @@ mod tests {
         assert_eq!(first(Key::Esc, Focus::Field, layers), Does::LeaveFull);
         layers.full = false;
         assert_eq!(first(Key::Esc, Focus::Field, layers), Does::Close);
+    }
+
+    #[test]
+    fn both_keys_of_a_character_are_that() {
+        for (code, is) in [(0x30, '0'), (0x60, '0'), (0x31, '1'), (0x61, '1')] {
+            assert_eq!(character(code), Some(is));
+        }
+        assert_eq!((character(0x6B), character(0xBB)), (Some('+'), Some('+')));
+        assert_eq!((character(0x6D), character(0xBD)), (Some('-'), Some('-')));
+        assert_eq!((character(0x43), character(0x69)), (Some('C'), Some('9')));
+        for none in [0x20, 0x25, 0x3A, 0x40, 0x5B, 0x6A, 0x70, 0xBC] {
+            assert_eq!(character(none), None);
+        }
     }
 
     #[test]

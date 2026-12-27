@@ -31,6 +31,44 @@ pub enum Motion {
     End,
 }
 
+/// What the mouse does on the content, or a finger. Places are in units, from its upper left corner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hand {
+    /// The left button went down there; whatever `Move`s until `Up` is with it held.
+    Down(f32, f32),
+    Move(f32, f32),
+    Up,
+    /// Down for the second time, soon after the first.
+    Twice(f32, f32),
+    /// The wheel was turned there: more than 0 away from the person.
+    Wheel {
+        at: (f32, f32),
+        notches: f32,
+    },
+    /// A finger moved it by so much.
+    Pan(f32, f32),
+    /// Two fingers are so many times as far from each other, with that in the middle.
+    Pinch {
+        at: (f32, f32),
+        times: f32,
+    },
+}
+
+/// A button of the content's own. It is below it, and as long as the content is there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    /// What it does, and its key.
+    pub name: String,
+    /// One of the signs Windows has, or a few letters.
+    pub sign: &'static str,
+}
+
+/// No content has more buttons.
+pub const OWN: usize = 8;
+
+/// Of one notch of the wheel, in units.
+const NOTCH: f32 = 72.0;
+
 /// What came of something the person did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Did {
@@ -39,6 +77,10 @@ pub enum Did {
     Redraw,
     /// It does, and the person likes it so: of what, and how.
     Like(String, i64),
+    /// It may look different, and this is to be said of it: seen on the last line for a while, and read aloud.
+    Say(String),
+    /// The same, but whoever sees it sees it already: it is only read aloud.
+    Aloud(String),
 }
 
 pub trait Body {
@@ -79,7 +121,42 @@ pub trait Body {
         Did::Nothing
     }
 
-    /// The wheel, in units: more than 0 towards the end.
+    /// What it does with the mouse. By itself it is moved up and down.
+    fn hand(&mut self, hand: Hand) -> Did {
+        match hand {
+            Hand::Wheel { notches, .. } => self.scrolled(-notches * NOTCH),
+            Hand::Pan(_, by) => self.scrolled(-by),
+            _ => Did::Nothing,
+        }
+    }
+
+    /// A key with a character on it: a digit, a capital letter, `+` or `-`, whatever the keyboard or the input method makes of
+    /// it. With Ctrl wherever the focus is but in a field, and without if the content has it.
+    fn typed(&mut self, _key: char, _ctrl: bool) -> Did {
+        Did::Nothing
+    }
+
+    /// Up to [`OWN`], in the order they are seen.
+    fn buttons(&self) -> Vec<Own> {
+        Vec::new()
+    }
+
+    /// The button with this number was pressed.
+    fn press(&mut self, _button: usize) -> Did {
+        Did::Nothing
+    }
+
+    /// What is seen beside the buttons: how large it is, where one is in it.
+    fn line(&self) -> String {
+        String::new()
+    }
+
+    /// What there is to say of it above it, as long as it is there: a line each.
+    fn notes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// In units: more than 0 towards the end.
     fn scrolled(&mut self, _by: f32) -> Did {
         Did::Nothing
     }

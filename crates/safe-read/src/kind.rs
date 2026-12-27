@@ -17,10 +17,12 @@ pub enum Format {
     Zip,
     Heic,
     Avif,
+    /// By its extension alone: its beginning is too short to tell it by.
+    Ico,
 }
 
 impl Format {
-    pub const ALL: [Format; 10] = [
+    pub const ALL: [Format; 11] = [
         Format::Png,
         Format::Jpeg,
         Format::Gif,
@@ -31,6 +33,7 @@ impl Format {
         Format::Zip,
         Format::Heic,
         Format::Avif,
+        Format::Ico,
     ];
 
     pub fn name(self) -> &'static str {
@@ -45,13 +48,14 @@ impl Format {
             Format::Zip => "ZIP",
             Format::Heic => "HEIC",
             Format::Avif => "AVIF",
+            Format::Ico => "ICO",
         }
     }
 
     /// The extensions its files have.
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
-            Format::Png => &["png"],
+            Format::Png => &["png", "apng"],
             Format::Jpeg => &["jpg", "jpeg", "jpe", "jfif"],
             Format::Gif => &["gif"],
             Format::WebP => &["webp"],
@@ -61,6 +65,7 @@ impl Format {
             Format::Zip => &["zip"],
             Format::Heic => &["heic", "heif", "hif"],
             Format::Avif => &["avif"],
+            Format::Ico => &["ico"],
         }
     }
 
