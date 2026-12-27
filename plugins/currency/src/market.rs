@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::money::{by_code, COINS};
 use crate::typed::Money;
@@ -16,6 +16,12 @@ pub enum Market {
     CoinGecko,
     /// The price alone.
     Coinbase,
+}
+
+impl Serialize for Market {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Market {
@@ -60,11 +66,18 @@ pub struct Coin {
     pub week_at: i64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl Serialize for Coin {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.price, self.change, &self.week, self.week_at).serialize(serializer)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Prices {
     pub source: Market,
     /// When they were fetched, in seconds since 1970.
     pub at: i64,
+    #[serde(rename = "usd")]
     of: BTreeMap<&'static str, Coin>,
 }
 
@@ -160,12 +173,6 @@ impl Prices {
         }
     }
 
-    pub fn to_json(&self) -> Value {
-        let coin = |c: &Coin| json!([c.price, c.change, c.week, c.week_at]);
-        let of: BTreeMap<&str, Value> = self.of.iter().map(|(k, c)| (*k, coin(c))).collect();
-        json!({ "source": self.source.name(), "at": self.at, "usd": of })
-    }
-
     pub fn from_json(kept: &Value) -> Option<Prices> {
         let source = kept["source"].as_str()?;
         let source = Market::ALL.into_iter().find(|s| s.name() == source)?;
@@ -193,6 +200,7 @@ impl Prices {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Prices of all coins: these, and 10 for the others, each 2 % up on the day and rising through the week.
     pub fn body(prices: &[(&str, f64)]) -> Vec<u8> {
@@ -225,14 +233,14 @@ pub mod tests {
         assert_eq!((coin.price, coin.change), (49326.0, Some(2.04)));
         assert_eq!(coin.week.len(), 168);
         assert_eq!(prices.coin(money("USD")), None);
-        assert_eq!(Prices::from_json(&prices.to_json()), Some(prices));
+        assert_eq!(Prices::from_json(&json!(prices)), Some(prices));
 
         let rates: BTreeMap<&str, &str> = COINS.iter().map(|c| (c.code, "0.00002")).collect();
         let body = json!({ "data": { "currency": "USD", "rates": rates } }).to_string();
         let prices = Prices::read(Market::Coinbase, body.as_bytes(), 7).unwrap();
         let coin = prices.coin(money("ETH")).unwrap();
         assert!((coin.price - 50000.0).abs() < 1e-6 && coin.week.is_empty());
-        assert_eq!(Prices::from_json(&prices.to_json()), Some(prices));
+        assert_eq!(Prices::from_json(&json!(prices)), Some(prices));
     }
 
     #[test]
