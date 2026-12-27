@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "display"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -982,7 +982,7 @@ dependencies = [
 
 [[package]]
 name = "editor"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "input-check"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -4966,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
