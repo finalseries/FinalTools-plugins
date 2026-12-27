@@ -380,6 +380,7 @@ impl Session {
         if !matches!(self.view.state, State::Content(_)) {
             self.view.state = State::Content(Content {
                 coming: true,
+                format: self.format,
                 ..Content::default()
             });
         }

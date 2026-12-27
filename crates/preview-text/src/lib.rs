@@ -4,12 +4,21 @@
 //!   are, up to [`LIMIT`].
 //! - [`encoding`]: where the text is shown. Which encoding the bytes are in, and what they say in that or in another one,
 //!   without the file being read again.
+//! - [`body`]: how it is seen in a window. The text is read beside the thread that draws (`doc`), coloured by the look of it
+//!   (`lex`), and laid out only as far as it is seen (`line`, `page`).
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod body;
+mod character;
 mod decoder;
+mod doc;
 pub mod encoding;
 mod guess;
 pub mod kind;
+mod lex;
+mod line;
+mod page;
+mod side;
 
 pub use decoder::{Text, LIMIT};

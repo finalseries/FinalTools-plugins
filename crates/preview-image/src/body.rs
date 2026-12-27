@@ -274,7 +274,7 @@ impl body::Body for Body {
                 let at = self.at((x, y));
                 self.seen(|zoom| zoom.turn(at))
             }
-            Hand::Wheel { at, notches } => {
+            Hand::Wheel { at, notches, .. } => {
                 let at = self.at(at);
                 self.seen(|zoom| zoom.step(notches.into(), Some(at)))
             }
@@ -303,6 +303,7 @@ impl body::Body for Body {
         let own = |(name, sign): (&str, _)| Own {
             name: name.into(),
             sign,
+            on: false,
         };
         BUTTONS.map(own).into()
     }
@@ -433,7 +434,7 @@ mod tests {
         let mut content = Content {
             parts: vec![part(&sheet, 0, 10)],
             coming: true,
-            partial: None,
+            ..Content::default()
         };
         let mut body = body(&content);
         assert_eq!(body.natural(), Some((30, 40)));

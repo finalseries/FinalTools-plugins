@@ -67,7 +67,7 @@ impl Stage {
             let picture = make(Copier::new(WORKER.into(), "--copy"));
             let setup = Setup {
                 config,
-                make: Box::new(move |content, _| picture(content)),
+                make: Box::new(move |new| picture(new.content)),
                 opener: WORKER.into(),
                 open: "--open",
                 said: Box::new(|_| {}),

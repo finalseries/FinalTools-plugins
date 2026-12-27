@@ -2,6 +2,7 @@
 //! there in a fifth of the time the card's driver takes, and with a quarter of its memory. A format that moves may want the
 //! other; only this file would know.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use windows::core::{w, Interface, Result};
@@ -26,7 +27,9 @@ pub(crate) struct Tools {
     drawing: ID2D1Device,
     title: IDWriteTextFormat,
     plain: IDWriteTextFormat,
-    writing: IDWriteFactory,
+    pub writing: IDWriteFactory,
+    /// For [`crate::code`], in the size it was asked for last.
+    pub code: RefCell<Option<(f32, IDWriteTextFormat)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +83,7 @@ impl Tools {
                 title: format(18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 plain: format(14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 writing,
+                code: RefCell::default(),
                 device,
             }))
         }
@@ -185,7 +189,11 @@ impl Canvas {
     }
 
     pub fn painter<'a>(&'a self, look: &'a Look) -> Painter<'a> {
-        Painter { canvas: self, look }
+        Painter {
+            canvas: self,
+            look,
+            brushes: RefCell::default(),
+        }
     }
 }
 
@@ -193,9 +201,30 @@ impl Canvas {
 pub struct Painter<'a> {
     canvas: &'a Canvas,
     pub look: &'a Look,
+    brushes: RefCell<Vec<(Color, ID2D1SolidColorBrush)>>,
 }
 
 impl Painter<'_> {
+    pub(crate) fn tools(&self) -> &Tools {
+        &self.canvas.tools
+    }
+
+    pub(crate) fn context(&self) -> &ID2D1DeviceContext {
+        &self.canvas.context
+    }
+
+    /// One for each colour as long as this is there, for what has many of the same.
+    pub(crate) fn brush(&self, with: Color) -> Option<ID2D1SolidColorBrush> {
+        let mut brushes = self.brushes.borrow_mut();
+        if let Some((_, brush)) = brushes.iter().find(|(of, _)| *of == with) {
+            return Some(brush.clone());
+        }
+        // SAFETY: only makes one.
+        let brush = unsafe { self.context().CreateSolidColorBrush(&color(with), None) }.ok()?;
+        brushes.push((with, brush.clone()));
+        Some(brush)
+    }
+
     pub fn fill(&self, area: Area, with: Color) {
         // SAFETY: between `BeginDraw` and `EndDraw`, which says what went wrong.
         unsafe {
