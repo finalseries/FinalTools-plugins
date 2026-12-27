@@ -137,17 +137,17 @@ impl Placement {
     }
 }
 
+/// How many lines the window has in `height` pixels, at most all of them.
+fn lines_in(s: SurfaceSpec, dpi: Dpi, height: i32) -> u32 {
+    (1..=s.max_lines).rev().find(|&lines| dpi.px(s.height_dip(lines)) <= height).unwrap_or(0)
+}
+
 /// Width, maximum height and line count for one monitor: W scaled, narrowed to the work area (WIN-06); the
 /// line count reduced until the window fits the work-area height.
 fn size_on(s: SurfaceSpec, m: &MonitorInfo) -> (i32, i32, u32) {
     let width = m.dpi.px(s.width_dip).min(m.work.width());
-    let mut lines = s.max_lines;
-    let mut height = m.dpi.px(s.height_dip(lines));
-    while height > m.work.height() && lines > 0 {
-        lines -= 1;
-        height = m.dpi.px(s.height_dip(lines));
-    }
-    (width, height.min(m.work.height()), lines)
+    let lines = lines_in(s, m.dpi, m.work.height());
+    (width, m.dpi.px(s.height_dip(lines)).min(m.work.height()), lines)
 }
 
 /// In the middle of the work area, across and down. Down it is the window at its full height that is in the middle: the input
@@ -163,10 +163,11 @@ fn centred(s: SurfaceSpec, index: usize, m: &MonitorInfo) -> Placement {
 /// types in stays at its height on the screen: the window grows to both sides, as far as the work area goes, and down to its
 /// end. Never smaller than it was.
 pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
-    let (width, max_height, max_lines) = size_on(to, m);
+    let (width, max_height, _) = size_on(to, m);
     let width = width.max(p.width);
     let x = (p.x + (p.width - width) / 2).min(m.work.right - width).max(m.work.left);
     let max_height = max_height.min(m.work.bottom - p.y).max(p.max_height);
+    let max_lines = lines_in(to, m.dpi, max_height);
     Placement { surface: to, x, width, max_height, max_lines, ..*p }
 }
 

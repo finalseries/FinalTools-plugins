@@ -431,5 +431,8 @@ mod tests {
         assert_eq!(tree.lines, old.lines);
         assert!(tree.offers_press("play"));
         assert!(!tree.offers_press("next"));
+        assert!(tree.fits(3));
+        let bare = Strip { picture: 0, ..strip() };
+        assert!(bare.fits(0) && bare.blocks().fits(0), "without a picture its box is blank");
     }
 }

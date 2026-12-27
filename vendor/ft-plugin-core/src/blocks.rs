@@ -228,7 +228,6 @@ impl Layout {
     pub fn fits(&self, len: usize) -> bool {
         if len > MAX_PICTURE
             || self.images.len() > MAX_IMAGES
-            || self.images.contains(&0)
             || self.images.iter().copied().map(u64::from).sum::<u64>() != len as u64
             || self.lines.len() > MAX_LINES
             || !self.lines.is_sorted_by_key(|l| l.at)
@@ -353,6 +352,8 @@ mod tests {
         tree.images = vec![12, 2];
         assert!(tree.fits(14));
         assert!(!tree.fits(12));
+        tree.images = vec![0, 2];
+        assert!(tree.fits(2), "one of no bytes leaves its box blank");
         tree.images = vec![12];
         assert!(!tree.fits(12));
         tree.images = vec![1, 65537];
