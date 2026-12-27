@@ -44,6 +44,10 @@ pub struct Strip {
     /// In the order they stand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<Button>,
+    /// `choice` and `buttons` are there only while the pointer is on the strip. Until then the label of `choice` is all that
+    /// stands in their place, as plain text. An older host shows them always.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub quiet: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -195,7 +199,12 @@ impl Strip {
         let icon = |icon, strong, disabled| Node::new(Kind::Icon { icon, mask: None, strong, disabled }).fixed(if strong { 32 } else { 28 });
         controls.extend(self.buttons.iter().map(|b| icon(b.icon, b.strong, !b.enabled).click(Click::Press(b.id.clone()))));
         controls.push(icon(Icon::Expand, false, false).click(Click::Open));
-        let mut body = vec![Node::row(10, vec![meta, Node::row(5, controls)]).high(38)];
+        let mut controls = Node::row(5, controls);
+        if self.quiet {
+            let place = self.choice.as_ref().map(|c| Node::text(&c.label, Style::Secondary));
+            controls = Node::hover(Node::row(0, place.into_iter().collect()), controls);
+        }
+        let mut body = vec![Node::row(10, vec![meta, controls]).high(38)];
         if self.progress.is_some_and(|p| p.of > 0) {
             body.push(Node::new(Kind::Progress { times: true, remaining: false }).high(11));
         }
@@ -227,6 +236,7 @@ impl Strip {
                 && self.lines.is_empty()
                 && self.buttons.is_empty()
                 && self.choice.is_none()
+                && !self.quiet
                 && self.progress.is_none();
         }
         let items = self.choice.as_ref().map_or(&[][..], |c| &c.items);
@@ -317,6 +327,7 @@ mod tests {
                 }],
             }),
             buttons: vec![button("back", Icon::Previous), button("play", Icon::Pause)],
+            quiet: false,
         }
     }
 
@@ -392,6 +403,36 @@ mod tests {
         assert!(Act::Sought { at: 1 }.gives_way(&Act::Sought { at: 2 }));
         let press = Act::Pressed { button: "next".into() };
         assert!(!press.gives_way(&press), "two presses are two");
+    }
+
+    #[test]
+    fn a_quiet_strip_has_its_buttons_under_the_pointer_only() {
+        let split = |s: &Strip| {
+            let mut found = None;
+            s.blocks().root.visit(&mut |n| {
+                if let Kind::Hover { idle, over } = &n.kind {
+                    found = Some((idle.clone(), over.clone()));
+                }
+            });
+            found
+        };
+        assert!(split(&strip()).is_none());
+        let quiet = Strip { quiet: true, ..strip() };
+        assert!(quiet.fits(3) && quiet.blocks().fits(3));
+        let (idle, over) = split(&quiet).unwrap();
+        let clicks = |n: &Node| {
+            let mut all = 0;
+            n.visit(&mut |n| all += usize::from(n.click.is_some()));
+            all
+        };
+        // The place, two buttons and the one that opens the panel.
+        assert_eq!((clicks(&idle), clicks(&over)), (0, 4));
+        assert!(Strip { choice: None, ..quiet.clone() }.blocks().fits(3));
+        // It is not sent when it is not so: an older host is told nothing new.
+        let sent = |s: &Strip| serde_json::to_value(s).unwrap().get("quiet").cloned();
+        assert_eq!((sent(&strip()), sent(&quiet)), (None, Some(true.into())));
+        let layout = Some(Box::new(quiet.blocks().into_owned()));
+        assert!(!Strip { layout, picture: 3, quiet: true, ..Strip::default() }.fits(3), "a layout says it itself");
     }
 
     #[test]
