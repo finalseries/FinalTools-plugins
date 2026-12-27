@@ -60,6 +60,11 @@ impl Laid {
         spot.map_or((0., 0.), |p| (f32::from(p.x), f32::from(p.y)))
     }
 
+    fn wrap(&self, n: usize) -> usize {
+        let end = self.line.wrap_boundaries()[n];
+        self.line.runs()[end.run_ix].glyphs[end.glyph_ix].index
+    }
+
     /// The boxes of a part: left, right and row. `on` is a selection that goes on in the next line.
     fn rows(&self, range: Range<usize>, row: f32, on: bool) -> Vec<(f32, f32, usize)> {
         let nth = |y: f32| (y / row).round() as usize;
@@ -71,14 +76,112 @@ impl Laid {
             let b = if n == last {
                 to + if on { 6. } else { 0. }
             } else {
-                let end = &self.line.wrap_boundaries()[n];
-                let end = self.line.runs()[end.run_ix].glyphs[end.glyph_ix].index;
-                let end = self.line.position_for_index(end, px(row));
+                let end = self.line.position_for_index(self.wrap(n), px(row));
                 end.map_or(0., |p| f32::from(p.x))
             };
             (a, b, n)
         });
         boxes.filter(|(a, b, _)| b > a).collect()
+    }
+
+    // Like GPUI's x_for_index, take the first matching glyph in paint order. Only
+    // the queries increase. Even with RTL runs, a skipped glyph cannot match later.
+    fn across(&self) -> impl FnMut(usize) -> f32 + '_ {
+        let mut glyphs = self
+            .line
+            .runs()
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .peekable();
+        move |at| {
+            while let Some(glyph) = glyphs.peek() {
+                if glyph.index >= at {
+                    return glyph.position.x.into();
+                }
+                glyphs.next();
+            }
+            self.line.unwrapped_layout.width.into()
+        }
+    }
+
+    // A failed layout may be empty. Unordered wraps and rows that don't round-trip
+    // through spot's pixel coordinates also need the original GPUI lookups.
+    fn can_scan(&self, last: usize, row: f32) -> bool {
+        if last > self.line.len() {
+            return false;
+        }
+        let mut start = 0;
+        for n in 0..self.line.wrap_boundaries().len() {
+            let end = self.wrap(n);
+            if last <= end {
+                break;
+            }
+            let next = n + 1;
+            if end <= start || ((next as f32 * row) / row).round() as usize != next {
+                return false;
+            }
+            start = end;
+        }
+        true
+    }
+
+    /// Walk the line once for the hits, then paint the selection over them.
+    fn highlights(
+        &self,
+        hits: Vec<Range<usize>>,
+        selection: Option<(Range<usize>, bool)>,
+        row: f32,
+        mut paint: impl FnMut(f32, f32, usize, Hsla),
+    ) {
+        let last = hits
+            .last()
+            .map(|r| r.end)
+            .max(selection.as_ref().map(|(r, _)| r.end));
+        let Some(last) = last else { return };
+        let hits = hits.into_iter().map(|r| (r, theme::found(), false));
+        let marks = hits.chain(selection.map(|(r, on)| (r, theme::selection(), on)));
+        if !self.can_scan(self.shown(last), row) {
+            for (range, color, on) in marks {
+                for (a, b, n) in self.rows(range, row, on) {
+                    paint(a, b, n, color);
+                }
+            }
+            return;
+        }
+
+        let wraps = self.line.wrap_boundaries().len();
+        let mut x = self.across();
+        let mut left = x(0);
+        let (mut n, mut at) = (0, 0);
+        for (range, color, on) in marks {
+            let (from, to) = (self.shown(range.start), self.shown(range.end));
+            if from < at {
+                // The selection can start before the last hit.
+                x = self.across();
+                left = x(0);
+                n = 0;
+            }
+            at = to;
+            // position_for_index puts the wrap byte itself on the preceding row.
+            while n < wraps && from > self.wrap(n) {
+                left = x(self.wrap(n));
+                n += 1;
+            }
+            let mut a = x(from) - left;
+            while n < wraps && to > self.wrap(n) {
+                let right = x(self.wrap(n));
+                if right - left > a {
+                    paint(a, right - left, n, color);
+                }
+                left = right;
+                n += 1;
+                a = 0.;
+            }
+            let b = x(to) - left + if on { 6. } else { 0. };
+            if b > a {
+                paint(a, b, n, color);
+            }
+        }
     }
 }
 
@@ -722,10 +825,8 @@ impl PlainView {
         while y < height && line < self.buffer.lines().len() {
             let top = bounds.top() + px(y);
             let tall = self.height(line, window);
-            let mut marks = Vec::new();
-            for hit in found(&self.buffer.lines()[line], &finding) {
-                marks.push((hit, theme::found(), false));
-            }
+            let hits = found(&self.buffer.lines()[line], &finding);
+            let mut selected = None;
             if !selection.is_empty() && (selection.start.line..=selection.end.line).contains(&line)
             {
                 let from = if line == selection.start.line {
@@ -739,15 +840,13 @@ impl PlainView {
                 } else {
                     selection.end.at
                 };
-                marks.push((from..to, theme::selection(), whole));
+                selected = Some((from..to, whole));
             }
             let laid = self.lay(line, window);
-            for (range, color, on) in marks {
-                for (a, b, n) in laid.rows(range, row, on) {
-                    let at = point(left + px(a), top + px(n as f32 * row));
-                    window.paint_quad(fill(Bounds::new(at, size(px(b - a), px(row))), color));
-                }
-            }
+            laid.highlights(hits, selected, row, |a, b, n, color| {
+                let at = point(left + px(a), top + px(n as f32 * row));
+                window.paint_quad(fill(Bounds::new(at, size(px(b - a), px(row))), color));
+            });
             let at = point(left, top);
             let _ = laid
                 .line
@@ -925,6 +1024,86 @@ impl Render for PlainView {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    fn check_highlights(
+        laid: &Laid,
+        row: f32,
+        hits: Vec<Range<usize>>,
+        selection: Range<usize>,
+        on: bool,
+    ) {
+        let mut expected = Vec::new();
+        for hit in &hits {
+            for (a, b, n) in laid.rows(hit.clone(), row, false) {
+                expected.push((a, b, n, theme::found()));
+            }
+        }
+        for (a, b, n) in laid.rows(selection.clone(), row, on) {
+            expected.push((a, b, n, theme::selection()));
+        }
+        let mut actual = Vec::new();
+        laid.highlights(hits, Some((selection, on)), row, |a, b, n, color| {
+            actual.push((a, b, n, color))
+        });
+        assert_eq!(actual, expected);
+    }
+
+    #[gpui::test]
+    fn highlights_match_gpui_at_wraps_and_when_the_selection_goes_back(cx: &mut TestAppContext) {
+        let text = "abc 123 xyz ".repeat(20);
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(&text, false, cx));
+        view.update_in(cx, |v, window, _| {
+            v.bounds.size.width = px(180.);
+            v.laid.clear();
+            let row = v.row();
+            let laid = v.lay(0, window);
+            assert!(laid.can_scan(text.len(), row));
+            let end = laid.wrap(0);
+            check_highlights(laid, row, vec![0..end, end..text.len()], 1..end, false);
+            check_highlights(laid, row, found(&text, "abc"), 0..text.len(), true);
+        });
+    }
+
+    #[test]
+    fn highlights_when_shaping_failed() {
+        let laid = Laid {
+            line: WrappedLine::default(),
+            tabs: vec![(0, 3)],
+        };
+        check_highlights(&laid, 24., vec![0..1, 1..2], 0..2, true);
+    }
+
+    #[test]
+    #[ignore = "uses the Windows fonts on this computer"]
+    fn highlights_with_directwrite() {
+        use gpui::Platform;
+        let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
+        let mut app = TestAppContext::build_with_text_system(
+            gpui::TestDispatcher::new(0),
+            None,
+            platform.text_system(),
+        );
+        let text = "a\t中文 👩🏽‍💻 אבג مرحبا e\u{301} ".repeat(20);
+        let (view, cx) = app.add_window_view(|_, cx| PlainView::new(&text, false, cx));
+        view.update_in(cx, |v, window, cx| {
+            v.go_to(Place { line: 0, at: 2 }, cx);
+            v.replace_and_mark_text_in_range(None, "輸入", None, window, cx);
+            for zoom in [0.75, 1., 1.5] {
+                v.zoom = zoom;
+                v.bounds.size.width = px(300.);
+                v.laid.clear();
+                let row = v.row();
+                let laid = v.lay(0, window);
+                assert!(laid.line.runs().len() > 1);
+                assert!(!laid.line.wrap_boundaries().is_empty());
+                let hits = text
+                    .char_indices()
+                    .map(|(i, c)| i..i + c.len_utf8())
+                    .collect();
+                check_highlights(laid, row, hits, 1..text.len(), true);
+            }
+        });
+    }
 
     #[gpui::test]
     fn tab_offsets_and_clicks(cx: &mut TestAppContext) {
