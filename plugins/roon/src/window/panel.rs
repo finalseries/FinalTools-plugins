@@ -5,25 +5,21 @@
 use ft_plugin_guest::core::ui::{Event, Kind as Component, Node, Tree};
 use ft_plugin_guest::Remote;
 use gpui::{
-    linear_color_stop, linear_gradient, Animation, AnimationExt, AnyElement, ClickEvent,
-    FontWeight, Keystroke, Modifiers, MouseDownEvent,
+    linear_color_stop, linear_gradient, AnyElement, ClickEvent, FontWeight, Keystroke, Modifiers,
+    MouseDownEvent,
 };
 use own_window::hosted::{Stand, LARGE};
 
 use super::icons::{self, icon};
 use super::list::{faint, kind, note};
 use super::over::{rule, sheet, small};
-use super::parts::{bar, button, cover, shadow, time, tip};
+use super::parts::{bar, button, shadow, time, tip};
+use super::source::{Shape, Turn};
 use super::words::Sung;
 use super::*;
 use crate::finder::Kind;
 use crate::zones::{Output, State, Zone};
 
-/// What plays, and the cover there.
-const LEFT: f32 = 408.;
-const COVER: f32 = 276.;
-/// The cover while it does not play.
-const LESS: f32 = 254.;
 /// What is not a list of rows is no wider.
 const PAGE: f32 = 560.;
 /// From one page of rows to the next.
@@ -58,10 +54,11 @@ pub(super) struct Panel {
     /// Of what was found, only these.
     pub only: Option<Kind>,
     pub sung: Sung,
+    pub turn: Turn,
 }
 
 impl Panel {
-    pub fn new(place: Place, lyrics: bool) -> Panel {
+    pub fn new(place: Place, lyrics: bool, source: Source) -> Panel {
         Panel {
             place,
             open: true,
@@ -71,6 +68,7 @@ impl Panel {
             address: String::new(),
             only: None,
             sung: Sung::default(),
+            turn: Turn::new(source),
         }
     }
 }
@@ -183,6 +181,10 @@ impl Board {
         }
         let query = self.panel.as_ref().map(|p| p.query.clone());
         let query = query.unwrap_or_default();
+        let panel = self.panel.as_ref();
+        let empty = panel.is_some_and(|p| p.query.is_empty() && p.address.is_empty());
+        let plain = empty && self.over.is_none() && !self.keys;
+        let plain = plain && self.finder.opened().is_none() && !held;
         match (ctrl, key.as_str()) {
             _ if *alt || *win => return,
             (true, "p") if !held => self.play_or_pause(),
@@ -205,6 +207,9 @@ impl Board {
             (_, "space") => self.play_or_pause(),
             (_, "up") => self.choose(-1, cx),
             (_, "down") => self.choose(1, cx),
+            // As their names are, from left to right.
+            (_, "left") if plain => self.turn_to_source(Source::Roon, cx),
+            (_, "right") if plain => self.turn_to_source(Source::YouTube, cx),
             (_, "pageup") => self.choose(-ROWS, cx),
             (_, "pagedown") => self.choose(ROWS, cx),
             (_, "escape" | "backspace") => self.escape(window, cx),
@@ -259,23 +264,42 @@ impl Board {
         let chosen = self.begin_rows();
         let typed = self.panel.as_ref().is_some_and(|p| !p.query.is_empty());
         let searches = typed && !lone || self.waits.is_some() || self.finder.found().is_some();
+        // It is about to be there: what is around it keeps its place meanwhile.
+        let stays = matches!(view, View::Looking | View::Lost(_)) || self.tube().is_some();
+        let now = cx.background_executor().now();
+        let panel = self.panel.as_mut();
+        if panel.is_some_and(|p| p.turn.moves(now)) {
+            window.request_animation_frame();
+        }
+        let (shape, then) = self.shape(window, cx);
         let page = |body: AnyElement| {
             let page = div().w(px(PAGE)).h_full().mx_auto().pt(px(12.)).flex();
             page.flex_col().child(body).into_any_element()
         };
         let body = if self.keys {
             page(self.hotkeys(cx))
-        } else if !shown {
+        } else if !shown && !stays {
             page(self.before(view, cx))
         } else if let Some(opened) = self.finder.opened() {
             let list = self.opened(opened, live, cx);
             let wide = div().size_full().flex().flex_col().px(px(12.));
             wide.child(list).into_any_element()
-        } else if searches {
+        } else if searches && shown {
             self.results(live, cx).into_any_element()
         } else {
-            let left = self.stage(cx).into_any_element();
-            let right = self.right(live, window, cx).into_any_element();
+            let left = self.stage(shape, cx).into_any_element();
+            let before = (!shown).then_some(view);
+            let right = self.right(before, live, window, cx);
+            // As wide as it will be all the while, so that no line of the words breaks anew.
+            let wide = window.viewport_size().width - px(then.left);
+            let right = div().w(wide).h_full().flex_none().flex().child(right);
+            let right = right.opacity(self.came(cx));
+            let right = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_hidden()
+                .child(right);
             let both = div().size_full().flex().child(left).child(right);
             both.into_any_element()
         };
@@ -324,10 +348,13 @@ impl Board {
                 linear_color_stop(from, 0.),
                 linear_color_stop(to, 0.6),
             )))
+            .children(self.sweep(window, cx))
             .child(div().relative().size_full().child(body))
-            .when(!shown && !self.keys, |d| {
-                let more = self.more_button(cx);
-                d.child(div().absolute().top(px(11.)).right(px(20.)).child(more))
+            .when(!shown && !stays && !self.keys, |d| {
+                let line = div().absolute().top(px(11.)).right(px(20.));
+                let line = line.flex().items_center().gap(px(12.));
+                let names = self.source_names(shape.broad, cx);
+                d.child(line.child(names).child(self.more_button(cx)))
             })
             .when(lost, |d| {
                 let words = "和 Roon 的连接断开了，正在重新连接…";
@@ -356,29 +383,16 @@ impl Board {
     }
 
     /// What plays, and what is done with it most.
-    fn stage(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn stage(&mut self, shape: Shape, cx: &mut Context<Self>) -> impl IntoElement {
+        // All that is under the cover is as wide.
+        let film = self.tube().is_some();
         let (zone, live) = {
             let player = self.player();
             (player.shown().cloned(), player.live().is_some())
         };
         let zone = zone.as_ref();
-        let tint = self.tint();
         let plays = zone.is_some_and(|z| matches!(z.state, State::Playing | State::Loading));
-        let large = self.covers.large();
-        let shade = match large {
-            Some(_) if theme::dark() => gpui::black().opacity(0.5),
-            Some(_) => tint.color.opacity(0.28),
-            None => gpui::transparent_black(),
-        };
-        let picture = large.map(|l| l.picture.clone());
-        let (from, to) = if plays { (LESS, COVER) } else { (COVER, LESS) };
-        let picture = cover(picture, to, 14.)
-            .shadow(shadow(shade, 14., 32.))
-            .with_animation(
-                ("cover", usize::from(plays)),
-                Animation::new(Duration::from_millis(360)).with_easing(|t| 1. - (1. - t).powi(3)),
-                move |cover, t| cover.size(px(from + (to - from) * t)),
-            );
+        let picture = self.picture(shape, plays, cx);
         let playing = zone.and_then(|z| z.playing.as_ref());
         let (title, by) = match playing {
             Some(playing) => {
@@ -434,7 +448,7 @@ impl Board {
         let transport = div()
             .w_full()
             .h(px(50.))
-            .mt(px(14.))
+            .flex_none()
             .flex()
             .items_center()
             .justify_between()
@@ -450,37 +464,19 @@ impl Board {
             .child(round)
             .child(button("next", icons::next, (40., 24.), "下一首", next))
             .child(again.unwrap_or_else(empty));
-        div()
-            .w(px(LEFT))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .px(px((LEFT - COVER) / 2.))
-            .border_r_1()
-            .border_color(theme::line())
-            .child(
-                div()
-                    .mt(px(18.))
-                    .size(px(COVER))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(picture),
-            )
+        let few = |narrow: usize, wide: usize| if film { wide } else { narrow };
+        let words = div()
             .child(
                 div()
                     .id("title")
                     .debug_selector(|| "title".into())
-                    .mt(px(18.))
                     .w_full()
                     .h(px(26.))
                     .truncate()
                     .text_size(px(19.))
                     .line_height(px(26.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(title.chars().count() > 13, |d| {
+                    .when(title.chars().count() > few(12, 28), |d| {
                         d.tooltip(tip(title.clone()))
                     })
                     .child(title),
@@ -488,19 +484,77 @@ impl Board {
             .child(
                 div()
                     .id("by")
+                    .debug_selector(|| "by".into())
                     .w_full()
                     .h(px(20.))
                     .truncate()
                     .line_height(px(20.))
                     .text_color(theme::soft())
-                    .when(by.chars().count() > 19, |d| d.tooltip(tip(by.clone())))
+                    .when(by.chars().count() > few(18, 42), |d| {
+                        d.tooltip(tip(by.clone()))
+                    })
                     .child(by),
-            )
+            );
+        let loudness = self.loudness(zone, live, cx);
+        let place = self.place_button(zone, cx);
+        let trouble = self.tube().is_some_and(|t| t.trouble.is_some());
+        let under = div()
+            .flex_1()
+            .min_h_0()
+            .mt(px(6.))
+            .flex()
+            .flex_col()
+            .opacity(self.came(cx))
+            // On the way the row is wider than the cover.
+            .when(shape.broad > 0. && shape.broad < 1., |d| {
+                d.overflow_hidden()
+            })
+            .child(words.w_full().flex_none())
             .child(self.progress(zone, live, cx))
-            .child(transport)
-            .child(self.loudness(zone, live, cx))
-            .child(div().flex_1())
-            .child(self.place_button(zone, cx))
+            .map(|d| match film {
+                false => d
+                    .child(transport.mt(px(12.)))
+                    .child(loudness.w_full().mt(px(10.)))
+                    .child(div().flex_1())
+                    .child(place.w_full().mb(px(18.))),
+                // There is the width for all of it in one row.
+                true => d.child(
+                    div()
+                        .w_full()
+                        .mt(px(10.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(transport.w(px(214.)).px_0())
+                        .child(loudness.flex_1().min_w_0())
+                        // What can be done about it needs the room.
+                        .when(!trouble, |d| d.child(place.w(px(140.)))),
+                ),
+            });
+        div()
+            .w(px(shape.left))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px(px((shape.left - shape.wide) / 2.))
+            .border_r_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .debug_selector(|| "cover".into())
+                    .mt(px(between(14., 20., shape.broad)))
+                    .w(px(shape.wide))
+                    .h(px(shape.high))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(picture),
+            )
+            .child(self.source_names(shape.broad, cx).mt(px(10.)))
+            .child(under)
     }
 
     fn progress(
@@ -559,14 +613,9 @@ impl Board {
         whole.child(div().flex().child(line)).child(times)
     }
 
-    fn loudness(
-        &self,
-        zone: Option<&Zone>,
-        live: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn loudness(&self, zone: Option<&Zone>, live: bool, cx: &mut Context<Self>) -> gpui::Div {
         let outputs = zone.map_or(&[][..], |z| &z.outputs);
-        let line = div().w_full().h(px(28.)).mt(px(12.)).flex_none();
+        let line = div().h(px(28.)).flex_none();
         let line = line.flex().items_center().gap(px(8.));
         if let Some(ways) = self.ways_out(cx) {
             return line.child(ways);
@@ -608,7 +657,11 @@ impl Board {
     }
 
     /// Where it plays, and the way to other places.
-    fn place_button(&self, zone: Option<&Zone>, cx: &mut Context<Self>) -> impl IntoElement {
+    fn place_button(
+        &self,
+        zone: Option<&Zone>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let tint = self.tint();
         let (name, more) = match zone {
             None => ("选择音箱".into(), None),
@@ -618,9 +671,7 @@ impl Board {
         div()
             .id("devices")
             .debug_selector(|| "devices".into())
-            .w_full()
             .h(px(38.))
-            .mb(px(22.))
             .flex_none()
             .flex()
             .items_center()
@@ -648,9 +699,10 @@ impl Board {
             }))
     }
 
-    /// The words, or what plays next.
+    /// The words, or what plays next; until something can play, what there is to say `before`.
     fn right(
         &mut self,
+        before: Option<View>,
         live: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -701,9 +753,10 @@ impl Board {
             .children(self.library_pill(cx))
             .children(radio)
             .child(self.more_button(cx));
-        let body = match tab {
-            Tab::Words => self.words(live, window, cx),
-            Tab::Next => {
+        let body = match (before, tab) {
+            (Some(view), _) => self.before(view, cx),
+            (None, Tab::Words) => self.words(live, window, cx),
+            (None, Tab::Next) => {
                 let (list, count) = self.next_up(live, cx);
                 let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));
                 let list = div().flex_1().min_h_0().px(px(16.)).flex().child(list);
@@ -976,9 +1029,16 @@ impl Board {
         if lines.is_empty() {
             lines.push(note("没有播放区域", "Roon 里没有可用的音箱").into_any_element());
         }
+        // Over its button, which is at the other end of a row beside a wide picture.
+        let (_, shape) = self.shape(window, cx);
+        let left = match self.tube() {
+            None => 36.,
+            Some(_) => shape.left - super::source::EDGE - 336.,
+        };
         let high = window.viewport_size().height - px(96.);
         sheet()
-            .left(px(36.))
+            .debug_selector(|| "sheet".into())
+            .left(px(left))
             .bottom(px(68.))
             .w(px(336.))
             .child(

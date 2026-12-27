@@ -549,7 +549,7 @@ fn it_is_chosen_where_to_play(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn lyrics_are_switched_on_in_the_menu_which_says_what_that_sends(cx: &mut TestAppContext) {
+fn lyrics_are_switched_off_in_the_menu_which_says_what_that_sends(cx: &mut TestAppContext) {
     let (_t, board, cx) = playing(cx);
     click("more", cx);
     assert!(
@@ -561,7 +561,7 @@ fn lyrics_are_switched_on_in_the_menu_which_says_what_that_sends(cx: &mut TestAp
         b.player().want_covers();
         cx.notify();
     });
-    for on in [true, false] {
+    for on in [false, true] {
         click("more", cx);
         let (menu, told) = (at("lyrics", cx), at("told-lyrics", cx));
         assert!(told.top() >= menu.bottom() && told.size.height > px(16.));

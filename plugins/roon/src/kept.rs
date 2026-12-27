@@ -49,15 +49,28 @@ impl Default for Tube {
 }
 
 /// How the window is.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct Look {
     /// Only what plays, without the list beside it.
     pub small: bool,
     /// In front of all other windows.
     pub front: bool,
-    /// The words of what plays, which are asked for on the internet: only once the person said so.
+    /// The words of what plays, which are asked for on the internet, until the person switches them off. By another name than
+    /// up to 0.7, where they were off until switched on and every record said so, whether or not anybody had chosen it: they
+    /// are on after the update for everybody, as was decided for this plug-in, and what is new in 0.8 says so.
+    #[serde(rename = "words")]
     pub lyrics: bool,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            small: false,
+            front: false,
+            lyrics: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -205,6 +218,16 @@ mod tests {
         let later = Kept::read(b"{\"source\":\"spotify\",\"tube\":{\"volume\":5}}");
         assert_eq!((later.source, later.tube.volume), (Source::Roon, 5.0));
         assert!(later.tube.radio);
+    }
+
+    #[test]
+    fn the_words_are_shown_until_they_are_switched_off() {
+        assert!(Kept::default().look.lyrics);
+        let old = Kept::read(b"{\"look\":{\"small\":true,\"front\":false,\"lyrics\":false}}");
+        assert!(old.look.small && old.look.lyrics, "nobody chose that");
+        let mut kept = old;
+        kept.look.lyrics = false;
+        assert!(!Kept::read(&kept.write()).look.lyrics);
     }
 
     #[test]

@@ -30,6 +30,7 @@ icons! {
     sound r##"<path d="M4 9.500v5h3.200l4.800 4v-13l-4.800 4z"/><path d="M15 9.200a4 4 0 0 1 0 5.600M17.400 6.800a7.400 7.400 0 0 1 0 10.400" fill="none" stroke="#000" stroke-width="1.600" stroke-linecap="round"/>"##
     muted r##"<path d="M4 9.500v5h3.200l4.800 4v-13l-4.800 4z"/><path d="m15.500 9.700 4.600 4.600m0-4.600-4.600 4.600" fill="none" stroke="#000" stroke-width="1.600" stroke-linecap="round"/>"##
     speaker r##"<path d="M8 3h8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm4 3.200a1.500 1.500 0 1 0 0 3 1.500 1.500 0 0 0 0-3zm0 5a3.600 3.600 0 1 0 0 7.200 3.600 3.600 0 0 0 0-7.200z" fill-rule="evenodd"/>"##
+    film r##"<circle cx="12" cy="12" r="9" fill="none" stroke="#000" stroke-width="1.800"/><path d="M10 8.700v6.600a.6.6 0 0 0 .92.500l5.100-3.300a.6.6 0 0 0 0-1l-5.100-3.300a.6.6 0 0 0-.92.500z"/>"##
     find r##"<circle cx="10.500" cy="10.500" r="6" fill="none" stroke="#000" stroke-width="1.800"/><path d="m15 15 4.500 4.500" stroke="#000" stroke-width="1.800" stroke-linecap="round"/>"##
     more r##"<circle cx="6" cy="12" r="1.700"/><circle cx="12" cy="12" r="1.700"/><circle cx="18" cy="12" r="1.700"/>"##
     tick r##"<path d="m6 12.500 4 4 8-9" fill="none" stroke="#000" stroke-width="2.600" stroke-linecap="round" stroke-linejoin="round"/>"##
