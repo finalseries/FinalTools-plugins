@@ -134,6 +134,23 @@ impl Remote {
         self.send(&FromPlugin::Gauges { gauges }, &icons);
     }
 
+    /// When false send the older fields instead, if the host takes them.
+    pub fn takes_blocks(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_blocks());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// Image indices refer to this slice, in order.
+    pub fn blocks(&self, mut layout: ft_plugin_core::blocks::Layout, images: &[&[u8]]) {
+        if !self.takes_blocks() {
+            return;
+        }
+        layout.images = images.iter().map(|b| b.len() as u32).collect();
+        self.strip(Some((&images.concat(), Strip { layout: Some(Box::new(layout)), ..Strip::default() })));
+    }
+
     /// Whether this FinalTools shows a strip ([`Remote::strip`]): one from before there were any does not, and nothing has to be
     /// kept ready for it.
     pub fn takes_strip(&self) -> bool {
@@ -147,7 +164,7 @@ impl Remote {
     /// wide for a 200 % screen) or none, whose length is filled in here; `None` takes the strip away. Passed over by a FinalTools
     /// from before there were any.
     pub fn strip(&self, strip: Option<(&[u8], Strip)>) {
-        if !self.takes_strip() {
+        if !self.takes_strip() || (strip.as_ref().is_some_and(|(_, s)| s.layout.is_some()) && !self.takes_blocks()) {
             return;
         }
         let picture = strip.as_ref().map_or(&[][..], |(picture, _)| picture);
@@ -261,6 +278,19 @@ mod tests {
                 host.ui(Tree { root: Node { id: format!("n{}-{}", self.seen, payload.len()), kind: Kind::Divider } });
             }
         }
+    }
+
+    #[test]
+    fn blocks_frame_keeps_the_picture_order_and_lengths() {
+        use ft_plugin_core::blocks::{Kind, Layout, Node};
+        let root = Node::row(0, vec![Node::new(Kind::Image { index: 1 }), Node::new(Kind::Image { index: 0 })]);
+        Host::default().blocks(Layout::new(95, root), &[&[3, 4], &[5]]);
+        let out = sent();
+        assert_eq!(out[0].1, [3, 4, 5]);
+        assert!(out[0].0.check(3).is_ok());
+        assert!(out[0].0.check(2).is_err());
+        let FromPlugin::Strip { strip: Some(s) } = &out[0].0 else { panic!("missing layout") };
+        assert_eq!(s.layout.as_ref().unwrap().images, [2, 1]);
     }
 
     #[test]

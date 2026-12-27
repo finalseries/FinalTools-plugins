@@ -27,7 +27,7 @@ pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 pub enum ToProcess {
     /// The first message. `data_dir` is the plug-in's own folder, there already. `gauges`: this host takes
     /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it. `strip`: so
-    /// with [`crate::protocol::FromPlugin::Strip`]. `hosted`: so with [`crate::ui::Kind::Window`] and
+    /// with [`crate::protocol::FromPlugin::Strip`]. `blocks`: the layout form of that message. `hosted`: so with [`crate::ui::Kind::Window`] and
     /// [`crate::protocol::FromPlugin::Front`]. `host`: the number of the host's process, which alone is then let come to the front.
     Hello {
         api: u32,
@@ -37,6 +37,8 @@ pub enum ToProcess {
         gauges: bool,
         #[serde(default)]
         strip: bool,
+        #[serde(default)]
+        blocks: bool,
         #[serde(default)]
         hosted: bool,
         #[serde(default)]
@@ -146,8 +148,14 @@ mod tests {
     }
 
     #[test]
+    fn an_older_hello_offers_only_the_original_fields() {
+        let hello: ToProcess = serde_json::from_str(r#"{"type":"hello","api":2,"data_dir":"test","dark":false,"strip":true}"#).unwrap();
+        assert!(matches!(hello,ToProcess::Hello{strip:true,blocks:false,..}));
+    }
+
+    #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, hosted: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

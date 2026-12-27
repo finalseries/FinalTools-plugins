@@ -7,25 +7,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::ui::is_id;
 
-/// Bytes of its picture.
-pub const MAX_PICTURE: usize = 1 << 20;
-/// Characters of its title, of what stands beside that, of its second line and of one of [`Strip::lines`].
-pub const MAX_TEXT: usize = 200;
+use crate::blocks::{Click, Kind, Layout, Node, Stack, Style};
+pub use crate::blocks::{Icon, Line, Progress, MAX_LENGTH, MAX_LINES, MAX_PICTURE, MAX_TEXT, STEPS};
 /// Characters of a note, a label, a unit.
 pub const MAX_LABEL: usize = 32;
-pub const MAX_LINES: usize = 1_000;
 pub const MAX_BUTTONS: usize = 5;
 pub const MAX_ITEMS: usize = 64;
 pub const MAX_ITEM_BUTTONS: usize = 2;
-/// The longest [`Progress`], in milliseconds: a day.
-pub const MAX_LENGTH: u32 = 86_400_000;
-
 /// What stands on the strip. A press on the picture or the title opens the plug-in.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Strip {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Box<Layout>>,
     /// How many bytes of the payload are its picture: all of them, or 0 for none.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub picture: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     /// Beside the title, and the first to be cut.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -66,28 +63,6 @@ fn is_no(b: &bool) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Line {
-    /// In milliseconds of the progress.
-    pub at: u32,
-    /// Nothing for a while without words: the strip's own `text` stands there.
-    pub text: String,
-}
-
-/// How far something is, in milliseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Progress {
-    /// Now, as this is sent. The host counts on from there while `moves`.
-    pub at: u32,
-    /// The whole of it; 0 when it has no end.
-    pub of: u32,
-    #[serde(default)]
-    pub moves: bool,
-    /// The person may put it elsewhere ([`Act::Sought`]).
-    #[serde(default)]
-    pub seeks: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Button {
     pub id: String,
     pub icon: Icon,
@@ -98,23 +73,6 @@ pub struct Button {
     pub strong: bool,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Icon {
-    Play,
-    Pause,
-    Stop,
-    Previous,
-    Next,
-    Close,
-    Check,
-    Add,
-    /// One of a later host.
-    #[default]
-    #[serde(other)]
-    Dot,
 }
 
 /// Where it goes on: a capsule with the one that holds, and under it, once pressed, a list of what else there is.
@@ -152,9 +110,6 @@ pub struct Amount {
     pub text: String,
 }
 
-/// Steps of an [`Amount`].
-pub const STEPS: u16 = 1_000;
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemButton {
     pub id: String,
@@ -165,12 +120,23 @@ pub struct ItemButton {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "act", rename_all = "snake_case")]
 pub enum Act {
-    Pressed { button: String },
+    Pressed {
+        button: String,
+    },
     /// The progress is to go on from here, in milliseconds.
-    Sought { at: u32 },
-    ItemPressed { item: String, button: String },
+    Sought {
+        at: u32,
+    },
+    ItemPressed {
+        item: String,
+        button: String,
+    },
     /// The amount of an item, of [`STEPS`]; told while it is dragged too, with `done` as it is let go.
-    ItemSet { item: String, value: u16, done: bool },
+    ItemSet {
+        item: String,
+        value: u16,
+        done: bool,
+    },
 }
 
 impl Act {
@@ -198,8 +164,71 @@ fn distinct<'a>(ids: impl Iterator<Item = &'a str>) -> bool {
 }
 
 impl Strip {
+    pub fn height(&self) -> u32 {
+        self.layout.as_ref().map_or(72, |tree| tree.height.clamp(40, 128) as u32)
+    }
+    pub fn clock(&self) -> Option<Progress> {
+        self.layout.as_ref().map_or(self.progress, |tree| tree.progress)
+    }
+
+    /// Adapt the original fields at the boundary. Only the old capsule opens another window.
+    pub fn blocks(&self) -> std::borrow::Cow<'_, Layout> {
+        if let Some(tree) = &self.layout {
+            return std::borrow::Cow::Borrowed(tree);
+        }
+        let cover = Node::new(Kind::Image { index: 0 }).fixed(52).high(52).click(Click::Open);
+        let mut title = vec![Node::text(&self.title, Style::Heading)];
+        if !self.detail.is_empty() {
+            title.push(Node::text(&self.detail, Style::Detail));
+        }
+        let mut second = vec![];
+        if !self.note.is_empty() {
+            second.push(Node::text(&self.note, Style::Badge));
+        }
+        second.push(Node::new(Kind::Lines { three: false, fallback: Box::new(Node::text(&self.text, Style::Body)) }).fill());
+        let title = Node::new(Kind::Row(Stack { children: title, gap: 7, justify: crate::blocks::Align::Start, ..Stack::default() }));
+        let meta = Node::column(2, vec![title.high(18), Node::row(6, second).high(18)]).fill().click(Click::Open);
+        let mut controls = vec![];
+        if let Some(choice) = &self.choice {
+            controls.push(Node::new(Kind::Capsule { text: choice.label.clone() }).click(Click::List));
+        }
+        let icon = |icon, strong, disabled| Node::new(Kind::Icon { icon, mask: None, strong, disabled }).fixed(if strong { 32 } else { 28 });
+        controls.extend(self.buttons.iter().map(|b| icon(b.icon, b.strong, !b.enabled).click(Click::Press(b.id.clone()))));
+        controls.push(icon(Icon::Expand, false, false).click(Click::Open));
+        let mut body = vec![Node::row(10, vec![meta, Node::row(5, controls)]).high(38)];
+        if self.progress.is_some_and(|p| p.of > 0) {
+            body.push(Node::new(Kind::Progress { times: true, remaining: false }).high(11));
+        }
+        let root = Node::new(Kind::Row(Stack {
+            children: vec![cover, Node::column(3, body).high(52).fill()],
+            gap: 12,
+            pad: [0, 12, 0, 10],
+            ..Stack::default()
+        }));
+        std::borrow::Cow::Owned(Layout {
+            root,
+            height: 72,
+            progress: self.progress,
+            lines: self.lines.clone(),
+            images: vec![self.picture],
+            edge: false,
+        })
+    }
+
     /// Within the limits, every id good and its own among its like, and the picture as long as the payload.
     pub fn fits(&self, payload_len: usize) -> bool {
+        if let Some(tree) = &self.layout {
+            return tree.fits(payload_len)
+                && self.picture as usize == payload_len
+                && self.title.is_empty()
+                && self.detail.is_empty()
+                && self.note.is_empty()
+                && self.text.is_empty()
+                && self.lines.is_empty()
+                && self.buttons.is_empty()
+                && self.choice.is_none()
+                && self.progress.is_none();
+        }
         let items = self.choice.as_ref().map_or(&[][..], |c| &c.items);
         self.picture as usize == payload_len
             && payload_len <= MAX_PICTURE
@@ -222,6 +251,14 @@ impl Strip {
 
     /// Whether this still offers what was done: it may have changed since it was drawn.
     pub fn offers(&self, act: &Act) -> bool {
+        if let Some(tree) = &self.layout {
+            return match act {
+                Act::Pressed { button } => tree.offers_press(button),
+                Act::Sought { at } => tree.progress.is_some_and(|p| p.seeks && *at <= p.of),
+                Act::ItemSet { item, value, .. } => *value <= STEPS && tree.has_slider(item),
+                Act::ItemPressed { .. } => false,
+            };
+        }
         let item = |id: &str| self.choice.as_ref().and_then(|c| c.items.iter().find(|i| i.id == id));
         match act {
             Act::Pressed { button } => self.buttons.iter().any(|b| b.id == *button && b.enabled),
@@ -259,6 +296,7 @@ mod tests {
     fn strip() -> Strip {
         let button = |id: &str, icon| Button { id: id.into(), icon, label: "按".into(), strong: false, enabled: true };
         Strip {
+            layout: None,
             picture: 3,
             title: "琥珀色黄昏".into(),
             detail: "林予晴".into(),
@@ -300,7 +338,10 @@ mod tests {
             |s| s.buttons[0].label.clear(),
             |s| s.buttons = (0..=MAX_BUTTONS).map(|n| Button { id: n.to_string(), ..s.buttons[0].clone() }).collect(),
             |s| s.choice.as_mut().unwrap().label.clear(),
-            |s| s.choice.as_mut().unwrap().items = (0..=MAX_ITEMS).map(|n| Item { id: n.to_string(), title: "a".into(), ..Item::default() }).collect(),
+            |s| {
+                s.choice.as_mut().unwrap().items =
+                    (0..=MAX_ITEMS).map(|n| Item { id: n.to_string(), title: "a".into(), ..Item::default() }).collect()
+            },
             |s| s.choice.as_mut().unwrap().items.push(Item { id: "a".into(), title: "b".into(), ..Item::default() }),
             |s| s.choice.as_mut().unwrap().items[0].amount = Some(Amount { value: STEPS + 1, text: String::new() }),
             |s| s.choice.as_mut().unwrap().items[0].buttons = vec![ItemButton { id: "x".into(), label: "x".into() }; 2],
@@ -359,5 +400,39 @@ mod tests {
         assert_eq!((s.buttons[0].icon, s.buttons[0].enabled), (Icon::Dot, true));
         assert_eq!(serde_json::from_str::<Strip>(&serde_json::to_string(&strip()).unwrap()).unwrap(), strip());
         assert_eq!(serde_json::to_string(&Strip { title: "a".into(), ..Strip::default() }).unwrap(), r#"{"title":"a"}"#);
+    }
+
+    #[test]
+    fn blocks_are_bounded_even_on_inactive_branches() {
+        use crate::blocks::*;
+        let check = |root| Strip { layout: Some(Box::new(Layout::new(96, root))), ..Strip::default() }.fits(0);
+        let text = Node::text("fine", Style::Body);
+        assert!(check(Node::row(0, vec![text.clone(); MAX_NODES - 1])));
+        assert!(!check(Node::row(0, vec![text.clone(); MAX_NODES])));
+        assert!(!check(Node::hover(text.clone(), Node::text("x".repeat(201), Style::Body))));
+        let mut n = text;
+        for _ in 1..MAX_DEPTH {
+            n = Node::row(0, vec![n]);
+        }
+        assert!(check(n.clone()));
+        assert!(!check(Node::row(0, vec![n])));
+        let future: Strip = serde_json::from_str(r#"{"layout":{"height":200,"root":{"kind":"future","more":true}}}"#).unwrap();
+        assert!(future.fits(0));
+        assert_eq!(future.height(), 128);
+        assert_eq!(Strip { layout: Some(Box::new(Layout::new(-1, Node::row(0, vec![])))), ..Strip::default() }.height(), 40);
+    }
+
+    #[test]
+    fn old_fields_become_one_layout() {
+        let old = strip();
+        let tree = old.blocks();
+        assert_eq!(tree.height, 72);
+        assert_eq!(tree.progress, old.progress);
+        assert_eq!(tree.lines, old.lines);
+        assert!(tree.offers_press("play"));
+        assert!(!tree.offers_press("next"));
+        assert!(tree.fits(3));
+        let bare = Strip { picture: 0, ..strip() };
+        assert!(bare.fits(0) && bare.blocks().fits(0), "without a picture its box is blank");
     }
 }

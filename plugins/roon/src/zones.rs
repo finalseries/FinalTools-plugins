@@ -208,6 +208,12 @@ impl Volume {
         Some(((self.value? - least) / (most - least)).clamp(0.0, 1.0))
     }
 
+    /// How much of that one step is.
+    pub fn step_part(&self) -> Option<f64> {
+        let (least, most) = self.range()?;
+        Some(self.step.filter(|s| *s > 0.0).unwrap_or(1.0) / (most - least))
+    }
+
     /// The step at a part of it.
     pub fn at(&self, part: f64) -> Option<f64> {
         let (least, most) = self.range().filter(|_| !self.blind())?;

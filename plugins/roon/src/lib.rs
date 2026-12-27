@@ -25,6 +25,7 @@ mod core;
 
 pub mod app;
 pub mod away;
+pub mod blocks;
 pub mod browse;
 mod chinese;
 pub mod finder;
@@ -658,15 +659,16 @@ mod tests {
         });
         roon.stay(Host::default().remote());
         let shown = strip(|s, cover| s.is_some() && cover == b"a cover").unwrap();
-        assert_eq!(
-            (shown.title.as_str(), shown.buttons[1].id.as_str()),
-            ("A", "pause")
-        );
+        let offers = |strip: &Strip, button: &str| {
+            let button = button.into();
+            strip.offers(&Act::Pressed { button })
+        };
+        assert!(shown.layout.is_some() && offers(&shown, "pause"));
         let press = |button: &str| Act::Pressed {
             button: button.into(),
         };
         roon.strip(&press("pause"));
-        strip(|s, _| s.as_ref().is_some_and(|s| s.buttons[1].id == "play"));
+        strip(|s, _| s.as_ref().is_some_and(|s| offers(s, "play")));
         // A window comes and goes, and it is the same connection all along.
         let running = open(&mut roon, Some(kept));
         until_shown(&running);

@@ -260,7 +260,7 @@ pub enum FromPlugin {
     /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
     Gauges { gauges: Vec<Gauge> },
     /// What the plug-in shows over the input window, replacing what it showed before; none takes it away. With a panel open or
-    /// not. The payload is its picture (PNG, JPEG). Only to a host whose `Hello` said that it takes one, from a plug-in whose
+    /// not. The payload is its picture or, with `blocks`, the pictures of the layout in order. Only to a host whose `Hello` said that it takes one, from a plug-in whose
     /// manifest says `strip`.
     Strip {
         #[serde(default, skip_serializing_if = "Option::is_none")]

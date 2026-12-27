@@ -7,6 +7,7 @@
 //!   every manifest passes before the program is started.
 //! - [`protocol`]: the messages the host sends a plug-in and the messages a plug-in sends back.
 //! - [`process`]: how those follow each other on a pipe, and the few messages about the process itself.
+//! - [`blocks`]: layouts, local views and timed content.
 //! - [`strip`]: what a background plug-in shows over the input window.
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
 //! - [`document`]: how the formatted text of a document component is read.
@@ -19,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blocks;
 pub mod document;
 pub mod manifest;
 pub mod process;

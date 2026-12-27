@@ -50,7 +50,7 @@ impl Side {
         match self {
             Side::Large => 512,
             Side::Middle => 224,
-            Side::Small => 96,
+            Side::Small => 144,
         }
     }
 }
@@ -1537,7 +1537,7 @@ mod tests {
         let request = guest.asked("com.roonlabs.transport:2/control");
         assert_eq!(request.json()["control"], "previous");
         for (picture, name) in [(Some(b"jpeg".to_vec()), "Success"), (None, "NotFound")] {
-            for (side, pixels) in [(Side::Large, 512), (Side::Small, 96)] {
+            for (side, pixels) in [(Side::Large, 512), (Side::Small, 144)] {
                 let key = "k".to_string();
                 run.order(Order::Picture {
                     key: key.clone(),

@@ -8,6 +8,7 @@ publish = false
 description = "Running a plug-in: its program started and ended with everything it started, the messages over its two pipes, and the session that turns them into actions for FinalTools and FinalTools' answers into messages."
 
 [dependencies]
+ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-plugin-core = { path = "../ft-plugin-core", version = "0.0.0" }
 
 [target.'cfg(windows)'.dependencies]
