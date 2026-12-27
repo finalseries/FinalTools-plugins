@@ -347,7 +347,7 @@ impl Board {
             .bg(back)
             .text_size(px(12.))
             .text_color(front)
-            .child(icon(icons::speaker, 14., front))
+            .child(icon(self.place_icon(), 14., front))
             .child(div().truncate().child(name))
             .on_click(cx.listener(|board, _, _, cx| {
                 board.over = Some(Over::Devices);

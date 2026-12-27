@@ -49,6 +49,7 @@ Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌
 - **MV**：歌曲有官方 MV 时，封面的位置就放 MV，声音也是 MV 里的；找不到就放歌曲本身。不想看时按画面右下的「MV」，以后都只放歌曲，再按一次打开。关上面板、收成小窗口或只剩输入框上方的条时，只留声音，画面不再播放；再打开面板，从现在的地方接着放。
 - **歌单**：按右边的「歌单」，里面是你在 YouTube Music 里建立和收藏的歌单；这时接下来的歌曲收成下面的一条，按一下展开。要先登录 Google。
 - **登录**：按右上角的「登录」，Google 的登录页就在面板里打开，上面写着现在是哪个网站，← 或 Esc 取消。那是 Google 自己的网页，插件看不到密码。登录后那里是你的头像，按它可以退出，登录记录会一起删掉。小窗口放不下登录页，会另开一个窗口。
+- **在电视上放**：见下面的「投到电视」。
 - **相似音乐**：∞ 打开时，队列播完后继续放类似的歌。
 
 播放有两种方式，由你自己换，插件不会自动换：
@@ -65,6 +66,20 @@ Roon 的播放器，就在 FinalTools 的面板里：左边是正在播放的歌
 默认方式放不了时，画面上会写原因，旁边有「兼容模式」和「重试」。
 
 yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着常更新。它们从各自作者的 GitHub 发布页下载，SHA-256 和那里公布的（QuickJS 是写在插件里的）一样才会使用，放在插件自己的文件夹的 `tools` 里，随插件一起移除。下载不到，而电脑上已经装了 yt-dlp 时，就用那一个。
+
+### 投到电视
+
+按播放键右边写着「这台电脑」的地方，选「连接电视」：在电视上打开 YouTube，进入「设置 → 通过电视代码关联」，把那里的 12 位数字打进面板，也可以按 Ctrl+V 贴上。连上以后音乐就从现在的地方转到电视上，有 MV 就放 MV。只要连接一次，以后在同一个清单里直接选；指着一台电视，右边的 × 是移除它。
+
+- 播放、暂停、切歌、拖动进度、音量、队列和歌词都在电脑上控制。用电视的遥控器暂停或跳转，面板也会跟着变；在电视上选了别的视频，插件就停下来不去抢，再按播放才回到这首歌。
+- 音量是电视上 YouTube 的音量，和这台电脑的分开记，转过去时不会改变它。
+- 画面由电视上的 YouTube 自己播放，不经过这台电脑，也不用下载播放组件。电视上没有登录会员时可能先放广告，网站允许跳过时面板上也有「跳过广告」。
+- 电视和电脑不用在同一个网络，但电视上的 YouTube 要开着。没有回应时可以按「在这台电脑上放」或「重试」。
+- 换回这台电脑、关掉插件或换成 Roon，电视就停止播放。下次打开插件时总是从这台电脑开始，不会突然在电视上响起来。
+- 小窗口里可以换到连接过的电视，但连接新的电视要在面板里。
+- 不会自动寻找电视，也不支持电视上 YouTube 以外的 app。这是 YouTube 手机 app 遥控电视的方式，YouTube 没有公开它的说明，以后可能会变。
+
+### 要知道的
 
 - YouTube 没有公开给这种用途的接口，这里用的是 YouTube Music 网页自己用的那一个，随时可能改变；自动取得声音也可能不符合 YouTube 的服务条款，用不用由你决定。登录的账号只用来读歌单和推荐相似的歌，默认方式取得声音时不会带上账号。
 - 短时间内搜索太多次，YouTube 会暂时不接受这个网络的请求。插件会停一分钟再问，并告诉你过几分钟再试。
@@ -105,6 +120,7 @@ yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着�
 - 在 Roon 里启用之后，为了输入框上方的条，FinalTools 开着时就和那一台保持连线，关掉面板也不断开。断了会重连，连不上时越试越慢，最后每 30 秒一次。旧版的 FinalTools 没有这一条，关掉窗口就断线。
 - 「显示歌词」默认打开：播放时向 lrclib.net（HTTPS）发送歌名、歌手、专辑和时长，不发送其他资料，来源是 Roon 或 YouTube 都一样。在「更多」里关掉后就不再查；来源是 Roon 时，关掉后完全不连接互联网。从 0.7.0 或更早的版本更新后也会打开，以前关着的要再关一次。停留不到一秒就切走的歌不查。没有找到带时间的歌词时，还会按歌名和歌手搜索。查询失败会间隔 20 秒重试，连同首次最多三次。最近 60 首的查询结果只留在内存里。
 - 来源是 YouTube 时不找 Roon Server。搜索、歌单、相似音乐和你的头像、名字问 music.youtube.com，找 MV 问 www.youtube.com（不带账号，只有歌名和歌手），封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。默认方式由 yt-dlp 连接 YouTube，这两个组件从 github.com 下载，用默认方式播放时每天看一次新版；兼容模式和登录页是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
+- 连接了电视时，由 www.youtube.com 转达给电视：放哪个视频、从哪里开始、暂停和音量，不带你的 Google 账号，电视上显示的名字是「FinalTools」。哪几台电视连接过，按 Windows 账户加密存在插件自己的文件夹里（`tvs.bin`）；拿到它的人可以在那台电视上放视频，移除电视时一起删掉。
 - 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。退出登录时两边的登录记录都删掉。
 - 在「已安装」里关掉「在后台运行」，关掉面板后插件就结束。
 - 记住的有：用过的 Roon Server 的编号、地址和它发的授权码，选中的设备，窗口的样子、要不要歌词，以及快捷键。由 FinalTools 加密保存，随插件一起移除。设了快捷键，或在 Roon 里启用之后，插件自己的文件夹里另有一份，同样按 Windows 账户加密，因为没有打开面板时 FinalTools 不会把记录交给插件。
@@ -124,7 +140,7 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/moo.rs` | 消息的格式 |
 | `src/link.rs` | 和 Roon Server 来往的那个线程：连接、注册、订阅、执行、重连 |
 | `src/source.rs` | 音乐从哪里来：在同一个线程上，从 Roon Server 换到 YouTube，或换回来 |
-| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`native.rs` 默认的播放方式，`kit.rs` 下载它要的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页 |
+| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`native.rs` 默认的播放方式，`kit.rs` 下载它要的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页，`tv.rs` 电视 |
 | `src/stage.rs` | 面板里放 MV 的地方，两种播放方式都把画面交给它 |
 | `src/player.rs` | 正在播放什么、有哪些音箱，以及按下之后请 Roon Server 做什么 |
 | `src/browse.rs`、`src/finder.rs` | 搜索：问什么、怎么读结果；每种写法各用一个浏览会话，同时找再合起来 |
@@ -138,6 +154,6 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/rest.rs` | 不再播放之后，小窗口和输入框上方的条还留多久 |
 | `src/lyrics.rs`、`src/net.rs` | 歌词：向 lrclib.net 问什么、怎么读，以及用 Windows 自带的 WinHTTP 去问 |
 | `src/app.rs` | 程序本身：FinalTools 说的话交给面板或小窗口。第一次打开才启动 GPUI；面板关上后窗口藏着留半分钟，再打开马上就有，之后把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
-| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`tube.rs` 只有 YouTube 才有的，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
+| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`tube.rs` 只有 YouTube 才有的，`tvs.rs` 选电视和输入它的代码，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
 
-依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。YouTube Music 的接口没有说明，依据的是对网站回应的实测。
+依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。YouTube Music 的接口没有说明，依据的是对网站回应的实测；电视的部分依据 [ytcast](https://github.com/MarcoLucidi01/ytcast)（MIT，只看它怎么说话，没有用它的源码）和对 YouTube 官方电视版的实测。

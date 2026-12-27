@@ -17,7 +17,7 @@ use crate::lyrics::{Song as Sung, Words};
 use crate::queue::Queued;
 use crate::sood::Server;
 use crate::stage::Nest;
-use crate::tube::Standing;
+use crate::tube::{Linking, Standing};
 use crate::zones::{near, Lines, Output, Playing, Volume, Zone, Zones};
 use crate::Bell;
 
@@ -213,6 +213,15 @@ impl Player {
         if !std::mem::replace(&mut self.tube.signing, true) {
             self.order(Order::SignIn(nest));
         }
+    }
+
+    /// A TV's code is to be asked for, or what became of the last one is forgotten. That is so from here on.
+    pub fn link(&mut self, code: Option<String>) {
+        self.tube.linking = match code {
+            Some(_) => Linking::Asks,
+            None => Linking::No,
+        };
+        self.order(Order::Link(code));
     }
 
     /// It is over, and takes no hotkey any more.

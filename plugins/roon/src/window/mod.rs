@@ -16,6 +16,7 @@ mod parts;
 mod source;
 pub mod theme;
 mod tube;
+mod tvs;
 mod words;
 
 #[cfg(test)]
@@ -108,6 +109,8 @@ fn between(from: f32, to: f32, t: f32) -> f32 {
 enum Over {
     /// Where to play.
     Devices,
+    /// The code of a TV that is to be linked.
+    Code,
     More,
     /// Who signed in.
     Who,
@@ -186,6 +189,8 @@ pub struct Board {
     setting: Option<Press>,
     wrong: Option<&'static str>,
     over: Option<Over>,
+    /// So much of a TV's code is typed.
+    code: String,
     held: Option<Held>,
     /// The rows that are there, as they were drawn last, and the one that is chosen.
     rows: Rows,
@@ -276,6 +281,7 @@ impl Board {
             setting: None,
             wrong: None,
             over: None,
+            code: String::new(),
             held: None,
             rows: Rows::Empty,
             chosen: None,
@@ -434,6 +440,7 @@ impl Board {
             crate::win::front(window, look.front);
         }
         self.follow_source(cx);
+        self.code_done();
         if self.losses != losses {
             self.losses = losses;
             self.covers.lost();

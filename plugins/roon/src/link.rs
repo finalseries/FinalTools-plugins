@@ -153,6 +153,11 @@ pub enum Order {
     Film(bool),
     /// Whether a film would be seen just now.
     Watch(bool),
+    /// YouTube is heard on this TV, or on this computer.
+    Place(Option<u64>),
+    /// Link the TV that shows this code, or forget how that went the last time.
+    Link(Option<String>),
+    Unlink(u64),
     /// The person's own account at YouTube. The page for it is in this window, or in one of its own.
     SignIn(Option<Nest>),
     SignOut,

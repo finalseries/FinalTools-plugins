@@ -63,6 +63,7 @@ impl Board {
     ) -> Option<impl IntoElement> {
         let over = self.over.clone()?;
         let sheet = match over {
+            Over::Code => self.code_sheet(window, cx),
             Over::Devices if self.panel.is_some() => self.places(window, cx),
             Over::Devices => self.devices(window, cx),
             Over::More => self.more(window, cx),
@@ -70,7 +71,7 @@ impl Board {
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
         };
         let away = cx.listener(|board, _: &MouseDownEvent, _, cx| {
-            board.over = None;
+            board.leave_code(None);
             cx.notify();
         });
         Some(
@@ -178,6 +179,9 @@ impl Board {
 
     /// Where it plays: the outputs that play the same, those that could, and the other zones.
     fn devices(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(standing) = self.tube() {
+            return self.tube_places(standing, window, cx);
+        }
         let (zone, joinable, others, live) = {
             let player = self.player();
             let zone = player.shown().cloned();

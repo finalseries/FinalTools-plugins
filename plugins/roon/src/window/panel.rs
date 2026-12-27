@@ -12,7 +12,7 @@ use own_window::hosted::{Stand, LARGE};
 
 use super::icons::{self, icon};
 use super::list::{faint, kind, note};
-use super::over::{rule, sheet, small};
+use super::over::{rule, small};
 use super::parts::{bar, button, shadow, time, tip};
 use super::source::{Shape, Turn};
 use super::words::Sung;
@@ -109,11 +109,11 @@ impl Board {
     }
 
     /// Tells FinalTools that this window is the panel, and which keys are for it: Esc while there is something to go back
-    /// from, and all of them while a hotkey is set by pressing it.
+    /// from, and all of them while a hotkey is set by pressing it or a TV's code is typed.
     pub fn stand(&mut self) {
         let back = self.over.is_some() || self.keys || self.finder.opened().is_some();
         let back = back || self.signs || self.in_lists() && self.lists.depth() > 1;
-        let keys = self.setting.is_some();
+        let keys = self.setting.is_some() || matches!(self.over, Some(Over::Code));
         let Some(panel) = self.panel.as_mut().filter(|p| p.open) else {
             return;
         };
@@ -186,6 +186,12 @@ impl Board {
                 key_char: None,
             };
             self.set_key(press, &stroke, window, cx);
+            return self.stand();
+        }
+        if matches!(self.over, Some(Over::Code)) {
+            if !(*alt || *win) {
+                self.code_key(key, *ctrl, cx);
+            }
             return self.stand();
         }
         let query = self.panel.as_ref().map(|p| p.query.clone());
@@ -713,7 +719,7 @@ impl Board {
             None => ("选择音箱".into(), None),
             Some(zone) => (zone.name.clone(), device(zone)),
         };
-        let open = matches!(self.over, Some(Over::Devices));
+        let open = matches!(self.over, Some(Over::Devices | Over::Code));
         div()
             .id("devices")
             .debug_selector(|| "devices".into())
@@ -728,16 +734,19 @@ impl Board {
             .border_color(theme::line())
             .bg(theme::fill())
             .when(!open, |d| d.hover(|s| s.border_color(theme::faint())))
-            .child(icon(icons::speaker, 16., tint.color))
-            .child(div().flex_none().max_w(px(150.)).truncate().child(name))
-            .child(
-                div()
+            .child(icon(self.place_icon(), 16., tint.color))
+            .child(match more {
+                None => div().flex_1().min_w_0().truncate().child(name),
+                Some(_) => div().flex_none().max_w(px(150.)).truncate().child(name),
+            })
+            .children(more.map(|more| {
+                let more = div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_color(theme::soft())
-                    .children(more.map(|m| format!("· {m}"))),
-            )
+                    .child(format!("· {more}"));
+                more.text_color(theme::soft())
+            }))
             .child(icon(icons::down, 16., theme::soft()))
             .on_click(cx.listener(|board, _: &ClickEvent, _, cx| {
                 board.over = Some(Over::Devices);
@@ -960,6 +969,9 @@ impl Board {
 
     /// Where it plays: the outputs that play it, and the other zones, each as loud as it is.
     pub(super) fn places(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(standing) = self.tube() {
+            return self.tube_places(standing, window, cx);
+        }
         let (zone, joinable, others, live) = {
             let player = self.player();
             let zone = player.shown().cloned();
@@ -997,7 +1009,7 @@ impl Board {
             };
             let own = act(("part", n), "移出", "不再一起播放", part);
             let own = own.debug_selector(|| format!("part-{n}"));
-            let head = head(&output.name, does, tint.color)
+            let head = head(icons::speaker, &output.name, does, tint.color)
                 .children(power)
                 .when(outputs.len() > 1 && live, |d| d.child(own));
             let look = (tint.color, true);
@@ -1046,7 +1058,7 @@ impl Board {
             let to = "把现在的音乐转到这里";
             let to = act(("move", n), "转到这里", to, transfer);
             let to = to.debug_selector(|| format!("move-{n}"));
-            let head = head(&other.name, &does, theme::soft())
+            let head = head(icons::speaker, &other.name, &does, theme::soft())
                 .children(joins)
                 .when(moves, |d| d.child(to));
             let volume = one.filter(|o| o.volume.is_some()).map(|one| {
@@ -1082,18 +1094,8 @@ impl Board {
         if lines.is_empty() {
             lines.push(note("没有播放区域", "Roon 里没有可用的音箱").into_any_element());
         }
-        // Over its button, which is at the other end of a row beside a wide picture.
-        let (_, shape) = self.shape(window, cx);
-        let left = match self.tube() {
-            None => 36.,
-            Some(_) => shape.left - super::source::EDGE - 336.,
-        };
         let high = window.viewport_size().height - px(96.);
-        sheet()
-            .debug_selector(|| "sheet".into())
-            .left(px(left))
-            .bottom(px(68.))
-            .w(px(336.))
+        self.places_sheet(window, cx)
             .child(
                 div()
                     .px(px(10.))
@@ -1111,7 +1113,6 @@ impl Board {
                     .gap(px(2.))
                     .children(lines),
             )
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .into_any_element()
     }
 }
@@ -1140,12 +1141,12 @@ fn device(zone: &Zone) -> Option<String> {
     }
 }
 
-fn head(name: &str, does: &str, color: gpui::Hsla) -> gpui::Div {
+pub(super) fn head(of: &'static str, name: &str, does: &str, color: gpui::Hsla) -> gpui::Div {
     div()
         .flex()
         .items_center()
         .gap(px(8.))
-        .child(icon(icons::speaker, 18., color))
+        .child(icon(of, 18., color))
         .child(
             div()
                 .flex_1()
@@ -1161,7 +1162,7 @@ fn head(name: &str, does: &str, color: gpui::Hsla) -> gpui::Div {
         )
 }
 
-fn card(head: gpui::Div) -> gpui::Div {
+pub(super) fn card(head: gpui::Div) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -1172,7 +1173,7 @@ fn card(head: gpui::Div) -> gpui::Div {
 }
 
 /// The volume under what it is the volume of. A press on it is for nothing else.
-fn loud(output: &Output, volume: impl IntoElement) -> impl IntoElement {
+pub(super) fn loud(output: &Output, volume: impl IntoElement) -> impl IntoElement {
     div()
         .id("loud")
         .pl(px(26.))
