@@ -25,6 +25,7 @@ const HOUR: Duration = Duration::from_secs(60 * 60);
 /// The mark of when it was looked for a new one last. It has something in it: an empty one that is written empty stays as old
 /// as it was.
 const LOOKED: &str = "looked";
+const SAID: &str = "last-error.txt";
 
 /// Gets what is at an address, and tells the part of it that is there, of a hundred.
 pub type Get = Box<dyn Fn(&str, &mut dyn FnMut(u8)) -> Option<Vec<u8>> + Send + Sync>;
@@ -110,6 +111,11 @@ impl Kit {
         let before = self.newest();
         let now = self.renew(&mut |_| ());
         now.is_some() && now != before
+    }
+
+    /// What yt-dlp said when it last got nothing, for whoever looks into it.
+    pub fn note(&self, words: &str) {
+        let _ = std::fs::write(self.folder.join(SAID), words);
     }
 
     /// The yt-dlp that came last and is still what it was then.

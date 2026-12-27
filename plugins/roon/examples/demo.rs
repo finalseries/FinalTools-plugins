@@ -73,6 +73,12 @@ fn lines(song: &Song) -> Value {
     json!({"line1": song.0, "line2": song.1, "line3": song.2})
 }
 
+fn playing(song: &Song, at: u32) -> Value {
+    json!({
+        "seek_position": at, "length": song.3, "image_key": song.4, "three_line": lines(song),
+    })
+}
+
 fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
     let volume = json!({
         "type": "number", "min": 0, "max": 100, "value": 42 - 6 * n, "step": 1, "is_muted": false,
@@ -89,9 +95,7 @@ fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
         }],
     });
     if let Some(song) = song.map(|s| &SONGS[s]) {
-        zone["now_playing"] = json!({
-            "seek_position": 97, "length": song.3, "image_key": song.4, "three_line": lines(song),
-        });
+        zone["now_playing"] = playing(song, 97);
     }
     zone
 }
@@ -250,6 +254,12 @@ impl Server {
                             zone["state"] = json!(if plays { "playing" } else { "paused" });
                             zone["is_pause_allowed"] = json!(plays);
                             zone["is_play_allowed"] = json!(!plays);
+                        } else if zone.get("now_playing").is_some() {
+                            // The song after the one that plays, or before it.
+                            let now = &zone["now_playing"]["three_line"];
+                            let at = SONGS.iter().position(|s| lines(s) == *now).unwrap_or(0);
+                            let by = if what == "next" { 1 } else { SONGS.len() - 1 };
+                            zone["now_playing"] = playing(&SONGS[(at + by) % SONGS.len()], 0);
                         }
                     });
                 }

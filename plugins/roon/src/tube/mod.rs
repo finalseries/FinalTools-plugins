@@ -68,7 +68,12 @@ pub enum Why {
     /// No yt-dlp, and none to be had.
     NoProgram,
     /// YouTube does not want to be asked this way.
+    /// The program says something nobody here knows, or nothing.
     Refused,
+    /// YouTube has had enough of this computer for a while.
+    Limited,
+    /// There is no getting to YouTube.
+    Offline,
     /// Not this song, which others may be: a private one, one for other countries or for those who signed in.
     Gone,
     TooLong,
@@ -88,7 +93,9 @@ impl Why {
     pub fn text(self) -> &'static str {
         match self {
             Why::NoProgram => "没能下载播放组件，请检查网络",
-            Why::Refused => "YouTube 没有给出这首歌",
+            Why::Refused => "这次没能取到这首歌，请重试",
+            Why::Limited => "YouTube 暂时限制了访问，请过一会儿再试",
+            Why::Offline => "连不上 YouTube，请检查网络",
             Why::Gone => "这首歌现在不能播放",
             Why::TooLong => "这段太长，只有兼容模式能放",
             Why::Unplayable => "这首歌放不出来",
@@ -103,6 +110,11 @@ impl Why {
     /// It is about this one song only.
     fn is_the_songs(self) -> bool {
         matches!(self, Why::Gone | Why::TooLong | Why::Unplayable)
+    }
+
+    /// It may well be over a moment later. YouTube is not asked again at once when it has had enough.
+    fn passes(self) -> bool {
+        matches!(self, Why::Refused | Why::Offline)
     }
 }
 
