@@ -1,0 +1,316 @@
+//! The log of what went wrong here (SM-REQ-126 to 128). An event has a name and numbers and no text at all, so nothing
+//! of a process, an account or this computer can get into it.
+
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+use crate::disk::{Content, Folder};
+use crate::settings::store::Failure;
+
+/// The folder it is in.
+pub const FOLDER: &str = "log";
+
+/// Nine files of a mebibyte are less than the 10 MB of SM-REQ-128.
+const FILES: usize = 9;
+const LENGTH: u64 = 1 << 20;
+/// How much of it is in the diagnostic information.
+const LAST: usize = 40;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Event {
+    Started,
+    /// By the window, by FinalTools, or by Windows as the person signs out.
+    Ended(End),
+    EndedBadlyBefore,
+    PageFailed(u32),
+    SettingsNotSaved(i32),
+    SettingsNotRead(i32),
+    SettingsChosen(i32),
+    SettingsReset(i32),
+    FrameNotSaved(i32),
+    MarkNotWritten(i32),
+    SourceSilent(u32),
+    /// Where in the source. Built in, and shortened so that no folder of the computer it was built on is in it.
+    Panic(&'static str, u32),
+    #[cfg(feature = "trial")]
+    Trial(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(u32)]
+pub enum End {
+    Window = 1,
+    Host = 2,
+    Session = 3,
+}
+
+impl Event {
+    fn line(self, time: i64) -> String {
+        let mut line = crate::time::text(time);
+        line.push_str("Z ");
+        let _ = match self {
+            Event::Started => write!(line, "started version={}", env!("CARGO_PKG_VERSION")),
+            Event::Ended(by) => write!(line, "ended by={}", by as u32),
+            Event::EndedBadlyBefore => write!(line, "ended-badly-before"),
+            Event::PageFailed(page) => write!(line, "page-failed page={page}"),
+            Event::SettingsNotSaved(code) => write!(line, "settings-not-saved code={code}"),
+            Event::SettingsNotRead(code) => write!(line, "settings-not-read state={code}"),
+            Event::SettingsChosen(code) => write!(line, "settings-chosen code={code}"),
+            Event::SettingsReset(code) => write!(line, "settings-reset code={code}"),
+            Event::FrameNotSaved(code) => write!(line, "window-not-saved code={code}"),
+            Event::MarkNotWritten(code) => write!(line, "mark-not-written code={code}"),
+            Event::SourceSilent(source) => write!(line, "source-silent source={source}"),
+            Event::Panic(file, at) => write!(line, "panic at={file}:{at}"),
+            #[cfg(feature = "trial")]
+            Event::Trial(n) => write!(line, "trial n={n} {}", "x".repeat(200)),
+        };
+        line.push('\n');
+        line
+    }
+}
+
+/// The last two parts of a path of the source.
+pub fn short(file: &'static str) -> &'static str {
+    let cut = file.rmatch_indices(['/', '\\']).nth(1);
+    cut.map_or(file, |(at, _)| &file[at + 1..])
+}
+
+/// How much there is, and the lines that came last.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub files: usize,
+    pub bytes: u64,
+}
+
+pub struct Log {
+    folder: Folder,
+    file: Option<(File, u64)>,
+}
+
+fn number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("log-")?.strip_suffix(".txt")?;
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse().ok())?
+}
+
+impl Log {
+    pub fn new(folder: Folder) -> Log {
+        Log { folder, file: None }
+    }
+
+    /// The oldest first, by number.
+    fn names(&self) -> Vec<String> {
+        let mut names = self.folder.names().unwrap_or_default();
+        names.retain(|n| number(n).is_some());
+        names.sort_by_key(|n| number(n));
+        names
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    /// The file to write to: the last one until it is full, then another, and the oldest go.
+    fn file(&mut self) -> std::io::Result<&mut (File, u64)> {
+        if self
+            .file
+            .as_ref()
+            .is_none_or(|(_, length)| *length >= LENGTH)
+        {
+            self.file = None;
+            let mut names = self.names();
+            let length = |n: &String| std::fs::metadata(self.path(n)).map_or(LENGTH, |m| m.len());
+            if names.last().is_none_or(|n| length(n) >= LENGTH) {
+                let last = names.last().and_then(|n| number(n)).unwrap_or(0);
+                names.push(format!("log-{:06}.txt", last + 1));
+                for name in &names[..names.len().saturating_sub(FILES)] {
+                    self.folder.remove(name)?;
+                }
+            }
+            let path = self.path(names.last().expect("one was put in"));
+            std::fs::create_dir_all(self.folder.path())?;
+            let file = OpenOptions::new().append(true).create(true).open(path)?;
+            let length = file.metadata()?.len();
+            self.file = Some((file, length));
+        }
+        Ok(self.file.as_mut().expect("opened above"))
+    }
+
+    /// Nothing else depends on whether it can be written.
+    pub fn write(&mut self, event: Event, time: i64) {
+        let line = event.line(time);
+        let written = self.file().and_then(|(file, length)| {
+            *length += line.len() as u64;
+            file.write_all(line.as_bytes())
+        });
+        if written.is_err() {
+            self.file = None;
+        }
+    }
+
+    pub fn summary(&self) -> Summary {
+        let names = self.names();
+        let length = |n: &String| std::fs::metadata(self.path(n)).map_or(0, |m| m.len());
+        Summary {
+            files: names.len(),
+            bytes: names.iter().map(length).sum(),
+        }
+    }
+
+    pub fn last(&self) -> String {
+        let names = self.names();
+        let mut lines: Vec<String> = Vec::new();
+        for name in names.iter().rev().take(2) {
+            let Ok(Content::Bytes(bytes)) = self.folder.read(name, 2 * LENGTH) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            let mut own: Vec<String> = text.lines().map(str::to_owned).collect();
+            own.append(&mut lines);
+            lines = own;
+            if lines.len() >= LAST {
+                break;
+            }
+        }
+        lines.split_off(lines.len().saturating_sub(LAST)).join("\n")
+    }
+
+    /// Removes all of it; how many files are left, and why, if some are.
+    pub fn clear(&mut self) -> Result<(), (usize, Failure)> {
+        self.file = None;
+        let names = self.names();
+        let failed: Vec<_> = names
+            .iter()
+            .filter_map(|n| self.folder.remove(n).err())
+            .collect();
+        let left = failed.len();
+        match failed.into_iter().next() {
+            Some(e) => Err((left, e.into())),
+            None => Ok(()),
+        }
+    }
+}
+
+enum Ask {
+    Note(Event, i64),
+    Summary(Sender<Summary>),
+    Last(Sender<String>),
+    Clear(Sender<Result<(), (usize, Failure)>>),
+}
+
+/// The way to the thread that writes.
+static WAY: Mutex<Option<Sender<Ask>>> = Mutex::new(None);
+
+/// Starts the thread. What was noted before is lost.
+pub fn start(folder: Folder) {
+    let (tx, rx) = channel();
+    *WAY.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
+    std::thread::spawn(move || work(Log::new(folder), &rx));
+}
+
+fn work(mut log: Log, asks: &Receiver<Ask>) {
+    for ask in asks {
+        match ask {
+            Ask::Note(event, time) => log.write(event, time),
+            Ask::Summary(to) => drop(to.send(log.summary())),
+            Ask::Last(to) => drop(to.send(log.last())),
+            Ask::Clear(to) => drop(to.send(log.clear())),
+        }
+    }
+}
+
+fn ask(ask: Ask) {
+    if let Some(way) = &*WAY.lock().unwrap_or_else(PoisonError::into_inner) {
+        let _ = way.send(ask);
+    }
+}
+
+pub fn note(event: Event) {
+    ask(Ask::Note(event, crate::time::now()));
+}
+
+/// Asked from a thread that may wait.
+pub fn summary() -> Option<Summary> {
+    let (tx, rx) = channel();
+    ask(Ask::Summary(tx));
+    rx.recv().ok()
+}
+
+pub fn last() -> Option<String> {
+    let (tx, rx) = channel();
+    ask(Ask::Last(tx));
+    rx.recv().ok()
+}
+
+pub fn clear() -> Result<(), (usize, Failure)> {
+    let (tx, rx) = channel();
+    ask(Ask::Clear(tx));
+    rx.recv().unwrap_or(Ok(()))
+}
+
+/// Waits, no longer than `limit`, until what was noted is written.
+pub fn finish(limit: Duration) {
+    let (tx, rx) = channel();
+    ask(Ask::Summary(tx));
+    let _ = rx.recv_timeout(limit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::disk::tests::Temp;
+
+    #[test]
+    fn it_never_gets_longer_than_it_may_and_the_newest_stays() {
+        let temp = Temp::new();
+        let mut log = Log::new(Folder::new(&temp.0));
+        // 20 MB.
+        let line = Event::PageFailed(1).line(0).len() as u64;
+        for n in 0..(20_000_000 / line) {
+            log.write(Event::PageFailed(1), n as i64 * 1000);
+        }
+        log.write(Event::PageFailed(77), 0);
+        let summary = log.summary();
+        assert!(summary.bytes <= 10_000_000, "{summary:?}");
+        assert!(summary.bytes > 8_000_000, "{summary:?}");
+        assert_eq!(summary.files, FILES);
+        let last = log.last();
+        assert!(last.ends_with("page-failed page=77"));
+        assert_eq!(last.lines().count(), LAST);
+        // Another process goes on where this one was.
+        let mut log = Log::new(Folder::new(&temp.0));
+        log.write(Event::Started, 0);
+        assert_eq!(log.summary().files, FILES);
+        log.clear().unwrap();
+        assert_eq!(log.summary(), Summary::default());
+        log.write(Event::Started, 0);
+        assert_eq!(log.summary().files, 1);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_written_is_no_trouble() {
+        let temp = Temp::new();
+        std::fs::write(temp.0.join("file"), "").unwrap();
+        let mut log = Log::new(Folder::new(temp.0.join("file")));
+        log.write(Event::Started, 0);
+        assert_eq!(log.summary(), Summary::default());
+        assert_eq!(log.last(), "");
+    }
+
+    #[test]
+    fn a_place_in_the_source_has_no_folder_of_the_computer_it_was_built_on() {
+        assert_eq!(
+            short(r"C:\Users\somebody\.cargo\registry\src\gpui-0.3.0\src\window.rs"),
+            r"src\window.rs"
+        );
+        assert_eq!(short("src/a.rs"), "src/a.rs");
+        assert_eq!(short("a.rs"), "a.rs");
+    }
+}

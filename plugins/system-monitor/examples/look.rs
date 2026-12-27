@@ -1,0 +1,945 @@
+//! What can be told from outside the window, and what Windows' own functions do.
+//!
+//!   look uia <pid>        the window as a screen reader is told of it, and the dialog by its keys
+//!   look modules <pid>    the libraries it holds, by where they are from
+//!   look gpu <exe>        whether looking at a sleeping graphics card, or drawing the window, wakes it
+//!   look gpuwhy <exe>     when the window wakes it, against as long without the window
+//!   look gpurest <exe> <s> <n>  each page in n windows left alone and minimized for that long, without the moments in
+//!                         between: what one does now and then, many do often
+//!   look gpuwatch <exe> <n>  the same in n turns of 30 s each
+//!   look disk             the control codes each way of asking about disks sends
+//!   look sequence <n>     the sequence numbers of n processes made one after the other
+#![cfg(windows)]
+
+#[path = "look/nt.rs"]
+#[allow(dead_code)]
+mod nt;
+#[path = "look/trace.rs"]
+mod trace;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ft_plugin_run::host::Record;
+use ft_plugin_run::Run;
+use windows::core::{implement, w, Interface, BOOL, BSTR, HSTRING, PCWSTR, PWSTR};
+use windows::Wdk::Graphics::Direct3D::*;
+use windows::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_PowerData, DEVPROPTYPE,
+};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Performance::*;
+use windows::Win32::System::Power::GetDevicePowerState;
+use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args[0].as_str() {
+        "uia" => uia(args[1].parse().unwrap()),
+        "modules" => modules(args[1].parse().unwrap()),
+        "gpu" => gpu(Path::new(&args[1])),
+        "gpuwhy" => gpuwhy(Path::new(&args[1])),
+        "gpurest" => gpurest(
+            Path::new(&args[1]),
+            args[2].parse().unwrap(),
+            args[3].parse().unwrap(),
+        ),
+        "gpuwatch" => gpuwatch(Path::new(&args[1]), args[2].parse().unwrap()),
+        "disk" => disk(),
+        "sequence" => sequence(args[1].parse().unwrap()),
+        "nothing" => {}
+        other => panic!("{other}?"),
+    }
+}
+
+// --- the screen reader ---
+
+fn window(pid: u32) -> HWND {
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the pair below, which outlives `EnumWindows`.
+        unsafe {
+            let found = &mut *(found.0 as *mut (u32, HWND));
+            let mut of = 0;
+            GetWindowThreadProcessId(window, Some(&mut of));
+            if of == found.0 && IsWindowVisible(window).as_bool() {
+                found.1 = window;
+            }
+        }
+        BOOL(1)
+    }
+    let mut found = (pid, HWND::default());
+    // SAFETY: as above.
+    unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)).unwrap() };
+    found.1
+}
+
+#[implement(IUIAutomationEventHandler)]
+struct Heard(Arc<Mutex<Vec<String>>>);
+
+impl IUIAutomationEventHandler_Impl for Heard_Impl {
+    fn HandleAutomationEvent(
+        &self,
+        sender: windows_core::Ref<'_, IUIAutomationElement>,
+        event: UIA_EVENT_ID,
+    ) -> windows_core::Result<()> {
+        // SAFETY: a call on an element given to this handler.
+        let name = sender
+            .as_ref()
+            .and_then(|s| unsafe { s.CurrentName().ok() });
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{} {}", event.0, text(&name.unwrap_or_default())));
+        Ok(())
+    }
+}
+
+/// Every call here is one into COM with arguments that outlive it.
+fn uia(pid: u32) {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let ui: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+        let hwnd = window(pid);
+        let root = ui.ElementFromHandle(hwnd).unwrap();
+        let _ = ui
+            .ElementFromHandle(hwnd)
+            .unwrap()
+            .FindAll(TreeScope_Subtree, &ui.CreateTrueCondition().unwrap());
+        // The tree is made when somebody first asks.
+        std::thread::sleep(Duration::from_millis(1500));
+
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let handler: IUIAutomationEventHandler = Heard(heard.clone()).into();
+        ui.AddAutomationEventHandler(
+            UIA_LiveRegionChangedEventId,
+            &root,
+            TreeScope_Subtree,
+            None,
+            &handler,
+        )
+        .unwrap();
+
+        println!("== tree");
+        let began = Instant::now();
+        let count = show(&ui, &root, 0, &mut 0);
+        println!("{count} elements in {} ms", began.elapsed().as_millis());
+        println!("focus: {}", line(&ui.GetFocusedElement().unwrap()));
+
+        println!("== the dialog, by Invoke");
+        press(&ui, &root, "结束程序（验证用，不会执行）");
+        std::thread::sleep(Duration::from_millis(500));
+        let dialog = find(&ui, &root, "结束 1 个程序？").expect("a dialog");
+        println!("{}", line(&dialog));
+        let modal = dialog.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId);
+        println!("modal: {:?}", modal.and_then(|w| w.CurrentIsModal()));
+        println!(
+            "IsDialog: {:?}",
+            dialog
+                .GetCurrentPropertyValue(UIA_IsDialogPropertyId)
+                .map(|v| said(&v))
+        );
+        for name in ["取消", "结束 1 个程序"] {
+            let button = find(&ui, &root, name).expect("a button");
+            println!(
+                "{} focused: {:?}",
+                line(&button),
+                button.CurrentHasKeyboardFocus()
+            );
+        }
+        press(&ui, &root, "取消");
+        std::thread::sleep(Duration::from_millis(1000));
+        println!(
+            "dialog still there: {}",
+            find(&ui, &root, "结束 1 个程序？").is_some()
+        );
+        let end = find(&ui, &root, "结束程序（验证用，不会执行）").unwrap();
+        println!(
+            "focus back on the button: {:?}",
+            end.CurrentHasKeyboardFocus()
+        );
+        println!("live region events heard: {:?}", heard.lock().unwrap());
+        let _ = ui.RemoveAllEventHandlers();
+    }
+}
+
+unsafe fn find(
+    ui: &IUIAutomation,
+    root: &IUIAutomationElement,
+    name: &str,
+) -> Option<IUIAutomationElement> {
+    unsafe {
+        let is = ui
+            .CreatePropertyCondition(UIA_NamePropertyId, &BSTR::from(name).into())
+            .ok()?;
+        root.FindFirst(TreeScope_Descendants, &is).ok()
+    }
+}
+
+unsafe fn press(ui: &IUIAutomation, root: &IUIAutomationElement, name: &str) {
+    unsafe {
+        let button = find(ui, root, name).unwrap_or_else(|| panic!("no {name}"));
+        let invoke: IUIAutomationInvokePattern = button
+            .GetCurrentPatternAs(UIA_InvokePatternId)
+            .expect("Invoke");
+        invoke.Invoke().unwrap();
+    }
+}
+
+fn text(b: &BSTR) -> String {
+    String::from_utf16_lossy(b)
+}
+
+/// A number or a yes, as text.
+fn said(v: &windows::Win32::System::Variant::VARIANT) -> String {
+    match (i32::try_from(v), bool::try_from(v)) {
+        (Ok(n), _) => n.to_string(),
+        (_, Ok(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+unsafe fn line(e: &IUIAutomationElement) -> String {
+    unsafe {
+        let kind = e.CurrentLocalizedControlType().unwrap_or_default();
+        let mut out = format!(
+            "[{}] \"{}\"",
+            text(&kind),
+            text(&e.CurrentName().unwrap_or_default())
+        );
+        let number = |id| {
+            e.GetCurrentPropertyValue(id)
+                .ok()
+                .map(|v| said(&v))
+                .filter(|v| v != "0" && !v.is_empty())
+        };
+        if let (Some(at), Some(of)) = (
+            number(UIA_PositionInSetPropertyId),
+            number(UIA_SizeOfSetPropertyId),
+        ) {
+            out += &format!(" {at}/{of}");
+        }
+        if let Some(level) = number(UIA_LevelPropertyId) {
+            out += &format!(" level {level}");
+        }
+        if let Some(live) = number(UIA_LiveSettingPropertyId) {
+            out += &format!(" live {live}");
+        }
+        if let Ok(item) =
+            e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+        {
+            if item.CurrentIsSelected().is_ok_and(|s| s.as_bool()) {
+                out += " selected";
+            }
+        }
+        out
+    }
+}
+
+unsafe fn show(
+    ui: &IUIAutomation,
+    e: &IUIAutomationElement,
+    depth: usize,
+    shown: &mut usize,
+) -> usize {
+    unsafe {
+        *shown += 1;
+        if *shown < 24 {
+            println!("{}{}", "  ".repeat(depth), line(e));
+        }
+        let walker = ui.ControlViewWalker().unwrap();
+        let (mut count, mut child) = (1, walker.GetFirstChildElement(e).ok());
+        while let Some(c) = child {
+            count += show(ui, &c, depth + 1, shown);
+            child = walker.GetNextSiblingElement(&c).ok();
+        }
+        count
+    }
+}
+
+// --- the libraries ---
+
+fn modules(pid: u32) {
+    let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // SAFETY: the buffers are as long as said and outlive the calls.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
+        let mut all = vec![HMODULE::default(); 2048];
+        let mut need = 0;
+        K32EnumProcessModules(
+            process,
+            all.as_mut_ptr(),
+            size_of_val(&all[..]) as u32,
+            &mut need,
+        )
+        .unwrap();
+        for module in &all[..need as usize / size_of::<HMODULE>()] {
+            let mut path = [0; 1024];
+            let len = K32GetModuleFileNameExW(Some(process), Some(*module), &mut path);
+            let path = String::from_utf16_lossy(&path[..len as usize]);
+            let (folder, name) = path.rsplit_once('\\').unwrap_or(("", &path));
+            by.entry(folder.to_lowercase())
+                .or_default()
+                .push(name.to_lowercase());
+        }
+    }
+    for (folder, mut names) in by {
+        names.sort();
+        println!("{folder} ({})\n    {}", names.len(), names.join(" "));
+    }
+}
+
+// --- the graphics cards ---
+
+struct Card {
+    node: u32,
+    name: String,
+}
+
+fn cards() -> Vec<Card> {
+    let class = w!("{4d36e968-e325-11ce-bfc1-08002be10318}");
+    let flags = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
+    // SAFETY: the buffers are as long as said and outlive the calls.
+    unsafe {
+        let mut len = 0;
+        assert_eq!(
+            CM_Get_Device_ID_List_SizeW(&mut len, class, flags),
+            CR_SUCCESS
+        );
+        let mut ids = vec![0; len as usize];
+        assert_eq!(CM_Get_Device_ID_ListW(class, &mut ids, flags), CR_SUCCESS);
+        ids.split(|c| *c == 0)
+            .filter(|id| !id.is_empty())
+            .map(|id| {
+                let id = HSTRING::from_wide(id);
+                let mut node = 0;
+                assert_eq!(
+                    CM_Locate_DevNodeW(&mut node, &id, CM_LOCATE_DEVNODE_NORMAL),
+                    CR_SUCCESS
+                );
+                let mut name = [0_u16; 256];
+                let mut kind = DEVPROPTYPE::default();
+                let mut size = size_of_val(&name) as u32;
+                CM_Get_DevNode_PropertyW(
+                    node,
+                    &DEVPKEY_Device_DeviceDesc,
+                    &mut kind,
+                    Some(name.as_mut_ptr().cast()),
+                    &mut size,
+                    0,
+                );
+                let len = (size as usize / 2).saturating_sub(1);
+                Card {
+                    node,
+                    name: String::from_utf16_lossy(&name[..len]),
+                }
+            })
+            .collect()
+    }
+}
+
+/// 1 is D0, at work; 4 is D3, asleep. 0: Windows does not say.
+fn power(node: u32) -> u32 {
+    let mut data = [0_u32; 14];
+    let mut kind = DEVPROPTYPE::default();
+    let mut size = size_of_val(&data) as u32;
+    // SAFETY: the buffer is CM_POWER_DATA's 56 bytes, whose second word is the most recent power state.
+    let got = unsafe {
+        CM_Get_DevNode_PropertyW(
+            node,
+            &DEVPKEY_Device_PowerData,
+            &mut kind,
+            Some(data.as_mut_ptr().cast()),
+            &mut size,
+            0,
+        )
+    };
+    if got == CR_SUCCESS {
+        data[1]
+    } else {
+        0
+    }
+}
+
+fn gpu(exe: &Path) {
+    let cards = cards();
+    for card in &cards {
+        println!("{}: D{}", card.name, power(card.node) as i32 - 1);
+    }
+    let Some(asleep) = cards.iter().find(|c| power(c.node) == 4) else {
+        println!("none of them is asleep; nothing to see");
+        return;
+    };
+    // Every 20 ms, whether it was awake.
+    let (node, awake, samples, over) = (
+        asleep.node,
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicU32::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let watcher = std::thread::spawn({
+        let (awake, samples, over) = (awake.clone(), samples.clone(), over.clone());
+        move || {
+            while !over.load(Ordering::Relaxed) {
+                awake.fetch_add(u32::from(power(node) != 4), Ordering::Relaxed);
+                samples.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    let step = |what: &str, act: &mut dyn FnMut() -> String| {
+        let began = Instant::now();
+        while power(node) != 4 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if power(node) != 4 {
+            println!("{what}: not begun, it did not go back to sleep in 20 s");
+            return;
+        }
+        awake.store(0, Ordering::Relaxed);
+        samples.store(0, Ordering::Relaxed);
+        let said = act();
+        std::thread::sleep(Duration::from_secs(3));
+        println!(
+            "{what}: awake in {} of {} looks. {said}",
+            awake.load(Ordering::Relaxed),
+            samples.load(Ordering::Relaxed)
+        );
+    };
+    step("nothing", &mut || {
+        std::thread::sleep(Duration::from_secs(5));
+        String::new()
+    });
+    step("DXGI, list and describe", &mut || {
+        // SAFETY: calls into COM with arguments that outlive them.
+        let names: Vec<String> = unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            (0..)
+                .map_while(|n| factory.EnumAdapters1(n).ok())
+                .map(|a| {
+                    a.GetDesc1().map_or(String::new(), |d| {
+                        String::from_utf16_lossy(&d.Description)
+                            .trim_end_matches('\0')
+                            .to_string()
+                    })
+                })
+                .collect()
+        };
+        format!("order: {names:?}")
+    });
+    step("D3DKMT, list and open", &mut || {
+        format!("{} opened", kmt().len())
+    });
+    step("D3DKMT, statistics of each", &mut || {
+        let all = kmt();
+        for _ in 0..3 {
+            for a in &all {
+                statistics(a.AdapterLuid);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        format!(
+            "{:?}",
+            all.iter()
+                .map(|a| statistics(a.AdapterLuid))
+                .collect::<Vec<_>>()
+        )
+    });
+    step("PDH, GPU Engine and GPU Adapter Memory", &mut || {
+        pdh(&[
+            w!("\\GPU Engine(*)\\Utilization Percentage"),
+            w!("\\GPU Adapter Memory(*)\\Dedicated Usage"),
+        ])
+    });
+    step("the trial window, 8 s", &mut || {
+        let drawn = shown(exe, Duration::from_secs(8), None);
+        format!("it was drawn: {drawn}")
+    });
+    // To see that a waking is seen at all.
+    step(
+        "CONTROL: a Direct3D device on the sleeping card",
+        &mut || {
+            // SAFETY: as above.
+            unsafe {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+                let it = (0..)
+                    .map_while(|n| factory.EnumAdapters1(n).ok())
+                    .find(|a| {
+                        a.GetDesc1().is_ok_and(|d| {
+                            String::from_utf16_lossy(&d.Description).trim_end_matches('\0')
+                                == asleep.name
+                        })
+                    });
+                let Some(it) = it else {
+                    return "DXGI does not list it".into();
+                };
+                let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
+                let made = D3D11CreateDevice(
+                    &it.cast::<IDXGIAdapter>().unwrap(),
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_FLAG(0),
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                );
+                if let Some(context) = &context {
+                    context.Flush();
+                }
+                format!("{made:?}")
+            }
+        },
+    );
+    over.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+}
+
+/// When, in ms from the start of `act`, the sleeping card was seen awake: from, to.
+fn wakings(node: u32, long: Duration, act: impl FnOnce() + Send) -> Vec<(u128, u128)> {
+    let slept = Instant::now();
+    while power(node) != 4 && slept.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut seen: Vec<(u128, u128)> = Vec::new();
+    std::thread::scope(|s| {
+        let began = Instant::now();
+        s.spawn(act);
+        let mut was = false;
+        while began.elapsed() < long {
+            let at = began.elapsed().as_millis();
+            let is = power(node) != 4;
+            match seen.last_mut() {
+                Some(last) if is && was => last.1 = at,
+                _ if is => seen.push((at, at)),
+                _ => {}
+            }
+            was = is;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    seen
+}
+
+fn gpuwhy(exe: &Path) {
+    let cards = cards();
+    let node = cards
+        .iter()
+        .find(|c| power(c.node) == 4)
+        .expect("one that sleeps")
+        .node;
+    let long = Duration::from_secs(5);
+    let first_card = || {
+        // SAFETY: calls into COM with arguments that outlive them.
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+            let first = factory
+                .EnumAdapters1(0)
+                .unwrap()
+                .cast::<IDXGIAdapter>()
+                .unwrap();
+            let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
+            D3D11CreateDevice(
+                &first,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .unwrap();
+        }
+    };
+    for n in 0..4 {
+        println!("{n} nothing            {:?}", wakings(node, long, || ()));
+        println!(
+            "{n} device, first card {:?}",
+            wakings(node, long, first_card)
+        );
+        for (name, wish) in [("window", None), ("window, behind", Some("behind"))] {
+            let all = wakings(node, long, || {
+                shown(exe, Duration::from_millis(3500), wish);
+            });
+            println!("{n} {name:<18} {all:?}");
+        }
+        // A window without a graphics device of its own.
+        let all = wakings(node, long, || {
+            let mut child = Command::new(r"C:\Windows\System32\charmap.exe")
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(3500));
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        println!("{n} another's window   {all:?}");
+    }
+}
+
+/// The program's window for that long, in a folder of its own if it is one for tests; whether there was one.
+fn shown(exe: &Path, long: Duration, wish: Option<&str>) -> bool {
+    let folder = std::env::temp_dir().join(format!("system-monitor-look-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    if let Some(wish) = wish {
+        std::fs::write(folder.join(wish), "").unwrap();
+    }
+    std::env::set_var("SYSTEM_MONITOR_TRIAL", &folder);
+    std::env::set_var("SYSTEM_MONITOR_DATA", folder.join("data"));
+    let (run, _) = Run::open(exe, Record::Empty);
+    std::thread::sleep(long);
+    let shown = !window(run.pid()).is_invalid();
+    drop(run);
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = std::fs::remove_dir_all(&folder);
+    shown
+}
+
+/// SM-SAFE-13: whether what goes on all the time wakes a card, apart from a window's coming and going.
+fn gpurest(exe: &Path, seconds: u64, copies: usize) {
+    let cards = cards();
+    let card = cards.iter().find(|c| power(c.node) == 4);
+    let node = card.expect("one that sleeps").node;
+    let (long, settled) = (Duration::from_secs(seconds), Duration::from_secs(5));
+    let mut sums = [0; 3];
+    let mut say = |at: usize, what: &str, page: &str| {
+        std::thread::sleep(settled);
+        let all = wakings(node, long, || ());
+        sums[at] += all.len();
+        println!("{page:<9} {what:<10} {all:?}");
+    };
+    for page in ["settings", "privacy", "about", "trial"] {
+        say(0, "no window", page);
+        let top = std::env::temp_dir().join(format!("system-monitor-rest-{}", std::process::id()));
+        let frame = format!(
+            r#"{{"area":{{"x":60,"y":60,"width":1040,"height":720}},"maximized":false,"page":"page-{page}"}}"#
+        );
+        let mut runs = Vec::new();
+        for n in 0..copies {
+            let folder = top.join(format!("{page}-{n}"));
+            std::fs::create_dir_all(folder.join("data")).unwrap();
+            std::fs::write(folder.join("data/window.json"), &frame).unwrap();
+            std::fs::write(folder.join("behind"), "").unwrap();
+            std::env::set_var("SYSTEM_MONITOR_TRIAL", &folder);
+            std::env::set_var("SYSTEM_MONITOR_DATA", folder.join("data"));
+            runs.push(Run::open(exe, Record::Empty).0);
+        }
+        say(1, "open", page);
+        for run in &runs {
+            let own = window(run.pid());
+            assert!(!own.is_invalid(), "no window");
+            // SAFETY: a call by value.
+            unsafe { ShowWindowAsync(own, SW_SHOWMINNOACTIVE).ok().unwrap() };
+        }
+        say(2, "minimized", page);
+        drop(runs);
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&top);
+    }
+    println!(
+        "wakings in {} s each: no window {}, open {}, minimized {}",
+        4 * seconds,
+        sums[0],
+        sums[1],
+        sums[2]
+    );
+}
+
+fn gpuwatch(exe: &Path, turns: usize) {
+    let cards = cards();
+    let node = cards
+        .iter()
+        .find(|c| power(c.node) == 4)
+        .expect("one that sleeps")
+        .node;
+    let (mut without, mut with) = (0, 0);
+    for n in 0..turns {
+        let long = Duration::from_secs(30);
+        let a = wakings(node, long, || ());
+        let b = wakings(node, long, || {
+            shown(exe, Duration::from_millis(29_500), None);
+        });
+        (without, with) = (without + a.len(), with + b.len());
+        println!("{n} without {a:?}\n{n} with    {b:?}");
+    }
+    println!(
+        "wakings without the window {without}, with it {with}, in {} s each",
+        turns * 30
+    );
+}
+
+fn kmt() -> Vec<D3DKMT_ADAPTERINFO> {
+    // SAFETY: first the number, then a list of that many.
+    unsafe {
+        let mut ask = D3DKMT_ENUMADAPTERS2::default();
+        assert_eq!(D3DKMTEnumAdapters2(&mut ask), STATUS_SUCCESS);
+        let mut all = vec![D3DKMT_ADAPTERINFO::default(); ask.NumAdapters as usize];
+        ask.pAdapters = all.as_mut_ptr();
+        assert_eq!(D3DKMTEnumAdapters2(&mut ask), STATUS_SUCCESS);
+        all.truncate(ask.NumAdapters as usize);
+        for a in &all {
+            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER {
+                hAdapter: a.hAdapter,
+            });
+        }
+        all
+    }
+}
+
+fn statistics(of: LUID) -> String {
+    let ask = D3DKMT_QUERYSTATISTICS {
+        Type: D3DKMT_QUERYSTATISTICS_ADAPTER,
+        AdapterLuid: of,
+        ..Default::default()
+    };
+    // SAFETY: the structure is whole and outlives the call; the answer is the kind asked for.
+    unsafe {
+        let status = D3DKMTQueryStatistics(&ask);
+        format!(
+            "{:#x} {} nodes",
+            status.0, ask.QueryResult.AdapterInformation.NodeCount
+        )
+    }
+}
+
+fn pdh(paths: &[PCWSTR]) -> String {
+    // SAFETY: the handles are used while the query is open.
+    unsafe {
+        let mut query = PDH_HQUERY::default();
+        assert_eq!(PdhOpenQueryW(None, 0, &mut query), 0);
+        let mut added = Vec::new();
+        for path in paths {
+            let mut counter = PDH_HCOUNTER::default();
+            added.push(PdhAddEnglishCounterW(query, *path, 0, &mut counter));
+        }
+        let mut last = 0;
+        for _ in 0..3 {
+            last = PdhCollectQueryData(query);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        PdhCloseQuery(query);
+        format!("added {added:x?}, collected {last:#x}")
+    }
+}
+
+// --- the disks ---
+
+fn disk() {
+    trace::start();
+    let tell = |what: &str, said: String| {
+        std::thread::sleep(Duration::from_millis(150));
+        println!("== {what}: {said}\n{}", trace::told(&trace::take()));
+    };
+    tell("nothing", String::new());
+    // SAFETY: the buffers are as long as said and outlive the calls.
+    unsafe {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        // Without any right to it, as an ordinary person has none.
+        let disk = CreateFileW(
+            w!("\\\\.\\PhysicalDrive0"),
+            0,
+            share,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        );
+        tell(
+            "open PhysicalDrive0 with no rights",
+            format!("{:?}", disk.as_ref().map(|_| "ok")),
+        );
+        let volume = CreateFileW(
+            w!("\\\\.\\C:"),
+            0,
+            share,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .unwrap();
+        if let Ok(disk) = disk {
+            let mut on = BOOL(0);
+            let asked = GetDevicePowerState(disk, &mut on);
+            tell(
+                "GetDevicePowerState",
+                format!("{asked:?} on {}", on.as_bool()),
+            );
+            for (name, handle, code, input) in [
+                ("device number", disk, 0x002D_1080, None),
+                ("property 0", disk, 0x002D_1400, Some([0_u32, 0, 0])),
+                ("property 7", disk, 0x002D_1400, Some([7, 0, 0])),
+                ("geometry ex", disk, 0x0007_00A0, None),
+                ("performance", disk, 0x0007_0020, None),
+                ("volume extents", volume, 0x0056_0000, None),
+            ] {
+                let (mut out, mut got) = ([0_u8; 4096], 0);
+                let input = input
+                    .as_ref()
+                    .map(|i| (i.as_ptr().cast(), 12))
+                    .unwrap_or((std::ptr::null(), 0));
+                let done = DeviceIoControl(
+                    handle,
+                    code,
+                    Some(input.0),
+                    input.1,
+                    Some(out.as_mut_ptr().cast()),
+                    4096,
+                    Some(&mut got),
+                    None,
+                );
+                tell(name, format!("{done:?}, {got} bytes"));
+            }
+        }
+        tell("GetLogicalDrives", format!("{:b}", GetLogicalDrives()));
+        tell("GetDriveTypeW", GetDriveTypeW(w!("C:\\")).to_string());
+        let mut name = [0; 260];
+        tell(
+            "GetVolumeNameForVolumeMountPointW",
+            format!(
+                "{:?}",
+                GetVolumeNameForVolumeMountPointW(w!("C:\\"), &mut name)
+            ),
+        );
+        let mut need = 0;
+        let volume_name = PCWSTR(name.as_ptr());
+        tell(
+            "GetVolumePathNamesForVolumeNameW",
+            format!(
+                "{:?}",
+                GetVolumePathNamesForVolumeNameW(volume_name, Some(&mut [0; 260]), &mut need)
+            ),
+        );
+        tell(
+            "QueryDosDeviceW",
+            QueryDosDeviceW(w!("C:"), Some(&mut [0; 1024])).to_string(),
+        );
+        let (mut free, mut total) = (0, 0);
+        tell(
+            "GetDiskFreeSpaceExW",
+            format!(
+                "{:?}",
+                GetDiskFreeSpaceExW(w!("C:\\"), Some(&mut free), Some(&mut total), None)
+            ),
+        );
+        let version = GetFileVersionInfoSizeW(w!("C:\\Windows\\explorer.exe"), None);
+        tell("GetFileVersionInfoSizeW", version.to_string());
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        let mut icon = SHFILEINFOW::default();
+        let size = size_of_val(&icon) as u32;
+        let got = SHGetFileInfoW(
+            w!("C:\\Windows\\explorer.exe"),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut icon),
+            size,
+            SHGFI_ICON,
+        );
+        tell("SHGetFileInfoW, icon", got.to_string());
+        let mut process = [0; 1024];
+        let mut len = 1024;
+        let path = QueryFullProcessImageNameW(
+            GetCurrentProcess(),
+            PROCESS_NAME_WIN32,
+            PWSTR(process.as_mut_ptr()),
+            &mut len,
+        );
+        tell("QueryFullProcessImageNameW", format!("{path:?}"));
+    }
+    tell(
+        "PDH, PhysicalDisk",
+        pdh(&[w!("\\PhysicalDisk(*)\\Disk Read Bytes/sec")]),
+    );
+    tell(
+        "PDH, LogicalDisk",
+        pdh(&[w!("\\LogicalDisk(*)\\% Free Space")]),
+    );
+}
+
+// --- the sequence numbers ---
+
+fn sequence(times: usize) {
+    let all = nt::sequence()
+        .map_err(|s| format!("{s:#x}"))
+        .expect("class 252");
+    let list = nt::processes().unwrap();
+    let without: Vec<_> = list
+        .iter()
+        .filter(|p| !all.contains_key(&p.pid))
+        .map(|p| p.pid)
+        .collect();
+    println!(
+        "{} processes, {} have a sequence number; in between came or went {without:?}",
+        list.len(),
+        all.len()
+    );
+    let of: HashMap<u32, &nt::Process> = list.iter().map(|p| (p.pid, p)).collect();
+    let (mut pairs, mut older) = (0, 0);
+    for p in &list {
+        // A parent that Windows' own times say was there first.
+        if let Some(q) = of
+            .get(&p.parent)
+            .filter(|q| q.pid != p.pid && q.pid != 0 && q.created <= p.created)
+        {
+            // One that began between the two looks has no number in the first.
+            if let (Some(q), Some(p)) = (all.get(&q.pid), all.get(&p.pid)) {
+                pairs += 1;
+                older += usize::from(q < p);
+            }
+        }
+    }
+    println!("parents that are older by the clock: {pairs}, of them older by number: {older}");
+
+    // Made and gone, one after the other.
+    let me = std::env::current_exe().unwrap();
+    let (mut last, mut falls, mut missing) = (0, 0, 0);
+    let mut before: HashMap<u32, u64> = HashMap::new();
+    let mut reused = 0;
+    let began = Instant::now();
+    let mut made = 0;
+    while made < times && began.elapsed() < Duration::from_secs(100) {
+        let mut child = Command::new(&me).arg("nothing").spawn().unwrap();
+        // The handle in `child` keeps the number from being given again until it is dropped.
+        match nt::sequence().unwrap().get(&child.id()) {
+            Some(&number) => {
+                falls += usize::from(number <= last);
+                last = number;
+                if let Some(old) = before.insert(child.id(), number) {
+                    reused += 1;
+                    assert_ne!(old, number);
+                }
+            }
+            None => missing += 1,
+        }
+        child.wait().unwrap();
+        made += 1;
+    }
+    println!("made {made}: not growing {falls}, gone before the look {missing}, numbers used again {reused}, each with another sequence number");
+
+    // One that is held is not given again.
+    let mut held = Command::new(&me).arg("nothing").spawn().unwrap();
+    held.wait().unwrap();
+    let mut again = 0;
+    for _ in 0..200 {
+        let mut child = Command::new(&me).arg("nothing").spawn().unwrap();
+        again += usize::from(child.id() == held.id());
+        child.wait().unwrap();
+    }
+    println!("held after its end: its number was given to {again} of 200 others");
+}

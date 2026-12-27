@@ -1,0 +1,448 @@
+//! How the window is drawn. All lengths are in the size of the text, which Windows may have at more than twice the usual
+//! (SM-EDGE-114).
+
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+use gpui::accesskit::Live;
+use gpui::prelude::*;
+use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
+
+use super::controls::{Kind, Region, CANCEL, CONFIRM};
+use super::*;
+use crate::theme::color;
+
+/// Narrower than this, in lengths of the text, the pages are listed at the top.
+const NARROW: f32 = 46.;
+
+/// A line of its own for a screen reader, by a name that is there once.
+pub(super) fn words_of(name: impl Into<SharedString>, words: SharedString) -> gpui::Text {
+    text!(id = name.into(), words)
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        self.controls.get_mut().begin();
+        let narrow = window.viewport_size().width / window.rem_size() < NARROW;
+
+        let list = self.list(narrow, cx);
+        let notices = self.notices_view(cx);
+        let page = self.page_view(cx);
+        let question = self.question_view(cx);
+
+        let focused = self.controls.get_mut().focused(window);
+        let instead = self.controls.get_mut().instead(focused.as_ref());
+        if let Some(name) = instead {
+            let handle = self.controls.get_mut().handle(name, cx);
+            cx.defer_in(window, move |_, window, cx| window.focus(&handle, cx));
+        }
+        cx.on_next_frame(window, |this, window, cx| this.reveal(window, cx));
+
+        let content = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .children(notices)
+            .child(page);
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .when(narrow, |d| d.flex_col())
+            .bg(color(colors.paper))
+            .text_color(color(colors.text))
+            .font_family("Microsoft YaHei UI")
+            .text_sm()
+            .line_height(relative(1.5))
+            .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &Previous, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                this.settle(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Down, _, cx| this.scroll(px(-48.), cx)))
+            .on_action(cx.listener(|this, _: &Up, _, cx| this.scroll(px(48.), cx)))
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                this.scroll(-window.viewport_size().height / 2., cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                this.scroll(window.viewport_size().height / 2., cx)
+            }))
+            .on_action(cx.listener(|this, _: &Home, _, cx| this.scroll(px(1e6), cx)))
+            .on_action(cx.listener(|this, _: &End, _, cx| this.scroll(px(-1e6), cx)))
+            .child(list)
+            .child(content)
+            .children(question)
+            .child(self.said_view())
+    }
+}
+
+impl Shell {
+    /// The pages, and the mark of an administrator, which is always to be seen (SM-REQ-107).
+    fn list(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        let tabs = PAGES.iter().enumerate().map(|(n, page)| {
+            let page = *page;
+            let kind = Kind::Tab(self.page == page);
+            let go = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.go(page, window, cx)
+            };
+            self.control(page.key(), page.name().text(), kind, None, cx, go)
+                .aria_position_in_set(n)
+        });
+        let tabs = div()
+            .id("pages")
+            .role(Role::TabList)
+            .aria_label(words::PAGES.text())
+            .aria_size_of_set(PAGES.len())
+            .flex()
+            .when(!narrow, |d| d.flex_col())
+            .when(narrow, |d| d.flex_wrap())
+            .gap_1()
+            .children(tabs.collect::<Vec<_>>());
+        let mark = self.elevated.then(|| {
+            div()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(color(colors.edge))
+                .text_xs()
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(words_of("administrator", words::ADMINISTRATOR.text())),
+                )
+                .child(words_of(
+                    "administrator-why",
+                    words::ADMINISTRATOR_WHY.text(),
+                ))
+        });
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .bg(color(colors.side))
+            .border_color(color(colors.line))
+            .when(narrow, |d| d.w_full().border_b_1())
+            .when(!narrow, |d| d.w(rems(12.)).h_full().border_r_1())
+            .child(tabs)
+            .children(mark)
+    }
+
+    fn notices_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let colors = self.colors();
+        let notices = self.notices();
+        if notices.is_empty() {
+            return None;
+        }
+        let cards = notices.into_iter().map(|notice| {
+            let key = notice.key;
+            let buttons = notice.does.iter().map(|does| {
+                let does = *does;
+                let (name, label) = match does {
+                    Does::Dismiss => ("dismiss", words::DISMISS.text()),
+                    Does::Retry => ("retry", words::RETRY.text()),
+                    Does::Choose(Pick::Defaults) => ("defaults", words::USE_DEFAULTS.text()),
+                    Does::Choose(Pick::Previous) => ("previous", self.previous_label()),
+                };
+                self.button(
+                    format!("{key}-{name}"),
+                    label,
+                    Region::Notices,
+                    cx,
+                    move |this, _, cx| this.does(does, key, cx),
+                )
+            });
+            let buttons: Vec<_> = buttons.collect();
+            div()
+                .id(key)
+                .role(Role::Note)
+                .aria_label(notice.text.clone())
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(color(colors.edge))
+                .bg(color(colors.notice))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().px_1().child(notice.text))
+                .when(!buttons.is_empty(), |d| {
+                    d.child(div().flex().flex_wrap().gap_1().children(buttons))
+                })
+        });
+        let cards = cards.collect::<Vec<_>>();
+        Some(
+            div()
+                .id("notices")
+                .role(Role::Group)
+                .aria_label(words::NOTICES.text())
+                .flex_none()
+                // The page stays in sight beside them.
+                .max_h(relative(0.5))
+                .overflow_y_scroll()
+                .track_scroll(&self.notices_scroll)
+                .p_3()
+                .pb_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(cards.into_iter().map(|c| c.flex_none())),
+        )
+    }
+
+    fn previous_label(&self) -> SharedString {
+        match &self.settings.state {
+            State::Broken(b) => match b.previous {
+                Offer::From(Some(at)) => {
+                    let at = crate::time::text(system::local(at));
+                    words::USE_PREVIOUS.with(&[&at])
+                }
+                _ => words::USE_PREVIOUS_UNDATED.text(),
+            },
+            _ => words::USE_PREVIOUS_UNDATED.text(),
+        }
+    }
+
+    /// The page, or that it cannot be shown: what breaks one leaves the others and the settings alone (SM-REQ-109).
+    fn page_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let page = self.page;
+        let made = if self.broken.contains(&page) {
+            None
+        } else {
+            let seen = self.controls.borrow().count();
+            let made = catch_unwind(AssertUnwindSafe(|| self.make(page, cx)));
+            if made.is_err() {
+                self.controls.get_mut().forget_after(seen);
+                self.broke(page);
+            }
+            made.ok()
+        };
+        let made = made.unwrap_or_else(|| self.failed_view(page, cx));
+        div()
+            .id("page")
+            .role(Role::TabPanel)
+            .aria_label(page.name().text())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.page_scroll)
+            .p_4()
+            .child(div().max_w(rems(48.)).flex().flex_col().gap_4().child(made))
+    }
+
+    fn make(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+        match page {
+            #[cfg(feature = "trial")]
+            Page::Trial => self.trial_page(cx).into_any_element(),
+            Page::Settings => self.settings_page(cx).into_any_element(),
+            Page::Privacy => self.privacy_page().into_any_element(),
+            Page::About => self.about_page(cx).into_any_element(),
+        }
+    }
+
+    fn failed_view(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+        let what = words::PAGE_FAILED.with(&[&page.name().text()]);
+        let retry = self.button(
+            "page-retry",
+            words::RETRY.text(),
+            Region::Page,
+            cx,
+            move |this, _, cx| this.retry_page(page, cx),
+        );
+        self.card()
+            .child(self.heading("failed", what))
+            .child(words_of("failed-why", words::PAGE_FAILED_WHY.text()))
+            .child(div().flex().child(retry))
+            .into_any_element()
+    }
+
+    fn question_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let colors = self.colors();
+        let asking = self.asking.as_ref()?;
+        let log = self.log.clone().unwrap_or_default();
+        let (files, bytes) = (log.files.to_string(), length(log.bytes));
+        let kept = match &self.settings.state {
+            State::Ready(ready) => ready.kept.len(),
+            State::Broken(broken) => broken.kept.len(),
+            State::Busy => 0,
+        };
+        let (title, what, confirm, cancel) = match &asking.question {
+            Question::Reset => (
+                words::RESET_ASK,
+                words::RESET_ASK_WHAT.text(),
+                words::RESET,
+                words::CANCEL,
+            ),
+            Question::ClearLog => (
+                words::LOG_CLEAR_ASK,
+                words::LOG_CLEAR_WHAT.with(&[&files, &bytes]),
+                words::LOG_CLEAR,
+                words::CANCEL,
+            ),
+            Question::ClearKept => (
+                words::KEPT_CLEAR_ASK,
+                words::KEPT_CLEAR_WHAT.with(&[&kept.to_string()]),
+                words::KEPT_CLEAR,
+                words::CANCEL,
+            ),
+            Question::CopyInfo(_) => (
+                words::INFO_ASK,
+                words::INFO_ASK_WHAT.text(),
+                words::COPY,
+                words::CANCEL,
+            ),
+            Question::Leave(why) => {
+                let names: Vec<_> = self
+                    .settings
+                    .unsaved()
+                    .iter()
+                    .map(|w| w.text().to_string())
+                    .collect();
+                let names = names.join(&words::LIST.text());
+                let what = words::LEAVE_WHAT.with(&[&why.why(), &names]);
+                (words::LEAVE_ASK, what, words::LEAVE, words::BACK)
+            }
+        };
+        let info = match &asking.question {
+            Question::CopyInfo(info) => Some(info.clone()),
+            _ => None,
+        };
+        let info = info.map(|info| {
+            let lines = info
+                .split('\n')
+                .map(|l| div().child(SharedString::from(l.to_owned())));
+            div()
+                .id("info")
+                .role(Role::Document)
+                .aria_label(words::INFO_TEXT.text())
+                .aria_value(info.clone())
+                .p_2()
+                .border_1()
+                .border_color(color(colors.line))
+                .bg(color(colors.paper))
+                .text_xs()
+                .children(lines.collect::<Vec<_>>())
+        });
+        let cancel = self.button(
+            CANCEL,
+            cancel.text(),
+            Region::Question,
+            cx,
+            |this, window, cx| {
+                this.settle(window, cx);
+            },
+        );
+        let confirm = self.button(
+            CONFIRM,
+            confirm.text(),
+            Region::Question,
+            cx,
+            |this, window, cx| this.confirm(window, cx),
+        );
+        // The press counts by when it began: one that was held down as the question came up is not an answer to it.
+        let confirm = confirm
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.arm()))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
+                if !event.is_held {
+                    this.arm();
+                }
+            }));
+        let title = title.text();
+        let whole = format!("{title} {what}");
+        let frame = div()
+            .id("question")
+            .role(Role::AlertDialog)
+            .aria_label(title.clone())
+            .aria_description(whole)
+            .a11y_synthetic_children(|b| b.parent_node().set_modal())
+            .occlude()
+            .w(rems(30.))
+            .max_w(relative(0.94))
+            .max_h(relative(0.94))
+            .flex()
+            .flex_col()
+            .p_4()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(color(colors.edge))
+            .bg(color(colors.card))
+            .child(
+                div()
+                    .id("question-text")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.question_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.heading("question-title", title))
+                    .child(words_of("question-what", what))
+                    .children(info),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap_1()
+                    .child(cancel)
+                    .child(confirm),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.4))
+                .occlude()
+                .child(frame),
+        )
+    }
+
+    /// Nothing to be seen: what a screen reader reads out when it changes, wherever the keyboard is (SM-REQ-114).
+    fn said_view(&self) -> impl IntoElement {
+        div()
+            .id("said")
+            .role(Role::Status)
+            // Without a name nothing is read out, not even an empty text.
+            .when(!self.said.is_empty(), |d| d.aria_label(self.said.clone()))
+            .a11y_synthetic_children(|b| b.parent_node().set_live(Live::Polite))
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .size(px(1.))
+    }
+
+    pub(super) fn card(&self) -> gpui::Div {
+        let colors = self.colors();
+        div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(color(colors.line))
+            .bg(color(colors.card))
+    }
+
+    pub(super) fn heading(&self, name: &'static str, words: SharedString) -> impl IntoElement {
+        div()
+            .id(name)
+            .role(Role::Heading)
+            .aria_level(1)
+            .aria_label(words.clone())
+            .text_base()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(words)
+    }
+}

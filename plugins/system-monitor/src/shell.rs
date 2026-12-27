@@ -1,0 +1,737 @@
+//! The window: which page it shows, what is told at its top, and the one question it may be asking.
+//!
+//! [`view`] draws it, and [`controls`] has what can be pressed.
+
+mod controls;
+mod pages;
+#[cfg(feature = "trial")]
+mod trial;
+mod view;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{actions, px, Context, Pixels, ScrollHandle, SharedString, Subscription, Window};
+
+use crate::diagnostics::{self, note, End as Ended, Event, Summary};
+use crate::ending::Ending;
+use crate::frame::{Area as Place, Frame};
+use crate::mail::Mail;
+use crate::running::Before;
+use crate::settings::keeper::{Answer, Ask as Keep};
+use crate::settings::store::{ChoiceFailure, Failure, Offer, Pick, State, Why};
+use crate::settings::{Settings, Tell, APPEARANCE, ITEMS};
+use crate::system::{self, Look, News};
+use crate::theme::{palette, Palette};
+use crate::words::{self, Word};
+use controls::{Controls, Region};
+
+actions!(
+    system_monitor,
+    [Next, Previous, Dismiss, Down, Up, PageDown, PageUp, Home, End]
+);
+
+/// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
+const READY: Duration = Duration::from_millis(500);
+
+pub enum Letter {
+    Keeper(Answer),
+    /// Chosen again in FinalTools.
+    Show,
+    News(News),
+    /// How much there is in the log.
+    Log(Summary),
+    LogCleared(Result<(), (usize, Failure)>),
+    /// The text for [`Question::CopyInfo`].
+    Info(String),
+    /// Whether all was kept, before the window closes.
+    Kept(Result<(), Failure>),
+    #[cfg(feature = "trial")]
+    Trial,
+}
+
+/// What the window is opened with.
+pub struct Start {
+    pub settings: Settings,
+    pub ending: Arc<Ending>,
+    pub(crate) mail: Mail<Letter>,
+    pub before: Before,
+    pub look: Look,
+    pub elevated: bool,
+    pub build: u32,
+    /// The folder of the data, as people are told of it.
+    pub shown_as: String,
+    pub frame: Option<Frame>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Page {
+    #[cfg(feature = "trial")]
+    Trial,
+    Settings,
+    Privacy,
+    About,
+}
+
+/// Those that can be used, and no others (SM-REQ-106).
+pub const PAGES: &[Page] = &[
+    #[cfg(feature = "trial")]
+    Page::Trial,
+    Page::Settings,
+    Page::Privacy,
+    Page::About,
+];
+
+impl Page {
+    pub fn name(self) -> Word {
+        match self {
+            #[cfg(feature = "trial")]
+            Page::Trial => words::trial::TRIAL,
+            Page::Settings => words::SETTINGS,
+            Page::Privacy => words::PRIVACY,
+            Page::About => words::ABOUT,
+        }
+    }
+
+    /// Its name in the file and among the controls.
+    fn key(self) -> &'static str {
+        match self {
+            #[cfg(feature = "trial")]
+            Page::Trial => "page-trial",
+            Page::Settings => "page-settings",
+            Page::Privacy => "page-privacy",
+            Page::About => "page-about",
+        }
+    }
+}
+
+/// What is asked before it is done.
+#[derive(Clone, Debug, PartialEq)]
+enum Question {
+    Reset,
+    ClearLog,
+    ClearKept,
+    /// With all of the text that will be in the clipboard.
+    CopyInfo(SharedString),
+    /// To close with changes that cannot be kept (SM-REQ-210).
+    Leave(Failure),
+}
+
+struct Asking {
+    question: Question,
+    /// An answer other than the one that changes nothing counts from then on.
+    ready: Instant,
+    /// The press of the button began when it counted.
+    armed: bool,
+    /// The control that brought it up.
+    back: Option<SharedString>,
+}
+
+/// Something told at the top. It takes nothing away from the person: all else can be used meanwhile.
+struct Notice {
+    key: &'static str,
+    text: SharedString,
+    does: Vec<Does>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Does {
+    Dismiss,
+    Retry,
+    Choose(Pick),
+}
+
+pub struct Shell {
+    settings: Settings,
+    ending: Arc<Ending>,
+    mail: Mail<Letter>,
+    before: Before,
+    look: Look,
+    elevated: bool,
+    build: u32,
+    shown_as: String,
+
+    page: Page,
+    /// Pages that broke down, until the person has them tried again.
+    broken: HashSet<Page>,
+    asking: Option<Asking>,
+    log: Option<Summary>,
+    /// The word on what was just done.
+    done: Option<SharedString>,
+    /// Notices the person has read.
+    dismissed: HashSet<&'static str>,
+    /// The notices that were read out.
+    told: HashSet<SharedString>,
+    /// What a screen reader reads out by itself.
+    said: SharedString,
+    /// A screen reader does not hear what is there from the first moment on.
+    heard: bool,
+    closing: bool,
+
+    controls: RefCell<Controls>,
+    page_scroll: ScrollHandle,
+    notices_scroll: ScrollHandle,
+    question_scroll: ScrollHandle,
+    dressed: Option<bool>,
+    #[cfg(feature = "trial")]
+    trial: trial::Page,
+    _subscriptions: Vec<Subscription>,
+}
+
+pub fn title(elevated: bool) -> SharedString {
+    match elevated {
+        true => words::TITLE_ADMINISTRATOR.text(),
+        false => words::NAME.text(),
+    }
+}
+
+/// `12.3 MB`, and the like.
+fn length(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} B"),
+        1000..1_000_000 => format!("{:.1} KB", bytes as f64 / 1e3),
+        _ => format!("{:.1} MB", bytes as f64 / 1e6),
+    }
+}
+
+impl Shell {
+    pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Shell {
+        let mail = start.mail;
+        if let Some(own) = system::handle(window) {
+            let to = mail.clone();
+            let ending = start.ending.clone();
+            system::listen(own, move |news| match news {
+                // Now: the process may be ended as soon as this returns.
+                News::SessionEnds => ending.finish(Ended::Session),
+                News::SessionStays => ending.stay(),
+                News::Look => to.send(Letter::News(news)),
+            });
+        }
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            this.update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
+        let letters = mail.clone();
+        cx.spawn_in(window, async move |this, cx| loop {
+            let letter = letters.next().await;
+            let taken = this.update_in(cx, |this, window, cx| this.take(letter, window, cx));
+            if taken.is_err() {
+                return;
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.heard = true;
+                this.read_out(cx);
+            });
+        })
+        .detach();
+        let subscriptions = vec![
+            cx.observe_window_bounds(window, |this, window, _| this.placed(window)),
+            cx.observe_window_activation(window, |this, window, _| {
+                if window.is_window_active() {
+                    this.wait_again();
+                }
+            }),
+        ];
+
+        let before = start.frame.as_ref().map(|f| f.page.as_str());
+        let page = PAGES.iter().find(|p| Some(p.key()) == before);
+        let mut shell = Shell {
+            settings: start.settings,
+            ending: start.ending,
+            mail,
+            before: start.before,
+            look: start.look,
+            elevated: start.elevated,
+            build: start.build,
+            shown_as: start.shown_as,
+            page: *page.unwrap_or(&PAGES[0]),
+            broken: HashSet::new(),
+            asking: None,
+            log: None,
+            done: None,
+            dismissed: HashSet::new(),
+            told: HashSet::new(),
+            said: SharedString::default(),
+            heard: false,
+            closing: false,
+            controls: RefCell::default(),
+            page_scroll: ScrollHandle::new(),
+            notices_scroll: ScrollHandle::new(),
+            question_scroll: ScrollHandle::new(),
+            dressed: None,
+            #[cfg(feature = "trial")]
+            trial: trial::Page::default(),
+            _subscriptions: subscriptions,
+        };
+        shell.dress(window);
+        shell.read_log();
+        shell.placed(window);
+        let first = shell.controls.get_mut().handle(shell.page.key(), cx);
+        window.focus(&first, cx);
+        #[cfg(feature = "trial")]
+        trial::opened(&mut shell, window, cx);
+        shell
+    }
+
+    fn colors(&self) -> Palette {
+        palette(self.settings.value(APPEARANCE), &self.look)
+    }
+
+    /// The size of text and the title bar, as Windows and the settings want them now.
+    fn dress(&mut self, window: &mut Window) {
+        window.set_rem_size(px(16. * self.look.text));
+        let dark = self.colors().dark;
+        if self.dressed.replace(dark) != Some(dark) {
+            own_window::dress(window, dark, include_bytes!("window.png"));
+        }
+    }
+
+    /// Notes where the window is, for the next start.
+    fn placed(&self, window: &Window) {
+        let bounds = window.window_bounds();
+        let maximized = !matches!(bounds, gpui::WindowBounds::Windowed(_));
+        let bounds = bounds.get_bounds();
+        let scale = window.scale_factor();
+        let area = Place {
+            x: f32::from(bounds.origin.x) * scale,
+            y: f32::from(bounds.origin.y) * scale,
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+        };
+        self.ending.is_at(Frame {
+            area,
+            maximized,
+            page: self.page.key().to_owned(),
+        });
+    }
+
+    fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.page_scroll.set_offset(gpui::Point::default());
+            self.done = None;
+            self.placed(window);
+            if page == Page::Settings {
+                self.read_log();
+            }
+            #[cfg(feature = "trial")]
+            trial::went(window, page.key());
+        }
+        cx.notify();
+    }
+
+    fn read_log(&self) {
+        let mail = self.mail.clone();
+        std::thread::spawn(move || {
+            if let Some(summary) = diagnostics::summary() {
+                mail.send(Letter::Log(summary));
+            }
+        });
+    }
+
+    pub(crate) fn take(&mut self, letter: Letter, window: &mut Window, cx: &mut Context<Self>) {
+        match letter {
+            Letter::Keeper(answer) => {
+                let tell = self.settings.answer(answer);
+                self.tell(tell);
+                self.dress(window);
+            }
+            Letter::Show => {
+                self.wait_again();
+                if let Some(own) = system::handle(window) {
+                    system::bring_forward(own);
+                }
+            }
+            Letter::News(_) => {
+                self.look = Look::now();
+                self.dress(window);
+                // Windows says it before all of it is changed.
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.look = Look::now();
+                        this.dress(window);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Letter::Log(summary) => self.log = Some(summary),
+            Letter::LogCleared(result) => {
+                self.done = Some(match result {
+                    Ok(()) => words::LOG_CLEARED.text(),
+                    Err((left, why)) => words::LOG_LEFT.with(&[&left.to_string(), &why.why()]),
+                });
+                self.read_log();
+            }
+            Letter::Info(text) => {
+                if self.asking.is_none() {
+                    self.ask(Question::CopyInfo(text.into()), window, cx);
+                }
+            }
+            Letter::Kept(result) => self.kept(result, window, cx),
+            #[cfg(feature = "trial")]
+            Letter::Trial => trial::look(self, cx),
+        }
+        self.read_out(cx);
+        cx.notify();
+    }
+
+    /// The word on what the person had done to the settings.
+    fn tell(&mut self, tell: Tell) {
+        self.done = Some(match tell {
+            Tell::Nothing | Tell::NotSaved => return,
+            Tell::Saved => words::SAVED.text(),
+            Tell::Back => words::SETTINGS_BACK.text(),
+            Tell::Chosen(Ok(None)) => words::CHOICE_DONE.text(),
+            Tell::Chosen(Ok(Some(kept))) => {
+                words::CHOICE_DONE_KEPT.with(&[&format!(r"{}\{kept}", self.shown_as)])
+            }
+            Tell::Chosen(Err(ChoiceFailure::NotKept(e))) => {
+                words::CHOICE_NOT_KEPT.with(&[&e.why()])
+            }
+            Tell::Chosen(Err(ChoiceFailure::NotSaved(e))) => {
+                words::CHOICE_NOT_SAVED.with(&[&e.why()])
+            }
+            Tell::Reset(Ok(())) => words::RESET_DONE.text(),
+            Tell::Reset(Err(e)) => words::RESET_FAILED.with(&[&e.why()]),
+            Tell::KeptCleared(Ok(())) => words::KEPT_CLEARED.text(),
+            Tell::KeptCleared(Err((left, e))) => {
+                words::KEPT_LEFT.with(&[&left.to_string(), &e.why()])
+            }
+        });
+        self.dismissed.remove("done");
+    }
+
+    /// What there is to be told now, the most pressing first.
+    fn notices(&self) -> Vec<Notice> {
+        let mut all = Vec::new();
+        let mut add = |key, text, does: &[Does]| {
+            if !self.dismissed.contains(key) {
+                let does = does.to_vec();
+                all.push(Notice { key, text, does });
+            }
+        };
+        let names = |items: &mut dyn Iterator<Item = Word>| {
+            let names: Vec<_> = items.map(|w| w.text().to_string()).collect();
+            names.join(&words::LIST.text())
+        };
+        match &self.settings.state {
+            State::Busy => add("busy", words::SETTINGS_BUSY.text(), &[]),
+            State::Broken(broken) => {
+                let what = match broken.why {
+                    Why::Unreadable => words::SETTINGS_BROKEN,
+                    Why::Newer => words::SETTINGS_NEWER,
+                    Why::Gone => words::SETTINGS_GONE,
+                };
+                let mut text = what.text().to_string();
+                if broken.previous == Offer::Busy {
+                    text.push_str(&words::PREVIOUS_BUSY.text());
+                }
+                if let Some(name) = &broken.will_drop {
+                    text.push_str(&words::WILL_DROP.with(&[name]));
+                }
+                let both = [Does::Choose(Pick::Previous), Does::Choose(Pick::Defaults)];
+                let from = usize::from(!matches!(broken.previous, Offer::From(_)));
+                add("broken", text.into(), &both[from..]);
+            }
+            State::Ready(ready) => {
+                if !ready.invalid.is_empty() {
+                    let names = names(&mut ready.invalid.iter().map(|i| ITEMS[*i].name));
+                    add("invalid", words::INVALID.with(&[&names]), &[]);
+                }
+                if ready.lost {
+                    add("lost", words::SETTINGS_LOST.text(), &[Does::Dismiss]);
+                }
+                if ready.previous_broken {
+                    add("previous", words::PREVIOUS_BROKEN.text(), &[Does::Dismiss]);
+                }
+            }
+        }
+        if let Some(failure) = self.settings.failure {
+            let names = names(&mut self.settings.unsaved().into_iter());
+            let text = words::NOT_SAVED.with(&[&failure.why(), &names]);
+            add("unsaved", text, &[Does::Retry]);
+        }
+        match self.before {
+            Before::Well => {}
+            Before::Badly => add("ended", words::ENDED_BADLY.text(), &[Does::Dismiss]),
+            Before::BadlyWithHost => {
+                add("ended", words::ENDED_BADLY_HOST.text(), &[Does::Dismiss]);
+            }
+        }
+        if let Some(done) = &self.done {
+            add("done", done.clone(), &[Does::Dismiss]);
+        }
+        all
+    }
+
+    /// Has a screen reader read out what is new at the top, wherever it is.
+    fn read_out(&mut self, cx: &mut Context<Self>) {
+        if !self.heard {
+            return;
+        }
+        let now: Vec<_> = self.notices().into_iter().map(|n| n.text).collect();
+        let new: Vec<_> = now
+            .iter()
+            .filter(|t| !self.told.contains(*t))
+            .map(|t| t.as_str())
+            .collect();
+        if !new.is_empty() {
+            let mut said = new.join(" ");
+            // The same once more is something new to say, which another program only sees by another text.
+            if self.said == said {
+                said.push(' ');
+            }
+            self.said = said.into();
+            cx.notify();
+        }
+        self.told = now.into_iter().collect();
+    }
+
+    fn does(&mut self, does: Does, key: &'static str, cx: &mut Context<Self>) {
+        match does {
+            Does::Dismiss => {
+                if key == "done" {
+                    self.done = None;
+                } else {
+                    self.dismissed.insert(key);
+                }
+            }
+            Does::Retry => {
+                let ask = self.settings.save();
+                self.keep(ask);
+            }
+            Does::Choose(pick) => {
+                let ask = self.settings.choose(pick);
+                self.keep(Some(ask));
+            }
+        }
+        cx.notify();
+    }
+
+    fn keep(&self, ask: Option<Keep>) {
+        if let Some(ask) = ask {
+            self.ending.keeper.ask(ask);
+        }
+    }
+
+    fn change(&mut self, item: usize, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let ask = self.settings.change(item, choice);
+        self.keep(ask);
+        self.dress(window);
+        cx.notify();
+    }
+
+    fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        let controls = self.controls.get_mut();
+        let back = controls.focused(window);
+        let cancel = controls.handle(controls::CANCEL, cx);
+        self.asking = Some(Asking {
+            question,
+            ready: Instant::now() + READY,
+            armed: false,
+            back,
+        });
+        self.question_scroll.set_offset(gpui::Point::default());
+        window.focus(&cancel, cx);
+        cx.notify();
+    }
+
+    /// The question is as if it had just come up.
+    fn wait_again(&mut self) {
+        if let Some(asking) = &mut self.asking {
+            asking.ready = Instant::now() + READY;
+            asking.armed = false;
+        }
+    }
+
+    /// The question goes, and the keyboard is where it was before it (SM-REQ-138).
+    fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
+        let asking = self.asking.take()?;
+        let back = asking.back.unwrap_or_else(|| self.page.key().into());
+        let back = self.controls.get_mut().handle(back, cx);
+        window.focus(&back, cx);
+        cx.notify();
+        Some(asking.question)
+    }
+
+    /// Begins a press of the button that does it.
+    fn arm(&mut self) {
+        if let Some(asking) = &mut self.asking {
+            asking.armed = Instant::now() >= asking.ready;
+        }
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .asking
+            .as_ref()
+            .is_some_and(|a| a.armed && Instant::now() >= a.ready)
+        {
+            return;
+        }
+        match self.settle(window, cx) {
+            Some(Question::Reset) => {
+                let ask = self.settings.reset();
+                self.keep(Some(ask));
+            }
+            Some(Question::ClearLog) => {
+                let mail = self.mail.clone();
+                std::thread::spawn(move || mail.send(Letter::LogCleared(diagnostics::clear())));
+            }
+            Some(Question::ClearKept) => {
+                let ask = self.settings.clear_kept();
+                self.keep(Some(ask));
+            }
+            Some(Question::CopyInfo(text)) => {
+                self.done = Some(match crate::clipboard_text::copy(&text) {
+                    Ok(()) => words::INFO_COPIED.text(),
+                    Err(_) => words::INFO_NOT_COPIED.text(),
+                });
+                self.read_out(cx);
+            }
+            Some(Question::Leave(_)) => {
+                let ask = self.settings.drop_changes();
+                self.keep(Some(ask));
+                self.close(window);
+            }
+            None => {}
+        }
+    }
+
+    /// Everything a report of a mistake needs, and nothing that is of the person or this computer (SM-REQ-127).
+    fn collect_info(&self) {
+        let rights = match self.elevated {
+            true => words::ADMINISTRATOR,
+            false => words::RIGHTS_NORMAL,
+        };
+        let build = self.build.to_string();
+        let version = env!("CARGO_PKG_VERSION");
+        let mut lines = vec![words::INFO_PROGRAM.with(&[version, &build, &rights.text()])];
+        for (n, item) in ITEMS.iter().enumerate() {
+            let choice = item.choices[self.settings.value(n)].name.text();
+            lines.push(words::INFO_SETTING.with(&[&item.name.text(), &choice]));
+        }
+        if self.settings.is_locked() {
+            lines.push(words::INFO_LOCKED.text());
+        }
+        if self.settings.failure.is_some() {
+            let count = self.settings.unsaved().len().to_string();
+            lines.push(words::INFO_UNSAVED.with(&[&count]));
+        }
+        let mail = self.mail.clone();
+        std::thread::spawn(move || {
+            let log = diagnostics::summary().unwrap_or_default();
+            lines.push(words::INFO_LOG.with(&[&log.files.to_string(), &length(log.bytes)]));
+            lines.push(diagnostics::last().unwrap_or_default().into());
+            mail.send(Letter::Info(lines.join("\n")));
+        });
+    }
+
+    fn open_log(&mut self, cx: &mut Context<Self>) {
+        let place = format!(r"{}\{}", self.shown_as, diagnostics::FOLDER);
+        // What is opened by an administrator's program would be one too (SM-REQ-120).
+        self.done = if self.elevated {
+            Some(words::OPEN_FOLDER_ADMINISTRATOR.with(&[&place]))
+        } else {
+            let folder = self.ending.folder.path().join(diagnostics::FOLDER);
+            let opened = system::show_folder(&folder);
+            opened
+                .err()
+                .map(|_| words::OPEN_FOLDER_FAILED.with(&[&place]))
+        };
+        self.read_out(cx);
+        cx.notify();
+    }
+
+    /// Whether the window may close at once. If something is not kept yet it closes later, or asks (SM-REQ-208, 210).
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.settings.has_changes() {
+            self.ending.finish(Ended::Window);
+            return true;
+        }
+        if matches!(&self.asking, Some(a) if matches!(a.question, Question::Leave(_))) {
+            return false;
+        }
+        if !std::mem::replace(&mut self.closing, true) {
+            // Another question gives way to this one, and is as if it was cancelled.
+            self.settle(window, cx);
+            let (ending, mail) = (self.ending.clone(), self.mail.clone());
+            std::thread::spawn(move || {
+                let kept = ending.keeper.finish(Duration::from_secs(2));
+                mail.send(Letter::Kept(kept));
+            });
+        }
+        false
+    }
+
+    fn kept(&mut self, result: Result<(), Failure>, window: &mut Window, cx: &mut Context<Self>) {
+        self.closing = false;
+        match result {
+            Ok(()) => self.close(window),
+            Err(failure) => {
+                self.settings.failure = Some(failure);
+                self.settle(window, cx);
+                self.ask(Question::Leave(failure), window, cx);
+            }
+        }
+    }
+
+    fn close(&mut self, window: &mut Window) {
+        self.ending.finish(Ended::Window);
+        window.remove_window();
+    }
+
+    /// A page broke down while it was drawn.
+    fn broke(&mut self, page: Page) {
+        note(Event::PageFailed(page as u32));
+        self.broken.insert(page);
+        let text = words::PAGE_FAILED.with(&[&page.name().text()]);
+        let why = words::PAGE_FAILED_WHY.text();
+        self.said = words::SAID_WITH_MARK.with(&[&text, &why]);
+    }
+
+    fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.broken.remove(&page);
+        // Should it break down again, that is to be heard again.
+        self.said = SharedString::default();
+        cx.notify();
+    }
+
+    /// Moves what is shown by so much, wherever the keyboard is: the question if there is one, or the page.
+    fn scroll(&self, by: Pixels, cx: &mut Context<Self>) {
+        let handle = match self.asking {
+            Some(_) => &self.question_scroll,
+            None => &self.page_scroll,
+        };
+        let mut offset = handle.offset();
+        offset.y = (offset.y + by).clamp(-handle.max_offset().y, px(0.));
+        handle.set_offset(offset);
+        cx.notify();
+    }
+
+    /// What is scrolled there, with the controls in it.
+    fn scrolled(&self, region: Region) -> Option<&ScrollHandle> {
+        match region {
+            Region::Notices => Some(&self.notices_scroll),
+            Region::Page => Some(&self.page_scroll),
+            // Only the text is; the answers stay below it.
+            Region::Question => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

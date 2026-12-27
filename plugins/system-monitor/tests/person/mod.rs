@@ -1,0 +1,445 @@
+//! Somebody at the window of a process that FinalTools' own host runs: what a screen reader is told, what it presses, and
+//! what is in the files meanwhile.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ft_plugin_run::host::Record;
+use ft_plugin_run::Run;
+use windows::core::{implement, Interface, BOOL, BSTR, HSTRING};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
+use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub const LONG: Duration = Duration::from_secs(20);
+
+pub fn until<T>(what: &str, limit: Duration, mut found: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + limit;
+    loop {
+        if let Some(found) = found() {
+            return found;
+        }
+        assert!(Instant::now() < end, "no {what} in {limit:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The libraries a process holds.
+pub fn modules(pid: u32) -> Vec<PathBuf> {
+    let mut all = vec![HMODULE::default(); 2048];
+    let mut need = 0;
+    // SAFETY: the buffers are as long as said and outlive the calls; the handle is closed once.
+    unsafe {
+        let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+        let process = OpenProcess(rights, false, pid).unwrap();
+        let size = size_of_val(&all[..]) as u32;
+        K32EnumProcessModules(process, all.as_mut_ptr(), size, &mut need).unwrap();
+        all.truncate(need as usize / size_of::<HMODULE>());
+        let paths = all.iter().map(|module| {
+            let mut path = [0; 1024];
+            let length = K32GetModuleFileNameExW(Some(process), Some(*module), &mut path);
+            PathBuf::from(String::from_utf16_lossy(&path[..length as usize]))
+        });
+        let paths = paths.collect();
+        let _ = CloseHandle(process);
+        paths
+    }
+}
+
+/// Loads a library into this process, and lets go of it.
+pub fn load(library: &Path) {
+    // SAFETY: only for libraries of the test's own, examples/planted.rs, of which nothing is called.
+    unsafe {
+        let library = LoadLibraryW(&HSTRING::from(library)).unwrap();
+        FreeLibrary(library).unwrap();
+    }
+}
+
+pub fn pause(milliseconds: u64) {
+    std::thread::sleep(Duration::from_millis(milliseconds));
+}
+
+/// The windows of a process that can be seen, a minimized one too.
+pub fn windows(pid: u32) -> Vec<HWND> {
+    unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the pair below, which outlives `EnumWindows`.
+        unsafe {
+            let found = &mut *(found.0 as *mut (u32, Vec<HWND>));
+            let mut of = 0;
+            GetWindowThreadProcessId(window, Some(&mut of));
+            if of == found.0 && IsWindowVisible(window).as_bool() {
+                found.1.push(window);
+            }
+        }
+        TRUE
+    }
+    let mut found = (pid, Vec::new());
+    // SAFETY: as above.
+    unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)).unwrap() };
+    found.1
+}
+
+/// A folder of the test's own, with the data in one and the wishes (src/trial.rs) in the other.
+pub struct Place(PathBuf);
+
+impl Place {
+    pub fn new(name: &str) -> Place {
+        let name = format!("system-monitor-{}-{name}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(path.join("wishes")).unwrap();
+        let place = Place(path);
+        place.wish("behind");
+        place
+    }
+
+    pub fn data(&self, name: &str) -> PathBuf {
+        self.0.join("data").join(name)
+    }
+
+    pub fn put(&self, name: &str, bytes: &[u8]) {
+        std::fs::create_dir_all(self.0.join("data")).unwrap();
+        std::fs::write(self.data(name), bytes).unwrap();
+    }
+
+    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.data(name)).ok()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let all = std::fs::read_dir(self.0.join("data")).unwrap();
+        all.map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    pub fn wish(&self, name: &str) {
+        self.wish_with(name, "");
+    }
+
+    pub fn wish_with(&self, name: &str, words: &str) {
+        std::fs::write(self.0.join("wishes").join(name), words).unwrap();
+    }
+
+    pub fn unwish(&self, name: &str) {
+        std::fs::remove_file(self.0.join("wishes").join(name)).unwrap();
+    }
+
+    /// The lines it said under that name.
+    pub fn said(&self, name: &str) -> Vec<String> {
+        let all = std::fs::read_to_string(self.0.join("wishes").join(name)).unwrap_or_default();
+        all.lines().map(str::to_owned).collect()
+    }
+
+    /// One start, without waiting for its window.
+    pub fn launch(&self, exe: &Path) -> Run {
+        // The process takes them from this one, and tests run beside each other.
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        let _held = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("SYSTEM_MONITOR_DATA", self.0.join("data"));
+        std::env::set_var("SYSTEM_MONITOR_TRIAL", self.0.join("wishes"));
+        Run::start(exe, |_| ())
+    }
+
+    pub fn open(&self, exe: &Path) -> Person {
+        let mut run = self.launch(exe);
+        run.tell(|h| h.open(Some(Record::Empty)));
+        Person::at(run)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        for _ in 0..50 {
+            if std::fs::remove_dir_all(&self.0).is_ok() {
+                return;
+            }
+            pause(20);
+        }
+    }
+}
+
+#[implement(IUIAutomationEventHandler)]
+struct Hears(Arc<Mutex<Vec<String>>>);
+
+impl IUIAutomationEventHandler_Impl for Hears_Impl {
+    fn HandleAutomationEvent(
+        &self,
+        sender: windows_core::Ref<'_, IUIAutomationElement>,
+        _: UIA_EVENT_ID,
+    ) -> windows_core::Result<()> {
+        // SAFETY: a call on an element given to this handler.
+        let name = sender
+            .as_ref()
+            .and_then(|s| unsafe { s.CurrentName().ok() });
+        self.0.lock().unwrap().push(text(name));
+        Ok(())
+    }
+}
+
+fn text(of: Option<BSTR>) -> String {
+    of.map_or_else(String::new, |b| String::from_utf16_lossy(&b))
+}
+
+/// One thing in the window, as it is read out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thing {
+    pub kind: UIA_CONTROLTYPE_ID,
+    pub name: String,
+    pub about: String,
+    pub value: String,
+    pub chosen: Option<bool>,
+    pub focused: bool,
+}
+
+pub struct Person {
+    run: Option<Run>,
+    pub pid: u32,
+    pub window: HWND,
+    process: HANDLE,
+    ui: IUIAutomation,
+    heard: Arc<Mutex<Vec<String>>>,
+}
+
+/// Every call is one into COM or Windows with arguments that outlive it. A handle of a window or an element that is gone
+/// gives an error.
+impl Person {
+    pub fn at(run: Run) -> Person {
+        let pid = run.pid();
+        let window = until("window", LONG, || windows(pid).first().copied());
+        // SAFETY: as above.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let ui: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let rights =
+                PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+            let process = OpenProcess(rights, false, pid).unwrap();
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let handler: IUIAutomationEventHandler = Hears(heard.clone()).into();
+            let root = until("root", LONG, || ui.ElementFromHandle(window).ok());
+            let event = UIA_LiveRegionChangedEventId;
+            ui.AddAutomationEventHandler(event, &root, TreeScope_Subtree, None, &handler)
+                .unwrap();
+            let person = Person {
+                run: Some(run),
+                pid,
+                window,
+                process,
+                ui,
+                heard,
+            };
+            // What there is to be read is made when somebody first asks.
+            until("page", LONG, || (person.things().len() > 5).then_some(()));
+            person
+        }
+    }
+
+    /// All there is, in order.
+    pub fn things(&self) -> Vec<Thing> {
+        self.elements().iter().filter_map(Self::thing).collect()
+    }
+
+    fn elements(&self) -> Vec<IUIAutomationElement> {
+        // SAFETY: as above.
+        unsafe {
+            let all = self.ui.ElementFromHandle(self.window).and_then(|root| {
+                root.FindAll(TreeScope_Descendants, &self.ui.ControlViewCondition()?)
+            });
+            let Ok(all) = all else { return Vec::new() };
+            let count = all.Length().unwrap_or(0);
+            (0..count).filter_map(|n| all.GetElement(n).ok()).collect()
+        }
+    }
+
+    fn thing(e: &IUIAutomationElement) -> Option<Thing> {
+        // SAFETY: as above.
+        unsafe {
+            let of_value: Result<IUIAutomationValuePattern, _> =
+                e.GetCurrentPatternAs(UIA_ValuePatternId);
+            let item: Result<IUIAutomationSelectionItemPattern, _> =
+                e.GetCurrentPatternAs(UIA_SelectionItemPatternId);
+            Some(Thing {
+                kind: e.CurrentControlType().ok()?,
+                name: text(e.CurrentName().ok()),
+                about: text(
+                    e.cast::<IUIAutomationElement6>()
+                        .ok()
+                        .and_then(|e| e.CurrentFullDescription().ok()),
+                ),
+                value: text(of_value.ok().and_then(|v| v.CurrentValue().ok())),
+                chosen: item
+                    .ok()
+                    .and_then(|i| i.CurrentIsSelected().ok())
+                    .map(|s| s.as_bool()),
+                focused: e.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool()),
+            })
+        }
+    }
+
+    pub fn finds(&self, words: &str) -> bool {
+        self.things()
+            .iter()
+            .any(|t| t.name.contains(words) || t.about.contains(words))
+    }
+
+    pub fn waits_for(&self, words: &str, limit: Duration) {
+        let end = Instant::now() + limit;
+        while !self.finds(words) {
+            assert!(
+                Instant::now() < end,
+                "no “{words}” in {limit:?}: {:#?}",
+                self.things()
+            );
+            pause(30);
+        }
+    }
+
+    pub fn waits_without(&self, words: &str, limit: Duration) {
+        until(&format!("end of “{words}”"), limit, || {
+            (!self.finds(words)).then_some(())
+        });
+    }
+
+    /// Presses what has this name, as a screen reader does.
+    pub fn presses(&self, name: &str) {
+        self.presses_one(name, false);
+    }
+
+    pub fn presses_last(&self, name: &str) {
+        self.presses_one(name, true);
+    }
+
+    fn presses_one(&self, name: &str, last: bool) {
+        let button = until(&format!("“{name}” to press"), LONG, || {
+            let mut all = self.elements();
+            if last {
+                all.reverse();
+            }
+            all.into_iter().find(|e| {
+                Self::thing(e).is_some_and(|t| t.name == name && t.kind != UIA_TextControlTypeId && t.kind != UIA_HeaderControlTypeId)
+                    // SAFETY: as above.
+                    && unsafe {
+                        e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok()
+                            || e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok()
+                    }
+            })
+        });
+        // SAFETY: as above.
+        unsafe {
+            let invoke =
+                button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId);
+            let done = match invoke {
+                Ok(invoke) => invoke.Invoke(),
+                Err(_) => button
+                    .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                        UIA_SelectionItemPatternId,
+                    )
+                    .and_then(|i| i.Select()),
+            };
+            done.unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    /// A key down and up again, given to this window alone.
+    pub fn key(&self, key: u16) {
+        self.post(WM_KEYDOWN, key.into(), 1);
+        self.post(WM_KEYUP, key.into(), 0xc000_0001_u32 as i32 as isize);
+        pause(60);
+    }
+
+    pub fn waits_at(&self, name: &str) {
+        let at = || {
+            self.things()
+                .into_iter()
+                .find(|t| t.focused)
+                .map(|t| t.name)
+        };
+        until(&format!("keyboard at “{name}”"), LONG, || {
+            (at()? == name).then_some(())
+        });
+    }
+
+    pub fn post(&self, message: u32, w: usize, l: isize) {
+        // SAFETY: a message without pointers.
+        unsafe { PostMessageW(Some(self.window), message, WPARAM(w), LPARAM(l)).unwrap() };
+    }
+
+    /// What was read out by itself since it was last asked.
+    pub fn hears(&self) -> String {
+        std::mem::take(&mut *self.heard.lock().unwrap()).join("\n")
+    }
+
+    pub fn waits_to_hear(&self, words: &str, limit: Duration) {
+        let mut all = String::new();
+        until(&format!("“{words}” read out"), limit, || {
+            all.push_str(&self.hears());
+            all.contains(words).then_some(())
+        });
+    }
+
+    pub fn is_there(&self) -> bool {
+        // SAFETY: the handle lives.
+        unsafe { WaitForSingleObject(self.process, 0) == WAIT_TIMEOUT }
+    }
+
+    /// Answers whether the window reacts, by a message that is waited for.
+    pub fn reacts_within(&self, limit: u32) -> bool {
+        // SAFETY: a message that changes nothing.
+        unsafe {
+            SendMessageTimeoutW(
+                self.window,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_BLOCK,
+                limit,
+                None,
+            )
+            .0 != 0
+        }
+    }
+
+    pub fn run(&mut self) -> &mut Run {
+        self.run.as_mut().unwrap()
+    }
+
+    /// Ended from outside, from one moment to the next.
+    pub fn killed(mut self) {
+        // SAFETY: the handle lives and has the right for it.
+        unsafe {
+            TerminateProcess(self.process, 9).unwrap();
+            assert_eq!(WaitForSingleObject(self.process, 10_000), WAIT_OBJECT_0);
+        }
+        drop(self.run.take());
+    }
+
+    /// The person closes it: how long until the process is gone.
+    pub fn closes(mut self) -> Duration {
+        let began = Instant::now();
+        self.post(WM_CLOSE, 0, 0);
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.process, 20_000) } == WAIT_OBJECT_0;
+        assert!(gone, "it does not close: {:#?}", self.things());
+        drop(self.run.take());
+        began.elapsed()
+    }
+
+    pub fn quits(mut self) {
+        self.run.take().unwrap().quit();
+    }
+}
+
+impl Drop for Person {
+    fn drop(&mut self) {
+        // SAFETY: closed once.
+        unsafe {
+            let _ = CloseHandle(self.process);
+        }
+    }
+}
