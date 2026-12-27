@@ -799,8 +799,8 @@ impl App {
                     pane.write(&taken.text);
                 }
             }
-            Event::Go(id, part, select) => {
-                self.body(id, |body| body.go(part, select));
+            Event::Go(id, part, how) => {
+                self.body(id, |body| body.go(part, how));
                 if let Some(open) = self.open.get(&id) {
                     open.pane.name_content();
                 }

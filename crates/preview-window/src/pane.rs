@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use windows::core::{w, Owned, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
@@ -30,7 +31,7 @@ use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{Body, Field, Hand, Menu, Own, BESIDE, NOTCH, OWN};
+use crate::body::{Body, Field, Go, Hand, Letters, Menu, Own, BESIDE, NOTCH, OWN};
 use crate::canvas::{Canvas, Painter, Tools};
 use crate::desk::Id;
 use crate::keys::Focus;
@@ -99,8 +100,8 @@ pub(crate) enum Event {
     Hand(Id, Hand),
     /// Something else is written in the field.
     Written(Id),
-    /// A screen reader wants that part of the text seen, or selected as well.
-    Go(Id, Range<usize>, bool),
+    /// A screen reader wants that of a part of the text.
+    Go(Id, Range<usize>, Go),
     /// The content was drawn: what is written beside it may be about how.
     Drawn(Id),
     /// The canvas has to be another one.
@@ -1180,7 +1181,7 @@ impl Pane {
             reader.set(rows.map(|(says, at)| (says, place(at))).collect());
             let script = body.script();
             let name = script.as_ref().map(|_| self.named(body.says()));
-            reader.read(script, name.unwrap_or_default(), place);
+            reader.read(script, name.unwrap_or_default());
         }
         if body.due().is_some() || body.line() != self.own.borrow().1 {
             told(Event::Drawn(self.id));
@@ -1675,6 +1676,43 @@ impl Pane {
         (at.x as f32 * unit, at.y as f32 * unit)
     }
 
+    /// What a screen reader asks of the text it has, if that is the one that is seen.
+    fn of_text<T>(
+        &self,
+        letters: &Weak<dyn Letters>,
+        how: impl FnOnce(&dyn Body, &Painter) -> T,
+    ) -> Option<T> {
+        let (body, canvas) = (self.body.try_borrow().ok()?, self.canvas.try_borrow().ok()?);
+        let (body, canvas) = (body.as_ref()?, canvas.as_ref()?);
+        let now = Arc::downgrade(&body.script()?.letters);
+        now.ptr_eq(letters)
+            .then(|| how(body.as_ref(), &canvas.painter(&self.look.get())))
+    }
+
+    /// The place in the text that is nearest to that point of the content.
+    pub fn text_at(&self, letters: &Weak<dyn Letters>, at: POINT) -> Option<usize> {
+        let at = self.in_units(at);
+        self.of_text(letters, |body, to| body.at(to, at)).flatten()
+    }
+
+    /// Where in the content that part of the text is seen.
+    pub fn text_places(&self, letters: &Weak<dyn Letters>, part: Range<usize>) -> Vec<RECT> {
+        let mut inside = RECT::default();
+        // SAFETY: the window is this thread's.
+        let _ = unsafe { GetClientRect(self.content.get(), &mut inside) };
+        let dot = |n: f32| (n * self.dpi.get() as f32 / 96.0).round() as i32;
+        let places = self.of_text(letters, |body, to| body.places(to, part));
+        let places = places.unwrap_or_default().into_iter().map(|at| RECT {
+            left: dot(at.x).max(0),
+            top: dot(at.y).max(0),
+            right: dot(at.x + at.w).min(inside.right),
+            bottom: dot(at.y + at.h).min(inside.bottom),
+        });
+        places
+            .filter(|at| at.left < at.right && at.top < at.bottom)
+            .collect()
+    }
+
     /// The same from dots of the screen, and as near to it as is on the content.
     fn on_content(&self, mut at: POINT) -> (f32, f32) {
         let mut inside = RECT::default();
@@ -2121,6 +2159,12 @@ unsafe fn of(window: HWND) -> Option<Rc<Pane>> {
         Rc::increment_strong_count(pane);
         Some(Rc::from_raw(pane))
     }
+}
+
+/// The one that has this content, if it is still there. Only on its thread.
+pub(crate) fn with_content(content: HWND) -> Option<Rc<Pane>> {
+    // SAFETY: only asks. Whatever has a content of ours is of `CLASS`.
+    unsafe { of(GetParent(content).ok()?) }
 }
 
 extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {

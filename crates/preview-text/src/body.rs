@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use preview_window::body::{
-    self, Area, Did, Field, Hand, Letters, Menu, Motion, New, Own, Script, Unit, OWN,
+    self, Area, Did, Field, Go, Hand, Letters, Menu, Motion, New, Own, Script, Unit, OWN,
 };
 use preview_window::look::{Color, Look};
 use preview_window::{Cluster, Code, Painter, Rows};
@@ -61,8 +61,6 @@ const CLOSE: usize = OWN + 3;
 
 /// No more characters are looked for.
 const ASKED: usize = 1_000;
-/// Before that nobody hears that it takes a while.
-const WHILE: Duration = Duration::from_millis(200);
 /// While the mouse is held outside, the text moves on this often.
 const PULL: Duration = Duration::from_millis(30);
 /// So much of a line is said when something is found in it, in bytes.
@@ -130,6 +128,8 @@ enum Ask {
     Stretch(Motion),
     /// Have that seen, in the middle if it is not yet.
     See(usize, bool),
+    /// Have that at the upper edge, or at the lower one.
+    Put(usize, bool),
 }
 
 struct Search {
@@ -139,7 +139,6 @@ struct Search {
     from: usize,
     found: Found,
     job: Option<Job<Found>>,
-    since: Instant,
     /// The next thing that comes is to be selected, and then the person already wants to go on, or back.
     is_first: bool,
     wants: Option<bool>,
@@ -169,8 +168,8 @@ pub struct Body {
     drawn: Cell<(f32, f32)>,
     /// How large all of it was.
     size: Cell<(f32, f32)>,
-    /// What was seen, and where.
-    rows: RefCell<Vec<(Range<usize>, Area)>>,
+    /// What was seen of the text.
+    seen: RefCell<Range<usize>>,
     picked: Option<Picked>,
     /// How far to the right the person wants to be, whatever row they are in.
     aside: Option<f32>,
@@ -269,7 +268,7 @@ impl Body {
             zoom: kept.map_or(100.0, |kept| kept.zoom),
             drawn: Cell::new((SIZE * HIGH, 1.0)),
             size: Cell::default(),
-            rows: RefCell::default(),
+            seen: RefCell::default(),
             picked: None,
             aside: None,
             asks: Vec::new(),
@@ -321,11 +320,28 @@ impl Body {
             let had = before.text(0..picked.range().end).as_bytes();
             doc.text(0..doc.end()).as_bytes().starts_with(had)
         });
+        // What came may belong to the last character that was there: then all of it is selected.
+        if let Some(Picked { anchor, caret }) = self.picked {
+            let part = self.snap(anchor.min(caret))..self.snap_up(anchor.max(caret));
+            self.picked = Some(match () {
+                () if anchor == caret => Picked {
+                    anchor: part.start,
+                    caret: part.start,
+                },
+                () if anchor < caret => Picked {
+                    anchor: part.start,
+                    caret: part.end,
+                },
+                () => Picked {
+                    anchor: part.end,
+                    caret: part.start,
+                },
+            });
+        }
         self.asks.clear();
         let from = self.search.as_ref().map(|search| self.snap(search.from));
         if let (Some(search), Some(from)) = (&mut self.search, from) {
-            // Where it was found before is nowhere in this one.
-            (search.from, search.found) = (from, Found::default());
+            search.from = from;
             self.look_for(false);
         }
     }
@@ -336,6 +352,16 @@ impl Body {
             self.doc.unit(Unit::Character, at).start
         } else {
             self.doc.end()
+        }
+    }
+
+    /// The same for where something ends: behind the character, if that is in one.
+    fn snap_up(&self, at: usize) -> usize {
+        let start = self.snap(at);
+        if start < at.min(self.doc.end()) {
+            self.doc.unit(Unit::Character, start).end
+        } else {
+            start
         }
     }
 
@@ -366,6 +392,7 @@ impl Body {
 
     fn all(&mut self) -> Did {
         self.pick(0, self.doc.end());
+        self.count();
         Did::Say(match self.doc.end() {
             0 => NOTHING.into(),
             _ if self.is_partly() => "已全选，只包含已显示的部分".into(),
@@ -411,7 +438,6 @@ impl Body {
                 from: self.here().start,
                 found: Found::default(),
                 job: None,
-                since: Instant::now(),
                 is_first: false,
                 wants: None,
                 says: String::new(),
@@ -427,13 +453,14 @@ impl Body {
         };
         search.is_first |= is_first;
         search.job = None;
-        search.since = Instant::now();
         let (doc, text, exact) = (self.doc.clone(), search.text.clone(), search.exact);
         if text.is_empty() || doc.end() <= AT_ONCE {
             let found = find(&doc, &text, exact, &AtomicBool::new(false));
             return self.found(found.unwrap_or_default());
         }
         search.job = Some(Job::new(move |stop| find(&doc, &text, exact, stop)));
+        // What was found is not of this.
+        (search.found, search.says) = (Found::default(), SEARCHING.into());
         Did::Redraw
     }
 
@@ -475,7 +502,7 @@ impl Body {
     /// Writes down what is seen of the result.
     fn count(&mut self) {
         let now = self.now();
-        let Some(search) = &mut self.search else {
+        let Some(search) = self.search.as_mut().filter(|search| search.job.is_none()) else {
             return;
         };
         let more = if search.found.more { "+" } else { "" };
@@ -495,6 +522,7 @@ impl Body {
         let (all, more) = (search.found.len(), search.found.more);
         let more = if more { "以上" } else { "" };
         let mut says = match self.now().and_then(|n| Some((n, search.found.get(n)?))) {
+            _ if search.job.is_some() => SEARCHING.into(),
             _ if all == 0 => format!("找不到“{}”", search.text),
             None => format!("共 {all} 个{more}"),
             Some((n, at)) => {
@@ -537,6 +565,7 @@ impl Body {
                 self.pick(line.start + word.start, line.start + word.end);
             }
             Ask::See(at, middle) => page.reveal(on, doc.place(at.min(end)), middle),
+            Ask::Put(at, top) => page.put(on, doc.place(at.min(end)), top),
             Ask::Stretch(motion) => {
                 let picked = self.picked.unwrap_or_else(|| {
                     let at = doc.offset(page.top()).min(end);
@@ -768,13 +797,6 @@ impl Body {
                 search.job = None;
                 self.found(found.unwrap_or_default())
             }
-            None if search.job.is_some() && now > search.since + WHILE => {
-                if search.says == SEARCHING {
-                    return Did::Nothing;
-                }
-                search.says = SEARCHING.into();
-                Did::Redraw
-            }
             None => Did::Nothing,
         }
     }
@@ -964,7 +986,7 @@ impl body::Body for Body {
             doc: &self.doc,
             look,
         };
-        let mut rows = Vec::with_capacity(seen.len());
+        let mut shown: Option<Range<usize>> = None;
         let mut over = Vec::with_capacity(seen.len());
         // What is behind the letters is there before all of them.
         for row in &seen {
@@ -1005,13 +1027,7 @@ impl body::Body for Body {
                 }
             }
             over.push((marks, places));
-            let place = Area {
-                x: left,
-                y,
-                w: (area.w - left).max(0.0),
-                h: high,
-            };
-            rows.push((part, place));
+            shown = Some(shown.map_or(part.start, |all| all.start)..part.end);
         }
         let mut last = None;
         for (n, row) in seen.iter().enumerate() {
@@ -1065,7 +1081,7 @@ impl body::Body for Body {
             }
         }
         page.seen = seen;
-        *self.rows.borrow_mut() = rows;
+        *self.seen.borrow_mut() = shown.unwrap_or_default();
     }
 
     fn says(&self) -> String {
@@ -1097,21 +1113,56 @@ impl body::Body for Body {
         (self.doc.lines() > 0).then(|| Script {
             letters: self.doc.clone(),
             picked: self.here(),
-            rows: self.rows.borrow().clone(),
+            seen: self.seen.borrow().clone(),
         })
     }
 
-    fn go(&mut self, part: Range<usize>, select: bool) -> Did {
+    fn go(&mut self, part: Range<usize>, how: Go) -> Did {
         // It may have been said of the text before.
-        let part = self.snap(part.start)..self.snap(part.end);
-        if select {
-            self.select(part, false);
-        } else {
-            self.wanted = None;
-            self.asks.push(Ask::See(part.start, false));
+        let part = self.snap(part.start)..self.snap_up(part.end);
+        self.wanted = None;
+        match how {
+            Go::Select => self.select(part, false),
+            Go::Top => self.asks.push(Ask::Put(part.start, true)),
+            Go::Bottom => {
+                // Where it ends the next line may begin.
+                let last = part.end.saturating_sub(1).max(part.start);
+                self.asks.push(Ask::Put(self.snap(last), false));
+            }
         }
         self.count();
         Did::Redraw
+    }
+
+    fn at(&self, to: &Painter, (x, y): (f32, f32)) -> Option<usize> {
+        let sheet = self.sheet(to, self.size.get());
+        let (size, high) = sheet.room.size;
+        let spot = ((x - sheet.left) / size, (y - ABOVE) / high);
+        let mut page = self.page.borrow_mut();
+        let place = page.hit(&sheet.on(&self.doc), spot, Near::Edge);
+        Some(self.doc.offset(place))
+    }
+
+    fn places(&self, to: &Painter, part: Range<usize>) -> Vec<Area> {
+        let sheet = self.sheet(to, self.size.get());
+        let (size, high) = sheet.room.size;
+        let areas = self
+            .page
+            .borrow_mut()
+            .areas(&sheet.on(&self.doc), &part)
+            .into_iter();
+        let areas = areas.map(|(x, y, wide)| {
+            // What is moved under the numbers is not seen.
+            let from = (sheet.left + x * size).max(sheet.left);
+            let end = sheet.left + (x + wide) * size;
+            Area {
+                x: from,
+                y: ABOVE + y * high,
+                w: (end - from).max(0.0),
+                h: high,
+            }
+        });
+        areas.collect()
     }
 
     fn measure(&mut self, to: &Painter) {
@@ -1690,7 +1741,7 @@ mod tests {
         // Another selection is somewhere between two of them.
         body.press(EXACT);
         body.written("foo");
-        body.go(6..7, true);
+        body.go(6..7, Go::Select);
         assert_eq!(found_says(&body), "3 个");
         body.press(NEXT);
         assert_eq!(found_says(&body), "3 / 3");
@@ -1777,6 +1828,47 @@ mod tests {
         assert_eq!((found_says(&body), body.picked), ("找不到".into(), None));
     }
 
+    #[test]
+    fn a_character_that_goes_on_is_selected_as_a_whole() {
+        for (first, next, whole) in [("abe", "\u{301}f\n", "e\u{301}"), ("ab\r", "\nf\n", "\r\n")] {
+            let mut all = content(&[first.as_bytes()], true);
+            let mut body = body("a.txt", &all, None, false);
+            body.pick(2, 3);
+            all.parts.push(Arc::from(next.as_bytes()));
+            body.more(&all);
+            assert_eq!(picked(&body), whole);
+            body.pick(3, 2);
+            body.more(&content(&[first.as_bytes(), next.as_bytes()], false));
+            assert_eq!(picked(&body), whole);
+        }
+    }
+
+    #[test]
+    fn what_was_found_before_is_not_of_what_is_looked_for_now() {
+        let text = "ab\n".repeat(AT_ONCE);
+        let mut body = body("a.txt", &content(&[text.as_bytes()], false), None, false);
+        finish(&mut body);
+        looks_for(&mut body, "a");
+        assert_eq!(found_says(&body), "1 / 65536");
+        body.written("zz");
+        assert_eq!(
+            (found_says(&body).as_str(), body.told().as_str()),
+            (SEARCHING, SEARCHING)
+        );
+        measured(&mut body, 5.0);
+        assert_eq!(found_says(&body), SEARCHING);
+        assert!(body
+            .marks(&(0..9), &LIGHT)
+            .iter()
+            .all(|mark| mark.edge.is_none()));
+        finish(&mut body);
+        assert_eq!(found_says(&body), "找不到");
+        body.written("b");
+        finish(&mut body);
+        body.typed('A', true);
+        assert_eq!(found_says(&body), "65536 个");
+    }
+
     /// Whatever the person does right after another encoding was chosen, no place of the text before is used.
     #[test]
     fn places_of_another_text_are_nowhere_in_this_one() {
@@ -1795,7 +1887,7 @@ mod tests {
             // It is not looked through yet.
             body::Body::find(&mut body, true);
             body.typed('C', true);
-            body.go(1_001..2_003, true);
+            body.go(1_001..2_003, Go::Select);
             body.typed('C', true);
             finish(&mut body);
             measured(&mut body, 5.0);
@@ -1821,10 +1913,10 @@ mod tests {
             marks(&body, &LIGHT),
             [(0..3, on), (3..6, back), (6..9, back)]
         );
-        body.go(4..8, true);
+        body.go(4..8, Go::Select);
         let all = [(0..3, back), (3..4, back), (4..8, on), (8..9, back)];
         assert_eq!(marks(&body, &LIGHT), all);
-        body.go(5..5, true);
+        body.go(5..5, Go::Select);
         assert_eq!(marks(&body, &LIGHT).len(), 3);
         for look in [LIGHT, DARK] {
             let (back, text, edge) = found(&look);

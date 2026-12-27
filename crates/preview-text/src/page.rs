@@ -2,6 +2,7 @@
 //! many rows a line has.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use crate::doc::{Doc, Place};
 use crate::line::{Line, Near, Pen, Room, Row};
@@ -251,8 +252,11 @@ impl Page {
         let Some(seen) = all.rev().find(|seen| seen.y <= y).or(self.seen.first()) else {
             return Place::default();
         };
-        let (line, n) = (seen.line, seen.n);
-        if y >= seen.y + 1.0 && line + 1 == on.doc.lines() {
+        let (line, n, seen_y) = (seen.line, seen.n, seen.y);
+        // There may be more rows of the last line than are seen.
+        let is_last = line + 1 == on.doc.lines()
+            && !matches!(self.row(on, line, n + 1), Some(Row::Cells(_) | Row::Of(_)));
+        if y >= seen_y + 1.0 && is_last {
             // Below the end of it.
             let at = on.doc.line(line).0.len();
             return Place { line, at };
@@ -306,6 +310,47 @@ impl Page {
                 1.0 - on.rows
             });
         }
+        self.reveal_aside(on, x);
+    }
+
+    /// Has that row be the first that is seen, or the last.
+    pub fn put(&mut self, on: &On, place: Place, top: bool) {
+        let (_, x) = self.at(on, place);
+        self.go(place);
+        if !top {
+            self.by(1.0 - on.rows);
+        }
+        self.reveal_aside(on, x);
+    }
+
+    /// Where that part of the text is seen, row by row: how far from its left edge, how many rows down, and how wide.
+    pub fn areas(&mut self, on: &On, part: &Range<usize>) -> Vec<(f32, f32, f32)> {
+        let seen = std::mem::take(&mut self.seen);
+        let left = self.left;
+        let mut all = Vec::new();
+        for row in &seen {
+            let line = self.line(on, row.line);
+            let of = line.of_row(&row.row);
+            let start = line.range.start;
+            let within = part.start.max(start + of.start)..part.end.min(start + of.end);
+            if within.start < within.end {
+                let within = within.start - start..within.end - start;
+                let areas = line.areas(&row.row, &[within]).into_iter();
+                all.extend(areas.map(|(_, x, wide)| (x - left, row.y, wide)));
+            }
+            // The end of a line has no width, but something of it is to be seen.
+            let end = line.range.end;
+            let is_end = matches!(row.row, Row::Cells(_)) && start + of.end == end;
+            if is_end && part.start <= end && end < part.end {
+                let x = line.x_of(&row.row, of.end);
+                all.push((x - left, row.y, on.room.digit));
+            }
+        }
+        self.seen = seen;
+        all
+    }
+
+    fn reveal_aside(&mut self, on: &On, x: f32) {
         if on.room.wide.is_none() {
             let (from, seen) = (self.left, on.room.seen);
             let edge = (seen / 4.0).min(4.0);
@@ -508,17 +553,49 @@ mod tests {
         assert_eq!(hit(9.0, 2.5, Near::Edge), place(0, 8));
         assert_eq!(hit(0.0, -5.0, Near::Edge), place(0, 0));
         assert_eq!(hit(0.6, 3.5, Near::Edge), place(1, 1));
-        // Below all of it.
+        // Below all of it, unless there are more rows of it.
         assert_eq!(hit(0.0, 7.0, Near::Edge), place(1, 2));
         assert_eq!(
             Test::new("", None, 5.0).with(|page, on| page.hit(on, (1.0, 1.0), Near::Edge)),
             place(0, 0)
         );
+        let mut test = Test::new("abcdefghi", Some(1.5), 2.0);
+        let hit = test.with(|page, on| page.hit(on, (0.0, 9.0), Near::Edge));
+        assert_eq!(hit, place(0, 3));
         // Moved to the left.
         let mut test = Test::new(&"ab".repeat(99), None, 5.0);
         test.page.aside(20.0);
         let hit = test.with(|page, on| page.hit(on, (1.1, 0.0), Near::Edge));
         assert_eq!(hit, place(0, 42));
+    }
+
+    #[test]
+    fn a_part_is_where_its_letters_are() {
+        let mut test = Test::new("abcdef\n\ngh\n", Some(1.5), 9.0);
+        let mut areas = |part| test.with(|page, on| page.areas(on, &part));
+        assert_eq!(areas(1..5), [(0.5, 0.0, 1.0), (0.0, 1.0, 1.0)]);
+        assert_eq!(areas(5..6), [(1.0, 1.0, 0.5)]);
+        // An empty line has no letters, and is somewhere.
+        assert_eq!(areas(7..8), [(0.0, 2.0, 0.5)]);
+        assert_eq!(areas(2..2), []);
+        let mut test = Test::new(&"ab".repeat(99), None, 5.0);
+        test.page.aside(20.0);
+        let areas = test.with(|page, on| page.areas(on, &(42..44)));
+        assert_eq!(areas, [(1.0, 0.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_row_is_put_at_an_edge() {
+        let mut test = Test::new(&"ab\n".repeat(100), Some(9.0), 5.0);
+        for (line, top, first) in [
+            (50, true, 50),
+            (50, false, 46),
+            (51, true, 51),
+            (99, true, 95),
+        ] {
+            test.with(|page, on| page.put(on, place(line, 1), top));
+            test.at(first, 0, 0.0);
+        }
     }
 
     #[test]

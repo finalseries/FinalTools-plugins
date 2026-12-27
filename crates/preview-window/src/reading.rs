@@ -6,24 +6,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, BSTR, HRESULT};
-use windows::Win32::Foundation::{E_INVALIDARG, POINT, RECT};
+use windows::Win32::Foundation::{E_INVALIDARG, POINT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_R8, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
 
-use crate::body::{Letters, Unit};
+use crate::body::{Go, Letters, Unit};
 use crate::desk::Id;
-use crate::pane::{told, Event};
+use crate::pane::{told, with_content, Event};
 use crate::system::window;
 
 /// What there is of the text of a content now.
 pub(crate) struct Now {
     pub letters: Weak<dyn Letters>,
     pub picked: Range<usize>,
-    /// What is seen of it, and where in the window.
-    pub rows: Vec<(Range<usize>, RECT)>,
+    pub seen: Range<usize>,
 }
 
 /// All of it is asked for on the thread of the window.
@@ -104,10 +103,7 @@ impl ITextProvider_Impl for Whole_Impl {
     }
 
     fn GetVisibleRanges(&self) -> Result<*mut SAFEARRAY> {
-        parts(&[self.0.part(|now| {
-            let start = now.rows.first().map_or(0, |(row, _)| row.start);
-            start..now.rows.last().map_or(start, |(row, _)| row.end)
-        })?])
+        parts(&[self.0.part(|now| now.seen.clone())?])
     }
 
     fn RangeFromChild(&self, _: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
@@ -122,11 +118,11 @@ impl ITextProvider_Impl for Whole_Impl {
         };
         // SAFETY: only asks.
         let _ = unsafe { ScreenToClient(window(self.0.window), &mut at) };
-        self.0.part(|now| {
-            let row = now.rows.iter().find(|(_, row)| at.y < row.bottom);
-            let start = row.or(now.rows.last()).map_or(0, |(row, _)| row.start);
-            start..start
-        })
+        let letters = self.0.now().as_ref().map(|now| now.letters.clone());
+        let pane = with_content(window(self.0.window)).ok_or_else(gone)?;
+        let at = pane.text_at(&letters.ok_or_else(gone)?, at);
+        let at = at.ok_or_else(gone)?;
+        self.0.part(|_| at..at)
     }
 
     fn DocumentRange(&self) -> Result<ITextRangeProvider> {
@@ -219,9 +215,11 @@ impl Part {
         .into()
     }
 
-    /// Where another one is, of the same text.
+    /// Where another one is, of the same text, which both have to be of still.
     fn other(&self, other: Ref<ITextRangeProvider>) -> Result<Range<usize>> {
         let other = other.ok()?.cast_object_ref::<Part>()?;
+        self.letters()?;
+        other.letters()?;
         if other.letters.ptr_eq(&self.letters) {
             Ok(other.at())
         } else {
@@ -239,9 +237,9 @@ impl Part {
         });
     }
 
-    fn go(&self, select: bool) -> Result<()> {
+    fn go(&self, how: Go) -> Result<()> {
         self.letters()?;
-        told(Event::Go(self.of.id, self.at(), select));
+        told(Event::Go(self.of.id, self.at(), how));
         Ok(())
     }
 }
@@ -260,7 +258,7 @@ impl ITextRangeProvider_Impl for Part_Impl {
     }
 
     fn Compare(&self, range: Ref<ITextRangeProvider>) -> Result<BOOL> {
-        Ok(self.other(range).is_ok_and(|at| at == self.at()).into())
+        Ok((self.other(range)? == self.at()).into())
     }
 
     fn CompareEndpoints(
@@ -310,14 +308,11 @@ impl ITextRangeProvider_Impl for Part_Impl {
         self.letters()?;
         let at = self.at();
         let mut all = Vec::new();
-        if let Some(now) = &*self.of.now() {
-            for (row, place) in &now.rows {
-                // Nothing has no place, and a row without letters is seen as well.
-                let is_in = at.start < row.end && row.start < at.end || *row == at;
-                if is_in {
-                    let on = crate::reader::on_screen(self.of.window, *place);
-                    all.extend([on.left, on.top, on.width, on.height]);
-                }
+        // Nothing has no place.
+        if let Some(pane) = with_content(window(self.of.window)).filter(|_| !at.is_empty()) {
+            for place in pane.text_places(&self.letters, at) {
+                let on = crate::reader::on_screen(self.of.window, place);
+                all.extend([on.left, on.top, on.width, on.height]);
             }
         }
         array(VT_R8, all.iter().map(|n| std::ptr::from_ref(n).cast()))
@@ -333,8 +328,7 @@ impl ITextRangeProvider_Impl for Part_Impl {
         // A unit of UTF-16 is never more than three bytes.
         let most = usize::try_from(most).unwrap_or(usize::MAX);
         let text = letters.text(self.at(), most.saturating_mul(3));
-        let units: Vec<u16> = text.encode_utf16().take(most).collect();
-        Ok(BSTR::from_wide(&units))
+        Ok(BSTR::from(up_to(&text, most)))
     }
 
     fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
@@ -379,7 +373,7 @@ impl ITextRangeProvider_Impl for Part_Impl {
     }
 
     fn Select(&self) -> Result<()> {
-        self.go(true)
+        self.go(Go::Select)
     }
 
     fn AddToSelection(&self) -> Result<()> {
@@ -390,13 +384,23 @@ impl ITextRangeProvider_Impl for Part_Impl {
         Err(HRESULT(UIA_E_INVALIDOPERATION as i32).into())
     }
 
-    fn ScrollIntoView(&self, _: BOOL) -> Result<()> {
-        self.go(false)
+    fn ScrollIntoView(&self, top: BOOL) -> Result<()> {
+        self.go(if top.as_bool() { Go::Top } else { Go::Bottom })
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
         parts(&[])
     }
+}
+
+/// As much of it as is no more units of UTF-16 than that, and no half of a letter.
+fn up_to(text: &str, most: usize) -> &str {
+    let mut units = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        units += c.len_utf16();
+        units > most
+    });
+    &text[..end.map_or(text.len(), |(at, _)| at)]
 }
 
 fn parts(all: &[ITextRangeProvider]) -> Result<*mut SAFEARRAY> {
@@ -422,5 +426,19 @@ pub(crate) fn array(
             }
         }
         Ok(array)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_letter_is_cut_in_two() {
+        let up_to = |most| up_to("a😀中", most);
+        assert_eq!(
+            [0, 1, 2, 3, 4, 9].map(up_to),
+            ["", "a", "a", "a😀", "a😀中", "a😀中"]
+        );
     }
 }

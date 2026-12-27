@@ -118,7 +118,7 @@ pub trait Letters: Send + Sync {
     /// The one with this byte in it, that there has to be.
     fn unit(&self, unit: Unit, at: usize) -> Range<usize>;
 
-    /// The first place in that part where this is written, or the last one.
+    /// The first place in that part where this is written, or the last one, though it may begin in another.
     fn find(&self, what: &str, part: Range<usize>, last: bool, exact: bool)
         -> Option<Range<usize>>;
 }
@@ -129,8 +129,18 @@ pub struct Script {
     pub letters: Arc<dyn Letters>,
     /// What is selected. Nothing where it begins and ends at the same place.
     pub picked: Range<usize>,
-    /// What is seen of it, row by row, and where.
-    pub rows: Vec<(Range<usize>, Area)>,
+    /// From the first that is seen of it to the last.
+    pub seen: Range<usize>,
+}
+
+/// What a screen reader wants with a part of a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Go {
+    Select,
+    /// Its beginning at the upper edge.
+    Top,
+    /// Its end at the lower edge.
+    Bottom,
 }
 
 /// Of one notch of the wheel, in units.
@@ -253,9 +263,19 @@ pub trait Body {
         None
     }
 
-    /// A screen reader wants that part of the text seen, or selected.
-    fn go(&mut self, _part: Range<usize>, _select: bool) -> Did {
+    /// A screen reader wants that of a part of the text.
+    fn go(&mut self, _part: Range<usize>, _how: Go) -> Did {
         Did::Nothing
+    }
+
+    /// The place in the text that is nearest to that point, as it was drawn last.
+    fn at(&self, _to: &Painter, _point: (f32, f32)) -> Option<usize> {
+        None
+    }
+
+    /// Where that part of the text was seen then: of each row what is in it.
+    fn places(&self, _to: &Painter, _part: Range<usize>) -> Vec<Area> {
+        Vec::new()
     }
 
     /// What is seen beside the buttons: how large it is, where one is in it.

@@ -13,7 +13,7 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-use crate::body::{Area, Script};
+use crate::body::Script;
 use crate::desk::Id;
 use crate::reading::{array, News, Now, Reading, Whole};
 use crate::system::window;
@@ -303,20 +303,17 @@ impl Reader {
         }
     }
 
-    /// The text there is now, if it is one, what it is called, and where its rows are.
-    pub fn read(&self, script: Option<Script>, name: String, place: impl Fn(Area) -> RECT) {
+    /// The text there is now, if it is one, and what it is called.
+    pub fn read(&self, script: Option<Script>, name: String) {
         *self
             .lines
             .name
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = name;
-        let news = self.lines.text.set(script.map(|script| {
-            let rows = script.rows.into_iter();
-            Now {
-                letters: Arc::downgrade(&script.letters),
-                picked: script.picked,
-                rows: rows.map(|(row, at)| (row, place(at))).collect(),
-            }
+        let news = self.lines.text.set(script.map(|script| Now {
+            letters: Arc::downgrade(&script.letters),
+            picked: script.picked,
+            seen: script.seen,
         }));
         let event = match news {
             News::Nothing => return,

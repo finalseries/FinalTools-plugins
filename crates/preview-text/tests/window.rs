@@ -16,6 +16,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Accessibility::*;
@@ -511,6 +512,19 @@ impl Reader {
     }
 }
 
+/// Where the first of it is seen on the screen, and how large that is.
+fn place(part: &IUIAutomationTextRange) -> Option<(f64, f64, f64, f64)> {
+    // SAFETY: there are as many as it says, and it is let go of.
+    unsafe {
+        let all = part.GetBoundingRectangles().unwrap();
+        let count = (*all).rgsabound[0].cElements as usize;
+        let at = std::slice::from_raw_parts((*all).pvData.cast::<f64>(), count);
+        let first = at.first_chunk().map(|[x, y, w, h]| (*x, *y, *w, *h));
+        SafeArrayDestroy(all).unwrap();
+        first
+    }
+}
+
 fn says(part: &IUIAutomationTextRange) -> String {
     // SAFETY: only asks.
     String::from_utf16_lossy(&unsafe { part.GetText(-1) }.unwrap())
@@ -557,13 +571,42 @@ fn a_text_is_searched_selected_and_read_aloud() {
         assert!(says(&whole).starts_with(&says(&seen)));
         let places = seen.GetBoundingRectangles().unwrap();
         assert!((*places).rgsabound[0].cElements >= 4 * 10);
+        // Each word is where it is, and what is there is that word.
+        let name = whole.FindText(&"name".into(), false, true).unwrap();
+        let at = place(&name).unwrap();
+        let content = reader.content.CurrentBoundingRectangle().unwrap();
+        assert!(
+            at.0 > f64::from(content.left) + 100.0 && at.2 < 80.0,
+            "{at:?}"
+        );
+        let middle = POINT {
+            x: (at.0 + at.2 / 2.0) as i32,
+            y: (at.1 + at.3 / 2.0) as i32,
+        };
+        let there = reader.text.RangeFromPoint(middle).unwrap();
+        assert_eq!((says(&there), place(&there)), (String::new(), None));
+        there.ExpandToEnclosingUnit(TextUnit_Word).unwrap();
+        assert_eq!(says(&there), "name ");
 
         // What it finds it can have selected, and seen.
         let found = whole.FindText(&"文字".into(), true, false).unwrap();
         found.Select().unwrap();
         until("it is selected", || reader.picked() == "文字");
         shown.becomes("选取了第 398 行的文字");
-        whole.Clone().unwrap().ScrollIntoView(true).unwrap();
+        whole.ScrollIntoView(true).unwrap();
+        shown.becomes("第 1 行起");
+        found.ScrollIntoView(true).unwrap();
+        shown.becomes("第 37");
+        whole.ScrollIntoView(true).unwrap();
+        shown.becomes("第 1 行起");
+        let line = whole.Clone().unwrap();
+        line.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        line.Move(TextUnit_Line, 199).unwrap();
+        line.ScrollIntoView(true).unwrap();
+        shown.becomes("第 200 行起");
+        line.ScrollIntoView(false).unwrap();
+        shown.becomes("第 17");
+        whole.ScrollIntoView(true).unwrap();
         shown.becomes("第 1 行起");
         shown.keep("read");
 
@@ -613,6 +656,10 @@ fn a_text_is_searched_selected_and_read_aloud() {
         shown.key(VK_RETURN);
         shown.becomes("UTF-16");
         assert!(whole.GetText(-1).is_err());
+        assert!(whole.Compare(&line).is_err());
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        assert!(whole.CompareEndpoints(start, &line, end).is_err());
+        assert!(whole.MoveEndpointByRange(start, &line, end).is_err());
         assert_eq!(
             reader
                 .client

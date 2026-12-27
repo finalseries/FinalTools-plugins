@@ -77,7 +77,8 @@ impl Letters for Doc {
         exact: bool,
     ) -> Option<Range<usize>> {
         let mut found = None;
-        scan(self, what, exact, part, &AtomicBool::new(false), |one| {
+        let stop = AtomicBool::new(false);
+        scan(self, what, exact, last, part, &stop, |one| {
             found = Some(one);
             last
         });
@@ -101,38 +102,89 @@ fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\u{3000}')
 }
 
-/// The word there, or the spaces: it begins and ends with a character.
+/// The characters of a line, and which of them are spaces: with a mark on it, it is none.
+struct Spaced<'a> {
+    text: &'a str,
+    /// Where each begins.
+    all: Vec<(usize, bool)>,
+}
+
+impl Spaced<'_> {
+    fn new(text: &str) -> Spaced<'_> {
+        let mut at = 0;
+        let all = Characters(text).map(|one| {
+            let start = at;
+            at += one.len();
+            let mut codes = one.chars();
+            (
+                start,
+                codes.next().is_some_and(is_space) && codes.next().is_none(),
+            )
+        });
+        Spaced {
+            text,
+            all: all.collect(),
+        }
+    }
+
+    fn start(&self, n: usize) -> usize {
+        self.all.get(n).map_or(self.text.len(), |(start, _)| *start)
+    }
+
+    /// The number of the first that begins there or later.
+    fn from(&self, at: usize) -> usize {
+        self.all.partition_point(|(start, _)| *start < at)
+    }
+
+    /// All around that one that are spaces if it is one, or that are none.
+    fn run(&self, n: usize) -> Range<usize> {
+        let is = self.all[n].1;
+        let before = self.all[..n].iter().rposition(|one| one.1 != is);
+        let after = self.all[n..].iter().position(|one| one.1 != is);
+        before.map_or(0, |n| n + 1)..after.map_or(self.all.len(), |more| n + more)
+    }
+
+    /// The word with that one in it, or the spaces.
+    fn word(&self, n: usize) -> Range<usize> {
+        let run = self.run(n);
+        if self.all[n].1 {
+            return run;
+        }
+        // Each belongs to the word it begins in.
+        let from = self.start(run.start);
+        let word = within(&self.text[from..self.start(run.end)], self.start(n) - from);
+        self.from(from + word.start).min(n)..self.from(from + word.end).max(n + 1)
+    }
+
+    fn places(&self, part: Range<usize>) -> Range<usize> {
+        self.start(part.start)..self.start(part.end)
+    }
+}
+
+/// The word there, or the spaces.
 pub(crate) fn word(text: &str, at: usize) -> Range<usize> {
-    let (before, after) = text.split_at(at);
-    let Some(first) = after.chars().next() else {
-        return at..at;
-    };
-    let is_other = |c| is_space(c) != is_space(first);
-    let start = before.rfind(is_other).map_or(0, |n| {
-        n + before[n..].chars().next().map_or(0, char::len_utf8)
-    });
-    let end = after.find(is_other).map_or(text.len(), |n| at + n);
-    let one = if is_space(first) {
-        start..end
-    } else {
-        let one = within(&text[start..end], at - start);
-        start + one.start..start + one.end
-    };
-    // A space with a mark on it is no space.
-    let start = character(text, one.start).start;
-    let last = character(text, one.end.saturating_sub(1).max(start));
-    start..last.end.max(start)
+    let all = Spaced::new(text);
+    match all.from(at + 1).checked_sub(1).filter(|_| at < text.len()) {
+        Some(n) => all.places(all.word(n)),
+        None => at..at,
+    }
 }
 
 /// With the spaces behind it, so that each begins where the one before it ends.
 fn with_spaces(text: &str, at: usize) -> Range<usize> {
-    let mut one = word(text, at);
-    if text[one.clone()].starts_with(is_space) && one.start > 0 {
-        one.start = word(text, character(text, one.start - 1).start).start;
-    } else if text[one.end..].starts_with(is_space) {
-        one.end = word(text, one.end).end;
+    let all = Spaced::new(text);
+    let Some(n) = all.from(at + 1).checked_sub(1) else {
+        return at..at;
+    };
+    let mut one = all.word(n);
+    if all.all[n].1 {
+        if let Some(before) = one.start.checked_sub(1) {
+            one.start = all.word(before).start;
+        }
+    } else if all.all.get(one.end).is_some_and(|next| next.1) {
+        one.end = all.run(one.end).end;
     }
-    one
+    all.places(one)
 }
 
 /// The word in what has no spaces.
@@ -285,7 +337,7 @@ mod tests {
     #[test]
     fn each_begins_where_the_one_before_it_ends() {
         let long = "ab ".repeat(LONGEST / 3) + "abcdef";
-        let text = format!("  let a.b = \"中文字 👨‍👩‍👧\";\r\n\n\te\u{301}\0x \r{long}\n最後");
+        let text = format!("  let \u{301} a.b = \"中文字 👨‍👩‍👧\";\r\n\n\te\u{301}\0x \r{long}\n最後");
         let doc = Doc::new(text.clone());
         for unit in [Unit::Character, Unit::Word, Unit::Line] {
             // The last ones are enough of the long line.
@@ -310,6 +362,27 @@ mod tests {
         // What is not shown is one with the end of its line.
         assert_eq!(doc.unit(Unit::Character, shown + 1), shown..text.len() - 6);
         assert_eq!(doc.unit(Unit::Line, 0), 0..text.find('\n').unwrap() + 1);
+    }
+
+    #[test]
+    fn a_space_with_a_mark_is_no_space() {
+        assert_eq!(with_spaces("a  \u{301} b", 0), 0..2);
+        for text in [
+            "a  \u{301} b",
+            " \u{301}  a",
+            "a \u{600} b",
+            "a.\u{301}b  \u{301}\u{301}",
+        ] {
+            let mut at = 0;
+            while at < text.len() {
+                let one = with_spaces(text, at);
+                assert_eq!(one.start, at, "{text:?}");
+                for n in one.clone().filter(|n| text.is_char_boundary(*n)) {
+                    assert_eq!(with_spaces(text, n), one, "{text:?} {n}");
+                }
+                at = one.end;
+            }
+        }
     }
 
     #[test]
@@ -342,5 +415,8 @@ mod tests {
             [Some(3..5), Some(3..5)]
         );
         assert_eq!(Letters::find(&doc, "ab", 1..7, false, true), None);
+        let doc = Doc::new("ababa".into());
+        assert_eq!(Letters::find(&doc, "aba", 0..5, true, true), Some(2..5));
+        assert_eq!(Letters::find(&doc, "aba", 0..5, false, true), Some(0..3));
     }
 }

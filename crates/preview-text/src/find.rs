@@ -54,7 +54,7 @@ pub(crate) fn find(doc: &Doc, what: &str, exact: bool, stop: &AtomicBool) -> Opt
         ..Found::default()
     };
     let whole = 0..doc.end();
-    let is_done = scan(doc, what, exact, whole, stop, |at| {
+    let is_done = scan(doc, what, exact, false, whole, stop, |at| {
         found.more = found.starts.len() == MOST;
         if !found.more {
             found.starts.push(at.start as u32);
@@ -65,11 +65,12 @@ pub(crate) fn find(doc: &Doc, what: &str, exact: bool, stop: &AtomicBool) -> Opt
 }
 
 /// Hands on each one in that part of the text for as long as `each` wants more. Only the letters of ASCII are the same if they
-/// are large or small. False if it was stopped.
+/// are large or small. `within`: one may begin in the one before it. False if it was stopped.
 pub(crate) fn scan(
     doc: &Doc,
     what: &str,
     exact: bool,
+    within: bool,
     part: Range<usize>,
     stop: &AtomicBool,
     mut each: impl FnMut(Range<usize>) -> bool,
@@ -105,7 +106,7 @@ pub(crate) fn scan(
                 // The next one may begin in this.
                 at = one.start + 1;
             } else {
-                at = one.end;
+                at = if within { one.start + 1 } else { one.end };
                 if !each(one) {
                     return true;
                 }
