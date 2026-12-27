@@ -337,10 +337,21 @@ impl Shown {
     }
 }
 
+/// Whether one of this process is open: any other is somebody else's.
 fn menu() -> bool {
-    // SAFETY: only asks. That is what Windows calls the window of a menu.
-    unsafe { FindWindowW(w!("#32768"), PCWSTR::null()) }
-        .is_ok_and(|menu| unsafe { IsWindowVisible(menu) }.as_bool())
+    let mut at = None;
+    // SAFETY: only asks, and writes the one number. That is what Windows calls the window of a menu.
+    unsafe {
+        while let Ok(menu) = FindWindowExW(None, at, w!("#32768"), PCWSTR::null()) {
+            let mut process = 0;
+            GetWindowThreadProcessId(menu, Some(&mut process));
+            if process == std::process::id() && IsWindowVisible(menu).as_bool() {
+                return true;
+            }
+            at = Some(menu);
+        }
+    }
+    false
 }
 
 /// Of this process: what it has for itself, in memory or not. The one that reads has ended by then.
