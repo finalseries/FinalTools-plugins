@@ -596,6 +596,24 @@ fn lyrics_are_switched_off_in_the_menu_which_says_what_that_sends(cx: &mut TestA
 }
 
 #[gpui::test]
+fn the_strip_is_chosen_in_the_menu(cx: &mut TestAppContext) {
+    let (_t, board, cx) = playing(cx);
+    click("more", cx);
+    assert!(cx.debug_bounds("strip-classic").is_none(), "there is none");
+    board.update(cx, |b, cx| {
+        b.over = None;
+        b.player().want_covers();
+        cx.notify();
+    });
+    for (id, classic) in [("strip-classic", true), ("strip-words", false)] {
+        click("more", cx);
+        click(id, cx);
+        assert_eq!(board.update(cx, |b, _| b.player().look().classic), classic);
+        assert!(cx.debug_bounds(id).is_none());
+    }
+}
+
+#[gpui::test]
 fn hotkeys_are_set_by_pressing_them(cx: &mut TestAppContext) {
     let (t, board, cx) = playing(cx);
     let keys = |keys: Keys| News::Keys {

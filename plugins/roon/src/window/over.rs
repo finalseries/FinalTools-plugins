@@ -415,6 +415,25 @@ impl Board {
         ]
     }
 
+    /// The strips there are to choose from, and the one that is shown.
+    fn strip_lines(&self, cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 4] {
+        let is = self.player().look().classic;
+        let to = |id, words, classic: bool, cx: &mut Context<Self>| {
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.classic(classic, cx);
+            });
+            item(id, words, is == classic).on_click(turn)
+        };
+        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
+        let head = head.text_color(theme::soft()).child("输入框上方的长条");
+        [
+            rule().id("rule-strip"),
+            head.id("told-strip"),
+            to("strip-words", "三行歌词", false, cx),
+            to("strip-classic", "经典", true, cx),
+        ]
+    }
+
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let (look, strip) = {
             let player = self.player();
@@ -464,6 +483,9 @@ impl Board {
                 told.id("told-lyrics")
                     .debug_selector(|| "told-lyrics".into()),
             ]);
+        }
+        if strip {
+            lines.extend(self.strip_lines(cx));
         }
         lines.push(rule().id("rule"));
         lines.extend(keys);
