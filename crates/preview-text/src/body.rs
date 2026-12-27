@@ -322,21 +322,13 @@ impl Body {
         });
         // What came may belong to the last character that was there: then all of it is selected.
         if let Some(Picked { anchor, caret }) = self.picked {
-            let part = self.snap(anchor.min(caret))..self.snap_up(anchor.max(caret));
-            self.picked = Some(match () {
-                () if anchor == caret => Picked {
-                    anchor: part.start,
-                    caret: part.start,
-                },
-                () if anchor < caret => Picked {
-                    anchor: part.start,
-                    caret: part.end,
-                },
-                () => Picked {
-                    anchor: part.end,
-                    caret: part.start,
-                },
-            });
+            let part = self.whole(anchor.min(caret)..anchor.max(caret));
+            let (anchor, caret) = if anchor > caret {
+                (part.end, part.start)
+            } else {
+                (part.start, part.end)
+            };
+            self.picked = Some(Picked { anchor, caret });
         }
         self.asks.clear();
         let from = self.search.as_ref().map(|search| self.snap(search.from));
@@ -355,14 +347,17 @@ impl Body {
         }
     }
 
-    /// The same for where something ends: behind the character, if that is in one.
-    fn snap_up(&self, at: usize) -> usize {
-        let start = self.snap(at);
-        if start < at.min(self.doc.end()) {
-            self.doc.unit(Unit::Character, start).end
-        } else {
-            start
+    /// That part with all of each character that is in it. Nothing stays nothing.
+    fn whole(&self, part: Range<usize>) -> Range<usize> {
+        let start = self.snap(part.start);
+        if part.is_empty() {
+            return start..start;
         }
+        let mut end = self.snap(part.end);
+        if end < part.end.min(self.doc.end()) {
+            end = self.doc.unit(Unit::Character, end).end;
+        }
+        start..end
     }
 
     /// Where the person is in the text: what is selected, or the first that is seen.
@@ -1119,7 +1114,7 @@ impl body::Body for Body {
 
     fn go(&mut self, part: Range<usize>, how: Go) -> Did {
         // It may have been said of the text before.
-        let part = self.snap(part.start)..self.snap_up(part.end);
+        let part = self.whole(part);
         self.wanted = None;
         match how {
             Go::Select => self.select(part, false),
@@ -1832,10 +1827,19 @@ mod tests {
     fn a_character_that_goes_on_is_selected_as_a_whole() {
         for (first, next, whole) in [("abe", "\u{301}f\n", "e\u{301}"), ("ab\r", "\nf\n", "\r\n")] {
             let mut all = content(&[first.as_bytes()], true);
+            let mut empty = body("a.txt", &all, None, false);
+            empty.pick(3, 3);
             let mut body = body("a.txt", &all, None, false);
             body.pick(2, 3);
             all.parts.push(Arc::from(next.as_bytes()));
             body.more(&all);
+            assert_eq!(picked(&body), whole);
+            empty.more(&all);
+            assert_eq!(empty.picked.map(|at| (at.anchor, at.caret)), Some((2, 2)));
+            // Nothing stays nothing, and a part of it is all of it.
+            body.go(3..3, Go::Select);
+            assert_eq!(body.picked.map(|at| (at.anchor, at.caret)), Some((2, 2)));
+            body.go(2..3, Go::Select);
             assert_eq!(picked(&body), whole);
             body.pick(3, 2);
             body.more(&content(&[first.as_bytes(), next.as_bytes()], false));
