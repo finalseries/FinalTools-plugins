@@ -178,6 +178,18 @@ impl Pages {
         }
 
         // Test normalized words: another character can complete a percent escape or change the case folding.
+        let first_word = previous
+            .as_mut()
+            .filter(|old| old.words.first() == words.first())
+            .and_then(|old| {
+                // Backspacing through later words can bring back pages hidden by them.
+                // Keep only the original indices, at most 32 KiB on 64-bit.
+                if old.words.len() == 1 && words.len() > 1 && old.hits.len() <= 4096 {
+                    Some(old.hits.iter().map(|hit| hit.index).collect())
+                } else {
+                    old.first_word.take()
+                }
+            });
         let subset = previous.take().filter(|old| {
             old.words.len() <= words.len()
                 && old
@@ -187,7 +199,12 @@ impl Pages {
                     .all(|(old, new)| new.starts_with(old))
         });
         let mut places = HashMap::new();
+        let unfiltered = words.is_empty() && since == i64::MIN && counts.iter().all(|&yes| yes);
         let mut check = |index: usize| {
+            // Estimate from the first eighth of the initial list. Many pages can be untitled or aliases.
+            if unfiltered && index == self.pages.len() / 8 {
+                places.reserve(7 * places.len().min(MAX_HITS / 8));
+            }
             let page = &self.pages[index];
             let (last, title) = page.current(counts, since)?;
             let named = |w: &String| title.is_some_and(|t| t.searched.contains(w));
@@ -231,6 +248,8 @@ impl Pages {
                 .filter_map(|hit| check(hit.index))
                 .collect();
             hits.shrink_to_fit();
+        } else if let Some(indices) = &first_word {
+            hits = indices.iter().copied().filter_map(check).collect();
         } else {
             for hit in (0..self.pages.len()).filter_map(check) {
                 if keep && hits.len() < MAX_HITS {
@@ -242,7 +261,11 @@ impl Pages {
             }
         }
         if keep {
-            *previous = Some(Candidates { words, hits });
+            *previous = Some(Candidates {
+                words,
+                hits,
+                first_word,
+            });
         }
         groups
     }
@@ -270,6 +293,7 @@ impl Page {
 pub(crate) struct Candidates {
     words: Vec<String>,
     hits: Vec<Candidate>,
+    first_word: Option<Vec<usize>>,
 }
 
 struct Candidate {

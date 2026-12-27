@@ -1003,6 +1003,36 @@ mod tests {
     }
 
     #[test]
+    fn backspacing_rechecks_the_first_word_in_the_current_history() {
+        let (mut panel, _asked) = panel(&Fake::default());
+        let visits = vec![
+            visit("https://a/", "Rust Book", NOW),
+            visit("https://b/", "Rust Blog", NOW),
+            visit("https://c/", "Ruby Blog", NOW),
+        ];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.typed("rust");
+        panel.typed("rust book");
+        assert_eq!(panel.rows().len(), 1);
+        panel.typed("RUST b");
+        assert_eq!(panel.rows().len(), 2);
+        panel.typed("rust missing");
+        assert!(panel.rows().is_empty());
+        panel.typed("rust");
+        assert_eq!(panel.rows().len(), 2);
+        panel.typed("rust blog");
+        panel.typed("ru blog");
+        assert_eq!(panel.rows().len(), 2);
+        panel.typed("ru");
+        assert_eq!(panel.rows().len(), 3);
+        panel.typed("ru book");
+        let fresh = vec![visit("https://new/", "Ruby", NOW)];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(fresh))]));
+        panel.typed("ru");
+        assert_eq!(panel.rows()[0].url, "https://new/");
+    }
+
+    #[test]
     fn changing_profiles_and_dates_rechecks_even_a_miss() {
         let (mut panel, _asked) = panel(&Fake::default());
         let work = source("Chrome", "work");
