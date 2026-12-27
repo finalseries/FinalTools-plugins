@@ -17,7 +17,7 @@ use shown_pictures::Pictures;
 
 use crate::browsers::{Source, BROWSERS};
 use crate::icons::{places, site, Icon, Look, Places, Wanted};
-use crate::pages::{shown, Hit, Pages};
+use crate::pages::{shown, Candidates, Hit, Pages};
 
 /// Pages at once. Who does not find it among them types another word, as one more row says.
 const MAX_ROWS: usize = 200;
@@ -124,6 +124,7 @@ struct Results {
     from: String,
     since: i64,
     now: i64,
+    candidates: Option<Candidates>,
     rows: Vec<Row>,
     /// How many more there are.
     more: usize,
@@ -145,13 +146,25 @@ impl Results {
             && (self.now == now || self.rows.len() < 2 || text.trim().is_empty())
     }
 
-    fn find(pages: &Pages, text: &str, from: &str, since: i64, now: i64) -> Self {
+    fn find(
+        pages: &Pages,
+        text: &str,
+        from: &str,
+        since: i64,
+        now: i64,
+        previous: Option<Self>,
+    ) -> Self {
+        let mut candidates = previous
+            .filter(|r| r.from == from && r.since == since)
+            .and_then(|r| r.candidates);
         let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
-        let found = pages.find(
+        let (found, total) = pages.first(
             text,
             since.saturating_mul(MICROS),
             now.saturating_mul(MICROS),
             counts,
+            MAX_ROWS,
+            &mut candidates,
         );
         let row = |hit: &Hit| {
             let source = &pages.sources[hit.source];
@@ -175,8 +188,9 @@ impl Results {
             from: from.into(),
             since,
             now,
-            rows: found.iter().take(MAX_ROWS).map(row).collect(),
-            more: found.len().saturating_sub(MAX_ROWS),
+            candidates,
+            rows: found.iter().map(row).collect(),
+            more: total.saturating_sub(MAX_ROWS),
         }
     }
 }
@@ -431,7 +445,14 @@ impl Panel {
             .as_ref()
             .is_some_and(|r| r.matches(&self.text, &self.from, since, now));
         if !cached {
-            let found = Results::find(pages, &self.text, &self.from, since, now);
+            let found = Results::find(
+                pages,
+                &self.text,
+                &self.from,
+                since,
+                now,
+                self.results.take(),
+            );
             self.results = Some(found);
         }
         // The date or the time zone may have changed even when the same pages are shown, and pictures may have come.
@@ -934,6 +955,77 @@ mod tests {
             button: "copy".into(),
         });
         assert_eq!(fake.did(), ["copy https://a/", "copy https://b/"]);
+    }
+
+    #[test]
+    fn a_page_below_the_limit_can_catch_up_one_second_later() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let mut visits = Vec::new();
+        for i in 0..MAX_ROWS - 1 {
+            visits.push(visit(&format!("https://top/{i}"), "Rust", NOW));
+        }
+        let mut older = visit("https://a/", "Rust book", NOW - 34_560);
+        older.time -= MICROS / 10;
+        visits.extend([older, visit("https://b/", "Learn Rust", NOW)]);
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.typed("rust");
+        for (second, last) in [(0, "Learn Rust"), (1, "Rust book")] {
+            *fake.later.lock().unwrap() = second;
+            panel.draw();
+            for (i, row) in panel.rows()[..MAX_ROWS - 1].iter().enumerate() {
+                assert_eq!(row.url, format!("https://top/{i}"));
+            }
+            assert_eq!(panel.rows()[MAX_ROWS - 1].item.title, last);
+            assert_eq!(panel.results.as_ref().unwrap().more, 1);
+        }
+    }
+
+    #[test]
+    fn typing_can_find_an_address_hidden_by_a_later_visit() {
+        let (mut panel, _asked) = panel(&Fake::default());
+        let old = "https://a/?utm_source=你好";
+        let visits = vec![
+            visit(old, "Rust", NOW - DAY),
+            visit("https://a/", "Rust", NOW),
+        ];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.typed("ru");
+        assert_eq!(panel.rows()[0].url, "https://a/");
+        panel.typed("RUST %E4%BD%A0");
+        assert_eq!(panel.rows()[0].url, old);
+        panel.typed("rust 你好嗎");
+        assert!(panel.rows().is_empty());
+        panel.typed("rust 你好");
+        assert_eq!(panel.rows()[0].url, old);
+        panel.typed("rust");
+        assert_eq!(panel.rows()[0].url, "https://a/");
+    }
+
+    #[test]
+    fn changing_profiles_and_dates_rechecks_even_a_miss() {
+        let (mut panel, _asked) = panel(&Fake::default());
+        let work = source("Chrome", "work");
+        let home = source("Chrome", "home");
+        let (a, b) = (profile(&work), profile(&home));
+        panel.loaded(Pages::new(vec![
+            (work, Some(vec![visit("https://a/", "Report", NOW)])),
+            (
+                home,
+                Some(vec![visit("https://a/", "Private", NOW - 10 * DAY)]),
+            ),
+        ]));
+        panel.event(chosen("from", &a));
+        panel.typed("priv");
+        assert!(panel.rows().is_empty());
+        panel.event(chosen("from", &b));
+        assert_eq!(panel.rows()[0].item.title, "Private");
+        panel.event(chosen("when", "week"));
+        assert!(panel.rows().is_empty());
+        panel.event(chosen("when", ALL));
+        assert_eq!(panel.rows()[0].source, 1);
+        panel.event(chosen("from", &a));
+        assert!(panel.rows().is_empty());
     }
 
     #[test]
