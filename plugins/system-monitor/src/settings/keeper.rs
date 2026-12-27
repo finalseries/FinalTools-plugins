@@ -13,8 +13,9 @@ use crate::diagnostics::{note, Event};
 const AGAIN: Duration = Duration::from_secs(2);
 
 pub enum Ask {
-    /// All that is not kept yet, with a number for the answer.
-    Save(u64, Changes),
+    /// All that is not kept yet, with a number for the answer, and with [`super::store::Ready::writes`] as it was heard
+    /// last.
+    Save(u64, Changes, u64),
     /// What could not be kept is not wanted any more. With [`super::store::Ready::writes`] as it was heard last:
     /// what a busy disk took in after that is taken back.
     Forget(u64),
@@ -118,11 +119,11 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
             },
         };
         match ask {
-            Ask::Save(mut serial, mut changes) => {
+            Ask::Save(mut serial, mut changes, mut heard) => {
                 // Of many in a row, each with all that is to be kept, the last will do (SM-EDGE-208).
                 for later in asks.try_iter() {
                     match later {
-                        Ask::Save(s, c) => (serial, changes) = (s, c),
+                        Ask::Save(s, c, h) => (serial, changes, heard) = (s, c, h),
                         other => {
                             next = Some(other);
                             break;
@@ -130,15 +131,14 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
                     }
                 }
                 left = None;
+                store.heard(heard);
                 let _ = save(&mut store, &mut left, (serial, changes), tell);
             }
             Ask::Forget(heard) => {
                 left = None;
                 store.given_up.store(false, Ordering::SeqCst);
-                if store.writes > heard {
-                    if let Err(e) = store.take_back() {
-                        note(Event::SettingsNotSaved(e.code()));
-                    }
+                if let Err(e) = store.take_back(heard) {
+                    note(Event::SettingsNotSaved(e.code()));
                 }
             }
             Ask::Choose(pick) => {
@@ -198,7 +198,11 @@ mod tests {
             Keeper::start(move || Store::open(folder, &ITEMS, false), |_| ())
         };
         for n in 1..=100 {
-            keeper.ask(Ask::Save(n, Changes::from([(APPEARANCE, n as usize % 3)])));
+            keeper.ask(Ask::Save(
+                n,
+                Changes::from([(APPEARANCE, n as usize % 3)]),
+                0,
+            ));
         }
         keeper.finish(Duration::from_secs(10)).unwrap();
         assert_eq!(saved(&folder), 100 % 3);
@@ -220,7 +224,7 @@ mod tests {
         let limit = Duration::from_secs(10);
 
         let keeper = start();
-        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)])));
+        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)]), 0));
         assert_eq!(keeper.finish(limit), Err(Failure::Full));
         full.store(false, Ordering::Relaxed);
         assert_eq!(keeper.finish(limit), Ok(()));
@@ -228,7 +232,7 @@ mod tests {
 
         full.store(true, Ordering::Relaxed);
         let keeper = start();
-        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 1)])));
+        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 1)]), 0));
         keeper.ask(Ask::Forget(0));
         assert_eq!(keeper.finish(limit), Ok(()));
         full.store(false, Ordering::Relaxed);
@@ -256,7 +260,7 @@ mod tests {
                 None
             });
             let keeper = Keeper::start(move || Store::open(folder, &ITEMS, false), |_| ());
-            keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)])));
+            keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)]), 0));
             is_reached.recv().unwrap();
             let late = keeper.finish(Duration::from_millis(50));
             assert_eq!(late, Err(Failure::Late));
@@ -270,12 +274,13 @@ mod tests {
         let folder = Folder::new(&temp.0);
         let of = folder.clone();
         let keeper = Keeper::start(move || Store::open(of, &ITEMS, false), |_| ());
-        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)])));
+        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)]), 0));
         keeper.finish(Duration::from_secs(10)).unwrap();
         assert_eq!(saved(&folder), 2);
-        keeper.ask(Ask::Forget(1));
+        // And one more after it, of which nobody had heard either.
+        keeper.ask(Ask::Save(2, Changes::from([(APPEARANCE, 0)]), 0));
         keeper.finish(Duration::from_secs(10)).unwrap();
-        assert_eq!(saved(&folder), 2, "that was heard of");
+        assert_eq!(saved(&folder), 0);
         keeper.ask(Ask::Forget(0));
         keeper.finish(Duration::from_secs(10)).unwrap();
         assert_eq!(saved(&folder), 1);

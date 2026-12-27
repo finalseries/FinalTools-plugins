@@ -16,7 +16,8 @@ if (Test-Path $data) {
     Remove-Item $mark -ErrorAction SilentlyContinue
     Write-Warning "停：$data 已经存在，里面可能是你自己的设置。先不要继续，把这一行告诉我。"
 } else {
-    Get-Date -Format o | Set-Content $mark    # 收拾时用来确认数据文件夹是这次建立的
+    New-Item -ItemType Directory -Force target | Out-Null
+    Get-Date -Format o | Set-Content $mark -ErrorAction Stop    # 收拾时用来确认数据文件夹是这次建立的
     cargo test -p system-monitor --no-run
     cargo build --release --bins -p system-monitor --target-dir target/plugins
     cargo build --release --bins -p system-monitor --features trial --target-dir target/trial-full

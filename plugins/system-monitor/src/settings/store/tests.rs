@@ -307,13 +307,22 @@ fn what_is_taken_back_is_as_it_was() {
     fs::write(temp.0.join(FILE), odd).unwrap();
     let mut store = open(&temp);
     change(&mut store, INTERVAL, 2);
-    store.take_back().unwrap();
-    assert_eq!(ready(&store).invalid, [INTERVAL]);
+    change(&mut store, INTERVAL, 1);
+    change(&mut store, APPEARANCE, 1);
+    store.take_back(0).unwrap();
+    assert_eq!(ready(&store).invalid, [INTERVAL], "all three");
     assert!(String::from_utf8(bytes(&temp, FILE))
         .unwrap()
         .contains(r#""often""#));
-    store.take_back().unwrap();
+    store.take_back(0).unwrap();
     assert_eq!(ready(&open(&temp)).values, [2, 0], "once");
+
+    let known = ready(&store).writes;
+    change(&mut store, INTERVAL, 2);
+    store.heard(known + 1);
+    change(&mut store, APPEARANCE, 1);
+    store.take_back(known + 1).unwrap();
+    assert_eq!(ready(&open(&temp)).values, [2, 2], "only what is not known");
 }
 
 #[test]

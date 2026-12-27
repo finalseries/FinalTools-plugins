@@ -181,7 +181,7 @@ impl Settings {
         if self.changes.is_empty() {
             return None;
         }
-        Some(Ask::Save(self.next(), self.changes.clone()))
+        Some(Ask::Save(self.next(), self.changes.clone(), self.heard()))
     }
 
     /// Back to what is kept (SM-REQ-210).
@@ -190,10 +190,15 @@ impl Settings {
         self.failure = None;
         // What is still answered is of what was dropped.
         self.next();
-        Ask::Forget(match &self.state {
+        Ask::Forget(self.heard())
+    }
+
+    /// How often the settings were written, as far as is known here.
+    fn heard(&self) -> u64 {
+        match &self.state {
             State::Ready(ready) => ready.writes,
             _ => 0,
-        })
+        }
     }
 
     pub fn answer(&mut self, answer: Answer) -> Tell {
@@ -279,7 +284,7 @@ mod tests {
     #[test]
     fn a_change_counts_at_once_and_stays_when_it_cannot_be_kept() {
         let mut settings = Settings::new(&ITEMS, ready());
-        let Some(Ask::Save(serial, changes)) = settings.change(APPEARANCE, 2) else {
+        let Some(Ask::Save(serial, changes, _)) = settings.change(APPEARANCE, 2) else {
             panic!()
         };
         assert_eq!(changes, Changes::from([(APPEARANCE, 2)]));
@@ -290,7 +295,7 @@ mod tests {
         assert_eq!(settings.value(APPEARANCE), 2);
         assert!(settings.is_unsaved(APPEARANCE) && !settings.is_unsaved(INTERVAL));
         // Again, with both.
-        let Some(Ask::Save(serial, changes)) = settings.change(INTERVAL, 1) else {
+        let Some(Ask::Save(serial, changes, _)) = settings.change(INTERVAL, 1) else {
             panic!()
         };
         assert_eq!(changes.len(), 2);
@@ -313,7 +318,7 @@ mod tests {
     #[test]
     fn dropped_changes_leave_what_is_kept() {
         let mut settings = Settings::new(&ITEMS, with(APPEARANCE, 1));
-        let Some(Ask::Save(serial, _)) = settings.change(APPEARANCE, 2) else {
+        let Some(Ask::Save(serial, ..)) = settings.change(APPEARANCE, 2) else {
             panic!()
         };
         settings.answer(Answer::Saved(

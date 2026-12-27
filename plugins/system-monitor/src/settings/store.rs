@@ -167,8 +167,9 @@ pub struct Store {
     others: bool,
     /// See [`Ready::writes`].
     pub writes: u64,
-    /// The settings before they were last saved.
-    undo: Option<Document>,
+    /// The settings before each time they were saved, with how often they had been written by then. Those that the window
+    /// has heard of go: see [`Store::heard`].
+    undo: Vec<(u64, Document)>,
     /// The person has given up what is being saved: it is not put in the place of the file any more.
     pub given_up: Arc<AtomicBool>,
 }
@@ -182,7 +183,7 @@ impl Store {
             before: Before::Busy,
             others,
             writes: 0,
-            undo: None,
+            undo: Vec::new(),
             given_up: Arc::default(),
         };
         store.read();
@@ -290,15 +291,22 @@ impl Store {
             return Ok(());
         }
         let (old, new) = (document.clone(), document.with(self.items, changes, now));
+        let before = self.writes;
         self.replace(new)?;
-        self.undo = Some(old);
+        self.undo.push((before, old));
         Ok(())
     }
 
-    /// Back to what was there before the last [`Store::save`], which was given up as the disk had it already.
-    pub fn take_back(&mut self) -> Result<(), Failure> {
-        match self.undo.take() {
-            Some(old) => self.replace(old),
+    /// The window knows what was written up to then: that is not taken back any more.
+    pub fn heard(&mut self, writes: u64) {
+        self.undo.retain(|(before, _)| *before >= writes);
+    }
+
+    /// Back to what was there after so many writes: what was saved since then was given up as the disk had it already.
+    pub fn take_back(&mut self, writes: u64) -> Result<(), Failure> {
+        self.heard(writes);
+        match std::mem::take(&mut self.undo).into_iter().next() {
+            Some((_, old)) => self.replace(old),
             None => Ok(()),
         }
     }
@@ -310,7 +318,7 @@ impl Store {
         };
         let new = document.with(self.items, &self.all_defaults(), now);
         self.replace(new)?;
-        self.undo = None;
+        self.undo.clear();
         Ok(())
     }
 

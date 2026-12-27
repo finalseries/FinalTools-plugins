@@ -157,4 +157,4 @@ target/debug/examples/look gpurest "$PWD"/target/trial-full/release/system-monit
 target/debug/examples/look gpuwhy "$PWD"/target/trial-full/release/system-monitor-plugin.exe
 ```
 
-造成各种失败的方法写在 `src/trial.rs` 开头。其他程序正大量占用显卡或处理器时，`tests/trial.rs` 会因为 Windows 迟迟清不掉进程而失败，要在电脑空闲时跑。
+造成各种失败的方法写在 `src/trial.rs` 开头。其他程序正大量占用显卡或处理器时，`tests/trial.rs` 会因为 Windows 迟迟清不掉进程而失败，要在电脑空闲时跑，或在最后加上 `--test-threads=4`，让同时打开的窗口少一些。
