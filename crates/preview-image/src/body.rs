@@ -1,12 +1,11 @@
 //! A picture as it is seen in a window: any part of it at any size.
 //!
-//! It is drawn for each dot of the screen from the dots that came, and nothing is kept of that: what was drawn takes as much
-//! memory as the window, and not as the picture. Of a large one that takes a while, so as long as it moves each dot is only the
-//! nearest one there is, and it is made clear as soon as it stands still.
+//! While a large picture moves each dot is only the nearest one there is. Once it stands still it is made clear.
+//! Keep at most one expensive, single-piece result across the windows for redraws such as a change of focus.
 
 use std::cell::Cell;
 use std::ops::Range;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use preview_window::body::{self, Area, Did, Hand, Motion, Own};
@@ -42,6 +41,8 @@ pub struct Body {
     /// How many of the parts were looked at.
     parts: usize,
     coming: bool,
+    partial: bool,
+    snapshot: Rc<Cell<Option<Snapshot>>>,
     /// What the window is like is known only when it is drawn.
     zoom: Cell<Zoom>,
     scale: Cell<f32>,
@@ -60,8 +61,14 @@ pub struct Body {
     copying: Option<Copying>,
 }
 
-/// What it looks like depends on nothing else: where it is seen, and how many rows there are.
+/// Where it is seen and how many rows there are.
 type Drawn = (Zoom, u32);
+
+struct Snapshot {
+    view: Drawn,
+    square: u32,
+    dots: Vec<u8>,
+}
 
 impl Body {
     pub fn new(content: &Content, copier: Rc<Copier>) -> Body {
@@ -71,6 +78,8 @@ impl Body {
             held,
             parts: 1,
             coming: true,
+            partial: false,
+            snapshot: Rc::default(),
             zoom: Cell::new(zoom),
             scale: Cell::new(1.0),
             drawn: Cell::default(),
@@ -87,6 +96,10 @@ impl Body {
     }
 
     fn take(&mut self, content: &Content) {
+        if content.coming || content.partial.is_some() || content.parts.len() != self.parts {
+            self.snapshot.take();
+        }
+        self.partial = content.partial.is_some();
         if let Some(held) = &mut self.held {
             // Whatever does not go on where the last one ended is not shown.
             let rest = content.parts.iter().skip(self.parts);
@@ -104,6 +117,7 @@ impl Body {
             return Did::Nothing;
         }
         self.zoom.set(zoom);
+        self.snapshot.take();
         Did::Redraw
     }
 
@@ -128,22 +142,14 @@ impl Body {
     fn percent(&self) -> Option<String> {
         self.drawn.get().map(|(zoom, _)| zoom.percent())
     }
-}
 
-impl body::Body for Body {
-    fn natural(&self) -> Option<(u32, u32)> {
-        self.held.as_ref().map(Held::size)
-    }
-
-    fn draw(&self, to: &Painter, area: Area) {
-        let Some(held) = &self.held else {
-            let line = Area {
-                y: (area.h / 2.0 - 10.0).max(0.0),
-                ..area
-            };
-            return to.text(NONE, Style::Plain, line);
-        };
-        let scale = to.scale();
+    fn paint(
+        &self,
+        held: &Held,
+        area: Area,
+        scale: f32,
+        mut put: impl FnMut((i32, i32), u32, &[u8]),
+    ) {
         let dots = |n: f32| (n * scale).round().max(1.0) as u32;
         let room = (dots(area.w), dots(area.h));
         let mut zoom = self.zoom.get();
@@ -171,13 +177,28 @@ impl body::Body for Body {
         let by = |own: u32, whole: u32| (f64::from(own) / f64::from(whole)).max(1.0);
         let each = by(own.0, whole.0) * by(own.1, whole.1);
         let is_few = columns.len() as f64 * rows.len() as f64 * each <= FEW;
-        let is_clear = is_few || whole == own || self.clear == Some(now);
+        let expensive = !is_few && whole != own;
+        let is_clear = !expensive || self.clear == Some(now);
         self.rough.set(!is_clear);
-        if columns.is_empty() {
+        let previous = self.snapshot.take();
+        if columns.is_empty() || rows.is_empty() {
             return;
         }
         let square = dots(SQUARE);
         let most = (PIECE / 4 / columns.len()).max(1);
+        // Only the clear pass that needed the still timer, and only if it fits in one piece.
+        let keep = expensive
+            && is_clear
+            && !self.coming
+            && !self.partial
+            && held.has_all()
+            && rows.len() <= PIECE / 4 / columns.len();
+        if let Some(saved) = previous.filter(|s| keep && s.view == now && s.square == square) {
+            let at = (on(corner.0, columns.start), on(corner.1, rows.start));
+            put(at, columns.len() as u32, &saved.dots);
+            self.remember(saved);
+            return;
+        }
         let mut made = vec![0; columns.len() * most.min(rows.len()) * 4];
         for y in rows.clone().step_by(most) {
             let some = y..rows.end.min(y + most as u32);
@@ -185,8 +206,45 @@ impl body::Body for Body {
             held.draw_shown(whole, (columns.clone(), some), !is_clear, made);
             let at = (on(corner.0, columns.start), on(corner.1, y));
             back(made, columns.len(), (at.0 as u32, at.1 as u32), square);
-            to.dots(at, columns.len() as u32, made);
+            put(at, columns.len() as u32, made);
         }
+        if keep {
+            self.remember(Snapshot {
+                view: now,
+                square,
+                dots: made,
+            });
+        }
+    }
+
+    fn remember(&self, saved: Snapshot) {
+        // All the preview windows live on one thread. Only the body owns its dots, so closing it frees them.
+        thread_local! {
+            static LAST: Cell<Weak<Cell<Option<Snapshot>>>> = const { Cell::new(Weak::new()) };
+        }
+        if let Some(other) = LAST.replace(Rc::downgrade(&self.snapshot)).upgrade() {
+            other.take();
+        }
+        self.snapshot.set(Some(saved));
+    }
+}
+
+impl body::Body for Body {
+    fn natural(&self) -> Option<(u32, u32)> {
+        self.held.as_ref().map(Held::size)
+    }
+
+    fn draw(&self, to: &Painter, area: Area) {
+        let Some(held) = &self.held else {
+            let line = Area {
+                y: (area.h / 2.0 - 10.0).max(0.0),
+                ..area
+            };
+            return to.text(NONE, Style::Plain, line);
+        };
+        self.paint(held, area, to.scale(), |at, width, dots| {
+            to.dots(at, width, dots)
+        });
     }
 
     fn says(&self) -> String {
@@ -425,6 +483,79 @@ mod tests {
     fn body(content: &Content) -> Body {
         let copier = Copier::new("none".into(), "--copy");
         Body::new(content, Rc::new(copier))
+    }
+
+    fn paint(body: &Body, side: u32, scale: f32) -> Vec<u8> {
+        let size = side as f32 / scale;
+        let area = Area {
+            w: size,
+            h: size,
+            ..Area::default()
+        };
+        let mut pixels = Vec::new();
+        body.paint(body.held.as_ref().unwrap(), area, scale, |_, _, dots| {
+            pixels.extend_from_slice(dots);
+        });
+        pixels
+    }
+
+    #[test]
+    fn only_one_window_keeps_a_complete_clear_picture() {
+        let size = (2048, 2048);
+        let sheet = Sheet {
+            size,
+            held: size,
+            ..sheet()
+        };
+        let mut content = Content {
+            parts: vec![whole(&sheet, 0, true, &vec![0; 2048 * 1024 * 4]).into()],
+            coming: true,
+            ..Content::default()
+        };
+        let mut a = body(&content);
+        paint(&a, 64, 1.0);
+        content.parts.push(part(&sheet, 1024, 1024));
+        a.more(&content);
+        paint(&a, 64, 1.0);
+        assert!(a.rough.get() && a.snapshot.take().is_none());
+        assert_eq!(a.tick(a.due().unwrap()), Did::Redraw);
+        let clear = paint(&a, 64, 1.0);
+        assert!(a.snapshot.take().is_none());
+        content.coming = false;
+        a.more(&content);
+        assert_eq!(paint(&a, 64, 1.0), clear);
+        let saved = a.snapshot.take().unwrap();
+        assert_eq!(saved.dots.capacity(), 64 * 64 * 4);
+        a.snapshot.set(Some(saved));
+        assert_eq!(a.hand(Hand::Down(3.0, 4.0)), Did::Nothing);
+        assert_eq!(paint(&a, 64, 1.0), clear);
+        assert_ne!(paint(&a, 64, 1.5), clear);
+
+        let mut b = body(&content);
+        paint(&b, 64, 1.0);
+        b.tick(b.due().unwrap());
+        assert_eq!(paint(&b, 64, 1.0), clear);
+        assert!(a.snapshot.take().is_none());
+        paint(&b, 1025, 1.0);
+        b.tick(b.due().unwrap());
+        paint(&b, 1025, 1.0);
+        assert!(b.snapshot.take().is_none());
+        paint(&b, 64, 1.0);
+        b.tick(b.due().unwrap());
+        assert_eq!(paint(&b, 64, 1.0), clear);
+        let last = Rc::downgrade(&b.snapshot);
+        drop(b);
+        assert!(last.upgrade().is_none());
+
+        content.partial = Some(safe_read::Partial {
+            shown: 1,
+            total: None,
+            unit: safe_read::Unit::Things,
+            why: None,
+        });
+        a.more(&content);
+        assert_eq!(paint(&a, 64, 1.0), clear);
+        assert!(a.snapshot.take().is_none());
     }
 
     #[test]
