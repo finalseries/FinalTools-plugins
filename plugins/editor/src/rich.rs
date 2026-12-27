@@ -209,16 +209,39 @@ fn box_of_code(body: AnyElement, label: Option<String>, raw: bool) -> gpui::Div 
         }))
 }
 
+// A top-level paragraph ends at another top-level boundary. GPDoc normally visits
+// paragraphs in order, so we can skip resolving from the start of the document
+// for consecutive ones. Each file opens in its own view. IME previews can change
+// the displayed positions without changing the committed revision.
+#[derive(Default)]
+struct ParagraphSpacing {
+    next: std::cell::Cell<Option<(gpui::EntityId, u64, usize)>>,
+}
+
+impl ParagraphSpacing {
+    fn space(&self, block: &gpdoc::NodeView<'_>, cx: &App) -> f32 {
+        let view = block.view.read(cx);
+        let key = |pos| (block.view.entity_id(), view.editor().revision(), pos);
+        if view.is_composing() || self.next.get() != Some(key(block.before.0)) {
+            match block.displayed_position(cx) {
+                Ok(at) if at.depth() == 0 => {}
+                Ok(at) if matches!(&*at.parent().kind, "tableCell" | "tableHeader") => return 0.,
+                _ => return 0.25,
+            }
+        }
+        if !view.is_composing() {
+            self.next.set(Some(key(block.before.0 + block.node.size())));
+        }
+        0.75
+    }
+}
+
 /// How blocks look.
 fn blocks() -> ViewPlugin {
+    let spacing = ParagraphSpacing::default();
     ViewPlugin::named("blocks")
-        .wrap_node("paragraph", |block, body, _, cx| {
-            let space = match block.displayed_position(cx) {
-                Ok(at) if at.depth() == 0 => 0.75,
-                Ok(at) if matches!(&*at.parent().kind, "tableCell" | "tableHeader") => 0.,
-                _ => 0.25,
-            };
-            div().pb(rems(space)).child(body)
+        .wrap_node("paragraph", move |block, body, _, cx| {
+            div().pb(rems(spacing.space(&block, cx))).child(body)
         })
         .wrap_node("heading", |block, body, _, cx| {
             let level = block.node.attrs.get("level").and_then(Value::as_u64);
