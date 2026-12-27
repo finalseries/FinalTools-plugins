@@ -207,6 +207,47 @@ fn words_are_drawn_where_they_are_said_to_be() {
     assert!(ink.width() > 35. && ink.height() > 25., "upright: {ink:?}");
 }
 
+#[gpui::test]
+fn fit_follows_the_widest_page_of_the_current_paper(cx: &mut gpui::TestAppContext) {
+    use gpui::{point, px, size, AppContext, Bounds};
+
+    let paper = Paper::open(sample(&["", ""], 90)).unwrap();
+    let view = cx.new(|cx| super::PdfView::new(paper, cx));
+    view.update(cx, |v, cx| {
+        v.bounds = Bounds::new(point(px(12.), px(8.)), size(px(332.), px(240.)));
+        v.lay();
+        assert_eq!(v.scale(), 1.);
+        v.paper.turn(1, 1).unwrap();
+        assert_eq!(v.scale(), 0.75);
+        v.paper.remove(1).unwrap();
+        assert_eq!(v.scale(), 1.);
+        for (redo, scale) in [(false, 0.75), (false, 1.), (true, 0.75), (true, 1.)] {
+            v.back(redo, cx);
+            assert_eq!(v.scale(), scale);
+        }
+        v.back(false, cx);
+        v.back(false, cx);
+        assert_eq!(v.paper.revision(), 0);
+        assert_eq!(v.scale(), 1.);
+        v.paper = Paper::open(sample(&["", ""], 0)).unwrap();
+        assert_eq!(v.paper.revision(), 0);
+        v.lay();
+        assert_eq!(v.scale(), 0.75);
+
+        let mouse = point(px(120.), px(108.));
+        v.mouse = Some(mouse);
+        let (page, at) = v.spot(mouse).unwrap();
+        for (zoom, scale) in [(Some(1.5), 2.), (None, 0.75)] {
+            v.set_zoom(zoom, cx);
+            v.lay();
+            assert_eq!(v.scale(), scale);
+            let (now, p) = v.spot(mouse).unwrap();
+            assert_eq!(now, page);
+            assert!(p.distance(at) < 0.001);
+        }
+    });
+}
+
 #[test]
 fn pages_are_turned_moved_removed_and_added() {
     let page = |n: usize| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");

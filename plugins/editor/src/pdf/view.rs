@@ -302,7 +302,7 @@ impl PdfView {
         if let Some(zoom) = self.zoom {
             return zoom * 96. / 72.;
         }
-        let widest = self.widest();
+        let widest = self.paper.widest();
         let room = f32::from(self.bounds.size.width) - 2. * super::sheet::EDGE;
         // A small page is not blown up.
         (room / widest).clamp(0.1, 96. / 72. * 1.25)
@@ -350,16 +350,8 @@ impl PdfView {
         self.clamp();
     }
 
-    fn widest(&self) -> f32 {
-        self.paper
-            .leaves()
-            .iter()
-            .map(|l| l.size.0)
-            .fold(1., f64::max) as f32
-    }
-
     fn across(&self) -> f32 {
-        let wide = self.widest() * self.scale() + 2. * super::sheet::EDGE;
+        let wide = self.paper.widest() * self.scale() + 2. * super::sheet::EDGE;
         wide.max(f32::from(self.bounds.size.width))
     }
 

@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, Point, Rect};
@@ -61,6 +61,8 @@ pub struct Paper {
     /// Why it may only be looked at.
     pub locked: Option<&'static str>,
     leaves: Vec<Leaf>,
+    /// Belongs to these leaves only. All changes, including undo, go through leaves_mut.
+    widest: OnceLock<f32>,
     done: Vec<Step>,
     undone: Vec<Step>,
     /// The change that is being made.
@@ -159,6 +161,7 @@ impl Paper {
             doc,
             locked,
             leaves,
+            widest: OnceLock::new(),
             done: Vec::new(),
             undone: Vec::new(),
             now: None,
@@ -176,6 +179,12 @@ impl Paper {
 
     pub fn leaves(&self) -> &[Leaf] {
         &self.leaves
+    }
+
+    pub(super) fn widest(&self) -> f32 {
+        *self
+            .widest
+            .get_or_init(|| self.leaves.iter().map(|l| l.size.0).fold(1., f64::max) as f32)
     }
 
     /// Which change was the last one. Taken back, it is the one before again.
@@ -229,7 +238,7 @@ impl Paper {
         }
         // The other way round the last must be the first again.
         step.objects.reverse();
-        std::mem::swap(&mut self.leaves, &mut step.leaves);
+        std::mem::swap(self.leaves_mut(), &mut step.leaves);
     }
 
     fn history(&mut self, redo: bool) -> &mut Vec<Step> {
@@ -386,6 +395,7 @@ impl Paper {
     }
 
     pub(super) fn leaves_mut(&mut self) -> &mut Vec<Leaf> {
+        self.widest.take();
         &mut self.leaves
     }
 
@@ -410,7 +420,7 @@ impl Paper {
 
     /// A page was changed.
     pub(super) fn renew(&mut self, nth: usize) -> Result<(), String> {
-        self.leaves[nth] = self.leaf(self.leaves[nth].id)?;
+        self.leaves_mut()[nth] = self.leaf(self.leaves[nth].id)?;
         Ok(())
     }
 
