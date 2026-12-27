@@ -868,16 +868,14 @@ impl Board {
                 all
             }
             At::Started => {
-                let mut all = home.of_kinds(&Kind::ALL, false);
-                all.retain(|e| e.kind().is_started());
-                all
+                let kinds: Vec<_> = Kind::ALL.into_iter().filter(|k| k.is_started()).collect();
+                home.of_kinds(&kinds, false)
             }
             At::Sensors => home.of_kinds(&[Kind::Binary, Kind::Sensor], false),
-            At::All => {
-                let mut all = home.of_kinds(&Kind::ALL, self.aside);
-                all.retain(|e| self.kind.is_none_or(|k| k == e.kind()));
-                all
-            }
+            At::All => match self.kind {
+                Some(kind) => home.of_kinds(&[kind], self.aside),
+                None => home.of_kinds(&Kind::ALL, self.aside),
+            },
         }
     }
 
