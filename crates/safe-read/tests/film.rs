@@ -195,7 +195,8 @@ fn one_that_is_too_long_to_keep_does_not_go_on_if_it_changed_while_the_first_was
     let preview = preview();
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     preview.select(&path);
-    std::thread::sleep(Duration::from_millis(500));
+    // The first is seen, and there is no more of it before the file is another one.
+    preview.until(SOON, |v| matches!(&v.state, State::Content(c) if c.coming));
     bytes.fill(9);
     std::fs::write(&path, &bytes).unwrap();
     let view = preview.until(SOON, |v| matches!(&v.state, State::Content(c) if !c.coming));

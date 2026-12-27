@@ -324,7 +324,11 @@ fn a_webp_is_what_is_within_its_length_and_its_size() {
         &[of((0, 0), RED), of((0, 0), GREEN), of((2, 0), BLUE)],
         0,
     );
-    for (name, content) in [("cut.webp", cut), ("out.webp", &out)] {
+    // Or one that begins just before its end.
+    let mut part = whole[..whole.len() - last + 4].to_vec();
+    let length = (part.len() - 8) as u32;
+    part[4..8].copy_from_slice(&length.to_le_bytes());
+    for (name, content) in [("cut.webp", cut), ("part.webp", &part), ("out.webp", &out)] {
         let (_shows, _, film) = self::film(&folder.file(name, content));
         let seen: Vec<Moved> = (0..5).map(|_| next(&film).unwrap()).collect();
         assert!(seen[1..].iter().all(|s| s.lost), "{name}");

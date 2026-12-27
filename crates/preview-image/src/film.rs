@@ -625,13 +625,13 @@ impl<'c, 'a, 'b> WebP<'c, 'a, 'b> {
         let there = input.size();
         let end = self.end.min(there);
         loop {
+            // The byte that makes the last one even is left out by some.
+            if self.end <= there && (at == end || at == end + 1) {
+                return Ok(None);
+            }
             let mut head = [0; 8];
             if at + 8 > end || input.read_at(at, &mut head)? < 8 {
-                return if self.end > there {
-                    Err(Problem::Damaged)
-                } else {
-                    Ok(None)
-                };
+                return Err(Problem::Damaged);
             }
             let [a, b, c, d, length @ ..] = head;
             let length = u64::from(u32::from_le_bytes(length));

@@ -132,8 +132,11 @@ mod film {
             let how = words.next().unwrap_or_default().to_owned();
             let at: u64 = words.next().and_then(|n| n.parse().ok()).unwrap_or(0);
             out.part(&0_u64.to_le_bytes(), 1, Some(1));
-            if how == "slow" {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            // Until it was written anew.
+            let mut byte = [0];
+            while how == "slow" && byte != [9] {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                input.read_at(8 << 20, &mut byte)?;
             }
             input.keep(64 << 20)?;
             out.moves(input, 20_000)?;
