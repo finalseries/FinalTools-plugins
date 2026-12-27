@@ -152,11 +152,26 @@ impl Covers {
 
 /// `bytes` as it is drawn. This takes a while.
 pub fn small(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    Some(drawn(read(bytes)?))
+    Some(drawn(square(read(bytes)?)))
+}
+
+/// The middle of it. GPUI would draw the rest too, over what is beside its place.
+fn square(picture: RgbaImage) -> RgbaImage {
+    let (wide, high) = picture.dimensions();
+    let side = wide.min(high);
+    if wide == high {
+        return picture;
+    }
+    imageops::crop_imm(&picture, (wide - side) / 2, (high - side) / 2, side, side).to_image()
 }
 
 pub fn large(key: String, bytes: &[u8]) -> Option<Large> {
     let picture = read(bytes)?;
+    // Only one that is about as wide as a film has a place of its own.
+    let picture = match is_wide(&picture) {
+        true => picture,
+        false => square(picture),
+    };
     Some(Large {
         key,
         glow: drawn(glow(&picture)),
@@ -208,9 +223,13 @@ fn glow(picture: &RgbaImage) -> RgbaImage {
     glow
 }
 
+fn is_wide(picture: &RgbaImage) -> bool {
+    picture.width() * 2 > picture.height() * 3
+}
+
 /// The cover without shapes, in its own colours.
 fn sides(picture: &RgbaImage) -> Option<RgbaImage> {
-    if picture.width() * 2 > picture.height() * 3 {
+    if is_wide(picture) {
         return None;
     }
     let few = imageops::thumbnail(picture, 8, 8);
@@ -288,6 +307,14 @@ mod tests {
         let sides = sides(&of(500, 500)).unwrap();
         assert_eq!(sides.dimensions(), SIDES);
         assert_eq!(sides.get_pixel(3, 3), &Rgba([200, 30, 30, 255]));
+    }
+
+    #[test]
+    fn a_small_one_is_square() {
+        let wide = RgbaImage::from_fn(6, 2, |x, _| Rgba([x as u8, 0, 0, 255]));
+        let all: Vec<_> = square(wide).pixels().map(|p| p.0[0]).collect();
+        assert_eq!(all, [2, 3, 2, 3]);
+        assert_eq!(square(RgbaImage::new(3, 8)).dimensions(), (3, 3));
     }
 
     #[test]

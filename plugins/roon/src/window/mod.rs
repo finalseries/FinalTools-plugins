@@ -8,6 +8,7 @@
 mod covers;
 pub mod icons;
 mod list;
+mod lists;
 mod now;
 mod over;
 mod panel;
@@ -33,13 +34,14 @@ use gpui::{
 };
 use line_field::{Field, Said};
 
-use crate::finder::{Act, Entry, Finder, Section, Told};
+use crate::finder::{Act, Entry, Finder, Section, Told, QUEUED};
 use crate::kept::{Look, Source};
 use crate::keys::Press;
 use crate::link::{Order, Side};
 use crate::player::{Picture, Player, View};
 use crate::queue::Queued;
 use crate::rest::{Now, Rest};
+use crate::stage::{Frame as Spot, Stage};
 use crate::win::Frame;
 use crate::zones::Again;
 use crate::{lock, Bell, Running};
@@ -56,6 +58,8 @@ const LEAST: f32 = 560.;
 const PAUSE: Duration = Duration::from_millis(400);
 /// YouTube counts what it is asked, and refuses all for a while when it is too much.
 const LONGER: Duration = Duration::from_millis(700);
+/// How long the button of a song that was put into the queue says so.
+const ADDED: Duration = Duration::from_millis(1600);
 /// How long something is said.
 const SAID: Duration = Duration::from_secs(3);
 /// From here on a press on the volume is no click any more.
@@ -105,6 +109,8 @@ enum Over {
     /// Where to play.
     Devices,
     More,
+    /// Who signed in.
+    Who,
     /// What can be done with something that was found, at this place.
     Entry(Box<Entry>, Point<Pixels>),
 }
@@ -191,6 +197,22 @@ pub struct Board {
     follows: Option<Task<()>>,
     sections: ScrollHandle,
     list: UniformListScrollHandle,
+    /// The person's own lists, which stay there while something is searched for.
+    lists: Finder,
+    lists_at: UniformListScrollHandle,
+    lists_grid: ScrollHandle,
+    /// What plays next is one line under them.
+    folded: bool,
+    /// Songs that were put into the queue a moment ago.
+    added: Vec<Entry>,
+    /// The person signs in on a page in the panel, which is there.
+    signs: bool,
+    page_was: Option<Spot>,
+    /// The film over the cover, and whether it was said that it is seen.
+    film: Option<Stage>,
+    watched: bool,
+    /// There is one in what is drawn just now.
+    filmed: bool,
     /// How wide it is with the list.
     wide: f32,
     /// It is in FinalTools' panel.
@@ -239,6 +261,7 @@ impl Board {
             (player.look(), player.source())
         };
         let mut board = Board {
+            lists: Finder::named("finaltools-lists", running.orders.clone(), bell.clone()),
             finder: Finder::new(running.orders, bell),
             player: running.player,
             covers: Covers::default(),
@@ -262,6 +285,15 @@ impl Board {
             follows: None,
             sections: ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
+            lists_at: UniformListScrollHandle::new(),
+            lists_grid: ScrollHandle::new(),
+            folded: true,
+            added: Vec::new(),
+            signs: false,
+            page_was: None,
+            film: None,
+            watched: false,
+            filmed: false,
             wide: WIDE,
             front: look.front,
             place,
@@ -422,7 +454,9 @@ impl Board {
             }
             Some(_) => {}
         }
-        for told in told.into_iter().chain(self.finder.told()) {
+        self.follow_lists(cx);
+        let found = self.finder.told().into_iter().chain(self.lists.told());
+        for told in told.into_iter().chain(found) {
             self.say(told, cx);
         }
         self.search_if_waiting();
@@ -459,7 +493,12 @@ impl Board {
                     }
                 });
             }
-            Side::Small => {
+            Side::Middle | Side::Small => {
+                let key = if side == Side::Middle {
+                    middle(&key)
+                } else {
+                    key
+                };
                 let small = async move { covers::small(&picture?) };
                 let small = executor.spawn(small).await;
                 let _ = board.update_in(cx, |board, window, cx| {
@@ -480,6 +519,10 @@ impl Board {
     }
 
     fn say(&mut self, told: Told, cx: &mut Context<Self>) {
+        // The button that was pressed shows it.
+        if told.text == QUEUED && !self.added.is_empty() {
+            return;
+        }
         self.toasts += 1;
         let number = self.toasts;
         self.toast = Some(told);
@@ -608,7 +651,9 @@ impl Board {
             self.wrong = None;
         } else if self.keys {
             self.keys = false;
-        } else if self.finder.back() {
+        } else if self.finder.back()
+            || self.in_lists() && self.lists.depth() > 1 && self.lists.back()
+        {
             self.chosen = None;
         } else if !self.search.read(cx).text().is_empty() || self.finder.found().is_some() {
             self.leave_search(cx);
@@ -669,8 +714,12 @@ impl Board {
         let output = self.player().output().map(String::from);
         if let Some(output) = output {
             self.chosen = None;
-            self.list = UniformListScrollHandle::new();
-            self.finder.open(entry, &output);
+            if self.in_lists() {
+                self.lists_at = UniformListScrollHandle::new();
+            } else {
+                self.list = UniformListScrollHandle::new();
+            }
+            self.finds().open(entry, &output);
         }
         cx.notify();
     }
@@ -689,9 +738,27 @@ impl Board {
         self.over = None;
         let output = self.player().output().map(String::from);
         if let Some(output) = output {
-            self.finder.act(entry, act, &output);
+            self.finds().act(entry, act, &output);
         }
         cx.notify();
+    }
+
+    /// To the end of the queue. Its button says so for a moment, in which it does not do it again.
+    fn add(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        if self.added.contains(entry) {
+            return;
+        }
+        self.added.push(entry.clone());
+        self.act(entry, Act::Queue, cx);
+        cx.spawn(async move |board, cx| {
+            cx.background_executor().timer(ADDED).await;
+            let _ = board.update(cx, |board, cx| {
+                // The first is the oldest, and each has a time of its own.
+                board.added.remove(0);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn play_or_pause(&self) {
@@ -999,7 +1066,20 @@ impl Board {
 
     /// The small covers of these, those that are not there yet asked for.
     fn small(&mut self, key: Option<&String>) -> Option<Arc<gpui::RenderImage>> {
-        let key = key?;
+        self.cover_of(key?, Side::Small)
+    }
+
+    /// The same of those that are larger.
+    fn middle(&mut self, key: Option<&String>) -> Option<Arc<gpui::RenderImage>> {
+        self.cover_of(key?, Side::Middle)
+    }
+
+    fn cover_of(&mut self, of: &str, side: Side) -> Option<Arc<gpui::RenderImage>> {
+        let key = &if side == Side::Middle {
+            middle(of)
+        } else {
+            of.into()
+        };
         let live = self.player().live().is_some();
         if !live {
             // Nobody could be asked, and it is not to be taken for asked.
@@ -1007,11 +1087,16 @@ impl Board {
         }
         let (picture, ask) = self.covers.small(key);
         if let Some(ask) = ask {
-            let (key, side) = (key.clone(), Side::Small);
+            let key = of.to_string();
             self.player().order(Order::Picture { key, side, ask });
         }
         picture
     }
+}
+
+/// What a cover of the larger ones is kept by. No other has a line break.
+fn middle(key: &str) -> String {
+    format!("{key}\n")
 }
 
 /// The window keeps what it drew until it is told.

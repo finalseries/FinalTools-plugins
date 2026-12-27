@@ -34,6 +34,8 @@ pub struct Tube {
     pub shuffle: bool,
     /// Music like it when the queue is over.
     pub radio: bool,
+    /// Songs as in their films, where they have one.
+    pub film: bool,
 }
 
 impl Default for Tube {
@@ -44,6 +46,7 @@ impl Default for Tube {
             muted: false,
             shuffle: false,
             radio: true,
+            film: true,
         }
     }
 }

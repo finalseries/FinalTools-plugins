@@ -44,7 +44,12 @@ pub struct Library {
     pub shut: bool,
     /// An album has its songs and nothing else.
     pub plain: bool,
+    /// The person's own lists: what each is called, how many there are in it, and its cover. All songs are in each.
+    pub own: Vec<(&'static str, &'static str, &'static str)>,
 }
+
+/// Searched for, it is those. See `roon::tube::shelf::LIBRARY`.
+const OWN: &str = "\u{0}library";
 
 fn list(
     title: &str,
@@ -94,6 +99,7 @@ impl Library {
             headers: 0,
             shut: false,
             plain: false,
+            own: Vec::new(),
         }
     }
 
@@ -141,6 +147,15 @@ impl Library {
 
     /// As it is written, and no other way.
     fn find(&self, text: &str) -> Vec<Item> {
+        if text == OWN {
+            let songs = || self.songs.iter().map(|s| self.song(s));
+            let one = |(name, count, image): &(&str, &str, &str)| {
+                let whole = list("Play Playlist", "", None, "action_list", acts(name));
+                let items = std::iter::once(whole).chain(songs()).collect();
+                list(name, count, Some(image), "list", items)
+            };
+            return self.own.iter().map(one).collect();
+        }
         let text = text.to_lowercase();
         let has = |t: &str| t.to_lowercase().contains(&text);
         let tracks = || {

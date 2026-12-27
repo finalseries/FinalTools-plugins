@@ -1,28 +1,22 @@
-//! Music without a browser: yt-dlp, which the person installed, fetches a song into memory, and Windows' Media Foundation
-//! plays it. Nothing is written to the disk. The song after it is fetched ahead, since YouTube lets one wait some seconds.
+//! Music without a browser: yt-dlp ([`kit`]) fetches a song into memory, and Windows' Media Foundation plays it ([`media`]).
+//! Of the songs nothing is written to the disk. The song after it is fetched ahead, since YouTube lets one wait some seconds.
+//! A film comes after its sound, which is heard as soon as it is here.
 
-use std::ffi::{c_void, OsString};
+use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{implement, s, w, Interface, BSTR, HRESULT};
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_INPROC_SERVER,
-    COINIT_MULTITHREADED,
-};
-use windows::Win32::System::LibraryLoader::{
-    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
-};
-use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
 use super::deck::Track;
+use super::kit::{Kit, Programs};
+use super::media::{Film, Machine, Media};
 use super::{Heard, Sound, Voice, Why};
 use crate::link::Input;
 use crate::lock;
@@ -32,41 +26,63 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// How often it is told where the song is.
 const TICK: Duration = Duration::from_millis(500);
 /// A song in memory. Two hours are half of it.
-const MOST: u64 = 256 << 20;
+const MOST: usize = 256 << 20;
 /// What yt-dlp says when it goes wrong is shorter.
 const WORDS: u64 = 64 << 10;
 /// A sound that broke, as when the speakers were unplugged, is begun anew where it was; not again this soon.
 const AGAIN: Duration = Duration::from_secs(5);
 
+/// A whole file, of a song or of a film.
 type Song = Arc<Vec<u8>>;
 
 enum Say {
     Start {
         run: u64,
-        id: String,
+        of: Wanted,
         from: f64,
     },
     End,
-    Ahead(Option<String>),
+    Ahead(Option<Wanted>),
     Pause(bool),
     Seek(f64),
     Volume(f64, bool),
+    Watch(bool),
     /// From the fetching with this number.
     Came(u64, Result<Song, Why>),
-    /// What the sound with this number tells of itself.
+    /// The same of the film, which comes after its sound or not at all.
+    Film(u64, Option<Song>),
+    /// What the sound of the song with this number tells of itself, and what the film with this one does.
     Event(u64, i32),
+    Seen(u64, i32),
+}
+
+/// Which song, and whether it has a film.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Wanted {
+    id: String,
+    film: bool,
+}
+
+impl Wanted {
+    fn of(track: &Track) -> Wanted {
+        Wanted {
+            id: track.id.clone(),
+            film: track.film,
+        }
+    }
 }
 
 pub struct Native(Sender<Say>);
 
 impl Native {
-    pub fn new(back: Sender<Input>) -> Native {
+    /// `kit` has the programs, or gets them.
+    pub fn new(kit: Arc<Kit>, back: Sender<Input>) -> Native {
         let (say, said) = channel();
         let own = say.clone();
         std::thread::spawn(move || {
             // SAFETY: no pointers; undone below on the same thread, once all that was made with it is gone.
             let here = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            Work::new(back, own, Media::start()).work(&said);
+            Work::new(kit, back, own, Media::start()).work(&said);
             if here {
                 // SAFETY: as above.
                 unsafe { CoUninitialize() };
@@ -82,12 +98,12 @@ impl Native {
 
 impl Voice for Native {
     fn start(&mut self, run: u64, track: &Track, from: f64) {
-        let id = track.id.clone();
-        self.say(Say::Start { run, id, from });
+        let of = Wanted::of(track);
+        self.say(Say::Start { run, of, from });
     }
 
     fn ahead(&mut self, track: Option<&Track>) {
-        self.say(Say::Ahead(track.map(|t| t.id.clone())));
+        self.say(Say::Ahead(track.map(Wanted::of)));
     }
 
     fn pause(&mut self, on: bool) {
@@ -101,6 +117,10 @@ impl Voice for Native {
     fn volume(&mut self, part: f64, muted: bool) {
         self.say(Say::Volume(part, muted));
     }
+
+    fn watch(&mut self, on: bool) {
+        self.say(Say::Watch(on));
+    }
 }
 
 impl Drop for Native {
@@ -111,49 +131,91 @@ impl Drop for Native {
 }
 
 struct Work {
-    /// Goes before what it is made with.
+    /// Go before what they are made with.
     sound: Option<Machine>,
+    film: Option<Film>,
+    /// Counts films.
+    films: u64,
     /// None on a Windows that has none.
     media: Option<Media>,
+    kit: Arc<Kit>,
     back: Sender<Input>,
     say: Sender<Say>,
     run: u64,
-    id: String,
+    of: Wanted,
     from: f64,
     plays: bool,
-    ahead: Option<String>,
+    ahead: Option<Wanted>,
     volume: (f64, bool),
-    songs: Vec<(String, Load)>,
+    loads: Vec<Load>,
     /// Counts what was fetched. A song may be fetched, let go of and fetched again.
     fetches: u64,
     broke: Option<Instant>,
+    /// The film is to be seen, and there is somebody who would see it.
+    seen: bool,
+    watched: bool,
 }
 
-enum Load {
+/// A song that is fetched, or here.
+struct Load {
+    of: Wanted,
+    number: u64,
+    song: Option<Song>,
+    film: Reel,
     /// Dropped, it is not fetched any more.
-    Fetched {
-        number: u64,
-        _by: Arc<Mutex<Option<Job>>>,
-    },
+    _by: Arc<Mutex<Option<Job>>>,
+}
+
+enum Reel {
+    None,
+    /// The player has it.
+    Given,
+    /// It was not asked for, since nobody would have seen it.
+    Rests,
+    Comes,
     Here(Song),
 }
 
+/// What of it is to be fetched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum What {
+    Song,
+    Both,
+    Film,
+}
+
+impl Load {
+    /// What is still to be asked for, if it is not on its way.
+    fn lacks(&self, watched: bool) -> Option<What> {
+        (watched && self.song.is_some() && matches!(self.film, Reel::Rests)).then_some(What::Film)
+    }
+
+    fn is_whole(&self) -> bool {
+        self.song.is_some() && !matches!(self.film, Reel::Comes)
+    }
+}
+
 impl Work {
-    fn new(back: Sender<Input>, say: Sender<Say>, media: Option<Media>) -> Work {
+    fn new(kit: Arc<Kit>, back: Sender<Input>, say: Sender<Say>, media: Option<Media>) -> Work {
         Work {
             media,
+            kit,
             back,
             say,
             run: 0,
-            id: String::new(),
+            of: Wanted::default(),
             from: 0.0,
             plays: false,
             ahead: None,
             volume: (1.0, false),
-            songs: Vec::new(),
+            loads: Vec::new(),
             fetches: 0,
             sound: None,
+            film: None,
+            films: 0,
             broke: None,
+            seen: false,
+            watched: false,
         }
     }
 
@@ -165,15 +227,20 @@ impl Work {
             };
             match next {
                 Ok(Say::End) => return,
-                Ok(Say::Start { run, id, from }) => {
+                Ok(Say::Start { run, of, from }) => {
                     self.sound = None;
-                    (self.run, self.id, self.from, self.plays) = (run, id, from, true);
+                    match &mut self.film {
+                        // Once more from here on, and it need not be fetched again.
+                        Some(film) if self.of == of => film.again(from),
+                        _ => self.drop_film(),
+                    }
+                    (self.run, self.of, self.from, self.plays) = (run, of, from, true);
                     self.broke = None;
                     self.fetch();
                     self.begin();
                 }
-                Ok(Say::Ahead(id)) => {
-                    self.ahead = id;
+                Ok(Say::Ahead(of)) => {
+                    self.ahead = of;
                     self.fetch();
                 }
                 Ok(Say::Pause(on)) => {
@@ -187,6 +254,9 @@ impl Work {
                     if let Some(sound) = &self.sound {
                         sound.seek(to);
                     }
+                    if let Some(film) = &mut self.film {
+                        film.seek(to);
+                    }
                 }
                 Ok(Say::Volume(part, muted)) => {
                     self.volume = (part, muted);
@@ -194,9 +264,16 @@ impl Work {
                         sound.volume(part, muted);
                     }
                 }
+                Ok(Say::Watch(on)) => {
+                    self.watched = on;
+                    self.fetch();
+                    self.tell_place();
+                }
                 Ok(Say::Came(number, song)) => self.came(number, song),
                 Ok(Say::Event(run, event)) if run == self.run => self.event(event),
-                Ok(Say::Event(..)) => {}
+                Ok(Say::Film(number, film)) => self.film_came(number, film),
+                Ok(Say::Seen(film, event)) if film == self.films => self.see(event),
+                Ok(Say::Event(..) | Say::Seen(..)) => {}
                 Err(RecvTimeoutError::Timeout) => self.tell_place(),
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -207,45 +284,83 @@ impl Work {
         let _ = self.back.send(Input::Tube(Heard::Sound(self.run, sound)));
     }
 
+    /// The player gives it back: it is fetched once more when it is to be seen again.
+    fn drop_film(&mut self) {
+        (self.film, self.seen) = (None, false);
+        for load in &mut self.loads {
+            if matches!(load.film, Reel::Given) {
+                load.film = Reel::Rests;
+            }
+        }
+    }
+
     /// Fetches what plays, and after that what comes then. All else is let go of.
     fn fetch(&mut self) {
-        let (id, ahead) = (&self.id, &self.ahead);
-        self.songs
-            .retain(|(i, _)| i == id || Some(i) == ahead.as_ref());
-        let is_here = |of: &str| {
-            let own = self.songs.iter().find(|s| s.0 == of);
-            own.map(|s| matches!(s.1, Load::Here(_)))
-        };
-        let wanted = match (is_here(id), ahead) {
-            (None, _) => Some(id),
-            (Some(true), Some(ahead)) if is_here(ahead).is_none() => Some(ahead),
-            _ => None,
-        };
-        if let Some(id) = wanted.cloned() {
+        if !self.watched {
+            for load in &mut self.loads {
+                if load.song.is_some() && matches!(load.film, Reel::Comes) {
+                    // Nobody would see it. What still comes of it is not for this any more.
+                    self.fetches += 1;
+                    (load.number, load.film) = (self.fetches, Reel::Rests);
+                    load._by = Arc::default();
+                }
+            }
+        }
+        let (of, ahead) = (&self.of, &self.ahead);
+        self.loads
+            .retain(|l| l.of == *of || Some(&l.of) == ahead.as_ref());
+        // The first that is not whole has the way for itself.
+        let both = [Some(of), ahead.as_ref()].into_iter().flatten();
+        // Before the first song there is none.
+        for of in both.filter(|of| !of.id.is_empty()).cloned() {
+            let own = self.loads.iter().position(|l| l.of == of);
+            let what = match own.map(|n| &self.loads[n]) {
+                None if of.film && self.watched => What::Both,
+                None => What::Song,
+                Some(own) => match own.lacks(self.watched) {
+                    Some(what) => what,
+                    None if own.is_whole() => continue,
+                    None => return,
+                },
+            };
             self.fetches += 1;
             let number = self.fetches;
-            let by = fetch(id.clone(), number, self.say.clone());
-            self.songs.push((id, Load::Fetched { number, _by: by }));
+            let (kit, back, say) = (self.kit.clone(), self.back.clone(), self.say.clone());
+            let by = fetch(of.clone(), what, number, kit, back, say);
+            let film = match what {
+                What::Song if of.film => Reel::Rests,
+                What::Song => Reel::None,
+                What::Both | What::Film => Reel::Comes,
+            };
+            // What there is of it stays.
+            let song = own.and_then(|n| self.loads.remove(n).song);
+            self.loads.push(Load {
+                of,
+                number,
+                song,
+                film,
+                _by: by,
+            });
+            return;
         }
     }
 
     fn came(&mut self, number: u64, song: Result<Song, Why>) {
-        let is = |load: &Load| matches!(load, Load::Fetched { number: n, .. } if *n == number);
-        let Some(own) = self.songs.iter_mut().find(|s| is(&s.1)) else {
+        let Some(own) = self.loads.iter_mut().find(|l| l.number == number) else {
             return;
         };
-        let id = own.0.clone();
+        let of = own.of.clone();
         match song {
             Ok(song) => {
-                own.1 = Load::Here(song);
-                if self.id == id && self.sound.is_none() {
+                own.song = Some(song);
+                if self.of == of && self.sound.is_none() {
                     self.begin();
                 }
                 self.fetch();
             }
             Err(why) => {
-                self.songs.retain(|s| s.0 != id);
-                if self.id == id {
+                self.loads.retain(|l| l.number != number);
+                if self.of == of {
                     self.tell(Sound::Wrong(why));
                 } else {
                     // It is tried again once it is its turn, and then it is told.
@@ -255,23 +370,78 @@ impl Work {
         }
     }
 
-    /// Plays the song, if it is here.
-    fn begin(&mut self) {
-        let own = self.songs.iter().find(|s| s.0 == self.id);
-        let Some((_, Load::Here(song))) = own else {
+    fn film_came(&mut self, number: u64, film: Option<Song>) {
+        let Some(own) = self.loads.iter_mut().find(|l| l.number == number) else {
             return;
         };
+        own.film = film.map_or(Reel::None, Reel::Here);
+        self.roll();
+        self.fetch();
+    }
+
+    /// Plays the song, if it is here.
+    fn begin(&mut self) {
+        let own = self.loads.iter().find(|l| l.of == self.of);
+        let Some(song) = own.and_then(|l| l.song.as_ref()) else {
+            return;
+        };
+        let (run, say) = (self.run, self.say.clone());
+        let hears = Box::new(move |event| drop(say.send(Say::Event(run, event))));
         let media = self.media.as_ref();
-        let machine = media.and_then(|m| Machine::new(m, self.run, song, self.say.clone()).ok());
-        match machine {
+        match media.and_then(|m| Machine::new(m, song, hears).ok()) {
             Some(machine) => {
                 machine.volume(self.volume.0, self.volume.1);
                 if self.plays {
                     machine.pause(false);
                 }
                 self.sound = Some(machine);
+                self.roll();
             }
             None => self.tell(Sound::Wrong(Why::Unplayable)),
+        }
+    }
+
+    /// Plays the film to it, if that is here. Without one the song is heard all the same.
+    fn roll(&mut self) {
+        if self.sound.is_none() {
+            return;
+        }
+        if self.film.is_some() {
+            if self.seen {
+                self.tell(Sound::Film(true));
+            }
+            return;
+        }
+        let own = self.loads.iter_mut().find(|l| l.of == self.of);
+        let Some(own) = own.filter(|l| matches!(l.film, Reel::Here(_))) else {
+            return;
+        };
+        // The player has one of its own, and films are large.
+        let Reel::Here(film) = std::mem::replace(&mut own.film, Reel::Given) else {
+            return;
+        };
+        self.films += 1;
+        let (number, say) = (self.films, self.say.clone());
+        let hears = Box::new(move |event| drop(say.send(Say::Seen(number, event))));
+        let media = self.media.as_ref();
+        self.film = media.and_then(|m| Film::new(m, &film, hears).ok());
+        self.tell_place();
+    }
+
+    fn see(&mut self, event: i32) {
+        let Some(film) = &mut self.film else { return };
+        let mut seen = film.hears(event);
+        if event == MF_MEDIA_ENGINE_EVENT_ERROR.0 {
+            (self.film, seen) = (None, false);
+        } else if event == MF_MEDIA_ENGINE_EVENT_CANPLAY.0
+            || event == MF_MEDIA_ENGINE_EVENT_SEEKED.0
+        {
+            // It is where it was put to by now, and the song went on.
+            self.tell_place();
+        }
+        if self.seen != seen {
+            self.seen = seen;
+            self.tell(Sound::Film(seen));
         }
     }
 
@@ -304,151 +474,11 @@ impl Work {
         if let Some((at, of, plays)) = self.sound.as_ref().and_then(Machine::place) {
             // Where to go on, should it break.
             self.from = at;
+            if let Some(film) = &mut self.film {
+                film.follow(at, plays, self.watched);
+            }
             self.tell(Sound::At { at, of, plays });
         }
-    }
-}
-
-/// Media Foundation itself. Looked for when it is wanted: some editions of Windows come without it, and this program would
-/// not even start there if it named the library.
-struct Media {
-    library: HMODULE,
-}
-
-impl Media {
-    /// Once on the thread that is to use it.
-    fn start() -> Option<Media> {
-        type Start = unsafe extern "system" fn(u32, u32) -> HRESULT;
-        // SAFETY: a library of Windows' own, from its own folder; the function is of the type it is written down as.
-        unsafe {
-            let library =
-                LoadLibraryExW(w!("mfplat.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-            let start = GetProcAddress(library, s!("MFStartup"))?;
-            let start: Start = std::mem::transmute(start);
-            start(MF_VERSION, MFSTARTUP_LITE).is_ok().then_some(())?;
-            Some(Media { library })
-        }
-    }
-
-    fn attributes(&self) -> windows::core::Result<IMFAttributes> {
-        type Create = unsafe extern "system" fn(*mut Option<IMFAttributes>, u32) -> HRESULT;
-        let mut made = None;
-        // SAFETY: the function is of the type it is written down as, and `made` outlives the call.
-        unsafe {
-            let create = GetProcAddress(self.library, s!("MFCreateAttributes"));
-            let create: Create =
-                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
-            create(&mut made, 1).ok()?;
-        }
-        made.ok_or_else(windows::core::Error::empty)
-    }
-
-    fn stream(&self, of: &IStream) -> windows::core::Result<IMFByteStream> {
-        type Create = unsafe extern "system" fn(*mut c_void, *mut Option<IMFByteStream>) -> HRESULT;
-        let mut made = None;
-        // SAFETY: as above. `of` is only borrowed, and what is made holds it by itself.
-        unsafe {
-            let create = GetProcAddress(self.library, s!("MFCreateMFByteStreamOnStream"));
-            let create: Create =
-                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
-            create(of.as_raw(), &mut made).ok()?;
-        }
-        made.ok_or_else(windows::core::Error::empty)
-    }
-}
-
-impl Drop for Media {
-    fn drop(&mut self) {
-        type Stop = unsafe extern "system" fn() -> HRESULT;
-        // SAFETY: as above. The library stays loaded: threads of its own may be on their way out.
-        unsafe {
-            if let Some(stop) = GetProcAddress(self.library, s!("MFShutdown")) {
-                let stop: Stop = std::mem::transmute(stop);
-                let _ = stop();
-            }
-        }
-    }
-}
-
-/// Media Foundation's, with one song. Silent once it is dropped.
-struct Machine(IMFMediaEngineEx);
-
-#[implement(IMFMediaEngineNotify)]
-struct Ear(u64, Sender<Say>);
-
-impl IMFMediaEngineNotify_Impl for Ear_Impl {
-    fn EventNotify(&self, event: u32, _: usize, _: u32) -> windows::core::Result<()> {
-        let _ = self.1.send(Say::Event(self.0, event as i32));
-        Ok(())
-    }
-}
-
-impl Machine {
-    fn new(
-        media: &Media,
-        run: u64,
-        song: &[u8],
-        say: Sender<Say>,
-    ) -> windows::core::Result<Machine> {
-        // SAFETY: COM and Media Foundation were started on this thread, or the calls fail. The stream copies the song, and
-        // each thing made here is counted by whoever holds it.
-        unsafe {
-            let class = &CLSID_MFMediaEngineClassFactory;
-            let factory: IMFMediaEngineClassFactory =
-                CoCreateInstance(class, None, CLSCTX_INPROC_SERVER)?;
-            let about = media.attributes()?;
-            let ear: IMFMediaEngineNotify = Ear(run, say).into();
-            about.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &ear)?;
-            let flags = MF_MEDIA_ENGINE_AUDIOONLY.0 as u32;
-            let engine: IMFMediaEngineEx = factory.CreateInstance(flags, &about)?.cast()?;
-            let machine = Machine(engine);
-            let stream = SHCreateMemStream(Some(song)).ok_or_else(windows::core::Error::empty)?;
-            let stream = media.stream(&stream)?;
-            // The name tells what is in it.
-            let name = BSTR::from("song.m4a");
-            machine.0.SetSourceFromByteStream(&stream, &name)?;
-            Ok(machine)
-        }
-    }
-
-    fn pause(&self, on: bool) {
-        // SAFETY: the engine is alive as long as this. One that cannot do it says so in an event.
-        let _ = unsafe {
-            match on {
-                true => self.0.Pause(),
-                false => self.0.Play(),
-            }
-        };
-    }
-
-    fn seek(&self, to: f64) {
-        // SAFETY: as above.
-        let _ = unsafe { self.0.SetCurrentTime(to) };
-    }
-
-    fn volume(&self, part: f64, muted: bool) {
-        // SAFETY: as above.
-        let _ = unsafe { self.0.SetVolume(part).and(self.0.SetMuted(muted)) };
-    }
-
-    /// Where it is, how long it is, and whether it goes on. None while it is not known.
-    fn place(&self) -> Option<(f64, Option<f64>, bool)> {
-        // SAFETY: as above.
-        let (at, of, rests, ready) = unsafe {
-            let (at, of) = (self.0.GetCurrentTime(), self.0.GetDuration());
-            (at, of, self.0.IsPaused().as_bool(), self.0.GetReadyState())
-        };
-        let known = |t: &f64| t.is_finite() && *t > 0.0;
-        // From here on it has something to play.
-        let ready = i32::from(ready) >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0;
-        ready.then(|| (at.max(0.0), Some(of).filter(known), !rests))
-    }
-}
-
-impl Drop for Machine {
-    fn drop(&mut self) {
-        // SAFETY: nothing is asked of it after this.
-        let _ = unsafe { self.0.Shutdown() };
     }
 }
 
@@ -469,24 +499,38 @@ fn folders() -> Vec<PathBuf> {
     all.filter(|f| f.is_absolute()).collect()
 }
 
-/// yt-dlp, if it is installed.
-fn program(folders: &[PathBuf]) -> Option<PathBuf> {
+/// What Windows can play. The film is not larger than its place, and after the sound, so that that is here first.
+const SONG: &str = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]";
+const FILM: &str = "bestvideo[vcodec^=avc1][height<=720]";
+
+/// The person's own yt-dlp, for when there is no getting one.
+fn installed(folders: &[PathBuf]) -> Option<PathBuf> {
     let all = folders.iter().map(|f| f.join("yt-dlp.exe"));
     all.into_iter().find(|f| f.is_file())
 }
 
-fn command(program: &Path, folders: &[PathBuf], id: &str) -> Command {
-    let mut command = Command::new(program);
+fn command(programs: &Programs, folders: &[PathBuf], id: &str, what: What) -> Command {
+    let mut command = Command::new(&programs.program);
     let path: OsString = std::env::join_paths(folders).unwrap_or_default();
+    let mut runtime = OsString::from("quickjs");
+    if let Some(own) = &programs.runtime {
+        runtime.push(":");
+        runtime.push(own);
+    }
+    let formats = match what {
+        What::Song => SONG.into(),
+        What::Both => format!("{SONG},{FILM}"),
+        What::Film => FILM.into(),
+    };
     command
         .env("PATH", path)
         // The person's own settings are for downloads.
         .args(["--ignore-config", "--no-playlist", "--no-progress"])
-        // YouTube's page has a riddle in JavaScript. Of these it takes the one that is there.
+        // YouTube's page has a riddle in JavaScript. The first two are faster at it, where the person has them.
         .args(["--js-runtimes", "deno", "--js-runtimes", "node"])
-        .args(["--js-runtimes", "quickjs"])
-        // What Windows can play.
-        .args(["--format", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]"])
+        .arg("--js-runtimes")
+        .arg(runtime)
+        .args(["--format", &formats])
         .args(["--match-filters", "!is_live", "--output", "-", "--"])
         .arg(format!("https://music.youtube.com/watch?v={id}"))
         .stdin(Stdio::null())
@@ -497,27 +541,125 @@ fn command(program: &Path, folders: &[PathBuf], id: &str) -> Command {
 }
 
 /// Fetches a song on a thread of its own, as long as what it gives back is held.
-fn fetch(id: String, number: u64, say: Sender<Say>) -> Arc<Mutex<Option<Job>>> {
+fn fetch(
+    of: Wanted,
+    what: What,
+    number: u64,
+    kit: Arc<Kit>,
+    back: Sender<Input>,
+    say: Sender<Say>,
+) -> Arc<Mutex<Option<Job>>> {
     let holds: Arc<Mutex<Option<Job>>> = Arc::default();
     let held = Arc::downgrade(&holds);
     std::thread::spawn(move || {
-        let folders = folders();
-        let song = match program(&folders) {
-            None => Err(Why::NoProgram),
-            Some(program) => read(command(&program, &folders, &id), |job| {
+        let tells = |part| drop(back.send(Input::Tube(Heard::Fetches(part))));
+        let programs = || {
+            let mut told = false;
+            let programs = kit.programs(&mut |part| {
+                told = true;
+                tells(Some(part));
+            });
+            if told {
+                tells(None);
+            }
+            programs
+        };
+        let mut sounds = what == What::Film;
+        let mut try_with = |programs: &Programs, folders: &[PathBuf]| {
+            let hold = |job| {
                 // Nobody wants it any more, and it ends right here.
                 if let Some(held) = held.upgrade() {
                     *lock(&held) = Some(job);
                 }
-            }),
+            };
+            read(
+                command(programs, folders, &of.id, what),
+                hold,
+                &mut |song| {
+                    sounds = true;
+                    let _ = say.send(Say::Came(number, Ok(song)));
+                },
+            )
         };
-        let _ = say.send(Say::Came(number, song));
+        let folders = folders();
+        let file = match programs() {
+            Ok(programs) => match try_with(&programs, &folders) {
+                // YouTube is another than it was, and so may yt-dlp be.
+                Err(Why::Refused) if kit.is_renewed(true) => match self::programs(&kit) {
+                    Ok(programs) => try_with(&programs, &folders),
+                    Err(why) => Err(why),
+                },
+                file => file,
+            },
+            Err(why) => match installed(&folders) {
+                Some(program) => {
+                    let runtime = None;
+                    try_with(&Programs { program, runtime }, &folders)
+                }
+                None => Err(why),
+            },
+        };
+        match sounds {
+            // Without it the sound goes on by itself.
+            true => drop(say.send(Say::Film(number, file.ok()))),
+            false => {
+                let _ = say.send(Say::Came(number, file));
+                if what == What::Both {
+                    let _ = say.send(Say::Film(number, None));
+                }
+            }
+        }
+        kit.is_renewed(false);
     });
     holds
 }
 
-/// All a program writes. It ends with the job that `hold` is given.
-fn read(mut command: Command, hold: impl FnOnce(Job)) -> Result<Song, Why> {
+/// Those that are there, after there was another.
+fn programs(kit: &Kit) -> Result<Programs, Why> {
+    kit.programs(&mut |_| ())
+}
+
+/// Where each file in it ends that has another after it. Each begins with a box of its own kind, and there is none in the
+/// middle of one.
+#[derive(Default)]
+struct Cut {
+    /// Where the next box begins.
+    at: usize,
+}
+
+impl Cut {
+    /// Where the second file begins, once that is here.
+    fn find(&mut self, file: &[u8]) -> Option<usize> {
+        while let Some(head) = file.get(self.at..self.at + 8) {
+            if self.at > 0 && head[4..] == *b"ftyp" {
+                return Some(self.at);
+            }
+            let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+            let size = match size {
+                1 => {
+                    let long = file.get(self.at + 8..self.at + 16)?;
+                    usize::try_from(u64::from_be_bytes(long.try_into().ok()?)).ok()?
+                }
+                _ => size,
+            };
+            // To the end, or none at all.
+            if size < 8 {
+                self.at = usize::MAX / 2;
+                return None;
+            }
+            self.at = self.at.saturating_add(size).min(usize::MAX / 2);
+        }
+        None
+    }
+}
+
+/// The last file of all a program writes. The one before it, if there is one, goes to `first` as soon as it is whole. The
+/// program ends with the job that `hold` is given.
+fn read(
+    mut command: Command,
+    hold: impl FnOnce(Job),
+    first: &mut dyn FnMut(Song),
+) -> Result<Song, Why> {
     let mut child = command.spawn().map_err(|_| Why::NoProgram)?;
     match Job::around(&child) {
         Ok(job) => hold(job),
@@ -534,19 +676,37 @@ fn read(mut command: Command, hold: impl FnOnce(Job)) -> Result<Song, Why> {
         let _ = std::io::copy(&mut words, &mut std::io::sink());
         Some(String::from_utf8_lossy(&told).into_owned())
     });
-    let mut song = Vec::new();
-    let read = out.map(|o| o.take(MOST + 1).read_to_end(&mut song));
-    let long = song.len() as u64 > MOST;
-    if long {
-        let _ = child.kill();
-    }
+    let (mut file, mut cut, mut long) = (Vec::new(), Some(Cut::default()), false);
+    let mut out = out.ok_or(Why::Refused)?;
+    let mut part = vec![0; 64 << 10];
+    let read = loop {
+        match out.read(&mut part) {
+            Ok(0) => break true,
+            Ok(more) => file.extend_from_slice(&part[..more]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break false,
+        }
+        let next = cut.as_mut().and_then(|c| c.find(&file));
+        if let Some(at) = next.filter(|at| *at <= MOST) {
+            cut = None;
+            let mut song = std::mem::take(&mut file);
+            file = song.split_off(at);
+            forget_edits(&mut song);
+            first(Arc::new(song));
+        }
+        if file.len() > MOST {
+            long = true;
+            let _ = child.kill();
+            break false;
+        }
+    };
     let good = child.wait().is_ok_and(|s| s.success());
     let words = words.join().ok().flatten().unwrap_or_default();
     match read {
         _ if long => Err(Why::TooLong),
-        Some(Ok(_)) if good && !song.is_empty() => {
-            forget_edits(&mut song);
-            Ok(Arc::new(song))
+        true if good && !file.is_empty() => {
+            forget_edits(&mut file);
+            Ok(Arc::new(file))
         }
         _ => Err(why(&words)),
     }
@@ -599,8 +759,8 @@ fn why(words: &str) -> Why {
     ]) {
         Why::Gone
     } else if has(&["JavaScript runtime", "JS runtime"]) {
-        // Without one it finds nothing that could be played, and says that too.
-        Why::NoRuntime
+        // Without one it finds nothing that could be played, and says that too. That is not the song's fault.
+        Why::Refused
     } else if has(&["not available"]) {
         Why::Gone
     } else {
@@ -623,6 +783,15 @@ mod tests {
         command
     }
 
+    fn read(command: Command, hold: impl FnOnce(Job)) -> Result<Song, Why> {
+        super::read(command, hold, &mut |_| panic!())
+    }
+
+    fn boxed(name: &[u8; 4], within: &[u8]) -> Vec<u8> {
+        let size = (within.len() as u32 + 8).to_be_bytes();
+        [&size[..], name, within].concat()
+    }
+
     #[test]
     fn what_a_program_writes_is_the_song_or_why_there_is_none() {
         let mut job = None;
@@ -636,11 +805,44 @@ mod tests {
     }
 
     #[test]
+    fn a_song_is_here_before_its_film() {
+        let folder = crate::tests::Folder::new();
+        let song = [boxed(b"ftyp", b"M4A "), boxed(b"mdat", b"....ftyp....")].concat();
+        let film = [boxed(b"ftyp", b"dash"), boxed(b"mdat", b"film")].concat();
+        let file = folder.0.join("both");
+        std::fs::write(&file, [&song[..], &film].concat()).unwrap();
+        let (mut first, mut job) = (Vec::new(), None);
+        let line = format!("type {}", file.display());
+        let last = super::read(cmd(&line), |j| job = Some(j), &mut |f| first.push(f));
+        assert_eq!(first, [Arc::new(song)]);
+        assert_eq!(last, Ok(Arc::new(film)));
+    }
+
+    #[test]
+    fn where_a_file_ends_is_found_whatever_comes_of_it() {
+        let one = [boxed(b"ftyp", b"M4A "), boxed(b"mdat", &[7; 90])].concat();
+        // One whose size takes eight bytes.
+        let long = [
+            &[0, 0, 0, 1][..],
+            b"mdat",
+            &20u64.to_be_bytes(),
+            &[7, 7, 7, 7],
+        ]
+        .concat();
+        let one = [one, long].concat();
+        let both = [&one[..], &boxed(b"ftyp", b"dash")].concat();
+        let mut cut = Cut::default();
+        let found: Vec<_> = (0..both.len())
+            .filter_map(|n| cut.find(&both[..n]))
+            .collect();
+        assert_eq!(found.first(), Some(&one.len()));
+        assert_eq!(Cut::default().find(&one), None);
+        assert_eq!(Cut::default().find(&[0; 40]), None);
+        assert_eq!(Cut::default().find(&[255; 40]), None);
+    }
+
+    #[test]
     fn a_list_of_edits_is_made_one_that_says_nothing() {
-        let boxed = |name: &[u8; 4], within: &[u8]| {
-            let size = (within.len() as u32 + 8).to_be_bytes();
-            [&size[..], name, within].concat()
-        };
         let song = |edits: &[u8; 4]| {
             let track = [
                 boxed(b"tkhd", b"x"),
@@ -681,40 +883,156 @@ mod tests {
         );
         assert_eq!(
             why("WARNING: No supported JavaScript runtime could be found"),
-            Why::NoRuntime
+            Why::Refused
         );
         let format = "ERROR: [youtube] x: Requested format is not available";
         assert_eq!(why(format), Why::Gone);
         assert_eq!(
             why(&format!("WARNING: No JS runtime\n{format}")),
-            Why::NoRuntime
+            Why::Refused
         );
         assert_eq!(why(""), Why::Refused);
     }
 
+    fn wanted(id: &str, film: bool) -> Wanted {
+        let id = id.into();
+        Wanted { id, film }
+    }
+
     #[test]
     fn an_id_is_the_last_word_and_no_option() {
-        let command = command(Path::new("C:\\yt-dlp.exe"), &[], "-abcdefghij");
-        let words: Vec<_> = command.get_args().map(|a| a.to_string_lossy()).collect();
+        let programs = Programs {
+            program: "C:\\yt-dlp.exe".into(),
+            runtime: Some("C:\\qjs.exe".into()),
+        };
+        let words = |what| {
+            let command = command(&programs, &[], "-abcdefghij", what);
+            let words = command.get_args().map(|a| a.to_string_lossy().into_owned());
+            words.collect::<Vec<_>>()
+        };
+        let song = words(What::Song);
         let last = "https://music.youtube.com/watch?v=-abcdefghij";
-        assert_eq!(words[words.len() - 2..], ["--", last]);
+        assert_eq!(song[song.len() - 2..], ["--", last]);
+        assert!(song.contains(&"quickjs:C:\\qjs.exe".into()) && song.contains(&SONG.into()));
+        assert!(words(What::Both).contains(&format!("{SONG},{FILM}")));
+        assert!(words(What::Film).contains(&FILM.into()));
+    }
+
+    /// One that gets nothing, and has no folder to put it into: it would be in a file.
+    fn kit() -> Arc<Kit> {
+        let folder = std::env::current_exe().unwrap().join("none");
+        Arc::new(Kit::by(folder, Box::new(|_, _| None), String::new()))
+    }
+
+    fn load(of: &Wanted, number: u64) -> Load {
+        Load {
+            of: of.clone(),
+            number,
+            song: None,
+            film: if of.film { Reel::Comes } else { Reel::None },
+            _by: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn nothing_is_fetched_before_there_is_a_song() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        work.watched = true;
+        work.fetch();
+        assert!(work.loads.is_empty());
+        work.of = wanted("one", true);
+        work.fetch();
+        assert_eq!(work.loads.len(), 1);
     }
 
     #[test]
     fn what_was_let_go_of_says_nothing_of_the_same_song_fetched_again() {
         let ((back, heard), (say, _said)) = (channel(), channel());
-        let mut work = Work::new(back, say, None);
-        (work.run, work.id) = (3, "a".into());
-        let _by = Arc::default();
-        work.songs
-            .push(("a".into(), Load::Fetched { number: 2, _by }));
+        let mut work = Work::new(kit(), back, say, None);
+        (work.run, work.of) = (3, wanted("a", false));
+        work.loads.push(load(&work.of, 2));
         work.came(1, Err(Why::Refused));
-        assert!(heard.try_recv().is_err() && work.songs.len() == 1);
+        assert!(heard.try_recv().is_err() && work.loads.len() == 1);
         work.came(2, Err(Why::Refused));
         assert!(matches!(
             heard.try_recv(),
             Ok(Input::Tube(Heard::Sound(3, Sound::Wrong(Why::Refused))))
         ));
+    }
+
+    #[test]
+    fn a_film_is_waited_for_before_the_next_song_is_fetched() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        work.of = wanted("a", true);
+        work.loads.push(load(&work.of, 1));
+        work.loads[0].song = Some(Arc::default());
+        assert!(!work.loads[0].is_whole());
+        work.film_came(7, None);
+        assert!(!work.loads[0].is_whole(), "it is another's");
+        work.film_came(1, None);
+        assert!(work.loads[0].is_whole());
+        // The same song without its film is another.
+        work.ahead = Some(wanted("a", false));
+        work.loads.push(load(&wanted("a", false), 2));
+        work.fetch();
+        assert_eq!(work.loads.len(), 2);
+    }
+
+    #[test]
+    fn a_film_is_fetched_only_where_it_is_seen() {
+        let mut own = load(&wanted("a", true), 1);
+        own.film = Reel::Rests;
+        assert_eq!(own.lacks(true), None, "the song comes first");
+        assert!(!own.is_whole());
+        own.song = Some(Arc::default());
+        // The next song may come, and the film once somebody looks.
+        assert!(own.is_whole() && own.lacks(false).is_none());
+        assert_eq!(own.lacks(true), Some(What::Film));
+        own.film = Reel::Comes;
+        assert_eq!(own.lacks(true), None);
+    }
+
+    #[test]
+    fn a_film_nobody_would_see_is_not_fetched_to_its_end() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        work.of = wanted("a", true);
+        work.loads.push(load(&work.of, 1));
+        work.fetches = 1;
+        // The song itself is still wanted.
+        work.fetch();
+        assert!(work.loads[0].number == 1 && matches!(work.loads[0].film, Reel::Comes));
+        work.loads[0].song = Some(Arc::default());
+        let job = Arc::downgrade(&work.loads[0]._by);
+        work.fetch();
+        assert!(job.upgrade().is_none() && matches!(work.loads[0].film, Reel::Rests));
+        // What of it was on its way is too late.
+        work.film_came(1, Some(Arc::default()));
+        assert!(matches!(work.loads[0].film, Reel::Rests));
+    }
+
+    #[test]
+    fn a_film_the_player_gave_back_is_there_to_be_fetched_again() {
+        let ((back, _heard), (say, _said)) = (channel(), channel());
+        let mut work = Work::new(kit(), back, say, None);
+        let mut given = load(&wanted("a", true), 1);
+        (given.song, given.film) = (Some(Arc::default()), Reel::Given);
+        assert_eq!(given.lacks(true), None);
+        work.loads.push(given);
+        work.drop_film();
+        assert_eq!(work.loads[0].lacks(true), Some(What::Film));
+    }
+
+    #[test]
+    fn a_song_without_its_film_says_nothing_of_one() {
+        let (back, _heard) = channel();
+        let (say, said) = channel();
+        // Nothing is fetched, and so there is only that.
+        let _by = fetch(wanted("a", true), What::Song, 4, kit(), back, say);
+        let told: Vec<_> = said.iter().collect();
+        assert!(matches!(told[..], [Say::Came(4, _)]));
     }
 
     #[test]
@@ -726,10 +1044,11 @@ mod tests {
         let own = std::thread::spawn(move || {
             // SAFETY: no pointers; the thread ends with it.
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            let mut work = Work::new(back, own_say, Media::start());
-            (work.run, work.id) = (3, "a".into());
-            let song = Load::Here(Arc::new(b"no song at all".to_vec()));
-            work.songs.push(("a".into(), song));
+            let mut work = Work::new(kit(), back, own_say, Media::start());
+            (work.run, work.of) = (3, wanted("a", false));
+            let mut load = load(&work.of, 1);
+            load.song = Some(Arc::new(b"no song at all".to_vec()));
+            work.loads.push(load);
             work.begin();
             work.work(&said);
         });

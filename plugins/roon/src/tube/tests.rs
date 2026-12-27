@@ -98,13 +98,41 @@ struct Run {
     _folder: Folder,
 }
 
+/// One without its thread, to be told what comes late.
+fn made(folder: &Folder) -> Tube<Out> {
+    let silent = || -> Make { Box::new(|_| Box::new(Fake(false, channel().0))) };
+    let tools = Tools {
+        fetch: Arc::new(films),
+        native: silent(),
+        web: silent(),
+        sign_in: Box::new(|_, _| ()),
+        forget: Box::new(|| true),
+        patience: (NATIVE, WEB),
+        file: folder.0.join("account.bin"),
+    };
+    let (orders, inputs) = channel();
+    let desk = Desk::new(Out(channel().0, Arc::default()), Kept::default());
+    Tube::new(desk, tools, orders, inputs)
+}
+
 fn track(id: &str) -> Track {
     Track {
         id: id.repeat(11),
         title: id.into(),
+        artist: "林夜".into(),
         length: Some(100.0),
         ..Track::default()
     }
+}
+
+/// There is a film to 「f」 only.
+fn films(ask: &api::Ask) -> Option<(u32, Vec<u8>)> {
+    if !ask.url.starts_with("https://www.youtube.com/") {
+        return site(ask);
+    }
+    let badge = "BADGE_STYLE_TYPE_VERIFIED_ARTIST";
+    let film = api::tests::video("m", "f Official MV", "林夜", badge, "1:50");
+    Some((200, json!([film]).to_string().into_bytes()))
 }
 
 /// Two songs are like any other.
@@ -126,7 +154,9 @@ impl Run {
         Run::patient(kept, fetch, (NATIVE, WEB))
     }
 
-    fn patient(kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+    fn patient(mut kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+        // Most of these are not about films. The others ask for them.
+        kept.tube.film = false;
         let folder = Folder::new();
         let file = folder.0.join("account.bin");
         let ((orders, inputs), (tell, news), (say, voice)) = (channel(), channel(), channel());
@@ -142,7 +172,7 @@ impl Run {
             fetch,
             native: make(false),
             web: make(true),
-            sign_in: Box::new(move |_| drop(signs.send((true, Told::SignIn)))),
+            sign_in: Box::new(move |_, _| drop(signs.send((true, Told::SignIn)))),
             forget: Box::new(move || {
                 let _ = forgets.send((true, Told::Forget));
                 !stuck.exists()
@@ -514,8 +544,8 @@ fn the_volume_is_remembered_once_it_rests() {
 #[test]
 fn an_account_is_kept_sealed_until_the_person_leaves() {
     let mut run = Run::plain();
-    run.order(Order::SignIn);
-    run.order(Order::SignIn);
+    run.order(Order::SignIn(None));
+    run.order(Order::SignIn(None));
     run.told(Told::SignIn);
     run.stands(|s| s.signing);
     let secret = "a secret of the person";
@@ -527,7 +557,7 @@ fn an_account_is_kept_sealed_until_the_person_leaves() {
     assert!(!bytes.windows(8).any(|w| w == &secret.as_bytes()[..8]));
     assert!(read(&run.file).unwrap() == account);
     // Closed without it, all is as it was.
-    run.order(Order::SignIn);
+    run.order(Order::SignIn(None));
     run.told(Told::SignIn);
     run.hears(Heard::Account(None));
     assert!(run.stands(|s| !s.signing).signed);
@@ -568,4 +598,150 @@ fn covers_come_and_the_source_can_be_left() {
     run.order(Order::Source(Source::Roon));
     // It gives back what it had.
     assert!(run.work.take().unwrap().join().unwrap());
+}
+
+#[test]
+fn a_song_is_played_as_in_its_film_where_it_has_one() {
+    let mut kept = Kept::default();
+    kept.tube.radio = false;
+    let mut run = Run::at_site(kept, Arc::new(films));
+    run.does(Act::Now, &["f", "g"]);
+    assert_eq!(run.started(), (false, "f".into(), 0.0));
+    run.at(20.0, true);
+    // It goes on until the film is found, and in it from there.
+    run.order(Order::Film(true));
+    assert_eq!(run.started(), (false, "m".into(), 20.0));
+    run.at(30.0, true);
+    // It is still that song.
+    let there = run.zone(|z| z.playing.as_ref().is_some_and(|p| p.position == Some(30.0)));
+    assert_eq!(there.playing.unwrap().lines.line1, Some("f".into()));
+    run.sound(Sound::Film(true));
+    let standing = run.stands(|s| s.film);
+    assert!(standing.films && !standing.is_film && !standing.looks);
+    // There is none to the next, which is heard by itself.
+    run.control("next");
+    assert_eq!(run.started(), (false, "g".into(), 0.0));
+    assert!(!run.stands(|s| !s.film).film);
+    run.control("previous");
+    assert_eq!(run.started(), (false, "m".into(), 0.0));
+    // One that cannot be played is no reason to pass the song over.
+    run.at(5.0, true);
+    run.sound(Sound::Wrong(Why::Gone));
+    assert_eq!(run.started(), (false, "f".into(), 5.0));
+    run.end();
+    assert!(lock(&run.saved).last().unwrap().tube.film);
+}
+
+#[test]
+fn a_song_that_waits_for_its_film_can_be_told_to_rest() {
+    let (go, wait) = channel::<()>();
+    let wait = Mutex::new(wait);
+    let slow = move |ask: &api::Ask| {
+        if ask.url.starts_with("https://www.youtube.com/") {
+            let _ = lock(&wait).recv_timeout(SOON);
+        }
+        films(ask)
+    };
+    let mut run = Run::at_site(Kept::default(), Arc::new(slow));
+    run.order(Order::Film(true));
+    run.does(Act::Now, &["f"]);
+    run.zone(|z| z.state == State::Loading);
+    run.control("pause");
+    go.send(()).unwrap();
+    assert_eq!(run.started().1, "m");
+    run.told(Told::Pause(true));
+    run.end();
+}
+
+#[test]
+fn the_song_before_is_not_heard_while_a_film_is_looked_for() {
+    let (go, wait) = channel::<()>();
+    let wait = Mutex::new(wait);
+    let slow = move |ask: &api::Ask| {
+        if ask.url.starts_with("https://www.youtube.com/") {
+            let _ = lock(&wait).recv_timeout(SOON);
+        }
+        films(ask)
+    };
+    let mut run = Run::at_site(Kept::default(), Arc::new(slow));
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(3.0, true);
+    run.order(Order::Film(true));
+    run.does(Act::Now, &["f"]);
+    run.told(Told::Pause(true));
+    run.control("pause");
+    run.control("play");
+    run.order(Order::Seek {
+        zone: OUTPUT.into(),
+        to: 40,
+    });
+    // One is for the song before, which was asked about first.
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    loop {
+        match run.voice.recv_timeout(SOON).unwrap().1 {
+            Told::Start(number, id, from) => {
+                assert_eq!((&id[..1], from), ("m", 40.0));
+                run.run = number;
+                break;
+            }
+            told => assert!(
+                !matches!(told, Told::Pause(false) | Told::Seek(_)),
+                "{told:?}"
+            ),
+        }
+    }
+    run.end();
+}
+
+#[test]
+fn a_film_that_could_not_be_asked_for_is_not_taken_for_none() {
+    let away = Arc::new(Mutex::new(true));
+    let own = away.clone();
+    let fetch = move |ask: &api::Ask| match *lock(&own) {
+        true if ask.url.starts_with("https://www.youtube.com/") => None,
+        _ => films(ask),
+    };
+    let mut run = Run::at_site(Kept::default(), Arc::new(fetch));
+    run.order(Order::Film(true));
+    run.does(Act::Now, &["f"]);
+    assert_eq!(run.started().1, "f", "it is heard by itself");
+    run.end();
+    // A while later.
+    let folder = Folder::new();
+    let mut tube = made(&folder);
+    tube.standing.films = true;
+    tube.hear(Heard::Film("f".repeat(11), Err(api::Wrong::Silent)));
+    assert!(tube.is_unasked(&"f".repeat(11)) && tube.films.is_empty());
+    assert!(tube.as_heard(&track("f")).is_some());
+    let late = Instant::now().checked_sub(LATER).unwrap();
+    tube.unasked.insert("f".repeat(11), late);
+    assert!(
+        tube.as_heard(&track("f")).is_none(),
+        "it is asked for again"
+    );
+}
+
+#[test]
+fn what_comes_late_is_not_taken_for_this_person_or_song() {
+    let folder = Folder::new();
+    let mut tube = made(&folder);
+    let who = |name: &str| Who {
+        name: name.into(),
+        image: None,
+    };
+    let account = || Heard::Account(Some(Account(vec![("SAPISID".into(), "own".into())])));
+    tube.hear(account());
+    let first = tube.persons;
+    tube.hear(account());
+    tube.hear(Heard::Who(first, who("a")));
+    assert_eq!(tube.standing.who, None);
+    tube.hear(Heard::Who(tube.persons, who("b")));
+    assert_eq!(tube.standing.who, Some(who("b")));
+    // The film to the next song is known first.
+    tube.standing.films = true;
+    tube.standing.looks = true;
+    tube.hear(Heard::Film("n".repeat(11), Ok(None)));
+    assert!(tube.standing.looks);
 }

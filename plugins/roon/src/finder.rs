@@ -6,7 +6,7 @@
 //! walks through it. What is found remembers the way that led to it, since the keys of a list are only good while it is
 //! open: to play something is to walk there again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -23,6 +23,9 @@ use crate::{lock, Bell};
 
 /// Of each kind at first, in each way to write the words.
 const FIRST: usize = 20;
+
+/// Said once something is at the end of the queue.
+pub const QUEUED: &str = "已加入队列";
 /// Of one list. Who has not seen it by then searches for it better.
 const MOST: usize = 500;
 /// A search asks services on the internet too.
@@ -128,8 +131,12 @@ struct State {
     number: u64,
     search: Option<Search>,
     opened: Vec<Opened>,
-    /// Something is about to be played.
+    /// Something is about to be played, and so many songs are on their way to the end of the queue.
     acting: bool,
+    adding: usize,
+    /// Those that are, in the order they were asked for, and whether somebody is at it.
+    line: VecDeque<(Way, String)>,
+    adds: bool,
     told: Vec<Told>,
 }
 
@@ -175,11 +182,18 @@ pub struct Finder {
     bell: Bell,
     slots: Arc<Mutex<Vec<Arc<Slot>>>>,
     state: Arc<Mutex<State>>,
+    /// Its sessions are called this. Two that are used at the same time have each their own.
+    name: &'static str,
 }
 
 impl Finder {
     pub fn new(orders: Sender<Input>, bell: Bell) -> Finder {
+        Finder::named("finaltools", orders, bell)
+    }
+
+    pub fn named(name: &'static str, orders: Sender<Input>, bell: Bell) -> Finder {
         Finder {
+            name,
             orders,
             bell,
             slots: Arc::default(),
@@ -199,6 +213,11 @@ impl Finder {
 
     pub fn opened(&self) -> Option<Opened> {
         lock(&self.state).opened.last().cloned()
+    }
+
+    /// How many lists were opened one after the other.
+    pub fn depth(&self) -> usize {
+        lock(&self.state).opened.len()
     }
 
     /// What there is to say since the last time.
@@ -448,13 +467,37 @@ impl Finder {
         change(&|o| (o.busy, o.failed) = (false, !good && o.entries.is_empty()));
     }
 
-    /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done.
+    /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done, but for one more
+    /// song at the end of the queue: many are put there one after the other.
     pub fn act(&self, entry: &Entry, act: Act, output: &str) {
-        if std::mem::replace(&mut lock(&self.state).acting, true) {
+        let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());
+        let mut state = lock(&self.state);
+        if act != Act::Queue {
+            if !std::mem::replace(&mut state.acting, true) {
+                std::thread::spawn(move || finder.do_it(way, act, output));
+            }
             return;
         }
-        let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());
-        std::thread::spawn(move || {
+        state.adding += 1;
+        state.line.push_back((way, output));
+        if !std::mem::replace(&mut state.adds, true) {
+            // One after the other: they are to be in the queue as they were asked for.
+            std::thread::spawn(move || loop {
+                let next = {
+                    let mut state = lock(&finder.state);
+                    let next = state.line.pop_front();
+                    state.adds = next.is_some();
+                    next
+                };
+                let Some((way, output)) = next else { return };
+                finder.do_it(way, act, output);
+            });
+        }
+    }
+
+    fn do_it(&self, way: Way, act: Act, output: String) {
+        let finder = self;
+        {
             let slot = finder.slot(way.slot);
             let done = finder
                 .walk(way.slot, &slot, &output, true, &|| true)
@@ -463,7 +506,7 @@ impl Finder {
                 // What plays is seen.
                 (Ok(()), Act::Now) => (String::new(), false),
                 (Ok(()), Act::Next) => ("已排到下一首".into(), false),
-                (Ok(()), Act::Queue) => ("已加入队列".into(), false),
+                (Ok(()), Act::Queue) => (QUEUED.into(), false),
                 (Ok(()), Act::Shuffle) => ("正在随机播放".into(), false),
                 (Ok(()), Act::Radio) if output == OUTPUT => ("正在放类似的音乐".into(), false),
                 (Ok(()), Act::Radio) => ("已开始 Roon Radio".into(), false),
@@ -473,18 +516,23 @@ impl Finder {
             };
             {
                 let mut state = lock(&finder.state);
-                state.acting = false;
+                if act == Act::Queue {
+                    state.adding -= 1;
+                } else {
+                    state.acting = false;
+                }
                 if !text.is_empty() {
                     state.told.push(Told { text, wrong });
                 }
             }
             (finder.bell)();
-        });
+        }
     }
 
     /// Something is about to be played.
     pub fn acting(&self) -> bool {
-        lock(&self.state).acting
+        let state = lock(&self.state);
+        state.acting || state.adding > 0
     }
 
     /// The session, once nobody else walks in it.
@@ -510,8 +558,8 @@ impl Finder {
         Walk {
             orders: &self.orders,
             session: match n {
-                0 => "finaltools".into(),
-                n => format!("finaltools-{n}"),
+                0 => self.name.into(),
+                n => format!("{}-{n}", self.name),
             },
             output,
             place,
@@ -1024,6 +1072,22 @@ pub mod tests {
         let song = &found.sections[0].entries[0];
         act(&finder, song, Act::Queue);
         assert_eq!(lock(&library).done, ["Queue: 月光码头"]);
+    }
+
+    #[test]
+    fn songs_are_queued_in_the_order_they_were_asked_for() {
+        let name = |n: usize| -> &'static str { Box::leak(format!("歌 {n}").into_boxed_str()) };
+        let songs: Vec<Song> = (0..12).map(|n| (name(n), "A", "B", 1, "1")).collect();
+        let (finder, library) = with(&songs);
+        let found = search(&finder, "歌");
+        let entries = &found.sections[0].entries;
+        entries.iter().for_each(|e| finder.act(e, Act::Queue, "o1"));
+        until(|| (!finder.acting()).then_some(()));
+        let asked: Vec<_> = entries
+            .iter()
+            .map(|e| format!("Queue: {}", e.title))
+            .collect();
+        assert_eq!(lock(&library).done, asked);
     }
 
     #[test]

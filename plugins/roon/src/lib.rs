@@ -39,6 +39,8 @@ mod rest;
 pub mod socket;
 pub mod sood;
 pub mod source;
+#[allow(unsafe_code)]
+pub mod stage;
 pub mod strip;
 pub mod tube;
 #[allow(unsafe_code)]

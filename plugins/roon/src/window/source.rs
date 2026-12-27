@@ -186,6 +186,12 @@ impl Board {
             .gap(px(16.))
             .child(one("source-roon", Source::Roon, cx))
             .child(one("source-youtube", Source::YouTube, cx))
+            .child(div().flex_1())
+            // Where there is the room for one.
+            .children(match broad >= 1. {
+                true => self.films_pill(cx),
+                false => None,
+            })
     }
 
     /// The cover of what plays: a square, or as wide as YouTube's pictures are, where a square one has a blurred one of itself

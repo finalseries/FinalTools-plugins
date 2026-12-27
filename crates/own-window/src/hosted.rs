@@ -47,6 +47,8 @@ pub struct Stand {
     handle: u64,
     /// How often it was shown.
     shown: Rc<Cell<usize>>,
+    /// It takes the keyboard when it is pressed.
+    active: Rc<Cell<bool>>,
 }
 
 /// What stands before the window's procedure knows. It goes with the window.
@@ -54,6 +56,7 @@ struct Before {
     window: AnyWindowHandle,
     cx: AsyncApp,
     shown: Rc<Cell<usize>>,
+    active: Rc<Cell<bool>>,
 }
 
 /// Makes the window one that can stand in the panel. None when Windows does not let it.
@@ -63,11 +66,12 @@ pub fn stand(window: &gpui::Window, cx: &App) -> Option<Stand> {
         return None;
     };
     let hwnd = HWND(handle.hwnd.get() as _);
-    let shown = Rc::new(Cell::new(0));
+    let (shown, active) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));
     let before = Box::into_raw(Box::new(Before {
         window: window.window_handle(),
         cx: cx.to_async(),
         shown: shown.clone(),
+        active: active.clone(),
     }));
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
     // SAFETY: the window is this thread's and lives. `before` is given back when the window goes, or here when it was not
@@ -83,13 +87,35 @@ pub fn stand(window: &gpui::Window, cx: &App) -> Option<Stand> {
         let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags | SWP_NOOWNERZORDER);
     }
     let handle = hwnd.0 as usize as u64;
-    Some(Stand { handle, shown })
+    Some(Stand {
+        handle,
+        shown,
+        active,
+    })
 }
 
 impl Stand {
     /// What the tree says of the window.
     pub fn handle(&self) -> u64 {
         self.handle
+    }
+
+    /// For something in it that the person types into by itself, as a web page: the window takes the keyboard now and whenever
+    /// it is pressed, until it is not `on` any more. Not for the middle of something that has the [`App`], since the window
+    /// is told at once. Whoever switches it off gives the keyboard back to FinalTools.
+    pub fn activate(&self, on: bool) {
+        self.active.set(on);
+        let hwnd = HWND(self.handle as usize as _);
+        // SAFETY: the window is this thread's; one that is gone does nothing.
+        unsafe {
+            let more = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let no = WS_EX_NOACTIVATE.0 as isize;
+            let more = if on { more & !no } else { more | no };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, more);
+            if on {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
     }
 
     /// All that is in the window: it comes softly each time FinalTools shows it, or stands there at once where the person has
@@ -128,7 +154,7 @@ unsafe extern "system" fn stands(
     // SAFETY: `before` lives until the window's last message, and the messages have what Windows says they have.
     unsafe {
         match message {
-            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEACTIVATE if !(*before).active.get() => return LRESULT(MA_NOACTIVATE as isize),
             // FinalTools has given it its size there already.
             WM_DPICHANGED => {
                 let mut place = RECT::default();

@@ -187,7 +187,9 @@ impl Board {
                 .text_size(px(11.))
                 .text_color(theme::soft())
                 .gap(px(10.))
-                .when(playing.is_some(), |d| d.child(no_bar.unwrap_or("直播")))
+                .when(playing.is_some(), |d| {
+                    d.child(no_bar.unwrap_or("直播".into()))
+                })
                 .children(self.skip_pill(cx)),
         };
         div()

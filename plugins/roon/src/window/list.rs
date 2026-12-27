@@ -175,7 +175,10 @@ impl Board {
     }
 
     pub(super) fn show_row(&self, n: usize) {
-        self.list.scroll_to_item(n, ScrollStrategy::Nearest);
+        self.rows_at().scroll_to_item(n, ScrollStrategy::Nearest);
+        if self.in_lists() {
+            return self.lists_grid.scroll_to_item(n);
+        }
         // Of what was found there are the headings too, which are the children in between.
         let mut child = n;
         if let Some(found) = self.finder.found() {
@@ -270,8 +273,10 @@ impl Board {
                 let picture = board.small(item.image.as_ref());
                 let acts = live.then(|| vec![board.go("play-from", n, play).into_any_element()]);
                 let title = title.unwrap_or("未知曲目".into());
+                // Under the lists they are not what the keys are for.
+                let chosen = board.chosen == Some(n) && !board.in_lists();
                 board
-                    .row(n, picture, title, by, right, acts)
+                    .row(n, chosen, (picture, None), title, by, right, acts)
                     .into_any_element()
             };
             range.map(one).collect::<Vec<_>>()
@@ -409,17 +414,84 @@ impl Board {
             })
     }
 
+    /// The same over a cover, which is dark under it.
+    fn play_over(
+        &self,
+        n: usize,
+        press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    ) -> impl IntoElement {
+        div()
+            .id(("play", n))
+            .debug_selector(|| format!("play-{n}"))
+            .size(px(40.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.))
+            .bg(gpui::black().opacity(0.5))
+            .hover(|s| s.bg(gpui::black().opacity(0.62)))
+            .active(|s| s.opacity(0.7))
+            .tooltip(tip("播放"))
+            .child(icon(icons::play, 18., gpui::white()))
+            .on_click(move |e, window, cx| {
+                cx.stop_propagation();
+                press(e, window, cx);
+            })
+    }
+
+    /// What puts a song at the end of the queue: always there, at the right end of its row.
+    fn add_button(
+        &self,
+        n: usize,
+        entries: &Arc<Vec<Entry>>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tint = self.tint();
+        let done = self.added.contains(&entries[n]);
+        let entries = entries.clone();
+        let add = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            board.add(&entries[n], cx);
+        });
+        let (back, front, of) = match done {
+            true => (tint.color, tint.on, icons::tick),
+            false => (tint.color.opacity(0.17), tint.color, icons::queue),
+        };
+        let button = div()
+            .id(("add", n))
+            .debug_selector(|| format!("add-{n}"))
+            .w(px(40.))
+            .h(px(34.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .bg(back)
+            .child(icon(of, 20., front));
+        match done {
+            true => button,
+            false => button
+                .hover(|s| s.bg(tint.color.opacity(0.32)))
+                .active(|s| s.opacity(0.6))
+                .tooltip(tip("加到队列最后"))
+                .on_click(add),
+        }
+    }
+
     /// A row of either list. `acts` take the place of what is at its right while the pointer is on it, or the keys.
+    #[allow(clippy::too_many_arguments)]
     fn row(
         &self,
         n: usize,
-        picture: Option<Arc<gpui::RenderImage>>,
+        chosen: bool,
+        // With what is over it while the pointer is on the row.
+        (picture, over): (Option<Arc<gpui::RenderImage>>, Option<AnyElement>),
         title: String,
         by: String,
         right: Option<String>,
         acts: Option<Vec<AnyElement>>,
     ) -> gpui::Stateful<gpui::Div> {
-        let chosen = self.chosen == Some(n);
         let has = acts.is_some();
         div()
             .id(("row", n))
@@ -436,7 +508,18 @@ impl Board {
             .rounded(px(8.))
             .when(chosen, |d| d.bg(theme::fill()))
             .hover(|s| s.bg(theme::fill()))
-            .child(cover(picture, 40., 5.))
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .child(cover(picture, 40., 5.))
+                    .children(over.map(|over| {
+                        let over = div().absolute().top_0().left_0().child(over);
+                        over.when(!chosen, |d| {
+                            d.invisible().group_hover("row", |s| s.visible())
+                        })
+                    })),
+            )
             .child(
                 div()
                     .flex_1()
@@ -458,7 +541,7 @@ impl Board {
                 div()
                     .relative()
                     .flex_none()
-                    .min_w(px(36.))
+                    .when(right.is_some(), |d| d.min_w(px(36.)))
                     .flex()
                     .items_center()
                     .justify_end()
@@ -506,7 +589,8 @@ impl Board {
             })
         };
         let mut acts = Vec::new();
-        if !entry.opens {
+        // In the panel's column there is no room for it, and it is in the menu.
+        if !entry.opens && !self.in_lists() {
             let id = "play-next";
             let next = button(
                 id,
@@ -519,9 +603,13 @@ impl Board {
         }
         let more = button("entry-more", icons::more, (30., 17.), "更多", Some(menu));
         acts.push(div().id(("entry-more", n)).child(more).into_any_element());
-        acts.push(self.go("play", n, act(Act::Now)).into_any_element());
+        let play = live.then(|| self.play_over(n, act(Act::Now)).into_any_element());
         let (title, by) = (entry.title.clone(), entry.subtitle.clone());
-        let row = self.row(n, picture, title, by, None, live.then_some(acts));
+        let chosen = self.chosen == Some(n);
+        let picture = (picture, play);
+        let add = (live && !entry.opens).then(|| self.add_button(n, entries, cx));
+        let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
+        let row = row.children(add);
         if !entry.opens {
             return row.into_any_element();
         }
@@ -616,7 +704,7 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let back = cx.listener(|board, _: &ClickEvent, _, cx| {
-            board.finder.back();
+            board.finds().back();
             board.chosen = None;
             cx.notify();
         });
@@ -693,7 +781,7 @@ impl Board {
                     range.map(one).collect::<Vec<_>>()
                 });
                 uniform_list("opened", count, rows)
-                    .track_scroll(&self.list)
+                    .track_scroll(self.rows_at())
                     .flex_1()
                     .min_h_0()
                     .px(px(12.))
@@ -1017,7 +1105,7 @@ fn plain(n: usize, of: &'static str, name: &str, by: &str) -> gpui::Stateful<gpu
 }
 
 /// Rows without anything in them, while it comes.
-fn waiting() -> gpui::Div {
+pub(super) fn waiting() -> gpui::Div {
     let line = |wide: f32| {
         div()
             .h(px(10.))

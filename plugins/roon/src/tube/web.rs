@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -12,8 +13,10 @@ use serde::Deserialize;
 use serde_json::json;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
-    take_pwstr, wait_with_pump, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    take_pwstr, wait_with_pump, AcceleratorKeyPressedEventHandler,
+    AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler, GetCookiesCompletedHandler, NavigationCompletedEventHandler,
     NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
@@ -31,7 +34,9 @@ use super::api::{is_song, Account};
 use super::deck::Track;
 use super::{Heard, Sound, Voice, Why};
 use crate::link::Input;
+use crate::stage::{self, Frame, Nest};
 
+const ESCAPE: u32 = 0x1b;
 const SITE: &str = "https://music.youtube.com/";
 /// Google's own page, which leads back to the site.
 const SIGN_IN: &str =
@@ -57,6 +62,27 @@ const TELLS: &str = r#"(() => {
     .find((b) => b.offsetParent !== null);
   // Which of the songs it was told to play this is. A page that was gone to has it in its address.
   window.finaltoolsRun = new URLSearchParams(location.search).get('finaltools') || '';
+  // A film fills the page, which is then the picture that is seen in place of the cover.
+  const look = new CSSStyleSheet();
+  look.replaceSync(`
+    .finaltools-film .finaltools-above { transform: none !important; contain: none !important; filter: none !important;
+      perspective: none !important; will-change: auto !important; clip-path: none !important; opacity: 1 !important;
+      visibility: visible !important; overflow: visible !important; z-index: 2147483647 !important; }
+    .finaltools-film #movie_player { position: fixed !important; inset: 0 !important; width: 100vw !important;
+      height: 100vh !important; z-index: 2147483647 !important; background: #000 !important; border-radius: 0 !important; }
+    .finaltools-film #movie_player video { left: 0 !important; top: 0 !important; width: 100vw !important;
+      height: 100vh !important; object-fit: contain !important; }
+    .finaltools-film #movie_player :is(.ytp-chrome-top, .ytp-chrome-bottom, .ytp-gradient-top, .ytp-gradient-bottom,
+      .ytp-pause-overlay, .ytp-ce-element, .ytp-cards-teaser, .ytp-cards-button, .iv-branding, .ytp-bezel,
+      .ytp-large-play-button, .ytp-cued-thumbnail-overlay) { display: none !important; }`);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, look];
+  window.finaltoolsFilm = new URLSearchParams(location.search).has('finaltools-film');
+  const fill = (p) => {
+    document.documentElement.classList.toggle('finaltools-film', window.finaltoolsFilm);
+    if (window.finaltoolsFilm) {
+      for (let e = p.parentElement; e && e !== document.body; e = e.parentElement) e.classList.add('finaltools-above');
+    }
+  };
   let known = null;
   const place = () => {
     const b = skip()?.getBoundingClientRect();
@@ -69,6 +95,7 @@ const TELLS: &str = r#"(() => {
       known = p;
       p.addEventListener('onError', tell);
     }
+    fill(p);
     const song = p.getVideoData();
     say({
       run: window.finaltoolsRun, id: String(song.video_id || ''), wrong: String(song.errorCode || ''), at: p.getCurrentTime() || 0, of: p.getDuration() || 0,
@@ -82,7 +109,8 @@ const TELLS: &str = r#"(() => {
 })();"#;
 
 enum Say {
-    Start(u64, String, f64),
+    /// With its film or without.
+    Start(u64, String, bool, f64),
     Pause(bool),
     Seek(f64),
     Volume(f64, bool),
@@ -150,7 +178,7 @@ impl Web {
 
 impl Voice for Web {
     fn start(&mut self, run: u64, track: &Track, from: f64) {
-        self.say(Say::Start(run, track.id.clone(), from));
+        self.say(Say::Start(run, track.id.clone(), track.film, from));
     }
 
     fn ahead(&mut self, _: Option<&Track>) {}
@@ -192,6 +220,8 @@ fn with_com(work: impl FnOnce()) {
 struct Want {
     run: u64,
     id: String,
+    /// Its film is to be seen.
+    shows: bool,
     from: f64,
     plays: bool,
     volume: (f64, bool),
@@ -311,6 +341,9 @@ impl Want {
                     }
                     // Before that it was the page that wanted, or did not want, to begin.
                     let first = !std::mem::replace(&mut self.begun, true);
+                    if first && self.shows {
+                        todo.push(Do::Tell(Sound::Film(true)));
+                    }
                     match (now.state, self.plays) {
                         (1, false) => todo.push(script("p.pauseVideo();")),
                         (2, true) if first => todo.push(script("p.playVideo();")),
@@ -385,10 +418,11 @@ impl Work {
     fn does(&mut self, say: Say) -> bool {
         match say {
             Say::End => return false,
-            Say::Start(run, id, from) if is_song(&id) => {
+            Say::Start(run, id, shows, from) if is_song(&id) => {
                 self.deaf = 0;
                 self.want = Some(Want {
                     run,
+                    shows,
                     from,
                     plays: true,
                     volume: self.volume,
@@ -488,7 +522,10 @@ impl Work {
             let (id, from, loud) = (&want.id, want.from, want.loud());
             // In one script, so that the page never tells of the song before with this one's number. If there is no player just
             // now, it is found out by what the page tells then.
-            let named = format!("window.finaltoolsRun = '{}';", want.run);
+            let named = format!(
+                "window.finaltoolsRun = '{}'; window.finaltoolsFilm = {};",
+                want.run, want.shows
+            );
             let loads = with_player(&format!("p.loadVideoById('{id}', {from}); {loud}"));
             if let Some(browser) = &self.browser {
                 browser.script(&format!("{named} {loads}"));
@@ -507,8 +544,9 @@ impl Work {
         // The page begins as loud as it was the last time, or as it likes.
         (self.hushed, self.deaf) = (self.hush(true), 0);
         if let (Some(browser), Some(want)) = (&self.browser, &self.want) {
+            let film = if want.shows { "&finaltools-film" } else { "" };
             let _ = browser.go(&format!(
-                "{SITE}watch?v={}&finaltools={}",
+                "{SITE}watch?v={}&finaltools={}{film}",
                 want.id, want.run
             ));
         }
@@ -521,7 +559,7 @@ impl Work {
     }
 
     fn open(&self) -> Result<Browser> {
-        let browser = Browser::open(&self.folder, unseen()?)?;
+        let browser = Browser::open(&self.folder, unseen()?, true)?;
         browser.quiet()?;
         let (page, broke) = (self.say.clone(), self.say.clone());
         browser.listen(TELLS, move |report| {
@@ -586,7 +624,7 @@ impl Drop for Browser {
 }
 
 /// Shown, and far from every screen. It has the size of a real one: in a small one the page puts one thing over the other, and
-/// its button to skip an ad cannot be reached.
+/// its button to skip an ad cannot be reached. And the shape of a film, which fills it.
 fn unseen() -> Result<HWND> {
     let style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     // SAFETY: a class that Windows has; no pointers that outlive the call.
@@ -600,7 +638,7 @@ fn unseen() -> Result<HWND> {
             -32000,
             -32000,
             scale(1280),
-            scale(800),
+            scale(720),
             None,
             None,
             None,
@@ -613,8 +651,8 @@ fn unseen() -> Result<HWND> {
 
 impl Browser {
     /// In this window, which is this one's from here on.
-    fn open(folder: &Path, window: HWND) -> Result<Browser> {
-        let made = Browser::within(folder, window);
+    fn open(folder: &Path, window: HWND, films: bool) -> Result<Browser> {
+        let made = Browser::within(folder, window, films);
         if made.is_err() {
             // SAFETY: it is of this thread, and nothing else knows it.
             let _ = unsafe { DestroyWindow(window) };
@@ -622,7 +660,8 @@ impl Browser {
         made
     }
 
-    fn within(folder: &Path, window: HWND) -> Result<Browser> {
+    /// With `films` the page is drawn where a film is seen, if there is such a place, and not in the window.
+    fn within(folder: &Path, window: HWND, films: bool) -> Result<Browser> {
         let wrong =
             |_| windows062::core::Error::from_hresult(windows062::Win32::Foundation::E_FAIL);
         // SAFETY: the calls are made on one thread, which hands out its messages meanwhile; what is given to them outlives
@@ -648,17 +687,43 @@ impl Browser {
             CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), &folder, &options, &done)?;
             let environment = wait_with_pump(made).map_err(wrong)??;
             let environment = environment.ok_or_else(windows062::core::Error::empty)?;
-            let (say, made) = channel();
-            let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-                move |wrong, made| {
-                    let _ = say.send(wrong.map(|()| made));
-                    Ok(())
-                },
-            ));
-            environment.CreateCoreWebView2Controller(window, &done)?;
-            let controller = wait_with_pump(made).map_err(wrong)??;
-            let controller = controller.ok_or_else(windows062::core::Error::empty)?;
-            fit(window, &controller);
+            let place = films.then(stage::visual).flatten();
+            let controller = match place {
+                Some(place) => {
+                    let environment = environment.cast::<ICoreWebView2Environment3>()?;
+                    let (say, made) = channel();
+                    let done = CreateCoreWebView2CompositionControllerCompletedHandler::create(
+                        Box::new(move |wrong, made| {
+                            let _ = say.send(wrong.map(|()| made));
+                            Ok(())
+                        }),
+                    );
+                    environment.CreateCoreWebView2CompositionController(window, &done)?;
+                    let own = wait_with_pump(made).map_err(wrong)??;
+                    let own = own.ok_or_else(windows062::core::Error::empty)?;
+                    // The same interface by another edition's name.
+                    let place = windows::core::Interface::as_raw(&place);
+                    let place = windows062::core::IUnknown::from_raw_borrowed(&place);
+                    own.SetRootVisualTarget(place)?;
+                    own.cast()?
+                }
+                None => {
+                    let (say, made) = channel();
+                    let done = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
+                        move |wrong, made| {
+                            let _ = say.send(wrong.map(|()| made));
+                            Ok(())
+                        },
+                    ));
+                    environment.CreateCoreWebView2Controller(window, &done)?;
+                    let own = wait_with_pump(made).map_err(wrong)??;
+                    own.ok_or_else(windows062::core::Error::empty)?
+                }
+            };
+            let (wide, high) = fit(window, &controller);
+            if films {
+                stage::drawn(wide as f32, high as f32);
+            }
             let view = controller.CoreWebView2()?;
             Ok(Browser {
                 window,
@@ -749,14 +814,15 @@ impl Browser {
     }
 }
 
-/// The browser fills its window.
-fn fit(window: HWND, controller: &ICoreWebView2Controller) {
+/// The browser fills its window, which is this large.
+fn fit(window: HWND, controller: &ICoreWebView2Controller) -> (i32, i32) {
     let mut all = RECT::default();
     // SAFETY: both are of this thread, and `all` outlives the call.
     unsafe {
         let _ = GetClientRect(window, &mut all);
         let _ = controller.SetBounds(all);
     }
+    (all.right, all.bottom)
 }
 
 thread_local! {
@@ -773,8 +839,8 @@ extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
             }
             LRESULT(0)
         }
-        // The window goes with the browser in it, once this is read.
-        WM_CLOSE => {
+        // The window goes with the browser in it, once this is read. One in another goes with that.
+        WM_CLOSE | WM_DESTROY => {
             // SAFETY: no pointers.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -784,8 +850,8 @@ extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
     }
 }
 
-/// In the middle of the screen.
-fn seen() -> Result<HWND> {
+/// In its place in a window, or else in the middle of the screen.
+fn seen(nest: Option<Nest>) -> Result<HWND> {
     // SAFETY: the class lives as long as the process, and is registered once: the second time fails, and it is there. The
     // texts are constants.
     unsafe {
@@ -794,16 +860,32 @@ fn seen() -> Result<HWND> {
             lpfnWndProc: Some(does),
             hInstance: module,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("FinalToolsSignIn"),
+            lpszClassName: SIGNS,
             ..WNDCLASSW::default()
         };
         RegisterClassW(&class);
+        if let Some(Nest { window, frame, .. }) = nest {
+            return CreateWindowExW(
+                WS_EX_NOPARENTNOTIFY,
+                SIGNS,
+                w!("登录 Google"),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+                frame.left,
+                frame.top,
+                frame.wide,
+                frame.high,
+                Some(HWND(window as _)),
+                None,
+                Some(module),
+                None,
+            );
+        }
         let scale = |n: i32| n * GetDpiForSystem() as i32 / 96;
         let screen = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let (width, height) = (scale(520).min(screen.0), scale(720).min(screen.1 * 9 / 10));
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
-            w!("FinalToolsSignIn"),
+            SIGNS,
             w!("登录 Google"),
             WS_OVERLAPPEDWINDOW,
             (screen.0 - width) / 2,
@@ -821,21 +903,65 @@ fn seen() -> Result<HWND> {
     }
 }
 
+/// The class of the window to sign in with, by which it is found in another.
+const SIGNS: PCWSTR = w!("FinalToolsSignIn");
+
+/// How often a page to sign in with was asked for in another window, and up to which of them they are not wanted any more. A
+/// page takes a while to be there, and the person may be gone by then.
+static PAGES: AtomicU64 = AtomicU64::new(0);
+static LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// The number for the next one.
+pub fn next_page() -> u64 {
+    PAGES.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+fn is_left(nest: Option<Nest>) -> bool {
+    nest.is_some_and(|n| n.ask <= LEFT.load(Ordering::SeqCst))
+}
+
+/// The page to sign in with is to be there in this window from here on.
+pub fn move_page(window: isize, frame: Frame) {
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    if let Some(page) = page_in(window) {
+        let (left, top, wide, high) = (frame.left, frame.top, frame.wide, frame.high);
+        // SAFETY: no pointers. A window that is gone does nothing.
+        let _ = unsafe { SetWindowPos(page, None, left, top, wide, high, flags) };
+    }
+}
+
+/// The page to sign in that is in this window.
+fn page_in(window: isize) -> Option<HWND> {
+    // In no window would be among all there are, and that one is somebody else's.
+    let window = (window != 0).then_some(HWND(window as _))?;
+    // SAFETY: the name outlives the call. In a window that is gone there is none.
+    unsafe { FindWindowExW(Some(window), None, SIGNS, None) }.ok()
+}
+
+/// The person does not want to sign in there any more, also when the page is not there yet.
+pub fn close_page(window: isize) {
+    LEFT.store(PAGES.load(Ordering::SeqCst), Ordering::SeqCst);
+    if let Some(page) = page_in(window) {
+        // SAFETY: no pointers. A window that is gone does nothing.
+        let _ = unsafe { PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
 /// `accounts.google.com` of its address.
 fn host(address: &str) -> &str {
     let rest = address.split_once("://").map_or("", |a| a.1);
     rest.split('/').next().unwrap_or_default()
 }
 
-/// Opens a window for the person to sign in, and tells who did, or that it was closed.
-pub fn sign_in(folder: PathBuf, back: Sender<Input>) {
+/// Opens a window for the person to sign in, in another one or by itself, and tells who did, or that it was closed.
+pub fn sign_in(folder: PathBuf, nest: Option<Nest>, back: Sender<Input>) {
     std::thread::spawn(move || {
         with_com(|| {
             let (say, came) = channel();
-            let wrong = signs(&folder, &say);
+            let wrong = signs(&folder, nest, &say, &back);
             SEEN.with(|s| s.take());
             let account = came.try_iter().last();
-            if wrong.is_err() && account.is_none() {
+            if wrong.is_err() && account.is_none() && !is_left(nest) {
                 let _ = back.send(Input::Tube(Heard::NoWindow));
             }
             let _ = back.send(Input::Tube(Heard::Account(account)));
@@ -844,11 +970,37 @@ pub fn sign_in(folder: PathBuf, back: Sender<Input>) {
 }
 
 /// Until the person is signed in or the window is closed.
-fn signs(folder: &Path, say: &Sender<Account>) -> Result<()> {
-    let browser = Browser::open(folder, seen()?)?;
+fn signs(
+    folder: &Path,
+    nest: Option<Nest>,
+    say: &Sender<Account>,
+    back: &Sender<Input>,
+) -> Result<()> {
+    if is_left(nest) {
+        return Ok(());
+    }
+    let browser = Browser::open(folder, seen(nest)?, false)?;
+    // What closes the window may have been read while the browser was made. From here on it ends what is below.
+    if is_left(nest) {
+        return Ok(());
+    }
     SEEN.with(|s| s.replace(Some(browser.controller.clone())));
     fit(browser.window, &browser.controller);
     let window = browser.window;
+    let escape = AcceleratorKeyPressedEventHandler::create(Box::new(|_, about| {
+        let Some(about) = about else { return Ok(()) };
+        let (mut kind, mut key) = (COREWEBVIEW2_KEY_EVENT_KIND::default(), 0);
+        // SAFETY: called on the window's thread, and the places outlive the calls.
+        unsafe {
+            about.KeyEventKind(&mut kind)?;
+            about.VirtualKey(&mut key)?;
+            if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && key == ESCAPE {
+                PostQuitMessage(0);
+            }
+        }
+        Ok(())
+    }));
+    let back = back.clone();
     // Who is asked for a password should see by whom.
     let named = SourceChangedEventHandler::create(Box::new(move |view, _| {
         let Some(view) = view else { return Ok(()) };
@@ -856,7 +1008,9 @@ fn signs(folder: &Path, say: &Sender<Account>) -> Result<()> {
         // SAFETY: called on the window's thread; the text is freed by whoever takes it.
         unsafe {
             view.Source(&mut place)?;
-            let title = format!("登录 Google（{}）", host(&take_pwstr(place)));
+            let place = take_pwstr(place);
+            let title = format!("登录 Google（{}）", host(&place));
+            let _ = back.send(Input::Tube(Heard::Asks(host(&place).into())));
             SetWindowTextW(window, &HSTRING::from(title))
         }
     }));
@@ -888,6 +1042,14 @@ fn signs(folder: &Path, say: &Sender<Account>) -> Result<()> {
     let mut token = 0;
     // SAFETY: as above.
     unsafe {
+        browser
+            .controller
+            .add_AcceleratorKeyPressed(&escape, &mut token)?;
+        if nest.is_some() {
+            // The person pressed something for it, and types here from here on.
+            let why = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+            let _ = browser.controller.MoveFocus(why);
+        }
         browser.view.add_SourceChanged(&named, &mut token)?;
         browser.view.add_NavigationCompleted(&arrived, &mut token)?;
     }
@@ -933,7 +1095,7 @@ fn clears(folder: &Path) -> bool {
     std::thread::spawn(move || {
         with_com(|| {
             let forgets = || {
-                let browser = Browser::open(&folder, unseen()?)?;
+                let browser = Browser::open(&folder, unseen()?, false)?;
                 // SAFETY: called on the browser's thread.
                 unsafe { browser.cookies()?.DeleteAllCookies()? };
                 // Closed at once it might not have come to it yet: this is answered after that.
@@ -961,6 +1123,7 @@ mod tests {
         Want {
             run: 1,
             id: "aaaaaaaaaaa".into(),
+            shows: false,
             from: 0.0,
             plays: true,
             volume: (0.5, false),
@@ -988,6 +1151,21 @@ mod tests {
     fn at(at: f64, plays: bool) -> Do {
         let of = Some(100.0);
         Do::Tell(Sound::At { at, of, plays })
+    }
+
+    #[test]
+    fn a_page_that_is_not_wanted_any_more_does_not_come() {
+        let nest = || {
+            Some(Nest {
+                window: 0,
+                frame: Frame::default(),
+                ask: next_page(),
+            })
+        };
+        let first = nest();
+        assert!(!is_left(first) && !is_left(None));
+        close_page(0);
+        assert!(is_left(first) && !is_left(nest()));
     }
 
     #[test]
