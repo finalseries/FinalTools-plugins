@@ -68,6 +68,14 @@ fn wav(from: &mut dyn Read) -> Result<(Plain, u64)> {
 /// What that part says of the samples.
 fn form(part: &[u8]) -> Option<Plain> {
     let two = |at: usize| Some(u16::from_le_bytes([*part.get(at)?, *part.get(at + 1)?]));
+    // Whole numbers, said at once or further on. Others, like fractions, are not asked for.
+    let kind = match two(0)? {
+        0xfffe => two(24)?,
+        kind => kind,
+    };
+    if kind != 1 {
+        return None;
+    }
     Some(Plain {
         channels: two(2)?,
         rate: u32::from(two(4)?) | u32::from(two(6)?) << 16,
@@ -225,6 +233,10 @@ mod tests {
         file.extend(b"data\x06\0\0\0\0\0\x40\0\0\xc0and more");
         let all = heard(Form::Plain(None), &file).unwrap();
         assert_eq!((all.0, all.1), (96000, vec![[0.5, -0.5]]));
+        // Numbers with fractions in it.
+        let mut other = file.clone();
+        other[31] = 3;
+        assert!(heard(Form::Plain(None), &other).is_err());
         file.truncate(30);
         assert!(heard(Form::Plain(None), &file).is_err());
     }

@@ -16,6 +16,15 @@ use crate::lock;
 const IDLE: Duration = Duration::from_secs(10);
 const FRAME: usize = size_of::<Frame>();
 
+/// What something that happened is about.
+#[derive(Clone, Copy, Debug)]
+pub enum Of {
+    /// The song with this number, as it comes.
+    Song(u64),
+    /// What is heard, after so many stops.
+    Sound(u64),
+}
+
 /// What became of the room that the output had.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fill {
@@ -42,11 +51,17 @@ struct Desk {
     begins: Option<(usize, bool)>,
     goes_on: bool,
     runs: bool,
+    /// The person's word: a song that has enough now does not start by itself.
+    paused: bool,
+    /// The song that comes waits for the server's word.
+    held: bool,
+    /// How often all of it was dropped.
+    stops: u64,
     /// When it is to start, by the player's clock.
     at: Option<u32>,
-    /// Milliseconds of silence, and of music to be left out.
-    silence: u32,
-    skip: u32,
+    /// Milliseconds of silence, and of music to be left out; and the frames of them that are left, once the rate is known.
+    silence: (u32, usize),
+    skip: (u32, usize),
     loud: Frame,
     /// As it was heard last: a jump would click.
     now: Frame,
@@ -74,9 +89,12 @@ impl Shared {
                 begins: None,
                 goes_on: false,
                 runs: false,
+                paused: false,
+                held: false,
+                stops: 0,
                 at: None,
-                silence: 0,
-                skip: 0,
+                silence: (0, 0),
+                skip: (0, 0),
                 loud: [1.0; 2],
                 now: [0.0; 2],
                 waiting: 0,
@@ -94,8 +112,18 @@ impl Shared {
         self.began.elapsed().as_millis() as u32
     }
 
-    fn say(&self, event: &'static [u8; 4]) {
-        let _ = self.says.send(Heard::Event(event));
+    /// Something happened to what is heard.
+    fn say(&self, desk: &Desk, event: &'static [u8; 4]) {
+        let _ = self.says.send(Heard::Event(event, Of::Sound(desk.stops)));
+    }
+
+    /// Whether that is still about what the server knows of.
+    pub fn counts(&self, of: Of) -> bool {
+        let desk = lock(&self.desk);
+        match of {
+            Of::Song(turn) => desk.turn == turn,
+            Of::Sound(stops) => desk.stops == stops,
+        }
     }
 
     fn wait<'a>(&self, desk: MutexGuard<'a, Desk>, most: Duration) -> MutexGuard<'a, Desk> {
@@ -124,6 +152,9 @@ impl Shared {
         desk.came = 0;
         desk.goes_on = !stream.waits;
         desk.begins = Some((stream.enough, stream.starts));
+        desk.held = !stream.starts;
+        // One that comes after what is paused is part of that.
+        desk.paused &= desk.tape.next() != Next::Over;
         desk.turn
     }
 
@@ -138,16 +169,17 @@ impl Shared {
         desk.end_line();
         desk.tape.clear();
         (desk.begins, desk.at) = (None, None);
-        (desk.silence, desk.skip, desk.waiting) = (0, 0, 0);
-        (desk.runs, desk.cut) = (false, true);
+        (desk.silence, desk.skip, desk.waiting) = ((0, 0), (0, 0), 0);
+        (desk.runs, desk.paused, desk.cut) = (false, false, true);
+        desk.stops += 1;
         self.bell.notify_all();
     }
 
     pub fn pause(&self, long: u32) {
         let mut desk = lock(&self.desk);
         match long {
-            0 => desk.runs = false,
-            long => desk.silence += long,
+            0 => (desk.runs, desk.paused) = (false, true),
+            long => desk.silence.0 = desk.silence.0.saturating_add(long),
         }
         self.bell.notify_all();
     }
@@ -155,12 +187,14 @@ impl Shared {
     pub fn go(&self, at: u32) {
         let mut desk = lock(&self.desk);
         desk.at = (at != 0).then_some(at);
-        desk.runs = true;
+        (desk.runs, desk.paused, desk.held) = (true, false, false);
+        desk.tape.go();
         self.bell.notify_all();
     }
 
     pub fn skip(&self, long: u32) {
-        lock(&self.desk).skip += long;
+        let skip = &mut lock(&self.desk).skip.0;
+        *skip = skip.saturating_add(long);
     }
 
     pub fn loud(&self, loud: Frame) {
@@ -214,9 +248,12 @@ impl Shared {
             desk.tape.whole();
             self.start(&mut desk, true);
         } else {
+            // It may have said how it sounds, and then nothing came of it.
+            desk.tape.whole();
             desk.begins = None;
         }
-        self.say(if good { b"STMd" } else { b"STMn" });
+        let event = if good { b"STMd" } else { b"STMn" };
+        let _ = self.says.send(Heard::Event(event, Of::Song(turn)));
         self.bell.notify_all();
     }
 
@@ -228,8 +265,8 @@ impl Shared {
         if all || desk.came >= enough as u64 || desk.tape.room() == 0 {
             desk.begins = None;
             match by_itself {
-                true => desk.runs = true,
-                false => self.say(b"STMl"),
+                true => desk.runs |= !desk.paused,
+                false => drop(self.says.send(Heard::Event(b"STMl", Of::Song(desk.turn)))),
             }
             self.bell.notify_all();
         }
@@ -244,7 +281,10 @@ impl Shared {
             if desk.closed {
                 return None;
             }
-            (desk.cut, desk.waiting) = (false, 0);
+            // What another output had in hand, and nobody heard.
+            let waiting = std::mem::take(&mut desk.waiting);
+            desk.tape.back(waiting);
+            desk.cut = false;
             if desk.runs {
                 match desk.next() {
                     Next::Some(rate) => return Some(rate),
@@ -280,7 +320,7 @@ impl Shared {
 
     fn over(&self, desk: &mut Desk) {
         if std::mem::take(&mut desk.runs) {
-            self.say(b"STMu");
+            self.say(desk, b"STMu");
         }
     }
 
@@ -318,19 +358,22 @@ impl Shared {
                 desk.at = None;
             }
         }
-        if desk.silence > 0 {
-            count = frames(desk.silence).min(to.len());
-            desk.silence -= (count as u64 * 1000 / u64::from(rate)).min(desk.silence.into()) as u32;
-            if count < to.len() {
-                desk.silence = 0;
-            }
+        for (ms, left) in [&mut desk.silence, &mut desk.skip] {
+            *left += frames(std::mem::take(ms));
+        }
+        if desk.silence.1 > 0 {
+            count = desk.silence.1.min(to.len());
+            desk.silence.1 -= count;
         }
         while count < to.len() {
             match desk.next() {
                 Next::Some(r) if r == rate => {
-                    if desk.skip > 0 {
-                        desk.tape.take(frames(desk.skip), &mut |_| {});
-                        desk.skip = 0;
+                    if desk.skip.1 > 0 {
+                        let (skipped, first) = desk.tape.take(desk.skip.1, &mut |_| {});
+                        desk.skip.1 -= skipped;
+                        if first {
+                            self.say(desk, b"STMs");
+                        }
                         continue;
                     }
                     let room = &mut to[count..];
@@ -338,7 +381,7 @@ impl Shared {
                     let from = desk.now;
                     let loud = desk.loud;
                     let mut n = 0;
-                    let first = desk.tape.take(room.len(), &mut |frame| {
+                    let (_, first) = desk.tape.take(room.len(), &mut |frame| {
                         let part = (n + 1) as f32 * step;
                         for side in 0..2 {
                             let now = from[side] + (loud[side] - from[side]) * part;
@@ -351,7 +394,7 @@ impl Shared {
                     count += n;
                     desk.late = false;
                     if first {
-                        self.say(b"STMs");
+                        self.say(desk, b"STMs");
                     }
                 }
                 // The output for the next song is another one.
@@ -359,7 +402,7 @@ impl Shared {
                 Next::Some(_) => break,
                 Next::Late => {
                     if !std::mem::replace(&mut desk.late, true) {
-                        self.say(b"STMo");
+                        self.say(desk, b"STMo");
                     }
                     break;
                 }
@@ -400,7 +443,7 @@ impl Desk {
 pub struct Puts<'a> {
     pub desk: &'a Shared,
     pub turn: u64,
-    /// Whether it was a song.
+    /// Whether anything of it can be heard.
     pub good: bool,
 }
 
@@ -408,8 +451,8 @@ impl Hears for Puts<'_> {
     fn rate(&mut self, rate: u32) {
         let mut desk = lock(&self.desk.desk);
         if desk.turn == self.turn {
-            desk.tape.song(rate);
-            self.good = true;
+            let held = desk.held;
+            desk.tape.song(rate, held);
         }
     }
 
@@ -418,6 +461,7 @@ impl Hears for Puts<'_> {
         while desk.turn == self.turn && !desk.closed {
             let (now, later) = frames.split_at(desk.tape.room().min(frames.len()));
             desk.tape.add(now);
+            self.good |= !now.is_empty();
             self.desk.start(&mut desk, false);
             self.desk.bell.notify_all();
             frames = later;
@@ -427,5 +471,180 @@ impl Hears for Puts<'_> {
             desk = self.desk.wait(desk, IDLE);
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{channel, Receiver};
+
+    use super::*;
+    use crate::here::wire::Form;
+
+    const RATE: u32 = 48000;
+
+    struct Test {
+        desk: Shared,
+        heard: Receiver<Heard>,
+        turn: u64,
+    }
+
+    impl Test {
+        fn new() -> Test {
+            let (says, heard) = channel();
+            let (desk, turn) = (Shared::new(says), 0);
+            Test { desk, heard, turn }
+        }
+
+        /// A song of so many frames, each with its number, is all there.
+        fn song(&mut self, starts: bool, frames: usize) {
+            self.begin(starts);
+            self.puts(0, frames);
+            self.desk.whole(self.turn, true);
+        }
+
+        fn begin(&mut self, starts: bool) {
+            self.turn = self.desk.begin(&Stream {
+                form: Form::Flac,
+                starts,
+                waits: false,
+                enough: 1,
+                host: None,
+                port: 9000,
+                request: vec![],
+            });
+            self.puts_all(|puts| puts.rate(RATE));
+        }
+
+        fn puts(&self, from: usize, frames: usize) {
+            let frames: Vec<Frame> = (from..from + frames).map(|n| [n as f32; 2]).collect();
+            self.puts_all(|puts| assert!(puts.frames(&frames)));
+        }
+
+        fn puts_all(&self, does: impl FnOnce(&mut Puts)) {
+            does(&mut Puts {
+                desk: &self.desk,
+                turn: self.turn,
+                good: false,
+            });
+        }
+
+        /// What an output with this room and so much in hand gets.
+        fn fill(&self, room: usize, waiting: u32) -> (Fill, Vec<f32>) {
+            let mut to = vec![[0.0; 2]; room];
+            let (fill, count) = self.desk.fill(RATE, waiting, &mut to);
+            (fill, to[..count].iter().map(|f| f[0]).collect())
+        }
+
+        fn events(&self) -> Vec<&str> {
+            let events = self.heard.try_iter().filter_map(|h| match h {
+                Heard::Event(event, of) if self.desk.counts(of) => std::str::from_utf8(event).ok(),
+                _ => None,
+            });
+            events.collect()
+        }
+    }
+
+    /// The first `fill` makes it as loud as it is to be.
+    fn loud(test: &Test) {
+        lock(&test.desk.desk).now = [1.0; 2];
+    }
+
+    #[test]
+    fn a_pause_is_kept_when_the_next_song_comes() {
+        let mut test = Test::new();
+        test.song(true, 100);
+        loud(&test);
+        assert_eq!(test.fill(50, 0).0, Fill::Music);
+        test.desk.pause(0);
+        test.song(true, 100);
+        assert_eq!(test.fill(50, 0), (Fill::Hold, vec![]));
+        test.desk.go(0);
+        let (_, heard) = test.fill(100, 0);
+        assert_eq!((heard[0], heard[49], heard[50]), (50.0, 99.0, 0.0));
+        // Also of a song that had not enough when it was paused.
+        test.desk.stop();
+        test.desk.dropped();
+        let enough = |test: &Test, n| lock(&test.desk.desk).begins = Some((n, true));
+        test.begin(true);
+        enough(&test, 1000);
+        test.desk.pause(0);
+        test.desk.came(test.turn, 2000);
+        test.puts(0, 10);
+        assert_eq!(test.fill(50, 0).0, Fill::Hold);
+        // Nothing is paused any more once it was stopped.
+        test.desk.stop();
+        test.desk.dropped();
+        test.song(true, 10);
+        assert_eq!(test.fill(50, 0).0, Fill::Music);
+    }
+
+    #[test]
+    fn a_song_that_waits_for_the_word_does_not_follow_by_itself() {
+        let mut test = Test::new();
+        test.song(true, 10);
+        test.song(false, 10);
+        assert_eq!(test.fill(50, 0).1.len(), 10);
+        assert_eq!(test.fill(50, 5), (Fill::Music, vec![]));
+        assert_eq!(test.events(), ["STMl", "STMd", "STMs"]);
+        assert_eq!(test.fill(50, 0).0, Fill::Hold);
+        assert_eq!(test.events(), ["STMu"]);
+        test.desk.go(0);
+        assert_eq!(test.fill(50, 0).1.len(), 10);
+        // With the word in time there is no gap.
+        test.song(false, 10);
+        test.desk.go(0);
+        assert_eq!(test.fill(50, 0).1.len(), 10);
+    }
+
+    #[test]
+    fn silence_and_what_is_left_out_are_as_long_as_was_said() {
+        let mut test = Test::new();
+        test.song(true, 1000);
+        loud(&test);
+        test.desk.pause(3);
+        let mut heard = Vec::new();
+        for _ in 0..10 {
+            heard.extend(test.fill(20, 0).1);
+        }
+        assert!(heard[..144].iter().all(|f| *f == 0.0));
+        assert_eq!((heard[145], heard[199]), (1.0, 55.0));
+        test.desk.stop();
+        test.desk.dropped();
+        test.begin(true);
+        test.desk.came(test.turn, 1);
+        test.puts(0, 100);
+        // 480 frames, of which 100 are there.
+        test.desk.skip(10);
+        assert_eq!(test.fill(50, 0), (Fill::Nothing, vec![]));
+        test.puts(100, 400);
+        assert_eq!(test.fill(50, 0).1[..2], [480.0, 481.0]);
+    }
+
+    #[test]
+    fn what_another_output_had_in_hand_is_heard_by_the_next() {
+        let mut test = Test::new();
+        test.song(true, 1000);
+        loud(&test);
+        test.fill(500, 0);
+        test.desk.pause(0);
+        assert_eq!(test.fill(100, 400).0, Fill::Hold);
+        assert_eq!(test.desk.state().heard, 2);
+        // The output was given back meanwhile.
+        test.desk.go(0);
+        assert_eq!(test.desk.wanted(), Some(RATE));
+        assert_eq!(test.fill(10, 0).1[0], 100.0);
+    }
+
+    #[test]
+    fn what_came_of_a_song_that_was_taken_back_does_not_count() {
+        let mut test = Test::new();
+        test.song(true, 10);
+        test.fill(50, 0);
+        test.desk.stop();
+        assert_eq!(test.events(), [""; 0]);
+        let old = test.turn;
+        test.song(true, 10);
+        assert!(!test.desk.counts(Of::Song(old)) && !test.desk.fetches(old, None));
     }
 }

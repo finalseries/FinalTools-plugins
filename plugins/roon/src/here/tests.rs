@@ -122,15 +122,25 @@ impl Server {
         let mut rest = [&port[..], &[0; 4]].concat();
         rest.extend(b"GET /song HTTP/1.0\r\n\r\n");
         self.strm(start, 0, &rest);
+        let song = [sample.to_le_bytes(); 2].concat().repeat(frames);
+        self.answer("Server: Roon", song);
+    }
+
+    /// Answers who asks for a song; the connection stays open for as long as what comes back.
+    fn answer(&self, head: &str, song: Vec<u8>) -> TcpStream {
         let (mut line, mut asked) = accept(&self.songs);
         let mut question = [0; 22];
         asked.read_exact(&mut question).unwrap();
         assert_eq!(&question, b"GET /song HTTP/1.0\r\n\r\n");
-        let song = [sample.to_le_bytes(); 2].concat().repeat(frames);
+        let (open, head) = (
+            line.try_clone().unwrap(),
+            format!("HTTP/1.0 200 OK\r\n{head}\r\n\r\n"),
+        );
         std::thread::spawn(move || {
-            let _ = line.write_all(b"HTTP/1.0 200 OK\r\nServer: Roon\r\n\r\n");
+            let _ = line.write_all(head.as_bytes());
             let _ = line.write_all(&song);
         });
+        open
     }
 
     /// Waits for this word; and how much was heard then.
@@ -217,9 +227,41 @@ fn a_song_that_is_none_is_said_so() {
     let mut server = Server::new();
     server.song(b"s1f\0\0\0\0\x01", 100, HALF);
     server.until("STMn");
+    // One that says how it sounds, and then nothing that can be read.
+    let port = server.songs.local_addr().unwrap().port().to_be_bytes();
+    let mut file = b"fLaC\x80\0\0\x22\x10\0\x10\0\0\0\0\0\0\0\x0a\xc4\x42\xf0".to_vec();
+    file.resize(42 + 500, 0);
+    server.strm(
+        b"s1f\0\0\0\0\x01",
+        0,
+        &[&port[..], &[0; 4], b"GET /song HTTP/1.0\r\n\r\n"].concat(),
+    );
+    server.answer("Server: Roon", file);
+    server.until("STMn");
     server.song(CD, 100, HALF);
     server.until("STMu");
     assert_eq!(lock(&server.tape).len(), 100);
+}
+
+#[test]
+fn a_song_is_as_long_as_its_server_says() {
+    let mut server = Server::new();
+    let port = server.songs.local_addr().unwrap().port().to_be_bytes();
+    let ask = |host: [u8; 4]| [&port[..], &host, b"GET /song HTTP/1.0\r\n\r\n"].concat();
+    let song = vec![0; 100 * 4 + 40];
+    server.strm(CD, 0, &ask([127, 0, 0, 1]));
+    let _open = server.answer("Content-Length: 400", song.clone());
+    server.until("STMd");
+    server.until("STMu");
+    assert_eq!(lock(&server.tape).len(), 100);
+    server.strm(CD, 0, &ask([0; 4]));
+    let _open = server.answer("Transfer-Encoding: chunked", song);
+    server.until("STMn");
+    // Nobody else is asked, whatever the server says.
+    server.strm(CD, 0, &ask([127, 0, 0, 2]));
+    server.until("STMn");
+    server.songs.set_nonblocking(true).unwrap();
+    assert!(server.songs.accept().is_err());
 }
 
 #[test]

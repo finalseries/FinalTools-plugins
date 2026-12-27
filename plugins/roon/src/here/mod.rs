@@ -17,7 +17,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use desk::{Puts, Shared};
+use desk::{Of, Puts, Shared};
 use wire::{Said, Stream};
 
 const CONNECT: Duration = Duration::from_secs(5);
@@ -33,8 +33,9 @@ const HEAD: usize = 16 * 1024;
 pub enum Heard {
     Said(Said),
     /// By the word it has for the server.
-    Event(&'static [u8; 4]),
-    Head(Vec<u8>),
+    Event(&'static [u8; 4], Of),
+    /// What the server of the song with this number answered.
+    Head(u64, Vec<u8>),
     /// The connection with this number ended.
     Gone(u64),
     End,
@@ -193,18 +194,25 @@ impl Work {
             let left = TELL.saturating_sub(told.elapsed());
             let heard = match self.heard.recv_timeout(left) {
                 Ok(heard) => heard,
-                Err(RecvTimeoutError::Timeout) => Heard::Event(b"STMt"),
+                Err(RecvTimeoutError::Timeout) => {
+                    told = Instant::now();
+                    line.write_all(&wire::status(b"STMt", &self.desk.state(), 0))?;
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             };
             match heard {
                 Heard::End => return Ok(()),
                 Heard::Gone(n) if n == number => return Err(ErrorKind::ConnectionReset.into()),
                 Heard::Gone(_) => {}
-                Heard::Event(event) => {
+                // What came of a song that the server took back is not for it.
+                Heard::Event(_, of) if !self.desk.counts(of) => {}
+                Heard::Head(turn, _) if !self.desk.counts(Of::Song(turn)) => {}
+                Heard::Event(event, _) => {
                     told = Instant::now();
                     line.write_all(&wire::status(event, &self.desk.state(), 0))?;
                 }
-                Heard::Head(head) => line.write_all(&wire::answered(&head))?,
+                Heard::Head(_, head) => line.write_all(&wire::answered(&head))?,
                 Heard::Said(said) => self.said(line, said)?,
             }
         }
@@ -228,7 +236,7 @@ impl Work {
                 let turn = self.desk.begin(&stream);
                 tell(b"STMf")?;
                 tell(b"STMc")?;
-                let host = stream.host.map_or(self.server.ip(), IpAddr::V4);
+                let server = self.server.ip();
                 let desk = self.desk.clone();
                 let says = self.says.clone();
                 std::thread::spawn(move || {
@@ -237,7 +245,7 @@ impl Work {
                         turn,
                         good: false,
                     };
-                    let _ = fetch(host, &stream, &says, &mut puts);
+                    let _ = fetch(server, &stream, &says, &mut puts);
                     let good = puts.good;
                     desk.whole(turn, good);
                 });
@@ -270,15 +278,19 @@ impl Work {
 }
 
 /// Fetches a song and puts it on the desk.
-fn fetch(host: IpAddr, stream: &Stream, says: &Sender<Heard>, puts: &mut Puts) -> Result<()> {
+fn fetch(server: IpAddr, stream: &Stream, says: &Sender<Heard>, puts: &mut Puts) -> Result<()> {
     let (desk, turn) = (puts.desk, puts.turn);
     let over = || Error::from(ErrorKind::ConnectionAborted);
-    let mut line = TcpStream::connect_timeout(&(host, stream.port).into(), CONNECT)?;
+    // Roon has its songs itself. Nobody is asked but the server the person chose.
+    if stream.host.is_some_and(|host| IpAddr::V4(host) != server) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut line = TcpStream::connect_timeout(&(server, stream.port).into(), CONNECT)?;
     line.write_all(&stream.request)?;
     if !desk.fetches(turn, Some(line.try_clone()?)) {
         return Err(over());
     }
-    let _ = says.send(Heard::Event(b"STMe"));
+    let _ = says.send(Heard::Event(b"STMe", Of::Song(turn)));
     let mut from = BufReader::with_capacity(64 * 1024, line);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -293,14 +305,36 @@ fn fetch(host: IpAddr, stream: &Stream, says: &Sender<Heard>, puts: &mut Puts) -
         .split(|b| *b == b' ')
         .nth(1)
         .is_some_and(|c| c.starts_with(b"2"));
-    let _ = says.send(Heard::Head(head));
+    let length = length(&head);
+    let _ = says.send(Heard::Head(turn, head));
     if !good {
         return Err(ErrorKind::NotFound.into());
     }
     if !desk.may_go_on(turn) {
         return Err(over());
     }
-    decode::decode(stream.form, &mut Counts { from, desk, turn }, puts)
+    let mut song = Counts { from, desk, turn }.take(length?);
+    decode::decode(stream.form, &mut song, puts)
+}
+
+/// How long the song is by what its server answered: up to the end of the connection when that says nothing.
+fn length(head: &[u8]) -> Result<u64> {
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let mut length = u64::MAX;
+    for (name, value) in head.lines().filter_map(|l| l.split_once(':')) {
+        match name.trim() {
+            // In pieces, which nobody asked for: the question is of a version without that.
+            "transfer-encoding" if value.trim() != "identity" => {
+                return Err(ErrorKind::Unsupported.into());
+            }
+            "content-length" => {
+                let value = value.trim().parse();
+                length = value.map_err(|_| Error::from(ErrorKind::InvalidData))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(length)
 }
 
 /// Tells the desk what came.
