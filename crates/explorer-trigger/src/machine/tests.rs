@@ -252,10 +252,9 @@ fn what_comes_too_late_is_not_shown() {
             let mut desk = Desk::new();
             let press = desk.down(Key::Space).unwrap();
             let start = desk.now();
-            let meant = if meant_first { ms(30) } else { ms(after) };
             let mut effects = Vec::new();
             if meant_first {
-                effects.extend(desk.machine.meant(press, true, None, start + meant));
+                effects.extend(desk.machine.meant(press, true, None, start + ms(30)));
             }
             let now = start + ms(after);
             effects.extend(desk.machine.read(press, Some(reading(&["a"])), now));

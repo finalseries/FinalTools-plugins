@@ -267,7 +267,11 @@ fn text_on_it() -> Option<String> {
             }
         }
         let memory = HGLOBAL(GetClipboardData(TEXT).ok()?.0);
-        let text = PCWSTR(GlobalLock(memory).cast()).to_string().ok();
+        let locked = GlobalLock(memory);
+        if locked.is_null() {
+            return None;
+        }
+        let text = PCWSTR(locked.cast()).to_string().ok();
         let _ = GlobalUnlock(memory);
         text
     }
@@ -302,9 +306,13 @@ fn put_on_clipboard(text: &str, in_place_of: &str) -> windows::core::Result<()> 
         let put = || {
             // First, for once it is empty there is no way back.
             let memory = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2)?;
-            let to = GlobalLock(memory).cast::<u16>();
+            let memory = windows::core::Owned::new(memory);
+            let to = GlobalLock(*memory).cast::<u16>();
+            if to.is_null() {
+                return Err(windows::core::Error::from_thread());
+            }
             std::ptr::copy_nonoverlapping(text.as_ptr(), to, text.len());
-            let _ = GlobalUnlock(memory);
+            let _ = GlobalUnlock(*memory);
             let held = Held::by(Some(window)).ok_or(windows::core::Error::from(E_ACCESSDENIED));
             let done = held.and_then(|_held| {
                 if text_on_it().as_deref() != Some(in_place_of) {
@@ -313,8 +321,8 @@ fn put_on_clipboard(text: &str, in_place_of: &str) -> windows::core::Result<()> 
                 EmptyClipboard()?;
                 SetClipboardData(TEXT, Some(HANDLE(memory.0))).map(|_| true)
             });
-            if !matches!(done, Ok(true)) {
-                let _ = GlobalFree(Some(memory));
+            if matches!(done, Ok(true)) {
+                std::mem::forget(memory);
             }
             done.map(|_| ())
         };

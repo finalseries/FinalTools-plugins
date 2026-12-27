@@ -78,6 +78,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "aiquota"
+version = "0.2.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "serde",
+ "serde_json",
+ "shown-pictures",
+ "time",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "aligned"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,15 +841,14 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.2.1"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
- "line-field",
+ "own-window",
  "png 0.18.1",
- "raw-window-handle",
  "serde",
  "serde_json",
  "shown-pictures",
@@ -992,6 +1004,7 @@ dependencies = [
  "hayro",
  "image",
  "lopdf",
+ "own-window",
  "pulldown-cmark",
  "raw-window-handle",
  "serde_json",
@@ -1473,7 +1486,7 @@ dependencies = [
 
 [[package]]
 name = "gemini"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2030,6 +2043,7 @@ dependencies = [
  "find-msvc-tools",
  "gpui",
  "gpui_util",
+ "image",
  "itertools 0.14.0",
  "log",
  "parking_lot",
@@ -2275,7 +2289,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2287,13 +2301,12 @@ dependencies = [
 
 [[package]]
 name = "homeassistant"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
- "line-field",
  "own-window",
  "ring",
  "rustls",
@@ -2612,13 +2625,14 @@ dependencies = [
 
 [[package]]
 name = "input-check"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
  "image",
+ "own-window",
  "raw-window-handle",
  "windows 0.101.0",
 ]
@@ -2839,13 +2853,14 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
  "image",
+ "own-window",
  "raw-window-handle",
  "rcgen",
  "ring",
@@ -4108,7 +4123,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.5.0"
+version = "0.8.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -4116,10 +4131,14 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "line-field",
+ "own-window",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "webview2-com",
  "windows 0.101.0",
+ "windows 0.62.2",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -5257,7 +5276,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volume"
-version = "0.2.3"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -5388,6 +5407,40 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "webview2-com"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f89fca7a704cee10dcb3654c1dbb8941d1783132f1917358af75bec37a7d7e6"
+dependencies = [
+ "webview2-com-macros",
+ "webview2-com-sys",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "webview2-com-macros"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67a921c1b6914c367b2b823cd4cde6f96beec77d30a939c8199bb377cf9b9b54"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "webview2-com-sys"
+version = "0.39.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3a07132775117d6065853d9d1178157b8c90e228de47129d6bce2c7edebedfb"
+dependencies = [
+ "thiserror 2.0.24",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
 ]
 
 [[package]]

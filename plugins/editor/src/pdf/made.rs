@@ -8,7 +8,7 @@ use hayro::kurbo::Rect;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 
 use super::fonts::{Set, Style};
-use super::paper::{array, array_of, Paper, Source};
+use super::paper::{array, array_of, name, Paper, Source};
 use super::read::Text;
 
 /// All in points from the upper left corner of the page.
@@ -45,10 +45,6 @@ pub struct Drawn {
     pub sizes: Vec<(f64, f64)>,
     /// The bytes of picture files.
     pub pictures: Vec<Vec<u8>>,
-}
-
-fn name(name: &str) -> Object {
-    Object::Name(name.into())
 }
 
 fn ink(color: u32) -> String {

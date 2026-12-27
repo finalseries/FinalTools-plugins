@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::before::{since, Before, Focus, List, Meant, Tick};
+use crate::before::{near_key, since, Before, Focus, List, Meant, Tick};
 use crate::early::{Early, Seen, Verdict};
 use crate::machine::{Effect, Key, Machine, Options, Reading, Up, GIVE_UP};
 use crate::reader::{Ask, Reader, Said, Way};
@@ -454,14 +454,18 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
         let list = matches!(now.focus, Focus::List(_));
         let held = win::held();
-        let shift = held.shift || self.has_modifier(&[VK_SHIFT, VK_LSHIFT, VK_RSHIFT]);
+        let shift = held.shift
+            || self
+                .modifiers
+                .iter()
+                .any(|m| SHIFTS.contains(&VIRTUAL_KEY(*m)));
         let others = held.ctrl || held.alt || held.win;
         let others = others
             || self
                 .modifiers
                 .iter()
                 .any(|m| !SHIFTS.contains(&VIRTUAL_KEY(*m)));
-        self.modifiers.retain(|m| win::is_key_down(*m));
+        self.modifiers.retain(|m| win::is_down(VIRTUAL_KEY(*m)));
         // Of a file's name, with Shift or without.
         let typed = list
             && !others
@@ -600,12 +604,6 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
     }
 
-    fn has_modifier(&self, keys: &[VIRTUAL_KEY]) -> bool {
-        self.modifiers
-            .iter()
-            .any(|m| keys.contains(&VIRTUAL_KEY(*m)))
-    }
-
     /// A key that opens and closes nothing: a letter, or one that moves on from what was typed.
     fn other_key(&mut self, code: u16, at: Instant) {
         self.look_in_front(win::tick());
@@ -718,9 +716,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
     /// What was selected when a key came, if that has changed since and is known.
     fn selected_before(&self, list: List, key: Tick) -> Option<Reading> {
         let (reading, changed) = self.was.as_ref()?;
-        // As far apart as the clock can tell.
-        let since_then = since(*changed, key) <= 16;
-        (since_then && reading.view == list.view).then(|| reading.clone())
+        (near_key(*changed, key) && reading.view == list.view).then(|| reading.clone())
     }
 
     /// Of a key that is down and comes up where nobody sees it, Windows knows at least that it is up.
@@ -735,7 +731,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             self.watch = None;
             return;
         }
-        let up = down.all(|k| !win::is_key_down(k.1 .0));
+        let up = down.all(|k| !win::is_down(k.1));
         // That it came up may be on its way here.
         if up && self.up {
             self.machine.lost();

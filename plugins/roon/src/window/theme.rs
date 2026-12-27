@@ -1,27 +1,9 @@
 //! The two sets of colours. What stands out has the colour of the cover ([`Tint`]).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use gpui::{hsla, rgba, Hsla, Rgba};
 use line_field::Colors;
 
-static DARK: AtomicBool = AtomicBool::new(false);
-
-pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
-}
-
-pub fn dark() -> bool {
-    DARK.load(Ordering::Relaxed)
-}
-
-macro_rules! colors {
-    ($($(#[$note:meta])* $name:ident $light:literal $dark:literal)+) => {
-        $($(#[$note])* pub fn $name() -> Hsla {
-            rgba(if dark() { $dark } else { $light }).into()
-        })+
-    };
-}
+include!("../../../../shared/theme.rs");
 
 colors! {
     /// Behind what plays.
@@ -40,6 +22,8 @@ colors! {
     track 0x00000021 0xffffff33
     /// A cover that is not there.
     blank 0xe6e6ebff 0x2c2c30ff
+    /// What is on the air.
+    live 0xd92d48ff 0xff5c72ff
     selection 0x3b82f64d 0x5b8def66
 }
 

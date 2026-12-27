@@ -1,4 +1,4 @@
-//! What is seen beside the panel. In the program it is `front::Front`, a process with the windows; in the tests a person who
+//! What is seen. In the program it is `front::Front`, a process with the windows; in the tests a person who
 //! answers as told.
 
 use std::sync::Arc;

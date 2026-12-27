@@ -1,27 +1,25 @@
-//! The panel. A person comes with one question, what that much money is in theirs, and with something else to go back to. So
+//! The panel in a FinalTools that has no place for a window of the plug-in's own. A person comes with one question, what that much money is in theirs, and with something else to go back to. So
 //! the box is the only thing to fill in, the currency wanted is not asked for but known, and the answer is one sentence on
 //! top, which says how the question was read, too. Enter copies it. Under it is whether that is much or little these days,
 //! and then the same amount in everything else in common use, currencies and coins: one that is clicked is the answer.
 //!
-//! All of it is to be seen at once. The host gives a large panel 592 of height, and gave it 528 at first; the tests hold what is
-//! shown to the smaller. A
-//! host from before large panels scrolls it.
+//! Large panels are 592 pixels tall. Tests also cover the original height of 528 pixels.
+//! Older hosts scroll the panel.
 //!
-//! The person may rather have a window that stays: then the panel only opens that.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+//! Who wants to know how it went rather than what it is in everything else has the line large in the place of those: it is
+//! the same panel, and Ctrl+O changes between the two.
 
 use ft_plugin_guest::core::protocol::{
     FromPlugin, HttpOutcome, Level, Method, PictureId, RequestId,
 };
 use ft_plugin_guest::core::ui::{
-    Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree,
+    Action, Event, Kind, ListRow, Node, Picture, RowButton, Spot, TextStyle, Tree, MAX_OPTIONS,
+    MAX_SPOTS,
 };
 use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
 
-use crate::book::{change, Ask, Book, NoTrend};
+use crate::book::{change, Ask, Book, NoTrend, Trend};
 use crate::chart;
 use crate::flags::{flag, ORDER, PLUS};
 use crate::history::Span;
@@ -31,7 +29,7 @@ use crate::rates::{exact, grouped, price, short};
 use crate::typed::{read, Asked, Money, Typed};
 
 /// Seconds a source has to answer before the next is asked.
-const WAIT: u32 = 8;
+pub const WAIT: u32 = 8;
 /// The host ends a plug-in that sends more than 64 pictures, so the flags take turns in this many places.
 const FLAG_PLACES: usize = 60;
 const CHART: PictureId = PictureId(100);
@@ -42,7 +40,7 @@ const SIGNS: [(PictureId, &[u8]); 2] = [(PictureId(102), PLUS), (PictureId(103),
 /// Lists beside each other.
 const COLUMNS: usize = 3;
 
-const EXAMPLES: &str = "打金额和货币就会换算，例如 100 usd、1.5万日元、0.5 btc";
+pub const EXAMPLES: &str = "打金额和货币就会换算，例如 100 usd、1.5万日元、0.5 btc";
 const TRY: &str = "试试 100 usd、1.5万日元、0.5 btc";
 pub const UNFINISHED: &str = "逗号后面要有三位数字，写完才能复制";
 
@@ -55,10 +53,6 @@ pub trait Desktop {
     fn currency(&self) -> Option<String>;
     /// A time by the person's clock.
     fn clock(&self, at: i64) -> String;
-    /// Has the window come up and closes the panel then, unless it is to `stay` by that time. Whether it was started.
-    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool;
-    /// Tells the window, if it is there, that there is something for it.
-    fn tell(&self, folder: &Folder);
 }
 
 /// This much of one currency, in another.
@@ -135,6 +129,7 @@ pub struct Panel {
     open: bool,
     chosen: Chosen,
     book: Book,
+    cache_failed: bool,
     /// The number of the last request made.
     last: u32,
     /// The requests that are out.
@@ -147,8 +142,8 @@ pub struct Panel {
     back: Option<Option<Instead>>,
     /// The common currencies are shown to be put in order, not what was typed.
     sorting: bool,
-    /// The window is on its way, and the panel goes when it is there. True inside when the person would rather stay.
-    leaving: Option<Arc<AtomicBool>>,
+    /// The rate of the large line that was pressed.
+    marked: Option<usize>,
     /// From which currencies into which it is, the answer's first; some may have no rate.
     sides: (Vec<Money>, Vec<Money>),
     pairs: Vec<Pair>,
@@ -161,8 +156,8 @@ pub struct Panel {
     pictures: Pictures,
     /// Which currency's flag is in each place.
     flags: Vec<Money>,
-    /// The rates there is a picture of.
-    charted: Vec<f64>,
+    /// What there is a picture of: the rates, the one that is marked and whether it is large.
+    charted: (Vec<f64>, Option<usize>, bool),
     drawn: Option<Tree>,
 }
 
@@ -175,13 +170,14 @@ impl Panel {
             open: false,
             chosen: Chosen::new(None),
             book: Book::default(),
+            cache_failed: false,
             last: 0,
             asked: Vec::new(),
             text: String::new(),
             instead: None,
             back: None,
             sorting: false,
-            leaving: None,
+            marked: None,
             sides: Default::default(),
             pairs: Vec::new(),
             coins: false,
@@ -189,7 +185,7 @@ impl Panel {
             is_from: false,
             pictures: Pictures::default(),
             flags: Vec::new(),
-            charted: Vec::new(),
+            charted: Default::default(),
             drawn: None,
         }
     }
@@ -197,19 +193,14 @@ impl Panel {
     /// `record` is what a version that did not have a folder gave FinalTools to keep.
     pub fn open(&mut self, record: Option<&[u8]>) {
         let own = self.desktop.currency();
-        let kept = self.folder.chosen();
-        if let Some(record) = record.filter(|r| !r.is_empty()) {
-            let before = Folder::chosen_before(record).filter(|_| kept.is_none());
-            // It is let go of once it is in the folder.
-            if before.as_ref().is_none_or(|b| self.folder.keep_chosen(b)) {
-                let request = self.request();
-                self.remote.save(request, &[]);
-            }
-            self.chosen = before.or(kept).unwrap_or(Chosen::new(own.as_deref()));
-        } else {
-            self.chosen = kept.unwrap_or(Chosen::new(own.as_deref()));
+        let (chosen, done) = self.folder.begin(record, own.as_deref());
+        self.chosen = chosen;
+        if done {
+            let request = self.request();
+            self.remote.save(request, &[]);
         }
         self.book = Book::from_json(&self.folder.fetched());
+        self.cache_failed = false;
         self.open = true;
         self.text.clear();
         self.sorting = false;
@@ -218,18 +209,13 @@ impl Panel {
         // The host begins without pictures.
         self.pictures = Pictures::default();
         self.flags.clear();
-        self.charted.clear();
+        self.charted = Default::default();
         for (picture, png) in SIGNS {
             self.pictures.put(&self.remote, picture, png);
         }
         self.drawn = None;
-        self.leaving = None;
-        if self.chosen.window {
-            self.leave("");
-        }
-        if self.leaving.is_none() {
-            self.fetch_if_old();
-        }
+        self.marked = None;
+        self.fetch_if_old();
         self.draw();
     }
 
@@ -243,37 +229,8 @@ impl Panel {
         self.text = text.into();
         self.sorting = false;
         (self.instead, self.back) = (None, None);
-        if self.leaving.is_some() {
-            self.folder.put_ask(text, self.remote.dark());
-            self.desktop.tell(&self.folder);
-        } else {
-            self.fetch_if_old();
-        }
+        self.fetch_if_old();
         self.draw();
-    }
-
-    /// Goes on in the window, with this question.
-    fn leave(&mut self, ask: &str) {
-        self.folder.put_ask(ask, self.remote.dark());
-        let stay = Arc::new(AtomicBool::new(false));
-        let remote = self.remote.clone();
-        if self.desktop.leave(&self.folder, remote, stay.clone()) {
-            self.leaving = Some(stay);
-        } else {
-            let text = "没能打开大窗口，请再试一次";
-            self.remote.notify(text, Level::Error);
-        }
-    }
-
-    /// What the answer is to, for the window to have the same one.
-    fn question(&self) -> String {
-        match self.pairs.first() {
-            // The window is to see that there is more to come, too.
-            Some(p) if !self.unfinished => {
-                format!("{} {} {}", exact(p.amount), p.from.code, p.to.code)
-            }
-            _ => self.text.clone(),
-        }
     }
 
     fn fetch_if_old(&mut self) {
@@ -312,14 +269,13 @@ impl Panel {
         let came = self.book.answered(ask, body, self.desktop.now());
         self.fetch(came.next);
         if came.new {
-            self.folder.keep_fetched(&self.book.to_json());
+            self.cache_failed = !self.folder.keep_fetched(&self.book.to_json());
         }
         self.draw();
     }
 
-    /// Changes what is chosen. The window may have changed it since the panel opened.
     fn choose(&mut self, how: impl FnOnce(&mut Chosen)) {
-        let mut chosen = self.folder.chosen().unwrap_or(self.chosen.clone());
+        let mut chosen = self.chosen.clone();
         how(&mut chosen);
         if !self.folder.keep_chosen(&chosen) {
             let text = "没能记住这次的改动，关掉面板后会还原";
@@ -338,7 +294,11 @@ impl Panel {
         match event {
             Event::Acted { action, .. } => match action.as_str() {
                 "copy" => self.copy(),
-                "add" => self.add(),
+                "add" => {
+                    if let Some(new) = self.new_one() {
+                        self.add_one(new);
+                    }
+                }
                 "sort" => self.sorting = true,
                 "done" => self.sorting = false,
                 "fetch" => {
@@ -350,9 +310,15 @@ impl Panel {
             Event::Clicked { id } => self.pressed(&id),
             Event::Chosen { id, option } if id == "span" => {
                 if let Some(span) = Span::of_id(&option) {
-                    self.book.forgive();
+                    self.book.retry_past(span);
                     self.choose(|c| c.span = span);
                 }
+            }
+            Event::Chosen { id, option } if id == "other" => self.answer_with(&option),
+            Event::SpotClicked { spot, .. } => {
+                // The one that is marked is let go of.
+                let at = spot.parse().ok();
+                self.marked = at.filter(|_| self.marked != at);
             }
             Event::Chosen { id, option } if id == "more" => {
                 if let Some(money) = by_code(&option) {
@@ -378,19 +344,8 @@ impl Panel {
     fn pressed(&mut self, what: &str) {
         match what {
             "turn" => self.turn(),
-            "window" => {
-                self.choose(|c| c.window = true);
-                self.leave(&self.question());
-                if self.leaving.is_none() {
-                    self.choose(|c| c.window = false);
-                }
-            }
-            "panel" => {
-                if let Some(stay) = self.leaving.take() {
-                    stay.store(true, Ordering::Relaxed);
-                }
-                self.choose(|c| c.window = false);
-                self.fetch_if_old();
+            "large" => {
+                self.choose(|c| c.large = !c.large);
             }
             _ => {}
         }
@@ -422,12 +377,6 @@ impl Panel {
         new.filter(|_| self.chosen.common.len() < MAX_COMMON)
     }
 
-    fn add(&mut self) {
-        if let Some(new) = self.new_one() {
-            self.add_one(new);
-        }
-    }
-
     fn add_one(&mut self, new: Money) {
         if self.chosen.common.contains(&new) || self.chosen.common.len() >= MAX_COMMON {
             return;
@@ -454,9 +403,8 @@ impl Panel {
                 self.flags.len() - 1
             } else {
                 let spare = |m: &Money| !shown.contains(m);
-                let Some(place) = self.flags.iter().position(spare) else {
-                    return;
-                };
+                let slot = self.flags.iter().position(spare);
+                let place = slot.expect("shown has at most FLAG_PLACES distinct flags");
                 self.flags[place] = money;
                 place
             };
@@ -477,9 +425,7 @@ impl Panel {
         if !self.open {
             return;
         }
-        let tree = if self.leaving.is_some() {
-            going()
-        } else if self.sorting {
+        let tree = if self.sorting {
             self.sorted()
         } else {
             self.answer()
@@ -598,7 +544,11 @@ impl Panel {
     fn state(&self, warn: bool) -> String {
         let pairs: Vec<_> = self.pairs.iter().map(|p| (p.from, p.to)).collect();
         let clock = |at| self.desktop.clock(at);
-        self.book.state(&pairs, self.coins, warn, &clock)
+        let mut state = self.book.state(&pairs, self.coins, warn, &clock);
+        if self.cache_failed {
+            state.push_str(" · 最新数据未能缓存");
+        }
+        state
     }
 
     fn answer(&mut self) -> Tree {
@@ -628,7 +578,10 @@ impl Panel {
             };
             lines.push(text("rate", TextStyle::Hint, &under));
             lines.extend(self.trend(&first));
-            lines.extend(self.others());
+            lines.extend(match self.chosen.large {
+                true => self.other(),
+                false => self.others(),
+            });
         } else {
             if let Typed::Unclear(part) = &typed {
                 lines.push(text("answer", TextStyle::Title, &unclear(part)));
@@ -650,7 +603,7 @@ impl Panel {
             ..action("fetch", "更新汇率", "ctrl+r")
         };
         let sort = action("sort", "调整常用货币", "ctrl+e");
-        let window = action("window", "改用大窗口", "ctrl+o");
+        let large = action("large", self.larger(), "ctrl+o");
         let mut actions = Vec::new();
         if let Some(first) = self.pairs.first() {
             let label = format!("复制 {}", grouped(&first.comes_to()));
@@ -663,10 +616,10 @@ impl Panel {
                 let label = format!("把{}加入常用货币", new.name);
                 actions.push(action("add", &label, "ctrl+d"));
             }
-            actions.extend([window, sort, fetch]);
+            actions.extend([large, sort, fetch]);
         } else if self.book.rates.is_none() || !matches!(typed, Typed::Unclear(_)) {
             // There may be no rate of the person's own currency: newer rates or another currency help.
-            actions.extend([fetch, sort, window]);
+            actions.extend([fetch, sort]);
         }
         if !actions.is_empty() {
             lines.push(node("actions", Kind::Actions { actions }));
@@ -684,8 +637,16 @@ impl Panel {
         }
         line.push(text("answer", TextStyle::Title, &pair.sentence()));
         line.push(press("turn", "对调"));
-        line.push(press("window", "大窗口"));
+        line.push(press("large", self.larger()));
         node("headline", Kind::Row { children: line })
+    }
+
+    /// What the button for the large line does.
+    fn larger(&self) -> &'static str {
+        match self.chosen.large {
+            true => "收起走势",
+            false => "放大走势",
+        }
     }
 
     /// Where the rate is among those of the last days: what it says of them, and their line.
@@ -702,37 +663,90 @@ impl Panel {
             arrows: false,
         };
         let trend = self.book.trend(span, pair.from, pair.to);
-        let says = match &trend {
-            Ok(trend) => match trend.note() {
+        let large = self.chosen.large;
+        let points = trend.as_ref().map_or(0, |t| t.points.len());
+        // What is marked is so on this line, not on the next one.
+        let same = matches!(&trend, Ok(t) if t.rates() == self.charted.0);
+        self.marked = self.marked.filter(|m| large && same && *m < points);
+        let mut says = match (&trend, self.marked) {
+            (Ok(trend), Some(at)) => {
+                let (when, rate) = &trend.points[at];
+                let (from, to) = (pair.from.name, pair.to.name);
+                format!("{when}　1 {from} = {} {to}", grouped(&short(*rate, 5)))
+            }
+            (Ok(trend), None) => match trend.note() {
                 "" => format!("{} · 虚线是平均", trend.standing()),
                 note => format!("{} · 虚线是平均 · {note}", trend.standing()),
             },
-            Err(why) => why.says("按 Ctrl+R "),
+            (Err(why), _) => why.says("按 Ctrl+R "),
         };
+        if self.book.stale_past(span)
+            && matches!(&trend, Ok(t) if matches!(t.kind, crate::book::Kind::Days | crate::book::Kind::Weeks))
+        {
+            says.push_str(" · 走势未更新，显示上次的历史数据");
+        }
         let children = vec![text("trend", TextStyle::Body, &says), node("span", choice)];
         let line = node("past", Kind::Row { children });
-        let picture = match trend {
+        let (picture, spots) = match trend {
             Ok(trend) => {
-                let rates = trend.rates();
-                if self.charted != rates {
-                    if let Some(png) = chart::draw(&rates, trend.mean) {
-                        self.pictures.put(&self.remote, CHART, png);
-                    }
-                    self.charted = rates;
-                }
-                CHART
+                let Some(picture) = self.chart(&trend) else {
+                    return vec![line];
+                };
+                (picture, if large { days(points) } else { Vec::new() })
             }
             // What is under it stays where it is.
-            Err(NoTrend::Coming) => NO_CHART,
+            Err(NoTrend::Coming) => (NO_CHART, Vec::new()),
             Err(_) => return vec![line],
         };
         let picture = Kind::Picture {
             picture: Picture::Sent { picture },
-            caption: String::new(),
-            large: false,
-            spots: Vec::new(),
+            caption: match large {
+                true => "点图上的一处，看那一天的汇率".into(),
+                false => String::new(),
+            },
+            large,
+            spots,
         };
         vec![line, node("chart", picture)]
+    }
+
+    fn chart(&mut self, trend: &Trend) -> Option<PictureId> {
+        let shown = (trend.rates(), self.marked, self.chosen.large);
+        if self.charted != shown {
+            let size = if shown.2 { chart::LARGE } else { chart::SMALL };
+            let png = chart::draw(&shown.0, trend.mean, shown.1, size)?;
+            self.pictures.put(&self.remote, CHART, png);
+            self.charted = shown;
+        }
+        Some(CHART)
+    }
+
+    /// The others under the large line, where there is room for one line of them. They keep their places when another of
+    /// them is the answer.
+    fn other(&self) -> Option<Node> {
+        let now = self.row_of(self.pairs.first()?);
+        let mut all: Vec<Money> = self.pairs.iter().map(|p| self.row_of(p)).collect();
+        let place = |m: &Money| self.chosen.common.iter().position(|c| c == m);
+        all.sort_by_key(|m| place(m).unwrap_or(usize::MAX));
+        if let Some(at) = all
+            .iter()
+            .position(|m| *m == now)
+            .filter(|at| *at >= MAX_OPTIONS)
+        {
+            all.swap(at, MAX_OPTIONS - 1);
+        }
+        all.truncate(MAX_OPTIONS);
+        if all.len() < 2 {
+            return None;
+        }
+        let choice = Kind::Choice {
+            label: String::new(),
+            options: all.iter().map(|m| button(m.code, m.code)).collect(),
+            chosen: now.code.into(),
+            enabled: true,
+            arrows: false,
+        };
+        Some(node("other", choice))
     }
 
     /// The other pairs, a line of them after the other. Where the last line has room there is the way to more, so that the
@@ -857,14 +871,27 @@ impl Panel {
 const MORE: &str = "more";
 const ORDER_ROW: &str = "order";
 
-/// Until the window is there.
-fn going() -> Tree {
-    let actions = vec![action("panel", "改用小面板", "ctrl+o")];
-    column(vec![
-        text("going", TextStyle::Body, "正在打开大窗口…"),
-        node("coming", Kind::Progress { value: None }),
-        node("actions", Kind::Actions { actions }),
-    ])
+/// Keep both endpoints selectable when there are more rates than strips.
+fn days(count: usize) -> Vec<Spot> {
+    let strips = count.min(MAX_SPOTS);
+    let width = 1.0 / strips.max(1) as f32;
+    let strip = |i: usize| {
+        let x = i as f32 * width;
+        let at = match i {
+            0 => 0,
+            _ if i + 1 == strips => count - 1,
+            _ => chart::nearest(count, x + width / 2.0, chart::LARGE),
+        };
+        Spot {
+            id: at.to_string(),
+            x,
+            y: 0.0,
+            width: ((i + 1) as f32 * width).min(1.0) - x,
+            height: 1.0,
+            round: false,
+        }
+    };
+    (0..strips).map(strip).collect()
 }
 
 /// What is said of a part that is no amount and no currency.
@@ -894,14 +921,12 @@ fn button(id: &str, label: &str) -> RowButton {
 }
 
 fn press(id: &str, label: &str) -> Node {
-    let label = label.into();
-    let (enabled, strong) = (true, false);
     node(
         id,
         Kind::Button {
-            label,
-            enabled,
-            strong,
+            label: label.into(),
+            enabled: true,
+            strong: false,
         },
     )
 }

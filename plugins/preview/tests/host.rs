@@ -8,7 +8,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{press, shows, until, windows, SOON};
+use common::{press, shows, switch, tree, until, windows, SOON};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, Run};
@@ -115,39 +115,12 @@ fn drop_file(run: &mut Run, path: &Path) {
     run.tell(|h| h.drop_files("file", vec![file]));
 }
 
-/// Has Space do nothing.
-fn off(run: &mut Run) {
-    let id = "on".into();
-    run.tell(|h| h.event(Event::Switched { id, on: false }));
-    let is_off = |t: &Tree| {
-        let on = t.find("on").map(|n| &n.kind);
-        matches!(on, Some(Kind::Toggle { on: false, .. }))
-    };
-    tree(run, is_off);
-}
-
-/// The first tree that is as `enough` says.
-fn tree(run: &mut Run, enough: impl Fn(&Tree) -> bool) -> Tree {
-    let is_it = |a: &Action| matches!(a, Action::Ui(tree) if enough(tree));
-    match run.wait(SOON, is_it) {
-        Action::Ui(tree) => tree,
-        _ => unreachable!(),
-    }
-}
-
 #[test]
 fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let exe = build("preview");
     let here = (std::process::id(), birth(std::process::id()).unwrap());
     // One that is not there yet: it is removed with what is in it.
-    let folder = (0..)
-        .map(|n| std::env::temp_dir().join(format!("preview-host-{}-{n}", std::process::id())))
-        .find(|folder| match std::fs::create_dir(folder) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-            Err(e) => panic!("{}: {e}", folder.display()),
-        })
-        .unwrap();
+    let folder = common::folder::create("host");
     let file = |name: &str, bytes: &[u8]| {
         let path = folder.join(name);
         std::fs::write(&path, bytes).unwrap();
@@ -190,10 +163,10 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     assert!(view.find("understood").is_some());
     assert!(view.find("retry").is_none(), "it hears the keys");
     let id = "understood".into();
-    run.tell(|h| h.event(Event::Clicked { id }));
-    tree(&mut run, |t| t.find("trouble").is_none());
+    let received = run.tell(|h| h.event(Event::Clicked { id }));
+    tree(&mut run, &received, |t| t.find("trouble").is_none());
     // Whoever uses this computer meanwhile may press Space.
-    off(&mut run);
+    switch(&mut run, "on", false);
     until("none waits", SOON, || gone(&[waits]));
     let began = Instant::now();
     drop_file(&mut run, &large);
@@ -225,7 +198,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     // The preview breaks: that is said, and the next file is shown by a new one.
     let preview = preview_of(plugin);
     end(preview);
-    tree(&mut run, |t| says(t, "broken").contains("意外结束"));
+    tree(&mut run, &[], |t| says(t, "broken").contains("意外结束"));
     until("all it started ends with it", SOON, || {
         started_by(preview).is_empty()
     });
@@ -285,7 +258,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
 
     // The plug-in itself breaks.
     let (mut run, _) = Run::open(&exe, Record::Empty);
-    off(&mut run);
+    switch(&mut run, "on", false);
     drop_file(&mut run, &large);
     let plugin = started_by(here)[0];
     let preview = preview_of(plugin);

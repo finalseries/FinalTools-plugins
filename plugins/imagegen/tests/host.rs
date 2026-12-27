@@ -294,11 +294,25 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
         &format!("a 4K JPEG of {:.1} MB", large.len() as f64 / 1e6),
         || s.tell(|h| h.http(request, outcome, body.into_bytes())),
     );
-    assert!(actions.iter().any(
-        |a| matches!(a, Action::Write { name, bytes, .. } if name.ends_with(".jpg") && bytes.len() > large.len())
-    ));
+    let write = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Write {
+                request,
+                name,
+                bytes,
+                ..
+            } if name.ends_with(".jpg") && bytes.len() > large.len() => Some(*request),
+            _ => None,
+        })
+        .expect("the JPEG is written");
     assert!(tiles(&actions)[0].picture.is_some());
     save(&mut s, actions, &mut record);
+    let actions = s.tell(|h| h.written(write, Ok(PathBuf::from("actual-name.jpg"))));
+    save(&mut s, actions, &mut record);
+    let length = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+    let head: serde_json::Value = serde_json::from_slice(&record[4..4 + length]).unwrap();
+    assert_eq!(head["entries"][0]["file"], "actual-name.jpg");
     println!(
         "record: {} KB; private memory: {} MB",
         record.len() / 1024,

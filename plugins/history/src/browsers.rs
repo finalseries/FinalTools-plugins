@@ -19,8 +19,6 @@ pub struct Browser {
     pub engine: Engine,
     /// Where its profiles are.
     data: Place,
-    /// Its program, in one of the folders that programs are installed in.
-    exe: &'static str,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -31,30 +29,27 @@ enum Place {
     Roaming(&'static str),
 }
 
-const fn chromium(name: &'static str, data: &'static str, exe: &'static str) -> Browser {
+const fn chromium(name: &'static str, data: &'static str) -> Browser {
     Browser {
         name,
         engine: Engine::Chromium,
         data: Place::Local(data),
-        exe,
     }
 }
 
-const fn opera(name: &'static str, data: &'static str, exe: &'static str) -> Browser {
+const fn opera(name: &'static str, data: &'static str) -> Browser {
     Browser {
         name,
         engine: Engine::Chromium,
         data: Place::Roaming(data),
-        exe,
     }
 }
 
-const fn firefox(name: &'static str, data: &'static str, exe: &'static str) -> Browser {
+const fn firefox(name: &'static str, data: &'static str) -> Browser {
     Browser {
         name,
         engine: Engine::Firefox,
         data: Place::Roaming(data),
-        exe,
     }
 }
 
@@ -62,26 +57,26 @@ const fn firefox(name: &'static str, data: &'static str, exe: &'static str) -> B
 /// after it.
 #[rustfmt::skip]
 pub static BROWSERS: &[Browser] = &[
-    chromium("Chrome", r"Google\Chrome\User Data", r"Google\Chrome\Application\chrome.exe"),
-    chromium("Edge", r"Microsoft\Edge\User Data", r"Microsoft\Edge\Application\msedge.exe"),
-    firefox("Firefox", r"Mozilla\Firefox", r"Mozilla Firefox\firefox.exe"),
-    chromium("Brave", r"BraveSoftware\Brave-Browser\User Data", r"BraveSoftware\Brave-Browser\Application\brave.exe"),
-    chromium("Vivaldi", r"Vivaldi\User Data", r"Vivaldi\Application\vivaldi.exe"),
-    opera("Opera", r"Opera Software\Opera Stable", r"Opera\opera.exe"),
-    opera("Opera GX", r"Opera Software\Opera GX Stable", r"Opera GX\opera.exe"),
-    chromium("夸克", r"Quark\User Data", r"Quark\quark.exe"),
-    chromium("ego lite", r"Citro Labs\ego lite\User Data", r"Citro Labs\ego lite\Application\ego.exe"),
-    chromium("Yandex", r"Yandex\YandexBrowser\User Data", r"Yandex\YandexBrowser\Application\browser.exe"),
-    chromium("Chromium", r"Chromium\User Data", r"Chromium\Application\chrome.exe"),
-    chromium("Chrome Beta", r"Google\Chrome Beta\User Data", r"Google\Chrome Beta\Application\chrome.exe"),
-    chromium("Chrome Dev", r"Google\Chrome Dev\User Data", r"Google\Chrome Dev\Application\chrome.exe"),
-    chromium("Chrome Canary", r"Google\Chrome SxS\User Data", r"Google\Chrome SxS\Application\chrome.exe"),
-    chromium("Edge Beta", r"Microsoft\Edge Beta\User Data", r"Microsoft\Edge Beta\Application\msedge.exe"),
-    chromium("Edge Dev", r"Microsoft\Edge Dev\User Data", r"Microsoft\Edge Dev\Application\msedge.exe"),
-    chromium("Edge Canary", r"Microsoft\Edge SxS\User Data", r"Microsoft\Edge SxS\Application\msedge.exe"),
-    firefox("Zen", "zen", r"Zen Browser\zen.exe"),
-    firefox("LibreWolf", "librewolf", r"LibreWolf\librewolf.exe"),
-    firefox("Waterfox", "Waterfox", r"Waterfox\waterfox.exe"),
+    chromium("Chrome", r"Google\Chrome\User Data"),
+    chromium("Edge", r"Microsoft\Edge\User Data"),
+    firefox("Firefox", r"Mozilla\Firefox"),
+    chromium("Brave", r"BraveSoftware\Brave-Browser\User Data"),
+    chromium("Vivaldi", r"Vivaldi\User Data"),
+    opera("Opera", r"Opera Software\Opera Stable"),
+    opera("Opera GX", r"Opera Software\Opera GX Stable"),
+    chromium("夸克", r"Quark\User Data"),
+    chromium("ego lite", r"Citro Labs\ego lite\User Data"),
+    chromium("Yandex", r"Yandex\YandexBrowser\User Data"),
+    chromium("Chromium", r"Chromium\User Data"),
+    chromium("Chrome Beta", r"Google\Chrome Beta\User Data"),
+    chromium("Chrome Dev", r"Google\Chrome Dev\User Data"),
+    chromium("Chrome Canary", r"Google\Chrome SxS\User Data"),
+    chromium("Edge Beta", r"Microsoft\Edge Beta\User Data"),
+    chromium("Edge Dev", r"Microsoft\Edge Dev\User Data"),
+    chromium("Edge Canary", r"Microsoft\Edge SxS\User Data"),
+    firefox("Zen", "zen"),
+    firefox("LibreWolf", "librewolf"),
+    firefox("Waterfox", "Waterfox"),
 ];
 
 /// One profile of a browser: a history of its own.
@@ -92,28 +87,31 @@ pub struct Source {
     pub profile: String,
     /// The database.
     pub file: PathBuf,
-    /// The browser's program, if it was found: its icon stands for the browser.
-    pub exe: Option<PathBuf>,
+}
+
+impl Source {
+    /// The database with the pictures of the sites, beside the history.
+    pub fn icons(&self) -> PathBuf {
+        self.file.with_file_name(match self.browser.engine {
+            Engine::Chromium => "Favicons",
+            Engine::Firefox => "favicons.sqlite",
+        })
+    }
 }
 
 /// The folders to look in.
 pub struct Folders {
     pub local: PathBuf,
     pub roaming: PathBuf,
-    pub programs: Vec<PathBuf>,
 }
 
 impl Folders {
     /// The person's.
     pub fn own() -> Folders {
         let of = |name| std::env::var_os(name).map(PathBuf::from);
-        let local = of("LOCALAPPDATA").unwrap_or_default();
-        let programs = [of("ProgramFiles"), of("ProgramFiles(x86)")];
-        let own = [local.clone(), local.join("Programs")];
         Folders {
+            local: of("LOCALAPPDATA").unwrap_or_default(),
             roaming: of("APPDATA").unwrap_or_default(),
-            programs: programs.into_iter().flatten().chain(own).collect(),
-            local,
         }
     }
 
@@ -127,8 +125,6 @@ impl Folders {
             Place::Local(path) => self.local.join(path),
             Place::Roaming(path) => self.roaming.join(path),
         };
-        let exes = self.programs.iter().map(|p| p.join(browser.exe));
-        let exe = exes.into_iter().find(|exe| exe.is_file());
         let found = match browser.engine {
             Engine::Chromium => chromium_profiles(&data),
             Engine::Firefox => firefox_profiles(&data),
@@ -137,7 +133,6 @@ impl Folders {
             browser,
             profile,
             file,
-            exe: exe.clone(),
         };
         found.into_iter().map(source).collect()
     }
@@ -209,7 +204,6 @@ mod tests {
         Folders {
             local: at.join("local"),
             roaming: at.join("roaming"),
-            programs: vec![at.join("programs"), at.join("local")],
         }
     }
 
@@ -224,18 +218,13 @@ mod tests {
         let names =
             r#"{"profile":{"info_cache":{"Default":{"name":"工作"},"Profile 2":{"name":" "}}}}"#;
         folder.write(&data.join("Local State"), names.as_bytes());
-        let exe = folder
-            .path()
-            .join(r"local\Google\Chrome\Application\chrome.exe");
-        folder.write(&exe, b"");
 
         let found = folders(folder.path()).sources();
         let names: Vec<&str> = found.iter().map(|s| s.profile.as_str()).collect();
         assert_eq!(names, ["工作", "Profile 2", "Profile 10"]);
         assert_eq!(found[1].file, data.join(r"Profile 2\History"));
-        assert!(found
-            .iter()
-            .all(|s| s.browser.name == "Chrome" && s.exe.as_ref() == Some(&exe)));
+        assert_eq!(found[1].icons(), data.join(r"Profile 2\Favicons"));
+        assert!(found.iter().all(|s| s.browser.name == "Chrome"));
     }
 
     #[test]
@@ -246,10 +235,7 @@ mod tests {
         folder.write(&data.join(r"Default\History"), b"");
         folder.write(&data.join("Local State"), b"{ not json");
         let found = folders(folder.path()).sources();
-        assert_eq!(
-            (found[0].profile.as_str(), &found[0].exe),
-            ("Default", &None)
-        );
+        assert_eq!(found[0].profile, "Default");
     }
 
     #[test]

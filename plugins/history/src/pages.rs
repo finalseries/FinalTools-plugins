@@ -270,8 +270,7 @@ pub fn shown(url: &str) -> String {
     let (address, tail) = parts(url);
     let address = address.strip_prefix("www.").unwrap_or(address);
     let address = decoded(address) + &decoded(tail);
-    let length = address.trim_end_matches('/').len();
-    address[..length].to_string()
+    address.trim_end_matches('/').to_owned()
 }
 
 fn bare(url: &str) -> &str {
@@ -326,7 +325,6 @@ pub mod tests {
             browser: BROWSERS.iter().find(|b| b.name == browser).unwrap(),
             profile: profile.into(),
             file: format!(r"C:\{browser}\{profile}\History").into(),
-            exe: Some(format!(r"C:\{browser}.exe").into()),
         }
     }
 

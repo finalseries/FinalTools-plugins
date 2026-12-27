@@ -365,7 +365,7 @@ impl Machine {
             (active.view, active.place) = (said.view, said.place);
             (active.other, active.moving) = (None, None);
             return match said.first {
-                Some(item) => self.show(item, said.selected),
+                Some(item) => Self::show(active, item, said.selected),
                 None => self.close(),
             };
         }
@@ -390,7 +390,7 @@ impl Machine {
             if !said.busy || active.moving.is_some_and(|m| m.there) {
                 active.moving = None;
             }
-            return self.show(item, said.selected);
+            return Self::show(active, item, said.selected);
         }
         let Some(moving) = &mut active.moving else {
             // Nothing is selected in the same place: what is shown stays.
@@ -410,11 +410,7 @@ impl Machine {
         Vec::new()
     }
 
-    /// In the preview there is.
-    fn show(&mut self, item: Item, selected: u32) -> Vec<Effect> {
-        let Some(active) = &mut self.active else {
-            return Vec::new();
-        };
+    fn show(active: &mut Active, item: Item, selected: u32) -> Vec<Effect> {
         let before = std::mem::replace(&mut active.selected, selected);
         if active.item.id != item.id {
             active.item = item.clone();

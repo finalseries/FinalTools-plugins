@@ -35,12 +35,14 @@ impl Desk {
 
     /// Asks for a place in the system's own window, and writes the file there.
     pub(super) fn export(&mut self, format: Format, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settle(cx) {
-            // The view tells what came of it when this is over.
-            self.focus_page(window, cx);
-            return cx.defer_in(window, move |desk, window, cx| {
-                desk.export(format, window, cx)
-            });
+        match self.settle(window, cx) {
+            Settlement::Blocked => return,
+            Settlement::Finished => {
+                return cx.defer_in(window, move |desk, window, cx| {
+                    desk.export(format, window, cx)
+                });
+            }
+            Settlement::Idle => {}
         }
         if self.question.is_some() {
             // What was typed did not go in, and there is a question about it.

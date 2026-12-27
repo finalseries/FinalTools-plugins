@@ -118,7 +118,7 @@ mod tests {
         let mut bad = (2u32).to_le_bytes().to_vec();
         bad.extend_from_slice(&[0xff, 0xfe]);
         assert_eq!(from_plugin(&bad).err(), Some(Error::Utf8));
-        let frame = encode(&ToPlugin::Open { api: 1, record: None }, &[]);
+        let frame = encode(&ToPlugin::Open { api: 1, record: None, app: None }, &[]);
         assert_eq!(from_plugin(&frame).err(), Some(Error::Json), "a host message is not a plug-in message");
         let frame = encode(&FromPlugin::Close, &[]);
         assert_eq!(from_plugin(&frame).unwrap().0, FromPlugin::Close);

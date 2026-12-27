@@ -13,7 +13,7 @@ use image::{Frame, RgbaImage};
 use lopdf::ObjectId;
 
 use super::paper::Leaf;
-use super::press::{Done, Job, Shot};
+use super::press::{Done, Job, Key, Shot};
 use super::view::{tuple, Drag, PdfView, Tool};
 use crate::desk::tools::{icon, tip};
 use crate::word::Moved;
@@ -99,6 +99,22 @@ impl PdfView {
     /// A thread has done something.
     pub(super) fn came(&mut self, done: Done, cx: &mut Context<Self>) {
         match done {
+            Done::Unavailable => {
+                self.waiting = None;
+                self.tell("无法启动 PDF 处理线程，请重新打开文件", true, cx);
+            }
+            Done::Failed(key) => {
+                let (rev, why) = match key {
+                    Key::Draw(shot) => (shot.rev, "无法显示"),
+                    Key::Read(rev) => (rev, "无法读取文字，不能完成查找"),
+                };
+                if let Some(n) = self.paper.leaves().iter().position(|l| l.rev == rev) {
+                    if matches!(key, Key::Read(_)) {
+                        self.waiting = None;
+                    }
+                    self.tell(format!("PDF 第 {} 页{why}", n + 1), true, cx);
+                }
+            }
             Done::Drawn(shot, pixels) => {
                 let leaf = self.paper.leaves().iter().find(|l| l.rev == shot.rev);
                 let pixels = RgbaImage::from_raw(shot.area.2, shot.area.3, pixels);
@@ -115,12 +131,12 @@ impl PdfView {
                 }
             }
             Done::Read(rev, text, index) => {
-                let near = self.paper.leaves().iter().position(|l| l.rev == rev);
-                if near.is_some_and(|n| self.near.contains(&n)) {
+                let page = self.paper.leaves().iter().position(|l| l.rev == rev);
+                if page.is_some_and(|n| self.near.contains(&n)) {
                     self.texts.entry(rev).or_insert_with(|| text.into());
                 }
-                self.indexes.insert(rev, index);
-                self.read(cx);
+                self.indexed(rev, index, page);
+                self.resume_find(cx);
                 cx.emit(Moved);
             }
         }
@@ -222,7 +238,7 @@ impl PdfView {
                 })
             });
         }
-        self.look_for();
+        self.look_for(cx);
         self.shots.now += 1;
         let sharp = window.scale_factor();
         let even = |n: f32| (n * sharp).round() / sharp;
@@ -269,7 +285,7 @@ impl PdfView {
                 }
             }
         }
-        if !self.finding.is_empty() {
+        if !self.finding.is_empty() && self.press.can_search(self.paper.leaves()) {
             let rest = self.paper.leaves().iter();
             let rest = rest.filter(|l| !self.indexes.contains_key(&l.rev));
             jobs.extend(rest.take(16).map(|l| Job::Read(l.rev, l.source())));

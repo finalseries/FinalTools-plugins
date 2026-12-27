@@ -2,9 +2,9 @@
 //! Home Assistant sends the browser back to an address of this computer that is there for as long as that takes (OAuth 2
 //! with PKCE; for Home Assistant a program is an address, and one of the computer the browser is on is good).
 
-use std::io::{BufReader, ErrorKind, Write};
+use std::io::{BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::time::{Duration, Instant};
 
 use ring::digest::{digest, SHA256};
@@ -193,26 +193,18 @@ impl Login {
         let (tx, came) = channel();
         loop {
             // A browser opens connections it may never use: each is waited for on its own.
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let (tx, state) = (tx.clone(), self.state.clone());
-                    std::thread::spawn(move || hear(stream, &state, &tx));
-                    continue;
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                // One that was gone before it was taken.
-                Err(_) => {}
+            if let Ok((stream, _)) = self.listener.accept() {
+                let (tx, state) = (tx.clone(), self.state.clone());
+                std::thread::spawn(move || hear(stream, &state, &tx));
+                continue;
             }
-            match came.recv_timeout(LOOK) {
-                Ok((code, stream)) => {
-                    let account = self.exchange(&code);
-                    match &account {
-                        Ok(_) => tell(stream, 200, "已登录", "可以关掉这一页，回到 FinalTools。"),
-                        Err(e) => tell(stream, 502, "没有登录成功", e.says()),
-                    }
-                    return account;
+            if let Ok((code, stream)) = came.recv_timeout(LOOK) {
+                let account = self.exchange(&code);
+                match &account {
+                    Ok(_) => tell(stream, 200, "已登录", "可以关掉这一页，回到 FinalTools。"),
+                    Err(e) => tell(stream, 502, "没有登录成功", e.says()),
                 }
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
+                return account;
             }
             if stop() {
                 return Err(Failed::Stopped);
@@ -364,7 +356,7 @@ pub mod tests {
         page
     }
 
-    fn of(page: &str, name: &str) -> Option<String> {
+    pub(crate) fn of(page: &str, name: &str) -> Option<String> {
         asked(page.split_once('?').unwrap().1, name)
     }
 

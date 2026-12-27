@@ -13,7 +13,7 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions,
 };
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, POINT};
 
 use crate::desk::{Begin, Desk};
 use crate::mail::Mail;
@@ -25,8 +25,8 @@ enum Ask {
     /// The plug-in was chosen. Its folder comes with it.
     Show(PathBuf, bool),
     Theme(bool),
-    /// Keep what is not saved. The answer says that it is kept.
-    Keep(mpsc::Sender<()>),
+    /// True only if every window kept its latest changes.
+    Keep(mpsc::Sender<bool>),
 }
 
 static MAIL: Mutex<Option<Mail<Ask>>> = Mutex::new(None);
@@ -59,7 +59,11 @@ impl Plugin for Guest {
         let (tx, rx) = mpsc::channel();
         Guest::send(Ask::Keep(tx));
         // FinalTools waits two seconds.
-        let _ = rx.recv_timeout(Duration::from_millis(1700));
+        match rx.recv_timeout(Duration::from_millis(1700)) {
+            Ok(true) => {}
+            Ok(false) => eprintln!("退出时有草稿未能保存"),
+            Err(_) => eprintln!("退出时未能确认草稿是否保存"),
+        }
     }
 }
 
@@ -90,7 +94,7 @@ pub fn run() {
     let mail = Mail::default();
     *MAIL.lock().unwrap_or_else(PoisonError::into_inner) = Some(mail.clone());
     std::thread::spawn(|| ft_plugin_guest::run::<Guest>());
-    serve(mail);
+    start(mail, |_| ());
 }
 
 /// Runs it without FinalTools, for work on it.
@@ -105,10 +109,6 @@ pub fn run_alone(folder: PathBuf, dark: bool, files: Vec<PathBuf>) {
             open(Begin::File(file), cx);
         }
     });
-}
-
-fn serve(mail: Mail<Ask>) {
-    start(mail, |_| ());
 }
 
 fn start(mail: Mail<Ask>, first: impl FnOnce(&mut App) + 'static) {
@@ -162,19 +162,35 @@ fn answer(ask: Ask, cx: &mut AsyncApp) {
         }
         Ask::Theme(dark) => {
             theme::set_dark(dark);
-            for desk in cx.global::<Shared>().desks.clone() {
+            let Some(shared) = cx.try_global::<Shared>() else {
+                return;
+            };
+            for desk in shared.desks.clone() {
                 let _ = desk.update(cx, |desk, window, cx| desk.retint(window, cx));
             }
         }
         Ask::Keep(done) => {
+            let mut kept = true;
             if cx.has_global::<Shared>() {
                 for desk in cx.global::<Shared>().desks.clone() {
-                    let _ = desk.update(cx, |desk, _, cx| desk.keep(cx));
+                    kept &= desk
+                        .update(cx, |desk, _, cx| desk.keep_latest(cx))
+                        .unwrap_or(false);
                 }
             }
-            let _ = done.send(());
+            let _ = done.send(kept);
         }
     });
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn a_theme_before_the_first_window_needs_no_store(cx: &mut gpui::TestAppContext) {
+    let mut app = cx.to_async();
+    answer(Ask::Theme(true), &mut app);
+    assert!(theme::dark());
+    assert!(!cx.update(|cx| cx.has_global::<Shared>()));
+    answer(Ask::Theme(false), &mut app);
 }
 
 /// The window that has a file open, other than the one that asks.
@@ -255,32 +271,5 @@ pub fn put_words(window: &Window, below: Point<Pixels>) {
 
 /// The icon, and a title bar as dark as the rest: the system's own setting may be another than FinalTools'.
 pub fn dress(window: &Window) {
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    let Some(hwnd) = handle_of(window) else {
-        return;
-    };
-    let dark = i32::from(theme::dark());
-    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
-    // icon is made once for a window and ends with the process.
-    unsafe {
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of_val(&dark) as u32,
-        );
-        let has = SendMessageW(hwnd, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 == 0 {
-            let png = include_bytes!("window.png");
-            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
-            if let Ok(icon) = icon {
-                for which in [ICON_BIG, ICON_SMALL] {
-                    let icon = LPARAM(icon.0 as isize);
-                    SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-                }
-            }
-        }
-    }
+    own_window::dress(window, theme::dark(), include_bytes!("window.png"));
 }

@@ -1,14 +1,36 @@
 //! The preview's windows, seen from outside: they are another process's.
 #![allow(dead_code)]
 
+pub(super) mod folder;
+
 use std::time::{Duration, Instant};
 
+use ft_plugin_guest::core::ui::{Event, Kind, Tree};
+use ft_plugin_run::host::Action;
+use ft_plugin_run::Run;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_APP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const SOON: Duration = Duration::from_secs(10);
+
+/// The UI can arrive on either side of the host's Done message.
+pub fn tree(run: &mut Run, received: &[Action], enough: impl Fn(&Tree) -> bool) {
+    let matches = |a: &Action| matches!(a, Action::Ui(tree) if enough(tree));
+    if !received.iter().any(matches) {
+        run.wait(SOON, matches);
+    }
+}
+
+pub fn switch(run: &mut Run, id: &str, on: bool) {
+    let received = run.tell(|h| h.event(Event::Switched { id: id.into(), on }));
+    tree(
+        run,
+        &received,
+        |t| matches!(t.find(id).map(|n| &n.kind), Some(Kind::Toggle { on: value, .. }) if *value == on),
+    );
+}
 
 pub fn nap(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
@@ -53,7 +75,7 @@ pub fn is_seen(window: HWND) -> bool {
     }
 }
 
-fn all(within: Option<HWND>, class: PCWSTR) -> Vec<HWND> {
+pub(super) fn all(within: Option<HWND>, class: PCWSTR) -> Vec<HWND> {
     let mut all = Vec::new();
     // SAFETY: only asks.
     while let Ok(found) =

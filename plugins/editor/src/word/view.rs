@@ -126,9 +126,11 @@ fn name() -> String {
 
 /// The caret went elsewhere: the buttons may have to show something else.
 pub struct Moved;
+pub(crate) struct PartFailed;
 
 impl EventEmitter<Changed> for WordView {}
 impl EventEmitter<Moved> for WordView {}
+impl EventEmitter<PartFailed> for WordView {}
 
 /// Reads a picture that is in a document or was copied.
 pub fn format(name: &str) -> Option<ImageFormat> {
@@ -196,6 +198,9 @@ impl WordView {
         }
         let before = self.editor.revision();
         let out = change(&mut self.editor);
+        if std::mem::take(&mut self.editor.part_failed) {
+            cx.emit(PartFailed);
+        }
         if self.editor.revision() != before {
             cx.emit(Changed);
         }
@@ -408,10 +413,8 @@ impl WordView {
             Some((q, at)) => {
                 let to = Pos::new(&q.path, q.par.shown.offset(at));
                 // Between two rows the nearest text may be the one it comes from.
-                if to == *caret && by > 0. {
-                    self.beside(true)
-                } else if to == *caret {
-                    self.beside(false)
+                if to == *caret {
+                    self.beside(by > 0.)
                 } else {
                     Some(to)
                 }
@@ -677,9 +680,6 @@ impl WordView {
 
     fn tab(&mut self, back: bool, cx: &mut Context<Self>) {
         if self.table().is_some() {
-            if self.locked {
-                return;
-            }
             self.edit(cx, |e| e.next_cell(!back));
             return;
         }
@@ -911,13 +911,15 @@ impl WordView {
             spans.into_iter().map(|(p, a, b)| (p, (a, b))).collect();
         let hits = self.hits.as_ref().map(|h| &h.2);
         let mut shots = Vec::new();
+        let mut marks = Vec::new();
         for p in self.sheet.pars.iter().filter(|p| on(p.y, p.par.h)) {
-            let place = |at: usize| p.par.shown.place(at);
+            let place = |&range| p.par.shown.place_range(range);
             let chosen = spans
                 .get(&p.path)
                 .filter(|s| s.0 < s.1 || many && self.editor.selected());
-            let chosen = chosen.map(|s| (place(s.0), place(s.1)));
+            let chosen = chosen.map(place);
             let hits = hits.and_then(|h| h.get(&p.path));
+            marks.clear();
             for l in p.par.lines.iter().filter(|l| on(p.y + l.y, l.h)) {
                 let y = p.y + l.y;
                 for &(a, b, color) in &l.backs {
@@ -930,8 +932,12 @@ impl WordView {
                         window.paint_quad(fill(rect(p.x + a, y, wide, l.h), color));
                     }
                 };
-                for &(a, b) in hits.into_iter().flatten() {
-                    mark(place(a), place(b), 0., theme::marked());
+                // Only the first visible line needs to place the paragraph's hits.
+                if let Some(hits) = hits.filter(|_| marks.is_empty()) {
+                    marks.extend(hits.iter().map(place));
+                }
+                for &(a, b) in &marks {
+                    mark(a, b, 0., theme::marked());
                 }
                 if let Some((a, b)) = chosen {
                     let color = if hits.is_some() {
@@ -1029,7 +1035,6 @@ impl WordView {
         cx.notify();
     }
 
-    /// Where the buttons of the table around the caret go: over its left corner, as far as that is on the screen.
     pub fn wide(&self) -> f32 {
         self.bounds.size.width.into()
     }

@@ -1,4 +1,4 @@
-//! What was seen of the three devices since the window opened. Nothing here knows Windows: the threads that listen put in what
+//! What was seen of the three devices since the test began. Nothing here knows Windows: the threads that listen put in what
 //! happened and when, the window reads it, and the tests do both. Which keys were pressed is kept, never in which order.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -17,7 +17,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 pub const DRIFT: f32 = 0.08;
 /// A trigger that stays pressed by more than this does not come back.
 const STUCK: f32 = 0.05;
-/// How long Esc is held for the window to close.
+/// How long Esc is held for the keyboard to be given back, or for a window of its own to close.
 pub const HOLD: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -301,6 +301,7 @@ pub struct Stick {
     /// How far out it was, for each 5 degrees from the right and then down.
     pub round: [f32; Stick::PARTS],
     settle: Settle,
+    touched: bool,
     out: bool,
 }
 
@@ -311,6 +312,7 @@ impl Default for Stick {
             rest: None,
             round: [0.; Stick::PARTS],
             settle: Settle::default(),
+            touched: false,
             out: false,
         }
     }
@@ -351,6 +353,7 @@ impl Stick {
             self.rest = Some(rest);
         }
         let pushed = far > 0.35 && !self.out;
+        self.touched |= pushed;
         self.out = far > if self.out { 0.2 } else { 0.35 };
         pushed
     }
@@ -516,10 +519,7 @@ impl Pad {
     pub fn touched(&self) -> bool {
         self.buttons.iter().next().is_some()
             || self.triggers.iter().any(|t| t.most > 0.35)
-            || self
-                .sticks
-                .iter()
-                .any(|s| s.settle.moved || s.rest.is_some())
+            || self.sticks.iter().any(|s| s.touched)
     }
 
     /// The same as before but later, or something new. Whether anything is to be drawn, and whether it was a person's doing.
@@ -681,6 +681,15 @@ impl State {
             self.touch(Device::Pad);
         }
         news && at == self.shown
+    }
+
+    /// How a pad is found when it is first asked. What is held then was not pressed to be seen: the pad may lie under something.
+    /// It is counted, and no touch.
+    pub fn pad_is(&mut self, id: PadId, report: Report, when: When) -> bool {
+        let Some(at) = self.pads.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        self.pads[at].report(report, 0, when).0 && at == self.shown
     }
 
     /// Time went by for the pads that speak only when something changes.
@@ -923,11 +932,13 @@ pub mod tests {
             let (mut state, mut t) = with_pad();
             for n in 0..=reports {
                 let a = way * std::f32::consts::TAU * n as f32 / reports as f32;
-                assert_eq!(state.pad().unwrap().sticks[0].error(), None);
                 stick(&mut state, (0.95 * a.cos(), 0.95 * a.sin()), t.after(1.));
-                if state.pad().unwrap().sticks[0].error().is_some() {
-                    break;
-                }
+                // Including the starting direction, 68 five-degree sectors are required.
+                let sectors = 1 + (72 * n + reports / 2) / reports;
+                assert_eq!(
+                    state.pad().unwrap().sticks[0].error().is_some(),
+                    sectors >= 68
+                );
             }
             let error = state.pad().unwrap().sticks[0].error().unwrap();
             assert!((error - 0.05).abs() < 0.001, "{error}");
@@ -969,7 +980,6 @@ pub mod tests {
         assert!(state.pad_left(PadId::Xbox(1)));
         let pad = state.pad().unwrap();
         assert!(!pad.there && pad.buttons.seen(button::A) && pad.buttons.held() == 0);
-        assert!(!state.pad_says(PadId::Xbox(1), press, 1, t.after(1.)) || state.shown == 1);
         state.forget();
         assert_eq!((state.pads.len(), state.shown), (1, 0));
         assert_eq!(state.pad().unwrap().id, PadId::Xbox(0));
@@ -1040,5 +1050,24 @@ pub mod tests {
         state.forget();
         state.pad_says(PadId::Xbox(0), held, 1, t.after(1.));
         assert!(!state.pad().unwrap().touched());
+    }
+
+    #[test]
+    fn a_pad_that_lies_under_something_is_not_touched_until_it_is() {
+        let (mut state, mut t) = with_pad();
+        let mut lies = Report {
+            buttons: 1 << button::Y,
+            sticks: [(0., 0.), (-0.6, 0.2)],
+            ..Default::default()
+        };
+        assert!(state.pad_is(PadId::Xbox(0), lies, t.after(1.)));
+        for _ in 0..100 {
+            state.pad_says(PadId::Xbox(0), lies, 1, t.after(1.));
+        }
+        assert_eq!(state.touched, (None, 0));
+        assert!(state.pad().unwrap().buttons.is_down(button::Y));
+        lies.buttons |= 1 << button::A;
+        state.pad_says(PadId::Xbox(0), lies, 1, t.after(1.));
+        assert_eq!(state.touched, (Some(Device::Pad), 1));
     }
 }

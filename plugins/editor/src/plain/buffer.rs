@@ -28,16 +28,26 @@ struct Change {
     when: Instant,
 }
 
+impl Change {
+    fn bytes(&self) -> usize {
+        self.gone.len() + self.new.len()
+    }
+}
+
 pub struct Buffer {
     lines: Vec<String>,
     /// Where the selection began, and where it goes on.
     pub anchor: Place,
     pub caret: Place,
     done: Vec<Change>,
+    /// Bytes of deleted and inserted text in `done` alone.
+    held: usize,
     undone: Vec<Change>,
     /// Every text gets a number, and undo goes back to the old one: equal numbers are equal texts.
     revision: u64,
     next: u64,
+    /// End of the last change in `done`, independent of where the caret has moved.
+    last_end: Option<Place>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,9 +91,11 @@ impl Buffer {
             anchor: Place::default(),
             caret: Place::default(),
             done: Vec::new(),
+            held: 0,
             undone: Vec::new(),
             revision: 0,
             next: 1,
+            last_end: None,
         }
     }
 
@@ -132,6 +144,13 @@ impl Buffer {
 
     fn put(&mut self, range: Range<Place>, text: &str) -> Place {
         let (from, to) = (range.start, range.end);
+        if from.line == to.line && !text.contains('\n') {
+            self.lines[from.line].replace_range(from.at..to.at, text);
+            return Place {
+                at: from.at + text.len(),
+                ..from
+            };
+        }
         let tail = self.lines[to.line].split_off(to.at);
         self.lines[from.line].truncate(from.at);
         let mut new = text.split('\n');
@@ -158,12 +177,14 @@ impl Buffer {
         let end = self.put(range.clone(), &text);
         (self.anchor, self.caret) = (end, end);
         self.undone.clear();
+        self.held += gone.len() + text.len();
         let numbers = (self.revision, self.next);
         self.revision = self.next;
         self.next += 1;
+        let previous_end = self.last_end.replace(end);
         // Letters typed one after the other are undone together, up to a word's end.
         if let Some(last) = self.done.last_mut() {
-            let on = after(last.from, &last.new) == range.start
+            let on = previous_end.unwrap_or_else(|| after(last.from, &last.new)) == range.start
                 && gone.is_empty()
                 && last.gone.is_empty()
                 && last.when.elapsed() < REST
@@ -186,10 +207,8 @@ impl Buffer {
             numbers,
             when: Instant::now(),
         });
-        let mut held: usize = self.done.iter().map(|c| c.gone.len() + c.new.len()).sum();
-        while held > MEMORY && self.done.len() > 1 {
-            let first = self.done.remove(0);
-            held -= first.gone.len() + first.new.len();
+        while self.held > MEMORY && self.done.len() > 1 {
+            self.held -= self.done.remove(0).bytes();
         }
     }
 
@@ -197,10 +216,13 @@ impl Buffer {
         let Some(change) = self.done.pop() else {
             return false;
         };
+        // The preceding change's end is only needed if typing resumes here.
+        self.last_end = None;
         let end = after(change.from, &change.new);
         self.put(change.from..end, &change.gone);
         (self.anchor, self.caret) = change.was;
         self.revision = change.numbers.0;
+        self.held -= change.bytes();
         self.undone.push(change);
         true
     }
@@ -211,8 +233,10 @@ impl Buffer {
         };
         let end = after(change.from, &change.gone);
         let end = self.put(change.from..end, &change.new);
+        self.last_end = Some(end);
         (self.anchor, self.caret) = (end, end);
         self.revision = change.numbers.1;
+        self.held += change.bytes();
         self.done.push(change);
         true
     }
@@ -310,9 +334,7 @@ impl Buffer {
                 let mut found = found.into_iter();
                 found.find(|r| step > 0 || r.start >= from.at)
             } else {
-                let found = found.into_iter().rev();
-                let mut found = found.filter(|r| step > 0 || r.end <= from.at);
-                found.next()
+                found.into_iter().rfind(|r| step > 0 || r.end <= from.at)
             };
             if let Some(r) = hit {
                 return Some(Place { line, at: r.start }..Place { line, at: r.end });
@@ -322,11 +344,22 @@ impl Buffer {
     }
 }
 
+// Adjacent ASCII word bytes are separate graphemes of the same class. Leave two
+// for the grapheme walk: the outer one can join a prepend or a combining mark,
+// and the inner one still establishes the word class in either direction.
+fn word_interior(bytes: impl Iterator<Item = u8>) -> usize {
+    bytes
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count()
+        .saturating_sub(2)
+}
+
 /// The next beginning of a word in a text, or the one before. `from` itself when there is none.
 pub fn word(text: &str, from: usize, forward: bool) -> usize {
     // A character as it is seen, with all that is set on it.
     let kind = |seen: &str| seen.chars().next().map_or(Class::Other, class);
     if forward {
+        let from = from + word_interior(text[from..].bytes());
         let mut rest = text[from..].grapheme_indices(true).peekable();
         let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
             return from;
@@ -338,6 +371,7 @@ pub fn word(text: &str, from: usize, forward: bool) -> usize {
         while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
         return rest.peek().map_or(text.len(), |(i, _)| from + i);
     }
+    let from = from - word_interior(text[..from].bytes().rev());
     let mut rest = text[..from].grapheme_indices(true).rev().peekable();
     while rest.next_if(|(_, c)| kind(c) == Class::Space).is_some() {}
     let Some(first) = rest.peek().map(|(_, c)| kind(c)) else {
@@ -352,19 +386,49 @@ pub fn word(text: &str, from: usize, forward: bool) -> usize {
 
 /// Where a line has `what`, which is in small letters.
 pub fn found(line: &str, what: &str) -> Vec<Range<usize>> {
+    let ranges = |text: &str, needle: &str| {
+        text.match_indices(needle)
+            .map(|(i, m)| i..i + m.len())
+            .collect()
+    };
     if what.is_empty() {
         return Vec::new();
     }
     if line.is_ascii() {
-        let low = line.to_ascii_lowercase();
-        let all = low.match_indices(what).map(|(i, m)| i..i + m.len());
-        return all.collect();
+        return ranges(&line.to_ascii_lowercase(), what);
     }
     // A sigma at the end of a word has a small letter of its own.
     let one = |c: char| if c == 'ς' { 'σ' } else { c };
     let what: String = what.chars().map(one).collect();
     let small = |c: char| c.to_lowercase().map(one);
-    let low: String = line.chars().flat_map(small).collect();
+    // Search unchanged text in place. Otherwise copy the unchanged prefix just once.
+    let changes = |c: char| {
+        if c.is_ascii() {
+            c.is_ascii_uppercase()
+        } else {
+            small(c).ne([c])
+        }
+    };
+    let Some(first) = line.find(changes) else {
+        return ranges(line, &what);
+    };
+    let mut low = String::with_capacity(line.len());
+    low.push_str(&line[..first]);
+    let mut same_boundaries = true;
+    for c in line[first..].chars() {
+        if c.is_ascii() {
+            low.push(c.to_ascii_lowercase());
+            continue;
+        }
+        for (i, letter) in small(c).enumerate() {
+            same_boundaries &= i == 0 && letter.len_utf8() == c.len_utf8();
+            low.push(letter);
+        }
+    }
+    // Match offsets are already line offsets if every character kept its byte boundaries.
+    if same_boundaries {
+        return ranges(&low, &what);
+    }
     if !low.contains(&what) {
         return Vec::new();
     }
@@ -419,6 +483,37 @@ mod tests {
     }
 
     #[test]
+    fn held_counts_only_undoable_text() {
+        let check = |b: &Buffer| {
+            let bytes: usize = b.done.iter().map(|c| c.gone.len() + c.new.len()).sum();
+            assert_eq!(b.held, bytes);
+        };
+        let mut b = Buffer::new("old");
+        b.select_all();
+        b.insert("字\r\n");
+        check(&b);
+        b.insert("a");
+        b.insert("é");
+        assert_eq!(b.done.len(), 2);
+        check(&b);
+        b.delete(false, false);
+        check(&b);
+        assert!(b.undo());
+        check(&b);
+        assert!(b.undo());
+        check(&b);
+        assert!(b.redo());
+        check(&b);
+        b.insert("!");
+        assert!(!b.redo());
+        check(&b);
+        while b.undo() {
+            check(&b);
+        }
+        assert_eq!(b.text(), "old");
+    }
+
+    #[test]
     fn undo_goes_back_to_every_text() {
         let mut dice = 9u64;
         let mut roll = |n: usize| {
@@ -455,6 +550,43 @@ mod tests {
     }
 
     #[test]
+    fn replacing_and_deleting_inside_a_line_keeps_the_tail() {
+        let mut b = Buffer::new("x\n左🙂右");
+        b.select(at(1, "左🙂".len()), false);
+        b.select(at(1, "左".len()), true);
+        b.insert("e\u{301}");
+        assert_eq!(b.text(), "x\n左e\u{301}右");
+        let end = at(1, "左e\u{301}".len());
+        assert_eq!((b.anchor, b.caret), (end, end));
+        b.delete(false, false);
+        assert_eq!(b.text(), "x\n左右");
+        assert_eq!(b.caret, at(1, "左".len()));
+        assert!(b.undo());
+        assert!(b.undo());
+        assert_eq!(b.selected(), "🙂");
+        assert_eq!(b.caret, at(1, "左".len()));
+        assert!(b.redo());
+        assert_eq!(b.text(), "x\n左e\u{301}右");
+        assert_eq!(b.caret, end);
+    }
+
+    #[test]
+    fn pasting_line_breaks_and_replacing_across_them() {
+        let mut b = Buffer::new("ab");
+        b.select(at(0, 1), false);
+        b.insert("x\r\n中\ry\n");
+        assert_eq!(b.lines(), ["ax", "中", "y", "b"]);
+        assert_eq!(b.caret, at(3, 0));
+        b.replace(at(0, 2)..at(3, 0), "!");
+        assert_eq!(b.text(), "ax!b");
+        assert_eq!(b.caret, at(0, 3));
+        assert!(b.undo());
+        assert_eq!(b.lines(), ["ax", "中", "y", "b"]);
+        assert!(b.undo());
+        assert_eq!(b.text(), "ab");
+    }
+
+    #[test]
     fn letters_typed_are_one_step() {
         let mut b = Buffer::new("");
         for c in ["h", "i", " ", "y", "o", "\n", "a"] {
@@ -466,6 +598,50 @@ mod tests {
         }
         assert_eq!(seen, ["hi yo\n", "hi yo", "hi ", ""]);
         assert_eq!(b.revision(), 0);
+    }
+
+    #[test]
+    fn typing_tracks_the_end_of_the_whole_change() {
+        let mut b = Buffer::new("left|right");
+        b.select(at(0, 4), false);
+        for (text, steps) in [
+            ("字\r\n🦊", 1),
+            ("e\u{301}", 1),
+            ("\n縮排", 1),
+            ("\r", 2),
+            ("a\nb\n", 3),
+            ("文", 4),
+        ] {
+            b.insert(text);
+            assert_eq!(b.done.len(), steps);
+            let last = b.done.last().unwrap();
+            assert_eq!(b.last_end, Some(after(last.from, &last.new)));
+        }
+        b.done.last_mut().unwrap().when -= REST;
+        b.insert("x");
+        assert!(b.undo());
+        assert_eq!(b.text(), "left字\n🦊e\u{301}\n縮排\na\nb\n文|right");
+    }
+
+    #[test]
+    fn typing_after_a_jump_undo_or_redo_uses_the_change_end() {
+        let mut b = Buffer::new("");
+        b.insert("甲\n乙");
+        let end = b.caret;
+        b.select(at(0, 0), false);
+        b.insert("x");
+        assert!(b.undo());
+        assert_eq!(b.caret, at(0, 0));
+        b.select(end, false);
+        b.insert("丙");
+        assert!(!b.redo());
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
+        assert!(b.redo());
+        b.insert("丁");
+        assert_eq!(b.text(), "甲\n乙丙丁");
+        assert!(b.undo());
+        assert_eq!(b.text(), "");
     }
 
     #[test]
@@ -483,6 +659,24 @@ mod tests {
     }
 
     #[test]
+    fn search_after_an_unchanged_prefix() {
+        assert_eq!(found("中文abc中文", "中文"), [0..6, 9..15]);
+        assert!(found("中文abc中文", "字").is_empty());
+        assert_eq!(found("字abC字abc", "abc"), [3..6, 9..12]);
+        assert_eq!(found("字σςΣσ", "ςσ"), [3..7, 7..11]);
+        assert_eq!(found("字İi字İi", "i"), [5..6, 11..12]);
+        assert_eq!(found("字K字k", "k"), [3..6, 9..10]);
+    }
+
+    #[test]
+    fn search_keeps_original_byte_ranges() {
+        assert_eq!(found("字ÉΣςσΣσ", "ςσ"), [5..9, 9..13]);
+        // Two dotted I expansions cancel the Kelvin sign's shrinkage in the total byte count.
+        assert_eq!(found("İİKİİK", "k"), [4..7, 11..14]);
+        assert!(found("İİK", "i").is_empty());
+    }
+
+    #[test]
     fn letters_that_are_longer_when_small_and_marks_on_letters() {
         assert_eq!(found("İ ABC ẞabc", "abc"), [3..6, 10..13]);
         assert_eq!(found("ΟΔΟΣ οδος", &"ΟΔΟΣ".to_lowercase()), [0..8, 9..17]);
@@ -496,6 +690,43 @@ mod tests {
         let text = "e\u{301}te\u{301} x";
         assert_eq!(word(text, 0, true), text.len() - 1);
         assert_eq!(word(text, text.len() - 2, false), 0);
+    }
+
+    #[test]
+    fn word_steps_keep_the_graphemes_at_both_ends() {
+        let run = "ab_9".repeat(1024);
+        let prefix = "\u{600}a";
+        let text = format!("{prefix}{run}\u{301}\t \r\n👩‍💻!");
+        let start = prefix.len();
+        let end = start + run.len();
+        let emoji = text.find('👩').unwrap();
+
+        // The prepend makes the first 'a' part of a non-word grapheme.
+        assert_eq!(word(&text, end, false), start);
+        assert_eq!(word(&text, start, true), emoji);
+        assert_eq!(word(&text, emoji, false), start);
+        assert_eq!(word(&text, emoji, true), text.len());
+    }
+
+    #[test]
+    fn selecting_and_deleting_a_long_word_stop_at_punctuation() {
+        let run = "abc_123".repeat(100);
+        let text = format!("({run})");
+        let mut b = Buffer::new(&text);
+        let start = at(0, 1);
+        let end = at(0, 1 + run.len());
+        b.select(end, false);
+        b.select(b.word(end, false), true);
+        assert_eq!((b.anchor, b.caret), (end, start));
+        assert_eq!(b.selected(), run);
+
+        for (from, forward) in [(start, true), (end, false)] {
+            let mut b = Buffer::new(&text);
+            b.select(from, false);
+            b.delete(forward, true);
+            assert_eq!(b.text(), "()");
+            assert_eq!((b.anchor, b.caret), (start, start));
+        }
     }
 
     #[test]

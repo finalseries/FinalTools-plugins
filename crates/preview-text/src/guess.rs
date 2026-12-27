@@ -19,18 +19,20 @@ const CHINESE: &str = "的一是不了在人有我他中大上到子和你地出
     這來個國說們為時會著過學對裡後麼沒於還發當開無經頭見動兩長樣現將與進實點種聲話兒問機給幾業間電門東氣關並內軍產萬體別處總場師書員報馬張難數車應計務邊風戰幹覺題統請愛讓認論義術結連遠資隊帶條變聯權該領傳紅決達辦運強區轉眾輕語滿寫識極黃臉錢黨設雙歷單據導網專誰讀飛觀爭組視濟離雖";
 const KOREAN: &str = "이다는을의에가고하지로어은기사리그나도시한자아대서인있를해수여정게일라과들만보부것오내전스장상동었면으원생마주구우비연세적문화모안바했학관신성공국제방중소경선계개때없";
 
-pub(crate) fn candidates(system: Encoding) -> Vec<Encoding> {
-    let mut all = vec![
-        Encoding::BIG5,
-        Encoding::GB18030,
-        Encoding::SHIFT_JIS,
-        Encoding::EUC_KR,
-        Encoding::WINDOWS_1252,
-    ];
-    if !all.contains(&system) {
-        all.insert(0, system);
-    }
-    all
+const DOUBLE: [Encoding; 4] = [
+    Encoding::BIG5,
+    Encoding::GB18030,
+    Encoding::SHIFT_JIS,
+    Encoding::EUC_KR,
+];
+
+pub(crate) fn candidates(system: Encoding) -> impl Iterator<Item = Encoding> {
+    let extra = !DOUBLE.contains(&system) && system != Encoding::WINDOWS_1252;
+    extra
+        .then_some(system)
+        .into_iter()
+        .chain(DOUBLE)
+        .chain([Encoding::WINDOWS_1252])
 }
 
 /// Of bytes that are no UTF-8, and whose last character may be cut off if they are `is_cut`. When none is clearly more
@@ -38,7 +40,7 @@ pub(crate) fn candidates(system: Encoding) -> Vec<Encoding> {
 pub(crate) fn guess(bytes: &[u8], is_cut: bool, system: Encoding) -> Encoding {
     let sample = sample(bytes, is_cut);
     let of_system = score(&sample, system);
-    let others = candidates(system).into_iter().filter(|e| *e != system);
+    let others = candidates(system).filter(|e| *e != system);
     let best = others
         .map(|e| (score(&sample, e), e))
         .max_by_key(|(score, _)| *score);
@@ -70,14 +72,7 @@ fn sample(bytes: &[u8], is_cut: bool) -> Vec<u8> {
 }
 
 fn score(sample: &[u8], encoding: Encoding) -> i32 {
-    let is_double = [
-        Encoding::BIG5,
-        Encoding::GB18030,
-        Encoding::SHIFT_JIS,
-        Encoding::EUC_KR,
-    ]
-    .contains(&encoding);
-    if is_double {
+    if DOUBLE.contains(&encoding) {
         double(sample, encoding)
     } else {
         single(sample, encoding)

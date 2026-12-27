@@ -32,7 +32,11 @@ fn deck(scale: f32) -> Div {
         .h(s(264.))
         .rounded(s(18.))
         .bg(theme::deck())
-        .shadow(vec![fall, shadow(0., 2., 5., 0x00000022), shine])
+        .shadow(vec![
+            fall,
+            shadow(0., 2., 5., gpui::rgba(0x00000022).into()),
+            shine,
+        ])
 }
 
 fn place(key: &Key, scale: f32) -> Div {
@@ -58,11 +62,7 @@ fn asleep(key: Div) -> Div {
 
 /// Without a word on it, for the start.
 pub fn small(scale: f32) -> Div {
-    let keys = KEYS.iter().map(|k| {
-        place(k, scale)
-            .bg(theme::sleep())
-            .text_color(theme::sleep_ink())
-    });
+    let keys = KEYS.iter().map(|k| place(k, scale).bg(theme::sleep()));
     deck(scale).children(keys)
 }
 
@@ -81,7 +81,7 @@ fn cap(key: &Key, state: &State, scale: f32) -> Div {
         };
         let light = BoxShadow {
             inset: true,
-            ..shadow(0., 1., 0., 0xffffff40)
+            ..shadow(0., 1., 0., gpui::rgba(0xffffff40).into())
         };
         d.bg(face).font_weight(FontWeight::MEDIUM).shadow(vec![
             shadow(0., 1.5, 2., theme::cap_line()),
@@ -97,7 +97,7 @@ fn cap(key: &Key, state: &State, scale: f32) -> Div {
             let (x, y) = (w * 0.0175, h * 0.0175);
             let sunk = BoxShadow {
                 inset: true,
-                ..shadow(0., 1., 3., 0x00000044)
+                ..shadow(0., 1., 3., gpui::rgba(0x00000044).into())
             };
             cap.left(s(EDGE + key.x * UNIT + x))
                 .top(s(EDGE + key.y * ROW + y + 1.))

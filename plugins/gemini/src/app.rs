@@ -13,6 +13,8 @@ const OPEN: Duration = Duration::from_secs(2);
 /// How often the link to one is pressed: a window that was just shown may pass over the first.
 const PRESSES: u32 = 5;
 const REST: Duration = Duration::from_secs(10);
+/// How long a model that was chosen has to be the one the page names.
+const CHOOSE: Duration = Duration::from_secs(4);
 /// How long the page has to take the question in and show its send button.
 const TAKE: Duration = Duration::from_secs(5);
 /// How long the question has to leave the box once it is sent.
@@ -64,6 +66,9 @@ pub struct Look {
     pub draft: Option<String>,
     /// Whether there is a link to a new chat.
     pub start: bool,
+    /// What the button says that opens the list of models: which one is on, in the page's language. The models' own names are
+    /// the same in all.
+    pub mode: Option<String>,
     pub buttons: Vec<Button>,
 }
 
@@ -74,6 +79,9 @@ pub trait Gemini {
     fn look(&mut self) -> Option<Look>;
     /// Presses the link to a new chat that the last look found.
     fn start(&mut self);
+    /// Opens the list of models that the last look found the button of, and chooses the one whose name has `model` in it. The
+    /// list is closed when this returns. Takes a second or two.
+    fn choose(&mut self, model: &str);
     /// Writes in the box that the last look found.
     fn write(&mut self, text: &str);
     /// Presses a button of the last look. False only when the app was asked nothing: a press it did not answer may have
@@ -87,6 +95,7 @@ pub trait Gemini {
 pub enum Step {
     Opening,
     Starting,
+    Choosing,
     Writing,
     Sent,
 }
@@ -101,6 +110,8 @@ pub enum Why {
     /// Something the person wrote is in the box.
     Draft,
     NoNewChat,
+    /// The model that is wanted is not the one that would answer.
+    NoModel,
     NotWritten,
     /// The question is in the box, but no button is known to send it.
     NoButton,
@@ -171,6 +182,13 @@ fn send_button<'a>(before: &[Button], now: &'a [Button]) -> Option<&'a Button> {
     }
 }
 
+/// The plan, as the button of the account says it: `Google Account: Name (address) Pro`, in the page's language. Empty for
+/// none, and nothing when it says something else.
+pub fn plan(button: &str) -> Option<String> {
+    let (_, plan) = button.rsplit_once([')', '）'])?;
+    Some(plan.trim().into())
+}
+
 /// The page may write a space and the end of a line in its own way, but has as many of them.
 fn same(a: &str, b: &str) -> bool {
     let plain = |s: &str| s.replace("\r\n", "\n").replace('\u{a0}', " ");
@@ -203,11 +221,12 @@ fn until(
     }
 }
 
-/// Sends `question` to a new chat. `step` hears where it is, and says whether to go on; once the button is pressed it is
+/// Sends `question` to a new chat, for the model with `model` in its name, or the one that is on when that is empty. `step` hears where it is, and says whether to go on; once the button is pressed it is
 /// not asked any more.
 pub fn send(
     g: &mut impl Gemini,
     question: &str,
+    model: &str,
     mut step: impl FnMut(Step) -> bool,
 ) -> Result<(), Why> {
     if !g.surface() {
@@ -241,25 +260,43 @@ pub fn send(
     if !opened {
         return Err(Why::NoNewChat);
     }
+    let is = |l: &Look| {
+        let on = l.mode.as_ref().is_some_and(|m| m.contains(model));
+        model.is_empty() || on
+    };
+    if !model.is_empty() {
+        let named = |l: &Look| l.mode.is_some();
+        let page = until(g, CHOOSE, &mut || step(Step::Choosing), named)?.ok_or(Why::NoModel)?;
+        if !is(&page) {
+            g.choose(model);
+            until(g, CHOOSE, &mut || step(Step::Choosing), is)?.ok_or(Why::NoModel)?;
+        }
+    }
     // A page that has just opened still gets buttons of its own.
     let mut last: Option<Vec<Button>> = None;
+    // The person may choose another model at any time.
+    let mut right = true;
     let settled = |l: &Look| {
-        let is = empty(l) && last.as_ref() == Some(&l.buttons);
+        let same = empty(l) && last.as_ref() == Some(&l.buttons);
         last = Some(l.buttons.clone());
-        is
+        right = is(l);
+        same && right
     };
-    let before = until(g, REST, &mut || step(Step::Writing), settled)?.ok_or(Why::NoNewChat)?;
+    let before = until(g, REST, &mut || step(Step::Writing), settled)?;
+    let not = if right { Why::NoNewChat } else { Why::NoModel };
+    let before = before.ok_or(not)?;
     g.write(question);
     let mut written = false;
     let taken = until(g, TAKE, &mut || step(Step::Writing), |l| {
-        written = l.draft.as_ref().is_some_and(|d| same(d, question));
-        written && send_button(&before.buttons, &l.buttons).is_some()
+        written = l.place == Place::New && l.draft.as_ref().is_some_and(|d| same(d, question));
+        right = is(l);
+        written && right && send_button(&before.buttons, &l.buttons).is_some()
     })?;
     let Some(taken) = taken else {
-        return Err(if written {
-            Why::NoButton
-        } else {
-            Why::NotWritten
+        return Err(match (written, right) {
+            (false, _) => Why::NotWritten,
+            (_, false) => Why::NoModel,
+            _ => Why::NoButton,
         });
     };
     let button = send_button(&before.buttons, &taken.buttons).ok_or(Why::NoButton)?;
@@ -270,7 +307,7 @@ pub fn send(
         return Err(Why::NoButton);
     }
     step(Step::Sent);
-    let left = |l: &Look| l.place == Place::Chat || l.draft.as_deref() == Some("");
+    let left = |l: &Look| l.draft.as_deref() == Some("");
     let gone = until(g, LEAVE, &mut || true, left)?;
     gone.map(|_| ()).ok_or(Why::Unsure)
 }
@@ -295,11 +332,17 @@ mod tests {
         /// What the person writes when the link is pressed.
         types: &'static str,
         takes: bool,
+        switch_chat: bool,
         /// What is new once something is written.
         shows: Vec<Button>,
         sends: bool,
         /// Whether it can be asked to press at all.
         presses: bool,
+        /// The models it lets be chosen.
+        models: &'static [&'static str],
+        chosen: u32,
+        /// The look before which the person has another model on, from 1; 0 for none.
+        drifts: (u32, Option<&'static str>),
         looks: Rc<Cell<u32>>,
         /// How many looks there had been at each thing that was done to the page.
         did: Vec<u32>,
@@ -324,14 +367,19 @@ mod tests {
                 place,
                 draft: Some(draft.into()),
                 start: true,
+                mode: Some("Open mode picker, currently \"Helium\"".into()),
                 buttons: vec![button(1, "Tools"), button(2, "Microphone")],
             },
             starts: 1,
             types: "",
             takes: true,
+            switch_chat: false,
             shows: vec![button(3, "Bericht verzenden")],
             sends: true,
             presses: true,
+            models: &["Helium", "Neon"],
+            chosen: 0,
+            drifts: (0, None),
             looks: Rc::default(),
             did: vec![],
             pressed: vec![],
@@ -347,6 +395,9 @@ mod tests {
 
         fn look(&mut self) -> Option<Look> {
             self.looks.set(self.looks.get() + 1);
+            if self.drifts.0 == self.looks.get() {
+                self.page.mode = self.drifts.1.map(Into::into);
+            }
             if self.loading > 0 {
                 self.loading -= 1;
                 return None;
@@ -365,9 +416,19 @@ mod tests {
             }
         }
 
+        fn choose(&mut self, model: &str) {
+            self.chosen += 1;
+            if self.models.contains(&model) {
+                self.page.mode = Some(format!("目前為「{model} 高」模式"));
+            }
+        }
+
         fn write(&mut self, text: &str) {
             self.did.push(self.looks.get());
             if self.takes {
+                if self.switch_chat {
+                    self.page.place = Place::Chat;
+                }
                 self.page.draft = Some(text.replace(' ', "\u{a0}"));
                 self.page.buttons.append(&mut self.shows);
             }
@@ -393,7 +454,62 @@ mod tests {
     }
 
     fn ask(app: &mut App) -> Result<(), Why> {
-        send(app, QUESTION, |_| true)
+        send(app, QUESTION, "", |_| true)
+    }
+
+    #[test]
+    fn never_send_a_matching_draft_in_a_different_chat() {
+        let mut app = app(Place::New, "");
+        app.switch_chat = true;
+        assert_eq!(ask(&mut app), Err(Why::NotWritten));
+        assert!(app.pressed.is_empty());
+    }
+
+    #[test]
+    fn the_model_that_is_wanted_answers_or_nothing_is_sent() {
+        let ask = |app: &mut App, model| send(app, QUESTION, model, |_| true);
+        for (model, chosen, done) in [
+            ("", 0, Ok(())),
+            ("Helium", 0, Ok(())),
+            ("Neon", 1, Ok(())),
+            ("Carbon", 1, Err(Why::NoModel)),
+        ] {
+            let mut app = app(Place::Chat, "");
+            assert_eq!(ask(&mut app, model), done);
+            assert_eq!(app.chosen, chosen);
+            assert_eq!(app.pressed.is_empty(), done.is_err());
+        }
+        let mut app = app(Place::Chat, "");
+        app.page.mode = None;
+        assert_eq!(ask(&mut app, "Neon"), Err(Why::NoModel));
+        assert!(app.pressed.is_empty() && app.chosen == 0);
+    }
+
+    #[test]
+    fn a_model_that_is_changed_on_the_way_is_not_asked() {
+        let ask = |drifts| {
+            let mut app = app(Place::Chat, "");
+            app.drifts = drifts;
+            (send(&mut app, QUESTION, "Neon", |_| true), app)
+        };
+        let press = ask((0, None)).1.did[2];
+        for mode in [None, Some("Helium")] {
+            for look in 1..=press {
+                let (done, app) = ask((look, mode));
+                let neon = app.page.mode.is_some_and(|m| m.contains("Neon"));
+                assert_eq!(app.pressed.len(), usize::from(neon), "{look}");
+                let expected = if neon { Ok(()) } else { Err(Why::NoModel) };
+                assert_eq!(done, expected, "{look}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_button_of_the_account_says_the_plan() {
+        let is = |plan: &str| Some(plan.to_string());
+        let named = |end: &str| plan(&format!("Google 帳戶：A (B) C (a@example.com){end}"));
+        assert_eq!((named(" Pro"), named(" ")), (is("Pro"), is("")));
+        assert_eq!(plan("Sign in"), None);
     }
 
     #[test]
@@ -466,7 +582,6 @@ mod tests {
         bare.shows = vec![];
         assert_eq!(ask(&mut bare), Err(Why::NoButton));
 
-        // One alone is not it for that.
         let mut other = app(Place::New, "");
         other.shows = vec![button(3, "使用全螢幕輸入模式"), button(4, "Send feedback")];
         assert_eq!(ask(&mut other), Err(Why::NoButton));
@@ -485,25 +600,18 @@ mod tests {
     }
 
     #[test]
-    fn of_several_new_buttons_the_one_that_says_so_sends() {
-        let mut app = app(Place::New, "");
-        app.shows = vec![button(3, "提示"), button(4, "傳送訊息")];
-        assert_eq!(ask(&mut app), Ok(()));
-        assert_eq!(app.pressed, ["傳送訊息"]);
-    }
-
-    #[test]
     fn the_send_button_is_known_by_its_whole_name() {
-        for name in [
-            "傳送訊息",
-            "发送",
-            "Send message",
-            "Wyślij",
-            "Gönder",
-            "Skicka",
+        for (other, name) in [
+            ("提示", "傳送訊息"),
+            ("Expand", "傳送訊息"),
+            ("Expand", "发送"),
+            ("Expand", "Send message"),
+            ("Expand", "Wyślij"),
+            ("Expand", "Gönder"),
+            ("Expand", "Skicka"),
         ] {
             let mut known = app(Place::New, "");
-            known.shows = vec![button(3, "Expand"), button(4, name)];
+            known.shows = vec![button(3, other), button(4, name)];
             assert_eq!(ask(&mut known), Ok(()), "{name}");
             assert_eq!(known.pressed, [name]);
         }
@@ -531,7 +639,7 @@ mod tests {
         for stop in 1..=whole.did[2] {
             let mut app = app(Place::Chat, "");
             let looks = app.looks.clone();
-            let done = send(&mut app, QUESTION, |_| looks.get() < stop);
+            let done = send(&mut app, QUESTION, "", |_| looks.get() < stop);
             assert_eq!(done, Err(Why::Stopped), "in look {stop}");
             assert!(app.did.iter().all(|at| *at < stop), "{:?}", app.did);
         }
@@ -542,10 +650,10 @@ mod tests {
             asked += 1;
             true
         };
-        assert_eq!(send(&mut app(Place::Chat, ""), QUESTION, all), Ok(()));
+        assert_eq!(send(&mut app(Place::Chat, ""), QUESTION, "", all), Ok(()));
         let (mut app, mut n) = (app(Place::Chat, ""), 0);
         // The last two are the one before the press and `Sent`.
-        let done = send(&mut app, QUESTION, |_| {
+        let done = send(&mut app, QUESTION, "", |_| {
             n += 1;
             n < asked - 1
         });
@@ -564,11 +672,11 @@ mod tests {
     fn it_stops_when_told_to_until_the_button_is_pressed() {
         for at in [Step::Opening, Step::Starting, Step::Writing] {
             let mut app = app(Place::Chat, "");
-            assert_eq!(send(&mut app, QUESTION, |s| s != at), Err(Why::Stopped));
+            assert_eq!(send(&mut app, QUESTION, "", |s| s != at), Err(Why::Stopped));
             assert!(app.pressed.is_empty());
         }
         let mut app = app(Place::Chat, "");
-        assert_eq!(send(&mut app, QUESTION, |s| s != Step::Sent), Ok(()));
+        assert_eq!(send(&mut app, QUESTION, "", |s| s != Step::Sent), Ok(()));
     }
 
     #[test]

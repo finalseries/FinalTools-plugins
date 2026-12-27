@@ -12,3 +12,7 @@ doctest = false
 
 [dependencies]
 gpui = { version = "=0.3.0", default-features = false }
+
+[dev-dependencies]
+# A window that is not on the screen.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }

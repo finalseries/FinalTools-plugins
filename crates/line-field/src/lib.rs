@@ -1,5 +1,10 @@
 //! A box for one line of text: what is typed, the caret, a selection, the clipboard and the input method.
 
+#[path = "../../../shared/field_text.rs"]
+mod field_text;
+#[path = "../../../shared/utf16.rs"]
+mod utf16;
+
 use std::ops::Range;
 
 use gpui::prelude::*;
@@ -9,6 +14,7 @@ use gpui::{
     Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ShapedLine,
     SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
+use utf16::{bytes, units};
 
 /// More than anybody types here, and than is read.
 const MOST: usize = 200;
@@ -114,54 +120,6 @@ impl Field {
         cx.notify();
     }
 
-    fn selection(&self) -> Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-
-    /// What is to be seen, and which part of it is composed.
-    fn shown(&self) -> (String, Range<usize>) {
-        if self.composing.is_empty() {
-            let at = self.selection().start;
-            return (self.text.clone(), at..at);
-        }
-        let mut shown = self.text.clone();
-        shown.replace_range(self.replaced.clone(), &self.composing);
-        let start = self.replaced.start;
-        (shown, start..start + self.composing.len())
-    }
-
-    /// What the input method composes from here on, in place of `range` of what is to be seen, which it names in UTF-16.
-    /// The text and the selection stay, to be there again when nothing comes of it.
-    fn compose(&mut self, range: Option<Range<usize>>, text: &str) {
-        let text = &*allowed(text, usize::MAX);
-        let (shown, composed) = self.shown();
-        let composing = !self.composing.is_empty();
-        let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
-        match named {
-            // Away from the word, which nothing came of then: the place is the one in the text without it.
-            Some(r) if composing && r.end < composed.start => self.replaced = r,
-            Some(r) if composing && r.start > composed.end => {
-                let own = |at: usize| at - composed.end + self.replaced.end;
-                self.replaced = own(r.start)..own(r.end);
-            }
-            // From here on the word is all from the first to the last of the two, with what is left of it around `text`.
-            Some(r) if composing => {
-                let all = r.start.min(composed.start)..r.end.max(composed.end);
-                // The same in the text, where the word is not.
-                let start = self.replaced.start - (composed.start - all.start);
-                let end = self.replaced.end + (all.end - composed.end);
-                self.replaced = start..end;
-                let (before, after) = (&shown[all.start..r.start], &shown[r.end..all.end]);
-                self.composing = [before, text, after].concat();
-                return;
-            }
-            Some(r) => self.replaced = r,
-            None if composing => {}
-            None => self.replaced = self.selection(),
-        }
-        self.composing = text.into();
-    }
-
     /// The word is done: `text` is in place of `range` of what is to be seen, or else of what is composed or selected.
     fn done(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
         let (shown, composed) = self.shown();
@@ -247,25 +205,9 @@ impl Field {
         cx.emit(Said::Changed);
     }
 
-    fn before(&self, at: usize) -> usize {
-        self.text[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |c| c.0)
-    }
-
-    fn after(&self, at: usize) -> usize {
-        self.text[at..]
-            .chars()
-            .next()
-            .map_or(at, |c| at + c.len_utf8())
-    }
-
     fn copy(&self, cx: &mut Context<Self>) {
         let text = &self.text[self.selection()];
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
-        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
     }
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -291,16 +233,16 @@ impl Field {
             (false, "right") if !shift && !selection.is_empty() => {
                 self.go(selection.end, false, cx);
             }
-            (false, "left") => self.go(self.before(self.caret), shift, cx),
-            (false, "right") => self.go(self.after(self.caret), shift, cx),
+            (false, "left") => self.go(self.left_of(self.caret), shift, cx),
+            (false, "right") => self.go(self.right_of(self.caret), shift, cx),
             (_, "home") | (true, "left") => self.go(0, shift, cx),
             (_, "end") | (true, "right") => self.go(end, shift, cx),
             (_, "backspace" | "delete") => {
                 if selection.is_empty() {
                     self.anchor = match (k.key.as_str(), ctrl) {
-                        ("backspace", false) => self.before(self.caret),
+                        ("backspace", false) => self.left_of(self.caret),
                         ("backspace", true) => 0,
-                        (_, false) => self.after(self.caret),
+                        (_, false) => self.right_of(self.caret),
                         (_, true) => end,
                     };
                 }
@@ -444,23 +386,6 @@ fn allowed(text: &str, room: usize) -> String {
     plain.take(room).collect()
 }
 
-/// Where the input method's place in a text, in UTF-16, is in bytes.
-fn bytes(text: &str, units: usize) -> usize {
-    let mut before = 0;
-    for (at, c) in text.char_indices() {
-        if before >= units {
-            return at;
-        }
-        before += c.len_utf16();
-    }
-    text.len()
-}
-
-/// The other way round.
-fn units(text: &str, bytes: usize) -> usize {
-    text[..bytes].encode_utf16().count()
-}
-
 impl Focusable for Field {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
@@ -532,7 +457,7 @@ impl EntityInputHandler for Field {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.compose(range, text);
+        self.update_composition(range, &allowed(text, usize::MAX));
         cx.notify();
     }
 
@@ -610,5 +535,46 @@ mod tests {
         ] {
             assert_eq!(shifted(shift, caret, wide, room), is, "{caret} in {room}");
         }
+    }
+
+    #[gpui::test]
+    fn a_line_is_no_longer_than_it_may_be(cx: &mut gpui::TestAppContext) {
+        let colors = || {
+            let [text, hint, selection, caret] = [gpui::black(); 4];
+            Colors {
+                text,
+                hint,
+                selection,
+                caret,
+            }
+        };
+        let (field, cx) = cx.add_window_view(|_, cx| Field::new("", "", 13., colors, cx));
+        field.update_in(cx, |f, w, cx| {
+            let full = "a".repeat(199);
+            f.set(&full, cx);
+            f.replace_text_in_range(Some(199..199), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
+            // Only the last character of the word is replaced.
+            f.replace_text_in_range(Some(200..201), "们", w, cx);
+            assert_eq!(f.text(), format!("{full}你"));
+            // With room for what is there in the end nothing is lost on the way.
+            let full = "a".repeat(197);
+            f.set(&full, cx);
+            f.replace_text_in_range(Some(197..197), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "甲乙丙丁", None, w, cx);
+            f.replace_text_in_range(Some(197..199), "戊", w, cx);
+            assert_eq!(f.text(), format!("{full}戊丙丁"));
+            // What was there before the word is never cut.
+            f.set(&"b".repeat(200), cx);
+            f.replace_text_in_range(Some(100..100), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "你", None, w, cx);
+            f.replace_text_in_range(Some(200..200), "好", w, cx);
+            assert_eq!(f.text(), "b".repeat(200));
+            f.set("ab", cx);
+            f.replace_text_in_range(Some(1..1), "", w, cx);
+            f.replace_and_mark_text_in_range(None, "你好", None, w, cx);
+            f.replace_text_in_range(Some(2..3), "们", w, cx);
+            assert_eq!(f.text(), "a你们b");
+        });
     }
 }

@@ -4,16 +4,20 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::finder::Told;
-use crate::kept::Look;
+use crate::kept::{Look, Source};
 use crate::keys::{Keys, Press};
 use crate::link::{Input, News, Order, Side};
+use crate::lyrics::{Song as Sung, Words};
 use crate::queue::Queued;
 use crate::sood::Server;
+use crate::stage::Nest;
+use crate::tube::{Linking, Standing};
 use crate::zones::{near, Lines, Output, Playing, Volume, Zone, Zones};
 use crate::Bell;
 
@@ -44,8 +48,12 @@ pub struct Player {
     /// How often they were set and it was not told yet what became of it.
     sets: usize,
     look: Look,
+    source: Source,
+    tube: Standing,
     /// The song that is shown, with its zone, and how many there were: the bar of one is not the next one's.
     song: (Option<Song>, u64),
+    /// The last seek bar published to FinalTools, which sends a position without a song ID.
+    pub(crate) strip_song: Option<u64>,
     /// How many are to be played, how far this one is, and how long all take. With another number, and from the start
     /// again, it is the same song after it or before it.
     place: (u64, f64, Option<f64>),
@@ -54,7 +62,26 @@ pub struct Player {
     /// How often the server was lost. What was asked for before does not come.
     losses: u64,
     told: Vec<Told>,
+    /// The window is open, which takes the pictures and what there is to say.
+    pub watched: bool,
+    /// The cover for the strip over FinalTools' input box, while there is to be one.
+    cover: Option<Cover>,
+    /// The words of this song, as [`crate::lyrics::follow`] found them.
+    words: Option<(Sung, Words)>,
     closed: bool,
+}
+
+/// The requests for the strip's covers begin here: the window counts its own from 1.
+const COVERS: u64 = 1 << 63;
+
+#[derive(Default)]
+struct Cover {
+    /// The one that is there, until the next is.
+    here: Option<Arc<Vec<u8>>>,
+    /// Of what plays, and the number it was asked for with while it is waited for.
+    key: Option<String>,
+    ask: Option<u64>,
+    asks: u64,
 }
 
 type Song = (String, Lines, Option<f64>);
@@ -70,6 +97,8 @@ struct Aim {
 
 /// The volume the person holds, and where they moved it.
 struct Held {
+    /// The zone it is in, unless that is the one that is shown.
+    zone: Option<String>,
     output: String,
     to: f64,
     /// When it got louder last.
@@ -89,7 +118,7 @@ pub struct Queue {
 #[derive(Clone)]
 pub enum Items {
     Waited,
-    Told(std::sync::Arc<Vec<Queued>>),
+    Told(Arc<Vec<Queued>>),
     /// The server does not tell them.
     None,
 }
@@ -133,11 +162,17 @@ impl Player {
             keys: None,
             sets: 0,
             look: Look::default(),
+            source: Source::default(),
+            tube: Standing::default(),
             song: (None, 0),
+            strip_song: None,
             place: (0, 0.0, None),
             pictures: Vec::new(),
             losses: 0,
             told: Vec::new(),
+            watched: false,
+            cover: None,
+            words: None,
             closed: false,
         }
     }
@@ -147,9 +182,117 @@ impl Player {
         self.chosen = output;
     }
 
+    /// The source from the time before.
+    pub fn from(&mut self, source: Source) {
+        self.source = source;
+    }
+
+    pub fn source(&self) -> Source {
+        self.source
+    }
+
+    /// How things are with YouTube, while that is the source.
+    pub fn tube(&self) -> Option<Standing> {
+        (self.source == Source::YouTube).then(|| self.tube.clone())
+    }
+
+    /// It is this computer that has something to play, which is not to end with the window.
+    pub fn plays_here(&self) -> bool {
+        self.source == Source::YouTube && self.live().is_some_and(|z| z.playing.is_some())
+    }
+
+    /// The music is to come from there.
+    pub fn switch(&mut self, source: Source) {
+        if self.source != source {
+            self.order(Order::Source(source));
+        }
+    }
+
+    /// The window to sign in with is to open. That it does is known from here on: the one with this may close at once.
+    pub fn sign_in(&mut self, nest: Option<Nest>) {
+        if !std::mem::replace(&mut self.tube.signing, true) {
+            self.order(Order::SignIn(nest));
+        }
+    }
+
+    /// A TV's code is to be asked for, or what became of the last one is forgotten. That is so from here on.
+    pub fn link(&mut self, code: Option<String>) {
+        self.tube.linking = match code {
+            Some(_) => Linking::Asks,
+            None => Linking::No,
+        };
+        self.order(Order::Link(code));
+    }
+
     /// It is over, and takes no hotkey any more.
     pub fn close(&mut self) {
         self.closed = true;
+        (self.bell)();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// From now on the cover of what plays is there for the strip.
+    pub fn want_covers(&mut self) {
+        self.cover.get_or_insert_default();
+    }
+
+    /// Whether there is to be a strip.
+    pub fn has_strip(&self) -> bool {
+        self.cover.is_some()
+    }
+
+    /// The strip's, as the server sent it.
+    pub fn cover(&self) -> Option<Arc<Vec<u8>>> {
+        self.cover.as_ref()?.here.clone()
+    }
+
+    /// The song whose words are wanted. None while they are switched off, and for a stream.
+    pub fn sung(&self) -> Option<Sung> {
+        let playing = self.live()?.playing.as_ref()?;
+        Sung::of(playing).filter(|_| self.look.lyrics)
+    }
+
+    /// The words of what plays, once they are known.
+    pub fn words(&self) -> Option<&Words> {
+        let (of, words) = self.words.as_ref()?;
+        (self.sung()? == *of).then_some(words)
+    }
+
+    /// These are the words of that song.
+    pub fn learn(&mut self, song: Sung, words: Words) {
+        self.words = Some((song, words));
+        (self.bell)();
+    }
+
+    fn follow_cover(&mut self) {
+        if self.cover.is_none() {
+            return;
+        }
+        let playing = self.live().and_then(|z| z.playing.as_ref());
+        let (live, key) = (self.live().is_some(), playing.and_then(|p| p.image.clone()));
+        let Some(cover) = &mut self.cover else { return };
+        if !live {
+            // What was on its way does not come.
+            if cover.ask.take().is_some() {
+                cover.key = None;
+                cover.here = None;
+            }
+        } else if cover.key != key {
+            cover.key = key.clone();
+            cover.ask = None;
+            match key {
+                Some(key) => {
+                    let ask = COVERS + cover.asks;
+                    (cover.asks, cover.ask) = (cover.asks + 1, Some(ask));
+                    let side = Side::Small;
+                    self.order(Order::Picture { key, side, ask });
+                }
+                None => cover.here = None,
+            }
+        }
     }
 
     pub fn news(&mut self, news: News) {
@@ -157,6 +300,14 @@ impl Player {
             return;
         }
         match news {
+            News::Source { source, output } => {
+                self.view = View::Looking;
+                (self.source, self.chosen) = (source, output);
+                self.tube = Standing::default();
+                self.words = None;
+            }
+            News::Tube(standing) => self.tube = standing,
+            News::Said { text, wrong } => self.told.push(Told { text, wrong }),
             News::Looking => self.view = View::Looking,
             News::Found { servers, failed } => self.view = View::Found { servers, failed },
             News::Waiting { server } => self.view = View::Waiting(server),
@@ -198,7 +349,16 @@ impl Player {
                 side,
                 ask,
                 picture,
-            } => self.pictures.push((key, side, ask, picture)),
+            } => match &mut self.cover {
+                Some(cover) if ask >= COVERS => {
+                    if cover.ask == Some(ask) {
+                        (cover.ask, cover.here) = (None, picture.map(Arc::new));
+                    }
+                }
+                // Nobody would take it.
+                Some(_) if !self.watched => {}
+                _ => self.pictures.push((key, side, ask, picture)),
+            },
             News::Moved { ask } => {
                 if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) {
                     self.order(Order::Keep(output.clone()));
@@ -216,9 +376,12 @@ impl Player {
                 }
             }
             News::Unkept => {
-                self.say("没能保存现在的播放区域。重新启动后，快捷键可能还是控制之前那个");
+                self.say("本机未能保存播放器设置。重新启动后可能需要重新选择设备或授权");
             }
-            News::Failed => self.say("Roon 没有执行这个操作"),
+            News::Failed => self.say(match self.source {
+                Source::Roon => "Roon 没有执行这个操作",
+                Source::YouTube => "没有执行这个操作",
+            }),
         }
         self.settle();
     }
@@ -252,6 +415,7 @@ impl Player {
             }
         }
         self.count_songs();
+        self.follow_cover();
         (self.bell)();
     }
 
@@ -327,6 +491,7 @@ impl Player {
         if self.look != look {
             self.look = look;
             self.order(Order::Look(look));
+            (self.bell)();
         }
     }
 
@@ -436,8 +601,17 @@ impl Player {
         self.live()?.outputs.iter().find(|o| o.id == output)
     }
 
-    fn volume(&self, output: &str) -> Option<&Volume> {
-        self.own(output)?.volume.as_ref()
+    /// The same of another zone, which has it still.
+    fn volume(&self, zone: Option<&str>, output: &str) -> Option<&Volume> {
+        let Some(zone) = zone else {
+            return self.own(output)?.volume.as_ref();
+        };
+        let View::Zones(zones) = &self.view else {
+            return None;
+        };
+        let zone = zones.all.iter().find(|z| z.id == zone)?;
+        let output = zone.outputs.iter().find(|o| o.id == output)?;
+        output.volume.as_ref()
     }
 
     /// Whether a volume is on its way there.
@@ -449,10 +623,12 @@ impl Player {
     /// One step louder or quieter, unless the output left the zone since the button or the bar was drawn: another zone's
     /// volume is left alone.
     pub fn nudge(&mut self, output: &str, up: bool) {
-        if self.own(output).is_none() {
-            return;
-        }
-        let Some(volume) = self.volume(output) else {
+        self.nudge_in(None, output, up);
+    }
+
+    /// The same of an output that was drawn in this zone, which may be another than the one that is shown.
+    pub fn nudge_in(&mut self, zone: Option<&str>, output: &str, up: bool) {
+        let Some(volume) = self.volume(zone, output) else {
             return;
         };
         if volume.blind() {
@@ -474,13 +650,19 @@ impl Player {
 
     /// The person holds the volume and moved it here, as a part of all there is.
     pub fn hold(&mut self, output: &str, part: f64) {
-        let Some(to) = self.volume(output).and_then(|v| v.at(part)) else {
+        self.hold_in(None, output, part);
+    }
+
+    /// The same as with [`Self::nudge_in`].
+    pub fn hold_in(&mut self, zone: Option<&str>, output: &str, part: f64) {
+        let Some(to) = self.volume(zone, output).and_then(|v| v.at(part)) else {
             return;
         };
         match &mut self.held {
             Some(held) if held.output == output && !held.free => held.to = to,
             _ => {
                 self.held = Some(Held {
+                    zone: zone.map(String::from),
                     output: output.into(),
                     to,
                     louder: None,
@@ -494,7 +676,7 @@ impl Player {
     /// Goes on towards where the volume is held: down at once, up bit by bit. To be called again while [`Self::holds`].
     pub fn follow(&mut self) {
         let Some(held) = &self.held else { return };
-        let Some(volume) = self.volume(&held.output) else {
+        let Some(volume) = self.volume(held.zone.as_deref(), &held.output) else {
             self.held = None;
             return;
         };
@@ -537,7 +719,8 @@ impl Player {
     /// The person let go of it. Nothing gets louder from here on.
     pub fn let_go(&mut self) {
         let Some(held) = self.held.take() else { return };
-        let value = self.volume(&held.output).and_then(|v| v.value);
+        let volume = self.volume(held.zone.as_deref(), &held.output);
+        let value = volume.and_then(|v| v.value);
         // What was sent last is where it will be.
         let now = self.aims.get(&held.output).map(|a| a.to).or(value);
         if now.is_some_and(|now| held.to < now) {
@@ -821,27 +1004,29 @@ mod tests {
         assert!(next(song("B", 6, None, 0.)));
     }
 
+    fn volume(value: f64, limit: i32) -> Value {
+        let mut told = zone(1, "playing", "A", 30);
+        told["outputs"][0]["volume"]["value"] = json!(value);
+        told["outputs"][0]["volume"]["soft_limit"] = json!(limit);
+        json!({"zones": [told]})
+    }
+
+    fn sent(t: &Test) -> Vec<f64> {
+        let to = |o| match o {
+            Order::Volume { to, .. } => Some(to),
+            _ => None,
+        };
+        t.ordered().into_iter().filter_map(to).collect()
+    }
+
     #[test]
     fn one_volume_at_a_time_and_never_over_the_limit() {
         let mut t = test(None);
-        let at = |value: f64| {
-            let mut told = zone(1, "playing", "A", 30);
-            told["outputs"][0]["volume"]["value"] = json!(value);
-            told["outputs"][0]["volume"]["soft_limit"] = json!(50);
-            json!({"zones": [told]})
-        };
-        let sent = |t: &Test| -> Vec<f64> {
-            let to = |o| match o {
-                Order::Volume { to, .. } => Some(to),
-                _ => None,
-            };
-            t.ordered().into_iter().filter_map(to).collect()
-        };
-        t.told("Subscribed", at(49.));
+        t.told("Subscribed", volume(49., 50));
         t.player.nudge("o1", true);
         t.player.nudge("o1", true);
         assert_eq!(sent(&t), [50.]);
-        t.told("Subscribed", at(50.));
+        t.told("Subscribed", volume(50., 50));
         t.player.nudge("o1", true);
         assert_eq!(sent(&t), [0.; 0]);
         t.player.nudge("o1", false);
@@ -856,33 +1041,20 @@ mod tests {
     #[test]
     fn a_volume_that_is_held_goes_down_at_once_and_up_bit_by_bit() {
         let mut t = test(None);
-        let at = |value: f64| {
-            let mut told = zone(1, "playing", "A", 30);
-            told["outputs"][0]["volume"]["value"] = json!(value);
-            told["outputs"][0]["volume"]["soft_limit"] = json!(60);
-            json!({"zones": [told]})
-        };
-        let sent = |t: &Test| -> Vec<f64> {
-            let to = |o| match o {
-                Order::Volume { to, .. } => Some(to),
-                _ => None,
-            };
-            t.ordered().into_iter().filter_map(to).collect()
-        };
-        t.told("Subscribed", at(30.));
+        t.told("Subscribed", volume(30., 60));
         // A bar's end is the limit, not all there is.
         t.player.hold("o1", 1.);
         assert_eq!(sent(&t), [33.]);
         t.player.follow();
         assert_eq!(sent(&t), [0.; 0]);
-        t.told("Subscribed", at(33.));
+        t.told("Subscribed", volume(33., 60));
         assert_eq!(sent(&t), [0.; 0], "not so soon");
         std::thread::sleep(AT_ONCE);
         t.player.follow();
         assert_eq!(sent(&t), [36.]);
         // Let go: that was the last.
         t.player.let_go();
-        t.told("Subscribed", at(36.));
+        t.told("Subscribed", volume(36., 60));
         std::thread::sleep(AT_ONCE);
         t.player.follow();
         assert_eq!((sent(&t), t.player.holds()), (vec![], false));
@@ -892,9 +1064,9 @@ mod tests {
         t.player.hold("o1", 0.1);
         t.player.let_go();
         assert_eq!(sent(&t), [0.; 0]);
-        t.told("Subscribed", at(15.));
+        t.told("Subscribed", volume(15., 60));
         assert_eq!(sent(&t), [6.]);
-        t.told("Subscribed", at(6.));
+        t.told("Subscribed", volume(6., 60));
         t.player.let_go();
         assert!(!t.player.holds());
     }
@@ -1095,7 +1267,7 @@ mod tests {
         assert_eq!(t.ordered(), [Order::Press { zone, what, by }]);
         assert!(t.player.hotkey(Press::Next, by));
         assert_eq!(t.ordered(), []);
-        assert_eq!(t.player.take_told()[0].text, "Roon 里没有下一首");
+        assert_eq!(t.player.take_told()[0].text, "没有下一首");
         t.player.close();
         assert!(!t.player.hotkey(Press::Play, by));
     }

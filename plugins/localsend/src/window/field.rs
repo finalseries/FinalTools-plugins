@@ -1,5 +1,10 @@
 //! A box for text, of one line or of many: what is typed, the caret, a selection, the clipboard and the input method.
 
+#[path = "../../../../shared/field_text.rs"]
+mod field_text;
+#[path = "../../../../shared/utf16.rs"]
+mod utf16;
+
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -13,6 +18,7 @@ use gpui::{
 };
 
 use super::theme;
+use utf16::{bytes, units};
 
 /// Characters of one line, and of many.
 const ONE: usize = 200;
@@ -84,10 +90,6 @@ impl Field {
         }
     }
 
-    pub fn focus(&self) -> FocusHandle {
-        self.focus.clone()
-    }
-
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -105,22 +107,6 @@ impl Field {
         cx.notify();
     }
 
-    fn selection(&self) -> Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-
-    /// What is to be seen, and which part of it is composed.
-    fn shown(&self) -> (String, Range<usize>) {
-        if self.composing.is_empty() {
-            let at = self.selection().start;
-            return (self.text.clone(), at..at);
-        }
-        let mut shown = self.text.clone();
-        shown.replace_range(self.replaced.clone(), &self.composing);
-        let start = self.replaced.start;
-        (shown, start..start + self.composing.len())
-    }
-
     /// What the input method composes from here on, in place of `range` of what is to be seen, which it names in UTF-16.
     /// The text and the selection stay, to be there again when nothing comes of it. `marked` is of the new text, also in
     /// UTF-16.
@@ -131,35 +117,10 @@ impl Field {
         marked: Option<Range<usize>>,
     ) {
         self.follow = true;
-        let marked = marked.map(|m| bytes(text, m.start)..bytes(text, m.end.max(m.start)));
-        self.marked = marked.unwrap_or(text.len()..text.len());
-        let (shown, composed) = self.shown();
-        let composing = !self.composing.is_empty();
-        let named = range.map(|r| bytes(&shown, r.start)..bytes(&shown, r.end.max(r.start)));
-        match named {
-            // Away from the word, which nothing came of then: the place is the one in the text without it.
-            Some(r) if composing && r.end < composed.start => self.replaced = r,
-            Some(r) if composing && r.start > composed.end => {
-                let own = |at: usize| at - composed.end + self.replaced.end;
-                self.replaced = own(r.start)..own(r.end);
-            }
-            // From here on the word is all from the first to the last of the two, with what is left of it around `text`.
-            Some(r) if composing => {
-                let all = r.start.min(composed.start)..r.end.max(composed.end);
-                // The same in the text, where the word is not.
-                let start = self.replaced.start - (composed.start - all.start);
-                let end = self.replaced.end + (all.end - composed.end);
-                self.replaced = start..end;
-                let (before, after) = (&shown[all.start..r.start], &shown[r.end..all.end]);
-                self.marked = before.len() + self.marked.start..before.len() + self.marked.end;
-                self.composing = [before, text, after].concat();
-                return;
-            }
-            Some(r) => self.replaced = r,
-            None if composing => {}
-            None => self.replaced = self.selection(),
-        }
-        self.composing = text.into();
+        let start = self.update_composition(range, text);
+        let selected = marked.map(|m| bytes(text, m.start)..bytes(text, m.end.max(m.start)));
+        let selected = selected.unwrap_or(text.len()..text.len());
+        self.marked = start + selected.start..start + selected.end;
     }
 
     /// The word is done: `text` is in place of `range` of what is to be seen, or else of what is composed or selected.
@@ -227,25 +188,9 @@ impl Field {
         }
     }
 
-    fn left_of(&self, at: usize) -> usize {
-        self.text[..at]
-            .char_indices()
-            .next_back()
-            .map_or(0, |c| c.0)
-    }
-
-    fn right_of(&self, at: usize) -> usize {
-        self.text[at..]
-            .chars()
-            .next()
-            .map_or(at, |c| at + c.len_utf8())
-    }
-
     fn copy(&self, cx: &mut Context<Self>) {
         let text = &self.text[self.selection()];
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
-        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.into()));
     }
 
     fn key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -534,23 +479,6 @@ impl Field {
             window.paint_quad(fill(Bounds::new(at, size(px(1.5), thin)), theme::blue()));
         }
     }
-}
-
-/// Where the input method's place in a text, in UTF-16, is in bytes.
-fn bytes(text: &str, units: usize) -> usize {
-    let mut before = 0;
-    for (at, c) in text.char_indices() {
-        if before >= units {
-            return at;
-        }
-        before += c.len_utf16();
-    }
-    text.len()
-}
-
-/// The other way round.
-fn units(text: &str, bytes: usize) -> usize {
-    text[..bytes].encode_utf16().count()
 }
 
 impl Focusable for Field {

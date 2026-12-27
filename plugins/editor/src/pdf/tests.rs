@@ -253,11 +253,13 @@ fn pages_are_turned_moved_removed_and_added() {
     }
     assert!(paper.remove(0).is_err());
     while paper.back(false).is_some() {}
+    assert!(!paper.can(false) && paper.can(true));
     assert_eq!(
         (order(&paper), paper.write().unwrap()),
         ("1234".into(), bytes)
     );
     while paper.back(true).is_some() {}
+    assert!(paper.can(false) && !paper.can(true));
     assert_eq!(order(&paper), "1");
 }
 
@@ -468,6 +470,94 @@ fn a_note_goes_with_all_that_belongs_to_it() {
     let left = again(&paper);
     assert!(any(&left, b"Contents", &said("other")));
     assert!(!any(&left, b"Contents", &said("words")));
+}
+
+#[gpui::test]
+fn recoloring_a_mark_keeps_its_identity_and_replies(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    for subtype in ["Highlight", "Underline", "StrikeOut", "Squiggly"] {
+        let mut mark = (0, 0);
+        let bytes = with(&[HELLO], |doc, pages| {
+            let quad = list([20, 60, 120, 60, 20, 20, 120, 20].map(Object::Integer));
+            let quad = if subtype == "Highlight" {
+                quad
+            } else {
+                doc.add_object(quad).into()
+            };
+            let more = dict([("NM", said("original")), ("QuadPoints", quad)]);
+            mark = doc.add_object(note(subtype, more));
+            let reply = doc.add_object(note("Text", dict([("IRT", mark.into())])));
+            let popup = doc.add_object(note("Popup", dict([("Parent", mark.into())])));
+            on_page(
+                doc,
+                pages[0],
+                "Annots",
+                list([mark, reply, popup].map(Object::from)),
+            );
+        });
+        let paper = Paper::open(bytes.clone()).unwrap();
+        let annots = |paper: &Paper| {
+            paper
+                .dict(paper.leaves()[0].id)
+                .unwrap()
+                .get(b"Annots")
+                .unwrap()
+                .clone()
+        };
+        let before = annots(&paper);
+        let view = cx.new(|cx| super::PdfView::new(paper, cx));
+        view.update(cx, |v, cx| {
+            v.chosen = Some((0, 0));
+            v.mark([0., 1., 0.], cx);
+            let saved = again(&v.paper);
+            assert_eq!(annots(&saved), before);
+            let note = saved.dict(mark).expect("the same mark");
+            assert_eq!(note.get(b"Subtype").unwrap(), &name(subtype));
+            assert_eq!(note.get(b"NM").unwrap(), &said("original"));
+            assert_eq!(note.get(b"Contents").unwrap(), &said("words"));
+            let face = saved
+                .dict_in(note, b"AP")
+                .unwrap()
+                .get_deref(b"N", &saved.doc)
+                .unwrap();
+            let stream = face.as_stream().unwrap().get_plain_content().unwrap();
+            let ink = if subtype == "Highlight" { "rg" } else { "RG" };
+            assert!(String::from_utf8(stream)
+                .unwrap()
+                .contains(&format!("0.000 1.000 0.000 {ink}")));
+            assert_eq!(
+                super::paper::numbers(&saved.doc, note.get(b"C").unwrap()),
+                Some([0., 1., 0.])
+            );
+            assert!(any(&saved, b"IRT", &mark.into()) && any(&saved, b"Parent", &mark.into()));
+            assert_eq!(v.chosen, Some((0, 0)));
+            v.back(false, cx);
+            assert_eq!(v.paper.write().unwrap(), bytes);
+        });
+    }
+}
+
+#[gpui::test]
+fn recoloring_a_mark_without_geometry_changes_nothing(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+    let bytes = with(&[HELLO], |doc, pages| {
+        let mark = doc.add_object(note("Highlight", Dictionary::new()));
+        let partial = list([20, 60, 120, 60, 20, 20, 120, 20, 80].map(Object::Integer));
+        let broken = doc.add_object(note("Highlight", dict([("QuadPoints", partial)])));
+        on_page(doc, pages[0], "Annots", list([mark.into(), broken.into()]));
+    });
+    let paper = Paper::open(bytes.clone()).unwrap();
+    let view = cx.new(|cx| super::PdfView::new(paper, cx));
+    view.update(cx, |v, cx| {
+        let marker = v.marker;
+        for nth in 0..2 {
+            v.chosen = Some((0, nth));
+            v.mark([0., 1., 0.], cx);
+            assert_eq!(v.paper.revision(), 0);
+            assert_eq!(v.paper.write().unwrap(), bytes);
+            assert_eq!(v.marker, marker);
+        }
+    });
 }
 
 #[test]

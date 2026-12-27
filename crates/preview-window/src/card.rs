@@ -47,7 +47,6 @@ impl Part {
     }
 }
 
-/// See the module.
 pub struct Info {
     parts: Vec<Part>,
     icon: Option<Picture>,
@@ -75,14 +74,10 @@ const LEAST: f32 = 340.0;
 const LATER: f32 = 108.0;
 
 impl Info {
-    /// None if there is no card to be seen.
-    pub fn of(view: &View, subject: &Subject) -> Option<Info> {
-        let State::Card(card) = &view.state else {
-            return None;
-        };
-        let parts = parts(view, card, subject, &system::region(None));
+    pub fn of(name: &str, card: &Card, subject: &Subject) -> Info {
+        let parts = parts(name, card, subject, &system::region(None));
         let counts = matches!(card.about, About::Folder(Tree::Counted(_, Counting::Going)));
-        Some(Info {
+        Info {
             coming: counts || is_coming(card),
             counts,
             parts,
@@ -90,7 +85,7 @@ impl Info {
             scroll: Scroll::default(),
             heights: RefCell::default(),
             places: RefCell::default(),
-        })
+        }
     }
 
     fn measure(&self, to: &Painter, width: f32) -> f32 {
@@ -181,9 +176,10 @@ impl Body for Info {
     }
 
     fn renew(&mut self, view: &View, subject: &Subject) -> bool {
-        let Some(new) = Info::of(view, subject) else {
+        let State::Card(card) = &view.state else {
             return false;
         };
+        let new = Info::of(&view.name, card, subject);
         let scroll = std::mem::take(&mut self.scroll);
         *self = Info { scroll, ..new };
         true
@@ -235,10 +231,10 @@ fn is_coming(card: &Card) -> bool {
     rest || card.size == Fact::Coming || card.modified == Fact::Coming
 }
 
-fn parts(view: &View, card: &Card, subject: &Subject, region: &Region) -> Vec<Part> {
+fn parts(name: &str, card: &Card, subject: &Subject, region: &Region) -> Vec<Part> {
     let mut parts: Vec<Part> = Vec::new();
     parts.extend(reason(card, subject).map(Part::Reason));
-    parts.push(row("名称", name(view, card)));
+    parts.push(row("名称", display_name(name, card)));
 
     let known = |fact: &Fact<u64>, listed: Option<u64>| match (fact, listed) {
         // What File Explorer has in its list, if nothing else is known.
@@ -301,7 +297,7 @@ fn parts(view: &View, card: &Card, subject: &Subject, region: &Region) -> Vec<Pa
     parts
 }
 
-fn name(view: &View, card: &Card) -> String {
+fn display_name(name: &str, card: &Card) -> String {
     if let About::Drive(Drive {
         space: Fact::Is(space),
         ..
@@ -311,7 +307,7 @@ fn name(view: &View, card: &Card) -> String {
             return space.label.clone();
         }
     }
-    view.name.clone()
+    name.to_owned()
 }
 
 fn reason(card: &Card, subject: &Subject) -> Option<String> {
@@ -369,11 +365,8 @@ fn shortcut(aim: &Aim, parts: &mut Vec<Part>) -> Vec<String> {
             if let Some(arguments) = arguments {
                 parts.push(row("参数", arguments));
             }
-            let all = targets.iter().chain(arguments);
-            if all
-                .into_iter()
-                .any(|text| text.trim_end().contains(&" ".repeat(8)))
-            {
+            let mut all = targets.iter().chain(arguments);
+            if all.any(|text| text.trim_end().contains("        ")) {
                 notes.push("里面有一长串空格，空格后面还有内容".into());
             }
             return notes;
@@ -584,24 +577,8 @@ mod tests {
         }
     }
 
-    fn view(name: &str, card: Card) -> View {
-        View {
-            choice: 1,
-            name: name.into(),
-            state: State::Card(card),
-            actual: None,
-            changed: false,
-            gone: false,
-        }
-    }
-
     fn lines(name: &str, what: What, card: &Card) -> Vec<String> {
-        let parts = parts(
-            &view(name, card.clone()),
-            card,
-            &subject(name, what),
-            &here(),
-        );
+        let parts = parts(name, card, &subject(name, what), &here());
         parts.iter().filter_map(Part::says).collect()
     }
 
@@ -632,7 +609,7 @@ mod tests {
             ..card.clone()
         };
         assert_eq!(lines("a.png", What::File, &coming)[2], "类型：正在获取…");
-        assert!(Info::of(&view("a", coming), &subject("a", What::File)).is_some_and(|i| i.coming));
+        assert!(Info::of("a", &coming, &subject("a", What::File)).coming);
         // Something of a time that was never set.
         let zero = Card {
             modified: Fact::Is(0),
@@ -676,7 +653,6 @@ mod tests {
                 arguments: arguments.map(String::from),
             };
             let card = Card {
-                why: Some(Why::Shortcut),
                 about: About::Shortcut(aim),
                 ..file(Why::Shortcut)
             };
@@ -892,12 +868,7 @@ mod tests {
                 far,
             ];
             let card = Card::of(None, About::Computer(all));
-            parts(
-                &view("此电脑", card.clone()),
-                &card,
-                &subject("", What::Other),
-                &here(),
-            )
+            parts("此电脑", &card, &subject("", What::Other), &here())
         };
         let coming = of(Fact::Coming, Fact::Coming);
         let known = of(space(100 * GB, 25 * GB, 25 * GB), Fact::Unknown);
@@ -950,7 +921,7 @@ mod tests {
         let mut listed = subject("a", What::File);
         listed.size = Some(3);
         let card = Card::of(Some(far), About::File);
-        let parts = parts(&view("a", card.clone()), &card, &listed, &here());
+        let parts = parts("a", &card, &listed, &here());
         let all: Vec<_> = parts.iter().filter_map(Part::says).collect();
         assert!(all[0].contains("没有检查目标是否存在") && !all[0].contains("server"));
         assert_eq!(all[3], r"目标：\\server\share\a.txt");
@@ -963,7 +934,7 @@ mod tests {
         let arguments = Some("/end".into());
         let about = About::Shortcut(Aim::At { targets, arguments });
         let card = Card::of(Some(Why::Shortcut), about);
-        let info = Info::of(&view("a", card), &subject("a.lnk", What::File)).unwrap();
+        let info = Info::of("a", &card, &subject("a.lnk", What::File));
         let says = info.says();
         assert!(says.chars().count() < 1_500);
         assert!(says.contains("后面还有") && says.contains("参数：/end"));
@@ -984,7 +955,7 @@ mod tests {
                 ..Count::default()
             };
             let card = Card::of(None, About::Folder(Tree::Counted(count, counting)));
-            Info::of(&view("a", card), &subject("a", What::Folder)).unwrap()
+            Info::of("a", &card, &subject("a", What::Folder))
         };
         let (one, two) = (of(1, Counting::Going), of(2, Counting::Going));
         assert_eq!(one.says(), two.says());

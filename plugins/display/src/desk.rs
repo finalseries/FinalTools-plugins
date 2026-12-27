@@ -483,6 +483,10 @@ mod tests {
         let began = Instant::now();
         let mut left = 0;
         work(&mut desk, &orders, |n| {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "only {left} Left events"
+            );
             if n == News::Left {
                 left += 1;
                 assert!(began.elapsed() >= GRACE);

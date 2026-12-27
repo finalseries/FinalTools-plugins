@@ -1,0 +1,524 @@
+//! What is there only with YouTube as the source, and the way to it and back.
+
+use ft_plugin_guest::Host;
+use own_window::hosted::LARGE;
+
+use super::panel::{place, press};
+use super::*;
+use crate::stage::Nest;
+use crate::tube::tv::Unlinked;
+use crate::tube::{shelf::LIBRARY, Linking, Standing, Why, OUTPUT};
+
+/// The panel with YouTube as the source, and nothing to play yet.
+fn tube(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
+    let remote = Host::default().remote();
+    let window = Some(7);
+    let (t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
+    from(Source::YouTube, &t, &board, cx);
+    (t, board, cx)
+}
+
+fn from(source: Source, t: &Test, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    let output = (source == Source::YouTube).then(|| OUTPUT.to_string());
+    t.news(News::Source { source, output }, board, cx);
+    // All of it has gone to its place.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    changed(board, cx);
+}
+
+/// The one zone it has, with a song or without.
+fn zoned(state: &str, song: bool, t: &mut Test, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    let mut one = zone(1, state, "歌", 30);
+    one["zone_id"] = json!(OUTPUT);
+    one["outputs"][0]["output_id"] = json!(OUTPUT);
+    if !song {
+        one["now_playing"] = Value::Null;
+    }
+    t.zones(json!([one]), board, cx);
+}
+
+fn stands(standing: Standing, t: &Test, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    t.news(News::Tube(standing), board, cx);
+}
+
+fn there(id: &'static str, cx: &mut VisualTestContext) -> bool {
+    cx.debug_bounds(id).is_some()
+}
+
+#[gpui::test]
+fn the_source_is_chosen_by_its_name_or_instead_of_a_server(cx: &mut TestAppContext) {
+    let remote = Host::default().remote();
+    let window = Some(7);
+    let (mut t, board, cx) = open_as(Some(place(remote, window)), LARGE, cx);
+    let found = News::Found {
+        servers: vec![],
+        failed: None,
+    };
+    t.news(found, &board, cx);
+    click("to-youtube", cx);
+    assert_eq!(t.ordered(), [Order::Source(Source::YouTube)]);
+    from(Source::YouTube, &t, &board, cx);
+    assert!(!there("to-youtube", cx));
+    zoned("stopped", false, &mut t, &board, cx);
+    click("more", cx);
+    assert!(there("compat", cx) && !there("leave", cx));
+    press("escape", &board, cx);
+    click("source-youtube", cx);
+    assert_eq!(t.ordered(), [], "it is that already");
+    click("source-roon", cx);
+    assert_eq!(t.ordered(), [Order::Source(Source::Roon)]);
+    from(Source::Roon, &t, &board, cx);
+    plays(&mut t, &board, cx);
+    assert!(!there("tab-lists", cx) && !there("sign-in", cx) && !there("films", cx));
+    click("more", cx);
+    assert!(there("leave", cx) && !there("compat", cx) && !there("sign", cx));
+}
+
+#[gpui::test]
+fn the_arrows_go_from_one_source_to_the_other(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    press("right ctrl-left alt-left", &board, cx);
+    assert_eq!(
+        t.ordered(),
+        [],
+        "it is that already, and these are not for it"
+    );
+    // They are for what is on top, and for what is typed.
+    click("more", cx);
+    press("left", &board, cx);
+    press("escape", &board, cx);
+    board.update(cx, |b, cx| b.typed("歌", cx));
+    press("left", &board, cx);
+    assert_eq!(t.ordered(), []);
+    board.update(cx, |b, cx| b.typed("", cx));
+    press("left", &board, cx);
+    assert_eq!(t.ordered(), [Order::Source(Source::Roon)]);
+    // The address of a server is typed too.
+    from(Source::Roon, &t, &board, cx);
+    let found = News::Found {
+        servers: vec![],
+        failed: None,
+    };
+    t.news(found, &board, cx);
+    board.update(cx, |b, cx| b.typed("192.168.1.5", cx));
+    press("right", &board, cx);
+    assert_eq!(t.ordered(), []);
+    board.update(cx, |b, cx| b.typed("", cx));
+    press("right", &board, cx);
+    assert_eq!(t.ordered(), [Order::Source(Source::YouTube)]);
+}
+
+#[gpui::test]
+fn what_youtube_plays_is_wide_with_all_of_it_in_one_row(cx: &mut TestAppContext) {
+    let remote = Host::default().remote();
+    let (mut t, board, cx) = open_as(Some(place(remote, Some(7))), LARGE, cx);
+    plays(&mut t, &board, cx);
+    let square = at("cover", cx).size;
+    assert_eq!(square.width, square.height);
+    from(Source::YouTube, &t, &board, cx);
+    // The names stay while there is nothing else yet.
+    assert!(there("source-roon", cx) && there("title", cx));
+    zoned("playing", true, &mut t, &board, cx);
+    for high in [LARGE.1, LARGE.1 - 40., LARGE.1 - 64.] {
+        cx.simulate_resize(size(px(LARGE.0), px(high)));
+        cx.run_until_parked();
+        let cover = at("cover", cx);
+        let shape = cover.size.width / cover.size.height;
+        assert!((shape - 16. / 9.).abs() < 0.01, "{high}: {cover:?}");
+        assert!(cover.size.width > square.width);
+        let column = ["source-youtube", "title", "by", "main"].map(|id| at(id, cx));
+        for (over, under) in std::iter::once(&cover).chain(&column).zip(&column) {
+            assert!(over.bottom() <= under.top(), "{high}: {over:?} {under:?}");
+        }
+        let row = ["next", "volume", "devices", "tab-words"].map(|id| at(id, cx));
+        for (one, next) in row.iter().zip(&row[1..]) {
+            assert!(one.right() <= next.left(), "{high}: {one:?} {next:?}");
+        }
+        assert!(row[1].size.width >= px(60.), "{high}: {:?}", row[1]);
+        assert!(row[2].right() <= cover.right() + px(1.), "{high}");
+        assert!(at("main", cx).bottom() <= px(high - 16.), "{high}");
+        assert!(
+            at("more", cx).right() <= px(LARGE.0)
+                && at("sign-in", cx).left() >= at("tab-lists", cx).right()
+        );
+    }
+    // Where it plays is chosen over the button for it.
+    let button = at("devices", cx);
+    click("devices", cx);
+    let sheet = at("sheet", cx);
+    assert!(sheet.bottom() <= button.top() && sheet.right() <= button.right() + px(1.));
+    assert!(sheet.left() > px(0.) && sheet.top() > px(0.));
+}
+
+#[gpui::test]
+fn it_goes_from_one_width_to_the_other_bit_by_bit(cx: &mut TestAppContext) {
+    let remote = Host::default().remote();
+    let (mut t, board, cx) = open_as(Some(place(remote, Some(7))), LARGE, cx);
+    plays(&mut t, &board, cx);
+    let square = at("cover", cx).size.width;
+    let output = Some(OUTPUT.to_string());
+    let source = Source::YouTube;
+    t.news(News::Source { source, output }, &board, cx);
+    let wide = |after: u64, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(Duration::from_millis(after));
+        changed(&board, cx);
+        at("cover", cx).size.width
+    };
+    let begun = wide(0, cx);
+    let (some, all) = (wide(100, cx), wide(1000, cx));
+    assert!(begun < some && some < all, "{begun:?} {some:?} {all:?}");
+    assert!((begun - square).abs() < px(1.), "{begun:?} {square:?}");
+}
+
+fn signed() -> Standing {
+    Standing {
+        signed: true,
+        ..Standing::default()
+    }
+}
+
+/// The page to sign in with was asked for, and where it is to be.
+fn signs(t: &Test) -> Nest {
+    let mut asked = t.ordered();
+    let Some(Order::SignIn(Some(nest))) = asked.pop() else {
+        panic!()
+    };
+    assert!(asked.is_empty());
+    nest
+}
+
+#[gpui::test]
+fn the_own_lists_are_there_for_who_signed_in(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    lock(&t.library).own = vec![("夜里听", "2 首", "1"), ("海边", "2 首", "2")];
+    zoned("playing", true, &mut t, &board, cx);
+    click("tab-lists", cx);
+    assert!(there("lists-sign", cx) && !there("lists", cx));
+    stands(signed(), &t, &board, cx);
+    let own = |b: &mut Board| b.lists.opened().is_some_and(|o| o.own && !o.busy);
+    until(&board, cx, own);
+    assert_eq!(lock(&t.library).searched, [LIBRARY]);
+    // Beside each other, with all of the others under them, and what plays stays.
+    let (one, two) = (at("list-0", cx), at("list-1", cx));
+    assert!(one.right() < two.left() && one.top() == two.top());
+    assert!(at("lists", cx).bottom() <= at("next-bar", cx).top() && there("main", cx));
+    click("list-0", cx);
+    let songs = |b: &mut Board| b.lists.opened().is_some_and(|o| !o.own && !o.busy);
+    until(&board, cx, songs);
+    assert!(there("row-0", cx) && !there("lists", cx));
+    // One thing back, and there the lists are again.
+    press("escape", &board, cx);
+    assert!(there("list-1", cx));
+    // Searched for, something else is there, and then they are again.
+    board.update(cx, |b, cx| b.typed("周杰伦", cx));
+    cx.run_until_parked();
+    assert!(!there("lists", cx));
+    board.update(cx, |b, cx| b.typed("", cx));
+    cx.run_until_parked();
+    assert!(there("lists", cx));
+    // They go with whoever has them.
+    click("who", cx);
+    click("sign-out", cx);
+    assert_eq!(t.ordered(), [Order::SignOut]);
+    stands(Standing::default(), &t, &board, cx);
+    assert!(there("lists-sign", cx) && board.update(cx, |b, _| b.lists.depth() == 0));
+    from(Source::Roon, &t, &board, cx);
+    assert!(!there("next-bar", cx));
+}
+
+#[gpui::test]
+fn what_plays_next_is_folded_under_the_lists(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    lock(&t.library).own = vec![("夜里听", "2 首", "1")];
+    zoned("playing", true, &mut t, &board, cx);
+    stands(signed(), &t, &board, cx);
+    click("tab-lists", cx);
+    until(&board, cx, |b| b.lists.opened().is_some_and(|o| !o.busy));
+    let settles = |cx: &mut VisualTestContext| {
+        // An animation begins when it is first drawn.
+        changed(&board, cx);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        changed(&board, cx);
+        at("next-bar", cx)
+    };
+    let folded = settles(cx);
+    assert!(folded.bottom() <= px(LARGE.1), "{folded:?}");
+    click("next-bar", cx);
+    let open = settles(cx);
+    assert!(open.top() < folded.top() - px(100.), "{open:?} {folded:?}");
+    click("next-bar", cx);
+    assert_eq!(settles(cx), folded);
+}
+
+#[gpui::test]
+fn the_page_to_sign_in_with_is_in_the_panel(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    click("sign-in", cx);
+    let nest = signs(&t);
+    assert_eq!(nest.window, 7);
+    let scale = cx.update(|window, _| window.scale_factor());
+    let (wide, high) = (
+        nest.frame.wide as f32 / scale,
+        nest.frame.high as f32 / scale,
+    );
+    assert!(wide > 900. && high > 480., "{nest:?}");
+    let asks = Standing {
+        signing: true,
+        asks: "accounts.google.com".into(),
+        ..Standing::default()
+    };
+    stands(asks, &t, &board, cx);
+    assert!(there("page-host", cx) && there("page-back", cx) && !there("main", cx));
+    // Esc is for it.
+    press("escape", &board, cx);
+    stands(Standing::default(), &t, &board, cx);
+    assert!(!there("page-back", cx) && there("main", cx));
+    // Only YouTube has a page.
+    click("more", cx);
+    click("sign", cx);
+    signs(&t);
+    from(Source::Roon, &t, &board, cx);
+    assert!(!there("page-back", cx));
+}
+
+#[gpui::test]
+fn a_song_is_put_into_the_queue_by_the_button_at_its_end(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    board.update(cx, |b, cx| b.typed("月光", cx));
+    cx.executor().advance_clock(LONGER);
+    cx.run_until_parked();
+    until(&board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+    // It is there without the pointer.
+    let row = board.update(cx, |b, _| {
+        let Rows::Entries(entries) = &b.rows else {
+            panic!()
+        };
+        entries.iter().position(|e| !e.opens).unwrap()
+    });
+    assert_eq!(row, 0);
+    let (button, row) = (at("add-0", cx), at("row-0", cx));
+    assert!(button.right() <= row.right() && button.right() > row.right() - px(20.));
+    click("add-0", cx);
+    // Pressed twice it is there once.
+    click("add-0", cx);
+    click("add-1", cx);
+    until(&board, cx, |b| !b.finder.acting());
+    let done = t.done();
+    assert_eq!(done.len(), 2, "{done:?}");
+    assert!(done.iter().all(|d| d.starts_with("Queue: ")), "{done:?}");
+    cx.executor().advance_clock(ADDED);
+    cx.run_until_parked();
+    assert!(board.update(cx, |b, _| b.added.is_empty()));
+}
+
+#[gpui::test]
+fn a_song_is_played_as_in_its_film_when_the_person_wants_it(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    assert!(!there("films", cx), "there is no song");
+    zoned("playing", true, &mut t, &board, cx);
+    click("films", cx);
+    assert_eq!(t.ordered(), [Order::Film(true)]);
+    let films = Standing {
+        films: true,
+        film: true,
+        ..Standing::default()
+    };
+    stands(films, &t, &board, cx);
+    click("films", cx);
+    assert_eq!(t.ordered(), [Order::Film(false)]);
+    let is_film = Standing {
+        is_film: true,
+        ..Standing::default()
+    };
+    stands(is_film, &t, &board, cx);
+    assert!(!there("films", cx), "it is one already");
+}
+
+#[gpui::test]
+fn a_film_is_for_who_has_the_panel_open(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    let watched = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.watched);
+    assert!(watched(cx), "one may come at any time");
+    // What was searched for is in its place for a moment only.
+    board.update(cx, |b, cx| b.typed("月光", cx));
+    cx.run_until_parked();
+    assert!(watched(cx));
+    board.update(cx, |b, cx| b.closed(cx));
+    cx.run_until_parked();
+    assert!(!watched(cx));
+}
+
+#[gpui::test]
+fn the_small_window_has_the_lists_in_place_of_the_queue(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = open(cx);
+    from(Source::YouTube, &t, &board, cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    click("library", cx);
+    assert_eq!(t.ordered(), [Order::SignIn(None)]);
+    // The window for it is on its way.
+    click("library", cx);
+    assert_eq!(t.ordered(), []);
+    stands(signed(), &t, &board, cx);
+    click("library", cx);
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    assert!(board.update(cx, |b, _| b.finder.opened().unwrap().own));
+    assert_eq!(lock(&t.library).searched, [LIBRARY]);
+}
+
+#[gpui::test]
+fn there_is_a_way_out_when_nothing_is_to_be_heard(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", true, &mut t, &board, cx);
+    let trouble = |why, compat| Standing {
+        trouble: Some(why),
+        compat,
+        ..Standing::default()
+    };
+    stands(trouble(Why::NoProgram, false), &t, &board, cx);
+    click("other-way", cx);
+    click("retry", cx);
+    assert_eq!(t.ordered(), [Order::Compat(true), Order::Retry]);
+    stands(trouble(Why::Silent, true), &t, &board, cx);
+    click("other-way", cx);
+    assert_eq!(t.ordered(), [Order::Compat(false)]);
+    stands(Standing::default(), &t, &board, cx);
+    assert!(!there("retry", cx));
+}
+
+#[gpui::test]
+fn an_ad_can_be_skipped_once_the_site_lets_it_be(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("loading", true, &mut t, &board, cx);
+    let ad = |skips| Standing {
+        compat: true,
+        ad: true,
+        skips,
+        ..Standing::default()
+    };
+    stands(ad(false), &t, &board, cx);
+    assert!(!there("skip-ad", cx));
+    stands(ad(true), &t, &board, cx);
+    click("skip-ad", cx);
+    assert_eq!(t.ordered(), [Order::Skip]);
+}
+
+#[gpui::test]
+fn what_was_searched_for_elsewhere_is_searched_for_anew(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    board.update(cx, |b, cx| b.typed("周杰伦", cx));
+    cx.executor().advance_clock(PAUSE);
+    cx.run_until_parked();
+    assert!(
+        lock(&t.library).searched.is_empty(),
+        "it waits longer than a server needs"
+    );
+    cx.executor().advance_clock(LONGER - PAUSE);
+    cx.run_until_parked();
+    let done = |b: &mut Board| b.finder.found().is_some_and(|f| !f.busy);
+    until(&board, cx, done);
+    assert_eq!(
+        lock(&t.library).searched,
+        ["周杰伦"],
+        "in one way to write it"
+    );
+    from(Source::Roon, &t, &board, cx);
+    assert!(board.update(cx, |b, _| b.finder.found().is_none()));
+    plays(&mut t, &board, cx);
+    until(&board, cx, done);
+    // The server is asked in every way.
+    let ways = crate::chinese::ways("周杰伦").len();
+    assert!(ways > 1);
+    assert_eq!(lock(&t.library).searched.len(), 1 + ways);
+}
+
+/// Heard on the first of two TVs, or here.
+fn with_tvs(tv: Option<u64>) -> Standing {
+    Standing {
+        tvs: vec![(4, "小米 电视".into()), (5, "卧室".into())],
+        tv,
+        ..Standing::default()
+    }
+}
+
+#[gpui::test]
+fn where_youtube_is_heard_is_chosen_from_this_computer_and_the_tvs(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    stands(Standing::default(), &t, &board, cx);
+    click("devices", cx);
+    assert!(there("place-0", cx) && there("link", cx) && !there("place-1", cx));
+    click("place-0", cx);
+    assert_eq!(t.ordered(), [], "it is heard there already");
+    stands(with_tvs(None), &t, &board, cx);
+    click("place-2", cx);
+    assert_eq!(t.ordered(), [Order::Place(Some(5))]);
+    assert!(!there("place-0", cx), "it is done");
+    stands(with_tvs(Some(5)), &t, &board, cx);
+    click("devices", cx);
+    assert!(at("place-2", cx).size.height > at("place-1", cx).size.height);
+    let place = at("place-1", cx);
+    cx.simulate_mouse_move(place.center(), None, Modifiers::none());
+    click("unlink", cx);
+    assert_eq!(
+        t.ordered(),
+        [Order::Unlink(4)],
+        "and it is not chosen by that"
+    );
+    click("place-0", cx);
+    assert_eq!(t.ordered(), [Order::Place(None)]);
+    // What to do when it does not answer.
+    let off = Standing {
+        trouble: Some(Why::NoScreen),
+        ..with_tvs(Some(5))
+    };
+    stands(off, &t, &board, cx);
+    assert!(!there("other-way", cx));
+    click("play-here", cx);
+    assert_eq!(t.ordered(), [Order::Place(None)]);
+}
+
+#[gpui::test]
+fn the_code_of_a_tv_is_typed_or_pasted(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    stands(Standing::default(), &t, &board, cx);
+    click("devices", cx);
+    click("link", cx);
+    assert_eq!(t.ordered(), [Order::Link(None)]);
+    assert!(there("code", cx) && !there("place-0", cx));
+    let whole = |code: &str| Order::Link(Some(code.into()));
+    // Space plays and rests otherwise, and the arrows change the source.
+    press("1 2 space x left 3 4 backspace", &board, cx);
+    assert_eq!(t.ordered(), []);
+    press("4 5 6 7 8 9 0 1 2", &board, cx);
+    assert_eq!(t.ordered(), [whole("123456789012")]);
+    press("3 backspace enter", &board, cx);
+    assert_eq!(t.ordered(), [], "it is asked for");
+    let turn = |linking| Standing {
+        linking,
+        ..Standing::default()
+    };
+    let wrong = Linking::Wrong(Unlinked::Silent);
+    stands(turn(wrong), &t, &board, cx);
+    press("enter", &board, cx);
+    assert_eq!(t.ordered(), [whole("123456789012")]);
+    stands(turn(Linking::Wrong(Unlinked::Code)), &t, &board, cx);
+    // Another code from the start, as the TV writes it.
+    let text = gpui::ClipboardItem::new_string(" 987 654 321 098\n".into());
+    cx.update(|_, cx| cx.write_to_clipboard(text));
+    press("ctrl-v", &board, cx);
+    assert_eq!(t.ordered(), [whole("987654321098")]);
+    press("escape", &board, cx);
+    assert_eq!(t.ordered(), [Order::Link(None)], "not any more");
+    assert!(there("place-0", cx));
+    click("link", cx);
+    press("1", &board, cx);
+    stands(turn(Linking::Linked), &t, &board, cx);
+    assert!(!there("code", cx) && !there("place-0", cx));
+}
