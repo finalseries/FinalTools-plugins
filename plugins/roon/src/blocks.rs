@@ -84,14 +84,14 @@ fn wheel(volume: &Volume) -> u16 {
 }
 
 /// None when there is no telling how loud it is.
-fn slider(id: String, volume: &Volume) -> Option<Node> {
+fn slider(id: String, volume: &Volume, wheel: u16) -> Option<Node> {
     let part = volume.part()?;
     let slider = Kind::Slider {
         id,
         value: (part * f64::from(STEPS)).round() as u16,
         muted: volume.muted == Some(true),
         neutral: true,
-        wheel: wheel(volume),
+        wheel,
     };
     Some(Node::new(slider).fill())
 }
@@ -138,7 +138,8 @@ fn buttons(zone: &Zone) -> Node {
         [one] => one.volume.as_ref().zip(Some(one)),
         _ => None,
     };
-    let slider = one.and_then(|(volume, one)| slider(item_id("main", &one.id), volume));
+    let slider =
+        one.and_then(|(volume, one)| slider(item_id("main", &one.id), volume, wheel(volume)));
     match slider {
         Some(slider) => all.extend(mute.into_iter().chain([slider])),
         None => {
@@ -228,10 +229,10 @@ fn loud(volume: &Volume) -> Node {
     text(cut(&says, 8), Style::Small).fixed(30)
 }
 
-/// The volume of an output, in its row.
+/// The volume of an output, in its row. The wheel goes through the list there, and leaves how loud it is alone.
 fn volume(output: &Output, slides: String, id: impl Fn(&str) -> String) -> Vec<Node> {
     let volume = output.volume.as_ref();
-    match volume.and_then(|v| Some((slider(slides, v)?, loud(v)))) {
+    match volume.and_then(|v| Some((slider(slides, v, 0)?, loud(v)))) {
         Some((slider, loud)) => vec![slider, loud],
         None => vec![at_the_end(5, steps(std::slice::from_ref(output), 23, id))],
     }
@@ -563,14 +564,20 @@ mod tests {
         let (mut p, orders) = player(json!([with(1, "playing", json!([output("o1", volume)]))]));
         let mut found = None;
         layout(&p).root.visit(&mut |n| {
-            if let Kind::Slider { value, wheel, .. } = &n.kind {
-                found = Some((*value, *wheel));
+            if let Kind::Slider {
+                id, value, wheel, ..
+            } = &n.kind
+            {
+                match id.as_str() {
+                    "main-o1" => found = Some((*value, *wheel)),
+                    _ => assert_eq!(*wheel, 0, "in the list it is for the list"),
+                }
             }
         });
         let (value, wheel) = found.unwrap();
         assert!(wheel >= 334, "{wheel}");
         ordered(&orders);
-        did(&mut p, &set("o-o1", value.saturating_sub(wheel)));
+        did(&mut p, &set("main-o1", value.saturating_sub(wheel)));
         assert!(matches!(ordered(&orders)[..], [Order::Volume { to, .. }] if to == 0.0));
         let volume = p.view().zones().unwrap().output("o1").unwrap();
         let volume = volume.volume.as_ref().unwrap();
