@@ -208,6 +208,58 @@ fn words_are_drawn_where_they_are_said_to_be() {
 }
 
 #[test]
+fn a_step_keeps_the_first_version_of_each_page_even_if_pages_move() {
+    let mut paper = Paper::open(sample(&[HELLO, "", HELLO], 0)).unwrap();
+    paper.turn(0, 1).unwrap();
+    let state = |p: &Paper| {
+        let pages: Vec<_> = p
+            .leaves()
+            .iter()
+            .map(|l| (l.id, l.rev, l.size, l.view))
+            .collect();
+        (p.revision(), pages, p.write().unwrap())
+    };
+    let before = state(&paper);
+    for (another_page, move_page) in [(false, false), (true, false), (false, true)] {
+        let edit = |p: &mut Paper| {
+            for angle in [180, 270] {
+                p.page(0, |d| d.set("Rotate", angle));
+                p.renew(0)?;
+            }
+            if another_page {
+                p.page(1, |d| d.set("Rotate", 90));
+                p.renew(1)?;
+            }
+            if move_page {
+                let root = p.flatten()?;
+                let leaf = p.leaves_mut().remove(0);
+                p.leaves_mut().push(leaf);
+                p.arrange(root);
+                p.page(0, |d| d.set("Rotate", 180));
+                p.renew(0)?;
+            }
+            Ok(())
+        };
+        paper.change(1, edit).unwrap();
+        let after = state(&paper);
+        assert_ne!(before, after);
+        assert_eq!(paper.back(false), Some(1));
+        assert_eq!(state(&paper), before);
+        let failed = paper.change(1, |p| {
+            edit(p)?;
+            Err::<(), _>("cancel".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(state(&paper), before);
+        assert_eq!(paper.back(true), Some(1));
+        assert_eq!(state(&paper), after);
+        assert_eq!(paper.back(false), Some(1));
+    }
+    paper.turn(1, -1).unwrap();
+    assert!(!paper.can(true));
+}
+
+#[test]
 fn pages_are_turned_moved_removed_and_added() {
     let page = |n: usize| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");
     let all: Vec<_> = (1..=4).map(page).collect();
