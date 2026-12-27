@@ -68,18 +68,30 @@ fn until(resets: u64, now: u64) -> String {
     format!("距重置{left}")
 }
 
-fn ring(limit: &Limit) -> Ring {
+/// The mark is where the ring would end if the limit were used evenly until it starts anew.
+fn ring(limit: &Limit, now: u64) -> Ring {
     Ring {
         value: limit.left,
         level: level(limit.left),
+        mark: limit.time_left(now),
     }
 }
 
 /// The longest limit outside, the shortest inside.
-fn rings(limits: &[&Limit]) -> Vec<Ring> {
+fn rings(limits: &[&Limit], now: u64) -> Vec<Ring> {
     let inner = limits.last().filter(|_| limits.len() > 1);
     let both = limits.first().into_iter().chain(inner);
-    both.map(|l| ring(l)).collect()
+    both.map(|l| ring(l, now)).collect()
+}
+
+/// How what is left stands to the time that is, without spaces as [`until`]: 比匀速多用12%, 比匀速少用5%, 用得很平均.
+fn pace(limit: &Limit, now: u64) -> Option<String> {
+    let ahead = i16::from(limit.left) - i16::from(limit.time_left(now)?);
+    Some(match ahead {
+        -1..=1 => "用得很平均".into(),
+        2.. => format!("比匀速少用{ahead}%"),
+        _ => format!("比匀速多用{}%", -ahead),
+    })
 }
 
 /// As much of `text` as a gauge can say, on one line.
@@ -177,7 +189,7 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
         words.push_str(&more);
     }
     Gauge {
-        rings: rings(&limits),
+        rings: rings(&limits, now),
         text: cut(&words),
         badge: badge(state, account, &state.shown()),
         glow: glows,
@@ -191,11 +203,17 @@ fn gauge_card(state: &State, account: Account, now: u64, clock: Clock) -> GaugeC
     let (service, of) = (account.service, state.now(account));
     let reading = state.kept.said.get(&account);
     let limits = reading.map_or(Vec::new(), |r| r.limits(now));
-    let line = |l: &&Limit| GaugeLine {
-        left: cut(&l.name()),
-        right: format!("剩 {}%", l.left),
-        ring: Some(ring(l)),
-        note: l.resets.map_or(String::new(), |r| until(r, now)),
+    // Numbers of an hour ago say little of how fast it goes.
+    let fresh = reading.is_some_and(|r| now.saturating_sub(r.at) <= OLD);
+    let line = |l: &&Limit| {
+        let when = l.resets.map(|r| until(r, now));
+        let pace = pace(l, now).filter(|_| fresh);
+        GaugeLine {
+            left: cut(&l.name()),
+            right: format!("剩 {}%", l.left),
+            ring: Some(ring(l, now)),
+            note: when.into_iter().chain(pace).collect::<Vec<_>>().join(" · "),
+        }
     };
     let failed = of.failure.filter(|_| !of.busy).map(|f| f.words(service));
     let foot = if limits.is_empty() {
@@ -369,7 +387,7 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     let mut dial = Dial {
         id: account.to_string(),
         icon: Some(icon(service, dark)),
-        rings: rings(&limits),
+        rings: rings(&limits, now),
         title: service.name().into(),
         subtitle: reading.and_then(|r| r.mail.clone()).unwrap_or_default(),
         ..Dial::default()
@@ -404,7 +422,11 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     dial.pale = old.is_some();
     dial.note = match old.and_then(|r| when(r.at, now, clock)) {
         Some(at) => format!("{at} 的数据"),
-        None => first.resets.map_or(String::new(), |r| until(r, now)),
+        None => {
+            let when = first.resets.map(|r| until(r, now));
+            let both = when.into_iter().chain(pace(first, now));
+            both.collect::<Vec<_>>().join("\n")
+        }
     };
     let line = |l: &&Limit| DialLine {
         left: l.name(),
@@ -572,7 +594,7 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
     Dial {
         id: account.to_string(),
         icon: Some(icon(account.service, dark)),
-        rings: rings(&limits),
+        rings: rings(&limits, now),
         title: title.into(),
         subtitle: whose,
         note,
@@ -727,6 +749,7 @@ fn remind(remind: Remind, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             rings: vec![Ring {
                 value: 64,
                 level: level(64),
+                mark: None,
             }],
             title: if d == 1 {
                 "最后一天".into()
@@ -786,6 +809,17 @@ mod tests {
         assert_eq!(said(-day), "昨天 12:00");
         assert_eq!(said(-2 * day), "12 月 23 日");
         assert_eq!(when(now, now, &|_| None), None);
+    }
+
+    #[test]
+    fn what_is_left_is_compared_with_the_time_that_is() {
+        // Half of its time is gone.
+        let said = |left| pace(&Limit::new(300, left, Some(150 * 60)), 0).unwrap();
+        assert_eq!(said(62.0), "比匀速少用12%");
+        assert_eq!(said(52.0), "比匀速少用2%");
+        assert_eq!([said(51.0), said(49.0)], ["用得很平均", "用得很平均"]);
+        assert_eq!(said(0.0), "比匀速多用50%");
+        assert_eq!(pace(&Limit::new(300, 9.0, None), 0), None);
     }
 
     #[test]
