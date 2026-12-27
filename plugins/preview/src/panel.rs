@@ -83,7 +83,7 @@ pub(crate) fn of(look: &Look) -> Tree {
         slim: true,
     };
     all.push(node("file", drop_zone));
-    let so_far = "开发中：还不能显示文件的内容，预览窗口里只有文件、文件夹和磁盘的信息";
+    let so_far = "开发中：现在能显示图片、文本与代码，其他文件只显示信息";
     all.push(text("so_far", so_far, TextStyle::Hint));
 
     all.push(node("line2", Kind::Divider));
