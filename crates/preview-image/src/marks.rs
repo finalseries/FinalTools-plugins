@@ -130,8 +130,14 @@ pub fn jpeg(input: &mut Input) -> Result<Marks, Fault> {
 /// <https://www.w3.org/TR/png-3/>
 pub fn png(input: &mut Input) -> Result<Marks, Fault> {
     let mut marks = Marks::none();
+    let scan_rest = input.size() <= BYTES;
     {
-        let (file, failed) = File::new(input);
+        // The chunk scan will read the first piece again before any rows are sent.
+        let (file, failed) = if scan_rest {
+            File::for_header(input)
+        } else {
+            File::new(input)
+        };
         let limits = png::Limits { bytes: 32 << 20 };
         let mut decoder = png::Decoder::new_with_limits(file, limits);
         decoder.set_ignore_text_chunk(true);
@@ -152,7 +158,7 @@ pub fn png(input: &mut Input) -> Result<Marks, Fault> {
         }
     }
     // One that is larger is not shown.
-    if input.size() <= BYTES {
+    if scan_rest {
         let rest = rest(input)?;
         marks.is_cut = !rest.ends;
         if marks.turn == Turn::NONE {
