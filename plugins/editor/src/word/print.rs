@@ -1,6 +1,7 @@
 //! A document on pages. It is laid out as on the screen, where it is one long sheet, and that sheet is cut: between lines,
 //! never through one.
 
+use std::cell::LazyCell;
 use std::rc::Rc;
 
 use gpui::Window;
@@ -261,6 +262,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
         pages: cuts.iter().map(|_| Vec::new()).collect(),
         pictures: Vec::new(),
     };
+    let targets = LazyCell::new(|| editor.targets());
     let ends = ends(&rows, &cuts);
     let on = |y: f32| on(&cuts, y);
     let down = |n: usize| cuts[n].page.top - cuts[n].at;
@@ -335,7 +337,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
                 things.push(Thing::Fill { area, color });
             }
         }
-        for (from, to, address) in links(editor, p) {
+        for (from, to, address) in links(editor, p, |id| targets.get(id)) {
             for l in &p.par.lines {
                 let (a, b) = (from.max(l.start), to.min(l.end));
                 if a < b {
@@ -378,7 +380,11 @@ fn parts(r: &Rect, cuts: &[Cut], ends: &[f32], see: &mut impl FnMut(usize, f32, 
 }
 
 /// The links of a paragraph to places outside: from where to where in what is shown, and their address.
-fn links(editor: &Editor, p: &ParBox) -> Vec<(usize, usize, String)> {
+fn links(
+    editor: &Editor,
+    p: &ParBox,
+    address: impl Fn(&str) -> Option<String>,
+) -> Vec<(usize, usize, String)> {
     let Some(par) = cut::par(editor.blocks(), &p.path) else {
         return Vec::new();
     };
@@ -388,10 +394,10 @@ fn links(editor: &Editor, p: &ParBox) -> Vec<(usize, usize, String)> {
         let (from, to) = (off, off + item.what.len());
         off = to;
         let rel = item.within.iter().find_map(|w| match &w.kind {
-            Within::Link { rel, .. } => rel.as_ref(),
+            Within::Link { rel, .. } => rel.as_deref(),
             _ => None,
         });
-        let Some(address) = rel.filter(|_| to > from).and_then(|r| editor.address(r)) else {
+        let Some(address) = rel.filter(|_| to > from).and_then(&address) else {
             continue;
         };
         let low = address.to_ascii_lowercase();
