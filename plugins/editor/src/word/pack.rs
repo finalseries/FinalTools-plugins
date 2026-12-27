@@ -114,6 +114,7 @@ impl Pack {
         decode(self.part(name)?)
     }
 
+    #[cfg(test)]
     pub fn has(&self, name: &str) -> bool {
         archive(&self.bytes).is_some_and(|z| z.index_for_name(name).is_some())
     }
@@ -384,7 +385,8 @@ impl Now<'_> {
             "bmp" => "image/bmp",
             _ => return None,
         };
-        // The same picture again is the same part.
+        // Only read the ZIP directory if a candidate isn't among the unsaved parts.
+        let zip = std::cell::LazyCell::new(|| archive(&self.pack.bytes));
         let mut n = 1;
         let name = loop {
             let name = format!("media/image{n}.{end}");
@@ -392,14 +394,17 @@ impl Now<'_> {
             match self.parts.get(&part) {
                 Some(there) if **there == *bytes => break name,
                 Some(_) => {}
-                None if !self.pack.has(&part) => {
+                None if zip
+                    .as_ref()
+                    .is_some_and(|z| z.index_for_name(&part).is_some()) => {}
+                None => {
                     self.parts.insert(part, bytes.into());
                     break name;
                 }
-                None => {}
             }
             n += 1;
         };
+        drop(zip);
         self.edit(TYPES, "", |root| {
             let has = root.els().any(|e| {
                 e.attr("Extension")
@@ -507,6 +512,57 @@ mod tests {
             "<?xml version=\"1.0\" encoding='UTF-8'?><a b=\"中\"/>"
         );
         assert_eq!(decode(b"<a/>".into()).unwrap(), "<a/>");
+    }
+
+    #[test]
+    fn pictures_fill_gaps_and_reuse_only_unsaved_matches() {
+        let pack = Pack::open(new().into()).unwrap();
+        let saved = Parts::from([
+            ("word/media/image1.png".into(), b"same".as_slice().into()),
+            ("word/media/image3.png".into(), b"third".as_slice().into()),
+        ]);
+        let pack = Pack::open(pack.write(&saved).unwrap().into()).unwrap();
+        let mut parts = Parts::new();
+        let mut now = Now {
+            pack: &pack,
+            parts: &mut parts,
+        };
+        let same = now.picture(b"same", "png").unwrap();
+        assert_eq!(now.picture(b"same", "png").unwrap(), same);
+        let other = now.picture(b"other", "png").unwrap();
+        let written = Pack::open(pack.write(&parts).unwrap().into()).unwrap();
+        let empty = Parts::new();
+        for (id, name, data) in [
+            (same, "word/media/image2.png", b"same".as_slice()),
+            (other, "word/media/image4.png", b"other".as_slice()),
+        ] {
+            assert_eq!(target(&written, &empty, &id).as_deref(), Some(name));
+            assert_eq!(written.part(name).unwrap(), data);
+        }
+        for (name, data) in saved {
+            assert_eq!(written.part(&name).unwrap(), &*data);
+        }
+        let types = written.text(TYPES).unwrap();
+        assert_eq!(types.matches("Extension=\"png\"").count(), 1);
+        assert!(types.contains("ContentType=\"image/png\""));
+    }
+
+    #[test]
+    fn picture_types_are_checked_before_adding_a_part() {
+        let pack = Pack::open(new().into()).unwrap();
+        let mut parts = Parts::new();
+        let mut now = Now {
+            pack: &pack,
+            parts: &mut parts,
+        };
+        assert!(now.picture(b"unknown", "xyz").is_none());
+        assert!(now.parts.is_empty());
+        for end in ["png", "jpeg", "gif", "bmp"] {
+            let name = now.picture_part(b"first", end).unwrap();
+            assert_eq!(name, format!("media/image1.{end}"));
+            let types = now.text(TYPES).unwrap();
+            assert!(types.contains(&format!("ContentType=\"image/{end}\"")));
+        }
     }
 
     #[test]
