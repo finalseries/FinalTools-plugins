@@ -10,7 +10,7 @@ use windows::Data::Text::WordsSegmenter;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE};
 
-use crate::character::{show, Characters};
+use crate::character::{is_between, show, Characters};
 use crate::doc::Doc;
 use crate::find::scan;
 
@@ -72,17 +72,41 @@ impl Letters for Doc {
     fn find(
         &self,
         what: &str,
-        part: Range<usize>,
+        mut part: Range<usize>,
         last: bool,
         exact: bool,
     ) -> Option<Range<usize>> {
-        let mut found = None;
         let stop = AtomicBool::new(false);
-        scan(self, what, exact, last, part, &stop, |one| {
-            found = Some(one);
-            last
-        });
-        found
+        let search = |range| {
+            let mut found = None;
+            scan(self, what, exact, last, range, &stop, |one| {
+                found = Some(one);
+                last
+            });
+            found
+        };
+
+        // Avoid rebuilding the finder for long queries.
+        if last && (1..=256).contains(&what.len()) {
+            let text = self.text(0..self.end());
+            // Try a short tail first, then a larger piece for less frequent matches.
+            for size in [8 << 10, 256 << 10] {
+                if part.len() <= 2 * size {
+                    break;
+                }
+                let split = part.end - size;
+                // Without a nearby boundary, scan may have to count characters from the start again.
+                if !(split - 64..=split).rev().any(|at| is_between(text, at)) {
+                    break;
+                }
+                if let Some(hit) = search(split..part.end) {
+                    return Some(hit);
+                }
+                // Keep enough bytes for a match starting one byte before the split.
+                part.end = split + what.len() - 1;
+            }
+        }
+        search(part)
     }
 }
 
@@ -418,5 +442,39 @@ mod tests {
         let doc = Doc::new("ababa".into());
         assert_eq!(Letters::find(&doc, "aba", 0..5, true, true), Some(2..5));
         assert_eq!(Letters::find(&doc, "aba", 0..5, false, true), Some(0..3));
+    }
+
+    #[test]
+    fn the_last_match_can_cross_either_split_inside_a_character() {
+        let before = "x\n".repeat(150_000);
+        let at = before.len();
+        let doc = Doc::new(format!("{before}文A{}", "x\n".repeat(140_000)));
+        let what = "文a";
+        for tail in [8192, 8192 + 262_144 - (what.len() - 1)] {
+            let end = at + 1 + tail;
+            assert_eq!(
+                doc.find(what, 5..end, true, false),
+                Some(at..at + what.len())
+            );
+            assert_eq!(doc.find(what, 5..end, true, true), None);
+        }
+    }
+
+    #[test]
+    fn looking_back_skips_hidden_and_partial_matches() {
+        let text = format!(
+            "aba\n{}ababa\n{}aba\naba\u{301}\naba",
+            "x\n".repeat(9000),
+            "x".repeat(LONGEST)
+        );
+        let at = text.find("ababa").unwrap();
+        let doc = Doc::new(text);
+        let part = 4..doc.end() - 1;
+        assert_eq!(
+            doc.find("aba", part.clone(), true, true),
+            Some(at + 2..at + 5)
+        );
+        assert_eq!(doc.find("aba", at + 3..part.end, true, true), None);
+        assert_eq!(doc.find("", part, true, true), None);
     }
 }
