@@ -740,16 +740,23 @@ const NOISE: [&str; 13] = [
 ];
 
 /// What is before and after each word for that somebody else sings along, of a text in small letters. Without anybody after
-/// it, it is a word like any other: 「No Small Feat」.
-fn by_guests(text: &str) -> Vec<String> {
+/// it, it is a word like any other: 「No Small Feat」. `noise` is nobody after one that is not written as short for something.
+fn by_guests(text: &str, noise: &[&str]) -> Vec<String> {
     let text = format!(" {text}");
     let text = text.replace(" feat.", " feat. ").replace(" ft.", " ft. ");
     let mut parts = vec![String::new()];
     let words: Vec<&str> = text.split_whitespace().collect();
     for (n, word) in words.iter().enumerate() {
-        let is_guests = matches!(*word, "feat" | "feat." | "ft" | "ft." | "featuring");
-        let tells = |w: &&str| !NOISE.contains(&plain(w).as_str());
-        if is_guests && words[n + 1..].iter().any(tells) {
+        let is_guests = match *word {
+            "feat." | "ft." | "featuring" => n + 1 < words.len(),
+            // A letter may be somebody's name.
+            "feat" | "ft" => words[n + 1..]
+                .iter()
+                .map(|w| plain(w))
+                .any(|w| w.chars().count() == 1 || !w.is_empty() && !noise.contains(&w.as_str())),
+            _ => false,
+        };
+        if is_guests {
             parts.push(String::new());
         } else if let Some(part) = parts.last_mut() {
             part.push_str(word);
@@ -761,7 +768,7 @@ fn by_guests(text: &str) -> Vec<String> {
 
 /// Each of 「周杰伦, 费玉清」 and 「A & B feat. C」.
 fn musicians(all: &str) -> Vec<String> {
-    let all = by_guests(&all.to_lowercase()).join(",");
+    let all = by_guests(&all.to_lowercase(), &[]).join(",");
     let each = all.split([',', '，', '、', '&', '/', ';', '·']).map(plain);
     each.filter(|m| !m.is_empty()).collect()
 }
@@ -783,7 +790,7 @@ fn is_named(called: &str, title: &str, by: &[String]) -> bool {
     let marks = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !within(c);
     let parts = called.split(marks).flat_map(|p| p.split(" - "));
     // A title may have that word too.
-    let mut parts = parts.flat_map(|p| [vec![p.into()], by_guests(p)].concat());
+    let mut parts = parts.flat_map(|p| [vec![p.into()], by_guests(p, &NOISE)].concat());
     // A title may have such words too.
     parts.any(|part| is_part(&part, &whole, by, &NOISE) || is_part(&part, &whole, by, &[]))
 }
@@ -902,6 +909,10 @@ pub mod tests {
             assert_eq!(musicians(all), ["a", "b", "c"], "{all}");
         }
         assert_eq!(musicians("Little Feat"), ["littlefeat"]);
+        for all in ["A & B feat. V", "A & B feat V", "A & B ft.V"] {
+            assert_eq!(musicians(all), ["a", "b", "v"], "{all}");
+        }
+        assert_eq!(musicians("A feat. The Music"), ["a", "themusic"]);
     }
 
     #[test]
@@ -946,6 +957,8 @@ pub mod tests {
             ),
             ("Mark Ronson - Uptown Funk feat.Bruno Mars", "Uptown Funk", "Mark Ronson"),
             ("Mark Ronson - Uptown Funk ft.Bruno Mars", "Uptown Funk", "Mark Ronson"),
+            ("Somebody - One Song feat. V", "One Song", "Somebody"),
+            ("Somebody - One Song feat V MV", "One Song", "Somebody"),
             ("Somebody - Real Features", "Real Features", "Somebody"),
             ("Somebody - No Small Feat", "No Small Feat", "Somebody"),
             ("Somebody - No Small Feat MV", "No Small Feat", "Somebody"),
