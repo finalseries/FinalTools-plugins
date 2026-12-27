@@ -403,6 +403,18 @@ mod tests {
     }
 
     #[test]
+    fn reading_from_a_hidden_tail_continues_on_the_next_line() {
+        let shown = "a".repeat(LONGEST);
+        let doc = Doc::new(format!("{shown}xyz\r\n中\r{shown}xyz\nend"));
+        let part = shown.len() + 1..doc.end();
+        assert_eq!(Letters::text(&doc, part.clone(), 5), "\n中\n");
+        assert_eq!(
+            Letters::text(&doc, part, usize::MAX),
+            format!("\n中\n{shown}\nend")
+        );
+    }
+
+    #[test]
     fn a_screen_reader_can_look_for_something() {
         let doc = Doc::new("ab Ab ab".into());
         let find = |last, exact| Letters::find(&doc, "Ab", 0..8, last, exact);
