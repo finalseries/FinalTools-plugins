@@ -179,8 +179,7 @@ fn what_is_there_in_time_is_seen_at_once() {
 #[test]
 fn what_is_made_ready_is_what_is_seen_once_its_time_has_come() {
     let mut test = Test::new();
-    let id = test.press("a")[..].first().copied();
-    assert_eq!(id, None, "nothing is seen yet");
+    assert_eq!(test.press("a"), NONE, "nothing is seen yet");
     let id = test.desk.active().unwrap();
     test.follow("b");
     let (subject, view) = test.desk.awaited(id).unwrap();

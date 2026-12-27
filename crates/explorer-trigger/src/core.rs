@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use crate::before::{since, Before, Focus, List, Meant, Tick};
+use crate::before::{near_key, since, Before, Focus, List, Meant, Tick};
+use crate::early::{Early, Seen, Verdict};
 use crate::machine::{Effect, Key, Machine, Options, Reading, Up, GIVE_UP};
 use crate::reader::{Ask, Reader, Said, Way};
 use crate::trigger::{Act, From};
@@ -14,7 +15,7 @@ use crate::typing::Typing;
 use crate::win::{self, Ear, Event, Heard, Hooks};
 
 /// After a key, until what it did to the focus is known.
-const SETTLE: Duration = Duration::from_millis(30);
+pub const SETTLE: Duration = Duration::from_millis(30);
 /// After the selection changed, until it is looked at ahead of a key: not while an arrow key is held.
 const AHEAD: Duration = Duration::from_millis(60);
 /// Between two looks whether a key that is down is so still.
@@ -22,9 +23,12 @@ const WATCH: Duration = Duration::from_millis(100);
 /// Between two looks whether all is as it should be, in case Windows did not say something.
 const CHECK: Duration = Duration::from_secs(5);
 /// Windows tells that a window comes to the front some moments before it says so when asked. Until then it is asked this
-/// often, and no longer than this: it may have been another one's turn.
+/// often, and no longer than this: it may have been another one's turn. A busy computer takes seconds.
 const COMES: Duration = Duration::from_millis(10);
-const COMES_BY: Duration = Duration::from_millis(500);
+const COMES_BY: Duration = Duration::from_secs(10);
+/// One that takes no longer than this is taken to be there since it was told. After that it is since it is seen there: a key
+/// before that was another window's.
+const SOON: i32 = 500;
 /// Later than this a key comes only when the computer is busy, and then it counts from when it was pressed.
 const LATE: i32 = 32;
 
@@ -51,6 +55,17 @@ struct Coming {
     until: Instant,
 }
 
+impl Coming {
+    /// Since when it is in front, when it is seen there.
+    fn since(&self, seen: Tick) -> Tick {
+        if since(self.tick, seen) <= SOON {
+            self.tick
+        } else {
+            seen
+        }
+    }
+}
+
 /// A key whose meaning is not known yet.
 struct Wait {
     press: u64,
@@ -73,6 +88,12 @@ pub struct Core<W: Way, A> {
     coming: Option<Coming>,
     hooks: Vec<Hooks>,
     waits: Vec<Wait>,
+    /// A Space that came while no window was in front.
+    early: Option<Early>,
+    /// The window that was in front last, while none is.
+    left: isize,
+    /// What was written while none was: nobody knows what in.
+    blind: Typing,
     /// Windows that show what an input method has.
     compositions: Vec<isize>,
     /// Counts the changes of selection and focus in the list in front.
@@ -108,6 +129,9 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             coming: None,
             hooks: Vec::new(),
             waits: Vec::new(),
+            early: None,
+            left: 0,
+            blind: Typing::default(),
             compositions: Vec::new(),
             stirs: 0,
             ahead: None,
@@ -143,6 +167,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             for heard in heard {
                 match heard {
                     Heard::Key { key, down, at } => self.key(key, down, at),
+                    Heard::Click => self.not_early(),
                     Heard::Event { event, window, at } => {
                         stirred = true;
                         self.event(event, window, at);
@@ -174,6 +199,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             self.ahead,
             self.watch,
             self.coming.as_ref().map(|c| c.look),
+            self.early.as_ref().map(|e| e.look),
         ]
         .into_iter()
         .flatten()
@@ -225,6 +251,9 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         self.typing.moved();
         self.before.forget();
         self.waits.clear();
+        self.not_early();
+        self.left = 0;
+        self.blind.moved();
         self.compositions.clear();
         self.modifiers.clear();
         self.stirs += 1;
@@ -239,12 +268,18 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
         // A key may be the first to see it, and it was there before that.
         let said = self.coming.as_ref().filter(|c| c.window == window);
-        let at = said.map_or(at, |c| c.tick);
+        let at = said.map_or(at, |c| c.since(at));
         self.typing.moved();
         self.compositions.clear();
         self.before.composing(at, false);
         let process = win::explorer(window);
+        if self.front.window != 0 {
+            self.left = self.front.window;
+        }
         self.front = Front { window, process };
+        if window != 0 {
+            self.blind.moved();
+        }
         self.listen_to();
         // Whatever was known is of another window.
         self.known = None;
@@ -297,6 +332,10 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
 
     fn event(&mut self, event: Event, window: isize, at: Tick) {
         if event == Event::Foreground {
+            let first = self.early.as_mut().is_none_or(|e| e.comes(window));
+            if !first || (self.is_after_early(at) && win::explorer(window).is_none()) {
+                self.not_early();
+            }
             let now = Instant::now();
             self.coming = Some(Coming {
                 window,
@@ -316,6 +355,9 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
                 let focus = win::focus(window);
                 self.before.moved(at, focus);
                 self.stirred(at, matches!(focus, Focus::List(_)));
+                if !matches!(focus, Focus::List(_)) && self.is_after_early(at) {
+                    self.not_early();
+                }
             }
             Event::Selection => {
                 let list = matches!(win::now().focus, Focus::List(_));
@@ -326,7 +368,12 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
                     self.typing.moved();
                 }
             }
-            Event::MenuClosed => self.before.menu_closed(at),
+            Event::MenuClosed => {
+                self.before.menu_closed(at);
+                if self.is_after_early(at) {
+                    self.not_early();
+                }
+            }
             Event::Window => {
                 let shown = win::is_composition(window) && win::is_visible(window);
                 self.compositions.retain(|w| *w != window);
@@ -354,8 +401,14 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         let ago = Duration::from_millis(ago.unsigned_abs().into());
         let at = now.checked_sub(ago).unwrap_or(now);
         self.modifier(code, down);
+        // Any key after it, but not that Space itself, which repeats while it is down.
+        let repeats = key == Some(Key::Space) && self.machine.is_down(Key::Space);
+        if down && !repeats {
+            self.not_early();
+        }
         let Some(key) = key else {
-            if down && ago < GIVE_UP {
+            // However late it is: the Space after it is not as late.
+            if down {
                 self.other_key(code, at);
             }
             return;
@@ -369,6 +422,10 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
         self.watch = Some(now + WATCH);
         self.up = false;
+        // One that is late may be older than that no window is in front.
+        if key == Key::Space && ago.is_zero() && self.comes_early(at, tick) {
+            return;
+        }
         let Some(found) = self.can_act(key, at).filter(|_| ago < GIVE_UP) else {
             return self.machine.pass(key);
         };
@@ -401,14 +458,18 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
         let list = matches!(now.focus, Focus::List(_));
         let held = win::held();
-        let shift = held.shift || self.has_modifier(&[VK_SHIFT, VK_LSHIFT, VK_RSHIFT]);
+        let shift = held.shift
+            || self
+                .modifiers
+                .iter()
+                .any(|m| SHIFTS.contains(&VIRTUAL_KEY(*m)));
         let others = held.ctrl || held.alt || held.win;
         let others = others
             || self
                 .modifiers
                 .iter()
                 .any(|m| !SHIFTS.contains(&VIRTUAL_KEY(*m)));
-        self.modifiers.retain(|m| win::is_key_down(*m));
+        self.modifiers.retain(|m| win::is_down(VIRTUAL_KEY(*m)));
         // Of a file's name, with Shift or without.
         let typed = list
             && !others
@@ -422,6 +483,110 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
         // Enter may have moved the focus on already, to what it opened.
         (list || key == Key::Enter).then_some(now.focus)
+    }
+
+    /// Whether this Space came while no window is in front, and may be for the one that comes.
+    fn comes_early(&mut self, at: Instant, tick: Tick) -> bool {
+        let now = win::now();
+        if now.window != 0 {
+            return false;
+        }
+        let typed = self.typing.space(at) || self.blind.space(at);
+        let held = win::held();
+        let held = held.ctrl || held.shift || held.alt || held.win || !self.modifiers.is_empty();
+        self.look_in_front(win::tick());
+        // The next space is one more too, though what was typed in the window that is gone is forgotten.
+        if typed && self.front.window == 0 {
+            self.blind.letter(at);
+        }
+        // One that is gone may have gone for this very key.
+        if typed || held || now.busy || !win::is_visible(self.left) {
+            return false;
+        }
+        // Without them nobody would know of a click.
+        if self.ear.clicks(true).is_err() {
+            return false;
+        }
+        // Nor of one that came after the key and before they are heard: there is something newer than the key then, or, with
+        // both in one step of the clock, the button is still down. That may be no click, but nobody can tell. To hear the
+        // mouse all the time instead would wake this thread at every move of it.
+        let newer = win::last_input().is_none_or(|last| since(tick, last) > 0);
+        let missed = newer || win::is_button_down();
+        let press = if missed {
+            None
+        } else {
+            let (press, effects) = self.machine.press(Key::Space, None, at);
+            self.do_all(effects);
+            press
+        };
+        let Some(press) = press else {
+            let _ = self.ear.clicks(false);
+            return false;
+        };
+        let mut early = Early::new(press, at, tick, Instant::now());
+        if let Some(coming) = &self.coming {
+            early.comes(coming.window);
+        }
+        self.early = Some(early);
+        true
+    }
+
+    /// Whether something that was told happened after a Space that waits.
+    fn is_after_early(&self, at: Tick) -> bool {
+        self.early.as_ref().is_some_and(|e| since(e.tick, at) > 0)
+    }
+
+    /// The Space that came while no window was in front does nothing.
+    fn not_early(&mut self) {
+        if let Some(early) = self.end_early() {
+            let effects = self.machine.meant(early.press, false, None, Instant::now());
+            self.do_all(effects);
+        }
+    }
+
+    fn end_early(&mut self) -> Option<Early> {
+        let early = self.early.take()?;
+        let _ = self.ear.clicks(false);
+        Some(early)
+    }
+
+    fn look_early(&mut self, now: Instant) {
+        let Some(early) = self.early.as_mut().filter(|e| now >= e.look) else {
+            return;
+        };
+        early.look = now + COMES;
+        self.look_in_front(win::tick());
+        let found = win::now();
+        // It changed just now.
+        if found.window != self.front.window {
+            return;
+        }
+        let seen = Seen {
+            window: found.window,
+            explorer: self.front.process.is_some(),
+            focus: found.focus,
+            focused: found.focused != 0,
+            busy: found.busy && !found.captured,
+            clicked: found.captured,
+        };
+        let verdict = self.early.as_mut().map(|e| e.see(seen, now));
+        let list = match verdict {
+            Some(Verdict::List(list)) => list,
+            Some(Verdict::Nothing) => return self.not_early(),
+            Some(Verdict::Wait) | None => return,
+        };
+        match self.before.meant(win::tick(), found.focus) {
+            Meant::List(meant) if meant == list => {
+                if let Some(Early { press, .. }) = self.end_early() {
+                    self.reader.ask(Ask::Press(press, list), now);
+                    let effects = self.machine.meant(press, true, None, now);
+                    self.do_all(effects);
+                }
+            }
+            Meant::Composing => self.not_early(),
+            // The focus is there only just now.
+            Meant::List(_) | Meant::Other => {}
+        }
     }
 
     fn modifier(&mut self, code: u16, down: bool) {
@@ -446,15 +611,12 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         }
     }
 
-    fn has_modifier(&self, keys: &[VIRTUAL_KEY]) -> bool {
-        self.modifiers
-            .iter()
-            .any(|m| keys.contains(&VIRTUAL_KEY(*m)))
-    }
-
     /// A key that opens and closes nothing: a letter, or one that moves on from what was typed.
     fn other_key(&mut self, code: u16, at: Instant) {
         self.look_in_front(win::tick());
+        if self.front.window == 0 && win::writes(code, 0) {
+            self.blind.letter(at);
+        }
         if self.front.process.is_none() {
             return;
         }
@@ -510,6 +672,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         let now = Instant::now();
         self.settle(now);
         self.comes(now);
+        self.look_early(now);
         if let Some(source) = self.machine.source() {
             let effects = self.machine.stands(source, win::standing(source));
             self.do_all(effects);
@@ -560,9 +723,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
     /// What was selected when a key came, if that has changed since and is known.
     fn selected_before(&self, list: List, key: Tick) -> Option<Reading> {
         let (reading, changed) = self.was.as_ref()?;
-        // As far apart as the clock can tell.
-        let since_then = since(*changed, key) <= 16;
-        (since_then && reading.view == list.view).then(|| reading.clone())
+        (near_key(*changed, key) && reading.view == list.view).then(|| reading.clone())
     }
 
     /// Of a key that is down and comes up where nobody sees it, Windows knows at least that it is up.
@@ -577,7 +738,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             self.watch = None;
             return;
         }
-        let up = down.all(|k| !win::is_key_down(k.1 .0));
+        let up = down.all(|k| !win::is_down(k.1));
         // That it came up may be on its way here.
         if up && self.up {
             self.machine.lost();
@@ -615,3 +776,25 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
 }
 
 const SHIFTS: [VIRTUAL_KEY; 3] = [VK_SHIFT, VK_LSHIFT, VK_RSHIFT];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_that_took_long_to_come_is_there_since_it_is_seen() {
+        let now = Instant::now();
+        // The clock starts over in between.
+        let tick = 100_u32.wrapping_neg();
+        let coming = Coming {
+            window: 1,
+            tick,
+            look: now,
+            until: now,
+        };
+        for (after, since) in [(0, 0), (500, 0), (501, 501), (9_000, 9_000)] {
+            let seen = coming.since(tick.wrapping_add(after));
+            assert_eq!(seen, tick.wrapping_add(since), "{after}");
+        }
+    }
+}

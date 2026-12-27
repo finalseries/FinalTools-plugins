@@ -3,7 +3,7 @@
 use gpui::{img, Animation, AnimationExt, MouseDownEvent, WindowControlArea};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, cover, shadow, time, tip};
+use super::parts::{bar, button, cover, plain, shadow, time, tip};
 use super::*;
 use crate::zones::{State, Zone};
 
@@ -85,7 +85,7 @@ impl Board {
                     .child(div().flex_1())
                     .child(self.sound(zone.as_ref(), live, cx)),
             )
-            .when(small, |d| d.child(self.corner(cx)))
+            .when(small && self.fold.is_none(), |d| d.child(self.corner(cx)))
     }
 
     /// The window's own buttons, while there is no other side that has them.
@@ -144,7 +144,8 @@ impl Board {
             Some(Held::Song(of, part)) if of == song => Some(part),
             _ => None,
         };
-        let middle = match length {
+        let no_bar = self.no_bar(zone);
+        let middle = match length.filter(|_| no_bar.is_none()) {
             Some(length) => {
                 let part = held.unwrap_or((at / length) as f32);
                 let at = held.map_or(at, |h| f64::from(h) * length).min(length);
@@ -167,11 +168,13 @@ impl Board {
                     .child(format!("−{}", time(length - at)));
                 div()
                     .w_full()
-                    .child(
-                        div()
-                            .flex()
-                            .child(bar("song", part, place, may.then_some(press))),
-                    )
+                    .child(div().flex().child(bar(
+                        "song",
+                        part,
+                        place,
+                        plain(),
+                        may.then_some(press),
+                    )))
                     .child(times)
             }
             // What has no end has no bar, and all else keeps its place.
@@ -183,7 +186,11 @@ impl Board {
                 .justify_center()
                 .text_size(px(11.))
                 .text_color(theme::soft())
-                .when(playing.is_some(), |d| d.child("直播")),
+                .gap(px(10.))
+                .when(playing.is_some(), |d| {
+                    d.child(no_bar.unwrap_or("直播".into()))
+                })
+                .children(self.skip_pill(cx)),
         };
         div()
             .w_full()
@@ -224,9 +231,12 @@ impl Board {
     }
 
     /// What there is to say when nothing plays.
-    fn instead(&self, zone: Option<&Zone>) -> (String, String) {
+    pub(super) fn instead(&self, zone: Option<&Zone>) -> (String, String) {
         let player = self.player();
         let (title, by) = match (player.view(), zone) {
+            (_, Some(_)) if player.tube().is_some() => {
+                ("想听什么？", "搜索音乐，或粘贴 YouTube 链接".into())
+            }
             (_, Some(zone)) if zone.outputs.len() < 2 => ("未在播放", zone.name.clone()),
             (_, Some(_)) => ("未在播放", String::new()),
             (View::Zones(zones), None) if zones.all.is_empty() => {
@@ -304,9 +314,11 @@ impl Board {
         let outputs = zone.map_or(&[][..], |z| &z.outputs);
         // One has its own volume here. How loud several are is not one number.
         let volume = match outputs {
-            [one] => self.volume("volume", one, live, cx).into_any_element(),
+            [one] => self
+                .volume("volume", None, one, plain(), live, cx)
+                .into_any_element(),
             [] => div().flex_1().into_any_element(),
-            _ => self.all_volumes(outputs, live, cx).into_any_element(),
+            _ => self.all_volumes(None, outputs, live, cx).into_any_element(),
         };
         let name = match outputs {
             [] => "选择音箱".to_string(),
@@ -335,27 +347,30 @@ impl Board {
             .bg(back)
             .text_size(px(12.))
             .text_color(front)
-            .child(icon(icons::speaker, 14., front))
+            .child(icon(self.place_icon(), 14., front))
             .child(div().truncate().child(name))
             .on_click(cx.listener(|board, _, _, cx| {
                 board.over = Some(Over::Devices);
                 cx.notify();
             }));
-        div()
+        let line = div()
             .w_full()
             .h(px(32.))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .when(!outputs.is_empty(), |d| {
-                d.child(
-                    div()
-                        .ml(px(-6.))
-                        .child(button("mute", of, (30., 18.), words, mute)),
-                )
-            })
-            .child(volume)
-            .when(zones > 0, |d| d.child(pill))
+            .gap(px(8.));
+        if let Some(ways) = self.ways_out(cx) {
+            return line.child(ways);
+        }
+        line.when(!outputs.is_empty(), |d| {
+            d.child(
+                div()
+                    .ml(px(-6.))
+                    .child(button("mute", of, (30., 18.), words, mute)),
+            )
+        })
+        .child(volume)
+        .when(zones > 0, |d| d.child(pill))
     }
 }

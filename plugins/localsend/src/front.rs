@@ -1,11 +1,14 @@
-//! The process with the windows, from the side of the one that stays: it is started when there is something to be seen, told
-//! what, and ends when it is told no more. What the person does comes back line by line.
+//! What is seen, from the side of the hub. FinalTools' panel is a window of this process ([`crate::app`]). The cards at the
+//! corner of the screen, and the window where FinalTools has no place for it in its panel, are a process of their own: it is
+//! started when there is something to be seen, told what, and ends when it is told no more. What the person does there comes
+//! back line by line.
 
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::app::{self, Ask};
 use crate::desktop::{Desktop, Picks};
 use crate::hub::Hub;
 use crate::scene::{Scene, Show};
@@ -42,10 +45,8 @@ impl Front {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         // FinalTools ends it with this one, however that ends.
         let mut child = command.stderr(Stdio::null()).spawn()?;
-        let (to, from) = (child.stdin.take(), child.stdout.take());
-        let (Some(to), Some(from)) = (to, from) else {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
-        };
+        let to = child.stdin.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
+        let from = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
         let number = self.started.fetch_add(1, Ordering::Relaxed) + 1;
         let (hub, running) = (hub.clone(), self.running.clone());
         std::thread::spawn(move || listen(child, from, number, &hub, &running));
@@ -84,6 +85,23 @@ fn listen(
 
 impl Desktop for Front {
     fn show(&self, scene: &Scene, picks: &Picks, hub: &Arc<Hub>) {
+        if scene.board.as_ref().is_some_and(|b| b.hosted) {
+            app::ask(Ask::Show(Box::new(scene.clone()), picks.clone()));
+            let cards = scene.cards.clone();
+            let (dark, board) = (scene.dark, None);
+            return self.windows(&Scene { dark, board, cards }, &Picks::default(), hub);
+        }
+        self.windows(scene, picks, hub);
+    }
+
+    fn over(&self) {
+        *self.running.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+impl Front {
+    /// Shows this in the other process.
+    fn windows(&self, scene: &Scene, picks: &Picks, hub: &Arc<Hub>) {
         let running = self.running.lock();
         let mut running = running.unwrap_or_else(PoisonError::into_inner);
         if scene.is_empty() {
@@ -112,9 +130,5 @@ impl Desktop for Front {
         }
         // One that is gone is heard of by `listen`.
         let _ = told.and_then(|()| tell(&mut front.to, &Show::Scene(Box::new(scene.clone()))));
-    }
-
-    fn over(&self) {
-        *self.running.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

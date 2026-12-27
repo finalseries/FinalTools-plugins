@@ -3,7 +3,7 @@
 use gpui::{point, AnyElement, ClickEvent, Modifiers, MouseDownEvent};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, shadow, tip};
+use super::parts::{bar, button, plain, shadow, tip};
 use super::*;
 use crate::keys::Combo;
 use crate::zones::{Output, State, Zone};
@@ -39,7 +39,7 @@ pub fn combo(mods: &Modifiers, key: &str) -> Result<String, &'static str> {
     Ok(combo.to_string())
 }
 
-fn sheet() -> gpui::Div {
+pub(super) fn sheet() -> gpui::Div {
     div()
         .absolute()
         .occlude()
@@ -51,7 +51,7 @@ fn sheet() -> gpui::Div {
         .shadow(shadow(gpui::black().opacity(0.28), 12., 36.))
 }
 
-fn rule() -> gpui::Div {
+pub(super) fn rule() -> gpui::Div {
     div().h(px(1.)).mx(px(8.)).my(px(6.)).bg(theme::line())
 }
 
@@ -63,12 +63,15 @@ impl Board {
     ) -> Option<impl IntoElement> {
         let over = self.over.clone()?;
         let sheet = match over {
+            Over::Code => self.code_sheet(window, cx),
+            Over::Devices if self.panel.is_some() => self.places(window, cx),
             Over::Devices => self.devices(window, cx),
             Over::More => self.more(window, cx),
+            Over::Who => self.who_sheet(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
         };
         let away = cx.listener(|board, _: &MouseDownEvent, _, cx| {
-            board.over = None;
+            board.leave_code(None);
             cx.notify();
         });
         Some(
@@ -88,7 +91,9 @@ impl Board {
     pub(super) fn volume(
         &self,
         id: &str,
+        zone: Option<&str>,
         output: &Output,
+        look: (gpui::Hsla, bool),
         live: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -98,13 +103,16 @@ impl Board {
         };
         let Some(part) = volume.part() else {
             return self
-                .all_volumes(std::slice::from_ref(output), live, cx)
+                .all_volumes(zone, std::slice::from_ref(output), live, cx)
                 .into_any_element();
         };
         let place: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let (of, at) = (output.id.clone(), place.clone());
+        let zone = zone.map(String::from);
+        let within = zone.clone();
         let press = cx.listener(move |board, e: &MouseDownEvent, _, _| {
             board.held = Some(Held::Volume {
+                zone: within.clone(),
                 output: of.clone(),
                 place: at.get(),
                 from: e.position,
@@ -115,20 +123,28 @@ impl Board {
         let wheel = cx.listener(move |board, e: &gpui::ScrollEvent, _, cx| {
             let by = e.delta.pixel_delta(px(20.)).y;
             if by != px(0.) {
-                board.player().nudge(&of, by > px(0.));
+                let mut player = board.player();
+                player.nudge_in(zone.as_deref(), &of, by > px(0.));
             }
             cx.stop_propagation();
         });
         let words = volume.shown().unwrap_or_default();
-        bar(id.to_string(), part as f32, place, live.then_some(press))
-            .when(live, |d| d.on_scroll(wheel))
-            .tooltip(tip(format!("音量 {words}")))
-            .into_any_element()
+        bar(
+            id.to_string(),
+            part as f32,
+            place,
+            look,
+            live.then_some(press),
+        )
+        .when(live, |d| d.on_scroll(wheel))
+        .tooltip(tip(format!("音量 {words}")))
+        .into_any_element()
     }
 
     /// One step quieter or louder for all of these.
     pub(super) fn all_volumes(
         &self,
+        zone: Option<&str>,
         outputs: &[Output],
         live: bool,
         cx: &mut Context<Self>,
@@ -136,11 +152,12 @@ impl Board {
         let step = |up: bool| {
             let may = |o: &&Output| o.volume.as_ref().is_some_and(|v| v.may(up));
             let able: Vec<String> = outputs.iter().filter(may).map(|o| o.id.clone()).collect();
+            let zone = zone.map(String::from);
             (live && !able.is_empty()).then(|| {
                 cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     // Those that are in the zone still. The player leaves the others alone.
                     for output in &able {
-                        board.player().nudge(output, up);
+                        board.player().nudge_in(zone.as_deref(), output, up);
                     }
                 })
             })
@@ -162,6 +179,9 @@ impl Board {
 
     /// Where it plays: the outputs that play the same, those that could, and the other zones.
     fn devices(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(standing) = self.tube() {
+            return self.tube_places(standing, window, cx);
+        }
         let (zone, joinable, others, live) = {
             let player = self.player();
             let zone = player.shown().cloned();
@@ -229,7 +249,7 @@ impl Board {
             if sleeps == Some(true) {
                 name += "（待机中）";
             }
-            let volume = self.volume(&format!("volume-{n}"), output, live, cx);
+            let volume = self.volume(&format!("volume-{n}"), None, output, plain(), live, cx);
             lines.push(
                 line()
                     .id(("output", n))
@@ -371,9 +391,32 @@ impl Board {
             .into_any_element()
     }
 
+    /// Where the music can come from, and where it does.
+    fn source_lines(&self, cx: &mut Context<Self>) -> [gpui::Stateful<gpui::Div>; 3] {
+        let source = self.player().source();
+        let to = |id, of: Source, cx: &mut Context<Self>| {
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.turn_to_source(of, cx);
+            });
+            item(id, super::source::name(of), source == of).on_click(turn)
+        };
+        let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
+        let head = head.text_color(theme::soft()).child("音乐来源");
+        [
+            head.id("told-source"),
+            to("source-roon", Source::Roon, cx),
+            to("source-youtube", Source::YouTube, cx),
+        ]
+    }
+
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let front = self.player().look().front;
+        let (look, strip) = {
+            let player = self.player();
+            (player.look(), player.has_strip())
+        };
+        let front = look.front;
         let front_ = cx.listener(|board, _: &ClickEvent, window, cx| board.front(window, cx));
+        let lyrics = cx.listener(|board, _: &ClickEvent, _, cx| board.lyrics(cx));
         let keys = cx.listener(|board, _: &ClickEvent, _, cx| {
             (board.over, board.keys) = (None, true);
             cx.notify();
@@ -383,13 +426,76 @@ impl Board {
             board.player().order(Order::Leave);
             cx.notify();
         });
-        let lines = vec![
-            item("keys", "全局快捷键", false).on_click(keys),
-            item("front", "保持在最前面", front).on_click(front_),
-            rule().id("rule"),
-            item("leave", "更换 Roon Server", false).on_click(leave),
-        ];
-        let right = window.viewport_size().width - px(12. + MENU);
+        let panel = self.panel.is_some();
+        let mut keys = Some(item("keys", "全局快捷键", false).on_click(keys));
+        let mut lines = Vec::new();
+        if !panel {
+            // In the panel they are under the cover.
+            lines.extend(self.source_lines(cx));
+            lines.push(rule().id("rule-source"));
+        }
+        if panel {
+            let away = cx.listener(|board, _: &ClickEvent, _, cx| board.shrink(cx));
+            lines.push(item("small", "收成小窗口", false).on_click(away));
+        } else {
+            lines.extend(keys.take());
+        }
+        let words = match panel {
+            true => "小窗口保持在最前面",
+            false => "保持在最前面",
+        };
+        lines.push(item("front", words, front).on_click(front_));
+        if strip || panel {
+            // Said where it is switched off and on.
+            let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
+            let told = told.text_color(theme::soft()).child(match panel {
+                true => "歌名、歌手、专辑和时长会发给 lrclib.net",
+                false => "歌名、歌手、专辑和时长会发给 lrclib.net，歌词显示在输入框上方",
+            });
+            lines.extend([
+                rule().id("rule-lyrics"),
+                item("lyrics", "显示歌词", look.lyrics).on_click(lyrics),
+                told.id("told-lyrics")
+                    .debug_selector(|| "told-lyrics".into()),
+            ]);
+        }
+        lines.push(rule().id("rule"));
+        lines.extend(keys);
+        match self.tube() {
+            None => lines.push(item("leave", "更换 Roon Server", false).on_click(leave)),
+            Some(now) => {
+                let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                    board.over = None;
+                    board.player().order(Order::Compat(!now.compat));
+                    cx.notify();
+                });
+                let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
+                let told = told.text_color(theme::soft());
+                let told = told.child("用看不见的网页播放，可能有广告。默认方式放不了时再打开");
+                let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, window, cx| {
+                    if !now.signed {
+                        return board.sign_in(window, cx);
+                    }
+                    board.over = None;
+                    board.finder.clear();
+                    board.player().order(Order::SignOut);
+                    cx.notify();
+                });
+                let words = if now.signed {
+                    "退出 Google 登录"
+                } else {
+                    "登录 Google"
+                };
+                lines.extend([
+                    item("sign", words, false).on_click(sign),
+                    rule().id("rule-compat"),
+                    item("compat", "兼容播放模式", now.compat).on_click(compat),
+                    told.id("told-compat"),
+                ]);
+            }
+        }
+        let from_right = if panel { 24. } else { 12. };
+        let right = window.viewport_size().width - px(from_right + MENU);
         menu(point(right, px(46.)), lines)
     }
 
@@ -451,7 +557,7 @@ impl Board {
     }
 }
 
-fn small(text: &str) -> gpui::Div {
+pub(super) fn small(text: &str) -> gpui::Div {
     div()
         .truncate()
         .text_size(px(11.))
@@ -460,7 +566,11 @@ fn small(text: &str) -> gpui::Div {
         .child(text.to_string())
 }
 
-fn item(id: &'static str, words: &'static str, ticked: bool) -> gpui::Stateful<gpui::Div> {
+pub(super) fn item(
+    id: &'static str,
+    words: &'static str,
+    ticked: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(|| id.into())

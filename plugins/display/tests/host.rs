@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::SaveOutcome;
-use ft_plugin_guest::core::ui::{Event, Kind, Tree};
+use ft_plugin_guest::core::ui::{Event, Kind, Node, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 
@@ -12,6 +12,18 @@ fn label(tree: &Tree) -> Option<&str> {
     match &tree.find("apply")?.kind {
         Kind::Button { label, .. } => Some(label),
         _ => None,
+    }
+}
+
+fn needs_change(node: &Node) -> bool {
+    match &node.kind {
+        Kind::Slider {
+            value,
+            enabled: true,
+            ..
+        } => *value != 31,
+        Kind::Row { children } | Kind::Column { children } => children.iter().any(needs_change),
+        _ => false,
     }
 }
 
@@ -27,7 +39,7 @@ fn it_opens_and_ends() {
         panic!("{actions:?}")
     };
     let mut tree = first.clone();
-    // One that is at 30% already has no button for it.
+    // One that is at 31% already has no button for it.
     let by = Instant::now() + Duration::from_secs(3);
     while label(&tree).is_none() && Instant::now() < by {
         for action in run.tell(|h| h.input("31")) {
@@ -38,19 +50,41 @@ fn it_opens_and_ends() {
         std::thread::sleep(Duration::from_millis(20));
     }
     println!("{tree:?}");
+    assert!(
+        !needs_change(&tree.root) || label(&tree).is_some(),
+        "{tree:?}"
+    );
     if let Some(label) = label(&tree) {
         assert!(label.ends_with("设为 31%"), "{label}");
     }
-    run.tell(|h| h.input(""));
+    for action in run.tell(|h| h.input("")) {
+        if let Action::Ui(newer) = action {
+            tree = newer;
+        }
+    }
     let clicked = |id: &str| Event::Clicked { id: id.into() };
-    run.tell(|h| h.event(clicked("more")));
-    let naming = run.tell(|h| h.event(clicked("alias")));
-    let field = naming.iter().find_map(|a| match a {
-        Action::Ui(tree) => tree.find("alias").map(|n| n.id.clone()),
-        _ => None,
-    });
-    println!("a monitor to name: {field:?}");
-    if let Some(id) = field {
+    let can_name = if tree.find("more").is_some() {
+        let details = run.tell(|h| h.event(clicked("more")));
+        let Some(Action::Ui(detail)) = details.last() else {
+            panic!("{details:?}")
+        };
+        assert!(detail.find("return").is_some(), "{detail:?}");
+        detail.find("alias").is_some()
+    } else {
+        assert!(
+            matches!(tree.find("state").map(|n| &n.kind), Some(Kind::Text { text, .. }) if text == "没有找到显示器"),
+            "{tree:?}"
+        );
+        false
+    };
+    if can_name {
+        let naming = run.tell(|h| h.event(clicked("alias")));
+        let Some(Action::Ui(edit)) = naming.last() else {
+            panic!("{naming:?}")
+        };
+        let field = edit.find("alias").unwrap();
+        assert!(matches!(field.kind, Kind::TextField { .. }), "{edit:?}");
+        let id = field.id.clone();
         let value = "书桌屏".to_string();
         let done = run.tell(|h| h.event(Event::Submitted { id, value }));
         let [Action::Save { request, bytes }, Action::Ui(tree)] = &done[..] else {
@@ -61,7 +95,10 @@ fn it_opens_and_ends() {
         run.tell(|h| h.close());
         let record = Record::Data(bytes.clone());
         let again = run.tell(|h| h.open(Some(record)));
-        assert!(format!("{again:?}").contains("书桌屏"), "{again:?}");
+        let named = |a: &Action| matches!(a, Action::Ui(t) if format!("{t:?}").contains("书桌屏"));
+        if !again.iter().any(named) {
+            run.wait(Duration::from_secs(3), named);
+        }
     }
     for _ in 0..20 {
         run.tell(|h| h.close());

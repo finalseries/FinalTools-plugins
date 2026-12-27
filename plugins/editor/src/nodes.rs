@@ -54,13 +54,7 @@ fn node(block: &Block, folder: Option<&Path>) -> Node {
             let info = Attrs::from([("language".into(), info)]);
             Node::new("codeBlock", info, text_of(text))
         }
-        Kind::Quote(blocks) => {
-            let mut inner = children(blocks, folder);
-            if inner.is_empty() {
-                inner.push(Node::textblock("paragraph", ""));
-            }
-            Node::container("blockquote", inner)
-        }
+        Kind::Quote(blocks) => Node::container("blockquote", to_nodes(blocks, folder)),
         Kind::List(list) => {
             let tasks = list.items.first().is_some_and(|i| i.checked.is_some());
             let items = list.items.iter().map(|item| {

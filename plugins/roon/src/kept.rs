@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -12,14 +12,68 @@ use serde::{Deserialize, Serialize};
 use crate::keys::Keys;
 use crate::win;
 
-/// How the window is.
+/// Where the music comes from.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    YouTube,
+    #[default]
+    #[serde(other)]
+    Roon,
+}
+
+/// How YouTube is played.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct Tube {
+    /// By a browser that is not seen, instead of by yt-dlp.
+    pub compat: bool,
+    /// Of a hundred.
+    pub volume: f64,
+    pub muted: bool,
+    pub shuffle: bool,
+    /// Music like it when the queue is over.
+    pub radio: bool,
+    /// Songs as in their films, where they have one.
+    pub film: bool,
+}
+
+impl Default for Tube {
+    fn default() -> Tube {
+        Tube {
+            compat: false,
+            volume: 100.0,
+            muted: false,
+            shuffle: false,
+            radio: true,
+            film: true,
+        }
+    }
+}
+
+/// How the window is.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(default)]
 pub struct Look {
     /// Only what plays, without the list beside it.
     pub small: bool,
     /// In front of all other windows.
     pub front: bool,
+    /// The words of what plays, which are asked for on the internet, until the person switches them off. By another name than
+    /// up to 0.7, where they were off until switched on and every record said so, whether or not anybody had chosen it: they
+    /// are on after the update for everybody, as was decided for this plug-in, and what is new in 0.8 says so.
+    #[serde(rename = "words")]
+    pub lyrics: bool,
+}
+
+impl Default for Look {
+    fn default() -> Look {
+        Look {
+            small: false,
+            front: false,
+            lyrics: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -37,6 +91,8 @@ pub struct Kept {
     pub shown: Option<String>,
     pub keys: Keys,
     pub look: Look,
+    pub source: Source,
+    pub tube: Tube,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
 }
@@ -47,13 +103,25 @@ impl Kept {
         serde_json::from_slice(record).unwrap_or_default()
     }
 
+    /// Something works without the window: a hotkey, or what is shown over the input box, of a server that let this in or of
+    /// what goes on playing here.
+    pub fn works_alone(&self) -> bool {
+        self.keys != Keys::default() || self.may_connect() || self.source == Source::YouTube
+    }
+
+    /// Whether there is a server to connect to, the one used last, which gave its leave.
+    pub fn may_connect(&self) -> bool {
+        let server = self.server.as_ref();
+        self.source == Source::Roon && server.is_some_and(|s| self.tokens.contains_key(s))
+    }
+
     pub fn write(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
     }
 }
 
-/// The same in a file of the plug-in's folder: FinalTools hands the record over when it is chosen, and a hotkey works without
-/// that. Encrypted for the Windows account, as the record is. It is there only while there are hotkeys.
+/// The same in a file of the plug-in's folder: FinalTools hands the record over when it is chosen, and a hotkey and the strip
+/// work without that. Encrypted for the Windows account, as the record is. It is there only while one of them can.
 #[derive(Clone)]
 pub struct Store {
     file: PathBuf,
@@ -69,13 +137,18 @@ impl Store {
         }
     }
 
+    /// Where the plug-in keeps its files.
+    pub fn folder(&self) -> &Path {
+        self.file.parent().unwrap_or(Path::new(""))
+    }
+
     fn last(&self) -> std::sync::MutexGuard<'_, Option<Kept>> {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn read(&self) -> Option<Kept> {
         if let Some(last) = &*self.last() {
-            return Some(last.clone()).filter(|l| l.keys != Keys::default());
+            return Some(last.clone()).filter(Kept::works_alone);
         }
         let open = win::unseal(&std::fs::read(&self.file).ok()?)?;
         serde_json::from_slice(&open).ok()
@@ -87,7 +160,7 @@ impl Store {
         let mut last = self.last();
         *last = Some(kept.clone());
         let new = self.file.with_extension("new");
-        let wanted = kept.keys != Keys::default();
+        let wanted = kept.works_alone();
         if !wanted {
             // Of the second one there is something only when a write was cut off.
             let gone = [&self.file, &new].map(|file| match std::fs::remove_file(file) {
@@ -126,6 +199,13 @@ mod tests {
             look: Look {
                 small: true,
                 front: false,
+                lyrics: true,
+            },
+            source: Source::YouTube,
+            tube: Tube {
+                compat: true,
+                volume: 30.0,
+                ..Tube::default()
             },
             saved: 3,
         };
@@ -137,6 +217,32 @@ mod tests {
                 .unwrap(),
             "s"
         );
+        // A source from a later version is none that is known here.
+        let later = Kept::read(b"{\"source\":\"spotify\",\"tube\":{\"volume\":5}}");
+        assert_eq!((later.source, later.tube.volume), (Source::Roon, 5.0));
+        assert!(later.tube.radio);
+    }
+
+    #[test]
+    fn the_words_are_shown_until_they_are_switched_off() {
+        assert!(Kept::default().look.lyrics);
+        let old = Kept::read(b"{\"look\":{\"small\":true,\"front\":false,\"lyrics\":false}}");
+        assert!(old.look.small && old.look.lyrics, "nobody chose that");
+        let mut kept = old;
+        kept.look.lyrics = false;
+        assert!(!Kept::read(&kept.write()).look.lyrics);
+    }
+
+    #[test]
+    fn with_youtube_no_server_is_connected_to() {
+        let mut kept = Kept {
+            server: Some("s".into()),
+            tokens: [("s".into(), "t".into())].into(),
+            ..Kept::default()
+        };
+        assert!(kept.may_connect() && kept.works_alone());
+        kept.source = Source::YouTube;
+        assert!(!kept.may_connect() && kept.works_alone());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //! key goes on from the last one until the device moves.
 //!
 //! The programs keep their places while the panel is open, so that nothing moves under the pointer: those playing when it
-//! opened first, by name; later ones below. Those that play now have a note after their name.
+//! opened first, by name; later ones below. What is heard of each is seen on its slider.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -57,6 +57,8 @@ pub struct Panel {
     wished: HashMap<What, (u64, Change)>,
     /// The number of the last wish.
     last: u64,
+    /// How loud those are that are heard now, by id.
+    sounds: HashMap<u32, u8>,
     pictures: Pictures,
     drawn: Option<Tree>,
     closed: bool,
@@ -141,6 +143,7 @@ impl Panel {
             failed: Vec::new(),
             wished: HashMap::new(),
             last: 0,
+            sounds: HashMap::new(),
             drawn: None,
             closed: false,
         }
@@ -235,6 +238,12 @@ impl Panel {
         self.draw();
     }
 
+    /// How loud each is that is heard now, by id and from 0 to 100. The sliders stay where they are.
+    pub fn sounds(&mut self, levels: Vec<(u32, u8)>) {
+        self.sounds = levels.into_iter().collect();
+        self.draw();
+    }
+
     pub fn typed(&mut self, text: &str) {
         if text != self.text {
             self.text = text.into();
@@ -284,6 +293,7 @@ impl Panel {
             name,
             at,
             muted: self.is_muted(id),
+            program: !self.typed.name.is_empty(),
         })
     }
 
@@ -378,10 +388,33 @@ impl Panel {
         if self.closed {
             return;
         }
-        let tree = self.tree();
+        let mut tree = self.tree();
+        self.sound(&mut tree.root);
         if self.drawn.as_ref() != Some(&tree) {
             self.pictures.shown.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
+        }
+    }
+
+    /// Puts on each slider how loud what it is for is now, or that it is muted, also when it is only about to be.
+    fn sound(&self, node: &mut Node) {
+        match &mut node.kind {
+            Kind::Column { children } | Kind::Row { children } => {
+                children.iter_mut().for_each(|child| self.sound(child));
+            }
+            Kind::Slider {
+                sounds,
+                muted,
+                enabled: true,
+                ..
+            } => {
+                if let Some(id) = number(&node.id, "volume.") {
+                    *muted = self.is_muted(id);
+                    let level = self.sounds.get(&id).copied().unwrap_or(0);
+                    *sounds = (!*muted).then_some(level);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -417,7 +450,7 @@ impl Panel {
                         let name = if several {
                             choice(devices, Some(device), apart)
                         } else {
-                            let name = fitting(&device.name, apart, "");
+                            let name = fitting(&device.name, apart);
                             text(&format!("name.{}", device.id), &name)
                         };
                         let first = line(
@@ -483,6 +516,7 @@ struct Target<'a> {
     name: &'a str,
     at: i32,
     muted: bool,
+    program: bool,
 }
 
 impl Target<'_> {
@@ -509,6 +543,9 @@ impl Target<'_> {
     fn has(&self, does: Does) -> bool {
         let silent = self.muted && self.at > 0;
         match does {
+            // A program shows the loudest session and is silent only when all are muted.
+            // Neither tells us that an exact level or an unmute already holds for every session.
+            Does::To(_) | Does::Muted(false) if self.program => false,
             Does::Muted(muted) => self.muted == muted,
             _ => self.after(does) == self.at && !silent,
         }
@@ -644,8 +681,7 @@ fn programs(
     *page = shown.at;
     for p in &shown.programs {
         let muted = p.known.then_some(p.muted);
-        let plays = if p.known && p.playing { " ♪" } else { "" };
-        let name = fitting(&p.name, apart(puts, p.id, p.percent), plays);
+        let name = fitting(&p.name, apart(puts, p.id, p.percent));
         let name = text(&format!("name.{}", p.id), &name);
         let head = [pictures.of(p.id, &p.icon), name];
         lines.push(line(puts, p.id, head, p.percent, muted));
@@ -713,14 +749,14 @@ fn apart(puts: &HashMap<u32, Put>, id: u32, percent: Option<i32>) -> Option<i32>
     percent.filter(|is| put.stood.is_some() && put.value != *is)
 }
 
-/// A name with where it is `apart` before it and a `note` after it, in one line: of a long one the end is left out.
-fn fitting(name: &str, apart: Option<i32>, note: &str) -> String {
+/// A name with where it is `apart` before it, in one line: of a long one the end is left out.
+fn fitting(name: &str, apart: Option<i32>) -> String {
     let wide = |c: char| if c < '\u{1100}' { 1 } else { 2 };
     let width = |s: &str| s.chars().map(wide).sum::<usize>();
     let before = apart.map_or(String::new(), |is| format!("实际 {is}% · "));
-    let room = NAME.saturating_sub(width(&before) + width(note));
+    let room = NAME.saturating_sub(width(&before));
     if width(name) <= room {
-        return format!("{before}{name}{note}");
+        return format!("{before}{name}");
     }
     let mut left = room - 1;
     let within = |c: &char| {
@@ -729,7 +765,7 @@ fn fitting(name: &str, apart: Option<i32>, note: &str) -> String {
         fits
     };
     let cut: String = name.chars().take_while(within).collect();
-    format!("{before}{}…{note}", cut.trim_end())
+    format!("{before}{}…", cut.trim_end())
 }
 
 /// `percent` is None for what never gave an answer. `muted` is for what gives none now: nothing can be done to it until it
@@ -750,6 +786,8 @@ fn line(
         shown: value.is_some(),
         unit: "%".into(),
         enabled: muted.is_some(),
+        sounds: (muted == Some(false)).then_some(0),
+        muted: muted == Some(true),
     };
     // The button's id says what it does, so that a press made just as the sound was muted elsewhere is not turned into the
     // opposite: that button is gone, and the press with it. It is filled for what is muted, which is seen at a glance.
@@ -923,10 +961,10 @@ mod tests {
             [
                 "扬声器 60% [静音 mute.1]",
                 "---",
-                "Music ♪ 80% [静音 mute.5]",
-                "web ♪ 40% [静音 mute.4]",
+                "Music 80% [静音 mute.5]",
+                "web 40% [静音 mute.4]",
                 "Notes 50% [静音 mute.3]",
-                "系统声音 ♪ 100% [静音 mute.2]",
+                "系统声音 100% [静音 mute.2]",
             ]
         );
         // Nothing new is nothing sent.
@@ -943,8 +981,8 @@ mod tests {
         found(&mut p, Some(now), 0);
         let names = [
             "Music 80% [静音 mute.5]",
-            "Notes ♪ 50% [恢复! unmute.3]",
-            "A ♪ 10% [静音 mute.6]",
+            "Notes 50% [恢复! unmute.3]",
+            "A 10% [静音 mute.6]",
         ];
         assert_eq!(drawn().unwrap()[2..], names);
         // One that only gave no answer comes back to its place, one that was gone comes last.
@@ -979,7 +1017,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         let web = |shown: &[String]| shown[3].clone();
         p.event(slid(4, 55));
-        assert_eq!(web(&drawn().unwrap()), "web ♪ 55% [静音 mute.4]");
+        assert_eq!(web(&drawn().unwrap()), "web 55% [静音 mute.4]");
         p.event(slid(4, 70));
         p.event(clicked("mute.4"));
         let set = |change, number| Order::Set {
@@ -993,30 +1031,31 @@ mod tests {
             set(Change::Muted(true), 3),
         ];
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), wishes);
-        assert_eq!(web(&drawn().unwrap()), "web ♪ 70% [静音 mute.4]");
+        assert_eq!(web(&drawn().unwrap()), "web 70% [静音 mute.4]");
         // Seen before it was done, or when only the first of them was.
         found(&mut p, Some(speakers(40)), 0);
         found(&mut p, Some(speakers(55)), 1);
         assert_eq!(drawn(), None);
-        // Then it is what Windows says.
+        // Then it is what Windows says: here it was not muted after all, and its slider is no longer drawn so.
         found(&mut p, Some(speakers(70)), 3);
-        assert_eq!(drawn(), None);
+        assert_eq!(web(&drawn().unwrap()), "web 70% [静音 mute.4]");
         found(&mut p, Some(speakers(69)), 3);
-        assert_eq!(web(&drawn().unwrap()), "web ♪ 69% [静音 mute.4]");
+        assert_eq!(web(&drawn().unwrap()), "web 69% [静音 mute.4]");
     }
 
     /// The slider of one with the number `id` is put on `value`. What the number of the wish is, and the first line then.
     fn put(p: &mut Panel, rx: &Receiver<Order>, id: u32, value: i32) -> (u64, String) {
+        let number = p.last + 1;
         p.event(Event::Slid {
             id: format!("volume.{id}"),
             value,
             done: true,
         });
-        let number = p.last;
+        assert_eq!(p.last, number);
         let change = Change::Percent(value);
         // Just that is asked for, whether it was a key or the pointer.
         let asked = Order::Set { id, change, number };
-        assert_eq!(rx.try_iter().last(), Some(asked));
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [asked]);
         (number, drawn().unwrap()[0].clone())
     }
 
@@ -1041,22 +1080,23 @@ mod tests {
             look(&mut p, 0, 0, false);
             let (mut at, mut is) = (0, 0);
             let mut waiting = Vec::new();
-            for press in 1.. {
+            loop {
                 at += 1;
-                waiting.push((put(&mut p, &rx, 1, at).0, at));
+                let (number, last) = put(&mut p, &rx, 1, at);
+                waiting.push((number, at));
                 if waiting.len() <= behind {
                     continue;
                 }
                 let (n, value) = waiting.remove(0);
                 let before = std::mem::replace(&mut is, (value + step / 2) / step * step);
-                let shown = look(&mut p, is, n, is == before);
+                let shown = look(&mut p, is, n, is == before).unwrap_or(last);
                 if is != before {
-                    // It moved as soon as half a step was made up.
-                    assert_eq!(press, step - step / 2 + behind as i32, "{step} {behind}");
+                    let value = if waiting.is_empty() { is } else { at };
+                    assert_eq!(shown, format!("扬声器 {value}% [静音 mute.1]"));
                     break;
                 }
                 let line = format!("实际 {is}% · 扬声器 {at}% [静音 mute.1]");
-                assert!(shown.is_none_or(|s| s == line));
+                assert_eq!(shown, line);
             }
         }
     }
@@ -1137,7 +1177,7 @@ mod tests {
         for is in [45, 40] {
             let (n, _) = put(&mut p, &rx, 4, 50);
             found(&mut p, Some(speakers(is)), n);
-            assert_eq!(drawn().unwrap()[3], format!("web ♪ {is}% [静音 mute.4]"));
+            assert_eq!(drawn().unwrap()[3], format!("web {is}% [静音 mute.4]"));
         }
         assert!(p.puts.is_empty() && p.wished.is_empty());
     }
@@ -1161,7 +1201,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         p.event(slid(4, 90));
         found(&mut p, Some(speakers(40)), 1);
-        assert_eq!(drawn().unwrap()[3], "web ♪ 40% [静音 mute.4]");
+        assert_eq!(drawn().unwrap()[3], "web 40% [静音 mute.4]");
         // Nor is it remembered for a program that comes back.
         p.event(slid(4, 90));
         found(&mut p, Some(vec![device(1, "扬声器", true, vec![])]), 2);
@@ -1169,7 +1209,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 2);
         assert!(drawn()
             .unwrap()
-            .contains(&"web ♪ 40% [静音 mute.4]".to_string()));
+            .contains(&"web 40% [静音 mute.4]".to_string()));
     }
 
     #[test]
@@ -1189,13 +1229,13 @@ mod tests {
         };
         found(&mut p, two(true), 0);
         let first = drawn().unwrap()[2..4].to_vec();
-        assert_eq!(first, ["web ♪ 1% [静音 mute.4]", "Music 2% [静音 mute.5]"]);
-        assert_eq!(choose(&mut p, 7)[0], "web ♪ 3% [静音 mute.8]");
+        assert_eq!(first, ["web 1% [静音 mute.4]", "Music 2% [静音 mute.5]"]);
+        assert_eq!(choose(&mut p, 7)[0], "web 3% [静音 mute.8]");
         // Now the other one plays.
         found(&mut p, two(false), 0);
         assert_eq!(
             choose(&mut p, 1),
-            ["web 1% [静音 mute.4]", "Music ♪ 2% [静音 mute.5]"]
+            ["web 1% [静音 mute.4]", "Music 2% [静音 mute.5]"]
         );
         // A device that is gone is forgotten, not one that only gives no answer.
         let one = || two(true).map(|d| d[1..].to_vec());
@@ -1232,8 +1272,10 @@ mod tests {
         p.event(clicked("mute.4"));
         let last = p.last;
         p.event(clicked("mute.4"));
+        assert_eq!(drawn().unwrap(), before, "its slider is grey at once");
         p.found(Some(speakers(40)), &muted(4, false, last));
-        assert_eq!(drawn(), None);
+        // All that is new is the device's own slider, whose try is over: it is not muted.
+        assert_eq!(drawn().unwrap(), before);
         p.found(Some(speakers(40)), &muted(4, false, last + 1));
         assert_eq!(drawn().unwrap().len(), 7);
         // Another kind of change says nothing of it.
@@ -1264,7 +1306,7 @@ mod tests {
         let (mut p, _rx) = panel();
         p.typed(" WEB ");
         found(&mut p, Some(speakers(40)), 0);
-        assert_eq!(drawn().unwrap()[..2], ["web ♪ 40% [静音 mute.4]", "---"]);
+        assert_eq!(drawn().unwrap()[..2], ["web 40% [静音 mute.4]", "---"]);
         p.typed("nothing");
         assert_eq!(
             drawn().unwrap(),
@@ -1280,30 +1322,30 @@ mod tests {
         found(&mut p, many(2 * MAX_PROGRAMS + 1), 0);
         let shown = drawn().unwrap();
         assert_eq!(shown.len(), 2 + MAX_PROGRAMS + 1);
-        assert_eq!(shown[2], "未知应用 ♪ 1% [静音 mute.10]");
+        assert_eq!(shown[2], "未知应用 1% [静音 mute.10]");
         assert_eq!(
             shown.last().unwrap(),
             "第 1 / 3 页，共 201 个应用 [上一页 page.back off] [下一页 page.next]"
         );
         p.event(clicked("page.next"));
-        assert_eq!(drawn().unwrap()[2], "未知应用 ♪ 1% [静音 mute.110]");
+        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.110]");
         p.event(clicked("page.next"));
         let last = [
-            "未知应用 ♪ 1% [静音 mute.210]",
+            "未知应用 1% [静音 mute.210]",
             "第 3 / 3 页，共 201 个应用 [上一页 page.back] [下一页 page.next off]",
         ];
         assert_eq!(drawn().unwrap()[2..], last);
         p.event(clicked("page.next"));
         assert_eq!(drawn(), None);
         p.event(clicked("page.back"));
-        assert_eq!(drawn().unwrap()[2], "未知应用 ♪ 1% [静音 mute.110]");
+        assert_eq!(drawn().unwrap()[2], "未知应用 1% [静音 mute.110]");
         // Fewer, and other words, are begun where there is something.
         found(&mut p, many(3), 0);
         assert_eq!(drawn().unwrap().len(), 5);
         found(&mut p, many(2 * MAX_PROGRAMS), 0);
         p.event(clicked("page.next"));
         p.typed("应用");
-        assert_eq!(drawn().unwrap()[0], "未知应用 ♪ 1% [静音 mute.10]");
+        assert_eq!(drawn().unwrap()[0], "未知应用 1% [静音 mute.10]");
     }
 
     #[test]
@@ -1364,6 +1406,23 @@ mod tests {
     }
 
     #[test]
+    fn an_exact_request_goes_to_all_sessions_even_when_the_summary_matches() {
+        let (mut p, rx) = panel();
+        let set = |id, change, number| Order::Set { id, change, number };
+        found(&mut p, Some(speakers(80)), 0);
+        for text in ["web 80", "web 恢复"] {
+            p.event(Event::Entered { text: text.into() });
+        }
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [
+                set(4, Change::Percent(80), 1),
+                set(4, Change::Muted(false), 2)
+            ]
+        );
+    }
+
+    #[test]
     fn what_is_typed_is_done_on_enter() {
         let entered = |text: &str| Event::Entered { text: text.into() };
         let mut now = speakers(40);
@@ -1379,7 +1438,7 @@ mod tests {
         assert_eq!(asked, [set(4, Change::Percent(30), 1)]);
         // The first slider is the one the keys are for then.
         let shown = drawn().unwrap();
-        assert_eq!(shown[0], "web ♪ 30% [静音 mute.4]");
+        assert_eq!(shown[0], "web 30% [静音 mute.4]");
         assert_eq!(shown[2], "扬声器 60% [静音 mute.1]");
         // It goes on from there, once for each Enter.
         for (number, to) in [(2, 35), (3, 40)] {
@@ -1494,7 +1553,7 @@ mod tests {
         for name in ["abc-1", "ＡＢＣ—1"] {
             p.typed("");
             p.typed(name);
-            assert!(drawn().unwrap()[0].starts_with("ＡＢＣ—1 ♪ 1%"), "{name}");
+            assert!(drawn().unwrap()[0].starts_with("ＡＢＣ—1 1%"), "{name}");
         }
         p.event(clicked("page.next"));
         let last = 10 + MAX_PROGRAMS as u32;
@@ -1549,6 +1608,77 @@ mod tests {
         p.event(slid(4, 50));
         let last = (4, Change::Muted(false));
         assert_eq!(changes(&rx).last(), Some(&last));
+    }
+
+    /// Where each slider of the last tree sent is, and how loud what it is for is.
+    fn heard() -> Option<Vec<(u32, i32, Option<u8>)>> {
+        fn look(node: &Node, into: &mut Vec<(u32, i32, Option<u8>)>) {
+            match &node.kind {
+                Kind::Column { children } | Kind::Row { children } => {
+                    children.iter().for_each(|child| look(child, into));
+                }
+                Kind::Slider {
+                    value,
+                    sounds,
+                    muted,
+                    ..
+                } => {
+                    // It is told either way, and never both.
+                    assert_eq!(*muted, sounds.is_none());
+                    into.push((number(&node.id, "volume.").unwrap(), *value, *sounds));
+                }
+                _ => {}
+            }
+        }
+        let FromPlugin::Ui { tree } = sent().pop()?.0 else {
+            panic!()
+        };
+        assert_eq!(tree.check(), Ok(()));
+        let mut all = Vec::new();
+        look(&tree.root, &mut all);
+        Some(all)
+    }
+
+    #[test]
+    fn what_is_heard_is_seen_and_moves_no_slider() {
+        let (mut p, _rx) = panel();
+        let mut now = speakers(40);
+        now[0].programs.truncate(3);
+        now[0].programs.remove(0);
+        found(&mut p, Some(now.clone()), 0);
+        // Nothing is heard yet, which is told of what could be.
+        let silent = [(1, 60, Some(0)), (4, 40, Some(0)), (3, 50, Some(0))];
+        assert_eq!(heard().unwrap(), silent);
+        // One that is not shown is nowhere.
+        p.sounds(vec![(1, 90), (4, 70), (9, 100)]);
+        let loud = [(1, 60, Some(90)), (4, 40, Some(70)), (3, 50, Some(0))];
+        assert_eq!(heard().unwrap(), loud);
+        p.sounds(vec![(1, 90), (4, 70)]);
+        assert_eq!(heard(), None, "nothing new is nothing sent");
+        // The person drags it: what is heard comes with where they put it, also before Windows did it.
+        p.event(slid(4, 55));
+        assert_eq!(heard().unwrap()[1], (4, 55, Some(70)));
+        p.sounds(vec![(1, 90), (4, 0)]);
+        assert_eq!(heard().unwrap()[1], (4, 55, Some(0)));
+        found(&mut p, Some(now.clone()), 0);
+        assert_eq!(heard(), None);
+        // Muted, it is not heard, and that shows with the press. The others are.
+        p.event(clicked("mute.4"));
+        assert_eq!(heard().unwrap()[1], (4, 55, None));
+        // Set louder it is to be heard again, and shows that as soon.
+        p.event(slid(4, 60));
+        assert_eq!(heard().unwrap()[1], (4, 60, Some(0)));
+        p.event(clicked("mute.4"));
+        assert_eq!(heard().unwrap()[1], (4, 60, None));
+        now[0].muted = true;
+        found(&mut p, Some(now), 0);
+        let muted = heard().unwrap();
+        assert_eq!((muted[0].2, muted[1].2), (None, None));
+        p.sounds(vec![]);
+        assert_eq!(heard(), None);
+        p.close();
+        p.sounds(vec![(1, 90)]);
+        assert_eq!(heard(), None);
     }
 
     #[test]
@@ -1607,25 +1737,22 @@ mod tests {
     #[test]
     fn a_long_name_stays_on_its_line() {
         let name = "Microsoft Edge WebView2 Runtime";
-        for (name, apart, note, line) in [
-            ("Music", None, " ♪", "Music ♪"),
-            (name, None, "", "Microsoft Edge WebView2 Run…"),
-            (name, None, " ♪", "Microsoft Edge WebView2… ♪"),
-            (name, Some(50), "", "实际 50% · Microsoft Edge W…"),
+        for (name, apart, line) in [
+            ("Music", None, "Music"),
+            (name, None, "Microsoft Edge WebView2 Run…"),
+            (name, Some(50), "实际 50% · Microsoft Edge W…"),
             (
                 "一二三四五六七八九十一二三四",
                 None,
-                "",
                 "一二三四五六七八九十一二三四",
             ),
             (
                 "一二三四五六七八九十一二三四五",
                 None,
-                "",
                 "一二三四五六七八九十一二三…",
             ),
         ] {
-            assert_eq!(fitting(name, apart, note), line);
+            assert_eq!(fitting(name, apart), line);
         }
     }
 
@@ -1674,7 +1801,7 @@ mod tests {
         found(&mut p, Some(speakers(40)), 0);
         p.event(slid(4, 55));
         let before = drawn().unwrap();
-        assert_eq!(before[3], "web ♪ 55% [静音 mute.4]");
+        assert_eq!(before[3], "web 55% [静音 mute.4]");
         // The first one is left out, and of the second one only a silent session is there.
         let mut part = speakers(0);
         part[0].programs.pop();
@@ -1731,7 +1858,7 @@ mod tests {
         };
         assert_eq!(web(), "web ? off [稍候 wait.4 off]");
         found(&mut p, Some(speakers(40)), 0);
-        assert_eq!(web(), "web ♪ 40% [静音 mute.4]");
+        assert_eq!(web(), "web 40% [静音 mute.4]");
 
         // Nothing is known of any.
         let (mut p, _rx) = panel();
@@ -1786,9 +1913,10 @@ mod tests {
             shots.save(name, typed);
         };
         found(&mut p, Some(devices.clone()), 0);
+        devices[0].programs[3].muted = true;
+        found(&mut p, Some(devices.clone()), 0);
+        p.sounds(vec![(1, 81), (3, 74), (5, 52)]);
         shoot(&mut p, "programs", "");
-        devices[0].programs[1].muted = true;
-        found(&mut p, Some(devices), 0);
         p.typed("音乐 80");
         shoot(&mut p, "typed", "音乐 80");
     }

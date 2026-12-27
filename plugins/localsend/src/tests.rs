@@ -1,12 +1,13 @@
-//! Two of them on this computer, that send to each other over real connections. The panel is worked as a person would, and
-//! instead of the windows there is what they are told and what they say.
+//! Two of them on this computer, that send to each other over real connections. Instead of the windows there is
+//! what they are told and what they say.
 
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
+use ft_plugin_guest::core::protocol::FromPlugin;
+use ft_plugin_guest::{sent, Host};
 
 use crate::client::{Address, Client, Load};
 use crate::desk::{About, Question};
@@ -131,26 +132,6 @@ impl Side {
             self.stage().is_some_and(|s| s.over())
         });
         self.stage().unwrap()
-    }
-
-    fn tree(&self) -> Tree {
-        let tree = crate::panel::draw(&self.hub.state());
-        tree.check().unwrap();
-        tree
-    }
-
-    fn rows(&self) -> Vec<ListRow> {
-        match self.tree().find("rows").map(|n| n.kind.clone()) {
-            Some(Kind::List { rows }) => rows,
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn row(&self, id: &str) {
-        self.hub.event(Event::RowClicked {
-            list: "rows".into(),
-            row: id.into(),
-        });
     }
 }
 
@@ -447,6 +428,60 @@ fn a_damaged_file_may_come_again_and_a_wrong_one_is_not_kept() {
 }
 
 #[test]
+fn only_the_last_bad_checksum_ends_the_transfer() {
+    let b = Side::new("乙", Some(Answer::Yes));
+    let mut raw = Raw::new(&b);
+    let sum = hex(ring::digest::digest(&ring::digest::SHA256, b"x").as_ref());
+    let accepted = raw.accepted(&[("a.txt", 1, Some(sum)), ("b.txt", 1, None)]);
+    let a = upload(&accepted, "a.txt");
+    assert_eq!(raw.ask(&a, b"y").0, 422);
+    assert_eq!(raw.ask(&upload(&accepted, "b.txt"), b"b").0, 200);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(raw.ask(&a, b"y").0, 422);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(raw.ask(&a, b"y").0, 422);
+    assert_eq!(b.stage(), Some(failed("2 个里有 1 个没有收到")));
+}
+
+#[test]
+fn a_file_still_coming_counts_until_its_connection_breaks() {
+    use crate::client::{Failure, PIECE};
+
+    let b = Side::new("乙", Some(Answer::Yes));
+    let mut raw = Raw::new(&b);
+    let size = PIECE as u64 + 1;
+    let accepted = raw.accepted(&[("slow.bin", size, None), ("b.txt", 1, None)]);
+    let mut other = Raw::new(&b);
+    let mut pause = |_| {
+        until("the first piece is there", || {
+            b.hub.state().transfers[0].moved.load(Ordering::Relaxed) > 0
+        });
+        assert_eq!(other.ask(&upload(&accepted, "b.txt"), b"b").0, 200);
+        assert_eq!(b.stage(), Some(Stage::Moving));
+    };
+    // The source ends one byte early, closing the connection.
+    let bytes = vec![0; PIECE];
+    let mut from = bytes.as_slice();
+    let load = Load::File(&mut from, size, &mut pause);
+    let result = raw.client.ask(&upload(&accepted, "slow.bin"), load, None);
+    assert!(matches!(result, Err(Failure::Changed)));
+    assert_eq!(b.over(), failed("2 个里有 1 个没有收到"));
+    assert_eq!(b.got("slow.bin"), None);
+
+    // A late cancellation cannot change the result or end the next transfer of the same file.
+    let cancel = format!("cancel?sessionId={}", accepted.session_id);
+    let next = other.accepted(&[("slow.bin", 1, None)]);
+    assert_eq!(other.ask(&cancel, b"").0, 200);
+    assert_eq!(b.stage(), Some(Stage::Moving));
+    assert_eq!(other.ask(&upload(&next, "slow.bin"), b"x").0, 200);
+    assert_eq!(b.over(), Stage::Done);
+    assert_eq!(
+        b.hub.state().transfers[1].stage,
+        failed("2 个里有 1 个没有收到")
+    );
+}
+
+#[test]
 fn names_cannot_lead_out_of_the_folder() {
     let b = Side::new("乙", Some(Answer::Yes));
     let mut raw = Raw::new(&b);
@@ -594,7 +629,7 @@ fn nothing_is_taken_when_that_is_off() {
     assert!(!b.hub.store.settings().unwrap().receive);
     b.hub.open_window();
     assert!(b.hub.info().is_some());
-    b.hub.act(Act::Closed);
+    b.hub.close();
     assert!(b.hub.info().is_none());
     b.hub.act(Act::Receive(true));
     assert!(b.hub.info().is_some());
@@ -607,50 +642,151 @@ fn before_the_first_use_it_is_not_there() {
     let hub = Hub::new(Store::new(folder.0.clone()), Box::new(person), Listen::HERE);
     assert!(hub.info().is_none());
     assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    hub.quit();
+}
+
+/// Whether FinalTools was told that all is over, since the last time.
+/// Only by this test: `sent` is `thread_local!`, and a `Remote` keeps the queue of the test that made it, on whatever
+/// thread it is used.
+fn at_rest() -> bool {
+    let sent = sent().into_iter();
+    sent.filter(|(m, _)| matches!(m, FromPlugin::Close)).count() > 0
 }
 
 #[test]
-fn what_is_typed_goes_from_the_panel() {
+fn chosen_in_finaltools_the_window_is_there_with_what_was_typed() {
     let (a, b) = (Side::new("甲", None), Side::new("乙", None));
-    // The window is the first there is as long as nothing is typed.
-    assert_eq!(a.rows()[0].id, "window");
-    assert!(a.tree().find("none").is_some());
-    let row = format!("d{}", a.finds(&b));
-    let titles = |rows: Vec<ListRow>| rows.into_iter().map(|r| r.title).collect::<Vec<_>>();
-    assert_eq!(titles(a.rows()), ["打开互传窗口", "乙"]);
+    a.hub.open(Host::default().remote(), false);
+    assert_eq!(a.board().words.1, "");
     a.hub.typed("你好".into());
-    assert_eq!(titles(a.rows()), ["发给「乙」", "打开互传窗口"]);
-    // By Enter, which is the first action.
-    let Some(Kind::Actions { actions }) = a.tree().find("actions").map(|n| n.kind.clone()) else {
-        panic!();
-    };
-    assert_eq!(actions[0].id, row);
-    a.hub.event(Event::Acted {
-        id: "actions".into(),
-        action: row.clone(),
-    });
+    assert_eq!(a.board().words.1, "你好");
+    a.send_to(&b);
     assert_eq!(a.over(), Stage::Done);
-    assert_eq!(a.rows()[0].right, "已发送");
+    assert_eq!(a.peer(), PeerState::Done);
     until("a message", || lock(&b.person.messages).len() == 1);
-    // Once more does nothing, and another text is another one.
-    a.row(&row);
-    assert_eq!(a.hub.state().transfers.len(), 1);
-    a.hub.typed("你好吗".into());
-    assert_eq!(a.rows()[0].right, "");
-    assert!(a.scene().board.is_none());
-    // It goes with the person to the window.
-    a.row("window");
+    assert_eq!(lock(&b.person.messages)[0].1, "你好");
+    // Chosen once more it comes to the front, with what is in it.
+    let first = a.board();
+    a.hub.open(Host::default().remote(), false);
+    a.hub.typed(" ".into());
     let board = a.board();
-    assert_eq!(board.words.1, "你好吗");
+    assert!(board.raised > first.raised);
+    assert_eq!(board.words, first.words);
+    // Another text is another thing to be sent.
+    a.hub.typed("你好吗".into());
+    assert_eq!(a.peer(), PeerState::Idle);
     a.send_to(&b);
     until("another", || lock(&b.person.messages).len() == 2);
-    assert_eq!(lock(&b.person.messages)[1].1, "你好吗");
-    // A device alone has nothing to be sent.
-    a.hub.act(Act::Closed);
-    a.hub.typed(String::new());
-    a.row(&row);
-    assert_eq!(a.hub.state().transfers.len(), 2);
-    assert!(a.scene().board.is_some());
+    assert!(!at_rest());
+    a.hub.close();
+    until("all is over", at_rest);
+}
+
+#[test]
+fn finaltools_hears_of_the_end_when_nothing_is_on_its_way() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    a.hub.open(Host::default().remote(), false);
+    a.drop(&[&a.file("a.txt", b"a")]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    a.hub.close();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!at_rest(), "it is still being sent");
+    b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
+    assert_eq!(a.over(), Stage::Done);
+    let done = |c: &crate::scene::Card| matches!(c.face, Face::Over { .. });
+    until("a card", || a.scene().cards.iter().any(done));
+    assert!(!at_rest(), "the card is still there");
+    a.hub.act(Act::Dismiss(a.scene().cards[0].id));
+    until("all is over", at_rest);
+
+    // Windows that do not come, or go by themselves, are said.
+    a.hub.open(Host::default().remote(), false);
+    a.hub.front_gone();
+    let said = |m: &(FromPlugin, Vec<u8>)| matches!(m.0, FromPlugin::Notify { .. });
+    assert!(sent().iter().any(said));
+}
+
+/// FinalTools' panel, which is to be seen.
+fn panel(side: &Side) {
+    side.hub.open(Host::default().remote(), true);
+    side.hub.act(Act::Seen(true));
+}
+
+#[test]
+fn in_the_panel_the_cards_are_there_while_it_is_seen() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    panel(&b);
+    assert!(b.board().hosted);
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    assert_eq!((b.board().cards.len(), b.scene().cards.len()), (1, 0));
+    // Hidden with FinalTools it asks at the corner of the screen, and so it does once it is closed.
+    b.hub.act(Act::Seen(false));
+    assert_eq!((b.board().cards.len(), b.scene().cards.len()), (0, 1));
+    b.hub.act(Act::Seen(true));
+    assert_eq!((b.board().cards.len(), b.scene().cards.len()), (1, 0));
+    b.hub.close();
+    b.hub.act(Act::Seen(false));
+    assert!(b.scene().board.is_none());
+    // The process with the cards is another one: that it ends does not close the panel.
+    panel(&b);
+    b.hub.act(Act::Answer(b.board().cards[0].id, Answer::Yes));
+    assert_eq!(a.over(), Stage::Done);
+    b.hub.front_gone();
+    assert!(b.scene().board.is_some());
+}
+
+#[test]
+fn what_is_sent_goes_on_without_the_panel_and_is_there_in_the_next() {
+    let (a, b) = (Side::new("甲", None), Side::new("乙", None));
+    panel(&a);
+    let file = a.file("a.txt", b"a");
+    a.drop(&[&file]);
+    a.send_to(&b);
+    until("a question", || !lock(&b.person.asked).is_empty());
+    a.hub.close();
+    assert!(matches!(a.stage(), Some(Stage::Waiting)));
+    // Chosen once more at once, it is as it was, with how far it is.
+    panel(&a);
+    assert_eq!(a.picks().len(), 1);
+    assert!(matches!(a.peer(), PeerState::Waiting(_)));
+    // Hidden, the end of it is said at the corner.
+    a.hub.act(Act::Seen(false));
+    b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
+    assert_eq!(a.over(), Stage::Done);
+    let done = |c: &crate::scene::Card| matches!(c.face, Face::Over { out: true, .. });
+    until("a card", || a.scene().cards.iter().any(done));
+    a.hub.act(Act::Dismiss(a.scene().cards[0].id));
+    // FinalTools knows of its panel by itself.
+    a.hub.close();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(!at_rest());
+    // A while later it begins anew.
+    a.hub.act(Act::Rested);
+    panel(&a);
+    assert!(a.picks().is_empty());
+}
+
+#[test]
+fn folders_that_are_read_while_the_panel_opens_again_are_in_it() {
+    let a = Side::new("甲", None);
+    let file = a.file("a.txt", b"a");
+    panel(&a);
+    let read = a.hub.prepare_take(vec![file.clone()]).unwrap();
+    let late = a.hub.prepare_take(vec![a.file("b.txt", b"b")]).unwrap();
+    a.hub.close();
+    read();
+    panel(&a);
+    assert_eq!(a.picks().len(), 1);
+    assert!(a.board().reading);
+    a.hub.close();
+    a.hub.act(Act::Rested);
+    panel(&a);
+    late();
+    assert!(a.picks().is_empty() && !a.board().reading);
 }
 
 /// One of these is in the list, though nothing listens there.
@@ -672,51 +808,59 @@ fn device(state: &mut crate::hub::State, alias: &str, last: u8, secure: bool) ->
 }
 
 #[test]
-fn every_state_of_the_panel_can_be_shown() {
+fn how_it_goes_is_said_at_each_device() {
     let a = Side::new("甲", None);
-    let stages = [
-        (Stage::Waiting, "等待接收…"),
-        (Stage::Moving, "50%"),
-        (Stage::Pin(true), "需要 PIN"),
-        (Stage::Done, "已发送"),
-        (Stage::Cancelled, ""),
-        (failed("对方没有接收"), "没有接收 · 重试"),
-        (failed("连接断了"), "没有发送 · 重试"),
+    let failed_with = |why: &str, short: &str| {
+        let (why, short) = (why.to_string(), short.to_string());
+        PeerState::Failed { id: 0, short, why }
+    };
+    let moving = PeerState::Moving {
+        id: 0,
+        at: (0, 0),
+        part: 0.5,
+    };
+    let mut peers = Vec::new();
+    let mut stages = [
+        (Stage::Waiting, PeerState::Waiting(0)),
+        (Stage::Moving, moving),
+        (Stage::Pin(true), PeerState::Pin { id: 0, wrong: true }),
+        (Stage::Done, PeerState::Done),
+        (Stage::Cancelled, PeerState::Idle),
+        (
+            failed("对方没有接收"),
+            failed_with("对方没有接收", "没有接收 · 重试"),
+        ),
+        (
+            failed("连接断了"),
+            failed_with("连接断了", "没有发送 · 重试"),
+        ),
     ];
-    a.hub.typed("x".into());
+    a.hub.open_window();
     a.hub.change(|state| {
-        state.deaf = true;
-        state.view.note = Some("说明".into());
-        for (at, (stage, _)) in stages.iter().enumerate() {
-            let to = device(
-                state,
-                "很长的名字".repeat(8).as_str(),
-                at as u8,
-                at % 2 == 0,
-            );
+        let batch = state.desk.as_ref().unwrap().batch;
+        for (at, (stage, wanted)) in stages.iter_mut().enumerate() {
+            let to = device(state, "丙", at as u8, at % 2 == 0);
             let mut transfer = Transfer::new(true, "丙", "文字".into(), 2);
             transfer.moved.store(1, Ordering::Relaxed);
             transfer.stage = stage.clone();
-            transfer.batch = state.view.batch;
+            transfer.batch = batch;
+            peers.push(to.id);
             transfer.job = Some((to, Cargo::Text("x".into())));
-            state.add(transfer);
+            let assigned = state.add(transfer);
+            match wanted {
+                PeerState::Waiting(id)
+                | PeerState::Moving { id, .. }
+                | PeerState::Pin { id, .. }
+                | PeerState::Failed { id, .. } => *id = assigned,
+                _ => {}
+            }
         }
     });
-    let rows = a.rows();
-    let right: Vec<_> = rows.iter().map(|r| r.right.as_str()).collect();
-    let wanted: Vec<_> = stages.iter().map(|(_, right)| *right).collect();
-    assert_eq!(right[..7], wanted);
-    assert_eq!(rows[1].subtitle, "未加密 · iPhone");
-    assert_eq!(rows[2].subtitle, "iPhone");
-    // The list is short, and the window has them all.
-    a.hub.change(|state| {
-        for last in 20..40 {
-            device(state, "乙", last, true);
-        }
-    });
-    assert_eq!(a.rows().len(), 9);
-    a.hub.open_window();
-    assert_eq!(a.board().peers.len(), 27);
+    let shown = a.board().peers;
+    assert_eq!(shown.iter().map(|peer| peer.id).collect::<Vec<_>>(), peers);
+    for (peer, (_, wanted)) in shown.into_iter().zip(stages) {
+        assert_eq!(peer.state, wanted);
+    }
 }
 
 #[test]
@@ -729,6 +873,11 @@ fn the_window_says_what_there_is() {
     // By an address.
     a.hub.act(Act::Meet("书房".into()));
     assert!(matches!(a.board().meeting, Meeting::Failed(_)));
+    a.hub.act(Act::Meet(format!("127.0.0.1:{}", a.port())));
+    until("the device cannot add itself", || {
+        matches!(a.board().meeting, Meeting::Failed(_))
+    });
+    assert!(a.board().peers.is_empty());
     let at = format!("127.0.0.1：{}", b.port());
     a.hub.act(Act::Meet(at));
     until("the device is there", || {
@@ -775,9 +924,11 @@ fn what_is_on_its_way_goes_on_without_the_window() {
     let (a, b) = (Side::new("甲", None), Side::new("乙", None));
     let file = a.file("a.txt", b"a");
     a.drop(&[&file]);
+    a.hub.act(Act::Receive(false));
     a.send_to(&b);
+    a.hub.close();
+    assert!(a.hub.info().is_none());
     until("a question", || !lock(&b.person.asked).is_empty());
-    a.hub.act(Act::Closed);
     assert!(a.scene().is_empty());
     let card = b.scene().cards[0].id;
     b.hub.act(Act::Answer(card, Answer::Yes));
@@ -798,16 +949,16 @@ fn what_is_on_its_way_goes_on_without_the_window() {
 /// Each request's address, and how many bytes came with it.
 type Asked = Arc<std::sync::Mutex<Vec<(String, usize)>>>;
 
-/// A device without TLS that wants a PIN: its port, and what it was asked.
-fn plain() -> (u16, Asked) {
+/// A device without TLS that wants a PIN: its port, requests and shutdown.
+fn plain() -> (u16, Asked, impl FnOnce()) {
     use crate::http::{Body, Conn, Head};
     use std::io::{BufReader, Write};
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let asked = Asked::default();
     let told = asked.clone();
-    let answer = move |tcp| -> std::io::Result<()> {
-        let mut wire = BufReader::new(Conn::Plain(tcp));
+    let answer = move |tcp: std::net::TcpStream| -> std::io::Result<()> {
+        let mut wire = BufReader::new(Conn::Plain(tcp.into()));
         while let Some(head) = Head::read(&mut wire)? {
             let length = head.length()?;
             let body = Body::new(&mut wire, length).all(1 << 20)?;
@@ -819,7 +970,12 @@ fn plain() -> (u16, Asked) {
             } else if path.contains("/prepare-upload") && !path.ends_with("?pin=12%2034") {
                 (401, "{}")
             } else if path.contains("/prepare-upload") {
-                (200, r#"{"sessionId":"s","files":{"0":"t"}}"#)
+                let offer: crate::proto::Offer = serde_json::from_slice(&body).unwrap();
+                if offer.files.len() == 1 {
+                    (200, r#"{"sessionId":"s","files":{"1":"t"}}"#)
+                } else {
+                    (200, r#"{"sessionId":"s","files":{"0":"t"}}"#)
+                }
             } else {
                 (200, "")
             };
@@ -829,21 +985,28 @@ fn plain() -> (u16, Asked) {
         }
         Ok(())
     };
-    std::thread::spawn(move || {
+    let (stop, stopped) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
         for tcp in listener.incoming() {
+            if stopped.try_recv().is_ok() {
+                break;
+            }
             let _ = answer(tcp.unwrap());
         }
     });
-    (port, asked)
+    (port, asked, move || {
+        stop.send(()).unwrap();
+        let _ = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+        worker.join().unwrap();
+    })
 }
 
 #[test]
 fn a_device_without_tls_can_want_a_pin() {
     let a = Side::new("甲", None);
-    let (port, asked) = plain();
+    let (port, asked, stop) = plain();
     let at = std::net::IpAddr::from(Ipv4Addr::LOCALHOST);
     assert!(a.hub.meet(at, port));
-    assert!(a.rows()[1].subtitle.starts_with("未加密"));
     // Of the two files it wants only the first.
     let (one, two) = (a.file("1.txt", b"one"), a.file("2.txt", b"two!"));
     a.drop(&[&one, &two]);
@@ -871,7 +1034,10 @@ fn a_device_without_tls_can_want_a_pin() {
     // One file alone is not the second, which it answers for: nothing is sent, and it does not count as done.
     a.hub.change(|state| {
         let job = state.transfers[0].job.as_mut().unwrap();
-        job.1 = Cargo::Files(Arc::default());
+        let Cargo::Files(items) = &mut job.1 else {
+            panic!()
+        };
+        Arc::make_mut(items).truncate(1);
         state.transfers[0].stage = Stage::Pin(false);
     });
     a.hub.act(pin("12 34"));
@@ -882,22 +1048,55 @@ fn a_device_without_tls_can_want_a_pin() {
         .0
         .contains("/cancel?sessionId=s"));
     // While nobody looks there is nowhere to ask for it.
-    a.hub.act(Act::Closed);
-    a.hub.typed("你好".into());
-    a.hub.event(Event::RowClicked {
-        list: "rows".into(),
-        row: format!("d{}", peer.id),
-    });
+    let device = a.hub.state().devices[0].clone();
+    a.hub.close();
+    a.hub.send(device, Cargo::Text("你好".into()), 0, None);
+    assert_eq!(a.hub.state().transfers.len(), 2);
     until("it failed", || a.stage().unwrap().over());
     assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
+    stop();
+}
+
+#[test]
+fn a_pin_wait_ends_with_its_window() {
+    let a = Side::new("甲", None);
+    for lost in [false, true] {
+        a.hub.open_window();
+        a.hub.change(|state| {
+            let mut t = Transfer::new(true, "乙", "a".into(), 1);
+            t.stage = Stage::Pin(true);
+            state.add(t);
+        });
+        if lost {
+            a.hub.front_gone();
+        } else {
+            a.hub.close();
+        }
+        assert_eq!(a.stage(), Some(failed("对方要 PIN，请重新发送一次")));
+    }
+}
+
+#[test]
+fn settings_are_not_reported_as_saved_after_a_failed_write() {
+    let a = Side::new("甲", None);
+    a.hub.open_window();
+    let block = a.folder.0.join("own/settings.json.new");
+    std::fs::create_dir(&block).unwrap();
+    a.hub.act(Act::Name("乙".into()));
+    assert!(a.board().note.unwrap().contains("未能保存"));
+    assert_eq!(a.hub.store.settings().unwrap().alias, "甲");
+    std::fs::remove_dir(block).unwrap();
+    a.hub.act(Act::Name("乙".into()));
+    assert!(a.board().note.is_none());
+    assert_eq!(a.hub.store.settings().unwrap().alias, "乙");
 }
 
 #[test]
 fn what_is_left_out_of_a_folder_is_said() {
     let a = Side::new("甲", None);
-    let deep = format!("夹/{}b.txt", "a/".repeat(30));
+    let deep = format!("夹/{}b.txt", "a/".repeat(23));
     a.file(&deep, b"b");
-    a.file("夹/a.txt", b"a");
+    a.file(&format!("夹/{}a.txt", "a/".repeat(22)), b"a");
     a.drop(&[&a.folder.0.join("夹")]);
     assert_eq!(a.picks()[0].files, Some(1));
     let note = a.board().note.unwrap();
@@ -909,22 +1108,20 @@ fn a_choice_made_for_an_earlier_window_is_not_taken() {
     let a = Side::new("甲", None);
     let file = a.file("a.txt", b"a");
     a.hub.open_window();
-    let threads = Arc::strong_count(&a.hub);
-    a.hub.act(Act::Take(vec![file.clone()]));
-    // It may have been read before this, or is after it.
-    a.hub.act(Act::Closed);
+    let read = a.hub.prepare_take(vec![file.clone()]).unwrap();
+    assert!(a.board().reading);
+    a.hub.close();
     a.hub.open_window();
-    // Each thread that works on it has it.
-    until("the choice is dealt with", || {
-        Arc::strong_count(&a.hub) == threads
-    });
+    read();
     assert!(!a.board().reading);
+    assert!(a.picks().is_empty());
     a.drop(&[&file]);
     assert_eq!(a.picks().len(), 1);
 }
 
 #[test]
 fn a_body_nobody_asked_for_is_not_the_next_request() {
+    use crate::http::Conn;
     use std::io::{Read, Write};
     let b = Side::new("乙", None);
     let identity = Identity::new().unwrap();
@@ -932,36 +1129,15 @@ fn a_body_nobody_asked_for_is_not_the_next_request() {
     let tcp = std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let tls = rustls::ClientConnection::new(config, name).unwrap();
-    let mut wire = rustls::StreamOwned::new(tls, tcp);
+    let mut wire = Conn::Client(Box::new(rustls::StreamOwned::new(tls, tcp.into())));
+    assert!(!wire.gone());
     let first = "GET /api/localsend/v2/info HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
     let last = "GET /api/localsend/v2/info HTTP/1.1\r\nConnection: close\r\n\r\n";
     wire.write_all(format!("{first}{last}").as_bytes()).unwrap();
     let mut said = String::new();
     let _ = wire.read_to_string(&mut said);
     assert_eq!(said.matches("HTTP/1.1 200 OK").count(), 2, "{said}");
-}
-
-/// The panel for the store's pictures: `tools/shots.ps1`.
-#[test]
-#[ignore = "writes the panel the store's picture is taken of"]
-fn store_shots() {
-    use ft_plugin_guest::core::protocol::FromPlugin;
-    use ft_plugin_run::shots::Shots;
-    let Some(mut shots) = Shots::of("localsend") else {
-        return;
-    };
-    let a = Side::new("书房的电脑", None);
-    a.hub.change(|state| {
-        for (alias, model, last) in [("我的手机", "iPhone", 23), ("MacBook", "macOS", 42)] {
-            device(state, alias, last, true);
-            state.devices.last_mut().unwrap().model = model.into();
-        }
-    });
-    let text = "晚上七点，老地方见";
-    a.hub.typed(text.into());
-    let tree = a.tree();
-    shots.take([(FromPlugin::Ui { tree }, vec![])]);
-    shots.save("panel", text);
+    assert!(wire.gone());
 }
 
 #[test]
@@ -1019,9 +1195,6 @@ fn a_device_stays_while_something_is_on_its_way_to_it() {
     a.finds(&c);
     assert_eq!(a.board().peers.len(), 100);
     assert!(a.board().peers.iter().any(|p| p.id == id));
-    // Nor does a search that it does not answer take it away.
-    a.hub.act(Act::Look);
-    until("the search is over", || !a.board().looking);
     let state = a.board().peers.into_iter().find(|p| p.id == id);
     assert_eq!(state.unwrap().state, PeerState::Waiting(a.newest()));
     a.hub.act(Act::Cancel(a.newest()));
@@ -1042,6 +1215,46 @@ fn how_it_went_is_told_where_it_is_not_seen() {
     assert_eq!(a.peer(), PeerState::Idle);
     let out = |c: &crate::scene::Card| matches!(c.face, Face::Over { out: true, .. });
     until("a card", || a.scene().cards.iter().any(out));
+}
+
+#[test]
+fn sending_a_folder_twice_shares_the_files_but_not_the_retry() {
+    let a = Side::new("甲", None);
+    let (b, c) = (Side::new("乙", None), Side::new("丙", None));
+    let one = a.file("夹/1.txt", b"one");
+    a.file("夹/2.txt", b"two");
+    a.drop(&[&a.folder.0.join("夹")]);
+    a.send_to(&b);
+    until("the first question", || !lock(&b.person.asked).is_empty());
+
+    // Choosing one of the files again adds nothing. Remove the extra file.
+    a.drop(&[&one, &a.file("other.txt", b"x")]);
+    assert_eq!(a.picks().len(), 2);
+    a.hub.act(Act::Remove(a.picks()[1].id));
+    a.send_to(&c);
+    until("the second question", || !lock(&c.person.asked).is_empty());
+    let files = |at: usize| {
+        let state = a.hub.state();
+        let Some((_, Cargo::Files(items))) = &state.transfers[at].job else {
+            panic!()
+        };
+        items.clone()
+    };
+    assert!(Arc::ptr_eq(&files(0), &files(1)));
+    a.hub.act(Act::Clear);
+
+    std::fs::write(&one, "longer").unwrap();
+    c.hub.act(Act::Answer(c.scene().cards[0].id, Answer::Yes));
+    assert!(matches!(a.over(), Stage::Failed(_)));
+    assert_eq!(c.got("夹/2.txt").unwrap(), b"two");
+    assert_eq!(files(0).as_slice(), &files(1)[..1]);
+    assert_eq!(files(1).len(), 2);
+
+    std::fs::write(&one, "one").unwrap();
+    b.hub.act(Act::Answer(b.scene().cards[0].id, Answer::Yes));
+    assert_eq!(b.over(), Stage::Done);
+    assert_eq!(b.got("夹/1.txt").unwrap(), b"one");
+    assert_eq!(b.got("夹/2.txt").unwrap(), b"two");
 }
 
 #[test]
@@ -1069,7 +1282,7 @@ fn only_the_last_address_is_answered() {
     tell(first, failed());
     assert_eq!(a.board().meeting, Meeting::Met(1));
     // Another window did not ask at all.
-    a.hub.act(Act::Closed);
+    a.hub.close();
     a.hub.open_window();
     tell(second, failed());
     assert_eq!(a.board().meeting, Meeting::None);

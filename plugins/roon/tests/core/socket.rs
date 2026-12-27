@@ -11,7 +11,7 @@ pub struct Client {
     stream: BufReader<TcpStream>,
 }
 
-/// A test that waits longer than this has failed.
+/// How long a test allows for the initial connection.
 const LONG: Duration = Duration::from_secs(10);
 
 /// Waits for the next to connect, and agrees.
@@ -26,7 +26,13 @@ pub fn agree(listener: &TcpListener) -> Client {
         std::thread::sleep(Duration::from_millis(2));
     };
     stream.set_nonblocking(false).unwrap();
-    stream.set_read_timeout(Some(LONG)).unwrap();
+    // The hosted panel idles for 30 s before retiring. Its first keepalive only
+    // comes after 10 s of silence, so a 10 s read timeout races that request.
+    if cfg!(test) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+    }
     let mut stream = BufReader::new(stream);
     let mut key = String::new();
     loop {
@@ -70,20 +76,37 @@ impl Client {
     /// The next frame's kind and data; none at the end of the connection.
     pub fn frame(&mut self) -> Option<(u8, Vec<u8>)> {
         let mut two = [0; 2];
-        self.stream.read_exact(&mut two).ok()?;
+        use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
+        match self.stream.read(&mut two[..1]) {
+            Ok(0) => return None,
+            Err(error) if matches!(error.kind(), ConnectionReset | ConnectionAborted) => {
+                return None
+            }
+            Err(error) => panic!("waiting for a frame: {error}"),
+            Ok(_) => self.stream.read_exact(&mut two[1..]).unwrap(),
+        }
         assert_eq!(two[1] & 0x80, 0x80, "a client masks");
         let length = match two[1] & 0x7f {
             126 => {
                 let mut length = [0; 2];
-                self.stream.read_exact(&mut length).ok()?;
+                self.stream.read_exact(&mut length).unwrap();
                 u16::from_be_bytes(length).into()
+            }
+            127 => {
+                let mut length = [0; 8];
+                self.stream.read_exact(&mut length).unwrap();
+                usize::try_from(u64::from_be_bytes(length)).unwrap()
             }
             length => usize::from(length),
         };
+        assert!(
+            length <= 16 * 1024 * 1024,
+            "unexpected frame length {length}"
+        );
         let mut mask = [0; 4];
-        self.stream.read_exact(&mut mask).ok()?;
+        self.stream.read_exact(&mut mask).unwrap();
         let mut data = vec![0; length];
-        self.stream.read_exact(&mut data).ok()?;
+        self.stream.read_exact(&mut data).unwrap();
         for (i, d) in data.iter_mut().enumerate() {
             *d ^= mask[i % 4];
         }
@@ -92,6 +115,10 @@ impl Client {
 
     /// The next message; none at the end of the connection.
     pub fn message(&mut self) -> Option<Vec<u8>> {
-        self.frame().filter(|f| f.0 == BINARY).map(|f| f.1)
+        match self.frame() {
+            Some((BINARY, bytes)) => Some(bytes),
+            Some((8, _)) | None => None,
+            Some((kind, _)) => panic!("unexpected WebSocket frame {kind}"),
+        }
     }
 }

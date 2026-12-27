@@ -1,6 +1,10 @@
 //! What is asked of Windows itself: whom to trust, a file that only this Windows account can read, the person's browser,
 //! and which Home Assistants are in the local network.
 
+#[path = "../../../shared/dpapi.rs"]
+mod dpapi;
+use dpapi::crypt;
+
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::net::Ipv4Addr;
@@ -9,9 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use windows::core::{w, HSTRING, PCWSTR, PSTR, PWSTR};
-use windows::Win32::Foundation::{
-    LocalFree, DNS_REQUEST_PENDING, ERROR_SUCCESS, FILETIME, HLOCAL, SYSTEMTIME,
-};
+use windows::Win32::Foundation::{DNS_REQUEST_PENDING, ERROR_SUCCESS, FILETIME, SYSTEMTIME};
 use windows::Win32::NetworkManagement::Dns::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -133,28 +135,6 @@ pub fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
     crypt(sealed, |from, to| unsafe {
         CryptUnprotectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to)
     })
-}
-
-fn crypt(
-    from: &[u8],
-    call: impl Fn(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> windows::core::Result<()>,
-) -> Option<Vec<u8>> {
-    let from = CRYPT_INTEGER_BLOB {
-        cbData: from.len().try_into().ok()?,
-        // Only read.
-        pbData: from.as_ptr().cast_mut(),
-    };
-    let mut to = CRYPT_INTEGER_BLOB::default();
-    call(&from, &mut to).ok()?;
-    if to.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: on success `to` is a block of that length, allocated for the caller, who frees it once with `LocalFree`.
-    unsafe {
-        let made = std::slice::from_raw_parts(to.pbData, to.cbData as usize).to_vec();
-        LocalFree(Some(HLOCAL(to.pbData.cast())));
-        Some(made)
-    }
 }
 
 /// With each traditional character as its simplified one: a person may write one and call their rooms in the other. It has as

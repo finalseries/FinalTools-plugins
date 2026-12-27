@@ -144,9 +144,7 @@ impl Resident {
                 }
                 (self.trigger, self.works) = (None, false);
                 // Nothing says any more what the preview is to follow.
-                if let Some(running) = &mut self.running {
-                    running.tell(&Order::Close);
-                }
+                self.go_on(&Order::Close);
             }
             Word::End(_) => {}
         }
@@ -187,9 +185,7 @@ impl Resident {
                 let Some(file) = files.into_iter().next() else {
                     return;
                 };
-                if let Some(trigger) = &self.trigger {
-                    trigger.forget();
-                }
+                self.forget_it();
                 let name = file.name.clone();
                 self.show(&Order::Show {
                     subject: Subject {
@@ -353,8 +349,10 @@ impl Resident {
         let spare = spare.and_then(|(n, mut spare)| spare.is_there().then_some((n, spare)));
         match spare.map_or_else(|| self.start(), Ok) {
             Ok((number, mut running)) => {
-                running.tell(&Order::Rules(self.rules.clone()));
-                running.tell(order);
+                if !running.tell(&Order::Rules(self.rules.clone())) || !running.tell(order) {
+                    leave(running);
+                    return self.broke("预览没有响应，请重新选择文件");
+                }
                 (self.running, self.process, self.broken) = (Some(running), number, None);
             }
             Err(_) => self.broke("预览没有启动，请再试一次"),
@@ -494,15 +492,7 @@ mod tests {
     impl Test {
         /// With a preview that is there already, and no trigger.
         fn new() -> Test {
-            let named = |n| format!("preview-resident-{}-{n}", std::process::id());
-            let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-            let folder = folders
-                .find(|f| match std::fs::create_dir(f) {
-                    Ok(()) => true,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-                    Err(e) => panic!("{}: {e}", f.display()),
-                })
-                .unwrap();
+            let folder = crate::folder::create("resident");
             let mut resident = Resident::new(folder.clone(), channel().0);
             let (running, orders) = Running::deaf();
             (resident.running, resident.process, resident.processes) = (Some(running), 1, 1);
@@ -729,6 +719,36 @@ mod tests {
         assert_eq!(waits(&test), None);
         switch(&mut test, true);
         assert!(waits(&test).is_some());
+    }
+
+    #[test]
+    fn only_orders_that_fit_in_the_queue_count_towards_empty() {
+        let mut test = Test::new();
+        test.show(item(What::File, "a.txt"), Some(5));
+        let follow = Order::Show {
+            subject: subject(item(What::File, "b.txt")),
+            total: 1,
+            window: 7,
+            spot: None,
+            pressed: None,
+        };
+        assert!(!test.resident.running.as_mut().unwrap().tell(&follow));
+        assert!(matches!(test.orders.next(), Some(Order::Show { .. })));
+        test.resident.go_on(&follow);
+        assert!(matches!(test.orders.next(), Some(Order::Show { .. })));
+        test.said(Some(Said::Empty(1)));
+        assert!(test.resident.running.is_some());
+        test.said(Some(Said::Empty(2)));
+        assert!(test.resident.running.is_none());
+    }
+
+    #[test]
+    fn a_lost_trigger_cannot_leave_a_full_queue_following_forever() {
+        let mut test = Test::new();
+        test.show(item(What::File, "a.txt"), Some(5));
+        test.resident.hear(Word::Broke(test.resident.triggers));
+        assert!(test.resident.running.is_none());
+        assert!(test.resident.broken.is_some());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! What documents of other kinds say, as the blocks Markdown has.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -8,12 +9,9 @@ use crate::pdf::Written;
 use crate::word::breaks::ideograph;
 use crate::word::edit::{grid, merge, Merge};
 use crate::word::model::{self, Within};
+use crate::word::pack::Targets;
 use crate::word::styles::{self, Look, Marker};
 use crate::word::Editor;
-
-fn text(text: impl Into<String>, marks: Marks) -> Inline {
-    Inline::text(text, marks)
-}
 
 fn paragraph(runs: Vec<Inline>) -> Block {
     Block::new(Kind::Paragraph(runs))
@@ -54,7 +52,7 @@ pub fn flat(runs: &[Inline]) -> Vec<Inline> {
                 new.push(' ');
             }
         }
-        out.push(text(new, run.marks.clone()));
+        out.push(Inline::text(new, run.marks.clone()));
     }
     out
 }
@@ -77,8 +75,7 @@ pub fn shown(blocks: Vec<Block>) -> Vec<Block> {
         };
         !(settings || comment || text.lines().all(address))
     };
-    let mut reader = reader;
-    blocks.into_iter().filter(|b| reader(b)).collect()
+    blocks.into_iter().filter(reader).collect()
 }
 
 /// Calls `change` with the address of every picture. One it says no to becomes its words.
@@ -126,7 +123,7 @@ pub fn of_text(whole: &str) -> Vec<Block> {
             let (what, marks) = (What::Break, Marks::default());
             runs.push(Inline { what, marks });
         }
-        runs.push(text(line, Marks::default()));
+        runs.push(Inline::text(line, Marks::default()));
     }
     out
 }
@@ -158,12 +155,13 @@ pub fn of_pages(pages: &[Vec<Written>]) -> Vec<Block> {
             open = (line.area.x1 > right - 2.5 * line.size).then_some(line);
         }
     }
-    let say = |line: String| paragraph(vec![text(line, Marks::default())]);
+    let say = |line: String| paragraph(vec![Inline::text(line, Marks::default())]);
     out.into_iter().map(say).collect()
 }
 
 struct Reader<'a> {
     editor: &'a Editor,
+    targets: OnceCell<Targets<'a>>,
     markers: HashMap<Vec<usize>, Marker>,
 }
 
@@ -178,6 +176,7 @@ struct Listed {
 pub fn of_word(editor: &Editor) -> Vec<Block> {
     let reader = Reader {
         editor,
+        targets: OnceCell::new(),
         markers: styles::markers(editor.blocks(), editor.styles(), editor.lists()),
     };
     reader.blocks(editor.blocks(), &mut Vec::new())
@@ -291,7 +290,9 @@ impl Reader<'_> {
             }
             let link = item.within.iter().find_map(|w| match &w.kind {
                 // A place in the same document has no name in the other file.
-                Within::Link { rel, .. } => self.editor.address(rel.as_ref()?),
+                Within::Link { rel: Some(id), .. } => {
+                    self.targets.get_or_init(|| self.editor.targets()).get(id)
+                }
                 _ => None,
             });
             let marks = Marks {
@@ -387,7 +388,7 @@ pub fn one(blocks: &[Block]) -> Vec<Inline> {
 
 /// What blocks say, with the marks of lists before their items. None of the lines is empty.
 fn lines(blocks: &[Block]) -> Vec<Vec<Inline>> {
-    let plain = |words: &str| text(words, Marks::default());
+    let plain = |words: &str| Inline::text(words, Marks::default());
     let mut out: Vec<Vec<Inline>> = Vec::new();
     for block in blocks {
         match &block.kind {

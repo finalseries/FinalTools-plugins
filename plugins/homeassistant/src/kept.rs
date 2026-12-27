@@ -1,10 +1,9 @@
-//! What is kept from one time to the next, in the plug-in's own folder: the panel and the window both need it, and only the
-//! panel would be given a record by FinalTools.
+//! What is kept from one time to the next, in the plug-in's own folder. A record of FinalTools' would not do: what lets somebody
+//! into the house is sealed.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::address::Address;
@@ -12,10 +11,6 @@ use crate::win;
 
 const ACCOUNT: &str = "account.bin";
 const CHOSEN: &str = "chosen.json";
-const ASK: &str = "ask.txt";
-const TAKEN: &str = "ask.taken.txt";
-/// Longer than anything that is typed.
-const MAX_ASK: usize = 1000;
 
 /// The Home Assistant, and what it knows the person by.
 #[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
@@ -46,8 +41,6 @@ impl std::fmt::Debug for Account {
 pub struct Chosen {
     /// The entities at the top, in their order.
     pub favorites: Vec<String>,
-    /// The plug-in opens its own window, not the panel.
-    pub window: bool,
 }
 
 /// The plug-in's folder.
@@ -63,7 +56,7 @@ impl Folder {
         &self.0
     }
 
-    /// Whole or not at all: the other process may read it at any time.
+    /// Whole or not at all, also when the computer goes off meanwhile.
     fn write(&self, name: &str, bytes: &[u8]) -> bool {
         let new = self.0.join(format!("{name}.{}.new", std::process::id()));
         let done = fs::write(&new, bytes).and_then(|()| fs::rename(&new, self.0.join(name)));
@@ -74,7 +67,8 @@ impl Folder {
     }
 
     pub fn account(&self) -> Option<Account> {
-        read(&win::unseal(&fs::read(self.0.join(ACCOUNT)).ok()?)?)
+        let sealed = fs::read(self.0.join(ACCOUNT)).ok()?;
+        serde_json::from_slice(&win::unseal(&sealed)?).ok()
     }
 
     pub fn keep_account(&self, account: &Account) -> bool {
@@ -90,35 +84,15 @@ impl Folder {
 
     pub fn chosen(&self) -> Chosen {
         let kept = fs::read(self.0.join(CHOSEN));
-        kept.ok().and_then(|k| read(&k)).unwrap_or_default()
+        kept.ok()
+            .and_then(|k| serde_json::from_slice(&k).ok())
+            .unwrap_or_default()
     }
 
     pub fn keep_chosen(&self, chosen: &Chosen) -> bool {
         let chosen = serde_json::to_vec(chosen).unwrap_or_default();
         self.write(CHOSEN, &chosen)
     }
-
-    /// For the window: what was typed in FinalTools, and whether its theme is the dark one. It takes it once.
-    pub fn put_ask(&self, text: &str, dark: bool) -> bool {
-        let text: String = text.chars().take(MAX_ASK).collect();
-        let theme = if dark { "dark" } else { "light" };
-        self.write(ASK, format!("{theme}\n{text}").as_bytes())
-    }
-
-    pub fn take_ask(&self) -> Option<(String, bool)> {
-        // The panel may put another one there at any time, which is not to go with this one. One that could not be read the
-        // last time is still there, until there is a newer one.
-        let taken = self.0.join(TAKEN);
-        let _ = fs::rename(self.0.join(ASK), &taken);
-        let ask = fs::read_to_string(&taken).ok()?;
-        fs::remove_file(taken).ok()?;
-        let (theme, text) = ask.split_once('\n')?;
-        Some((text.into(), theme == "dark"))
-    }
-}
-
-fn read<T: DeserializeOwned>(kept: &[u8]) -> Option<T> {
-    serde_json::from_slice(kept).ok()
 }
 
 #[cfg(test)]
@@ -170,18 +144,17 @@ pub mod tests {
     }
 
     #[test]
-    fn what_was_chosen_and_asked_goes_from_one_to_the_other() {
+    fn what_was_chosen_is_there_again() {
         let folder = Temporary::new();
         assert_eq!(folder.0.chosen(), Chosen::default());
         let chosen = Chosen {
             favorites: vec!["light.a".into()],
-            window: true,
         };
         assert!(folder.0.keep_chosen(&chosen));
         assert_eq!(folder.0.chosen(), chosen);
-        assert_eq!(folder.0.take_ask(), None);
-        folder.0.put_ask("客厅\n灯", true);
-        assert_eq!(folder.0.take_ask(), Some(("客厅\n灯".into(), true)));
-        assert_eq!(folder.0.take_ask(), None);
+        // As versions before 0.2.0 wrote it, when there was a window of its own.
+        let old = br#"{"favorites":["light.a"],"window":true}"#;
+        fs::write(folder.0.path().join(CHOSEN), old).unwrap();
+        assert_eq!(folder.0.chosen(), chosen);
     }
 }

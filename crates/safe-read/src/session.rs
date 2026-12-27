@@ -761,9 +761,8 @@ mod tests {
     fn a_file_is_loading_before_anything_is_started() {
         let mut test = Test::new();
         let effects = test.choose(PATH);
-        let kinds: Vec<_> = effects.iter().map(std::mem::discriminant).collect();
         assert!(matches!(&effects[0], Effect::Show(v) if v.state == State::Loading));
-        assert_eq!(kinds.len(), 4);
+        assert_eq!(effects.len(), 4);
         assert!(matches!(&effects[3], Effect::Start { run: 1, .. }));
     }
 

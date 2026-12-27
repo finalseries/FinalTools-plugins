@@ -47,6 +47,7 @@ pub struct Editor {
     /// Where typing would go on in the same step.
     typing: Option<(Pos, Instant)>,
     revisions: u64,
+    pub(super) part_failed: bool,
 }
 
 /// What was copied, to put it in again with all it had.
@@ -165,6 +166,7 @@ impl Editor {
             redo: Vec::new(),
             typing: None,
             revisions: 0,
+            part_failed: false,
         };
         own.reread();
         let settings = pack::kind(&own.pack, &own.now.parts, "settings");
@@ -238,10 +240,8 @@ impl Editor {
         }
         parts.insert(self.pack.main.clone(), text.into_bytes().into());
         let out = self.pack.write(&parts).ok_or("写不成 Word 文件")?;
-        match Pack::open(out.as_slice().into()) {
-            Ok(_) => Ok(out),
-            Err(why) => Err(why),
-        }
+        Pack::open(out.as_slice().into())?;
+        Ok(out)
     }
 
     /// A file inside the document, such as a picture, by the relation that leads to it.
@@ -254,6 +254,10 @@ impl Editor {
     /// Where a link leads.
     pub fn address(&self, rel: &str) -> Option<String> {
         pack::target(&self.pack, &self.now.parts, rel)
+    }
+
+    pub fn targets(&self) -> pack::Targets<'_> {
+        pack::Targets::new(&self.pack, &self.now.parts)
     }
 
     pub fn par(&self, path: &[usize]) -> Option<&Par> {
@@ -319,12 +323,22 @@ impl Editor {
     }
 
     /// Changes other parts of the file than the document.
-    fn parts<T>(&mut self, change: impl FnOnce(&mut Now) -> Option<T>) -> Option<T> {
+    fn parts<T>(
+        &mut self,
+        before: impl FnOnce(&mut Self),
+        change: impl FnOnce(&mut Now) -> Option<T>,
+    ) -> Option<T> {
         let mut parts = (*self.now.parts).clone();
-        let done = change(&mut Now {
+        let Some(done) = change(&mut Now {
             pack: &self.pack,
             parts: &mut parts,
-        })?;
+        }) else {
+            self.part_failed = true;
+            return None;
+        };
+        // A failed edit must leave the revision and undo/redo history alone.
+        // A paste already has a step covering all of its parts.
+        before(self);
         self.now.parts = Rc::new(parts);
         self.reread();
         Some(done)
@@ -357,7 +371,19 @@ impl Editor {
         if a.path == b.path {
             return vec![(a.path, a.at, b.at)];
         }
-        let paths = cut::paths(&self.now.blocks);
+        // Paths are ordered by top-level block first. Restore that index after
+        // walking just the slice, then trim nested paths at either end.
+        let blocks = self.now.blocks.as_slice();
+        let (start, blocks) = match (a.path.first(), b.path.first()) {
+            (Some(&i), Some(&j)) if j < blocks.len() => (i, &blocks[i..=j]),
+            _ => (0, blocks),
+        };
+        let mut paths = cut::paths(blocks);
+        if start != 0 {
+            for path in &mut paths {
+                path[0] += start;
+            }
+        }
         let within = paths.into_iter().filter(|p| *p >= a.path && *p <= b.path);
         within
             .map(|p| {
@@ -374,13 +400,10 @@ impl Editor {
         for (path, a, b) in self.spans() {
             if let Some(last) = last {
                 // Cells of one row are parted by a tab, as other programs do.
-                let row = |p: &[usize]| {
-                    let (table, _, r, _) = cut::table(&self.now.blocks, p)?;
-                    Some((table, r))
-                };
-                let cell = |p: &[usize]| cut::table(&self.now.blocks, p).map(|t| t.3);
-                let same = row(&last).is_some() && row(&last) == row(&path);
-                let beside = same && cell(&last) != cell(&path);
+                let cell = |p: &[usize]| cut::table(&self.now.blocks, p);
+                let beside = matches!((cell(&last), cell(&path)),
+                    (Some((a, _, r, c)), Some((b, _, s, d))) if a == b && r == s && c != d
+                );
                 out.push(if beside { '\t' } else { '\n' });
             }
             let text = self.par(&path).map(Par::text).unwrap_or_default();
@@ -395,12 +418,11 @@ impl Editor {
         out
     }
 
-    pub fn go(&mut self, to: Pos, extend: bool) {
-        let mut to = to;
-        if self.par(&to.path).is_none() {
+    pub fn go(&mut self, mut to: Pos, extend: bool) {
+        let Some(par) = self.par(&to.path) else {
             return;
-        }
-        to.at = to.at.min(self.len(&to.path));
+        };
+        to.at = to.at.min(par.len());
         self.caret = to;
         if !extend {
             self.anchor = self.caret.clone();
@@ -420,30 +442,46 @@ impl Editor {
     }
 
     fn beside(&self, from: &Pos, on: bool, word: bool) -> Pos {
-        let len = self.len(&from.path);
+        let par = self.par(&from.path);
+        let len = par.map_or(0, Par::len);
         if on && from.at < len || !on && from.at > 0 {
             if !word {
                 return Pos::new(&from.path, if on { from.at + 1 } else { from.at - 1 });
             }
-            let text = self.par(&from.path).map(Par::text).unwrap_or_default();
+            let text = par.map(Par::text).unwrap_or_default();
             return Pos::new(&from.path, next_word(&text, from.at, on));
+        }
+        let next = |i: usize| i.checked_add_signed(if on { 1 } else { -1 });
+        if let [i] = from.path[..] {
+            if par.is_none() {
+                return from.clone();
+            }
+            let Some(j) = next(i).filter(|&j| j < self.now.blocks.len()) else {
+                return from.clone();
+            };
+            if let Some(par) = self.par(&[j]) {
+                return Pos::new(&[j], if on { 0 } else { par.len() });
+            }
         }
         let paths = cut::paths(&self.now.blocks);
         let Some(i) = paths.iter().position(|p| *p == from.path) else {
             return from.clone();
         };
-        let next = if on {
-            i.checked_add(1)
-        } else {
-            i.checked_sub(1)
-        };
-        match next.and_then(|i| paths.get(i)) {
+        match next(i).and_then(|i| paths.get(i)) {
             Some(path) => Pos::new(path, if on { 0 } else { self.len(path) }),
             None => from.clone(),
         }
     }
 
     pub fn edge(&mut self, end: bool, extend: bool) {
+        let i = if end {
+            self.now.blocks.len().saturating_sub(1)
+        } else {
+            0
+        };
+        if self.par(&[i]).is_some() {
+            return self.go(Pos::new(&[i], if end { usize::MAX } else { 0 }), extend);
+        }
         let paths = cut::paths(&self.now.blocks);
         let path = if end { paths.last() } else { paths.first() };
         if let Some(path) = path {
@@ -520,13 +558,11 @@ impl Editor {
         let goes_on = self.typing.take().is_some_and(|(at, last)| {
             at == self.caret && !self.selected() && time.duration_since(last) < PAUSE
         });
-        let pending = self.pending.take();
-        if goes_on && pending.is_none() {
+        if goes_on && self.pending.is_none() {
             self.changed();
         } else {
             self.step();
         }
-        self.pending = pending;
         self.take();
         self.put(first);
         let mut one = true;
@@ -645,15 +681,16 @@ impl Editor {
     }
 
     pub fn line_break(&mut self) {
+        self.step();
         self.object(What::Break(El::new("w:br")));
     }
 
     pub fn page_break(&mut self) {
+        self.step();
         self.object(What::Break(El::new("w:br").with("w:type", "page")));
     }
 
     fn object(&mut self, what: What) {
-        self.step();
         self.take();
         let (path, at) = (self.caret.path.clone(), self.caret.at);
         if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
@@ -797,9 +834,9 @@ impl Editor {
                 old.and_then(|(to, bytes)| match bytes {
                     Some(bytes) => {
                         let end = to.rsplit('.').next()?.to_owned();
-                        self.parts(|now| now.picture(&bytes, &end))
+                        self.parts(|_| {}, |now| now.picture(&bytes, &end))
                     }
-                    None => self.parts(|now| now.relate("hyperlink", &to, true)),
+                    None => self.parts(|_| {}, |now| now.relate("hyperlink", &to, true)),
                 })
             };
             moved.insert(rel, to);
@@ -933,9 +970,6 @@ impl Editor {
             None => caret.path[last] = end,
         }
         if matches!(&*all[first], Block::Par(_)) {
-            if caret.path[last] == first {
-                caret.at += at;
-            }
             cut::join(all, first - 1);
             caret.path[last] -= 1;
         }
@@ -1222,7 +1256,6 @@ impl Editor {
             Some(id) => id,
             None if heading == Heading::Text => String::new(),
             None => {
-                self.step();
                 let Some(id) = self.add_style(&name) else {
                     return;
                 };
@@ -1241,17 +1274,15 @@ impl Editor {
             .els()
             .find(|e| e.val("w:name").as_deref() == Some(name))?
             .clone();
-        let taken: Vec<String> = self.styles.paragraphs().map(|s| s.id.clone()).collect();
         let mut id = style.attr("w:styleId")?;
-        while self.styles.get(&id).is_some() || taken.contains(&id) {
+        while self.styles.get(&id).is_some() {
             id.push('1');
         }
         style.set("w:styleId", &id);
         match self.styles.default_par() {
             Some(normal) => {
-                let normal = normal.to_owned();
-                style.put(El::new("w:basedOn").with("w:val", &normal), &[]);
-                style.put(El::new("w:next").with("w:val", &normal), &[]);
+                style.put(El::new("w:basedOn").with("w:val", normal), &[]);
+                style.put(El::new("w:next").with("w:val", normal), &[]);
             }
             None => {
                 style.remove("w:basedOn");
@@ -1261,7 +1292,7 @@ impl Editor {
         let empty =
             "<w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>";
         let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
-        self.parts(|now| {
+        self.parts(Self::step, |now| {
             let part = now.need("styles", mime, empty)?;
             now.edit(&part, empty, |root| root.kids.push(Node::El(style)))
         })?;
@@ -1302,8 +1333,8 @@ impl Editor {
     /// Makes the paragraphs a list with dots or numbers, or no list.
     pub fn set_list(&mut self, bullets: Option<bool>) {
         let same = bullets.is_some() && self.here().list == bullets;
-        self.step();
         let Some(bullets) = bullets.filter(|_| !same) else {
+            self.step();
             let (styles, lists) = (self.styles.clone(), self.lists.clone());
             return self.layout_on(|e| {
                 e.remove("w:numPr");
@@ -1314,9 +1345,12 @@ impl Editor {
                 }
             });
         };
-        let Some(id) = self.near(bullets).or_else(|| self.add_list(bullets)) else {
-            return;
-        };
+        if let Some(id) = self.start_list(bullets, Self::step) {
+            self.apply_list(id);
+        }
+    }
+
+    fn apply_list(&mut self, id: i32) {
         self.layout_on(|e| {
             e.put(num(id, 0), PAR);
             e.remove("w:ind");
@@ -1341,7 +1375,11 @@ impl Editor {
         })
     }
 
-    fn add_list(&mut self, bullets: bool) -> Option<i32> {
+    fn start_list(&mut self, bullets: bool, before: impl FnOnce(&mut Self)) -> Option<i32> {
+        if let Some(id) = self.near(bullets) {
+            before(self);
+            return Some(id);
+        }
         let (kind, id) = self.lists.free();
         let mut new = El::new("w:abstractNum").with("w:abstractNumId", &kind.to_string());
         new.kids.push(Node::El(
@@ -1371,7 +1409,7 @@ impl Editor {
         let list = list.child(El::new("w:abstractNumId").with("w:val", &kind.to_string()));
         let empty = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"/>";
         let mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
-        self.parts(|now| {
+        self.parts(before, |now| {
             let part = now.need("numbering", mime, empty)?;
             now.edit(&part, empty, |root| {
                 // All kinds of lists come before all lists.
@@ -1400,13 +1438,16 @@ impl Editor {
             "1." | "1、" => false,
             _ => return false,
         };
-        self.insert(" ");
         // Undo gives back what was typed.
-        self.step();
+        let Some(id) = self.start_list(bullets, |editor| {
+            editor.insert(" ");
+            editor.step();
+        }) else {
+            return false;
+        };
         self.anchor.at = 0;
         self.take();
-        self.set_list(Some(bullets));
-        self.undo.pop();
+        self.apply_list(id);
         true
     }
 
@@ -1461,7 +1502,15 @@ impl Editor {
         if to.is_empty() && old.is_none() {
             return true;
         }
-        self.step();
+        let rel = if to.is_empty() {
+            self.step();
+            None
+        } else {
+            let Some(rel) = self.parts(Self::step, |now| now.relate("hyperlink", &to, true)) else {
+                return false;
+            };
+            Some(rel)
+        };
         if !self.selected() {
             match old {
                 Some(((a, b), _)) => {
@@ -1476,10 +1525,7 @@ impl Editor {
             }
         }
         let mut wrap = None;
-        if !to.is_empty() {
-            let Some(rel) = self.parts(|now| now.relate("hyperlink", &to, true)) else {
-                return false;
-            };
+        if let Some(rel) = rel {
             let el = El::new("w:hyperlink").with("r:id", &rel).with(
                 "xmlns:r",
                 "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
@@ -1527,10 +1573,7 @@ impl Editor {
 
     /// Puts a picture in: `end` is the kind of its file, and the size is in EMU.
     pub fn picture(&mut self, bytes: &[u8], end: &str, size: (i64, i64)) -> bool {
-        self.step();
-        let Some(rel) = self.parts(|now| now.picture(bytes, end)) else {
-            self.back(false);
-            self.redo.clear();
+        let Some(rel) = self.parts(Self::step, |now| now.picture(bytes, end)) else {
             return false;
         };
         let id = self.free_id();
@@ -1541,10 +1584,6 @@ impl Editor {
             picture: Some(Picture { rel, size }),
         }));
         self.object(what);
-        // One step, not two.
-        if self.undo.len() > 1 {
-            self.undo.pop();
-        }
         true
     }
 
@@ -1670,27 +1709,28 @@ impl Editor {
         let Some((at, table, r, c)) = cut::table(&self.now.blocks, &self.caret.path) else {
             return;
         };
-        let cells = |r: usize| table.rows[r].cells.len();
-        let to = match on {
-            true if c + 1 < cells(r) => Some((r, c + 1)),
-            true if r + 1 < table.rows.len() => Some((r + 1, 0)),
-            true => None,
-            false if c > 0 => Some((r, c - 1)),
-            false if r > 0 => Some((r - 1, cells(r - 1) - 1)),
-            false => return,
-        };
-        let Some((r, c)) = to else {
-            self.add_line(Line::Below);
-            return self.go_cell(&at, r + 1, 0);
-        };
-        self.go_cell(&at, r, c);
-        let end = self.caret.path.clone();
-        let cell = at.len() + 2;
-        let last = cut::paths(&self.now.blocks)
-            .into_iter()
-            .rfind(|p| p.len() > cell && p[..cell] == end[..cell]);
-        if let Some(last) = last {
-            self.go(Pos::new(&last, usize::MAX), true);
+        let (mut r, mut c) = (r, c);
+        loop {
+            (r, c) = match on {
+                true if c + 1 < table.rows[r].cells.len() => (r, c + 1),
+                true if r + 1 < table.rows.len() => (r + 1, 0),
+                true => return self.insert_line(Line::Below, true),
+                false if c > 0 => (r, c - 1),
+                false if r > 0 => (r - 1, table.rows[r - 1].cells.len() - 1),
+                false => return,
+            };
+            if r == 0 || merge(&table.rows[r].cells[c]) != Merge::On {
+                break;
+            }
+        }
+        let paths = cut::paths(&table.rows[r].cells[c].blocks);
+        if let (Some(first), Some(last)) = (paths.first(), paths.last()) {
+            let pos = |path: &[usize], offset| Pos {
+                path: [at.as_slice(), &[r, c], path].concat(),
+                at: offset,
+            };
+            self.go(pos(first, 0), false);
+            self.go(pos(last, usize::MAX), true);
         }
     }
 
@@ -1703,8 +1743,18 @@ impl Editor {
     }
 
     pub fn add_line(&mut self, line: Line) {
+        self.insert_line(line, false);
+    }
+
+    fn insert_line(&mut self, line: Line, append: bool) {
         let Some((at, table, r, c)) = cut::table(&self.now.blocks, &self.caret.path) else {
             return;
+        };
+        // The last visible cell may be above one or more entirely merged rows.
+        let (r, c) = if append {
+            (table.rows.len() - 1, 0)
+        } else {
+            (r, c)
         };
         let place = grid(table);
         let (first, span) = place[r][c];
@@ -1920,9 +1970,7 @@ impl Editor {
             return;
         };
         all.remove(last);
-        if !matches!(all.last().map(|b| &**b), Some(Block::Par(_))) {
-            all.push(Rc::new(Block::Par(Par::new(cut::empty_props()))));
-        }
+        cut::close(all);
         let paths = cut::paths(&self.now.blocks);
         let to = paths.iter().find(|p| **p >= at).or(paths.last());
         self.caret = Pos::new(to.map_or(&[], |p| p), 0);
@@ -1961,8 +2009,7 @@ impl Editor {
         let (a, b) = self.selection();
         let place = |f: &(Vec<usize>, usize, usize)| (Pos::new(&f.0, f.1), Pos::new(&f.0, f.2));
         let i = if on {
-            let from = if self.selected() { &b } else { &a };
-            all.iter().position(|f| place(f).0 >= *from).unwrap_or(0)
+            all.iter().position(|f| place(f).0 >= b).unwrap_or(0)
         } else {
             let last = all.iter().rposition(|f| place(f).1 <= a);
             last.unwrap_or(all.len().saturating_sub(1))
@@ -2019,12 +2066,103 @@ impl Editor {
             return 0;
         }
         self.step();
-        for (path, a, b) in all.iter().rev() {
-            self.anchor = Pos::new(path, *a);
-            self.caret = Pos::new(path, *b);
-            self.swap(with);
+        for hits in all.chunk_by(|a, b| a.0 == b.0).rev() {
+            let path = &hits[0].0;
+            if hits.len() > 1 && path.len() == 1 {
+                let par = cut::par_mut(self.blocks_mut(), path);
+                if let Some(at) = par.and_then(|p| replace_in_run(p, hits, with)) {
+                    self.caret = Pos::new(path, at);
+                    self.anchor = self.caret.clone();
+                    continue;
+                }
+            }
+            for (_, a, b) in hits.iter().rev() {
+                self.anchor = Pos::new(path, *a);
+                self.caret = Pos::new(path, *b);
+                self.swap(with);
+            }
         }
         all.len()
+    }
+}
+
+/// Rebuild a single unwrapped text run once. The last swap would leave the caret
+/// just after the first replacement.
+fn replace_in_run(par: &mut Par, hits: &[(Vec<usize>, usize, usize)], with: &str) -> Option<usize> {
+    let [item] = par.items.as_mut_slice() else {
+        return None;
+    };
+    let What::Text(text) = &mut item.what else {
+        return None;
+    };
+    if !item.within.is_empty() {
+        return None;
+    }
+    let with: String = with.chars().filter(|c| !c.is_control()).collect();
+    let mut out = String::with_capacity(text.len());
+    // find_all gives disjoint ranges in characters, in reading order.
+    let mut chars = text.chars();
+    let mut at = 0;
+    for (_, a, b) in hits {
+        out.extend(chars.by_ref().take(a - at));
+        chars.by_ref().take(b - a).for_each(drop);
+        out.push_str(&with);
+        at = *b;
+    }
+    out.push_str(chars.as_str());
+    if out.is_empty() {
+        par.items.clear();
+    } else {
+        *text = out;
+    }
+    Some(hits[0].1 + with.chars().count())
+}
+
+#[test]
+fn replace_all_keeps_the_run_and_undoes_as_one_step() {
+    let body = "<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>雪🍵aAaAa</w:t></w:r></w:p>";
+    let mut editor = Editor::open(super::tests::file(body)).unwrap();
+    editor.select_all();
+    let before = editor.selection();
+    assert_eq!(editor.replace_all("aa", "猫\t&\n<"), 2);
+    assert_eq!(editor.text(), "雪🍵猫&<猫&<a\n");
+    assert_eq!(editor.caret, Pos::new(&[0], 5));
+    assert!(!editor.selected());
+    let after = editor.blocks().clone();
+    let again = Editor::open(editor.write().unwrap().into()).unwrap();
+    assert_eq!(again.text(), editor.text());
+    assert!(again.par(&[0]).unwrap().items[0].look.find("w:b").is_some());
+    assert!(editor.back(false));
+    assert_eq!(editor.selection(), before);
+    assert_eq!(editor.text(), "雪🍵aAaAa\n");
+    assert!(!editor.back(false));
+    assert!(editor.back(true));
+    assert_eq!(editor.blocks(), &after);
+    assert_eq!(editor.caret, Pos::new(&[0], 5));
+    assert!(!editor.selected());
+}
+
+#[test]
+fn replace_all_matches_individual_swaps_in_mixed_paragraphs() {
+    let body = concat!(
+        "<w:p><w:r><w:t>abab</w:t></w:r></w:p>",
+        "<w:p><w:ins w:id='1'><w:r><w:t>abab</w:t></w:r></w:ins></w:p>",
+        "<w:p><w:r><w:rPr><w:i/></w:rPr><w:t>a</w:t></w:r><w:r><w:t>bab</w:t></w:r></w:p>",
+        "<w:p><w:r><w:fldChar w:fldCharType='begin'/><w:instrText>PAGE</w:instrText>",
+        "<w:fldChar w:fldCharType='separate'/><w:t>abab</w:t><w:fldChar w:fldCharType='end'/></w:r></w:p>",
+    );
+    let bytes = super::tests::file(body);
+    for with in ["\r\n", "ab甲"] {
+        let mut editor = Editor::open(bytes.clone()).unwrap();
+        let mut expected = Editor::open(bytes.clone()).unwrap();
+        for (path, a, b) in expected.find_all("ab").into_iter().rev() {
+            expected.anchor = Pos::new(&path, a);
+            expected.caret = Pos::new(&path, b);
+            expected.swap(with);
+        }
+        assert_eq!(editor.replace_all("ab", with), 8);
+        assert_eq!(editor.blocks(), expected.blocks());
+        assert_eq!(editor.selection(), expected.selection());
     }
 }
 
@@ -2063,15 +2201,10 @@ pub fn merge(cell: &Cell) -> Merge {
 
 /// Which columns the cells of each row take: the first, and how many.
 pub fn grid(table: &Table) -> Vec<Vec<(usize, usize)>> {
-    let of = |e: Option<&El>, name| {
-        let e = e.and_then(|e| e.find(name));
-        e.and_then(|e| e.number("w:val")).unwrap_or(0).clamp(0, 100) as usize
-    };
     let row = |row: &Rc<Row>| {
-        let props = row.props.iter().find(|p| p.name == "w:trPr");
-        let mut at = of(props, "w:gridBefore");
+        let mut at = pad(row, BEFORE);
         let cells = row.cells.iter().map(|c| {
-            let span = of(Some(&c.props), "w:gridSpan").max(1);
+            let span = columns(Some(&c.props), "w:gridSpan").max(1);
             at += span;
             (at - span, span)
         });
@@ -2086,9 +2219,12 @@ const AFTER: &str = "w:gridAfter";
 
 fn pad(row: &Row, name: &str) -> usize {
     let props = row.props.iter().find(|p| p.name == "w:trPr");
+    columns(props, name)
+}
+
+fn columns(props: Option<&El>, name: &str) -> usize {
     let e = props.and_then(|p| p.find(name));
-    let n = e.and_then(|e| e.number("w:val")).unwrap_or(0);
-    n.clamp(0, 100) as usize
+    e.and_then(|e| e.number("w:val")).unwrap_or(0).clamp(0, 100) as usize
 }
 
 fn set_pad(row: &mut Row, name: &str, n: usize) {
@@ -2150,20 +2286,14 @@ fn blank(like: &Cell, on: bool) -> Cell {
 /// Makes room for a new column at `edge`, so that the table is as wide as it was.
 fn widen(table: &mut Table, edge: usize, right: bool) {
     let grid = Rc::make_mut(&mut table.grid);
-    let columns: Vec<usize> = (0..grid.kids.len())
-        .filter(|i| matches!(&grid.kids[*i], Node::El(e) if e.name == "w:gridCol"))
-        .collect();
-    let widths: Vec<i32> = columns
-        .iter()
-        .map(|i| match &grid.kids[*i] {
-            Node::El(e) => e.number("w:w").unwrap_or(1000),
-            Node::Raw(_) => 0,
-        })
+    let mut widths: Vec<i32> = grid
+        .els()
+        .filter(|e| e.name == "w:gridCol")
+        .map(|e| e.number("w:w").unwrap_or(1000))
         .collect();
     let whole: i32 = widths.iter().sum();
     let like = if right { edge.saturating_sub(1) } else { edge };
     let new = widths.get(like).or(widths.last()).copied().unwrap_or(1000);
-    let mut widths = widths;
     widths.insert(edge.min(widths.len()), new);
     let sum: i64 = widths.iter().map(|w| i64::from(*w)).sum();
     for w in &mut widths {
@@ -2253,6 +2383,49 @@ fn latin_name_of_chinese(name: &str) -> bool {
         "noto sans sc",
     ];
     known.iter().any(|k| name.starts_with(k))
+}
+
+#[test]
+fn adjacent_paragraphs_and_document_edges() {
+    let mut editor = Editor::open(super::tests::file(
+        "<w:p/><w:p><w:r><w:t>字🍵</w:t></w:r></w:p><w:p><w:r><w:t>end</w:t></w:r></w:p>",
+    ))
+    .unwrap();
+    editor.go(Pos::new(&[2], 0), false);
+    editor.sideways(false, true, true);
+    assert_eq!(editor.caret, Pos::new(&[1], 2));
+    assert_eq!(editor.spans(), [(vec![1], 2, 2), (vec![2], 0, 0)]);
+    editor.sideways(true, false, true);
+    assert_eq!(editor.caret, Pos::new(&[2], 0));
+    editor.edge(true, false);
+    editor.edge(false, true);
+    assert_eq!(editor.anchor, Pos::new(&[2], 3));
+    assert_eq!(editor.caret, Pos::new(&[0], 0));
+
+    let missing = Pos::new(&[3], 0);
+    assert_eq!(editor.beside(&missing, false, false), missing);
+    editor.caret = missing;
+    assert_eq!(editor.spans(), [(vec![2], 3, 3)]);
+}
+
+#[test]
+fn reverse_selection_inside_a_table_and_content_control() {
+    let mut editor = Editor::open(super::tests::file(
+        "<w:p/><w:tbl><w:tr><w:tc><w:p/><w:sdt><w:sdtContent>\
+         <w:p><w:r><w:t>ab</w:t></w:r></w:p><w:p><w:r><w:t>cd</w:t></w:r></w:p>\
+         </w:sdtContent></w:sdt><w:p/></w:tc></w:tr></w:tbl>",
+    ))
+    .unwrap();
+    editor.edge(true, false);
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 0, 2], 0));
+    editor.sideways(false, false, false);
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 0, 1, 1], 2));
+    editor.go(Pos::new(&[1, 0, 0, 1, 0], 1), true);
+    assert_eq!(editor.selected_text(), "b\ncd");
+    editor.bold();
+    assert!(editor.here().look.bold);
+    editor.go(Pos::new(&[1, 0, 0, 1, 0], 0), false);
+    assert!(!editor.here().look.bold);
 }
 
 /// Where the next word begins, or this one or the last.

@@ -105,8 +105,9 @@ impl Pack {
         let part = zip.by_name(name).ok()?;
         let mut out = Vec::new();
         // The size it says it has may be a lie.
-        part.take(LARGEST).read_to_end(&mut out).ok()?;
-        Some(out)
+        let size = part.size();
+        part.take(size + 1).read_to_end(&mut out).ok()?;
+        (out.len() as u64 == size).then_some(out)
     }
 
     fn text(&self, name: &str) -> Option<String> {
@@ -207,16 +208,70 @@ pub fn text(pack: &Pack, parts: &Parts, name: &str) -> Option<String> {
     decode(bytes(pack, parts, name)?.to_vec())
 }
 
-/// Where a relation of the document leads: the name of a part, or an address outside.
-pub fn target(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
-    let rels = xml::root(&text(pack, parts, &rels_of(&pack.main))?)?;
-    let mut all = rels.els();
-    let e = all.find(|e| e.attr("Id").as_deref() == Some(rel))?;
+fn relations(pack: &Pack, parts: &Parts) -> Option<El> {
+    xml::root(&text(pack, parts, &rels_of(&pack.main))?)
+}
+
+fn destination(main: &str, e: &El) -> Option<String> {
     let target = e.attr("Target")?;
     if e.attr("TargetMode").as_deref() == Some("External") {
         return Some(target);
     }
-    Some(resolve(&pack.main, &target))
+    Some(resolve(main, &target))
+}
+
+fn find_target(main: &str, rels: &El, rel: &str) -> Option<String> {
+    let e = rels.els().find(|e| e.attr("Id").as_deref() == Some(rel))?;
+    destination(main, e)
+}
+
+/// Where a relation of the document leads: the name of a part, or an address outside.
+pub fn target(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
+    find_target(&pack.main, &relations(pack, parts)?, rel)
+}
+
+/// The same lookup for many links in one reading of the document.
+pub struct Targets<'a> {
+    main: &'a str,
+    rels: El,
+    first: std::cell::OnceCell<(String, Option<String>)>,
+    by_id: std::cell::OnceCell<std::collections::HashMap<String, usize>>,
+}
+
+impl<'a> Targets<'a> {
+    pub fn new(pack: &'a Pack, parts: &Parts) -> Self {
+        Self {
+            main: &pack.main,
+            rels: relations(pack, parts).unwrap_or_default(),
+            first: Default::default(),
+            by_id: Default::default(),
+        }
+    }
+
+    pub fn get(&self, rel: &str) -> Option<String> {
+        // Even one link can span many runs in a document with thousands of relations.
+        let (first, target) = self
+            .first
+            .get_or_init(|| (rel.into(), find_target(self.main, &self.rels, rel)));
+        if first == rel {
+            return target.clone();
+        }
+        let by_id = self.by_id.get_or_init(|| {
+            let mut by_id = std::collections::HashMap::new();
+            for (i, child) in self.rels.kids.iter().enumerate() {
+                let Node::El(e) = child else { continue };
+                if let Some(id) = e.attr("Id") {
+                    // As in find_target, the first match wins even if it has no Target.
+                    by_id.entry(id).or_insert(i);
+                }
+            }
+            by_id
+        });
+        let Node::El(e) = &self.rels.kids[*by_id.get(rel)?] else {
+            return None;
+        };
+        destination(self.main, e)
+    }
 }
 
 /// The part a relation of a kind leads to, such as `styles`.
@@ -229,15 +284,26 @@ pub fn kind(pack: &Pack, parts: &Parts, kind: &str) -> Option<String> {
 }
 
 impl Now<'_> {
+    fn absent(&self, name: &str) -> Option<bool> {
+        Some(
+            !self.parts.contains_key(name)
+                && archive(&self.pack.bytes)?.index_for_name(name).is_none(),
+        )
+    }
+
     pub fn text(&self, name: &str) -> Option<String> {
         text(self.pack, self.parts, name)
     }
 
     /// Changes the root element of a part. `new` is the part when there is none.
     pub fn edit(&mut self, name: &str, new: &str, change: impl FnOnce(&mut El)) -> Option<()> {
-        let text = self.text(name).unwrap_or_else(|| new.into());
+        let text = match self.text(name) {
+            Some(text) => text,
+            None if self.absent(name)? => new.into(),
+            None => return None,
+        };
         let at = xml::begin(&text)?;
-        let mut root = xml::element(&text, at)?.0;
+        let mut root = xml::root(&text)?;
         change(&mut root);
         let mut out = text[..at].to_owned();
         root.write(&mut out);
@@ -266,14 +332,8 @@ impl Now<'_> {
                 n += 1;
             }
             id = format!("rId{n}");
-            let mut rel = El::new("Relationship")
-                .with("Id", &id)
-                .with("Type", &kind)
-                .with("Target", target);
-            if outside {
-                rel.set("TargetMode", "External");
-            }
-            root.kids.push(Node::El(rel));
+            root.kids
+                .push(Node::El(relation(&id, &kind, target, outside)));
         })?;
         Some(id)
     }
@@ -301,6 +361,9 @@ impl Now<'_> {
             return Some(there);
         }
         let part = resolve(&self.pack.main, &format!("{name}.xml"));
+        if !self.absent(&part)? {
+            return None;
+        }
         self.parts.insert(part.clone(), new.as_bytes().into());
         self.declare(&part, mime)?;
         self.relate(name, &format!("{name}.xml"), false)?;
@@ -309,6 +372,11 @@ impl Now<'_> {
 
     /// Puts a picture into the file, and gives the relation that leads to it.
     pub fn picture(&mut self, bytes: &[u8], end: &str) -> Option<String> {
+        let name = self.picture_part(bytes, end)?;
+        self.relate("image", &name, false)
+    }
+
+    fn picture_part(&mut self, bytes: &[u8], end: &str) -> Option<String> {
         let mime = match end {
             "png" => "image/png",
             "jpeg" => "image/jpeg",
@@ -345,7 +413,60 @@ impl Now<'_> {
                 root.kids.insert(0, Node::El(e));
             }
         })?;
-        self.relate("image", &name, false)
+        Some(name)
+    }
+}
+
+fn relation(id: &str, kind: &str, target: &str, outside: bool) -> El {
+    let mut rel = El::new("Relationship")
+        .with("Id", id)
+        .with("Type", kind)
+        .with("Target", target);
+    if outside {
+        rel.set("TargetMode", "External");
+    }
+    rel
+}
+
+/// Only for a new document. Links and pictures share the numbers after styles (rId1).
+#[derive(Default)]
+pub struct NewRelations {
+    ids: BTreeMap<String, String>,
+    entries: Vec<Node>,
+}
+
+impl NewRelations {
+    pub fn hyperlink(&mut self, href: &str) -> String {
+        self.add("hyperlink", href, true)
+    }
+
+    pub fn picture(&mut self, now: &mut Now, bytes: &[u8], end: &str) -> Option<String> {
+        let name = now.picture_part(bytes, end)?;
+        Some(self.add("image", &name, false))
+    }
+
+    fn add(&mut self, kind: &str, target: &str, outside: bool) -> String {
+        // Picture names start with media/ and cannot be external addresses.
+        if let Some(id) = self.ids.get(target) {
+            return id.clone();
+        }
+        let id = format!("rId{}", self.entries.len() + 2);
+        let rel = relation(&id, &format!("{RELS}/{kind}"), target, outside);
+        // As in Now::relate, match the target as it was written (XML drops some characters).
+        self.ids
+            .entry(rel.attr("Target").unwrap())
+            .or_insert_with(|| id.clone());
+        self.entries.push(Node::El(rel));
+        id
+    }
+
+    pub fn write(self, now: &mut Now) -> Option<()> {
+        if self.entries.is_empty() {
+            return Some(());
+        }
+        now.edit(&rels_of(&now.pack.main), "", |root| {
+            root.kids.extend(self.entries)
+        })
     }
 }
 
@@ -386,6 +507,61 @@ mod tests {
             "<?xml version=\"1.0\" encoding='UTF-8'?><a b=\"中\"/>"
         );
         assert_eq!(decode(b"<a/>".into()).unwrap(), "<a/>");
+    }
+
+    #[test]
+    fn only_a_second_distinct_link_needs_an_index() {
+        let pack = Pack::open(new().into()).unwrap();
+        let mut parts = Parts::new();
+        let rels = r#"<Relationships>
+            <Relationship Id="a"/>
+            <Relationship Id="a" Target="ignored"/>
+            <Relationship Id="b" Target="first"/>
+            <Relationship Id="b" Target="ignored"/>
+        </Relationships>"#;
+        parts.insert(rels_of(&pack.main), rels.as_bytes().into());
+        for (first, second) in [("a", "b"), ("b", "a"), ("missing", "b")] {
+            let targets = Targets::new(&pack, &parts);
+            let expected = target(&pack, &parts, first);
+            assert_eq!(targets.get(first), expected);
+            assert_eq!(targets.get(first), expected);
+            assert!(targets.by_id.get().is_none());
+            assert_eq!(targets.get(second), target(&pack, &parts, second));
+            assert!(targets.by_id.get().is_some());
+            assert_eq!(targets.get(first), expected);
+        }
+    }
+
+    #[test]
+    fn only_absent_relationships_are_initialized() {
+        let bytes = new();
+        let mut original = archive(&bytes).unwrap();
+        let name = "word/_rels/document.xml.rels";
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for i in 0..original.len() {
+            let part = original.by_index_raw(i).unwrap();
+            if part.name().unwrap() != name {
+                zip.raw_copy_file(part).unwrap();
+            }
+        }
+        let pack = Pack::open(zip.finish().unwrap().into_inner().into()).unwrap();
+        let mut parts = Parts::new();
+        let mut now = Now {
+            pack: &pack,
+            parts: &mut parts,
+        };
+        let id = now
+            .relate("hyperlink", "https://example.com", true)
+            .unwrap();
+        assert_eq!(
+            target(&pack, now.parts, &id).as_deref(),
+            Some("https://example.com")
+        );
+        now.parts.insert(name.into(), (&b"\x80"[..]).into());
+        assert!(now
+            .relate("hyperlink", "https://example.com", true)
+            .is_none());
+        assert_eq!(&*now.parts[name], b"\x80");
     }
 
     #[test]

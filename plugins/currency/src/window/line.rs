@@ -63,7 +63,7 @@ pub fn small(rates: Vec<f64>) -> Canvas<()> {
         move |bounds, (), window, _| {
             if rates.len() > 1 {
                 if let Some(line) = stroke(&Heights::of(&rates, bounds, 2.).places(&rates), 1.5) {
-                    window.paint_path(line, theme::faint());
+                    window.paint_path(line, theme::soft());
                 }
             }
         },
@@ -115,7 +115,7 @@ fn paint(
     let mut x = bounds.left();
     while x < bounds.right() {
         let part = Bounds::new(point(x, middle), size(px(5.), px(1.)));
-        window.paint_quad(fill(part, theme::faint().opacity(0.6)));
+        window.paint_quad(fill(part, theme::faint()));
         x += px(10.);
     }
     if let Some(line) = stroke(&points, 2.) {

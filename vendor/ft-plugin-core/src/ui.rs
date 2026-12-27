@@ -19,7 +19,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::document;
-use crate::protocol::{FileId, PictureId};
+use crate::protocol::{FileId, Glow, Level, PictureId, Ring, MAX_RINGS};
 
 /// Components in one tree.
 pub const MAX_NODES: usize = 2_000;
@@ -54,6 +54,14 @@ pub const MAX_TILES: usize = 200;
 pub const MAX_COLUMNS: u8 = 8;
 /// Spots on one picture.
 pub const MAX_SPOTS: usize = 32;
+/// Dials side by side.
+pub const MAX_DIALS: usize = 5;
+/// Lines at the foot of a dial.
+pub const MAX_DIAL_LINES: usize = 3;
+/// Buttons of one dial.
+pub const MAX_DIAL_BUTTONS: usize = 2;
+/// Names over the rows of a talk's list.
+pub const MAX_GROUPS: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -153,6 +161,23 @@ pub enum Kind {
         #[serde(default = "yes")]
         enabled: bool,
     },
+    /// A window of the plug-in's own as the whole panel: only the root of a tree. For what the components cannot draw; for the
+    /// person it is the panel, for the host puts it there, moves it with the input window and shows and hides it. `window` is
+    /// its handle, of the plug-in's own process, top-level and without a frame. The host's ground shows where it is transparent. It is
+    /// never active and never has the keyboard: what is typed in the input box is told as for any panel, and the keys the box has
+    /// no use for as [`Event::Key`]. `height` is what it takes under the input row, in logical units, unless the manifest
+    /// says `large`. With `back` Esc, and Backspace on the empty box, are told too instead of closing the panel: there is
+    /// something in the plug-in to go back from. With `keys` every key is told, and the box takes none, for a plug-in that asks for
+    /// a shortcut: only Alt+F4 is still the host's.
+    Window {
+        window: u64,
+        #[serde(default)]
+        height: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        back: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        keys: bool,
+    },
     /// Text of any number of lines the person edits, `lines` of them in sight. Its breaks are `\n` alone, both ways. Each
     /// change is [`Event::Changed`]; Enter is a new line, and Ctrl+Enter is [`Event::Submitted`] on a panel without
     /// [`Kind::Actions`], whose first action it is otherwise.
@@ -179,6 +204,15 @@ pub enum Kind {
         #[serde(default)]
         chosen: String,
     },
+    /// Cards of one size side by side, each about one thing of which a part is left: rings around its sign, and a number.
+    /// Three or more stand; one or two lie, the rings beside the words. A press on one of its buttons is
+    /// [`Event::RowButton`], with the dial as the row. `stays`: this is about one of the dials of the tree before, and the
+    /// panel stays as high as it was for that one, which the cards fill (the first that say so, where several do).
+    Dials {
+        dials: Vec<Dial>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        stays: bool,
+    },
     /// Rows like the input window's result rows. A press on a row is [`Event::RowClicked`]; a press on a row's
     /// button is [`Event::RowButton`].
     List { rows: Vec<ListRow> },
@@ -189,7 +223,10 @@ pub enum Kind {
     },
     /// A whole number the person sets by dragging, or with the arrow keys, Page Up and Down, Home and End: from `min` to
     /// `max`, by `step`. Each change is [`Event::Slid`]. `shown` draws the number at the right with `unit` after it, and it
-    /// follows the pointer without waiting for the plug-in.
+    /// follows the pointer without waiting for the plug-in. `sounds` is for the volume of something that can be heard: how
+    /// loud it is now, 0 to 100 of what the volume lets through, 0 while it is silent. It is a light in the filled part, as
+    /// long as that is loud, and a new one needs no more than ten trees a second: the host goes from one to the next.
+    /// `muted` is for a volume that is kept but not in force: it can be set, and is drawn grey.
     Slider {
         value: i32,
         #[serde(default)]
@@ -204,6 +241,10 @@ pub enum Kind {
         unit: String,
         #[serde(default = "yes")]
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sounds: Option<u8>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        muted: bool,
     },
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
     /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about. A press on one of its
@@ -220,6 +261,10 @@ pub enum Kind {
     /// A small picture for a row, such as a logo or a sign, in a box of the same size for all of them. It is drawn in its
     /// own colours, so the plug-in sends one that goes with the person's theme.
     Icon { picture: Picture },
+    /// This panel is a talk with one of several. It has nothing of its own to show: it names, by their ids, the components of
+    /// the tree that are its parts, and a `large` panel is then drawn as a talk ([`Chat`]). Anywhere else, and in a tree that
+    /// has no such parts, it is nothing and they are drawn as they are. At most one in a tree.
+    Chat(Box<Chat>),
     Divider,
     /// A kind of a later host: drawn as a line that says so. A plug-in does not send this one.
     #[serde(other)]
@@ -277,6 +322,147 @@ pub struct RowButton {
     /// Unique within its row.
     pub id: String,
     pub label: String,
+}
+
+/// One card of [`Kind::Dials`]. What is empty takes no room, and what has no room beside the others is cut off, so a plug-in
+/// breaks a long line itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dial {
+    /// Unique within its component. Rings of a dial that was there in the tree before turn from where they were.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<Picture>,
+    /// The outer one first. Without any the sign is drawn faint: nothing is known.
+    #[serde(default)]
+    pub rings: Vec<Ring>,
+    pub title: String,
+    /// Whose it is, in the hint style.
+    #[serde(default)]
+    pub subtitle: String,
+    /// The number, large, with `unit` small after it. `level` is its colour: only `error` has one of its own.
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub unit: String,
+    #[serde(default)]
+    pub level: Level,
+    /// What the number is, and more about it in the hint style.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub note: String,
+    /// Under a line of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<DialLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<DialButton>,
+    /// Under the buttons, in the colour of the glow of the one that glows most.
+    #[serde(default)]
+    pub foot: String,
+    /// What it shows is being asked for again, or old: its rings and its number are paler.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pale: bool,
+}
+
+/// Something and how much of it, at the two ends of a line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialLine {
+    pub left: String,
+    pub right: String,
+    #[serde(default)]
+    pub level: Level,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialButton {
+    /// Unique on its dial.
+    pub id: String,
+    pub label: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Filled with the accent.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strong: bool,
+    /// What it offers is over soon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glow: Option<Glow>,
+}
+
+/// What of a panel is what of a talk. The whole window is in the colours of the one that is asked. For one farther right they
+/// come over it from left to right, and for one farther left the other way.
+///
+/// The parts stand in the tree's column itself, not deeper in it; the rows are those of the list at its side, where it has one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chat {
+    /// The [`Kind::Choice`] of whom to ask. Its options are drawn as their faces.
+    pub who: String,
+    /// One for each of its options.
+    pub faces: Vec<ChatFace>,
+    /// The [`Kind::Select`] of the model, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    /// Names over the rows of the list at the side, in the order of its rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<ChatGroup>,
+    /// The row of that list that is this talk, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub open: String,
+    /// The rows of talks that are being answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<String>,
+    /// What was asked and answered, the oldest first. What is in the column and in none of these is drawn after them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<ChatTurn>,
+    /// Nothing is asked yet: the faces are large in the middle.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub begins: bool,
+    /// The last of the turns is being answered.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy: bool,
+    /// How many questions were taken from the input box: with one more the host empties it, unless something else has been
+    /// typed there since Enter or the first action.
+    #[serde(default)]
+    pub taken: u32,
+}
+
+/// One of those who can be asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFace {
+    /// The option it is.
+    pub option: String,
+    /// Its sign, square, to be seen on a light ground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<Picture>,
+    pub colours: ChatColours,
+}
+
+/// The colours of one, each as red, green and blue. Dark text is read on all but `edge`: the host makes one that is too dark
+/// for that lighter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatColours {
+    pub ground: [u8; 3],
+    /// Lights that drift over the ground.
+    pub lights: [[u8; 3]; 4],
+    /// What runs around the window's edge while an answer comes.
+    pub edge: [[u8; 3]; 4],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatGroup {
+    /// The first row under it.
+    pub from: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurn {
+    /// The [`Kind::Text`] that was asked: drawn as one's own words, and cut short where it is long until it is pressed. Empty
+    /// for what stands between the turns and nobody asked.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub question: String,
+    /// The components that are the answer, in this order, each of them a child of the column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answer: Vec<String>,
 }
 
 /// One thing that can be done on a panel.
@@ -374,6 +560,7 @@ pub enum Event {
     /// Files dropped on a drop zone. Each gets a [`FileId`] the plug-in reads it through; the host keeps the paths.
     Dropped { id: String, files: Vec<DroppedFile> },
     RowClicked { list: String, row: String },
+    /// A button of a list's row, or of a dial.
     RowButton { list: String, row: String, button: String },
     /// Another option of choice or select `id`.
     Chosen { id: String, option: String },
@@ -390,6 +577,24 @@ pub enum Event {
     /// Enter in the input box, with the text there; and the Enter or click that opened the panel, when text followed the
     /// keyword. The same text was told as [`crate::protocol::ToPlugin::Input`] before.
     Entered { text: String },
+    /// A key pressed in the input box over the plug-in's own window ([`Kind::Window`]) that the box has no use for: the arrows up
+    /// and down, Page Up and Down, Enter, Tab, F1 to F24 and what is held with Ctrl or Alt and edits no text; on the empty box
+    /// Left, Right, Home, End, Delete and Space too; and Esc and Backspace as `back` says. `key` is in lower case: `up`,
+    /// `pagedown`, `enter`, `space`, `f5`, `l`. `held`: it repeats while it is held down. Every key while the tree says `keys`, and
+    /// only then one with the Windows key, `win`.
+    Key {
+        key: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        ctrl: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        alt: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        shift: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        win: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        held: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -420,8 +625,8 @@ pub enum Fault {
     Text(String),
     /// A progress value outside 0 to 1 or not a number.
     Progress(String),
-    /// A slider whose `min` is not under its `max`, whose `value` is outside them, whose `step` is under 1 or whose `unit`
-    /// is longer than [`MAX_UNIT`] or more than one line.
+    /// A slider whose `min` is not under its `max`, whose `value` is outside them, whose `step` is under 1, whose `sounds`
+    /// is over 100 or whose `unit` is longer than [`MAX_UNIT`] or more than one line.
     Slider(String),
     /// An extension that is not 1 to 16 of lower-case ASCII letters and digits, or too many of them.
     Accept(String),
@@ -431,10 +636,18 @@ pub enum Fault {
     Choice(String),
     /// More tiles than [`MAX_TILES`], no columns or more than [`MAX_COLUMNS`], or a `chosen` that is none of the tiles.
     Gallery(String),
+    /// A window of no handle, or one that is not the whole tree.
+    Window(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
+    /// No dials or more than [`MAX_DIALS`]; one with more rings, lines or buttons than it may have, a ring over 100, or a
+    /// button with a glow that does not fit ([`Glow::fits`]).
+    Dials(String),
     /// A text area of no lines or more than [`MAX_LINES`].
     Lines(String),
+    /// A second [`Kind::Chat`], one whose `who`, `model`, rows or turns name what is not there or is of another kind, one
+    /// thing named for two parts, or faces that are not one for each option.
+    Chat(String),
     /// No actions or more than [`MAX_ACTIONS`], a second [`Kind::Actions`], a shortcut that is none, or one given twice.
     Actions(String),
 }
@@ -469,6 +682,11 @@ fn text_ok(s: &str, max: usize) -> bool {
 }
 
 impl Tree {
+    /// Whether the panel is a window of the plug-in's own.
+    pub fn is_window(&self) -> bool {
+        matches!(self.root.kind, Kind::Window { .. })
+    }
+
     /// Whether slider `id` is there, enabled, and reaches `value`. What the person set on an older tree counts no more
     /// otherwise. By its range alone: a number between two steps is a slider's too, for a tree may say one and the keys go
     /// on from there.
@@ -520,6 +738,11 @@ impl Tree {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Gallery { tiles, .. }) if tiles.iter().any(|t| t.id == tile))
     }
 
+    /// Whether dials `id` are there and `dial` of them has `button`, enabled.
+    pub fn dial_has(&self, id: &str, dial: &str, button: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { dials, .. }) if dials.iter().any(|d| d.id == dial && d.buttons.iter().any(|b| b.id == button && b.enabled)))
+    }
+
     /// Whether picture `id` is there and has `spot`.
     pub fn has_spot(&self, id: &str, spot: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Picture { spots, .. }) if spots.iter().any(|s| s.id == spot))
@@ -532,7 +755,65 @@ impl Tree {
         self.root.check(1, &mut seen, &mut count)?;
         let mut bars = Vec::new();
         self.root.bars(&mut bars);
-        bars.get(1).map_or(Ok(()), |second| Err(Fault::Actions((*second).into())))
+        if let Some(second) = bars.get(1) {
+            return Err(Fault::Actions((*second).into()));
+        }
+        let mut chats = Vec::new();
+        self.root.chats(&mut chats);
+        match chats[..] {
+            [] => Ok(()),
+            [(_, chat)] if self.has_parts(chat) => Ok(()),
+            [(id, _), ..] => Err(Fault::Chat(id.into())),
+        }
+    }
+
+    /// The talk this panel is, if it is one.
+    pub fn chat(&self) -> Option<&Chat> {
+        let mut chats = Vec::new();
+        self.root.chats(&mut chats);
+        chats.first().map(|(_, chat)| *chat)
+    }
+
+    /// Whether all that a talk names is there, and once: the parts in the column that is the talk, and the rows in the list at
+    /// its side. Without such a list it names no rows.
+    fn has_parts(&self, chat: &Chat) -> bool {
+        let (beside, column) = match &self.root.kind {
+            Kind::Row { children } => match &children[..] {
+                [Node { kind: Kind::List { rows }, .. }, Node { kind: Kind::Column { children }, .. }] => (&rows[..], children),
+                _ => (&[][..], children),
+            },
+            Kind::Column { children } => (&[][..], children),
+            _ => return false,
+        };
+        let kind = |id: &str| column.iter().find(|n| n.id == id).map(|n| &n.kind);
+        let Some(Kind::Choice { options, .. }) = kind(&chat.who) else { return false };
+        let faces = chat.faces.len() == options.len() && options.iter().zip(&chat.faces).all(|(o, f)| o.id == f.option);
+        let model = chat.model.is_empty() || matches!(kind(&chat.model), Some(Kind::Select { .. }));
+        let rows: Vec<&str> = beside.iter().map(|r| r.id.as_str()).collect();
+        let row = |id: &str| rows.contains(&id);
+        let named = chat.groups.len() <= MAX_GROUPS && chat.groups.iter().all(|g| row(&g.from) && text_ok(&g.label, MAX_TEXT));
+        let mut at = 0;
+        let in_order = chat.groups.iter().all(|g| {
+            let next = rows[at..].iter().position(|r| *r == g.from);
+            at += next.map_or(0, |n| n + 1);
+            next.is_some()
+        });
+        let waiting = chat.waiting.len() <= rows.len() && chat.waiting.iter().all(|r| row(r)) && (chat.open.is_empty() || row(&chat.open));
+        let mut parts: Vec<&str> = Vec::new();
+        for turn in &chat.turns {
+            if !turn.question.is_empty() && !matches!(kind(&turn.question), Some(Kind::Text { .. })) {
+                return false;
+            }
+            parts.extend(Some(turn.question.as_str()).filter(|q| !q.is_empty()));
+            parts.extend(turn.answer.iter().map(String::as_str));
+        }
+        parts.push(&chat.who);
+        parts.extend(Some(chat.model.as_str()).filter(|m| !m.is_empty()));
+        let many = parts.len();
+        let there = many <= MAX_NODES && parts.iter().all(|p| kind(p).is_some_and(|k| !matches!(k, Kind::Chat(_) | Kind::Actions { .. })));
+        parts.sort_unstable();
+        parts.dedup();
+        faces && model && named && in_order && waiting && there && parts.len() == many
     }
 
     /// The component with this id, if any.
@@ -619,8 +900,8 @@ impl Node {
                     }
                 }
             }
-            Kind::Slider { value, min, max, step, unit, .. } => {
-                if min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains(['\n', '\u{2028}', '\u{2029}']) {
+            Kind::Slider { value, min, max, step, unit, sounds, .. } => {
+                if sounds.is_some_and(|s| s > 100) || min >= max || !(min..=max).contains(&value) || *step < 1 || !text_ok(unit, MAX_UNIT) || unit.contains(['\n', '\u{2028}', '\u{2029}']) {
                     return Err(Fault::Slider(self.id.clone()));
                 }
             }
@@ -677,6 +958,21 @@ impl Node {
                     return Err(Fault::Gallery(self.id.clone()));
                 }
             }
+            Kind::Dials { dials, .. } => {
+                unique(dials.iter().map(|d| d.id.as_str()))?;
+                for d in dials {
+                    unique(d.buttons.iter().map(|b| b.id.as_str()))?;
+                    let lines = d.lines.iter().flat_map(|l| [&l.left, &l.right]);
+                    let texts = [&d.title, &d.subtitle, &d.value, &d.unit, &d.label, &d.note, &d.foot].into_iter().chain(lines);
+                    texts.chain(d.buttons.iter().map(|b| &b.label)).try_for_each(|t| text(t, MAX_TEXT))?;
+                }
+                let fits = |d: &Dial| {
+                    d.rings.len() <= MAX_RINGS && d.rings.iter().all(|r| r.value <= 100) && d.lines.len() <= MAX_DIAL_LINES && d.buttons.len() <= MAX_DIAL_BUTTONS && d.buttons.iter().all(|b| b.glow.is_none_or(|g| g.fits()))
+                };
+                if !(1..=MAX_DIALS).contains(&dials.len()) || !dials.iter().all(fits) {
+                    return Err(Fault::Dials(self.id.clone()));
+                }
+            }
             Kind::Picture { caption, spots, .. } => {
                 text(caption, MAX_TEXT)?;
                 unique(spots.iter().map(|s| s.id.as_str()))?;
@@ -686,7 +982,13 @@ impl Node {
                     return Err(Fault::Spots(self.id.clone()));
                 }
             }
-            Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
+            Kind::Window { window, .. } => {
+                if *window == 0 || depth > 1 {
+                    return Err(Fault::Window(self.id.clone()));
+                }
+            }
+            // What it names is looked at once the whole tree has passed ([`Tree::check`]).
+            Kind::Chat(_) | Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
         }
         Ok(())
     }
@@ -696,6 +998,14 @@ impl Node {
         match &self.kind {
             Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.bars(out)),
             Kind::Actions { .. } => out.push(&self.id),
+            _ => {}
+        }
+    }
+
+    fn chats<'a>(&'a self, out: &mut Vec<(&'a str, &'a Chat)>) {
+        match &self.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.chats(out)),
+            Kind::Chat(chat) => out.push((&self.id, chat)),
             _ => {}
         }
     }
@@ -722,6 +1032,7 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{GlowLook, MAX_GLOW};
 
     fn node(id: &str, kind: Kind) -> Node {
         Node { id: id.into(), kind }
@@ -729,6 +1040,91 @@ mod tests {
 
     fn column(id: &str, children: Vec<Node>) -> Node {
         node(id, Kind::Column { children })
+    }
+
+    /// A talk with two, one question in it.
+    fn talk() -> Tree {
+        let option = |id: &str| RowButton { id: id.into(), label: id.into() };
+        let row = |id: &str| ListRow { id: id.into(), icon: None, title: id.into(), subtitle: String::new(), right: String::new(), buttons: vec![] };
+        let colours = ChatColours { ground: [255; 3], lights: [[255; 3]; 4], edge: [[0; 3]; 4] };
+        let face = |id: &str| ChatFace { option: id.into(), picture: None, colours };
+        let chat = Chat {
+            who: "who".into(),
+            faces: vec![face("a"), face("b")],
+            model: "model".into(),
+            groups: vec![ChatGroup { from: "1".into(), label: "今天".into() }, ChatGroup { from: "2".into(), label: "更早".into() }],
+            open: "1".into(),
+            waiting: vec!["2".into()],
+            turns: vec![ChatTurn { question: "q".into(), answer: vec!["d".into()] }],
+            ..Chat::default()
+        };
+        let main = column(
+            "main",
+            vec![
+                node("who", Kind::Choice { label: String::new(), options: vec![option("a"), option("b")], chosen: "a".into(), enabled: true, arrows: true }),
+                node("model", Kind::Select { label: String::new(), options: vec![option("m")], chosen: "m".into(), placeholder: String::new(), enabled: true }),
+                node("q", Kind::Text { text: "?".into(), style: TextStyle::Body }),
+                node("d", Kind::Document { text: "!".into() }),
+                node("other", Kind::List { rows: vec![row("inside")] }),
+                node("chat", Kind::Chat(Box::new(chat))),
+            ],
+        );
+        Tree { root: node("root", Kind::Row { children: vec![node("talks", Kind::List { rows: vec![row("new"), row("1"), row("2")] }), main] }) }
+    }
+
+    fn chat_of(tree: &mut Tree) -> &mut Chat {
+        let Kind::Row { children } = &mut tree.root.kind else { unreachable!() };
+        let Kind::Column { children } = &mut children[1].kind else { unreachable!() };
+        let Some(Kind::Chat(chat)) = children.last_mut().map(|n| &mut n.kind) else { unreachable!() };
+        chat
+    }
+
+    #[test]
+    fn a_talk_names_parts_that_are_there() {
+        assert_eq!(talk().check(), Ok(()));
+        assert_eq!(talk().chat().map(|c| c.who.as_str()), Some("who"));
+        let bad: [fn(&mut Chat); 16] = [
+            |c| c.who = "q".into(),
+            |c| c.model = "who".into(),
+            |c| c.model = "gone".into(),
+            |c| c.faces.reverse(),
+            |c| c.faces.truncate(1),
+            |c| c.groups.reverse(),
+            |c| c.groups[0].from = "3".into(),
+            |c| c.open = "3".into(),
+            |c| c.waiting = vec!["3".into()],
+            |c| c.turns[0].question = "d".into(),
+            |c| c.turns[0].answer = vec!["gone".into()],
+            |c| c.turns[0].answer.push(String::new()),
+            |c| c.turns[0].answer = vec!["talks".into()],
+            |c| c.turns[0].answer = vec!["main".into()],
+            |c| c.open = "inside".into(),
+            |c| c.turns[0].answer = vec!["d".into(), "d".into()],
+        ];
+        for (i, change) in bad.iter().enumerate() {
+            let mut tree = talk();
+            change(chat_of(&mut tree));
+            assert_eq!(tree.check(), Err(Fault::Chat("chat".into())), "{i}");
+        }
+        // Without a list at its side it names no rows, though a list in it has them.
+        let alone = |change: fn(&mut Chat)| {
+            let mut tree = talk();
+            let chat = chat_of(&mut tree);
+            (chat.groups, chat.open, chat.waiting) = (Vec::new(), String::new(), Vec::new());
+            change(chat);
+            let Kind::Row { children } = &mut tree.root.kind else { unreachable!() };
+            tree.root = children.remove(1);
+            tree.check()
+        };
+        assert_eq!(alone(|_| {}), Ok(()));
+        let named: [fn(&mut Chat); 3] = [|c| c.open = "inside".into(), |c| c.waiting = vec!["inside".into()], |c| c.groups = vec![ChatGroup { from: "inside".into(), label: "x".into() }]];
+        for (i, change) in named.into_iter().enumerate() {
+            assert_eq!(alone(change), Err(Fault::Chat("chat".into())), "{i}");
+        }
+        let mut two = talk();
+        let chat = chat_of(&mut two).clone();
+        two.root = column("all", vec![two.root, node("second", Kind::Chat(Box::new(chat)))]);
+        assert_eq!(two.check(), Err(Fault::Chat("chat".into())));
     }
 
     fn panel() -> Tree {
@@ -792,9 +1188,42 @@ mod tests {
         assert_eq!(t.find("f").unwrap().kind, Kind::TextField { value: String::new(), placeholder: String::new(), masked: false });
         assert_eq!(t.find("d").unwrap().kind, Kind::DropZone { label: "drop".into(), accept: vec![], multiple: false, slim: false });
         assert_eq!(t.find("p").unwrap().kind, Kind::Progress { value: None });
-        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true });
+        assert_eq!(t.find("n").unwrap().kind, Kind::Slider { value: 40, min: 0, max: 100, step: 1, shown: false, unit: String::new(), enabled: true, sounds: None, muted: false });
         assert_eq!(t.find("i").unwrap().kind, Kind::Picture { picture: Picture::File { file: FileId(3) }, caption: String::new(), large: false, spots: vec![] });
         assert!(serde_json::from_str::<Tree>(r#"{"root":{"id":"r"}}"#).is_err(), "a component of no kind");
+    }
+
+    #[test]
+    fn dials_are_few_and_a_button_is_pressed_only_where_it_is() {
+        let button = |id: &str, enabled, glow| DialButton { id: id.into(), label: "x".into(), enabled, strong: false, glow };
+        let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
+        let ring = Ring { value: 100, level: Level::Info };
+        let dial = |id: &str| Dial { id: id.into(), rings: vec![ring; MAX_RINGS], title: "x".into(), buttons: vec![button("a", true, glow(MAX_GLOW)), button("b", false, None)], ..Dial::default() };
+        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, stays: false }) };
+        let ids = ["1", "2", "3", "4", "5", "6"];
+        let all = |n: usize| tree(ids[..n].iter().map(|id| dial(id)).collect());
+        assert_eq!((all(1).check(), all(MAX_DIALS).check()), (Ok(()), Ok(())));
+        for bad in [0, MAX_DIALS + 1] {
+            assert_eq!(all(bad).check(), Err(Fault::Dials("d".into())), "{bad}");
+        }
+        let line = DialLine { left: "x".into(), right: "y".into(), level: Level::Info };
+        let bad = [
+            Dial { rings: vec![ring; MAX_RINGS + 1], ..dial("1") },
+            Dial { rings: vec![Ring { value: 101, ..ring }], ..dial("1") },
+            Dial { lines: vec![line; MAX_DIAL_LINES + 1], ..dial("1") },
+            Dial { buttons: vec![button("a", true, None), button("b", true, None), button("c", true, None)], ..dial("1") },
+            Dial { buttons: vec![button("a", true, glow(MAX_GLOW + 1))], ..dial("1") },
+        ];
+        for d in bad {
+            assert_eq!(tree(vec![d.clone()]).check(), Err(Fault::Dials("d".into())), "{d:?}");
+        }
+        assert_eq!(tree(vec![dial("1"), dial("1")]).check(), Err(Fault::Duplicate("1".into())));
+        assert_eq!(tree(vec![Dial { note: "a\tb".into(), ..dial("1") }]).check(), Err(Fault::Text("d".into())));
+        let t = all(2);
+        assert!(t.dial_has("d", "2", "a"));
+        for (id, of, button) in [("d", "2", "b"), ("d", "2", "c"), ("d", "3", "a"), ("e", "2", "a")] {
+            assert!(!t.dial_has(id, of, button), "{id} {of} {button}");
+        }
     }
 
     /// A plug-in made for a later host has a line where its new component would be, and goes on.
@@ -901,6 +1330,20 @@ mod tests {
     }
 
     #[test]
+    fn a_window_is_the_whole_panel() {
+        let window = |window| node("w", Kind::Window { window, height: 300, back: false, keys: false });
+        let alone = Tree { root: window(7) };
+        assert_eq!(alone.check(), Ok(()));
+        assert!(alone.is_window());
+        assert_eq!(Tree { root: window(0) }.check(), Err(Fault::Window("w".into())));
+        assert_eq!(Tree { root: column("c", vec![window(7)]) }.check(), Err(Fault::Window("w".into())));
+        let short: Kind = serde_json::from_str(r#"{"kind":"window","window":7}"#).unwrap();
+        assert_eq!(short, Kind::Window { window: 7, height: 0, back: false, keys: false });
+        let key = Event::Key { key: "up".into(), ctrl: false, alt: false, shift: false, win: false, held: false };
+        assert_eq!(serde_json::to_string(&key).unwrap(), r#"{"kind":"key","key":"up"}"#);
+    }
+
+    #[test]
     fn a_picture_s_spots_are_on_it() {
         let spot = |id: &str, x, y, width, height| Spot { id: id.into(), x, y, width, height, round: true };
         let picture = |spots| Tree { root: node("p", Kind::Picture { picture: Picture::Sent { picture: PictureId(1) }, caption: String::new(), large: true, spots }) };
@@ -925,7 +1368,7 @@ mod tests {
 
     #[test]
     fn a_sliders_numbers_fit_each_other() {
-        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true }) }.check();
+        let slider = |value, min, max, step, unit: &str| Tree { root: node("n", Kind::Slider { value, min, max, step, shown: true, unit: unit.into(), enabled: true, sounds: None, muted: false }) }.check();
         for (value, min, max, step, unit) in [(0, 0, 100, 1, "%"), (100, 0, 100, 1, ""), (-5, i32::MIN, i32::MAX, i32::MAX, "毫秒"), (3, 0, 7, 50, "12345678")] {
             assert_eq!(slider(value, min, max, step, unit), Ok(()));
         }
@@ -936,7 +1379,7 @@ mod tests {
 
     #[test]
     fn a_slider_that_is_there_and_enabled_goes_from_its_min_to_its_max() {
-        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled }) };
+        let tree = |enabled| Tree { root: node("n", Kind::Slider { value: 0, min: -5, max: 5, step: 1, shown: false, unit: String::new(), enabled, sounds: None, muted: false }) };
         assert_eq!([-6, -5, 5, 6].map(|v| tree(true).slides_to("n", v)), [false, true, true, false]);
         assert!(!tree(false).slides_to("n", 0) && !tree(true).slides_to("m", 0));
         assert!(!Tree { root: node("n", Kind::Divider) }.slides_to("n", 0));

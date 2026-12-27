@@ -141,6 +141,45 @@ fn a_link_ends_where_it_ends() {
 }
 
 #[test]
+fn failed_relationship_edits_preserve_parts_selection_and_redo() {
+    let name = "word/_rels/document.xml.rels";
+    let pack = Pack::open(file(&p("old"))).unwrap();
+    for bad in [&b"\x80"[..], b"<Relationships>", b"<Relationships/>garbage"] {
+        let parts = Parts::from([(name.into(), bad.into())]);
+        let mut editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+        editor.insert("x");
+        assert!(editor.back(false));
+        for end in [0, 2] {
+            at(&mut editor, &[0], 0, end);
+            let selection = editor.selection();
+            assert!(!editor.set_link("example.com"));
+            assert!(!editor.picture(b"image", "png", (100, 100)));
+            assert_eq!(editor.selection(), selection);
+            assert_eq!(editor.revision(), 0);
+            assert_eq!(body(&editor), p("old"));
+            let written = Pack::open(editor.write().unwrap().into()).unwrap();
+            assert_eq!(&*pack::bytes(&written, &Parts::new(), name).unwrap(), bad);
+            assert!(!written.has("word/media/image1.png"));
+        }
+        assert!(editor.back(true));
+        assert_eq!(editor.text(), "xold\n");
+    }
+}
+
+#[test]
+fn a_failed_automatic_list_keeps_the_typed_prefix() {
+    let pack = Pack::open(file(&p(""))).unwrap();
+    let parts = Parts::from([("word/numbering.xml".into(), (&b"\x80"[..]).into())]);
+    let mut editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+    editor.insert("-");
+    let revision = editor.revision();
+    assert!(!editor.begin_list());
+    assert_eq!(editor.revision(), revision);
+    assert_eq!(editor.text(), "-\n");
+    assert!(!editor.in_list());
+}
+
+#[test]
 fn links_are_made_changed_and_taken_away() {
     let mut editor = open(&p("去看看这里"));
     at(&mut editor, &[0], 3, 5);
@@ -225,11 +264,7 @@ fn halves_of_marks_stay_together() {
     editor.go(Pos::new(&[0], 1), false);
     editor.go(Pos::new(&[1], 2), true);
     editor.delete(true, false);
-    assert_eq!(
-        body(&editor),
-        "<w:p><w:r><w:t>一</w:t></w:r><w:r><w:t>六</w:t></w:r></w:p>"
-            .replace("</w:t></w:r><w:r><w:t>", "")
-    );
+    assert_eq!(body(&editor), p("一六"));
 }
 
 #[test]
@@ -389,6 +424,50 @@ fn styles_show_and_are_added_when_they_lack() {
 }
 
 #[test]
+fn compound_edits_keep_all_five_hundred_undo_steps() {
+    for picture in [true, false] {
+        let mut editor = open("<w:p/>");
+        for _ in 0..498 {
+            editor.line_break();
+        }
+        if picture {
+            editor.line_break();
+            assert!(!editor.picture(b"bad", "unknown", (1, 1)));
+            assert_eq!(editor.revision(), 499);
+            assert!(editor.picture(b"img", "png", (1, 1)));
+            assert_eq!(editor.revision(), 500);
+        } else {
+            editor.enter();
+            editor.insert("-");
+            assert!(editor.begin_list());
+            assert_eq!(editor.revision(), 502);
+            assert!(editor.back(false));
+            assert_eq!(editor.par(&[1]).unwrap().text(), "- ");
+            assert!(editor.back(true));
+        }
+        for _ in 0..500 {
+            assert!(editor.back(false));
+        }
+        assert!(!editor.back(false));
+        assert_eq!(editor.revision(), if picture { 0 } else { 1 });
+    }
+}
+
+#[test]
+fn ordinary_list_changes_each_get_one_undo_step() {
+    let mut editor = open(&p("item"));
+    editor.set_list(Some(true));
+    assert_eq!(editor.here().list, Some(true));
+    editor.set_list(None);
+    assert_eq!(editor.here().list, None);
+    assert!(editor.back(false));
+    assert_eq!(editor.here().list, Some(true));
+    assert!(editor.back(false));
+    assert_eq!(editor.revision(), 0);
+    assert!(!editor.back(false));
+}
+
+#[test]
 fn lists_begin_go_on_and_end() {
     let mut editor = open("<w:p/>");
     editor.insert("-");
@@ -452,6 +531,108 @@ fn shape(editor: &Editor, block: usize) -> String {
     rows.collect::<Vec<_>>().join("/")
 }
 
+#[gpui::test]
+fn nested_bottom_aligned_cells_move_the_hit_area_with_the_picture(cx: &mut gpui::TestAppContext) {
+    let bottom = r#"<w:vAlign w:val="bottom"/>|"#;
+    let tall = |height: u32, contents: &str| {
+        table(&[&[&format!("{bottom}cell")]])
+            .replace(
+                "<w:tr>",
+                &format!(r#"<w:tr><w:trPr><w:trHeight w:val="{height}"/></w:trPr>"#),
+            )
+            .replace(&p("cell"), contents)
+    };
+    let inner = tall(3000, &(p("") + &p("two")));
+    let mut editor = open(&tall(6000, &(inner + "<w:p/>")));
+    let path = [0, 0, 0, 0, 0, 0, 0];
+    editor.go(Pos::new(&path, 0), false);
+    assert!(editor.picture(b"png", "png", (91440, 91440)));
+    let mut layout = super::layout::Layouter::default();
+    layout.reset(1.);
+    let sheet = cx
+        .add_empty_window()
+        .update(|window, _| layout.document(&editor, None, window));
+    let first = sheet.find(&path).unwrap();
+    assert!(first.y > 200.);
+    assert!((first.span.0 - first.y).abs() < 0.01);
+    assert!((first.span.1 - first.y - first.par.h).abs() < 0.01);
+    let y = first.y + first.par.h / 2.;
+    assert_eq!(sheet.hit(first.x + 1., y).unwrap().0.path, path);
+}
+
+#[gpui::test]
+fn tab_skips_merged_cells_in_both_directions_and_appends_after_them(cx: &mut gpui::TestAppContext) {
+    let begin = r#"<w:vMerge w:val="restart"/>|c"#;
+    let on = "<w:vMerge/>|";
+    let mut editor = open(&table(&[&[begin, "d", "e"], &[on, "f", "g"]]));
+    let cx = cx.add_empty_window();
+    let mut layout = super::layout::Layouter::default();
+    layout.reset(1.);
+    let sheet = cx.update(|window, _| layout.document(&editor, None, window));
+    editor.go(Pos::new(&[0, 0, 2, 0], 0), false);
+    for (forward, expected) in [(true, [0, 1, 1, 0]), (false, [0, 0, 2, 0])] {
+        editor.next_cell(forward);
+        assert_eq!(editor.caret.path, expected);
+        assert!(sheet.caret(&editor.caret, false).is_some());
+    }
+    let mut editor = open(&table(&[&[begin], &[on], &[on]]));
+    editor.next_cell(true);
+    assert_eq!(shape(&editor, 0), "c/^/^/");
+    assert_eq!(editor.caret.path, [0, 3, 0, 0]);
+    let sheet = cx.update(|window, _| layout.document(&editor, None, window));
+    assert!(sheet.caret(&editor.caret, false).is_some());
+    editor.next_cell(false);
+    assert_eq!(editor.caret.path, [0, 0, 0, 0]);
+    assert!(editor.back(false));
+    assert_eq!(shape(&editor, 0), "c/^/^");
+}
+
+#[test]
+fn next_cell_selects_the_whole_cell_in_reading_order() {
+    let inside = table(&[&["x", "yz"]]);
+    let mixed = format!(
+        "<w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt>{inside}{}",
+        p("甲"),
+        p("乙丙")
+    );
+    let outer = table(&[&["a", "middle", "b"]]).replace(&p("middle"), &mixed);
+    let mut editor = open(&(p("前") + &outer + &p("后")));
+    // A selection across cells moves from its caret, even when it points back.
+    editor.go(Pos::new(&[1, 0, 2, 0], 1), false);
+    editor.go(Pos::new(&[1, 0, 0, 0], 0), true);
+    editor.next_cell(true);
+    assert_eq!(editor.anchor, Pos::new(&[1, 0, 1, 0, 0], 0));
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 1, 2], 2));
+    assert_eq!(editor.selected_text(), "甲\nx\tyz\n乙丙");
+
+    editor.go(Pos::new(&[1, 0, 1, 1, 0, 0, 0], 1), false);
+    editor.next_cell(true);
+    assert_eq!(editor.selected_text(), "yz");
+    assert_eq!(editor.caret, Pos::new(&[1, 0, 1, 1, 0, 1, 0], 2));
+    editor.next_cell(false);
+    assert_eq!(editor.selected_text(), "x");
+    assert_eq!(editor.revision(), 0);
+}
+
+#[test]
+fn next_cell_crosses_rows_by_cell_and_stops_at_the_first() {
+    let mut editor = open(&table(&[
+        &["a", "<w:gridSpan w:val=\"2\"/>|bc"],
+        &["d", "e", "f"],
+    ]));
+    editor.go(Pos::new(&[0, 1, 0, 0], 0), false);
+    editor.next_cell(false);
+    assert_eq!(editor.selected_text(), "bc");
+    editor.next_cell(true);
+    assert_eq!(editor.selected_text(), "d");
+    editor.next_cell(false);
+    editor.next_cell(false);
+    assert_eq!(editor.selected_text(), "a");
+    editor.next_cell(false);
+    assert_eq!(editor.anchor, Pos::new(&[0, 0, 0, 0], 0));
+    assert_eq!(editor.caret, Pos::new(&[0, 0, 0, 0], 1));
+}
+
 #[test]
 fn rows_and_columns() {
     let span = "<w:gridSpan w:val=\"2\"/>|";
@@ -488,15 +669,78 @@ fn rows_and_columns() {
     assert_eq!(shape(&editor, 0), "a,b+/c,f,g");
     editor.back(false);
     assert_eq!(body(&editor), old);
+    // Tab crosses the row boundary and skips the continuation of the vertical merge.
+    editor.go(Pos::new(&[0, 1, 2, 0], 1), false);
+    editor.next_cell(true);
+    assert_eq!(editor.anchor, Pos::new(&[0, 2, 1, 0], 0));
+    assert_eq!(editor.caret, Pos::new(&[0, 2, 1, 0], 1));
+    assert_eq!(editor.selected_text(), "f");
     // Tab in the last cell.
     editor.go(Pos::new(&[0, 2, 2, 0], 0), false);
     editor.next_cell(true);
     assert_eq!(shape(&editor, 0), "a,b+/c,d,e/^,f,g/,,");
     assert_eq!(editor.caret, Pos::new(&[0, 3, 0, 0], 0));
+    assert!(!editor.selected());
     editor.next_cell(false);
     assert_eq!(editor.caret.path, [0, 2, 2, 0]);
+    assert_eq!(editor.selected_text(), "g");
     editor.remove_table();
     assert_eq!(body(&editor), p("后"));
+}
+
+#[test]
+fn replacing_in_a_nested_cell_keeps_its_look_and_closes_the_outer_cell() {
+    let inner = table(&[
+        &[
+            "<w:gridSpan w:val=\"2\"/>|甲",
+            "<w:vMerge w:val=\"restart\"/>|乙",
+        ],
+        &["<w:gridSpan w:val=\"2\"/>|丙", "<w:vMerge/>|Open"],
+    ]);
+    let rich = "<w:p><w:r><w:rPr><w:b/><w:vanish/></w:rPr><w:t>Op</w:t></w:r><w:r><w:t>en</w:t></w:r></w:p>";
+    let inner = inner.replace(&p("Open"), rich);
+    let old = format!(
+        "<w:tbl><w:tblPr/><w:tblGrid/><w:tr><w:tc>{}{inner}</w:tc></w:tr></w:tbl><w:p/>",
+        p("前")
+    );
+    let mut editor = open(&old);
+    assert!(editor.par(&[0, 0, 0, 2]).is_none());
+    assert_eq!(editor.replace_all("open", "完成"), 1);
+    assert_eq!(editor.caret, Pos::new(&[0, 0, 0, 1, 1, 1, 0], 2));
+    assert_eq!(editor.par(&[0, 0, 0, 2]).unwrap().len(), 0);
+    let new = old
+        .replace("Op</w:t></w:r><w:r><w:t>en", "完成")
+        .replace("</w:tbl></w:tc>", "</w:tbl><w:p></w:p></w:tc>");
+    assert_eq!(body(&editor), new);
+    assert!(editor.back(false));
+    assert_eq!(body(&editor), old);
+    assert!(editor.back(true));
+    assert_eq!(body(&editor), new);
+}
+
+#[test]
+fn removing_between_paragraphs_in_one_cell_and_across_cells() {
+    let old = table(&[&["甲乙", "丙丁", "戊己"]]).replace(&p("甲乙"), &(p("甲乙") + &p("一二")));
+    let mut editor = open(&(old + &p("后")));
+    editor.go(Pos::new(&[0, 0, 0, 1], 1), false);
+    editor.go(Pos::new(&[0, 0, 0, 0], 1), true);
+    editor.delete(true, false);
+    assert_eq!(editor.text(), "甲二\n丙丁\n戊己\n后\n");
+    editor.go(Pos::new(&[0, 0, 2, 0], 1), true);
+    editor.delete(true, false);
+    assert_eq!(editor.text(), "甲\n\n己\n后\n");
+}
+
+#[test]
+fn removing_in_a_missing_cell_leaves_the_table_source_intact() {
+    let editor = open(&table(&[&["甲"]]));
+    let mut blocks = editor.blocks().as_ref().clone();
+    for path in [[0, 1, 0, 0], [0, 0, 1, 0]] {
+        let mut gone = Vec::new();
+        cut::remove(&mut blocks, (&path, 0), (&path, 1), &mut gone);
+        assert!(gone.is_empty());
+        assert_eq!(&blocks, editor.blocks().as_ref());
+    }
 }
 
 #[test]

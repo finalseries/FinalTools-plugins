@@ -70,8 +70,7 @@ type Said<T> = windows::core::Result<T>;
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        self.tabs.clear();
-        self.automation.take();
+        self.forget();
         // SAFETY: the counterpart of the one in `open`, after everything that needs it.
         unsafe { CoUninitialize() };
     }
@@ -286,8 +285,7 @@ unsafe fn item(item: &IShellItem) -> Said<Item> {
         let is = item.GetAttributes(asked).unwrap_or(SFGAO_FLAGS(0));
         let name = |kind| item.GetDisplayName(kind).map(|t| text(t));
         let id = name(SIGDN_DESKTOPABSOLUTEPARSING)?;
-        let title = OsString::from_wide(&name(SIGDN_NORMALDISPLAY)?);
-        let title = title.to_string_lossy().into_owned();
+        let title = String::from_utf16_lossy(&name(SIGDN_NORMALDISPLAY)?);
         let on_disk = is & SFGAO_FILESYSTEM == SFGAO_FILESYSTEM;
         let path = name(SIGDN_FILESYSPATH).ok().filter(|_| on_disk);
         // An archive is a folder for File Explorer, and a file all the same.

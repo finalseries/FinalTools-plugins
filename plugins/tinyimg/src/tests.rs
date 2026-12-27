@@ -89,6 +89,7 @@ impl Desktop for Desk {
     }
 
     fn copied(&self, at: u32) -> Option<Vec<PathBuf>> {
+        self.meanwhile();
         (at == self.clipboard()).then(|| self.files.lock().unwrap().clone())
     }
 
@@ -142,7 +143,14 @@ impl Panel {
             tree: serde_json::from_str(nothing).unwrap(),
             out: Vec::new(),
         };
-        panel.tell(ToPlugin::Open { api: 2, record }, bytes);
+        panel.tell(
+            ToPlugin::Open {
+                api: 2,
+                record,
+                app: None,
+            },
+            bytes,
+        );
         panel
     }
 
@@ -338,7 +346,6 @@ fn testdata(name: &str) -> Vec<u8> {
 #[test]
 fn the_panel_opens_ready_to_take_pictures_and_says_they_stay_here() {
     let panel = Panel::open();
-    assert_eq!(panel.tree.check(), Ok(()));
     let first = match &panel.tree.root.kind {
         Kind::Column { children } => &children[0],
         other => panic!("{other:?}"),
@@ -694,6 +701,35 @@ fn what_comes_on_the_clipboard_later_is_left_alone() {
     assert_eq!(copies.copy(second, &*desk, &[&a]), Some(false));
 }
 
+#[test]
+fn a_paste_from_a_previous_opening_cannot_upload_files() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::cloud("k");
+    *panel.desk.files.lock().unwrap() = vec![path];
+    panel.meanwhile(|s| s.opened(Some(RecordOutcome::Empty), &[]));
+    panel.click("paste");
+    panel.work();
+    assert!(panel.requests().is_empty());
+    assert!(panel.rows().is_empty());
+    assert_eq!(dir.names(), ["a.png"]);
+}
+
+#[test]
+fn the_old_dialog_cannot_answer_the_new_one() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut panel = Panel::open();
+    *panel.desk.files.lock().unwrap() = vec![path];
+    panel.meanwhile(|s| {
+        s.opened(Some(RecordOutcome::Empty), &[]);
+        s.choosing = Some(s.order());
+    });
+    panel.click("choose");
+    assert!(panel.plugin.shared.lock().choosing.is_some());
+    assert!(panel.rows().is_empty());
+}
+
 /// Regression: the pictures went where the settings had said when the dialog opened, whatever the panel said by then.
 #[test]
 fn nothing_is_added_when_the_dialog_outlives_where_pictures_go() {
@@ -714,7 +750,7 @@ fn nothing_is_added_when_the_dialog_outlives_where_pictures_go() {
     }
     // Where it goes is the same: the level is as it was asked for.
     panel.click("local");
-    panel.meanwhile(|s| s.set_level(crate::settings::Level::Smaller));
+    panel.meanwhile(|s| s.settings.level = crate::settings::Level::Smaller);
     panel.click("choose");
     assert_eq!(panel.rows().len(), 1);
     assert!(panel.notices().is_empty());
@@ -886,7 +922,6 @@ fn another_picture_under_the_old_name_leaves_the_first_one_s_result() {
 #[test]
 fn the_last_copy_is_not_deleted() {
     let dir = Folder::new();
-    let input = small_picture();
     let path = dir.file("a.png", &picture());
     let mut panel = Panel::open();
     panel.drop(&[&path]);
@@ -904,7 +939,7 @@ fn the_last_copy_is_not_deleted() {
     std::fs::remove_file(&path).unwrap();
     // Whole, of the same size, and larger than the original was.
     let large = png(120, 80, |x, y| [x as u8, y as u8, (x * y) as u8, 254]);
-    assert!(large.len() as u64 >= picture().len() as u64 && input.len() < large.len());
+    assert!(large.len() >= picture().len());
     panel.answer(down, 200, &[], &large);
     assert!(
         panel.said(0).contains("保留了之前的结果"),
@@ -939,6 +974,41 @@ fn a_failed_redo_keeps_the_result_there_is() {
     panel.work();
     assert_eq!(panel.said(0), "失败：文件不见了");
     assert_eq!(dir.names(), ["a.min.png"]);
+}
+
+thread_local! {
+    pub(crate) static LOCK_DISCARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn a_locked_old_result_reports_its_temporary_name_without_losing_the_new_result() {
+    for setting in ["smaller", "lossless"] {
+        let dir = Folder::new();
+        let path = dir.file("a.jpg", &testdata("photo.jpg"));
+        let mut panel = Panel::open();
+        panel.drop(&[&path]);
+        panel.work();
+        let result = dir.0.join("a.min.jpg");
+        let previous = dir.read("a.min.jpg");
+        panel.click(setting);
+        panel.click("redo");
+        LOCK_DISCARD.set(true);
+        panel.work();
+        let temporary = dir
+            .names()
+            .into_iter()
+            .find(|name| name.ends_with(".tmp"))
+            .unwrap_or_else(|| panic!("{setting}: {:?} {}", dir.names(), panel.said(0)));
+        assert_eq!(dir.read(&temporary), previous);
+        assert!(panel.said(0).contains(&temporary), "{}", panel.said(0));
+        if setting == "smaller" {
+            assert!(panel.text("summary").starts_with("1 张已保存"));
+            assert!(dir.read("a.min.jpg").len() < previous.len());
+        } else {
+            assert_eq!(panel.text("summary"), "1 张已经够小");
+            assert!(!result.exists());
+        }
+    }
 }
 
 #[test]
@@ -990,6 +1060,37 @@ fn the_same_file_again_is_the_same_row() {
 }
 
 #[test]
+fn a_batch_keeps_the_first_row_and_retries_a_failed_picture_once() {
+    let panel = Panel::open();
+    let mut state = panel.plugin.shared.lock();
+    let file = |path: &str, size| crate::state::Found {
+        path: Some(path.into()),
+        name: path.into(),
+        size,
+    };
+    let mut batch = vec![file("photos/a.png", MAX_FILE_BYTES + 1)];
+    batch.extend((0..32).map(|i| file(&format!("photos/{i}.png"), 1)));
+    batch.extend([
+        file("photos/./a.png", 2),
+        file("photos/a.png", 3),
+        file("photos/A.png", 4),
+        file("photos//A.png", 5),
+        file("", 6),
+        file("", 7),
+    ]);
+    let order = state.order();
+    state.add(batch, order);
+    let files = &state.files;
+    assert_eq!(files.len(), 36);
+    assert_eq!(files[0].name, "photos/a.png");
+    assert_eq!(files[0].size, 2);
+    assert!(files[0].handed_in_again);
+    assert_eq!(files[0].phase, crate::state::Phase::Queued);
+    assert_eq!(files[33].size, 4);
+    assert_eq!((files[34].size, files[35].size), (6, 7));
+}
+
+#[test]
 fn a_picture_taken_out_leaves_nothing_behind() {
     let dir = Folder::new();
     let path = dir.file("a.png", &picture());
@@ -1004,7 +1105,14 @@ fn a_picture_taken_out_leaves_nothing_behind() {
     let task = panel.plugin.shared.lock().next().unwrap();
     panel.tell(ToPlugin::Close, &[]);
     let record = Some(RecordOutcome::Empty);
-    panel.tell(ToPlugin::Open { api: 2, record }, &[]);
+    panel.tell(
+        ToPlugin::Open {
+            api: 2,
+            record,
+            app: None,
+        },
+        &[],
+    );
     panel.plugin.shared.run(task);
     panel.work();
     assert_eq!(dir.names(), ["a.png"]);
@@ -1026,13 +1134,15 @@ fn a_closed_panel_draws_nothing() {
 #[test]
 fn the_list_stops_at_its_limit_and_says_so() {
     let mut panel = Panel::open();
-    let paths: Vec<PathBuf> = (0..MAX_FILES + 3)
+    let mut paths: Vec<PathBuf> = (0..MAX_FILES + 3)
         .map(|i| format!("C:/none/{i}.png").into())
         .collect();
+    // Both are still known after the list fills, including the last accepted file.
+    paths.push(paths[0].clone());
+    paths.push(paths[MAX_FILES - 1].clone());
     let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
     panel.drop(&paths);
     assert_eq!(panel.rows().len(), MAX_FILES);
-    assert_eq!(panel.tree.check(), Ok(()));
     assert!(panel.notices()[0].0.contains("3 张没有加入"));
     panel.click("clear");
     assert!(panel.tree.find("files").is_none());
@@ -1279,9 +1389,17 @@ fn the_settings_and_the_key_are_there_the_next_time() {
     panel.input("200k");
     let (id, value) = ("key".into(), " secret ".into());
     panel.event(Event::Submitted { id, value });
-    let (_, record) = panel.record().expect("saved");
+    let (request, record) = panel.record().expect("save requested");
     let shown = serde_json::to_string(&panel.tree).unwrap();
     assert!(!shown.contains("secret"), "the key is not on the panel");
+    assert_eq!(panel.text("key-state"), "密钥已设置，尚未确认保存");
+    panel.tell(
+        ToPlugin::Saved {
+            request,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
     assert_eq!(panel.text("key-state"), "密钥已加密保存在这台电脑");
 
     let size = record.len() as u64;
@@ -1289,6 +1407,7 @@ fn the_settings_and_the_key_are_there_the_next_time() {
     assert!(panel.record().is_none(), "nothing changed");
     assert_eq!(panel.text("cloud"), "● Tinify 云端");
     assert!(panel.tree.find("key").is_none());
+    assert_eq!(panel.text("key-state"), "密钥已加密保存在这台电脑");
     panel.click("local");
     assert_eq!(panel.text("smaller"), "● 更小");
     assert!(
@@ -1299,6 +1418,36 @@ fn the_settings_and_the_key_are_there_the_next_time() {
     panel.out.clear();
     panel.click("change_key");
     assert!(panel.tree.find("key").is_some());
+}
+
+#[test]
+fn a_failed_key_save_never_claims_the_new_key_was_saved() {
+    let mut panel = Panel::open();
+    panel.click("cloud");
+    let (request, _) = panel.record().unwrap();
+    panel.event(Event::Submitted {
+        id: "key".into(),
+        value: "new".into(),
+    });
+    panel.tell(
+        ToPlugin::Saved {
+            request,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
+    let (request, _) = panel.record().unwrap();
+    assert_eq!(panel.text("key-state"), "密钥已设置，尚未确认保存");
+    panel.tell(
+        ToPlugin::Saved {
+            request,
+            outcome: SaveOutcome::Failed,
+        },
+        &[],
+    );
+    assert_eq!(panel.text("key-state"), "密钥已设置，尚未确认保存");
+    assert!(panel.notices()[0].0.starts_with("设置没有保存"));
+    assert!(panel.record().is_none());
 }
 
 #[test]
@@ -1348,7 +1497,7 @@ fn another_key_does_not_show_the_count_of_the_one_before() {
     let (id, value) = ("key".into(), "two".into());
     panel.event(Event::Submitted { id, value });
     panel.answer(request, 429, &[("Compression-Count", "500")], &[]);
-    assert_eq!(panel.text("key-state"), "密钥已加密保存在这台电脑");
+    assert_eq!(panel.text("key-state"), "密钥已设置，尚未确认保存");
 }
 
 #[test]

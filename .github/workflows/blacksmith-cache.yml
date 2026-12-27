@@ -1,0 +1,30 @@
+name: Warm Blacksmith cache
+
+# PRs only read the default branch cache. Prime it when installing or changing
+# the runner setup. Reuse the previous dependencies across lockfile changes.
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/ci-check.yml
+      - .github/workflows/blacksmith-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blacksmith-cache
+  cancel-in-progress: true
+
+jobs:
+  warm:
+    if: github.ref == 'refs/heads/main' && vars.BLACKSMITH_DISABLED != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [lint, editor, pictures, files, home, devices, plugins]
+    uses: ./.github/workflows/ci-check.yml
+    with:
+      shard: ${{ matrix.shard }}
+      warm: true

@@ -1,30 +1,44 @@
 //! What is asked of Windows itself: hotkeys, a file that only this Windows account can read, a sound, and what GPUI does
 //! not do for a window.
 
+#[path = "../../../shared/dpapi.rs"]
+mod dpapi;
+use dpapi::crypt;
+
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::process::Child;
 use std::sync::mpsc::channel;
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::{
     LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    BCryptHash, CryptProtectData, CryptUnprotectData, BCRYPT_SHA1_ALG_HANDLE,
+    BCRYPT_SHA256_ALG_HANDLE, CRYPTPROTECT_UI_FORBIDDEN,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, VkKeyScanW, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, GetMessageW, PeekMessageW, PostThreadMessageW, SendMessageW,
-    SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
-    MB_ICONWARNING, MSG, PM_NOREMOVE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    WM_HOTKEY, WM_QUIT, WM_SETICON, WM_USER,
+    CreateIconFromResourceEx, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect,
+    PeekMessageW, PostThreadMessageW, SendMessageW, SetWindowPos, WindowFromPoint, GA_ROOT,
+    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MB_ICONWARNING, MSG,
+    PM_NOREMOVE, SIZE_RESTORED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, WM_HOTKEY, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SETICON, WM_SIZE, WM_USER,
 };
 
 use crate::keys::{Combo, Press};
@@ -85,6 +99,30 @@ impl Drop for Listener {
     }
 }
 
+/// A program and all it starts. They end when this is dropped, also with this process.
+pub struct Job(#[allow(dead_code)] OwnedHandle);
+
+impl Job {
+    pub fn around(process: &Child) -> windows::core::Result<Job> {
+        // SAFETY: a job without a name, owned at once; the structure is the one its class takes; the process handle is open
+        // as long as `process`.
+        unsafe {
+            let job = CreateJobObjectW(None, PCWSTR::null())?;
+            let owned = OwnedHandle::from_raw_handle(job.0);
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                size_of_val(&limits) as u32,
+            )?;
+            AssignProcessToJobObject(job, HANDLE(process.as_raw_handle()))?;
+            Ok(Job(owned))
+        }
+    }
+}
+
 /// Encrypts for this Windows account.
 pub fn seal(open: &[u8]) -> Option<Vec<u8>> {
     // SAFETY: the two pointers are to blobs that live as long as the call.
@@ -109,26 +147,21 @@ pub fn unseal(sealed: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-fn crypt(
-    from: &[u8],
-    call: impl Fn(&CRYPT_INTEGER_BLOB, &mut CRYPT_INTEGER_BLOB) -> windows::core::Result<()>,
-) -> Option<Vec<u8>> {
-    let from = CRYPT_INTEGER_BLOB {
-        cbData: from.len().try_into().ok()?,
-        // Only read.
-        pbData: from.as_ptr().cast_mut(),
-    };
-    let mut to = CRYPT_INTEGER_BLOB::default();
-    call(&from, &mut to).ok()?;
-    if to.pbData.is_null() {
-        return None;
-    }
-    // SAFETY: on success `to` is a block of that length, allocated for the caller, who frees it once with `LocalFree`.
-    unsafe {
-        let made = std::slice::from_raw_parts(to.pbData, to.cbData as usize).to_vec();
-        LocalFree(Some(HLOCAL(to.pbData.cast())));
-        Some(made)
-    }
+/// What a site wants to have as a proof of who asks. Not for anything that is to be safe.
+pub fn sha1(bytes: &[u8]) -> Option<[u8; 20]> {
+    let mut hash = [0; 20];
+    // SAFETY: the algorithm is one that Windows always has, and both slices live through the call with their lengths.
+    let done = unsafe { BCryptHash(BCRYPT_SHA1_ALG_HANDLE, None, bytes, &mut hash) };
+    done.is_ok().then_some(hash)
+}
+
+/// What tells whether a file is the one its makers published, in small letters.
+pub fn sha256(bytes: &[u8]) -> Option<String> {
+    let mut hash = [0; 32];
+    // SAFETY: as above.
+    let done = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) };
+    let hash = hash.iter().map(|b| format!("{b:02x}")).collect();
+    done.is_ok().then_some(hash)
 }
 
 /// Windows' sound for a warning.
@@ -176,7 +209,7 @@ pub fn digit(sign: char) -> Option<char> {
     (held == 1 && key.is_ascii_digit()).then_some(key.into())
 }
 
-fn handle_of(window: &gpui::Window) -> Option<HWND> {
+pub(crate) fn handle_of(window: &gpui::Window) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as _)),
@@ -227,6 +260,111 @@ pub fn front(window: &gpui::Window, on: bool) {
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
     // SAFETY: the window is this thread's and lives.
     let _ = unsafe { SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, flags) };
+}
+
+/// A window of this program, for what is asked of it while it may be drawn: each of these sends it messages at once, so they
+/// are not for the middle of something that has the [`gpui::App`].
+#[derive(Clone, Copy)]
+pub struct Frame(HWND);
+
+impl Frame {
+    pub fn of(window: &gpui::Window) -> Option<Frame> {
+        handle_of(window).map(Frame)
+    }
+
+    /// Whether the pointer is on it, also on the parts by which it is moved, and on nothing that lies over it.
+    pub fn is_pointed(self) -> bool {
+        let mut at = POINT::default();
+        // SAFETY: `at` outlives the call that writes it. A window that is gone is under no pointer.
+        unsafe {
+            GetCursorPos(&mut at).is_ok() && GetAncestor(WindowFromPoint(at), GA_ROOT) == self.0
+        }
+    }
+
+    /// From here to [`Self::settle`] it is drawn as wide as this, however wide it is: its edge can go over what is there
+    /// already, and nothing empty is to be seen.
+    pub fn draw_as(self, wide: i32) {
+        let Some((_, high)) = self.inside() else {
+            return;
+        };
+        self.release();
+        self.draw(wide, high);
+        // SAFETY: the window is this thread's; what is put before its procedure needs nothing but the messages, and is taken
+        // back at the latest with the window's last one.
+        let _ = unsafe { SetWindowSubclass(self.0, Some(keeps_size), KEEPS, 0) };
+    }
+
+    /// What is seen of it is this wide.
+    pub fn widen(self, wide: i32) {
+        let mut whole = RECT::default();
+        let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        // SAFETY: the number outlives the call that writes it. A window that is gone does nothing.
+        unsafe {
+            let Some((inside, _)) = self.inside() else {
+                return;
+            };
+            if GetWindowRect(self.0, &mut whole).is_ok() {
+                let edges = whole.right - whole.left - inside;
+                let high = whole.bottom - whole.top;
+                let _ = SetWindowPos(self.0, None, 0, 0, wide + edges, high, flags);
+            }
+        }
+    }
+
+    /// It is drawn as wide as it is again.
+    pub fn settle(self) {
+        self.release();
+        if let Some((wide, high)) = self.inside() {
+            self.draw(wide, high);
+        }
+    }
+
+    fn inside(self) -> Option<(i32, i32)> {
+        let mut inside = RECT::default();
+        // SAFETY: the number outlives the call that writes it.
+        unsafe { GetClientRect(self.0, &mut inside) }.ok()?;
+        Some((inside.right, inside.bottom))
+    }
+
+    fn release(self) {
+        // SAFETY: the window is this thread's. Without it nothing is taken back.
+        let _ = unsafe { RemoveWindowSubclass(self.0, Some(keeps_size), KEEPS) };
+    }
+
+    /// GPUI knows the size from this message alone.
+    fn draw(self, wide: i32, high: i32) {
+        let size = (high as isize & 0xffff) << 16 | wide as isize & 0xffff;
+        // SAFETY: messages without pointers, to a window of this thread.
+        unsafe {
+            SendMessageW(self.0, WM_SIZE, None, Some(LPARAM(size)));
+            SendMessageW(self.0, WM_PAINT, None, None);
+        }
+    }
+}
+
+const KEEPS: usize = 1;
+
+/// While the edge moves, GPUI is not told.
+unsafe extern "system" fn keeps_size(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    // SAFETY: the message as it came.
+    unsafe {
+        match message {
+            // It is told of the size once it is there; that it is minimized it has to know.
+            WM_SIZE if w.0 as u32 == SIZE_RESTORED => return LRESULT(0),
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(keeps_size), KEEPS);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, message, w, l)
+    }
 }
 
 #[cfg(test)]
@@ -284,6 +422,6 @@ mod tests {
         assert!(!sealed.windows(5).any(|w| w == b"token"));
         assert_eq!(unseal(&sealed).unwrap(), b"token");
         assert_eq!(unseal(b"something else"), None);
-        assert_eq!(unseal(&seal(b"").unwrap()).unwrap_or_default(), b"");
+        assert_eq!(unseal(&seal(b"").unwrap()).unwrap(), b"");
     }
 }

@@ -290,17 +290,7 @@ mod tests {
 
     impl Folder {
         fn new() -> Folder {
-            let named = |n| format!("preview-settings-{}-{n}", std::process::id());
-            let mut folders = (0..).map(|n| std::env::temp_dir().join(named(n)));
-            Folder(
-                folders
-                    .find(|f| match std::fs::create_dir(f) {
-                        Ok(()) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
-                        Err(e) => panic!("{}: {e}", f.display()),
-                    })
-                    .unwrap(),
-            )
+            Folder(crate::folder::create("settings"))
         }
 
         fn with(text: &str) -> Folder {

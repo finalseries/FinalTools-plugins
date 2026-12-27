@@ -277,8 +277,11 @@ fn takes_away(rest: &[char], first: bool, home: Money) -> bool {
     }
     let sign = |c: &char| !c.is_alphanumeric() && named(&c.to_string(), home).is_some();
     let word = after.iter().take_while(|c| c.is_alphabetic()).count();
-    let mut after = after[word..].iter();
-    after.next().is_some_and(sign) && after.next().is_some_and(char::is_ascii_digit)
+    let Some((symbol, amount)) = after[word..].split_first() else {
+        return false;
+    };
+    let spaces = amount.iter().take_while(|c| c.is_whitespace()).count();
+    sign(symbol) && starts_number(&amount[spaces..])
 }
 
 /// A number, or a sum of some.
@@ -379,13 +382,11 @@ impl Sum<'_> {
 
     fn digits(&mut self) -> Option<Exact> {
         let rest = &self.text[self.at..];
-        let part = |(i, c): (usize, &char)| {
+        let part = |&(i, c): &(usize, &char)| {
             let within = *c == ',' && rest.get(i + 1).is_some_and(char::is_ascii_digit);
             c.is_ascii_digit() || *c == '.' || within
         };
-        let length = (0..rest.len())
-            .take_while(|i| part((*i, &rest[*i])))
-            .count();
+        let length = rest.iter().enumerate().take_while(part).count();
         let ended = self.at + length < self.text.len();
         self.at += length;
         let written: String = rest[..length].iter().collect();
@@ -661,6 +662,11 @@ mod tests {
             ("--hk$100", "--hk$100"),
             ("jpy -$100", "-$100"),
             ("jpy -hk$100", "-hk$100"),
+            ("jpy -$ 100", "-$ 100"),
+            ("jpy -¥ 100", "-¥ 100"),
+            ("jpy -hk$ 100", "-hk$ 100"),
+            ("jpy -$.5", "-$.5"),
+            ("jpy -$ (100)", "-$ (100)"),
             ("usd -¥100", "-¥100"),
             ("usd -€100", "-€100"),
             ("0.000000001 usd", "0.000000001 usd"),

@@ -50,9 +50,9 @@ Markdown 也可以照着写：行首的 `# `、`- `、`1. `、`[ ] `、`> `、�
 - **编码不变。** UTF-8、UTF-16、GBK、Big5 读得出来，也用原来的编码写回去。新输入的字那种编码里没有时，会先问要不要改用 UTF-8。
 - **别的程序也改了同一个文件时先问。** 这边没有改动就直接读新的；有改动，保存时才问要覆盖还是另存。
 - **每个文件第一次保存前留一份旧的**，在开始页的「打开备份文件夹」里，留最近 50 份。
-- **没保存的修改不会丢。** 改动后几秒内就存成草稿；FinalTools 结束或电脑断电，下次打开时能在开始页恢复。
+- **自动保存草稿。** 改动后会定期保存草稿，失败时窗口底部会提示。下次打开时可以在开始页恢复最后一次成功保存的草稿。断电或退出时还没写完的修改可能会丢失。
 
-加密或有数字签名的 PDF、有数字签名的 Word 只能查看。超过 512 KB 的 Markdown 先用源码打开（仍可切到排版），64 MiB 以上的文件不打开。
+加密或有数字签名的 PDF、有数字签名的 Word 只能查看。超过 512 KB 的 Markdown 先用源码打开（仍可切到排版）。PDF 最大可打开 512 MiB，Word 最大 256 MiB，其他文件最大 64 MiB。
 
 ## 它不做的事
 
@@ -86,6 +86,6 @@ FT_PDF=<文件夹> cargo test -p editor --lib real_files             # 里面每
 - `src/export/` 是导出：各种文件先变成 Markdown 那种结构（`blocks.rs`），再写成 `docx.rs`、`html.rs`、`plain.rs`。PDF 由 `src/word/print.rs` 把排好的 Word 切成页，`src/pdf/made.rs` 写成文件。
 - `src/plain/` 是文本和源码的编辑器，只排版看得见的行，十万行也一样快。
 - `src/text.rs` 管编码和换行，`src/file.rs` 管保存、冲突和备份，`src/store.rs` 管草稿、签名和最近文件。
-- `src/desk.rs` 和 `src/desk/` 是一个窗口：工具栏、菜单、查找栏、签名板。`src/app.rs` 是程序和 FinalTools 之间的部分。`unsafe` 代码只在 `app.rs`、`file.rs` 和 `text.rs`，都是调用 Windows。
+- `src/desk.rs` 和 `src/desk/` 是一个窗口：工具栏、菜单、查找栏、签名板。`src/app.rs` 是程序和 FinalTools 之间的部分。插件运行时的 `unsafe` 代码都用于调用 Windows，位于 `app.rs`、`file.rs`、`text.rs` 和读取剪贴板序列号的 `word/view.rs`。宿主测试 `tests/host.rs` 也会调用 Windows。
 
 图标来自 [Lucide](https://lucide.dev)（ISC，见 `LICENSE-lucide`）。

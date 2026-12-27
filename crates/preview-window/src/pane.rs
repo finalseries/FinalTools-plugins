@@ -96,6 +96,8 @@ pub(crate) enum Event {
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    #[cfg(test)]
+    pub(crate) static FAIL_CANVASES: Cell<u32> = const { Cell::new(0) };
     /// The window that is told that there are some.
     static HUB: Cell<isize> = const { Cell::new(0) };
 }
@@ -173,10 +175,10 @@ pub(crate) struct Pane {
     /// The mouse is moving it, or changing its size.
     pub moving: Cell<bool>,
     /// As it was put here last, if not by the person.
-    put: Cell<Option<RECT>>,
+    put: Cell<Option<Rect>>,
     top: Cell<bool>,
     /// While it fills the screen: how it was before.
-    before: Cell<Option<(RECT, WINDOW_STYLE)>>,
+    before: Cell<Option<(Rect, WINDOW_STYLE)>>,
 }
 
 /// What two fingers do, and one or more: go up and down, to the sides, and on for a while. But not in one direction alone,
@@ -278,14 +280,13 @@ impl Pane {
             // Nothing here moves for show.
             set(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
             // Not `WS_TABSTOP`: which is next is told here, for some of them come and go.
-            let child = |class, name: &str, style: u32| {
+            let child = |class, style: u32| {
                 let style = WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | style);
-                let name = HSTRING::from(name);
                 let zero = CW_USEDEFAULT;
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class,
-                    &name,
+                    w!(""),
                     style,
                     zero,
                     zero,
@@ -298,12 +299,11 @@ impl Pane {
                 )
             };
             for (n, button) in ALL.into_iter().enumerate() {
-                let made = child(w!("BUTTON"), "", BS_OWNERDRAW as u32)?;
-                let data = Rc::as_ptr(&pane) as usize;
-                let _ = SetWindowSubclass(made, Some(button_procedure), n, data);
+                let made = child(w!("BUTTON"), BS_OWNERDRAW as u32)?;
+                let _ = SetWindowSubclass(made, Some(button_procedure), n, 0);
                 pane.buttons.borrow_mut().push((button, made));
             }
-            let content = child(CONTENT, "", WS_VISIBLE.0)?;
+            let content = child(CONTENT, WS_VISIBLE.0)?;
             pane.content.set(content);
             let _ = pane.reader.set(Reader::new(content));
             // No key is for an input method where nothing is written.
@@ -458,9 +458,7 @@ impl Pane {
             says
         };
         // Who reads the window aloud hears of each new name.
-        if text_of(self.content.get()) != says {
-            title(self.content.get(), &says);
-        }
+        title(self.content.get(), &says);
     }
 
     /// In place of where the file is, until it is something else or None.
@@ -702,7 +700,7 @@ impl Pane {
     // ---- size and place ----
 
     /// How large it has to be for the content there is, when it has not been so large before.
-    pub fn wanted(&self, screen: Screen, tools: &Rc<Tools>) -> Size {
+    pub fn wanted(&self, screen: Screen) -> Size {
         let (work, dpi) = (screen.work, screen.dpi);
         let text = self.text.borrow();
         let around = self.frame(dpi);
@@ -724,27 +722,18 @@ impl Pane {
             return place::fit(size, around, work, dpi);
         }
         let look = self.look.get();
-        let little = self.on_canvas(tools, |canvas| {
-            body.height(&canvas.painter(&look), CARD as f32)
-        });
-        match little.flatten() {
+        let little = self
+            .canvas
+            .borrow()
+            .as_ref()
+            .and_then(|canvas| body.height(&canvas.painter(&look), CARD as f32));
+        match little {
             Some(height) => {
                 let size = Size {
                     w: units(CARD, dpi) + around.w,
-                    h: units(height.ceil() as i32, dpi) + around.h,
+                    h: (units(height.ceil() as i32, dpi) + around.h).max(units(CARD_HIGH, dpi)),
                 };
-                let least = Size {
-                    h: units(CARD_HIGH, dpi),
-                    ..size
-                };
-                place::plain(
-                    Size {
-                        h: size.h.max(least.h),
-                        ..size
-                    },
-                    work,
-                    dpi,
-                )
+                place::plain(size, work, dpi)
             }
             None => {
                 let size = Size {
@@ -779,10 +768,7 @@ impl Pane {
     pub fn is_theirs(&self) -> bool {
         // SAFETY: only asks.
         let most = unsafe { IsZoomed(self.window.get()) }.as_bool();
-        let theirs = self
-            .put
-            .get()
-            .is_some_and(|put| system::rect(put) != self.rect());
+        let theirs = self.put.get().is_some_and(|put| put != self.rect());
         most || self.is_full() || self.moving.get() || theirs
     }
 
@@ -794,7 +780,7 @@ impl Pane {
             let _ = SetWindowPos(self.window.get(), None, at.x, at.y, at.w, at.h, how);
         }
         // As it came to be: Windows may have moved it a little.
-        self.put.set(Some(to_rect(self.rect())));
+        self.put.set(Some(self.rect()));
     }
 
     /// The screens are others now: all of it is to be on one of them.
@@ -829,7 +815,7 @@ impl Pane {
         }
         if theirs {
             // It is as large as they made it, but for that.
-            self.put.set(Some(RECT::default()));
+            self.put.set(Some(Rect::default()));
         }
     }
 
@@ -846,7 +832,7 @@ impl Pane {
         let to = place::reachable(at, self.screen().work, self.dpi.get());
         if to != at {
             self.put(to);
-            self.put.set(Some(RECT::default()));
+            self.put.set(Some(Rect::default()));
         }
     }
 
@@ -864,17 +850,16 @@ impl Pane {
         // SAFETY: the window is this thread's.
         unsafe {
             let style = WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32);
-            let to = if let Some((at, frame)) = self.before.take() {
+            let at = if let Some((at, frame)) = self.before.take() {
                 SetWindowLongPtrW(window, GWL_STYLE, (style | frame).0 as isize);
                 at
             } else {
-                let at = to_rect(self.rect());
+                let at = self.rect();
                 self.before.set(Some((at, WINDOW_STYLE(style.0 & FRAME.0))));
                 let bare = WINDOW_STYLE(style.0 & !FRAME.0);
                 SetWindowLongPtrW(window, GWL_STYLE, bare.0 as isize);
-                to_rect(self.screen().all)
+                self.screen().all
             };
-            let at = system::rect(to);
             let _ = SetWindowPos(window, None, at.x, at.y, at.w, at.h, how);
         }
         system::mark_full(self.window(), full);
@@ -966,21 +951,17 @@ impl Pane {
 
     // ---- drawing ----
 
-    fn on_canvas<T>(&self, tools: &Rc<Tools>, how: impl FnOnce(&mut Canvas) -> T) -> Option<T> {
-        let mut canvas = self.canvas.borrow_mut();
-        if canvas.is_none() {
-            *canvas = Canvas::new(tools.clone(), self.content.get()).ok();
-        }
-        canvas.as_mut().map(how)
-    }
-
-    /// Makes what the content is drawn on, unless it is there.
-    pub fn prepare(&self, tools: &Rc<Tools>) {
-        self.on_canvas(tools, |_| ());
-    }
-
-    pub fn lose_canvas(&self) {
+    /// Release the old swap chain before creating another for the same window.
+    pub fn prepare(&self, tools: &Rc<Tools>) -> windows::core::Result<()> {
         self.canvas.take();
+        #[cfg(test)]
+        if FAIL_CANVASES.get() > 0 {
+            FAIL_CANVASES.set(FAIL_CANVASES.get() - 1);
+            return Err(E_FAIL.into());
+        }
+        let canvas = Canvas::new(tools.clone(), self.content.get())?;
+        self.canvas.replace(Some(canvas));
+        Ok(())
     }
 
     fn draw_content(&self) {
@@ -1972,7 +1953,7 @@ mod tests {
     use crate::desk::{Subject, What};
     use crate::look::{DARK, LIGHT};
     use safe_read::facts::{About, Drive, DriveKind, Fact, Space};
-    use safe_read::{Card, State, View, Why};
+    use safe_read::{Card, Why};
 
     /// One of those Windows has for contrast.
     const CONTRAST: Look = Look {
@@ -2044,7 +2025,7 @@ mod tests {
         let tools = Tools::new().unwrap();
         let screen = system::screen_at((0, 0));
         let pane = Pane::new(1, LIGHT, screen).unwrap();
-        pane.prepare(&tools);
+        pane.prepare(&tools).unwrap();
         let long = "很长的名字".repeat(12);
         let text = Text {
             name: format!("{long}.tar.jpg.exe"),
@@ -2071,14 +2052,7 @@ mod tests {
         };
         let (name, kind, space) = ("D:".into(), DriveKind::Fixed, Fact::Is(half));
         let about = About::Drive(Drive { name, kind, space });
-        let view = View {
-            choice: 1,
-            name: "数据 (D:)".into(),
-            state: State::Card(Card::of(Some(Why::NoFile), about)),
-            actual: None,
-            changed: false,
-            gone: false,
-        };
+        let card = Card::of(Some(Why::NoFile), about);
         let subject = Subject {
             what: What::Folder,
             path: Some(r"D:\".into()),
@@ -2088,10 +2062,11 @@ mod tests {
             modified: None,
             id: Vec::new(),
         };
-        let body = Info::of(&view, &subject).unwrap();
+        let body = Info::of(&subject.title, &card, &subject);
         pane.show(text.clone(), Some(Box::new(body)));
-        let size = pane.wanted(screen, &tools);
+        let size = pane.wanted(screen);
         pane.put(place::around(screen.work.middle(), size, screen.work));
+        pane.stand();
         pane.appear();
         pane.turn_top();
         for (name, look) in [("light", LIGHT), ("dark", DARK), ("contrast", CONTRAST)] {
@@ -2111,6 +2086,7 @@ mod tests {
             }
             let layout = pane.layout();
             let window = pane.window.get();
+            assert!(system::is_ready(pane.window()), "visible and uncloaked");
             assert_eq!(dot(window, 3, layout.name.h - 3), look.back, "{name}");
             assert_eq!(dot(window, 3, layout.content.y - 1), look.line, "{name}");
             let top = rect_in(pane.button(Button::Top), window);

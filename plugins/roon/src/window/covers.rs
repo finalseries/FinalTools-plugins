@@ -12,6 +12,8 @@ use image::{Frame, Rgba, RgbaImage};
 const MOST: usize = 240;
 /// The glow's size. It is drawn four times as large, which nobody sees.
 pub const GLOW: (u32, u32) = (110, 110);
+/// The size of what is beside it.
+const SIDES: (u32, u32) = (192, 108);
 
 /// What plays.
 #[derive(Clone)]
@@ -19,6 +21,8 @@ pub struct Large {
     pub key: String,
     pub picture: Arc<RenderImage>,
     pub glow: Arc<RenderImage>,
+    /// For beside it in a place as wide as YouTube's pictures. None for one that is wide itself.
+    pub sides: Option<Arc<RenderImage>>,
     /// See [`super::theme::tint`].
     pub hue: Option<(f32, f32)>,
 }
@@ -101,9 +105,8 @@ impl Covers {
         let mut gone = Vec::new();
         while self.small.len() > MOST {
             let oldest = self.small.iter().min_by_key(|(_, s)| s.0);
-            let Some(key) = oldest.map(|o| o.0.clone()) else {
-                break;
-            };
+            let Some((key, _)) = oldest else { break };
+            let key = key.clone();
             if let Some((_, Small::Here(picture))) = self.small.remove(&key) {
                 gone.push(picture);
             }
@@ -140,20 +143,39 @@ impl Covers {
     /// Shows this one from now on. The pictures of the one before are given back as in [`Self::came`].
     pub fn show(&mut self, large: Option<Large>) -> Vec<Arc<RenderImage>> {
         let old = std::mem::replace(&mut self.large, large);
-        old.map_or_else(Vec::new, |old| vec![old.picture, old.glow])
+        old.map_or_else(Vec::new, |old| {
+            let both = [old.picture, old.glow].into_iter();
+            both.chain(old.sides).collect()
+        })
     }
 }
 
 /// `bytes` as it is drawn. This takes a while.
 pub fn small(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    Some(drawn(read(bytes)?))
+    Some(drawn(square(read(bytes)?)))
+}
+
+/// The middle of it. GPUI would draw the rest too, over what is beside its place.
+fn square(picture: RgbaImage) -> RgbaImage {
+    let (wide, high) = picture.dimensions();
+    let side = wide.min(high);
+    if wide == high {
+        return picture;
+    }
+    imageops::crop_imm(&picture, (wide - side) / 2, (high - side) / 2, side, side).to_image()
 }
 
 pub fn large(key: String, bytes: &[u8]) -> Option<Large> {
     let picture = read(bytes)?;
+    // Only one that is about as wide as a film has a place of its own.
+    let picture = match is_wide(&picture) {
+        true => picture,
+        false => square(picture),
+    };
     Some(Large {
         key,
         glow: drawn(glow(&picture)),
+        sides: sides(&picture).map(drawn),
         hue: hue(&picture),
         picture: drawn(picture),
     })
@@ -199,6 +221,20 @@ fn glow(picture: &RgbaImage) -> RgbaImage {
         pixel.0[3] = (part * part * (3. - 2. * part) * 255.) as u8;
     }
     glow
+}
+
+fn is_wide(picture: &RgbaImage) -> bool {
+    picture.width() * 2 > picture.height() * 3
+}
+
+/// The cover without shapes, in its own colours.
+fn sides(picture: &RgbaImage) -> Option<RgbaImage> {
+    if is_wide(picture) {
+        return None;
+    }
+    let few = imageops::thumbnail(picture, 8, 8);
+    let (wide, high) = SIDES;
+    Some(imageops::resize(&few, wide, high, FilterType::CatmullRom))
 }
 
 fn rgb(Rgba([r, g, b, _]): Rgba<u8>) -> gpui::Rgba {
@@ -265,6 +301,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_cover_that_is_not_wide_needs_something_beside_it() {
+        let of = |wide, high| RgbaImage::from_pixel(wide, high, Rgba([200, 30, 30, 255]));
+        assert!(sides(&of(1280, 720)).is_none());
+        let sides = sides(&of(500, 500)).unwrap();
+        assert_eq!(sides.dimensions(), SIDES);
+        assert_eq!(sides.get_pixel(3, 3), &Rgba([200, 30, 30, 255]));
+    }
+
+    #[test]
+    fn a_small_one_is_square() {
+        let wide = RgbaImage::from_fn(6, 2, |x, _| Rgba([x as u8, 0, 0, 255]));
+        let all: Vec<_> = square(wide).pixels().map(|p| p.0[0]).collect();
+        assert_eq!(all, [2, 3, 2, 3]);
+        assert_eq!(square(RgbaImage::new(3, 8)).dimensions(), (3, 3));
+    }
+
+    #[test]
     fn a_picture_is_read_or_left() {
         let photo = include_bytes!("../../../../testdata/photo.jpg");
         assert!(small(photo).is_some() && large("k".into(), photo).is_some());
@@ -323,6 +376,6 @@ mod tests {
         let photo = include_bytes!("../../../../testdata/photo.jpg");
         assert!(covers.show(large("a".into(), photo)).is_empty());
         assert!(covers.want(None).is_none());
-        assert_eq!(covers.show(None).len(), 2, "both are let go of");
+        assert_eq!(covers.show(None).len(), 3, "all are let go of");
     }
 }

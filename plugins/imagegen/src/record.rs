@@ -39,14 +39,13 @@ struct Head {
     /// Left out by the versions that knew no other way than the key.
     #[serde(default = "key_lane")]
     lane: Lane,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<Session>,
     key: String,
     model: String,
     size: String,
     quality: String,
     /// These four from version 2 on; before, the subscription had the key's quality.
-    #[serde(default)]
     account_quality: Option<String>,
     #[serde(default)]
     gemini_key: String,
@@ -68,7 +67,7 @@ fn key_lane() -> Lane {
 struct HeadEntry {
     #[serde(flatten)]
     origin: Origin,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     file: Option<String>,
     thumb: usize,
 }

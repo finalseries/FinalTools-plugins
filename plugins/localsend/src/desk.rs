@@ -17,8 +17,6 @@ use crate::settings::folder;
 
 /// Transfers that may be on their way at once.
 const MOST: usize = 20;
-/// Folders inside each other that are looked into.
-const DEEPEST: usize = 24;
 /// Characters of a path.
 const PATH: usize = 120;
 /// Names in a question.
@@ -32,7 +30,22 @@ const NOTE: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 struct Picked {
     pick: Pick,
-    items: Vec<Item>,
+    items: Items,
+}
+
+#[derive(Debug)]
+enum Items {
+    Loose(Vec<Item>),
+    Folder(Arc<Vec<Item>>),
+}
+
+impl Picked {
+    fn files(&self) -> &[Item] {
+        match &self.items {
+            Items::Loose(items) => items,
+            Items::Folder(items) => items,
+        }
+    }
 }
 
 /// What only matters while the window is open.
@@ -59,11 +72,17 @@ pub struct Desk {
 impl Desk {
     /// What would be sent now: the files, or else the text.
     fn cargo(&self) -> Option<Cargo> {
-        if !self.picked.is_empty() {
-            let items = self.picked.iter().flat_map(|p| p.items.iter().cloned());
-            return Some(Cargo::Files(Arc::new(items.collect())));
+        match self.picked.as_slice() {
+            [] => (!self.words.trim().is_empty()).then(|| Cargo::Text(self.words.as_str().into())),
+            [Picked {
+                items: Items::Folder(items),
+                ..
+            }] => Some(Cargo::Files(items.clone())),
+            picked => {
+                let items = picked.iter().flat_map(Picked::files).cloned();
+                Some(Cargo::Files(Arc::new(items.collect())))
+            }
         }
-        (!self.words.trim().is_empty()).then(|| Cargo::Text(self.words.as_str().into()))
     }
 }
 
@@ -117,6 +136,35 @@ fn part(t: &Transfer) -> f32 {
 }
 
 impl State {
+    /// There is a window from now on, and in the front. The panel is the one it was, if that was closed only just before:
+    /// FinalTools closes it also when the plug-in is chosen once more.
+    pub fn raise(&mut self) {
+        let raised = self.number();
+        self.show_again();
+        let left = self.left.take();
+        let desk = self.desk.get_or_insert_with(|| {
+            left.unwrap_or_else(|| Desk {
+                id: raised,
+                batch: raised,
+                ..Desk::default()
+            })
+        });
+        desk.raised = raised;
+    }
+
+    fn words(&mut self, text: String, launcher: bool) {
+        let batch = self.number();
+        let Some(desk) = &mut self.desk else { return };
+        if launcher {
+            desk.begun = (batch, text.clone());
+        }
+        desk.words = text;
+        // Under files it waits, and what was sent of those still stands.
+        if desk.picked.is_empty() {
+            desk.batch = batch;
+        }
+    }
+
     /// The devices, and how it goes with what has this number.
     pub fn peers(&self, batch: u64) -> Vec<Peer> {
         let of = |d: &Device| Peer {
@@ -318,8 +366,10 @@ impl State {
 
 pub fn scene(state: &State) -> Scene {
     let settings = &state.settings;
-    let board = state.desk.as_ref().map(|desk| Board {
+    let mut board = state.desk.as_ref().map(|desk| Board {
         raised: desk.raised,
+        hosted: state.hosted,
+        cards: Vec::new(),
         alias: settings.alias.clone(),
         receive: settings.receive,
         folder: path(&folder(settings)),
@@ -336,14 +386,26 @@ pub fn scene(state: &State) -> Scene {
         looking: state.looking(),
         reading: desk.reading > 0,
         deaf: state.deaf,
-        note: desk.note.clone(),
+        note: desk.note.clone().or_else(|| {
+            if state.unsaved {
+                Some("设置未能保存，重新启动后可能恢复原状。".into())
+            } else if state.temporary_identity {
+                Some("设备身份未能保存，重新启动后其他设备可能需要重新确认。".into())
+            } else {
+                None
+            }
+        }),
         words: desk.begun.clone(),
         meeting: desk.meeting.clone(),
     });
+    let mut cards: Vec<Card> = state.notes.iter().filter_map(|n| state.card(n)).collect();
+    if let Some(board) = board.as_mut().filter(|_| state.hosted && state.seen) {
+        board.cards = std::mem::take(&mut cards);
+    }
     Scene {
         dark: state.dark,
         board,
-        cards: state.notes.iter().filter_map(|n| state.card(n)).collect(),
+        cards,
     }
 }
 
@@ -363,7 +425,9 @@ fn collect(places: Vec<PathBuf>) -> Found {
     fn add(path: &Path, name: String, deep: usize, items: &mut Vec<Item>, found: &mut Found) {
         // Not what a link leads to: it may be a folder that this one is in.
         let about = match path.symlink_metadata() {
-            Ok(about) if about.is_file() || (about.is_dir() && deep < DEEPEST) => about,
+            Ok(about) if about.is_file() || (about.is_dir() && deep < crate::names::DEEPEST) => {
+                about
+            }
             _ => return found.left += 1,
         };
         if about.is_file() {
@@ -390,7 +454,9 @@ fn collect(places: Vec<PathBuf>) -> Found {
                 break;
             }
             let own = path.file_name().unwrap_or_default().to_string_lossy();
-            add(&path, format!("{name}/{own}"), deep + 1, items, found);
+            // Transfers keep these names, so allocate just the bytes they need.
+            let child = [name.as_str(), "/", &own].concat();
+            add(&path, child, deep + 1, items, found);
         }
     }
     let mut found = Found::default();
@@ -403,7 +469,7 @@ fn collect(places: Vec<PathBuf>) -> Found {
         let name = name.unwrap_or_else(|| "磁盘".into());
         let mut items = Vec::new();
         let folder = path.is_dir();
-        add(&path, name.clone(), 0, &mut items, &mut found);
+        add(&path, name.clone(), 1, &mut items, &mut found);
         if !items.is_empty() {
             found.picked.push((path, name, folder, items));
         }
@@ -421,34 +487,33 @@ fn typed_address(text: &str) -> Option<(std::net::IpAddr, u16)> {
 }
 
 impl Hub {
-    /// Opens the window, or brings it to the front. What is typed in the panel goes with the person, and what was sent of it.
+    /// Opens the window, or brings it to the front.
     pub fn open_window(self: &Arc<Hub>) {
-        self.change(|state| {
-            let raised = state.number();
-            state.show_again();
-            let typed = state.view.typed.clone();
-            let batch = state.view.batch;
-            let desk = state.desk.get_or_insert_with(|| Desk {
-                id: raised,
-                batch,
-                ..Desk::default()
-            });
-            desk.raised = raised;
-            if !typed.trim().is_empty() {
-                desk.words.clone_from(&typed);
-                desk.begun = (raised, typed);
-                if desk.picked.is_empty() {
-                    desk.batch = batch;
-                }
-            }
-        });
+        self.change(State::raise);
         self.tend();
         self.look(false);
     }
 
+    /// The window that is open now is closed.
+    pub fn close(self: &Arc<Hub>) {
+        self.change(State::close_desk);
+        self.unwatched();
+    }
+
+    /// What was typed in FinalTools after the keyword is what the window has to send.
+    pub fn typed(&self, text: String) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.change(|state| state.words(text, true));
+    }
+
     /// What the person did in the window or at a card. What needs a while goes to a thread.
     pub fn act(self: &Arc<Hub>, act: Act) {
-        let quiet = matches!(act, Act::Up | Act::Dismiss(_) | Act::Answer(..));
+        let quiet = matches!(
+            act,
+            Act::Dismiss(_) | Act::Answer(..) | Act::Rested | Act::Seen(_)
+        );
         if !quiet {
             self.change(|state| {
                 if let Some(desk) = &mut state.desk {
@@ -457,13 +522,22 @@ impl Hub {
             });
         }
         match act {
-            // What the panel was for is there now.
-            Act::Up => self.leave_panel(),
-            Act::Closed => {
-                self.change(|state| state.desk = None);
+            Act::Closed(raised) => {
+                let still = |state: &State| state.desk.as_ref().is_some_and(|d| d.raised == raised);
+                self.change(|state| {
+                    if still(state) {
+                        state.close_desk();
+                    }
+                });
                 self.unwatched();
             }
-            Act::Take(paths) => self.take(paths),
+            Act::Rested => self.change(|state| state.left = None),
+            Act::Seen(seen) => self.change(|state| state.seen = seen),
+            Act::Take(paths) => {
+                if let Some(read) = self.prepare_take(paths) {
+                    std::thread::spawn(read);
+                }
+            }
             Act::Remove(id) => self.change(|state| {
                 if let Some(desk) = &mut state.desk {
                     desk.picked.retain(|p| p.pick.id != id);
@@ -476,16 +550,7 @@ impl Hub {
                 }
                 state.picked();
             }),
-            Act::Words(words) => self.change(|state| {
-                let batch = state.number();
-                if let Some(desk) = &mut state.desk {
-                    desk.words = words;
-                    // Under files it waits, and what was sent of those still stands.
-                    if desk.picked.is_empty() {
-                        desk.batch = batch;
-                    }
-                }
-            }),
+            Act::Words(words) => self.change(|state| state.words(words, false)),
             Act::Send(device) => {
                 let cargo = {
                     let state = self.state();
@@ -507,23 +572,23 @@ impl Hub {
             Act::Meet(address) => self.meet_at(&address),
             Act::Name(name) => self.change(|state| {
                 state.settings.name(&name);
-                self.store.keep(&state.settings);
+                self.save_settings(state);
             }),
             Act::Receive(on) => {
                 self.change(|state| {
                     state.settings.receive = on;
-                    self.store.keep(&state.settings);
+                    self.save_settings(state);
                 });
                 self.tend();
             }
             Act::Folder(folder) => self.change(|state| {
                 state.settings.folder = folder;
-                self.store.keep(&state.settings);
+                self.save_settings(state);
             }),
             Act::Forget(fingerprint) => self.change(|state| {
                 let trusted = &mut state.settings.trusted;
                 trusted.retain(|t| t.fingerprint != fingerprint);
-                self.store.keep(&state.settings);
+                self.save_settings(state);
             }),
             Act::Answer(id, answer) => self.change(|state| {
                 let Some(note) = state.note(id) else { return };
@@ -557,7 +622,11 @@ impl Hub {
     /// was told that it is here; to show it at once might go on for ever.
     pub fn front_gone(self: &Arc<Hub>) {
         self.change(|state| {
-            state.desk = None;
+            // The panel is not theirs.
+            if state.desk.is_some() && !state.hosted {
+                state.close_desk();
+                state.tell("互传窗口没能打开，或者中途关掉了，请再打开一次");
+            }
             state.notes.retain_mut(|note| {
                 note.waits = true;
                 matches!(note.about, About::Text(_))
@@ -599,27 +668,33 @@ impl Hub {
         self.change(|state| state.notes.retain(|n| n.id != id));
     }
 
-    /// Adds files, and folders with what is in them, to what is to be sent from this window.
-    fn take(self: &Arc<Hub>, places: Vec<PathBuf>) {
+    /// Bind the selection to this window before a worker reads the files.
+    pub(crate) fn prepare_take(
+        self: &Arc<Hub>,
+        places: Vec<PathBuf>,
+    ) -> Option<impl FnOnce() + Send + 'static> {
         if places.is_empty() {
-            return;
+            return None;
         }
         let window = self.change(|state| {
             let desk = state.desk.as_mut()?;
             desk.reading += 1;
             Some(desk.id)
-        });
-        let Some(window) = window else { return };
+        })?;
         let hub = self.clone();
-        std::thread::spawn(move || {
+        Some(move || {
             let found = collect(places);
             hub.change(|state| {
                 // Another window starts with nothing chosen.
                 if state.desk.as_ref().is_some_and(|d| d.id == window) {
                     state.took(found);
+                } else if state.left.as_ref().is_some_and(|d| d.id == window) {
+                    std::mem::swap(&mut state.desk, &mut state.left);
+                    state.took(found);
+                    std::mem::swap(&mut state.desk, &mut state.left);
                 }
             });
-        });
+        })
     }
 
     fn meet_at(self: &Arc<Hub>, typed: &str) {
@@ -632,9 +707,12 @@ impl Hub {
         meeting(self, Meeting::Asking);
         let hub = self.clone();
         std::thread::spawn(move || {
-            let how = match hub.meet(ip, port) {
-                true => Meeting::Met(hub.state().number()),
-                false => Meeting::Failed(format!("{ip} 没有回应。请看对方有没有打开 LocalSend。")),
+            let how = match hub.add_at(ip, port) {
+                Some(true) => Meeting::Met(hub.state().number()),
+                Some(false) => {
+                    Meeting::Failed("设备未能加入，请检查是否为本机或设备列表已满。".into())
+                }
+                None => Meeting::Failed(format!("{ip} 没有回应。请看对方有没有打开 LocalSend。")),
             };
             meeting(&hub, how);
         });
@@ -688,6 +766,30 @@ impl Hub {
 }
 
 impl State {
+    fn close_desk(&mut self) {
+        let desk = self.desk.take();
+        if self.hosted {
+            let batch = self.number();
+            self.left = desk.map(|desk| Desk {
+                // What was typed is not in FinalTools' box any more.
+                words: String::new(),
+                batch: match desk.picked.is_empty() {
+                    true => batch,
+                    false => desk.batch,
+                },
+                meeting: Meeting::None,
+                asked: 0,
+                note: None,
+                ..desk
+            });
+        }
+        for transfer in &mut self.transfers {
+            if matches!(transfer.stage, Stage::Pin(_)) {
+                transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
+            }
+        }
+    }
+
     /// Whether another transfer can begin now, or why not.
     fn room(&self) -> Result<(), String> {
         let count = self.transfers.iter().filter(|t| !t.stage.over()).count();
@@ -699,7 +801,7 @@ impl State {
 
     fn took(&mut self, found: Found) {
         let Found {
-            picked,
+            mut picked,
             mut more,
             left,
             ..
@@ -707,15 +809,19 @@ impl State {
         let numbers: Vec<u64> = picked.iter().map(|_| self.number()).collect();
         let Some(desk) = &mut self.desk else { return };
         desk.reading = desk.reading.saturating_sub(1);
-        let all = desk.picked.iter().flat_map(|p| &p.items);
+        let all = desk.picked.iter().flat_map(Picked::files);
         let before = desk.picked.len();
         let mut had: HashSet<PathBuf> = all.map(|i| i.path.clone()).collect();
-        for ((path, name, folder, mut items), id) in picked.into_iter().zip(numbers) {
+        for (_, _, _, items) in &mut picked {
             items.retain(|i| {
                 let new = !had.contains(&i.path);
                 more |= new && had.len() >= MAX_FILES;
                 new && had.len() < MAX_FILES && had.insert(i.path.clone())
             });
+        }
+        // Release the copied paths before trimming the lists that transfers can keep.
+        drop(had);
+        for ((path, name, folder, mut items), id) in picked.into_iter().zip(numbers) {
             if items.is_empty() {
                 continue;
             }
@@ -725,6 +831,12 @@ impl State {
                 name: clean(&name, PATH),
                 size: items.iter().fold(0u64, |sum, i| sum.saturating_add(i.size)),
                 files: folder.then_some(items.len()),
+            };
+            let items = if folder {
+                items.shrink_to_fit();
+                Items::Folder(Arc::new(items))
+            } else {
+                Items::Loose(items)
             };
             desk.picked.push(Picked { pick, items });
         }

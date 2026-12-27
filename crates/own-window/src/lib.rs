@@ -1,13 +1,15 @@
 //! For a plug-in that has a panel in FinalTools and a window of its own beside it, a process each: how the two find each
 //! other ([`beside`]), the colours ([`theme`]) and the title bar.
 //!
-//! 汇率换算 had these first and still has its own.
+//! [`hosted`] is for a window that stands in the panel itself.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
 pub mod beside;
+#[allow(unsafe_code)]
+pub mod hosted;
 pub mod theme;
 
 #[allow(unsafe_code)]

@@ -1,4 +1,4 @@
-//! What the plug-in knows and does, whether or not there is a panel: the devices that are there, what goes to them and
+//! What the plug-in knows and does, whether or not there is a window: the devices that are there, what goes to them and
 //! comes from them, and the settings. Every thread works on the one [`State`]; none keeps it while it waits for a network.
 
 use std::collections::{BTreeMap, HashSet};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::ui::Tree;
+use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::Remote;
 
 use crate::client::{Address, Client, Failure, Load};
@@ -16,7 +16,6 @@ use crate::desk::{self, Desk, Note};
 use crate::desktop::Desktop;
 use crate::find::{scan, Finder};
 use crate::http::{encode, Stop};
-use crate::panel::{self, View};
 use crate::proto::{self, clean, mime, written, Accepted, FileInfo, Info, Offer, Times};
 use crate::scene::{Look, Scene};
 use crate::server::{Server, Slot};
@@ -165,9 +164,13 @@ pub struct State {
     pub heard: HashSet<u64>,
     /// The newest first.
     pub transfers: Vec<Transfer>,
-    pub view: View,
     /// The window, while it is open.
     pub desk: Option<Desk>,
+    /// The panel that was closed just now, in case the person comes back to it.
+    pub left: Option<Desk>,
+    /// The window is FinalTools' panel, and it is to be seen.
+    pub hosted: bool,
+    pub seen: bool,
     /// The cards at the corner of the screen.
     pub notes: Vec<Note>,
     pub slot: Slot,
@@ -175,11 +178,12 @@ pub struct State {
     pub dark: Option<bool>,
     /// No port could be had.
     pub deaf: bool,
+    pub(crate) unsaved: bool,
+    pub(crate) temporary_identity: bool,
     /// Which search for devices is on.
     search: Option<u64>,
-    /// The panel, while it is open, and what it shows.
-    panel: Option<Remote>,
-    drawn: Option<Tree>,
+    /// The way to FinalTools, from when it opened the plug-in until all of that is over.
+    host: Option<Remote>,
     dirty: bool,
     over: bool,
     given: u64,
@@ -207,32 +211,46 @@ impl State {
         self.transfers.iter_mut().find(|t| t.id == id)
     }
 
-    /// Whether the person looks at the devices.
-    fn watched(&self) -> bool {
-        self.panel.is_some() || self.desk.is_some()
+    /// Tells FinalTools once there is no window, no card and nothing on its way: it may be updated then, and where the
+    /// plug-in is not to stay in the background, it ends this process. Of its own panel it knows that by itself.
+    fn rest(&mut self, scene: &Scene) {
+        if self.hosted {
+            return;
+        }
+        // Without the window nobody can give a PIN any more.
+        let done = |t: &Transfer| t.stage.over() || matches!(t.stage, Stage::Pin(_));
+        if !scene.is_empty() || !self.transfers.iter().all(done) {
+            return;
+        }
+        if let Some(host) = self.host.take() {
+            host.close();
+        }
+    }
+
+    /// To the person, by way of FinalTools, when there is no window to say it in.
+    pub fn tell(&self, text: &str) {
+        if let Some(host) = &self.host {
+            host.notify(text, Level::Error);
+        }
+    }
+
+    /// FinalTools' panel is not there after all.
+    pub(crate) fn no_panel(&mut self) {
+        self.tell("互传没能打开，请再试一次");
+        if let Some(host) = &self.host {
+            host.close();
+        }
     }
 
     /// Whether the person sees at the device how it went with what was sent to it as `batch`: not when there is something else
     /// to be sent by now.
     fn seen_at(&self, device: &Device, batch: u64) -> bool {
-        let place = self.devices.iter().position(|d| d.same(device));
-        let in_panel = self.panel.is_some() && self.view.batch == batch;
-        let in_window = self.desk.as_ref().is_some_and(|d| d.batch == batch);
-        place.is_some_and(|at| in_window || (in_panel && at < panel::ROWS))
+        let there = self.devices.iter().any(|d| d.same(device)) && (self.seen || !self.hosted);
+        there && self.desk.as_ref().is_some_and(|d| d.batch == batch)
     }
 
     pub fn looking(&self) -> bool {
         self.search.is_some()
-    }
-
-    /// The panel as it is now, when it is not what is there already.
-    pub fn draw(&mut self) {
-        let Some(remote) = &self.panel else { return };
-        let tree = panel::draw(self);
-        if self.drawn.as_ref() != Some(&tree) {
-            remote.ui(tree.clone());
-            self.drawn = Some(tree);
-        }
     }
 }
 
@@ -271,12 +289,12 @@ struct Service {
 
 pub struct Hub {
     state: Mutex<State>,
-    /// Something is to be drawn, or the panel closed.
+    /// Something is to be shown, or all is over.
     wake: Condvar,
     pub store: Store,
     pub desktop: Box<dyn Desktop>,
     listen: Listen,
-    identity: OnceLock<Identity>,
+    identity: OnceLock<(Identity, bool)>,
     service: Mutex<Option<Service>>,
     probes: Mutex<HashSet<Address>>,
 }
@@ -313,13 +331,20 @@ impl Hub {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Changes something, and has the panel drawn soon.
+    /// Changes something, and has it shown soon.
     pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state();
         let out = change(&mut state);
         state.dirty = true;
         self.wake.notify_all();
         out
+    }
+
+    pub(crate) fn save_settings(&self, state: &mut State) {
+        state.unsaved = !self.store.keep(&state.settings);
+        if state.unsaved {
+            state.tell("设置未能保存，重新启动后可能恢复原状。");
+        }
     }
 
     /// Until something changes, or for this long.
@@ -330,9 +355,9 @@ impl Hub {
 
     pub fn identity(&self) -> Option<&Identity> {
         if self.identity.get().is_none() {
-            let _ = self.identity.set(self.store.identity()?);
+            let _ = self.identity.set(self.store.load_identity()?);
         }
-        self.identity.get()
+        self.identity.get().map(|(identity, _)| identity)
     }
 
     /// What this device says of itself; none while nobody could reach it.
@@ -358,13 +383,13 @@ impl Hub {
         })
     }
 
-    /// Listens while a panel or the window is open, and without one as long as files are taken; not otherwise.
+    /// Listens while the window is open, and without it as long as files are taken; not otherwise.
     pub fn tend(self: &Arc<Hub>) {
         let service = self.service.lock();
         let mut service = service.unwrap_or_else(PoisonError::into_inner);
         let wanted = {
             let state = self.state();
-            state.settings.receive || state.watched()
+            state.settings.receive || state.desk.is_some()
         };
         if !wanted {
             *service = None;
@@ -385,49 +410,32 @@ impl Hub {
                     service.finder = finder;
                 }
             }
-            self.change(|state| state.deaf = problem);
+            self.change(|state| {
+                state.deaf = problem;
+                state.temporary_identity = self.identity.get().is_some_and(|(_, saved)| !saved);
+            });
         }
     }
 
-    pub fn open(self: &Arc<Hub>, remote: Remote) {
-        {
-            let mut state = self.state();
-            let settings = state.settings.clone();
+    /// The person chose the plug-in in FinalTools, whose panel is the window if it is `hosted`.
+    pub fn open(self: &Arc<Hub>, host: Remote, hosted: bool) {
+        self.change(|state| {
+            state.hosted = hosted;
             // From here on the plug-in was used.
-            self.store.keep(&settings);
-            state.view = View {
-                batch: state.number(),
-                ..View::default()
-            };
-            state.panel = Some(remote);
-            state.drawn = None;
-        }
+            state.dark = Some(host.dark());
+            // With the window at once: without one all would be over.
+            state.host = Some(host);
+            self.save_settings(state);
+            state.raise();
+        });
         self.tend();
-        self.state().draw();
         self.look(false);
     }
 
-    pub fn close(self: &Arc<Hub>) {
-        self.change(|state| {
-            state.panel = None;
-            state.drawn = None;
-            state.view = View::default();
-        });
-        self.unwatched();
-    }
-
-    /// The window is there: the panel has done what it was for.
-    pub fn leave_panel(&self) {
-        let panel = self.state().panel.clone();
-        if let Some(panel) = panel {
-            panel.close();
-        }
-    }
-
-    /// The panel or the window was closed.
+    /// The window was closed.
     pub fn unwatched(self: &Arc<Hub>) {
         self.change(|state| {
-            if !state.watched() {
+            if state.desk.is_none() {
                 state.search = None;
             }
         });
@@ -436,11 +444,12 @@ impl Hub {
 
     /// Ends everything that is on its way.
     pub fn quit(&self) {
+        // First: the panel goes too, and what is in it is not to come up at the corner of the screen now.
+        self.state().over = true;
         let service = self.service.lock();
         *service.unwrap_or_else(PoisonError::into_inner) = None;
         let mut state = self.state();
-        state.panel = None;
-        state.over = true;
+        state.host = None;
         for transfer in &state.transfers {
             transfer.stop.stop();
         }
@@ -460,9 +469,9 @@ impl Hub {
             if state.dirty || due.is_some_and(|due| due <= now) {
                 state.dirty = false;
                 due = state.tidy(now);
-                state.draw();
                 let picks = state.picks();
                 let next = (desk::scene(&state), picks.count);
+                state.rest(&next.0);
                 drop(state);
                 if next != shown {
                     self.desktop.show(&next.0, &picks, &self);
@@ -539,7 +548,7 @@ impl Hub {
         drop(probes);
         let hub = self.clone();
         std::thread::spawn(move || {
-            hub.ask_who(at);
+            let _ = hub.ask_who(at);
             let mut probes = hub.probes.lock().unwrap_or_else(PoisonError::into_inner);
             probes.remove(&at);
         });
@@ -547,37 +556,38 @@ impl Hub {
 
     /// As [`Hub::probe`], on this thread and with TLS or without, whichever the device speaks. Whether there is one.
     pub fn meet(self: &Arc<Hub>, ip: IpAddr, port: u16) -> bool {
-        let at = |secure| Address { ip, port, secure };
-        self.ask_who(at(true)) || self.ask_who(at(false))
+        self.add_at(ip, port).is_some()
     }
 
-    fn ask_who(&self, at: Address) -> bool {
-        let (Some(identity), Some(info)) = (self.identity(), self.info()) else {
-            return false;
-        };
-        let mut client = Client::new(identity, at, None, Arc::default());
-        let body = serde_json::to_vec(&info).unwrap_or_default();
+    /// None if nobody answered, otherwise whether the device is in the list.
+    pub(crate) fn add_at(&self, ip: IpAddr, port: u16) -> Option<bool> {
+        let at = |secure| Address { ip, port, secure };
+        self.ask_who(at(true)).or_else(|| self.ask_who(at(false)))
+    }
+
+    fn ask_who(&self, at: Address) -> Option<bool> {
+        let mut client = Client::new(self.identity()?, at, None, Arc::default());
+        let body = serde_json::to_vec(&self.info()?).unwrap_or_default();
         let answer = client.ask("register", Load::Json(&body), Some(SOON));
-        let Some(answer) = answer.ok().filter(|a| a.status == 200) else {
-            return false;
-        };
-        let Ok(mut who) = serde_json::from_slice::<Info>(&answer.body) else {
-            return false;
-        };
+        let answer = answer.ok().filter(|a| a.status == 200)?;
+        let mut who = serde_json::from_slice::<Info>(&answer.body).ok()?;
         // What it has shown counts, and not what it says.
         if let Some(shown) = &client.who {
             who.fingerprint.clone_from(shown);
         }
-        self.seen(&who, at);
-        true
+        Some(self.remember(&who, at))
     }
 
     /// A device is there, at this address.
     pub fn seen(&self, who: &Info, at: Address) {
+        self.remember(who, at);
+    }
+
+    fn remember(&self, who: &Info, at: Address) -> bool {
         let own = self.identity().map(Identity::fingerprint);
         let fingerprint = clean(&who.fingerprint, 128);
         if fingerprint.is_empty() || own.as_ref() == Some(&fingerprint) {
-            return;
+            return false;
         }
         let alias = Some(clean(&who.alias, 40)).filter(|a| !a.is_empty());
         let alias = alias.unwrap_or_else(|| at.ip.to_string());
@@ -601,7 +611,7 @@ impl Hub {
                     } = state;
                     let gone = |d: &Device| !heard.contains(&d.id) && !busy(transfers, d);
                     let Some(old) = devices.iter().position(gone) else {
-                        return;
+                        return false;
                     };
                     devices.remove(old);
                 }
@@ -616,7 +626,8 @@ impl Hub {
                     fingerprint,
                 });
             }
-        });
+            true
+        })
     }
 
     /// Sends it, on a thread. `batch` is what it is sent as. `again` is the transfer this takes up once more, with the PIN
@@ -632,6 +643,8 @@ impl Hub {
             Cargo::Files(items) => items.iter().fold(0u64, |sum, i| sum.saturating_add(i.size)),
             Cargo::Text(text) => text.len() as u64,
         };
+        // Closing the window can release the listening port before the sender runs.
+        let info = self.info();
         let (id, stop) = self.change(|state| {
             let id = match &again {
                 Some((id, _)) => *id,
@@ -649,33 +662,27 @@ impl Hub {
         });
         let (hub, pin) = (self.clone(), again.map(|(_, pin)| pin));
         std::thread::spawn(move || {
-            let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop);
-            let ask = hub.change(|state| {
-                let (panel, typed) = (state.panel.is_some(), state.view.batch);
+            let stage = hub.sent(id, &device, &cargo, pin.as_deref(), &stop, info);
+            hub.change(|state| {
                 let desk = state.desk.is_some();
-                let transfer = state.transfer(id)?;
+                let Some(transfer) = state.transfer(id) else {
+                    return;
+                };
                 transfer.session = None;
                 // One that was given up says so already.
                 if !transfer.stage.over() {
                     transfer.stage = stage;
                 }
                 let pin = matches!(transfer.stage, Stage::Pin(_));
+                // There is no field for it anywhere else.
                 if pin && !desk {
-                    if panel && transfer.batch == typed {
-                        return Some(());
-                    }
                     transfer.stage = Stage::Failed("对方要 PIN，请重新发送一次".into());
                 }
                 let (over, batch) = (transfer.stage.over(), transfer.batch);
                 if over && !state.seen_at(&device, batch) {
                     state.follow(None, id, &device.alias, device.look, device.at.secure);
                 }
-                None
             });
-            // There is no field for it in the panel.
-            if ask.is_some() {
-                hub.open_window();
-            }
         });
     }
 
@@ -686,9 +693,10 @@ impl Hub {
         cargo: &Cargo,
         pin: Option<&str>,
         stop: &Arc<Stop>,
+        info: Option<Info>,
     ) -> Stage {
         let failed = |why: &str| Stage::Failed(why.into());
-        let (Some(identity), Some(info)) = (self.identity(), self.info()) else {
+        let (Some(identity), Some(info)) = (self.identity(), info) else {
             return failed("这台电脑现在没有连上网络");
         };
         let only = device.at.secure.then_some(device.fingerprint.as_str());
@@ -716,8 +724,9 @@ impl Hub {
         let Ok(accepted) = accepted else {
             return failed("看不懂对方的回应");
         };
+        let session = encode(&accepted.session_id);
         let end = |client: &mut Client| {
-            let path = format!("cancel?sessionId={}", encode(&accepted.session_id));
+            let path = format!("cancel?sessionId={session}");
             let _ = client.ask(&path, Load::Nothing, Some(SOON));
         };
         let known = |name: &String| offer.files.contains_key(name);
@@ -742,15 +751,12 @@ impl Hub {
         // By their places, those that did not get there.
         let (mut lost, mut unsent) = (Vec::new(), false);
         for (at, (name, token)) in accepted.files.iter().enumerate() {
-            let Some(file) = offer.files.get(name) else {
-                continue;
-            };
+            let file = &offer.files[name];
             self.change(|state| {
                 if let Some(transfer) = state.transfer(id) {
                     transfer.at_file.0 = at + 1;
                 }
             });
-            let session = encode(&accepted.session_id);
             let path = format!(
                 "upload?sessionId={session}&fileId={}&token={}",
                 encode(name),

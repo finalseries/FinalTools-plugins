@@ -1,20 +1,25 @@
-//! A person at a window that is not on the screen.
+//! A person at a window that is not on the screen, with FinalTools played here.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{ClipboardItem, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
-use line_field::Field;
-use std::ops::Range;
+use ft_plugin_guest::core::protocol::{FromPlugin, HttpOutcome};
+use ft_plugin_guest::core::ui::Event;
+use ft_plugin_guest::{sent, Remote};
+use gpui::{point, px, Entity, Modifiers, TestAppContext, VisualTestContext};
 
-use super::board::{Board, Tools};
-use super::*;
+use super::{Begin, Board};
+use crate::book::Book;
 use crate::history::Span;
 use crate::kept::tests::Temporary;
 use crate::kept::Chosen;
 use crate::market::tests::body as coins;
 use crate::money::by_code;
+use crate::panel::{Desktop, UNFINISHED};
 use crate::rates::tests::body as rates;
+
+mod look;
 
 const NOW: i64 = 1_798_160_460;
 
@@ -22,47 +27,60 @@ const NOW: i64 = 1_798_160_460;
 #[derive(Clone)]
 struct Fake {
     now: Rc<Cell<i64>>,
-    /// The addresses that were asked, and whether there is an answer.
-    asked: Arc<Mutex<Vec<String>>>,
-    online: Arc<Mutex<bool>>,
-    summoned: Rc<Cell<u32>>,
-    summons: Rc<Cell<bool>>,
-    stale: Rc<Cell<bool>>,
+    online: Rc<Cell<bool>>,
+    copied: Rc<RefCell<Vec<String>>>,
+    copies: Rc<Cell<bool>>,
+}
+
+impl Desktop for Fake {
+    fn copy(&self, text: &str) -> bool {
+        self.copied.borrow_mut().push(text.into());
+        self.copies.get()
+    }
+
+    fn now(&self) -> i64 {
+        self.now.get()
+    }
+
+    fn currency(&self) -> Option<String> {
+        None
+    }
+
+    fn clock(&self, _: i64) -> String {
+        "09:01".into()
+    }
 }
 
 impl Fake {
     fn new() -> Fake {
+        sent();
         Fake {
             now: Rc::new(Cell::new(NOW)),
-            asked: Default::default(),
-            online: Arc::new(Mutex::new(true)),
-            summoned: Default::default(),
-            summons: Rc::new(Cell::new(true)),
-            stale: Default::default(),
+            online: Rc::new(Cell::new(true)),
+            copied: Rc::default(),
+            copies: Rc::new(Cell::new(true)),
         }
     }
 
-    fn tools(&self) -> Tools {
-        let (asked, online) = (self.asked.clone(), self.online.clone());
-        let (now, summoned) = (self.now.clone(), self.summoned.clone());
-        let (summons, stale) = (self.summons.clone(), self.stale.clone());
-        Tools {
-            get: Arc::new(move |url| {
-                asked.lock().unwrap().push(url.into());
-                online.lock().unwrap().then(|| answer(url))
-            }),
-            now: Rc::new(move || now.get()),
-            clock: Rc::new(|_| "09:01".into()),
-            summon: Rc::new(move || {
-                summoned.set(summoned.get() + 1);
-                summons.get()
-            }),
-            stale: Rc::new(move || stale.get()),
+    fn begin(&self, folder: &Temporary, record: Option<Vec<u8>>) -> Begin {
+        Begin {
+            folder: folder.0.clone(),
+            desktop: Box::new(self.clone()),
+            remote: Remote::default(),
+            record,
         }
     }
 
-    fn asked(&self) -> Vec<String> {
-        std::mem::take(&mut self.asked.lock().unwrap())
+    /// Without an answer from the network yet.
+    fn begun<'a>(
+        &self,
+        folder: &Temporary,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Board>, &'a mut VisualTestContext) {
+        let begin = self.begin(folder, None);
+        let (board, cx) = cx.add_window_view(|_, cx| Board::new(begin, None, cx));
+        cx.run_until_parked();
+        (board, cx)
     }
 
     fn open<'a>(
@@ -70,12 +88,50 @@ impl Fake {
         folder: &Temporary,
         cx: &'a mut TestAppContext,
     ) -> (Entity<Board>, &'a mut VisualTestContext) {
-        let (tools, folder) = (self.tools(), folder.0.clone());
-        let (board, cx) =
-            cx.add_window_view(|window, cx| Board::new(folder, None, tools, window, cx));
-        cx.update(|window, _| window.activate_window());
-        cx.run_until_parked();
+        let (board, cx) = self.begun(folder, cx);
+        self.serve(&board, cx);
         (board, cx)
+    }
+
+    /// Answers all that it wants to have from the network. How often it asked.
+    fn serve(&self, board: &Entity<Board>, cx: &mut VisualTestContext) -> usize {
+        let mut count = 0;
+        loop {
+            let asked: Vec<_> = sent().into_iter().filter_map(|(m, _)| wants(m)).collect();
+            if asked.is_empty() {
+                return count;
+            }
+            for (request, url) in asked {
+                count += 1;
+                let (outcome, body) = match self.online.get() {
+                    true => (ok(), answer(&url)),
+                    false => (missing(), Vec::new()),
+                };
+                board.update(cx, |b, cx| b.answered(request, &outcome, &body, cx));
+            }
+            cx.run_until_parked();
+        }
+    }
+}
+
+fn wants(message: FromPlugin) -> Option<(ft_plugin_guest::core::protocol::RequestId, String)> {
+    match message {
+        FromPlugin::Http { request, url, .. } => Some((request, url)),
+        _ => None,
+    }
+}
+
+fn ok() -> HttpOutcome {
+    HttpOutcome::Response {
+        status: 200,
+        headers: Vec::new(),
+    }
+}
+
+fn missing() -> HttpOutcome {
+    HttpOutcome::Response {
+        status: 503,
+        headers: Vec::new(),
     }
 }
 
@@ -105,384 +161,336 @@ fn answered(board: &Entity<Board>, cx: &mut VisualTestContext) -> String {
     })
 }
 
-fn boxed(board: &Entity<Board>, cx: &mut VisualTestContext) -> String {
-    board.update(cx, |b, cx| b.amount.read(cx).text().to_owned())
-}
-
-/// Types over what is in the box.
-fn write(text: &str, cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes("ctrl-a");
-    cx.simulate_input(text);
+/// What is in FinalTools' box now.
+fn write(text: &str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    board.update(cx, |b, cx| b.typed(text, cx));
     cx.run_until_parked();
 }
 
-fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
-    cx.read_from_clipboard().and_then(|c| c.text())
+/// Keys FinalTools' box has no use for, such as `ctrl-s`.
+fn press(keys: &str, board: &Entity<Board>, cx: &mut VisualTestContext) {
+    for key in keys.split(' ') {
+        let (ctrl, key) = match key.strip_prefix("ctrl-") {
+            Some(key) => (true, key),
+            None => (false, key),
+        };
+        let event = Event::Key {
+            key: key.into(),
+            ctrl,
+            alt: false,
+            shift: false,
+            win: false,
+            held: false,
+        };
+        board.update(cx, |b, cx| b.event(&event, cx));
+        cx.run_until_parked();
+    }
+}
+
+fn take(board: &Entity<Board>, cx: &mut VisualTestContext, into: bool, code: &str) {
+    board.update(cx, |b, cx| {
+        b.into = into;
+        b.take(by_code(code).unwrap(), cx);
+    });
+    cx.run_until_parked();
+}
+
+fn codes(board: &Entity<Board>, cx: &mut VisualTestContext) -> Vec<&'static str> {
+    board.update(cx, |b, _| b.listed().into_iter().map(|m| m.code).collect())
+}
+
+fn common(folder: &Temporary) -> Vec<&'static str> {
+    let chosen = folder.0.chosen().unwrap();
+    chosen.common.iter().map(|m| m.code).collect()
+}
+
+fn said(board: &Entity<Board>, cx: &mut VisualTestContext) -> (String, bool) {
+    let said = board.update(cx, |b, _| b.said.clone());
+    said.map_or_else(Default::default, |(said, wrong)| (said.to_string(), wrong))
 }
 
 #[gpui::test]
-fn it_answers_as_the_panel_does(cx: &mut TestAppContext) {
+fn it_answers_what_is_typed(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.begun(&folder, cx);
+    assert_eq!(fake.serve(&board, cx), 3, "each once");
+    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
+    for (typed, says) in [
+        ("1.5万日元", "15,000 日元 = 620.81 人民币"),
+        ("0.5 btc usd", "0.5 比特币 = 25,000.00 美元"),
+        ("20", "20 美元 = 133.95 人民币"),
+        ("usd", "1 美元 = 6.6973 人民币"),
+        ("cny", "1 人民币 = 0.14931 美元"),
+        ("(100+20)*3 usd", "360 美元 = 2,411.03 人民币"),
+        ("100 usd usd", "100 美元 = 669.73 人民币"),
+        ("香蕉", "看不懂「香蕉」"),
+        ("", "100 美元 = 669.73 人民币"),
+    ] {
+        write(typed, &board, cx);
+        assert_eq!(answered(&board, cx), says, "{typed}");
+    }
+    assert_eq!(fake.serve(&board, cx), 0, "nothing for a letter");
+}
+
+#[gpui::test]
+fn enter_copies_the_answer_and_nothing_that_is_not_clear(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
     let (board, cx) = fake.open(&folder, cx);
-    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
-    let asked = fake.asked();
-    assert_eq!(asked.len(), 3, "each once: {asked:?}");
-    write("1.5万日元", cx);
-    assert_eq!(answered(&board, cx), "15,000 日元 = 620.81 人民币");
-    assert_eq!(boxed(&board, cx), "1.5万日元", "it stays as it is typed");
-    cx.simulate_keystrokes("enter");
-    assert_eq!(clipboard(cx).as_deref(), Some("620.81"));
-    write("0.5 btc usd", cx);
-    assert_eq!(answered(&board, cx), "0.5 比特币 = 25,000.00 美元");
-    write("20", cx);
-    assert_eq!(answered(&board, cx), "20 比特币 = 1,000,000.00 美元");
-    write("香蕉", cx);
-    assert_eq!(answered(&board, cx), "看不懂「香蕉」");
-    cx.simulate_keystrokes("enter");
-    assert_eq!(
-        clipboard(cx).as_deref(),
-        Some("620.81"),
-        "nothing is copied"
-    );
-    board.update(cx, |b, _| {
-        assert_eq!(b.from.code, "BTC", "not the start of 香港")
-    });
-    write("20 香", cx);
-    assert!(answered(&board, cx).starts_with("20 港币 = "));
-    cx.simulate_keystrokes("backspace");
-    assert_eq!(answered(&board, cx), "20 比特币 = 1,000,000.00 美元");
-    write("1,5", cx);
-    assert_eq!(answered(&board, cx), crate::panel::UNFINISHED);
-    write("", cx);
-    cx.simulate_keystrokes("backspace");
-    assert_eq!(answered(&board, cx), "1 比特币 = 50,000 美元");
+    write("15000 jpy", &board, cx);
+    press("enter", &board, cx);
+    assert_eq!(*fake.copied.borrow(), ["620.81"]);
+    assert_eq!(said(&board, cx), ("已复制 620.81（人民币）".into(), false));
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    assert_eq!(said(&board, cx).0, "", "only for a moment");
+    for (typed, under) in [("香蕉", "看不懂「香蕉」"), ("1,5", UNFINISHED)] {
+        write(typed, &board, cx);
+        press("enter", &board, cx);
+        assert!(board.update(cx, |b, _| b.under()).starts_with(under));
+    }
+    assert_eq!(fake.copied.borrow().len(), 1);
+    fake.copies.set(false);
+    write("5 usd", &board, cx);
+    press("enter", &board, cx);
+    assert!(said(&board, cx).1, "it is said that it could not");
 }
 
 #[gpui::test]
 fn the_list_and_the_keys_change_the_two(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
     let (board, cx) = fake.open(&folder, cx);
-    cx.simulate_keystrokes("down");
+    press("down", &board, cx);
     assert_eq!(
         answered(&board, cx),
         "100 美元 = 1,000.00 欧元",
         "not itself"
     );
-    cx.simulate_keystrokes("up up");
+    press("up up", &board, cx);
     assert_eq!(
         answered(&board, cx),
         "100 美元 = 10.00 瑞波币",
         "round the end"
     );
-    cx.simulate_keystrokes("ctrl-s");
+    press("ctrl-s", &board, cx);
     assert_eq!(answered(&board, cx), "100 瑞波币 = 1,000.00 美元");
-    write("5 日元", cx);
-    let take = |board: &Entity<Board>, cx: &mut VisualTestContext, into, code| {
-        board.update(cx, |b, cx| {
-            b.into = into;
-            b.take(by_code(code).unwrap(), cx);
-        });
-        cx.run_until_parked();
-    };
-    take(&board, cx, false, "ETH");
-    assert_eq!(answered(&board, cx), "5 以太坊 = 10,000.00 美元");
-    assert_eq!(boxed(&board, cx), "5", "it does not say something else");
-    take(&board, cx, true, "ETH");
+    press("tab down", &board, cx);
     assert_eq!(
-        answered(&board, cx),
-        "5 美元 = 0.0025 以太坊",
+        board.update(cx, |b, _| (b.from.code, b.to.code, b.into)),
+        ("CNY", "USD", false),
+        "the other side"
+    );
+    take(&board, cx, true, "CNY");
+    assert_eq!(
+        board.update(cx, |b, _| (b.from.code, b.to.code)),
+        ("USD", "CNY"),
         "they change places"
     );
-    cx.simulate_keystrokes("end ctrl-c");
-    assert_eq!(clipboard(cx).as_deref(), Some("0.0025"));
 }
 
 #[gpui::test]
-fn one_is_looked_for_and_added(cx: &mut TestAppContext) {
+fn what_was_pressed_counts_until_other_currencies_are_typed(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
     let (board, cx) = fake.open(&folder, cx);
-    cx.simulate_keystrokes("tab");
-    cx.simulate_input("狗");
-    let codes = |cx: &mut VisualTestContext| {
-        board.update(cx, |b, cx| {
-            let codes = b.listed(cx).into_iter().map(|m| m.code);
-            codes.collect::<Vec<_>>()
-        })
-    };
-    assert_eq!(codes(cx), ["DOGE"]);
-    cx.simulate_keystrokes("enter");
-    assert_eq!(answered(&board, cx), "100 美元 = 10.00 狗狗币");
-    assert_eq!(codes(cx).len(), 12, "the list again");
-    cx.simulate_keystrokes("ctrl-f");
-    cx.simulate_input("新");
-    let found = codes(cx);
-    assert!(found[..3] == ["TWD", "SGD", "NZD"], "{found:?}");
-    cx.simulate_input("xyz");
-    assert!(codes(cx).is_empty());
-    cx.simulate_keystrokes("enter escape");
-    assert_eq!(codes(cx).len(), 12);
-    write("7", cx);
-    assert_eq!(boxed(&board, cx), "7", "the amount has the keys again");
-}
-
-#[gpui::test]
-fn what_the_panel_left_is_asked(cx: &mut TestAppContext) {
-    let (fake, folder) = (Fake::new(), Temporary::new());
-    let (board, cx) = fake.open(&folder, cx);
-    let told = |board: &Entity<Board>, cx: &mut VisualTestContext| {
-        board.update_in(cx, |b, window, cx| b.take_ask(window, cx));
-        cx.run_until_parked();
-    };
-    folder.0.put_ask("15000 JPY USD", false);
-    told(&board, cx);
-    assert_eq!(answered(&board, cx), "15,000 日元 = 92.70 美元");
-    assert_eq!(boxed(&board, cx), "15000");
-    folder.0.put_ask("", false);
-    told(&board, cx);
-    told(&board, cx);
+    write("100 usd jpy", &board, cx);
+    take(&board, cx, true, "ETH");
+    assert_eq!(answered(&board, cx), "100 美元 = 0.05 以太坊");
+    write("200 usd jpy", &board, cx);
     assert_eq!(
         answered(&board, cx),
-        "15,000 日元 = 92.70 美元",
-        "none is none"
+        "200 美元 = 0.1 以太坊",
+        "another amount"
     );
+    write("200 usd cny", &board, cx);
+    assert_eq!(answered(&board, cx), "200 美元 = 1,339.46 人民币");
+    write("200 btc", &board, cx);
+    assert_eq!(
+        answered(&board, cx),
+        "200 比特币 = 5,000.0000 以太坊",
+        "the side that is not typed"
+    );
+    write("", &board, cx);
+    assert_eq!(answered(&board, cx), "100 美元 = 0.05 以太坊");
+    // Typed once more after another pair, it is as it is typed.
+    write("100 usd cny", &board, cx);
+    press("ctrl-s", &board, cx);
+    assert!(answered(&board, cx).starts_with("100 人民币 = "));
+    write("100 usd thb", &board, cx);
+    write("100 usd cny", &board, cx);
+    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
+}
 
-    // The panel changed what is in common use.
-    let mut chosen = Chosen::new(None);
-    chosen.put_first(by_code("JPY").unwrap());
-    chosen.span = Span::Year;
-    folder.0.keep_chosen(&chosen);
-    told(&board, cx);
-    board.update(cx, |b, _| assert_eq!(b.chosen, chosen));
+#[gpui::test]
+fn an_unfinished_word_is_there_to_choose_from(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    write("100 澳", &board, cx);
+    let listed = codes(&board, cx);
+    assert_eq!(listed[..3], ["AUD", "MOP", "CNY"], "{listed:?}");
+    assert!(answered(&board, cx).starts_with("100 澳元 = "));
+    press("down", &board, cx);
+    assert!(answered(&board, cx).starts_with("100 澳门元 = "));
+    assert_eq!(codes(&board, cx), listed, "they stay where they are");
+    write("100 usd 澳", &board, cx);
+    assert_eq!(answered(&board, cx), "100 美元 = 1,000.00 澳元");
+    write("100", &board, cx);
+    let left = codes(&board, cx);
+    assert_eq!(left[..2], ["MOP", "CNY"], "the one that was chosen stays");
+}
+
+#[gpui::test]
+fn what_is_in_common_use_is_changed_in_the_list(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    write("7 thb", &board, cx);
+    assert_eq!(codes(&board, cx)[..2], ["THB", "CNY"]);
+    press("ctrl-d", &board, cx);
+    assert_eq!(common(&folder).last(), Some(&"THB"));
+    assert_eq!(said(&board, cx), ("泰铢已加入常用货币".into(), false));
+    assert_eq!(codes(&board, cx).len(), 13, "once");
+    press("ctrl-d", &board, cx);
+    assert_eq!(common(&folder).len(), 13, "there is nothing to add");
+
+    press("ctrl-e", &board, cx);
+    assert!(codes(&board, cx).len() > 150, "all there are");
+    write("狗", &board, cx);
+    assert_eq!(codes(&board, cx), ["DOGE"]);
+    assert!(answered(&board, cx).starts_with("7 泰铢 = "), "as it was");
+    press("down enter", &board, cx);
+    assert_eq!(common(&folder).last(), Some(&"DOGE"));
+    press("enter", &board, cx);
+    assert_eq!(common(&folder)[0], "DOGE", "now it is in front");
+    press("ctrl-d", &board, cx);
+    assert!(!common(&folder).contains(&"DOGE"));
+    press("ctrl-d", &board, cx);
+    assert!(!common(&folder).contains(&"DOGE"), "to take out is no more");
+    write("xyz", &board, cx);
+    press("down enter ctrl-d", &board, cx);
+    assert_eq!(common(&folder).len(), 13);
+    write("", &board, cx);
+    press("escape", &board, cx);
+    assert!(board.update(cx, |b, _| b.editing.is_none()));
+    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
+}
+
+#[gpui::test]
+fn of_two_the_one_with_the_frame_comes_into_common_use(cx: &mut TestAppContext) {
+    for (keys, code) in [("ctrl-d", "SEK"), ("tab ctrl-d", "NOK")] {
+        let (fake, folder) = (Fake::new(), Temporary::new());
+        let (board, cx) = fake.open(&folder, cx);
+        write("7 nok sek", &board, cx);
+        press(keys, &board, cx);
+        assert_eq!(common(&folder).len(), 13);
+        assert_eq!(common(&folder).last(), Some(&code));
+    }
+}
+
+#[gpui::test]
+fn the_first_in_common_use_is_what_is_gone_to(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    write("5 btc", &board, cx);
+    let jpy = by_code("JPY").unwrap();
+    press("ctrl-e down down down down enter ctrl-e", &board, cx);
+    assert_eq!(common(&folder)[0], jpy.code);
+    assert!(answered(&board, cx).ends_with(" 日元"));
+}
+
+#[gpui::test]
+fn a_day_of_the_line_is_told_and_marked(cx: &mut TestAppContext) {
+    let (fake, folder) = (Fake::new(), Temporary::new());
+    let (board, cx) = fake.open(&folder, cx);
+    let says = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.past_says());
+    let stands = says(cx);
+    assert!(stands.contains("比平均高"), "{stands}");
+    let size = cx.update(|window, _| window.viewport_size());
+    // The left end of the line, whose height is somewhere below the middle.
+    let place = point(px(320. + 40.), size.height * 0.65);
+    cx.simulate_mouse_move(place, None, Modifiers::default());
+    let day = says(cx);
+    assert!(
+        day.starts_with("2026-12-0") && day.contains("1 美元 = 6.5"),
+        "{day}"
+    );
+    cx.simulate_click(place, Modifiers::default());
+    let away = point(px(20.), px(20.));
+    cx.simulate_mouse_move(away, None, Modifiers::default());
+    assert_eq!(says(cx), day, "it stays");
+    let front = |(m, _): &(FromPlugin, Vec<u8>)| matches!(m, FromPlugin::Front);
+    assert!(sent().iter().any(front), "FinalTools has the keyboard");
+    cx.simulate_click(place, Modifiers::default());
+    cx.simulate_mouse_move(away, None, Modifiers::default());
+    assert_eq!(says(cx), stands, "pressed again it is let go of");
+    press("ctrl-t", &board, cx);
+    fake.serve(&board, cx);
+    assert_eq!(folder.0.chosen().unwrap().span, Span::Quarter);
 }
 
 #[gpui::test]
 fn prices_come_again_while_it_is_open(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
     let (board, cx) = fake.open(&folder, cx);
-    fake.asked();
     let minute = |fake: &Fake, cx: &mut VisualTestContext| {
         fake.now.set(fake.now.get() + 60);
         cx.executor().advance_clock(Duration::from_secs(60));
         cx.run_until_parked();
-        fake.asked().len()
+        fake.serve(&board, cx)
     };
     assert_eq!(minute(&fake, cx), 1);
     // Without the network both sources are tried once a minute, and what there was stays.
-    *fake.online.lock().unwrap() = false;
+    fake.online.set(false);
     assert_eq!(minute(&fake, cx), 2);
-    write("1 btc usd", cx);
+    write("1 btc usd", &board, cx);
     assert_eq!(answered(&board, cx), "1 比特币 = 50,000 美元");
-    assert!(fake.asked().is_empty(), "not at each letter");
-    *fake.online.lock().unwrap() = true;
-    assert_eq!(minute(&fake, cx), 1);
-
-    // Nobody looks at it.
-    cx.deactivate_window();
-    let asked: usize = (0..20).map(|_| minute(&fake, cx)).sum();
-    assert!((1..=2).contains(&asked), "{asked}");
-    fake.stale.set(true);
-    minute(&fake, cx);
-    assert!(cx.windows().is_empty(), "its program is another one now");
+    assert_eq!(fake.serve(&board, cx), 0, "not at each letter");
+    assert!(board
+        .update(cx, |b, _| b.under())
+        .contains("加密货币没能更新"));
+    fake.online.set(true);
+    press("ctrl-r", &board, cx);
+    assert_eq!(fake.serve(&board, cx), 2);
 }
 
 #[gpui::test]
-fn it_gives_way_to_the_panel(cx: &mut TestAppContext) {
+fn what_was_fetched_and_chosen_is_there_again(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
-    let mut chosen = Chosen::new(None);
-    chosen.window = true;
-    folder.0.keep_chosen(&chosen);
     let (board, cx) = fake.open(&folder, cx);
-    fake.summons.set(false);
-    cx.simulate_keystrokes("ctrl-o");
-    assert!(!folder.0.chosen().unwrap().window);
-    board.update(cx, |b, _| {
-        let (said, wrong) = b.said.clone().unwrap();
-        assert!(wrong && said.contains("下次打开就是小面板"), "{said}");
-    });
-    fake.summons.set(true);
-    cx.simulate_keystrokes("ctrl-o");
-    cx.run_until_parked();
-    assert_eq!(fake.summoned.get(), 2);
-    assert!(cx.windows().is_empty());
-    let kept = crate::book::Book::from_json(&folder.0.fetched());
+    board.update(cx, |b, _| b.close());
+    let kept = Book::from_json(&folder.0.fetched());
     assert!(kept.prices.is_some() && kept.rates.is_some());
-}
-
-#[gpui::test]
-fn lines_that_are_pasted_are_not_put_together(cx: &mut TestAppContext) {
-    let (fake, folder) = (Fake::new(), Temporary::new());
-    let (board, cx) = fake.open(&folder, cx);
-    for several in ["100\n200", "100\t200", "100\r\n200"] {
-        cx.write_to_clipboard(ClipboardItem::new_string(several.into()));
-        cx.simulate_keystrokes("ctrl-v");
-        assert_eq!(boxed(&board, cx), "100");
-        assert!(
-            board.update(cx, |b, _| b.said.clone().unwrap().1),
-            "it is said"
-        );
-    }
-    cx.write_to_clipboard(ClipboardItem::new_string(" 250 usd\r\n".into()));
-    cx.simulate_keystrokes("ctrl-v");
-    assert_eq!(boxed(&board, cx), "250 usd", "it is still all selected");
-}
-
-#[gpui::test]
-fn the_input_method_changes_what_it_says_and_nothing_before_it_is_done(cx: &mut TestAppContext) {
-    let (fake, folder) = (Fake::new(), Temporary::new());
-    let (board, cx) = fake.open(&folder, cx);
-    let field = board.update(cx, |b, _| b.amount.clone());
-    let with =
-        |cx: &mut VisualTestContext,
-         how: &dyn Fn(&mut Field, &mut gpui::Window, &mut gpui::Context<Field>)| {
-            cx.update(|window, cx| field.update(cx, |f, cx| how(f, window, cx)));
-            cx.run_until_parked();
-        };
-    let compose = |cx: &mut VisualTestContext, text: &str| {
-        with(cx, &|f, w, cx| {
-            f.replace_and_mark_text_in_range(None, text, None, w, cx)
-        });
-    };
-    let put = |cx: &mut VisualTestContext, range: Option<Range<usize>>, text: &str| {
-        with(cx, &|f, w, cx| {
-            f.replace_text_in_range(range.clone(), text, w, cx)
-        });
-    };
-    let selected = |cx: &mut VisualTestContext| {
-        let selected =
-            cx.update(|w, cx| field.update(cx, |f, cx| f.selected_text_range(false, w, cx)));
-        selected.unwrap().range
-    };
-
-    // All of `100` is selected, and stays when nothing comes of the word.
-    assert_eq!(selected(cx), 0..3);
-    compose(cx, "ri");
-    compose(cx, "riyuan");
-    assert_eq!(selected(cx), 6..6);
+    let app = &mut cx.cx.clone();
+    fake.online.set(false);
+    let (board, cx) = fake.begun(&folder, app);
     assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
-    put(cx, None, "");
-    assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 0..3));
-
-    // Nor when it changes a part of the word, or takes it elsewhere, on the way.
-    let part = |cx: &mut VisualTestContext, range: Range<usize>, text: &str| {
-        with(cx, &|f, w, cx| {
-            f.replace_and_mark_text_in_range(Some(range.clone()), text, None, w, cx)
-        });
-    };
-    let seen = |cx: &mut VisualTestContext| {
-        let all =
-            cx.update(|w, cx| field.update(cx, |f, cx| f.text_for_range(0..99, &mut None, w, cx)));
-        all.unwrap()
-    };
-    compose(cx, "ri");
-    part(cx, 1..2, "en");
-    assert_eq!(
-        (seen(cx).as_str(), boxed(&board, cx).as_str()),
-        ("ren", "100")
-    );
-    put(cx, None, "");
-    assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 0..3));
-    assert_eq!(answered(&board, cx), "100 美元 = 669.73 人民币");
-    cx.simulate_keystrokes("end");
-    compose(cx, "ri");
-    part(cx, 0..1, "x");
-    assert_eq!(
-        (seen(cx).as_str(), boxed(&board, cx).as_str()),
-        ("x00", "100")
-    );
-    put(cx, None, "");
-    assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", 3..3));
-
-    // Over either end of the word, or beside it: what is not named stays, and all of it is one word. Away from it the
-    // word is given up.
-    // What is selected, the part that is named, what is to be seen then, and what there is once `9` is in its place.
-    for (keys, range, then, done) in [
-        ("home shift-right shift-right", 1..3, "rx", "9"),
-        ("end shift-left shift-left", 0..2, "xi", "9"),
-        ("home shift-right", 3..4, "10x", "109"),
-        ("home right shift-right", 0..4, "x", "9"),
-        ("home shift-right", 2..3, "rix0", "90"),
-        ("end shift-left", 1..3, "1xi", "19"),
-        ("end shift-left", 0..1, "x00", "900"),
-    ] {
-        for confirmed in [false, true] {
-            board.update(cx, |b, cx| b.ask("100", cx));
-            cx.simulate_keystrokes(keys);
-            let before = selected(cx);
-            compose(cx, "ri");
-            part(cx, range.clone(), "x");
-            assert_eq!(
-                (seen(cx).as_str(), boxed(&board, cx).as_str()),
-                (then, "100"),
-                "{keys}"
-            );
-            match confirmed {
-                true => put(cx, None, "9"),
-                false => put(cx, None, ""),
-            }
-            match confirmed {
-                true => assert_eq!(boxed(&board, cx), done, "{keys}"),
-                false => assert_eq!((boxed(&board, cx).as_str(), selected(cx)), ("100", before)),
-            }
-        }
-    }
-    board.update(cx, |b, cx| b.ask("100 usd cny", cx));
-    cx.simulate_keystrokes("end");
-
-    compose(cx, "riyuan");
-    put(cx, None, "日元");
-    compose(cx, "");
-    assert_eq!(boxed(&board, cx), "100日元");
-    assert!(answered(&board, cx).starts_with("100 日元 = "));
-    assert_eq!(selected(cx), 5..5);
-
-    // A part it names itself, in its own way to count.
-    put(cx, Some(1..2), "9");
-    assert_eq!(
-        (boxed(&board, cx).as_str(), selected(cx)),
-        ("190日元", 2..2)
-    );
-    put(cx, Some(3..5), "😀美元");
-    put(cx, Some(3..5), "");
-    assert_eq!(boxed(&board, cx), "190美元");
-    compose(cx, "x");
-    put(cx, Some(3..4), "5");
-    assert_eq!(
-        boxed(&board, cx),
-        "1905美元",
-        "in place of what is composed"
-    );
+    assert_eq!(fake.serve(&board, cx), 0, "nothing is old");
 }
 
 #[gpui::test]
-fn the_arrows_go_through_what_is_to_be_seen(cx: &mut TestAppContext) {
+fn what_finaltools_kept_for_the_version_before_goes_into_the_folder(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
-    let (board, cx) = fake.open(&folder, cx);
-    let to = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.to.code);
-    cx.simulate_keystrokes("ctrl-f");
-    cx.simulate_input("新");
-    cx.simulate_keystrokes("tab down");
-    assert_eq!(to(cx), "TWD");
-    cx.simulate_keystrokes("down");
-    assert_eq!(to(cx), "SGD", "which is not in common use");
-    cx.simulate_keystrokes("ctrl-f");
-    cx.simulate_input("xyz");
-    cx.simulate_keystrokes("tab down up");
-    assert_eq!(to(cx), "SGD", "there is none");
-    cx.simulate_keystrokes("ctrl-f ctrl-a");
-    cx.simulate_input("usd");
-    board.update(cx, |b, cx| {
-        let usd = by_code("USD").unwrap();
-        assert!(b.from == usd && b.listed(cx).contains(&usd));
+    let begin = fake.begin(&folder, Some(br#"{"common":["TWD","JPY"]}"#.to_vec()));
+    let (board, cx) = cx.add_window_view(|_, cx| Board::new(begin, None, cx));
+    assert_eq!(common(&folder)[..2], ["TWD", "JPY"]);
+    board.update(cx, |b, _| {
+        assert_eq!((b.from.code, b.to.code), ("JPY", "TWD"));
+        assert_eq!(b.chosen, Chosen::clone(&folder.0.chosen().unwrap()));
     });
+    let let_go =
+        |(m, p): &(FromPlugin, Vec<u8>)| matches!(m, FromPlugin::Save { .. }) && p.is_empty();
+    assert!(sent().iter().any(let_go));
 }
 
 #[gpui::test]
-fn it_stays_when_the_change_to_the_panel_is_not_kept(cx: &mut TestAppContext) {
+fn without_the_network_it_is_said(cx: &mut TestAppContext) {
     let (fake, folder) = (Fake::new(), Temporary::new());
-    let (board, cx) = fake.open(&folder, cx);
+    fake.online.set(false);
+    let (board, cx) = fake.begun(&folder, cx);
+    assert!(board.update(cx, |b, _| b.under()).contains("正在取得汇率"));
+    fake.serve(&board, cx);
+    let under = board.update(cx, |b, _| b.under());
+    assert!(under.contains("没能取得汇率，请检查网络后再试"), "{under}");
+    press("enter", &board, cx);
+    assert!(fake.copied.borrow().is_empty());
     std::fs::remove_dir_all(folder.0.path()).unwrap();
-    cx.simulate_keystrokes("ctrl-o");
-    cx.run_until_parked();
-    assert_eq!((fake.summoned.get(), cx.windows().len()), (0, 1));
-    assert!(board.update(cx, |b, _| b.said.clone().unwrap().1));
+    press("ctrl-t", &board, cx);
+    assert!(said(&board, cx).1, "what cannot be kept is said");
 }

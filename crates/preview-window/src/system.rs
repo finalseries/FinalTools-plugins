@@ -38,6 +38,7 @@ pub fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
+/// When it is now, as [`crate::Order::Show`] counts.
 pub fn tick() -> u32 {
     // SAFETY: only asks.
     unsafe { GetTickCount() }

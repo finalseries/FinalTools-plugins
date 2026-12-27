@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+use crate::strip::Act;
 use crate::wire::{HEADER, MAX_JSON, MAX_PAYLOAD};
 #[cfg(test)]
 use crate::API;
@@ -24,10 +25,30 @@ pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToProcess {
-    /// The first message. `data_dir` is the plug-in's own folder, there already.
-    Hello { api: u32, data_dir: String, dark: bool },
+    /// The first message. `data_dir` is the plug-in's own folder, there already. `gauges`: this host takes
+    /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it. `strip`: so
+    /// with [`crate::protocol::FromPlugin::Strip`]. `hosted`: so with [`crate::ui::Kind::Window`] and
+    /// [`crate::protocol::FromPlugin::Front`]. `host`: the number of the host's process, which alone is then let come to the front.
+    Hello {
+        api: u32,
+        data_dir: String,
+        dark: bool,
+        #[serde(default)]
+        gauges: bool,
+        #[serde(default)]
+        strip: bool,
+        #[serde(default)]
+        hosted: bool,
+        #[serde(default)]
+        host: u32,
+    },
     /// The person changed the theme.
     Theme { dark: bool },
+    /// The input window came up, with the plug-in's gauges in it or its strip over it: the time to see whether they are still right. The SDK
+    /// from before it passes it over.
+    Shown,
+    /// The person did this on the plug-in's strip, which offered it.
+    Strip(Act),
     /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
     Quit,
 }
@@ -126,7 +147,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true }, ToProcess::Theme { dark: false }, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, hosted: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

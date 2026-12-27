@@ -74,6 +74,7 @@ mod tests {
         let cases = [
             ("", Typed::Nothing),
             ("  ", Typed::Nothing),
+            ("%", Typed::Nothing),
             ("30", Typed::To(30)),
             (" 30 % ", Typed::To(30)),
             ("0", Typed::To(0)),
@@ -95,16 +96,11 @@ mod tests {
             assert_eq!(read(text), to, "{text:?}");
         }
         let unclear = [
-            "101", "-101", "-0", "+", "%", "1000", "3a", "--5", "3 0", "1.5", "三十", "٣", "hz",
-            "0hz", "-60hz", "1000hz", "hdr2", "h",
+            "101", "-101", "-0", "+", "1000", "3a", "--5", "3 0", "1.5", "三十", "٣", "hz", "0hz",
+            "-60hz", "1000hz", "hdr2", "h",
         ];
         for text in unclear {
-            let expected = if text == "%" {
-                Typed::Nothing
-            } else {
-                Typed::Unclear
-            };
-            assert_eq!(read(text), expected, "{text:?}");
+            assert_eq!(read(text), Typed::Unclear, "{text:?}");
         }
     }
 }

@@ -168,13 +168,7 @@ mod tests {
         let path = folder.0.join("a");
         std::fs::write(&path, b"one").unwrap();
         let path = path.as_os_str();
-        let facts = win::facts(&win::open_facts(path).unwrap(), false).unwrap();
-        let mark = Mark {
-            size: facts.size,
-            created: facts.created,
-            modified: facts.modified,
-            ..Mark::default()
-        };
+        let mark = mark_of(path);
         let entry = win::entry(path).unwrap();
         assert_eq!(by_entry(&entry, &mark), Look::Same);
         for other in [

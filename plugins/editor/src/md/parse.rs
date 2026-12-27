@@ -275,33 +275,17 @@ impl<'a> Reader<'a> {
     }
 
     fn top(&mut self) -> Vec<Block> {
-        let mut out = Vec::new();
-        let mut from = self.front;
-        if from > 0 {
-            let span = 0..self.text[..from].trim_end().len();
-            out.push(Block {
-                kind: Kind::Raw(self.text[span.clone()].into()),
-                span: Span(span),
-            });
+        let text = self.text;
+        let raw = |span: Range<usize>| Block {
+            kind: Kind::Raw(text[span.clone()].into()),
+            span: Span(span),
+        };
+        let mut out = self
+            .blocks(0..self.events.len(), &[], self.front, text.len())
+            .unwrap_or_else(|_| vec![raw(self.front..text.len())]);
+        if self.front > 0 {
+            out.insert(0, raw(0..text[..self.front].trim_end().len()));
         }
-        let mut i = 0;
-        while i < self.events.len() {
-            let next = self.after(i, self.events.len());
-            let mut taken = Vec::new();
-            let fits = self.block(i..next, &[], from, &mut taken).is_ok();
-            let span = self.lines(i..next, &[], from);
-            if !fits {
-                taken = vec![Block {
-                    kind: Kind::Raw(self.text[span.clone()].into()),
-                    span: Span(span.clone()),
-                }];
-            }
-            self.between(from, span.start, &[], &mut out).ok();
-            out.append(&mut taken);
-            from = span.end;
-            i = next;
-        }
-        self.between(from, self.text.len(), &[], &mut out).ok();
         out
     }
 
@@ -429,6 +413,9 @@ impl<'a> Reader<'a> {
 
     /// Source without the marks of the blocks around it.
     fn bare(&self, span: Range<usize>, around: &[Around]) -> Result<String, Unfit> {
+        if around.is_empty() {
+            return Ok(self.text[span].into());
+        }
         let mut out = String::new();
         let mut at = span.start;
         loop {
@@ -506,7 +493,10 @@ impl<'a> Reader<'a> {
             let span = self.lines(i..next, around, from);
             self.between(from, span.start, around, &mut out)?;
             let mut taken = Vec::new();
-            if self.block(i..next, around, from, &mut taken).is_err() {
+            if self
+                .block(i..next, around, span.clone(), &mut taken)
+                .is_err()
+            {
                 taken = vec![Block {
                     kind: Kind::Raw(self.bare(span.clone(), around)?),
                     span: Span(span.clone()),
@@ -524,10 +514,9 @@ impl<'a> Reader<'a> {
         &mut self,
         events: Range<usize>,
         around: &[Around],
-        from: usize,
+        span: Range<usize>,
         out: &mut Vec<Block>,
     ) -> Result<(), Unfit> {
-        let span = self.lines(events.clone(), around, from);
         let inner = events.start + 1..events.end.saturating_sub(1);
         let first = self.events[events.start].0.clone();
         let kind = match first {
@@ -636,18 +625,15 @@ impl<'a> Reader<'a> {
         while i < inner.end {
             let end = self.ends[i];
             let span = self.lines(i..end + 1, around, from);
-            if items.is_empty() {
-                from = whole.start;
-            } else {
+            if !items.is_empty() {
                 // A definition between two items has no block of its own here.
                 let mut lost = Vec::new();
                 self.between(from, span.start, around, &mut lost)?;
                 if !lost.is_empty() {
                     return Err(Unfit);
                 }
-                from = span.start;
             }
-            let item = self.item(i + 1..end, around, from.max(span.start)..span.end)?;
+            let item = self.item(i + 1..end, around, span.clone())?;
             from = span.end;
             items.push(item);
             i = end + 1;
@@ -846,7 +832,6 @@ impl<'a> Reader<'a> {
                         ..
                     } => {
                         let source = &self.text[range.clone()];
-                        let from = out.len();
                         under.link = Some(Link {
                             href: dest_url.to_string(),
                             title: title.to_string(),
@@ -861,7 +846,6 @@ impl<'a> Reader<'a> {
                             if source.contains('\n') {
                                 return Err(Unfit);
                             }
-                            out.truncate(from);
                             out.push(raw(source.into()));
                         } else {
                             if link_type != LinkType::Inline && !source.contains('\n') {
@@ -925,13 +909,7 @@ pub fn bare_runs(runs: &[Inline], outer: &Marks) -> Vec<Inline> {
         run.marks.italic &= !outer.italic;
         run.marks.strike &= !outer.strike;
     }
-    match canon(vec![Block::new(Kind::Paragraph(runs))]).pop() {
-        Some(Block {
-            kind: Kind::Paragraph(runs),
-            ..
-        }) => runs,
-        _ => Vec::new(),
-    }
+    lines(runs)
 }
 
 fn inline(event: &Event) -> bool {

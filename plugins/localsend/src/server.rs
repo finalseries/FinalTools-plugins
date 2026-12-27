@@ -34,7 +34,7 @@ const TRIES: u8 = 3;
 /// How long an accepted transfer may be without any file coming.
 const IDLE: Duration = Duration::from_secs(60);
 const LOOK: Duration = Duration::from_millis(500);
-/// How often the panel hears of a file on its way.
+/// How often the window hears of a file on its way.
 const FRAME: Duration = Duration::from_millis(120);
 
 /// There is room for one transfer to this device at a time, as with the other LocalSend programs.
@@ -58,6 +58,8 @@ pub struct Session {
     /// Where the sender listens itself.
     back: (Address, Option<String>),
     files: BTreeMap<String, Part>,
+    /// Pending or coming, including files that may be retried.
+    remaining: usize,
     root: PathBuf,
     /// The new folders the sent ones became.
     folders: Arc<Mutex<BTreeMap<String, PathBuf>>>,
@@ -156,7 +158,7 @@ impl Server {
                 std::thread::spawn(move || {
                     let _one = one;
                     if let (Ok(tls), Ok(from)) = (ServerConnection::new(config), tcp.peer_addr()) {
-                        let conn = Conn::Server(Box::new(StreamOwned::new(tls, tcp)));
+                        let conn = Conn::Server(Box::new(StreamOwned::new(tls, tcp.into())));
                         let wire = BufReader::with_capacity(16 << 10, conn);
                         let _ = Visit {
                             hub,
@@ -241,11 +243,9 @@ impl Visit {
             200 => "OK",
             204 => "No Content",
             400 => "Bad Request",
-            401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             409 => "Conflict",
-            413 => "Content Too Large",
             422 => "Unprocessable Content",
             _ => "Internal Server Error",
         };
@@ -274,7 +274,7 @@ impl Visit {
             tls.conn.send_close_notify();
             tls.flush()?;
         }
-        let mut tcp = conn.tcp();
+        let mut tcp = conn.tcp().clone();
         tcp.shutdown(std::net::Shutdown::Write)?;
         tcp.set_read_timeout(Some(Duration::from_secs(1)))?;
         let (by, mut waste) = (Instant::now() + Duration::from_secs(2), vec![0; PIECE]);
@@ -530,7 +530,7 @@ impl Visit {
                     fingerprint: fingerprint.clone(),
                     alias: who.clone(),
                 });
-                self.hub.store.keep(&state.settings);
+                self.hub.save_settings(state);
             }
             let transfer = state.add(transfer);
             state.follow(card, transfer, &who, look, shown.is_some());
@@ -539,6 +539,7 @@ impl Visit {
                 ip: self.ip,
                 transfer,
                 back: (back, shown),
+                remaining: files.len(),
                 files,
                 root: folder(&state.settings),
                 folders: Arc::default(),
@@ -765,6 +766,9 @@ impl Drop for Told {
                 Came::Damaged if part.tries < TRIES => PartStage::Pending,
                 _ => PartStage::Lost,
             };
+            if matches!(part.stage, PartStage::Here | PartStage::Lost) {
+                open.remaining -= 1;
+            }
             let id = open.transfer;
             let mut at = None;
             if let Came::Whole(path) = &self.came {
@@ -786,12 +790,24 @@ fn finish(state: &mut crate::hub::State, anyway: bool) {
     let Slot::Open(open) = &state.slot else {
         return;
     };
-    let count = |stage| open.files.values().filter(|p| p.stage == stage).count();
-    let left = count(PartStage::Pending) + count(PartStage::Coming);
-    if left > 0 && !anyway {
+    #[cfg(test)]
+    {
+        // Compare with the original scan before either returning or dropping the session.
+        let count = |stage| open.files.values().filter(|p| p.stage == stage).count();
+        assert_eq!(
+            open.remaining,
+            count(PartStage::Pending) + count(PartStage::Coming)
+        );
+    }
+    if open.remaining > 0 && !anyway {
         return;
     }
-    let (id, all, here) = (open.transfer, open.files.len(), count(PartStage::Here));
+    let (id, all) = (open.transfer, open.files.len());
+    let here = open
+        .files
+        .values()
+        .filter(|p| p.stage == PartStage::Here)
+        .count();
     // Not by [`Slot::take`]: the answer to the last file is still to go out on its connection.
     state.slot = Slot::Free;
     let Some(transfer) = state.transfer(id) else {

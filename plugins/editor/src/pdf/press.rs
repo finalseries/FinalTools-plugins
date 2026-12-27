@@ -11,7 +11,7 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings};
 
-use super::paper::Source;
+use super::paper::{Leaf, Source};
 use super::read::{Index, Text};
 
 /// How many threads draw. Each knows the fonts it has seen.
@@ -37,17 +37,20 @@ pub enum Done {
     /// The pixels: blue, green, red and one more.
     Drawn(Shot, Vec<u8>),
     Read(u64, Text, Index),
+    Failed(Key),
+    Unavailable,
 }
 
 struct Queue {
     jobs: VecDeque<Job>,
     /// What the threads are doing.
     busy: Vec<Option<Key>>,
+    failed: HashSet<Key>,
     over: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
+pub enum Key {
     Draw(Shot),
     Read(u64),
 }
@@ -77,32 +80,65 @@ pub struct Press(Arc<Shared>);
 impl Press {
     /// Begins to work. `done` is called from the threads.
     pub fn new(file: Arc<Pdf>, done: impl Fn(Done) + Send + Sync + 'static) -> Press {
+        Self::start(file, done, |work| {
+            std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn(work)
+                .is_ok()
+        })
+    }
+
+    fn start(
+        file: Arc<Pdf>,
+        done: impl Fn(Done) + Send + Sync + 'static,
+        mut spawn: impl FnMut(Box<dyn FnOnce() + Send>) -> bool,
+    ) -> Press {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue {
                 jobs: VecDeque::new(),
-                busy: vec![None; THREADS],
+                busy: Vec::new(),
+                failed: HashSet::new(),
                 over: false,
             }),
             more: Condvar::new(),
         });
         let done = Arc::new(done);
-        for nth in 0..THREADS {
-            let (shared, file, done) = (shared.clone(), file.clone(), done.clone());
+        for _ in 0..THREADS {
+            let nth = shared.lock().busy.len();
+            let (worker, file, done) = (shared.clone(), file.clone(), done.clone());
             let work = move || {
-                while !run(nth, &shared, &file, &*done) {}
+                while !run(nth, &worker, &file, &*done) {}
             };
-            // Without a thread nothing would be shown; there is nothing else to do about it.
-            let _ = std::thread::Builder::new().stack_size(16 << 20).spawn(work);
+            if spawn(Box::new(work)) {
+                shared.lock().busy.push(None);
+            }
+        }
+        if shared.lock().busy.is_empty() {
+            done(Done::Unavailable);
         }
         Press(shared)
+    }
+
+    pub fn can_search(&self, pages: &[Leaf]) -> bool {
+        let queue = self.0.lock();
+        !queue.busy.is_empty()
+            && (queue.failed.is_empty()
+                || !pages
+                    .iter()
+                    .any(|p| queue.failed.contains(&Key::Read(p.rev))))
     }
 
     /// Says what is wanted now, the most urgent first. What was wanted before and has not begun is left.
     pub fn want(&self, jobs: Vec<Job>) {
         let mut queue = self.0.lock();
+        if queue.busy.is_empty() {
+            return;
+        }
         // What is asked for twice is done once.
         let mut known: HashSet<Key> = queue.busy.iter().flatten().copied().collect();
-        let new = jobs.into_iter().filter(|j| known.insert(j.key()));
+        let new = jobs
+            .into_iter()
+            .filter(|j| !queue.failed.contains(&j.key()) && known.insert(j.key()));
         queue.jobs = new.collect();
         drop(queue);
         self.0.more.notify_all();
@@ -154,15 +190,17 @@ fn run(nth: usize, shared: &Shared, file: &Pdf, done: &dyn Fn(Done)) -> bool {
                 Done::Read(*rev, text, index)
             }
         });
-        let made = std::panic::catch_unwind(work).unwrap_or_else(|_| match &job {
-            Job::Draw(shot, _) => {
-                let size = shot.area.2 as usize * shot.area.3 as usize * 4;
-                Done::Drawn(*shot, vec![255; size])
-            }
-            Job::Read(rev, _) => Done::Read(*rev, Text::default(), Index::default()),
+        let made = std::panic::catch_unwind(work).unwrap_or_else(|_| {
+            shared.lock().failed.insert(job.key());
+            Done::Failed(job.key())
         });
+        let failed = matches!(made, Done::Failed(_));
         done(made);
         shared.lock().busy[nth] = None;
+        if failed {
+            // Discard caches that may have been left half updated.
+            return false;
+        }
     }
     false
 }
@@ -189,4 +227,67 @@ fn draw<'a>(page: &'a Page<'a>, cache: &RenderCache<'a>, shot: Shot) -> Vec<u8> 
         pixel[3] = 255;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::pdf::{tests::sample, Paper};
+
+    #[test]
+    fn no_workers_reports_failure_and_never_queues_jobs() {
+        let paper = Paper::open(sample(&[""], 0)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let press = Press::start(paper.file(), move |done| tx.send(done).unwrap(), |_| false);
+        assert!(matches!(rx.try_recv(), Ok(Done::Unavailable)));
+        press.want(vec![Job::Read(0, Source::File(0))]);
+        assert!(press.0.lock().jobs.is_empty());
+        assert!(!press.can_search(paper.leaves()));
+    }
+
+    #[test]
+    fn a_single_worker_reports_panics_and_continues_with_other_pages() {
+        let paper = Paper::open(sample(&["", ""], 0)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut first = true;
+        let press = Press::start(
+            paper.file(),
+            move |done| tx.send(done).unwrap(),
+            |work| {
+                !std::mem::take(&mut first)
+                    && std::thread::Builder::new()
+                        .stack_size(16 << 20)
+                        .spawn(work)
+                        .is_ok()
+            },
+        );
+        let rev = paper.leaves()[0].rev;
+        let other = paper.leaves()[1].rev;
+        let shot = Shot {
+            rev,
+            scale: 1000,
+            area: (0, 0, 1, 1),
+        };
+        // Out-of-range source pages panic in both worker paths.
+        let bad = || {
+            vec![
+                Job::Read(rev, Source::File(2)),
+                Job::Draw(shot, Source::File(2)),
+            ]
+        };
+        let mut jobs = bad();
+        jobs.push(Job::Read(other, Source::File(1)));
+        press.want(jobs);
+        let next = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(next(), Done::Failed(Key::Read(r)) if r == rev));
+        assert!(matches!(next(), Done::Failed(Key::Draw(s)) if s == shot));
+        assert!(matches!(next(), Done::Read(r, ..) if r == other));
+        assert!(!press.can_search(paper.leaves()));
+        assert!(press.can_search(&paper.leaves()[1..]));
+        press.want(bad());
+        assert!(press.0.lock().jobs.is_empty());
+    }
 }

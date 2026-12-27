@@ -68,8 +68,7 @@ impl Before {
 
     /// `found` is where the focus was when the key was heard. To be asked a little later, when what the key did is known.
     pub fn meant(&self, key: Tick, found: Focus) -> Meant {
-        // Not before the key for certain. What is long ago seems to be yet to come once the clock is half way round.
-        let close = |at: Tick| (-KEPT..=STEP).contains(&since(at, key));
+        let close = |at| near_key(at, key);
         if self.menu.is_some_and(close) {
             return Meant::Other;
         }
@@ -98,6 +97,11 @@ impl Before {
     pub fn forget(&mut self) {
         *self = Before::default();
     }
+}
+
+/// Not before the key for certain. What is long ago seems to be yet to come once the clock is half way round.
+pub fn near_key(at: Tick, key: Tick) -> bool {
+    (-KEPT..=STEP).contains(&since(at, key))
 }
 
 /// How long `then` was before `now`; less than none if after.
@@ -175,9 +179,19 @@ mod tests {
     }
 
     #[test]
+    fn changes_close_to_a_key_can_straddle_the_clock_wrapping() {
+        let key = 0_u32;
+        assert!(near_key(key.wrapping_sub(16), key));
+        assert!(!near_key(key.wrapping_sub(17), key));
+        assert!(near_key(5_000, key));
+        assert!(!near_key(5_001, key));
+    }
+
+    #[test]
     fn what_was_weeks_ago_is_over() {
         for ago in [1 << 31, (1 << 31) + 1, 3 << 30] {
             let then = KEY.wrapping_sub(ago);
+            assert!(!near_key(then, KEY));
             let mut before = Before::default();
             before.moved(then, HERE);
             before.menu_closed(then);
