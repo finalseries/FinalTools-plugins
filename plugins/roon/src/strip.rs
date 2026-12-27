@@ -301,21 +301,23 @@ pub fn did(player: &mut Player, act: &Act) {
             _ => {}
         },
         Act::ItemSet { item, value, done } => {
-            // Rounded on the way: what is a step here may be a hair less there.
-            let part = f64::from(value.saturating_add(1)) / f64::from(STEPS);
             let zone = own(item, "z");
             let output = match &zone {
                 Some(zone) => only(player, zone),
                 None => own(item, "main").or_else(|| own(item, "o")),
             };
             if let Some(output) = output {
-                player.hold_in(zone.as_deref(), &output, part);
+                let zone = zone.as_deref();
+                let volume = player.volume(zone, &output);
+                let muted = volume.and_then(|v| v.muted) == Some(true);
+                // The step next to it: the place of one, rounded to a whole number, may be a hair under it.
+                let half = volume.and_then(|v| v.step_part()).unwrap_or_default() / 2.0;
+                let part = f64::from(*value) / f64::from(STEPS) + half;
+                let held = player.hold_in(zone, &output, part);
                 if *done {
                     player.let_go();
                     // Who sets how loud it is wants to hear it.
-                    let all = player.view().zones();
-                    let volume = all.and_then(|z| z.output(&output)?.volume.as_ref());
-                    if volume.and_then(|v| v.muted) == Some(true) {
+                    if held && muted {
                         let on = false;
                         player.order(Order::Mute { output, on });
                     }

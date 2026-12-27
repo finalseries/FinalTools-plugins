@@ -579,10 +579,57 @@ mod tests {
         ordered(&orders);
         did(&mut p, &set("main-o1", value.saturating_sub(wheel)));
         assert!(matches!(ordered(&orders)[..], [Order::Volume { to, .. }] if to == 0.0));
-        let volume = p.view().zones().unwrap().output("o1").unwrap();
-        let volume = volume.volume.as_ref().unwrap();
-        let part = f64::from(value + wheel + 1) / f64::from(STEPS);
-        assert_eq!(volume.at(part), Some(2.0));
+        let (mut p, orders) = player(json!([with(
+            1,
+            "playing",
+            json!([output("o1", steps_of(3, 3))])
+        )]));
+        ordered(&orders);
+        did(&mut p, &set("main-o1", STEPS - wheel));
+        assert!(matches!(ordered(&orders)[..], [Order::Volume { to, .. }, ..] if to == 2.0));
+    }
+
+    fn steps_of(max: u32, value: u32) -> Value {
+        json!({"type": "number", "min": 0, "max": max, "value": value, "step": 1, "is_muted": true})
+    }
+
+    #[test]
+    fn a_place_on_the_slider_is_the_step_next_to_it_from_end_to_end() {
+        let all = [
+            (1000, 0, 0.0),
+            (1000, 1, 1.0),
+            (1000, 500, 500.0),
+            (1000, 1000, 1000.0),
+            (2000, 0, 0.0),
+            (2000, 1000, 2000.0),
+            (45, 44, 2.0),
+            (45, 22, 1.0),
+        ];
+        for (max, value, to) in all {
+            let zone = with(1, "playing", json!([output("o1", steps_of(max, max / 3))]));
+            let (mut p, orders) = player(json!([zone]));
+            ordered(&orders);
+            let is = Act::ItemSet {
+                item: "main-o1".into(),
+                value,
+                done: false,
+            };
+            did(&mut p, &is);
+            let held = p.held_at();
+            assert_eq!(held, Some(to), "{value} of {max}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_set_stays_muted() {
+        // It says neither how loud it is nor how loud it can be.
+        let blind = json!({"type": "incremental", "is_muted": true});
+        let zone = with(1, "playing", json!([output("o1", blind)]));
+        let (mut p, orders) = player(json!([zone]));
+        ordered(&orders);
+        did(&mut p, &set("main-o1", 300));
+        let done = ordered(&orders);
+        assert!(done.is_empty(), "{done:?}");
     }
 
     #[test]

@@ -602,7 +602,7 @@ impl Player {
     }
 
     /// The same of another zone, which has it still.
-    fn volume(&self, zone: Option<&str>, output: &str) -> Option<&Volume> {
+    pub fn volume(&self, zone: Option<&str>, output: &str) -> Option<&Volume> {
         let Some(zone) = zone else {
             return self.own(output)?.volume.as_ref();
         };
@@ -653,10 +653,10 @@ impl Player {
         self.hold_in(None, output, part);
     }
 
-    /// The same as with [`Self::nudge_in`].
-    pub fn hold_in(&mut self, zone: Option<&str>, output: &str, part: f64) {
+    /// The same as with [`Self::nudge_in`]. Whether there is a volume to be held.
+    pub fn hold_in(&mut self, zone: Option<&str>, output: &str, part: f64) -> bool {
         let Some(to) = self.volume(zone, output).and_then(|v| v.at(part)) else {
-            return;
+            return false;
         };
         match &mut self.held {
             Some(held) if held.output == output && !held.free => held.to = to,
@@ -671,6 +671,7 @@ impl Player {
             }
         }
         self.follow();
+        true
     }
 
     /// Goes on towards where the volume is held: down at once, up bit by bit. To be called again while [`Self::holds`].
@@ -710,6 +711,12 @@ impl Player {
             }
             self.send(&output, to);
         }
+    }
+
+    /// Where to.
+    #[cfg(test)]
+    pub fn held_at(&self) -> Option<f64> {
+        self.held.as_ref().map(|h| h.to)
     }
 
     pub fn holds(&self) -> bool {
