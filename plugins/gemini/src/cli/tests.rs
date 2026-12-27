@@ -24,6 +24,16 @@ fn offer(id: &str, name: &str) -> Offer {
     }
 }
 
+#[test]
+fn only_the_display_of_an_error_is_shortened() {
+    let full = "錯".repeat(200);
+    assert_eq!(wrong(&format!("{full} QuOtA")), Lost::Spent);
+    assert_eq!(wrong(&format!("{full} quota LOGIN")), Lost::SignedOut);
+    assert_eq!(wrong(&format!("{full}\0 \n")), Lost::Said(full.clone()));
+    assert_eq!(wrong(&format!("{full}🦀")), Lost::Said(format!("{full}…")));
+    assert_eq!(wrong(" \tA\u{3000}\0  B\n"), Lost::Said("A  B".into()));
+}
+
 /// As the programs of 2026-12-27 said it.
 #[test]
 fn claude_code_is_understood() {
