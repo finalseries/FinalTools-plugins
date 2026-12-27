@@ -1094,7 +1094,10 @@ impl Board {
         if lines.is_empty() {
             lines.push(note("没有播放区域", "Roon 里没有可用的音箱").into_any_element());
         }
-        let high = window.viewport_size().height - px(96.);
+        let here = live.then(|| div().child(rule()).child(self.here_line(cx)));
+        // Under the list, which is as high as it may be.
+        let under = if here.is_some() { 64. } else { 0. };
+        let high = window.viewport_size().height - px(96. + under);
         self.places_sheet(window, cx)
             .child(
                 div()
@@ -1113,6 +1116,7 @@ impl Board {
                     .gap(px(2.))
                     .children(lines),
             )
+            .children(here)
             .into_any_element()
     }
 }

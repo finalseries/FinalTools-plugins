@@ -375,6 +375,12 @@ impl Board {
                 }
             }
         }
+        if live {
+            if !lines.is_empty() {
+                lines.push(rule().into_any_element());
+            }
+            lines.push(self.here_line(cx));
+        }
         let high = window.viewport_size().height - px(76.);
         sheet()
             .left(px(12.))
