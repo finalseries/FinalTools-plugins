@@ -157,15 +157,12 @@ pub fn play(desk: &Shared) {
 }
 
 /// Plays as long as the rate stays the same and the output is the one Windows has chosen. What that has in hand is always
-/// heard to its end, unless the output goes away: then it is a tenth of a second.
+/// heard to its end; when the output goes away before that, by the next one.
 fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
     let mut out = Out::open(all, rate)?;
     let (mut looked, mut leaves) = (Instant::now(), false);
     loop {
         let waiting = out.waiting()?;
-        if leaves && waiting == 0 {
-            return Ok(());
-        }
         let mut fill = Fill::Nothing;
         let free = if leaves { 0 } else { out.size - waiting };
         if free == 0 {
@@ -176,6 +173,9 @@ fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
                 (fill, count) = desk.fill(rate, waiting, to);
                 count
             })?;
+        }
+        if leaves && waiting == 0 {
+            return Ok(());
         }
         match fill {
             Fill::Music => out.go(true)?,

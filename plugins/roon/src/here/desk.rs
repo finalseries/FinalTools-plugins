@@ -1,6 +1,7 @@
 //! What the three who play a song share: the one who speaks with the server, the one who fetches the song, and the one who
 //! hands it to Windows.
 
+use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
 use std::sync::mpsc::Sender;
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -90,7 +91,13 @@ struct Desk {
     loud: Frame,
     /// As it was heard last: a jump would click.
     now: Frame,
+    /// Frames the output has in hand, or had when it went away.
     waiting: u32,
+    /// These, and how many of the last of them are to be given to another output first.
+    hand: VecDeque<Frame>,
+    again: usize,
+    /// The rate of the last output.
+    rate: u32,
     cut: bool,
     late: bool,
     closed: bool,
@@ -123,6 +130,9 @@ impl Shared {
                 loud: [1.0; 2],
                 now: [0.0; 2],
                 waiting: 0,
+                hand: VecDeque::new(),
+                again: 0,
+                rate: 0,
                 cut: false,
                 late: false,
                 closed: false,
@@ -195,6 +205,8 @@ impl Shared {
         desk.tape.clear();
         (desk.begins, desk.at) = (None, None);
         (desk.silence, desk.skip, desk.waiting) = Default::default();
+        desk.hand.clear();
+        desk.again = 0;
         (desk.runs, desk.paused, desk.cut) = (false, false, true);
         desk.stops += 1;
         self.bell.notify_all();
@@ -273,10 +285,10 @@ impl Shared {
             self.start(&mut desk, true);
         } else {
             desk.tape.broke();
-            // What came of it is still heard.
+            // What came of it is still heard, when that is not up to the server.
             match desk.tape.next() {
-                Next::Over => desk.begins = None,
-                _ => self.start(&mut desk, true),
+                Next::Some(_) if !desk.held => self.start(&mut desk, true),
+                _ => desk.begins = None,
             }
         }
         let event = if good { b"STMd" } else { b"STMn" };
@@ -304,12 +316,16 @@ impl Shared {
     /// Waits until there is something to be heard, and tells its rate; none when it is over for good.
     pub fn wanted(&self) -> Option<u32> {
         let mut desk = lock(&self.desk);
+        // An output that went away had this in hand, and nobody heard it.
+        desk.again = desk.hand.len();
         loop {
             if desk.closed {
                 return None;
             }
-            // An output that went away took what it had in hand with it.
-            (desk.cut, desk.waiting) = (false, 0);
+            desk.cut = false;
+            if desk.runs && desk.again > 0 {
+                return Some(desk.rate);
+            }
             if desk.runs {
                 match desk.next() {
                     Next::Some(rate) => return Some(rate),
@@ -354,18 +370,37 @@ impl Shared {
     pub fn fill(&self, rate: u32, waiting: u32, to: &mut [Frame]) -> (Fill, usize) {
         let mut desk = lock(&self.desk);
         let desk = &mut *desk;
+        desk.rate = rate;
+        // What is not in hand any more was heard.
+        let kept = waiting as usize + desk.again;
+        desk.hand.drain(..desk.hand.len().saturating_sub(kept));
+        desk.waiting = kept as u32;
+        if desk.again > 0 && desk.runs && !desk.cut && !desk.closed {
+            let from = desk.hand.len() - desk.again;
+            let count = desk.again.min(to.len());
+            for (to, frame) in to.iter_mut().zip(desk.hand.range(from..)) {
+                *to = *frame;
+            }
+            desk.again -= count;
+            return (Fill::Music, count);
+        }
+        let (fill, count) = self.next(desk, rate, waiting, to);
+        desk.hand.extend(&to[..count]);
+        desk.waiting += count as u32;
+        (fill, count)
+    }
+
+    fn next(&self, desk: &mut Desk, rate: u32, waiting: u32, to: &mut [Frame]) -> (Fill, usize) {
         if desk.closed {
             return (Fill::Close, 0);
         }
         if desk.cut {
             return (Fill::Drop, 0);
         }
-        desk.waiting = waiting;
         if !desk.runs {
             return (Fill::Hold, 0);
         }
         let frames = |ms: u32| (u64::from(ms) * u64::from(rate) / 1000) as usize;
-        let mut count = 0;
         // Silence is what the output is given already.
         if let Some(at) = desk.at.filter(|_| !to.is_empty()) {
             let left = at.wrapping_sub(self.clock());
@@ -374,7 +409,7 @@ impl Shared {
                 desk.at = None;
             } else {
                 let wanted = frames(left).saturating_sub(waiting as usize);
-                count = wanted.min(to.len());
+                let count = wanted.min(to.len());
                 if count > 0 || wanted == 0 && waiting > 0 {
                     if wanted <= to.len() {
                         desk.at = None;
@@ -385,8 +420,8 @@ impl Shared {
             }
         }
         let silence = desk.silence.at(rate);
-        count = count.max((*silence).min(to.len()));
-        *silence -= count.min(*silence);
+        let mut count = (*silence).min(to.len());
+        *silence -= count;
         while count < to.len() {
             match desk.next() {
                 Next::Some(r) if r == rate => {
@@ -438,7 +473,6 @@ impl Shared {
                 }
             }
         }
-        desk.waiting = waiting + count as u32;
         self.bell.notify_all();
         let heard = count > 0 || waiting > 0;
         (if heard { Fill::Music } else { Fill::Nothing }, count)
@@ -645,6 +679,33 @@ mod tests {
     }
 
     #[test]
+    fn what_an_output_had_in_hand_when_it_went_away_is_heard_by_the_next() {
+        let mut test = Test::new();
+        test.song(true, 4800);
+        loud(&test);
+        test.fill(480, 0);
+        // With some silence in between, as it was given.
+        test.desk.pause(1);
+        assert_eq!(test.fill(100, 300).1[47..50], [0.0, 480.0, 481.0]);
+        assert_eq!(test.fill(0, 350).0, Fill::Music);
+        let heard = test.desk.state().heard;
+        assert_eq!(test.desk.wanted(), Some(RATE));
+        assert_eq!(test.desk.state().heard, heard);
+        // It is given in two pieces, and what is new comes after that.
+        let first = test.fill(300, 0).1;
+        assert_eq!((first.len(), first[0], first[249]), (300, 230.0, 479.0));
+        let more = test.fill(300, 290).1;
+        assert_eq!((more.len(), more[0], more[49]), (50, 482.0, 531.0));
+        assert_eq!(test.fill(10, 340).1[0], 532.0);
+        // One that has nothing more in hand is not made up for.
+        test.fill(0, 0);
+        test.desk.pause(0);
+        test.desk.go(0);
+        assert_eq!(test.desk.wanted(), Some(RATE));
+        assert_eq!(test.fill(10, 0).1[0], 542.0);
+    }
+
+    #[test]
     fn what_is_left_out_is_as_long_at_another_rate() {
         let mut span = Span::default();
         span.add(100);
@@ -674,6 +735,11 @@ mod tests {
         test.begin(false);
         test.desk.whole(test.turn, false);
         assert_eq!(test.events(), ["STMn"]);
+        test.begin(false);
+        lock(&test.desk.desk).begins = Some((1000, false));
+        test.puts(0, 10);
+        test.desk.whole(test.turn, false);
+        assert_eq!(test.events(), ["STMn"], "it is not up to be started");
         test.begin(true);
         test.puts(0, 10);
         test.desk.whole(test.turn, false);

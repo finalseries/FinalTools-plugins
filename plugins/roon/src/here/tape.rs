@@ -57,10 +57,14 @@ impl Tape {
         }
     }
 
-    /// No more of the song comes. One of which nothing came was none.
+    /// No more of the song comes. One of which nothing came was none; nor is one that is held, for which the word may never
+    /// come now.
     pub fn broke(&mut self) {
         self.whole();
-        self.songs.pop_back_if(|s| s.left == 0 && s.given == 0);
+        let none = |s: &mut Song| s.held || s.left == 0 && s.given == 0;
+        if let Some(song) = self.songs.pop_back_if(none) {
+            self.frames.truncate(self.frames.len() - song.left);
+        }
     }
 
     /// No song is held any more.
@@ -185,6 +189,10 @@ mod tests {
         // One of which nothing came is in nobody's way.
         tape.song(1000, true);
         tape.broke();
+        tape.song(1000, true);
+        tape.add(&[[0.5; 2]; 3]);
+        tape.broke();
+        assert_eq!(tape.len(), 0);
         tape.song(1000, false);
         tape.add(&[[0.5; 2]; 5]);
         tape.broke();
