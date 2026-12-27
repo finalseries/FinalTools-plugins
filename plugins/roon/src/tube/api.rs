@@ -722,10 +722,16 @@ fn plain(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+/// What is before and after each word for that somebody else sings along, of a text in small letters.
+fn by_guests(text: &str) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let parts = words.split(|w| matches!(*w, "feat" | "feat." | "ft" | "ft." | "featuring"));
+    parts.map(|p| p.join(" ")).collect()
+}
+
 /// Each of 「周杰伦, 费玉清」 and 「A & B feat. C」.
 fn musicians(all: &str) -> Vec<String> {
-    let all = all.to_lowercase();
-    let all = all.replace(" feat. ", ",").replace(" ft. ", ",");
+    let all = by_guests(&all.to_lowercase()).join(",");
     let each = all.split([',', '，', '、', '&', '/', ';', '·']).map(plain);
     each.filter(|m| !m.is_empty()).collect()
 }
@@ -758,14 +764,13 @@ fn is_named(called: &str, title: &str, by: &[String]) -> bool {
     let called = crate::win::in_script(&called.to_lowercase(), true);
     // The parts of 「don't」 belong together.
     let called = called.replace(['\'', '’'], "");
-    let called = called.replace(" feat ", " feat. ").replace(" ft ", " ft. ");
     // What the title has itself, as 「24/7」 does, does not end it.
     let within = |c: char| WITHIN.contains(c) || title.contains(c);
     let marks = |c: char| !c.is_alphanumeric() && !c.is_whitespace() && !within(c);
     let parts = called.split(marks).flat_map(|p| p.split(" - "));
-    let mut parts = parts.flat_map(|p| p.split(" feat.").flat_map(|p| p.split(" ft.")));
+    let mut parts = parts.flat_map(by_guests);
     // A title may have such words too.
-    parts.any(|part| is_part(part, &whole, by, &NOISE) || is_part(part, &whole, by, &[]))
+    parts.any(|part| is_part(&part, &whole, by, &NOISE) || is_part(&part, &whole, by, &[]))
 }
 
 /// Whether this is the title, without who sings and these words, or has it beside the name in another language.
@@ -901,6 +906,17 @@ pub mod tests {
                 "Mark Ronson & Bruno Mars",
             ),
             ("Mark Ronson - Uptown Funk ft Bruno Mars", "Uptown Funk", "Mark Ronson"),
+            (
+                "Mark Ronson - Uptown Funk featuring Bruno Mars",
+                "Uptown Funk",
+                "Mark Ronson",
+            ),
+            (
+                "Mark Ronson - Uptown Funk (feat. Bruno Mars)",
+                "Uptown Funk",
+                "Mark Ronson",
+            ),
+            ("Somebody - Real Features", "Real Features", "Somebody"),
             (
                 "The Beatles - Hello, Goodbye (Official Video)",
                 "Hello, Goodbye",
