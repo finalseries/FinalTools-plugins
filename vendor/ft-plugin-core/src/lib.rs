@@ -9,6 +9,7 @@
 //! - [`process`]: how those follow each other on a pipe, and the few messages about the process itself.
 //! - [`blocks`]: layouts, local views and timed content.
 //! - [`strip`]: what a background plug-in shows over the input window.
+//! - [`theme`]: `theme.json`, a look for the windows (外观主题): data, with no program.
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
 //! - [`document`]: how the formatted text of a document component is read.
 //! - [`wire`]: how a message and the bytes that go with it are framed when they cross between the two.
@@ -26,6 +27,7 @@ pub mod manifest;
 pub mod process;
 pub mod protocol;
 pub mod strip;
+pub mod theme;
 pub mod ui;
 pub mod url;
 pub mod version;

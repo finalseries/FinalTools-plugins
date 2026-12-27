@@ -457,21 +457,22 @@ impl Host {
         if self.handling.is_some() || !matches!(self.state, State::Running) {
             return;
         }
-        let frame = loop {
+        let (frame, payload) = loop {
             let (message, payload) = match self.session.hand_over() {
                 Some(Outgoing::Message(message, payload)) => (message, payload),
                 Some(Outgoing::Own(message)) => (message, Vec::new()),
-                Some(Outgoing::Theme(dark)) => break wire::encode(&ToProcess::Theme { dark }, &[]),
-                Some(Outgoing::Shown) => break wire::encode(&ToProcess::Shown, &[]),
-                Some(Outgoing::Strip(act)) => break wire::encode(&ToProcess::Strip(act), &[]),
+                Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
+                Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
+                Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
                 None => return,
             };
-            let frame = wire::to_plugin(&message, &payload);
-            if wire::fits(&frame) {
-                break frame;
+            let frame = wire::to_plugin(&message, &[]);
+            if wire::fits(&frame) && payload.len() <= wire::MAX_PAYLOAD {
+                break (frame, payload);
             }
             self.session.too_long(message);
         };
+        let parts = frame_parts(frame, payload);
         // Not before the frame is made: that may take a while, and is not the plug-in's time.
         let (now, read) = {
             let state = self.inbox.state();
@@ -479,16 +480,21 @@ impl Host {
         };
         self.handed = read;
         self.handling = Some(now + self.limits.time_per_message);
-        self.say(frame);
+        if let Some([first, second]) = parts {
+            self.enqueue(first, second);
+        }
     }
 
-    /// In two pieces, so that a large frame is not copied once more. It [`wire::fits`]. One that does not go out is not
-    /// waited for longer than any other: a process that is gone is the reader's to tell, and one that reads nothing any
-    /// more runs out of time.
     fn say(&self, frame: Vec<u8>) {
         if let Ok(length) = process::prefix(&frame) {
-            let _ = self.out.enqueue(length.to_vec()).and_then(|()| self.out.enqueue(frame));
+            self.enqueue(length.to_vec(), frame);
         }
+    }
+
+    /// One that does not go out is not waited for longer than any other: a process that is gone is the reader's
+    /// to tell, and one that reads nothing any more runs out of time.
+    fn enqueue(&self, first: Vec<u8>, second: Vec<u8>) {
+        let _ = self.out.enqueue(first).and_then(|()| self.out.enqueue(second));
     }
 
     fn finish(&mut self, end: End) {
@@ -497,6 +503,20 @@ impl Host {
         self.session.drop_waiting();
         (self.state, self.handling) = (State::Ending(end, Some(Instant::now() + LAST_WAIT)), None);
     }
+}
+
+/// Keep two writer slots per frame. With a payload the JSON goes with the stream prefix
+/// so the writer can take the payload itself, without keeping a file read's spare capacity.
+fn frame_parts(frame: Vec<u8>, mut payload: Vec<u8>) -> Option<[Vec<u8>; 2]> {
+    let length = process::prefix_for_len(frame.len().checked_add(payload.len())?).ok()?;
+    if payload.is_empty() {
+        return Some([length.to_vec(), frame]);
+    }
+    let mut head = Vec::with_capacity(length.len() + frame.len());
+    head.extend_from_slice(&length);
+    head.extend_from_slice(&frame);
+    payload.shrink_to_fit();
+    Some([head, payload])
 }
 
 impl Drop for Host {
@@ -703,6 +723,37 @@ mod tests {
 
     fn inbox() -> Arc<Inbox> {
         Arc::new(Inbox { state: Mutex::default(), changed: Condvar::new(), wake: Box::new(|| {}) })
+    }
+
+    #[test]
+    fn both_writer_slots_together_are_the_original_stream() {
+        let mut expected = Vec::new();
+        let mut stream = Vec::new();
+        for size in [0, 1, 4096] {
+            let message = protocol::ToPlugin::File { request: RequestId(7), outcome: FileOutcome::Data { size } };
+            let payload = vec![0xff; size as usize];
+            process::write_frame(&mut expected, &wire::to_plugin(&message, &payload)).unwrap();
+            let original = payload.as_ptr();
+            let [first, second] = frame_parts(wire::to_plugin(&message, &[]), payload).unwrap();
+            if size == 0 {
+                assert_eq!(first.len(), wire::HEADER);
+            } else {
+                assert_eq!(second.as_ptr(), original);
+            }
+            stream.extend(first);
+            stream.extend(second);
+        }
+        assert_eq!(stream, expected);
+    }
+
+    #[test]
+    fn the_writer_does_not_hold_spare_payload_capacity() {
+        let mut bytes = Vec::with_capacity(1 << 20);
+        bytes.extend_from_slice(b"abc");
+        let message = protocol::ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Data { size: 3 } };
+        let [_, payload] = frame_parts(wire::to_plugin(&message, &[]), bytes).unwrap();
+        assert_eq!(payload, b"abc");
+        assert_eq!(payload.capacity(), payload.len());
     }
 
     #[test]

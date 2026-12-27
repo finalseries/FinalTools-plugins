@@ -2,6 +2,7 @@
 //! [`Plugin`], and the way back that any thread may use.
 
 use std::fs::File;
+use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -9,7 +10,7 @@ use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
-use ft_plugin_core::process::{read_frame, write_frame, FromProcess, ToProcess};
+use ft_plugin_core::process::{prefix_for_len, read_frame, FromProcess, ToProcess};
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
@@ -30,16 +31,26 @@ pub(crate) struct Link {
     quitting: Arc<AtomicBool>,
 }
 
+/// The message is encoded with an empty payload. Borrow the rest of the frame from the caller.
+fn send_frame(out: &Mutex<impl Write>, message: &[u8], payload: &[u8]) -> io::Result<()> {
+    let len = message.len() + payload.len();
+    if !wire::fits(message) || payload.len() > wire::MAX_PAYLOAD {
+        return Err(io::Error::other(format!("a message of {len} bytes is longer than FinalTools takes")));
+    }
+    let prefix = prefix_for_len(len)?;
+    let mut writer = out.lock().unwrap_or_else(PoisonError::into_inner);
+    writer.write_all(&prefix)?;
+    writer.write_all(message)?;
+    writer.write_all(payload)?;
+    writer.flush()
+}
+
 impl Link {
     /// One frame, whole, whichever thread sends it. One the host does not take is a mistake in the plug-in, and one that
     /// did not go out was meant for a host that is gone: either way nobody would answer, so the process ends, and says
     /// why. Not once it was told to end: it does what it does for that, and nothing it sends counts any more.
-    pub(crate) fn send(&self, frame: &[u8]) {
-        let sent = if wire::fits(frame) {
-            write_frame(&mut *self.out.lock().unwrap_or_else(PoisonError::into_inner), frame)
-        } else {
-            Err(std::io::Error::other(format!("a message of {} bytes is longer than FinalTools takes", frame.len())))
-        };
+    pub(crate) fn send(&self, message: &[u8], payload: &[u8]) {
+        let sent = send_frame(&self.out, message, payload);
         if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
             self.crashed(&e);
             exit(1);
@@ -154,7 +165,7 @@ pub fn run<P: Plugin>() -> ! {
     });
     let mut plugin = P::default();
     let mut host = Host { remote: Remote { way: Way::Process(link.clone()) } };
-    let say = |message: FromProcess| link.send(&wire::encode(&message, &[]));
+    let say = |message: FromProcess| link.send(&wire::encode(&message, &[]), &[]);
     say(FromProcess::Ready { api: API });
     plugin.started(&mut host);
     for frame in rx {
@@ -194,4 +205,57 @@ pub fn run<P: Plugin>() -> ! {
 pub fn outlive(command: &mut Command, flags: u32) -> &mut Command {
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_plugin_core::process::write_frame;
+    use ft_plugin_core::protocol::{FromPlugin, RequestId};
+
+    #[derive(Default)]
+    struct ShortWriter {
+        bytes: Vec<u8>,
+        flushed_at: Vec<usize>,
+    }
+
+    impl Write for ShortWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.write(&bytes[..bytes.len().min(3)])
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed_at.push(self.bytes.len());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn borrowed_payloads_give_the_same_stream_and_one_flush_per_frame() {
+        let out = Mutex::new(ShortWriter::default());
+        let mut expected = Vec::new();
+        let mut ends = Vec::new();
+        let write = FromPlugin::Write { request: RequestId(7), name: "photo.raw".into(), beside: None };
+        for (message, payload) in [(&FromPlugin::Close, &[][..]), (&write, b"\0\xff\x01\x02\x03"), (&write, b"x")] {
+            send_frame(&out, &wire::encode(message, &[]), payload).unwrap();
+            write_frame(&mut expected, &wire::encode(message, payload)).unwrap();
+            ends.push(expected.len());
+        }
+        let written = out.into_inner().unwrap();
+        assert_eq!(written.bytes, expected);
+        assert_eq!(written.flushed_at, ends);
+    }
+
+    #[test]
+    fn either_part_too_long_leaves_even_the_prefix_unwritten() {
+        let out = Mutex::new(ShortWriter::default());
+        let message = wire::encode(&FromPlugin::Save { request: RequestId(7) }, &[]);
+        let payload = vec![0; wire::MAX_PAYLOAD + 1];
+        let error = send_frame(&out, &message, &payload).unwrap_err();
+        assert_eq!(error.to_string(), format!("a message of {} bytes is longer than FinalTools takes", message.len() + payload.len()));
+        let long = FromPlugin::Write { request: RequestId(7), name: "x".repeat(wire::MAX_JSON), beside: None };
+        assert!(send_frame(&out, &wire::encode(&long, &[]), b"x").is_err());
+        let written = out.into_inner().unwrap();
+        assert!(written.bytes.is_empty() && written.flushed_at.is_empty());
+    }
 }
