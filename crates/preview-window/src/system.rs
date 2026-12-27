@@ -1,7 +1,7 @@
 //! What is asked of Windows that is about no window of this process: the screens, the window in front, how it is set, the
 //! clipboard.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::time::Duration;
 
@@ -332,7 +332,7 @@ pub fn is_risky(extension: &str) -> bool {
 }
 
 /// Puts this text on the clipboard, in place of what is there. False if another program has it.
-pub fn copy(owner: isize, text: &OsString) -> bool {
+pub fn copy(owner: isize, text: &OsStr) -> bool {
     /// Closes it, whatever becomes of the rest.
     struct Open;
     impl Drop for Open {

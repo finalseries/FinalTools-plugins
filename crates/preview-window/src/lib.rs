@@ -26,11 +26,13 @@ mod pane;
 pub mod place;
 #[allow(unsafe_code)]
 mod reader;
+#[allow(unsafe_code)]
+mod reading;
 mod region;
 #[allow(unsafe_code)]
 mod system;
 
 pub use app::{Order, Remote, Said, Setup, Windows};
 pub use canvas::{Painter, Style};
-pub use code::{Cluster, Code, Laid, Rows};
+pub use code::{Cluster, Code, Laid, Piece, Rows};
 pub use system::tick;

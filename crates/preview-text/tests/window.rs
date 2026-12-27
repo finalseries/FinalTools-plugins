@@ -15,8 +15,12 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -227,11 +231,61 @@ impl Shown {
         nap(120);
     }
 
+    /// Where one writes what is looked for, if that is there.
+    fn field(&self) -> Option<HWND> {
+        // SAFETY: only asks.
+        let field = unsafe { FindWindowExW(Some(self.window), None, w!("EDIT"), PCWSTR::null()) };
+        field
+            .ok()
+            .filter(|f| unsafe { IsWindowVisible(*f) }.as_bool())
+    }
+
+    /// As if that was written where one writes what is looked for, which is opened first.
+    #[track_caller]
+    fn look_for(&self, what: &str) {
+        if self.field().is_none() {
+            self.press("搜索");
+            until("the field", || self.field().is_some());
+        }
+        let what: Vec<u16> = what.encode_utf16().chain([0]).collect();
+        let (end, what) = (what.len(), LPARAM(what.as_ptr() as isize));
+        let field = self.field().unwrap();
+        // SAFETY: the text outlives the call. What is written next comes behind it.
+        unsafe {
+            SendMessageW(field, WM_SETTEXT, None, Some(what));
+            SendMessageW(
+                field,
+                EM_SETSEL,
+                Some(WPARAM(end)),
+                Some(LPARAM(end as isize)),
+            );
+        }
+    }
+
+    /// The left button goes down at the first of these, in dots of the content, and up at the last.
+    fn drag(&self, all: &[(i32, i32)]) {
+        let send = |message, (x, y): (i32, i32)| {
+            let at = LPARAM((y << 16 | x & 0xFFFF) as isize);
+            // SAFETY: the window is this process's.
+            unsafe { SendMessageW(self.content, message, Some(WPARAM(1)), Some(at)) };
+            nap(60);
+        };
+        send(WM_LBUTTONDOWN, all[0]);
+        for at in all {
+            send(WM_MOUSEMOVE, *at);
+        }
+        send(WM_LBUTTONUP, all[all.len() - 1]);
+    }
+
     /// For the menu that is open, which hears of the keys of this window.
     fn key(&self, key: VIRTUAL_KEY) {
+        self.key_in(self.window, key);
+    }
+
+    fn key_in(&self, window: HWND, key: VIRTUAL_KEY) {
         let key = WPARAM(key.0.into());
         // SAFETY: the window is this process's.
-        unsafe { PostMessageW(Some(self.window), WM_KEYDOWN, key, LPARAM(0)) }.unwrap();
+        unsafe { PostMessageW(Some(window), WM_KEYDOWN, key, LPARAM(0)) }.unwrap();
         nap(60);
     }
 
@@ -282,6 +336,23 @@ impl Shown {
         file.extend(look.dots.iter().flatten());
         std::fs::write(Path::new(&folder).join(format!("{name}.ppm")), file).unwrap();
     }
+}
+
+/// Whether one of this process is open: any other is somebody else's.
+fn menu() -> bool {
+    let mut at = None;
+    // SAFETY: only asks, and writes the one number. That is what Windows calls the window of a menu.
+    unsafe {
+        while let Ok(menu) = FindWindowExW(None, at, w!("#32768"), PCWSTR::null()) {
+            let mut process = 0;
+            GetWindowThreadProcessId(menu, Some(&mut process));
+            if process == std::process::id() && IsWindowVisible(menu).as_bool() {
+                return true;
+            }
+            at = Some(menu);
+        }
+    }
+    false
 }
 
 /// Of this process: what it has for itself, in memory or not. The one that reads has ended by then.
@@ -386,11 +457,6 @@ fn another_encoding_is_chosen_with_the_keyboard() {
     let line = b"\xA4\xA4\xA4\xE5\xAA\xBA\xA4\xE5\xA6\x72\r\n";
     let path = stage.file("big5.txt", line.repeat(600));
     let shown = stage.show(&path);
-    let menu = || {
-        // SAFETY: only asks. That is what Windows calls the window of a menu.
-        unsafe { FindWindowW(w!("#32768"), PCWSTR::null()) }
-            .is_ok_and(|menu| unsafe { IsWindowVisible(menu) }.as_bool())
-    };
     shown.wheel(WM_MOUSEWHEEL, -50, false);
     shown.press("编码");
     until("the menu", menu);
@@ -416,6 +482,256 @@ fn another_encoding_is_chosen_with_the_keyboard() {
     shown.becomes("第 1 行起");
 }
 
+/// What a screen reader has of the content.
+struct Reader {
+    client: IUIAutomation,
+    content: IUIAutomationElement,
+    text: IUIAutomationTextPattern,
+}
+
+impl Reader {
+    fn new(shown: &Shown) -> Reader {
+        // SAFETY: this thread has an apartment as long as it runs.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let client: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+            let content = client.ElementFromHandle(shown.content).unwrap();
+            let text = content.GetCurrentPatternAs(UIA_TextPatternId).unwrap();
+            Reader {
+                client,
+                content,
+                text,
+            }
+        }
+    }
+
+    fn picked(&self) -> String {
+        // SAFETY: only asks.
+        unsafe { says(&self.text.GetSelection().unwrap().GetElement(0).unwrap()) }
+    }
+}
+
+/// Where the first of it is seen on the screen, and how large that is.
+fn place(part: &IUIAutomationTextRange) -> Option<(f64, f64, f64, f64)> {
+    // SAFETY: there are as many as it says, and it is let go of.
+    unsafe {
+        let all = part.GetBoundingRectangles().unwrap();
+        let count = (*all).rgsabound[0].cElements as usize;
+        let at = std::slice::from_raw_parts((*all).pvData.cast::<f64>(), count);
+        let first = at.first_chunk().map(|[x, y, w, h]| (*x, *y, *w, *h));
+        SafeArrayDestroy(all).unwrap();
+        first
+    }
+}
+
+fn says(part: &IUIAutomationTextRange) -> String {
+    // SAFETY: only asks.
+    String::from_utf16_lossy(&unsafe { part.GetText(-1) }.unwrap())
+}
+
+#[test]
+#[ignore = "takes the screen"]
+fn a_text_is_searched_selected_and_read_aloud() {
+    let stage = Stage::new();
+    let some = "fn some() {\n\tlet name = \"文字\"; // a name\n}\n\n";
+    let path = stage.file("a.rs", some.repeat(100));
+    let shown = stage.show(&path);
+    let reader = Reader::new(&shown);
+    // SAFETY: a client asks, and what it asks for is this test's.
+    unsafe {
+        assert_eq!(
+            reader.content.CurrentControlType(),
+            Ok(UIA_DocumentControlTypeId)
+        );
+        let whole = reader.text.DocumentRange().unwrap();
+        assert_eq!(says(&whole), some.repeat(100));
+        // By lines, and by words.
+        let part = whole.Clone().unwrap();
+        part.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        assert_eq!(says(&part), "fn some() {\n");
+        assert_eq!(part.Move(TextUnit_Line, 5), Ok(5));
+        assert_eq!(says(&part), "\tlet name = \"文字\"; // a name\n");
+        part.ExpandToEnclosingUnit(TextUnit_Word).unwrap();
+        assert_eq!(part.Move(TextUnit_Word, 2), Ok(2));
+        assert_eq!(says(&part), "name ");
+        assert_eq!(part.Move(TextUnit_Character, 1), Ok(1));
+        assert_eq!(says(&part), "a");
+        assert_eq!(part.Move(TextUnit_Line, -99), Ok(-5));
+        assert_eq!(part.Move(TextUnit_Line, 9_999), Ok(399));
+        assert_eq!(says(&part), "\n");
+        let is_read_only = whole.GetAttributeValue(UIA_IsReadOnlyAttributeId).unwrap();
+        assert_eq!(bool::try_from(&is_read_only), Ok(true));
+        let seen = reader
+            .text
+            .GetVisibleRanges()
+            .unwrap()
+            .GetElement(0)
+            .unwrap();
+        assert!(says(&whole).starts_with(&says(&seen)));
+        let places = seen.GetBoundingRectangles().unwrap();
+        assert!((*places).rgsabound[0].cElements >= 4 * 10);
+        // Each word is where it is, and what is there is that word.
+        let name = whole.FindText(&"name".into(), false, true).unwrap();
+        let at = place(&name).unwrap();
+        let content = reader.content.CurrentBoundingRectangle().unwrap();
+        assert!(
+            at.0 > f64::from(content.left) + 100.0 && at.2 < 80.0,
+            "{at:?}"
+        );
+        let middle = POINT {
+            x: (at.0 + at.2 / 2.0) as i32,
+            y: (at.1 + at.3 / 2.0) as i32,
+        };
+        let there = reader.text.RangeFromPoint(middle).unwrap();
+        assert_eq!((says(&there), place(&there)), (String::new(), None));
+        there.ExpandToEnclosingUnit(TextUnit_Word).unwrap();
+        assert_eq!(says(&there), "name ");
+
+        // What it finds it can have selected, and seen.
+        let found = whole.FindText(&"文字".into(), true, false).unwrap();
+        found.Select().unwrap();
+        until("it is selected", || reader.picked() == "文字");
+        shown.becomes("选取了第 398 行的文字");
+        whole.ScrollIntoView(true).unwrap();
+        shown.becomes("第 1 行起");
+        found.ScrollIntoView(true).unwrap();
+        shown.becomes("第 37");
+        whole.ScrollIntoView(true).unwrap();
+        shown.becomes("第 1 行起");
+        let line = whole.Clone().unwrap();
+        line.ExpandToEnclosingUnit(TextUnit_Line).unwrap();
+        line.Move(TextUnit_Line, 199).unwrap();
+        line.ScrollIntoView(true).unwrap();
+        shown.becomes("第 200 行起");
+        line.ScrollIntoView(false).unwrap();
+        shown.becomes("第 17");
+        whole.ScrollIntoView(true).unwrap();
+        shown.becomes("第 1 行起");
+        shown.keep("read");
+
+        // It is looked for from what is selected on.
+        shown.look_for("NAME");
+        shown.becomes("搜索“NAME”：200 / 200");
+        shown.press("关闭搜索");
+        let first = whole.FindText(&"fn".into(), false, false).unwrap();
+        first.Select().unwrap();
+        shown.becomes("选取了第 1 行的文字");
+        shown.look_for("NAME");
+        shown.becomes("搜索“NAME”：1 / 200");
+        until("it is selected", || reader.picked() == "name");
+        nap(200);
+        shown.keep("search");
+        shown.press("下一个");
+        shown.becomes("：2 / 200");
+        shown.press("上一个");
+        shown.press("上一个");
+        shown.becomes("：200 / 200");
+        shown.press("区分大小写：关");
+        shown.becomes("找不到");
+        shown.keep("search-none");
+        shown.press("区分大小写：开");
+        shown.look_for("e");
+        shown.becomes("搜索“e”：1 / 400");
+        shown.keep("search-many");
+        shown.press("关闭搜索");
+        until("it is closed", || !shown.says().contains("搜索"));
+        assert_eq!(reader.picked(), "");
+
+        // With the mouse, over several lines.
+        shown.drag(&[(90, 40), (160, 60), (120, 130)]);
+        until("it is selected", || reader.picked().contains('\n'));
+        shown.keep("selected");
+        let picked = reader.picked();
+        assert!(some.repeat(3).contains(&picked), "{picked}");
+        shown.press("自动换行：开");
+        shown.press("自动换行：关");
+        assert_eq!(reader.picked(), picked);
+
+        // What it had of another text is nothing any more.
+        shown.press("编码");
+        until("the menu", menu);
+        shown.key(VK_DOWN);
+        shown.key(VK_DOWN);
+        shown.key(VK_RETURN);
+        shown.becomes("UTF-16");
+        assert!(whole.GetText(-1).is_err());
+        assert!(whole.Compare(&line).is_err());
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        assert!(whole.CompareEndpoints(start, &line, end).is_err());
+        assert!(whole.MoveEndpointByRange(start, &line, end).is_err());
+        assert_eq!(
+            reader
+                .client
+                .CompareElements(&reader.content, &reader.content),
+            Ok(true.into())
+        );
+    }
+
+    // What goes the other way, in rows and in one.
+    let mixed = "שלום abc עולם 123 abc.\nabc שלום abc\n".to_string()
+        + &"مرحبا abc بالعالم ".repeat(60)
+        + "\nend abc\n";
+    let right = stage.show(&stage.file("right.txt", &mixed));
+    right.look_for("abc");
+    right.becomes("：1 / 65");
+    nap(200);
+    right.keep("search-right");
+    right.press("自动换行：开");
+    nap(100);
+    right.keep("search-right-one-row");
+    right.press("自动换行：关");
+    let size = right.look(right.content).size;
+    right.drag(&[(size.0 as i32 - 60, 15), (size.0 as i32 / 2, 75)]);
+    nap(100);
+    right.keep("selected-right");
+    let reader = Reader::new(&right);
+    assert!(mixed.contains(&reader.picked()) && reader.picked().len() > 40);
+}
+
+#[test]
+#[ignore = "takes the screen"]
+fn keys_search_and_esc_closes_one_thing_at_a_time() {
+    let stage = Stage::new();
+    let shown = stage.show(&stage.file("a.txt", "one two\n".repeat(50) + ".*\n"));
+    shown.look_for("two");
+    let field = shown.field().unwrap();
+    shown.becomes("搜索“two”：1 / 50");
+    shown.key_in(field, VK_RETURN);
+    shown.becomes("：2 / 50");
+    shown.key_in(field, VK_F3);
+    shown.becomes("：3 / 50");
+    // A space is one more letter, and does not close it.
+    shown.key_in(field, VK_SPACE);
+    until("it is written", || title(field) == "two ");
+    shown.becomes("搜索“two ”：找不到");
+    shown.look_for(".*");
+    shown.becomes("搜索“.*”：1 / 1");
+    // What is too much is not taken, and what comes after the first line neither.
+    shown.look_for(&"o".repeat(1_001));
+    until("it is cut", || title(field).len() == 1_000);
+    shown.look_for("one\r\ntwo");
+    shown.becomes("搜索“one”：");
+    until("it is one line", || title(field) == "one");
+
+    shown.press("编码");
+    until("the menu", menu);
+    shown.key(VK_ESCAPE);
+    until("no menu", || !menu());
+    assert!(shown.field().is_some());
+    shown.key_in(field, VK_ESCAPE);
+    until("no field", || shown.field().is_none());
+    assert!(Shown::find().is_some());
+    assert_eq!(title(field), "", "nothing of it is kept");
+    // F3 opens it again. Another file has nothing to look for.
+    shown.key_in(shown.content, VK_F3);
+    until("the field", || shown.field().is_some());
+    shown.look_for("one");
+    let next = stage.show(&stage.file("b.txt", "one\n"));
+    until("no field", || next.field().is_none());
+    assert!(!next.says().contains("搜索"));
+}
+
 /// The largest there are of each kind: how soon something of them is seen, all of them is, and the end; and how much memory
 /// they take.
 #[test]
@@ -433,6 +749,7 @@ fn the_largest_are_soon_there_and_take_little() {
         ("log.log", of(log.as_bytes())),
         ("ends.txt", of(b"\n")),
         ("one.txt", of(b"one line and no end ")),
+        ("right.txt", of("שלום עולם ".as_bytes())),
         ("one-wide.txt", of("中".as_bytes())),
         ("big5.txt", of(b"\xA4\xA4\xA4\xE5\xAA\xBA\r\n")),
         (
@@ -474,6 +791,23 @@ fn the_largest_are_soon_there_and_take_little() {
             shown.says();
             slowest = slowest.max(since.elapsed() - Duration::from_millis(120));
         }
+        // There are hardly any more of anything than of the first of its letters.
+        let mut longest = Duration::ZERO;
+        for what in ["a", "zz", "\u{301}", "ש"] {
+            shown.look_for(what);
+            let words = format!("搜索“{what}”：");
+            let is_done = || {
+                let says = shown.says();
+                says.contains(&words) && !says.contains("正在搜索")
+            };
+            longest = longest.max(until(what, || {
+                is_done() && (shown.says().contains(" / ") || shown.says().contains("找不到"))
+            }));
+        }
+        shown.press("上一个");
+        shown.press("关闭搜索");
+        println!("  is searched in {longest:?}");
+        assert!(longest < Duration::from_millis(if cfg!(debug_assertions) { 4_000 } else { 400 }));
         nap(300);
         let took = memory().saturating_sub(base) >> 20;
         println!(

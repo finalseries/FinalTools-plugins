@@ -2,9 +2,10 @@
 //! many rows a line has.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
-use crate::doc::Doc;
-use crate::line::{Line, Pen, Room, Row};
+use crate::doc::{Doc, Place};
+use crate::line::{Line, Near, Pen, Room, Row};
 
 /// What the rows are made of.
 #[derive(Clone, Copy)]
@@ -16,13 +17,6 @@ pub(crate) struct On<'a> {
     pub is_code: bool,
     /// How many rows there is room for.
     pub rows: f32,
-}
-
-/// A byte of a line.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Place {
-    pub line: usize,
-    pub at: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +215,153 @@ impl Page {
         true
     }
 
+    /// Has the line measured up to that place, and says in which of its rows that is and how far from its left edge.
+    fn at(&mut self, on: &On, place: Place) -> (usize, f32) {
+        let line = self.line(on, place.line);
+        let text = on.doc.text(line.range.clone());
+        line.reach_at(place.at, text, on.pen);
+        let n = line.row_of(place.at, text, on.pen);
+        let row = line.row(n, text, on.pen);
+        (n, row.map_or(0.0, |row| line.x_of(&row, place.at)))
+    }
+
+    fn near(&mut self, on: &On, at: (usize, usize), x: f32, near: Near) -> Place {
+        let (n, row) = at;
+        let line = self.line(on, n);
+        let text = on.doc.text(line.range.clone());
+        line.reach(x + 1.0, text, on.pen);
+        let is_last = !matches!(
+            line.row(row + 1, text, on.pen),
+            Some(Row::Cells(_) | Row::Of(_))
+        );
+        let near = match near {
+            // Nothing begins there.
+            Near::Within if is_last => Near::Edge,
+            near => near,
+        };
+        let at = match line.row(row, text, on.pen) {
+            Some(row) => line.at_x(&row, x, near),
+            None => 0,
+        };
+        Place { line: n, at }
+    }
+
+    /// What is seen at that place: rows down from the top, and as far from the left edge of the text.
+    pub fn hit(&mut self, on: &On, (x, y): (f32, f32), near: Near) -> Place {
+        let all = self.seen.iter();
+        let Some(seen) = all.rev().find(|seen| seen.y <= y).or(self.seen.first()) else {
+            return Place::default();
+        };
+        let (line, n, seen_y) = (seen.line, seen.n, seen.y);
+        // There may be more rows of the last line than are seen.
+        let is_last = line + 1 == on.doc.lines()
+            && !matches!(self.row(on, line, n + 1), Some(Row::Cells(_) | Row::Of(_)));
+        if y >= seen_y + 1.0 && is_last {
+            // Below the end of it.
+            let at = on.doc.line(line).0.len();
+            return Place { line, at };
+        }
+        self.near(on, (line, n), x + self.left, near)
+    }
+
+    /// So many rows further on, or back, as near as there is something to `x`, or to where it is now. And where that is.
+    pub fn step(&mut self, on: &On, from: Place, rows: isize, x: Option<f32>) -> (Place, f32) {
+        let (mut row, at) = self.at(on, from);
+        let x = x.unwrap_or(at);
+        let mut line = from.line;
+        let is_text = |row: Option<Row>| matches!(row, Some(Row::Cells(_) | Row::Of(_)));
+        for _ in 0..rows.unsigned_abs() {
+            if rows > 0 {
+                if is_text(self.row(on, line, row + 1)) {
+                    row += 1;
+                } else if line + 1 < on.doc.lines() {
+                    (line, row) = (line + 1, 0);
+                } else {
+                    let at = on.doc.line(line).0.len();
+                    return (Place { line, at }, x);
+                }
+            } else if row > 0 {
+                row -= 1;
+            } else if line > 0 {
+                line -= 1;
+                row = self.count(on, line) - 1;
+                row -= usize::from(row > 0 && !is_text(self.row(on, line, row)));
+            } else {
+                return (Place::default(), x);
+            }
+        }
+        (self.near(on, (line, row), x, Near::Within), x)
+    }
+
+    /// Goes there if it is not seen: only as far as it has to, or to have it in the middle.
+    pub fn reveal(&mut self, on: &On, place: Place, middle: bool) {
+        let (n, x) = self.at(on, place);
+        let is_it = |seen: &&Seen| (seen.line, seen.n) == (place.line, n);
+        let seen = self.seen.iter().find(is_it);
+        if !seen.is_some_and(|seen| seen.y > -0.01 && seen.y + 1.0 <= on.rows + 0.01) {
+            let is_above = (place.line, n) <= (self.top.line, self.row);
+            self.go(place);
+            let rows = on.rows.floor();
+            self.by(if middle {
+                -(rows / 3.0).floor()
+            } else if is_above {
+                0.0
+            } else {
+                1.0 - on.rows
+            });
+        }
+        self.reveal_aside(on, x);
+    }
+
+    /// Has that row be the first that is seen, or the last.
+    pub fn put(&mut self, on: &On, place: Place, top: bool) {
+        let (_, x) = self.at(on, place);
+        self.go(place);
+        if !top {
+            self.by(1.0 - on.rows);
+        }
+        self.reveal_aside(on, x);
+    }
+
+    /// Where that part of the text is seen, row by row: how far from its left edge, how many rows down, and how wide.
+    pub fn areas(&mut self, on: &On, part: &Range<usize>) -> Vec<(f32, f32, f32)> {
+        let seen = std::mem::take(&mut self.seen);
+        let left = self.left;
+        let mut all = Vec::new();
+        for row in &seen {
+            let line = self.line(on, row.line);
+            let of = line.of_row(&row.row);
+            let start = line.range.start;
+            let within = part.start.max(start + of.start)..part.end.min(start + of.end);
+            if within.start < within.end {
+                let within = within.start - start..within.end - start;
+                let areas = line.areas(&row.row, &[within]).into_iter();
+                all.extend(areas.map(|(_, x, wide)| (x - left, row.y, wide)));
+            }
+            // The end of a line has no width, but something of it is to be seen.
+            let end = line.range.end;
+            let is_end = matches!(row.row, Row::Cells(_)) && start + of.end == end;
+            if is_end && part.start <= end && end < part.end {
+                let x = line.x_of(&row.row, of.end);
+                all.push((x - left, row.y, on.room.digit));
+            }
+        }
+        self.seen = seen;
+        all
+    }
+
+    fn reveal_aside(&mut self, on: &On, x: f32) {
+        if on.room.wide.is_none() {
+            let (from, seen) = (self.left, on.room.seen);
+            let edge = (seen / 4.0).min(4.0);
+            if x < from {
+                self.left = (x - edge).max(0.0);
+            } else if x > from + seen - edge {
+                self.left = x - seen + 2.0 * edge;
+            }
+        }
+    }
+
     /// Measures as much of the lines as is seen of them, when they are not broken up.
     fn look_aside(&mut self, on: &On) {
         if on.room.wide.is_some() {
@@ -270,15 +411,21 @@ mod tests {
             }
         }
 
-        /// The line, the row in it, and how far down it is.
-        fn seen(&mut self) -> Vec<(usize, usize, f32)> {
-            self.page.settle(&On {
+        fn with<T>(&mut self, how: impl FnOnce(&mut Page, &On) -> T) -> T {
+            let on = On {
                 doc: &self.doc,
                 pen: &self.pen,
                 room: room(self.wide),
                 is_code: true,
                 rows: self.rows,
-            });
+            };
+            self.page.settle(&on);
+            how(&mut self.page, &on)
+        }
+
+        /// The line, the row in it, and how far down it is.
+        fn seen(&mut self) -> Vec<(usize, usize, f32)> {
+            self.with(|_, _| {});
             let seen = self.page.seen.iter();
             seen.map(|seen| (seen.line, seen.n, seen.y)).collect()
         }
@@ -387,6 +534,120 @@ mod tests {
             test.seen();
         }
         assert_eq!(test.page.left, 250.5 + 0.5 - 10.0);
+    }
+
+    fn place(line: usize, at: usize) -> Place {
+        Place { line, at }
+    }
+
+    #[test]
+    fn what_is_under_the_mouse_is_found() {
+        // `abc`, `def`, and then `gh`.
+        let mut test = Test::new("abcdefgh\nij\n", Some(1.5), 9.0);
+        let mut hit = |x, y, near| test.with(|page, on| page.hit(on, (x, y), near));
+        assert_eq!(hit(0.6, 0.5, Near::Edge), place(0, 1));
+        assert_eq!(hit(0.9, 0.5, Near::Edge), place(0, 2));
+        assert_eq!(hit(0.9, 0.5, Near::Under), place(0, 1));
+        assert_eq!(hit(9.0, 0.5, Near::Edge), place(0, 3));
+        assert_eq!(hit(-3.0, 1.0, Near::Edge), place(0, 3));
+        assert_eq!(hit(9.0, 2.5, Near::Edge), place(0, 8));
+        assert_eq!(hit(0.0, -5.0, Near::Edge), place(0, 0));
+        assert_eq!(hit(0.6, 3.5, Near::Edge), place(1, 1));
+        // Below all of it, unless there are more rows of it.
+        assert_eq!(hit(0.0, 7.0, Near::Edge), place(1, 2));
+        assert_eq!(
+            Test::new("", None, 5.0).with(|page, on| page.hit(on, (1.0, 1.0), Near::Edge)),
+            place(0, 0)
+        );
+        let mut test = Test::new("abcdefghi", Some(1.5), 2.0);
+        let hit = test.with(|page, on| page.hit(on, (0.0, 9.0), Near::Edge));
+        assert_eq!(hit, place(0, 3));
+        // Moved to the left.
+        let mut test = Test::new(&"ab".repeat(99), None, 5.0);
+        test.page.aside(20.0);
+        let hit = test.with(|page, on| page.hit(on, (1.1, 0.0), Near::Edge));
+        assert_eq!(hit, place(0, 42));
+    }
+
+    #[test]
+    fn a_part_is_where_its_letters_are() {
+        let mut test = Test::new("abcdef\n\ngh\n", Some(1.5), 9.0);
+        let mut areas = |part| test.with(|page, on| page.areas(on, &part));
+        assert_eq!(areas(1..5), [(0.5, 0.0, 1.0), (0.0, 1.0, 1.0)]);
+        assert_eq!(areas(5..6), [(1.0, 1.0, 0.5)]);
+        // An empty line has no letters, and is somewhere.
+        assert_eq!(areas(7..8), [(0.0, 2.0, 0.5)]);
+        assert_eq!(areas(2..2), []);
+        let mut test = Test::new(&"ab".repeat(99), None, 5.0);
+        test.page.aside(20.0);
+        let areas = test.with(|page, on| page.areas(on, &(42..44)));
+        assert_eq!(areas, [(1.0, 0.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_row_is_put_at_an_edge() {
+        let mut test = Test::new(&"ab\n".repeat(100), Some(9.0), 5.0);
+        for (line, top, first) in [
+            (50, true, 50),
+            (50, false, 46),
+            (51, true, 51),
+            (99, true, 95),
+        ] {
+            test.with(|page, on| page.put(on, place(line, 1), top));
+            test.at(first, 0, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_step_goes_to_the_nearest_of_the_next_row() {
+        let mut test = Test::new("abcdefgh\n\nijklm", Some(1.5), 9.0);
+        let mut step = |from, rows, x| test.with(|page, on| page.step(on, from, rows, x));
+        assert_eq!(step(place(0, 2), 1, None), (place(0, 5), 1.0));
+        assert_eq!(step(place(0, 5), 1, Some(1.0)), (place(0, 8), 1.0));
+        assert_eq!(step(place(0, 8), 1, Some(1.0)), (place(1, 0), 1.0));
+        assert_eq!(step(place(1, 0), 1, Some(1.0)), (place(2, 2), 1.0));
+        assert_eq!(step(place(2, 2), 9, Some(1.0)), (place(2, 5), 1.0));
+        assert_eq!(step(place(2, 2), -2, Some(1.0)), (place(0, 8), 1.0));
+        assert_eq!(step(place(2, 2), -99, Some(1.0)), (place(0, 0), 1.0));
+        // Its end is where the next row begins, so it stays before that.
+        assert_eq!(step(place(0, 8), -1, Some(9.0)), (place(0, 5), 9.0));
+        // What says how much is not shown is nowhere to go.
+        let long = "a".repeat(crate::doc::LONGEST);
+        let mut test = Test::new(&format!("b\n{long}aa\nc"), None, 9.0);
+        let mut step = |from, rows| test.with(|page, on| page.step(on, from, rows, None).0);
+        assert_eq!(step(place(1, 1), 1), place(2, 1));
+        assert_eq!(step(place(2, 1), -1), place(1, 1));
+    }
+
+    #[test]
+    fn what_is_looked_for_comes_to_be_seen() {
+        let mut test = Test::new(&"abcd\n".repeat(100), Some(1.0), 4.5);
+        let mut see = |line, middle| {
+            test.with(|page, on| page.reveal(on, place(line, 2), middle));
+            let seen = test.seen();
+            let is_seen =
+                |(l, n, y): &(_, _, f32)| (*l, *n) == (line, 1) && *y >= -0.01 && y + 1.0 <= 4.51;
+            assert!(seen.iter().any(is_seen), "{line} in {seen:?}");
+            seen[0]
+        };
+        assert_eq!(see(1, true), (0, 0, 0.0));
+        assert_eq!(see(50, true), (50, 0, 0.0));
+        assert_eq!(see(51, false), (50, 0, 0.0));
+        assert_eq!(see(52, false), (50, 1, -0.5));
+        assert_eq!(see(20, false), (20, 1, 0.0));
+        assert_eq!(see(99, true), (97, 1, -0.5));
+        assert_eq!(see(0, true), (0, 0, 0.0));
+        // To the side as well, and back.
+        let mut test = Test::new(&"ab ".repeat(900), None, 4.0);
+        for at in [1_500, 30, 2_699, 0] {
+            test.with(|page, on| page.reveal(on, place(0, at), false));
+            test.seen();
+            let from = test.page.left;
+            assert!(
+                (from..from + 10.0).contains(&(at as f32 / 2.0)),
+                "{at} {from}"
+            );
+        }
     }
 
     /// Whatever is seen, only what is around it is kept.

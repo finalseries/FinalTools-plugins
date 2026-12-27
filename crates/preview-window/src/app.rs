@@ -28,7 +28,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{self, Did, Make, Menu, Motion};
+use crate::body::{self, Did, Make, Menu, Motion, OWN};
 use crate::canvas::Tools;
 use crate::card::brief;
 use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, FIRST, MOST};
@@ -158,6 +158,8 @@ const ALOUD: Duration = Duration::from_millis(300);
 /// not the one that was picked.
 const COMES: Duration = Duration::from_secs(1);
 const PICKED: Duration = Duration::from_secs(5);
+
+const NOT_COPIED: &str = "没有复制成功：剪贴板正被其他程序使用";
 
 impl Windows {
     pub fn new(setup: Setup) -> io::Result<(Windows, Remote)> {
@@ -682,6 +684,7 @@ impl App {
         let kept = match (made.map(|(_, view)| &view.state), &front.view.state) {
             (Some(State::Content(_)), State::Content(content)) => {
                 pane.with_body(|body| body.more(content));
+                pane.measure();
                 true
             }
             (Some(State::Card(before)), State::Card(now)) => {
@@ -785,6 +788,23 @@ impl App {
             Event::Hand(id, hand) => {
                 self.body(id, |body| body.hand(hand));
             }
+            Event::Written(id) => {
+                let Some(pane) = self.open.get(&id).map(|open| open.pane.clone()) else {
+                    return;
+                };
+                let text = pane.written();
+                self.body(id, |body| body.written(&text));
+                let taken = pane.with_body(|body| body.field()).flatten();
+                if let Some(taken) = taken.filter(|field| field.text != text) {
+                    pane.write(&taken.text);
+                }
+            }
+            Event::Go(id, part, how) => {
+                self.body(id, |body| body.go(part, how));
+                if let Some(open) = self.open.get(&id) {
+                    open.pane.name_content();
+                }
+            }
             Event::Drawn(id) => {
                 if let Some(open) = self.open.get(&id) {
                     open.pane.renew();
@@ -860,6 +880,7 @@ impl App {
         if did == Did::Nothing {
             return false;
         }
+        open.pane.measure();
         open.pane.renew();
         open.pane.redraw_content();
         match did {
@@ -868,8 +889,20 @@ impl App {
                 self.desk.like(id, &what, how);
                 (self.setup.said)(Said::Like(what, how));
             }
-            Did::Say(says) => self.say(id, &says),
+            Did::Say(says) => {
+                open.pane.name_content();
+                open.was = open.pane.says();
+                self.say(id, &says);
+            }
             Did::Menu(menu) => self.menu = Some((id, menu)),
+            Did::Copy(text, says) => {
+                if system::copy(open.pane.window(), text.as_ref()) {
+                    self.say(id, &says);
+                } else {
+                    self.say(id, NOT_COPIED);
+                }
+            }
+            Did::Field => open.pane.focus_field(),
             Did::Aloud(says) => {
                 open.pane.name_content();
                 open.was = open.pane.says();
@@ -912,7 +945,7 @@ impl App {
                     let says = if system::copy(pane.window(), &path) {
                         "已复制路径"
                     } else {
-                        "没有复制成功：剪贴板正被其他程序使用"
+                        NOT_COPIED
                     };
                     self.say(id, says);
                 }
@@ -921,6 +954,9 @@ impl App {
             Button::With => self.open_file(id, How::With),
             Button::Own(n) => {
                 self.body(id, |body| body.press(n.into()));
+            }
+            Button::Beside(n) => {
+                self.body(id, |body| body.press(OWN + usize::from(n)));
             }
             Button::Least => pane.make_least(),
             Button::Most => pane.turn_most(),
@@ -955,18 +991,27 @@ impl App {
         }
         let again = message.lParam.0 & (1 << 30) != 0;
         if held(VK_CONTROL) {
-            return focus != Focus::Field && self.typed(id, code, true, again);
+            if focus != Focus::Field {
+                return self.typed(id, code, true, again);
+            }
+            // The rest of what a line to write in does it does by itself.
+            let all = [VK_A, VK_F].contains(&code);
+            if all {
+                pane.focus_field();
+            }
+            return all;
         }
         let key = match code {
             VK_SPACE => Key::Space,
             VK_RETURN => Key::Enter,
             VK_ESCAPE => Key::Esc,
+            VK_F3 => Key::F3,
             VK_F5 => Key::F5,
             VK_F11 => Key::F11,
             VK_TAB => Key::Tab,
             _ => {
                 return focus == Focus::Content
-                    && (self.moves(id, code) || self.typed(id, code, false, again))
+                    && (self.moves(id, code, held(VK_SHIFT)) || self.typed(id, code, false, again))
             }
         };
         if key == Key::Enter && !again {
@@ -991,6 +1036,8 @@ impl App {
             }
             Does::CloseLayer => {
                 pane.with_body(|b| b.close_layer());
+                pane.name_content();
+                pane.renew();
                 pane.redraw_content();
             }
             Does::LeaveFull => pane.set_full(false),
@@ -1003,6 +1050,9 @@ impl App {
                     pane.say(None);
                 }
                 pane.focus_next(does == Does::Before);
+            }
+            Does::Find | Does::FindBefore => {
+                self.body(id, |body| body.find(does == Does::FindBefore));
             }
             Does::Theirs => return false,
             Does::Nothing => {}
@@ -1022,7 +1072,7 @@ impl App {
         true
     }
 
-    fn moves(&mut self, id: Id, code: VIRTUAL_KEY) -> bool {
+    fn moves(&mut self, id: Id, code: VIRTUAL_KEY, shift: bool) -> bool {
         let motion = match code {
             VK_UP => Motion::Up,
             VK_DOWN => Motion::Down,
@@ -1034,7 +1084,13 @@ impl App {
             VK_END => Motion::End,
             _ => return false,
         };
-        self.body(id, |body| body.moved(motion));
+        self.body(id, |body| {
+            if shift {
+                body.stretch(motion)
+            } else {
+                body.moved(motion)
+            }
+        });
         true
     }
 

@@ -1,19 +1,21 @@
 //! What a screen reader has of the content: a window with a name, as any, that can say something without having the focus.
 //! What Windows makes of a window by itself cannot: who hears of it is not told where it came from. In it is each line of a
-//! card, one after another.
+//! card, one after another, or the text as such ([`Whole`]).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use windows::core::{implement, IUnknown, Result, BSTR};
+use windows::core::{implement, IUnknown, Interface, Result, BSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::System::Com::SAFEARRAY;
-use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARIANT, VT_I4};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
+use crate::body::Script;
+use crate::desk::Id;
+use crate::reading::{array, News, Now, Reading, Whole};
 use crate::system::window;
 
 /// All of it is asked for on the thread of the window.
@@ -21,6 +23,25 @@ struct Lines {
     window: isize,
     /// Each with where it is in the window.
     all: Mutex<Vec<(String, RECT)>>,
+    text: Arc<Reading>,
+    /// Of a text, whose name changes with every row it is moved by.
+    name: Mutex<String>,
+}
+
+/// Where that part of the window is on the screen.
+pub(crate) fn on_screen(of: isize, at: RECT) -> UiaRect {
+    let mut corner = POINT {
+        x: at.left,
+        y: at.top,
+    };
+    // SAFETY: only asks.
+    let _ = unsafe { ClientToScreen(window(of), &mut corner) };
+    UiaRect {
+        left: corner.x.into(),
+        top: corner.y.into(),
+        width: (at.right - at.left).into(),
+        height: (at.bottom - at.top).into(),
+    }
 }
 
 impl Lines {
@@ -36,18 +57,7 @@ impl Lines {
     }
 
     fn on_screen(&self, at: RECT) -> UiaRect {
-        let mut corner = POINT {
-            x: at.left,
-            y: at.top,
-        };
-        // SAFETY: only asks.
-        let _ = unsafe { ClientToScreen(window(self.window), &mut corner) };
-        UiaRect {
-            left: corner.x.into(),
-            top: corner.y.into(),
-            width: (at.right - at.left).into(),
-            height: (at.bottom - at.top).into(),
-        }
+        on_screen(self.window, at)
     }
 }
 
@@ -78,12 +88,21 @@ impl IRawElementProviderSimple_Impl for Content_Impl {
         Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
     }
 
-    fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> Result<IUnknown> {
-        none()
+    fn GetPatternProvider(&self, what: UIA_PATTERN_ID) -> Result<IUnknown> {
+        if what != UIA_TextPatternId || !self.0.text.is_text() {
+            return none();
+        }
+        ITextProvider::from(Whole(self.0.text.clone())).cast()
     }
 
     fn GetPropertyValue(&self, what: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        Ok(if what == UIA_IsKeyboardFocusablePropertyId {
+        let is_text = self.0.text.is_text();
+        Ok(if what == UIA_ControlTypePropertyId && is_text {
+            UIA_DocumentControlTypeId.0.into()
+        } else if what == UIA_NamePropertyId && is_text {
+            let name = self.0.name.lock().unwrap_or_else(PoisonError::into_inner);
+            BSTR::from(name.as_str()).into()
+        } else if what == UIA_IsKeyboardFocusablePropertyId {
             true.into()
         } else if what == UIA_HasKeyboardFocusPropertyId {
             // SAFETY: only asks.
@@ -217,22 +236,7 @@ impl IRawElementProviderFragment_Impl for Line_Impl {
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
         let id = [UiaAppendRuntimeId as i32, self.1 as i32];
-        // SAFETY: there is room for the two, and each is copied. Whoever asked lets go of it.
-        unsafe {
-            let array = SafeArrayCreateVector(VT_I4, 0, id.len() as u32);
-            if array.is_null() {
-                return none();
-            }
-            for (n, part) in id.iter().enumerate() {
-                if let Err(error) =
-                    SafeArrayPutElement(array, &(n as i32), std::ptr::from_ref(part).cast())
-                {
-                    let _ = SafeArrayDestroy(array);
-                    return Err(error);
-                }
-            }
-            Ok(array)
-        }
+        array(VT_I4, id.iter().map(|part| std::ptr::from_ref(part).cast()))
     }
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
@@ -267,10 +271,12 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub fn new(window: HWND) -> Reader {
+    pub fn new(id: Id, window: HWND) -> Reader {
         let lines = Arc::new(Lines {
             window: window.0 as isize,
             all: Mutex::default(),
+            text: Arc::new(Reading::new(id, window.0 as isize)),
+            name: Mutex::default(),
         });
         let content = Content(lines.clone()).into();
         Reader {
@@ -293,6 +299,31 @@ impl Reader {
             if UiaClientsAreListening().as_bool() {
                 let how = StructureChangeType_ChildrenInvalidated;
                 let _ = UiaRaiseStructureChangedEvent(&self.content, how, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    /// The text there is now, if it is one, and what it is called.
+    pub fn read(&self, script: Option<Script>, name: String) {
+        *self
+            .lines
+            .name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = name;
+        let news = self.lines.text.set(script.map(|script| Now {
+            letters: Arc::downgrade(&script.letters),
+            picked: script.picked,
+            seen: script.seen,
+        }));
+        let event = match news {
+            News::Nothing => return,
+            News::Picked => UIA_Text_TextSelectionChangedEventId,
+            News::Text => UIA_Text_TextChangedEventId,
+        };
+        // SAFETY: only tells.
+        unsafe {
+            if UiaClientsAreListening().as_bool() {
+                let _ = UiaRaiseAutomationEvent(&self.content, event);
             }
         }
     }
@@ -324,6 +355,7 @@ impl Reader {
     /// The window goes. Whoever still has something of it finds nothing there.
     pub fn end(&self) {
         self.lines.all().clear();
+        self.lines.text.set(None);
         // SAFETY: as Windows wants to be told of it.
         unsafe {
             UiaReturnRawElementProvider(self.window, WPARAM(0), LPARAM(0), None);

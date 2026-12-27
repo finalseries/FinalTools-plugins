@@ -382,7 +382,7 @@ impl Painter<'_> {
     }
 }
 
-fn color(Color(r, g, b): Color) -> D2D1_COLOR_F {
+pub(crate) fn color(Color(r, g, b): Color) -> D2D1_COLOR_F {
     let part = |c: u8| f32::from(c) / 255.0;
     D2D1_COLOR_F {
         r: part(r),
@@ -392,7 +392,7 @@ fn color(Color(r, g, b): Color) -> D2D1_COLOR_F {
     }
 }
 
-fn rect(area: Area) -> D2D_RECT_F {
+pub(crate) fn rect(area: Area) -> D2D_RECT_F {
     D2D_RECT_F {
         left: area.x,
         top: area.y,

@@ -38,6 +38,21 @@ fn stands_alone(c: char) -> bool {
         | '㐀'..='䶿' | '一'..='鿿' | '가'..='힣' | '！'..='～' | '\u{FFFD}')
 }
 
+/// Whether it is plain to see that a character ends there: where a line begins or ends, or two stand alone.
+pub(crate) fn is_between(text: &str, at: usize) -> bool {
+    let Some((before, after)) = text.split_at_checked(at) else {
+        return false;
+    };
+    let (Some(before), Some(after)) = (before.chars().next_back(), after.chars().next()) else {
+        return true;
+    };
+    match (before, after) {
+        ('\r', '\n') => false,
+        ('\r' | '\n', _) | (_, '\r' | '\n') => true,
+        _ => stands_alone(before) && stands_alone(after),
+    }
+}
+
 /// Writes down one of [`Characters`] as it is to be seen, all in one line. Whether something in it was written out.
 pub(crate) fn show(character: &str, to: &mut String) -> bool {
     let first = character.chars().next().unwrap_or_default();
