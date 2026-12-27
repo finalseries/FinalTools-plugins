@@ -92,11 +92,13 @@ impl Default for Way {
 
 impl Remote {
     pub fn send(&self, message: &FromPlugin, payload: &[u8]) {
-        let frame = wire::encode(message, payload);
         match &self.way {
             #[cfg(windows)]
-            Way::Process(link) => link.send(&frame),
-            Way::Test(outbox) => outbox.lock().unwrap_or_else(PoisonError::into_inner).push(frame),
+            Way::Process(link) => link.send(&wire::encode(message, &[]), payload),
+            Way::Test(outbox) => {
+                let frame = wire::encode(message, payload);
+                outbox.lock().unwrap_or_else(PoisonError::into_inner).push(frame);
+            }
         }
     }
 

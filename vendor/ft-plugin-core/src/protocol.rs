@@ -326,7 +326,7 @@ impl GaugeCard {
         let lines = self.lines.iter().flat_map(|l| [&l.left, &l.right, &l.note]);
         let mut texts = [&self.title, &self.subtitle, &self.foot].into_iter().chain(lines);
         self.lines.len() <= MAX_GAUGE_LINES
-            && self.lines.iter().all(|l| l.ring.as_ref().is_none_or(|r| r.value <= 100))
+            && self.lines.iter().all(|l| l.ring.as_ref().is_none_or(Ring::fits))
             && texts.all(|t| t.chars().count() <= MAX_GAUGE_TEXT && !t.chars().any(char::is_control))
     }
 }
@@ -367,13 +367,22 @@ pub enum GlowLook {
     Stripes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ring {
     /// How much of the ring is filled, in percent.
     pub value: u8,
     /// The colour: `info` is all well.
     #[serde(default)]
     pub level: Level,
+    /// Where a mark stands across the ring, in percent of it: what `value` is compared with, such as how much of the time is left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<u8>,
+}
+
+impl Ring {
+    pub fn fits(&self) -> bool {
+        self.value <= 100 && self.mark.is_none_or(|m| m <= 100)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,7 +539,7 @@ impl FromPlugin {
                 let ok = |g: &Gauge| {
                     (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize))
                         && g.rings.len() <= MAX_RINGS
-                        && g.rings.iter().all(|r| r.value <= 100)
+                        && g.rings.iter().all(Ring::fits)
                         && g.text.chars().count() <= MAX_GAUGE_TEXT
                         && g.badge.chars().count() <= MAX_BADGE
                         && g.glow.is_none_or(|g| g.fits())
@@ -556,7 +565,7 @@ mod tests {
 
     #[test]
     fn gauges_are_few_and_their_icons_are_the_payload() {
-        let ring = |value| Ring { value, level: Level::Info };
+        let ring = |value| Ring { value, ..Ring::default() };
         let glow = Glow { step: MAX_GLOW, left: 24, of: 24, look: GlowLook::Fuse };
         let gauge = Gauge { icon: 3, rings: vec![ring(100), ring(0)], text: "每周剩 25%".into(), badge: "Y".into(), glow: Some(glow), card: None };
         let line = GaugeLine { left: "本周".into(), right: "25%".into(), ring: Some(ring(25)), note: "周一 2:00 重置".into() };
@@ -578,6 +587,7 @@ mod tests {
             Gauge { icon: u32::MAX, ..gauge.clone() },
             Gauge { rings: vec![ring(1); MAX_RINGS + 1], ..gauge.clone() },
             Gauge { rings: vec![ring(101)], ..gauge.clone() },
+            Gauge { rings: vec![Ring { mark: Some(101), ..ring(1) }], ..gauge.clone() },
             Gauge { text: "x".repeat(MAX_GAUGE_TEXT + 1), ..gauge.clone() },
             Gauge { text: "a\nb".into(), ..gauge.clone() },
             Gauge { badge: "abc".into(), ..gauge.clone() },
@@ -596,6 +606,10 @@ mod tests {
         let json = r#"{"type":"gauges","gauges":[{"icon":3,"rings":[{"value":7}],"text":"a"}]}"#;
         let read: FromPlugin = serde_json::from_str(json).unwrap();
         assert_eq!(read, FromPlugin::Gauges { gauges: vec![Gauge { icon: 3, rings: vec![ring(7)], text: "a".into(), badge: String::new(), glow: None, card: None }] });
+        assert_eq!(serde_json::to_string(&ring(7)).unwrap(), r#"{"value":7,"level":"info"}"#, "no mark is not told");
+        let marked = Ring { mark: Some(100), ..ring(7) };
+        assert_eq!(serde_json::from_str::<Ring>(r#"{"value":7,"mark":100}"#).unwrap(), marked);
+        assert_eq!(check(vec![Gauge { rings: vec![marked], ..gauge.clone() }], 3), Ok(()));
         let look = |json: &str| serde_json::from_str::<Glow>(json).unwrap().look;
         assert_eq!(look(r#"{"step":1,"left":2,"of":3}"#), GlowLook::Stripes);
         assert_eq!(look(r#"{"step":1,"left":2,"of":3,"look":"of a later host"}"#), GlowLook::Stripes);

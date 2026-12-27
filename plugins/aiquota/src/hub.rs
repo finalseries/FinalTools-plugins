@@ -1104,12 +1104,13 @@ mod tests {
             .map(|l| [&*l.left, &l.right, &l.note])
             .collect();
         let wanted = [
-            ["本周", "剩 61%", "距重置5天"],
-            ["5 小时", "剩 18%", "距重置1小时"],
+            ["本周", "剩 61%", "距重置5天 · 比匀速多用10%"],
+            ["5 小时", "剩 18%", "距重置1小时 · 比匀速多用2%"],
         ];
         assert_eq!(said, wanted);
         let rings: Vec<Ring> = claude.lines.iter().filter_map(|l| l.ring).collect();
         assert_eq!(rings, now.gauges[0].rings);
+        assert_eq!([rings[0].mark, rings[1].mark], [Some(71), Some(20)]);
         assert_eq!(claude.foot, "");
         assert_eq!(card(&now, 1).foot, "重置卡还剩 24 小时");
         let grok = card(&now, 2);

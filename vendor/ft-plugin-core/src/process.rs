@@ -76,10 +76,15 @@ pub fn write_frame(to: &mut impl Write, frame: &[u8]) -> io::Result<()> {
 
 /// What goes before a frame: its length, unless that is over [`MAX_FRAME`].
 pub fn prefix(frame: &[u8]) -> io::Result<[u8; HEADER]> {
-    if frame.len() > MAX_FRAME {
+    prefix_for_len(frame.len())
+}
+
+/// As [`prefix`], for a frame held in separate buffers.
+pub fn prefix_for_len(len: usize) -> io::Result<[u8; HEADER]> {
+    if len > MAX_FRAME {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    u32::try_from(frame.len()).map(u32::to_le_bytes).map_err(io::Error::other)
+    u32::try_from(len).map(u32::to_le_bytes).map_err(io::Error::other)
 }
 
 /// The next frame, or none when the stream ended between two. One that ends inside a frame is `UnexpectedEof`, a
@@ -136,6 +141,10 @@ mod tests {
 
     #[test]
     fn a_stream_cut_inside_a_frame_or_with_a_length_over_the_limit_is_an_error() {
+        assert_eq!(prefix_for_len(MAX_FRAME).unwrap(), (MAX_FRAME as u32).to_le_bytes());
+        for len in [MAX_FRAME + 1, usize::MAX] {
+            assert_eq!(prefix_for_len(len).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
         let whole = b"\x03\0\0\0abc";
         for end in 1..whole.len() {
             assert_eq!(read_frame(&mut Drip(&whole[..end])).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{end}");

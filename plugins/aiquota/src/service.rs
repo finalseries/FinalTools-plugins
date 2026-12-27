@@ -147,6 +147,13 @@ impl Limit {
         self.resets.is_none_or(|resets| resets > now)
     }
 
+    /// Percent of its time that are left at `now`, where both its length and its end are known.
+    pub fn time_left(&self, now: u64) -> Option<u8> {
+        let all = u64::from(self.minutes) * 60;
+        let left = self.resets?.saturating_sub(now).min(all);
+        (left * 100 + all / 2).checked_div(all).map(|p| p as u8)
+    }
+
     pub fn name(&self) -> String {
         match self.minutes {
             0 => "目前".into(),
@@ -253,6 +260,18 @@ mod tests {
             "目前",
         ];
         assert_eq!(all, wanted);
+    }
+
+    #[test]
+    fn the_time_left_is_a_part_of_the_whole() {
+        let left = |minutes, resets| Limit::new(minutes, 0.0, resets).time_left(1_000);
+        assert_eq!(left(300, Some(1_000 + 300 * 60)), Some(100));
+        assert_eq!(left(300, Some(1_000 + 150 * 60)), Some(50));
+        assert_eq!(left(300, Some(1_000)), Some(0));
+        // A month may be longer than it was said to be, and a clock may be wrong.
+        assert_eq!(left(300, Some(1_000_000)), Some(100));
+        assert_eq!(left(300, Some(3)), Some(0));
+        assert_eq!((left(300, None), left(0, Some(2_000))), (None, None));
     }
 
     #[test]

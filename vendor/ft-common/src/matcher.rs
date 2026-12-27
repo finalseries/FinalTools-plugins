@@ -453,6 +453,10 @@ fn initial_cost(q: char, r: &HanReadings) -> Option<u16> {
 
 /// REQ-42 with REQ-48: the first place where Q occurs in N, white space removed from both.
 fn literal(q: &Query, name: &IndexedName) -> Option<Match> {
+    // Avoid preprocessing a long pasted query in find for every shorter name. Readings can be longer.
+    if q.key.len() > name.flat.len() {
+        return None;
+    }
     let at = name.flat.find(&*q.key)?;
     let first = name.flat[..at].chars().count();
     let len = q.chars.len();
