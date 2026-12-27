@@ -26,6 +26,8 @@ debug = 0
 opt-level = 3
 [profile.dev.package.preview-image]
 opt-level = 3
+[profile.dev.package.preview-text]
+opt-level = 3
 [profile.dev.package.color_quant]
 opt-level = 3
 [profile.dev.package.crc32fast]
@@ -41,6 +43,8 @@ opt-level = 3
 [profile.dev.package.gif]
 opt-level = 3
 [profile.dev.package.jpeg-encoder]
+opt-level = 3
+[profile.dev.package.memchr]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
 opt-level = 3
