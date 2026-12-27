@@ -331,8 +331,26 @@ pub fn is_risky(extension: &str) -> bool {
     unsafe { AssocIsDangerous(PCWSTR(extension.as_ptr())) }.as_bool()
 }
 
-/// Puts this text on the clipboard, in place of what is there. False if another program has it.
+/// A path may contain unpaired surrogates.
 pub fn copy(owner: isize, text: &OsStr) -> bool {
+    copy_wide(owner, &wide(text))
+}
+
+pub fn copy_text(owner: isize, text: &str) -> bool {
+    copy_wide(owner, &clipboard_text(text))
+}
+
+fn clipboard_text(text: &str) -> Vec<u16> {
+    // For ASCII the exact number of UTF-16 units is known before allocating, even for a whole file.
+    if text.is_ascii() {
+        text.bytes().map(u16::from).chain([0]).collect()
+    } else {
+        wide(text.as_ref())
+    }
+}
+
+/// Puts this zero-terminated text on the clipboard. False if another program has it.
+fn copy_wide(owner: isize, text: &[u16]) -> bool {
     /// Closes it, whatever becomes of the rest.
     struct Open;
     impl Drop for Open {
@@ -341,8 +359,7 @@ pub fn copy(owner: isize, text: &OsStr) -> bool {
             let _ = unsafe { CloseClipboard() };
         }
     }
-    let text = wide(text);
-    let bytes = size_of_val(text.as_slice());
+    let bytes = size_of_val(text);
     // SAFETY: the memory is as long as what is written to it, and is Windows' from when it is on the clipboard on.
     unsafe {
         let mut opened = OpenClipboard(Some(window(owner)));
@@ -389,6 +406,19 @@ pub fn mark_full(of: isize, full: bool) {
             if bar.HrInit().is_ok() {
                 let _ = bar.MarkFullscreenWindow(window(of), full);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_text_keeps_every_unit_and_adds_a_terminator() {
+        let log = "INFO\tready\r\n".repeat(4096);
+        for text in ["", &log, &format!("{log}漢🧾"), "a\0b"] {
+            assert_eq!(clipboard_text(text), wide(text.as_ref()));
         }
     }
 }

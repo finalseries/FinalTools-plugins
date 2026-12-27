@@ -896,7 +896,7 @@ impl App {
             }
             Did::Menu(menu) => self.menu = Some((id, menu)),
             Did::Copy(text, says) => {
-                if system::copy(open.pane.window(), text.as_ref()) {
+                if system::copy_text(open.pane.window(), &text) {
                     self.say(id, &says);
                 } else {
                     self.say(id, NOT_COPIED);
