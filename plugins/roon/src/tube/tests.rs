@@ -891,3 +891,21 @@ fn a_tv_that_is_off_is_said_and_the_song_goes_on_here() {
     run.stands(|s| s.trouble.is_none() && s.tv.is_none());
     run.end();
 }
+
+#[test]
+fn a_tv_that_cannot_be_taken_off_the_list_stays_on_it() {
+    let mut run = Run::plain();
+    run.order(Order::Link(Some("1".into())));
+    run.stands(|s| s.tv == Some(1));
+    // Nothing can be written there.
+    let file = run.file.with_file_name("tvs.bin");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    run.order(Order::Unlink(1));
+    run.news(|n| matches!(n, News::Said { wrong: true, .. }).then_some(()));
+    run.stands(|s| s.tv == Some(1) && s.tvs.len() == 1);
+    std::fs::remove_dir(&file).unwrap();
+    run.order(Order::Unlink(1));
+    run.stands(|s| s.tv.is_none() && s.tvs.is_empty());
+    run.end();
+}

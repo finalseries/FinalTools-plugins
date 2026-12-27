@@ -558,14 +558,7 @@ impl<W: Way> Tube<W> {
             }
             Order::Place(tv) => self.move_to(tv),
             Order::Link(code) => self.link(code),
-            Order::Unlink(tv) => {
-                if self.standing.tv == Some(tv) {
-                    self.move_to(None);
-                }
-                self.tvs.retain(|s| s.id != tv);
-                self.keep_tvs();
-                self.stand();
-            }
+            Order::Unlink(tv) => self.unlink(tv),
             Order::Watch(on) => {
                 self.watched = on;
                 if let Some(voice) = &mut self.voice {
@@ -748,6 +741,23 @@ impl<W: Way> Tube<W> {
         self.desk.way.tell(News::Said { text, wrong });
         // Whoever links one wants to hear it there.
         self.move_to(Some(id));
+        self.stand();
+    }
+
+    fn unlink(&mut self, tv: u64) {
+        let before = self.tvs.clone();
+        self.tvs.retain(|s| s.id != tv);
+        if self.keep_tvs() {
+            if self.standing.tv == Some(tv) {
+                self.move_to(None);
+            }
+        } else {
+            // It would be there again the next time, so that it stays.
+            self.tvs = before;
+            self.standing.tvs = names(&self.tvs);
+            let text = "没能移除这台电视，请再试一次".into();
+            self.desk.way.tell(News::Said { text, wrong: true });
+        }
         self.stand();
     }
 

@@ -32,11 +32,15 @@ const NEAR: f64 = 3.0;
 const MISSED: f64 = 10.0;
 /// A connection that broke is made anew so often, and not at once.
 const TRIES: u32 = 4;
-const PAUSE: Duration = Duration::from_secs(2);
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 /// A song that is not heard of by then is asked for: the TV does not tell that it plays the one before once more.
 const SILENT: Duration = Duration::from_secs(2);
 /// No answer is longer while it is not whole.
 const MOST: usize = 1 << 20;
+/// Whether the TV still plays the song is known by then, once it was asked.
+const ANSWERS: Duration = Duration::from_secs(3);
+/// So many numbers of songs from before are known. What is told of one comes late, but not that late.
+const PAST: usize = 8;
 /// Whoever lets go of the voice waits this long for the TV to be told.
 const FAREWELL: Duration = Duration::from_millis(1500);
 
@@ -158,7 +162,11 @@ impl Cut {
     fn feed(&mut self, part: &[u8]) -> Vec<Event> {
         self.0.extend_from_slice(part);
         let mut events = Vec::new();
-        while let Some(begins) = self.0.iter().position(|b| *b == b'[') {
+        loop {
+            let Some(begins) = self.0.iter().position(|b| *b == b'[') else {
+                self.0.clear();
+                break;
+            };
             let mut all = serde_json::Deserializer::from_slice(&self.0[begins..]).into_iter();
             match all.next() {
                 Some(Ok(Value::Array(list))) => {
@@ -357,8 +365,8 @@ enum Say {
 #[derive(Default)]
 struct Song {
     id: String,
-    /// The number the TV gave to what it played before, and to what it told of last.
-    before: Option<String>,
+    /// The numbers the TV gave to what it played before, and to what it told of last.
+    before: Vec<String>,
     last: Option<String>,
     /// It came to it, and was heard of it.
     ours: bool,
@@ -381,10 +389,14 @@ impl Song {
     fn start(&mut self, id: &str, from: f64) {
         // The TV goes on with a song it has, and keeps its number.
         let ours = self.ours && !self.left && self.id == id;
-        let before = self.last.take().or(self.before.take());
+        let mut before = std::mem::take(&mut self.before);
+        let last = self.last.take();
+        before.extend(last.clone().filter(|_| !ours));
+        before.drain(..before.len().saturating_sub(PAST));
         *self = Song {
             id: id.into(),
-            before: before.filter(|_| !ours),
+            before,
+            last: last.filter(|_| ours),
             ours,
             wants: true,
             at: from,
@@ -427,20 +439,24 @@ impl Song {
         Some(self.tell(now))
     }
 
+    /// It is about a song from before, and comes late.
+    fn is_old(&self, event: &Event) -> bool {
+        let number = event.what["cpn"].as_str();
+        number.is_some_and(|number| self.before.iter().any(|b| b == number))
+    }
+
     fn hear(&mut self, event: &Event, now: Instant) -> Option<Sound> {
         match event.name.as_str() {
             "nowPlaying" => {
                 let what = event.what["videoId"].as_str();
                 if what == Some(&self.id) {
-                    let number = event.what["cpn"].as_str();
-                    if number.is_none() || number != self.before.as_deref() {
-                        self.ours = true;
-                        self.left = false;
+                    if !self.is_old(event) {
+                        (self.ours, self.left) = (true, false);
                     }
                     return self.state(event, now);
                 }
                 // Until it comes to ours it tells of what was there before.
-                if !self.ours || !self.begun || self.over || self.left {
+                if !self.ours || self.over || self.left || self.is_old(event) {
                     return None;
                 }
                 self.at = self.place(now);
@@ -463,12 +479,13 @@ impl Song {
     }
 
     fn state(&mut self, event: &Event, now: Instant) -> Option<Sound> {
-        let number = event.what["cpn"].as_str();
-        if let Some(number) = number {
+        if self.is_old(event) {
+            return None;
+        }
+        if let Some(number) = event.what["cpn"].as_str() {
             self.last = Some(number.into());
         }
-        let old = number.is_some() && number == self.before.as_deref();
-        if !self.ours || self.left || self.over || old {
+        if !self.ours || self.left || self.over {
             return None;
         }
         if (event.what["playabilityStatus"].as_str()).is_some_and(|s| s != "OK") {
@@ -524,6 +541,8 @@ impl Tv {
             sessions: 0,
             run: 0,
             song: Song::default(),
+            owed: Owed::default(),
+            unsure: false,
             tries: 0,
             again: None,
             asked: Instant::now(),
@@ -572,6 +591,14 @@ impl Drop for Tv {
     }
 }
 
+/// What the TV was not told yet.
+#[derive(Default)]
+struct Owed {
+    to: Option<f64>,
+    goes: Option<bool>,
+    loud: Option<(f64, bool)>,
+}
+
 struct Work {
     site: Site,
     screen: String,
@@ -582,7 +609,10 @@ struct Work {
     sessions: u64,
     run: u64,
     song: Song,
-    /// How often the connection was made anew in vain, and when it is tried again.
+    owed: Owed,
+    /// The connection is another, and it was not heard yet that the TV still plays the song.
+    unsure: bool,
+    /// How often the connection was lost without a word from the TV, and when it is made anew.
     tries: u32,
     again: Option<Instant>,
     /// When it was asked for a song or what became of it.
@@ -609,12 +639,7 @@ impl Work {
             let is_last = |same: fn(&Say) -> bool| !waits.iter().any(same);
             match next {
                 Say::End(done) => {
-                    if let Some(mut session) = self.session.take() {
-                        if self.run != 0 && !self.song.left {
-                            session.tell(&self.site, "stopVideo", &[]);
-                        }
-                        session.leave(&self.site);
-                    }
+                    self.leave(said);
                     let _ = done.send(());
                     return;
                 }
@@ -630,25 +655,35 @@ impl Work {
                         let (id, at) = (self.song.id.clone(), self.song.at);
                         self.start(&id, at);
                     } else {
-                        self.tell(if on { "pause" } else { "play" }, &[]);
+                        self.owed.goes = Some(!on);
+                        self.pay();
                     }
                 }
                 Say::Seek(to) if is_last(|s| matches!(s, Say::Seek(_))) => {
                     if self.song.left {
                         self.song.at = to;
                     } else {
-                        self.tell("seekTo", &[("newTime", to.to_string())]);
+                        self.owed.to = Some(to);
+                        self.pay();
                     }
                 }
                 Say::Volume(part, muted) if is_last(|s| matches!(s, Say::Volume(..))) => {
-                    let volume = (part * 100.0).round().to_string();
-                    let muted = muted.to_string();
-                    self.tell("setVolume", &[("volume", volume), ("muted", muted)]);
+                    self.owed.loud = Some((part, muted));
+                    self.pay();
                 }
                 Say::Seek(_) | Say::Volume(..) => {}
-                Say::Skip => self.tell("skipAd", &[]),
-                Say::Heard(of, event) if of == self.sessions => self.hear(&event),
-                Say::Lost(of) if of == self.sessions => self.lost(),
+                Say::Skip => {
+                    self.tell("skipAd", &[]);
+                }
+                Say::Heard(of, event) if of == self.sessions => {
+                    if event.name != "noop" {
+                        self.tries = 0;
+                    }
+                    self.hear(&event);
+                }
+                Say::Lost(of) if of == self.sessions && self.session.is_some() => {
+                    self.lost(Why::Silent);
+                }
                 Say::Heard(..) | Say::Lost(_) => {}
             }
         }
@@ -672,7 +707,7 @@ impl Work {
         // What comes next is chosen here.
         let off = [("autoplayMode", "DISABLED".into())];
         session.tell(&self.site, "setAutoplayMode", &off);
-        self.session = Some(session);
+        (self.session, self.again) = (Some(session), None);
         for event in &first {
             self.hear(event);
         }
@@ -681,6 +716,7 @@ impl Work {
 
     fn start(&mut self, id: &str, from: f64) {
         self.song.start(id, from);
+        (self.owed.to, self.owed.goes, self.unsure) = (None, None, false);
         self.asked = Instant::now();
         let song = [
             ("videoId", id.to_string()),
@@ -698,64 +734,151 @@ impl Work {
             let session = self.session.as_mut();
             if session.is_some_and(|s| s.tell(&self.site, "setPlaylist", &song)) {
                 if self.song.ours {
-                    self.tell("seekTo", &[("newTime", from.to_string())]);
-                    self.tell("play", &[]);
+                    (self.owed.to, self.owed.goes) = (Some(from), Some(true));
                 }
-                return;
+                return self.pay();
             }
             self.session = None;
         }
         self.sound(Sound::Wrong(Why::Silent));
     }
 
-    fn tell(&mut self, what: &str, with: &[(&str, String)]) {
+    /// Whether YouTube took it.
+    fn tell(&mut self, what: &str, with: &[(&str, String)]) -> bool {
         let Some(session) = &mut self.session else {
-            return;
+            return false;
         };
-        if !session.tell(&self.site, what, with) {
-            self.lost();
+        let taken = session.tell(&self.site, what, with);
+        if !taken {
+            self.lost(Why::Silent);
+        }
+        taken
+    }
+
+    /// Tells the TV what the person wants. While it is not reached, or may show something else by now, that waits.
+    fn pay(&mut self) {
+        if self.unsure {
+            return;
+        }
+        if let Some(to) = self.owed.to {
+            if !self.tell("seekTo", &[("newTime", to.to_string())]) {
+                return;
+            }
+            self.owed.to = None;
+        }
+        if let Some(goes) = self.owed.goes {
+            if !self.tell(if goes { "play" } else { "pause" }, &[]) {
+                return;
+            }
+            self.owed.goes = None;
+        }
+        if let Some((part, muted)) = self.owed.loud {
+            let volume = (part * 100.0).round().to_string();
+            let muted = muted.to_string();
+            if self.tell("setVolume", &[("volume", volume), ("muted", muted)]) {
+                self.owed.loud = None;
+            }
         }
     }
 
     /// The TV goes on by itself meanwhile.
-    fn lost(&mut self) {
+    fn lost(&mut self, why: Why) {
         self.session = None;
-        self.again = Some(Instant::now());
+        self.again = None;
+        if self.tries >= TRIES {
+            return self.sound(Sound::Wrong(why));
+        }
+        let pause = if self.tries == 0 {
+            Duration::ZERO
+        } else {
+            PAUSE
+        };
+        self.again = Some(Instant::now() + pause);
+        self.tries += 1;
     }
 
     fn hear(&mut self, event: &Event) {
-        let begun = self.song.begun;
-        let Some(sound) = self.song.hear(event, Instant::now()) else {
-            return;
-        };
-        let rests = !begun && self.song.goes && !self.song.wants;
-        self.sound(sound);
-        if rests {
-            self.tell("pause", &[]);
+        let now = Instant::now();
+        let (begun, wants) = (self.song.begun, self.song.wants);
+        let mut sound = self.song.hear(event, now);
+        if self.song.left {
+            (self.owed.to, self.owed.goes, self.unsure) = (None, None, false);
         }
+        // It is still as it was before it was told.
+        if self.owed.goes.is_some() {
+            self.song.wants = wants;
+        }
+        if let Some(to) = self.owed.to {
+            (self.song.at, self.song.when) = (to, Some(now));
+        }
+        if matches!(sound, Some(Sound::At { .. })) {
+            sound = Some(self.song.tell(now));
+        }
+        if let Some(sound) = sound {
+            self.sound(sound);
+        }
+        let shows = event.name == "nowPlaying" && self.song.ours && !self.song.left;
+        self.unsure &= !shows;
+        let rests = !begun && self.song.goes && !self.song.wants;
+        if rests {
+            self.owed.goes = Some(false);
+        }
+        if shows || rests {
+            self.pay();
+        }
+    }
+
+    fn ask(&mut self) {
+        self.asked = Instant::now();
+        self.tell("getNowPlaying", &[]);
     }
 
     fn tick(&mut self) {
         if self.again.is_some_and(|at| at <= Instant::now()) {
-            self.again = None;
+            self.unsure = true;
             match self.connect() {
-                Ok(()) => {
-                    self.tries = 0;
-                    self.tell("getNowPlaying", &[]);
-                }
-                Err(_) if self.tries < TRIES => {
-                    self.tries += 1;
-                    self.again = Some(Instant::now() + PAUSE);
-                }
-                Err(why) => return self.sound(Sound::Wrong(why)),
+                Ok(()) => self.ask(),
+                Err(why) => self.lost(why),
             }
         }
-        if self.song.is_silent() && self.asked.elapsed() > SILENT {
-            self.asked = Instant::now();
-            self.tell("getNowPlaying", &[]);
+        let waits = self.song.is_silent() || self.unsure;
+        if waits && self.session.is_some() && self.asked.elapsed() > SILENT {
+            self.ask();
         }
         if let Some(sound) = self.song.tick(Instant::now()) {
             self.sound(sound);
+        }
+    }
+
+    /// The TV is to be silent, unless it shows what somebody chose there.
+    fn leave(&mut self, said: &Receiver<Say>) {
+        if self.run != 0 && !self.song.left && (self.again.is_some() || self.unsure) {
+            self.find(said);
+        }
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        if self.run != 0 && !self.song.left && !self.unsure {
+            session.tell(&self.site, "stopVideo", &[]);
+        }
+        session.leave(&self.site);
+    }
+
+    /// Whether the TV still plays the song is not known since the connection was lost.
+    fn find(&mut self, said: &Receiver<Say>) {
+        self.unsure = true;
+        if self.connect().is_err() {
+            return;
+        }
+        self.ask();
+        let until = Instant::now() + ANSWERS;
+        while self.unsure && self.session.is_some() {
+            match said.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(Say::Heard(of, event)) if of == self.sessions => self.hear(&event),
+                Ok(Say::Lost(of)) if of == self.sessions => self.session = None,
+                Ok(_) => {}
+                Err(_) => return,
+            }
         }
     }
 }
@@ -816,6 +939,13 @@ mod tests {
         let mut cut = Cut::default();
         assert!(cut.feed(b"<html>[no] list</html>").is_empty());
         assert_eq!(cut.feed(b"9\n[[4,[\"a\"]]]").len(), 1);
+        for _ in 0..3 {
+            assert!(cut.feed(&[b'7'; 1 << 10]).is_empty());
+            assert!(cut.0.is_empty(), "nothing of it is needed");
+        }
+        cut.feed(b"[");
+        cut.feed(&vec![b'['; MOST]);
+        assert!(cut.0.is_empty());
     }
 
     #[test]
@@ -863,6 +993,24 @@ mod tests {
     }
 
     #[test]
+    fn what_is_told_late_does_not_count_two_songs_later_either() {
+        let now = Instant::now();
+        let mut song = played(now);
+        for (id, number) in [("b", "2"), ("c", "3")] {
+            song.start(id, 0.0);
+            song.hear(&shows(id), now);
+            assert_eq!(song.hear(&state(1, 0.0, number), now), at(0.0, true));
+            assert_eq!(song.hear(&state(0, 200.0, "1"), now), None);
+        }
+        song.start("d", 0.0);
+        song.hear(&shows("d"), now);
+        for number in ["1", "2", "3"] {
+            assert_eq!(song.hear(&state(1, 150.0, number), now), None);
+        }
+        assert_eq!(song.hear(&state(1, 0.0, "4"), now), at(0.0, true));
+    }
+
+    #[test]
     fn something_else_that_is_chosen_on_the_tv_is_left_alone() {
         let now = Instant::now();
         let mut song = played(now);
@@ -888,6 +1036,13 @@ mod tests {
         let skips = json!({"adState": "1", "isSkipEnabled": "true"});
         assert_eq!(song.hear(&event("onAdStateChange", skips), now), ad(true));
         assert_eq!(song.tick(now), ad(true), "it is still there");
+        // Somebody does not want to wait for its end.
+        let mut other = Song::default();
+        other.start("a", 0.0);
+        other.hear(&shows("a"), now);
+        other.hear(&state(1081, 3.0, "1"), now);
+        assert!(other.hear(&shows("other"), now).is_some() && other.left);
+        assert_eq!(other.hear(&state(1, 9.0, "5"), now), None);
         assert_eq!(song.hear(&state(1, 0.0, "2"), now), at(0.0, true));
         song.start("b", 0.0);
         song.hear(&shows("b"), now);
@@ -906,6 +1061,8 @@ mod tests {
         /// What the TV says next. Dropped, the connection is lost.
         says: Mutex<Option<Sender<Event>>>,
         on: Arc<AtomicBool>,
+        /// No list of events is to be had.
+        deaf: Arc<AtomicBool>,
         lists: Receiver<Sender<Event>>,
     }
 
@@ -961,7 +1118,12 @@ mod tests {
             };
             Some((200, answer.into_bytes()))
         });
+        let deaf = Arc::new(AtomicBool::new(false));
+        let is_deaf = deaf.clone();
         let follow: Follow = Arc::new(move |url, on| {
+            if is_deaf.load(Ordering::SeqCst) {
+                return Some(400);
+            }
             assert!(url.contains("RID=rpc") && url.contains("&AID=2"), "{url}");
             let (say, said) = channel::<Event>();
             lock(&list).send(say).ok()?;
@@ -980,6 +1142,7 @@ mod tests {
             told,
             says,
             on,
+            deaf,
             lists,
         }
     }
@@ -1082,9 +1245,8 @@ mod tests {
         fake.is_told("bye");
     }
 
-    #[test]
-    fn a_lost_connection_is_made_anew_and_a_tv_that_is_off_is_told() {
-        let fake = fake();
+    /// One whose song plays, from second 12 on.
+    fn plays(fake: &Fake) -> (Tv, Receiver<Input>) {
         let (mut tv, heard) = fake.tv();
         tv.start(1, &track("a"), 12.0);
         fake.is_told("setAutoplayMode autoplayMode=DISABLED");
@@ -1092,9 +1254,91 @@ mod tests {
         fake.says(shows("a"));
         fake.says(state(1, 12.0, "1"));
         sound(&heard, |s| matches!(s, Sound::At { .. }));
-        *lock(&fake.says) = None;
+        (tv, heard)
+    }
+
+    /// The TV is asked what it shows, over another connection.
+    fn is_asked_again(fake: &Fake) {
         fake.is_told("setAutoplayMode autoplayMode=DISABLED");
         fake.is_told("getNowPlaying");
+    }
+
+    /// What it answers to that.
+    fn still(id: &str, at: f64) -> Event {
+        let mut still = state(1, at, "1");
+        (still.name, still.what["videoId"]) = ("nowPlaying".into(), id.into());
+        still
+    }
+
+    #[test]
+    fn what_is_wanted_while_the_connection_is_lost_is_done_after_it() {
+        let fake = fake();
+        let (mut tv, heard) = plays(&fake);
+        *lock(&fake.says) = None;
+        is_asked_again(&fake);
+        tv.pause(true);
+        tv.seek(90.0);
+        tv.volume(0.5, false);
+        // It is not known yet that it is still the song.
+        fake.says(state(1, 14.0, "1"));
+        sound(&heard, |s| {
+            Some(s) == at(90.0, false) || Some(s) == at(14.0, false)
+        });
+        assert!(fake.told.try_recv().is_err());
+        fake.says(still("a", 14.0));
+        fake.is_told("seekTo newTime=90");
+        fake.is_told("pause");
+        fake.is_told("setVolume volume=50 muted=false");
+        sound(&heard, |s| Some(s) == at(90.0, false));
+        // The same with something else on the TV by now, which is not touched.
+        *lock(&fake.says) = None;
+        is_asked_again(&fake);
+        tv.seek(5.0);
+        fake.says(still("other", 1.0));
+        let volume = json!({"volume": "20", "muted": "false"});
+        fake.says(event("onVolumeChanged", volume));
+        sound(&heard, |s| matches!(s, Sound::Volume { .. }));
+        drop(tv);
+        fake.is_told("bye");
+    }
+
+    #[test]
+    fn the_tv_is_silent_in_the_end_without_a_connection_too() {
+        for (id, stops) in [("a", true), ("other", false)] {
+            let fake = fake();
+            let (tv, _heard) = plays(&fake);
+            *lock(&fake.says) = None;
+            is_asked_again(&fake);
+            let ends = std::thread::spawn(move || drop(tv));
+            // Asked once more, as the answer did not come.
+            fake.is_told("getNowPlaying");
+            fake.says(still(id, 20.0));
+            if stops {
+                fake.is_told("stopVideo");
+            }
+            fake.is_told("bye");
+            ends.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_connection_that_is_lost_again_and_again_is_given_up() {
+        let fake = fake();
+        fake.deaf.store(true, Ordering::SeqCst);
+        let (mut tv, heard) = fake.tv();
+        tv.start(1, &track("a"), 12.0);
+        sound(&heard, |s| s == Sound::Wrong(Why::Silent));
+        let made = fake.told.try_iter();
+        let made = made.filter(|t| t.starts_with("setAutoplayMode")).count();
+        assert_eq!(made, 1 + TRIES as usize);
+    }
+
+    #[test]
+    fn a_lost_connection_is_made_anew_and_a_tv_that_is_off_is_told() {
+        let fake = fake();
+        let (tv, heard) = plays(&fake);
+        *lock(&fake.says) = None;
+        is_asked_again(&fake);
         fake.says(state(2, 14.0, "1"));
         sound(&heard, |s| Some(s) == at(14.0, false));
         drop(tv);
