@@ -11,6 +11,7 @@ use super::api::{tracks, Client, Found, Kind, Link, List, Wrong};
 use super::deck::Track;
 use super::Heard;
 use crate::browse::Act;
+use crate::finder::Opening;
 use crate::link::Input;
 use crate::lock;
 
@@ -147,30 +148,42 @@ impl Shelf {
     }
 
     /// Answers a request to the browser, on a thread of its own: it may take as long as the internet does.
-    pub fn call(&self, method: &'static str, body: Value, answer: Sender<Value>) {
+    pub fn call(
+        &self,
+        method: &'static str,
+        body: Value,
+        answer: Sender<Value>,
+        opening: Option<Opening>,
+    ) {
         let own = self.clone();
         std::thread::spawn(move || {
-            if let Some(done) = own.answer(method, &body) {
+            let wanted = || opening.as_ref().is_none_or(Opening::wanted);
+            if let Some(done) = own.answer(method, &body, &wanted) {
                 let _ = answer.send(done);
             }
         });
     }
 
-    fn answer(&self, method: &str, body: &Value) -> Option<Value> {
+    fn answer(&self, method: &str, body: &Value, wanted: &dyn Fn() -> bool) -> Option<Value> {
         let name = body["multi_session_key"].as_str()?;
         let session = lock(&self.sessions).entry(name.into()).or_default().clone();
         let mut session = lock(&session);
         match method {
-            "browse" => self.browse(&mut session, body),
+            "browse" if wanted() => self.browse(&mut session, body, wanted),
             "load" => session.load(body),
             _ => None,
         }
     }
 
-    fn browse(&self, session: &mut Session, body: &Value) -> Option<Value> {
+    fn browse(
+        &self,
+        session: &mut Session,
+        body: &Value,
+        wanted: &dyn Fn() -> bool,
+    ) -> Option<Value> {
         let found = if let Some(text) = body["input"].as_str() {
             session.open.clear();
-            self.search(text)
+            self.search(text, wanted)
         } else if let Some(levels) = body["pop_levels"].as_u64() {
             let left = session.open.len().checked_sub(levels as usize)?;
             session.open.truncate(left);
@@ -193,11 +206,11 @@ impl Shelf {
             }
         };
         match found {
-            Ok(nodes) => {
+            Ok(nodes) if wanted() => {
                 session.enter(nodes);
                 Some(json!({"action": "list", "list": session.about()?}))
             }
-            Err(Wrong::Silent) => None,
+            Ok(_) | Err(Wrong::Silent) => None,
             Err(Wrong::SignedOut) => {
                 let _ = self.back.send(Input::Tube(Heard::SignedOut));
                 None
@@ -209,9 +222,9 @@ impl Shelf {
         }
     }
 
-    fn search(&self, text: &str) -> Result<Vec<Node>, Wrong> {
+    fn search(&self, text: &str, wanted: &dyn Fn() -> bool) -> Result<Vec<Node>, Wrong> {
         if text == LIBRARY {
-            return self.client.library().map(nodes);
+            return self.client.library(wanted).map(nodes);
         }
         let Some(link) = Link::read(text) else {
             let group = |(name, kind)| Node::Group(name, kind, text.into());
@@ -292,7 +305,8 @@ mod tests {
                         method,
                         body,
                         answer,
-                    } => shelf.call(method, body, answer),
+                        opening,
+                    } => shelf.call(method, body, answer, opening),
                     Input::Tube(Heard::Do(act, tracks)) => say.send((act, tracks.len())).unwrap(),
                     _ => {}
                 }
@@ -318,6 +332,80 @@ mod tests {
 
     fn opened(finder: &Finder) -> Arc<Vec<Entry>> {
         until(|| finder.opened().filter(|o| !o.busy)).entries
+    }
+
+    #[test]
+    fn closing_during_a_library_fetch_releases_the_session_for_a_fresh_browse() {
+        use super::super::OUTPUT;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (orders, inputs) = channel();
+        let finder = Finder::new(orders.clone(), Arc::new(|| ()));
+        let own = finder.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let fetch: Fetch = Arc::new(move |ask| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert!(own.back());
+                own.library(OUTPUT);
+                let page = json!({"gridRenderer":{"nextContinuationData":{"continuation":"old"}}});
+                return Some((200, page.to_string().into_bytes()));
+            }
+            site(ask)
+        });
+        let shelf = Shelf::new(Client::new(fetch, None), orders);
+        let dispatch = |expected| {
+            let Input::Call {
+                method,
+                body,
+                answer,
+                opening,
+            } = inputs.recv_timeout(Duration::from_secs(10)).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(method, expected);
+            shelf.call(method, body, answer, opening);
+        };
+        finder.library(OUTPUT);
+        dispatch("browse");
+        dispatch("browse");
+        dispatch("load");
+        assert_eq!(opened(&finder)[0].title, "夜里听");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_queued_library_browse_cannot_replace_a_newer_list() {
+        let (orders, inputs) = channel();
+        let finder = Finder::new(orders.clone(), Arc::new(|| ()));
+        let shelf = Shelf::new(Client::new(Arc::new(site), None), orders);
+        finder.library(super::super::OUTPUT);
+        let Input::Call {
+            method,
+            body,
+            answer,
+            opening,
+        } = inputs.recv_timeout(Duration::from_secs(10)).unwrap()
+        else {
+            panic!()
+        };
+        finder.forget();
+        let fresh = json!({"multi_session_key":body["multi_session_key"],"input":"new"});
+        assert!(shelf.answer("browse", &fresh, &|| true).is_some());
+        let (reply, received) = channel();
+        shelf.call(method, body, reply, opening);
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        drop(answer);
+        let load =
+            json!({"multi_session_key":fresh["multi_session_key"],"level":0,"offset":0,"count":1});
+        assert_eq!(
+            shelf.answer("load", &load, &|| true).unwrap()["items"][0]["title"],
+            "Tracks"
+        );
     }
 
     #[test]
@@ -374,7 +462,7 @@ mod tests {
         let shelf = Shelf::new(Client::new(fetch, None), back);
         let ask = |method: &str, mut body: Value| {
             body["multi_session_key"] = json!("a");
-            shelf.answer(method, &body)
+            shelf.answer(method, &body, &|| true)
         };
         assert_eq!(
             ask("load", json!({"level": 0, "offset": 0, "count": 1})),

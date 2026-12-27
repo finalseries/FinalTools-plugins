@@ -9,7 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -138,6 +138,26 @@ struct State {
     line: VecDeque<(Way, String)>,
     adds: bool,
     told: Vec<Told>,
+}
+
+/// A browse of the library can take many requests. It belongs to this particular
+/// opening, even when another list has been opened over it in the meantime.
+#[derive(Clone)]
+pub struct Opening {
+    state: Weak<Mutex<State>>,
+    number: u64,
+}
+
+impl Opening {
+    pub fn wanted(&self) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            // A timed-out read leaves its list open, but no longer busy.
+            lock(&state)
+                .opened
+                .iter()
+                .any(|o| o.number == self.number && o.busy)
+        })
+    }
 }
 
 struct Search {
@@ -417,7 +437,11 @@ impl Finder {
     }
 
     fn read(&self, number: u64, kind: Kind, ways: Vec<Way>, output: &str) {
-        let wanted = || lock(&self.state).opened.iter().any(|o| o.number == number);
+        let opening = Opening {
+            state: Arc::downgrade(&self.state),
+            number,
+        };
+        let wanted = || opening.wanted();
         let change = |how: &dyn Fn(&mut Opened)| {
             let mut state = lock(&self.state);
             if let Some(opened) = state.opened.iter_mut().find(|o| o.number == number) {
@@ -431,6 +455,7 @@ impl Finder {
         for (n, mut way) in ways.into_iter().enumerate() {
             let slot = self.slot(way.slot);
             let mut walk = self.walk(way.slot, &slot, output, true, &wanted);
+            walk.opening = Some(&opening);
             let of_one = lock(&self.state)
                 .opened
                 .iter()
@@ -564,6 +589,7 @@ impl Finder {
             output,
             place,
             wanted,
+            opening: None,
         }
     }
 }
@@ -574,6 +600,7 @@ struct Walk<'a> {
     output: &'a str,
     place: MutexGuard<'a, Place>,
     wanted: &'a dyn Fn() -> bool,
+    opening: Option<&'a Opening>,
 }
 
 impl Walk<'_> {
@@ -584,6 +611,7 @@ impl Walk<'_> {
         let (answer, answered) = channel();
         let call = Input::Call {
             method,
+            opening: self.opening.filter(|_| body["input"] == LIBRARY).cloned(),
             body,
             answer,
         };
@@ -813,6 +841,7 @@ pub mod tests {
                     method,
                     body,
                     answer,
+                    ..
                 } = input
                 else {
                     continue;
@@ -858,6 +887,37 @@ pub mod tests {
     fn of(found: &Found, kind: Kind) -> Vec<&str> {
         let section = found.sections.iter().find(|s| s.kind == Some(kind));
         section.map_or(vec![], |s| titles(&s.entries))
+    }
+
+    #[test]
+    fn a_retained_library_is_wanted_only_by_its_own_finder() {
+        let (orders, inputs) = channel();
+        let one = Finder::new(orders.clone(), Arc::new(|| ()));
+        let two = Finder::named("lists", orders, Arc::new(|| ()));
+        let pending = |finder: &Finder| {
+            finder.library(OUTPUT);
+            let Input::Call {
+                opening: Some(opening),
+                answer,
+                ..
+            } = inputs.recv_timeout(Duration::from_secs(10)).unwrap()
+            else {
+                panic!()
+            };
+            (opening, answer)
+        };
+        let (first, _reply) = pending(&one);
+        let (second, reply) = pending(&two);
+        one.clear();
+        assert!(!first.wanted());
+        two.open_ways(None, None, Vec::new(), OUTPUT);
+        assert!(second.wanted());
+        assert!(two.back());
+        assert!(second.wanted());
+        // A disconnected call, like a timeout, leaves a failed list on screen.
+        drop(reply);
+        assert!(list(&two).failed);
+        assert!(!second.wanted());
     }
 
     #[test]

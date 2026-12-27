@@ -244,6 +244,7 @@ pub enum Input {
         method: &'static str,
         body: Value,
         answer: Sender<Value>,
+        opening: Option<crate::finder::Opening>,
     },
     /// From the thread that listens to connection `.0`: a message, or none at its end.
     Heard(u64, Option<Vec<u8>>),
@@ -643,6 +644,7 @@ impl<W: Way> Link<W> {
                     method,
                     body,
                     answer,
+                    ..
                 }) => {
                     if talk.registered.is_some() {
                         talk.ask(browse::SERVICE, method, Some(body), Asked::Call(answer));
@@ -1675,6 +1677,7 @@ mod tests {
                 method,
                 body,
                 answer,
+                opening: None,
             };
             run.orders.send(input).unwrap();
             answered

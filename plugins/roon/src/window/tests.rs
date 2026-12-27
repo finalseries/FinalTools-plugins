@@ -50,6 +50,7 @@ impl Test {
             method: MARK,
             body: Value::Null,
             answer,
+            opening: None,
         };
         self.inputs.send(mark).unwrap();
         answered.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -110,6 +111,7 @@ fn open_as(
                     method,
                     body,
                     answer,
+                    ..
                 } => {
                     if let Some(body) = lock(&own).answer(method, &body) {
                         let _ = answer.send(body);
