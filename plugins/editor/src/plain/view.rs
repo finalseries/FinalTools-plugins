@@ -138,9 +138,12 @@ impl Laid {
             .map(|r| r.end)
             .max(selection.as_ref().map(|(r, _)| r.end));
         let Some(last) = last else { return };
+        let wraps = self.line.wrap_boundaries().len();
+        let single = hits.len() + usize::from(selection.is_some()) == 1;
         let hits = hits.into_iter().map(|r| (r, theme::found(), false));
         let marks = hits.chain(selection.map(|(r, on)| (r, theme::selection(), on)));
-        if !self.can_scan(self.shown(last), row) {
+        // A single unwrapped mark has no other boxes to share the scan with.
+        if (single && wraps == 0) || !self.can_scan(self.shown(last), row) {
             for (range, color, on) in marks {
                 for (a, b, n) in self.rows(range, row, on) {
                     paint(a, b, n, color);
@@ -149,7 +152,6 @@ impl Laid {
             return;
         }
 
-        let wraps = self.line.wrap_boundaries().len();
         let mut x = self.across();
         let mut left = x(0);
         let (mut n, mut at) = (0, 0);
@@ -1071,6 +1073,28 @@ mod tests {
             tabs: vec![(0, 3)],
         };
         check_highlights(&laid, 24., vec![0..1, 1..2], 0..2, true);
+    }
+
+    #[gpui::test]
+    fn one_highlight_in_an_unwrapped_field(cx: &mut TestAppContext) {
+        let text = "a\t界".repeat(128);
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::field(&text, cx));
+        view.update_in(cx, |v, window, _| {
+            let row = v.row();
+            let laid = v.lay(0, window);
+            assert!(laid.line.wrap_boundaries().is_empty());
+            let mut boxes = Vec::new();
+            laid.highlights(
+                Vec::new(),
+                Some((0..text.len(), false)),
+                row,
+                |a, b, n, color| boxes.push((a, b, n, color)),
+            );
+            assert_eq!(
+                boxes,
+                [(0., f32::from(laid.line.width()), 0, theme::selection())]
+            );
+        });
     }
 
     #[test]
