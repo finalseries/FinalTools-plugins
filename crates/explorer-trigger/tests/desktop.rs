@@ -1279,6 +1279,28 @@ fn a_space_waits_for_a_window_that_is_on_its_way() {
         space();
     });
     desk.nothing("somebody types");
+    coming(1_600, &|| {
+        tap(VK_B);
+        nap(1_000);
+        space();
+        nap(260);
+        space();
+    });
+    desk.nothing("the first space was typed too");
+    // What was typed on the way to one window is over on the way to the next.
+    nap(1_500);
+    let typed = std::cell::Cell::new(Instant::now());
+    coming(100, &|| {
+        tap(VK_B);
+        typed.set(Instant::now());
+    });
+    coming(100, &|| {
+        assert!(typed.get().elapsed() < ms(1_100), "too slow to tell");
+        space();
+    });
+    desk.shows("b one.txt", 1, AT_ONCE);
+    desk.press(VK_SPACE);
+    desk.closes(AT_ONCE);
 
     // The focus goes back to where it was in the window, which is a field.
     to_front(tab.window);

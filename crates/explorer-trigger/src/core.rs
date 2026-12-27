@@ -11,7 +11,7 @@ use crate::early::{Early, Seen, Verdict};
 use crate::machine::{Effect, Key, Machine, Options, Reading, Up, GIVE_UP};
 use crate::reader::{Ask, Reader, Said, Way};
 use crate::trigger::{Act, From};
-use crate::typing::{Typing, PAUSE};
+use crate::typing::Typing;
 use crate::win::{self, Ear, Event, Heard, Hooks};
 
 /// After a key, until what it did to the focus is known.
@@ -92,8 +92,8 @@ pub struct Core<W: Way, A> {
     early: Option<Early>,
     /// The window that was in front last, while none is.
     left: isize,
-    /// When something was written while none was: nobody knows what in.
-    blind: Option<Instant>,
+    /// What was written while none was: nobody knows what in.
+    blind: Typing,
     /// Windows that show what an input method has.
     compositions: Vec<isize>,
     /// Counts the changes of selection and focus in the list in front.
@@ -131,7 +131,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             waits: Vec::new(),
             early: None,
             left: 0,
-            blind: None,
+            blind: Typing::default(),
             compositions: Vec::new(),
             stirs: 0,
             ahead: None,
@@ -252,7 +252,8 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         self.before.forget();
         self.waits.clear();
         self.not_early();
-        (self.left, self.blind) = (0, None);
+        self.left = 0;
+        self.blind.moved();
         self.compositions.clear();
         self.modifiers.clear();
         self.stirs += 1;
@@ -276,6 +277,9 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
             self.left = self.front.window;
         }
         self.front = Front { window, process };
+        if window != 0 {
+            self.blind.moved();
+        }
         self.listen_to();
         // Whatever was known is of another window.
         self.known = None;
@@ -487,11 +491,14 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
         if now.window != 0 {
             return false;
         }
-        let blind = |b: Instant| at.saturating_duration_since(b) < PAUSE;
-        let typed = self.typing.space(at) || self.blind.is_some_and(blind);
+        let typed = self.typing.space(at) || self.blind.space(at);
         let held = win::held();
         let held = held.ctrl || held.shift || held.alt || held.win || !self.modifiers.is_empty();
         self.look_in_front(win::tick());
+        // The next space is one more too, though what was typed in the window that is gone is forgotten.
+        if typed && self.front.window == 0 {
+            self.blind.letter(at);
+        }
         // One that is gone may have gone for this very key.
         if typed || held || now.busy || !win::is_visible(self.left) {
             return false;
@@ -608,7 +615,7 @@ impl<W: Way, A: FnMut(Act)> Core<W, A> {
     fn other_key(&mut self, code: u16, at: Instant) {
         self.look_in_front(win::tick());
         if self.front.window == 0 && win::writes(code, 0) {
-            self.blind = Some(at);
+            self.blind.letter(at);
         }
         if self.front.process.is_none() {
             return;
