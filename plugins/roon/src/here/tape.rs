@@ -6,8 +6,6 @@ use std::collections::VecDeque;
 pub type Frame = [f32; 2];
 /// As much is kept as is heard in this many seconds: enough for a network that stops for a moment.
 const SECONDS: usize = 5;
-/// And of what was given away, a quarter of a second: more than an output has in hand.
-const PAST: usize = 4;
 
 struct Song {
     rate: u32,
@@ -19,7 +17,6 @@ struct Song {
     whole: bool,
     /// It is not to be heard before [`Tape::go`].
     held: bool,
-    began: bool,
 }
 
 #[derive(Default)]
@@ -27,8 +24,6 @@ pub struct Tape {
     frames: VecDeque<Frame>,
     /// The first one is what is heard.
     songs: VecDeque<Song>,
-    /// The last frames of that one that were given away.
-    past: VecDeque<Frame>,
 }
 
 /// What there is to be heard next.
@@ -52,7 +47,6 @@ impl Tape {
             given: 0,
             whole: false,
             held,
-            began: false,
         });
     }
 
@@ -61,6 +55,12 @@ impl Tape {
         if let Some(song) = self.songs.back_mut() {
             song.whole = true;
         }
+    }
+
+    /// No more of the song comes. One of which nothing came was none.
+    pub fn broke(&mut self) {
+        self.whole();
+        self.songs.pop_back_if(|s| s.left == 0 && s.given == 0);
     }
 
     /// No song is held any more.
@@ -98,7 +98,6 @@ impl Tape {
                 return Next::Over;
             }
             self.songs.pop_front();
-            self.past.clear();
         }
         Next::Over
     }
@@ -109,31 +108,11 @@ impl Tape {
             return (0, false);
         };
         let count = most.min(song.left);
+        let first = song.given == 0 && count > 0;
         song.left -= count;
         song.given += count as u64;
-        for frame in self.frames.drain(..count) {
-            self.past.push_back(frame);
-            on(frame);
-        }
-        let old = self.past.len().saturating_sub(song.rate as usize / PAST);
-        self.past.drain(..old);
-        (
-            count,
-            count > 0 && !std::mem::replace(&mut song.began, true),
-        )
-    }
-
-    /// The last of what was given away was not heard, and is to be heard again. Not what was of the song before.
-    pub fn back(&mut self, count: u32) {
-        let Some(song) = self.songs.front_mut() else {
-            return;
-        };
-        let count = self.past.len().min(count as usize);
-        song.left += count;
-        song.given -= count as u64;
-        for frame in self.past.drain(self.past.len() - count..).rev() {
-            self.frames.push_front(frame);
-        }
+        self.frames.drain(..count).for_each(on);
+        (count, first)
     }
 
     /// Milliseconds of the song that were heard, when `waiting` frames were given away and not heard yet.
@@ -192,24 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn what_was_not_heard_comes_back() {
-        let mut tape = Tape::default();
-        tape.song(1000, false);
-        let frames: Vec<Frame> = (0..600).map(|n| [n as f32; 2]).collect();
-        tape.add(&frames);
-        take(&mut tape, 500);
-        tape.back(100);
-        assert_eq!((tape.heard(0), tape.len()), (400, 200));
-        let mut heard = Vec::new();
-        let (_, first) = tape.take(600, &mut |f| heard.push(f));
-        assert!(!first, "it began before");
-        assert_eq!(heard, frames[400..]);
-        // As much as is still known.
-        tape.back(600);
-        assert_eq!(tape.heard(0), 350);
-    }
-
-    #[test]
     fn a_song_can_be_held() {
         let mut tape = Tape::default();
         tape.song(1000, false);
@@ -221,5 +182,14 @@ mod tests {
         tape.go();
         assert_eq!(tape.next(), Next::Some(1000));
         assert_eq!(take(&mut tape, 100), (20, true));
+        // One of which nothing came is in nobody's way.
+        tape.song(1000, true);
+        tape.broke();
+        tape.song(1000, false);
+        tape.add(&[[0.5; 2]; 5]);
+        tape.broke();
+        assert_eq!(tape.next(), Next::Some(1000));
+        assert_eq!(take(&mut tape, 100), (5, true));
+        assert_eq!(tape.next(), Next::Over);
     }
 }

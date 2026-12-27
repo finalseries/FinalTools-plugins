@@ -40,6 +40,31 @@ pub enum Fill {
     Close,
 }
 
+/// A time that is counted in frames once it is known how long one is.
+#[derive(Default)]
+struct Span {
+    ms: u32,
+    frames: usize,
+    rate: u32,
+}
+
+impl Span {
+    fn add(&mut self, ms: u32) {
+        self.ms = self.ms.saturating_add(ms);
+    }
+
+    /// The frames of it that are left, with so many a second.
+    fn at(&mut self, rate: u32) -> &mut usize {
+        let to = |count: u64, of: u32| (count * u64::from(rate) / u64::from(of.max(1))) as usize;
+        if self.rate != rate {
+            self.frames = to(self.frames as u64, self.rate);
+            self.rate = rate;
+        }
+        self.frames += to(std::mem::take(&mut self.ms).into(), 1000);
+        &mut self.frames
+    }
+}
+
 struct Desk {
     tape: Tape,
     /// Goes up with each song that is fetched, and when none is wanted any more.
@@ -59,9 +84,9 @@ struct Desk {
     stops: u64,
     /// When it is to start, by the player's clock.
     at: Option<u32>,
-    /// Milliseconds of silence, and of music to be left out; and the frames of them that are left, once the rate is known.
-    silence: (u32, usize),
-    skip: (u32, usize),
+    /// Silence that is still to come, and music to be left out.
+    silence: Span,
+    skip: Span,
     loud: Frame,
     /// As it was heard last: a jump would click.
     now: Frame,
@@ -93,8 +118,8 @@ impl Shared {
                 held: false,
                 stops: 0,
                 at: None,
-                silence: (0, 0),
-                skip: (0, 0),
+                silence: Span::default(),
+                skip: Span::default(),
                 loud: [1.0; 2],
                 now: [0.0; 2],
                 waiting: 0,
@@ -154,7 +179,7 @@ impl Shared {
         desk.begins = Some((stream.enough, stream.starts));
         desk.held = !stream.starts;
         // One that comes after what is paused is part of that.
-        desk.paused &= desk.tape.next() != Next::Over;
+        desk.paused &= desk.waiting > 0 || desk.tape.next() != Next::Over;
         desk.turn
     }
 
@@ -169,7 +194,7 @@ impl Shared {
         desk.end_line();
         desk.tape.clear();
         (desk.begins, desk.at) = (None, None);
-        (desk.silence, desk.skip, desk.waiting) = ((0, 0), (0, 0), 0);
+        (desk.silence, desk.skip, desk.waiting) = Default::default();
         (desk.runs, desk.paused, desk.cut) = (false, false, true);
         desk.stops += 1;
         self.bell.notify_all();
@@ -179,7 +204,7 @@ impl Shared {
         let mut desk = lock(&self.desk);
         match long {
             0 => (desk.runs, desk.paused) = (false, true),
-            long => desk.silence.0 = desk.silence.0.saturating_add(long),
+            long => desk.silence.add(long),
         }
         self.bell.notify_all();
     }
@@ -193,8 +218,7 @@ impl Shared {
     }
 
     pub fn skip(&self, long: u32) {
-        let skip = &mut lock(&self.desk).skip.0;
-        *skip = skip.saturating_add(long);
+        lock(&self.desk).skip.add(long);
     }
 
     pub fn loud(&self, loud: Frame) {
@@ -237,7 +261,7 @@ impl Shared {
         right
     }
 
-    /// The song is there up to its end, or up to where it broke; false when it was not one.
+    /// The song is there up to its end; or, when it is not `good`, up to where it could not be read any more.
     pub fn whole(&self, turn: u64, good: bool) {
         let mut desk = lock(&self.desk);
         if desk.turn != turn || desk.closed {
@@ -248,9 +272,12 @@ impl Shared {
             desk.tape.whole();
             self.start(&mut desk, true);
         } else {
-            // It may have said how it sounds, and then nothing came of it.
-            desk.tape.whole();
-            desk.begins = None;
+            desk.tape.broke();
+            // What came of it is still heard.
+            match desk.tape.next() {
+                Next::Over => desk.begins = None,
+                _ => self.start(&mut desk, true),
+            }
         }
         let event = if good { b"STMd" } else { b"STMn" };
         let _ = self.says.send(Heard::Event(event, Of::Song(turn)));
@@ -281,10 +308,8 @@ impl Shared {
             if desk.closed {
                 return None;
             }
-            // What another output had in hand, and nobody heard.
-            let waiting = std::mem::take(&mut desk.waiting);
-            desk.tape.back(waiting);
-            desk.cut = false;
+            // An output that went away took what it had in hand with it.
+            (desk.cut, desk.waiting) = (false, 0);
             if desk.runs {
                 match desk.next() {
                     Next::Some(rate) => return Some(rate),
@@ -324,7 +349,8 @@ impl Shared {
         }
     }
 
-    /// Fills the room of an output for this rate, which has `waiting` frames in hand; and how much of it.
+    /// Fills the room of an output for this rate, which has `waiting` frames in hand; and how much of it. Without room it
+    /// only tells whether that is to be heard.
     pub fn fill(&self, rate: u32, waiting: u32, to: &mut [Frame]) -> (Fill, usize) {
         let mut desk = lock(&self.desk);
         let desk = &mut *desk;
@@ -341,7 +367,7 @@ impl Shared {
         let frames = |ms: u32| (u64::from(ms) * u64::from(rate) / 1000) as usize;
         let mut count = 0;
         // Silence is what the output is given already.
-        if let Some(at) = desk.at {
+        if let Some(at) = desk.at.filter(|_| !to.is_empty()) {
             let left = at.wrapping_sub(self.clock());
             // Behind the clock, or so far before it that it means the same.
             if left == 0 || left > 60_000 {
@@ -358,19 +384,16 @@ impl Shared {
                 desk.at = None;
             }
         }
-        for (ms, left) in [&mut desk.silence, &mut desk.skip] {
-            *left += frames(std::mem::take(ms));
-        }
-        if desk.silence.1 > 0 {
-            count = desk.silence.1.min(to.len());
-            desk.silence.1 -= count;
-        }
+        let silence = desk.silence.at(rate);
+        count = count.max((*silence).min(to.len()));
+        *silence -= count.min(*silence);
         while count < to.len() {
             match desk.next() {
                 Next::Some(r) if r == rate => {
-                    if desk.skip.1 > 0 {
-                        let (skipped, first) = desk.tape.take(desk.skip.1, &mut |_| {});
-                        desk.skip.1 -= skipped;
+                    let skip = desk.skip.at(rate);
+                    if *skip > 0 {
+                        let (skipped, first) = desk.tape.take(*skip, &mut |_| {});
+                        *skip -= skipped;
                         if first {
                             self.say(desk, b"STMs");
                         }
@@ -443,7 +466,7 @@ impl Desk {
 pub struct Puts<'a> {
     pub desk: &'a Shared,
     pub turn: u64,
-    /// Whether anything of it can be heard.
+    /// Whether anything of it is to be heard.
     pub good: bool,
 }
 
@@ -622,18 +645,42 @@ mod tests {
     }
 
     #[test]
-    fn what_another_output_had_in_hand_is_heard_by_the_next() {
+    fn what_is_left_out_is_as_long_at_another_rate() {
+        let mut span = Span::default();
+        span.add(100);
+        assert_eq!(*span.at(48000), 4800);
+        *span.at(48000) -= 960;
+        assert_eq!(*span.at(96000), 7680, "80 ms");
+    }
+
+    #[test]
+    fn a_pause_is_kept_while_the_last_of_a_song_is_in_the_outputs_hand() {
         let mut test = Test::new();
-        test.song(true, 1000);
-        loud(&test);
-        test.fill(500, 0);
+        test.song(true, 100);
+        test.fill(100, 0);
+        // It gives nothing more, but is to be heard.
+        assert_eq!(test.fill(0, 100), (Fill::Music, vec![]));
         test.desk.pause(0);
-        assert_eq!(test.fill(100, 400).0, Fill::Hold);
-        assert_eq!(test.desk.state().heard, 2);
-        // The output was given back meanwhile.
+        assert_eq!(test.fill(0, 60).0, Fill::Hold);
+        test.song(true, 100);
+        assert_eq!(test.fill(50, 60).0, Fill::Hold);
         test.desk.go(0);
-        assert_eq!(test.desk.wanted(), Some(RATE));
-        assert_eq!(test.fill(10, 0).1[0], 100.0);
+        assert_eq!(test.fill(50, 60).1.len(), 50);
+    }
+
+    #[test]
+    fn a_song_that_broke_is_heard_as_far_as_it_came() {
+        let mut test = Test::new();
+        test.begin(false);
+        test.desk.whole(test.turn, false);
+        assert_eq!(test.events(), ["STMn"]);
+        test.begin(true);
+        test.puts(0, 10);
+        test.desk.whole(test.turn, false);
+        assert_eq!(test.fill(50, 0).1.len(), 10);
+        assert_eq!(test.events(), ["STMn", "STMs"]);
+        test.fill(50, 0);
+        assert_eq!(test.events(), ["STMu"]);
     }
 
     #[test]

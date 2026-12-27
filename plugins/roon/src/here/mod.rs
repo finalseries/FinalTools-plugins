@@ -245,8 +245,10 @@ impl Work {
                         turn,
                         good: false,
                     };
-                    let _ = fetch(server, &stream, &says, &mut puts);
-                    let good = puts.good;
+                    let done = fetch(server, &stream, &says, &mut puts);
+                    // Where the connection broke the song ends, if there was one. One that cannot be read is said to be so.
+                    let read = done.map_or_else(|e| e.kind() != ErrorKind::InvalidData, |()| true);
+                    let good = puts.good && read;
                     desk.whole(turn, good);
                 });
                 self.tell(Standing::On);

@@ -156,15 +156,21 @@ pub fn play(desk: &Shared) {
     }
 }
 
-/// Plays as long as the rate stays the same and the output is the one Windows has chosen.
+/// Plays as long as the rate stays the same and the output is the one Windows has chosen. What that has in hand is always
+/// heard to its end, unless the output goes away: then it is a tenth of a second.
 fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
     let mut out = Out::open(all, rate)?;
-    let mut looked = Instant::now();
+    let (mut looked, mut leaves) = (Instant::now(), false);
     loop {
         let waiting = out.waiting()?;
+        if leaves && waiting == 0 {
+            return Ok(());
+        }
         let mut fill = Fill::Nothing;
-        let free = out.size - waiting;
-        if free > 0 {
+        let free = if leaves { 0 } else { out.size - waiting };
+        if free == 0 {
+            fill = desk.fill(rate, waiting, &mut []).0;
+        } else {
             out.give(free, |to| {
                 let count;
                 (fill, count) = desk.fill(rate, waiting, to);
@@ -177,7 +183,7 @@ fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
             Fill::Hold => {
                 out.go(false)?;
                 // An output that is not used for a while is given back.
-                if desk.wanted_soon().is_none() {
+                if desk.wanted_soon().is_none() && waiting == 0 {
                     return Ok(());
                 }
                 continue;
@@ -192,9 +198,7 @@ fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
         out.wait();
         if looked.elapsed() > LOOK {
             looked = Instant::now();
-            if chosen(all).is_ok_and(|c| c.1 != out.of) {
-                return Ok(());
-            }
+            leaves |= chosen(all).is_ok_and(|c| c.1 != out.of);
         }
     }
 }
