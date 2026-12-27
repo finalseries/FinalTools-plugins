@@ -152,6 +152,8 @@ pub enum Did {
     Nothing,
     /// It looks different now.
     Redraw,
+    /// It does by itself, as a film does all the time: nothing else about it is news, and nothing is said of it.
+    Frame,
     /// It does, and the person likes it so: of what, and how.
     Like(String, i64),
     /// It may look different, and this is to be said of it: seen on the last line for a while, and read aloud.
@@ -308,6 +310,9 @@ pub trait Body {
     fn tick(&mut self, _now: Instant) -> Did {
         Did::Nothing
     }
+
+    /// Its window went to the taskbar, where nobody sees it, or came back.
+    fn least(&mut self, _is: bool) {}
 
     /// What the next content in this window is told of this one ([`New::kept`]), when it takes its place. Nothing of it is
     /// kept longer than the window.

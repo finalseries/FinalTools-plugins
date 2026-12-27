@@ -56,6 +56,33 @@ pub fn held(
     Ok((side(width), side(height)))
 }
 
+/// No picture of what moves has more dots, or only the first one is shown.
+pub const MOVING: u64 = 16_000_000;
+/// So much of a file that moves is kept in memory while it is played, and of one that is longer nothing.
+pub const KEPT: u64 = 64 << 20;
+/// Of these four there may be one each: the first, the one that is seen, and two that are next.
+const COPIES: u64 = 4;
+/// What moves is worth showing also when it is small.
+const LEAST_MOVING: u64 = 250_000;
+
+/// The same for one that moves, of which several pictures are there at a time and the file as well.
+pub fn moving(size: (u32, u32), bytes: u64, costs: Costs) -> Result<(u32, u32), Limit> {
+    let dots = u64::from(size.0) * u64::from(size.1);
+    let kept = if bytes <= KEPT { bytes } else { 1 << 20 };
+    // And two pieces on their way.
+    let free = (ROOM - (8 << 20)) as f64 - (costs.base + kept) as f64 - costs.each * dots as f64;
+    let room = (free / (COPIES * 4) as f64).max(0.0) as u64;
+    if bytes > BYTES || room < dots.min(LEAST_MOVING) {
+        return Err(Limit::Memory(ROOM));
+    }
+    if dots <= room {
+        return Ok(size);
+    }
+    let by = (room as f64 / dots as f64).sqrt();
+    let side = |n: u32| ((f64::from(n) * by) as u32).max(1);
+    Ok((side(size.0), side(size.1)))
+}
+
 /// The same for one that can only be made smaller by 2, 4 or 8.
 pub fn halved(
     size: (u32, u32),

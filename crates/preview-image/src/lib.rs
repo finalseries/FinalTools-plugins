@@ -13,6 +13,7 @@ mod clipboard;
 mod color;
 pub mod copy;
 mod file;
+mod film;
 mod grain;
 pub mod held;
 mod marks;
