@@ -1,6 +1,5 @@
 //! What a file says, as the tree the screen is drawn from, and back.
 
-use std::collections::HashMap;
 use std::path::Path;
 
 use gpdoc_plugin::prelude::{Attrs, Content, ContentRef, Mark, Node, TextRun, Value};
@@ -14,31 +13,44 @@ pub const RAW_INLINE: &str = "rawInline";
 
 /// `folder` is where the addresses of pictures begin.
 pub fn to_nodes(blocks: &[Block], folder: Option<&Path>) -> Vec<Node> {
-    let mut names = Names {
-        folder,
-        found: HashMap::new(),
-    };
-    nonempty(blocks, &mut names)
+    nonempty(blocks, &mut Names::new(folder))
 }
 
 /// Only successful lookups in this tree, keyed by the address as written.
 struct Names<'a> {
     folder: Option<&'a Path>,
-    found: HashMap<&'a str, String>,
+    // Node is a shared handle. Keep the first occurrence instead of copying its full path.
+    found: [Option<(&'a str, Node)>; 64],
 }
 
 impl<'a> Names<'a> {
-    fn resolve(&mut self, src: &'a str) -> Option<String> {
-        let folder = self.folder?;
-        if let Some(file) = self.found.get(src) {
-            return Some(file.clone());
+    fn new(folder: Option<&'a Path>) -> Self {
+        Self {
+            folder,
+            found: [const { None }; 64],
         }
-        let file = crate::pictures::name(folder, src)?;
-        // Bound the extra copies of full paths in documents with many distinct pictures.
-        if self.found.len() < 64 {
-            self.found.insert(src, file.clone());
+    }
+
+    fn image(&mut self, src: &'a str, alt: &str, title: &str, marks: Vec<Mark>) -> Node {
+        // Entries fill from the front. Once full, new addresses still resolve normally.
+        let slot = self.found.iter_mut().find(|entry| match entry {
+            Some((key, _)) => *key == src,
+            None => true,
+        });
+        if let Some(Some((_, first))) = &slot {
+            let file = attr(first, FILE).to_owned();
+            return image(src, alt, title, Some(file)).mark(marks);
         }
-        Some(file)
+        let file = self
+            .folder
+            .and_then(|folder| crate::pictures::name(folder, src));
+        let node = image(src, alt, title, file).mark(marks);
+        if let Some(empty) = slot {
+            if node.attrs.contains_key(FILE) {
+                *empty = Some((src, node.clone()));
+            }
+        }
+        node
     }
 }
 
@@ -215,7 +227,7 @@ fn words<'a>(runs: &'a [Inline], one_line: bool, names: &mut Names<'a>) -> Vec<N
                 let text = Value::String(text.clone());
                 Node::leaf(RAW_INLINE, [("text".into(), text)].into())
             }
-            What::Image { src, alt, title } => image(src, alt, title, names.resolve(src)),
+            What::Image { src, alt, title } => return names.image(src, alt, title, marks),
         }
         .mark(marks)
     });
@@ -364,6 +376,7 @@ fn runs(node: &Node) -> Vec<Inline> {
 mod tests {
     use super::*;
     use crate::md::Source;
+    use gpui::AssetSource;
     use std::fs;
 
     #[test]
@@ -373,21 +386,19 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         let path = folder.join("a b.png");
         let moved = other.join("a b.png");
-        let text = "# ![one](a%20b.png)\n\n> - ![two](a%20b.png \"title\")\n\n| A |\n| - |\n| ![](a%20b.png) |\n";
+        let text = "# [![one](a%20b.png)](#top)\n\n> - ![two](a%20b.png \"title\")\n\n| A |\n| - |\n| ![](a%20b.png) |\n";
         let source = Source::new(text);
         let blocks = &source.blocks;
-        let mut names = Names {
-            folder: Some(&folder),
-            found: HashMap::new(),
-        };
+        let mut names = Names::new(Some(&folder));
         let missing = nonempty(blocks, &mut names);
         assert_eq!(missing, to_nodes(blocks, None));
-        assert!(names.found.is_empty());
+        assert!(names.found[0].is_none());
 
         fs::write(&path, b"x").unwrap();
         let tree = nonempty(blocks, &mut names);
-        assert_eq!(names.found.len(), 1);
-        assert_eq!(attr(&inner(&tree[0])[0], FILE), names.found["a%20b.png"]);
+        let first = &inner(&tree[0])[0];
+        assert!(names.found[0].as_ref().unwrap().1.ptr_eq(first));
+        assert!(names.found[1].is_none());
         assert_eq!(
             crate::md::write(&source, from_nodes(&tree)).unwrap().text,
             text
@@ -396,12 +407,21 @@ mod tests {
         fs::rename(&path, &moved).unwrap();
         // All nested occurrences use the first success, but a different spelling is a new lookup.
         assert_eq!(nonempty(blocks, &mut names), tree);
-        assert_eq!(names.resolve("a%20b.png?raw"), None);
+        let old = attr(first, FILE);
+        assert!(crate::pictures::Pictures.load(old).is_err());
+        let other_src = names.image("a%20b.png?raw", "", "", vec![]);
+        assert!(!other_src.attrs.contains_key(FILE));
         assert_eq!(to_nodes(blocks, Some(&folder)), missing);
         let reopened = to_nodes(blocks, Some(&other));
         let file = crate::pictures::name(&other, "a%20b.png").unwrap();
         assert_eq!(attr(&inner(&reopened[0])[0], FILE), file);
         assert_eq!(from_nodes(&reopened), from_nodes(&tree));
+        fs::write(&path, b"replacement").unwrap();
+        assert_eq!(to_nodes(blocks, Some(&folder)), tree);
+        assert_eq!(
+            crate::pictures::Pictures.load(old).unwrap().as_deref(),
+            Some(&b"replacement"[..])
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 
