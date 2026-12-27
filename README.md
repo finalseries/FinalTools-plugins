@@ -27,18 +27,19 @@ testdata/            生成的测试图片与生成脚本
 
 | 插件 | 说明 |
 | --- | --- |
+| [AI 额度](plugins/aiquota/) | 在输入栏直接看到 Claude、ChatGPT、Grok、Gemini 订阅还剩多少额度；由你电脑上已登录的命令行程序查询，不读取登录信息 |
 | [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图，按一次画一张，可以连按；可以拖入参考图，也可以拿生成的图继续改 |
-| [Roon 播放器](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；可以设全局快捷键，不打开窗口就暂停和切歌；需要局域网里有 Roon Server |
+| [Roon 播放器](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；正在播放的音乐就在 FinalTools 输入框上方，可以显示歌词；可以设全局快捷键，不打开窗口就暂停和切歌；需要局域网里有 Roon Server。没有 Roon 时可以把来源换成 YouTube，有 MV 就放 MV |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |
 | [音量](plugins/volume/) | 分别调整播放设备和每个应用的音量，一键静音 |
-| [问 AI](plugins/gemini/) | 打一句话，选好问谁，发给 Gemini、Claude、ChatGPT 或 Grok 的新对话；也可以用你自己的 API 密钥，直接在面板里看回答、接着追问 |
+| [问 AI](plugins/gemini/) | 打一句话，直接在面板里看 Claude、ChatGPT 或 Grok 边写边答，用你电脑上已登录的命令行程序，不用密钥；也可以发到 Gemini 等的应用或网页，或用你自己的 API 密钥 |
 | [显示器亮度](plugins/display/) | 调整显示器的亮度、刷新率和 HDR，查看型号和规格，一键关闭屏幕；多个显示器可以一起调亮或调暗 |
-| [浏览历史](plugins/history/) | 一次搜索所有浏览器的历史记录，用默认浏览器打开；只读取，不联网 |
-| [汇率换算](plugins/currency/) | 打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制，也能看走势和加密货币；可以换成自己的大窗口；每日参考汇率，金额只在本机计算 |
+| [浏览历史](plugins/history/) | 一次搜索所有浏览器的历史记录，每个网页带着自己网站的图标，用默认浏览器打开；只读取，不联网 |
+| [汇率换算](plugins/currency/) | 打「100 usd」就看到等于多少人民币和其他常用货币，按 Enter 复制，也能看走势和加密货币；常用货币、换算和大走势图都在面板里；每日参考汇率，金额只在本机计算 |
 | [文件编辑器](plugins/editor/) | 改 Word、PDF、Markdown 和 .txt 等文本文件；PDF 能改原有的字、高亮、加字、签名、调整页面；可以导出成 Word、PDF、Markdown、网页或纯文本；没改过的内容原样保留，不联网；有自己的窗口 |
 | [LocalSend 互传](plugins/localsend/) | 和同一个局域网里的手机、平板、电脑互传文件、文件夹和文字，对方装 LocalSend 就行；收文件前会先问你，不经过互联网 |
-| [Home Assistant](plugins/homeassistant/) | 打「ha 客厅灯」按 Enter 就开关你家的设备；可以换成自己的大窗口，按区域看全家的设备和传感器；在浏览器里登录，只连接你自己的 Home Assistant |
-| [键鼠手柄检测](plugins/input-check/) | 碰一下就知道键盘、鼠标、手柄有没有毛病：按键没反应、按一次出两次、滚轮往回跳、摇杆漂移，还有回报率、扳机、震动和电量；只在窗口最前面时检测，不记录内容，不联网；有自己的窗口 |
+| [Home Assistant](plugins/homeassistant/) | 打「ha 客厅灯」按 Enter 就开关你家的设备；按区域看全家的设备和传感器，都在面板里；在浏览器里登录，只连接你自己的 Home Assistant |
+| [键鼠手柄检测](plugins/input-check/) | 碰一下就知道键盘、鼠标、手柄有没有毛病：按键没反应、按一次出两次、滚轮往回跳、摇杆漂移，还有回报率、扳机、震动和电量；就在面板里，打开就锁定，按住 Esc 两秒解锁；只在锁定时检测，不记录内容，不联网 |
 
 ## 上架要求
 
@@ -60,6 +61,14 @@ cargo test -p <插件> --test host       # 编译发行版程序，用 FinalTool
 cargo clippy --all-targets -- -D warnings
 cargo deny check                       # 许可证与来源（deny.toml 与 FinalTools 相同）
 ```
+
+反复调试宿主交互时，可先用 Cargo 为集成测试编好的程序，省去另一次发行版编译。在 PowerShell 中用子进程限定开关的作用范围：
+
+```powershell
+cmd /c "set FT_QUICK_HOST=1&& cargo test --locked -p currency --test host -- --nocapture"
+```
+
+把 `currency` 换成要调试的插件。调试版的速度、内存占用和断言与发行版不同。改动消息、请求或宿主后，提交前仍要在不开此开关的情况下跑上面的宿主测试。设置了 `CI` 时始终编译发行版。
 
 插件里不能有 git 依赖；新的依赖要在 `deny.toml` 的许可证允许清单内。
 

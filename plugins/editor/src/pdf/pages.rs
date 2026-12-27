@@ -70,7 +70,6 @@ impl Paper {
             }
             p.doc.max_id = other.max_id.max(p.doc.max_id);
             // Only what the pages need, not what else was in that file.
-            let mut from = Vec::new();
             for id in &pages {
                 let up = |key: &[u8]| above(&other, *id, key);
                 let own = INHERITED.map(|k| (k, up(k.as_bytes())));
@@ -86,10 +85,9 @@ impl Paper {
                     page.remove(key);
                 }
                 page.set("Parent", root);
-                from.push(*id);
             }
             let form = p.join_form(&mut other)?;
-            let mut wanted = from;
+            let mut wanted = pages.clone();
             for object in &form {
                 references(object, &mut |r| wanted.push(r));
             }
@@ -104,7 +102,6 @@ impl Paper {
                 }
             }
             for (id, object) in taken {
-                let object: Object = object;
                 p.put(id, object);
             }
             let mut leaves = Vec::new();

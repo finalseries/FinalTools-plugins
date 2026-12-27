@@ -124,7 +124,13 @@ impl Kept {
         if !done {
             let _ = fs::remove_file(&new);
         }
-        self.all = all;
+        // Only the file has the merged set. The panel already took its own snapshot, so a
+        // picture imported from another worker would be skipped without ever reaching it.
+        self.all.iter_mut().for_each(|e| e.since = Since::Nothing);
+        if self.all.len() > MAX_KEPT {
+            self.all.sort_by_key(|e| e.asked);
+            self.all.drain(..self.all.len() - MAX_KEPT);
+        }
     }
 }
 
@@ -377,6 +383,21 @@ pub mod tests {
     }
 
     #[test]
+    fn a_late_write_does_not_make_an_unseen_picture_current() {
+        let folder = Folder::new("unseen");
+        let mut late = Kept::read(&folder.0);
+        let mut panel = Kept::read(&folder.0);
+        let icon = shell("late");
+        assert!(!panel.pictures().contains_key(&icon));
+        late.put(icon.clone(), None, true, b"picture");
+        late.write();
+        panel.write();
+        assert!(Kept::read(&folder.0).is_current(&icon, None));
+        assert!(!panel.is_current(&icon, None));
+        assert!(panel.put(icon, None, true, b"picture"));
+    }
+
+    #[test]
     fn a_panel_that_ends_late_takes_nothing_from_the_next() {
         let folder = Folder::new("late");
         let mut first = Kept::read(&folder.0);
@@ -490,9 +511,10 @@ pub mod tests {
 
     #[test]
     fn without_a_folder_nothing_is_written() {
+        let before = fs::read(NAME).ok();
         let mut kept = Kept::read(Path::new(""));
         kept.put(shell("a"), None, true, b"x");
         kept.write();
-        assert!(!Path::new(NAME).exists());
+        assert_eq!(fs::read(NAME).ok(), before);
     }
 }

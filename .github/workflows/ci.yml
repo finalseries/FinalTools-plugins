@@ -11,113 +11,33 @@ permissions:
   contents: read
 
 concurrency:
-  # Each commit on main gets its packages.
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # Only the newest commit of a pull request, and of main, is worth finishing: it holds everything merged before it, and
+  # tools/publish.ps1 takes no other run's packages. Rerunning an old run on main stops the newest one in the same way.
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   RUSTUP_TOOLCHAIN: 1.100.0
-  # Dependencies come from the cache of main's last run, which only main's runs replace: what a pull request builds
-  # never reaches it, and a pull request's run does not spend minutes uploading. A run started by hand on a branch
-  # saves a cache of its own, which only that branch's runs see: the second such run shows the branch's times warm.
-  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  # The read-only checks of the whole workspace, beside the tests.
   lint:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
+    uses: ./.github/workflows/ci-check.yml
+    with:
+      shard: lint
 
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-
-      - name: Check formatting of changed Rust files
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          BEFORE: ${{ github.event.before }}
-        run: |
-          if [[ -n "$BASE" ]]; then
-            range="$BASE...HEAD"
-          elif [[ -n "$BEFORE" && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
-            range="$BEFORE..$GITHUB_SHA"
-          else
-            # Manual run or initial push. Check the selected commit against its first parent.
-            parent=$(git rev-parse --verify HEAD^ 2>/dev/null || git hash-object -t tree /dev/null)
-            range="$parent..HEAD"
-          fi
-          # Preserve upstream vendor formatting and leave untouched modules alone.
-          git diff --name-only --diff-filter=ACMR -z "$range" -- '*.rs' ':(exclude)vendor/**' > "$RUNNER_TEMP/rust-files"
-          mapfile -d '' -t files < "$RUNNER_TEMP/rust-files"
-          if (( ${#files[@]} )); then
-            rustfmt --edition 2021 --check --config skip_children=true -- "${files[@]}"
-          else
-            echo "No changed Rust files outside vendor/."
-          fi
-
-      - name: Check that the test shards cover every crate
-        run: tools/ci-shards.sh --check
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: lint
-          save-if: ${{ env.SAVE_CACHE }}
-
-      # This repository's own crates (`default-members`).
-      - run: cargo clippy --locked --all-targets -- -D warnings
-
-      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
-        with:
-          tool: cargo-deny@0.22.3
-      - name: Check dependencies against the base branch policy
-        env:
-          BASE: ${{ github.event.pull_request.base.sha || github.sha }}
-        run: |
-          git show "$BASE:deny.toml" > "$RUNNER_TEMP/deny.toml"
-          cargo deny --config "$RUNNER_TEMP/deny.toml" check
-
-  # The tests, in the shards of tools/ci-shards.sh: every crate is in one of them, and each shard is a machine of its
-  # own, so the tests of a crate run as they did when one machine ran them all.
   test:
     name: test (${{ matrix.shard }})
-    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [editor, pictures, files, plugins]
-    env:
-      SHARD: ${{ matrix.shard }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test-${{ matrix.shard }}
-          save-if: ${{ env.SAVE_CACHE }}
-
-      # plugins/*/tests/host.rs builds the release programs into target/plugins, where the pack finds them.
-      - name: Test the crates of the shard
-        run: |
-          crates=$(tools/ci-shards.sh "$SHARD")
-          echo "cargo test --locked $crates"
-          cargo test --locked $crates
-
-      - name: Pack the plug-ins of the shard
-        run: |
-          plugins=$(tools/ci-shards.sh --plugins "$SHARD")
-          if [[ -n "$plugins" ]]; then tools/pack.sh $plugins; else echo "No plug-in in this shard."; fi
+        shard: [editor, pictures, files, home, devices, plugins]
+    uses: ./.github/workflows/ci-check.yml
+    with:
+      shard: ${{ matrix.shard }}
 
   # The one result: it runs whatever happened above, and passes only when every job did. A required check that is
   # skipped would count as passed.
@@ -134,45 +54,66 @@ jobs:
           echo "lint: $LINT, test: $TEST"
           [[ "$LINT" == success && "$TEST" == success ]]
 
-  # The plug-ins that are for people, as tools/pack.sh lists them: one package job each.
+  # The plug-ins that are for people, as tools/pack.sh lists them, and the groups it packs them in: one package job each.
   released:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     outputs:
       plugins: ${{ steps.list.outputs.plugins }}
+      groups: ${{ steps.list.outputs.groups }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - id: list
         run: |
-          plugins=$(tools/pack.sh --list | jq -R -s -c 'split("\n") | map(select(. != ""))' | tr -d '\r')
+          lines='split("\n") | map(select(. != ""))'
+          plugins=$(tools/pack.sh --list | jq -R -s -c "$lines" | tr -d '\r')
+          groups=$(tools/pack.sh --groups | jq -R -s -c "$lines" | tr -d '\r')
           echo "$plugins"
-          [[ "$plugins" != "[]" ]]
+          echo "$groups"
+          [[ "$plugins" != "[]" && "$groups" != "[]" ]]
           echo "plugins=$plugins" >> "$GITHUB_OUTPUT"
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
 
-  # The packages people get: built here from what was merged, with no cache, each on a machine of its own while the
-  # checks run. One that the checks do not pass is never signed for: `packages` below does that, after `checks`.
+  # The packages people get: built here from what was merged, with no cache, in five machines (tools/pack.sh --groups)
+  # while the checks run. One that the checks do not pass is never signed for: `packages` below does that, after `checks`.
   package:
-    name: package (${{ matrix.plugin }})
+    name: package (${{ matrix.plugins }})
     needs: released
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        plugin: ${{ fromJSON(needs.released.outputs.plugins) }}
+        plugins: ${{ fromJSON(needs.released.outputs.groups) }}
     env:
-      PLUGIN: ${{ matrix.plugin }}
+      PLUGINS: ${{ matrix.plugins }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
-      - run: tools/pack.sh "$PLUGIN"
+      # One after the other, each as it would be alone: its own `cargo build -p`, so no other's features reach it, only
+      # in the same target folder, where what the two share is built once. The log folds per plug-in, and the error
+      # names the one that failed.
+      - run: |
+          mkdir -p dist/group
+          for plugin in $PLUGINS; do
+            echo "::group::$plugin"
+            started=$SECONDS
+            if ! tools/pack.sh "$plugin"; then
+              echo "::endgroup::"
+              echo "::error::$plugin: tools/pack.sh failed"
+              exit 1
+            fi
+            mv dist/packages/*.zip dist/group/
+            echo "::endgroup::"
+            echo "package $plugin: $((SECONDS - started)) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: package-${{ matrix.plugin }}
-          path: dist/packages/*.zip
+          name: package-${{ strategy.job-index }}
+          path: dist/group/*.zip
           if-no-files-found: error
           retention-days: 1
 

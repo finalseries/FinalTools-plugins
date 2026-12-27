@@ -59,7 +59,7 @@ pub const MAX_GEMINI_BYTES: usize = 14_000_000;
 /// The bytes of the pictures made that are held to be gone on with; the oldest ones saved are let go past it.
 pub const HELD_BUDGET: usize = 96 << 20;
 /// Small pictures the panel may show at once, each with a number of its own: the gallery's and the references'.
-const PICTURES: u32 = (MAX_ENTRIES + MAX_REFERENCES) as u32;
+const PICTURES: u32 = (MAX_ENTRIES + MAX_REFERENCES + MAX_AT_ONCE) as u32;
 /// The number of the one shown large.
 const LARGE: PictureId = PictureId(PICTURES);
 /// Tiles side by side.
@@ -76,11 +76,10 @@ pub struct ImageGen {
     keeps: bool,
     /// There is a record this version cannot read, a newer one's maybe: it stays until the person has it replaced.
     foreign: bool,
-    /// The record the host has; another goes out when it changed and none is on its way.
-    saved: Vec<u8>,
+    /// The host writes records in order. Only the latest acknowledgement still matters.
     saving: Option<RequestId>,
-    /// The record on its way, which the host has only once it says so.
-    sent: Vec<u8>,
+    /// Last record loaded or sent, including a write still waiting for acknowledgement.
+    last_record: Vec<u8>,
     /// Something the record holds may have changed since it was last put together.
     changed: bool,
     /// A failed save was said already.
@@ -128,9 +127,8 @@ impl Default for ImageGen {
             host_ok: false,
             keeps: false,
             foreign: false,
-            saved: Vec::new(),
             saving: None,
-            sent: Vec::new(),
+            last_record: Vec::new(),
             changed: false,
             save_warned: false,
             next_request: 0,
@@ -259,7 +257,7 @@ struct Job {
     /// Its token ran out and it waits for the new one; and it was sent again with one.
     renewal: bool,
     renewed: bool,
-    references: Rc<Vec<(Format, Rc<Vec<u8>>)>>,
+    references: Vec<(Format, Rc<Vec<u8>>)>,
     /// The request on its way; none once it failed.
     pending: Option<RequestId>,
     /// Retries after a per-minute limit so far, and their waits together in seconds.
@@ -330,12 +328,14 @@ impl Plugin for ImageGen {
             ToPlugin::Event { event } => self.on_event(event, host),
             ToPlugin::File { request, outcome } => self.on_file(request, outcome, payload),
             ToPlugin::Http { request, outcome } => self.on_http(request, outcome, payload, host),
-            ToPlugin::Written { request, outcome } => self.on_written(request, outcome),
+            ToPlugin::Written { request, outcome } => self.on_written(request, outcome, host),
             ToPlugin::Saved { request, outcome } => self.on_saved(request, outcome, host),
             ToPlugin::Close => {
                 host.close();
                 return;
             }
+            // For a plug-in whose manifest has `app`.
+            ToPlugin::App { .. } | ToPlugin::Tool { .. } => return,
         }
         self.save(host);
         let tree = self.tree();
@@ -373,15 +373,13 @@ impl ImageGen {
         Some(picture)
     }
 
-    // The record.
-
     fn on_open(&mut self, record: Option<RecordOutcome>, payload: &[u8], host: &mut Host) {
         let Some(record) = record else { return };
         self.host_ok = true;
         self.keeps = record != RecordOutcome::Failed;
         match record {
             RecordOutcome::Data { .. } => {
-                self.saved = payload.to_vec();
+                self.last_record = payload.to_vec();
                 match Record::decode(payload) {
                     Some(r) => {
                         self.restore(r, host);
@@ -451,19 +449,23 @@ impl ImageGen {
 
     /// Saves when something changed: nothing is heard after `Close`, so it is not left for then.
     fn save(&mut self, host: &mut Host) {
-        if !self.changed || !self.keeps || self.saving.is_some() {
+        if !self.changed || !self.keeps {
             return;
         }
         self.changed = false;
         let record = self.record();
         // A first opening with nothing entered leaves nothing behind.
-        if record == self.saved || self.saved.is_empty() && record == ImageGen::default().record() {
+        if record == self.last_record
+            || self.last_record.is_empty()
+                && !self.save_warned
+                && record == ImageGen::default().record()
+        {
             return;
         }
         let request = self.request();
         host.save(request, &record);
         self.saving = Some(request);
-        self.sent = record;
+        self.last_record = record;
     }
 
     fn on_saved(&mut self, request: RequestId, outcome: SaveOutcome, host: &mut Host) {
@@ -471,11 +473,12 @@ impl ImageGen {
             return;
         }
         self.saving = None;
-        let sent = std::mem::take(&mut self.sent);
         if outcome == SaveOutcome::Saved {
-            self.saved = sent;
             self.save_warned = false;
-        } else if !self.save_warned {
+            return;
+        }
+        self.last_record.clear();
+        if !self.save_warned {
             self.save_warned = true;
             host.notify(
                 "记录没有保存成功：下次打开时可能要重新登录或填密钥，也看不到这次的记录",
@@ -483,8 +486,6 @@ impl ImageGen {
             );
         }
     }
-
-    // What the person does.
 
     fn on_event(&mut self, event: Event, host: &mut Host) {
         if !self.host_ok {
@@ -881,8 +882,7 @@ impl ImageGen {
             .take(&origin.model, &origin.size, &origin.quality);
         self.changed = true;
         // Whatever this press changed can be had back, an empty box too.
-        let now = (self.prompt.clone(), self.settings.clone());
-        if self.before.is_none() && before != now {
+        if self.before.is_none() && (before.0 != self.prompt || before.1 != self.settings) {
             self.before = Some(before);
         }
     }
@@ -960,6 +960,7 @@ impl ImageGen {
                 "参考图合计不能超过 {} MB，先移除别的",
                 MAX_REFERENCES_BYTES / 1_000_000
             )),
+            Some(_) if !picture::complete(&bytes) => Loaded::Failed("参考图不完整或读不了".into()),
             Some(format) => Loaded::Ready(format, bytes),
         }
     }
@@ -987,8 +988,6 @@ impl ImageGen {
         };
         reference.state = state;
     }
-
-    // Making pictures.
 
     fn active(&self) -> usize {
         self.jobs.iter().filter(|j| j.busy()).count()
@@ -1056,7 +1055,10 @@ impl ImageGen {
             Some("Gemini 一次最多收 14 MB 的参考图，先移除一张")
         } else if self.places_taken() + count > MAX_AT_ONCE {
             Some("同时最多生成 8 张，等前面的完成再继续")
-        } else if unsaved > HELD_BUDGET / 2 || self.active() + count > places {
+        } else if unsaved > HELD_BUDGET / 2
+            || self.active() + count > places
+            || self.entries.len() + self.active() + count > MAX_ENTRIES + MAX_AT_ONCE
+        {
             Some("有几张图还没存成文件，先保存或移除它们")
         } else {
             None
@@ -1101,18 +1103,17 @@ impl ImageGen {
         }
         self.all = false;
         let params = self.settings.params(self.lane);
-        let references = Rc::new(
-            self.references
-                .iter()
-                .filter_map(|r| {
-                    if let Loaded::Ready(format, bytes) = &r.state {
-                        Some((*format, bytes.clone()))
-                    } else {
-                        None
-                    }
-                })
-                .collect(),
-        );
+        let references = self
+            .references
+            .iter()
+            .filter_map(|r| {
+                if let Loaded::Ready(format, bytes) = &r.state {
+                    Some((*format, bytes.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
         let id = self.id();
         self.jobs.push(Job {
             id,
@@ -1274,8 +1275,6 @@ impl ImageGen {
         }
     }
 
-    // The ChatGPT account.
-
     /// Sends a request to OpenAI's sign-in, after `after` seconds if any.
     fn ask(
         &mut self,
@@ -1329,7 +1328,6 @@ impl ImageGen {
 
     fn sign_out(&mut self, host: &mut Host) {
         self.session = None;
-        self.changed = true;
         self.strays.extend(self.renewing.take());
         self.settle("已退出 ChatGPT，重新登录后再重试", host);
     }
@@ -1519,13 +1517,6 @@ impl ImageGen {
                 picture::with_origin(made.bytes, &origin),
             ),
         };
-        while self.entries.len() >= MAX_ENTRIES {
-            // The oldest that is in a file: there is one, since no more are started than there are places.
-            let Some(oldest) = self.entries.iter().rposition(|e| !e.unsaved()) else {
-                break;
-            };
-            self.entries.remove(oldest);
-        }
         let icon = self.put_picture(thumb.clone(), host);
         let id = job.id;
         let at = self
@@ -1598,7 +1589,7 @@ impl ImageGen {
         e.note = None;
     }
 
-    fn on_written(&mut self, request: RequestId, outcome: WriteOutcome) {
+    fn on_written(&mut self, request: RequestId, outcome: WriteOutcome, host: &mut Host) {
         let Some(e) = self.entries.iter_mut().find(|e| e.writing == Some(request)) else {
             return;
         };
@@ -1614,10 +1605,22 @@ impl ImageGen {
             WriteOutcome::TooLarge => Some("文件太大，保存不了"),
             WriteOutcome::Failed => Some("写入失败"),
         };
+        // A late job may itself be the oldest. Only choose what to discard after the write.
+        if self.entries.iter().filter(|e| e.writing.is_none()).count() > MAX_ENTRIES {
+            if let Some(at) = self
+                .entries
+                .iter()
+                .rposition(|e| !e.unsaved() && e.writing.is_none())
+            {
+                let gone = self.entries[at].id;
+                let next = self.beside(gone);
+                self.entries.remove(at);
+                self.go_on_from(gone, next, host);
+                self.changed = true;
+            }
+        }
         self.let_go();
     }
-
-    // The panel.
 
     fn tree(&self) -> Tree {
         if !self.host_ok {
@@ -1633,7 +1636,7 @@ impl ImageGen {
                         "读不懂已有的记录，可能是更新版的插件留下的。它原样留着，这次的登录、密钥和记录不会保存。",
                         TextStyle::Body,
                     ),
-                    button("replace_record", "丢掉旧记录，重新开始", true),
+                    button("replace_record", "丢掉旧记录，重新开始"),
                 ],
             ));
         }
@@ -1682,9 +1685,9 @@ impl ImageGen {
             false,
         )];
         if self.before.is_some() {
-            prompt.push(button("undo", "撤销", true));
+            prompt.push(button("undo", "撤销"));
         }
-        prompt.push(button("generate", "生成", true));
+        prompt.push(button("generate", "生成"));
         children.push(row("prompt_row", prompt));
         let shapes: Vec<_> = api::shapes(self.lane)
             .iter()
@@ -1711,7 +1714,6 @@ impl ImageGen {
                 } else {
                     "模型和设置"
                 },
-                true,
             ));
         }
         children.push(row("status_row", status));
@@ -1784,19 +1786,19 @@ impl ImageGen {
         let children = if slot.editing && slot.usable() {
             vec![
                 field(id, &slot.draft, new, true),
-                button(&of("keep_key"), "不换了", true),
-                button(&of("forget_key"), "删掉原来的", true),
+                button(&of("keep_key"), "不换了"),
+                button(&of("forget_key"), "删掉原来的"),
             ]
         } else if slot.editing {
             let mut children = vec![field(id, &slot.draft, first, true)];
             if !slot.key.is_empty() {
-                children.push(button(&of("forget_key"), "删掉原来的", true));
+                children.push(button(&of("forget_key"), "删掉原来的"));
             }
             children
         } else {
             vec![
                 text("key_hidden", "密钥：已填入（已隐藏）", TextStyle::Body),
-                button(&of("change_key"), "更换密钥", true),
+                button(&of("change_key"), "更换密钥"),
             ]
         };
         row("key_row", children)
@@ -1866,7 +1868,7 @@ impl ImageGen {
         let mut actions = Vec::new();
         if few < order.len() {
             let words = if self.all { "收起" } else { "看全部" };
-            actions.push(button("all", words, true));
+            actions.push(button("all", words));
         }
         if !self.entries.is_empty() && (self.all || few == order.len()) {
             let words = if self.clearing {
@@ -1874,7 +1876,7 @@ impl ImageGen {
             } else {
                 "清空记录"
             };
-            actions.push(button("clear", words, true));
+            actions.push(button("clear", words));
         }
         if !actions.is_empty() {
             children.push(row("actions", actions));
@@ -1913,7 +1915,7 @@ impl ImageGen {
                 _ => format!("全部{words}"),
             };
             let id = retry_id("retry_all", self.lane, &next);
-            line.push(button(&id, &words, true));
+            line.push(button(&id, &words));
         }
         children.push(row("failures_row", line));
     }
@@ -1980,10 +1982,7 @@ impl ImageGen {
         let line = |words: &str, id: &str, label: &str| {
             row(
                 "account_row",
-                vec![
-                    text("account", words, TextStyle::Body),
-                    button(id, label, true),
-                ],
+                vec![text("account", words, TextStyle::Body), button(id, label)],
             )
         };
         if let Some(s) = &self.session {
@@ -2106,17 +2105,17 @@ impl Job {
             }
             for to in paid_with {
                 let id = retry_id("retry", to, &[self.id]);
-                buttons.push(button(&id, retry_label(from, to), true));
+                buttons.push(button(&id, retry_label(from, to)));
             }
         }
-        buttons.push(button(&format!("remove-{}", self.id), "移除", true));
+        buttons.push(button(&format!("remove-{}", self.id), "移除"));
         buttons
     }
 }
 
 impl Entry {
     fn buttons(&self) -> Vec<Node> {
-        let button = |what: &str, label: &str| button(&format!("{what}-{}", self.id), label, true);
+        let button = |what: &str, label: &str| button(&format!("{what}-{}", self.id), label);
         let mut buttons = Vec::new();
         if self.bytes.is_some() {
             buttons.push(button("go_on", "继续改这张"));
@@ -2212,10 +2211,13 @@ fn label<'a>(offered: &[(&str, &'a str)], value: &'a str) -> &'a str {
 /// What a text field may hold: no line break or other control character, and no longer than the host allows. A prompt
 /// too long for OpenAI is still one here, and is refused when it is to be sent.
 fn typed(s: &str) -> String {
+    typed_chars(s).collect()
+}
+
+fn typed_chars(s: &str) -> impl Iterator<Item = char> + '_ {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(2 * MAX_PROMPT)
-        .collect()
 }
 
 /// Text for one line of the panel.
@@ -2224,11 +2226,16 @@ fn one_line(s: &str) -> String {
 }
 
 fn short(s: &str, chars: usize) -> String {
-    let line = one_line(s);
-    match line.char_indices().nth(chars) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line,
+    let mut text = typed_chars(s).skip_while(|c| c.is_whitespace());
+    let mut line = String::with_capacity(s.len().min(chars.saturating_mul(4)));
+    line.extend(text.by_ref().take(chars));
+    // Spaces at the cut belong to the line only if more text follows.
+    if text.any(|c| !c.is_whitespace()) {
+        line.push('…');
+    } else {
+        line.truncate(line.trim_end().len());
     }
+    line
 }
 
 fn size_text(bytes: usize) -> String {
@@ -2285,12 +2292,12 @@ fn text(id: &str, text: &str, style: TextStyle) -> Node {
     }
 }
 
-fn button(id: &str, label: &str, enabled: bool) -> Node {
+fn button(id: &str, label: &str) -> Node {
     Node {
         id: id.into(),
         kind: Kind::Button {
             label: label.into(),
-            enabled,
+            enabled: true,
             strong: false,
         },
     }

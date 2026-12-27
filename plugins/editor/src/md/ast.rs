@@ -187,7 +187,7 @@ pub fn canon(blocks: Vec<Block>) -> Vec<Block> {
 }
 
 /// A heading or a cell, which is one line in the source.
-fn one_line(runs: Vec<Inline>) -> Vec<Inline> {
+pub(super) fn one_line(runs: Vec<Inline>) -> Vec<Inline> {
     let runs = runs.into_iter().map(|mut run| {
         run.what = match run.what {
             What::Break => What::Raw("<br>".into()),

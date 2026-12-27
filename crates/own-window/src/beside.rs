@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,14 @@ impl Drop for Listening {
     }
 }
 
+// Close and Notify carry no opening ID. Finish sending before the panel can be reused.
+static HANDOFF: Mutex<()> = Mutex::new(());
+
+pub fn cancel_leave(stay: &AtomicBool) {
+    let _guard = HANDOFF.lock().unwrap_or_else(PoisonError::into_inner);
+    stay.store(true, Ordering::Relaxed);
+}
+
 /// Brings the window up, or starts it, and closes the panel once it is there. `stay` keeps the panel open.
 pub fn leave(place: &Place, remote: Remote, stay: Arc<AtomicBool>) -> bool {
     if !tell(place) && start(place).is_err() {
@@ -141,23 +149,31 @@ pub fn leave(place: &Place, remote: Remote, stay: Arc<AtomicBool>) -> bool {
     let place = place.clone();
     std::thread::spawn(move || {
         let end = Instant::now() + UP;
-        while !tell(&place) {
-            if Instant::now() > end {
-                if !stay.load(Ordering::Relaxed) {
-                    remote.notify("大窗口没有打开，可以先用小面板", Level::Error);
-                }
+        let started = loop {
+            if stay.load(Ordering::Relaxed) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        std::thread::sleep(TYPED);
-        if !stay.load(Ordering::Relaxed) {
-            // What was typed came after it was told the last time.
             if tell(&place) {
-                remote.close();
-            } else {
-                remote.notify("大窗口又关上了，可以先用小面板", Level::Error);
+                break true;
             }
+            if Instant::now() > end {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        if started {
+            std::thread::sleep(TYPED);
+        }
+        let _guard = HANDOFF.lock().unwrap_or_else(PoisonError::into_inner);
+        if stay.load(Ordering::Relaxed) {
+            return;
+        }
+        if !started {
+            remote.notify("大窗口没有打开，可以先用小面板", Level::Error);
+        } else if tell(&place) {
+            remote.close();
+        } else {
+            remote.notify("大窗口又关上了，可以先用小面板", Level::Error);
         }
     });
     true

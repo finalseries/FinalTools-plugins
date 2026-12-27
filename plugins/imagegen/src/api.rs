@@ -55,7 +55,6 @@ impl Lane {
 /// The one model the subscription draws with, whatever is asked for.
 pub const ACCOUNT_MODEL: &str = "gpt-image-2";
 
-/// What a request is sent with.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
     Key(String),
@@ -391,7 +390,12 @@ fn sized(prompt: &str, size: &str) -> String {
         std::cmp::Ordering::Less => ("a tall vertical portrait", "square or landscape"),
         std::cmp::Ordering::Greater => ("a wide horizontal landscape", "square or portrait"),
     };
-    format!("{prompt}\n\nIMPORTANT: the output image MUST be {shape}, {w}x{h} pixels. Do not produce a {others} image.")
+    let sized = format!("{prompt}\n\nIMPORTANT: the output image MUST be {shape}, {w}x{h} pixels. Do not produce a {others} image.");
+    if sized.chars().count() > MAX_PROMPT {
+        prompt.into()
+    } else {
+        sized
+    }
 }
 
 pub fn headers(auth: &Auth) -> Vec<Header> {
@@ -529,7 +533,6 @@ fn first(body: &[u8]) -> Option<Made> {
     })
 }
 
-/// What a refused request comes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// A per-minute limit: the same request, sent again after the wait OpenAI named (in milliseconds) or one of ours.
@@ -543,6 +546,7 @@ pub enum Refusal {
 struct Upstream {
     message: String,
     code: String,
+    status: String,
     kind: String,
     param: String,
     /// Seconds until a used up subscription is good again.
@@ -552,6 +556,7 @@ struct Upstream {
 /// The error in a body: under `error`, or on the subscription's side also under `detail`, there maybe as a text alone.
 fn upstream(body: &[u8]) -> Upstream {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let value = value.get(0).unwrap_or(&value);
     let error = [&value["error"], &value["detail"]]
         .into_iter()
         .find(|v| !v.is_null())
@@ -562,6 +567,7 @@ fn upstream(body: &[u8]) -> Upstream {
             .as_str()
             .map_or_else(|| field("message"), String::from),
         code: field("code"),
+        status: field("status"),
         kind: field("type"),
         param: field("param"),
         resets: error["resets_in_seconds"].as_u64(),
@@ -581,9 +587,12 @@ fn resets(seconds: u64) -> String {
 /// may come, with a number there and the word in `status`.
 fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     let e = upstream(body);
-    let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let word = value["error"]["status"].as_str().unwrap_or_default();
-    let code = if e.code.is_empty() { word } else { &e.code }.to_ascii_lowercase();
+    let code = if e.code.is_empty() {
+        &e.status
+    } else {
+        &e.code
+    }
+    .to_ascii_lowercase();
     let text = e.message.to_ascii_lowercase();
     let failed = |why: &str, again: bool| Refusal::Failed {
         why: why.into(),
@@ -593,15 +602,13 @@ fn google_refusal(status: u16, headers: &[Header], body: &[u8]) -> Refusal {
     if blocked(&code) {
         return failed(BLOCKED, false);
     }
+    if status == 401 || (status == 400 && text.contains("api key")) {
+        return failed(
+            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
+            true,
+        );
+    }
     match (status, code.as_str()) {
-        (401, _) => failed(
-            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
-            true,
-        ),
-        (400, _) if text.contains("api key") => failed(
-            "Gemini 说这个密钥无效；刚建立的密钥要等一分钟左右才能用，不然就更换密钥",
-            true,
-        ),
         (400, "failed_precondition") => failed(UNPAID, true),
         (402, _) => failed(
             "Gemini 账户预付的余额用完了，到 aistudio.google.com 充值后再重试",
@@ -771,14 +778,13 @@ enum Limit {
 }
 
 /// Wording of the caps no short wait clears. Looked for first, so mixed wording is never tried again.
-const SPENT: [&str; 23] = [
+const SPENT: [&str; 22] = [
     "5 hour",
     "5-hour",
     "usage limit",
     "usage cap",
     "quota",
     "billing limit",
-    "billing hard limit",
     "hard limit",
     "spending",
     "spend limit",
@@ -865,7 +871,7 @@ fn retry_hint(message: &str) -> Named {
 /// The numbers with units `text` starts with, together in milliseconds; none when there is none or one is not known.
 fn span(text: &str) -> Option<u64> {
     let mut rest = text.trim_start();
-    let mut total = None;
+    let mut total = 0_u64;
     loop {
         let end = rest
             .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -884,12 +890,11 @@ fn span(text: &str) -> Option<u64> {
             "d" | "day" | "days" => 86_400_000.0,
             _ => return None,
         };
-        let sum = total.unwrap_or(0) + milliseconds(number, unit)?;
-        total = Some(sum);
+        total += milliseconds(number, unit)?;
         let next = after.trim_start_matches([' ', ',']);
         let next = next.strip_prefix("and ").unwrap_or(next).trim_start();
         if !next.starts_with(|c: char| c.is_ascii_digit()) {
-            return total;
+            return Some(total);
         }
         rest = next;
     }
@@ -1029,6 +1034,21 @@ mod tests {
 
     #[test]
     fn gemini_s_refusals_say_what_to_do() {
+        for (body, expected) in [
+            (
+                r#"[{"error":{"code":400,"message":"API key not valid."}}]"#,
+                "密钥无效",
+            ),
+            (
+                r#"[{"error":{"code":400,"status":"FAILED_PRECONDITION"}}]"#,
+                "开通付费",
+            ),
+        ] {
+            let result = super::refusal(Lane::Gemini, 400, &[], body.as_bytes());
+            assert!(
+                matches!(result, Refusal::Failed { why, again: true } if why.contains(expected))
+            );
+        }
         let ask = |status: u16, code: &str, message: &str| {
             let body = json!({"error": {"code": code, "message": message}}).to_string();
             super::refusal(Lane::Gemini, status, &[], body.as_bytes())
@@ -1182,6 +1202,8 @@ mod tests {
         for (size, shape) in [("1024x1024", "square, "), ("1536x1024", "landscape, ")] {
             assert!(sized("x", size).contains(shape));
         }
+        let full = "长".repeat(MAX_PROMPT);
+        assert_eq!(sized(&full, "1024x1024"), full);
     }
 
     #[test]

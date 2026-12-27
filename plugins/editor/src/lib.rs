@@ -6,6 +6,7 @@ mod desk;
 pub mod export;
 pub mod file;
 mod icons;
+#[path = "../../../shared/mail.rs"]
 mod mail;
 pub mod md;
 pub mod nodes;

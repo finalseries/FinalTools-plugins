@@ -271,11 +271,11 @@ impl Zone {
         match press {
             Press::Play if plays && !self.pause => Ok("stop"),
             Press::Play if plays || self.play => Ok("playpause"),
-            Press::Play => Err("Roon 里没有可以播放的音乐"),
+            Press::Play => Err("没有可以播放的音乐"),
             Press::Previous if self.previous => Ok("previous"),
-            Press::Previous => Err("Roon 里没有上一首"),
+            Press::Previous => Err("没有上一首"),
             Press::Next if self.next => Ok("next"),
-            Press::Next => Err("Roon 里没有下一首"),
+            Press::Next => Err("没有下一首"),
         }
     }
 }

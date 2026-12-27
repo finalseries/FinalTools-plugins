@@ -1,32 +1,22 @@
-//! What the panel asks of Windows: the clipboard, the time, the currency of the person's region, and the window.
+//! What the panel asks of Windows: the clipboard, the time, and the currency of the person's region.
 
-use std::mem::size_of;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use ft_plugin_guest::Remote;
-use windows::Win32::Foundation::{GlobalFree, FILETIME, HANDLE, HGLOBAL, SYSTEMTIME};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SINTLSYMBOL};
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
-};
-use windows_core::{w, Result, PCWSTR};
+use windows_core::PCWSTR;
 
-use crate::beside;
-use crate::kept::Folder;
 use crate::panel::Desktop;
+
+#[path = "../../../shared/clipboard_text.rs"]
+mod clipboard_text;
 
 pub struct Windows;
 
 impl Desktop for Windows {
     fn copy(&self, text: &str) -> bool {
-        copy(text).is_ok()
+        clipboard_text::copy(text).is_ok()
     }
 
     fn now(&self) -> i64 {
@@ -46,14 +36,6 @@ impl Desktop for Windows {
 
     fn clock(&self, at: i64) -> String {
         clock(at, self.now())
-    }
-
-    fn leave(&self, folder: &Folder, remote: Remote, stay: Arc<AtomicBool>) -> bool {
-        beside::leave(folder, remote, stay)
-    }
-
-    fn tell(&self, folder: &Folder) {
-        beside::tell(folder);
     }
 }
 
@@ -83,95 +65,6 @@ fn local(at: i64) -> Option<SYSTEMTIME> {
         SystemTimeToTzSpecificLocalTime(None, &world, &mut here).ok()?;
     }
     Some(here)
-}
-
-/// The window's icon, and a title bar as dark as the rest: the system's own setting may be another than FinalTools'.
-pub fn dress(window: &gpui::Window, dark: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-    use windows::Win32::UI::WindowsAndMessaging::*;
-
-    let handle = HasWindowHandle::window_handle(window);
-    let Ok(RawWindowHandle::Win32(handle)) = handle.map(|h| h.as_raw()) else {
-        return;
-    };
-    let window = HWND(handle.hwnd.get() as _);
-    let dark = i32::from(dark);
-    // SAFETY: the window is this thread's and lives; the picture and the number outlive the calls that read them. The
-    // icon is made once for a window and ends with the process.
-    unsafe {
-        let value = (&raw const dark).cast();
-        let size = size_of::<i32>() as u32;
-        let _ = DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, value, size);
-        let has = SendMessageW(window, WM_GETICON, Some(WPARAM(ICON_BIG as usize)), None);
-        if has.0 == 0 {
-            let png = include_bytes!("../icon.png");
-            let icon = CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR);
-            if let Ok(icon) = icon {
-                for which in [ICON_BIG, ICON_SMALL] {
-                    let icon = LPARAM(icon.0 as isize);
-                    SendMessageW(window, WM_SETICON, Some(WPARAM(which as usize)), Some(icon));
-                }
-            }
-        }
-    }
-}
-
-const CF_UNICODETEXT: u32 = 13;
-
-fn copy(text: &str) -> Result<()> {
-    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: the memory is as long as what is written to it, and locked while it is written. The clipboard takes it over
-    // when `SetClipboardData` succeeds; otherwise it is freed here. The window, without which the clipboard takes nothing
-    // after it was emptied, and the clipboard are let go once, on this thread.
-    unsafe {
-        let window = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            None,
-            WINDOW_STYLE(0),
-            0,
-            0,
-            0,
-            0,
-            Some(HWND_MESSAGE),
-            None,
-            None,
-            None,
-        )?;
-        let mut opened = OpenClipboard(Some(window));
-        for _ in 0..10 {
-            if opened.is_ok() {
-                break;
-            }
-            // Another program has it, for a moment.
-            std::thread::sleep(Duration::from_millis(20));
-            opened = OpenClipboard(Some(window));
-        }
-        let put = |memory: HGLOBAL| {
-            let to = GlobalLock(memory).cast::<u16>();
-            if to.is_null() {
-                return Err(windows_core::Error::from_thread());
-            }
-            to.copy_from_nonoverlapping(text.as_ptr(), text.len());
-            let _ = GlobalUnlock(memory);
-            EmptyClipboard()?;
-            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(memory.0))).map(|_| ())
-        };
-        let done = opened.and_then(|()| {
-            let done =
-                GlobalAlloc(GMEM_MOVEABLE, text.len() * size_of::<u16>()).and_then(|memory| {
-                    put(memory).inspect_err(|_| {
-                        let _ = GlobalFree(Some(memory));
-                    })
-                });
-            let _ = CloseClipboard();
-            done
-        });
-        let _ = DestroyWindow(window);
-        done
-    }
 }
 
 #[cfg(test)]

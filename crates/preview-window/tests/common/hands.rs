@@ -1,9 +1,11 @@
 //! Keys and the mouse as a person has them, and a window of another program to use them on.
 #![allow(dead_code)]
 
+#[path = "../../../../shared/keyboard_observer.rs"]
+mod observer;
+
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::atomic::Ordering;
 
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -12,32 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::*;
 
-/// A key came from a keyboard, not from here.
-static SOMEBODY: AtomicBool = AtomicBool::new(false);
-
-unsafe extern "system" fn look(code: i32, what: WPARAM, key: LPARAM) -> LRESULT {
-    // SAFETY: Windows hands over such a structure with every key.
-    let flags = unsafe { (*(key.0 as *const KBDLLHOOKSTRUCT)).flags };
-    if code >= 0 && !flags.contains(LLKHF_INJECTED) {
-        SOMEBODY.store(true, Ordering::Relaxed);
-    }
-    // SAFETY: as it came.
-    unsafe { CallNextHookEx(None, code, what, key) }
-}
-
-pub fn look_out() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        std::thread::spawn(|| {
-            // SAFETY: called on this thread, which has messages for as long as the tests run.
-            unsafe {
-                SetWindowsHookExW(WH_KEYBOARD_LL, Some(look), None, 0).unwrap();
-                let mut message = MSG::default();
-                while GetMessageW(&mut message, None, 0, 0).as_bool() {}
-            }
-        });
-    });
-}
+pub use observer::look_out;
+use observer::SOMEBODY;
 
 /// Ends the test rather than writing into a window that is not one of its own.
 fn guard() {
@@ -120,21 +98,26 @@ pub fn hold(key: VIRTUAL_KEY, limit: Duration) {
     }
 }
 
+fn button(flags: MOUSE_EVENT_FLAGS) {
+    let mut input = INPUT {
+        r#type: INPUT_MOUSE,
+        ..INPUT::default()
+    };
+    input.Anonymous.mi.dwFlags = flags;
+    // SAFETY: the size is the structure's.
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+}
+
 /// Clicks there, and puts the pointer back where it was.
 pub fn click(x: i32, y: i32) {
     let mut before = POINT::default();
-    // SAFETY: only asks and moves the pointer; the sizes are the structures'.
+    // SAFETY: only asks and moves the pointer.
     unsafe {
         GetCursorPos(&mut before).unwrap();
         SetCursorPos(x, y).unwrap();
         nap(30);
         for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
-            let mut input = INPUT {
-                r#type: INPUT_MOUSE,
-                ..INPUT::default()
-            };
-            input.Anonymous.mi.dwFlags = flags;
-            SendInput(&[input], size_of::<INPUT>() as i32);
+            button(flags);
             nap(20);
         }
         let _ = SetCursorPos(before.x, before.y);
@@ -144,15 +127,6 @@ pub fn click(x: i32, y: i32) {
 /// From one place to the other in steps, for so long, and puts the pointer back where it was.
 pub fn drag(from: (i32, i32), to: (i32, i32), limit: Duration) {
     const STEPS: i32 = 20;
-    let button = |flags| {
-        let mut input = INPUT {
-            r#type: INPUT_MOUSE,
-            ..INPUT::default()
-        };
-        input.Anonymous.mi.dwFlags = flags;
-        // SAFETY: the size is the structure's.
-        unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
-    };
     let mut before = POINT::default();
     // SAFETY: only asks and moves the pointer.
     unsafe {

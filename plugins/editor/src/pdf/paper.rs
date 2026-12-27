@@ -68,7 +68,7 @@ pub struct Paper {
     next: u64,
 }
 
-fn name(name: &str) -> Object {
+pub(super) fn name(name: &str) -> Object {
     Object::Name(name.into())
 }
 
@@ -232,22 +232,20 @@ impl Paper {
         std::mem::swap(&mut self.leaves, &mut step.leaves);
     }
 
+    fn history(&mut self, redo: bool) -> &mut Vec<Step> {
+        if redo {
+            &mut self.undone
+        } else {
+            &mut self.done
+        }
+    }
+
     /// Takes the last change back, or makes it again. Gives the page it was on.
     pub fn back(&mut self, redo: bool) -> Option<usize> {
-        let from = if redo {
-            &mut self.undone
-        } else {
-            &mut self.done
-        };
-        let mut step = from.pop()?;
+        let mut step = self.history(redo).pop()?;
         self.swap(&mut step);
         let page = step.page.min(self.leaves.len() - 1);
-        let to = if redo {
-            &mut self.done
-        } else {
-            &mut self.undone
-        };
-        to.push(step);
+        self.history(!redo).push(step);
         Some(page)
     }
 

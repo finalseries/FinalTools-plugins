@@ -1,6 +1,9 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
-//! is played: `cargo run -p roon --example demo -- [light|dark] [state] [search]`. The state is one of `playing`, `paused`,
-//! `nothing`, `group`, `radio`, `choose`, `waiting`.
+//! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
+//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `plain`, `youtube` (a wide picture),
+//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
+//! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
+//! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 
 #[path = "../tests/core/mod.rs"]
 mod core;
@@ -8,12 +11,36 @@ mod core;
 use core::library::{Library, Song};
 use core::{Core, Guest, ID, TOKEN};
 use ft_plugin_run::shots::sample;
-use roon::app::run_alone;
+use roon::app::{ask, run_alone, Ask};
 use roon::away::Times;
-use roon::kept::Kept;
+use roon::here::Standing as Here;
+use roon::kept::{Kept, Source};
+use roon::link::News;
+use roon::lyrics::Words;
 use roon::moo::Message;
+use roon::tube::{Standing, Who, OUTPUT};
+use roon::zones::Zones;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const WORDS: [&str; 14] = [
+    "月光落在木头的栈桥",
+    "灯塔数着晚归的船",
+    "你把外套搭在栏杆上",
+    "说海风比昨天要暖",
+    "",
+    "浪花写了又擦掉的名字",
+    "我用整个夏天来念",
+    "等潮水退到很远很远",
+    "沙滩就露出旧的照片",
+    "",
+    "慢一点，再慢一点",
+    "让这首歌走到天亮之前",
+    "月光码头没有终点",
+    "只有下一班渡轮的汽笛声，隔着雾慢慢靠近我们的岸边",
+];
 
 const SONGS: [Song; 10] = [
     ("月光码头", "林夜", "潮汐以后", 254, "1"),
@@ -26,6 +53,17 @@ const SONGS: [Song; 10] = [
     ("海闊天空的下午", "陳默", "在潮汐之間", 178, "3"),
     ("海阔天空", "白纸合奏团", "纸上建筑", 308, "4"),
     ("同心圆", "陈默 / 弦乐四重奏", "同心圆", 380, "3"),
+];
+
+const OWN: [(&str, &str, &str); 8] = [
+    ("赞过的音乐", "自动播放列表", "1"),
+    ("夜里听", "32 首", "3"),
+    ("开车去海边", "58 首", "2"),
+    ("写代码的时候", "120 首", "4"),
+    ("粤语老歌", "46 首", "3"),
+    ("下雨天", "21 首", "1"),
+    ("周末早晨", "35 首", "2"),
+    ("跑步 170 拍", "40 首", "4"),
 ];
 
 fn lines(song: &Song) -> Value {
@@ -53,6 +91,37 @@ fn zone(n: usize, name: &str, state: &str, song: Option<usize>) -> Value {
         });
     }
     zone
+}
+
+/// What YouTube says when it plays the first song, of which there is a wide picture or only a cover, here or on a TV.
+fn tube(wide: bool, signed: bool, tv: bool) -> [News; 3] {
+    let tvs = [(1, "小米 电视".to_string()), (2, "卧室 电视".to_string())];
+    let place = if tv { &tvs[0].1 } else { "这台电脑" };
+    let mut zone = zone(0, place, "playing", Some(0));
+    zone["zone_id"] = json!(OUTPUT);
+    zone["outputs"][0]["output_id"] = json!(OUTPUT);
+    zone["outputs"][0]["display_name"] = json!(place);
+    if wide {
+        zone["now_playing"]["image_key"] = json!("wide");
+    }
+    let mut zones = Zones::default();
+    zones.hear("Subscribed", &json!({"zones": [zone]}));
+    let (source, output) = (Source::YouTube, Some(OUTPUT.to_string()));
+    let standing = Standing {
+        signed,
+        who: signed.then(|| Who {
+            name: "林夜".into(),
+            image: Some("4".into()),
+        }),
+        tv: tv.then_some(1),
+        tvs: if tv { tvs.into() } else { vec![] },
+        ..Standing::default()
+    };
+    [
+        News::Source { source, output },
+        News::Tube(standing),
+        News::Zones(zones),
+    ]
 }
 
 fn zones(state: &str) -> Value {
@@ -196,9 +265,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |n: usize| args.get(n).map(String::as_str);
     let (dark, state) = (
-        arg(0) == Some("dark"),
+        arg(0).is_some_and(|a| a.starts_with("dark")),
         arg(1).unwrap_or("playing").to_string(),
     );
+    let hosted = arg(0).is_some_and(|a| a.ends_with("-panel"));
     let core = Core::new();
     let mut kept = Kept {
         server: Some(ID.into()),
@@ -210,6 +280,39 @@ fn main() {
     if state == "waiting" {
         kept.tokens.clear();
     }
+    let real = state.starts_with("real");
+    if real {
+        kept.source = Source::YouTube;
+        kept.tube.compat = state == "real-compat";
+        kept.tube.film = true;
+        kept.tube.muted = true;
+    }
+    let words = match state.as_str() {
+        "words" | "youtube" | "youtube-tv" | "youtube-song" | "youtube-nobody" => {
+            let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
+            let lines: Vec<_> = WORDS.iter().enumerate().map(line).collect();
+            Some(Words::Timed(lines.into()))
+        }
+        "plain" => {
+            let lines = WORDS.iter().map(|l| l.to_string());
+            Some(Words::Plain(lines.collect::<Vec<_>>().into()))
+        }
+        _ => None,
+    };
+    kept.look.lyrics = words.is_some();
+    let here = match state.as_str() {
+        "here-silent" => Some(Here::Silent),
+        "here-known" => Some(Here::Known),
+        "here-on" => Some(Here::On),
+        _ => None,
+    };
+    let mut tube = match state.as_str() {
+        "youtube" => Some(tube(true, true, false)),
+        "youtube-tv" => Some(tube(true, true, true)),
+        "youtube-song" => Some(tube(false, true, false)),
+        "youtube-nobody" => Some(tube(false, false, false)),
+        _ => None,
+    };
     std::thread::spawn(move || loop {
         let (mut guest, register) = core.guest();
         if state == "waiting" {
@@ -217,21 +320,72 @@ fn main() {
             continue;
         }
         guest.registered(&register);
+        let mut library = Library::new(&SONGS);
+        library.own = OWN.into();
         let mut server = Server {
             guest,
-            library: Library::new(&SONGS),
+            library,
             zones: zones(&state),
             told: None,
         };
         server.work();
     });
-    let folder = std::env::temp_dir().join("roon-demo");
+    // Not one from before: what is kept there is of a server that is gone, and then the network is asked for others.
+    let folder = match arg(3).filter(|_| real) {
+        Some(own) => own.into(),
+        None => std::env::temp_dir().join(format!("roon-demo-{}", std::process::id())),
+    };
+    if !real {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
     std::fs::create_dir_all(&folder).unwrap();
     let begin = Begin {
         kept,
         keeps: false,
+        hosted,
         remote: ft_plugin_guest::Host::default().remote(),
     };
-    let engine = Engine::new(folder, Times::default());
-    run_alone(engine, begin, dark, arg(2).map(Into::into));
+    let engine = Arc::new(Mutex::new(Engine::new(folder.clone(), Times::default())));
+    let own = engine.clone();
+    std::thread::spawn(move || {
+        // It goes there from the server, for the way to be seen.
+        while tube.is_some() {
+            std::thread::sleep(Duration::from_secs(4));
+            let Some(player) = own.lock().unwrap().player() else {
+                continue;
+            };
+            for news in tube.take().into_iter().flatten() {
+                player.lock().unwrap().news(news);
+            }
+        }
+        if here.is_some() {
+            std::thread::sleep(Duration::from_secs(2));
+            if let Some(player) = own.lock().unwrap().player() {
+                player.lock().unwrap().news(News::Here(here));
+            }
+        }
+        while let Some(words) = &words {
+            std::thread::sleep(Duration::from_millis(200));
+            let Some(player) = own.lock().unwrap().player() else {
+                continue;
+            };
+            let mut player = player.lock().unwrap();
+            let sung = player.sung().filter(|_| player.words().is_none());
+            if let Some(song) = sung {
+                player.learn(song, words.clone());
+            }
+        }
+    });
+    if real {
+        // Each line is what is typed next.
+        std::thread::spawn(|| {
+            let lines = std::io::stdin().lines().map_while(Result::ok);
+            lines.for_each(|l| ask(Ask::Search(l)));
+        });
+    }
+    let search = arg(2).filter(|s| !s.is_empty());
+    run_alone(engine, begin, dark, search.map(Into::into));
+    if !real {
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

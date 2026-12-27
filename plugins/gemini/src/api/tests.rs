@@ -109,7 +109,6 @@ fn a_question_goes_with_what_was_said_and_thought_before() {
         let turns = [read(who, &body(who, true)).unwrap()];
         let list = asked(who, 0, &turns);
         let text = serde_json::to_string(&list).unwrap();
-        assert!(text.contains("abc"), "its own thoughts come back: {text}");
         let at = |what: &str| text.find(what).unwrap();
         assert!(at("为什么") < at("abc") && at("abc") < at("散射") && at("散射") < at("那晚霞呢"));
         // Another model, and another account, are told the words alone.
@@ -120,6 +119,35 @@ fn a_question_goes_with_what_was_said_and_thought_before() {
         let text = serde_json::to_string(&words).unwrap();
         assert!(words.len() == 3 && text.contains("因为散射。") && !text.contains("abc"));
     }
+}
+
+#[test]
+fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
+    let who = Who::Gemini;
+    let model = who.models()[0].id;
+    let mut reply = body(who, false);
+    reply["steps"][0]["extra"] = json!([null, {}, [], "", true, 1.5]);
+    let mut turn = read(who, &reply).unwrap();
+    assert!(turn.cut);
+    turn.question = "問\n\"🌐\"\0".into();
+    let mut other = turn.clone();
+    other.model = who.models()[1].id.into();
+    let mut forgot = turn.clone();
+    forgot.forget_steps();
+
+    // Other crates can enable serde_json's preserve_order. Spell out the plug-in's key order
+    // for the messages we make, leaving the service's steps in their own order.
+    let question =
+        json!({"content": [{"text": turn.question, "type": "text"}], "type": "user_input"});
+    let words = json!({"content": [{"text": turn.answer, "type": "text"}], "type": "model_output"});
+    let expected = json!({"input": [
+        question, reply["steps"][0], reply["steps"][1],
+        question, words, question, words,
+        {"content": [{"text": "", "type": "text"}], "type": "user_input"}
+    ], "model": model, "store": false});
+    let sent = request(who, model, &[turn, other, forgot], "");
+    assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
+    assert_eq!(std::str::from_utf8(&sent).unwrap(), expected.to_string());
 }
 
 #[test]

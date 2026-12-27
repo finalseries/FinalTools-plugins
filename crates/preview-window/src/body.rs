@@ -231,8 +231,7 @@ pub(crate) fn of(
     likings: &Likings,
     kept: Option<(&dyn Any, bool)>,
 ) -> Box<dyn Body> {
-    let mut lines = Vec::new();
-    match &view.state {
+    let message = match &view.state {
         State::Content(content) => {
             return make(&New {
                 content,
@@ -242,16 +241,14 @@ pub(crate) fn of(
                 again: kept.is_some_and(|(_, again)| again),
             })
         }
-        State::Loading => lines.push((Style::Plain, "正在读取…".into())),
-        State::Fetching => lines.push((Style::Plain, "正在下载…".into())),
-        State::Card(_) => {
-            if let Some(info) = Info::of(view, subject) {
-                return Box::new(info);
-            }
-        }
-    }
-    lines.insert(0, (Style::Title, view.name.clone()));
-    Box::new(Words::new(lines))
+        State::Card(card) => return Box::new(Info::of(&view.name, card, subject)),
+        State::Loading => "正在读取…",
+        State::Fetching => "正在下载…",
+    };
+    Box::new(Words::new(vec![
+        (Style::Title, view.name.clone()),
+        (Style::Plain, message.into()),
+    ]))
 }
 
 /// How far something is moved up, how high it is and how much of that is seen, as it was drawn last.

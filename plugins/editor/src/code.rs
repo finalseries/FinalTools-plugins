@@ -134,10 +134,13 @@ fn begins(text: &str, at: usize) -> bool {
 
 /// `'` also begins a lifetime in Rust, and is an apostrophe in a comment of a language not known here.
 fn is_string(language: &str, rest: &str) -> bool {
-    let line = &rest[1..rest.find('\n').unwrap_or(rest.len())];
+    // Stop at the next quote or newline. Finding the line end first rescans it for every string.
+    let tail = &rest[1..];
     match language {
-        "rust" | "rs" => line.starts_with('\\') || line.chars().nth(1) == Some('\''),
-        _ => line.contains('\''),
+        "rust" | "rs" => {
+            tail.starts_with('\\') || tail.chars().take_while(|&c| c != '\n').nth(1) == Some('\'')
+        }
+        _ => tail.bytes().take_while(|&b| b != b'\n').any(|b| b == b'\''),
     }
 }
 
@@ -169,6 +172,40 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0].bytes.end <= w[1].bytes.start));
         let one = |t: SyntaxToken| format!("{:?}:{}", t.kind, &text[t.bytes]);
         all.into_iter().map(one).collect::<Vec<_>>().join("|")
+    }
+
+    #[test]
+    fn single_quotes_match_the_whole_line_rule() {
+        fn check(rest: &mut String, depth: usize) {
+            let line = rest[1..].split('\n').next().unwrap();
+            let character = line.starts_with('\\') || line.chars().nth(1) == Some('\'');
+            for language in ["rust", "rs"] {
+                assert_eq!(is_string(language, rest), character, "{language}: {rest:?}");
+            }
+            assert_eq!(is_string("js", rest), line.contains('\''), "{rest:?}");
+            if depth > 0 {
+                for c in ['a', '界', '🦀', '\'', '\\', '\r', '\n'] {
+                    rest.push(c);
+                    check(rest, depth - 1);
+                    rest.pop();
+                }
+            }
+        }
+        check(&mut String::from("'"), 5);
+    }
+
+    #[test]
+    fn single_quoted_tokens() {
+        assert_eq!(
+            said("rs", "&'a str, '界', '\\n', '🦀', 'static"),
+            "Type:str|String:'界'|String:'\\n'|String:'🦀'|Keyword:static"
+        );
+        assert_eq!(
+            said("js", "'open\nlet s = 'can\\'t', 'x\\'\\\ny'"),
+            "Keyword:let|String:'can\\'t'|String:'x\\'\\\ny'"
+        );
+        assert_eq!(said("sql", "'a''b'"), "String:'a'|String:'b'");
+        assert_eq!(said("py", "'''a\nb'''"), "String:'''a\nb'''");
     }
 
     #[test]

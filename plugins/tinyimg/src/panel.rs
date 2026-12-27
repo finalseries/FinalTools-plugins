@@ -45,7 +45,7 @@ impl State {
             button("choose", choose, !choosing),
             button("paste", "添加已复制的图片", true),
         ];
-        let results = self.results().len();
+        let results = self.results().count();
         if results > 0 && self.files.iter().all(|e| e.phase.finished()) {
             let label = format!("复制 {results} 张结果");
             sources.insert(0, button("copy", &label, true));
@@ -202,7 +202,11 @@ impl State {
                     (Job::Local(_), Some(Format::WebP)) => "本机只能无损压缩 WebP，这张压不小",
                     _ => "已经够小，不用另存",
                 };
-                format!("{}，{why}", size_text(entry.size)) + &over(entry, entry.size)
+                let mut said = format!("{}，{why}", size_text(entry.size));
+                if let Some(note) = &entry.note {
+                    said += &format!(" · {note}");
+                }
+                said + &over(entry, entry.size)
             }
             Phase::Failed(fail) => {
                 if fail.retry {
@@ -319,8 +323,10 @@ impl State {
                 },
             )]
         } else {
-            let kept = if self.keeps {
+            let kept = if self.confirmed_key == s.key {
                 "密钥已加密保存在这台电脑"
+            } else if self.keeps {
+                "密钥已设置，尚未确认保存"
             } else {
                 "密钥只用到面板关闭为止"
             };

@@ -1,7 +1,8 @@
 //! 浏览历史, a FinalTools plug-in: one search over the history of every browser on the computer.
 //!
 //! The histories are read when the panel opens ([`read`], where [`browsers`] says they are), put together and kept in memory
-//! ([`pages`]) as long as it is open; [`panel`] shows what is found. A thread does the reading, and nothing runs in between.
+//! ([`pages`]) as long as it is open; [`panel`] shows what is found. The pictures of the sites on show are read as they are
+//! needed ([`icons`]). A thread does each kind of reading, and nothing runs in between.
 //! Nothing is written to a browser's files, and the plug-in connects to nothing.
 
 #![deny(unsafe_code)]
@@ -11,6 +12,8 @@ pub mod browsers;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod desktop;
+#[cfg(windows)]
+pub mod icons;
 #[cfg(windows)]
 pub mod pages;
 #[cfg(windows)]
@@ -39,12 +42,13 @@ mod plugin {
     use ft_plugin_guest::{Host, Plugin};
 
     use crate::browsers::{Folders, Source};
-    use crate::desktop::{pictures, Windows};
+    use crate::desktop::Windows;
+    use crate::icons::{Icons, Look};
     use crate::pages::Pages;
     use crate::panel::Panel;
     use crate::read::read;
 
-    /// How long `Open` waits for the histories, so that the first tree has the pages.
+    /// How long `Open` waits for the histories and the pictures, so that the first tree has the pages with them.
     const FIRST: Duration = Duration::from_millis(250);
 
     #[derive(Default)]
@@ -75,18 +79,25 @@ mod plugin {
             self.opened += 1;
             let own = copies(host).join(self.opened.to_string());
             let (ask, asked) = channel();
-            let panel = Panel::new(host.remote(), Box::new(Windows), ask);
+            let (look, looks) = channel();
+            let panel = Panel::new(host.remote(), Box::new(Windows), ask, look);
             let panel = Arc::new(Mutex::new(panel));
-            let shown = Arc::downgrade(&panel);
             let (first, looked) = channel();
             self.readers.retain(|reader| !reader.is_finished());
+            let (shown, copies, done) = (Arc::downgrade(&panel), own.clone(), first.clone());
             self.readers.push(std::thread::spawn(move || {
-                work(&asked, &shown, &own, || {
+                work(&asked, &shown, &copies, || {
+                    let _ = done.send(());
+                });
+            }));
+            let shown = Arc::downgrade(&panel);
+            self.readers.push(std::thread::spawn(move || {
+                look_up(&looks, &shown, own.join("icons"), || {
                     let _ = first.send(());
                 });
             }));
             let _ = looked.recv_timeout(FIRST);
-            lock(&panel).draw();
+            lock(&panel).opened();
             self.open = Some(panel);
         }
 
@@ -116,14 +127,23 @@ mod plugin {
             });
             let pages = Pages::new(read);
             let Some(shown) = panel.upgrade() else { return };
-            let wanted = lock(&shown).loaded(pages);
-            drop(shown);
+            if !lock(&shown).loaded(pages) {
+                done();
+            }
+        }
+    }
+
+    /// Finds the pictures of the sites that the panel asks for, and ends as [`work`] does. It never holds up a search: that
+    /// shows what there is until they come.
+    fn look_up(looks: &Receiver<Look>, panel: &Weak<Mutex<Panel>>, own: PathBuf, done: impl Fn()) {
+        let mut icons = Icons::new(own);
+        while let Ok(look) = looks.recv() {
+            // Of a person who types on all at once.
+            let look = looks.try_iter().fold(look, Look::with);
+            let found = icons.find(&look, &|| panel.strong_count() > 0);
+            let Some(shown) = panel.upgrade() else { return };
+            lock(&shown).pictured(look, found);
             done();
-            pictures(wanted, |number, png| {
-                panel
-                    .upgrade()
-                    .is_some_and(|p| lock(&p).picture(number, png))
-            });
         }
     }
 

@@ -15,7 +15,7 @@ use std::time::Instant;
 use common::*;
 use preview_window::desk::Rules;
 use preview_window::Said;
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 #[test]
@@ -99,6 +99,15 @@ fn the_word_that_it_is_read_comes_only_after_a_while() {
     }
 }
 
+fn checked_text(window: HWND) -> String {
+    let says = says(window);
+    if let Some((_, of)) = says.split_once("content-of-") {
+        let n = of.split('.').next().unwrap();
+        assert!(says.starts_with(&format!("file-{n}.txt")), "{says}");
+    }
+    says
+}
+
 #[test]
 #[ignore = "takes the screen"]
 fn what_is_written_is_all_of_one_file_however_fast_they_change() {
@@ -113,25 +122,17 @@ fn what_is_written_is_all_of_one_file_however_fast_they_change() {
         .collect();
     stage.show(&files[0], 1);
     let window = stage.one();
-    let check = || {
-        let says = says(window);
-        if let Some((_, of)) = says.split_once("content-of-") {
-            let n = of.split('.').next().unwrap();
-            assert!(says.starts_with(&format!("file-{n}.txt")), "{says}");
-        }
-        says
-    };
     for file in &files[1..] {
         stage.follow(file, 1);
         let by = Instant::now() + ms(100);
         while Instant::now() < by {
-            check();
+            checked_text(window);
             nap(3);
         }
     }
     let last = Instant::now();
     while last.elapsed() < ms(6_500) {
-        let says = check();
+        let says = checked_text(window);
         if last.elapsed() > ms(200) {
             assert!(says.starts_with("file-29.txt"), "{says}");
         }
@@ -350,11 +351,7 @@ fn whatever_is_done_in_whatever_order_nothing_is_left() {
             nap([0, 3, 20, 60][chance.below(4)]);
             assert!(stage.windows().len() <= 7);
             for window in stage.windows() {
-                let says = says(window);
-                if let Some((_, of)) = says.split_once("content-of-") {
-                    let n = of.split('.').next().unwrap();
-                    assert!(says.starts_with(&format!("file-{n}.txt")), "{says}");
-                }
+                checked_text(window);
             }
         }
         // One that was asked for last may not be seen yet.
@@ -420,6 +417,14 @@ fn when_the_screens_change_all_of_it_is_on_one() {
     assert_eq!(rect(window), at, "it is as somebody made it");
 }
 
+struct RestoreColours(bool);
+
+impl Drop for RestoreColours {
+    fn drop(&mut self) {
+        set_colours(self.0);
+    }
+}
+
 /// Switches the colours of the programs for some seconds, as the Settings app does.
 #[test]
 #[ignore = "takes the screen, and switches the colours of all programs"]
@@ -437,13 +442,7 @@ fn when_the_colours_change_it_has_them_too() {
     };
     assert!(is(before));
     // As it was, whatever comes of it.
-    struct Back(bool);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            set_colours(self.0);
-        }
-    }
-    let _back = Back(before);
+    let _back = RestoreColours(before);
     for light in [!before, before] {
         let since = Instant::now();
         set_colours(light);
@@ -642,14 +641,7 @@ fn cards_of_all_kinds() {
     let long = format!("{}.unknown", "很长的名字 with spaces ".repeat(8));
     let long = stage.file(&long, "fail");
     let program = stage.file("photo.jpg.exe", "fail");
-    let was = colours();
-    struct Back(bool);
-    impl Drop for Back {
-        fn drop(&mut self) {
-            set_colours(self.0);
-        }
-    }
-    let _back = Back(was);
+    let _back = RestoreColours(colours());
     for (light, name) in [(true, "light"), (false, "dark")] {
         set_colours(light);
         nap(300);

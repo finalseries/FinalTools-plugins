@@ -78,11 +78,8 @@ impl Known {
     }
 
     /// Takes it away again, unless somebody changed it.
-    pub fn remove(&self) -> io::Result<()> {
-        if let Some(aside) = self.take_aside()? {
-            let _ = fs::remove_file(aside);
-        }
-        Ok(())
+    pub fn remove(&self) -> io::Result<Option<String>> {
+        Ok(self.take_aside()?.and_then(discard))
     }
 
     /// Moves the file out of its place, where it still is what it was. It is looked at once more after the move, when
@@ -99,6 +96,23 @@ impl Known {
             return Ok(Some(aside));
         }
         put_back(&aside, &self.path).map(|()| None)
+    }
+}
+
+/// The old name is free even if Windows refuses to delete the file under its temporary name.
+fn discard(aside: PathBuf) -> Option<String> {
+    #[cfg(test)]
+    let _lock = crate::tests::LOCK_DISCARD.replace(false).then(|| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&aside)
+            .unwrap()
+    });
+    match fs::remove_file(&aside) {
+        Ok(()) => None,
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(_) => Some(format!("旧结果未能删除，临时文件在 {}", aside.display())),
     }
 }
 
@@ -162,13 +176,13 @@ fn bring_back(bin: &Path, path: &Path) -> io::Result<()> {
     })
 }
 
-/// The result for `original`, in place of `before` when there is one.
+/// The result for `original`, in place of `before` when there is one, and any cleanup warning.
 pub fn write(
     original: &Path,
     format: Format,
     before: Option<&Known>,
     bytes: &[u8],
-) -> io::Result<Known> {
+) -> io::Result<(Known, Option<String>)> {
     if let Some(before) = before.filter(|b| b.seems_at(&b.path)) {
         if let Some(written) = replace(before, bytes)? {
             return Ok(written);
@@ -183,7 +197,7 @@ pub fn write(
         };
         let path = original.with_file_name(name);
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok(fill(file, &path, bytes)?.known),
+            Ok(file) => return Ok((fill(file, &path, bytes)?.known, None)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -253,8 +267,13 @@ fn time_to_keep(file: &File, now: SystemTime) -> SystemTime {
 
 /// Whole or not at all: a file that could not be filled goes.
 fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
+    let written = if bytes.is_empty() {
+        Err(ErrorKind::InvalidData.into())
+    } else {
+        file.write_all(bytes)
+    };
     // Set by hand the time is final, whenever the file is closed.
-    let filled = file.write_all(bytes).and_then(|()| {
+    let filled = written.and_then(|()| {
         file.set_modified(time_to_keep(&file, SystemTime::now()))?;
         file.metadata()?.modified()
     });
@@ -272,7 +291,7 @@ fn fill(mut file: File, path: &Path, bytes: &[u8]) -> io::Result<New> {
 }
 
 /// The old file goes when the new one is there whole. `None`: somebody changed the old one, which stays.
-fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
+fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<(Known, Option<String>)>> {
     let new = New::beside(&before.path, bytes)?;
     let placed = before.take_aside().and_then(|old| {
         let Some(old) = old else { return Ok(None) };
@@ -285,8 +304,7 @@ fn replace(before: &Known, bytes: &[u8]) -> io::Result<Option<Known>> {
         new.remove();
         return placed.map(|_| None);
     };
-    let _ = fs::remove_file(&old);
-    Ok(Some(new.known_at(&before.path)))
+    Ok(Some((new.known_at(&before.path), discard(old))))
 }
 
 /// A file just written, and still open.
@@ -357,6 +375,17 @@ mod tests {
     use super::*;
     use crate::tests::Folder;
 
+    fn write(
+        original: &Path,
+        format: Format,
+        before: Option<&Known>,
+        bytes: &[u8],
+    ) -> io::Result<Known> {
+        let (written, warning) = super::write(original, format, before, bytes)?;
+        assert_eq!(warning, None);
+        Ok(written)
+    }
+
     fn name(written: &Known) -> String {
         written
             .path
@@ -383,6 +412,18 @@ mod tests {
         assert_eq!(long.chars().count(), MAX_STEM + 4);
         let long = output_name(&format!("{}.png", "𠮷".repeat(120)), Format::Png).0;
         assert_eq!(long.encode_utf16().count(), MAX_STEM + 4);
+    }
+
+    #[test]
+    fn an_empty_result_never_reaches_the_recycle_bin_or_the_output() {
+        let dir = Folder::new();
+        let original = dir.file("a.png", b"original");
+        let (known, _) = Known::read(&original, 100).unwrap();
+        let recycle = |_: &Path| panic!("the original must stay where it is");
+        assert!(replace_original(&known, &[], recycle).is_err());
+        assert!(write(&original, Format::Png, None, &[]).is_err());
+        assert_eq!(dir.names(), ["a.png"]);
+        assert_eq!(fs::read(&original).unwrap(), b"original");
     }
 
     #[test]

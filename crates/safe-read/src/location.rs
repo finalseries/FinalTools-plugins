@@ -164,10 +164,6 @@ fn starts_unc(wide: &[u16]) -> bool {
     wide.len() >= 4 && wide.iter().zip(br"UNC\").all(is)
 }
 
-fn text(wide: &[u16]) -> Option<String> {
-    String::from_utf16(wide).ok()
-}
-
 /// What comes before the next `\`, and after it.
 fn cut(wide: &[u16]) -> (&[u16], &[u16]) {
     match wide.iter().position(|&c| c == SLASH) {
@@ -188,7 +184,7 @@ fn drive(wide: &[u16]) -> Option<(Root, &[u16])> {
 
 fn volume(wide: &[u16]) -> Option<(Root, &[u16])> {
     let (name, rest) = cut(wide);
-    let name = text(name)?;
+    let name = String::from_utf16(name).ok()?;
     let id = name.strip_prefix("Volume{")?.strip_suffix('}')?;
     let is_id = !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
     is_id.then_some((Root::Volume(name), rest))

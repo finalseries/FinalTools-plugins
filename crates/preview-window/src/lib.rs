@@ -30,6 +30,7 @@ mod region;
 #[allow(unsafe_code)]
 mod system;
 
-pub use app::{tick, Order, Remote, Said, Setup, Windows};
+pub use app::{Order, Remote, Said, Setup, Windows};
 pub use canvas::{Painter, Style};
 pub use code::{Cluster, Code, Laid, Rows};
+pub use system::tick;

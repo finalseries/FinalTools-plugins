@@ -22,14 +22,14 @@ const TAB: usize = 4;
 /// A line as it was laid out, with spaces for its tabs.
 struct Laid {
     line: WrappedLine,
-    /// Where each tab is in the text, and how many spaces it got.
+    /// Each tab's source byte offset and the total extra bytes through that tab.
     tabs: Vec<(usize, usize)>,
 }
 
 /// Where a byte of the text is when every tab before it is spaces.
 fn shown(tabs: &[(usize, usize)], at: usize) -> usize {
-    let before = tabs.iter().take_while(|t| t.0 < at);
-    at + before.map(|t| t.1 - 1).sum::<usize>()
+    let before = tabs.partition_point(|&(offset, _)| offset < at);
+    at + tabs[..before].last().map_or(0, |&(_, extra)| extra)
 }
 
 impl Laid {
@@ -39,16 +39,17 @@ impl Laid {
 
     fn real(&self, shown: usize) -> usize {
         let mut more = 0;
-        for &(at, wide) in &self.tabs {
+        for &(at, extra) in &self.tabs {
             let start = at + more;
             if shown <= start {
                 break;
             }
+            let wide = extra - more + 1;
             if shown < start + wide {
                 // Nearer to its beginning or to its end.
                 return at + usize::from(shown - start > wide / 2);
             }
-            more += wide - 1;
+            more = extra;
         }
         shown - more
     }
@@ -169,8 +170,7 @@ impl PlainView {
     pub fn set_look(&mut self, look: Look, cx: &mut Context<Self>) {
         if self.look.as_ref() != Some(&look) {
             self.look = Some(look);
-            self.laid.clear();
-            cx.notify();
+            self.redraw(cx);
         }
     }
 
@@ -188,8 +188,7 @@ impl PlainView {
     pub fn set_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
         self.top.1 *= zoom / self.zoom;
         self.zoom = zoom;
-        self.laid.clear();
-        cx.notify();
+        self.redraw(cx);
     }
 
     pub fn redraw(&mut self, cx: &mut Context<Self>) {
@@ -278,8 +277,8 @@ impl PlainView {
                 for (at, c) in text.char_indices() {
                     if c == '\t' {
                         let n = TAB - column % TAB;
-                        tabs.push((at, n));
                         wide.extend(std::iter::repeat_n(' ', n));
+                        tabs.push((at, wide.len() - (at + 1)));
                         column += n;
                     } else {
                         wide.push(c);
@@ -444,40 +443,44 @@ impl PlainView {
         self.go(to, false, cx);
     }
 
-    /// Runs a change of the text.
-    pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+    fn change<R>(
+        &mut self,
+        cx: &mut Context<Self>,
+        line: Option<usize>,
+        change: impl FnOnce(&mut Buffer) -> R,
+    ) {
         if self.locked {
             return;
         }
         let before = (self.buffer.revision(), self.buffer.lines().len());
-        let first = self.buffer.selection().start.line.saturating_sub(1);
         change(&mut self.buffer);
         if self.buffer.revision() != before.0 {
-            // A change inside one line leaves the others as they are.
-            let one = before.1 == self.buffer.lines().len();
-            let line = self.buffer.caret.line;
-            if one && line >= first && line <= first + 2 {
-                (first..=first + 2).for_each(|l| drop(self.laid.remove(&l)));
-            } else {
-                self.laid.clear();
+            match line {
+                Some(n) if self.buffer.lines().len() == before.1 && self.buffer.caret.line == n => {
+                    self.laid.remove(&n);
+                }
+                _ => self.laid.clear(),
             }
             cx.emit(Changed);
         }
         self.moved(cx);
     }
 
+    /// Only typing and deletion are confined to the selection and leave the caret at the edit.
+    fn edit_selection(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+        self.change(cx, Some(self.buffer.selection().start.line), change);
+    }
+
+    pub fn edit(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Buffer)) {
+        self.change(cx, None, change);
+    }
+
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        self.laid.clear();
-        self.edit(cx, |b| {
-            b.undo();
-        });
+        self.change(cx, None, Buffer::undo);
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.laid.clear();
-        self.edit(cx, |b| {
-            b.redo();
-        });
+        self.change(cx, None, Buffer::redo);
     }
 
     /// Selects the next place that is looked for: which one, from 1, and how many there are.
@@ -599,9 +602,9 @@ impl PlainView {
             (false, "end") => self.row_end(true, shift, window, cx),
             (true, "home") => self.go(Place::default(), shift, cx),
             (true, "end") => self.go(self.buffer.end(), shift, cx),
-            (_, "backspace") => self.edit(cx, |b| b.delete(false, ctrl)),
-            (_, "delete") => self.edit(cx, |b| b.delete(true, ctrl)),
-            (false, "enter") => self.edit(cx, |b| {
+            (_, "backspace") => self.edit_selection(cx, |b| b.delete(false, ctrl)),
+            (_, "delete") => self.edit_selection(cx, |b| b.delete(true, ctrl)),
+            (false, "enter") => self.edit_selection(cx, |b| {
                 // The next line begins as far in as this one.
                 let start = b.selection().start;
                 let line = &b.lines()[start.line][..start.at];
@@ -609,7 +612,7 @@ impl PlainView {
                 let indent = line[..line.len() - rest.len()].to_owned();
                 b.insert(&format!("\n{indent}"));
             }),
-            (false, "tab") if !shift => self.edit(cx, |b| b.insert("\t")),
+            (false, "tab") if !shift => self.edit_selection(cx, |b| b.insert("\t")),
             (true, "a") => {
                 self.buffer.select_all();
                 cx.notify();
@@ -617,7 +620,7 @@ impl PlainView {
             (true, "c") => drop(self.copy(cx)),
             (true, "x") => {
                 if !self.locked && self.copy(cx) {
-                    self.edit(cx, |b| b.insert(""));
+                    self.edit_selection(cx, |b| b.insert(""));
                 }
             }
             (true, "v") => {
@@ -625,7 +628,7 @@ impl PlainView {
                     if self.single {
                         text = text.trim().replace(['\r', '\n'], " ");
                     }
-                    self.edit(cx, |b| b.insert(&text));
+                    self.edit_selection(cx, |b| b.insert(&text));
                 }
             }
             (true, "z") if shift => self.redo(cx),
@@ -843,7 +846,7 @@ impl EntityInputHandler for PlainView {
         self.compose("", cx);
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         if !text.is_empty() {
-            self.edit(cx, |b| b.insert(&text));
+            self.edit_selection(cx, |b| b.insert(&text));
         }
     }
 
@@ -924,6 +927,48 @@ mod tests {
     use gpui::TestAppContext;
 
     #[gpui::test]
+    fn tab_offsets_and_clicks(cx: &mut TestAppContext) {
+        // Consecutive tabs, all four widths, and byte offsets that differ from columns.
+        let text = "\t\tx\t界\tabc\té";
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(text, false, cx));
+        view.update_in(cx, |v, window, _| {
+            let laid = v.lay(0, window);
+            assert_eq!(laid.line.text.as_ref(), "        x   界  abc é");
+            let offsets = [0, 4, 8, 9, 12, 15, 17, 18, 19, 20, 21, 23];
+            for (at, shown) in text
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([text.len()])
+                .zip(offsets)
+            {
+                assert_eq!(laid.shown(at), shown);
+                assert_eq!(laid.real(shown), at);
+            }
+            // A click halfway through a tab stays at its start.
+            assert_eq!(laid.real(6), 1);
+            assert_eq!(laid.real(7), 2);
+            assert_eq!(laid.real(10), 3);
+            assert_eq!(laid.real(11), 4);
+            assert_eq!(laid.real(16), 7);
+        });
+    }
+
+    #[gpui::test]
+    fn replacing_all_redraws_lines_far_from_the_caret(cx: &mut TestAppContext) {
+        let (view, cx) =
+            cx.add_window_view(|_, cx| PlainView::new("old\n\n\n\nold\n\n\n", false, cx));
+        view.update_in(cx, |v, window, cx| {
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "old");
+            assert_eq!(v.replace_all("old", "new", cx), 2);
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "new");
+            v.undo(cx);
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "old");
+            v.redo(cx);
+            assert_eq!(v.lay(4, window).line.text.as_ref(), "new");
+        });
+    }
+
+    #[gpui::test]
     fn composing_after_a_tab(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("\tx", false, cx));
         cx.run_until_parked();
@@ -932,9 +977,11 @@ mod tests {
             v.replace_and_mark_text_in_range(None, "abcd", None, window, cx);
             // The input method may ask before the line is drawn again.
             let bounds = v.bounds;
-            assert!(v.bounds_for_range(0..0, bounds, window, cx).is_some());
+            let caret = v.bounds_for_range(0..0, bounds, window, cx).unwrap();
+            assert!(caret.left() > bounds.left() + px(v.pad()));
+            assert_eq!(caret.size.height, px(2. * v.row()));
             assert_eq!(v.laid[&0].line.text.as_ref(), "    abcdx");
-            assert_eq!(v.laid[&0].tabs, [(0, 4)]);
+            assert_eq!(v.laid[&0].tabs, [(0, 3)]);
         });
         cx.run_until_parked();
         view.update_in(cx, |v, window, cx| {

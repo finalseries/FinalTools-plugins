@@ -101,44 +101,32 @@ impl Kind {
         }
     }
 
-    pub fn name(self) -> &'static str {
+    fn labels(self) -> (&'static str, &'static str) {
         match self {
-            Kind::Light => "灯",
-            Kind::Switch => "开关",
-            Kind::Fan => "风扇",
-            Kind::Climate => "空调",
-            Kind::Cover => "窗帘和门",
-            Kind::Media => "播放器",
-            Kind::Lock => "锁",
-            Kind::Alarm => "警报",
-            Kind::Scene => "场景",
-            Kind::Script => "脚本",
-            Kind::Button => "按钮",
-            Kind::Automation => "自动化",
-            Kind::Binary => "门窗和感应",
-            Kind::Sensor => "传感器",
-            Kind::Other => "其他",
+            Kind::Light => ("light", "灯"),
+            Kind::Switch => ("switch", "开关"),
+            Kind::Fan => ("fan", "风扇"),
+            Kind::Climate => ("climate", "空调"),
+            Kind::Cover => ("cover", "窗帘和门"),
+            Kind::Media => ("media", "播放器"),
+            Kind::Lock => ("lock", "锁"),
+            Kind::Alarm => ("alarm", "警报"),
+            Kind::Scene => ("scene", "场景"),
+            Kind::Script => ("script", "脚本"),
+            Kind::Button => ("button", "按钮"),
+            Kind::Automation => ("automation", "自动化"),
+            Kind::Binary => ("binary", "门窗和感应"),
+            Kind::Sensor => ("sensor", "传感器"),
+            Kind::Other => ("other", "其他"),
         }
     }
 
     pub fn id(self) -> &'static str {
-        match self {
-            Kind::Light => "light",
-            Kind::Switch => "switch",
-            Kind::Fan => "fan",
-            Kind::Climate => "climate",
-            Kind::Cover => "cover",
-            Kind::Media => "media",
-            Kind::Lock => "lock",
-            Kind::Alarm => "alarm",
-            Kind::Scene => "scene",
-            Kind::Script => "script",
-            Kind::Button => "button",
-            Kind::Automation => "automation",
-            Kind::Binary => "binary",
-            Kind::Sensor => "sensor",
-            Kind::Other => "other",
-        }
+        self.labels().0
+    }
+
+    pub fn name(self) -> &'static str {
+        self.labels().1
     }
 
     pub fn of_id(id: &str) -> Option<Kind> {
@@ -846,7 +834,7 @@ impl Home {
         for (id, new) in event["a"].as_object().into_iter().flatten() {
             let mut entity = Entity {
                 id: id.clone(),
-                state: state(&new["s"]).unwrap_or_default(),
+                state: new["s"].as_str().unwrap_or_default().to_owned(),
                 attributes: wanted(&new["a"]).collect(),
                 ..Entity::default()
             };
@@ -858,8 +846,8 @@ impl Home {
                 continue;
             };
             let new = &change["+"];
-            if let Some(state) = state(&new["s"]) {
-                entity.state = state;
+            if let Some(state) = new["s"].as_str() {
+                state.clone_into(&mut entity.state);
             }
             entity.attributes.extend(wanted(&new["a"]));
             for gone in change["-"]["a"].as_array().into_iter().flatten() {
@@ -903,16 +891,37 @@ impl Home {
         ordered(own.filter(|e| kinds.contains(&e.kind())).collect())
     }
 
-    /// What says at a glance how it is in an area: how warm, and how many lights are on.
-    pub fn glance(&self, area: &Area) -> (Option<String>, usize) {
-        let all = self.in_area(Some(&area.id));
-        let chosen = area.temperature.as_ref().and_then(|t| self.get(t));
-        let is = |e: &&&Entity| e.kind() == Kind::Sensor && e.text("device_class") == "temperature";
-        let warm = chosen.or_else(|| all.iter().find(is).copied());
-        let warm = warm.and_then(|e| e.state.parse::<f64>().ok());
-        let warm = warm.map(|t| format!("{}°", short((t * 10.).round() / 10.)));
-        let lights = all.iter().filter(|e| e.kind() == Kind::Light && e.is_on());
-        (warm, lights.count())
+    /// Everything in the sidebar is drawn together. Count it without sorting each list.
+    pub fn overview(&self) -> Overview<'_> {
+        let mut overview = Overview::default();
+        for entity in self.all().filter(|e| !e.aside) {
+            overview.visible += 1;
+            let kind = entity.kind();
+            overview.started += usize::from(kind.is_started());
+            overview.sensors += usize::from(matches!(kind, Kind::Binary | Kind::Sensor));
+            let Some(area) = entity.area.as_deref() else {
+                overview.nowhere += usize::from(kind.is_device());
+                continue;
+            };
+            match kind {
+                Kind::Light if entity.is_on() => {
+                    overview.rooms.entry(area).or_default().lights += 1
+                }
+                Kind::Sensor if entity.text("device_class") == "temperature" => {
+                    let room = overview.rooms.entry(area).or_default();
+                    // Same first sensor as in ordered(), including entity id order on ties.
+                    if room.sensor.is_none_or(|old| order(entity) < order(old)) {
+                        room.sensor = Some(entity);
+                    }
+                }
+                _ => {}
+            }
+        }
+        overview
+    }
+
+    pub fn count(&self) -> usize {
+        self.entities.len()
     }
 
     /// What `text` may mean, the likeliest first. Every word of it is in the name, the area, the kind or the id.
@@ -956,15 +965,60 @@ impl Home {
         found.sort_by(|a, b| a.0.cmp(&b.0));
         found.into_iter().map(|(_, e)| e).collect()
     }
+
+    /// The one that is surely meant, for who has not seen yet what is found: there is no other, or no other of just this name.
+    pub fn meant(&self, text: &str, favorites: &[String]) -> Option<&Entity> {
+        let found = self.find(text, favorites, false);
+        let plain = |text: &str| simplified(&text.trim().to_lowercase());
+        let text = plain(text);
+        let is_it = |e: &&Entity| plain(e.name()) == text || plain(self.name_in_area(e)) == text;
+        match found.as_slice() {
+            [only] => Some(*only),
+            _ => {
+                let mut exact = found.into_iter().filter(is_it);
+                exact.next().filter(|_| exact.next().is_none())
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Room<'a> {
+    sensor: Option<&'a Entity>,
+    lights: usize,
+}
+
+/// Counts and temperatures for one draw. Borrowing the entities keeps this local to one snapshot.
+#[derive(Default)]
+pub struct Overview<'a> {
+    rooms: HashMap<&'a str, Room<'a>>,
+    pub visible: usize,
+    pub nowhere: usize,
+    pub started: usize,
+    pub sensors: usize,
+}
+
+impl Overview<'_> {
+    pub fn lights(&self, area: &str) -> usize {
+        self.rooms.get(area).map_or(0, |r| r.lights)
+    }
+
+    pub fn glance(&self, home: &Home, area: &Area) -> (Option<String>, usize) {
+        let chosen = area.temperature.as_ref().and_then(|t| home.get(t));
+        let warm = chosen.or_else(|| self.rooms.get(area.id.as_str())?.sensor);
+        let warm = warm.and_then(|e| e.state.parse::<f64>().ok());
+        let warm = warm.map(|t| format!("{}°", short((t * 10.).round() / 10.)));
+        (warm, self.lights(&area.id))
+    }
+}
+
+fn order(e: &Entity) -> (bool, Kind, String) {
+    (!e.is_there(), e.kind(), e.name().to_lowercase())
 }
 
 fn ordered(mut all: Vec<&Entity>) -> Vec<&Entity> {
-    all.sort_by_key(|e| (!e.is_there(), e.kind(), e.name().to_lowercase()));
+    all.sort_by_key(|e| order(e));
     all
-}
-
-fn state(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_owned)
 }
 
 fn wanted(attributes: &Value) -> impl Iterator<Item = (String, Value)> + '_ {
@@ -983,6 +1037,132 @@ pub mod tests {
             state: state.into(),
             attributes: attributes.as_object().unwrap().clone(),
             ..Entity::default()
+        }
+    }
+
+    #[test]
+    fn overview_tracks_visible_entities_and_the_first_temperature() {
+        let mut home = Home::default();
+        home.divide(&json!([
+            {"area_id":"a","name":"A"},
+            {"area_id":"b","name":"B","temperature_entity_id":"sensor.hidden"}
+        ]));
+        home.list(&json!({"entities":[
+            {"ei":"sensor.a","ai":"a"}, {"ei":"sensor.b","ai":"a"},
+            {"ei":"sensor.off","ai":"a"}, {"ei":"sensor.hidden","ai":"a","hb":true},
+            {"ei":"light.on","ai":"a"}, {"ei":"light.hidden","ai":"a","hb":true},
+            {"ei":"script.hidden","hb":true}
+        ]}));
+        let sensor = |state: &str, name: &str| {
+            json!({"s":state, "a":{
+                "friendly_name":name, "device_class":"temperature"
+            }})
+        };
+        home.tell(&json!({"a":{
+            "sensor.a":sensor("22","Warm"), "sensor.b":sensor("23","warm"),
+            "sensor.off":sensor("unavailable","A"), "sensor.hidden":sensor("24","A"),
+            "light.on":{"s":"on"}, "light.hidden":{"s":"on"}, "switch.none":{"s":"off"},
+            "scene.go":{"s":"on"}, "script.hidden":{"s":"off"}, "binary_sensor.none":{"s":"on"}
+        }}));
+        let summary = home.overview();
+        assert_eq!(
+            (
+                summary.visible,
+                summary.nowhere,
+                summary.started,
+                summary.sensors
+            ),
+            (7, 1, 1, 4)
+        );
+        assert_eq!(
+            summary.glance(&home, &home.areas[0]),
+            (Some("22°".into()), 1)
+        );
+        assert_eq!(
+            summary.glance(&home, &home.areas[1]),
+            (Some("24°".into()), 0)
+        );
+        // An explicit sensor wins even if its reading cannot be parsed.
+        home.divide(&json!([
+            {"area_id":"a","name":"A","temperature_entity_id":"sensor.off"},
+            {"area_id":"b","name":"B","temperature_entity_id":"sensor.hidden"}
+        ]));
+        assert_eq!(home.overview().glance(&home, &home.areas[0]), (None, 1));
+        home.tell(&json!({"r":["sensor.off"],"c":{
+            "sensor.b":{"+":{"a":{"friendly_name":"Cool"}}}
+        }}));
+        assert_eq!(
+            home.overview().glance(&home, &home.areas[0]),
+            (Some("23°".into()), 1)
+        );
+        home.tell(&json!({"r":["sensor.b"],"c":{"light.on":{"+":{"s":"off"}}}}));
+        assert_eq!(
+            home.overview().glance(&home, &home.areas[0]),
+            (Some("22°".into()), 0)
+        );
+        home.clear();
+        assert_eq!(home.overview().glance(&home, &home.areas[1]), (None, 0));
+        home.tell(&json!({"a":{"light.on":{"s":"on"}}}));
+        assert_eq!(home.overview().glance(&home, &home.areas[0]), (None, 1));
+    }
+
+    #[test]
+    fn overview_counts_match_the_lists_even_when_devices_move() {
+        let mut home = Home::default();
+        home.divide(&json!([{"area_id":"a","name":"A"}]));
+        let mut listed = Vec::new();
+        for domain in [
+            "light",
+            "switch",
+            "fan",
+            "climate",
+            "cover",
+            "media_player",
+            "lock",
+            "alarm_control_panel",
+            "scene",
+            "script",
+            "button",
+            "automation",
+            "binary_sensor",
+            "sensor",
+            "other",
+        ] {
+            for i in 0..3 {
+                let id = format!("{domain}.{i}");
+                listed.push(json!({"ei":id,"di":"device","hb":i == 2}));
+                home.tell(&json!({"a":{id:{"s":"on"}}}));
+            }
+        }
+        home.list(&json!({"entities":listed}));
+        for devices in [json!([{"id":"device","area_id":"a"}]), json!([])] {
+            home.place(&devices);
+            let overview = home.overview();
+            let visible = home.of_kinds(&Kind::ALL, false);
+            assert_eq!(overview.visible, visible.len());
+            assert_eq!(home.count(), home.of_kinds(&Kind::ALL, true).len());
+            assert_eq!(
+                overview.started,
+                visible.iter().filter(|e| e.kind().is_started()).count()
+            );
+            assert_eq!(
+                overview.sensors,
+                home.of_kinds(&[Kind::Binary, Kind::Sensor], false).len()
+            );
+            assert_eq!(
+                overview.nowhere,
+                home.in_area(None)
+                    .iter()
+                    .filter(|e| e.kind().is_device())
+                    .count()
+            );
+            assert_eq!(
+                overview.lights("a"),
+                home.in_area(Some("a"))
+                    .iter()
+                    .filter(|e| e.kind() == Kind::Light && e.is_on())
+                    .count()
+            );
         }
     }
 
@@ -1205,15 +1385,13 @@ pub mod tests {
     #[test]
     fn a_moment_is_told_by_this_computers_clock() {
         let at = |text| time(text);
+        let local = crate::win::clock(1_798_187_400).unwrap();
+        assert_eq!(at("2026-12-25T08:30:00+00:00").unwrap(), local);
+        assert_eq!(at("2026-12-25T16:30:00.123+08:00").unwrap(), local);
         assert_eq!(
-            at("2026-12-25T08:30:00+00:00"),
-            crate::win::clock(1_798_187_400)
+            at("2024-02-29T00:00:00Z").unwrap(),
+            crate::win::clock(1_709_164_800).unwrap()
         );
-        assert_eq!(
-            at("2026-12-25T16:30:00.123+08:00"),
-            crate::win::clock(1_798_187_400)
-        );
-        assert_eq!(at("2024-02-29T00:00:00Z"), crate::win::clock(1_709_164_800));
         for no in [
             "",
             "2026-12-25",
@@ -1262,8 +1440,11 @@ pub mod tests {
         );
         assert_eq!(ids(home.in_area(Some("bedroom"))), ["light.bed"]);
         assert_eq!(ids(home.in_area(None)), ["scene.film"]);
-        assert_eq!(home.glance(&home.areas[0]), (Some("24.5°".into()), 1));
-        assert_eq!(home.glance(&home.areas[1]), (None, 0));
+        assert_eq!(
+            home.overview().glance(&home, &home.areas[0]),
+            (Some("24.5°".into()), 1)
+        );
+        assert_eq!(home.overview().glance(&home, &home.areas[1]), (None, 0));
         let warm = home.get("sensor.warm").unwrap();
         assert_eq!(
             (home.name_in_area(warm), warm.says()),

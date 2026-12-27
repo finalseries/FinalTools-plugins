@@ -210,11 +210,7 @@ fn lines_of_a_page_that_go_on() {
     ];
     let text = plain::make(&of_pages(&pages));
     let whole = "第一行一直写到边上，到这里\n\nanother line that goes on\n\n新的\n";
-    // The short last page has its own right edge.
-    assert!(
-        whole.starts_with(text.split("\n\n新").next().unwrap()),
-        "{text}"
-    );
+    assert_eq!(text, whole);
 }
 
 #[test]
@@ -287,6 +283,40 @@ fn numbers_of_more_levels_are_those_of_their_own() {
     let all = all.map(|(level, text)| item(level, text)).concat();
     let back = markdown(of_word(&numbered(&all)));
     assert_eq!(back, "1. a\n   1. b\n   2. c\n2. d\n   1. e\n");
+}
+
+#[test]
+fn word_links_use_the_first_relation_for_each_id() {
+    let pack = Pack::open(pack::new().into()).unwrap();
+    let mut parts = Parts::new();
+    let ids = ["a", "b", "c", "absent", "a"];
+    let body = ids.map(|id| {
+        format!(r#"<w:p><w:hyperlink r:id="{id}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p>"#)
+    });
+    let main = pack::text(&pack, &parts, &pack.main).unwrap();
+    let main = main.replacen("<w:p/>", &body.concat(), 1);
+    parts.insert(pack.main.clone(), main.into_bytes().into());
+    let rels = r#"<Relationships>
+        <Relationship Id="a" Target="../media/a"/>
+        <Relationship Id="a" Target="ignored"/>
+        <Relationship Id="b"/>
+        <Relationship Id="b" Target="ignored"/>
+        <Relationship Id="c" Target="https://a.b/?x=1&amp;y=2" TargetMode="External"/>
+    </Relationships>"#;
+    parts.insert(
+        "word/_rels/document.xml.rels".into(),
+        rels.as_bytes().into(),
+    );
+    let editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+    let blocks = of_word(&editor);
+    assert_eq!(blocks.len(), ids.len());
+    for (block, id) in blocks.iter().zip(ids) {
+        let md::Kind::Paragraph(runs) = &block.kind else {
+            panic!("expected a paragraph");
+        };
+        let href = runs[0].marks.link.as_ref().map(|l| l.href.as_str());
+        assert_eq!(href, editor.address(id).as_deref(), "{id}");
+    }
 }
 
 #[test]
@@ -476,7 +506,12 @@ fn a_heading_goes_with_what_is_below_it(cx: &mut TestAppContext) {
         all += &par("<w:pStyle w:val=\"Heading1\"/>", "H");
         all += &(0..9).map(|_| par("", "y")).collect::<String>();
         let drawn = on_pages(&all, cx);
-        for page in said_on(&drawn) {
+        let pages = said_on(&drawn);
+        assert_eq!(
+            pages.concat(),
+            format!("{}H{}", "x".repeat(n), "y".repeat(9))
+        );
+        for page in pages {
             assert!(!page.ends_with('H'), "{n}: {page}");
         }
     }
@@ -732,7 +767,14 @@ fn a_table_longer_than_a_page_and_an_empty_file(cx: &mut TestAppContext) {
     let drawn = drawn.update(|window, _| print::pages(&editor, window));
     assert!(drawn.pages.len() > 1);
     let said = said_on(&drawn).concat();
-    assert!((0..120).all(|n| said.contains(&format!("{n};"))));
+    let numbers: String = said
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == ';')
+        .collect();
+    assert_eq!(
+        numbers,
+        (0..120).map(|n| format!("{n};")).collect::<String>()
+    );
     let none = on_pages("<w:p/>", cx);
     assert_eq!(none.pages.len(), 1);
     assert!(lacks(&none.write().unwrap().1).is_none());

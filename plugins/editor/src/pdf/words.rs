@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::{Affine, Rect, Vec2};
 use lopdf::content::Content;
 use lopdf::{Dictionary, Object, ObjectId};
@@ -233,8 +232,7 @@ impl Paper {
         let super::paper::Source::Own(pdf) = leaf.source() else {
             return Err(NO.into());
         };
-        let text = read(&pdf);
-        Ok(text)
+        Ok(Text::of(&pdf.pages()[0]))
     }
 
     /// Reads a page to change its text.
@@ -779,10 +777,6 @@ impl Show {
         }
         out.into_bytes()
     }
-}
-
-fn read(pdf: &Pdf) -> Text {
-    pdf.pages().first().map(Text::of).unwrap_or_default()
 }
 
 impl Plan {

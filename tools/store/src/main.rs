@@ -26,15 +26,16 @@ mod page;
 #[path = "../../../vendor/ft-plugin-store/zip.rs"]
 mod zip;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+pub use self::zip::is_plain_name as is_entry_name;
 use ::zip::write::SimpleFileOptions;
 use ::zip::{CompressionMethod, ZipWriter};
-use ft_plugin_core::manifest::{self, Manifest, Plugin};
+use ft_plugin_core::manifest::{self, Plugin};
 use page::{Image, Page, Shot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -222,12 +223,12 @@ fn run(args: &[String]) -> Result<(), String> {
                 i += 2;
             }
             let out = out.ok_or("--out is required")?;
-            let mut index = index(&zips, now())?;
-            match (store, images) {
-                (Some(store), Some(images)) => add_pages(&mut index, &zips, &store, &images)?,
-                (None, None) => {}
+            let pages = match (store.as_deref(), images.as_deref()) {
+                (Some(store), Some(images)) => Some((store, images)),
+                (None, None) => None,
                 _ => return Err("--store and --images go together".into()),
-            }
+            };
+            let index = index(&zips, now(), pages)?;
             let text = render(&index)?;
             std::fs::write(&out, text).map_err(|e| format!("{}: {e}", out.display()))?;
             println!("{}: {} plug-in(s)", out.display(), index.plugins.len());
@@ -242,11 +243,6 @@ fn now() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// A zip entry's name: 1 to 128 bytes of ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no folder.
-pub fn is_entry_name(s: &str) -> bool {
-    zip::is_plain_name(s)
 }
 
 /// Pack a plug-in: `plugin.json` from `folder`, the program as the manifest's `entry`, the icon as the manifest's
@@ -308,8 +304,9 @@ pub fn pack(
     let path = out.join(package_file(&plugin));
     let mut writer =
         ZipWriter::new(File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?);
-    for (name, bytes) in &files {
-        if !is_entry_name(name) {
+    // Release each input before verification inflates the package again.
+    for (name, bytes) in files {
+        if !is_entry_name(&name) {
             return Err(format!("{name:?} is not a name a package entry may have"));
         }
         // Already-compressed bytes (the icon) are stored; everything else is deflated.
@@ -324,7 +321,7 @@ pub fn pack(
         writer
             .start_file(name.as_str(), options)
             .map_err(|e| e.to_string())?;
-        writer.write_all(bytes).map_err(|e| e.to_string())?;
+        writer.write_all(&bytes).map_err(|e| e.to_string())?;
     }
     writer.finish().map_err(|e| e.to_string())?;
     verify(&path)?;
@@ -526,19 +523,12 @@ pub fn verify_bytes(
     Ok((plugin, entries))
 }
 
-/// The manifest inside a package, as text, so the index copies its fields byte for byte.
-fn manifest_in(entries: &[zip::Entry]) -> Result<Manifest, String> {
-    let text = entries
-        .iter()
-        .find(|e| e.name == manifest::FILE)
-        .ok_or("no plugin.json")?;
-    let text =
-        std::str::from_utf8(&text.data).map_err(|_| "plugin.json is not UTF-8".to_string())?;
-    serde_json::from_str(text).map_err(|e| format!("plugin.json: {e}"))
-}
-
 /// The index of `zips`, each verified, with the download address each will have once released under its tag.
-pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
+pub fn index(
+    zips: &[PathBuf],
+    generated: u64,
+    pages: Option<(&Path, &Path)>,
+) -> Result<Index, String> {
     if zips.is_empty() || zips.len() > MAX_PLUGINS {
         return Err(format!(
             "1 to {MAX_PLUGINS} packages make an index; {} given",
@@ -547,6 +537,7 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
     }
     let mut plugins = Vec::new();
     let mut ids = BTreeSet::new();
+    let mut icons = BTreeMap::new();
     for zip in zips {
         let bytes = std::fs::read(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
         let (plugin, entries) = verify_bytes(&bytes, zip.file_name().and_then(|n| n.to_str()))
@@ -558,37 +549,60 @@ pub fn index(zips: &[PathBuf], generated: u64) -> Result<Index, String> {
                 plugin.id
             ));
         }
-        // The index copies the manifest's own fields, not the checked form, so they match byte for byte.
-        let m = manifest_in(&entries).map_err(|e| format!("{}: {e}", zip.display()))?;
-        let sha256 = sha256(&bytes);
+        // Keep only the icon's metadata for the page. Reading the zip again would also
+        // inflate the entire program a second time and could observe a different package.
         let tag = package_tag(&plugin);
         let file = package_file(&plugin);
+        let icon = if let Some(name) = plugin.icon {
+            let url = format!("{RELEASES}/{tag}/{name}");
+            if pages.is_some() {
+                let icon = entries
+                    .iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| format!("{}: no icon", zip.display()))?;
+                icons.insert(
+                    plugin.id.clone(),
+                    Image {
+                        url: url.clone(),
+                        size: icon.data.len() as u64,
+                        sha256: sha256(&icon.data),
+                    },
+                );
+            }
+            Some(url)
+        } else {
+            None
+        };
+        drop(entries);
         plugins.push(Entry {
-            id: m.id,
-            name: m.name,
-            version: m.version,
-            author: m.author,
-            description: m.description,
-            api: m.api,
-            keywords: m.keywords,
-            panel: m.panel,
-            background: m.background,
-            icon: m.icon.map(|icon| format!("{RELEASES}/{tag}/{icon}")),
+            id: plugin.id,
+            name: plugin.name,
+            version: plugin.version.to_string(),
+            author: plugin.author,
+            description: plugin.description,
+            api: plugin.api,
+            keywords: plugin.keywords,
+            panel: plugin.panel,
+            background: plugin.background,
+            icon,
             page: None,
             package: Package {
                 url: format!("{RELEASES}/{tag}/{file}"),
                 size: bytes.len() as u64,
-                sha256,
+                sha256: sha256(&bytes),
             },
         });
     }
     plugins.sort_by(|a, b| a.id.cmp(&b.id));
-    let index = Index {
+    let mut index = Index {
         v: INDEX_VERSION,
         generated,
         plugins,
     };
     render(&index)?;
+    if let Some((store, images)) = pages {
+        add_pages(&mut index, icons, store, images)?;
+    }
     Ok(index)
 }
 
@@ -604,7 +618,7 @@ fn sha256(bytes: &[u8]) -> String {
 /// one an index still names.
 fn add_pages(
     index: &mut Index,
-    zips: &[PathBuf],
+    mut icons: BTreeMap<String, Image>,
     store: &Path,
     images: &Path,
 ) -> Result<(), String> {
@@ -666,7 +680,7 @@ fn add_pages(
             running: told.running,
             cost: told.cost,
             note: told.note,
-            icon: icon_of(entry, zips)?,
+            icon: icons.remove(&entry.id),
             shots,
         };
         page.check(&|url| {
@@ -692,31 +706,9 @@ fn whole_png(bytes: &[u8]) -> Result<(), String> {
             "{width} by {height}; FinalTools shows up to {MAX_SHOT_SIDE} on a side"
         ));
     }
-    let size = reader.output_buffer_size().ok_or("too large")?;
-    reader.next_frame(&mut vec![0; size]).map_err(off)?;
+    // Validate every scanline, including interlaced passes, without retaining the pixels.
+    while reader.next_row().map_err(off)?.is_some() {}
     reader.finish().map_err(off)
-}
-
-/// The icon in the package of `entry`, which its Release holds beside the package.
-fn icon_of(entry: &Entry, zips: &[PathBuf]) -> Result<Option<Image>, String> {
-    let Some(url) = &entry.icon else {
-        return Ok(None);
-    };
-    let zip = zips
-        .iter()
-        .find(|z| entry.package.url.rsplit('/').next() == z.file_name().and_then(|n| n.to_str()))
-        .ok_or_else(|| format!("no package of {}", entry.id))?;
-    let bytes = std::fs::read(zip).map_err(|e| format!("{}: {e}", zip.display()))?;
-    let (_, entries) = verify_bytes(&bytes, None).map_err(|e| format!("{}: {e}", zip.display()))?;
-    let icon = entries
-        .iter()
-        .find(|e| url.rsplit('/').next() == Some(e.name.as_str()))
-        .ok_or_else(|| format!("{}: no icon", zip.display()))?;
-    Ok(Some(Image {
-        url: url.clone(),
-        size: icon.data.len() as u64,
-        sha256: sha256(&icon.data),
-    }))
 }
 
 /// `index.json` as it is written: indented, a newline at the end. FinalTools reads at most [`MAX_INDEX_BYTES`] of
@@ -763,6 +755,7 @@ mod tests {
         }
     }
 
+    const ICON_FIELD: &str = ",\n  \"icon\": \"icon.png\"";
     const MANIFEST: &str = r#"{
   "api": 2,
   "id": "echo",
@@ -886,6 +879,7 @@ mod tests {
         let (_, entries) = verify_bytes(&std::fs::read(&zip).unwrap(), None).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["plugin.json", "echo.exe", "icon.png", "LICENSE"]);
+        assert_eq!(entries[0].data, MANIFEST.as_bytes());
         let mut archive = ZipArchive::new(File::open(&zip).unwrap()).unwrap();
         assert_eq!(
             archive.by_name("icon.png").unwrap().compression(),
@@ -895,7 +889,7 @@ mod tests {
             archive.by_name("echo.exe").unwrap().compression(),
             CompressionMethod::Deflated
         );
-        let index = index(std::slice::from_ref(&zip), 1_766_102_400).unwrap();
+        let index = index(std::slice::from_ref(&zip), 1_766_102_400, None).unwrap();
         assert_eq!(index.v, 1);
         assert_eq!(index.generated, 1_766_102_400);
         let e = &index.plugins[0];
@@ -933,26 +927,6 @@ mod tests {
         assert!(value["plugins"][0].get("icon").is_some());
     }
 
-    #[test]
-    fn the_manifest_in_the_index_is_the_package_s_byte_for_byte() {
-        let s = Scratch::new("verbatim");
-        let folder = plugin_folder(&s);
-        let zip = pack(
-            &folder,
-            &s.path("echo.exe"),
-            Some(&s.path("icon.png")),
-            &[],
-            &s.path("dist"),
-        )
-        .unwrap();
-        let (_, entries) = verify_bytes(&std::fs::read(&zip).unwrap(), None).unwrap();
-        let m = manifest_in(&entries).unwrap();
-        assert_eq!(
-            manifest::encode(&m),
-            manifest::encode(&serde_json::from_str::<Manifest>(MANIFEST).unwrap())
-        );
-    }
-
     /// A plug-in's `store.json` becomes its page, held to FinalTools' own rules; the icon is the package's, and the
     /// screenshots are written out under the names the index gives them.
     #[test]
@@ -970,10 +944,7 @@ mod tests {
         .unwrap();
         let zips = [zip];
         let (store, images) = (s.path("plugins"), s.path("images"));
-        let made = || {
-            let mut index = index(&zips, 1).unwrap();
-            add_pages(&mut index, &zips, &store, &images).map(|()| index)
-        };
+        let made = || index(&zips, 1, Some((&store, &images)));
         assert_eq!(
             made().unwrap().plugins[0].page,
             None,
@@ -1049,15 +1020,14 @@ mod tests {
     #[test]
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-        let mut seen = 0;
+        let s = Scratch::new("pages");
+        std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
+        let mut zips = Vec::new();
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
             if folder.join("UNRELEASED").exists() {
                 continue;
             }
-            let id = folder.file_name().unwrap().to_str().unwrap().to_string();
-            let s = Scratch::new(&format!("own-{id}"));
-            std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
             let zip = pack(
                 &folder,
                 &s.path("p.exe"),
@@ -1066,13 +1036,19 @@ mod tests {
                 &s.path("dist"),
             )
             .unwrap();
-            let zips = [zip];
-            let mut index = index(&zips, 1).unwrap();
-            add_pages(&mut index, &zips, &plugins, &s.path("images")).unwrap();
-            assert!(index.plugins[0].page.is_some(), "{id} has no store.json");
-            seen += 1;
+            zips.push(zip);
         }
-        assert!(seen > 0);
+        zips.sort_by(|a, b| b.cmp(a));
+        let index = index(&zips, 1, Some((&plugins, &s.path("images")))).unwrap();
+        assert!(!index.plugins.is_empty());
+        assert!(index.plugins.is_sorted_by(|a, b| a.id < b.id));
+        for entry in index.plugins {
+            let page = entry
+                .page
+                .unwrap_or_else(|| panic!("{} has no store.json", entry.id));
+            let bytes = std::fs::read(plugins.join(&entry.id).join("icon.png")).unwrap();
+            assert_eq!(page.icon.unwrap().sha256, sha256(&bytes), "{}", entry.id);
+        }
     }
 
     /// The installer's reader is the one that decides: what it refuses, though the zip crate reads it, neither command
@@ -1080,9 +1056,7 @@ mod tests {
     #[test]
     fn verify_and_index_read_with_the_installers_reader() {
         let s = Scratch::new("installer-rules");
-        let good = MANIFEST
-            .replace("  \"icon\": \"icon.png\"\n", "")
-            .replace("true,\n", "true\n");
+        let good = MANIFEST.replace(ICON_FIELD, "");
         let path = s.path("echo-0.2.0.zip");
         let check = |more: &[(&str, &[u8])], zip64: bool| {
             let mut w = ZipWriter::new(File::create(&path).unwrap());
@@ -1100,10 +1074,18 @@ mod tests {
                 "the zip crate reads it"
             );
             let verified = verify(&path).map(|_| ());
-            assert_eq!(index(std::slice::from_ref(&path), 1).map(|_| ()), verified);
+            assert_eq!(
+                index(std::slice::from_ref(&path), 1, None).map(|_| ()),
+                verified
+            );
             verified
         };
         assert_eq!(check(&[("LICENSE", b"MIT")], false), Ok(()));
+        let single = index(std::slice::from_ref(&path), 1, None).unwrap();
+        assert!(single.plugins[0].icon.is_none());
+        assert!(index(&[path.clone(), path.clone()], 1, None)
+            .unwrap_err()
+            .contains("a second package of echo"));
         assert!(check(&[], true).unwrap_err().contains("zip64"));
         assert!(check(&[("ECHO.EXE", PROGRAM)], false)
             .unwrap_err()
@@ -1266,9 +1248,7 @@ mod tests {
             path
         };
         let exe = PROGRAM;
-        let good = MANIFEST
-            .replace("  \"icon\": \"icon.png\"\n", "")
-            .replace("true,\n", "true\n");
+        let good = MANIFEST.replace(ICON_FIELD, "");
         let ok = write(
             "echo-0.2.0.zip",
             &[

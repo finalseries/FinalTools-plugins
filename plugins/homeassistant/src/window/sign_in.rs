@@ -1,330 +1,207 @@
-//! The page to sign in: the Home Assistants there are, and the person's browser to do it in.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+//! The page to sign in: the Home Assistants there are, or the address in FinalTools' box, and the person's browser to do it in.
 
 use gpui::prelude::*;
-use gpui::{div, px, ClipboardItem, Context, Div, Entity, FontWeight, SharedString, Task, Window};
-use line_field::{Field, Said};
-use own_window::theme;
+use gpui::{div, px, ClipboardItem, Context, Div, FontWeight, SharedString, Stateful};
 
-use super::board::{boxed, button, faint, Board};
-use crate::address::Address;
-use crate::kept::{Account, Key};
-use crate::link;
-use crate::login::{Failed, Login, Seen, PATIENCE};
-use crate::net::Trouble;
-
-const HINT: &str = "例如 192.168.1.10:8123 或 https://ha.example.com";
-
-/// What it waits for.
-pub enum Waits {
-    /// Home Assistant's answer.
-    Answer,
-    /// The person, who is in the browser with this page. It ends when it is dropped.
-    Person { page: String, _stop: Stop },
-}
-
-pub struct Stop(Arc<AtomicBool>);
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-}
-
-pub struct SignIn {
-    /// None while it looks for them.
-    pub seen: Option<Vec<Seen>>,
-    pub address: Entity<Field>,
-    pub waits: Option<Waits>,
-    pub wrong: Option<SharedString>,
-    /// Dropped with what it was about.
-    at_it: Task<()>,
-}
-
-impl SignIn {
-    pub fn new(cx: &mut Context<Board>) -> SignIn {
-        SignIn {
-            seen: None,
-            address: cx.new(|cx| Field::new("", HINT, 13., theme::field, cx)),
-            waits: None,
-            wrong: None,
-            at_it: Task::ready(()),
-        }
-    }
-}
+use super::board::Board;
+use super::parts::{button, faint, key, strong};
+use super::theme;
+use crate::sign_in::{is_secret, Waits, EXAMPLE};
 
 impl Board {
-    /// Looks around in the local network.
-    pub fn look(&mut self, cx: &mut Context<Self>) {
-        self.sign_in.seen = None;
-        let find = self.tools.find.clone();
-        let seen = cx.background_executor().spawn(async move { find() });
-        cx.spawn(async move |board, cx| {
-            let seen = seen.await;
-            let _ = board.update(cx, |board, cx| {
-                board.sign_in.seen = Some(seen);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub fn address_said(
-        &mut self,
-        _: &Entity<Field>,
-        said: &Said,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match said {
-            Said::Enter if self.sign_in.waits.is_none() => self.sign_in_there(window, cx),
-            Said::Escape => self.give_up(cx),
-            _ => {}
-        }
-    }
-
-    fn typed_address(&mut self, cx: &mut Context<Self>) -> Option<Address> {
-        let address = Address::read(self.sign_in.address.read(cx).text());
-        if address.is_none() {
-            self.sign_in.wrong = Some(format!("看不懂这个地址，{HINT}").into());
-            cx.notify();
-        }
-        address
-    }
-
-    fn sign_in_there(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(address) = self.typed_address(cx) {
-            self.sign_in_to(address, window, cx);
-        }
-    }
-
-    pub fn give_up(&mut self, cx: &mut Context<Self>) {
-        self.sign_in.waits = None;
-        self.sign_in.at_it = Task::ready(());
-        cx.notify();
-    }
-
-    /// Has the person sign in there with their browser.
-    pub fn sign_in_to(&mut self, address: Address, window: &mut Window, cx: &mut Context<Self>) {
-        self.sign_in.wrong = None;
-        self.sign_in.waits = Some(Waits::Answer);
-        let background = cx.background_executor().clone();
-        self.sign_in.at_it = cx.spawn_in(window, async move |board, cx| {
-            let login = background.spawn(async move { Login::new(address) }).await;
-            let login = match login {
-                Ok(login) => login,
-                Err(failed) => {
-                    let _ = board.update(cx, |b, cx| b.failed(failed.says(), cx));
-                    return;
-                }
-            };
-            let over = Arc::new(AtomicBool::new(false));
-            let _stop = Stop(over.clone());
-            let page = login.page.clone();
-            let shown = board.update(cx, |board, cx| {
-                if !(board.tools.browse)(&page) {
-                    board.sign_in.wrong = Some("没能打开浏览器，请复制网址自己打开".into());
-                }
-                board.sign_in.waits = Some(Waits::Person { page, _stop });
-                cx.notify();
-            });
-            if shown.is_err() {
-                return;
-            }
-            let stop = move || over.load(Ordering::Relaxed);
-            let came = background.spawn(async move { login.finish(PATIENCE, stop) });
-            let came = came.await;
-            let _ = board.update_in(cx, |board, window, cx| match came {
-                Ok(account) => board.signed_in(account, window, cx),
-                Err(Failed::Stopped) => {}
-                Err(failed) => board.failed(failed.says(), cx),
-            });
-        });
-        cx.notify();
-    }
-
-    fn failed(&mut self, why: &'static str, cx: &mut Context<Self>) {
-        self.sign_in.waits = None;
-        self.sign_in.wrong = Some(why.into());
-        cx.notify();
-    }
-
-    fn signed_in(&mut self, account: Account, window: &mut Window, cx: &mut Context<Self>) {
-        self.sign_in.waits = None;
-        self.sign_in.wrong = None;
-        if !self.folder.keep_account(&account) {
-            self.say("没能保存登录信息，下次要再登录一次", true, cx);
-        }
-        self.enter(account, window, cx);
-        window.activate_window();
-    }
-
-    /// Signs in with a token the person made and copied. It is not shown.
-    pub fn with_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(address) = self.typed_address(cx) else {
-            return;
-        };
-        let copied = cx.read_from_clipboard().and_then(|c| c.text());
-        let token = copied.unwrap_or_default().trim().to_owned();
-        if token.len() < 20 || token.contains(char::is_whitespace) {
-            self.sign_in.wrong = Some("剪贴板里没有令牌，请先复制它".into());
-            cx.notify();
-            return;
-        }
-        self.sign_in.wrong = None;
-        self.sign_in.waits = Some(Waits::Answer);
-        let key = Key::Made(token);
-        let account = Account { address, key };
-        let own = account.clone();
-        let good = cx.background_executor();
-        let good = good.spawn(async move { link::check(&own) });
-        self.sign_in.at_it = cx.spawn_in(window, async move |board, cx| {
-            let good = good.await;
-            let _ = board.update_in(cx, |board, window, cx| match good {
-                Ok(()) => board.signed_in(account, window, cx),
-                Err(Trouble::SignedOut) => {
-                    board.failed("Home Assistant 没有接受剪贴板里的令牌", cx);
-                }
-                Err(trouble) => board.failed(trouble.says(), cx),
-            });
-        });
-        cx.notify();
-    }
-
     pub fn sign_in_page(&mut self, cx: &mut Context<Self>) -> Div {
-        let inside = match &self.sign_in.waits {
-            Some(waits) => self.waiting(waits, cx),
-            None => self.houses(cx),
+        let (waits, wrong) = {
+            let state = self.sign_in.state();
+            (state.waits.clone(), state.wrong.clone())
         };
-        let wrong = self.sign_in.wrong.clone();
+        let inside = match waits {
+            Waits::Nothing => self.around(cx),
+            Waits::Answer => waiting(None, cx),
+            Waits::Person(page) => waiting(Some(page), cx),
+        };
         div()
             .size_full()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .pb(px(20.))
             .child(
                 div()
-                    .w(px(460.))
-                    .p(px(26.))
+                    .w(px(440.))
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(theme::line())
-                    .bg(theme::card())
+                    .gap(px(18.))
                     .child(
                         div()
-                            .text_size(px(19.))
-                            .line_height(px(26.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("连接你的 Home Assistant"),
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(self.logo(56.))
+                            .child(
+                                div()
+                                    .pt(px(6.))
+                                    .text_size(px(22.))
+                                    .line_height(px(30.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("连接你的 Home Assistant"),
+                            )
+                            .child(
+                                faint("在它自己的网页里登录，插件看不到你的密码")
+                                    .text_size(px(13.))
+                                    .text_color(theme::soft()),
+                            ),
                     )
-                    .when_some(wrong, |d, w| d.child(faint(w).text_color(theme::danger())))
+                    .children(wrong.map(|w| {
+                        faint(w)
+                            .text_size(px(13.))
+                            .text_center()
+                            .text_color(theme::danger())
+                    }))
                     .child(inside),
             )
     }
 
-    fn waiting(&self, waits: &Waits, cx: &mut Context<Self>) -> Div {
-        let (says, page) = match waits {
-            Waits::Answer => ("正在连接…", None),
-            Waits::Person { page, .. } => (
-                "请在刚打开的浏览器页面里登录。登录后这里会自己继续。",
-                Some(page.clone()),
-            ),
-        };
-        let copy = page.map(|page| {
-            button("copy", "复制网址").on_click(cx.listener(move |_, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(page.clone()));
-            }))
-        });
-        column().child(says).child(
-            div()
-                .flex()
-                .gap(px(8.))
-                .children(copy)
-                .child(button("stop", "取消").on_click(cx.listener(|b, _, _, cx| b.give_up(cx)))),
-        )
-    }
-
-    fn houses(&self, cx: &mut Context<Self>) -> Div {
-        let seen = self.sign_in.seen.as_deref();
-        let says = match seen {
-            None => "正在找这个网络里的 Home Assistant…",
-            Some([]) => "这个网络里没有找到，请填它的地址",
-            Some(_) => "点它，然后在浏览器里登录",
-        };
-        let houses = seen.unwrap_or_default().iter().enumerate().map(|(at, s)| {
-            let address = s.address.clone();
-            div()
-                .id(("house", at))
-                .px(px(14.))
-                .py(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(px(9.))
-                .border_1()
-                .border_color(theme::accent())
-                .cursor_pointer()
-                .hover(|d| d.bg(theme::chosen()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_size(px(15.)).truncate().child(s.name.clone()))
-                        .child(faint(s.address.place()).truncate()),
-                )
-                .child(div().text_color(theme::accent()).child("登录"))
-                .on_click(cx.listener(move |board, _, window, cx| {
-                    board.sign_in_to(address.clone(), window, cx);
+    /// Those there are, and the one that was typed.
+    fn around(&mut self, cx: &mut Context<Self>) -> Div {
+        let houses = self.houses();
+        self.house = self.house.min(houses.len().saturating_sub(1));
+        let looks = self.sign_in.state().seen.is_none();
+        let typed = !self.address.is_empty();
+        let own = typed.then(|| {
+            // Whoever pasted a token there by mistake is not to have it on the screen twice.
+            let says = match is_secret(&self.address) {
+                true => "输入框里的像是令牌".into(),
+                false => self.address.clone(),
+            };
+            tile("typed", says, "输入框里的地址".into(), true)
+                .on_click(cx.listener(|board, _, _, cx| {
+                    board.sign_in_there();
+                    cx.notify();
                 }))
+                .into_any_element()
         });
-        let houses: Vec<_> = houses.collect();
-        let again = seen.is_some().then(|| {
-            button("again", "重新找").on_click(cx.listener(|board, _, _, cx| board.look(cx)))
+        let rows = houses.into_iter().enumerate().map(|(at, (name, address))| {
+            let on = !typed && at == self.house;
+            tile(format!("house-{at}"), name, address.place(), on)
+                .on_click(cx.listener(move |board, _, _, cx| {
+                    board.sign_in.to(address.clone());
+                    cx.notify();
+                }))
+                .into_any_element()
         });
-        column()
+        let rows: Vec<_> = own.into_iter().chain(rows).collect();
+        let says = match (looks, rows.is_empty()) {
+            (true, _) => "正在找这个网络里的 Home Assistant…".into(),
+            (false, true) => {
+                format!("这个网络里没有找到。在上面的输入框打它的地址，{EXAMPLE}")
+            }
+            (false, false) if typed => "按 Enter 在浏览器里登录".into(),
+            (false, false) => "不是这一台？在上面的输入框打它的地址".into(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(rows)
+            .child(faint(says).pt(px(4.)).text_center())
             .child(
                 div()
+                    .pt(px(6.))
                     .flex()
-                    .items_center()
-                    .child(faint(says).flex_1())
-                    .children(again),
-            )
-            .children(houses)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
+                    .justify_center()
                     .gap(px(8.))
-                    .child(boxed(self.sign_in.address.clone()).flex_1())
-                    .child(
-                        button("typed", "登录")
-                            .h(px(32.))
-                            .on_click(cx.listener(|b, _, window, cx| b.sign_in_there(window, cx))),
-                    ),
-            )
-            .child(faint(
-                "密码只在你自己的 Home Assistant 页面里输入，这个插件看不到。登录信息加密后只存在这台电脑上。",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(faint("浏览器登录不了？填好地址，复制一个长期访问令牌再点").flex_1())
-                    .child(
-                        button("token", "用复制的令牌")
-                            .on_click(cx.listener(|b, _, window, cx| b.with_token(window, cx))),
-                    ),
+                    .child(button("token", "用长期访问令牌").on_click(cx.listener(
+                        |board, _, _, cx| {
+                            board.paste();
+                            cx.notify();
+                        },
+                    )))
+                    .when(!looks, |d| {
+                        d.child(button("again", "重新找").on_click(cx.listener(
+                            |board, _, _, cx| {
+                                board.look();
+                                cx.notify();
+                            },
+                        )))
+                    }),
             )
     }
 }
 
-fn column() -> Div {
-    div().flex().flex_col().gap(px(12.))
+fn waiting(page: Option<String>, cx: &mut Context<Board>) -> Div {
+    let says = match page {
+        None => "正在连接…",
+        Some(_) => "请在刚打开的浏览器页面里登录，登录后这里会自己继续",
+    };
+    let hint = page
+        .is_some()
+        .then(|| faint("挡住浏览器了？按 FinalTools 的快捷键先收起它，登录不会中断").text_center());
+    let copy = page.map(|page| {
+        let copy = button("copy", "复制网址");
+        copy.on_click(cx.listener(move |_, _, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(page.clone()));
+        }))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.))
+        .child(div().text_size(px(14.)).child(says))
+        .children(hint)
+        .child(
+            div().pt(px(8.)).flex().gap(px(8.)).children(copy).child(
+                button("stop", "取消")
+                    .child(key("Esc"))
+                    .on_click(cx.listener(|board, _, _, cx| {
+                        board.sign_in.give_up();
+                        cx.notify();
+                    })),
+            ),
+        )
+}
+
+/// One that can be signed in to. Enter takes the one that is `on`.
+fn tile(id: impl Into<SharedString>, name: String, about: String, on: bool) -> Stateful<Div> {
+    let id = id.into();
+    let go = match on {
+        true => strong(format!("{id}-go"), "登录", theme::accent())
+            .child(div().text_size(px(11.)).opacity(0.75).child("Enter")),
+        false => button(format!("{id}-go"), "登录"),
+    };
+    div()
+        .id(id.clone())
+        .debug_selector(|| id.into())
+        .h(px(60.))
+        .pl(px(16.))
+        .pr(px(14.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .rounded(px(14.))
+        .cursor_pointer()
+        .bg(if on { theme::lit() } else { theme::fill() })
+        .hover(|d| {
+            d.bg(if on {
+                theme::lit_hover()
+            } else {
+                theme::fill_hover()
+            })
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .child(name),
+                )
+                .child(faint(about).truncate()),
+        )
+        .child(go)
 }

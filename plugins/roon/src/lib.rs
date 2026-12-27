@@ -1,10 +1,17 @@
 //! Roon 播放器, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
 //! volumes, without Roon's own program open.
 //!
+//! Or, when the person switched to it, YouTube, played on this computer ([`tube`]).
+//!
+//! This computer can be one of the server's speakers as well ([`here`]).
+//!
 //! It has a window of its own ([`app`], [`window`]). One thread speaks with the server as long as that is open
 //! ([`link::Link`]) and tells the [`player::Player`] what it heard, which the window draws and hands back what the person
-//! wants. Without a window there are only the hotkeys the person set ([`away`]). It speaks with nothing but Roon Servers:
-//! the ones that answer on the local network ([`sood`]) or the one at the address the person typed.
+//! wants. Once a server let it in, that thread goes on without the window, for the strip over FinalTools' input box
+//! ([`strip`]). Without either there are only the hotkeys the person set ([`away`]). It speaks with nothing but Roon Servers,
+//! the ones that answer on the local network ([`sood`]) or the one at the address the person typed; and with lrclib.net for
+//! the words of what plays, unless the person switched them off ([`lyrics`]). With YouTube as the source it speaks with that, and
+//! no server is looked for ([`source`]).
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -21,14 +28,24 @@ pub mod away;
 pub mod browse;
 mod chinese;
 pub mod finder;
+pub mod here;
 pub mod kept;
 pub mod keys;
 pub mod link;
+pub mod lyrics;
 pub mod moo;
+#[allow(unsafe_code)]
+mod net;
 pub mod player;
 pub mod queue;
+mod rest;
 pub mod socket;
 pub mod sood;
+pub mod source;
+#[allow(unsafe_code)]
+pub mod stage;
+pub mod strip;
+pub mod tube;
 #[allow(unsafe_code)]
 mod win;
 pub mod window;
@@ -36,20 +53,24 @@ pub mod zones;
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{RecordOutcome, RequestId, ToPlugin};
+use ft_plugin_guest::core::protocol::{Level, RecordOutcome, RequestId, SaveOutcome, ToPlugin};
+use ft_plugin_guest::core::strip::Act;
+use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin, Remote};
 
 use app::Ask;
 use away::{Hotkeys, Say, Times};
 use kept::{Kept, Store};
 use keys::{Keys, Press};
-use link::{Input, Link, News, Order, Patience, Way};
+use link::{Desk, Input, News, Order, Way};
 use player::Player;
 use sood::Server;
+use tube::Tools;
 
 /// How long the end waits for what the person pressed last; FinalTools gives two seconds.
 const LAST: Duration = Duration::from_millis(500);
@@ -95,6 +116,8 @@ pub struct Engine {
     hotkeys: Arc<Mutex<Hotkeys>>,
     /// To the hotkeys' thread.
     away: Sender<Say>,
+    /// The way to FinalTools, when there is to be a strip.
+    strips: Option<Remote>,
 }
 
 impl Drop for Engine {
@@ -109,6 +132,11 @@ struct Open {
     /// Closed when the thread has ended; and once more, for the hotkeys.
     over: Receiver<()>,
     gone: Receiver<()>,
+    /// The window's, while there is one.
+    bell: Arc<Mutex<Option<Bell>>>,
+    /// Whether the host keeps records, and hands them out: only since the plug-in was chosen.
+    keeps: Arc<AtomicBool>,
+    latest: Arc<AtomicU32>,
 }
 
 /// What the window is for, while it is open.
@@ -123,6 +151,8 @@ pub struct Begin {
     pub kept: Kept,
     /// Whether the host keeps records.
     pub keeps: bool,
+    /// Whether the window has a place in FinalTools' panel.
+    pub hosted: bool,
     pub remote: Remote,
 }
 
@@ -134,9 +164,8 @@ pub(crate) fn lock<T>(own: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Out {
     player: Arc<Mutex<Player>>,
     remote: Remote,
-    /// Whether the host keeps records.
-    keeps: bool,
-    saved: u32,
+    keeps: Arc<AtomicBool>,
+    latest: Arc<AtomicU32>,
     store: Store,
     hotkeys: Arc<Mutex<Hotkeys>>,
     away: Sender<Say>,
@@ -156,16 +185,15 @@ impl Way for Out {
     }
 
     fn save(&mut self, kept: &Kept) -> bool {
-        if self.keeps {
-            self.saved += 1;
-            self.remote.save(RequestId(self.saved), &kept.write());
+        if self.keeps.load(Ordering::Relaxed) {
+            let request = self.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            self.remote.save(RequestId(request), &kept.write());
         }
         self.store.write(kept)
     }
 
     fn keys(&mut self, keys: &Keys) -> Vec<Press> {
-        let hotkeys = self.hotkeys.lock();
-        hotkeys.unwrap_or_else(PoisonError::into_inner).set(keys)
+        lock(&self.hotkeys).set(keys)
     }
 
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server> {
@@ -187,30 +215,124 @@ impl Engine {
             store,
             hotkeys: Arc::new(Mutex::new(hotkeys)),
             away,
+            strips: None,
         }
     }
 
-    /// Connects, unless it is open already.
-    pub fn open(&mut self, begin: Begin, bell: Bell) -> Running {
-        if let Some(open) = &self.open {
-            return open.running.clone();
+    /// From now on what plays is shown over FinalTools' input box, also without a window, once a server let this in.
+    pub fn stay(&mut self, remote: Remote) {
+        self.strips = Some(remote.clone());
+        if let Some(kept) = self.store.read().filter(Kept::may_connect) {
+            self.begin(Begin {
+                kept,
+                keeps: false,
+                hosted: false,
+                remote,
+            });
         }
+    }
+
+    /// For a window. Connects, unless it is already.
+    pub fn open(&mut self, begin: Begin, bell: Bell) -> Running {
+        let keeps = begin.keeps;
+        if self.open.is_none() {
+            self.begin(begin);
+        }
+        let open = self.open.as_ref().expect("it has begun");
+        *lock(&open.bell) = Some(bell);
+        open.keeps.store(keeps, Ordering::Relaxed);
+        lock(&open.running.player).watched = true;
+        let _ = open.running.orders.send(Input::Order(Order::Now));
+        open.running.clone()
+    }
+
+    /// What the window is for, while there is one.
+    pub fn running(&self) -> Option<Running> {
+        self.open.as_ref().map(|o| o.running.clone())
+    }
+
+    pub fn player(&self) -> Option<Arc<Mutex<Player>>> {
+        self.open.as_ref().map(|o| o.running.player.clone())
+    }
+
+    /// The panel is closed and a window stays. The host takes a record only with a panel; the file has it, and is the newer one
+    /// next time.
+    pub fn panel_closed(&self) {
+        if let Some(open) = &self.open {
+            open.keeps.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// The window is gone. What it was for goes with it, unless it is for the strip as well.
+    pub fn window_closed(&mut self) {
+        let (plays, signs) = self.player().map_or((false, false), |player| {
+            let player = lock(&player);
+            let signs = player.tube().is_some_and(|t| t.signing);
+            (player.plays_here(), signs)
+        });
+        let connects = || self.store.read().is_some_and(|k| k.may_connect());
+        // Who signs in just now is still to be heard of.
+        let stays = signs || self.strips.is_some() && (plays || connects());
+        if !stays {
+            self.close();
+        } else if let Some(open) = &self.open {
+            *lock(&open.bell) = None;
+            // Without a panel the host takes no record; the file has it, and is the newer one next time.
+            open.keeps.store(false, Ordering::Relaxed);
+            let mut player = lock(&open.running.player);
+            player.watched = false;
+            player.take_pictures();
+            // Nobody holds it any more.
+            player.let_go();
+        }
+    }
+
+    /// The person did this on the strip.
+    pub fn strip(&self, act: &Act) {
+        if let Some(open) = &self.open {
+            strip::did(&mut lock(&open.running.player), act);
+        }
+    }
+
+    fn begin(&mut self, begin: Begin) {
         let Begin {
             kept,
             keeps,
             remote,
+            ..
         } = begin;
         let ((alive, over), (alive_too, gone)) = (channel::<()>(), channel::<()>());
         let alive = (alive, alive_too);
         let (orders, inputs) = channel();
-        let mut player = Player::new(orders.clone(), bell);
-        player.looks(newest(&self.store, kept.clone()).look);
+        let keeps = Arc::new(AtomicBool::new(keeps));
+        let bell: Arc<Mutex<Option<Bell>>> = Arc::default();
+        let ((ring, rings), (ring_too, rings_too)) = (channel(), channel());
+        let window = bell.clone();
+        let rung: Bell = Arc::new(move || {
+            let _ = (ring.send(()), ring_too.send(()));
+            let window = lock(&window).clone();
+            if let Some(window) = window {
+                window();
+            }
+        });
+        let mut player = Player::new(orders.clone(), rung);
+        let newest_kept = newest(&self.store, kept.clone());
+        player.looks(newest_kept.look);
+        player.from(newest_kept.source);
+        if self.strips.is_some() {
+            player.want_covers();
+        }
         let player = Arc::new(Mutex::new(player));
+        if let Some(remote) = self.strips.clone() {
+            strip::show(player.clone(), remote, rings);
+            lyrics::follow(player.clone(), lyrics::internet(), rings_too);
+        }
+        let latest = Arc::new(AtomicU32::new(0));
         let out = Out {
             player: player.clone(),
             remote: remote.clone(),
-            keeps,
-            saved: 0,
+            keeps: keeps.clone(),
+            latest: latest.clone(),
             store: self.store.clone(),
             hotkeys: self.hotkeys.clone(),
             away: self.away.clone(),
@@ -224,16 +346,18 @@ impl Engine {
             // The connection before this one may have saved something on its way out.
             let _ = freed.recv();
             let kept = newest(&store, kept);
-            lock(&out.player).choose(kept.output.clone());
-            Link::new(out, Patience::default(), kept, back, inputs).work();
+            let folder = store.folder().to_path_buf();
+            source::work(Desk::new(out, kept), &back, inputs, || Tools::new(&folder));
         });
         let running = Running { player, orders };
         self.open = Some(Open {
-            running: running.clone(),
+            running,
             over,
             gone,
+            bell,
+            keeps,
+            latest,
         });
-        running
     }
 
     /// Leaves the server. The other end is dropped once it did.
@@ -259,6 +383,17 @@ impl Default for Roon {
 }
 
 impl Plugin for Roon {
+    fn started(&mut self, host: &mut Host) {
+        // Without it there is nothing to stay connected for.
+        if host.takes_strip() {
+            lock(&self.0).stay(host.remote());
+        }
+    }
+
+    fn strip(&mut self, act: Act, _: &mut Host) {
+        lock(&self.0).strip(&act);
+    }
+
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         match message {
             // A `close` comes before another `open`: the window stays.
@@ -270,12 +405,31 @@ impl Plugin for Roon {
                 let begin = Begin {
                     kept,
                     keeps: record.is_some(),
+                    hosted: host.is_hosted(),
                     remote: host.remote(),
                 };
                 app::ask(Ask::Show(self.0.clone(), Box::new(begin), host.dark()));
             }
+            ToPlugin::Saved { request, outcome } if !matches!(outcome, SaveOutcome::Saved) => {
+                let engine = lock(&self.0);
+                if engine
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.latest.load(Ordering::Relaxed) == request.0)
+                {
+                    host.remote().notify(
+                        "FinalTools 未能保存 Roon 设置，重新打开后可能恢复原状",
+                        Level::Warning,
+                    );
+                }
+            }
             // What was typed after the keyword.
             ToPlugin::Input { text } => app::ask(Ask::Search(text)),
+            ToPlugin::Event {
+                event: event @ Event::Key { .. },
+            } => app::ask(Ask::Key(event)),
+            // With a window of its own the panel was none.
+            ToPlugin::Close if host.is_hosted() => app::ask(Ask::Leave),
             _ => {}
         }
     }
@@ -301,6 +455,7 @@ mod tests {
     use super::*;
     use crate::core::{zone, Core, Guest, ID, TOKEN};
     use ft_plugin_guest::core::protocol::FromPlugin;
+    use ft_plugin_guest::core::strip::Strip;
     use ft_plugin_guest::sent;
     use serde_json::json;
     use std::time::Instant;
@@ -359,6 +514,7 @@ mod tests {
     fn begin(kept: Option<Kept>) -> Begin {
         Begin {
             keeps: kept.is_some(),
+            hosted: false,
             kept: kept.unwrap_or_default(),
             remote: Host::default().remote(),
         }
@@ -370,7 +526,10 @@ mod tests {
 
     /// Closes it and waits for the end.
     fn close(roon: &mut Engine) {
-        let _ = roon.close().unwrap().recv_timeout(LAST);
+        assert_eq!(
+            roon.close().unwrap().recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     /// Waits until there is a zone to show.
@@ -451,6 +610,90 @@ mod tests {
         say(&roon, Press::Previous);
         let (mut away, _) = core.listener(zones());
         assert_eq!(controlled(&mut away).1, "previous");
+    }
+
+    /// The next strip that is as it should be.
+    fn strip(is: impl Fn(&Option<Box<Strip>>, &[u8]) -> bool) -> Option<Box<Strip>> {
+        let by = Instant::now() + Duration::from_secs(10);
+        loop {
+            for (message, payload) in sent() {
+                if let FromPlugin::Strip { strip } = message {
+                    if is(&strip, &payload) {
+                        return strip;
+                    }
+                }
+            }
+            assert!(Instant::now() < by, "no such strip");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn what_plays_is_shown_without_a_window_over_one_connection() {
+        let (folder, core) = (Folder::new(), Core::new());
+        let kept = Kept {
+            output: Some("o1".into()),
+            ..kept(&core, Keys::default())
+        };
+        Store::new(folder.0.clone()).write(&kept);
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
+        let (done, is_done) = channel();
+        let server = std::thread::spawn(move || {
+            let (mut guest, asked) = core.listener(zones());
+            let mut pressed = Vec::new();
+            while let Some(request) = guest.next() {
+                match request.name.rsplit('/').next().unwrap() {
+                    "get_image" => guest.picture(&request, b"a cover"),
+                    "control" => {
+                        guest.complete(&request, "Success", None);
+                        pressed.push(request.json()["control"].clone());
+                        let paused = json!({"zones_changed": [zone(1, "paused", "A", 30)]});
+                        guest.go_on(&asked, "Changed", paused);
+                    }
+                    _ => {}
+                }
+            }
+            done.send(()).unwrap();
+            pressed
+        });
+        roon.stay(Host::default().remote());
+        let shown = strip(|s, cover| s.is_some() && cover == b"a cover").unwrap();
+        assert_eq!(
+            (shown.title.as_str(), shown.buttons[1].id.as_str()),
+            ("A", "pause")
+        );
+        let press = |button: &str| Act::Pressed {
+            button: button.into(),
+        };
+        roon.strip(&press("pause"));
+        strip(|s, _| s.as_ref().is_some_and(|s| s.buttons[1].id == "play"));
+        // A window comes and goes, and it is the same connection all along.
+        let running = open(&mut roon, Some(kept));
+        until_shown(&running);
+        roon.window_closed();
+        roon.strip(&press("play"));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(is_done.try_recv().is_err());
+        close(&mut roon);
+        assert_eq!(server.join().unwrap(), ["pause", "play"]);
+        strip(|s, _| s.is_none());
+    }
+
+    #[test]
+    fn without_leave_from_a_server_nothing_is_connected_for_the_strip() {
+        let (folder, core) = (Folder::new(), Core::new());
+        let unknown = Kept {
+            tokens: Default::default(),
+            ..kept(&core, keys())
+        };
+        Store::new(folder.0.clone()).write(&unknown);
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
+        roon.stay(Host::default().remote());
+        assert!(roon.open.is_none());
+        // Nor does it stay for one that has not let this in when the window goes.
+        open(&mut roon, None);
+        roon.window_closed();
+        assert!(roon.open.is_none());
     }
 
     #[test]

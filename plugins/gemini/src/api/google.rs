@@ -1,6 +1,7 @@
 //! Google's Gemini API, by its Interactions.
 
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
 use super::{answered, by_status, field, Refusal, Said, Turn};
 
@@ -15,19 +16,56 @@ pub fn headers(key: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-pub fn request(model: &str, turns: &[Turn], question: &str) -> Value {
-    let said =
-        |kind: &str, text: &str| json!({"type": kind, "content": [{"type": "text", "text": text}]});
-    let mut input = Vec::new();
+// Match the sorted JSON keys of the standalone plug-in. Borrow the history to write each step as received.
+#[derive(Serialize)]
+struct Request<'a> {
+    input: Vec<Input<'a>>,
+    model: &'a str,
+    store: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Input<'a> {
+    Message {
+        content: [Text<'a>; 1],
+        r#type: &'static str,
+    },
+    Step(&'a Value),
+}
+
+#[derive(Serialize)]
+struct Text<'a> {
+    text: &'a str,
+    r#type: &'static str,
+}
+
+fn message<'a>(kind: &'static str, text: &'a str) -> Input<'a> {
+    Input::Message {
+        content: [Text {
+            text,
+            r#type: "text",
+        }],
+        r#type: kind,
+    }
+}
+
+pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+    let mut input = Vec::with_capacity(2 * turns.len() + 1);
     for turn in turns {
-        input.push(said("user_input", &turn.question));
+        input.push(message("user_input", &turn.question));
         match turn.steps_for(model) {
-            Some(steps) => input.extend(steps.iter().cloned()),
-            None => input.push(said("model_output", &turn.answer)),
+            Some(steps) => input.extend(steps.iter().map(Input::Step)),
+            None => input.push(message("model_output", &turn.answer)),
         }
     }
-    input.push(said("user_input", question));
-    json!({"model": model, "store": false, "input": input})
+    input.push(message("user_input", question));
+    serde_json::to_vec(&Request {
+        input,
+        model,
+        store: false,
+    })
+    .expect("a Google request contains only JSON values")
 }
 
 pub fn said(value: &Value) -> Option<Said> {

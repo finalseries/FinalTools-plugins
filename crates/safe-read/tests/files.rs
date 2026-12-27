@@ -440,7 +440,8 @@ fn a_log_that_grows_shows_what_there_was() {
         }
     });
     let shown = content(&preview.show(&path));
-    preview.until(Duration::from_secs(2), |v| v.changed);
+    let changed = preview.until(Duration::from_secs(2), |v| v.changed);
+    assert!(content(&changed) == shown);
     for (_, view) in preview.during(Duration::from_secs(2)) {
         assert!(content(&view) == shown);
     }

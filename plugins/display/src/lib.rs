@@ -68,8 +68,10 @@ mod plugin {
         fn open(&mut self, names: Option<Names>, host: &Host) {
             self.close();
             let (orders, taken) = channel();
+            let mut panel = Panel::new(host.remote(), orders.clone(), names);
+            panel.wait_for_off();
             let open = Open {
-                panel: Arc::new(Mutex::new(Panel::new(host.remote(), orders.clone(), names))),
+                panel: Arc::new(Mutex::new(panel)),
                 orders,
             };
             let (told, news) = channel();
@@ -82,7 +84,13 @@ mod plugin {
                 if let Some((before, _)) = before {
                     let _ = before.join();
                 }
-                desk::work(&mut Monitors::new(), &taken, |news| {
+                let mut monitors = Monitors::new();
+                let off = panel.clone();
+                monitors.off_ready = Box::new(move |ready| {
+                    let mut panel = off.lock().unwrap_or_else(PoisonError::into_inner);
+                    panel.off_ready(ready);
+                });
+                desk::work(&mut monitors, &taken, |news| {
                     let mut panel = panel.lock().unwrap_or_else(PoisonError::into_inner);
                     panel.news(news);
                     let _ = told.send(());

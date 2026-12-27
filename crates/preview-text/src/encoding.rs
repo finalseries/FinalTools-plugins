@@ -79,7 +79,7 @@ impl Encoding {
         }
     }
 
-    fn mark(self) -> &'static [u8] {
+    pub(crate) fn mark(self) -> &'static [u8] {
         match self.0.name() {
             "UTF-8" => b"\xEF\xBB\xBF",
             "UTF-16LE" => b"\xFF\xFE",
@@ -93,10 +93,6 @@ impl Encoding {
         [Encoding::UTF_8, Encoding::UTF_16LE, Encoding::UTF_16BE]
             .into_iter()
             .find(|e| bytes.starts_with(e.mark()))
-    }
-
-    pub(crate) fn is_only_mark(bytes: &[u8]) -> bool {
-        Encoding::of_mark(bytes).is_some_and(|e| e.mark() == bytes)
     }
 
     /// What the bytes say in this encoding, without its mark. `is_cut`: there is more in the file than these, so that the last

@@ -49,10 +49,9 @@ fn write(blocks: &[Block], images: Images, tight: bool, out: &mut String) {
                 let n = (*level).clamp(1, 6);
                 *out += &format!("<h{n}>{}</h{n}>", words(runs, images));
             }
-            Kind::Code { text, .. } => {
+            Kind::Code { text, .. } | Kind::Raw(text) => {
                 *out += &format!("<pre><code>{}</code></pre>", escape(text));
             }
-            Kind::Raw(text) => *out += &format!("<pre><code>{}</code></pre>", escape(text)),
             Kind::Rule => *out += "<hr>",
             Kind::Quote(blocks) => {
                 *out += "<blockquote>\n";

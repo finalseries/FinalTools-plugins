@@ -376,8 +376,7 @@ impl Target {
 }
 
 /// All of them, until a key or the mouse.
-pub fn screens_off() {
-    std::thread::sleep(HANDS_OFF);
+pub fn screens_off(ready: impl FnOnce(bool)) {
     const OFF: LPARAM = LPARAM(2);
     let (x, y, size) = (0, 0, 0);
     // SAFETY: a window of a class of Windows' own, made, used and destroyed on this thread and never shown. What it is
@@ -398,7 +397,9 @@ pub fn screens_off() {
             None,
             None,
         );
+        ready(made.is_ok());
         if let Ok(window) = made {
+            std::thread::sleep(HANDS_OFF);
             DefWindowProcW(window, WM_SYSCOMMAND, WPARAM(SC_MONITORPOWER as usize), OFF);
             let _ = DestroyWindow(window);
         }

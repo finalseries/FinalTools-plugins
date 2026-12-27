@@ -93,16 +93,9 @@ pub fn spell(runs: &[Inline], place: Place, env: Env, from: u8) -> Option<Spelle
 }
 
 fn tidy(runs: Vec<Inline>, place: Place) -> Vec<Inline> {
-    let kind = match place {
-        Place::Paragraph => Kind::Paragraph(runs),
-        _ => Kind::Heading(1, runs),
-    };
-    match canon(vec![Block::new(kind)]).pop() {
-        Some(Block {
-            kind: Kind::Paragraph(runs) | Kind::Heading(_, runs),
-            ..
-        }) => runs,
-        _ => Vec::new(),
+    match place {
+        Place::Paragraph => lines(runs),
+        _ => one_line(runs),
     }
 }
 

@@ -79,6 +79,12 @@ https://github.com/finalseries/FinalTools-plugins/releases/download/store-index/
 
 ### 拍截图
 
+只检查面板内容时，可以先运行下面的命令，把 `currency` 换成相应的插件 ID。它会校验界面树，列出本次生成的 JSON 路径，配图也在 `target/shot-panels` 下。无需 FinalTools 仓库，也不会打开窗口或改动已有截图。要检查排版、颜色或准备上架时，仍需拍图。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -PanelsOnly -Only currency
+```
+
 截图是真的面板加虚构的内容，不会拍到任何人的文件、应用或音乐：每个插件的 `store_shots` 测试把面板带到要拍的样子，FinalTools 的窗口照画出来。
 
 ```powershell
@@ -86,6 +92,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools 
 ```
 
 每张会在屏幕左上方出现两三秒，不抢焦点；这时不要让别的窗口盖住它。结果在 `target/shots`，看过之后把要用的复制成 `plugins/<id>/store/<名字>.png`。用到的封面和应用图标由 `tools/shots/samples.py` 画出；`made-*.jpg` 是为本仓库用生图模型做的。
+
+用自己的窗口放进面板的插件（汇率、Home Assistant、LocalSend），`shots.ps1` 只拍得到外框。面板里的画面由各自 `window` 下的 `look.rs` 用显卡画出，不会上屏幕，运行方法写在文件里；画出的 PNG 是预乘透明度的，叠到外框输入栏下面就是商店的图。
 
 ## index.json.sig
 
@@ -95,7 +103,7 @@ base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名�
 
 插件以用户的身份运行，什么都能做，所以用户装到的程序必须就是审核过的那份源码编出来的：
 
-1. PR 合并后，CI 在 GitHub 托管的 `windows-latest` 上，从合并后的提交重新编译并打包每个插件（`tools/pack.sh`，`--locked`，不用缓存）。
+1. PR 合并后，CI 在 GitHub 托管的 `windows-latest` 上，从合并后的提交重新编译并打包每个插件（`tools/pack.sh`，`--locked`，不用缓存）。`main` 上只留最新那次提交的 CI：又有 PR 合并时，还没跑完的旧一轮会自动取消，新的一轮已包含它的改动。
 2. GitHub 为每个包的 SHA-256 与提交签一份来源证明（artifact attestation），包留在那次运行的 `packages` 里。
 3. 所有者执行 `tools/publish.ps1`。它只收有这份证明的包：由本仓库的 `ci.yml` 在 GitHub 的机器上从 `main` 编出来，一个字节都没变。
 

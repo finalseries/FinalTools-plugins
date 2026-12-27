@@ -310,11 +310,7 @@ impl Shadow {
         );
         let (w, h) = (size.0 as usize, size.1 as usize);
         let mut dark = inside(&points, corner, w, h);
-        for _ in 0..3 {
-            // Along the rows, and with the picture laid on its side along the columns.
-            dark = aside(&smear(&dark, w, REACH), w);
-            dark = aside(&smear(&dark, h, REACH), h);
-        }
+        blur(&mut dark, w, REACH);
         let Rgba { r, g, b, a } = color.into();
         let byte = |v: f32| (v * 255.).round() as u8;
         let ink = [byte(b), byte(g), byte(r)];
@@ -351,13 +347,15 @@ fn outline(steps: &[Step]) -> Vec<P> {
 /// 1 for each pixel whose middle is within, 0 for the others.
 fn inside(points: &[P], corner: P, w: usize, h: usize) -> Vec<f32> {
     let mut pixels = vec![0.; w * h];
+    let mut cuts = Vec::new();
     for (row, line) in pixels.chunks_exact_mut(w).enumerate() {
         let y = corner.1 + row as f32 + 0.5;
         let next = points.iter().cycle().skip(1);
-        let mut cuts: Vec<f32> = (points.iter().zip(next))
+        let crossings = (points.iter().zip(next))
             .filter(|(p, q)| (p.1 <= y) != (q.1 <= y))
-            .map(|(p, q)| p.0 + (y - p.1) / (q.1 - p.1) * (q.0 - p.0) - corner.0)
-            .collect();
+            .map(|(p, q)| p.0 + (y - p.1) / (q.1 - p.1) * (q.0 - p.0) - corner.0);
+        cuts.clear();
+        cuts.extend(crossings);
         cuts.sort_by(f32::total_cmp);
         for cut in cuts.as_chunks::<2>().0 {
             let (from, to) = (cut[0].round() as usize, cut[1].round() as usize);
@@ -367,25 +365,43 @@ fn inside(points: &[P], corner: P, w: usize, h: usize) -> Vec<f32> {
     pixels
 }
 
-/// Each pixel becomes the mean of those up to `reach` beside it in its row.
-fn smear(pixels: &[f32], w: usize, reach: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(pixels.len());
-    for row in pixels.chunks_exact(w) {
-        let mut sum: f32 = row.iter().take(reach).sum();
-        for x in 0..w {
-            sum += row.get(x + reach).copied().unwrap_or(0.);
-            out.push((sum / (2 * reach + 1) as f32).clamp(0., 1.));
-            sum -= x.checked_sub(reach).map_or(0., |x| row[x]);
+/// Three box blurs. Keep the sum for each column so both passes read whole rows.
+fn blur(pixels: &mut [f32], w: usize, reach: usize) {
+    // Add, average, then subtract in the same order on both axes.
+    let slide = |sum: &mut f32, entering: f32, leaving: f32| {
+        *sum += entering;
+        let mean = (*sum / (2 * reach + 1) as f32).clamp(0., 1.);
+        *sum -= leaving;
+        mean
+    };
+    // Leave a zero border on each side of a row, and above and below the image.
+    let mut padded = vec![0.; w + 2 * reach];
+    let mut rows = vec![0.; pixels.len() + 2 * reach * w];
+    let mut sums = vec![0.; w];
+    for _ in 0..3 {
+        let middle = &mut rows[reach * w..reach * w + pixels.len()];
+        for (row, out) in pixels.chunks_exact(w).zip(middle.chunks_exact_mut(w)) {
+            padded[reach..reach + w].copy_from_slice(row);
+            let mut sum: f32 = row.iter().take(reach).sum();
+            for (x, dst) in out.iter_mut().enumerate() {
+                *dst = slide(&mut sum, padded[x + 2 * reach], padded[x]);
+            }
+        }
+
+        sums.fill(0.);
+        for row in middle.chunks_exact(w).take(reach) {
+            for (sum, value) in sums.iter_mut().zip(row) {
+                *sum += value;
+            }
+        }
+        for (y, out) in pixels.chunks_exact_mut(w).enumerate() {
+            let entering = &rows[(y + 2 * reach) * w..][..w];
+            let leaving = &rows[y * w..][..w];
+            for x in 0..w {
+                out[x] = slide(&mut sums[x], entering[x], leaving[x]);
+            }
         }
     }
-    out
-}
-
-/// Rows become columns.
-fn aside(pixels: &[f32], w: usize) -> Vec<f32> {
-    (0..w)
-        .flat_map(|x| pixels.iter().skip(x).step_by(w).copied())
-        .collect()
 }
 
 fn circle((x, y): P, r: f32) -> [Step; 6] {
@@ -454,6 +470,21 @@ pub mod tests {
         assert_eq!(at(sheet.moved(1., 2.), (0., 0.)), (12., 4.));
         let half = part_of((0., 0.), ((0., 1.), (2., 1.), (2., 0.)), 0.5);
         assert_eq!(half.2, (1., 0.75));
+    }
+
+    #[test]
+    fn a_dot_in_the_corner_blurs_into_the_zero_border() {
+        let mut pixels = [0.; 5 * 3];
+        pixels[10] = 1.;
+        blur(&mut pixels, 5, 1);
+        // Three sums of three starting from [1, 0, ...] give [1, 1, ...],
+        // then [2, 2, 1, ...], then [4, 5, 3, 1, ...] on each axis.
+        for (row, vertical) in pixels.as_chunks::<5>().0.iter().zip([3., 5., 4.]) {
+            for (pixel, horizontal) in row.iter().zip([4., 5., 3., 1., 0.]) {
+                let expected = horizontal * vertical / 3_f32.powi(6);
+                assert!((pixel - expected).abs() < f32::EPSILON);
+            }
+        }
     }
 
     #[test]
