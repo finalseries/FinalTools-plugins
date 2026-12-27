@@ -8,6 +8,7 @@ use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
 use crate::settings::{Item, ITEMS};
+use crate::source::Shown;
 use crate::theme::color;
 use crate::words::{self, Word};
 use crate::{diagnostics, frame, running};
@@ -121,8 +122,9 @@ impl Shell {
 
     fn log_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is = match &self.log {
-            Some(log) => words::LOG_IS.with(&[&log.files.to_string(), &length(log.bytes)]),
-            None => words::LOADING.text(),
+            Shown::Value(log) => words::LOG_IS.with(&[&log.files.to_string(), &length(log.bytes)]),
+            Shown::Reading => words::LOADING.text(),
+            Shown::Unavailable => words::UNAVAILABLE.text(),
         };
         let clear = self.button(
             "log-clear",
@@ -146,13 +148,9 @@ impl Shell {
     }
 
     fn kept_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::settings::store::State;
-        let kept = match &self.settings.state {
-            State::Ready(ready) => ready.kept.clone(),
-            State::Broken(broken) => broken.kept.clone(),
-            State::Busy => Vec::new(),
-        };
-        let clear = (!kept.is_empty() && !self.settings.is_locked()).then(|| {
+        let kept = self.settings.kept();
+        let is_empty = kept.is_some_and(<[_]>::is_empty);
+        let clear = (!is_empty && !self.settings.is_locked()).then(|| {
             self.button(
                 "kept-clear",
                 words::KEPT_CLEAR.text(),
@@ -161,7 +159,13 @@ impl Shell {
                 |this, window, cx| this.ask(Question::ClearKept, window, cx),
             )
         });
+        let none = match kept {
+            Some([]) => Some(words::KEPT_NONE),
+            Some(_) => None,
+            None => Some(words::UNAVAILABLE),
+        };
         let lines: Vec<_> = kept
+            .unwrap_or_default()
             .iter()
             .map(|name| {
                 words_of(
@@ -173,9 +177,7 @@ impl Shell {
         self.card()
             .child(self.heading("kept-title", words::KEPT.text()))
             .child(self.faint("kept-what", words::KEPT_WHAT.text()))
-            .when(lines.is_empty(), |d| {
-                d.child(words_of("kept-none", words::KEPT_NONE.text()))
-            })
+            .children(none.map(|none| words_of("kept-none", none.text())))
             .children(lines.into_iter().map(|l| div().child(l)))
             .children(clear.map(|c| div().flex().child(c)))
     }
@@ -186,6 +188,10 @@ impl Shell {
         let log = within(diagnostics::FOLDER);
         let kept = within(KEPT);
         let settings = format!("{}{}{PREVIOUS}", within(FILE), words::LIST.text());
+        let place = match self.private {
+            true => words::PRIVACY_WHERE_WHAT,
+            false => words::PRIVACY_WHERE_UNSURE,
+        };
         let running = within(&format!("{}*.txt", running::PREFIX));
         div()
             .flex()
@@ -205,10 +211,7 @@ impl Shell {
                     words::PRIVACY_RUNNING.with(&[&running]),
                 ],
             ))
-            .child(self.part(
-                words::PRIVACY_WHERE,
-                vec![words::PRIVACY_WHERE_WHAT.with(&[&self.shown_as])],
-            ))
+            .child(self.part(words::PRIVACY_WHERE, vec![place.with(&[&self.shown_as])]))
             .child(self.part(
                 words::PRIVACY_DELETE,
                 vec![words::PRIVACY_DELETE_WHAT.text()],

@@ -279,16 +279,18 @@ fn modules(pid: u32) {
     // SAFETY: the buffers are as long as said and outlive the calls.
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid).unwrap();
-        let mut all = vec![HMODULE::default(); 2048];
-        let mut need = 0;
-        K32EnumProcessModules(
-            process,
-            all.as_mut_ptr(),
-            size_of_val(&all[..]) as u32,
-            &mut need,
-        )
-        .unwrap();
-        for module in &all[..need as usize / size_of::<HMODULE>()] {
+        let mut all = vec![HMODULE::default(); 512];
+        loop {
+            let (size, mut need) = (size_of_val(&all[..]) as u32, 0);
+            K32EnumProcessModules(process, all.as_mut_ptr(), size, &mut need).unwrap();
+            let count = need as usize / size_of::<HMODULE>();
+            let fits = count <= all.len();
+            all.resize(count, HMODULE::default());
+            if fits {
+                break;
+            }
+        }
+        for module in &all {
             let mut path = [0; 1024];
             let len = K32GetModuleFileNameExW(Some(process), Some(*module), &mut path);
             let path = String::from_utf16_lossy(&path[..len as usize]);
@@ -618,6 +620,13 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize) {
     let card = cards.iter().find(|c| power(c.node) == 4);
     let node = card.expect("one that sleeps").node;
     let (long, settled) = (Duration::from_secs(seconds), Duration::from_secs(5));
+    // First whether it sleeps for that long at all, without a break: if not, the rest would say nothing.
+    let without = wakings(node, 4 * long, || ());
+    println!("no window, {} s in a row: {without:?}", 4 * seconds);
+    if !without.is_empty() {
+        println!("not valid: something else wakes the card");
+        return;
+    }
     let mut sums = [0; 3];
     let mut say = |at: usize, what: &str, page: &str| {
         std::thread::sleep(settled);
@@ -704,18 +713,20 @@ fn kmt() -> Vec<D3DKMT_ADAPTERINFO> {
 }
 
 fn statistics(of: LUID) -> String {
-    let ask = D3DKMT_QUERYSTATISTICS {
+    let mut ask = D3DKMT_QUERYSTATISTICS {
         Type: D3DKMT_QUERYSTATISTICS_ADAPTER,
         AdapterLuid: of,
         ..Default::default()
     };
     // SAFETY: the structure is whole and outlives the call; the answer is the kind asked for.
     unsafe {
-        let status = D3DKMTQueryStatistics(&ask);
-        format!(
-            "{:#x} {} nodes",
-            status.0, ask.QueryResult.AdapterInformation.NodeCount
-        )
+        // It writes the answer where the question was.
+        let status = D3DKMTQueryStatistics(&raw mut ask);
+        if status != STATUS_SUCCESS {
+            return format!("{:#x}", status.0);
+        }
+        let nodes = ask.QueryResult.AdapterInformation.NodeCount;
+        format!("{nodes} nodes")
     }
 }
 

@@ -12,6 +12,8 @@ use std::time::Duration;
 pub enum Step {
     Read,
     Write,
+    /// To say which files there are. It has no name.
+    List,
 }
 
 type Fault = dyn Fn(Step, &str) -> Option<io::Error> + Send + Sync;
@@ -132,6 +134,13 @@ impl Folder {
 
     /// The names of the files in it, without what was staged. None when there is no such folder.
     pub fn names(&self) -> io::Result<Vec<String>> {
+        let mut names = self.all()?;
+        names.retain(|n| staged_for(n).is_none());
+        Ok(names)
+    }
+
+    fn all(&self) -> io::Result<Vec<String>> {
+        self.may(Step::List, "")?;
         let entries = match fs::read_dir(&self.path) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries?,
@@ -143,7 +152,6 @@ impl Folder {
                 names.extend(entry.file_name().into_string().ok());
             }
         }
-        names.retain(|n| !is_staged(n));
         names.sort();
         Ok(names)
     }
@@ -156,22 +164,27 @@ impl Folder {
         }
     }
 
-    /// What an earlier process staged and was ended before it could put or remove it.
-    pub fn sweep(&self) {
-        for entry in fs::read_dir(&self.path).into_iter().flatten().flatten() {
-            if entry.file_name().to_str().is_some_and(is_staged) {
-                let _ = fs::remove_file(entry.path());
-            }
+    /// What was staged for files with such names by a process that was ended before it could put or remove it.
+    pub fn left_over(&self, of: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+        let mut names = self.all()?;
+        names.retain(|n| staged_for(n).is_some_and(&of));
+        Ok(names)
+    }
+
+    pub fn sweep(&self, of: impl Fn(&str) -> bool) {
+        for name in self.left_over(of).unwrap_or_default() {
+            let _ = self.remove(&name);
         }
     }
 }
 
-/// `<name>.<number>.tmp`, the only names [`Folder::stage`] makes.
-fn is_staged(name: &str) -> bool {
-    name.strip_suffix(STAGED)
-        .and_then(|n| n.strip_suffix('.'))
-        .and_then(|n| n.rsplit_once('.'))
-        .is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+/// The `<name>` of `<name>.<number>.tmp`, the only names [`Folder::stage`] makes.
+fn staged_for(name: &str) -> Option<&str> {
+    let (name, pid) = name
+        .strip_suffix(STAGED)?
+        .strip_suffix('.')?
+        .rsplit_once('.')?;
+    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(name)
 }
 
 impl Staged {
@@ -253,12 +266,13 @@ pub(crate) mod tests {
     #[test]
     fn only_what_was_staged_is_swept() {
         let temp = Temp::new();
-        for name in ["a.12.tmp", "a.tmp", "b.x.tmp", "c"] {
+        for name in ["a.12.tmp", "a.tmp", "b.x.tmp", "c", "d.1.tmp"] {
             fs::write(temp.0.join(name), "").unwrap();
         }
         let folder = Folder::new(&temp.0);
-        folder.sweep();
+        folder.sweep(|n| n == "a");
         assert_eq!(folder.names().unwrap(), ["a.tmp", "b.x.tmp", "c"]);
+        assert_eq!(folder.left_over(|_| true).unwrap(), ["d.1.tmp"]);
     }
 
     #[test]

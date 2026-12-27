@@ -104,6 +104,8 @@ words! {
     LOG_CLEAR_ASK = "清除所有诊断记录？";
     LOG_CLEAR_WHAT = "会删除目前的 {} 个文件，共 {}，无法复原。之后会重新开始记录。";
     LOG_CLEARED = "诊断记录已清除";
+    LOG_CLEAR_ALL = "会删除所有诊断记录，无法复原；目前无法取得文件的数量和大小。之后会重新开始记录。";
+    LOG_NOT_CLEARED = "没有清除诊断记录：{}";
     LOG_LEFT = "还有 {} 个诊断记录文件没能删除：{}";
     OPEN_FOLDER = "打开所在文件夹";
     OPEN_FOLDER_FAILED = "没能打开文件夹。位置是 {}";
@@ -117,6 +119,8 @@ words! {
     KEPT_CLEAR_ASK = "清除所有保留的原件？";
     KEPT_CLEAR_WHAT = "会删除 {} 份保留的原件，无法复原。目前的设置不变。";
     KEPT_CLEARED = "保留的原件已清除";
+    KEPT_CLEAR_ALL = "会删除所有保留的原件，无法复原；目前无法取得数量。目前的设置不变。";
+    KEPT_NOT_CLEARED = "没有清除保留的原件：{}";
     KEPT_LEFT = "还有 {} 份原件没能删除：{}";
 
     // Told at the top.
@@ -150,7 +154,7 @@ words! {
 
     // Why something could not be written or read.
     WHY_FULL = "磁盘已满，请先释放空间";
-    WHY_DENIED = "Windows 拒绝写入，请检查文件夹的权限";
+    WHY_DENIED = "Windows 拒绝访问，请检查文件夹的权限";
     WHY_IN_USE = "文件正被其他程序使用，请稍后再试";
     WHY_TOO_BIG = "设置超过 1 MB";
     WHY_GONE = "找不到存放数据的位置";
@@ -173,6 +177,7 @@ words! {
     INFO_LOCKED = "设置：已锁定";
     INFO_UNSAVED = "尚未保存的设置：{} 项";
     INFO_LOG = "诊断记录：{} 个文件，共 {}。最近的事件（时间是 UTC）：";
+    INFO_NO_LOG = "诊断记录：无法取得";
     INFO_ASK = "复制以下全部文字？";
     INFO_ASK_WHAT = "剪贴板会得到和下面完全相同的文字。";
     INFO_TEXT = "诊断信息全文";
@@ -184,12 +189,14 @@ words! {
     PRIVACY_NOTHING_SENT_WHAT = "系统监控不连接网络、不接受连接、不检查更新，也不把 IP 地址查成名称。插件商店的列表和插件的更新，由 FinalTools 自己联网取得。";
     PRIVACY_WHERE = "数据放在哪里";
     PRIVACY_WHERE_WHAT = "全部在这台电脑上，文件夹是 {}（%LOCALAPPDATA% 是你的账号自己的位置）。只有目前的 Windows 账号可以读取；没有加密。用管理员身份的程序仍然可能取得它们。";
+    /// When it is not certain who may read them.
+    PRIVACY_WHERE_UNSURE = "全部在这台电脑上，文件夹是 {}（%LOCALAPPDATA% 是你的账号自己的位置）。没能确认只有目前的 Windows 账号可以读取：谁能读取由这个文件夹的权限决定，请检查。没有加密。用管理员身份的程序也可能取得它们。";
     PRIVACY_KINDS = "保存哪些数据";
     PRIVACY_SETTINGS = "设置：你在设置页选的值，以及上一份可用的设置（{}）。一直保留，“重置所有设置”会让它回到默认值。不含命令行、账号、电脑名称或 IP 地址。";
     PRIVACY_FRAME = "窗口状态：大小、位置、是否最大化和上次停留的页面（{}）。每次关闭时更新。";
     PRIVACY_LOG = "诊断记录：时间、事件种类和错误代码（{}）。合计不超过 10 MB，超过时先删最旧的；可以在设置页全部清除。";
     PRIVACY_KEPT = "保留的原件：无法辨认的设置，最多 3 份（{}）。可以在设置页全部清除。";
-    PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
+    PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "关闭系统监控，再删除上面的文件夹。目前从 FinalTools 移除插件时，不会删除这个文件夹。";
     PRIVACY_CLIPBOARD = "复制与记录";
@@ -198,6 +205,7 @@ words! {
     // Before there is a window.
     TOO_OLD = "系统监控需要 Windows 11 24H2（组建 26100）或更新的版本。这台电脑是组建 {}，所以没有打开，也没有留下任何数据。";
     NO_PLACE = "Windows 没有给出存放数据的位置，所以没有打开。请重新登录 Windows 后再试。";
+    OPEN_ALREADY = "系统监控已经打开，但没能让它的窗口来到前面。请从任务栏切换过去。";
     NO_WINDOW = "没能打开窗口，请更新显卡驱动后再试。已保存的设置没有改变。";
     NOT_X64 = "系统监控只支持 x64 的电脑，所以没有打开，也没有留下任何数据。";
 }

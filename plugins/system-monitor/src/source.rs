@@ -67,7 +67,10 @@ impl<T: Clone + PartialEq + Send + 'static> Source<T> {
                 answer.map_or(Shown::Unavailable, Shown::Value)
             }
             // The thread is gone: `read` broke down.
-            Err(TryRecvError::Disconnected) => Shown::Unavailable,
+            Err(TryRecvError::Disconnected) => {
+                self.asked = None;
+                Shown::Unavailable
+            }
             Err(TryRecvError::Empty) => match self.asked {
                 Some(asked) if now.duration_since(asked) >= LIMIT => Shown::Unavailable,
                 _ => return false,
@@ -128,5 +131,6 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(source.shown(), &Shown::Unavailable);
+        assert!(!source.is_asked(), "nothing is on its way");
     }
 }

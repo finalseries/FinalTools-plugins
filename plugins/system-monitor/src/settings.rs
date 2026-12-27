@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::words::{self, Word};
 use keeper::{Answer, Ask};
-use store::{Failure, Pick, State};
+use store::{Failure, NotCleared, State};
 
 /// One setting. All are chosen from a list; each other module adds its own here.
 #[derive(Debug)]
@@ -97,7 +97,7 @@ pub struct Settings {
     changes: Changes,
     /// Why the changes could not be kept, until they are.
     pub failure: Option<Failure>,
-    /// The number of the last request, by which an older answer is known.
+    /// The number of the last request to save, by which an older answer is known.
     serial: u64,
 }
 
@@ -112,7 +112,7 @@ pub enum Tell {
     Back,
     Chosen(Result<Option<String>, store::ChoiceFailure>),
     Reset(Result<(), Failure>),
-    KeptCleared(Result<(), (usize, Failure)>),
+    KeptCleared(Result<(), NotCleared>),
 }
 
 impl Settings {
@@ -128,6 +128,15 @@ impl Settings {
 
     pub fn is_locked(&self) -> bool {
         !matches!(self.state, State::Ready(_))
+    }
+
+    /// What is kept of settings that could not be read.
+    pub fn kept(&self) -> Option<&[String]> {
+        match &self.state {
+            State::Ready(ready) => ready.kept.as_deref(),
+            State::Broken(broken) => broken.kept.as_deref(),
+            State::Busy => None,
+        }
     }
 
     /// The choice in force.
@@ -179,19 +188,12 @@ impl Settings {
     pub fn drop_changes(&mut self) -> Ask {
         self.changes.clear();
         self.failure = None;
-        Ask::Forget(self.next())
-    }
-
-    pub fn choose(&mut self, pick: Pick) -> Ask {
-        Ask::Choose(self.next(), pick)
-    }
-
-    pub fn reset(&mut self) -> Ask {
-        Ask::Reset(self.next())
-    }
-
-    pub fn clear_kept(&mut self) -> Ask {
-        Ask::ClearKept(self.next())
+        // What is still answered is of what was dropped.
+        self.next();
+        Ask::Forget(match &self.state {
+            State::Ready(ready) => ready.writes,
+            _ => 0,
+        })
     }
 
     pub fn answer(&mut self, answer: Answer) -> Tell {
@@ -323,6 +325,9 @@ mod tests {
         settings.drop_changes();
         assert_eq!(settings.value(APPEARANCE), 1);
         assert!(settings.save().is_none());
+        let late = Answer::Saved(serial, with(APPEARANCE, 1), Err(Failure::Late));
+        assert_eq!(settings.answer(late), Tell::Nothing);
+        assert!(settings.failure.is_none());
     }
 
     #[test]

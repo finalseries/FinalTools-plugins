@@ -32,15 +32,22 @@ pub fn until<T>(what: &str, limit: Duration, mut found: impl FnMut() -> Option<T
 
 /// The libraries a process holds.
 pub fn modules(pid: u32) -> Vec<PathBuf> {
-    let mut all = vec![HMODULE::default(); 2048];
-    let mut need = 0;
     // SAFETY: the buffers are as long as said and outlive the calls; the handle is closed once.
     unsafe {
         let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
         let process = OpenProcess(rights, false, pid).unwrap();
-        let size = size_of_val(&all[..]) as u32;
-        K32EnumProcessModules(process, all.as_mut_ptr(), size, &mut need).unwrap();
-        all.truncate(need as usize / size_of::<HMODULE>());
+        // As many as there are: there may be more by the time they are asked for again.
+        let mut all = vec![HMODULE::default(); 512];
+        loop {
+            let (size, mut need) = (size_of_val(&all[..]) as u32, 0);
+            K32EnumProcessModules(process, all.as_mut_ptr(), size, &mut need).unwrap();
+            let count = need as usize / size_of::<HMODULE>();
+            let fits = count <= all.len();
+            all.resize(count, HMODULE::default());
+            if fits {
+                break;
+            }
+        }
         let paths = all.iter().map(|module| {
             let mut path = [0; 1024];
             let length = K32GetModuleFileNameExW(Some(process), Some(*module), &mut path);
@@ -141,8 +148,10 @@ impl Place {
         // The process takes them from this one, and tests run beside each other.
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
         let _held = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("SYSTEM_MONITOR_DATA", self.0.join("data"));
-        std::env::set_var("SYSTEM_MONITOR_TRIAL", self.0.join("wishes"));
+        // The words are in the language they are first asked for in, which is not to be the one of another test's wish.
+        let _ = system_monitor::words::NAME.text();
+        let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.0.join("data"));
+        let _trial = Variable::set("SYSTEM_MONITOR_TRIAL", &self.0.join("wishes"));
         Run::start(exe, |_| ())
     }
 
@@ -150,6 +159,26 @@ impl Place {
         let mut run = self.launch(exe);
         run.tell(|h| h.open(Some(Record::Empty)));
         Person::at(run)
+    }
+}
+
+/// As it was again when this is dropped.
+struct Variable(&'static str, Option<std::ffi::OsString>);
+
+impl Variable {
+    fn set(name: &'static str, to: &Path) -> Variable {
+        let was = std::env::var_os(name);
+        std::env::set_var(name, to);
+        Variable(name, was)
+    }
+}
+
+impl Drop for Variable {
+    fn drop(&mut self) {
+        match self.1.take() {
+            Some(was) => std::env::set_var(self.0, was),
+            None => std::env::remove_var(self.0),
+        }
     }
 }
 
@@ -240,33 +269,47 @@ impl Person {
         }
     }
 
-    /// All there is, in order.
+    /// All there is, in order. That nothing can be learned of the window is not that there is nothing: then it is asked
+    /// again, and in the end that is a failure.
     pub fn things(&self) -> Vec<Thing> {
-        self.elements().iter().filter_map(Self::thing).collect()
+        self.reads(|all| all.iter().map(Self::thing).collect())
     }
 
-    fn elements(&self) -> Vec<IUIAutomationElement> {
-        // SAFETY: as above.
-        unsafe {
-            let all = self.ui.ElementFromHandle(self.window).and_then(|root| {
-                root.FindAll(TreeScope_Descendants, &self.ui.ControlViewCondition()?)
-            });
-            let Ok(all) = all else { return Vec::new() };
-            let count = all.Length().unwrap_or(0);
-            (0..count).filter_map(|n| all.GetElement(n).ok()).collect()
+    fn reads<T>(&self, of: impl Fn(&[IUIAutomationElement]) -> windows_core::Result<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.elements().and_then(|all| of(&all)) {
+                Ok(read) => return read,
+                Err(e) => assert!(Instant::now() < end, "the window cannot be read: {e}"),
+            }
+            pause(20);
         }
     }
 
-    fn thing(e: &IUIAutomationElement) -> Option<Thing> {
+    fn elements(&self) -> windows_core::Result<Vec<IUIAutomationElement>> {
+        // SAFETY: as above.
+        unsafe {
+            let root = self.ui.ElementFromHandle(self.window)?;
+            let all = root.FindAll(TreeScope_Descendants, &self.ui.ControlViewCondition()?)?;
+            // There is a title bar at least.
+            let count = all.Length()?;
+            if count == 0 {
+                return Err(E_FAIL.into());
+            }
+            (0..count).map(|n| all.GetElement(n)).collect()
+        }
+    }
+
+    fn thing(e: &IUIAutomationElement) -> windows_core::Result<Thing> {
         // SAFETY: as above.
         unsafe {
             let of_value: Result<IUIAutomationValuePattern, _> =
                 e.GetCurrentPatternAs(UIA_ValuePatternId);
             let item: Result<IUIAutomationSelectionItemPattern, _> =
                 e.GetCurrentPatternAs(UIA_SelectionItemPatternId);
-            Some(Thing {
-                kind: e.CurrentControlType().ok()?,
-                name: text(e.CurrentName().ok()),
+            Ok(Thing {
+                kind: e.CurrentControlType()?,
+                name: text(Some(e.CurrentName()?)),
                 about: text(
                     e.cast::<IUIAutomationElement6>()
                         .ok()
@@ -277,7 +320,7 @@ impl Person {
                     .ok()
                     .and_then(|i| i.CurrentIsSelected().ok())
                     .map(|s| s.as_bool()),
-                focused: e.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool()),
+                focused: e.CurrentHasKeyboardFocus()?.as_bool(),
             })
         }
     }
@@ -315,34 +358,75 @@ impl Person {
         self.presses_one(name, true);
     }
 
-    fn presses_one(&self, name: &str, last: bool) {
-        let button = until(&format!("“{name}” to press"), LONG, || {
-            let mut all = self.elements();
-            if last {
-                all.reverse();
-            }
-            all.into_iter().find(|e| {
-                Self::thing(e).is_some_and(|t| t.name == name && t.kind != UIA_TextControlTypeId && t.kind != UIA_HeaderControlTypeId)
-                    // SAFETY: as above.
-                    && unsafe {
-                        e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId).is_ok()
-                            || e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId).is_ok()
-                    }
-            })
-        });
+    /// What it is, if it has this name.
+    fn kind_of(
+        e: &IUIAutomationElement,
+        name: &str,
+    ) -> windows_core::Result<Option<UIA_CONTROLTYPE_ID>> {
         // SAFETY: as above.
         unsafe {
-            let invoke =
-                button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId);
-            let done = match invoke {
+            let is_it = text(Some(e.CurrentName()?)) == name;
+            is_it.then(|| e.CurrentControlType()).transpose()
+        }
+    }
+
+    fn can_be_pressed(e: &IUIAutomationElement) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            e.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok()
+                || e.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                    UIA_SelectionItemPatternId,
+                )
+                .is_ok()
+        }
+    }
+
+    fn to_press(
+        all: &[IUIAutomationElement],
+        name: &str,
+        last: bool,
+    ) -> windows_core::Result<Option<IUIAutomationElement>> {
+        let mut order: Vec<_> = all.iter().collect();
+        if last {
+            order.reverse();
+        }
+        for e in order {
+            let is_text = [UIA_TextControlTypeId, UIA_HeaderControlTypeId];
+            let is_it = Self::kind_of(e, name)?.is_some_and(|k| !is_text.contains(&k));
+            if is_it && Self::can_be_pressed(e) {
+                return Ok(Some(e.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn press(button: &IUIAutomationElement) -> windows_core::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            match button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 Ok(invoke) => invoke.Invoke(),
                 Err(_) => button
                     .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                         UIA_SelectionItemPatternId,
-                    )
-                    .and_then(|i| i.Select()),
-            };
-            done.unwrap_or_else(|e| panic!("{name}: {e}"));
+                    )?
+                    .Select(),
+            }
+        }
+    }
+
+    fn presses_one(&self, name: &str, last: bool) {
+        let button = until(&format!("“{name}” to press"), LONG, || {
+            self.reads(|all| Self::to_press(all, name, last))
+        });
+        Self::press(&button).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+
+    /// Once, and it is no matter if the window is gone by then.
+    pub fn tries_to_press(&self, name: &str) {
+        let all = self.elements().unwrap_or_default();
+        if let Ok(Some(button)) = Self::to_press(&all, name, false) {
+            let _ = Self::press(&button);
         }
     }
 
@@ -354,15 +438,15 @@ impl Person {
     }
 
     pub fn waits_at(&self, name: &str) {
-        let at = || {
-            self.things()
-                .into_iter()
-                .find(|t| t.focused)
-                .map(|t| t.name)
-        };
-        until(&format!("keyboard at “{name}”"), LONG, || {
-            (at()? == name).then_some(())
-        });
+        let end = Instant::now() + LONG;
+        loop {
+            let things = self.things();
+            if things.iter().any(|t| t.focused && t.name == name) {
+                return;
+            }
+            assert!(Instant::now() < end, "not at “{name}”: {things:#?}");
+            pause(20);
+        }
     }
 
     pub fn post(&self, message: u32, w: usize, l: isize) {

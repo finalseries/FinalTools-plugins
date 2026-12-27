@@ -18,6 +18,8 @@ use crate::theme::color;
 /// The button of a question that changes nothing.
 pub const CANCEL: &str = "cancel";
 pub const CONFIRM: &str = "confirm";
+/// What is told at the top.
+pub const NOTICES: &str = "notices";
 
 /// The part of the window a control is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +32,8 @@ pub enum Region {
 struct Seen {
     name: SharedString,
     region: Option<Region>,
-    place: Rc<Cell<Bounds<Pixels>>>,
+    /// None for a part that is scrolled as a whole.
+    place: Option<Rc<Cell<Bounds<Pixels>>>>,
 }
 
 #[derive(Default)]
@@ -57,6 +60,22 @@ impl Controls {
             .iter()
             .find(|(_, h)| is(h))
             .map(|(name, _)| name.clone())
+    }
+
+    /// The part of the window the keyboard is in.
+    pub fn region(&self, window: &Window) -> Option<Region> {
+        let at = self.focused(window)?;
+        self.now.iter().find(|s| s.name == at)?.region
+    }
+
+    /// The handle of a part that the keyboard comes to so that it can be scrolled.
+    pub fn part(&mut self, name: &'static str, region: Region, cx: &mut App) -> FocusHandle {
+        self.now.push(Seen {
+            name: name.into(),
+            region: Some(region),
+            place: None,
+        });
+        self.handle(name, cx)
     }
 
     pub fn begin(&mut self) {
@@ -107,7 +126,7 @@ impl Controls {
             .now
             .iter()
             .find(|s| Some(&s.name) == self.at.as_ref())?;
-        Some((seen.region?, seen.place.get()))
+        Some((seen.region?, seen.place.as_ref()?.get()))
     }
 }
 
@@ -142,7 +161,7 @@ impl Shell {
             controls.now.push(Seen {
                 name: name.clone(),
                 region,
-                place,
+                place: Some(place),
             });
             controls.handle(name.clone(), cx)
         };
@@ -245,6 +264,10 @@ impl Shell {
 
     /// Scrolls what the keyboard has just come to into sight. Not under the pointer: a press would miss.
     pub(super) fn reveal(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let is_long = self.notices_scroll.max_offset().y > gpui::px(0.);
+        if std::mem::replace(&mut self.notices_are_long, is_long) != is_long {
+            cx.notify();
+        }
         let Some((region, at)) = self.controls.get_mut().arrived(window) else {
             return;
         };

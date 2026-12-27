@@ -1,6 +1,6 @@
 //! The release program run by FinalTools' own host (`ft-plugin-run`): what is in it, what it loads, and one window from
 //! its opening to the host's `quit`. It keeps its data where a person's is, in `%LOCALAPPDATA%\SystemMonitor`; a test may
-//! not say otherwise to the program that is shipped. So close an installed one first.
+//! not say otherwise to the program that is shipped. When there is such a folder it is a person's, and nothing is started.
 #![cfg(windows)]
 
 mod person;
@@ -29,14 +29,19 @@ fn has(program: &[u8], text: &str) -> bool {
         .any(|t| program.windows(t.len()).any(|w| w.eq_ignore_ascii_case(t)))
 }
 
-/// Its own folder of data, and whether a person had one before.
-struct Data(PathBuf, bool);
+/// Its folder of data, which goes with the test.
+struct Data(PathBuf);
 
 impl Data {
     fn new() -> Data {
         let folder = system::local_data().unwrap().join("SystemMonitor");
-        let was = folder.exists();
-        Data(folder, was)
+        // Its first start would take away what tells the person that the last one ended badly.
+        assert!(
+            !folder.exists(),
+            "{} is there: this test is for an account that has not used it",
+            folder.display()
+        );
+        Data(folder)
     }
 
     fn marks(&self) -> usize {
@@ -48,17 +53,15 @@ impl Data {
 
 impl Drop for Data {
     fn drop(&mut self) {
-        if !self.1 {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
 /// One test: there is one window of it on a computer.
 #[test]
 fn the_program_that_is_shipped() {
-    let exe = build("system-monitor");
     let data = Data::new();
+    let exe = build("system-monitor");
     has_nothing_it_should_not(&exe);
     let names = is_one_window(&exe, &data);
     loads_nothing_from_beside_it(&exe, &names);

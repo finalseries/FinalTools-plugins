@@ -38,12 +38,15 @@ fn items(place: &Place) -> Value {
     serde_json::from_slice::<Value>(&bytes).expect("JSON")["items"].clone()
 }
 
+/// One for each process that runs, or was ended from outside, by its number and when it began.
+fn runs(place: &Place) -> Vec<String> {
+    let mut names = place.names();
+    names.retain(|n| n.starts_with("running-"));
+    names
+}
+
 fn marks(place: &Place) -> usize {
-    place
-        .names()
-        .iter()
-        .filter(|n| n.starts_with("running-"))
-        .count()
+    runs(place).len()
 }
 
 #[test]
@@ -113,11 +116,14 @@ fn every_control_says_what_it_is() {
 fn an_end_from_outside_is_told_once_and_others_are_not() {
     let place = Place::new("ended");
     let person = place.open(exe());
-    let pid = person.pid;
+    let was = runs(&place);
+    assert_eq!(was.len(), 1);
     person.killed();
-    assert_eq!(marks(&place), 1);
-    pause(3000);
-    assert!(windows(pid).is_empty(), "it does not come back by itself");
+    // Another process would take that mark away and leave one of its own.
+    for _ in 0..60 {
+        assert_eq!(runs(&place), was, "it does not come back by itself");
+        pause(50);
+    }
 
     let person = place.open(exe());
     person.waits_for(&words::ENDED_BADLY.text(), seconds(5));
@@ -369,9 +375,12 @@ fn a_full_disk_is_told_and_asked_about_and_tried_again() {
     person.presses(&t(words::LEAVE));
     pause(100);
     assert!(person.is_there());
-    pause(600);
-    person.presses(&t(words::LEAVE));
-    until("end", seconds(5), || (!person.is_there()).then_some(()));
+    // The wait begins anew when another test's window takes the front.
+    until("end", LONG, || {
+        person.tries_to_press(&t(words::LEAVE));
+        pause(600);
+        (!person.is_there()).then_some(())
+    });
     assert_eq!(place.read("settings.json"), saved);
     assert_eq!(marks(&place), 0);
 

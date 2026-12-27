@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::disk::{Content, Folder};
-use crate::settings::store::Failure;
+use crate::settings::store::{Failure, NotCleared};
 
 /// The folder it is in.
 pub const FOLDER: &str = "log";
@@ -106,11 +106,11 @@ impl Log {
     }
 
     /// The oldest first, by number.
-    fn names(&self) -> Vec<String> {
-        let mut names = self.folder.names().unwrap_or_default();
+    fn names(&self) -> std::io::Result<Vec<String>> {
+        let mut names = self.folder.names()?;
         names.retain(|n| number(n).is_some());
         names.sort_by_key(|n| number(n));
-        names
+        Ok(names)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -125,7 +125,7 @@ impl Log {
             .is_none_or(|(_, length)| *length >= LENGTH)
         {
             self.file = None;
-            let mut names = self.names();
+            let mut names = self.names()?;
             let length = |n: &String| std::fs::metadata(self.path(n)).map_or(LENGTH, |m| m.len());
             if names.last().is_none_or(|n| length(n) >= LENGTH) {
                 let last = names.last().and_then(|n| number(n)).unwrap_or(0);
@@ -155,20 +155,23 @@ impl Log {
         }
     }
 
-    pub fn summary(&self) -> Summary {
-        let names = self.names();
-        let length = |n: &String| std::fs::metadata(self.path(n)).map_or(0, |m| m.len());
-        Summary {
-            files: names.len(),
-            bytes: names.iter().map(length).sum(),
+    pub fn summary(&self) -> std::io::Result<Summary> {
+        let names = self.names()?;
+        let mut bytes = 0;
+        for name in &names {
+            bytes += std::fs::metadata(self.path(name))?.len();
         }
+        Ok(Summary {
+            files: names.len(),
+            bytes,
+        })
     }
 
-    pub fn last(&self) -> String {
-        let names = self.names();
+    pub fn last(&self) -> std::io::Result<String> {
+        let names = self.names()?;
         let mut lines: Vec<String> = Vec::new();
         for name in names.iter().rev().take(2) {
-            let Ok(Content::Bytes(bytes)) = self.folder.read(name, 2 * LENGTH) else {
+            let Content::Bytes(bytes) = self.folder.read(name, 2 * LENGTH)? else {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
@@ -179,20 +182,21 @@ impl Log {
                 break;
             }
         }
-        lines.split_off(lines.len().saturating_sub(LAST)).join("\n")
+        let last = lines.split_off(lines.len().saturating_sub(LAST));
+        Ok(last.join("\n"))
     }
 
-    /// Removes all of it; how many files are left, and why, if some are.
-    pub fn clear(&mut self) -> Result<(), (usize, Failure)> {
+    /// Removes all of it.
+    pub fn clear(&mut self) -> Result<(), NotCleared> {
         self.file = None;
-        let names = self.names();
+        let names = self.names().map_err(|e| (None, e.into()))?;
         let failed: Vec<_> = names
             .iter()
             .filter_map(|n| self.folder.remove(n).err())
             .collect();
         let left = failed.len();
         match failed.into_iter().next() {
-            Some(e) => Err((left, e.into())),
+            Some(e) => Err((Some(left), e.into())),
             None => Ok(()),
         }
     }
@@ -200,9 +204,9 @@ impl Log {
 
 enum Ask {
     Note(Event, i64),
-    Summary(Sender<Summary>),
-    Last(Sender<String>),
-    Clear(Sender<Result<(), (usize, Failure)>>),
+    Summary(Sender<Option<Summary>>),
+    Last(Sender<Option<String>>),
+    Clear(Sender<Result<(), NotCleared>>),
 }
 
 /// The way to the thread that writes.
@@ -219,8 +223,8 @@ fn work(mut log: Log, asks: &Receiver<Ask>) {
     for ask in asks {
         match ask {
             Ask::Note(event, time) => log.write(event, time),
-            Ask::Summary(to) => drop(to.send(log.summary())),
-            Ask::Last(to) => drop(to.send(log.last())),
+            Ask::Summary(to) => drop(to.send(log.summary().ok())),
+            Ask::Last(to) => drop(to.send(log.last().ok())),
             Ask::Clear(to) => drop(to.send(log.clear())),
         }
     }
@@ -236,23 +240,23 @@ pub fn note(event: Event) {
     ask(Ask::Note(event, crate::time::now()));
 }
 
-/// Asked from a thread that may wait.
+/// Asked from a thread that may wait. None when it cannot be had.
 pub fn summary() -> Option<Summary> {
     let (tx, rx) = channel();
     ask(Ask::Summary(tx));
-    rx.recv().ok()
+    rx.recv().ok()?
 }
 
 pub fn last() -> Option<String> {
     let (tx, rx) = channel();
     ask(Ask::Last(tx));
-    rx.recv().ok()
+    rx.recv().ok()?
 }
 
-pub fn clear() -> Result<(), (usize, Failure)> {
+pub fn clear() -> Result<(), NotCleared> {
     let (tx, rx) = channel();
     ask(Ask::Clear(tx));
-    rx.recv().unwrap_or(Ok(()))
+    rx.recv().unwrap_or(Err((None, Failure::Late)))
 }
 
 /// Waits, no longer than `limit`, until what was noted is written.
@@ -266,6 +270,7 @@ pub fn finish(limit: Duration) {
 mod tests {
     use super::*;
     use crate::disk::tests::Temp;
+    use crate::disk::Step;
 
     #[test]
     fn it_never_gets_longer_than_it_may_and_the_newest_stays() {
@@ -277,21 +282,21 @@ mod tests {
             log.write(Event::PageFailed(1), n as i64 * 1000);
         }
         log.write(Event::PageFailed(77), 0);
-        let summary = log.summary();
+        let summary = log.summary().unwrap();
         assert!(summary.bytes <= 10_000_000, "{summary:?}");
         assert!(summary.bytes > 8_000_000, "{summary:?}");
         assert_eq!(summary.files, FILES);
-        let last = log.last();
+        let last = log.last().unwrap();
         assert!(last.ends_with("page-failed page=77"));
         assert_eq!(last.lines().count(), LAST);
         // Another process goes on where this one was.
         let mut log = Log::new(Folder::new(&temp.0));
         log.write(Event::Started, 0);
-        assert_eq!(log.summary().files, FILES);
+        assert_eq!(log.summary().unwrap().files, FILES);
         log.clear().unwrap();
-        assert_eq!(log.summary(), Summary::default());
+        assert_eq!(log.summary().unwrap(), Summary::default());
         log.write(Event::Started, 0);
-        assert_eq!(log.summary().files, 1);
+        assert_eq!(log.summary().unwrap().files, 1);
     }
 
     #[test]
@@ -300,8 +305,21 @@ mod tests {
         std::fs::write(temp.0.join("file"), "").unwrap();
         let mut log = Log::new(Folder::new(temp.0.join("file")));
         log.write(Event::Started, 0);
-        assert_eq!(log.summary(), Summary::default());
-        assert_eq!(log.last(), "");
+        assert!(log.summary().is_err() && log.last().is_err());
+    }
+
+    #[test]
+    fn what_cannot_be_listed_is_not_said_to_be_gone() {
+        let temp = Temp::new();
+        Log::new(Folder::new(&temp.0)).write(Event::Started, 0);
+        let mut log = Log::new(Folder::with_fault(&temp.0, |step, _| {
+            (step == Step::List).then(|| std::io::Error::from_raw_os_error(5))
+        }));
+        assert_eq!(log.clear(), Err((None, Failure::Denied)));
+        assert!(log.summary().is_err() && log.last().is_err());
+        log.write(Event::Started, 0);
+        let log = Log::new(Folder::new(&temp.0));
+        assert_eq!(log.last().unwrap().lines().count(), 1, "nor written to");
     }
 
     #[test]

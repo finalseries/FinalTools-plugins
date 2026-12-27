@@ -93,9 +93,16 @@ fn account() -> windows::core::Result<String> {
             size_of_val(&user) as u32,
             &mut length,
         )?;
-        let user = &*user.as_ptr().cast::<TOKEN_USER>();
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text)?;
+        sid_text((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+    }
+}
+
+/// SAFETY: `sid` is one, and lives.
+unsafe fn sid_text(sid: PSID) -> windows::core::Result<String> {
+    let mut text = PWSTR::null();
+    // SAFETY: the text is copied before it is freed, once.
+    unsafe {
+        ConvertSidToStringSidW(sid, &mut text)?;
         let sid = text.to_string();
         LocalFree(Some(HLOCAL(text.0.cast())));
         sid.map_err(|_| windows::core::Error::from(E_FAIL))
@@ -133,7 +140,7 @@ pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
                 empty = false;
                 own.iter().any(|o| n == *o)
             });
-            done = if (is_ours || empty) && !is_private(&path) {
+            done = if (is_ours || empty) && !has_own_rights(&path) {
                 restrict(&path, descriptor)
             } else {
                 Ok(())
@@ -145,8 +152,57 @@ pub fn make_private(folder: &Path, own: &[&str]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether nobody but this account, Windows and administrators has any right to the folder.
+pub fn is_private(folder: &Path) -> bool {
+    let Ok(own) = account() else { return false };
+    let path = HSTRING::from(folder);
+    let (mut list, mut descriptor) = (std::ptr::null_mut(), PSECURITY_DESCRIPTOR::default());
+    // SAFETY: the list is a part of the descriptor, which is freed once, after both were read. Every entry begins with
+    // its header, and one that allows something has the account's number where `SidStart` is.
+    unsafe {
+        let asked = GetNamedSecurityInfoW(
+            &path,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut list),
+            None,
+            &mut descriptor,
+        );
+        if asked != ERROR_SUCCESS {
+            return false;
+        }
+        let is_one_of_us = |n: u32| {
+            let mut entry: *mut c_void = std::ptr::null_mut();
+            if GetAce(list, n, &mut entry).is_err() {
+                return false;
+            }
+            match (*entry.cast::<ACE_HEADER>()).AceType {
+                ALLOWED => {
+                    let start = &raw mut (*entry.cast::<ACCESS_ALLOWED_ACE>()).SidStart;
+                    let of = PSID(start.cast());
+                    IsWellKnownSid(of, WinLocalSystemSid).as_bool()
+                        || IsWellKnownSid(of, WinBuiltinAdministratorsSid).as_bool()
+                        || sid_text(of).is_ok_and(|t| t == own)
+                }
+                DENIED => true,
+                _ => false,
+            }
+        };
+        // Without a list everybody may do everything.
+        let private = !list.is_null() && (0..(*list).AceCount.into()).all(is_one_of_us);
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        private
+    }
+}
+
+/// `ACCESS_ALLOWED_ACE_TYPE` and `ACCESS_DENIED_ACE_TYPE`.
+const ALLOWED: u8 = 0;
+const DENIED: u8 = 1;
+
 /// Whether the folder has rights of its own only.
-fn is_private(path: &HSTRING) -> bool {
+fn has_own_rights(path: &HSTRING) -> bool {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let (mut control, mut revision) = (SECURITY_DESCRIPTOR_CONTROL::default(), 0);
     // SAFETY: the descriptor is freed once, after it was read.
@@ -294,6 +350,8 @@ pub enum Instance {
     First(Receiver<()>),
     /// There is one, and it was told.
     Told,
+    /// There is one, and it cannot be told.
+    NotTold,
 }
 
 /// `name` tells the ones for tests apart.
@@ -321,6 +379,9 @@ pub fn claim(name: &str) -> Instance {
             lpSecurityDescriptor: descriptor.0,
             bInheritHandle: false.into(),
         };
+        // First what the others are told by: whoever finds that there is one can tell it from then on, and it hears that
+        // even if it does not listen yet.
+        let event = CreateEventW(Some(&attributes), false, false, &event);
         let taken = match CreateMutexW(Some(&attributes), false, &mutex) {
             Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
             Err(_) => false,
@@ -328,13 +389,13 @@ pub fn claim(name: &str) -> Instance {
         let instance = if taken {
             // The person has just chosen this one, so it may pass on the right to come forward.
             let _ = AllowSetForegroundWindow(ASFW_ANY);
-            if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &event) {
-                let _ = SetEvent(event);
+            match event.and_then(|e| SetEvent(e)) {
+                Ok(()) => Instance::Told,
+                Err(_) => Instance::NotTold,
             }
-            Instance::Told
         } else {
             let (tx, rx) = channel();
-            if let Ok(event) = CreateEventW(Some(&attributes), false, false, &event) {
+            if let Ok(event) = event {
                 let event = event.0 as usize;
                 std::thread::spawn(move || {
                     while WaitForSingleObject(HANDLE(event as _), INFINITE) == WAIT_OBJECT_0
@@ -605,7 +666,7 @@ mod tests {
         let temp = Temp::new();
         let private = temp.0.join("private");
         make_private(&private, &[]).unwrap();
-        assert!(is_private(&HSTRING::from(private.as_path())));
+        assert!(is_private(&private));
         std::fs::write(private.join("settings.json"), "x").unwrap();
         assert_eq!(std::fs::read(private.join("settings.json")).unwrap(), b"x");
         make_private(&private, &["settings.json"]).unwrap();
@@ -615,10 +676,10 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::write(other.join("strange"), "").unwrap();
         make_private(&other, &["settings.json"]).unwrap();
-        assert!(!is_private(&HSTRING::from(other.as_path())));
+        assert!(!has_own_rights(&HSTRING::from(other.as_path())));
         std::fs::write(other.join("settings.json"), "").unwrap();
         make_private(&other, &["settings.json"]).unwrap();
-        assert!(is_private(&HSTRING::from(other.as_path())));
+        assert!(is_private(&other));
         std::fs::read(other.join("strange")).unwrap();
     }
 

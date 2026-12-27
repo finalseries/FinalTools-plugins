@@ -64,7 +64,8 @@ pub fn place(area: Area, least: (f32, f32), screens: &[Screen]) -> Option<(usize
     let fit = |start: f32, length: f32, from: f32, room: f32, least: f32| {
         let (start, from, room) = (start / scale, from / scale, room / scale);
         let length = length.max(least).min(room);
-        (start.clamp(from, from + room - length), length)
+        // The room that is left first: `from + room` may be rounded to less than `from + length`.
+        (start.clamp(from, from + (room - length)), length)
     };
     let (x, width) = fit(area.x, area.width, work.x, work.width, least.0);
     let (y, height) = fit(area.y, area.height, work.y, work.height, least.1);
@@ -118,6 +119,13 @@ mod tests {
         // It was made larger than the screen is now.
         let large = place(area(0., 0., 3000., 2000.), LEAST, &two[..1]);
         assert_eq!(large, Some((0, area(0., 0., 2560. / 1.5, 1380. / 1.5))));
+        // And on a second one, where the lengths of 150 % and 175 % are not whole.
+        for scale in [1.25, 1.5, 1.75, 2.25] {
+            let right = [screen(1920., 2560., 1380., scale)];
+            let large = place(area(1920., 0., 2570. / scale, 2000.), LEAST, &right);
+            let whole = area(1920. / scale, 0., 2560. / scale, 1380. / scale);
+            assert_eq!(large, Some((0, whole)));
+        }
     }
 
     #[test]

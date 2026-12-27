@@ -29,6 +29,14 @@ fn broken(store: &Store) -> Broken {
     }
 }
 
+fn kept(store: &Store) -> Vec<String> {
+    match store.state() {
+        State::Ready(ready) => ready.kept.unwrap(),
+        State::Broken(broken) => broken.kept.unwrap(),
+        State::Busy => panic!(),
+    }
+}
+
 fn bytes(temp: &Temp, name: &str) -> Vec<u8> {
     fs::read(temp.0.join(name)).unwrap()
 }
@@ -63,7 +71,8 @@ fn the_first_start_has_defaults_and_writes_nothing() {
     let store = open(&temp);
     let ready = ready(&store);
     assert_eq!(ready.values, defaults(&ITEMS));
-    assert!(ready.invalid.is_empty() && !ready.lost && ready.kept.is_empty());
+    assert!(ready.invalid.is_empty() && !ready.lost);
+    assert_eq!(ready.kept, Some(vec![]));
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
 }
 
@@ -163,12 +172,12 @@ fn going_back_to_the_one_before_keeps_the_original() {
     twice(&temp);
     let half = halve(&temp);
     let mut store = open(&temp);
-    let kept = store.choose(Pick::Previous, 5).unwrap().unwrap();
-    assert_eq!(kept, r"kept\settings-000001.json");
-    assert_eq!(bytes(&temp, &kept), half);
+    let original = store.choose(Pick::Previous, 5).unwrap().unwrap();
+    assert_eq!(original, r"kept\settings-000001.json");
+    assert_eq!(bytes(&temp, &original), half);
     assert_eq!(ready(&store).values, [1, 0]);
-    let again = ready(&open(&temp));
-    assert_eq!((again.values, again.kept.len()), (vec![1, 0], 1));
+    let again = open(&temp);
+    assert_eq!((ready(&again).values, kept(&again).len()), (vec![1, 0], 1));
 }
 
 #[test]
@@ -194,21 +203,21 @@ fn a_choice_that_fails_changes_nothing_and_keeps_the_original_once() {
     let mut store = Store::open(hindered(&temp, &full, "settings-"), &ITEMS, false);
     let failed = store.choose(Pick::Previous, 0);
     assert_eq!(failed, Err(ChoiceFailure::NotKept(Failure::Full)));
-    assert!(broken(&store).kept.is_empty());
+    assert!(kept(&store).is_empty());
     // Room for that, and none for the settings.
     let mut store = Store::open(hindered(&temp, &full, FILE), &ITEMS, false);
     for _ in 0..2 {
         let failed = store.choose(Pick::Previous, 0);
         assert_eq!(failed, Err(ChoiceFailure::NotSaved(Failure::Full)));
-        assert_eq!(broken(&store).kept.len(), 1);
+        assert_eq!(kept(&store).len(), 1);
         assert_eq!(bytes(&temp, FILE), half);
     }
     // The program starts again, and there is room.
     let mut store = open(&temp);
     store.choose(Pick::Previous, 0).unwrap();
-    let ready = ready(&store);
-    assert_eq!((ready.values, ready.kept.len()), (vec![1, 0], 1));
-    assert_eq!(bytes(&temp, &format!(r"{KEPT}\{}", ready.kept[0])), half);
+    let kept = kept(&store);
+    assert_eq!((ready(&store).values, kept.len()), (vec![1, 0], 1));
+    assert_eq!(bytes(&temp, &format!(r"{KEPT}\{}", kept[0])), half);
 }
 
 #[test]
@@ -228,11 +237,11 @@ fn the_oldest_of_four_goes_when_the_choice_is_saved() {
     let oldest = Some("settings-000001.json".to_owned());
     assert_eq!(broken(&store).will_drop, oldest);
     store.choose(Pick::Defaults, 0).unwrap_err();
-    assert_eq!(broken(&store).kept.len(), 4, "one more for the time being");
+    assert_eq!(kept(&store).len(), 4, "one more for the time being");
     assert_eq!(broken(&store).will_drop, oldest);
     full.store(0, Ordering::Relaxed);
     store.choose(Pick::Defaults, 0).unwrap();
-    let names = ready(&store).kept;
+    let names = kept(&store);
     assert_eq!(
         names,
         [
@@ -245,10 +254,66 @@ fn the_oldest_of_four_goes_when_the_choice_is_saved() {
     assert_eq!(content.collect::<Vec<_>>(), [[2], [3], [4]]);
     // And cleared, with nothing else.
     fs::write(temp.0.join(KEPT).join("note.txt"), "a person's").unwrap();
+    // What a process that was ended while it copied leaves behind goes too.
+    let half_kept = temp.0.join(KEPT).join("settings-000005.json.77.tmp");
+    fs::write(&half_kept, "ha").unwrap();
     store.clear_kept().unwrap();
-    assert!(ready(&store).kept.is_empty());
+    assert!(kept(&store).is_empty() && !half_kept.exists());
     assert!(temp.0.join(KEPT).join("note.txt").exists());
     assert_eq!(ready(&open(&temp)).values, [0, 0]);
+}
+
+#[test]
+fn what_is_left_of_a_copy_goes_at_the_next_start() {
+    let temp = Temp::new();
+    fs::create_dir(temp.0.join(KEPT)).unwrap();
+    for name in [
+        "settings-000001.json",
+        "settings-000002.json.77.tmp",
+        "a.77.tmp",
+    ] {
+        fs::write(temp.0.join(KEPT).join(name), "x").unwrap();
+    }
+    fs::write(temp.0.join("settings.json.77.tmp"), "x").unwrap();
+    sweep(&Folder::new(&temp.0));
+    let left = |folder: std::path::PathBuf| fs::read_dir(folder).unwrap().count();
+    assert_eq!(left(temp.0.join(KEPT)), 2, "that and what is another's");
+    assert_eq!(left(temp.0.clone()), 1);
+}
+
+/// One of the same number would be lost, and nothing is said to be cleared.
+#[test]
+fn nothing_is_kept_or_cleared_while_it_is_not_known_what_is_there() {
+    let temp = Temp::new();
+    fs::write(temp.0.join(FILE), "first").unwrap();
+    open(&temp).choose(Pick::Defaults, 0).unwrap();
+    fs::write(temp.0.join(FILE), "second").unwrap();
+    let folder = Folder::with_fault(&temp.0, |step, _| {
+        (step == Step::List).then(|| io::Error::from_raw_os_error(5))
+    });
+    let mut store = Store::open(folder, &ITEMS, false);
+    assert_eq!(broken(&store).kept, None);
+    let failed = store.choose(Pick::Defaults, 0);
+    assert_eq!(failed, Err(ChoiceFailure::NotKept(Failure::Denied)));
+    assert_eq!(store.clear_kept(), Err((None, Failure::Denied)));
+    assert_eq!(bytes(&temp, r"kept\settings-000001.json"), b"first");
+    assert_eq!(bytes(&temp, FILE), b"second");
+}
+
+#[test]
+fn what_is_taken_back_is_as_it_was() {
+    let temp = Temp::new();
+    let odd = r#"{"format":1,"items":{"appearance":"dark","interval":"often"}}"#;
+    fs::write(temp.0.join(FILE), odd).unwrap();
+    let mut store = open(&temp);
+    change(&mut store, INTERVAL, 2);
+    store.take_back().unwrap();
+    assert_eq!(ready(&store).invalid, [INTERVAL]);
+    assert!(String::from_utf8(bytes(&temp, FILE))
+        .unwrap()
+        .contains(r#""often""#));
+    store.take_back().unwrap();
+    assert_eq!(ready(&open(&temp)).values, [2, 0], "once");
 }
 
 #[test]
@@ -296,6 +361,25 @@ fn a_megabyte_is_read_and_more_is_not_written() {
     assert_eq!(failed, Err(Failure::TooBig));
     assert_eq!(bytes(&temp, FILE), text.as_bytes());
     assert_eq!(ready(&store).values, [2, 0]);
+}
+
+/// It would be longer than what can be read again.
+#[test]
+fn the_one_before_is_not_restored_when_it_gets_too_long() {
+    let temp = Temp::new();
+    let around = r#"{"format":1,"items":{"later":""}}"#.len();
+    let text = format!(
+        r#"{{"format":1,"items":{{"later":"{}"}}}}"#,
+        "x".repeat(MOST as usize - around)
+    );
+    fs::write(temp.0.join(PREVIOUS), &text).unwrap();
+    fs::write(temp.0.join(FILE), "?").unwrap();
+    let mut store = open(&temp);
+    let failed = store.choose(Pick::Previous, 1000);
+    assert_eq!(failed, Err(ChoiceFailure::NotSaved(Failure::TooBig)));
+    assert_eq!(bytes(&temp, FILE), b"?");
+    assert!(kept(&store).is_empty());
+    store.choose(Pick::Defaults, 1000).unwrap();
 }
 
 #[test]

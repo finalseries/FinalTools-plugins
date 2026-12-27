@@ -1,9 +1,11 @@
 //! The [`Store`] on a thread of its own, so that a slow disk holds up no window.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
-use super::store::{ChoiceFailure, Failure, Pick, State, Store};
+use super::store::{ChoiceFailure, Failure, NotCleared, Pick, State, Store};
 use super::Changes;
 use crate::diagnostics::{note, Event};
 
@@ -13,12 +15,14 @@ const AGAIN: Duration = Duration::from_secs(2);
 pub enum Ask {
     /// All that is not kept yet, with a number for the answer.
     Save(u64, Changes),
-    /// What could not be kept is not wanted any more.
+    /// What could not be kept is not wanted any more. With [`super::store::Ready::writes`] as it was heard last:
+    /// what a busy disk took in after that is taken back.
     Forget(u64),
-    Choose(u64, Pick),
-    Reset(u64),
-    ClearKept(u64),
-    /// Says when all before it was done, and whether nothing is left to be kept. Tries that once more.
+    Choose(Pick),
+    Reset,
+    ClearKept,
+    /// Says when all before it was done, and whether nothing is left to be kept. Tries that once more, which has an
+    /// answer of its own.
     Finish(Sender<Result<(), Failure>>),
 }
 
@@ -28,11 +32,15 @@ pub enum Answer {
     Saved(u64, State, Result<(), Failure>),
     Chosen(State, Result<Option<String>, ChoiceFailure>),
     Reset(State, Result<(), Failure>),
-    KeptCleared(State, Result<(), (usize, Failure)>),
+    KeptCleared(State, Result<(), NotCleared>),
 }
 
 #[derive(Clone)]
-pub struct Keeper(Sender<Ask>);
+pub struct Keeper {
+    asks: Sender<Ask>,
+    /// See [`Store::given_up`]: a request waits behind a busy disk, and this does not.
+    given_up: Arc<AtomicBool>,
+}
 
 impl Keeper {
     /// `open` reads the files, which is done on that thread too. The first answer says what was read.
@@ -40,20 +48,26 @@ impl Keeper {
         open: impl FnOnce() -> Store + Send + 'static,
         tell: impl Fn(Answer) + Send + 'static,
     ) -> Keeper {
-        let (tx, rx) = channel();
+        let (asks, rx) = channel();
+        let given_up = Arc::new(AtomicBool::new(false));
+        let of_store = given_up.clone();
         std::thread::spawn(move || {
-            let store = open();
+            let mut store = open();
+            store.given_up = of_store;
             tell(Answer::State(store.state()));
             work(store, &rx, &tell);
         });
-        Keeper(tx)
+        Keeper { asks, given_up }
     }
 
     pub fn ask(&self, ask: Ask) {
-        let _ = self.0.send(ask);
+        if matches!(ask, Ask::Forget(_)) {
+            self.given_up.store(true, Ordering::SeqCst);
+        }
+        let _ = self.asks.send(ask);
     }
 
-    /// Waits, no longer than `limit`, until everything is kept.
+    /// Waits, no longer than `limit`, until everything is kept. [`Failure::Late`] says that it may still be.
     pub fn finish(&self, limit: Duration) -> Result<(), Failure> {
         let (tx, rx) = channel();
         self.ask(Ask::Finish(tx));
@@ -61,13 +75,29 @@ impl Keeper {
     }
 }
 
+/// Keeps `changes`, or has them in `left`.
+fn save(
+    store: &mut Store,
+    left: &mut Option<(u64, Changes)>,
+    (serial, changes): (u64, Changes),
+    tell: &dyn Fn(Answer),
+) -> Result<(), Failure> {
+    let result = store.save(&changes, now());
+    if let Err(e) = result {
+        note(Event::SettingsNotSaved(e.code()));
+        *left = Some((serial, changes));
+    }
+    tell(Answer::Saved(serial, store.state(), result));
+    result
+}
+
 fn now() -> i64 {
     crate::time::now()
 }
 
 fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
-    // What could not be kept.
-    let mut left: Option<Changes> = None;
+    // What could not be kept, with the number of its request.
+    let mut left: Option<(u64, Changes)> = None;
     let mut next = None;
     loop {
         let ask = match next.take() {
@@ -99,15 +129,19 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
                         }
                     }
                 }
-                let result = store.save(&changes, now());
-                if let Err(e) = result {
-                    note(Event::SettingsNotSaved(e.code()));
-                }
-                left = result.is_err().then_some(changes);
-                tell(Answer::Saved(serial, store.state(), result));
+                left = None;
+                let _ = save(&mut store, &mut left, (serial, changes), tell);
             }
-            Ask::Forget(_) => left = None,
-            Ask::Choose(_, pick) => {
+            Ask::Forget(heard) => {
+                left = None;
+                store.given_up.store(false, Ordering::SeqCst);
+                if store.writes > heard {
+                    if let Err(e) = store.take_back() {
+                        note(Event::SettingsNotSaved(e.code()));
+                    }
+                }
+            }
+            Ask::Choose(pick) => {
                 let result = store.choose(pick, now());
                 note(Event::SettingsChosen(match &result {
                     Ok(_) => 0,
@@ -115,7 +149,7 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
                 }));
                 tell(Answer::Chosen(store.state(), result));
             }
-            Ask::Reset(_) => {
+            Ask::Reset => {
                 let result = store.reset(now());
                 if result.is_ok() {
                     left = None;
@@ -123,18 +157,15 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
                 note(Event::SettingsReset(result.err().map_or(0, Failure::code)));
                 tell(Answer::Reset(store.state(), result));
             }
-            Ask::ClearKept(_) => {
+            Ask::ClearKept => {
                 let result = store.clear_kept();
                 tell(Answer::KeptCleared(store.state(), result));
             }
             Ask::Finish(done) => {
-                let result = match &left {
-                    Some(changes) => store.save(changes, now()),
+                let result = match left.take() {
+                    Some(last) => save(&mut store, &mut left, last, tell),
                     None => Ok(()),
                 };
-                if result.is_ok() {
-                    left = None;
-                }
                 let _ = done.send(result);
             }
         }
@@ -143,6 +174,7 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store::{FILE, PREVIOUS};
     use super::super::{APPEARANCE, ITEMS};
     use super::*;
     use crate::disk::tests::Temp;
@@ -197,11 +229,56 @@ mod tests {
         full.store(true, Ordering::Relaxed);
         let keeper = start();
         keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 1)])));
-        keeper.ask(Ask::Forget(2));
+        keeper.ask(Ask::Forget(0));
         assert_eq!(keeper.finish(limit), Ok(()));
         full.store(false, Ordering::Relaxed);
         assert_eq!(keeper.finish(limit), Ok(()));
         assert_eq!(saved(&folder), 2);
+    }
+
+    /// A disk that is busy and then takes it after all.
+    #[test]
+    fn what_was_given_up_is_not_kept_by_a_disk_that_was_late() {
+        let temp = Temp::new();
+        Store::open(Folder::new(&temp.0), &ITEMS, false)
+            .save(&Changes::from([(APPEARANCE, 1)]), 0)
+            .unwrap();
+        // Held where it writes the new content, and where it has put it in place already.
+        for held in [FILE, PREVIOUS] {
+            let (reached, is_reached) = channel();
+            let (go, wait) = channel::<()>();
+            let wait = std::sync::Mutex::new(wait);
+            let folder = Folder::with_fault(&temp.0, move |step, name| {
+                if step == Step::Write && name == held {
+                    let _ = reached.send(());
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                }
+                None
+            });
+            let keeper = Keeper::start(move || Store::open(folder, &ITEMS, false), |_| ());
+            keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)])));
+            is_reached.recv().unwrap();
+            let late = keeper.finish(Duration::from_millis(50));
+            assert_eq!(late, Err(Failure::Late));
+            keeper.ask(Ask::Forget(0));
+            drop(go);
+            assert_eq!(keeper.finish(Duration::from_secs(10)), Ok(()));
+            assert_eq!(saved(&Folder::new(&temp.0)), 1, "{held}");
+        }
+
+        // It was kept before it was given up, and nobody had heard of that.
+        let folder = Folder::new(&temp.0);
+        let of = folder.clone();
+        let keeper = Keeper::start(move || Store::open(of, &ITEMS, false), |_| ());
+        keeper.ask(Ask::Save(1, Changes::from([(APPEARANCE, 2)])));
+        keeper.finish(Duration::from_secs(10)).unwrap();
+        assert_eq!(saved(&folder), 2);
+        keeper.ask(Ask::Forget(1));
+        keeper.finish(Duration::from_secs(10)).unwrap();
+        assert_eq!(saved(&folder), 2, "that was heard of");
+        keeper.ask(Ask::Forget(0));
+        keeper.finish(Duration::from_secs(10)).unwrap();
+        assert_eq!(saved(&folder), 1);
     }
 
     #[test]

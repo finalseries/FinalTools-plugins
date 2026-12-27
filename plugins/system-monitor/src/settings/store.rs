@@ -3,6 +3,8 @@
 
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use super::file::{Document, Unreadable, MOST};
 use super::{Changes, Item, Values};
@@ -68,6 +70,12 @@ impl Failure {
     }
 }
 
+/// The names of what is kept, the oldest first. None when Windows does not say them.
+pub type Kept = Option<Vec<String>>;
+
+/// How many files are left, unless Windows does not say it, and why.
+pub type NotCleared = (Option<usize>, Failure);
+
 /// What the window is told of the files.
 #[derive(Clone, Debug)]
 pub enum State {
@@ -86,7 +94,9 @@ pub struct Ready {
     pub lost: bool,
     /// The one before cannot be read. It is left as it is.
     pub previous_broken: bool,
-    pub kept: Vec<String>,
+    pub kept: Kept,
+    /// How often they were written since the start.
+    pub writes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -95,7 +105,7 @@ pub struct Broken {
     pub previous: Offer,
     /// Goes when the choice is saved.
     pub will_drop: Option<String>,
-    pub kept: Vec<String>,
+    pub kept: Kept,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,6 +165,12 @@ pub struct Store {
     before: Before,
     /// There is something else of the person's, such as history: without settings this is not the first start.
     others: bool,
+    /// See [`Ready::writes`].
+    pub writes: u64,
+    /// The settings before they were last saved.
+    undo: Option<Document>,
+    /// The person has given up what is being saved: it is not put in the place of the file any more.
+    pub given_up: Arc<AtomicBool>,
 }
 
 impl Store {
@@ -165,6 +181,9 @@ impl Store {
             now: Now::Busy,
             before: Before::Busy,
             others,
+            writes: 0,
+            undo: None,
+            given_up: Arc::default(),
         };
         store.read();
         store
@@ -231,7 +250,7 @@ impl Store {
     }
 
     pub fn state(&self) -> State {
-        let kept = self.kept();
+        let kept = self.kept().ok();
         match &self.now {
             Now::Busy => State::Busy,
             Now::Ready { document, lost, .. } => {
@@ -242,6 +261,7 @@ impl Store {
                     lost: *lost,
                     previous_broken: matches!(self.before, Before::Broken),
                     kept,
+                    writes: self.writes,
                 })
             }
             Now::Broken { why } => State::Broken(Broken {
@@ -251,7 +271,7 @@ impl Store {
                     Before::Busy => Offer::Busy,
                     Before::Good(document) => Offer::From(document.saved()),
                 },
-                will_drop: self.will_drop(&kept),
+                will_drop: kept.as_ref().and_then(|k| self.will_drop(k)),
                 kept,
             }),
         }
@@ -269,8 +289,18 @@ impl Store {
         {
             return Ok(());
         }
-        let new = document.with(self.items, changes, now);
-        self.replace(new)
+        let (old, new) = (document.clone(), document.with(self.items, changes, now));
+        self.replace(new)?;
+        self.undo = Some(old);
+        Ok(())
+    }
+
+    /// Back to what was there before the last [`Store::save`], which was given up as the disk had it already.
+    pub fn take_back(&mut self) -> Result<(), Failure> {
+        match self.undo.take() {
+            Some(old) => self.replace(old),
+            None => Ok(()),
+        }
     }
 
     /// Every setting back to its default (SM-REQ-221). What is not known here is not touched.
@@ -279,7 +309,9 @@ impl Store {
             return Err(Failure::InUse);
         };
         let new = document.with(self.items, &self.all_defaults(), now);
-        self.replace(new)
+        self.replace(new)?;
+        self.undo = None;
+        Ok(())
     }
 
     fn all_defaults(&self) -> Changes {
@@ -308,7 +340,12 @@ impl Store {
             }
             _ => None,
         };
+        // A disk that was busy may have let go of this only now.
+        if self.given_up.load(Ordering::SeqCst) {
+            return Err(Failure::Late);
+        }
         staged.put()?;
+        self.writes += 1;
         // The settings are safe. Without this the one before is an older one, and as good.
         if let Some((staged, document)) = before {
             if staged.put().is_ok() {
@@ -334,16 +371,20 @@ impl Store {
             (Pick::Previous, _) => return Err(ChoiceFailure::NotSaved(Failure::InUse)),
             (Pick::Defaults, _) => Document::empty(),
         };
-        let kept = match why {
-            Why::Gone => None,
-            _ => Some(self.keep().map_err(ChoiceFailure::NotKept)?),
-        };
         let changes = match pick {
             Pick::Previous => Changes::new(),
             Pick::Defaults => self.all_defaults(),
         };
         let new = new.with(self.items, &changes, now);
         let bytes = new.bytes();
+        // The one before may be as long as it can be, and is longer with the time.
+        if bytes.len() as u64 > MOST {
+            return Err(ChoiceFailure::NotSaved(Failure::TooBig));
+        }
+        let kept = match why {
+            Why::Gone => None,
+            _ => Some(self.keep().map_err(ChoiceFailure::NotKept)?),
+        };
         self.folder
             .write(FILE, &bytes)
             .map_err(|e| ChoiceFailure::NotSaved(e.into()))?;
@@ -353,7 +394,7 @@ impl Store {
             lost: false,
         };
         // Only now that the choice is safe.
-        let all = self.kept();
+        let all = self.kept().unwrap_or_default();
         for name in &all[..all.len().saturating_sub(KEPT_MOST)] {
             let _ = self.folder.inner(KEPT).remove(name);
         }
@@ -361,11 +402,11 @@ impl Store {
     }
 
     /// What was kept, the oldest first: by its number, whatever the clock said (SM-REQ-216).
-    fn kept(&self) -> Vec<String> {
-        let mut names = self.folder.inner(KEPT).names().unwrap_or_default();
-        names.retain(|n| number(n).is_some());
+    fn kept(&self) -> io::Result<Vec<String>> {
+        let mut names = self.folder.inner(KEPT).names()?;
+        names.retain(|n| is_kept(n));
         names.sort_by_key(|n| number(n));
-        names
+        Ok(names)
     }
 
     /// The one that is kept already and has the same content as the file.
@@ -386,9 +427,10 @@ impl Store {
         (kept.len() + more > KEPT_MOST).then(|| kept.first().cloned())?
     }
 
-    /// Copies the file to where it is kept, unless the same is there already.
+    /// Copies the file to where it is kept, unless the same is there already. Not when it is not known what is there: one
+    /// of the same number would be lost.
     fn keep(&self) -> Result<String, Failure> {
-        let kept = self.kept();
+        let kept = self.kept()?;
         if let Some(name) = self.same(&kept)? {
             return Ok(name);
         }
@@ -402,20 +444,29 @@ impl Store {
         Ok(name)
     }
 
-    /// Removes all that was kept; how many are left, and why, if some are.
-    pub fn clear_kept(&mut self) -> Result<(), (usize, Failure)> {
+    /// Removes all that was kept, and what is left of a copy that was not finished.
+    pub fn clear_kept(&mut self) -> Result<(), NotCleared> {
         let folder = self.folder.inner(KEPT);
-        let failed: Vec<_> = self
-            .kept()
-            .iter()
-            .filter_map(|n| folder.remove(n).err())
-            .collect();
+        let unknown = |e: io::Error| (None, e.into());
+        let mut all = self.kept().map_err(unknown)?;
+        all.extend(folder.left_over(is_kept).map_err(unknown)?);
+        let failed: Vec<_> = all.iter().filter_map(|n| folder.remove(n).err()).collect();
         let left = failed.len();
         match failed.into_iter().next() {
-            Some(e) => Err((left, e.into())),
+            Some(e) => Err((Some(left), e.into())),
             None => Ok(()),
         }
     }
+}
+
+/// Takes away what a process left that was ended while it wrote.
+pub fn sweep(folder: &Folder) {
+    folder.sweep(|_| true);
+    folder.inner(KEPT).sweep(is_kept);
+}
+
+fn is_kept(name: &str) -> bool {
+    number(name).is_some()
 }
 
 fn number(name: &str) -> Option<u64> {

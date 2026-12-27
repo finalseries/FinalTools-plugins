@@ -7,7 +7,7 @@ use gpui::accesskit::Live;
 use gpui::prelude::*;
 use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
 
-use super::controls::{Kind, Region, CANCEL, CONFIRM};
+use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES};
 use super::*;
 use crate::theme::color;
 
@@ -61,16 +61,12 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 this.settle(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Down, _, cx| this.scroll(px(-48.), cx)))
-            .on_action(cx.listener(|this, _: &Up, _, cx| this.scroll(px(48.), cx)))
-            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
-                this.scroll(-window.viewport_size().height / 2., cx)
-            }))
-            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
-                this.scroll(window.viewport_size().height / 2., cx)
-            }))
-            .on_action(cx.listener(|this, _: &Home, _, cx| this.scroll(px(1e6), cx)))
-            .on_action(cx.listener(|this, _: &End, _, cx| this.scroll(px(-1e6), cx)))
+            .on_action(cx.listener(|this, _: &Down, w, cx| this.scroll(|_| px(-48.), w, cx)))
+            .on_action(cx.listener(|this, _: &Up, w, cx| this.scroll(|_| px(48.), w, cx)))
+            .on_action(cx.listener(|this, _: &PageDown, w, cx| this.scroll(|h| -h / 2., w, cx)))
+            .on_action(cx.listener(|this, _: &PageUp, w, cx| this.scroll(|h| h / 2., w, cx)))
+            .on_action(cx.listener(|this, _: &Home, w, cx| this.scroll(|_| px(1e6), w, cx)))
+            .on_action(cx.listener(|this, _: &End, w, cx| this.scroll(|_| px(-1e6), w, cx)))
             .child(list)
             .child(content)
             .children(question)
@@ -138,6 +134,12 @@ impl Shell {
         if notices.is_empty() {
             return None;
         }
+        // One without a button could not be scrolled to otherwise.
+        let own = self.notices_are_long.then(|| {
+            let mut controls = self.controls.borrow_mut();
+            let handle = controls.part(NOTICES, Region::Notices, cx);
+            handle.tab_stop(self.asking.is_none())
+        });
         let cards = notices.into_iter().map(|notice| {
             let key = notice.key;
             let buttons = notice.does.iter().map(|does| {
@@ -177,9 +179,13 @@ impl Shell {
         let cards = cards.collect::<Vec<_>>();
         Some(
             div()
-                .id("notices")
+                .id(NOTICES)
                 .role(Role::Group)
                 .aria_label(words::NOTICES.text())
+                .when_some(own, |d, own| d.track_focus(&own))
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .focus(|d| d.border_color(color(colors.focus)))
                 .flex_none()
                 // The page stays in sight beside them.
                 .max_h(relative(0.5))
@@ -263,13 +269,6 @@ impl Shell {
     fn question_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let colors = self.colors();
         let asking = self.asking.as_ref()?;
-        let log = self.log.clone().unwrap_or_default();
-        let (files, bytes) = (log.files.to_string(), length(log.bytes));
-        let kept = match &self.settings.state {
-            State::Ready(ready) => ready.kept.len(),
-            State::Broken(broken) => broken.kept.len(),
-            State::Busy => 0,
-        };
         let (title, what, confirm, cancel) = match &asking.question {
             Question::Reset => (
                 words::RESET_ASK,
@@ -279,13 +278,21 @@ impl Shell {
             ),
             Question::ClearLog => (
                 words::LOG_CLEAR_ASK,
-                words::LOG_CLEAR_WHAT.with(&[&files, &bytes]),
+                match &self.log {
+                    Shown::Value(log) => {
+                        words::LOG_CLEAR_WHAT.with(&[&log.files.to_string(), &length(log.bytes)])
+                    }
+                    _ => words::LOG_CLEAR_ALL.text(),
+                },
                 words::LOG_CLEAR,
                 words::CANCEL,
             ),
             Question::ClearKept => (
                 words::KEPT_CLEAR_ASK,
-                words::KEPT_CLEAR_WHAT.with(&[&kept.to_string()]),
+                match self.settings.kept() {
+                    Some(kept) => words::KEPT_CLEAR_WHAT.with(&[&kept.len().to_string()]),
+                    None => words::KEPT_CLEAR_ALL.text(),
+                },
                 words::KEPT_CLEAR,
                 words::CANCEL,
             ),

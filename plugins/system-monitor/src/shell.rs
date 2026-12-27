@@ -21,8 +21,9 @@ use crate::frame::{Area as Place, Frame};
 use crate::mail::Mail;
 use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
-use crate::settings::store::{ChoiceFailure, Failure, Offer, Pick, State, Why};
+use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
 use crate::settings::{Settings, Tell, APPEARANCE, ITEMS};
+use crate::source::Shown;
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
@@ -42,8 +43,8 @@ pub enum Letter {
     Show,
     News(News),
     /// How much there is in the log.
-    Log(Summary),
-    LogCleared(Result<(), (usize, Failure)>),
+    Log(Option<Summary>),
+    LogCleared(Result<(), NotCleared>),
     /// The text for [`Question::CopyInfo`].
     Info(String),
     /// Whether all was kept, before the window closes.
@@ -63,6 +64,8 @@ pub struct Start {
     pub build: u32,
     /// The folder of the data, as people are told of it.
     pub shown_as: String,
+    /// It was made sure that nobody else may read what is in it.
+    pub private: bool,
     pub frame: Option<Frame>,
 }
 
@@ -152,12 +155,13 @@ pub struct Shell {
     elevated: bool,
     build: u32,
     shown_as: String,
+    private: bool,
 
     page: Page,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
-    log: Option<Summary>,
+    log: Shown<Summary>,
     /// The word on what was just done.
     done: Option<SharedString>,
     /// Notices the person has read.
@@ -168,11 +172,14 @@ pub struct Shell {
     said: SharedString,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
+    /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
     closing: bool,
 
     controls: RefCell<Controls>,
     page_scroll: ScrollHandle,
     notices_scroll: ScrollHandle,
+    /// They do not all fit in the last frame.
+    notices_are_long: bool,
     question_scroll: ScrollHandle,
     dressed: Option<bool>,
     #[cfg(feature = "trial")]
@@ -253,10 +260,11 @@ impl Shell {
             elevated: start.elevated,
             build: start.build,
             shown_as: start.shown_as,
+            private: start.private,
             page: *page.unwrap_or(&PAGES[0]),
             broken: HashSet::new(),
             asking: None,
-            log: None,
+            log: Shown::Reading,
             done: None,
             dismissed: HashSet::new(),
             told: HashSet::new(),
@@ -266,6 +274,7 @@ impl Shell {
             controls: RefCell::default(),
             page_scroll: ScrollHandle::new(),
             notices_scroll: ScrollHandle::new(),
+            notices_are_long: false,
             question_scroll: ScrollHandle::new(),
             dressed: None,
             #[cfg(feature = "trial")]
@@ -332,9 +341,7 @@ impl Shell {
     fn read_log(&self) {
         let mail = self.mail.clone();
         std::thread::spawn(move || {
-            if let Some(summary) = diagnostics::summary() {
-                mail.send(Letter::Log(summary));
-            }
+            mail.send(Letter::Log(diagnostics::summary()));
         });
     }
 
@@ -344,6 +351,9 @@ impl Shell {
                 let tell = self.settings.answer(answer);
                 self.tell(tell);
                 self.dress(window);
+                if self.leaves_after_all(window) {
+                    return;
+                }
             }
             Letter::Show => {
                 self.wait_again();
@@ -367,11 +377,14 @@ impl Shell {
                 })
                 .detach();
             }
-            Letter::Log(summary) => self.log = Some(summary),
+            Letter::Log(summary) => {
+                self.log = summary.map_or(Shown::Unavailable, Shown::Value);
+            }
             Letter::LogCleared(result) => {
                 self.done = Some(match result {
                     Ok(()) => words::LOG_CLEARED.text(),
-                    Err((left, why)) => words::LOG_LEFT.with(&[&left.to_string(), &why.why()]),
+                    Err((Some(left), e)) => words::LOG_LEFT.with(&[&left.to_string(), &e.why()]),
+                    Err((None, e)) => words::LOG_NOT_CLEARED.with(&[&e.why()]),
                 });
                 self.read_log();
             }
@@ -407,9 +420,10 @@ impl Shell {
             Tell::Reset(Ok(())) => words::RESET_DONE.text(),
             Tell::Reset(Err(e)) => words::RESET_FAILED.with(&[&e.why()]),
             Tell::KeptCleared(Ok(())) => words::KEPT_CLEARED.text(),
-            Tell::KeptCleared(Err((left, e))) => {
+            Tell::KeptCleared(Err((Some(left), e))) => {
                 words::KEPT_LEFT.with(&[&left.to_string(), &e.why()])
             }
+            Tell::KeptCleared(Err((None, e))) => words::KEPT_NOT_CLEARED.with(&[&e.why()]),
         });
         self.dismissed.remove("done");
     }
@@ -508,14 +522,16 @@ impl Shell {
                 } else {
                     self.dismissed.insert(key);
                 }
+                // The same is something new when it comes again.
+                self.read_out(cx);
             }
+            Does::Retry | Does::Choose(_) if self.closing => {}
             Does::Retry => {
                 let ask = self.settings.save();
                 self.keep(ask);
             }
             Does::Choose(pick) => {
-                let ask = self.settings.choose(pick);
-                self.keep(Some(ask));
+                self.keep(Some(Keep::Choose(pick)));
             }
         }
         cx.notify();
@@ -528,6 +544,9 @@ impl Shell {
     }
 
     fn change(&mut self, item: usize, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let ask = self.settings.change(item, choice);
         self.keep(ask);
         self.dress(window);
@@ -583,18 +602,13 @@ impl Shell {
             return;
         }
         match self.settle(window, cx) {
-            Some(Question::Reset) => {
-                let ask = self.settings.reset();
-                self.keep(Some(ask));
-            }
+            Some(Question::Reset) if self.closing => {}
+            Some(Question::Reset) => self.keep(Some(Keep::Reset)),
             Some(Question::ClearLog) => {
                 let mail = self.mail.clone();
                 std::thread::spawn(move || mail.send(Letter::LogCleared(diagnostics::clear())));
             }
-            Some(Question::ClearKept) => {
-                let ask = self.settings.clear_kept();
-                self.keep(Some(ask));
-            }
+            Some(Question::ClearKept) => self.keep(Some(Keep::ClearKept)),
             Some(Question::CopyInfo(text)) => {
                 self.done = Some(match crate::clipboard_text::copy(&text) {
                     Ok(()) => words::INFO_COPIED.text(),
@@ -633,9 +647,14 @@ impl Shell {
         }
         let mail = self.mail.clone();
         std::thread::spawn(move || {
-            let log = diagnostics::summary().unwrap_or_default();
-            lines.push(words::INFO_LOG.with(&[&log.files.to_string(), &length(log.bytes)]));
-            lines.push(diagnostics::last().unwrap_or_default().into());
+            match diagnostics::summary().zip(diagnostics::last()) {
+                Some((log, last)) => {
+                    let (files, bytes) = (log.files.to_string(), length(log.bytes));
+                    lines.push(words::INFO_LOG.with(&[&files, &bytes]));
+                    lines.push(last.into());
+                }
+                None => lines.push(words::INFO_NO_LOG.text()),
+            }
             mail.send(Letter::Info(lines.join("\n")));
         });
     }
@@ -680,13 +699,37 @@ impl Shell {
     fn kept(&mut self, result: Result<(), Failure>, window: &mut Window, cx: &mut Context<Self>) {
         self.closing = false;
         match result {
-            Ok(()) => self.close(window),
+            // By the answer that came before this one.
+            _ if !self.settings.has_changes() => self.close(window),
+            // It was not the last of them.
+            Ok(()) => drop(self.may_close(window, cx)),
             Err(failure) => {
                 self.settings.failure = Some(failure);
                 self.settle(window, cx);
                 self.ask(Question::Leave(failure), window, cx);
             }
         }
+    }
+
+    /// The disk was late, and answers while the person is asked whether to give the changes up. Once they are kept there
+    /// is nothing to ask any more, and the window closes. Whether it does.
+    fn leaves_after_all(&mut self, window: &mut Window) -> bool {
+        let Some(Asking {
+            question: Question::Leave(why),
+            ..
+        }) = &mut self.asking
+        else {
+            return false;
+        };
+        if !self.settings.has_changes() {
+            self.close(window);
+            return true;
+        }
+        if let Some(now) = self.settings.failure.filter(|f| f != why) {
+            *why = now;
+            self.wait_again();
+        }
+        false
     }
 
     fn close(&mut self, window: &mut Window) {
@@ -710,14 +753,18 @@ impl Shell {
         cx.notify();
     }
 
-    /// Moves what is shown by so much, wherever the keyboard is: the question if there is one, or the page.
-    fn scroll(&self, by: Pixels, cx: &mut Context<Self>) {
+    /// Moves what is shown by so much, given its height: the question if there is one, what is told at the top if the
+    /// keyboard is there and not all of it fits, or else the page.
+    fn scroll(&self, by: impl Fn(Pixels) -> Pixels, window: &Window, cx: &mut Context<Self>) {
+        let is_at_notices = self.controls.borrow().region(window) == Some(Region::Notices);
         let handle = match self.asking {
             Some(_) => &self.question_scroll,
+            None if is_at_notices && self.notices_are_long => &self.notices_scroll,
             None => &self.page_scroll,
         };
         let mut offset = handle.offset();
-        offset.y = (offset.y + by).clamp(-handle.max_offset().y, px(0.));
+        offset.y =
+            (offset.y + by(handle.bounds().size.height)).clamp(-handle.max_offset().y, px(0.));
         handle.set_offset(offset);
         cx.notify();
     }

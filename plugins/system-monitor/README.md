@@ -22,20 +22,20 @@
 | Tab、Shift+Tab | 走过所有可以操作的项目 |
 | 空白键、Enter | 按下目前的项目，放开按键时才动作 |
 | Esc | 在确认框里等于「取消」 |
-| 上、下、Page Up、Page Down、Home、End | 滚动目前的页面或确认框 |
+| 上、下、Page Up、Page Down、Home、End | 滚动目前的页面或确认框；焦点在顶端的说明上时，滚动那些说明 |
 
 确认框默认停在「取消」，出现后 500 毫秒内的确认不算数。
 
 ## 数据与隐私
 
-全部放在 `%LOCALAPPDATA%\SystemMonitor`，只有你的 Windows 账号可以读取，没有加密。
+全部放在 `%LOCALAPPDATA%\SystemMonitor`，没有加密。文件夹设为只有你的 Windows 账号可以使用；没能确认这一点时，「隐私」页会说明。
 
 | 文件 | 内容 |
 | --- | --- |
 | `settings.json`、`settings.previous.json` | 设置，以及上一份可用的设置 |
 | `window.json` | 窗口的大小、位置与上次的页面 |
 | `log\` | 诊断记录，合计不超过 10 MB |
-| `running-*` | 正在运行的标记，正常关闭时删除 |
+| `running-*` | 正在运行的标记：自己与打开它的 FinalTools 的进程编号和开始时间，正常关闭时删除 |
 | `kept\` | 保留的原件：无法辨认的设置，最多 3 份 |
 
 - 不连接网络，也不接受连接。

@@ -71,6 +71,7 @@ fn open(exe: &Path, seconds: u64) {
 }
 
 fn start(exe: &Path, times: usize) {
+    assert!(times >= 2, "the first is not counted: at least 2");
     let mut all = Vec::new();
     for n in 0..times {
         // Of its own: Windows may not have got rid of the one before when the graphics driver is busy.
@@ -84,12 +85,19 @@ fn start(exe: &Path, times: usize) {
             .unwrap()
             .as_micros();
         let (run, _) = Run::open(exe, Record::Empty);
+        let end = Instant::now() + Duration::from_secs(60);
         let ready = loop {
             let said = std::fs::read_to_string(folder.join("ready.txt")).unwrap_or_default();
             match said.trim().parse::<u128>() {
-                Ok(ready) => break ready,
+                Ok(ready) => break Some(ready),
+                Err(_) if Instant::now() > end => break None,
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
+        };
+        let Some(ready) = ready else {
+            drop(run);
+            let _ = std::fs::remove_dir_all(&folder);
+            panic!("start {n}: no second frame in a minute. Is it one for tests?");
         };
         // The first one is not counted: the libraries come from the disk.
         if n > 0 {

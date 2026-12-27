@@ -76,6 +76,7 @@ impl Stage {
             elevated: false,
             build: 26100,
             shown_as: "data".into(),
+            private: true,
             frame: Some(Frame {
                 area: Place::default(),
                 maximized: false,
@@ -340,6 +341,80 @@ fn a_change_just_made_is_kept_without_a_question(cx: &mut TestAppContext) {
     assert_eq!(stage.saved(), [1, 0]);
 }
 
+/// A disk that holds the new content back until it is let go of.
+fn late_disk(stage: &Stage) -> (std::sync::mpsc::Sender<()>, Folder) {
+    let (go, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let folder = Folder::with_fault(&stage.temp.0, move |step, name| {
+        if step == Step::Write && name == FILE {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(20));
+        }
+        None
+    });
+    (go, folder)
+}
+
+fn start_late<'a>(
+    stage: &Stage,
+    cx: &'a mut TestAppContext,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    Entity<Shell>,
+    &'a mut VisualTestContext,
+) {
+    let (go, folder) = late_disk(stage);
+    let (shell, cx) = stage.start_with(cx, |start| {
+        let (to, of) = (start.mail.clone(), folder.clone());
+        let keeper = Keeper::start(
+            move || Store::open(of, &ITEMS, false),
+            move |a| to.send(Letter::Keeper(a)),
+        );
+        start.ending = Arc::new(Ending::new(folder, keeper, OWN, None));
+    });
+    shell.update_in(cx, |s, window, cx| {
+        s.change(APPEARANCE, 2, window, cx);
+        assert!(!s.may_close(window, cx));
+        // Nothing would say whether this one was kept.
+        s.change(INTERVAL, 1, window, cx);
+        assert_eq!(s.settings.value(INTERVAL), 0);
+    });
+    until(&shell, cx, |s| s.asking.is_some());
+    assert_eq!(asks(&shell, cx), Some(Question::Leave(Failure::Late)));
+    (go, shell, cx)
+}
+
+#[gpui::test]
+fn what_is_given_up_while_the_disk_is_late_is_not_kept_after_all(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (go, shell, cx) = start_late(&stage, cx);
+    wait();
+    key(cx, "tab");
+    assert_eq!(at(&shell, cx), controls::CONFIRM);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(go);
+    });
+    key(cx, "enter");
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(stage.saved(), [0, 0]);
+}
+
+#[gpui::test]
+fn what_a_late_disk_keeps_after_all_needs_no_answer(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (go, _shell, cx) = start_late(&stage, cx);
+    drop(go);
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.cx.windows().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cx.cx.windows().is_empty());
+    assert_eq!(stage.saved(), [2, 0]);
+}
+
 #[gpui::test]
 fn settings_that_cannot_be_read_lock_until_there_is_a_choice(cx: &mut TestAppContext) {
     let stage = Stage::new();
@@ -402,10 +477,58 @@ fn an_administrator_opens_no_folder(cx: &mut TestAppContext) {
     let (shell, cx) = stage.start_with(cx, |s| s.elevated = true);
     press(&shell, cx, "log-open");
     let done = shell.update(cx, |s, _| s.done.clone());
-    assert_eq!(
-        done,
-        Some(words::OPEN_FOLDER_ADMINISTRATOR.with(&[r"data\log"]))
-    );
+    let told = words::OPEN_FOLDER_ADMINISTRATOR.with(&[r"data\log"]);
+    assert_eq!(done.as_ref(), Some(&told));
+
+    // Read away and done again, it is read out again.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let first = shell.update(cx, |s, _| s.said.clone());
+    assert_eq!(first, told);
+    press(&shell, cx, "done-dismiss");
+    press(&shell, cx, "log-open");
+    let second = shell.update(cx, |s, _| s.said.clone());
+    assert!(second != first && told == second.trim(), "{second:?}");
+}
+
+/// Two notices without a button, in a window that is too small for them.
+#[gpui::test]
+fn the_keyboard_gets_to_all_that_is_told(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let odd = r#"{"format":1,"items":{"appearance":"odd","interval":"odd"}}"#;
+    std::fs::write(stage.temp.0.join(FILE), odd).unwrap();
+    let (shell, cx) = stage.start_with(cx, |start| start.look.text = 2.);
+    cx.simulate_resize(gpui::size(px(640.), px(240.)));
+    next_frame(&shell, cx);
+    next_frame(&shell, cx);
+    let (notices, page) =
+        shell.update(cx, |s, _| (s.notices_scroll.clone(), s.page_scroll.clone()));
+    assert!(notices.max_offset().y > px(0.), "they do not fit");
+    tab_to(&shell, cx, controls::NOTICES);
+    key(cx, "end");
+    assert_eq!(notices.offset().y, -notices.max_offset().y);
+    assert_eq!(page.offset().y, px(0.));
+    key(cx, "home");
+    assert_eq!(notices.offset().y, px(0.));
+    tab_to(&shell, cx, Page::Settings.key());
+    key(cx, "end");
+    assert_eq!(notices.offset().y, px(0.));
+    assert!(page.offset().y < px(0.));
+}
+
+#[gpui::test]
+fn what_is_not_known_is_not_said_to_be_nothing(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    until(&shell, cx, |s| s.log == Shown::Unavailable);
+    press(&shell, cx, "log-clear");
+    wait();
+    key(cx, "tab");
+    key(cx, "enter");
+    until(&shell, cx, |s| s.done.is_some());
+    let done = shell.update(cx, |s, _| s.done.clone()).unwrap();
+    let late = words::LOG_NOT_CLEARED.with(&[&words::WHY_LATE.text()]);
+    assert_eq!(done, late, "it is not said to be cleared");
 }
 
 #[cfg(feature = "trial")]

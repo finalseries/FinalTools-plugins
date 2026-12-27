@@ -3,7 +3,7 @@
 use std::panic::Location;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::ToPlugin;
@@ -20,7 +20,7 @@ use crate::frame::{place, Frame};
 use crate::mail::Mail;
 use crate::running::{self, Before};
 use crate::settings::keeper::{Answer, Keeper};
-use crate::settings::store::{State, Store};
+use crate::settings::store::{self, State, Store};
 use crate::settings::{Settings, ITEMS};
 use crate::shell::{self, Letter, Shell, Start};
 use crate::system::{self, Instance, Look};
@@ -110,6 +110,9 @@ pub fn run() {
     let shown = match system::claim(&instance()) {
         Instance::First(shown) => shown,
         Instance::Told => return,
+        Instance::NotTold => {
+            return system::explain(&words::NAME.text(), &words::OPEN_ALREADY.text());
+        }
     };
     let mail = Mail::default();
     let _ = SHOWN.set(mail.clone());
@@ -119,7 +122,8 @@ pub fn run() {
 
     // A folder that cannot be made is told of when something is to be kept in it.
     let _ = system::make_private(folder.path(), &OWN);
-    folder.sweep();
+    let private = system::is_private(folder.path());
+    store::sweep(&folder);
     diagnostics::start(folder.inner(diagnostics::FOLDER));
     note(Event::Started);
     let before = running::look(&folder, system::runs);
@@ -128,26 +132,14 @@ pub fn run() {
     }
 
     // The window waits a moment for the settings, so that it does not first come up in other colours, and no longer.
-    let (tx, first) = channel();
-    let first_tx = Mutex::new(Some(tx));
     let to = mail.clone();
     let of = folder.clone();
-    let keeper = Keeper::start(
-        move || Store::open(of, &ITEMS, false),
-        move |answer| {
-            let first = first_tx.lock().ok().and_then(|mut f| f.take());
-            let left = match first {
-                Some(first) => first.send(answer).err().map(|e| e.0),
-                None => Some(answer),
-            };
-            left.into_iter().for_each(|a| to.send(Letter::Keeper(a)));
-        },
-    );
-    let state = match first.recv_timeout(Duration::from_secs(1)) {
-        Ok(Answer::State(state)) => state,
+    let (tell, first) = first_apart(move |answer| to.send(Letter::Keeper(answer)));
+    let keeper = Keeper::start(move || Store::open(of, &ITEMS, false), tell);
+    let state = match first(Duration::from_secs(1)) {
+        Some(Answer::State(state)) => state,
         _ => State::Busy,
     };
-    drop(first);
     if !matches!(state, State::Ready(_)) {
         let code = i32::from(matches!(state, State::Broken(_)));
         note(Event::SettingsNotRead(code));
@@ -171,6 +163,7 @@ pub fn run() {
         elevated: is_elevated(),
         build,
         shown_as,
+        private,
         frame: Frame::read(&folder),
     };
     let platform = gpui_platform_windows::WindowsPlatform::new(false);
@@ -191,6 +184,37 @@ pub fn run() {
     if let Some(ending) = ENDING.get() {
         ending.finish(End::Window);
     }
+}
+
+/// The way for the answers of another thread, and one to wait for the first of them. If that takes too long it goes to
+/// `rest` like all others: each comes to the one or the other.
+fn first_apart<T: Send + 'static>(
+    rest: impl Fn(T) + Send + 'static,
+) -> (
+    impl Fn(T) + Send + 'static,
+    impl FnOnce(Duration) -> Option<T>,
+) {
+    let (tx, rx) = channel();
+    let way = Arc::new(Mutex::new(Some(tx)));
+    let own = way.clone();
+    let tell = move |answer| {
+        // Held until it is sent, so that whoever takes the way from here finds what was sent on it.
+        let mut way = own.lock().unwrap_or_else(PoisonError::into_inner);
+        match way.take() {
+            Some(first) => drop(first.send(answer)),
+            None => {
+                drop(way);
+                rest(answer);
+            }
+        }
+    };
+    let wait = move |limit| {
+        rx.recv_timeout(limit).ok().or_else(|| {
+            way.lock().unwrap_or_else(PoisonError::into_inner).take();
+            rx.try_recv().ok()
+        })
+    };
+    (tell, wait)
 }
 
 /// The folder of the program's data, and as people are told of it: without the account's name in it.
@@ -281,4 +305,25 @@ fn open(start: Start, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_answer_is_never_lost_however_late_it_is() {
+        for n in 0..2000 {
+            let (to, rest) = channel();
+            let (tell, first) = first_apart(move |n| to.send(n).unwrap());
+            let answers = std::thread::spawn(move || {
+                tell(n);
+                tell(n + 1);
+            });
+            let first = first(Duration::from_micros(n % 50));
+            answers.join().unwrap();
+            let all: Vec<_> = first.into_iter().chain(rest.try_iter()).collect();
+            assert_eq!(all, [n, n + 1]);
+        }
+    }
 }
