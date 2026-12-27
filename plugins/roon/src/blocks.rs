@@ -213,12 +213,10 @@ fn left(zone: &Zone, progress: Option<Progress>) -> Option<Node> {
 }
 
 /// What a row of a place starts with: a dot where it plays now, and the name.
-fn place(name: String, on: bool, click: Option<Click>) -> [Node; 2] {
+fn place(name: String, on: bool) -> [Node; 2] {
     let dot = text(if on { "•" } else { "" }, Style::Strong).fixed(8);
     let style = if on { Style::Strong } else { Style::Body };
-    let mut name = text(name, style).fixed(80);
-    name.click = click;
-    [dot, name]
+    [dot, text(name, style).fixed(80)]
 }
 
 /// How loud it is, as wide in every row.
@@ -243,14 +241,14 @@ fn row(children: impl IntoIterator<Item = Node>) -> Node {
     Node::row(6, children.into_iter().collect()).high(28)
 }
 
-/// Every output that plays it, and every other zone: a press on its name shows what plays there, or takes the music there.
+/// Every output that plays it, and every other zone, with what can be done there.
 fn rooms(player: &Player, zone: &Zone) -> Node {
     let mut rows = vec![];
     let mut ids = HashSet::new();
     let alone = zone.outputs.len() < 2;
     for output in zone.outputs.iter().filter(|o| ids.insert(&o.id)) {
         let id = &output.id;
-        let name = place(named(&output.name, "未命名设备"), true, None);
+        let name = place(named(&output.name, "未命名设备"), true);
         let volume = volume(output, item_id("o", id), |what| item_id(what, id));
         let part = (!alone).then(|| capsule("移出", press("part", id)));
         rows.push(row(name.into_iter().chain(volume).chain(part)));
@@ -265,23 +263,25 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
     for other in others.filter(|z| ids.insert(&z.id)).take(MAX_ITEMS) {
         let id = &other.id;
         let plays = other.state == State::Playing;
-        let click = match plays {
-            true => Some(press("show", id)),
-            false => (zone.queue != Some(0)).then(|| press("move", id)),
-        };
-        let name = place(named(&other.name, "未命名区域"), false, click.clone());
-        let mut children = Vec::from(name);
+        let mut children = Vec::from(place(named(&other.name, "未命名区域"), false));
+        let moves = !plays && zone.queue != Some(0);
+        let mut joins = false;
         match &other.outputs[..] {
             [one] => {
+                joins = joinable.iter().any(|j| j.1.id == one.id);
                 children.extend(volume(one, item_id("z", id), |what| {
                     item_id(&format!("z{what}"), id)
                 }));
-                if joinable.iter().any(|j| j.1.id == one.id) {
-                    children.push(capsule("一起播放", press("join", id)));
+                // With two buttons there is no room for the number as well.
+                if joins && moves && one.volume.as_ref().is_some_and(|v| v.part().is_some()) {
+                    children.pop();
                 }
             }
             _ => children.push(text("", Style::Small).fill()),
         }
+        // Taking the music elsewhere is never a press on a name, which is easily made by mistake.
+        children.extend(joins.then(|| capsule("一起播放", press("join", id))));
+        children.extend(moves.then(|| capsule("转到这里", press("move", id))));
         rows.push(row(children));
         if plays {
             let song = other.playing.as_ref().and_then(|p| p.lines.line1.as_ref());
@@ -289,10 +289,10 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
                 Some(song) => cut(&format!("正在播放「{song}」"), 200),
                 None => "正在播放".into(),
             };
-            let mut says = text(says, Style::Small).fill();
-            says.click = click;
+            let says = text(says, Style::Small).fill();
             let blank = text("", Style::Small).fixed(8);
-            rows.push(Node::row(6, vec![blank, says]).high(18));
+            let show = capsule("切换", press("show", id));
+            rows.push(Node::row(6, vec![blank, says, show]).high(24));
         }
     }
     let id = "rooms-list".into();
@@ -534,6 +534,12 @@ mod tests {
         assert!(all.offers_press("move-z2") && !all.offers_press("show-z2"));
         assert!(all.offers_press("show-z3") && !all.offers_press("move-z3"));
         assert!(texts(&all).contains(&"正在播放「歌」".into()));
+        // Only what says so takes the music elsewhere.
+        all.root.visit(&mut |n| {
+            if matches!(&n.click, Some(Click::Press(id)) if id == "move-z2") {
+                assert!(matches!(&n.kind, Kind::Capsule { text } if text == "转到这里"));
+            }
+        });
         let done = does(&mut p, &orders, set("z-z2", 100));
         assert!(
             matches!(&done[..], [Order::Volume { output, to, .. }] if output == "o2" && *to == 10.0),
