@@ -261,6 +261,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
         pages: cuts.iter().map(|_| Vec::new()).collect(),
         pictures: Vec::new(),
     };
+    let mut media = editor.media_reader();
     let ends = ends(&rows, &cuts);
     let on = |y: f32| on(&cuts, y);
     let down = |n: usize| cuts[n].page.top - cuts[n].at;
@@ -292,8 +293,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
                 let nth = rels.iter().position(|r| *r == shot.rel);
                 let nth = nth.unwrap_or_else(|| {
                     // One that is not in the file is none that can be drawn either.
-                    let bytes = editor.media(&shot.rel).map(|m| m.1.to_vec());
-                    out.pictures.push(bytes.unwrap_or_default());
+                    out.pictures.push(media(&shot.rel).unwrap_or_default());
                     rels.push(shot.rel.clone());
                     rels.len() - 1
                 });
