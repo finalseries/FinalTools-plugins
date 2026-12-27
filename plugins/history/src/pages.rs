@@ -57,8 +57,25 @@ pub struct Hit<'a> {
 
 impl Pages {
     pub fn new(read: Vec<(Source, Option<Vec<Visit>>)>) -> Pages {
-        let mut all = Pages::default();
-        let mut places: HashMap<String, usize> = HashMap::new();
+        // Number pages in order of first appearance. The map only borrows the addresses and can go away before
+        // we move them into the pages. Histories can overlap, so size the map for the largest one to start with.
+        let histories = read.iter().filter_map(|(_, visits)| visits.as_ref());
+        let sizes = histories.clone().map(Vec::len);
+        let mut places: HashMap<&str, usize> =
+            HashMap::with_capacity(sizes.clone().max().unwrap_or(0));
+        let mut order = Vec::with_capacity(sizes.sum());
+        for visit in histories.flatten() {
+            let next = places.len();
+            order.push(*places.entry(&visit.url).or_insert(next));
+        }
+        let count = places.len();
+        drop(places);
+
+        let mut all = Pages {
+            pages: Vec::with_capacity(count),
+            ..Pages::default()
+        };
+        let mut order = order.into_iter();
         for (source, (about, visits)) in read.into_iter().enumerate() {
             all.sources.push(about);
             let Some(visits) = visits else {
@@ -72,17 +89,17 @@ impl Pages {
                     time,
                     count,
                 } = visit;
-                let at = *places.entry(url).or_insert_with_key(|url| {
-                    let (address, tail) = searched(url);
+                let at = order.next().expect("one page number per visit");
+                if at == all.pages.len() {
+                    let (address, tail) = searched(&url);
                     all.pages.push(Page {
-                        url: url.clone(),
-                        essence: essence(url),
-                        visits: Vec::new(),
+                        essence: essence(&url),
+                        url,
+                        visits: Vec::with_capacity(1),
                         tail: address.len(),
                         address: address + &tail,
                     });
-                    all.pages.len() - 1
-                });
+                }
                 all.pages[at].visited(source, title, time, count);
             }
         }
@@ -377,6 +394,43 @@ pub mod tests {
             pages.find("", 25, 0, |s| s.browser.name == "Chrome").len(),
             0
         );
+    }
+
+    #[test]
+    fn pages_keep_their_first_position_across_revisits_and_missing_histories() {
+        let first = "https://z/İΣ?key=%E4%BD%A0";
+        let second = "https://b/";
+        let third = "https://a/";
+        let pages = Pages::new(vec![
+            (
+                source("Firefox", "work"),
+                Some(vec![
+                    visit(first, "Work", 10),
+                    visit(second, "B", 30),
+                    Visit {
+                        count: 7,
+                        ..visit(first, "", 30)
+                    },
+                ]),
+            ),
+            (source("Edge", ""), None),
+            (source("Chrome", ""), Some(vec![])),
+            (
+                source("Firefox", "home"),
+                Some(vec![visit(third, "A", 30), visit(first, "Home", 30)]),
+            ),
+        ]);
+        assert_eq!(pages.failed, [1]);
+        assert_eq!(found(&pages, ""), [first, second, third]);
+        let page = &pages.pages[0];
+        let visits = page.visits.iter().map(|v| (v.source, v.time, v.count));
+        assert!(visits.eq([(0, 30, 7), (3, 30, 1)]));
+        assert_eq!(page.address, "z/i\u{307}ς?key=你");
+        assert_eq!(&page.address[page.tail..], "?key=你");
+        let all = pages.find("", 0, 0, |_| true);
+        assert_eq!((all[0].source, all[0].title), (0, "Home"));
+        let work = pages.find("", 0, 0, |s| s.profile == "work");
+        assert_eq!(work[0].title, "Work");
     }
 
     #[test]
