@@ -80,9 +80,9 @@ fn the_first_start_has_defaults_and_writes_nothing() {
 fn what_is_saved_is_there_again_and_the_one_before_beside_it() {
     let temp = Temp::new();
     twice(&temp);
-    assert_eq!(ready(&open(&temp)).values, [2, 0]);
+    assert_eq!(ready(&open(&temp)).values[..2], [2, 0]);
     let previous = Document::read(&bytes(&temp, PREVIOUS)).unwrap();
-    assert_eq!(previous.values(&ITEMS).0, [1, 0]);
+    assert_eq!(previous.values(&ITEMS).0[..2], [1, 0]);
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn a_full_disk_changes_nothing() {
             2,
             "nothing is left over"
         );
-        assert_eq!(ready(&store).values, [2, 0]);
+        assert_eq!(ready(&store).values[..2], [2, 0]);
     }
 }
 
@@ -138,7 +138,7 @@ fn a_file_another_program_holds_is_busy_and_then_read() {
     assert!(store.choose(Pick::Defaults, 0).is_err());
     drop(held);
     assert!(store.retry());
-    assert_eq!(ready(&store).values, [2, 0]);
+    assert_eq!(ready(&store).values[..2], [2, 0]);
 }
 
 #[test]
@@ -175,9 +175,12 @@ fn going_back_to_the_one_before_keeps_the_original() {
     let original = store.choose(Pick::Previous, 5).unwrap().unwrap();
     assert_eq!(original, r"kept\settings-000001.json");
     assert_eq!(bytes(&temp, &original), half);
-    assert_eq!(ready(&store).values, [1, 0]);
+    assert_eq!(ready(&store).values[..2], [1, 0]);
     let again = open(&temp);
-    assert_eq!((ready(&again).values, kept(&again).len()), (vec![1, 0], 1));
+    assert_eq!(
+        (&ready(&again).values[..2], kept(&again).len()),
+        (&[1, 0][..], 1)
+    );
 }
 
 #[test]
@@ -190,7 +193,7 @@ fn choosing_the_defaults_keeps_the_original_and_the_one_before() {
     let kept = store.choose(Pick::Defaults, 5).unwrap().unwrap();
     assert_eq!(bytes(&temp, &kept), half);
     assert_eq!(bytes(&temp, PREVIOUS), previous);
-    assert_eq!(ready(&open(&temp)).values, [0, 0]);
+    assert_eq!(ready(&open(&temp)).values[..2], [0, 0]);
 }
 
 #[test]
@@ -216,7 +219,7 @@ fn a_choice_that_fails_changes_nothing_and_keeps_the_original_once() {
     let mut store = open(&temp);
     store.choose(Pick::Previous, 0).unwrap();
     let kept = kept(&store);
-    assert_eq!((ready(&store).values, kept.len()), (vec![1, 0], 1));
+    assert_eq!((&ready(&store).values[..2], kept.len()), (&[1, 0][..], 1));
     assert_eq!(bytes(&temp, &format!(r"{KEPT}\{}", kept[0])), half);
 }
 
@@ -260,7 +263,7 @@ fn the_oldest_of_four_goes_when_the_choice_is_saved() {
     store.clear_kept().unwrap();
     assert!(kept(&store).is_empty() && !half_kept.exists());
     assert!(temp.0.join(KEPT).join("note.txt").exists());
-    assert_eq!(ready(&open(&temp)).values, [0, 0]);
+    assert_eq!(ready(&open(&temp)).values[..2], [0, 0]);
 }
 
 #[test]
@@ -315,14 +318,18 @@ fn what_is_taken_back_is_as_it_was() {
         .unwrap()
         .contains(r#""often""#));
     store.take_back(0).unwrap();
-    assert_eq!(ready(&open(&temp)).values, [2, 0], "once");
+    assert_eq!(ready(&open(&temp)).values[..2], [2, 0], "once");
 
     let known = ready(&store).writes;
     change(&mut store, INTERVAL, 2);
     store.heard(known + 1);
     change(&mut store, APPEARANCE, 1);
     store.take_back(known + 1).unwrap();
-    assert_eq!(ready(&open(&temp)).values, [2, 2], "only what is not known");
+    assert_eq!(
+        ready(&open(&temp)).values[..2],
+        [2, 2],
+        "only what is not known"
+    );
 }
 
 #[test]
@@ -365,11 +372,11 @@ fn a_megabyte_is_read_and_more_is_not_written() {
     assert_eq!(text.len() as u64, MOST);
     fs::write(temp.0.join(FILE), &text).unwrap();
     let mut store = open(&temp);
-    assert_eq!(ready(&store).values, [2, 0]);
+    assert_eq!(ready(&store).values[..2], [2, 0]);
     let failed = store.save(&Changes::from([(INTERVAL, 2)]), 0);
     assert_eq!(failed, Err(Failure::TooBig));
     assert_eq!(bytes(&temp, FILE), text.as_bytes());
-    assert_eq!(ready(&store).values, [2, 0]);
+    assert_eq!(ready(&store).values[..2], [2, 0]);
 }
 
 /// It would be longer than what can be read again.
@@ -419,7 +426,7 @@ fn missing_settings_are_the_first_start_only_without_the_rest() {
         Ok(None),
         "there is nothing to keep"
     );
-    assert_eq!(ready(&store).values, [1, 0]);
+    assert_eq!(ready(&store).values[..2], [1, 0]);
 
     fs::remove_file(temp.0.join(FILE)).unwrap();
     fs::remove_file(temp.0.join(PREVIOUS)).unwrap();
@@ -440,7 +447,7 @@ fn a_reset_leaves_what_is_not_known_and_can_be_read_again() {
     let mut store = open(&temp);
     store.reset(3).unwrap();
     let ready = ready(&open(&temp));
-    assert_eq!((ready.values, ready.invalid), (vec![0, 0], vec![]));
+    assert_eq!((ready.values, ready.invalid), (defaults(&ITEMS), vec![]));
     assert!(String::from_utf8(bytes(&temp, FILE))
         .unwrap()
         .contains(r#""later":2"#));
@@ -456,13 +463,13 @@ fn a_clock_ten_years_off_changes_nothing() {
         .unwrap();
     store.save(&Changes::from([(APPEARANCE, 2)]), -TEN).unwrap();
     let file = bytes(&temp, FILE);
-    assert_eq!(ready(&open(&temp)).values, [2, 0]);
+    assert_eq!(ready(&open(&temp)).values[..2], [2, 0]);
     assert_eq!(bytes(&temp, FILE), file);
     halve(&temp);
     let mut store = open(&temp);
     assert_eq!(broken(&store).previous, Offer::From(Some(TEN * 6)));
     store.choose(Pick::Previous, 0).unwrap();
-    assert_eq!(ready(&store).values, [1, 0]);
+    assert_eq!(ready(&store).values[..2], [1, 0]);
 }
 
 /// A version with one setting more reads the file of the one before it (SM-EDGE-201).
@@ -505,5 +512,5 @@ fn a_new_setting_has_its_default() {
     let temp = Temp::new();
     twice(&temp);
     let ready = ready(&Store::open(Folder::new(&temp.0), &MORE, false));
-    assert_eq!((ready.values, ready.invalid), (vec![1, 1], vec![]));
+    assert_eq!((&ready.values[..2], ready.invalid), (&[1, 1][..], vec![]));
 }

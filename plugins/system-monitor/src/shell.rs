@@ -4,10 +4,9 @@
 
 mod controls;
 mod pages;
+mod processes;
 #[cfg(feature = "trial")]
 mod trial;
-// Until the pages of 04 and 06 are there only the one for tests has values to show.
-#[cfg(feature = "trial")]
 mod values;
 mod view;
 
@@ -25,16 +24,17 @@ use crate::mail::Mail;
 use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
-use crate::settings::{Settings, Tell, APPEARANCE, ITEMS};
+use crate::settings::{Settings, Tell, APPEARANCE, COLUMN, ITEMS};
 use crate::source::{Lack, Shown};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
 use controls::{Controls, Region};
+use processes::{CommandLine, Copied, NotCopied, Processes};
 
 actions!(
     system_monitor,
-    [Next, Previous, Dismiss, Down, Up, PageDown, PageUp, Home, End]
+    [Next, Previous, Dismiss, Find, CopyThis, Down, Up, PageDown, PageUp, Home, End]
 );
 
 /// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
@@ -50,6 +50,12 @@ pub enum Letter {
     LogCleared(Result<(), NotCleared>),
     /// The text for [`Question::CopyInfo`].
     Info(String),
+    /// Something may have come for the page of processes.
+    Processes,
+    Copied(Result<Copied, NotCopied>),
+    CommandCopied(bool),
+    /// Whether the place of a file was shown.
+    Place(Result<(), system::NoPlace>),
     /// Whether all was kept, before the window closes.
     Kept(Result<(), Failure>),
     #[cfg(feature = "trial")]
@@ -79,6 +85,7 @@ pub enum Page {
     /// Every value there is, as it was read.
     #[cfg(feature = "trial")]
     All,
+    Processes,
     Settings,
     Privacy,
     About,
@@ -90,6 +97,7 @@ pub const PAGES: &[Page] = &[
     Page::Trial,
     #[cfg(feature = "trial")]
     Page::All,
+    Page::Processes,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -102,6 +110,7 @@ impl Page {
             Page::Trial => words::trial::TRIAL,
             #[cfg(feature = "trial")]
             Page::All => words::trial::ALL_VALUES,
+            Page::Processes => words::PROCESSES,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -115,6 +124,7 @@ impl Page {
             Page::Trial => "page-trial",
             #[cfg(feature = "trial")]
             Page::All => "page-all",
+            Page::Processes => "page-processes",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -130,6 +140,8 @@ enum Question {
     ClearKept,
     /// With all of the text that will be in the clipboard.
     CopyInfo(SharedString),
+    /// With what was shown when it was asked (SM-EDGE-411).
+    CopyCommand(CommandLine),
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
 }
@@ -170,6 +182,9 @@ pub struct Shell {
     private: bool,
 
     page: Page,
+    /// The window is only in the task bar.
+    minimized: bool,
+    processes: Processes,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -215,17 +230,26 @@ fn length(bytes: u64) -> String {
     }
 }
 
+/// Moves what is scrolled there by so much, given its height.
+fn scroll_by(handle: &ScrollHandle, by: impl Fn(Pixels) -> Pixels) {
+    let mut offset = handle.offset();
+    offset.y = (offset.y + by(handle.bounds().size.height)).clamp(-handle.max_offset().y, px(0.));
+    handle.set_offset(offset);
+}
+
 impl Shell {
     pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         let mail = start.mail;
         if let Some(own) = system::handle(window) {
             let to = mail.clone();
             let ending = start.ending.clone();
+            let was_minimized = std::cell::Cell::new(false);
             system::listen(own, move |news| match news {
                 // Now: the process may be ended as soon as this returns.
                 News::SessionEnds => ending.finish(Ended::Session),
                 News::SessionStays => ending.stay(),
-                News::Look => to.send(Letter::News(news)),
+                News::Minimized(is) if was_minimized.replace(is) == is => {}
+                News::Look | News::Minimized(_) => to.send(Letter::News(news)),
             });
         }
         let this = cx.weak_entity();
@@ -260,6 +284,9 @@ impl Shell {
                 }
             }),
         ];
+        let widths = start.frame.as_ref().map(|f| f.columns.clone());
+        let colors = palette(start.settings.value(APPEARANCE), &start.look);
+        let processes = Processes::new(&start.settings, widths, colors, window, cx);
 
         let before = start.frame.as_ref().map(|f| f.page.as_str());
         let page = PAGES.iter().find(|p| Some(p.key()) == before);
@@ -274,6 +301,8 @@ impl Shell {
             shown_as: start.shown_as,
             private: start.private,
             page: *page.unwrap_or(&PAGES[0]),
+            minimized: false,
+            processes,
             broken: HashSet::new(),
             asking: None,
             log: Shown::Reading,
@@ -298,6 +327,7 @@ impl Shell {
         shell.placed(window);
         let first = shell.controls.get_mut().handle(shell.page.key(), cx);
         window.focus(&first, cx);
+        shell.processes_opened(window, cx);
         #[cfg(feature = "trial")]
         trial::opened(&mut shell, window, cx);
         shell
@@ -332,6 +362,7 @@ impl Shell {
             area,
             maximized,
             page: self.page.key().to_owned(),
+            columns: self.processes.widths.clone(),
         });
     }
 
@@ -344,6 +375,7 @@ impl Shell {
             if page == Page::Settings {
                 self.read_log();
             }
+            self.begin_or_end_looking(window, cx);
             #[cfg(feature = "trial")]
             trial::went(window, page.key());
         }
@@ -363,6 +395,7 @@ impl Shell {
                 let tell = self.settings.answer(answer);
                 self.tell(tell);
                 self.dress(window);
+                self.list_as_set(cx);
                 if self.leaves_after_all(window) {
                     return;
                 }
@@ -372,6 +405,15 @@ impl Shell {
                 if let Some(own) = system::handle(window) {
                     system::bring_forward(own);
                 }
+            }
+            // Many a second, and most of them show nothing new.
+            Letter::Processes => return self.look_at_processes(window, cx),
+            Letter::Copied(result) => self.copied(result, cx),
+            Letter::CommandCopied(done) => self.command_copied(done, cx),
+            Letter::Place(result) => self.place_shown(result, cx),
+            Letter::News(News::Minimized(is)) => {
+                self.minimized = is;
+                self.begin_or_end_looking(window, cx);
             }
             Letter::News(_) => {
                 self.look = Look::now();
@@ -474,7 +516,8 @@ impl Shell {
             }
             State::Ready(ready) => {
                 if !ready.invalid.is_empty() {
-                    let names = names(&mut ready.invalid.iter().map(|i| ITEMS[*i].name));
+                    let items = self.settings.names(ready.invalid.iter());
+                    let names = names(&mut items.into_iter());
                     add("invalid", words::INVALID.with(&[&names]), &[]);
                 }
                 if ready.lost {
@@ -562,10 +605,12 @@ impl Shell {
         let ask = self.settings.change(item, choice);
         self.keep(ask);
         self.dress(window);
+        self.list_as_set(cx);
         cx.notify();
     }
 
     fn ask(&mut self, question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popup(window, cx);
         let controls = self.controls.get_mut();
         let back = controls.focused(window);
         let cancel = controls.handle(controls::CANCEL, cx);
@@ -605,7 +650,8 @@ impl Shell {
         }
     }
 
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `is_other`: by the other button of a question that has two that do something.
+    fn confirm(&mut self, is_other: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self
             .asking
             .as_ref()
@@ -622,12 +668,15 @@ impl Shell {
             }
             Some(Question::ClearKept) => self.keep(Some(Keep::ClearKept)),
             Some(Question::CopyInfo(text)) => {
-                self.done = Some(match crate::clipboard_text::copy(&text) {
-                    Ok(()) => words::INFO_COPIED.text(),
-                    Err(_) => words::INFO_NOT_COPIED.text(),
-                });
+                self.done = Some(
+                    match crate::clipboard::copy(&text.encode_utf16().collect::<Vec<_>>()) {
+                        Ok(()) => words::INFO_COPIED.text(),
+                        Err(_) => words::INFO_NOT_COPIED.text(),
+                    },
+                );
                 self.read_out(cx);
             }
+            Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::Leave(_)) => {
                 let ask = self.settings.drop_changes();
                 self.keep(Some(ask));
@@ -646,10 +695,17 @@ impl Shell {
         let build = self.build.to_string();
         let version = env!("CARGO_PKG_VERSION");
         let mut lines = vec![words::INFO_PROGRAM.with(&[version, &build, &rights.text()])];
-        for (n, item) in ITEMS.iter().enumerate() {
+        for (n, item) in ITEMS.iter().enumerate().take(COLUMN) {
             let choice = item.choices[self.settings.value(n)].name.text();
             lines.push(words::INFO_SETTING.with(&[&item.name.text(), &choice]));
         }
+        let columns = self.settings.columns();
+        let columns: Vec<_> = columns
+            .iter()
+            .map(|c| c.name().text().to_string())
+            .collect();
+        let columns = columns.join(&words::LIST.text());
+        lines.push(words::INFO_SETTING.with(&[&words::COLUMNS.text(), &columns]));
         if self.settings.is_locked() {
             lines.push(words::INFO_LOCKED.text());
         }
@@ -771,14 +827,21 @@ impl Shell {
         let is_at_notices = self.controls.borrow().region(window) == Some(Region::Notices);
         let handle = match self.asking {
             Some(_) => &self.question_scroll,
+            None if self.has_popup() => &self.processes.popup_scroll,
             None if is_at_notices && self.notices_are_long => &self.notices_scroll,
             None => &self.page_scroll,
         };
-        let mut offset = handle.offset();
-        offset.y =
-            (offset.y + by(handle.bounds().size.height)).clamp(-handle.max_offset().y, px(0.));
-        handle.set_offset(offset);
+        scroll_by(handle, by);
         cx.notify();
+    }
+
+    /// What is over all else goes first.
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.is_some() {
+            self.settle(window, cx);
+        } else if !self.close_popup(window, cx) {
+            self.dismiss_in_page(window, cx);
+        }
     }
 
     /// What is scrolled there, with the controls in it.
@@ -786,6 +849,7 @@ impl Shell {
         match region {
             Region::Notices => Some(&self.notices_scroll),
             Region::Page => Some(&self.page_scroll),
+            Region::Popup => Some(&self.processes.popup_scroll),
             // Only the text is; the answers stay below it.
             Region::Question => None,
         }
@@ -793,4 +857,4 @@ impl Shell {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

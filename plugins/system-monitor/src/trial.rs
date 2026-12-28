@@ -30,6 +30,9 @@
 //!
 //!   battery-unknown    Windows does not know of the battery
 //!
+//!   parents        lines of a number and the number of its parent, which is taken for certain
+//!   private-hidden the memory of the process of that number is not known
+//!
 //!   paused         nothing is asked at all
 //!   chosen         the process of that number is the one the page of values looks at
 //!   power-asleep, power-unknown    what is said of the disks' power
@@ -282,6 +285,16 @@ pub(crate) fn card_power(node: &str) -> Option<Power> {
 
 pub fn number(name: &str) -> Option<u32> {
     text(name)?.parse().ok()
+}
+
+/// Who is to have started whom.
+pub(crate) fn parents() -> HashMap<u32, u32> {
+    let all = text("parents").unwrap_or_default();
+    let pair = |line: &str| {
+        let (own, parent) = line.split_once(' ')?;
+        Some((own.parse().ok()?, parent.parse().ok()?))
+    };
+    all.lines().filter_map(pair).collect()
 }
 
 pub(crate) fn hide_created(all: &mut [Raw]) {

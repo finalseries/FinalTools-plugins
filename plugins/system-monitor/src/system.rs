@@ -1,8 +1,11 @@
 //! What is asked of Windows itself.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::mem::size_of;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 
 use gpui::Window;
@@ -601,6 +604,8 @@ pub enum News {
     SessionEnds,
     /// Another program had that called off.
     SessionStays,
+    /// Whether the window is only in the task bar. Said again whenever its size changes.
+    Minimized(bool),
 }
 
 type Listener = Box<dyn Fn(News)>;
@@ -624,6 +629,7 @@ pub fn listen(window: HWND, listener: impl Fn(News) + 'static) {
                 return LRESULT(1);
             }
             WM_ENDSESSION if w.0 == 0 => listener(News::SessionStays),
+            WM_SIZE => listener(News::Minimized(w.0 == SIZE_MINIMIZED as usize)),
             WM_PAINT => rest_if_minimized(window),
             _ => {}
         }
@@ -650,10 +656,43 @@ fn rest_if_minimized(window: HWND) {
 
 /// Opens `folder` in Windows' file manager, by its own program: nothing that belongs to a folder's view is loaded here.
 pub fn show_folder(folder: &Path) -> std::io::Result<()> {
+    explorer(|explorer| explorer.arg(folder))
+}
+
+fn explorer(with: impl FnOnce(&mut Command) -> &mut Command) -> std::io::Result<()> {
     let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let mut explorer = std::process::Command::new(Path::new(&windows).join("explorer.exe"));
-    explorer.arg(folder).current_dir(&windows);
+    let mut explorer = Command::new(Path::new(&windows).join("explorer.exe"));
+    with(&mut explorer).current_dir(&windows);
     ft_plugin_guest::outlive(&mut explorer, 0).spawn().map(drop)
+}
+
+/// Why the place of a file was not shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoPlace {
+    /// The path is none that people have, such as one of a volume without a letter.
+    Odd,
+    Gone,
+    Failed,
+}
+
+/// Opens the folder a file is in, with the file marked, and never the file itself (SM-REQ-424). One of another computer is
+/// not looked for from here: that is left to Windows' file manager (SM-REQ-123).
+pub fn show_file(path: &[u16]) -> Result<(), NoPlace> {
+    let is_network = path.starts_with(&[u16::from(b'\\'); 2]);
+    let has_drive = path.get(1..3) == Some(&[u16::from(b':'), u16::from(b'\\')]);
+    let is_device = is_network && matches!(path.get(2), Some(&u) if u == 0x3f || u == 0x2e);
+    let has_other = path.iter().any(|u| *u < 32 || *u == u16::from(b'"'));
+    if has_other || is_device || !(is_network || has_drive) {
+        return Err(NoPlace::Odd);
+    }
+    let path = OsString::from_wide(path);
+    if !is_network && !Path::new(&path).is_file() {
+        return Err(NoPlace::Gone);
+    }
+    let mut select = OsString::from("/select,\"");
+    select.push(&path);
+    select.push("\"");
+    explorer(|explorer| explorer.raw_arg(&select)).map_err(|_| NoPlace::Failed)
 }
 
 #[cfg(test)]
@@ -681,6 +720,25 @@ mod tests {
         make_private(&other, &["settings.json"]).unwrap();
         assert!(is_private(&other));
         std::fs::read(other.join("strange")).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_not_shown() {
+        let temp = Temp::new();
+        let of = |text: &str| show_file(&text.encode_utf16().collect::<Vec<_>>());
+        let gone = temp.0.join("gone.exe").display().to_string();
+        assert_eq!(of(&gone), Err(NoPlace::Gone));
+        assert_eq!(of(&temp.0.display().to_string()), Err(NoPlace::Gone));
+        for odd in [
+            "",
+            "Registry",
+            r"\\?\C:\a.exe",
+            r"\Device\HarddiskVolume3\a.exe",
+            "C:\\a\" /root,\"b",
+            "C:\\a\n",
+        ] {
+            assert_eq!(of(odd), Err(NoPlace::Odd), "{odd:?}");
+        }
     }
 
     #[test]

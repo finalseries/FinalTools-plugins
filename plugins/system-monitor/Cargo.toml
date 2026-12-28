@@ -33,6 +33,7 @@ required-features = ["trial"]
 
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+line-field = { path = "../../crates/line-field", version = "0.1.0" }
 own-window = { path = "../../crates/own-window", version = "0.0.0" }
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
@@ -57,6 +58,7 @@ features = [
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
     "Win32_Security_Authentication_Identity",
     "Win32_Security_Authorization",

@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{div, rems, uniform_list, AnyElement, Context, SharedString};
 
-use super::super::values::not_read;
 use super::super::view::words_of;
 use super::super::{Letter, Page, Shell};
 use crate::metrics::details::{About, Details};
@@ -16,6 +15,7 @@ use crate::metrics::identity::{Identity, Sequence};
 use crate::metrics::outside::Outside;
 use crate::metrics::processes::{find, parent, Found, Process};
 use crate::metrics::rate::Sum;
+use crate::processes::field::State;
 use crate::settings::{INTERVAL, SECONDS};
 use crate::source::{Lack, Shown};
 use crate::theme::color;
@@ -164,9 +164,7 @@ impl Shell {
                 let each = group.iter().map(|p| match p {
                     Shown::Value(p) => format!("{:.1}", p * 100.),
                     Shown::Reading => words::READING.text().to_string(),
-                    Shown::Unavailable(lack) => {
-                        super::super::values::unavailable(*lack).to_string()
-                    }
+                    Shown::Unavailable(lack) => State::Unavailable(*lack).whole().to_string(),
                 });
                 let each: Vec<String> = each.collect();
                 let id = format!("processors-{g}");
@@ -446,7 +444,7 @@ impl Shell {
                     let all = [&claims.description, &claims.company, &claims.version];
                     this.shown(id, all[part].as_ref(), outside)
                 }
-                About::Left(why) => this.state(id, not_read(*why)),
+                About::Left(why) => this.state(id, State::NotRead(*why).whole()),
                 About::Unavailable(lack) => {
                     this.shown(id, Shown::<u8>::Unavailable(*lack), number_of)
                 }

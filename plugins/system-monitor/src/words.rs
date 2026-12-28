@@ -102,11 +102,136 @@ words! {
     NO = "不是";
     UNSURE = "无法确认";
     MISSING = "有 {} 项没有计入";
+    /// The same where there is little room; all of it is said for the pointer and by a screen reader.
+    MISSING_SHORT = "缺 {}";
     CARDS_MISSING = "有 {} 张显卡没有计入";
     NO_BATTERY = "没有检测到电池";
     NO_CARD = "没有检测到显卡";
     NO_NETWORK = "没有检测到已连接的网络接口";
     NO_DISK = "没有检测到磁盘";
+
+    // The processes.
+    OF_NAME = "名称";
+    OF_PID = "进程编号";
+    OF_PROCESSOR = "处理器";
+    OF_PRIVATE = "内存（专用工作集）";
+    OF_CARDS = "显卡";
+    OF_CARDS_WHAT = "最忙的一张显卡里，最忙的一个引擎用了多少。";
+    OF_CREATED = "建立时间";
+    OF_PARENT = "父进程";
+    OF_PATH = "路径";
+    OF_ACCOUNT = "账号";
+    OF_INTEGRITY = "完整性等级";
+    OF_TITLE = "窗口标题";
+    OF_THREADS = "线程数";
+    OF_DESCRIPTION = "文件说明";
+    OF_COMPANY = "公司";
+    OF_CRITICAL = "系统关键进程";
+    OF_COMMAND = "命令行";
+    INTEGRITY_UNTRUSTED = "不受信任";
+    INTEGRITY_LOW = "低";
+    INTEGRITY_MEDIUM = "中";
+    INTEGRITY_HIGH = "高";
+    INTEGRITY_SYSTEM = "系统";
+    INTEGRITY_PROTECTED = "受保护";
+    READING_WHY = "读取中：正在等待数据";
+    ENDED = "已结束";
+    NOT_OF_GROUPS = "不适用";
+    /// Behind a name.
+    NUMBER_IS = "（{}）";
+    BESIDE = "（{}）";
+    MEMBERS = "{} 个进程";
+    HIGHEST = "最高 {}";
+    CARD_NUMBER = " 显卡 {}";
+    /// In the clipboard, for what is the person's own.
+    INSTEAD_COMPUTER = "<电脑名称>";
+    INSTEAD_ACCOUNT = "<账号名称>";
+    INSTEAD_ADDRESS = "<IP 地址>";
+    INSTEAD_FOLDER = "<用户文件夹>";
+
+    // The page of processes.
+    PROCESSES = "进程";
+    SEARCH = "搜索名称、路径、窗口标题、文件说明、公司，或完整的进程编号；最多 256 个字";
+    SEARCH_LENGTH = "{}/256";
+    SEARCH_CLEAR = "清除搜索";
+    SEARCH_COMMANDS = "同时搜索命令行";
+    SEARCH_TOO_LONG = "没有套用：搜索文字最多 256 个字，这次会有 {} 个。原来的文字没有改变。";
+    SEARCH_LINE_END = "粘贴的文字结尾有一个换行，已经去掉。";
+    COUNT_ALL = "共 {} 个进程";
+    COUNT_FOUND = "符合 {} 个，共 {} 个进程";
+    NONE_FOUND = "没有符合搜索的进程";
+    OPEN_ALL = "全部展开";
+    CLOSE_ALL = "全部收合";
+    OPEN = "展开";
+    CLOSE_UP = "收合";
+    CHOOSE_COLUMNS = "栏位…";
+    PAUSE = "暂停更新";
+    GO_ON = "继续更新";
+    PAUSED = "已暂停，数据时间 {}";
+    GROUPS_WHAT = "分组只看路径是否相同，不代表已确认来源";
+    MOVED_NOTE = "读写：网络的部分可能偏低";
+    REFUSED = "有 {} 个进程的部分数据需要管理员身份";
+    REFUSED_WHY = "为什么";
+    IS_CHOSEN = "已选取：{}";
+    MISSING_WHY = "缺值原因：{}";
+    SORTED_FALLING = "{}，目前依这一栏由大到小";
+    SORTED_RISING = "{}，目前依这一栏由小到大";
+    FOUND_BY_COMMAND = "命令行符合";
+    FOUND_BELOW = "本身不符合";
+    FOUND_MEMBERS = "{} 个符合，合计含全部成员";
+    LEVEL_IS = "第 {} 层";
+    AND = "，";
+    /// A column and what is in it, as they are said.
+    IS = "{}：{}";
+    NOT_CHOSEN_UNSURE = "不能选取：读不到这个进程的建立时间，无法确认它是哪一个";
+    NOT_CHOSEN_ENDED = "不能选取：这个进程已经结束";
+    NOTHING_CHOSEN = "还没有选取进程";
+    LOST_ENDED = "选取的进程已结束：{}";
+    LOST_UNSURE = "无法再确认选取的进程，已取消选取：{}";
+    LOST_UNSEEN = "选取的项目不符合搜索，已取消选取：{}";
+    LOST_UNGROUPED = "选取的分组已不再显示，已取消选取：{}";
+
+    MENU = "操作";
+    DETAILS = "详细资料";
+    COPY_ROW = "复制这一行";
+    COPY_CELL = "复制“{}”";
+    COPIED = "已复制";
+    COPIED_REPLACED = "，其中 {} 处换成了代称";
+    COPIED_WITHOUT = "，没有复制这些栏位：{}";
+    NOT_COPIED = "没有复制：剪贴板正被其他程序使用，请再试一次";
+    NOT_COPIED_NAMES = "没有复制：无法取得这台电脑和账号的名称，不能确认内容里有没有它们";
+    NOT_COPIED_PRIVATE = "没有复制：“{}”可能含有个人信息，一般复制不包含它";
+    NOT_COPIED_COMMAND = "没有复制：命令行可能含有密码。需要时，请使用详细资料里的“复制命令行”";
+    COPY_FIELD = "复制这一项";
+    COPY_COMMAND = "复制命令行";
+    COPY_COMMAND_NOT = "不能复制命令行：{}";
+    COPY_COMMAND_NOTHING = "内容是空白";
+    COMMAND_COPIED = "命令行已复制，可能含有密码，请留意粘贴的位置。它不会进入剪贴板历史记录，也不会同步到其他设备";
+    COPY_COMMAND_ASK = "复制 {} 的命令行？";
+    COPY_COMMAND_MARKS = "内容含有 {} 个换行或其他看不见的字符。粘贴到命令窗口时，可能立刻执行，或看起来和实际不同。";
+    COPY_COMMAND_ZERO = "其中有 U+0000，剪贴板遇到它就会中断，所以不能复制原始内容。";
+    COPY_COMMAND_CUT = "命令行已截短，只能复制保留下来的部分。";
+    COPY_MARKED = "复制加上记号的文字";
+    COPY_ORIGINAL = "复制原始内容";
+    COPY_KEPT = "复制保留的部分";
+
+    CLAIMED = "文件自己宣称，未经验证";
+    HAS_ENDED = "已结束（{} 发现）";
+    IS_UNSURE = "无法确认是不是同一个进程，已停止更新（{} 发现）";
+    GO_TO_PARENT = "前往父进程";
+    GO_TO_PARENT_NOT = "不能前往父进程：{}";
+    PARENT_NOT_THERE = "更新已暂停，列表里没有这个父进程，所以没有选取任何进程";
+    OPEN_PLACE = "打开文件位置";
+    OPEN_PLACE_NOT = "不能打开文件位置：{}";
+    OPEN_PLACE_ADMINISTRATOR = "系统监控正以管理员身份运行，无法用一般权限打开文件夹，所以没有打开";
+    OPEN_PLACE_GONE = "文件已经不在原来的位置，所以没有打开";
+    OPEN_PLACE_FAILED = "没能打开文件位置";
+    OPEN_PLACE_ODD = "这个路径不能交给文件资源管理器";
+
+    COLUMNS_CHOOSE = "选择栏位和栏宽";
+    COLUMNS_CHOOSE_WHAT = "停在一栏上时，按左右方向键可以改变它的宽度；也可以用鼠标拖动列表里标题的右边缘。";
+    COLUMN_WIDTH = "{}，宽 {}";
+    WIDTHS_BACK = "恢复默认栏宽";
 
     // Pages.
     SETTINGS = "设置";
@@ -127,6 +252,23 @@ words! {
     INTERVAL_1 = "每 1 秒";
     INTERVAL_2 = "每 2 秒";
     INTERVAL_5 = "每 5 秒";
+    VIEW = "查看方式";
+    VIEW_WHAT = "进程页怎样排列进程。";
+    VIEW_GROUPS = "分组";
+    VIEW_LIST = "列表";
+    VIEW_TREE = "树状";
+    SORT = "排序的栏位";
+    SORT_WHAT = "进程页依哪一栏排序。";
+    ORDER = "排序的方向";
+    ORDER_WHAT = "没有值的一律排在最后。";
+    FALLING = "由大到小";
+    RISING = "由小到大";
+    PROCESSES_PAGE = "进程页";
+    COLUMNS = "进程页的栏位";
+    COLUMNS_WHAT = "名称一定会显示。命令行只在详细资料里显示。";
+    COLUMN_WHAT = "进程页是否显示这一栏。";
+    COLUMN_SHOWN = "显示";
+    COLUMN_HIDDEN = "不显示";
     DEFAULT_IS = "默认：{}";
     UNSAVED = "尚未保存";
     LOCKED = "设置已锁定，现在不能修改。";
@@ -237,14 +379,14 @@ words! {
     PRIVACY_WHERE_UNSURE = "全部在这台电脑上，文件夹是 {}（%LOCALAPPDATA% 是你的账号自己的位置）。没能确认只有目前的 Windows 账号可以读取：谁能读取由这个文件夹的权限决定，请检查。没有加密。用管理员身份的程序也可能取得它们。";
     PRIVACY_KINDS = "保存哪些数据";
     PRIVACY_SETTINGS = "设置：你在设置页选的值，以及上一份可用的设置（{}）。一直保留，“重置所有设置”会让它回到默认值。不含命令行、账号、电脑名称或 IP 地址。";
-    PRIVACY_FRAME = "窗口状态：大小、位置、是否最大化和上次停留的页面（{}）。每次关闭时更新。";
+    PRIVACY_FRAME = "窗口状态：大小、位置、是否最大化、上次停留的页面，以及进程页的栏宽（{}）。每次关闭时更新。";
     PRIVACY_LOG = "诊断记录：时间、事件种类和错误代码（{}）。合计不超过 10 MB，超过时先删最旧的；可以在设置页全部清除。";
     PRIVACY_KEPT = "保留的原件：无法辨认的设置，最多 3 份（{}）。可以在设置页全部清除。";
     PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "关闭系统监控，再删除上面的文件夹。目前从 FinalTools 移除插件时，不会删除这个文件夹。";
     PRIVACY_CLIPBOARD = "复制与记录";
-    PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。";
+    PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”，它不进入 Windows 的剪贴板历史记录，也不同步到其他设备。";
 
     // Before there is a window.
     TOO_OLD = "系统监控需要 Windows 11 24H2（组建 26100）或更新的版本。这台电脑是组建 {}，所以没有打开，也没有留下任何数据。";
