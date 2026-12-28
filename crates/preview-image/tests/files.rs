@@ -57,6 +57,8 @@ fn all_formats_are_shown_as_they_are() {
         let seen = see(folder.file(name, content));
         has_corners(&seen, dots.size);
         assert_eq!(seen.format(), format, "{name}");
+        // By this the preview knows that it is a picture, and no text.
+        assert_eq!(seen.content().format, Some(format), "{name}");
         assert!(
             seen.view.notes().is_empty(),
             "{name}: {:?}",

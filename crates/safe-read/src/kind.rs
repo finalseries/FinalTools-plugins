@@ -19,10 +19,13 @@ pub enum Format {
     Avif,
     /// By its extension alone: its beginning is too short to tell it by.
     Ico,
+    /// So are these. Of the one what tells it is not at the beginning, and of the other it is too short.
+    Tar,
+    Gzip,
 }
 
 impl Format {
-    pub const ALL: [Format; 11] = [
+    pub const ALL: [Format; 13] = [
         Format::Png,
         Format::Jpeg,
         Format::Gif,
@@ -34,6 +37,8 @@ impl Format {
         Format::Heic,
         Format::Avif,
         Format::Ico,
+        Format::Tar,
+        Format::Gzip,
     ];
 
     pub fn name(self) -> &'static str {
@@ -49,6 +54,8 @@ impl Format {
             Format::Heic => "HEIC",
             Format::Avif => "AVIF",
             Format::Ico => "ICO",
+            Format::Tar => "TAR",
+            Format::Gzip => "GZIP",
         }
     }
 
@@ -66,6 +73,8 @@ impl Format {
             Format::Heic => &["heic", "heif", "hif"],
             Format::Avif => &["avif"],
             Format::Ico => &["ico"],
+            Format::Tar => &["tar"],
+            Format::Gzip => &["gz", "tgz"],
         }
     }
 
@@ -73,6 +82,14 @@ impl Format {
         let has = |f: &Format| f.extensions().contains(&extension);
         Format::ALL.into_iter().find(has)
     }
+}
+
+/// Whether it is what a part of an archive that was cut in several is called: `001` and on, or `z01`, `r00`.
+pub fn is_part(extension: &str) -> bool {
+    let digits = extension.strip_prefix(['z', 'r']);
+    let long = if digits.is_some() { 2 } else { 3 };
+    let digits = digits.unwrap_or(extension);
+    digits.len() == long && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The format a file's first bytes say it has. `head` is the first [`HEAD`] of them, or all there are; more is not looked
@@ -229,6 +246,18 @@ mod tests {
         assert_eq!(of(&ftyp(0, b"heic", &[])), None);
         assert_eq!(of(&ftyp(20, b"mif1", &[b"heic"])[..18]), None);
         assert_eq!(of(b"\0\0\0\x18ftyphe"), None);
+    }
+
+    #[test]
+    fn parts_have_a_number() {
+        for part in ["001", "002", "999", "z01", "z10", "r00"] {
+            assert!(is_part(part), "{part}");
+        }
+        for other in [
+            "", "1", "01", "0001", "z1", "z001", "7z", "zip", "zz1", "00a", "a01", "rar",
+        ] {
+            assert!(!is_part(other), "{other}");
+        }
     }
 
     #[test]
