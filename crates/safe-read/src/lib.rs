@@ -48,5 +48,5 @@ pub use near::Kept;
 pub use previewer::{Config, Previewer};
 pub use reason::Reason;
 pub use session::{Place, Selected};
-pub use view::{Action, Card, Content, Partial, State, Unit, View, Why};
+pub use view::{Action, Card, Closed, Content, Partial, State, Unit, View, Why};
 pub use win::{quiet, wipe, wipe_wide};

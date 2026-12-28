@@ -136,6 +136,15 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         include_bytes!("../../volume/icon.png"),
     );
 
+    // Known by its extension alone: the picture above, behind the 22 bytes that say so.
+    // <https://learn.microsoft.com/en-us/previous-versions/ms997538(v=msdn.10)>
+    let inside = include_bytes!("../../volume/icon.png");
+    let mut icon = b"\0\0\x01\0\x01\0\0\0\0\0\x01\0\x20\0".to_vec();
+    icon.extend((inside.len() as u32).to_le_bytes());
+    icon.extend(22_u32.to_le_bytes());
+    icon.extend(inside);
+    let icon = file("private-icon.ico", &icon);
+
     // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
     let mut data = PathBuf::new();
@@ -189,6 +198,11 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         &["private-picture.png", "宽 256、高 256 像素", "PNG", "100%"],
     );
     println!("a picture after {:?}", began.elapsed());
+    drop_file(&mut run, &icon);
+    shows(
+        preview,
+        &["private-icon.ico", "宽 256、高 256 像素", "ICO", "100%"],
+    );
 
     let alone = |path: &Path| {
         let mut options = std::fs::File::options();

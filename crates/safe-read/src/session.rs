@@ -815,6 +815,7 @@ impl Session {
             End::Encoding => Some(Why::Encoding),
             End::NoText => Some(Why::NoText),
             End::Protected => Some(Why::Protected),
+            End::Closed(closed) => Some(Why::Closed(closed)),
             End::NoSupport => Some(match self.format {
                 Some(format) => Why::NoSupport(format),
                 None => Why::Unsupported(None),
