@@ -105,6 +105,13 @@ impl Desk {
         None
     }
 
+    /// Shows or hides one of the kinds of things in a picture.
+    pub(super) fn show_part(&mut self, which: fn(&mut Show) -> &mut bool, on: bool) {
+        *which(&mut self.show) = on;
+        // What is not seen is not picked.
+        self.picked = self.picked.filter(|_| self.show.marks);
+    }
+
     pub(super) fn remove_picked(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         let Some((slot, n)) = self.picked.take() else {

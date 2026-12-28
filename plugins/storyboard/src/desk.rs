@@ -174,6 +174,9 @@ impl Desk {
         // The space bar is let go in another window.
         cx.observe_window_activation(window, |desk, _, _| desk.space = false)
             .detach();
+        // The keys go to the page again when what they were for is gone, such as the box of a note.
+        cx.on_focus_lost(window, |desk, window, cx| window.focus(&desk.focus, cx))
+            .detach();
         // The board that was open last. What cannot be read stays as it is, and is said.
         let last = store.last.clone().filter(|p| p.exists());
         let (path, seen, board, said) = match last.map(|p| (file::open(&p), file::seen(&p), p)) {

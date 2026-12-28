@@ -662,7 +662,7 @@ impl Desk {
         ];
         let shows = shows.map(|(name, on, which)| {
             self.chip(name, "show", on, cx, move |desk, _| {
-                *which(&mut desk.show) = !on;
+                desk.show_part(which, !on);
             })
         });
         let small = |says: &'static str| {
