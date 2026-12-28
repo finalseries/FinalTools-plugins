@@ -13,14 +13,21 @@ pub const RAW_INLINE: &str = "rawInline";
 
 /// `folder` is where the addresses of pictures begin.
 pub fn to_nodes(blocks: &[Block], folder: Option<&Path>) -> Vec<Node> {
-    nonempty(blocks, &mut Names::new(folder))
+    Names::new(folder).build(blocks)
+}
+
+struct Found<'a> {
+    src: &'a str,
+    // Node is a shared handle. Keep the first occurrence instead of copying its full path.
+    first: Node,
+    reused: bool,
 }
 
 /// Only successful lookups in this tree, keyed by the address as written.
 struct Names<'a> {
     folder: Option<&'a Path>,
-    // Node is a shared handle. Keep the first occurrence instead of copying its full path.
-    found: [Option<(&'a str, Node)>; 64],
+    found: [Option<Found<'a>>; 64],
+    reuse: bool,
 }
 
 impl<'a> Names<'a> {
@@ -28,17 +35,39 @@ impl<'a> Names<'a> {
         Self {
             folder,
             found: [const { None }; 64],
+            reuse: true,
         }
+    }
+
+    fn build(mut self, blocks: &'a [Block]) -> Vec<Node> {
+        let out = nonempty(blocks, &mut self);
+        let Some(folder) = self.folder else {
+            return out;
+        };
+        // A file may have disappeared or grown too large between occurrences. In that
+        // case discard this tree and try once more with the usual per-image checks.
+        let mut used = self.found.iter().map_while(Option::as_ref);
+        if used.any(|entry| entry.reused && crate::pictures::name(folder, entry.src).is_none()) {
+            drop(out);
+            self.found.fill_with(|| None);
+            self.reuse = false;
+            return nonempty(blocks, &mut self);
+        }
+        out
     }
 
     fn image(&mut self, src: &'a str, alt: &str, title: &str, marks: Vec<Mark>) -> Node {
         // Entries fill from the front. Once full, new addresses still resolve normally.
-        let slot = self.found.iter_mut().find(|entry| match entry {
-            Some((key, _)) => *key == src,
-            None => true,
-        });
-        if let Some(Some((_, first))) = &slot {
-            let file = attr(first, FILE).to_owned();
+        let slot = if self.reuse {
+            self.found
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_none_or(|e| e.src == src))
+        } else {
+            None
+        };
+        if let Some(Some(entry)) = slot {
+            entry.reused = true;
+            let file = attr(&entry.first, FILE).to_owned();
             return image(src, alt, title, Some(file)).mark(marks);
         }
         let file = self
@@ -47,7 +76,11 @@ impl<'a> Names<'a> {
         let node = image(src, alt, title, file).mark(marks);
         if let Some(empty) = slot {
             if node.attrs.contains_key(FILE) {
-                *empty = Some((src, node.clone()));
+                *empty = Some(Found {
+                    src,
+                    first: node.clone(),
+                    reused: false,
+                });
             }
         }
         node
@@ -397,7 +430,7 @@ mod tests {
         fs::write(&path, b"x").unwrap();
         let tree = nonempty(blocks, &mut names);
         let first = &inner(&tree[0])[0];
-        assert!(names.found[0].as_ref().unwrap().1.ptr_eq(first));
+        assert!(names.found[0].as_ref().unwrap().first.ptr_eq(first));
         assert!(names.found[1].is_none());
         assert_eq!(
             crate::md::write(&source, from_nodes(&tree)).unwrap().text,
@@ -411,6 +444,7 @@ mod tests {
         assert!(crate::pictures::Pictures.load(old).is_err());
         let other_src = names.image("a%20b.png?raw", "", "", vec![]);
         assert!(!other_src.attrs.contains_key(FILE));
+        assert_eq!(names.build(blocks), missing);
         assert_eq!(to_nodes(blocks, Some(&folder)), missing);
         let reopened = to_nodes(blocks, Some(&other));
         let file = crate::pictures::name(&other, "a%20b.png").unwrap();
