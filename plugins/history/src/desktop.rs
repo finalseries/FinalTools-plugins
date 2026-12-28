@@ -19,6 +19,44 @@ mod clipboard_text;
 
 pub struct Windows;
 
+/// The host starts the plug-in in a job. Even with ample system commit, that job
+/// can cap memory for one process or all of them. Keep the default if unsure.
+pub(crate) fn room_for_history_cache() -> bool {
+    use windows::Win32::System::JobObjects::{
+        JobObjectBasicLimitInformation, QueryInformationJobObject,
+        JOBOBJECT_BASIC_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_JOB_MEMORY,
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, ProcessAppMemoryInfo, APP_MEMORY_INFORMATION,
+    };
+
+    let mut job = JOBOBJECT_BASIC_LIMIT_INFORMATION::default();
+    let mut memory = APP_MEMORY_INFORMATION::default();
+    // SAFETY: query our own job and process into the corresponding fixed-size structures.
+    unsafe {
+        QueryInformationJobObject(
+            None,
+            JobObjectBasicLimitInformation,
+            std::ptr::from_mut(&mut job).cast(),
+            size_of_val(&job) as u32,
+            None,
+        )
+        .is_ok()
+            && !job.LimitFlags.contains(JOB_OBJECT_LIMIT_PROCESS_MEMORY)
+            && !job.LimitFlags.contains(JOB_OBJECT_LIMIT_JOB_MEMORY)
+            && GetProcessInformation(
+                GetCurrentProcess(),
+                ProcessAppMemoryInfo,
+                std::ptr::from_mut(&mut memory).cast(),
+                size_of_val(&memory) as u32,
+            )
+            .is_ok()
+            // Leave room for the visits and the merged list as well as the cache.
+            && memory.AvailableCommit >= 256 << 20
+    }
+}
+
 impl Desktop for Windows {
     fn open(&self, url: &str) -> bool {
         command(default_browser(protocol(url)), url)

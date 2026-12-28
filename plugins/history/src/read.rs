@@ -90,7 +90,47 @@ fn once(
     own: &Path,
     wants: &dyn Fn() -> bool,
 ) -> Result<Vec<Visit>, Failed> {
-    pages(engine, &open(file, own, wants)?.db, wants)
+    // Only one reader gets a larger cache. Declare the guard first so even on error
+    // SQLite closes before another reader can take its place.
+    static LARGE_CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let cache;
+    let opened = open(file, own, wants)?;
+    if engine == Engine::Firefox
+        && opened.is_copy()
+        && crate::desktop::room_for_history_cache()
+        && scattered(&opened.db)
+    {
+        cache = LARGE_CACHE.try_lock();
+        if cache.is_ok() {
+            // Following the time index can reread the same large pages thousands of times.
+            let _ = opened.db.each("PRAGMA cache_size=-49152", |_| {});
+        }
+    }
+    pages(engine, &opened.db, wants)
+}
+
+/// Sample the visit-time index without sorting. With no such index, or when nearby
+/// entries rarely jump hundreds of rows apart, keep SQLite's default page cache.
+fn scattered(db: &Database) -> bool {
+    let mut large = false;
+    if db
+        .each("PRAGMA page_size", |row| large = row.number(0) >= 32 * 1024)
+        .is_err()
+        || !large
+    {
+        return false;
+    }
+    let mut last = None;
+    let mut jumps = 0;
+    let sample = "SELECT rowid FROM moz_places INDEXED BY moz_places_lastvisitdateindex
+                  WHERE last_visit_date > 0 LIMIT 256";
+    let result = db.each(sample, |row| {
+        let id = row.number(0);
+        if last.replace(id).is_some_and(|old| id.abs_diff(old) > 256) {
+            jumps += 1;
+        }
+    });
+    result.is_ok() && jumps >= 16
 }
 
 /// A browser's database, open to be read.
@@ -507,6 +547,36 @@ pub mod tests {
     }
 
     #[test]
+    fn a_larger_cache_is_only_considered_for_scattered_index_entries() {
+        let folder = Folder::new();
+        let db = make(
+            &folder.path().join("places.sqlite"),
+            &[
+                "PRAGMA page_size = 32768",
+                FIREFOX,
+                "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 1024)
+                 INSERT INTO moz_places SELECT 'https://a/', '', i, 0, 1 FROM s",
+            ],
+        );
+        assert!(!scattered(&db));
+        db.each(
+            "CREATE INDEX moz_places_lastvisitdateindex ON moz_places(last_visit_date)",
+            |_| (),
+        )
+        .unwrap();
+        assert!(!scattered(&db));
+        db.each(
+            "UPDATE moz_places SET last_visit_date = 1 + (rowid * 513) % 1024",
+            |_| (),
+        )
+        .unwrap();
+        assert!(scattered(&db));
+        db.each("PRAGMA page_size = 4096", |_| ()).unwrap();
+        db.each("VACUUM", |_| ()).unwrap();
+        assert!(!scattered(&db));
+    }
+
+    #[test]
     fn what_is_only_in_firefox_s_log_is_read_and_no_copy_stays() {
         let folder = Folder::new();
         let file = folder.path().join("places.sqlite");
@@ -532,6 +602,15 @@ pub mod tests {
         assert_eq!(
             pages,
             [visit("https://a.b/", "A", 1_700_000_000_123_456, 3)]
+        );
+        assert!(!own.exists());
+        // The next read must see a change to a page already read, even with the same visit time.
+        db.each("UPDATE moz_places SET title = 'Changed'", |_| ())
+            .unwrap();
+        let pages = read(Engine::Firefox, &file, &own, &|| true).unwrap();
+        assert_eq!(
+            pages,
+            [visit("https://a.b/", "Changed", 1_700_000_000_123_456, 3)]
         );
         assert!(!own.exists());
         drop(db);
