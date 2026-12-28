@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf, Prefix};
 
 use gpui::{AssetSource, SharedString};
@@ -72,7 +73,19 @@ impl AssetSource for Pictures {
         if !local(&path) {
             return Ok(None);
         }
-        Ok(Some(Cow::Owned(fs::read(path)?)))
+        // A file can change after its name was resolved, even while building the tree.
+        let file = fs::File::open(path)?;
+        let known = file.metadata()?;
+        if !known.is_file() || known.len() > LARGEST {
+            return Ok(None);
+        }
+        // Leave room for the extra byte that detects growth past the limit.
+        let mut bytes = Vec::with_capacity(known.len() as usize + 1);
+        file.take(LARGEST + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LARGEST {
+            return Ok(None);
+        }
+        Ok(Some(Cow::Owned(bytes)))
     }
 
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
@@ -94,6 +107,19 @@ mod tests {
         let found = name(&folder, "图%20片/a.png?raw=true").unwrap();
         assert!(!found.contains(':'));
         assert_eq!(Pictures.load(&found).unwrap().as_deref(), Some(&b"x"[..]));
+        let path = folder.join("图 片/a.png");
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(LARGEST + 1)
+            .unwrap();
+        assert_eq!(name(&folder, "图%20片/a.png"), None);
+        assert_eq!(Pictures.load(&found).unwrap(), None);
+        fs::write(&path, b"changed").unwrap();
+        assert_eq!(
+            Pictures.load(&found).unwrap().as_deref(),
+            Some(&b"changed"[..])
+        );
+        assert_eq!(Pictures.load("picture///server/share/a.png").unwrap(), None);
         for no in [
             "https://a.b/c.png",
             "//server/share/a.png",
