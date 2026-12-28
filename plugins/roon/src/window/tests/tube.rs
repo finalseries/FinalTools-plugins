@@ -401,10 +401,22 @@ fn an_ad_can_be_skipped_once_the_site_lets_it_be(cx: &mut TestAppContext) {
         ..Standing::default()
     };
     stands(ad(false), &t, &board, cx);
-    assert!(!there("skip-ad", cx));
+    assert!(!there("skip-ad", cx) && there("no-ads", cx));
     stands(ad(true), &t, &board, cx);
     click("skip-ad", cx);
     assert_eq!(t.ordered(), [Order::Skip]);
+    // The other way to play has none.
+    click("no-ads", cx);
+    assert_eq!(t.ordered(), [Order::Compat(false)]);
+    // On a TV they are that one's, whichever way it is played here.
+    let away = Standing {
+        tv: Some(1),
+        ..ad(true)
+    };
+    stands(away, &t, &board, cx);
+    assert!(there("skip-ad", cx) && !there("no-ads", cx));
+    stands(Standing::default(), &t, &board, cx);
+    assert!(!there("skip-ad", cx) && !there("no-ads", cx));
 }
 
 #[gpui::test]
