@@ -564,7 +564,7 @@ impl Session {
                     Some(0) => {}
                     Some(number) => {
                         reads.has_answered = true;
-                        reads.book.put_to(number, &answer);
+                        reads.book.put_to(number, answer);
                     }
                 }
             }
@@ -623,7 +623,7 @@ impl Session {
         reads.work = Work::Working(now, Duration::ZERO);
         let is_lost = at.is_some_and(|(number, ask)| {
             let (parts, failed) = (Vec::new(), Some(failed));
-            reads.book.put_to(number, &Answer { ask, parts, failed })
+            reads.book.put_to(number, Answer { ask, parts, failed })
         });
         let order = Order::Look { fetch: None };
         let mut effects = vec![Effect::Stop, Effect::Start { run, path, order }];

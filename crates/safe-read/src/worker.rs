@@ -248,9 +248,10 @@ impl Input<'_> {
 /// One piece, with the word before and after that the wait for it is the disk's.
 fn read(source: &mut Source, pipe: &Pipe, offset: u64, into: &mut [u8]) -> Result<usize, Fault> {
     pipe.say(&Said::Waiting);
-    let read = source.read(offset, into)?;
+    let read = source.read(offset, into);
+    // Whoever has enough without it goes on, and that is no waiting.
     pipe.say(&Said::Working);
-    Ok(read)
+    read
 }
 
 /// What a decoder shows, in the order it comes.

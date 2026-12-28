@@ -173,30 +173,33 @@ impl Book {
 
     /// The answer to that, if it is wanted still.
     pub fn put(&self, answer: Answer) {
-        let is_it = |_, ask: &Ask| Some(ask) == answer.ask.as_ref();
-        self.add(answer.ask.is_some(), is_it, &answer);
+        self.add(None, answer);
     }
 
     /// The answer to what was asked for with this number. When the same was asked for once more since, that is another one.
     /// Whether anybody waited for it.
-    pub(crate) fn put_to(&self, number: u64, answer: &Answer) -> bool {
-        self.add(true, |n, _| n == number, answer)
+    pub(crate) fn put_to(&self, number: u64, answer: Answer) -> bool {
+        self.add(Some(number), answer)
     }
 
-    fn add(&self, is_asked: bool, is_it: impl Fn(u64, &Ask) -> bool, answer: &Answer) -> bool {
+    fn add(&self, number: Option<u64>, answer: Answer) -> bool {
         let mut now = self.now();
         if now.over.is_some() {
             return false;
         }
-        if is_asked {
-            let Some(at) = now.wants.iter().position(|(n, a)| is_it(*n, a)) else {
+        if number.is_some() || answer.ask.is_some() {
+            let is_it = |(n, ask): &(u64, Ask)| match number {
+                Some(number) => *n == number,
+                None => Some(ask) == answer.ask.as_ref(),
+            };
+            let Some(at) = now.wants.iter().position(is_it) else {
                 return false;
             };
             now.wants.remove(at);
         }
         now.parts.retain(|p| p.strong_count() > 0);
         now.parts.extend(answer.parts.iter().map(Arc::downgrade));
-        now.ready.push_back(answer.clone());
+        now.ready.push_back(answer);
         drop(now);
         self.tell();
         true
@@ -389,8 +392,8 @@ mod tests {
         book.want(asks(&["b"]));
         let third = book.now().wants[0].0;
         assert_ne!(third, second);
-        assert!(!book.put_to(second, &answer("b", b"3")), "that was another");
-        assert!(book.next().is_none() && book.put_to(third, &answer("b", b"3")));
+        assert!(!book.put_to(second, answer("b", b"3")), "that was another");
+        assert!(book.next().is_none() && book.put_to(third, answer("b", b"3")));
         book.end(Some(Reason::NotFound));
         book.end(None);
         assert_eq!(book.is_over(), None, "that one is there still");

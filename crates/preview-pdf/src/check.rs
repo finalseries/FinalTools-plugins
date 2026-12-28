@@ -205,7 +205,7 @@ impl Checking<'_> {
 /// The names before a `Do`, which are what is drawn. What only looks like one, in a text or in the dots of a picture, is none.
 fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
     let mut reader = Reader::new(content, 0, true);
-    let (mut all, mut name) = (HashSet::new(), None);
+    let (mut all, mut name, mut length) = (HashSet::new(), None, None);
     loop {
         reader.skip();
         let Some(next) = content.get(reader.at) else {
@@ -225,7 +225,8 @@ fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
                 (Ok(b"Do"), Some(name)) => {
                     all.insert(name);
                 }
-                (Ok(b"ID"), _) => match dots(&content[reader.at..]) {
+                (Ok(b"BI"), _) => length = plain(&inline(&mut reader)),
+                (Ok(b"ID"), _) => match dots(&content[reader.at..], length.take()) {
                     Some(length) => reader.at += length,
                     None => return all,
                 },
@@ -236,16 +237,74 @@ fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
     }
 }
 
-/// How long the dots of a picture are that is in the content itself, with the `EI` after them. Nothing says so but what comes
-/// there.
-fn dots(rest: &[u8]) -> Option<usize> {
-    let is_plain = |b: &u8| is_space(*b) || (b' '..=b'~').contains(b);
-    let mut ends = memmem::find_iter(rest, b"EI").map(|at| at + 2);
-    ends.find(|end| {
-        let after = &rest[*end..];
-        let is_word = after.first().is_none_or(|b| !is_regular(*b));
-        is_word && after.iter().take(10).all(is_plain)
-    })
+/// What is said of a picture that is in the content itself, up to its `ID`.
+fn inline(reader: &mut Reader) -> Dict {
+    let mut dict = Dict::default();
+    loop {
+        reader.skip();
+        if reader.bytes.get(reader.at) != Some(&b'/') {
+            return dict;
+        }
+        let (Ok(Object::Name(name)), Ok(value)) = (reader.object(), reader.object()) else {
+            return dict;
+        };
+        dict.set(&name, value);
+    }
+}
+
+/// How long its dots are, if they are there as they are.
+fn plain(dict: &Dict) -> Option<usize> {
+    let of = |long: &[u8], short: &[u8]| match dict.get(long) {
+        Object::Null => dict.get(short).clone(),
+        is => is.clone(),
+    };
+    let int = |long: &[u8], short: &[u8]| usize::try_from(of(long, short).int()?).ok();
+    if of(b"Filter", b"F") != Object::Null {
+        return None;
+    }
+    let bits = if of(b"ImageMask", b"IM") == Object::Bool(true) {
+        1
+    } else {
+        let space = of(b"ColorSpace", b"CS");
+        let first = space.array().and_then(<[_]>::first).unwrap_or(&space);
+        let colors = match first.name()? {
+            b"DeviceGray" | b"G" | b"Indexed" | b"I" => 1,
+            b"DeviceRGB" | b"RGB" => 3,
+            b"DeviceCMYK" | b"CMYK" => 4,
+            _ => return None,
+        };
+        int(b"BitsPerComponent", b"BPC")?.checked_mul(colors)?
+    };
+    let row = int(b"Width", b"W")?.checked_mul(bits)?.div_ceil(8);
+    row.checked_mul(int(b"Height", b"H")?)
+}
+
+/// How long the dots are that come after `ID`, with the `EI` behind them. Where `length` does not say so, only what is around
+/// it does.
+fn dots(rest: &[u8], length: Option<usize>) -> Option<usize> {
+    let is_free = |b: Option<&u8>| b.is_none_or(|b| !is_regular(*b));
+    // One byte is between `ID` and them.
+    let known = length.and_then(|length| {
+        let mut end = length.checked_add(1)?;
+        while rest.get(end).is_some_and(|b| is_space(*b)) {
+            end += 1;
+        }
+        let is_it = rest.get(end..)?.starts_with(b"EI") && is_free(rest.get(end + 2));
+        is_it.then_some(end + 2)
+    });
+    let is_one = |at: usize| {
+        if at == 0 || !is_space(rest[at - 1]) || !is_free(rest.get(at + 2)) {
+            return false;
+        }
+        let mut reader = Reader::new(rest, at + 2, true);
+        reader.skip();
+        // Anything may be in a remark or a text.
+        let after = rest[reader.at..].iter().take(10);
+        let mut after = after.take_while(|b| !b"%(".contains(b));
+        after.all(|b| is_space(*b) || (b' '..=b'~').contains(b))
+    };
+    let looks = || memmem::find_iter(rest, b"EI").find(|at| is_one(*at));
+    known.or_else(|| looks().map(|at| at + 2))
 }
 
 /// Files that are attached to this one, and whether it is a form that needs a program of its own.
@@ -299,6 +358,26 @@ mod tests {
         assert_eq!(is(b"/Im1 gs /Im2 1 Do [/Im3] Do /Im4 Done"), "");
         let picture = b"BI /W 9 ID \x00 /Im1 Do ( EI\x90 \xff EI Q /Im2 Do";
         assert_eq!(is(picture), "Im2");
+        for (dots, name) in [
+            (
+                &b"/W 5 /H 1 /BPC 8 /CS /G ID xEI ( EI"[..],
+                "it is not alone",
+            ),
+            (b"/W 5 /H 1 /BPC 8 /CS /G ID  EI ( EI", "it is not the end"),
+            (b"/W 9 /H 9 /IM true ID  EI (5678901234567\nEI", "bits"),
+            (b"/W 1 /H 1 /BPC 8 /CS /Its ID  (EI \x90 EI", "not known"),
+            (b"/W 5 /H 1 /BPC 8 /CS /G /F /Fl ID \x90( EI", "packed"),
+            (b"/W 70 /H 1 /BPC 8 /CS /G ID ( EI", "it is not so long"),
+        ] {
+            for after in [
+                &b" /Im1 Do"[..],
+                b" %\x80\n/Im1 Do",
+                b" Q (\x80) Tj /Im1 Do",
+            ] {
+                let all = [b"BI ", dots, after].concat();
+                assert_eq!(is(&all), "Im1", "{name}");
+            }
+        }
         assert_eq!(is(b"/Im1 Do (never ends /Im2 Do"), "Im1");
         assert_eq!(is(b"/Im1 Do BI ID /Im2 Do"), "Im1");
         assert_eq!(is(b"<< /A /B >> BDC <4f> > ) } /Im1 Do"), "Im1");
