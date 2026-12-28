@@ -127,6 +127,36 @@ fn it_is_the_right_way_up_whatever_the_note_says() {
 }
 
 #[test]
+fn png_orientation_beyond_the_head() {
+    let folder = Folder::new();
+    let dots = Dots::corners((48, 32));
+    let stored = dots.stored(6);
+    // The notes start in the 4 KiB head, but the directory with the orientation is beyond it.
+    let mut notes = make::notes(6);
+    let directory = notes.split_off(8);
+    notes[4..8].copy_from_slice(&4096_u32.to_le_bytes());
+    notes.resize(4096, 0);
+    notes.extend(directory);
+    let png = Png {
+        notes: Some(&notes),
+        ..Png::default()
+    };
+    let path = folder.file("a.png", make::png(&stored, png));
+    has_corners(&see(path), dots.size);
+
+    let animated = make::png(&stored, Png { frames: 3, ..png });
+    let (_previewer, first) = common::show(folder.file("moving.png", animated));
+    has_corners(&first, dots.size);
+    let film = first.content().film.as_ref().unwrap();
+    // The other frames, including the first one again after rewinding, use Tape.
+    for _ in 0..3 {
+        let frame = common::next(film).unwrap();
+        assert_eq!(frame.held.unwrap().sheet, first.held().sheet);
+        assert_eq!(frame.dots.unwrap(), first.all());
+    }
+}
+
+#[test]
 fn what_can_be_seen_through_is_as_clear_as_it_was() {
     let folder = Folder::new();
     let dots = Dots::new((40, 30), |x, _| match x / 10 {
