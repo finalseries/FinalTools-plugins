@@ -1,6 +1,7 @@
 //! Current and historical rates for currencies and coins, including when to refresh them.
 
-use serde_json::{json, Value};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
 
 use crate::history::{date, History, Span};
 use crate::market::{Market, Prices};
@@ -71,17 +72,30 @@ pub enum NoTrend {
     Unknown,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct Book {
     pub rates: Option<Rates>,
     pub prices: Option<Prices>,
+    #[serde(serialize_with = "serialize_past")]
     past: [Option<History>; Span::ALL.len()],
     /// What is on its way.
+    #[serde(skip)]
     out: Vec<Ask>,
     /// What no source had an answer to the last time. It is not asked for again by itself.
+    #[serde(skip)]
     failed_rates: bool,
+    #[serde(skip)]
     failed_prices: bool,
+    #[serde(skip)]
     failed_past: [bool; Span::ALL.len()],
+}
+
+fn serialize_past<S: Serializer>(
+    past: &[Option<History>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let spans = Span::ALL.iter().zip(past);
+    serializer.collect_map(spans.filter_map(|(span, history)| Some((span.id(), history.as_ref()?))))
 }
 
 /// A time to come is one of a clock that was wrong.
@@ -99,18 +113,6 @@ impl Book {
             past,
             ..Book::default()
         }
-    }
-
-    pub fn to_json(&self) -> Value {
-        let past = Span::ALL.iter().zip(&self.past);
-        let past: Value = past
-            .filter_map(|(span, p)| Some((span.id(), p.as_ref()?.to_json())))
-            .collect();
-        json!({
-            "rates": self.rates.as_ref().map(Rates::to_json),
-            "prices": self.prices.as_ref().map(Prices::to_json),
-            "past": past,
-        })
     }
 
     /// Whether rates of the day are on their way.
@@ -475,8 +477,41 @@ mod tests {
     use crate::market::tests::body as coins;
     use crate::money::by_code;
     use crate::rates::tests::body;
+    use serde_json::json;
 
     const NOW: i64 = 1_798_160_400;
+
+    #[test]
+    fn fetched_json_keeps_the_old_format_and_leaves_out_requests() {
+        let mut empty = Book::default();
+        empty.due(NOW);
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            r#"{"rates":null,"prices":null,"past":{}}"#
+        );
+
+        let old = json!({
+            "rates": {"at": 1, "source": "currency-api", "usd": {
+                "USD": [1, "2026-12-24"], "CNY": [6.6973, "2026-12-23"]
+            }},
+            "prices": {"source": "Coinbase", "at": 2, "usd": {
+                "ETH": [5], "BTC": [10, null, [1.5, null, 2], 1]
+            }},
+            "past": {"year": {"at": 3, "days": ["2026-12-23", "2026-12-24"],
+                "of": {"CNY": [null, 6.75]}}}
+        });
+        let expected = concat!(
+            r#"{"rates":{"source":"currency-api","at":1,"usd":{"#,
+            r#""CNY":[6.6973,"2026-12-23"],"USD":[1.0,"2026-12-24"]}},"#,
+            r#""prices":{"source":"Coinbase","at":2,"usd":{"#,
+            r#""BTC":[10.0,null,[1.5,null,2.0],1],"ETH":[5.0,null,[],2]}},"#,
+            r#""past":{"year":{"at":3,"days":["2026-12-23","2026-12-24"],"of":{"CNY":[null,6.75]}}}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Book::from_json(&old)).unwrap(),
+            expected
+        );
+    }
 
     fn money(code: &str) -> Money {
         by_code(code).unwrap()
@@ -506,7 +541,7 @@ mod tests {
         assert_eq!((day("BTC", "USD"), day("ETH", "BTC")), (None, None));
 
         // Each does without the other.
-        let mut coins_only = Book::from_json(&book.to_json());
+        let mut coins_only = Book::from_json(&json!(book));
         assert_eq!(
             coins_only.rate(money("ETH"), money("CNY")),
             book.rate(money("ETH"), money("CNY"))
@@ -595,7 +630,7 @@ mod tests {
                 book.answered(ask, Some(all.to_string().as_bytes()), NOW)
                     .new
             );
-            Book::from_json(&book.to_json())
+            Book::from_json(&json!(book))
         };
         let line = |book: &Book, a, b| book.week(money(a), money(b));
         let at = |when: &str, rate: f64| (when.to_string(), rate);

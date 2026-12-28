@@ -1,5 +1,6 @@
 //! What FinalTools shows over its input box: what plays, its transport, and where it plays. FinalTools draws it; this says
-//! what is on it, and does what the person does there. As blocks it is in [`crate::blocks`].
+//! what is on it, and does what the person does there. As blocks it is in [`crate::blocks`], unless the person chose this one,
+//! the classic.
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -151,7 +152,7 @@ pub(crate) fn sung(player: &Player) -> Vec<Line> {
     }
 }
 
-/// What there is to show now on a FinalTools that takes no blocks; None while nothing is played, or there is no telling.
+/// What there is to show now on a FinalTools that takes no blocks, or for who likes it better; None while nothing is played, or there is no telling.
 pub fn of(player: &Player) -> Option<Strip> {
     let zone = player.live()?;
     let playing = zone.playing.as_ref()?;
@@ -202,6 +203,7 @@ pub fn of(player: &Player) -> Option<Strip> {
             main,
             button("next", Icon::Next, "下一首", zone.next),
         ],
+        quiet: true,
         ..Strip::default()
     })
 }
@@ -435,7 +437,7 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                 };
                 let cover = player.cover();
                 let left = rest.left(Now::of(&player), Instant::now());
-                let strip = match blocks {
+                let strip = match blocks && !player.look().classic {
                     true => crate::blocks::of(&player),
                     false => of(&player),
                 };
@@ -528,6 +530,7 @@ mod tests {
         let s = of(&p).unwrap();
         assert!(s.fits(0), "{s:?}");
         assert_eq!(s.title, "歌");
+        assert!(s.quiet, "the buttons come with the pointer");
         let progress = s.progress.unwrap();
         assert!(progress.moves && progress.of > 0);
         let choice = s.choice.unwrap();

@@ -515,7 +515,7 @@ fn options(small: bool, place: Option<Bounds<Pixels>>, cx: &App) -> WindowOption
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(window::SMALL), px(window::HIGH))),
         titlebar: Some(TitlebarOptions {
-            title: Some("Roon 播放器".into()),
+            title: Some("音乐".into()),
             appears_transparent: true,
             ..Default::default()
         }),

@@ -698,7 +698,9 @@ impl Incoming {
         let mut coming = Coming::new(folder, &name)?;
         let wanted = self.info.sha256.as_deref().filter(|s| !s.is_empty());
         let mut sum = wanted.map(|_| Context::new(&SHA256));
-        let (mut piece, mut drawn) = (vec![0; PIECE], Instant::now());
+        // Even for an empty file, read to the end of the body to catch extra bytes.
+        let size = self.info.size.clamp(1, PIECE as u64) as usize;
+        let (mut piece, mut drawn) = (vec![0; size], Instant::now());
         loop {
             // TLS gives little at a time, and the disk wants more.
             let mut length = 0;

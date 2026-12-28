@@ -73,6 +73,8 @@ pub struct Look {
     /// are on after the update for everybody, as was decided for this plug-in, and what is new in 0.8 says so.
     #[serde(rename = "words")]
     pub lyrics: bool,
+    /// The strip over the input box as it was up to 0.7: one line of the words, and all the places in a list under it.
+    pub classic: bool,
 }
 
 impl Default for Look {
@@ -81,6 +83,7 @@ impl Default for Look {
             small: false,
             front: false,
             lyrics: true,
+            classic: false,
         }
     }
 }
@@ -210,6 +213,7 @@ mod tests {
                 small: true,
                 front: false,
                 lyrics: true,
+                classic: true,
             },
             source: Source::YouTube,
             tube: Tube {
@@ -242,6 +246,7 @@ mod tests {
         assert!(Kept::default().look.lyrics);
         let old = Kept::read(b"{\"look\":{\"small\":true,\"front\":false,\"lyrics\":false}}");
         assert!(old.look.small && old.look.lyrics, "nobody chose that");
+        assert!(!old.look.classic);
         let mut kept = old;
         kept.look.lyrics = false;
         assert!(!Kept::read(&kept.write()).look.lyrics);

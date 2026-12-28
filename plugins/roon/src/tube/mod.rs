@@ -476,7 +476,8 @@ impl<W: Way> Tube<W> {
                     method,
                     body,
                     answer,
-                }) => self.shelf.call(method, body, answer),
+                    opening,
+                }) => self.shelf.call(method, body, answer, opening),
                 Ok(Input::Tube(heard)) => self.hear(heard),
                 // From a server that was left.
                 Ok(Input::Heard(..) | Input::Here(..)) | Err(RecvTimeoutError::Timeout) => {}

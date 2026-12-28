@@ -13,15 +13,90 @@ pub const RAW_INLINE: &str = "rawInline";
 
 /// `folder` is where the addresses of pictures begin.
 pub fn to_nodes(blocks: &[Block], folder: Option<&Path>) -> Vec<Node> {
-    let mut out = children(blocks, folder);
+    Names::new(folder).build(blocks)
+}
+
+struct Found<'a> {
+    src: &'a str,
+    // Node is a shared handle. Keep the first occurrence instead of copying its full path.
+    first: Node,
+    reused: bool,
+}
+
+/// Only successful lookups in this tree, keyed by the address as written.
+struct Names<'a> {
+    folder: Option<&'a Path>,
+    found: [Option<Found<'a>>; 64],
+    reuse: bool,
+}
+
+impl<'a> Names<'a> {
+    fn new(folder: Option<&'a Path>) -> Self {
+        Self {
+            folder,
+            found: [const { None }; 64],
+            reuse: true,
+        }
+    }
+
+    fn build(mut self, blocks: &'a [Block]) -> Vec<Node> {
+        let out = nonempty(blocks, &mut self);
+        let Some(folder) = self.folder else {
+            return out;
+        };
+        // A file may have disappeared or grown too large between occurrences. In that
+        // case discard this tree and try once more with the usual per-image checks.
+        let mut used = self.found.iter().map_while(Option::as_ref);
+        if used.any(|entry| entry.reused && crate::pictures::name(folder, entry.src).is_none()) {
+            drop(out);
+            self.found.fill_with(|| None);
+            self.reuse = false;
+            return nonempty(blocks, &mut self);
+        }
+        out
+    }
+
+    fn image(&mut self, src: &'a str, alt: &str, title: &str, marks: Vec<Mark>) -> Node {
+        // Entries fill from the front. Once full, new addresses still resolve normally.
+        let slot = if self.reuse {
+            self.found
+                .iter_mut()
+                .find(|entry| entry.as_ref().is_none_or(|e| e.src == src))
+        } else {
+            None
+        };
+        if let Some(Some(entry)) = slot {
+            entry.reused = true;
+            let file = attr(&entry.first, FILE).to_owned();
+            return image(src, alt, title, Some(file)).mark(marks);
+        }
+        let file = self
+            .folder
+            .and_then(|folder| crate::pictures::name(folder, src));
+        let node = image(src, alt, title, file).mark(marks);
+        if let Some(empty) = slot {
+            if node.attrs.contains_key(FILE) {
+                *empty = Some(Found {
+                    src,
+                    first: node.clone(),
+                    reused: false,
+                });
+            }
+        }
+        node
+    }
+}
+
+fn nonempty<'a>(blocks: &'a [Block], names: &mut Names<'a>) -> Vec<Node> {
+    let mut out = children(blocks, names);
     if out.is_empty() {
         out.push(Node::textblock("paragraph", ""));
     }
     out
 }
 
-fn children(blocks: &[Block], folder: Option<&Path>) -> Vec<Node> {
-    blocks.iter().map(|b| node(b, folder)).collect()
+fn children<'a>(blocks: &'a [Block], names: &mut Names<'a>) -> Vec<Node> {
+    blocks.iter().map(|b| node(b, names)).collect()
 }
 
 fn text_of(text: &str) -> Content {
@@ -35,15 +110,15 @@ fn text_of(text: &str) -> Content {
     Content::Inline(vec![run.into()])
 }
 
-fn node(block: &Block, folder: Option<&Path>) -> Node {
+fn node<'a>(block: &'a Block, names: &mut Names<'a>) -> Node {
     match &block.kind {
         Kind::Paragraph(runs) => {
-            let runs = Content::Inline(words(runs, false, folder));
+            let runs = Content::Inline(words(runs, false, names));
             Node::new("paragraph", Attrs::new(), runs)
         }
         Kind::Heading(level, runs) => {
             let level = Attrs::from([("level".into(), Value::from(i64::from(*level)))]);
-            Node::new("heading", level, Content::Inline(words(runs, true, folder)))
+            Node::new("heading", level, Content::Inline(words(runs, true, names)))
         }
         Kind::Code { info, text } => {
             let info = if info.is_empty() {
@@ -54,11 +129,11 @@ fn node(block: &Block, folder: Option<&Path>) -> Node {
             let info = Attrs::from([("language".into(), info)]);
             Node::new("codeBlock", info, text_of(text))
         }
-        Kind::Quote(blocks) => Node::container("blockquote", to_nodes(blocks, folder)),
+        Kind::Quote(blocks) => Node::container("blockquote", nonempty(blocks, names)),
         Kind::List(list) => {
             let tasks = list.items.first().is_some_and(|i| i.checked.is_some());
             let items = list.items.iter().map(|item| {
-                let mut inner = children(&item.blocks, folder);
+                let mut inner = children(&item.blocks, names);
                 if inner.first().is_none_or(|n| n.kind != "paragraph") {
                     inner.insert(0, Node::textblock("paragraph", ""));
                 }
@@ -94,7 +169,7 @@ fn node(block: &Block, folder: Option<&Path>) -> Node {
                         attrs.insert("align".into(), Value::String(align.into()));
                     }
                     let kind = if i == 0 { "tableHeader" } else { "tableCell" };
-                    let inner = Content::Inline(words(cell, true, folder));
+                    let inner = Content::Inline(words(cell, true, names));
                     let inner = Node::new("paragraph", Attrs::new(), inner);
                     Node::new(kind, attrs, Content::Blocks(vec![inner]))
                 });
@@ -115,13 +190,13 @@ fn is_break(tag: &str) -> bool {
     tag.starts_with('<') && name.eq_ignore_ascii_case("br")
 }
 
-fn image(src: &str, alt: &str, title: &str, folder: Option<&Path>) -> Node {
+fn image(src: &str, alt: &str, title: &str, file: Option<String>) -> Node {
     let mut attrs = Attrs::from([
         ("src".into(), Value::String(src.into())),
         ("alt".into(), Value::String(alt.into())),
         ("title".into(), Value::String(title.into())),
     ]);
-    if let Some(file) = folder.and_then(|f| crate::pictures::name(f, src)) {
+    if let Some(file) = file {
         attrs.insert(FILE.into(), Value::String(file));
     }
     Node::leaf("image", attrs)
@@ -145,12 +220,12 @@ pub fn picture(path: &Path, folder: Option<&Path>) -> Option<Node> {
         }
     }
     let folder = folder.or(path.parent())?;
-    crate::pictures::name(folder, &to)?;
+    let file = crate::pictures::name(folder, &to)?;
     let alt = path.file_stem()?.to_string_lossy();
-    Some(image(&to, &alt.replace(['[', ']'], " "), "", Some(folder)))
+    Some(image(&to, &alt.replace(['[', ']'], " "), "", Some(file)))
 }
 
-fn words(runs: &[Inline], one_line: bool, folder: Option<&Path>) -> Vec<Node> {
+fn words<'a>(runs: &'a [Inline], one_line: bool, names: &mut Names<'a>) -> Vec<Node> {
     let nodes = runs.iter().map(|run| {
         let mut marks = Vec::new();
         let m = &run.marks;
@@ -185,7 +260,7 @@ fn words(runs: &[Inline], one_line: bool, folder: Option<&Path>) -> Vec<Node> {
                 let text = Value::String(text.clone());
                 Node::leaf(RAW_INLINE, [("text".into(), text)].into())
             }
-            What::Image { src, alt, title } => image(src, alt, title, folder),
+            What::Image { src, alt, title } => return names.image(src, alt, title, marks),
         }
         .mark(marks)
     });
@@ -333,6 +408,56 @@ fn runs(node: &Node) -> Vec<Inline> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::md::Source;
+    use gpui::AssetSource;
+    use std::fs;
+
+    #[test]
+    fn picture_names_are_local_to_one_tree() {
+        let folder = std::env::temp_dir().join(format!("ft-editor-names-{}", std::process::id()));
+        let other = folder.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let path = folder.join("a b.png");
+        let moved = other.join("a b.png");
+        let text = "# [![one](a%20b.png)](#top)\n\n> - ![two](a%20b.png \"title\")\n\n| A |\n| - |\n| ![](a%20b.png) |\n";
+        let source = Source::new(text);
+        let blocks = &source.blocks;
+        let mut names = Names::new(Some(&folder));
+        let missing = nonempty(blocks, &mut names);
+        assert_eq!(missing, to_nodes(blocks, None));
+        assert!(names.found[0].is_none());
+
+        fs::write(&path, b"x").unwrap();
+        let tree = nonempty(blocks, &mut names);
+        let first = &inner(&tree[0])[0];
+        assert!(names.found[0].as_ref().unwrap().first.ptr_eq(first));
+        assert!(names.found[1].is_none());
+        assert_eq!(
+            crate::md::write(&source, from_nodes(&tree)).unwrap().text,
+            text
+        );
+
+        fs::rename(&path, &moved).unwrap();
+        // All nested occurrences use the first success, but a different spelling is a new lookup.
+        assert_eq!(nonempty(blocks, &mut names), tree);
+        let old = attr(first, FILE);
+        assert!(crate::pictures::Pictures.load(old).is_err());
+        let other_src = names.image("a%20b.png?raw", "", "", vec![]);
+        assert!(!other_src.attrs.contains_key(FILE));
+        assert_eq!(names.build(blocks), missing);
+        assert_eq!(to_nodes(blocks, Some(&folder)), missing);
+        let reopened = to_nodes(blocks, Some(&other));
+        let file = crate::pictures::name(&other, "a%20b.png").unwrap();
+        assert_eq!(attr(&inner(&reopened[0])[0], FILE), file);
+        assert_eq!(from_nodes(&reopened), from_nodes(&tree));
+        fs::write(&path, b"replacement").unwrap();
+        assert_eq!(to_nodes(blocks, Some(&folder)), tree);
+        assert_eq!(
+            crate::pictures::Pictures.load(old).unwrap().as_deref(),
+            Some(&b"replacement"[..])
+        );
+        fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_picture_beside_the_document_is_named_from_there() {

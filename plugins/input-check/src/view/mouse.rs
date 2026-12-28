@@ -3,7 +3,7 @@
 use gpui::prelude::*;
 use gpui::{black, div, linear_color_stop, linear_gradient, px, Background, Div, FontWeight};
 
-use super::{drawing, drawn};
+use super::drawn;
 use crate::state::{Button, Mouse};
 use crate::svg::Sheet;
 use crate::theme;
@@ -21,7 +21,10 @@ const TYRE: &str = "M110 50C115 50 119 54 119 59V95C119 100 115 104 110 104C105 
 /// `None` draws one that nothing is known of, for the start.
 pub fn picture(mouse: Option<&Mouse>, high: f32) -> Div {
     let mouse = mouse.cloned();
-    drawing((220., 360.), high / 360., move |sheet, window, _| {
+    let id = Some("mouse-body".into());
+    let size = (220., 360.);
+    let scale = high / 360.;
+    drawn(id, (0., 0.), size, scale, move |sheet, window, _| {
         let press = |b| mouse.as_ref().and_then(|m| m.buttons.get(b));
         let tried = |b| mouse.is_none() || press(b).is_some();
         let face = |b| -> Background {
@@ -134,7 +137,8 @@ pub fn stage(mouse: &Mouse, scale: f32) -> Div {
                 n => format!("往回跳了 {n} 次"),
             }))
         });
-    drawn((0., 0.), (760., 362.), scale, wires)
+    let id = Some("mouse-wires".into());
+    drawn(id, (0., 0.), (760., 362.), scale, wires)
         .child(
             div()
                 .absolute()

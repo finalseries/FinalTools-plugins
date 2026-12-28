@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
-    point, px, Background, Bounds, Corners, Hsla, LineCap, LineJoin, PathBuilder, PathStyle,
-    Pixels, Point, RenderImage, Rgba, StrokeOptions, Window,
+    point, px, Background, Bounds, Corners, ElementId, Hsla, LineCap, LineJoin, Path, PathBuilder,
+    PathStyle, Pixels, Point, RenderImage, Rgba, StrokeOptions, Window,
 };
 use image::{Frame, RgbaImage};
 
@@ -124,43 +124,71 @@ fn part_of(from: P, (a, b, to): (P, P, P), t: f32) -> (P, P, P) {
     (ab, abc, mix(abc, bcd))
 }
 
+/// Device drawings have a small, nearly fixed sequence of static outlines.
+/// A slot is only a lookup hint. Check the shape and the exact transform before reuse.
+#[derive(Default)]
+struct Paths {
+    next: usize,
+    saved: Vec<Outline>,
+}
+
+const MAX_PATHS: usize = 32;
+
+struct Outline {
+    shape: Shape,
+    steps: Vec<Step>,
+    to: [u32; 6],
+    path: Path,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    Fill(&'static str),
+    Line(&'static str, u32),
+    Dashes(&'static str, [u32; 3]),
+    DashedRing([u32; 6]),
+}
+
 /// What is drawn on: the numbers of an SVG, and where they are in the window.
 #[derive(Clone, Copy)]
-pub struct Sheet {
+pub struct Sheet<'a> {
+    paths: Option<&'a RefCell<Paths>>,
     /// `x' = 0x + 2y + 4`, `y' = 1x + 3y + 5`, as in an SVG.
     to: [f32; 6],
 }
 
-impl Sheet {
+impl Sheet<'_> {
     /// The view box begins at `corner`, and one of its units is `scale` pixels.
-    pub fn new(bounds: Bounds<Pixels>, corner: P, scale: f32) -> Sheet {
+    pub fn new(bounds: Bounds<Pixels>, corner: P, scale: f32) -> Sheet<'static> {
         let x = f32::from(bounds.origin.x) - corner.0 * scale;
         let y = f32::from(bounds.origin.y) - corner.1 * scale;
         Sheet {
+            paths: None,
             to: [scale, 0., 0., scale, x, y],
         }
     }
 
-    fn with(&self, [a, b, c, d, e, f]: [f32; 6]) -> Sheet {
+    fn with(&self, [a, b, c, d, e, f]: [f32; 6]) -> Self {
         let t = self.to;
         let turn = |x: f32, y: f32| (t[0] * x + t[2] * y, t[1] * x + t[3] * y);
         let ((a, b), (c, d), (e, f)) = (turn(a, b), turn(c, d), turn(e, f));
         Sheet {
+            paths: self.paths,
             to: [a, b, c, d, e + t[4], f + t[5]],
         }
     }
 
-    pub fn moved(&self, x: f32, y: f32) -> Sheet {
+    pub fn moved(&self, x: f32, y: f32) -> Self {
         self.with([1., 0., 0., 1., x, y])
     }
 
     /// Left and right changed, about the line at `x`.
-    pub fn mirrored(&self, x: f32) -> Sheet {
+    pub fn mirrored(&self, x: f32) -> Self {
         self.with([-1., 0., 0., 1., 2. * x, 0.])
     }
 
     /// Turned by quarters, clockwise.
-    pub fn turned(&self, middle: P, quarters: usize) -> Sheet {
+    pub fn turned(&self, middle: P, quarters: usize) -> Self {
         let (sin, cos) = [(0., 1.), (1., 0.), (0., -1.), (-1., 0.)][quarters % 4];
         let (x, y) = middle;
         let (e, f) = (x - x * cos + y * sin, y - x * sin - y * cos);
@@ -179,13 +207,30 @@ impl Sheet {
         self.to[0].hypot(self.to[1])
     }
 
-    fn draw(
+    /// GPUI keeps this state for consecutive frames of this drawing in this window.
+    pub fn with_paths(
         &self,
-        steps: &[Step],
-        mut path: PathBuilder,
-        color: impl Into<Background>,
+        id: ElementId,
         window: &mut Window,
+        draw: impl FnOnce(&Sheet, &mut Window),
     ) {
+        window.with_global_id(id, |id, window| {
+            window.with_element_state(id, |paths: Option<Paths>, window| {
+                let paths = RefCell::new(paths.unwrap_or_default());
+                let sheet = Sheet {
+                    paths: Some(&paths),
+                    to: self.to,
+                };
+                draw(&sheet, window);
+                let mut paths = paths.into_inner();
+                paths.saved.truncate(paths.next);
+                paths.next = 0;
+                ((), paths)
+            });
+        });
+    }
+
+    fn build(&self, steps: &[Step], mut path: PathBuilder) -> Option<Path> {
         for step in steps {
             match *step {
                 Step::Move(p) => path.move_to(self.at(p)),
@@ -194,13 +239,61 @@ impl Sheet {
                 Step::Close => path.close(),
             }
         }
-        if let Ok(path) = path.build() {
+        path.build().ok()
+    }
+
+    fn draw(
+        &self,
+        steps: &[Step],
+        pen: PathBuilder,
+        color: impl Into<Background>,
+        window: &mut Window,
+    ) {
+        if let Some(path) = self.build(steps, pen) {
             window.paint_path(path, color);
         }
     }
 
-    pub fn fill(&self, path: &str, color: impl Into<Background>, window: &mut Window) {
-        self.draw(&steps(path), PathBuilder::fill(), color, window);
+    fn outline(
+        &self,
+        shape: Shape,
+        steps: impl FnOnce() -> Vec<Step>,
+        pen: impl FnOnce() -> PathBuilder,
+    ) -> Option<Path> {
+        let Some(paths) = self.paths else {
+            return self.build(&steps(), pen());
+        };
+        let mut paths = paths.borrow_mut();
+        let index = paths.next;
+        if index == MAX_PATHS {
+            return self.build(&steps(), pen());
+        }
+        let to = self.to.map(f32::to_bits);
+        if let Some(old) = paths.saved.get_mut(index).filter(|old| old.shape == shape) {
+            // During a resize or slide only the parsed SVG commands carry over.
+            if old.to != to {
+                old.path = self.build(&old.steps, pen())?;
+                old.to = to;
+            }
+        } else {
+            let steps = steps();
+            let path = self.build(&steps, pen())?;
+            paths.saved.truncate(index);
+            paths.saved.push(Outline {
+                shape,
+                steps,
+                to,
+                path,
+            });
+        }
+        paths.next += 1;
+        Some(paths.saved[index].path.clone())
+    }
+
+    pub fn fill(&self, path: &'static str, color: impl Into<Background>, window: &mut Window) {
+        if let Some(path) = self.outline(Shape::Fill(path), || steps(path), PathBuilder::fill) {
+            window.paint_path(path, color);
+        }
     }
 
     fn pen(&self, width: f32) -> PathBuilder {
@@ -212,14 +305,30 @@ impl Sheet {
         }))
     }
 
-    pub fn line(&self, path: &str, width: f32, color: Hsla, window: &mut Window) {
-        self.draw(&steps(path), self.pen(width), color, window);
+    pub fn line(&self, path: &'static str, width: f32, color: Hsla, window: &mut Window) {
+        let shape = Shape::Line(path, width.to_bits());
+        if let Some(path) = self.outline(shape, || steps(path), || self.pen(width)) {
+            window.paint_path(path, color);
+        }
     }
 
-    pub fn dashes(&self, path: &str, width: f32, dash: [f32; 2], color: Hsla, window: &mut Window) {
+    fn dashed_pen(&self, width: f32, dash: [f32; 2]) -> PathBuilder {
         let dash = dash.map(|d| px(d * self.scale()));
-        let pen = PathBuilder::stroke(px(width * self.scale())).dash_array(&dash);
-        self.draw(&steps(path), pen, color, window);
+        PathBuilder::stroke(px(width * self.scale())).dash_array(&dash)
+    }
+
+    pub fn dashes(
+        &self,
+        path: &'static str,
+        width: f32,
+        dash: [f32; 2],
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        let shape = Shape::Dashes(path, [width, dash[0], dash[1]].map(f32::to_bits));
+        if let Some(path) = self.outline(shape, || steps(path), || self.dashed_pen(width, dash)) {
+            window.paint_path(path, color);
+        }
     }
 
     /// The first part of a path that is one curve.
@@ -248,9 +357,15 @@ impl Sheet {
         color: Hsla,
         window: &mut Window,
     ) {
-        let dash = dash.map(|d| px(d * self.scale()));
-        let pen = PathBuilder::stroke(px(width * self.scale())).dash_array(&dash);
-        self.draw(&circle(middle, r), pen, color, window);
+        let shape =
+            Shape::DashedRing([middle.0, middle.1, r, width, dash[0], dash[1]].map(f32::to_bits));
+        if let Some(path) = self.outline(
+            shape,
+            || circle(middle, r).to_vec(),
+            || self.dashed_pen(width, dash),
+        ) {
+            window.paint_path(path, color);
+        }
     }
 
     /// Through points, and what is inside if it is closed.
@@ -428,6 +543,73 @@ pub mod tests {
     }
 
     #[test]
+    fn an_outline_needs_the_same_shape_and_exact_transform() {
+        let paths = RefCell::new(Paths::default());
+        let sheet = Sheet {
+            paths: Some(&paths),
+            to: [1., 0., 0., 1., 20., 20.],
+        };
+        const TRIANGLE: &str = "M0 0L8 0L0 8Z";
+        let fill = Shape::Fill(TRIANGLE);
+        let first = sheet
+            .outline(fill, || steps(TRIANGLE), PathBuilder::fill)
+            .unwrap();
+        paths.borrow_mut().next = 0;
+        let reused = sheet
+            .outline(fill, || panic!("parsed twice"), || panic!("built twice"))
+            .unwrap();
+        let curves = |path| {
+            let mask = gpui::ContentMask {
+                bounds: Bounds::from_corners(point(px(0.), px(0.)), point(px(100.), px(100.))),
+            };
+            let painted = gpui::PaintedPath::new(path, 1.25, mask, gpui::black().into());
+            let mut curves = Vec::new();
+            painted.append_to(&mut Vec::new(), &mut curves, &mut Vec::new());
+            assert!(!curves.is_empty());
+            curves
+        };
+        assert_eq!(curves(first), curves(reused));
+        for changed in [
+            sheet.moved(0.125, 0.),
+            sheet.mirrored(2.),
+            sheet.turned((2., 2.), 1),
+        ] {
+            paths.borrow_mut().next = 0;
+            let actual = changed
+                .outline(fill, || panic!("parsed again"), PathBuilder::fill)
+                .unwrap();
+            let expected = changed
+                .build(&steps(TRIANGLE), PathBuilder::fill())
+                .unwrap();
+            assert_eq!(curves(actual), curves(expected));
+        }
+        paths.borrow_mut().next = 0;
+        let line = Shape::Line(TRIANGLE, 1_f32.to_bits());
+        let actual = sheet
+            .outline(line, || steps(TRIANGLE), || sheet.pen(1.))
+            .unwrap();
+        let expected = sheet.build(&steps(TRIANGLE), sheet.pen(1.)).unwrap();
+        assert_eq!(curves(actual), curves(expected));
+    }
+
+    #[test]
+    fn paths_beyond_the_limit_are_still_built() {
+        let paths = RefCell::new(Paths::default());
+        let sheet = Sheet {
+            paths: Some(&paths),
+            to: [1., 0., 0., 1., 0., 0.],
+        };
+        for n in 0..MAX_PATHS + 2 {
+            let path = "M0 0H5V5Z";
+            assert!(sheet
+                .moved(n as f32, 0.)
+                .outline(Shape::Fill(path), || steps(path), PathBuilder::fill)
+                .is_some());
+        }
+        assert_eq!(paths.borrow().saved.len(), MAX_PATHS);
+    }
+
+    #[test]
     fn paths_are_read() {
         use Step::*;
         let all = steps("M1 2h3v-1.5l.5.5zM0,0L-1-1");
@@ -457,6 +639,7 @@ pub mod tests {
     #[test]
     fn sheets_are_turned_and_mirrored() {
         let sheet = Sheet {
+            paths: None,
             to: [2., 0., 0., 2., 10., 0.],
         };
         let at = |s: Sheet, p| {

@@ -168,6 +168,8 @@ impl Talk {
 
 pub struct Panel {
     remote: Remote,
+    /// The list in the last tree sent to the host. Never keep a copy of the answers.
+    shown: Option<view::Sidebar>,
     desktop: Box<dyn Desktop>,
     /// Whose app is here, as [`Who::ALL`] has them.
     apps: [bool; Who::ALL.len()],
@@ -244,6 +246,7 @@ impl Panel {
             ..Talk::default()
         });
         let mut panel = Panel {
+            shown: None,
             apps,
             programs,
             remote,
@@ -283,6 +286,7 @@ impl Panel {
 
     /// The panel closes: what there is of the answers that are still written, where the host does not have it yet.
     pub fn close(&mut self) -> Option<Left> {
+        self.shown = None;
         for who in Who::ALL {
             if self.talks[who as usize].asking.is_some() {
                 self.remember(who);
@@ -565,6 +569,7 @@ impl Panel {
     pub fn hear(&mut self, message: ToPlugin, payload: &[u8]) -> Option<Question> {
         let mut question = None;
         let mut redraw = true;
+        let mut sidebar_only = false;
         match message {
             ToPlugin::Input { text } => {
                 redraw = !self.same_talk_after_edit(&text);
@@ -572,7 +577,16 @@ impl Panel {
             }
             ToPlugin::Event { event } => question = self.event(event),
             ToPlugin::Http { request, outcome } => self.answered(request, outcome, payload),
-            ToPlugin::Saved { request, outcome } => self.was_saved(request, outcome),
+            ToPlugin::Saved { request, outcome } => {
+                // The program's talk shows no key or save status. The ages at the side can still change.
+                sidebar_only = outcome == SaveOutcome::Saved
+                    && self.way(self.who()) == Way::Program
+                    && !self.setting
+                    && self.sending.is_none()
+                    && self.failed.is_none()
+                    && !self.talk().news;
+                self.was_saved(request, outcome);
+            }
             _ => {}
         }
         if self.sees(self.who()) {
@@ -580,7 +594,9 @@ impl Panel {
         }
         self.tend(STAY);
         self.save();
-        if redraw {
+        if sidebar_only {
+            self.refresh_sidebar();
+        } else if redraw {
             self.draw();
         }
         question
@@ -1116,7 +1132,10 @@ impl Panel {
         self.sending = None;
         match done {
             // The panel would stand over the answer.
-            Ok(()) => self.remote.close(),
+            Ok(()) => {
+                self.shown = None;
+                self.remote.close();
+            }
             Err(why) => {
                 self.apps[Who::Gemini as usize] = why != Why::NotInstalled;
                 self.failed = Some(why);
@@ -1261,6 +1280,8 @@ impl Panel {
     /// What came of program `number`. Whether it is still wanted.
     pub fn told(&mut self, number: u32, told: Told) -> bool {
         let runs = |talk: &Talk| talk.line.as_ref().is_some_and(|l| l.number == number);
+        // Words do not change who is answering or has news. Keeping them can change the list.
+        let background = matches!(told, Told::Words(_)) && !runs(self.talk());
         if let Some(at) = self.talks.iter().position(runs) {
             self.program_told(Who::ALL[at], told);
         } else if let Some(at) = self.parked.iter().position(|(_, talk)| runs(talk)) {
@@ -1270,7 +1291,11 @@ impl Panel {
         }
         self.tend(STAY);
         self.save();
-        self.draw();
+        if background {
+            self.refresh_sidebar();
+        } else {
+            self.draw();
+        }
         self.talks.iter().any(runs) || self.parked.iter().any(|(_, talk)| runs(talk))
     }
 
@@ -1341,10 +1366,6 @@ impl Panel {
             self.remember(who);
         }
         self.settle(who, Err(lost(who, why)), nothing);
-    }
-
-    fn draw(&mut self) {
-        self.remote.ui(self.tree());
     }
 }
 

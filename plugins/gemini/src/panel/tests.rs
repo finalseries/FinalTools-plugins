@@ -31,6 +31,7 @@ impl Live for Speaker {
 #[derive(Clone, Default)]
 struct Desk {
     apps: Vec<Who>,
+    clock: Arc<Mutex<u64>>,
     programs: Vec<Who>,
     started: Arc<Mutex<Vec<Started>>>,
     busy: bool,
@@ -60,12 +61,18 @@ impl Desktop for Desk {
     }
 
     fn now(&self) -> u64 {
-        1_798_000_000
+        1_798_000_000 + *self.clock.lock().unwrap()
     }
 
     /// Yesterday had 25 hours.
     fn days(&self) -> [u64; 2] {
-        [35, 10].map(|hours| self.now() - hours * 3_600)
+        let today = 1_798_000_000 - 10 * 3_600;
+        let days = (self.now() - today) / 86_400;
+        if days == 0 {
+            [today - 25 * 3_600, today]
+        } else {
+            [today + (days - 1) * 86_400, today + days * 86_400]
+        }
     }
 
     fn copy(&self, text: &str) -> bool {
@@ -1549,6 +1556,104 @@ fn take_up(panel: &mut Panel, title: &str) {
     let row = rows.iter().find(|r| r.title == title).expect(title);
     let (list, row) = ("talks".into(), row.id.clone());
     event(panel, Event::RowClicked { list, row });
+}
+
+#[test]
+fn background_words_and_saves_only_redraw_a_changed_sidebar() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "一");
+    let first = newest(&desk);
+    take_up(&mut panel, "新对话");
+    enter(&mut panel, "二");
+    let second = newest(&desk);
+    sent();
+
+    // Compare the whole tree the host has after each event, including the conversation beside the list.
+    let mut last = panel.tree();
+    let mut check = |panel: &Panel, redraw: bool| {
+        let mut save = None;
+        let mut frames = 0;
+        for (message, bytes) in sent() {
+            match message {
+                FromPlugin::Ui { tree } => {
+                    tree.check().unwrap();
+                    last = tree;
+                    frames += 1;
+                }
+                FromPlugin::Save { request } => save = Some((request, bytes)),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(frames, usize::from(redraw));
+        assert_eq!(last, panel.tree());
+        save
+    };
+    panel.told(first, words("甲"));
+    let (request, bytes) = check(&panel, true).unwrap();
+    assert_eq!(bytes, panel.kept.record());
+    assert_eq!(rows(&panel)[0], own(("一", "正在回答")));
+    panel.hear(
+        ToPlugin::Saved {
+            request,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
+    check(&panel, false);
+    assert_eq!(panel.stored, panel.kept);
+    for (seconds, redraw) in [(1, false), (60, true), (86_400, true), (0, true)] {
+        *desk.clock.lock().unwrap() = seconds;
+        panel.parked[0].1.kept = Some(Instant::now());
+        panel.told(first, words("乙"));
+        assert!(check(&panel, redraw).is_none());
+    }
+    panel.told(second, Told::Looking);
+    check(&panel, true);
+    panel.told(first, Told::Looking);
+    check(&panel, true);
+    panel.told(first, words("丙"));
+    check(&panel, false);
+    panel.told(second, words("丁"));
+    check(&panel, true);
+    take_up(&mut panel, "一");
+    check(&panel, true);
+    assert_eq!(reads(&panel, "a.0"), "甲乙乙乙乙丙");
+    panel.told(first, Told::Done);
+    check(&panel, true);
+}
+
+#[test]
+fn another_programs_progress_is_kept_and_a_late_save_refreshes_the_age() {
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    enter(&mut panel, "一");
+    let first = desk.runs().number;
+    act(&mut panel, "who.grok");
+    let shown = panel.tree();
+    sent();
+
+    assert!(panel.told(first, words("甲")));
+    assert_eq!(panel.tree(), shown);
+    let messages = sent();
+    let [(FromPlugin::Save { request }, bytes)] = messages.as_slice() else {
+        panic!("only the save should be sent");
+    };
+    assert_eq!(*bytes, panel.kept.record());
+
+    *desk.clock.lock().unwrap() = 60;
+    panel.hear(
+        ToPlugin::Saved {
+            request: *request,
+            outcome: SaveOutcome::Saved,
+        },
+        &[],
+    );
+    let tree = panel.tree();
+    assert_ne!(tree, shown);
+    assert_eq!(sent(), [(FromPlugin::Ui { tree }, vec![])]);
+    act(&mut panel, "who.claude");
+    assert_eq!(reads(&panel, "a.0"), "甲");
 }
 
 #[test]

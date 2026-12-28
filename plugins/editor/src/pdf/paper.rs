@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, Point, Rect};
@@ -39,13 +39,39 @@ impl Leaf {
     }
 }
 
+/// A single page keeps its position until the page list changes.
+enum PageHistory {
+    Unchanged,
+    One(usize, Box<Leaf>),
+    All(Vec<Leaf>),
+}
+
+impl PageHistory {
+    fn swap(&mut self, leaves: &mut Vec<Leaf>) {
+        match self {
+            Self::Unchanged => {}
+            Self::One(nth, leaf) => std::mem::swap(&mut leaves[*nth], leaf),
+            Self::All(all) => std::mem::swap(leaves, all),
+        }
+    }
+
+    fn save_all(&mut self, leaves: &[Leaf]) {
+        if !matches!(self, Self::All(_)) {
+            // Restore any earlier renewal in the copy so it represents the start of the step.
+            let mut before = leaves.to_vec();
+            self.swap(&mut before);
+            *self = Self::All(before);
+        }
+    }
+}
+
 /// A change: what was before it, or, once it is taken back, what was after it.
 struct Step {
     /// Another number for each, to know which is the last.
     nth: u64,
     objects: Vec<(ObjectId, Option<Object>)>,
     seen: HashSet<ObjectId>,
-    leaves: Vec<Leaf>,
+    leaves: PageHistory,
     /// Something that was in the file is gone. It must not stay there.
     erased: bool,
     /// The page to look at.
@@ -61,6 +87,8 @@ pub struct Paper {
     /// Why it may only be looked at.
     pub locked: Option<&'static str>,
     leaves: Vec<Leaf>,
+    /// Cached between changes. Pages can change in a step or when swapping one back.
+    widest: OnceLock<f32>,
     done: Vec<Step>,
     undone: Vec<Step>,
     /// The change that is being made.
@@ -159,6 +187,7 @@ impl Paper {
             doc,
             locked,
             leaves,
+            widest: OnceLock::new(),
             done: Vec::new(),
             undone: Vec::new(),
             now: None,
@@ -176,6 +205,15 @@ impl Paper {
 
     pub fn leaves(&self) -> &[Leaf] {
         &self.leaves
+    }
+
+    pub(super) fn widest(&self) -> f32 {
+        let measure = || self.leaves.iter().map(|l| l.size.0).fold(1., f64::max) as f32;
+        if self.now.is_some() {
+            // A step can change the pages again after asking for their width.
+            return measure();
+        }
+        *self.widest.get_or_init(measure)
     }
 
     /// Which change was the last one. Taken back, it is the one before again.
@@ -197,12 +235,13 @@ impl Paper {
         if let Some(why) = self.locked {
             return Err(why.into());
         }
+        self.widest.take();
         let nth = self.number();
         self.now = Some(Step {
             nth,
             objects: Vec::new(),
             seen: HashSet::new(),
-            leaves: self.leaves.clone(),
+            leaves: PageHistory::Unchanged,
             erased: false,
             page,
         });
@@ -221,6 +260,7 @@ impl Paper {
 
     /// Puts what a step has in the place of what is, which it has then.
     fn swap(&mut self, step: &mut Step) {
+        self.widest.take();
         for (id, object) in step.objects.iter_mut().rev() {
             let now = self.doc.objects.remove(id);
             if let Some(object) = std::mem::replace(object, now) {
@@ -229,7 +269,7 @@ impl Paper {
         }
         // The other way round the last must be the first again.
         step.objects.reverse();
-        std::mem::swap(&mut self.leaves, &mut step.leaves);
+        step.leaves.swap(&mut self.leaves);
     }
 
     fn history(&mut self, redo: bool) -> &mut Vec<Step> {
@@ -386,6 +426,9 @@ impl Paper {
     }
 
     pub(super) fn leaves_mut(&mut self) -> &mut Vec<Leaf> {
+        if let Some(step) = &mut self.now {
+            step.leaves.save_all(&self.leaves);
+        }
         &mut self.leaves
     }
 
@@ -410,7 +453,17 @@ impl Paper {
 
     /// A page was changed.
     pub(super) fn renew(&mut self, nth: usize) -> Result<(), String> {
-        self.leaves[nth] = self.leaf(self.leaves[nth].id)?;
+        let leaf = self.leaf(self.leaves[nth].id)?;
+        if let Some(step) = &mut self.now {
+            match &step.leaves {
+                PageHistory::Unchanged => {
+                    step.leaves = PageHistory::One(nth, Box::new(self.leaves[nth].clone()));
+                }
+                PageHistory::One(at, _) if *at != nth => step.leaves.save_all(&self.leaves),
+                _ => {}
+            }
+        }
+        self.leaves[nth] = leaf;
         Ok(())
     }
 
@@ -527,7 +580,9 @@ impl Paper {
             }
         }
         out.new_document.max_id = self.doc.max_id;
-        let mut bytes = Vec::new();
+        // lopdf writes the original first. Leave room for a small edit without doubling the buffer.
+        let len = self.bytes.len();
+        let mut bytes = Vec::with_capacity(len + len.min(4096));
         out.save_to(&mut bytes)?;
         Ok(bytes)
     }

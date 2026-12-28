@@ -429,6 +429,27 @@ mod tests {
     }
 
     #[test]
+    fn damaged_text_stays_locked_when_a_draft_is_resumed() {
+        let folder = Folder::new("damaged");
+        let backups = folder.0.join("backups");
+        for name in ["a.txt", "a.md"] {
+            let path = folder.0.join(name);
+            let bytes = b"\xEF\xBB\xBFa\xFF\r\n";
+            fs::write(&path, bytes).unwrap();
+            let (file, text) = File::open(&path).unwrap();
+            assert_eq!(text, "a\u{fffd}\n");
+            let resumed = File::resume(&path, file.known(), Kind::of(&path));
+            for mut file in [file, resumed] {
+                assert!(file.locked.is_some());
+                assert_eq!(file.form.code, Code::Marked);
+                assert_eq!(file.form.end, End::CrLf);
+                assert_eq!(file.save(&text, &backups, true), Err(SaveError::NeedsPath));
+            }
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn a_save_leaves_a_backup_and_nothing_else() {
         let folder = Folder::new("save");
         let (path, backups) = (folder.0.join("笔记.md"), folder.0.join("backups"));

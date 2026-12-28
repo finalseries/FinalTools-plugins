@@ -30,6 +30,7 @@ struct Step {
 }
 
 pub struct Editor {
+    counts: std::cell::RefCell<Vec<(std::rc::Weak<Block>, usize)>>,
     pack: Pack,
     tree: Tree,
     now: State,
@@ -149,6 +150,7 @@ impl Editor {
         let main = pack::text(&pack, &parts, &pack.main).ok_or("不是完整的 Word 文件")?;
         let tree = Tree::read(&main).ok_or("这份文件的写法认不出来，请用 Word 打开")?;
         let mut own = Editor {
+            counts: Default::default(),
             now: State {
                 blocks: tree.blocks.clone(),
                 parts: Rc::new(parts),
@@ -251,6 +253,10 @@ impl Editor {
         Some((name, bytes))
     }
 
+    pub fn media_reader(&self) -> impl FnMut(&str) -> Option<Vec<u8>> + '_ {
+        pack::media_reader(&self.pack, &self.now.parts)
+    }
+
     /// Where a link leads.
     pub fn address(&self, rel: &str) -> Option<String> {
         pack::target(&self.pack, &self.now.parts, rel)
@@ -273,6 +279,41 @@ impl Editor {
         let paths = cut::paths(&self.now.blocks);
         let all = paths.iter().filter_map(|p| self.par(p));
         all.map(|p| p.text() + "\n").collect()
+    }
+
+    /// The status bar needs a new count after each edit. Keep one subtotal per
+    /// top-level block, for the lifetime of this document only.
+    pub fn word_count(&self) -> usize {
+        // text() separates paragraphs with newlines. Runs within one
+        // paragraph, however, can be parts of the same word.
+        fn subtotal(block: &Rc<Block>) -> usize {
+            if let Block::Par(par) = &**block {
+                return count(&par.text());
+            }
+            let mut sum = 0;
+            cut::visit(std::slice::from_ref(block), |_, par| {
+                sum += count(&par.text())
+            });
+            sum
+        }
+
+        let blocks = self.blocks();
+        let mut counts = self.counts.borrow_mut();
+        counts.resize_with(blocks.len(), Default::default);
+        if counts.capacity() > 4 * counts.len() + 64 {
+            counts.shrink_to_fit();
+        }
+        let mut total = 0;
+        for (block, (known, n)) in blocks.iter().zip(counts.iter_mut()) {
+            // A Weak keeps the address reserved. Rc::make_mut clones the block
+            // or detaches its weak references before changing any of its text.
+            if known.as_ptr() != Rc::as_ptr(block) {
+                *n = subtotal(block);
+                *known = Rc::downgrade(block);
+            }
+            total += *n;
+        }
+        total
     }
 
     // ---- undo ----

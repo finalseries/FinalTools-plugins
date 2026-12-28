@@ -61,7 +61,12 @@ pub(crate) fn steady<S: PartialEq, T>(
             return Err(GIVEN_UP);
         }
         let before = stamp();
-        match look() {
+        let result = look();
+        // Don't sleep for a retry or return an earlier snapshot after cancellation.
+        if !wants() {
+            return Err(GIVEN_UP);
+        }
+        match result {
             Ok(found) if before == stamp() => return Ok(found),
             Ok(found) => whole = Ok(found),
             Err(e) if whole.is_err() => whole = Err(e),
@@ -101,7 +106,7 @@ fn once(
             let _ = opened.db.each("PRAGMA cache_size=-49152", |_| {});
         }
     }
-    pages(engine, &opened.db)
+    pages(engine, &opened.db, wants)
 }
 
 /// Sample the visit-time index without sorting. With no such index, or when nearby
@@ -183,7 +188,7 @@ fn uri(file: &Path, how: &str) -> String {
     uri + how
 }
 
-fn pages(engine: Engine, db: &Database) -> Result<Vec<Visit>, Failed> {
+fn pages(engine: Engine, db: &Database, wants: &dyn Fn() -> bool) -> Result<Vec<Visit>, Failed> {
     // Hidden ones are what a page brought along: frames, and the stops on the way to another.
     let sql = match engine {
         Engine::Chromium => {
@@ -197,8 +202,15 @@ fn pages(engine: Engine, db: &Database) -> Result<Vec<Visit>, Failed> {
             .to_owned(),
     };
     let mut pages = Vec::new();
-    db.each(&format!("{sql} LIMIT {MAX}"), |row| {
-        add(&mut pages, engine, row)
+    // Count rows even when every address in a batch is discarded.
+    let mut rows = 0u32;
+    db.try_each(&format!("{sql} LIMIT {MAX}"), |row| {
+        if rows.is_multiple_of(256) && !wants() {
+            return Err(GIVEN_UP);
+        }
+        rows += 1;
+        add(&mut pages, engine, row);
+        Ok(())
     })?;
     Ok(pages)
 }
@@ -389,7 +401,7 @@ pub mod tests {
             |row| add(&mut expected, Engine::Chromium, row),
         )
         .unwrap();
-        assert_eq!(pages(Engine::Chromium, db).unwrap(), expected);
+        assert_eq!(pages(Engine::Chromium, db, &|| true).unwrap(), expected);
     }
 
     #[test]
@@ -461,7 +473,7 @@ pub mod tests {
             ],
         );
         assert_eq!(chromium_scan(&db).unwrap(), None);
-        assert_eq!(pages(Engine::Chromium, &db).unwrap().len(), 1);
+        assert_eq!(pages(Engine::Chromium, &db, &|| true).unwrap().len(), 1);
     }
 
     #[test]
@@ -499,7 +511,7 @@ pub mod tests {
         .unwrap();
         assert_eq!(chromium_scan(&db).unwrap(), None);
         assert_eq!(
-            pages(Engine::Chromium, &db).unwrap(),
+            pages(Engine::Chromium, &db, &|| true).unwrap(),
             [first.clone(), second]
         );
         // A newer row at the end displaces the second tie, even though its URL is discarded.
@@ -508,7 +520,7 @@ pub mod tests {
             |_| (),
         )
         .unwrap();
-        assert_eq!(pages(Engine::Chromium, &db).unwrap(), [first]);
+        assert_eq!(pages(Engine::Chromium, &db, &|| true).unwrap(), [first]);
     }
 
     #[test]
@@ -526,7 +538,7 @@ pub mod tests {
         assert_eq!(chromium_scan(&db).unwrap(), None);
         let time = since_1970(Engine::Chromium, 7);
         assert_eq!(
-            pages(Engine::Chromium, &db).unwrap(),
+            pages(Engine::Chromium, &db, &|| true).unwrap(),
             [
                 visit("https://first/", "", time, 1),
                 visit("https://second/", "", time, 1)
@@ -605,6 +617,69 @@ pub mod tests {
         // Closed, the log is gone and the database alone has it all.
         assert!(!has_log(&file));
         assert_eq!(read(Engine::Firefox, &file, &own, &|| true).unwrap(), pages);
+    }
+
+    #[test]
+    fn cancellation_among_filtered_rows_discards_the_visits_and_the_copy() {
+        let folder = Folder::new();
+        let file = folder.path().join("places.sqlite");
+        let own = folder.path().join("own");
+        let _writer = make(
+            &file,
+            &[
+                "PRAGMA journal_mode = WAL",
+                FIREFOX,
+                "INSERT INTO moz_places VALUES ('https://first/', 'A', 2, 0, 1)",
+                "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 512)
+                 INSERT INTO moz_places SELECT 'about:blank', '', 1, 0, 1 FROM s",
+            ],
+        );
+        let opened = open(&file, &own, &|| true).unwrap();
+        assert!(opened.is_copy());
+        let first = std::cell::Cell::new(true);
+        assert_eq!(
+            pages(Engine::Firefox, &opened.db, &|| first.replace(false)),
+            Err(GIVEN_UP)
+        );
+        drop(opened);
+        assert!(!own.exists());
+        assert_eq!(
+            read(Engine::Firefox, &file, &own, &|| true).unwrap(),
+            [visit("https://first/", "A", 2, 1)]
+        );
+        assert!(!own.exists());
+    }
+
+    #[test]
+    fn a_reader_can_stop_before_a_later_sqlite_error() {
+        let folder = Folder::new();
+        let db = make(&folder.path().join("History"), &[]);
+        let sql = "SELECT 1 UNION ALL SELECT abs(-9223372036854775808)";
+        assert_eq!(db.try_each(sql, |_| Err(GIVEN_UP)), Err(GIVEN_UP));
+        let mut numbers = Vec::new();
+        assert_eq!(
+            db.each(sql, |row| numbers.push(row.number(0))),
+            Err(Failed(1))
+        );
+        assert_eq!(numbers, [1]);
+    }
+
+    #[test]
+    fn cancellation_on_the_last_try_discards_an_earlier_snapshot() {
+        let attempts = std::cell::Cell::new(0);
+        let result = steady(
+            || attempts.get(),
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == TRIES {
+                    Err(GIVEN_UP)
+                } else {
+                    Ok(1)
+                }
+            },
+            &|| attempts.get() < TRIES,
+        );
+        assert_eq!(result, Err(GIVEN_UP));
     }
 
     #[test]

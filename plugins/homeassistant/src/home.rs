@@ -1,6 +1,8 @@
 //! What is in the house: the entities Home Assistant has, what they are, how they are, and what can be done with them.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
 use serde_json::{json, Map, Value};
 
@@ -753,6 +755,62 @@ pub struct Home {
     listed: HashMap<String, Listed>,
     devices: HashMap<String, String>,
     pub areas: Vec<Area>,
+    search: Search,
+}
+
+// The position is only a hint. Check both inputs on every lookup, even after
+// a registry refresh, a change in entity order or a direct edit to areas.
+#[derive(Debug, Default)]
+struct Search(Mutex<Vec<SearchText>>);
+
+impl Clone for Search {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+// One allocation per entry. The five byte lengths delimit six UTF-8 strings.
+// On 64-bit Windows the slots and their text together take at most 1.9 MiB.
+const SEARCH_SLOTS: usize = 12_288;
+const SEARCH_BYTES: u8 = 128;
+
+#[derive(Debug, Default)]
+struct SearchText {
+    text: Box<str>,
+    lengths: [u8; 5],
+}
+
+impl SearchText {
+    fn new(name: &str, area: &str, keys: &[String; 4]) -> Self {
+        let [plain, room, own, full] = keys.each_ref().map(String::as_str);
+        let parts = [name, area, plain, room, own];
+        let size = parts.iter().map(|s| s.len()).sum::<usize>() + full.len();
+        if size > usize::from(SEARCH_BYTES) {
+            return Self::default();
+        }
+        let mut text = String::with_capacity(size);
+        text.extend(parts);
+        text.push_str(full);
+        Self {
+            text: text.into_boxed_str(),
+            lengths: parts.map(|s| s.len() as u8),
+        }
+    }
+
+    fn matches(&self, name: &str, area: &str) -> bool {
+        let (old_name, rest) = self.text.split_at(usize::from(self.lengths[0]));
+        old_name == name && &rest[..usize::from(self.lengths[1])] == area
+    }
+
+    fn keys(&self) -> [&str; 4] {
+        let mut rest = &*self.text;
+        let [_, _, plain, room, own] = self.lengths.map(|len| {
+            let (part, tail) = rest.split_at(usize::from(len));
+            rest = tail;
+            part
+        });
+        [plain, room, own, rest]
+    }
 }
 
 impl Home {
@@ -827,10 +885,17 @@ impl Home {
     /// Everything that was there before is gone when the next event has all.
     pub fn clear(&mut self) {
         self.entities.clear();
+        self.search = Search::default();
     }
 
     /// An event of `subscribe_entities`: what is new, what changed and what is gone, all by short names.
     pub fn tell(&mut self, event: &Value) {
+        self.apply_event(event);
+    }
+
+    /// Whether the event wrote anything we keep. Even a repeated state counts as a write.
+    pub(crate) fn apply_event(&mut self, event: &Value) -> bool {
+        let mut changed = false;
         for (id, new) in event["a"].as_object().into_iter().flatten() {
             let mut entity = Entity {
                 id: id.clone(),
@@ -840,6 +905,7 @@ impl Home {
             };
             self.describe(&mut entity);
             self.entities.insert(id.clone(), entity);
+            changed = true;
         }
         for (id, change) in event["c"].as_object().into_iter().flatten() {
             let Some(entity) = self.entities.get_mut(id) else {
@@ -848,15 +914,24 @@ impl Home {
             let new = &change["+"];
             if let Some(state) = new["s"].as_str() {
                 state.clone_into(&mut entity.state);
+                changed = true;
             }
-            entity.attributes.extend(wanted(&new["a"]));
+            for (name, value) in wanted(&new["a"]) {
+                entity.attributes.insert(name, value);
+                changed = true;
+            }
             for gone in change["-"]["a"].as_array().into_iter().flatten() {
-                entity.attributes.remove(gone.as_str().unwrap_or_default());
+                let key = gone.as_str().unwrap_or_default();
+                changed |= entity.attributes.remove(key).is_some();
             }
         }
         for id in event["r"].as_array().into_iter().flatten() {
-            self.entities.remove(id.as_str().unwrap_or_default());
+            changed |= self
+                .entities
+                .remove(id.as_str().unwrap_or_default())
+                .is_some();
         }
+        changed
     }
 
     pub fn area(&self, id: &str) -> Option<&Area> {
@@ -874,6 +949,10 @@ impl Home {
         let (name, area) = (entity.name(), self.area_of(entity));
         // Either may be in traditional characters.
         let begins = !area.is_empty() && simplified(name).starts_with(&simplified(area));
+        Self::without_area(name, area, begins)
+    }
+
+    fn without_area<'a>(name: &'a str, area: &str, begins: bool) -> &'a str {
         let end = name.char_indices().nth(area.chars().count());
         let rest = begins.then(|| end.map_or("", |(at, _)| &name[at..]));
         let rest = rest.map(|r| r.trim_start_matches([' ', '-', '的', '·']));
@@ -924,6 +1003,29 @@ impl Home {
         self.entities.len()
     }
 
+    fn search_names(&self, entity: &Entity, room: &str) -> [String; 4] {
+        let raw = entity.name();
+        let lower = raw.to_lowercase();
+        let name = simplified(&lower);
+        let lower_room = room.to_lowercase();
+        let area = simplified(&lower_room);
+        // Removing the prefix is case sensitive, even though the search isn't.
+        let local = if raw.is_ascii() && room.is_ascii() {
+            Self::without_area(raw, room, !room.is_empty() && raw.starts_with(room))
+        } else if lower == raw && lower_room == room {
+            Self::without_area(raw, room, !room.is_empty() && name.starts_with(&area))
+        } else {
+            self.name_in_area(entity)
+        };
+        let own = if local == raw {
+            name.clone()
+        } else {
+            simplified(&local.to_lowercase())
+        };
+        let full = format!("{area}{own}").replace(' ', "");
+        [name, area, own, full]
+    }
+
     /// What `text` may mean, the likeliest first. Every word of it is in the name, the area, the kind or the id.
     pub fn find(&self, text: &str, favorites: &[String], aside: bool) -> Vec<&Entity> {
         let plain = |text: &str| simplified(&text.to_lowercase());
@@ -934,12 +1036,29 @@ impl Home {
         }
         let whole = words.concat();
         let mut found = Vec::new();
-        for entity in self.all().filter(|e| aside || !e.aside) {
-            let name = plain(entity.name());
-            let area = plain(self.area_of(entity));
-            let own = plain(self.name_in_area(entity));
-            // Whether or not the name begins with the area, both are typed together.
-            let full = format!("{area}{own}").replace(' ', "");
+        let mut cache = self.search.0.lock().unwrap_or_else(|e| e.into_inner());
+        let len = self.count().min(SEARCH_SLOTS);
+        let extra = len.saturating_sub(cache.len());
+        cache.reserve_exact(extra);
+        cache.resize_with(len, SearchText::default);
+        let mut slots = cache.iter_mut();
+        for entity in self.all() {
+            let slot = slots.next();
+            if entity.aside && !aside {
+                continue;
+            }
+            let raw = entity.name();
+            let room = self.area_of(entity);
+            let [name, area, own, full] = match slot {
+                Some(entry) if entry.matches(raw, room) => entry.keys().map(Cow::Borrowed),
+                slot => {
+                    let keys = self.search_names(entity, room);
+                    if let Some(slot) = slot {
+                        *slot = SearchText::new(raw, room, &keys);
+                    }
+                    keys.map(Cow::Owned)
+                }
+            };
             let has = |w: &&str| {
                 let kind = entity.kind().name();
                 name.contains(*w)
@@ -1017,7 +1136,8 @@ fn order(e: &Entity) -> (bool, Kind, String) {
 }
 
 fn ordered(mut all: Vec<&Entity>) -> Vec<&Entity> {
-    all.sort_by_key(|e| order(e));
+    // Lowercase each name once. Equal keys keep the entity ID order from Home::all.
+    all.sort_by_cached_key(|e| order(e));
     all
 }
 
@@ -1030,6 +1150,20 @@ fn wanted(attributes: &Value) -> impl Iterator<Item = (String, Value)> + '_ {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn entity_events_report_writes_to_the_home() {
+        let mut home = Home::default();
+        assert!(home.apply_event(&json!({"a":{"light.a":{"s":"on"}}})));
+        let update = |change| json!({"c":{"light.a":change}});
+        assert!(!home.apply_event(&update(json!({"+":{"lu":2,"a":{"signal_strength":-41}}}))));
+        assert!(home.apply_event(&update(json!({"+":{"a":{"brightness":42}}}))));
+        let remove = update(json!({"-":{"a":["brightness","signal_strength"]}}));
+        assert!(home.apply_event(&remove));
+        assert!(!home.apply_event(&remove));
+        assert!(home.apply_event(&json!({"r":["light.a","light.missing"]})));
+        assert_eq!(home.count(), 0);
+    }
 
     pub fn entity(id: &str, state: &str, attributes: Value) -> Entity {
         Entity {
@@ -1507,6 +1641,87 @@ pub mod tests {
         assert_eq!(find("信号"), [""; 0]);
         assert_eq!(ids(home.find("信号", &[], true)), ["sensor.signal"]);
         assert_eq!(find("  "), [""; 0]);
+    }
+
+    #[test]
+    fn search_rechecks_the_name_and_room_at_each_position() {
+        let mut home = house();
+        assert_eq!(ids(home.find("卧室床头灯", &[], false)), ["light.bed"]);
+        home.areas[1].name = "書房".into();
+        assert!(home.find("卧室床头灯", &[], false).is_empty());
+        assert_eq!(ids(home.find("书房床头灯", &[], false)), ["light.bed"]);
+        home.tell(&json!({"c":{"light.bed":{"+":{"a":{"friendly_name":"書房 · 的-燈"}}}}}));
+        assert_eq!(ids(home.find("书房灯", &[], false)), ["light.bed"]);
+        assert!(home.find("床头", &[], false).is_empty());
+        home.tell(&json!({"c":{"light.bed":{"-":{"a":["friendly_name"]}}}}));
+        assert_eq!(ids(home.find("书房light.bed", &[], false)), ["light.bed"]);
+        home.list(&json!({"entities":[{"ei":"light.bed","di":"d1"}]}));
+        assert_eq!(ids(home.find("客厅light.bed", &[], false)), ["light.bed"]);
+        home.place(&json!([{"id":"d1","area_id":"bedroom"}]));
+        assert!(home.find("客厅light.bed", &[], false).is_empty());
+        home.tell(
+            &json!({"a":{"light.a":{"s":"on","a":{"friendly_name":"新燈"}}},"r":["light.bed"]}),
+        );
+        assert_eq!(ids(home.find("新灯", &[], false)), ["light.a"]);
+        assert!(home.find("书房light.bed", &[], false).is_empty());
+        home.clear();
+        assert!(home.search.0.lock().unwrap().is_empty());
+        home.tell(&json!({"a":{"light.a":{"s":"off","a":{"friendly_name":"門口"}}}}));
+        assert!(home.meant("新灯", &[]).is_none());
+        assert_eq!(home.meant("门口", &[]).unwrap().id, "light.a");
+    }
+
+    #[test]
+    fn search_ranks_current_actions_and_keeps_prefix_case() {
+        let mut home = Home::default();
+        home.divide(&json!([{"area_id":"a","name":"Room"}]));
+        home.list(&json!({"entities":[{"ei":"light.a","ai":"a"},{"ei":"light.b","ai":"a"}]}));
+        home.tell(&json!({"a":{
+            "light.a":{"s":"on","a":{"friendly_name":"room Lamp"}},
+            "light.b":{"s":"unavailable","a":{"friendly_name":"room Lamp"}}
+        }}));
+        let fav = ["light.b".to_owned()];
+        assert_eq!(
+            ids(home.find("roomroomlamp", &fav, false)),
+            ["light.a", "light.b"]
+        );
+        home.tell(&json!({"c":{"light.b":{"+":{"s":"on"}}}}));
+        assert_eq!(
+            ids(home.find("roomroomlamp", &fav, false)),
+            ["light.b", "light.a"]
+        );
+        assert_eq!(
+            ids(home.find("roomroomlamp", &[], false)),
+            ["light.a", "light.b"]
+        );
+        home.divide(&json!([{"area_id":"a","name":"room"}]));
+        assert!(home.find("roomroomlamp", &[], false).is_empty());
+    }
+
+    #[test]
+    fn search_limits_storage_without_limiting_matches() {
+        let mut home = Home::default();
+        let long = "燈".repeat(usize::from(SEARCH_BYTES));
+        for i in 0..=SEARCH_SLOTS {
+            let id = format!("sensor.{i:05}");
+            let name = if i == 0 { long.as_str() } else { "燈" };
+            home.entities
+                .insert(id.clone(), entity(&id, "1", json!({"friendly_name":name})));
+        }
+        assert!(home.find(" ", &[], true).is_empty());
+        assert_eq!(home.search.0.lock().unwrap().capacity(), 0);
+        for _ in 0..2 {
+            assert_eq!(home.find("灯", &[], true).len(), SEARCH_SLOTS + 1);
+            assert_eq!(ids(home.find(&long, &[], true)), ["sensor.00000"]);
+        }
+        let cache = home.search.0.lock().unwrap();
+        assert_eq!(cache.len(), SEARCH_SLOTS);
+        assert!(cache[0].text.is_empty());
+        assert!(!cache[1].text.is_empty());
+        assert!(
+            cache.capacity() * (std::mem::size_of::<SearchText>() + usize::from(SEARCH_BYTES))
+                <= 2 * 1024 * 1024
+        );
     }
 
     #[test]

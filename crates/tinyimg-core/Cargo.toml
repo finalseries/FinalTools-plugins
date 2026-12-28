@@ -10,6 +10,8 @@ description = "TinyImg's local image compression: PNG lossless reduction and los
 [dependencies]
 # PNG decoding and the ordinary encoder (filters, deflate levels).
 png = "0.18"
+# Verify every PNG chunk, including ancillary chunks, before decoding.
+crc32fast = "1"
 # JPEG decoding, with the EXIF and the ICC profile.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # JPEG encoding, with Huffman tables made for each picture. In part from the Independent JPEG Group's software.

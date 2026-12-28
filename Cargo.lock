@@ -4999,6 +4999,7 @@ name = "tinyimg-core"
 version = "0.1.0"
 dependencies = [
  "color_quant 2.0.0",
+ "crc32fast",
  "image",
  "image-webp",
  "jpeg-encoder",

@@ -13,17 +13,22 @@
 mod jpeg_scans;
 
 use crate::decode::sniff;
-use crate::{Error, Format};
+use crate::{Decoded, Error, Format};
 
 /// `Ok` when `bytes` is a whole PNG, JPEG or WebP by the rules above and decodes; the reason otherwise.
 pub fn check_complete(bytes: &[u8]) -> Result<(), Error> {
+    decode_complete(bytes).map(|_| ())
+}
+
+/// Like [`decode`](fn@crate::decode), but first require a whole file by the structural checks above.
+pub fn decode_complete(bytes: &[u8]) -> Result<Decoded, Error> {
     match sniff(bytes).ok_or(Error::Unrecognised)? {
         Format::Png => png(bytes),
         Format::Jpeg => jpeg_scans::check(bytes),
         Format::WebP => webp(bytes),
     }
     .map_err(|why| Error::Decode(why.into()))?;
-    crate::decode(bytes).map(|_| ())
+    crate::decode(bytes)
 }
 
 fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
@@ -32,18 +37,6 @@ fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
 
 fn u32_le(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
-}
-
-/// CRC-32 as PNG and zip use it (reflected polynomial `0xEDB88320`), bitwise.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
 }
 
 fn png(bytes: &[u8]) -> Result<(), &'static str> {
@@ -56,7 +49,7 @@ fn png(bytes: &[u8]) -> Result<(), &'static str> {
             .filter(|&e| e <= bytes.len())
             .ok_or("PNG chunk cut off")?;
         let crc = u32_be(bytes, end - 4).ok_or("PNG chunk cut off")?;
-        if crc32(&bytes[at + 4..end - 4]) != crc {
+        if crc32fast::hash(&bytes[at + 4..end - 4]) != crc {
             return Err("PNG chunk CRC does not match");
         }
         if &bytes[at + 4..at + 8] == b"IEND" {
@@ -103,6 +96,15 @@ mod tests {
                 .join(name),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn complete_decode_keeps_the_pixels_and_metadata() {
+        for name in ["photo.jpg", "screenshot.png", "photo.webp"] {
+            let bytes = testdata(name);
+            let decoded = decode_complete(&bytes).unwrap();
+            assert_eq!(decoded, crate::decode(&bytes).unwrap(), "{name}");
+        }
     }
 
     #[test]
@@ -486,6 +488,27 @@ mod tests {
         let mut trailing = png.clone();
         trailing.push(0);
         assert!(check_complete(&trailing).is_err());
+    }
+
+    #[test]
+    fn png_checks_the_crc_of_ancillary_chunks_and_empty_iend() {
+        use crate::decode::fixtures::{png_chunk, with_chunks_after_ihdr};
+
+        let image = png_of(&gradient(2, 2, false));
+        let text = png_chunk(b"tEXt", b"Title\0example");
+        let mut bytes = with_chunks_after_ihdr(&image, &[text]);
+        assert_eq!(check_complete(&bytes), Ok(()));
+
+        let kind = bytes.windows(4).position(|w| w == b"tEXt").unwrap();
+        // A change to the chunk type, its data, or the CRC of the empty IEND.
+        for at in [kind, kind + 4, bytes.len() - 1] {
+            bytes[at] ^= 1;
+            assert_eq!(
+                check_complete(&bytes),
+                Err(Error::Decode("PNG chunk CRC does not match".into()))
+            );
+            bytes[at] ^= 1;
+        }
     }
 
     #[test]

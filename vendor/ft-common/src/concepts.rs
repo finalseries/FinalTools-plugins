@@ -22,6 +22,8 @@ const CONCEPTS: &[(&[&str], &[&str])] = &[
     (&["calc", "calculator", "计算器", "计算"], &["calc", "calculator", "计算"]),
     (&["image", "photo", "picture", "图片", "图像"], &["image", "图片"]),
     (&["echo", "回声"], &["echo", "回声"]),
+    // Not of any that only names music: one for the volume does.
+    (&["音乐播放器"], &["music", "player", "音乐", "播放器", "音乐播放器", "听歌"]),
 ];
 
 pub fn plugin_synonyms(id: &str, name: &str, keywords: &[String], description: &str) -> Vec<&'static str> {
@@ -44,8 +46,9 @@ pub fn plugin_synonyms(id: &str, name: &str, keywords: &[String], description: &
 
 /// Compound terms consume the whole query. Keep them out of first-word
 /// matching so they cannot change the input forwarded after a keyword.
-pub fn plugin_phrases(terms: &[&str]) -> &'static [&'static str] {
-    if terms.contains(&"compress") { &["image compress"] } else { &[] }
+pub fn plugin_phrases(terms: &[&str]) -> Vec<&'static str> {
+    let of = |(term, phrase): (&str, _)| terms.contains(&term).then_some(phrase);
+    [("compress", "image compress"), ("player", "music player")].into_iter().filter_map(of).collect()
 }
 
 #[cfg(test)]
@@ -57,6 +60,15 @@ mod tests {
         for trigger in ["tinyimg", "Compress", "压缩", "壓縮"] {
             assert_eq!(plugin_synonyms(trigger, "", &[], ""), ["compress", "compression", "压缩", "图片压缩", "压图"]);
         }
+    }
+
+    #[test]
+    fn a_music_player_is_not_all_that_names_music() {
+        let player = plugin_synonyms("roon", "音乐", &["音樂播放器".into()], "");
+        assert!(player.contains(&"播放器") && plugin_phrases(&player) == ["music player"]);
+        let both = plugin_synonyms("both", "", &["音乐播放器".into(), "压缩".into()], "");
+        assert_eq!(plugin_phrases(&both), ["image compress", "music player"]);
+        assert!(plugin_synonyms("volume", "音量", &[], "正在放音乐的应用和播放器").is_empty());
     }
 
     #[test]

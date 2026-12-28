@@ -135,7 +135,7 @@ impl Field {
             _ => (shown, self.selection()),
         };
         self.composing.clear();
-        self.change(of, place, text, cx);
+        self.change(of, place, self.filtered(text).collect(), cx);
     }
 
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
@@ -147,20 +147,41 @@ impl Field {
         cx.notify();
     }
 
+    fn most(&self) -> usize {
+        if self.lines.is_some() {
+            MANY
+        } else {
+            ONE
+        }
+    }
+
+    fn filtered<'a>(&self, text: &'a str) -> impl Iterator<Item = char> + 'a {
+        let lines = self.lines.is_some();
+        // Dropping CR also turns CRLF into LF in a multiline field.
+        text.chars()
+            .filter(move |c| !c.is_control() || (lines && matches!(c, '\n' | '\t')))
+    }
+
     fn put(&mut self, text: &str, cx: &mut Context<Self>) {
+        let chars = self.filtered(text);
+        let text = if text.len() <= 4 * self.most() {
+            chars.collect()
+        } else {
+            // A large paste can still fit after filtering. Keep one extra character so even
+            // replacing the entire field must fail if we stop before the end.
+            let limit = self.most().max(self.text.chars().count());
+            chars.take(limit + 1).collect()
+        };
         self.change(self.text.clone(), self.selection(), text, cx);
     }
 
     /// The text is `of` from now on, with `text` in place of a part of it; or it stays as it is when that is too long.
-    fn change(&mut self, of: String, place: Range<usize>, text: &str, cx: &mut Context<Self>) {
-        let lines = self.lines.is_some();
-        let fit = |c: &char| !c.is_control() || (lines && matches!(c, '\n' | '\t'));
-        let text: String = text.replace("\r\n", "\n").chars().filter(fit).collect();
+    fn change(&mut self, of: String, place: Range<usize>, text: String, cx: &mut Context<Self>) {
         let caret = place.start + text.len();
         let mut new = of;
         new.replace_range(place, &text);
-        let (most, count) = (if lines { MANY } else { ONE }, new.chars().count());
-        if count > most && count > self.text.chars().count() {
+        let count = new.chars().count();
+        if count > self.most() && count > self.text.chars().count() {
             // A part of it would be taken for all.
             self.follow = true;
             cx.notify();
