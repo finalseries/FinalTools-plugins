@@ -23,8 +23,60 @@ use crate::who::Who;
 /// Characters of a question as the name of its talk, more than there is room for.
 const MAX_NAME: usize = 40;
 
+#[derive(Clone, PartialEq)]
+pub(super) struct Sidebar {
+    rows: Vec<ListRow>,
+    groups: Vec<ChatGroup>,
+    waiting: Vec<String>,
+}
+
 impl Panel {
+    fn sidebar(&self) -> Sidebar {
+        let (rows, groups) = self.rows(self.begun());
+        let waiting = self.waiting(&rows);
+        Sidebar {
+            rows,
+            groups,
+            waiting,
+        }
+    }
+
+    fn begun(&self) -> bool {
+        let talk = self.talk();
+        !self.setting
+            && self.sending.is_none()
+            && self.failed.is_none()
+            && self.here()
+            && (!talk.turns.is_empty() || talk.asking.is_some() || talk.failed.is_some())
+    }
+
+    pub(super) fn draw(&mut self) {
+        self.send_tree(self.sidebar());
+    }
+
+    pub(super) fn refresh_sidebar(&mut self) {
+        let sidebar = self.sidebar();
+        if self.shown.as_ref() != Some(&sidebar) {
+            self.send_tree(sidebar);
+        }
+    }
+
+    fn send_tree(&mut self, sidebar: Sidebar) {
+        // Ordinary edits need no copy when no words or save results are expected.
+        let pending = !self.saving.is_empty()
+            || !self.parked.is_empty()
+            || self.talks.iter().any(|talk| talk.asking.is_some());
+        let shown = pending.then(|| sidebar.clone());
+        self.remote.ui(self.tree_with(sidebar));
+        self.shown = shown;
+    }
+
+    #[cfg(test)]
     pub(super) fn tree(&self) -> Tree {
+        self.tree_with(self.sidebar())
+    }
+
+    fn tree_with(&self, sidebar: Sidebar) -> Tree {
         let busy = self.sending.is_some();
         let options = Who::ALL.map(|who| option(who.id(), who.name()));
         let mut children = vec![node(
@@ -68,9 +120,9 @@ impl Panel {
         };
         let at = children.len();
         let talk = self.talk();
-        let answers = !self.setting && !app && !talk.turns.is_empty();
+        let begun = self.begun();
+        let answers = begun && !talk.turns.is_empty();
         let asked = talk.asking.is_some() || talk.failed.is_some();
-        let begun = answers || !self.setting && !app && asked;
         if answers {
             actions.push(action("copy", "复制最新的回答", "ctrl+shift+c", true));
         }
@@ -109,13 +161,17 @@ impl Panel {
             actions.push(action("settings", "设置", "ctrl+s", !busy));
         }
         children.push(node("do", Kind::Actions { actions }));
-        let (rows, groups) = self.rows(begun);
+        let Sidebar {
+            rows,
+            groups,
+            waiting,
+        } = sidebar;
         let mut chat = Chat {
             who: "who".into(),
             faces: Who::ALL.map(looks::face).into(),
             model: String::new(),
             groups,
-            waiting: self.waiting(&rows),
+            waiting,
             begins: !begun && !self.setting,
             busy: busy || begun && talk.asking.is_some(),
             taken: self.taken,

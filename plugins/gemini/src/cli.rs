@@ -372,8 +372,8 @@ impl Drop for Talk {
     }
 }
 
-/// From the first order to the end of the program, which has `start` to be ready. Words are told a few times a second, not one by one: each time the panel
-/// is drawn anew.
+/// From the first order to the end of the program, which has `start` to be ready. Words are told a few times a second,
+/// since each batch of a visible answer needs a new tree.
 fn run<S: Say>(
     orders: &Receiver<Into>,
     wait: Duration,
