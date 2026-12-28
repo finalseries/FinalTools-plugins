@@ -90,7 +90,11 @@ fn once(
     static LARGE_CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let cache;
     let opened = open(file, own, wants)?;
-    if engine == Engine::Firefox && opened.is_copy() {
+    if engine == Engine::Firefox
+        && opened.is_copy()
+        && crate::desktop::room_for_history_cache()
+        && scattered(&opened.db)
+    {
         cache = LARGE_CACHE.try_lock();
         if cache.is_ok() {
             // Following the time index can reread the same large pages thousands of times.
@@ -98,6 +102,30 @@ fn once(
         }
     }
     pages(engine, &opened.db)
+}
+
+/// Sample the visit-time index without sorting. With no such index, or when nearby
+/// entries rarely jump hundreds of rows apart, keep SQLite's default page cache.
+fn scattered(db: &Database) -> bool {
+    let mut large = false;
+    if db
+        .each("PRAGMA page_size", |row| large = row.number(0) >= 32 * 1024)
+        .is_err()
+        || !large
+    {
+        return false;
+    }
+    let mut last = None;
+    let mut jumps = 0;
+    let sample = "SELECT rowid FROM moz_places INDEXED BY moz_places_lastvisitdateindex
+                  WHERE last_visit_date > 0 LIMIT 256";
+    let result = db.each(sample, |row| {
+        let id = row.number(0);
+        if last.replace(id).is_some_and(|old| id.abs_diff(old) > 256) {
+            jumps += 1;
+        }
+    });
+    result.is_ok() && jumps >= 16
 }
 
 /// A browser's database, open to be read.
@@ -504,6 +532,36 @@ pub mod tests {
                 visit("https://second/", "", time, 1)
             ]
         );
+    }
+
+    #[test]
+    fn a_larger_cache_is_only_considered_for_scattered_index_entries() {
+        let folder = Folder::new();
+        let db = make(
+            &folder.path().join("places.sqlite"),
+            &[
+                "PRAGMA page_size = 32768",
+                FIREFOX,
+                "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 1024)
+                 INSERT INTO moz_places SELECT 'https://a/', '', i, 0, 1 FROM s",
+            ],
+        );
+        assert!(!scattered(&db));
+        db.each(
+            "CREATE INDEX moz_places_lastvisitdateindex ON moz_places(last_visit_date)",
+            |_| (),
+        )
+        .unwrap();
+        assert!(!scattered(&db));
+        db.each(
+            "UPDATE moz_places SET last_visit_date = 1 + (rowid * 513) % 1024",
+            |_| (),
+        )
+        .unwrap();
+        assert!(scattered(&db));
+        db.each("PRAGMA page_size = 4096", |_| ()).unwrap();
+        db.each("VACUUM", |_| ()).unwrap();
+        assert!(!scattered(&db));
     }
 
     #[test]
