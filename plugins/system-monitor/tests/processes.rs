@@ -4,7 +4,7 @@
 //!   cargo test -p system-monitor --features trial --test processes -- --ignored   what opens windows, or is much to do
 //!
 //! Nothing here is copied into the clipboard of the person at this computer: the program writes it to a file instead
-//! (`clipboard` in src/trial.rs), and what is tried with a real one is in a window station of its own.
+//! (`clipboard` in src/trial.rs), and what is tried with a real one is in another window station.
 #![cfg(windows)]
 
 mod person;
@@ -637,6 +637,8 @@ fn two_thousand_of_one_program_do_not_hold_the_person_up() {
             began.elapsed()
         );
         worst = worst.max(reacted);
+        // A key right after the rows changed is for those that were there before (SM-REQ-414).
+        pause(100);
     };
     let chosen = || rows(&person).into_iter().find(|r| r.chosen == Some(true));
     for round in 0..3 {

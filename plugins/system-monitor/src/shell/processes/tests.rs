@@ -250,6 +250,52 @@ fn a_press_is_for_what_was_drawn_there(cx: &mut TestAppContext) {
     assert_eq!(closer(&shell, cx), Some((4, Fate::Here)));
 }
 
+/// SM-REQ-414: a hundred times the ranks change in the very moment of the press, before they are drawn.
+#[gpui::test]
+fn a_press_as_the_rows_move_is_for_what_was_seen(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, few());
+    in_order(&shell, cx);
+    shell.update(cx, |s, cx| s.sort_by(Field::Private, cx));
+    let mut moved = 0;
+    for round in 0..100 {
+        let drawn = shown(&shell, cx);
+        let row = round % drawn.len();
+        let position = cx.update(|window, cx| {
+            let at = shell.read(cx).row_place(row, window);
+            at.origin + gpui::point(px(90.), at.size.height / 2.)
+        });
+        let mut ranks = few();
+        for (n, of) in ranks.iter_mut().enumerate() {
+            of.private = Shown::Value((n as u64 + round as u64) % 4);
+        }
+        cx.update(|window, cx| {
+            shell.update(cx, |s, cx| {
+                // Longer ago than rows are kept where they are.
+                s.processes.still = None;
+                s.show_processes(Shown::Value(snapshot(ranks)), cx);
+                let now = s.processes.table.rows()[row].key.clone();
+                moved += usize::from(now != Key::Process(id(drawn[row])));
+            });
+            let down = gpui::MouseDownEvent {
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            let up = gpui::MouseUpEvent {
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(down), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseUp(up), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(chosen(&shell, cx), Some(drawn[row]), "round {round}");
+    }
+    assert!(moved > 90, "another was there by then: {moved}");
+}
+
 #[gpui::test]
 fn whoever_gets_the_number_next_gets_nothing_else(cx: &mut TestAppContext) {
     let stage = Stage::new();
