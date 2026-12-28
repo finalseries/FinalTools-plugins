@@ -1,7 +1,7 @@
 //! A person at a window that is not on the screen, with a player that notes what it is asked, and a library to search.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{point, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use serde_json::{json, Value};

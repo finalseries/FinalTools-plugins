@@ -5,7 +5,7 @@ use std::ops::Range;
 use gpui::{uniform_list, AnyElement, ClickEvent, ScrollStrategy, WindowControlArea};
 
 use super::icons::{self, icon};
-use super::parts::{button, cover, time, tip};
+use super::parts::{button, cover, time, tip, tip_of};
 use super::*;
 use crate::finder::{Found, Kind, Opened};
 use crate::player::Items;
@@ -323,7 +323,7 @@ impl Board {
             .rounded(px(size / 4.))
             .when(on, |d| d.bg(tint.color.opacity(0.15)))
             .child(icon(of, size * 0.58, color))
-            .tooltip(tip(words))
+            .tooltip(tip_of(id, words))
             .when(live, |d| {
                 d.when(!on, |d| d.hover(|s| s.bg(theme::fill())))
                     .on_click(set)
@@ -439,7 +439,7 @@ impl Board {
             .bg(gpui::black().opacity(0.5))
             .hover(|s| s.bg(gpui::black().opacity(0.62)))
             .active(|s| s.opacity(0.7))
-            .tooltip(tip(words))
+            .tooltip(tip_of(format!("play-{n}"), words))
             .child(icon(of, 18., gpui::white()))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();

@@ -13,7 +13,7 @@ use own_window::hosted::{Stand, LARGE};
 use super::icons::{self, icon};
 use super::list::{faint, kind, note};
 use super::over::{rule, small};
-use super::parts::{bar, button, cover, shadow, time, tip};
+use super::parts::{bar, button, cover, shadow, time, tip, tip_of};
 use super::source::{Shape, Turn};
 use super::words::Sung;
 use super::*;
@@ -508,7 +508,7 @@ impl Board {
             .when_some(main, |d, press| {
                 d.hover(|s| s.opacity(0.88))
                     .active(|s| s.opacity(0.7))
-                    .tooltip(tip(words))
+                    .tooltip(tip_of("main", words))
                     .on_click(press)
             });
         let empty = || div().size(px(32.)).into_any_element();
@@ -1086,7 +1086,7 @@ impl Board {
             .when_some(main, |d, press| {
                 d.hover(|s| s.opacity(0.88))
                     .active(|s| s.opacity(0.7))
-                    .tooltip(tip(words))
+                    .tooltip(tip_of("strip-main", words))
                     .on_click(press)
             });
         let keys = div()

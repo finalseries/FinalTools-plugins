@@ -290,6 +290,24 @@ fn a_cover_plays_and_then_pauses(cx: &mut TestAppContext) {
     assert_eq!(t.done().len(), 0);
 }
 
+/// The tip that is up says what a press does now, not what it did when it came up.
+#[gpui::test]
+fn a_tip_that_is_up_goes_with_what_it_is_of(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    let mut now = |state: &str, cx: &mut VisualTestContext| {
+        t.zones(json!([zone(1, state, "Song", 30)]), &board, cx);
+    };
+    now("playing", cx);
+    let on = at("main", cx).center();
+    cx.simulate_mouse_move(on, None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tip-暂停").is_some());
+    now("paused", cx);
+    assert!(cx.debug_bounds("tip-暂停").is_none());
+    assert!(cx.debug_bounds("tip-播放").is_some());
+}
+
 #[gpui::test]
 fn all_of_it_has_its_place_over_finaltools_own_bar(cx: &mut TestAppContext) {
     let (_t, _board, cx) = hosted(cx);
