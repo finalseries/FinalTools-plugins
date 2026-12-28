@@ -12,6 +12,7 @@ mod desk;
 mod export;
 mod file;
 mod film;
+mod hand;
 mod icons;
 mod ink;
 #[path = "../../../shared/mail.rs"]

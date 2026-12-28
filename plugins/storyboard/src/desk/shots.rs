@@ -269,6 +269,29 @@ impl Desk {
         }
     }
 
+    /// The last picture of the shot begins as its first one, to be drawn on. Arrows and frames say how it gets there, so they
+    /// stay where they are.
+    pub(super) fn last_from_first(&mut self, cx: &mut Context<Self>) {
+        self.settle(cx);
+        let shot = self.slot.shot;
+        let (first, last) = (self.board.shot(shot).first.bare(), true);
+        if first.blank() {
+            return self.say("首帧还空着，先画首帧", cx);
+        }
+        let slot = Slot { shot, last };
+        let new = self.board.picture(slot).blank();
+        self.edit(slot, cx, |picture| *picture = first);
+        self.go(slot, cx);
+        self.say(
+            if new {
+                "首帧已经复制到尾帧，在上面改就行"
+            } else {
+                "尾帧换成了首帧的画，按 Ctrl+Z 拿回原来的"
+            },
+            cx,
+        );
+    }
+
     pub(super) fn remove_shot(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         let shot = self.slot.shot;

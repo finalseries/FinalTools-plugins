@@ -1,7 +1,7 @@
 //! What a program that makes videos is told beside the pictures: all that is not drawn, for the pictures it gets have no words
 //! and no arrows in them.
 
-use crate::board::{seconds, Board, Layout, Shot};
+use crate::board::{seconds, Board, Layout, Shot, Slot};
 use crate::sheet::per;
 
 /// For one page as a picture, or for the two frames of a shot. Says why not when there is nothing drawn to go with it.
@@ -59,6 +59,34 @@ fn pair(shot: &Shot, n: usize) -> Result<String, &'static str> {
         told => format!("\n镜头 {}：{told}", n + 1),
     };
     Ok(format!("{frames}{style}{told}"))
+}
+
+/// Every picture with line art and the name of its file, and what is said about all of them, shot by shot. Each shot has its
+/// own words there, for programs that make one shot at a time.
+pub fn files(board: &Board) -> (Vec<(Slot, String)>, String) {
+    let used = board.used();
+    let digits = used.to_string().len().max(2);
+    let (mut pictures, mut words) = (Vec::new(), Vec::new());
+    for n in 0..used {
+        let shot = board.shot(n);
+        let number = format!("{:0digits$}", n + 1);
+        let two = shot.last.inked();
+        let frames = [(&shot.first, false, " 首帧"), (&shot.last, true, " 尾帧")];
+        let frames = frames.into_iter().filter(|(picture, ..)| picture.inked());
+        let names: Vec<_> = frames
+            .map(|(_, last, which)| {
+                let name = format!("{number}{}.png", if two { which } else { "" });
+                pictures.push((Slot { shot: n, last }, name.clone()));
+                name
+            })
+            .collect();
+        match (pair(shot, n), told(shot)) {
+            (Ok(said), _) => words.push(format!("【{}】\n{said}\n", names.join(" + "))),
+            (Err(_), told) if told.is_empty() => {}
+            (Err(_), told) => words.push(format!("【没有画】\n镜头 {}：{told}\n", n + 1)),
+        }
+    }
+    (pictures, words.join("\n"))
 }
 
 /// What is known of a shot, as sentences.
@@ -152,5 +180,33 @@ mod tests {
         board.shot_mut(0).last = Default::default();
         assert!(prompt(&board, 0, 0).unwrap().starts_with("@图1 是首帧。只"));
         assert!(prompt(&board, 0, 1).is_err());
+    }
+
+    #[test]
+    fn each_picture_is_a_file_that_its_words_name() {
+        let mut board = sample();
+        let ink = board.shot(0).first.clone();
+        board.shot_mut(3).first = ink;
+        // It makes no difference which layout is seen.
+        for layout in [Layout::Japanese, Layout::Pairs] {
+            board.layout = layout;
+            let (pictures, words) = files(&board);
+            let names: Vec<_> = pictures.iter().map(|p| p.1.as_str()).collect();
+            assert_eq!(names, ["01 首帧.png", "01 尾帧.png", "04.png"]);
+            assert_eq!(
+                pictures[1].0,
+                Slot {
+                    shot: 0,
+                    last: true
+                }
+            );
+            let blocks: Vec<_> = words.split("\n\n").collect();
+            assert_eq!(blocks.len(), 3, "{words}");
+            assert!(
+                blocks[0].starts_with("【01 首帧.png + 01 尾帧.png】\n@图1 是首帧，@图2 是尾帧。")
+            );
+            assert_eq!(blocks[1], "【没有画】\n镜头 2：大特写。");
+            assert!(blocks[2].starts_with("【04.png】\n@图1 是首帧。"));
+        }
     }
 }

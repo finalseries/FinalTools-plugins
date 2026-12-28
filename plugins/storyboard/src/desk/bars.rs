@@ -10,6 +10,7 @@ use gpui::{
 use super::words::Field;
 use super::*;
 use crate::board::{seconds, LONGEST, RATIOS, SIZES, WAYS};
+use crate::hand::REACH;
 use crate::{icons, theme};
 
 const FONT: &str = "Microsoft YaHei UI";
@@ -236,7 +237,7 @@ impl Desk {
                     .rounded(px(8.))
                     .bg(theme::well())
                     .hover(|d| d.bg(theme::hover()))
-                    .tooltip(tip("按秒数一格一格播放，还能拖动改时长（P）"))
+                    .tooltip(tip("从这个镜头开始按秒数播放，还能拖动改时长（P）"))
                     .child(icon(icons::PLAY, theme::text()).size(px(13.)))
                     .child("播放"),
             )
@@ -407,14 +408,24 @@ impl Desk {
                         "Ctrl+S",
                         false,
                         cx,
-                        |desk, cx| desk.ask_save_picture(cx),
+                        |desk, cx| desk.ask_save_picture(false, cx),
                     ),
+                    self.item("把这一格存成图片…", "", false, cx, |desk, cx| {
+                        desk.ask_save_picture(true, cx)
+                    }),
                     self.item(
                         "把全部页存成 PDF…",
                         "Ctrl+E",
                         false,
                         cx,
                         |desk, cx| desk.ask_save_pdf(cx),
+                    ),
+                    self.item(
+                        "导出给 AI 的图和提示词…",
+                        "Ctrl+Shift+E",
+                        false,
+                        cx,
+                        |desk, cx| desk.ask_files(cx),
                     ),
                     self.item(
                         "打开分镜所在的文件夹",
@@ -441,7 +452,7 @@ impl Desk {
                         desk.open(&path, cx)
                     }));
                 }
-                (10., 270., items)
+                (10., 300., items)
             }
             Menu::Ratios => {
                 let items = (0..RATIOS.len()).map(|n| {
@@ -525,10 +536,29 @@ impl Desk {
             div()
                 .w(px(32.))
                 .h(px(1.))
-                .my(px(6.))
+                .my(px(4.))
                 .flex_none()
                 .bg(theme::line())
         };
+        let steady = REACH[self.store.steady].0;
+        let steadies = matches!(self.tool, Tool::Pen | Tool::Subject).then(|| {
+            let color = match self.store.steady {
+                0 => theme::faint(),
+                _ => theme::accent(),
+            };
+            self.button("steady", cx, |desk, _, _, cx| desk.steady(cx))
+                .flex_col()
+                .w(px(44.))
+                .h(px(40.))
+                .mt(px(2.))
+                .rounded(px(8.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .hover(|d| d.bg(theme::hover()))
+                .tooltip(tip("手抖时让线更顺，越强线跟得越慢。点一下换一级"))
+                .child("防抖")
+                .child(div().text_color(color).child(steady))
+        });
         // Which widths and which colours the tool has.
         let has = match self.tool {
             Tool::Pen => Some((0, Some(self.layer))),
@@ -545,8 +575,8 @@ impl Desk {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(4.))
-            .pt(px(10.))
+            .gap(px(2.))
+            .pt(px(8.))
             .bg(theme::bar())
             .border_r_1()
             .border_color(theme::line())
@@ -557,6 +587,7 @@ impl Desk {
                 let d = d.child(line()).child(self.widths(which, cx));
                 d.when_some(layer, |d, layer| d.child(self.colours(layer, cx)))
             })
+            .children(steadies)
     }
 
     fn widths(&self, which: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -564,7 +595,7 @@ impl Desk {
             2 => [("小", 5.), ("中", 9.), ("大", 14.)],
             _ => [("细", 5.), ("中", 9.), ("粗", 14.)],
         };
-        let all = all.into_iter().enumerate().map(|(n, (says, dot))| {
+        let all = USUAL.into_iter().zip(all).map(|(n, (says, dot))| {
             let on = self.widths[which] == n;
             let color = if on { theme::accent() } else { theme::faint() };
             self.button(says, cx, move |desk, _, _, _| desk.widths[which] = n)
@@ -572,7 +603,7 @@ impl Desk {
                 .rounded(px(7.))
                 .when(on, |d| d.bg(theme::tinted()))
                 .when(!on, |d| d.hover(|d| d.bg(theme::hover())))
-                .tooltip(tip(says))
+                .tooltip(tip(format!("{says}（[ 和 ] 调小调大）")))
                 .child(div().size(px(dot)).rounded_full().bg(color))
         });
         div()
@@ -738,7 +769,7 @@ impl Desk {
             says.text_color(theme::faint())
         };
         let shows = if self.plain {
-            let says = "现在是给 AI 的画面：只有线稿，没有字、箭头、画框、草稿和参考图";
+            let says = "现在是给 AI 的画面：只有线稿，没有字、箭头、画框、草稿和参考图。按 Ctrl+Shift+E 一次导出全部单格图和提示词";
             part("显示", small(says))
         } else {
             part("显示（复制出来的也一样）", chips(shows))
@@ -762,6 +793,12 @@ impl Desk {
                 part("参考图", chips(steps.into_iter().chain([away])))
             }
         };
+        let pair = (self.board.layout == Layout::Pairs).then(|| {
+            let copy = self.chip("把首帧复制到尾帧", "pair", false, cx, |desk, cx| {
+                desk.last_from_first(cx)
+            });
+            part("首尾帧", chips([copy]))
+        });
         div()
             .id("panel")
             .w(px(RIGHT))
@@ -791,6 +828,7 @@ impl Desk {
                     )
                     .child(self.shot_buttons(cx)),
             )
+            .children(pair)
             .child(part("景别", chips(sizes)))
             .child(part("运镜", chips(ways)))
             .child(part("时长", self.time(window, cx)))
@@ -822,7 +860,7 @@ impl Desk {
             .border_color(theme::line());
         if self.warns && self.said.is_empty() {
             let says =
-                "没有收到笔的压力。用数位板的话，到 Wacom 设置的「映射」里打开「使用 Windows Ink」";
+                "没有收到笔的压力。到数位板的驱动里打开 Windows Ink：Wacom 在笔的「映射」页，绘王（Huion）找写着 Windows Ink 的那一项";
             return line
                 .child(
                     div()
@@ -859,7 +897,9 @@ impl Desk {
             _ if self.picked.is_some() => "拖动它来移动 · Delete 删掉 · 文字再点一下可以改",
             Tool::Hand => "点一下箭头、画框或文字来选中它 · 拖动镜号可以换镜头的顺序",
             Tool::Words => "点一下画面就可以写字 · 回车写完",
-            _ => "滚轮缩放 · 按住空格拖动 · F 放大这一格 · Tab 下一格 · 按住 Alt 画直线",
+            _ => {
+                "滚轮缩放 · 按住空格拖动 · F 放大这一格 · Tab 下一格 · [ ] 调粗细 · 按住 Alt 画直线"
+            }
         };
         let used = self.board.used();
         let all: u32 = self.board.shots.iter().map(|s| s.time).sum();

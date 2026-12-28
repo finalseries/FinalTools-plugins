@@ -180,7 +180,9 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
             desk.update(cx, |d, cx| {
                 assert!(!d.pen(&[Pen::Down(touch(outside, 0.5))], window, cx));
                 assert!(d.pen(&[Pen::Down(touch(line[0], 0.1))], window, cx));
-                let rest = line[1..].iter().zip([0.3, 0.6, 0.9, 0.2]);
+                // Not all of it is erased.
+                let rest = line[1..if eraser { 2 } else { 5 }].iter();
+                let rest = rest.zip([0.3, 0.6, 0.9, 0.2]);
                 let rest: Vec<_> = rest.map(|(at, p)| Pen::Move(touch(*at, p))).collect();
                 d.pen(&rest, window, cx);
                 d.pen(&[Pen::Up], window, cx);
@@ -195,7 +197,9 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
         panic!("other marks");
     };
     let pressures: Vec<_> = ink.dots.iter().map(|d| d.p).collect();
-    assert_eq!(pressures, [0.1, 0.3, 0.6, 0.9, 0.2]);
+    for (p, want) in pressures.iter().zip([0.1, 0.3, 0.6, 0.9, 0.2]) {
+        assert!((p - want).abs() < 0.01, "{pressures:?}");
+    }
     assert!(!ink.erase && erased.erase);
 }
 
@@ -900,6 +904,7 @@ fn film(desk: &Entity<Desk>, cx: Cx) {
     desk.update(cx, |d, _| {
         d.board.shot_mut(0).time = 10;
         d.board.shot_mut(3).time = 30;
+        d.slot = Slot::default();
     });
 }
 
@@ -1085,4 +1090,294 @@ fn a_step_back_leaves_the_film_within_its_length(cx: &mut TestAppContext) {
         let times = [0, 1, 3].map(|n| d.board.shot(n).time);
         assert_eq!(times, [10, 0, 30]);
     });
+}
+
+/// A pen that goes through these places of the window.
+fn pen_goes(desk: &Entity<Desk>, line: &[Point<Pixels>], grabs: bool, cx: Cx) {
+    cx.update(|window, cx| {
+        let scale = window.scale_factor();
+        let touch = |at: &Point<Pixels>| Touch {
+            x: f32::from(at.x) * scale,
+            y: f32::from(at.y) * scale,
+            p: 0.5,
+            eraser: false,
+        };
+        desk.update(cx, |d, cx| {
+            let first = touch(&line[0]);
+            let down = if grabs {
+                Pen::Grab(first)
+            } else {
+                Pen::Down(first)
+            };
+            assert!(d.pen(&[down], window, cx));
+            let rest: Vec<_> = line[1..].iter().map(|at| Pen::Move(touch(at))).collect();
+            d.pen(&rest, window, cx);
+            d.pen(&[Pen::Up], window, cx);
+        });
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_hand_that_shakes_draws_a_calm_line_to_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new("steady");
+    let (desk, cx) = open(&folder, cx);
+    let from = spot(&desk, 0, (0.1, 0.5), cx);
+    let line: Vec<_> = (0..=200)
+        .map(|n| from + point(px(n as f32), px(3. * (n as f32 / 2.4).sin())))
+        .collect();
+    let mut shakes = Vec::new();
+    for shot in 0..4 {
+        desk.update(cx, |d, _| d.store.steady = shot);
+        let by = spot(&desk, shot, (0.1, 0.5), cx) - from;
+        let line: Vec<_> = line.iter().map(|at| *at + by).collect();
+        pen_goes(&desk, &line, false, cx);
+        let slot = Slot { shot, last: false };
+        assert_shown(&desk, slot, cx);
+        let all = marks(&desk, shot, cx);
+        let Mark::Stroke(stroke) = &*all[0] else {
+            panic!("another mark");
+        };
+        let (dots, end) = (&stroke.dots, stroke.dots.last().unwrap());
+        let last = desk.update(cx, |d, _| d.dot(line[200], d.area(slot).unwrap(), 0.5));
+        assert!(end.far(last) < 0.6, "{shot}: {end:?} {last:?}");
+        let inside = &dots[..dots.len() - 1];
+        shakes.push(inside.iter().fold(0f32, |most, d| most.max(d.y.abs())));
+    }
+    assert!(shakes.windows(2).all(|two| two[1] < two[0]), "{shakes:?}");
+    // One press goes on to the next, and it is there the next time.
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.store.steady, 3);
+        d.steady(cx);
+        assert_eq!(d.store.steady, 0);
+        d.steady(cx);
+    });
+    assert_eq!(Store::new(&folder.0.join("data")).steady, 1);
+}
+
+#[gpui::test]
+fn keys_change_how_wide_and_how_near(cx: &mut TestAppContext) {
+    let folder = Folder::new("wide");
+    let (desk, cx) = open(&folder, cx);
+    let at = spot(&desk, 0, (0.5, 0.5), cx);
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    let tip = |cx: Cx| desk.update(cx, |d, _| d.tip(&d.sheet()));
+    let wide = |cx: Cx| {
+        cx.run_until_parked();
+        tip(cx).map(|t| t.1)
+    };
+    cx.simulate_keystrokes("e");
+    let usual = wide(cx).unwrap();
+    cx.simulate_keystrokes("]");
+    assert!(wide(cx).unwrap() > usual * 1.3);
+    cx.simulate_keystrokes("[ [");
+    assert!(wide(cx).unwrap() < usual);
+    cx.simulate_keystrokes("[ [ [ [ [ [ [ [ [ [");
+    assert_eq!(desk.update(cx, |d, _| d.widths), [3, 0, 3]);
+    cx.simulate_keystrokes("] ] ] ] ] ] ] ] ] ]");
+    assert_eq!(desk.update(cx, |d, _| d.widths), [3, 7, 3]);
+    // Nearer, and what is under the mouse stays there.
+    let (k, place) = desk.update(cx, |d, _| (d.view.k, d.on_page(at)));
+    cx.simulate_keystrokes("ctrl-=");
+    cx.simulate_keystrokes("ctrl-=");
+    desk.update(cx, |d, _| {
+        assert!((d.view.k / k - 1.5625).abs() < 0.001);
+        let now = d.on_page(at);
+        assert!((now.0 - place.0).abs() < 0.01 && (now.1 - place.1).abs() < 0.01);
+    });
+    cx.simulate_keystrokes("ctrl--");
+    desk.update(cx, |d, _| assert!((d.view.k / k - 1.25).abs() < 0.001));
+    cx.simulate_keystrokes("ctrl-0");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert!((d.view.k / k - 1.).abs() < 0.001));
+    // Only where something would be drawn.
+    assert!(tip(cx).is_some());
+    cx.simulate_keystrokes("a");
+    assert!(tip(cx).is_none());
+    cx.simulate_keystrokes("e");
+    let beside = desk.update(cx, |d, _| d.bounds.origin + point(px(3.), px(3.)));
+    cx.simulate_mouse_move(beside, None, Modifiers::none());
+    assert!(tip(cx).is_none());
+    cx.simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
+    assert_eq!(desk.update(cx, |d, _| d.over), None);
+}
+
+#[gpui::test]
+fn the_button_of_a_pen_and_the_other_one_of_a_mouse_hold_the_page(cx: &mut TestAppContext) {
+    let folder = Folder::new("grab");
+    let (desk, cx) = open(&folder, cx);
+    let from = spot(&desk, 0, (0.4, 0.5), cx);
+    let to = from + point(px(40.), px(-25.));
+    let view = |cx: Cx| desk.update(cx, |d, _| d.view);
+    let was = view(cx);
+    pen_goes(&desk, &[from, to], true, cx);
+    let now = view(cx);
+    assert!((now.x - was.x - 40.).abs() < 0.01 && (now.y - was.y + 25.).abs() < 0.01);
+    assert!(desk.update(cx, |d, _| d.pan.is_none() && d.changes == 0));
+    let none = Modifiers::none();
+    cx.simulate_mouse_down(to, MouseButton::Right, none);
+    cx.simulate_mouse_move(from, MouseButton::Right, none);
+    cx.simulate_mouse_up(from, MouseButton::Right, none);
+    let now = view(cx);
+    assert!((now.x - was.x).abs() < 0.01 && (now.y - was.y).abs() < 0.01);
+    assert!(desk.update(cx, |d, _| d.pan.is_none() && d.changes == 0));
+    // It does not end a line that is drawn with the first one.
+    let line: Vec<_> = WAVE.iter().map(|p| spot(&desk, 0, *p, cx)).collect();
+    cx.simulate_mouse_down(line[0], MouseButton::Left, none);
+    cx.simulate_mouse_move(line[1], MouseButton::Left, none);
+    cx.simulate_mouse_down(line[1], MouseButton::Right, none);
+    cx.simulate_mouse_up(line[1], MouseButton::Right, none);
+    assert!(desk.update(cx, |d, _| d.live.is_some() && d.pan.is_none()));
+    cx.simulate_mouse_move(line[2], MouseButton::Left, none);
+    cx.simulate_mouse_up(line[2], MouseButton::Left, none);
+    let all = marks(&desk, 0, cx);
+    let Mark::Stroke(stroke) = &*all[0] else {
+        panic!("another mark");
+    };
+    let end = stroke.dots.last().unwrap();
+    assert!(all.len() == 1 && (end.x - 500.).abs() < 3., "{end:?}");
+}
+
+#[gpui::test]
+fn a_picture_that_is_erased_is_empty_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("erased");
+    let (desk, cx) = open(&folder, cx);
+    let line = [(0.2, 0.5), (0.4, 0.5), (0.8, 0.5)];
+    // Nothing is erased where nothing is.
+    cx.simulate_keystrokes("e");
+    draw(&desk, 0, &line, Modifiers::none(), cx);
+    desk.update(cx, |d, _| assert!(d.changes == 0 && !d.history.can().0));
+    cx.simulate_keystrokes("1 b");
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    cx.simulate_keystrokes("2 b");
+    draw(&desk, 0, &line, Modifiers::none(), cx);
+    cx.simulate_keystrokes("e");
+    // Half of it: the rest is there.
+    draw(&desk, 0, &line[..2], Modifiers::none(), cx);
+    assert_eq!(marks(&desk, 0, cx).len(), 3);
+    assert_shown(&desk, Slot::default(), cx);
+    draw(&desk, 0, &line, Modifiers::none(), cx);
+    assert_shown(&desk, Slot::default(), cx);
+    // The draft has not been touched.
+    desk.update(cx, |d, _| {
+        let first = &d.board.shot(0).first;
+        assert!(!first.inked() && first.drawn(Layer::Draft));
+        assert_eq!((first.marks.len(), d.board.used()), (1, 1));
+    });
+    // A wide one, for the line is rounder than its corners.
+    cx.simulate_keystrokes("1 e ] ] ]");
+    for (x, y) in WAVE.iter().zip(&WAVE[1..]) {
+        draw(&desk, 0, &[*x, *y], Modifiers::none(), cx);
+    }
+    desk.update(cx, |d, _| assert_eq!(d.board.used(), 0));
+    cx.simulate_keystrokes("p");
+    desk.update(cx, |d, _| assert!(d.player.is_none()));
+    // All of it comes back, one step after the other.
+    cx.simulate_keystrokes("ctrl-z ctrl-z ctrl-z ctrl-z ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(marks(&desk, 0, cx).len(), 3);
+    assert_shown(&desk, Slot::default(), cx);
+}
+
+#[gpui::test]
+fn a_film_begins_at_the_shot_that_is_worked_on(cx: &mut TestAppContext) {
+    let folder = Folder::new("film-from");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    // The third one is blank, so the next is meant. After the last one it is the beginning.
+    for (shot, begins) in [(0, (0, 0.)), (1, (1, 1.)), (2, (3, 3.)), (4, (0, 0.))] {
+        desk.update(cx, |d, cx| d.go(Slot { shot, last: false }, cx));
+        cx.update(|window, cx| {
+            desk.update(cx, |d, cx| {
+                d.play(window, cx);
+                assert_eq!(d.now(), begins);
+                d.leave(cx);
+            });
+        });
+    }
+}
+
+#[gpui::test]
+fn the_last_picture_begins_as_the_first(cx: &mut TestAppContext) {
+    let folder = Folder::new("pair");
+    let (desk, cx) = open(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.set_layout(Layout::Pairs, cx);
+        d.last_from_first(cx);
+        assert!(d.said.contains("还空着") && d.changes == 1);
+    });
+    cx.run_until_parked();
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    cx.simulate_keystrokes("r");
+    draw(&desk, 0, &[(0.2, 0.2), (0.7, 0.7)], Modifiers::none(), cx);
+    desk.update(cx, |d, cx| d.last_from_first(cx));
+    let last = Slot {
+        shot: 0,
+        last: true,
+    };
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        let shot = d.board.shot(0);
+        assert_eq!((shot.first.marks.len(), shot.last.marks.len()), (2, 1));
+        assert_eq!(shot.first.marks[0], shot.last.marks[0]);
+        assert_eq!(d.slot, last);
+    });
+    assert_shown(&desk, last, cx);
+    // What is drawn on it is not in the first one.
+    cx.simulate_keystrokes("b");
+    draw(&desk, 1, &[(0.1, 0.9), (0.9, 0.9)], Modifiers::none(), cx);
+    assert_eq!(marks(&desk, 0, cx).len(), 2);
+    desk.update(cx, |d, cx| d.last_from_first(cx));
+    desk.update(cx, |d, _| {
+        assert_eq!(d.board.shot(0).last.marks.len(), 1);
+        assert!(d.said.contains("Ctrl+Z"));
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    desk.update(cx, |d, _| assert_eq!(d.board.shot(0).last.marks.len(), 2));
+}
+
+#[gpui::test]
+fn pictures_go_into_files_of_their_own(cx: &mut TestAppContext) {
+    let folder = Folder::new("files");
+    let (desk, cx) = open(&folder, cx);
+    cx.simulate_keystrokes("ctrl-shift-e");
+    assert!(!cx.did_prompt_for_paths());
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 2, &WAVE, Modifiers::none(), cx);
+    desk.update(cx, |d, _| d.board.shot_mut(2).act = "x".into());
+    let out = folder.0.join("out");
+    fs::create_dir(&out).unwrap();
+    let mut before = Vec::new();
+    // The second time nothing of the first is written over.
+    for time in 1..=2 {
+        cx.simulate_keystrokes("ctrl-shift-e");
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| Some(vec![out.clone()]));
+        cx.run_until_parked();
+        desk.update(cx, |d, _| assert!(d.said.contains("2 张图"), "{}", d.said));
+        let all = fs::read_dir(&out).unwrap().map(|f| f.unwrap().path());
+        let new: Vec<_> = all.filter(|p| !before.contains(p)).collect();
+        assert_eq!(new.len(), 1, "{time}");
+        let mut names: Vec<_> = fs::read_dir(&new[0])
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["01.png", "03.png", "提示词.txt"]);
+        let made = image::open(new[0].join("03.png")).unwrap();
+        assert_eq!((made.width(), made.height()), (1920, 1080));
+        let words = fs::read_to_string(new[0].join("提示词.txt")).unwrap();
+        assert!(
+            words.contains("【03.png】") && words.contains("镜头 3：x。"),
+            "{words}"
+        );
+        before.extend(new);
+    }
+    // One by itself, as it is seen.
+    desk.update(cx, |d, cx| d.ask_save_picture(true, cx));
+    cx.run_until_parked();
+    let to = folder.0.join("one.png");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    assert_eq!(image::open(&to).unwrap().width(), 1920);
 }
