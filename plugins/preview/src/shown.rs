@@ -204,7 +204,9 @@ fn serve(problems: Option<PathBuf>) -> io::Result<()> {
         config,
         make: Box::new(move |new| {
             // What begins like a picture and is shown is one: of a text no format is said.
-            if new.content.format.is_some() {
+            if preview_archive::body::is_archive(new.content) {
+                preview_archive::body::make(new)
+            } else if new.content.format.is_some() {
                 picture(new.content)
             } else {
                 preview_text::body::make(new)

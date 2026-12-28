@@ -314,14 +314,38 @@ pub fn time(modified: u64, region: &Region) -> Option<String> {
         dwHighDateTime: (modified >> 32) as u32,
     };
     let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: only reads and writes what outlives the calls.
+    unsafe {
+        FileTimeToSystemTime(&time, &mut world).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &world, &mut here).ok()?;
+    }
+    written(&here, region)
+}
+
+/// The same of a time that somebody's clock said, wherever that was: year, month, day, hour, minute and second.
+pub fn clock(
+    [year, month, day, hour, minute, second]: [u16; 6],
+    region: &Region,
+) -> Option<String> {
+    let clock = SYSTEMTIME {
+        wYear: year,
+        wMonth: month,
+        wDay: day,
+        wHour: hour,
+        wMinute: minute,
+        wSecond: second,
+        ..SYSTEMTIME::default()
+    };
+    written(&clock, region)
+}
+
+fn written(here: &SYSTEMTIME, region: &Region) -> Option<String> {
     let name = region.name.as_ref().map(|n| wide(OsStr::new(n)));
     let (mut date, mut clock) = ([0; 80], [0; 80]);
     // SAFETY: only reads and writes what outlives the calls, and the name ends with a 0.
     let lengths = unsafe {
-        FileTimeToSystemTime(&time, &mut world).ok()?;
-        SystemTimeToTzSpecificLocalTime(None, &world, &mut here).ok()?;
         let there = there(name.as_deref());
-        let (day, no) = (Some(&raw const here), PCWSTR::null());
+        let (day, no) = (Some(std::ptr::from_ref(here)), PCWSTR::null());
         [
             GetDateFormatEx(there, DATE_SHORTDATE, day, no, Some(&mut date), no),
             GetTimeFormatEx(there, TIME_FORMAT_FLAGS(0), day, no, Some(&mut clock)),

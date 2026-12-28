@@ -199,6 +199,11 @@ impl<'a> Records<'a> {
         Records(part)
     }
 
+    /// How many bytes there are of the ones that are not read yet.
+    pub(crate) fn left(&self) -> usize {
+        self.0.len()
+    }
+
     fn take(&mut self, long: usize) -> Option<&'a [u8]> {
         let (taken, rest) = self.0.split_at_checked(long)?;
         self.0 = rest;

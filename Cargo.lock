@@ -3632,6 +3632,7 @@ dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "preview-archive",
  "preview-image",
  "preview-text",
  "preview-window",
@@ -3646,8 +3647,11 @@ name = "preview-archive"
 version = "0.1.0"
 dependencies = [
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "lzma-rust2",
+ "preview-text",
+ "preview-window",
  "safe-read",
  "windows 0.101.0",
 ]

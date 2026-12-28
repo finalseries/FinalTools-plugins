@@ -35,4 +35,5 @@ mod system;
 pub use app::{Order, Remote, Said, Setup, Windows};
 pub use canvas::{Painter, Style};
 pub use code::{Cluster, Code, Laid, Piece, Rows};
-pub use system::{animates, tick};
+pub use region::Region;
+pub use system::{animates, clock, region, tick, time};
