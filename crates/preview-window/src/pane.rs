@@ -608,6 +608,7 @@ impl Pane {
             if there {
                 let field = self.field.borrow();
                 let _ = call_it(edit, field.as_ref().map_or("", |field| field.name));
+                title(edit, field.as_ref().map_or("", |field| &field.text));
             } else {
                 if focus == edit {
                     self.focus_content();
@@ -1274,8 +1275,9 @@ impl Pane {
                 w: units(30, dpi),
                 ..edge
             };
-            write_in_the_middle(dc, "\u{E721}", sign, *fonts.signs, look.quiet);
             let field = self.field.borrow();
+            let shown = field.as_ref().map_or("", |field| field.sign);
+            write_in_the_middle(dc, shown, sign, *fonts.signs, look.quiet);
             let what = field.as_ref().map_or("", |field| &field.says);
             let what = measured(*fonts.text, |width| shorten(what, says.w, width));
             write(dc, &what, says, *fonts.text, look.text);

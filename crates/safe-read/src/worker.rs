@@ -201,6 +201,12 @@ impl Input<'_> {
                         // What was wanted is there. The source has forgotten the rest, so nothing of this is kept as if the
                         // file ended here.
                         Err(Fault::Failed(_)) if got as u64 > offset % PIECE => break,
+                        // It may be only what nobody wanted yet that cannot be read.
+                        Err(Fault::Failed(Reason::InUse | Reason::Unreadable))
+                            if all.len() as u64 > PIECE =>
+                        {
+                            all.truncate(PIECE as usize);
+                        }
                         Err(fault) => return Err(fault),
                     }
                 }
@@ -613,19 +619,7 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let to = asks.clone();
     std::thread::spawn(move || {
         while let Ok(Some(mut frame)) = previewer::read_frame(&mut input) {
-            let is_known = match wire::decode(&frame) {
-                Ok((Order::Next(more), _)) => {
-                    to.give(more);
-                    true
-                }
-                Ok((Order::Want, all)) => {
-                    to.wants.set(all);
-                    true
-                }
-                _ => false,
-            };
-            win::wipe(&mut frame);
-            if !is_known {
+            if !heard(&mut frame, &to) {
                 break;
             }
         }
@@ -657,6 +651,24 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     }
     pipe.say(&Said::Done);
     std::process::exit(0)
+}
+
+/// Does what somebody said who asked before. False if that is no such thing. Nothing of it is left in memory either way: it
+/// may have been a password.
+fn heard(frame: &mut [u8], asks: &Asks) -> bool {
+    let is_known = match wire::decode(frame) {
+        Ok((Order::Next(more), _)) => {
+            asks.give(more);
+            true
+        }
+        Ok((Order::Want, all)) => {
+            asks.wants.set(all);
+            true
+        }
+        _ => false,
+    };
+    win::wipe(frame);
+    is_known
 }
 
 /// Previews what is at `path`, and of what has no content to show says what else there is to know.
@@ -1190,6 +1202,96 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was said into that file.
+    fn all_said(path: &std::path::Path) -> Vec<Said> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut from = &bytes[..];
+        let mut all = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut from) {
+            all.push(wire::decode::<Said>(&frame).unwrap().0);
+        }
+        all
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn what_cannot_be_read_further_on_is_not_taken_for_the_end_and_never_counts_as_work() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::*;
+        use windows::Win32::System::IO::OVERLAPPED;
+
+        const P: usize = PIECE as usize;
+        let folder = crate::testing::Folder::new();
+        let content: Vec<u8> = (0..40 * P).map(|n| (n / 7 % 251) as u8).collect();
+        // Of a disk it is read at once, and of what comes slowly in several goes.
+        for slowly in [false, true] {
+            let path = folder.0.join(format!("{slowly}.bin"));
+            std::fs::write(&path, &content).unwrap();
+            let said = folder.0.join(format!("{slowly}.said"));
+            let pipe = Pipe(Mutex::new(std::fs::File::create_new(&said).unwrap()));
+            let file = survey(path.as_os_str(), false).ok().unwrap();
+            let mut input = Input {
+                source: Source::new(file, slowly).unwrap(),
+                head: Vec::new(),
+                name: "",
+                extension: None,
+                pipe: &pipe,
+                all: None,
+                strict: false,
+            };
+            input.remember(64 * P);
+            // Nobody else gets at what comes after the first six pieces.
+            let other = std::fs::File::open(&path).unwrap();
+            let handle = HANDLE(other.as_raw_handle());
+            let mut from = OVERLAPPED::default();
+            from.Anonymous.Anonymous.Offset = 6 * PIECE as u32;
+            let how = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+            // SAFETY: the file is open, and that says which part of it.
+            unsafe { LockFileEx(handle, how, None, u32::MAX, 0, &mut from) }.unwrap();
+            let mut into = vec![0; 100];
+            for at in [0, P, 2 * P + 9, 6 * P - 100] {
+                assert_eq!(input.read_at(at as u64, &mut into), Ok(100), "{at}");
+                assert_eq!(into, content[at..at + 100]);
+            }
+            // Neither what is there no more nor that there is an end is made up.
+            for at in [6 * P - 50, 6 * P, 20 * P] {
+                let read = input.read_at(at as u64, &mut into);
+                assert!(matches!(read, Err(Fault::Failed(_))), "{at}: {read:?}");
+            }
+            // SAFETY: as above.
+            unsafe { UnlockFileEx(handle, None, u32::MAX, 0, &mut from) }.unwrap();
+            for at in [6 * P - 50, 6 * P, 20 * P] {
+                assert_eq!(input.read_at(at as u64, &mut into), Ok(100), "{at}");
+                assert_eq!(into, content[at..at + 100]);
+            }
+            assert_eq!(input.read_at(40 * PIECE - 30, &mut into), Ok(30));
+            drop(input);
+            // One waits for the disk only as long as it reads, also if nothing comes of that.
+            let all = all_said(&said);
+            assert!(all.len() > 10);
+            for pair in all.chunks(2) {
+                assert!(matches!(pair, [Said::Waiting, Said::Working]), "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_of_what_was_asked_is_left_even_if_nobody_knows_what_it_is() {
+        let asks = Asks::default();
+        let book = crate::Book::by_hand(|| {});
+        book.want(vec![Ask::new(b"secret")]);
+        let known = wire::encode(&Order::Want, &book.frame(true));
+        let not_now = wire::encode(&Order::Computer, b"secret");
+        let unknown = b"\xff\xffsecret".to_vec();
+        for (mut frame, is_known) in [(known, true), (not_now, false), (unknown, false)] {
+            assert!(frame.ends_with(b"secret"));
+            assert_eq!(heard(&mut frame, &asks), is_known);
+            assert!(frame.iter().all(|b| *b == 0), "{frame:?}");
+        }
+        assert_eq!(asks.wants.take().unwrap().1, Ask::new(b"secret"));
+    }
 
     #[test]
     fn whoever_asks_late_waits_for_what_was_asked() {

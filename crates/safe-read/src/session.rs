@@ -1336,6 +1336,25 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_the_disk_and_that_of_the_work_are_counted_each_for_itself() {
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.say(Said::Begun(1));
+        // A minute at the disk, and four seconds of work.
+        for _ in 0..10 {
+            assert_eq!(test.pass(0.4), []);
+            test.say(Said::Waiting);
+            assert_eq!(test.pass(6.0), []);
+            test.say(Said::Working);
+        }
+        assert_eq!(test.pass(3.9), []);
+        let effects = test.pass(0.2);
+        assert!(is_another(&effects, &test));
+        assert_eq!(book.next().unwrap().failed, Some(Failed::Late));
+        assert_eq!(book.is_over(), None, "the disk has answered each time");
+    }
+
+    #[test]
     fn what_nobody_wants_any_more_does_not_hold_up_the_rest_for_long() {
         let (mut test, book) = reading();
         test.want(&book, &["a"]);
