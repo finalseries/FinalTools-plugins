@@ -928,6 +928,9 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         ("a.tgz", gz(&tar, None, 0)),
         ("a.gz", gz(b"one file", Some(b"name"), 1)),
         ("a.tar", tar),
+        ("a.7z", with_front(b"", &seven_index(&some_seven()))),
+        ("a.7z", seven_of(&seven_index(&some_seven()))),
+        ("a.7z", include_bytes!("../samples/lzma2.7z").to_vec()),
     ]
 }
 
@@ -946,7 +949,7 @@ fn cut_anywhere_it_comes_to_something() {
             // What is missing is said, unless it is only what comes behind the last one.
             let is_said = seen.came != Ok(Extent::Whole) || !seen.marks.is_empty();
             assert!(is_said || seen.all.len() == whole.all.len(), "{name} {end}");
-            if name.ends_with(".zip") {
+            if name.ends_with(".zip") || name.ends_with(".7z") {
                 failed(Problem::Damaged, &seen);
             }
         }
@@ -975,4 +978,456 @@ fn broken_anywhere_it_comes_to_something() {
             failed(Problem::Damaged, &see(name, &noise));
         }
     }
+}
+
+/// What these are, one by one: 7z of the same files as they came from the program that Windows has for it.
+#[test]
+fn a_7z_of_another_program_says_what_is_in_it() {
+    for bytes in [
+        &include_bytes!("../samples/lzma.7z")[..],
+        include_bytes!("../samples/lzma2.7z"),
+    ] {
+        // Whatever it is called.
+        for name in ["a.7z", "a", "a.zip"] {
+            let seen = see(name, bytes);
+            assert_eq!(seen.came, Ok(Extent::Whole));
+            assert_eq!((seen.format, seen.total), (Some(Format::SevenZ), Some(5)));
+            assert_eq!(seen.marks, []);
+            let names = ["folder/中文.txt", "b.txt", "empty", "folder", "none"];
+            assert_eq!(seen.names(), names);
+            use Kind::*;
+            assert_eq!(seen.kinds(), [File, File, File, Folder, Folder]);
+            assert_eq!(seen.sizes(), [Some(5), Some(10), Some(0), None, None]);
+            assert_eq!(seen.all[2].packed, Packed::Is(0));
+            assert!(seen.all.iter().all(|one| one.sure && !one.locked));
+            let time = Some(Time::World(MOMENT));
+            assert!(seen.all.iter().all(|one| one.time == time), "{seen:?}");
+        }
+    }
+}
+
+fn some_seven() -> Vec<Seven> {
+    let unix = |mode: u32| Some(mode << 16 | 0x8020);
+    let mut all = vec![
+        seven("a/中.txt", Some(5)),
+        seven("a", None),
+        seven("empty", Some(0)),
+        seven("link", Some(9)),
+        seven("pipe", Some(0)),
+        seven("last", Some(1 << 40)),
+        seven("", Some(3)),
+    ];
+    all[0].time = Some(MOMENT);
+    all[3].attributes = unix(0o120_777);
+    all[4].attributes = unix(0o010_644);
+    all[5].attributes = Some(0x20);
+    all
+}
+
+#[test]
+fn a_7z_says_what_is_in_it_however_that_is_packed() {
+    let all = some_seven();
+    let index = seven_index(&all);
+    let long = index.len() as u64;
+    let sum = crc32fast::hash(&index);
+    let (coder, packed) = lzma(&index, u32::MAX);
+    let (coder2, packed2) = lzma2(&index, 40);
+    let twice = seven_of(&index);
+    let from = twice.len() - 32;
+    let inner = &twice[32..];
+    // An index that says where one is that says where one is.
+    let at = u64::from_le_bytes(twice[12..20].try_into().unwrap()) as usize;
+    let (coder3, again) = lzma(&inner[at..], 1 << 16);
+    let mut deep = [&inner[..at], &again].concat();
+    let more = packed_index(
+        &coder3,
+        &again,
+        (from - at) as u64,
+        crc32fast::hash(&inner[at..]),
+    );
+    let place = [&[0x17, 6][..], &number(at as u64)].concat();
+    let rest = &more[32 + again.len() + 3..];
+    deep = with_front(&deep, &[&place, rest].concat());
+    for bytes in [
+        with_front(b"", &index),
+        packed_index(STORED, &index, long, sum),
+        packed_index(&coder, &packed, long, sum),
+        packed_index(&coder2, &packed2, long, sum),
+        deep,
+        // What is behind it is of no matter.
+        [with_front(b"", &index), b"more".to_vec()].concat(),
+    ] {
+        let seen = see("a.7z", &bytes);
+        assert_eq!(seen.came, Ok(Extent::Whole));
+        assert_eq!((seen.total, seen.marks.len()), (Some(7), 0));
+        let names: Vec<_> = all.iter().map(|one| one.name.as_str()).collect();
+        assert_eq!(seen.names(), names);
+        use Kind::*;
+        assert_eq!(
+            seen.kinds(),
+            [File, Folder, File, Link, Special, File, File]
+        );
+        let sizes = [Some(5), None, Some(0), None, None, Some(1 << 40), Some(3)];
+        assert_eq!(seen.sizes(), sizes);
+        let times: Vec<_> = seen.all.iter().map(|one| one.time).collect();
+        assert_eq!(times[0], Some(Time::World(MOMENT)));
+        assert_eq!(times[1..], [None; 6]);
+        assert_eq!(seen.all[0].packed, Packed::Is(5));
+    }
+}
+
+#[test]
+fn an_empty_7z_is_no_damage() {
+    let nothing = with_front(b"", b"");
+    for bytes in [
+        nothing,
+        with_front(b"", &[1, 0]),
+        with_front(b"", &seven_index(&[])),
+    ] {
+        let seen = see("a.7z", &bytes);
+        assert_eq!(seen.came, Ok(Extent::Whole), "{seen:?}");
+        assert!(seen.all.is_empty() && seen.marks.is_empty());
+    }
+}
+
+#[test]
+fn files_of_a_7z_may_be_packed_together() {
+    let files = ["a", "b", "c", "d", "e"].map(|name| seven(name, Some(1)));
+    let groups: [Together; 4] = [
+        (STORED, 100, &[60], &[10, 20, 30]),
+        // Nothing of it is a file.
+        (STORED, 7, &[7], &[]),
+        (LOCKED, 40, &[48, 33], &[33]),
+        // The others are larger than all of it.
+        (STORED, 9, &[9], &[9]),
+    ];
+    let index = [&[1, 4][..], &streams(&groups), &columns(&files)].concat();
+    let seen = see("a.7z", &with_front(b"", &index));
+    assert_eq!(seen.came, Ok(Extent::Whole));
+    assert_eq!(seen.marks, []);
+    let sizes = [Some(10), Some(20), Some(30), Some(33), Some(9)];
+    assert_eq!(seen.sizes(), sizes);
+    let packed: Vec<_> = seen.all.iter().map(|one| one.packed).collect();
+    let (is, never) = (Packed::Is, Packed::Never);
+    assert_eq!(packed, [never, never, never, is(40), is(9)]);
+    let locked: Vec<_> = seen.all.iter().map(|one| one.locked).collect();
+    assert_eq!(locked, [false, false, false, true, false]);
+    // One whose rest would be less than nothing, and sizes that are none.
+    let groups: [Together; 2] = [
+        (STORED, u64::MAX, &[10], &[11, 0]),
+        (STORED, u64::MAX, &[u64::MAX], &[u64::MAX]),
+    ];
+    let index = [&[1, 4][..], &streams(&groups), &columns(&files[..3])].concat();
+    let seen = see("a.7z", &with_front(b"", &index));
+    assert_eq!((seen.came, seen.marks.len()), (Ok(Extent::Whole), 0));
+    assert_eq!(seen.sizes(), [Some(11), None, None]);
+    assert_eq!(seen.all[2].packed, Packed::Unknown);
+}
+
+#[test]
+fn a_7z_with_a_locked_index_or_one_packed_in_another_way() {
+    let index = seven_index(&some_seven());
+    let (long, sum) = (index.len() as u64, crc32fast::hash(&index));
+    let of = |coder: &[u8]| see("a.7z", &packed_index(coder, &index, long, sum));
+    failed(Problem::Closed(Closed::Locked), &of(LOCKED));
+    let alone = [1, 0x24, 6, 0xF1, 7, 1, 1, 0];
+    failed(Problem::Closed(Closed::Locked), &of(&alone));
+    // Filters, other packers, some that nobody knows, and several one behind the other.
+    let filtered = [2, 0x23, 3, 1, 1, 5, 0x5D, 0, 0, 1, 0, 4, 3, 3, 1, 3, 1, 0];
+    let four_in = [1, 0x14, 3, 3, 1, 0x1B, 4, 1, 0, 1, 2, 3];
+    for coder in [
+        DEFLATE,
+        &[1, 3, 4, 2, 2],
+        &[1, 0x21, 3, 1, 0],
+        &[1, 4, 3, 3, 1, 3],
+        &[1, 3, 3, 4, 1],
+        &[1, 15, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        &[1, 0x81, 0],
+        &filtered,
+        &four_in,
+    ] {
+        failed(Problem::Unsupported, &of(coder));
+    }
+    // Set in a way that there is not, or with more coders than there may be.
+    for coder in [
+        &[1, 0x23, 3, 1, 1, 5, 0xFF, 0, 0, 1, 0][..],
+        &[1, 0x23, 3, 1, 1, 4, 0x5D, 0, 0, 1],
+        &[1, 3, 3, 1, 1],
+        &[1, 0x21, 0x21, 1, 41],
+        &[1, 0x21, 0x21, 0],
+        &[0],
+        &[33],
+        &[0xFF; 9],
+    ] {
+        failed(Problem::Damaged, &of(coder));
+    }
+    // What is packed is a file of itself: of another version than any.
+    let mut other = with_front(b"", &index);
+    other[6] = 1;
+    failed(Problem::Unsupported, &see("a.7z", &other));
+}
+
+#[test]
+fn an_index_of_a_7z_is_unpacked_no_further_than_there_is_room() {
+    let all: Vec<_> = (0..100)
+        .map(|n| seven(&format!("{n:0>50}"), Some(1)))
+        .collect();
+    let index = seven_index(&all);
+    let long = index.len() as u64;
+    let begin = index.len() - columns(&all).len();
+    let sum = crc32fast::hash(&index);
+    let (coder2, packed2) = lzma2(&index, 40);
+    for bytes in [
+        with_front(b"", &index),
+        seven_of(&index),
+        packed_index(&coder2, &packed2, long, sum),
+    ] {
+        let room = |index| see_so("a.7z", &bytes, Limits { index, ..LIMITS });
+        assert_eq!(room(long).came, Ok(Extent::Whole));
+        assert_eq!(room(long).marks, []);
+        // One byte less, and half of the names. What is there is right.
+        for (room_for, least) in [(long - 1, 100), (begin as u64 + 5_000, 40)] {
+            let seen = room(room_for);
+            assert_eq!(seen.came, Ok(Extent::Part));
+            assert_eq!(seen.marks, [Mark::Index]);
+            assert!(seen.all.len() >= least);
+            let names = seen.names();
+            assert!(names.iter().zip(&all).all(|(name, one)| *name == one.name));
+        }
+        failed(Problem::TooMuchMemory(crate::INDEX), &room(100));
+    }
+}
+
+/// Very little that comes to very much, and says so or something else.
+#[test]
+fn a_bomb_is_let_go_of_at_the_limit() {
+    let limits = Limits {
+        index: 4 << 20,
+        ..LIMITS
+    };
+    let zeros = vec![0; 40 << 20];
+    let (coder, packed) = lzma(&zeros, u32::MAX);
+    let (coder2, packed2) = lzma2(&zeros, 40);
+    assert!(packed.len() < 100_000 && packed2.len() < 100_000);
+    let too_much = Problem::TooMuchMemory(crate::INDEX);
+    let long = zeros.len() as u64;
+    for size in [long, 4 << 20 | 1, 1 << 40, u64::MAX] {
+        for (coder, packed) in [(&coder, &packed), (&coder2, &packed2)] {
+            // Nothing is known of what it begins with, which is no index.
+            let bytes = packed_index(coder, packed, size, 0);
+            let mut file = Counted(&bytes, 0);
+            let mut to = |_: &[u8], _, _| panic!("it says something");
+            let came = list(&mut file, "a.7z", limits, &mut to);
+            assert_eq!(came, Err(Problem::Damaged), "{size}");
+            // Of 40 MB there were 4: a tenth of it was read, and some ahead.
+            assert!(file.1 < packed.len() as u64 / 9 + (140 << 10), "{}", file.1);
+        }
+    }
+    // An index as far as it goes, of files whose names go on and on.
+    let mut index = [
+        &[1, 5][..],
+        &number(1 << 30),
+        &[0x11],
+        &number(1 << 40),
+        &[0],
+    ]
+    .concat();
+    index.extend(b"a\0\0\0".repeat(3 << 20));
+    let (coder, packed) = lzma(&index, u32::MAX);
+    let bytes = packed_index(&coder, &packed, 1 << 40, 0);
+    let seen = see_so("a.7z", &bytes, limits);
+    assert_eq!((seen.came, seen.all.len()), (Ok(Extent::Part), 100_000));
+    assert_eq!(seen.marks, [Mark::Items]);
+    // One in the other, each as large as may be.
+    let (coder, packed) = lzma(&zeros[..4 << 20], 1 << 16);
+    let bytes = packed_index(&coder, &packed, 4 << 20, crc32fast::hash(&zeros[..4 << 20]));
+    failed(Problem::Damaged, &see_so("a.7z", &bytes, limits));
+    // A single name that is longer than all there is room for.
+    let mut index = [&[1, 5, 1, 0x11][..], &number(1 << 40), &[0]].concat();
+    index.extend(b"a\0".repeat(3 << 20));
+    failed(too_much, &see_so("a.7z", &seven_of(&index), limits));
+}
+
+/// How much of it was read.
+struct Counted<'a>(&'a [u8], u64);
+
+impl crate::feed::File for Counted<'_> {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&mut self, at: u64, into: &mut [u8]) -> Result<usize, Problem> {
+        let read = self.0.read_at(at, into)?;
+        self.1 += read as u64;
+        Ok(read)
+    }
+}
+
+#[test]
+fn what_a_7z_claims_is_not_taken_for_true() {
+    const HUGE: u64 = u64::MAX;
+    let huge = &*number(HUGE);
+    let all = some_seven();
+    let whole = seven_index(&all);
+    let begin = whole.len() - columns(&all).len();
+    // So many of anything, of which there is none.
+    for index in [
+        [&[1, 4, 6, 0][..], huge, &[9]].concat(),
+        [&[1, 4, 6, 0][..], huge, &[10, 1]].concat(),
+        [&[1, 4, 6, 0][..], huge, &[10, 0]].concat(),
+        [&[1, 4, 7, 11][..], huge, &[0]].concat(),
+        [&[1, 4, 7, 11, 1, 0, 1, 0x11, 0][..], huge, huge].concat(),
+        [&[1, 4, 7, 11, 1, 0, 1, 0x21, 0][..], huge].concat(),
+        [&[1, 4, 7, 11, 1, 0][..], huge].concat(),
+        [
+            &[1, 4, 7, 11, 1, 0, 1, 1, 0, 12, 5, 0, 8, 13][..],
+            huge,
+            &[9, 1],
+        ]
+        .concat(),
+        [
+            &[1, 4, 7, 11, 1, 0, 1, 1, 0, 12, 5, 0, 8, 13][..],
+            huge,
+            &[10, 1],
+        ]
+        .concat(),
+        [&[1, 2, 1][..], huge].concat(),
+        [&[1, 5][..], huge, &[0x11], huge].concat(),
+        [&[1, 5][..], huge, &[0x14, 2, 0, 0]].concat(),
+        [&[1, 9][..], huge].concat(),
+        vec![1],
+        vec![0],
+        vec![0x17],
+        vec![0x17, 0],
+        vec![9],
+    ] {
+        let began = Instant::now();
+        failed(Problem::Damaged, &see("a.7z", &with_front(b"", &index)));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+    // More files than there are names, or fewer.
+    for (count, listed) in [(HUGE, 7), (8, 7), (6, 6)] {
+        let long = number(all.len() as u64).len();
+        let rest = &whole[begin + 1 + long..];
+        // Only the names: the columns of the others would be longer.
+        let names = names(&all);
+        let index = [&whole[..begin], &[5], &number(count), &names, &[0, 0]].concat();
+        assert!(!rest.is_empty());
+        let seen = see("a.7z", &with_front(b"", &index));
+        assert_eq!(seen.came, Ok(Extent::Whole));
+        assert_eq!(
+            (seen.all.len(), &*seen.marks),
+            (listed, &[Mark::Doubtful][..])
+        );
+    }
+    // Files without a name are as many as there are contents.
+    for (count, marks) in [(2, vec![]), (HUGE, vec![Mark::Doubtful])] {
+        let groups: [Together; 1] = [(STORED, 3, &[3], &[1, 2])];
+        let index = [
+            &[1, 4][..],
+            &streams(&groups),
+            &[5],
+            &number(count),
+            &[0, 0],
+        ]
+        .concat();
+        let seen = see("a.7z", &with_front(b"", &index));
+        assert_eq!((seen.came, seen.marks.clone()), (Ok(Extent::Whole), marks));
+        assert_eq!(
+            (seen.names(), seen.sizes()),
+            (vec!["", ""], vec![Some(1), Some(2)])
+        );
+    }
+    // The index would be behind the end of the file, or of all numbers.
+    let bytes = with_front(b"", &whole);
+    for at in [1, 1 << 40, HUGE, HUGE - 31] {
+        let mut bytes = bytes.clone();
+        bytes[12..20].copy_from_slice(&u64::to_le_bytes(at));
+        let sum = crc32fast::hash(&bytes[12..32]);
+        bytes[8..12].copy_from_slice(&sum.to_le_bytes());
+        failed(Problem::Damaged, &see("a.7z", &bytes));
+    }
+}
+
+#[test]
+fn what_is_left_of_a_damaged_7z() {
+    let all = some_seven();
+    let index = seven_index(&all);
+    // One letter of a name is another one.
+    let at = index.windows(8).position(|w| w == b"l\0i\0n\0k\0").unwrap();
+    let mut plain = with_front(b"", &index);
+    plain[32 + at] = b'L';
+    let seen = see("a.7z", &plain);
+    assert_eq!((seen.came, seen.all.len()), (Err(Problem::Damaged), 7));
+    assert_eq!(seen.names()[3], "Link");
+    // Of one that is packed nobody knows where that begins.
+    let whole = seven_of(&index);
+    let packed = whole.len() - 32 - 40;
+    let mut other = whole.clone();
+    other[32 + packed / 2] ^= 0x10;
+    failed(Problem::Damaged, &see("a.7z", &other));
+    // The columns that are there, and no size that may be another file's.
+    let names = names(&all);
+    let begin = index.len() - columns(&all).len();
+    let cut = [&index[..begin], &[5, 7], &names, &[0x14, 99, 1]].concat();
+    let seen = see("a.7z", &with_front(b"", &cut));
+    assert_eq!((seen.came, seen.all.len()), (Err(Problem::Damaged), 7));
+    assert!(seen.sizes().iter().all(Option::is_none));
+}
+
+#[test]
+fn a_long_name_in_a_7z() {
+    let long = "名字/".repeat(LONG / 4) + "real.exe";
+    let all = [seven(&long, Some(1)), seven("next", Some(1))];
+    let seen = see("a.7z", &seven_of(&seven_index(&all))).all;
+    assert_eq!((seen.len(), &*seen[1].name), (2, "next"));
+    assert!(seen[0].end.as_ref().unwrap().ends_with("/real.exe"));
+    // Half of a pair is no letter.
+    let mut index = seven_index(&[seven("ab", Some(1))]);
+    let at = index.windows(4).position(|w| w == b"a\0b\0").unwrap();
+    index[at..at + 2].copy_from_slice(&[0, 0xD8]);
+    let seen = see("a.7z", &with_front(b"", &index));
+    assert_eq!(seen.names(), ["\u{FFFD}b"]);
+}
+
+/// Damaged by somebody who has made its sums right again, so that all of it is gone through.
+#[test]
+fn a_7z_that_is_broken_on_purpose_comes_to_something() {
+    let mut state = 0x9E37_79B9;
+    let limits = Limits {
+        index: 1 << 20,
+        ..LIMITS
+    };
+    let index = seven_index(&some_seven());
+    let long = index.len() as u64;
+    let sum = crc32fast::hash(&index);
+    let (coder, packed) = lzma(&index, 1 << 16);
+    let (coder2, packed2) = lzma2(&index, 8);
+    let groups: [Together; 2] = [
+        (STORED, 100, &[60], &[10, 50]),
+        (LOCKED, 40, &[48, 33], &[33]),
+    ];
+    let files = ["a", "b", "c"].map(|name| seven(name, Some(1)));
+    let grouped = [&[1, 4][..], &streams(&groups), &columns(&files)].concat();
+    let mut opened = 0;
+    for whole in [
+        with_front(b"", &index),
+        with_front(b"", &grouped),
+        packed_index(&coder, &packed, long, sum),
+        packed_index(&coder2, &packed2, long, sum),
+    ] {
+        let at = u64::from_le_bytes(whole[12..20].try_into().unwrap()) as usize;
+        let (packed, last) = whole[32..].split_at(at);
+        for _ in 0..20_000 {
+            let mut last = last.to_vec();
+            for _ in 0..=dice(&mut state, 2) {
+                let at = dice(&mut state, last.len());
+                let any = dice(&mut state, 256) as u8;
+                last[at] = [0, 1, 0x7F, 0x80, 0xFF, any][dice(&mut state, 6)];
+            }
+            let seen = see_so("a.7z", &with_front(packed, &last), limits);
+            opened += usize::from(seen.came.is_ok());
+        }
+    }
+    assert!(opened > 10_000, "{opened}");
 }

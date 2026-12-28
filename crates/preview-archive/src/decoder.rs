@@ -8,14 +8,14 @@ use safe_read::Reason;
 use crate::feed::{Feed, File, Part};
 use crate::list::{Format, Head, Mark};
 use crate::tell::{Limits, Say, Stop, Tell, INDEX, LIMITS};
-use crate::{gz, tar, zip};
+use crate::{gz, seven, tar, zip};
 
-/// Lists what is in ZIP, TAR, and what is packed with gzip.
+/// Lists what is in ZIP, 7z, TAR, and what is packed with gzip.
 pub struct Archives;
 
 impl Decoder for Archives {
     fn formats(&self) -> &'static [Is] {
-        &[Is::Zip, Is::Tar, Is::Gzip]
+        &[Is::Zip, Is::SevenZ, Is::Tar, Is::Gzip]
     }
 
     fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
@@ -27,7 +27,7 @@ impl Decoder for Archives {
     }
 }
 
-/// `name` is that of the file. Without an extension it is a ZIP: the others are not told by what they begin with.
+/// `name` is that of the file. A 7z is told by what it begins with, and TAR and gzip are not. Any other is a ZIP.
 pub(crate) fn list<'a>(
     file: &mut impl File,
     name: &str,
@@ -36,7 +36,11 @@ pub(crate) fn list<'a>(
 ) -> Result<Extent, Problem> {
     let low = name.to_ascii_lowercase();
     let is_tar = [".tgz", ".tar.gz"].iter().any(|end| low.ends_with(end));
-    let format = if is_tar {
+    let mut begin = [0; seven::BEGIN.len()];
+    let read = file.read_at(0, &mut begin)?;
+    let format = if &begin[..read] == seven::BEGIN || low.ends_with(".7z") {
+        Format::SevenZ
+    } else if is_tar {
         Format::TarGz
     } else if low.ends_with(".gz") {
         Format::Gz
@@ -50,6 +54,7 @@ pub(crate) fn list<'a>(
     let tell = &mut tell;
     let found = match format {
         Format::Zip => zip::list(file, tell),
+        Format::SevenZ => seven::list(file, tell),
         Format::Tar => {
             let all = Part {
                 file,

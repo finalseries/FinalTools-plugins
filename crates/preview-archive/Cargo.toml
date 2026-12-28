@@ -19,7 +19,12 @@ test = false
 [dependencies]
 crc32fast = "1"
 flate2 = "1"
+# Only what unpacks: nothing else comes with it, and none of it is unsafe.
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 safe-read = { path = "../safe-read", version = "0.1.0" }
+
+[dev-dependencies]
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "encoder"] }
 
 # What the tests share with those of safe-read.
 [target.'cfg(windows)'.dev-dependencies.windows]
