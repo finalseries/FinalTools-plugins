@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod disk;
 pub mod ending;
 pub mod frame;
+pub mod metrics;
 pub mod running;
 pub mod settings;
 pub mod shell;
