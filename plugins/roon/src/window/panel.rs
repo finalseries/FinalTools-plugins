@@ -13,7 +13,7 @@ use own_window::hosted::{Stand, LARGE};
 use super::icons::{self, icon};
 use super::list::{faint, kind, note};
 use super::over::{rule, small};
-use super::parts::{bar, button, cover, shadow, time, tip, tip_of};
+use super::parts::{bar, button, shadow, time, tip, tip_of, Line};
 use super::source::{Shape, Turn};
 use super::words::Sung;
 use super::*;
@@ -22,8 +22,6 @@ use crate::zones::{Output, State, Zone};
 
 /// What is not a list of rows is no wider.
 const PAGE: f32 = 560.;
-/// How high what plays is under what was found.
-const STRIP: f32 = 64.;
 /// From one page of rows to the next.
 const ROWS: isize = 6;
 
@@ -343,9 +341,9 @@ impl Board {
             page(self.before(view, cx))
         } else if let Some(opened) = self.finder.opened().filter(|_| searches) {
             let list = self.opened(opened, live, cx);
-            let wide = div().flex_1().min_h_0().flex().flex_col().px(px(12.));
-            let all = div().size_full().flex().flex_col().child(wide.child(list));
-            all.children(self.strip(cx)).into_any_element()
+            let wide = div().size_full().flex().flex_col().px(px(12.));
+            let all = div().relative().size_full().child(wide.child(list));
+            all.children(self.foot(cx)).into_any_element()
         } else if searches && shown {
             self.results(live, cx).into_any_element()
         } else {
@@ -430,7 +428,8 @@ impl Board {
                 let told = div().px(px(14.)).py(px(7.)).rounded_full();
                 let told = told.bg(theme::raised()).border_1();
                 let told = told.border_color(theme::line()).child(words);
-                let line = div().absolute().left_0().right_0().bottom(px(16.));
+                let up = if self.has_foot() { foot::ROOM } else { 16. };
+                let line = div().absolute().left_0().right_0().bottom(px(up));
                 d.child(line.flex().justify_center().child(told))
             })
             .children(over)
@@ -651,7 +650,6 @@ impl Board {
 
     fn progress(&self, zone: Option<&Zone>, live: bool, cx: &mut Context<Self>) -> gpui::Div {
         let playing = zone.and_then(|z| z.playing.as_ref());
-        let length = playing.and_then(|p| p.length).filter(|l| *l >= 1.);
         let whole = div().w_full().h(px(32.)).mt(px(8.)).flex_none();
         if let Some(words) = self.no_bar(zone) {
             let line = div().h_full().flex().items_center().text_size(px(12.));
@@ -661,7 +659,8 @@ impl Board {
                 .child(words);
             return whole.child(line.children(self.skip_pill(cx)));
         }
-        let Some(length) = length else {
+        let look = Line::of(self.tint().color);
+        let Some((at, length, line)) = self.wind(zone, live, look, cx) else {
             // What has no end has no bar, and all else keeps its place.
             let dot = div().size(px(6.)).rounded_full().bg(theme::live());
             let on_air = div().flex().h_full().items_center().gap(px(6.));
@@ -670,7 +669,29 @@ impl Board {
                 d.child(on_air.child(dot).child("直播"))
             });
         };
-        let at = playing.and_then(|p| p.position).unwrap_or(0.);
+        let times = div()
+            .w_full()
+            .flex()
+            .justify_between()
+            .text_size(px(11.))
+            .line_height(px(15.))
+            .text_color(theme::soft())
+            .child(time(at))
+            .child(format!("−{}", time(length - at)));
+        whole.child(div().flex().child(line)).child(times)
+    }
+
+    /// Where in the song it is, how long that is, and the bar to go elsewhere in it. None when it has no end.
+    pub(super) fn wind(
+        &self,
+        zone: Option<&Zone>,
+        live: bool,
+        look: Line,
+        cx: &mut Context<Self>,
+    ) -> Option<(f64, f64, gpui::Stateful<gpui::Div>)> {
+        let playing = zone.and_then(|z| z.playing.as_ref())?;
+        let length = playing.length.filter(|l| *l >= 1.)?;
+        let at = playing.position.unwrap_or(0.);
         let song = self.player().song();
         let held = match self.held {
             Some(Held::Song(of, part)) if of == song => Some(part),
@@ -686,18 +707,8 @@ impl Board {
             board.held = Some(Held::Song(song, part));
             cx.notify();
         });
-        let look = (self.tint().color, true);
         let line = bar("song", part, place, look, may.then_some(press));
-        let times = div()
-            .w_full()
-            .flex()
-            .justify_between()
-            .text_size(px(11.))
-            .line_height(px(15.))
-            .text_color(theme::soft())
-            .child(time(at))
-            .child(format!("−{}", time(length - at)));
-        whole.child(div().flex().child(line)).child(times)
+        Some((at, length, line))
     }
 
     fn loudness(&self, zone: Option<&Zone>, live: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -707,7 +718,7 @@ impl Board {
         if let Some(ways) = self.ways_out(cx) {
             return line.child(ways);
         }
-        let look = (theme::text().opacity(0.62), true);
+        let look = Line::of(theme::text().opacity(0.62));
         match outputs {
             [] => line,
             // One has its own volume here. How loud several are is not one number.
@@ -722,7 +733,7 @@ impl Board {
         }
     }
 
-    fn mute_button(
+    pub(super) fn mute_button(
         &self,
         zone: Option<&Zone>,
         live: bool,
@@ -988,6 +999,7 @@ impl Board {
         );
         let body = self.found(live, cx);
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1016,121 +1028,7 @@ impl Board {
                     .flex_col()
                     .child(body),
             )
-            .children(self.strip(cx))
-    }
-
-    /// What plays, in one row under what was found, so that it need not be left to pause it or to go on.
-    fn strip(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (zone, live) = {
-            let player = self.player();
-            (player.shown().cloned()?, player.live().is_some())
-        };
-        let lines = &zone.playing.as_ref()?.lines;
-        let title = lines.line1.clone().unwrap_or("未知曲目".into());
-        let by = lines.line2.clone().unwrap_or_default();
-        let picture = self.covers.large().map(|l| l.picture.clone());
-        let main = zone.main().filter(|_| live);
-        let (of, words) = match main {
-            Some("pause") => (icons::pause, "暂停"),
-            Some("stop") => (icons::stop, "停止"),
-            _ => (icons::play, "播放"),
-        };
-        let control = |what: &'static str| {
-            cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
-                board.player().control(what);
-            })
-        };
-        let previous = (zone.previous && live).then(|| control("previous"));
-        let next = (zone.next && live).then(|| control("next"));
-        let main = main.map(control);
-        let back = cx.listener(|board, _: &ClickEvent, _, cx| board.go_aside(true, cx));
-        let song = div()
-            .id("strip-song")
-            .debug_selector(|| "strip-song".into())
-            .w(px(230.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .cursor_pointer()
-            .tooltip(tip("回到播放器"))
-            .on_click(back)
-            .child(cover(picture, 44., 6.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .line_height(px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .child(small(&by)),
-            );
-        let color = match main {
-            Some(_) => theme::text(),
-            None => theme::faint(),
-        };
-        let round = div()
-            .id("strip-main")
-            .debug_selector(|| "strip-main".into())
-            .size(px(40.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_full()
-            .bg(color)
-            .child(icon(of, 19., theme::pane()))
-            .when_some(main, |d, press| {
-                d.hover(|s| s.opacity(0.88))
-                    .active(|s| s.opacity(0.7))
-                    .tooltip(tip_of("strip-main", words))
-                    .on_click(press)
-            });
-        let keys = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(button(
-                "strip-previous",
-                icons::previous,
-                (34., 20.),
-                "上一首",
-                previous,
-            ))
-            .child(round)
-            .child(button(
-                "strip-next",
-                icons::next,
-                (34., 20.),
-                "下一首",
-                next,
-            ));
-        Some(
-            div()
-                .debug_selector(|| "strip".into())
-                .h(px(STRIP))
-                .flex_none()
-                .px(px(20.))
-                .flex()
-                .items_center()
-                .gap(px(18.))
-                .border_t_1()
-                .border_color(theme::line())
-                .bg(theme::fill())
-                .child(song)
-                .child(keys)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(self.progress(Some(&zone), live, cx).mt_0()),
-                )
-                .child(self.loudness(Some(&zone), live, cx).w(px(190.)).flex_none()),
-        )
+            .children(self.foot(cx))
     }
 
     /// Where it plays: the outputs that play it, and the other zones, each as loud as it is.
@@ -1178,7 +1076,7 @@ impl Board {
             let head = head(icons::speaker, &output.name, does, tint.color)
                 .children(power)
                 .when(outputs.len() > 1 && live, |d| d.child(own));
-            let look = (tint.color, true);
+            let look = Line::of(tint.color);
             let volume = self.volume(&format!("volume-{n}"), None, output, look, live, cx);
             // Each has a button and a volume of the same names.
             let card = card(head).id(("output", n));
@@ -1228,7 +1126,7 @@ impl Board {
                 .children(joins)
                 .when(moves, |d| d.child(to));
             let volume = one.filter(|o| o.volume.is_some()).map(|one| {
-                let (id, look) = (format!("other-{n}"), (theme::text().opacity(0.5), true));
+                let (id, look) = (format!("other-{n}"), Line::of(theme::text().opacity(0.5)));
                 let volume = self.volume(&id, Some(&other.id), one, look, live, cx);
                 loud(one, volume)
             });

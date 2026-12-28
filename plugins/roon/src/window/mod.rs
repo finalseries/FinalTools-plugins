@@ -6,6 +6,7 @@
 //! comes as [`Board::changed`].
 
 mod covers;
+mod foot;
 pub mod icons;
 mod list;
 mod lists;

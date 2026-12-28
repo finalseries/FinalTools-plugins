@@ -203,7 +203,7 @@ fn what_plays_is_gone_back_to_with_the_words_still_there(cx: &mut TestAppContext
     assert_eq!((plays(cx), stood()), ((true, false), vec![(false, false)]));
     press("tab enter", &board, cx);
     assert_eq!(plays(cx), (false, true));
-    click("strip-song", cx);
+    click("foot-song", cx);
     assert_eq!(plays(cx), (true, false));
     // Other words are looked for at once.
     finds("叶惠美", &board, cx);
@@ -211,7 +211,7 @@ fn what_plays_is_gone_back_to_with_the_words_still_there(cx: &mut TestAppContext
     // From a list that was opened, and back into it.
     press("down enter", &board, cx);
     until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
-    click("strip-song", cx);
+    click("foot-song", cx);
     assert_eq!(plays(cx), (true, false));
     click("to-found", cx);
     assert!(cx.debug_bounds("back").is_some());
@@ -239,25 +239,65 @@ fn there_is_no_way_back_from_what_is_not_there(cx: &mut TestAppContext) {
 #[gpui::test]
 fn it_is_paused_and_skipped_from_what_was_found(cx: &mut TestAppContext) {
     let (t, board, cx) = hosted(cx);
-    assert!(cx.debug_bounds("strip").is_none());
+    assert!(cx.debug_bounds("foot").is_none());
     finds("周杰伦", &board, cx);
     for high in [LARGE.1, LARGE.1 - 40., LARGE.1 - 64.] {
         cx.simulate_resize(size(px(LARGE.0), px(high)));
         cx.run_until_parked();
-        assert_eq!(at("strip", cx).bottom(), px(high));
+        assert_eq!(at("foot", cx).bottom(), px(high - 10.));
     }
-    let row = ["strip-song", "strip-main", "strip-next", "song", "volume"].map(|id| at(id, cx));
+    let middle = at("foot", cx).center().x;
+    assert_eq!(at("foot-main", cx).center().x, middle);
+    assert_eq!(at("song", cx).center().x, middle);
+    let row = ["foot-song", "foot-main", "foot-next", "volume", "foot-open"].map(|id| at(id, cx));
     for (one, other) in row.iter().zip(&row[1..]) {
         assert!(one.right() <= other.left(), "{one:?} {other:?}");
     }
-    click("strip-main", cx);
-    click("strip-previous", cx);
-    click("strip-next", cx);
+    click("foot-main", cx);
+    click("foot-previous", cx);
+    click("foot-next", cx);
     let three = [control("pause"), control("previous"), control("next")];
     assert_eq!(t.ordered(), three);
     let middle = along("song", 0.5, cx);
     cx.simulate_click(middle, Modifiers::none());
     assert!(matches!(&t.ordered()[..], [Order::Seek { .. }]));
+}
+
+/// From the bar it is one press to all of what plays: on its song, and on the sign at its other end.
+#[gpui::test]
+fn both_ends_of_the_bar_lead_back_to_what_plays(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    for id in ["foot-song", "foot-open"] {
+        assert!(cx.debug_bounds("foot").is_some());
+        click(id, cx);
+        assert!(cx.debug_bounds("foot").is_none(), "{id}");
+        click("to-found", cx);
+    }
+}
+
+/// The bar floats over the list, and yet no row that the keys lead to is under it, down to the last one.
+#[gpui::test]
+fn no_row_that_is_chosen_is_under_the_bar(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    let walk = |board: &Entity<Board>, cx: &mut VisualTestContext| {
+        let count = board.update(cx, |b, _| match &b.rows {
+            Rows::Entries(entries) => entries.len(),
+            _ => panic!(),
+        });
+        for _ in 0..count {
+            press("down", board, cx);
+            let n = board.update(cx, |b, _| b.chosen).unwrap();
+            let id: &'static str = format!("row-{n}").leak();
+            let (row, foot) = (at(id, cx), at("foot", cx));
+            assert!(row.bottom() <= foot.top(), "{id} {row:?} {foot:?}");
+        }
+        count
+    };
+    assert!(walk(&board, cx) > 4);
+    click("kind-1", cx);
+    walk(&board, cx);
 }
 
 /// The first press on a cover plays, and it is seen there that it does; the next one pauses, and the one after goes on.

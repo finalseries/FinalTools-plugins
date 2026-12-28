@@ -113,9 +113,32 @@ pub fn part(bar: Bounds<Pixels>, at: Point<Pixels>) -> f32 {
     (f32::from(at.x - bar.left()) / wide).clamp(0., 1.)
 }
 
+/// How a bar is drawn: its colour, whether it has a knob while the pointer is on it, and how thick it is, before and then.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub fill: Hsla,
+    pub knob: bool,
+    pub thin: f32,
+    pub thick: f32,
+}
+
+impl Line {
+    pub fn of(fill: Hsla) -> Line {
+        Line {
+            fill,
+            knob: true,
+            thin: 4.,
+            thick: 6.,
+        }
+    }
+}
+
 /// The bars of the window that is not in FinalTools' panel.
-pub fn plain() -> (Hsla, bool) {
-    (theme::text().opacity(0.75), false)
+pub fn plain() -> Line {
+    Line {
+        knob: false,
+        ..Line::of(theme::text().opacity(0.75))
+    }
 }
 
 /// A thin bar, full up to `part`, that is easy to hit. Where it is drawn is left in `place`.
@@ -123,20 +146,26 @@ pub fn bar(
     id: impl Into<SharedString>,
     part: f32,
     place: Rc<Cell<Bounds<Pixels>>>,
-    (fill, knob): (Hsla, bool),
+    look: Line,
     press: Option<impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>,
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
     let name = id.to_string();
     let group = SharedString::from(format!("{id}-bar"));
     let may = press.is_some();
+    let Line {
+        fill,
+        knob,
+        thin,
+        thick,
+    } = look;
     let line = div()
         .relative()
         .w_full()
-        .h(px(4.))
+        .h(px(thin))
         .rounded(px(3.))
         .bg(theme::track())
-        .when(may, |d| d.group_hover(group.clone(), |s| s.h(px(6.))))
+        .when(may, |d| d.group_hover(group.clone(), |s| s.h(px(thick))))
         .child(
             div()
                 .absolute()
@@ -151,7 +180,7 @@ pub fn bar(
                         div()
                             .absolute()
                             .right(px(-5.))
-                            .top(px(-2.))
+                            .top(px(thick / 2. - 5.))
                             .size(px(10.))
                             .rounded_full()
                             // White over every colour, as the knobs of FinalTools' own.

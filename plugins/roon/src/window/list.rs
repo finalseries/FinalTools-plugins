@@ -12,7 +12,9 @@ use crate::player::Items;
 use crate::sood::Server;
 use crate::zones::{Settings, Zones};
 
-const ROW: f32 = 52.;
+pub(super) const ROW: f32 = 52.;
+/// And a heading over them, with what is around it.
+const HEAD: f32 = 44.;
 /// Of each kind before all of them are asked for.
 const FEW: usize = 5;
 
@@ -175,24 +177,34 @@ impl Board {
     }
 
     pub(super) fn show_row(&self, n: usize) {
+        if self.has_foot() && self.finder.opened().is_some() {
+            let list = self.rows_at().0.borrow().base_handle.clone();
+            if foot::show(&list, n as f32 * ROW) {
+                return;
+            }
+        }
         self.rows_at().scroll_to_item(n, ScrollStrategy::Nearest);
         if self.in_lists() {
             return self.lists_grid.scroll_to_item(n);
         }
         // Of what was found there are the headings too, which are the children in between.
-        let mut child = n;
+        let (mut child, mut heads) = (n, 0);
         if let Some(found) = self.finder.found() {
             let mut before = 0;
             let (sections, few) = self.sections(&found);
             for section in sections.iter() {
                 child += 1;
+                heads += 1;
                 before += section.entries.len().min(few);
                 if n < before {
                     break;
                 }
             }
         }
-        self.sections.scroll_to_item(child);
+        let top = heads as f32 * HEAD + n as f32 * ROW;
+        if !self.has_foot() || !foot::show(&self.sections, top) {
+            self.sections.scroll_to_item(child);
+        }
     }
 
     /// What plays next.
@@ -671,6 +683,7 @@ impl Board {
                 .collect(),
         );
         let mut n = 0;
+        let floats = self.has_foot();
         let mut lines: Vec<AnyElement> = Vec::new();
         for (at, section) in sections.iter().enumerate() {
             let more = section.more || section.entries.len() > few;
@@ -694,9 +707,24 @@ impl Board {
                             .child("全部"),
                     )
                 });
-            lines.push(head.mx(px(-12.)).into_any_element());
+            let top = at as f32 * HEAD + n as f32 * ROW;
+            let head = head.mx(px(-12.));
+            let head = head.when(floats, |d| d.opacity(foot::row_seen(&self.sections, top)));
+            lines.push(head.into_any_element());
             for _ in section.entries.iter().take(few) {
-                lines.push(self.entry(n, &entries, live, cx));
+                let entry = self.entry(n, &entries, live, cx);
+                let top = (at + 1) as f32 * HEAD + n as f32 * ROW;
+                lines.push(match floats {
+                    true => {
+                        let seen = foot::row_seen(&self.sections, top);
+                        div()
+                            .flex_none()
+                            .opacity(seen)
+                            .child(entry)
+                            .into_any_element()
+                    }
+                    false => entry,
+                });
                 n += 1;
             }
         }
@@ -706,12 +734,14 @@ impl Board {
             .flex_1()
             .min_h_0()
             .px(px(12.))
-            .pb(px(8.))
+            // What is over the first heading is left out of how far it scrolls.
+            .pb(px(10. + if floats { foot::ROOM } else { 8. }))
             .overflow_y_scroll()
             .track_scroll(&self.sections)
             .flex()
             .flex_col()
             .children(lines)
+            .children(self.settles(&self.sections, cx).filter(|_| floats))
             .into_any_element()
     }
 
@@ -794,17 +824,32 @@ impl Board {
             }
             (true, ..) => note("里面没有内容", "可以直接播放").into_any_element(),
             _ => {
-                let count = entries.len();
+                let floats = self.has_foot();
+                let list = self.rows_at().0.borrow().base_handle.clone();
+                let settles = self.settles(&list, cx).filter(|_| floats);
+                // The last ones are empty: they are what can be drawn up from under the bar.
+                let count = entries.len() + if floats { foot::ROWS } else { 0 };
                 let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
-                    let one = |n: usize| board.entry(n, &entries, live, cx);
+                    let one = |n: usize| {
+                        if n >= entries.len() {
+                            return div().h(px(ROW)).into_any_element();
+                        }
+                        let entry = board.entry(n, &entries, live, cx);
+                        if !floats {
+                            return entry;
+                        }
+                        let seen = foot::row_seen(&list, n as f32 * ROW);
+                        div().w_full().opacity(seen).child(entry).into_any_element()
+                    };
                     range.map(one).collect::<Vec<_>>()
                 });
-                uniform_list("opened", count, rows)
+                let rows = uniform_list("opened", count, rows)
                     .track_scroll(self.rows_at())
                     .flex_1()
                     .min_h_0()
-                    .px(px(12.))
-                    .into_any_element()
+                    .px(px(12.));
+                let place = div().relative().flex_1().min_h_0().flex().flex_col();
+                place.child(rows).children(settles).into_any_element()
             }
         };
         div()
