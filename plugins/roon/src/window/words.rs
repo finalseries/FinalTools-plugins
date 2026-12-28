@@ -3,12 +3,14 @@
 
 use std::time::Instant;
 
-use gpui::{point, AnyElement, ClickEvent, FontWeight, ScrollEvent};
+use gpui::{point, AnyElement, ClickEvent, FontWeight, HighlightStyle, ScrollEvent, StyledText};
 
 use super::icons::{self, icon};
 use super::list::faint;
 use super::panel::Tab;
 use super::*;
+use crate::lyrics::sheet::{Meant, Sheet, Verse};
+use crate::lyrics::translate::Asked;
 use crate::lyrics::Words;
 use crate::zones::State;
 
@@ -21,7 +23,11 @@ const AT: f32 = 0.36;
 /// After the person scrolled, until it goes on by itself.
 const RESTS: Duration = Duration::from_secs(6);
 /// By then the words are there, or nobody could be asked.
-const COMES: Duration = Duration::from_secs(15);
+const COMES: Duration = Duration::from_secs(30);
+/// While a line is sung word by word it is drawn as often. The colour of a letter needs no more.
+const BEAT: u32 = 33;
+/// How dark a letter is that is not sung yet, in the line that is.
+const REST: f32 = 0.42;
 
 /// How far the song is.
 #[derive(Default)]
@@ -115,9 +121,32 @@ impl Sung {
 }
 
 /// The line that is sung after so many milliseconds, and when the next one is.
-fn line_at(lines: &[(u32, String)], at: u32) -> (Option<usize>, Option<u32>) {
-    let begun = lines.partition_point(|l| l.0 <= at);
-    (begun.checked_sub(1), lines.get(begun).map(|l| l.0))
+fn line_at(lines: &[Verse], at: u32) -> (Option<usize>, Option<u32>) {
+    let begun = lines.partition_point(|l| l.at <= at);
+    (begun.checked_sub(1), lines.get(begun).map(|l| l.at))
+}
+
+/// The line with the letters that are sung as dark as `full`, and those that are not yet no darker than they are in others.
+fn coloured(text: &str, letters: Option<f32>, full: f32) -> StyledText {
+    let rest = full.min(REST);
+    // A colour of its own would be put on the text's, which is no lighter then.
+    let dark = |by: f32| HighlightStyle {
+        fade_out: Some(1. - by),
+        ..HighlightStyle::default()
+    };
+    let Some(letters) = letters else {
+        return StyledText::new(text.to_string()).with_highlights([(0..text.len(), dark(full))]);
+    };
+    let place = |n: usize| text.char_indices().nth(n).map_or(text.len(), |c| c.0);
+    let whole = letters as usize;
+    let (from, to) = (place(whole), place(whole + 1));
+    let parts = [
+        (0..from, dark(full)),
+        (from..to, dark(rest + (full - rest) * letters.fract())),
+        (to..text.len(), dark(rest)),
+    ];
+    let parts = parts.into_iter().filter(|p| !p.0.is_empty());
+    StyledText::new(text.to_string()).with_highlights(parts)
 }
 
 /// The milliseconds from `at` until the line of `next`, if that comes before the server has to tell the next position.
@@ -142,16 +171,18 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (on, song, playing, plays, seeks, words) = {
+        let (look, sites, song, playing, plays, seeks, words, asked) = {
             let player = self.player();
             let zone = player.shown();
             (
-                player.look().lyrics,
+                player.look(),
+                player.sites(),
                 player.song(),
                 zone.and_then(|z| z.playing.clone()),
                 live && zone.is_some_and(|z| z.state == State::Playing),
                 live && zone.is_some_and(|z| z.seek),
                 player.words().cloned(),
+                player.meaning(),
             )
         };
         let Some(playing) = playing else {
@@ -165,14 +196,26 @@ impl Board {
                 cx,
             );
         };
-        if !on {
-            let how = "歌词来自 lrclib.net。打开后，会用歌名、歌手、专辑和时长去查，不发送其他资料。歌词也会显示在输入框上方。";
+        if !look.lyrics {
+            let how = "歌词来自 AMLL 和 lrclib.net。打开后，会把歌名、歌手、专辑和时长发给 lrclib.net，从 GitHub 上的 AMLL 只下载这首歌的歌词，不发送其他资料。歌词只留在这台电脑，也会显示在输入框上方。";
             return self.no_words(
                 Instead {
                     of: icons::words,
                     title: "显示歌词",
                     how: how.into(),
                     button: Some(("打开歌词", true)),
+                },
+                cx,
+            );
+        }
+        if !sites.amll && !sites.lrclib {
+            return self.no_words(
+                Instead {
+                    of: icons::words,
+                    title: "没有歌词来源",
+                    how: "AMLL 和 lrclib 都关掉了。在右上角的「更多」里打开一个，就会去查歌词。"
+                        .into(),
+                    button: None,
                 },
                 cx,
             );
@@ -199,13 +242,17 @@ impl Board {
                 let since = *sung.waits.get_or_insert_with(Instant::now);
                 let (title, how) = match since.elapsed() < COMES {
                     true => ("正在找歌词…", ""),
-                    false => ("没能查到歌词", "lrclib.net 没有回应，下一首会再试。"),
+                    false => ("没能查到歌词", "没有回应，下一首会再试。"),
+                };
+                let how = match how.is_empty() {
+                    true => String::new(),
+                    false => format!("{} {how}", sites.names()),
                 };
                 self.no_words(
                     Instead {
                         of: icons::words,
                         title,
-                        how: how.into(),
+                        how,
                         button: None,
                     },
                     cx,
@@ -215,7 +262,7 @@ impl Board {
                 Instead {
                     of: icons::note,
                     title: "没有歌词",
-                    how: "lrclib.net 上没有这首歌的歌词，也可能是纯音乐。".into(),
+                    how: format!("{} 上没有这首歌的歌词，也可能是纯音乐。", sites.names()),
                     button: Some(("看接下来放什么", false)),
                 },
                 cx,
@@ -226,7 +273,7 @@ impl Board {
                     let line = line.text_color(theme::text().opacity(0.86));
                     line.min_h(px(18.)).child(text.clone())
                 };
-                let how = faint("这首歌的歌词没有时间，不会跟着走").pb(px(12.));
+                let how = faint("歌词来自 lrclib.net，没有时间，不会跟着走").pb(px(12.));
                 div()
                     .id("plain-words")
                     .debug_selector(|| "plain-words".into())
@@ -242,8 +289,9 @@ impl Board {
                     .children(lines.iter().map(line))
                     .into_any_element()
             }
-            Some(Words::Timed(lines)) => {
-                let (line, next) = line_at(&lines, at + AHEAD);
+            Some(Words::Timed(sheet)) => {
+                let lines = &sheet.verses;
+                let (line, next) = line_at(lines, at + AHEAD);
                 sung.turn(line);
                 let placed = sung.follow();
                 if !placed || sung.way() < 1. {
@@ -251,6 +299,15 @@ impl Board {
                 }
                 // The position comes each second, and all is drawn then.
                 let due = next.filter(|_| plays).and_then(|n| due(n, at, position));
+                let letters = |n: usize| {
+                    let verse = lines.get(n).filter(|_| line == Some(n))?;
+                    verse.letters(at.saturating_sub(verse.at))
+                };
+                let more = line.filter(|n| {
+                    let all = lines[*n].sung.last().map_or(0, |m| m.1);
+                    plays && letters(*n).is_some_and(|l| l < all.into())
+                });
+                let due = more.map_or(due, |_| Some(due.unwrap_or(BEAT).min(BEAT)));
                 sung.next = due.map(|due| {
                     cx.spawn(async move |board, cx| {
                         let wait = Duration::from_millis(u64::from(due) + 5);
@@ -261,8 +318,8 @@ impl Board {
                 let by_hand = sung.by_hand.is_some();
                 let place = sung.place.clone();
                 let shades: Vec<f32> = (0..lines.len()).map(|n| sung.shade(n)).collect();
-                let one = |(n, (at, text)): (usize, &(u32, String))| {
-                    let to = (at / 1000) as i32;
+                let one = |(n, verse): (usize, &Verse)| {
+                    let to = (verse.at / 1000) as i32;
                     let go = cx.listener(move |board, _: &ClickEvent, _, cx| {
                         board.player().seek(song, to);
                         if let Some(panel) = &mut board.panel {
@@ -270,11 +327,20 @@ impl Board {
                         }
                         cx.notify();
                     });
-                    let words = if text.is_empty() {
-                        "· · ·"
-                    } else {
-                        text.as_str()
+                    let words = match verse.text.is_empty() {
+                        true => "· · ·",
+                        false => verse.text.as_str(),
                     };
+                    let under = Some(&verse.under).filter(|u| look.meaning && !u.is_empty());
+                    let under = under.map(|under| {
+                        div()
+                            .debug_selector(|| format!("under-{n}"))
+                            .text_size(px(16.))
+                            .line_height(px(24.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::text().opacity(shades[n] * 0.72))
+                            .child(under.clone())
+                    });
                     div()
                         .id(("line", n))
                         .debug_selector(|| format!("line-{n}"))
@@ -286,13 +352,13 @@ impl Board {
                         .text_size(px(25.))
                         .line_height(px(35.))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(theme::text().opacity(shades[n]))
                         .when(seeks, |d| {
                             d.cursor_pointer()
                                 .hover(|s| s.bg(theme::fill()))
                                 .on_click(go)
                         })
-                        .child(words.to_string())
+                        .child(coloured(words, letters(n), shades[n]))
+                        .children(under)
                 };
                 let lines: Vec<_> = lines.iter().enumerate().map(one).collect();
                 let scrolled = cx.listener(|board, _: &ScrollEvent, _, cx| {
@@ -348,15 +414,81 @@ impl Board {
                         .child(icon(icons::down, 14., theme::text()))
                         .child("回到正在唱的")
                 });
+                let list = div().relative().flex_1().min_h_0().child(list);
                 div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(list)
-                    .children(back)
+                    .flex()
+                    .flex_col()
+                    .child(list.children(back))
+                    .child(self.whose(&sheet, look.meaning, asked, cx))
                     .into_any_element()
             }
         }
+    }
+
+    /// Under the words: who wrote them down, who says what they mean, and where nobody does, what the person may have done.
+    fn whose(
+        &self,
+        sheet: &Sheet,
+        means: bool,
+        asked: Option<Asked>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut told = format!("歌词来自 {}", sheet.from.name());
+        match sheet.meant.filter(|_| means) {
+            Some(Meant::Amll) if sheet.from == crate::lyrics::sheet::Site::Lrclib => {
+                told += "，翻译来自 AMLL"
+            }
+            Some(Meant::Claude) => told += "，翻译来自你的 Claude",
+            _ => {}
+        }
+        let may = means && sheet.meant.is_none() && !sheet.is_chinese();
+        let asked = asked.filter(|_| may);
+        let how = asked.map(|asked| match asked {
+            Asked::Waits => "正在翻译…",
+            Asked::Nobody => "没找到 Claude Code，装好并登录后再试",
+            Asked::Failed => "没能翻译，可以再试一次",
+        });
+        let press = cx.listener(|board, _: &ClickEvent, _, cx| {
+            board.player().ask_meaning();
+            cx.notify();
+        });
+        let button = (may && asked != Some(Asked::Waits)).then(|| {
+            div()
+                .id("translate")
+                .debug_selector(|| "translate".into())
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(px(7.))
+                .bg(theme::fill())
+                .text_color(theme::text())
+                .hover(|s| s.opacity(0.8))
+                .tooltip(parts::tip(
+                    "把这首歌词发给你的 Claude Code 翻译，用你的额度。译文只存在这台电脑",
+                ))
+                .on_click(press)
+                .child("用 Claude 翻译这首")
+        });
+        div()
+            .debug_selector(|| "whose".into())
+            .flex_none()
+            .h(px(42.))
+            .pl(px(28.))
+            .pr(px(20.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .text_size(px(12.))
+            .text_color(theme::soft())
+            .child(div().flex_none().child(told))
+            .child(div().flex_1())
+            .children(how.map(|how| div().truncate().child(how)))
+            .children(button)
     }
 
     fn no_words(&self, instead: Instead, cx: &mut Context<Self>) -> AnyElement {
@@ -435,7 +567,11 @@ mod tests {
 
     #[test]
     fn a_line_is_sung_from_its_time_to_the_next_one_s() {
-        let lines: Vec<(u32, String)> = [1000, 5000, 5000].map(|at| (at, String::new())).into();
+        let line = |at| Verse {
+            at,
+            ..Verse::default()
+        };
+        let lines = [1000, 5000, 5000].map(line);
         assert_eq!(line_at(&lines, 999), (None, Some(1000)));
         assert_eq!(line_at(&lines, 1000), (Some(0), Some(5000)));
         assert_eq!(line_at(&lines, 5000), (Some(2), None));

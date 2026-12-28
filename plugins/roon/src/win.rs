@@ -15,7 +15,7 @@ use std::time::Duration;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::{
-    LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
+    GetUserDefaultUILanguage, LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
@@ -227,6 +227,12 @@ fn icon() -> isize {
             unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) };
         icon.map_or(0, |i| i.0 as isize)
     })
+}
+
+/// Windows itself is in traditional Chinese: that of Taiwan, Hong Kong or Macau.
+pub fn is_traditional() -> bool {
+    // SAFETY: no pointers.
+    [0x0404, 0x0c04, 0x1404].contains(&unsafe { GetUserDefaultUILanguage() })
 }
 
 /// The window's icon, and an edge as dark as the rest: the system's own setting may be another than FinalTools'.
