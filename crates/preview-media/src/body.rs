@@ -208,7 +208,12 @@ impl Body {
             Some(_) => SILENT_FILM,
             None => SILENT_SONG,
         };
-        let all = [(now.short, SHORT), (now.unheard, silent), (now.lost, LOST)];
+        // That it is lost says more: it does not go on.
+        let all = [
+            (now.short, SHORT),
+            (now.unheard && !now.lost, silent),
+            (now.lost, LOST),
+        ];
         let all = all.into_iter().filter(|(is, _)| *is);
         all.map(|(_, says)| says).collect()
     }
@@ -966,6 +971,13 @@ mod tests {
         assert_eq!(hear(&mut new, &told, unheard), says);
         assert_eq!(new.typed('P', false), says);
         assert!(told.lock().unwrap().is_empty() && new.due().is_some());
+        let lost = Now {
+            lost: true,
+            going: Going::Ended,
+            ..unheard
+        };
+        assert_eq!(hear(&mut new, &told, lost), Did::Say(LOST.into()));
+        assert_eq!(new.notes(), [LOST]);
         let going = Going::Paused;
         assert_eq!(hear(&mut new, &told, Now { going, ..plays }), Did::Around);
         assert_eq!((new.notes().len(), new.due()), (0, None));

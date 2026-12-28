@@ -184,18 +184,21 @@ fn it_begins_anew_when_what_it_is_heard_on_fails() {
     if !has_player() || !has_sound() {
         return;
     }
-    let folder = Folder::new();
-    let rigged = ["--rigged", folder.0.to_str().unwrap()];
-    let fail = || {
+    // Each has its own folder, so that no other one takes what is meant for it.
+    let new = || {
+        let folder = Folder::new();
+        let preview = Preview::with(&["--rigged", folder.0.to_str().unwrap()]);
+        (folder, preview)
+    };
+    let fail = |folder: &Folder| {
         let file = folder.file("fail", "");
         wait("it fails", || !file.exists());
     };
-    let song = folder.file("a.wav", wav(60));
-    let preview = Preview::with(&rigged);
-    let play = preview.play(song);
+    let (folder, preview) = new();
+    let play = preview.play(folder.file("a.wav", wav(60)));
     start(&play);
     seek(&play, 20.0);
-    fail();
+    fail(&folder);
     // It goes on by itself, from there.
     let on = 21 * SECOND;
     wait("it goes on", || {
@@ -204,26 +207,25 @@ fn it_begins_anew_when_what_it_is_heard_on_fails() {
     assert!(play.now().at < 25 * SECOND && !play.now().unheard);
 
     // Only seen, it fails again: that does not end it.
-    let preview = Preview::with(&rigged);
+    let (folder, preview) = new();
     let film = preview.play(sample("film.mp4"));
     film.tell(Command::Repeat(true));
     start(&film);
-    let mute = folder.file("mute", "");
+    folder.file("mute", "");
     wait("it is only seen", || film.now().unheard);
-    fail();
+    fail(&folder);
     std::thread::sleep(std::time::Duration::from_millis(300));
     wait("it is seen still", || is(&film, Going::Plays));
     assert!(film.now().unheard && !film.now().short);
-    std::fs::remove_file(mute).unwrap();
 
     // This one cannot go to where it was, so it does not go on: its end is missing, and its sound is one that is heard.
     let whole = std::fs::read(sample("long.mkv")).unwrap();
-    let preview = Preview::with(&rigged);
+    let (folder, preview) = new();
     let play = preview.play(folder.file("a.mkv", &whole[..whole.len() - 1]));
     assert!(!play.media().seeks);
     start(&play);
     wait("it goes on", || play.now().at > SECOND);
-    fail();
+    fail(&folder);
     wait("it says so", || play.now().lost);
     let now = play.now();
     assert!(now.going == Going::Ended && now.at >= SECOND);
