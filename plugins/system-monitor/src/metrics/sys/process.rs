@@ -10,7 +10,7 @@ use windows::Win32::Security::*;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::*;
 
-use super::{lack, lack_of, Owned};
+use super::{lack, lack_of, list, Owned};
 use crate::source::Lack;
 
 /// All that is ever asked for of another process for these values. To end one more is asked for, once the person has
@@ -83,32 +83,35 @@ impl Process {
         }
     }
 
-    /// The same of one that may not be waited for.
+    /// The same of one that may not be waited for. What it ended with can be the very number that stands for one that goes
+    /// on, and then only the list of those that run tells the two apart. Its number is no other's while it is held.
     fn has_exited(&self) -> Result<bool, Lack> {
         let mut code = 0;
         // SAFETY: the handle lives, and the place outlives the call.
         unsafe { GetExitCodeProcess(self.handle(), &mut code) }.map_err(|e| lack(e.code()))?;
-        // One may end with that very number, and only then does it have the time of its end.
-        Ok(code != STILL_ACTIVE.0 as u32 || self.times()?[1] != 0)
+        if code != STILL_ACTIVE.0 as u32 {
+            return Ok(true);
+        }
+        let (pid, created) = (self.id()?, self.created()?);
+        let (all, _) = list::processes()?;
+        match all.iter().find(|p| p.pid == pid) {
+            None => Ok(true),
+            Some(now) if now.created == created => Ok(now.threads == 0),
+            Some(_) => Err(Lack::Unknown),
+        }
     }
 
     /// In 100 ns since 1601.
     pub fn created(&self) -> Result<u64, Lack> {
-        match self.times()?[0] {
-            0 => Err(Lack::Unknown),
-            created => Ok(created),
-        }
-    }
-
-    /// When it began and when it ended.
-    fn times(&self) -> Result<[u64; 2], Lack> {
         let mut times = [FILETIME::default(); 4];
         let [created, exited, kernel, user] = &mut times;
         // SAFETY: four places that outlive the call.
         unsafe { GetProcessTimes(self.handle(), created, exited, kernel, user) }
             .map_err(|e| lack(e.code()))?;
-        let whole = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
-        Ok([whole(created), whole(exited)])
+        match u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime) {
+            0 => Err(Lack::Unknown),
+            created => Ok(created),
+        }
     }
 
     /// Where its program is, by the name of the device: finding out the letter of the drive would ask that.

@@ -10,7 +10,7 @@ mod trial;
 mod values;
 mod view;
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -219,8 +219,8 @@ pub struct Shell {
     told: HashSet<SharedString>,
     /// What a screen reader reads out by itself.
     said: SharedString,
-    /// Whether that was drawn, so that a screen reader has it.
-    is_said: Cell<bool>,
+    /// What of that was drawn last, so that a screen reader has it.
+    drawn: RefCell<SharedString>,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
     /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
@@ -336,7 +336,7 @@ impl Shell {
             dismissed: HashSet::new(),
             told: HashSet::new(),
             said: SharedString::default(),
-            is_said: Cell::new(true),
+            drawn: RefCell::default(),
             heard: false,
             closing: false,
             controls: RefCell::default(),
@@ -597,14 +597,15 @@ impl Shell {
 
     /// Has a screen reader read it out. What came just before and was not drawn yet is not lost for it.
     fn read_aloud(&mut self, words: &str) {
-        let is_said = self.is_said.replace(false);
-        let mut said = match is_said || self.said.is_empty() || self.said.len() > SAID_AT_ONCE {
-            true => words.to_owned(),
-            false if self.said.trim_end().ends_with(words) => return,
-            false => format!("{} {words}", self.said),
+        let drawn = self.drawn.borrow();
+        let waits = self.said != *drawn && !self.said.is_empty() && self.said.len() < SAID_AT_ONCE;
+        let mut said = match waits {
+            false => words.to_owned(),
+            true if self.said.trim_end().ends_with(words) => return,
+            true => format!("{} {words}", self.said.trim_end()),
         };
         // The same once more is something new to say, which another program only sees by another text.
-        if self.said == said {
+        if *drawn == said {
             said.push(' ');
         }
         self.said = said.into();

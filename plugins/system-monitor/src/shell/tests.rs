@@ -588,4 +588,8 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
     // They were drawn, and are not read out again; the same once more is new.
     assert_eq!(say(&["three"], cx), "three");
     assert_eq!(say(&["three"], cx), "three ");
+    // So are two of them.
+    assert_eq!(say(&["one", "two"], cx), "one two");
+    assert_eq!(say(&["one", "two"], cx), "one two ");
+    assert_eq!(say(&["one", "two"], cx), "one two");
 }

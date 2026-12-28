@@ -491,7 +491,7 @@ impl Shell {
 
     /// Nothing to be seen: what a screen reader reads out when it changes, wherever the keyboard is (SM-REQ-114).
     fn said_view(&self) -> impl IntoElement {
-        self.is_said.set(true);
+        self.drawn.replace(self.said.clone());
         div()
             .id("said")
             .role(Role::Status)

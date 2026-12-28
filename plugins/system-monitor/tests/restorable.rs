@@ -56,7 +56,7 @@ fn only_where_it_can_be_set_back() {
     };
     let maker = String::from_utf16_lossy(&maker);
     let is_virtual = read.is_ok() && maker.starts_with("QEMU");
-    let is_meant = std::env::var_os("SM_RESTORABLE").is_some();
+    let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
     assert!(is_virtual && is_meant, "not a computer to be set back");
 }
 
@@ -471,6 +471,7 @@ fn those_of_others_are_told_apart() {
     ] {
         assert!(person.finds(&said), "{said}");
     }
+    assert!(of_name(OTHERS).iter().eq(all.keys()));
     says_yes(&person, 3);
     let is_done = || of_name(OTHERS).is_empty().then_some(());
     until("all of them ended", LONG, is_done);
@@ -485,13 +486,36 @@ fn account_of(pid: u32) -> String {
     account(&Held(process.unwrap())).unwrap()
 }
 
-/// SM-REQ-526, 527: `SM_PID` is a `stays_closed` that an administrator started, and this one here is none. It is refused, and that is
-/// all: no second time, no other program, and no question of Windows whether to allow it.
+/// The one that `SM_TARGET` says, as whoever started it knows it: its number, its time in 100 ns since 1601, and its
+/// program. While it is held its number is no other's.
+fn target() -> (u32, Held) {
+    let said = std::env::var("SM_TARGET").unwrap();
+    let said: Vec<_> = said.splitn(3, ' ').collect();
+    let pid: u32 = said[0].parse().unwrap();
+    // SAFETY: calls by value, and places that outlive the calls and are as long as said.
+    unsafe {
+        let held = Held(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap());
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        GetProcessTimes(held.0, created, exited, kernel, user).unwrap();
+        let created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+        let (mut path, mut length) = ([0; 1024], 1024);
+        let to = PWSTR(path.as_mut_ptr());
+        QueryFullProcessImageNameW(held.0, PROCESS_NAME_WIN32, to, &mut length).unwrap();
+        let path = String::from_utf16_lossy(&path[..length as usize]);
+        assert_eq!(created.to_string(), said[1]);
+        assert!(path.eq_ignore_ascii_case(said[2]), "{path}");
+        (pid, held)
+    }
+}
+
+/// SM-REQ-526, 527: `SM_TARGET` is a `stays_closed` that an administrator started, and this one here is none. It is
+/// refused, and that is all: no second time, no other program, and no question of Windows whether to allow it.
 #[test]
 #[ignore = "only in a virtual machine"]
 fn one_of_an_administrator_is_refused_once() {
     only_where_it_can_be_set_back();
-    let pid: u32 = std::env::var("SM_PID").unwrap().parse().unwrap();
+    let (pid, _held) = target();
     let place = Place::new("administrators");
     let person = open(&place, "list");
     asks(&person, pid, words::END_PROCESS);
@@ -517,6 +541,7 @@ fn one_of_an_administrator_is_refused_once() {
 #[test]
 #[ignore = "only for the tests to start"]
 fn stays() {
+    only_where_it_can_be_set_back();
     std::thread::sleep(Duration::from_secs(3600));
 }
 
@@ -537,6 +562,7 @@ fn stays_closed() {
 
 /// This process may be used so from now on, and everybody may tell whose it is.
 fn lets(text: PCWSTR) {
+    only_where_it_can_be_set_back();
     let mut token = HANDLE::default();
     // SAFETY: the process and its token are this one's own, and what Windows made of a text is there until it ends.
     unsafe {
@@ -582,6 +608,50 @@ fn only_that_one_ends(place: &Place, (person, made, other): (Person, Made, Made)
     person.quits();
 }
 
+/// The clock is another by that much, until this goes.
+struct Clock {
+    was: SystemTime,
+    began: Instant,
+}
+
+impl Clock {
+    fn by(more: i32, what: &str) -> Clock {
+        // First, so that it is right again even if it is not known whether it changed.
+        let clock = Clock {
+            was: SystemTime::now(),
+            began: Instant::now(),
+        };
+        powershell(&format!("Set-Date (Get-Date).Add{what}({more})"));
+        let now = SystemTime::now();
+        let gone = now
+            .duration_since(clock.was)
+            .unwrap_or_else(|e| e.duration());
+        assert!(gone > Duration::from_secs(3000), "it still says the same");
+        clock
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        // What it would say by now had nobody changed it.
+        let now = self.was + self.began.elapsed();
+        let now = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let what = format!(
+            "$ErrorActionPreference = 'Stop'; Set-Date ([DateTimeOffset]::FromUnixTimeMilliseconds({}).LocalDateTime)",
+            now.as_millis()
+        );
+        let done = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &what])
+            .status();
+        // A panic within another one would hide the first.
+        if !matches!(&done, Ok(done) if done.success()) {
+            eprintln!("THE CLOCK IS NOT SET BACK: {done:?}");
+        }
+    }
+}
+
 /// SM-EDGE-507, SM-REQ-306: needs an administrator. The clock is set back at the end.
 #[test]
 #[ignore = "only in a virtual machine"]
@@ -590,23 +660,9 @@ fn ten_years_more_or_less_change_nothing() {
     for years in [10, -10] {
         let place = Place::new(&format!("years{years}"));
         let of = asked_about(&place);
-        let (now, began) = (SystemTime::now(), Instant::now());
-        powershell(&format!("Set-Date (Get-Date).AddYears({years})"));
-        let gone = match years > 0 {
-            true => SystemTime::now().duration_since(now),
-            false => now.duration_since(SystemTime::now()),
-        };
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            assert!(gone.unwrap() > Duration::from_secs(9 * 365 * 86_400));
-            pause(3000);
-            only_that_one_ends(&place, of);
-        }));
-        let passed = began.elapsed().as_secs();
-        powershell(&format!(
-            "Set-Date (Get-Date).AddSeconds(-{passed}).AddYears({}).AddSeconds({passed})",
-            -years
-        ));
-        done.unwrap();
+        let _clock = Clock::by(years, "Years");
+        pause(3000);
+        only_that_one_ends(&place, of);
     }
 }
 
@@ -616,7 +672,6 @@ fn ten_years_more_or_less_change_nothing() {
 fn a_clock_set_back_makes_nobody_a_parent() {
     only_where_it_can_be_set_back();
     let line = sample::of_windows("where.exe");
-    let hours = |n: i32| powershell(&format!("Set-Date (Get-Date).AddHours({n})"));
     let of = |made: &Made| {
         let mut all = listed().into_iter();
         all.find(|id| id.pid == made.id()).unwrap()
@@ -624,10 +679,11 @@ fn a_clock_set_back_makes_nobody_a_parent() {
 
     // The later one is always the higher one, whatever the clock says.
     let mut all: Vec<_> = (0..500).map(|_| Made::of(&line)).collect();
-    hours(-1);
-    all.extend((0..500).map(|_| Made::of(&line)));
-    let ids: BTreeMap<_, _> = listed().into_iter().map(|id| (id.pid, id)).collect();
-    hours(1);
+    let ids: BTreeMap<_, _> = {
+        let _clock = Clock::by(-1, "Hours");
+        all.extend((0..500).map(|_| Made::of(&line)));
+        listed().into_iter().map(|id| (id.pid, id)).collect()
+    };
     let ids: Vec<_> = all.iter().map(|made| ids[&made.id()]).collect();
     let rises = ids
         .windows(2)
@@ -643,25 +699,21 @@ fn a_clock_set_back_makes_nobody_a_parent() {
     let pid = parent.id();
     let child = Made::below(&line, Some(&parent)).unwrap();
     parent.end();
-    hours(-1);
+    let _clock = Clock::by(-1, "Hours");
     let again = sample::again_of(&line, &[pid], 1, Duration::from_secs(60));
-    let tried = std::panic::catch_unwind(|| {
-        let other = again.first().expect("the number is not given again");
-        let id = of(other);
-        assert!(id.created < of(&child).created);
-        let place = Place::new("set-back");
-        let by = Arc::new(Ours::new(
-            system_monitor::system::host_process().map(|p| p.id),
-        ));
-        let tree = plan(&Op::Tree(id), &Default::default(), &by);
-        assert!(matches!(tree, Err(NoPlan::Alone)), "{:?}", tree.err());
-        let person = open(&place, "list");
-        looks_closer(&person, child.id());
-        person.waits_for(&t(words::NO_PARENT), LONG);
-        person.quits();
-    });
-    hours(1);
-    tried.unwrap();
+    let other = again.first().expect("the number is not given again");
+    let id = of(other);
+    assert!(id.created < of(&child).created);
+    let place = Place::new("set-back");
+    let by = Arc::new(Ours::new(
+        system_monitor::system::host_process().map(|p| p.id),
+    ));
+    let tree = plan(&Op::Tree(id), &Default::default(), &by);
+    assert!(matches!(tree, Err(NoPlan::Alone)), "{:?}", tree.err());
+    let person = open(&place, "list");
+    looks_closer(&person, child.id());
+    person.waits_for(&t(words::NO_PARENT), LONG);
+    person.quits();
 }
 
 /// SM-EDGE-507: `SM_SLEEP` is what has the computer sleep. Somebody wakes it.
@@ -824,13 +876,41 @@ fn a_search_is_the_same_in_every_region() {
     person.quits();
 }
 
+/// A folder that was not there before, and goes with all there is in it.
+struct Own(PathBuf);
+
+impl Own {
+    fn new(within: &Path) -> Own {
+        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let name = format!("sm-{}-{}", std::process::id(), since.unwrap().as_nanos());
+        let path = within.join(name);
+        std::fs::create_dir(&path).unwrap();
+        Own(path)
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        // The program that ran from there may take a moment to go.
+        let end = Instant::now() + LONG;
+        while let Err(e) = std::fs::remove_dir_all(&self.0) {
+            if Instant::now() > end {
+                println!("{} is left: {e}", self.0.display());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
 /// SM-REQ-123, 334, 424: `SM_SHARE` is a folder that is reached through the network.
 #[test]
 #[ignore = "only in a virtual machine"]
 fn a_program_on_the_network_is_shown_and_not_read() {
     only_where_it_can_be_set_back();
     let share = PathBuf::from(std::env::var_os("SM_SHARE").unwrap());
-    let file = share.join("far away.exe");
+    let own = Own::new(&share);
+    let file = own.0.join("far away.exe");
     std::fs::copy(sample::of_windows("where.exe"), &file).unwrap();
     let made = Made::of(&format!("\"{}\"", file.display()));
     let place = Place::new("network");
