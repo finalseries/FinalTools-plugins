@@ -37,6 +37,7 @@ pub use shown::{open, show, COPY, OPEN, READ, SHOW};
 pub const DECODERS: &[&dyn Decoder] = &[
     &preview_image::Pictures,
     &preview_archive::Archives,
+    &preview_pdf::Pdf,
     &preview_text::Text,
 ];
 

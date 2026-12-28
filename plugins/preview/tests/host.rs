@@ -142,6 +142,26 @@ fn zip(name: &str, content: &str) -> Vec<u8> {
     [entry, list, end.concat(), vec![0, 0]].concat()
 }
 
+/// Two empty pages.
+fn pdf() -> Vec<u8> {
+    let page = "<</Type /Page /Parent 2 0 R /MediaBox [0 0 600 800]>>";
+    let all = [
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Count 2 /Kids [3 0 R 4 0 R]>>",
+        page,
+        page,
+    ];
+    let (mut file, mut table) = (String::from("%PDF-1.4\n"), String::new());
+    for (n, object) in all.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", file.len());
+        file += &format!("{} 0 obj\n{object}\nendobj\n", n + 1);
+    }
+    let at = file.len();
+    file += &format!("xref\n0 5\n0000000000 65535 f \n{table}");
+    file += &format!("trailer\n<</Size 5 /Root 1 0 R>>\nstartxref\n{at}\n%%EOF\n");
+    file.into()
+}
+
 #[test]
 fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let exe = build("preview");
@@ -178,6 +198,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         "private-list.zip",
         &zip("folder/private-needle.txt", "needle"),
     );
+    let pages = file("private-pages.pdf", &pdf());
 
     // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
@@ -246,6 +267,11 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         "6 字节",
     ];
     shows(preview, &words);
+    drop_file(&mut run, &pages);
+    shows(
+        preview,
+        &["private-pages.pdf", "PDF 文档。第 1 页，共 2 页", "%"],
+    );
 
     let alone = |path: &Path| {
         let mut options = std::fs::File::options();
@@ -283,7 +309,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         gone(&[preview]) && started_by(preview).is_empty()
     });
     assert!(!gone(&[plugin]));
-    for path in [&large, &small, &locked, &picture, &list] {
+    for path in [&large, &small, &locked, &picture, &list, &pages] {
         alone(path).unwrap();
     }
 
