@@ -466,6 +466,55 @@ fn the_house_is_shown_and_used(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_picked_light_follows_its_id_when_the_list_changes(cx: &mut TestAppContext) {
+    let (house, folder) = at_home();
+    house.set("light.main", "off", json!({"friendly_name": "Desk"}));
+    house.set("light.dim", "on", json!({"friendly_name": "desk"}));
+    house.set("light.a", "unavailable", json!({"friendly_name": "A"}));
+    let mut t = open(&folder, None, cx);
+    t.ready();
+    t.tell(|b, cx| {
+        b.go(At::All, cx);
+        b.kind = Some(crate::home::Kind::Light);
+    });
+    assert_eq!(t.shown().1, ["light.dim", "light.main", "light.a"]);
+    t.keys("right down");
+    assert_eq!(t.picked(), "light.main");
+
+    house.tell(json!({"c": {"light.main": {"+": {"a": {"friendly_name": "Bed"}}}}}));
+    t.wait(|v| v.home.get("light.main").unwrap().name() == "Bed");
+    assert_eq!(t.shown().1, ["light.main", "light.dim", "light.a"]);
+    t.keys("enter");
+    t.done();
+    assert_eq!(services(&house), ["turn_on light.main"]);
+
+    house.state().states.remove("light.main");
+    house.hang_up();
+    t.wait(|v| v.status == Status::Ready && v.home.get("light.main").is_none());
+    assert_eq!(t.shown().1, ["light.dim", "light.a"]);
+    t.keys("enter");
+    t.done();
+    assert_eq!(services(&house), ["turn_on light.main"]);
+}
+
+#[gpui::test]
+fn started_keeps_kind_order_and_folds_offline_items(cx: &mut TestAppContext) {
+    let (house, folder) = at_home();
+    for id in ["scene.b", "script.a", "input_button.a", "automation.a"] {
+        house.set(id, "on", json!({}));
+    }
+    house.set("scene.a", "unavailable", json!({}));
+    let mut t = open(&folder, None, cx);
+    t.ready();
+    t.tell(|b, cx| b.go(At::Started, cx));
+    let mut shown = vec!["scene.b", "script.a", "input_button.a", "automation.a"];
+    assert_eq!(t.shown().1, shown);
+    t.click("offline");
+    shown.push("scene.a");
+    assert_eq!(t.shown().1, shown);
+}
+
+#[gpui::test]
 fn the_keys_go_through_the_tiles(cx: &mut TestAppContext) {
     let (house, folder) = at_home();
     for at in 1..=4 {

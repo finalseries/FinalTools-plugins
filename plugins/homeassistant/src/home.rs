@@ -1017,7 +1017,8 @@ fn order(e: &Entity) -> (bool, Kind, String) {
 }
 
 fn ordered(mut all: Vec<&Entity>) -> Vec<&Entity> {
-    all.sort_by_key(|e| order(e));
+    // Lowercase each name once. Equal keys keep the entity ID order from Home::all.
+    all.sort_by_cached_key(|e| order(e));
     all
 }
 
