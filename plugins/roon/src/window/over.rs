@@ -495,6 +495,7 @@ impl Board {
         match self.tube() {
             None => lines.push(item("leave", "更换 Roon Server", false).on_click(leave)),
             Some(now) => {
+                let waits = now.signing && now.browser;
                 let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                     board.over = None;
                     board.player().order(Order::Compat(!now.compat));
@@ -512,10 +513,10 @@ impl Board {
                     board.player().order(Order::SignOut);
                     cx.notify();
                 });
-                let words = if now.signed {
-                    "退出 Google 登录"
-                } else {
-                    "登录 Google"
+                let words = match now.signed {
+                    true => "退出 Google 登录",
+                    false if waits => "取消登录 Google",
+                    false => "登录 Google",
                 };
                 lines.extend([
                     item("sign", words, false).on_click(sign),

@@ -303,7 +303,7 @@ impl Board {
         cx.notify();
     }
 
-    fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(super) fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
             panel.tab = tab;
         }

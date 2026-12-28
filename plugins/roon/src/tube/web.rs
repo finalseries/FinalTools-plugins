@@ -1028,7 +1028,7 @@ fn signs(
         }
         let say = say.clone();
         let read = GetCookiesCompletedHandler::create(Box::new(move |_, all| {
-            let account = Account(all.map_or(Ok(vec![]), |all| pairs(&all))?);
+            let account = Account::Cookies(all.map_or(Ok(vec![]), |all| pairs(&all))?);
             if account.is_somebody() {
                 let _ = say.send(account);
                 // SAFETY: no pointers.
@@ -1102,7 +1102,7 @@ fn clears(folder: &Path) -> bool {
                 let (say, answered) = channel();
                 let read = GetCookiesCompletedHandler::create(Box::new(move |wrong, all| {
                     let left = wrong.and_then(|()| all.map_or(Ok(vec![]), |all| pairs(&all)));
-                    let _ = say.send(left.is_ok_and(|left| !Account(left).is_somebody()));
+                    let _ = say.send(left.is_ok_and(|left| !Account::Cookies(left).is_somebody()));
                     Ok(())
                 }));
                 // SAFETY: as above.

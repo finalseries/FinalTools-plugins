@@ -21,6 +21,8 @@ enum Told {
     Skip,
     Gone,
     SignIn,
+    /// Opened in the person's browser.
+    Page(String),
     Forget,
     /// The voice that comes is for the TV of this name.
     Tv(String),
@@ -111,6 +113,8 @@ fn made(folder: &Folder) -> Tube<Out> {
         link: Arc::new(linked),
         tvs: folder.0.join("tvs.bin"),
         sign_in: Box::new(|_, _| ()),
+        google: None,
+        browse: Box::new(|_| false),
         forget: Box::new(|| true),
         patience: (NATIVE, WEB),
         file: folder.0.join("account.bin"),
@@ -172,7 +176,17 @@ impl Run {
         Run::patient(kept, fetch, (NATIVE, WEB))
     }
 
-    fn patient(mut kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+    fn patient(kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+        Run::asking(kept, fetch, patience, None)
+    }
+
+    /// One that has somebody to ask Google as.
+    fn asking(
+        mut kept: Kept,
+        fetch: Fetch,
+        patience: (Duration, Duration),
+        google: Option<google::App>,
+    ) -> Run {
         // Most of these are not about films. The others ask for them.
         kept.tube.film = false;
         let folder = Folder::new();
@@ -184,6 +198,7 @@ impl Run {
             Box::new(move |_| Box::new(Fake(web, say.clone())))
         };
         let (signs, forgets, tvs) = (say.clone(), say.clone(), say.clone());
+        let pages = say.clone();
         // With this in the folder the browser cannot forget.
         let stuck = folder.0.join("stuck");
         let tools = Tools {
@@ -197,6 +212,8 @@ impl Run {
             link: Arc::new(linked),
             tvs: folder.0.join("tvs.bin"),
             sign_in: Box::new(move |_, _| drop(signs.send((true, Told::SignIn)))),
+            google,
+            browse: Box::new(move |page| pages.send((true, Told::Page(page.into()))).is_ok()),
             forget: Box::new(move || {
                 let _ = forgets.send((true, Told::Forget));
                 !stuck.exists()
@@ -465,7 +482,7 @@ fn music_like_it_goes_on_after_the_last() {
 #[test]
 fn a_site_that_wants_a_rest_is_told_once_and_the_account_stays() {
     let mut run = Run::at_site(Kept::default(), Arc::new(|_| Some((429, vec![]))));
-    let account = Account(vec![("SAPISID".into(), "x".into())]);
+    let account = Account::Cookies(vec![("SAPISID".into(), "x".into())]);
     run.hears(Heard::Account(Some(account)));
     run.stands(|s| s.signed);
     run.does(Act::Now, &["a"]);
@@ -573,7 +590,7 @@ fn an_account_is_kept_sealed_until_the_person_leaves() {
     run.told(Told::SignIn);
     run.stands(|s| s.signing);
     let secret = "a secret of the person";
-    let account = Account(vec![("SAPISID".into(), secret.into())]);
+    let account = Account::Cookies(vec![("SAPISID".into(), secret.into())]);
     run.hears(Heard::Account(Some(account.clone())));
     let standing = run.stands(|s| !s.signing);
     assert!(standing.signed);
@@ -601,6 +618,270 @@ fn an_account_is_kept_sealed_until_the_person_leaves() {
     // Nowhere else is there anything of it.
     let saved = lock(&run.saved).clone();
     assert!(!saved.iter().any(|k| format!("{k:?}").contains(secret)));
+}
+
+const APP: &str = "a-program";
+const LIST: &str = "PLown";
+
+/// Google, and YouTube for programs. What it was asked is kept.
+fn google_site(asked: Arc<Mutex<Vec<String>>>) -> Fetch {
+    Arc::new(move |ask| {
+        let body = String::from_utf8(ask.body.clone().unwrap_or_default()).unwrap();
+        lock(&asked).push(format!("{} {body}", ask.url));
+        let answer = |status, of: Value| Some((status, of.to_string().into_bytes()));
+        if ask.url.starts_with("https://oauth2.googleapis.com/token") {
+            assert!(body.contains(&format!("client_id={APP}")));
+            if body.contains("code=wrong") {
+                return answer(400, json!({"error": "invalid_grant"}));
+            }
+            return answer(
+                200,
+                json!({
+                    "access_token": "opens", "expires_in": 3599, "refresh_token": "1//lasts",
+                    "scope": "https://www.googleapis.com/auth/youtube.readonly",
+                }),
+            );
+        }
+        if ask.url.starts_with("https://oauth2.googleapis.com/revoke") {
+            return answer(200, json!({}));
+        }
+        let Some(what) = ask
+            .url
+            .strip_prefix("https://www.googleapis.com/youtube/v3/")
+        else {
+            // The site itself is not told who asks.
+            assert!(ask
+                .headers
+                .iter()
+                .all(|h| h.0 != "Authorization" && h.0 != "Cookie"));
+            return site(ask);
+        };
+        assert!(ask
+            .headers
+            .contains(&("Authorization", "Bearer opens".into())));
+        let picture =
+            json!({"medium": {"url": "https://i.ytimg.com/vi/aaaaaaaaaaa/mqdefault.jpg"}});
+        let of = |title: &str| json!({"title": title, "thumbnails": picture});
+        let song = |id: &str, title: &str, by: Option<&str>| {
+            json!({"snippet": {
+                "title": title, "resourceId": {"videoId": id.repeat(11)}, "videoOwnerChannelTitle": by,
+            }})
+        };
+        let (name, about) = what.split_once('?').unwrap();
+        match name {
+            "channels" => answer(
+                200,
+                json!({"items": [{
+                    "snippet": of("林夜"), "contentDetails": {"relatedPlaylists": {"likes": "LL"}},
+                }]}),
+            ),
+            "playlists" => answer(
+                200,
+                json!({"items": [{
+                    "id": LIST, "snippet": of("夜里听"), "contentDetails": {"itemCount": 3},
+                }]}),
+            ),
+            _ if about.contains("pageToken=more") => answer(
+                200,
+                json!({"items": [
+                    song("c", "Deleted video", None), song("d", "一段录像", Some("林夜")),
+                ]}),
+            ),
+            _ => answer(
+                200,
+                json!({
+                    "items": [song("a", "月光码头", Some("林夜 - Topic"))], "nextPageToken": "more",
+                }),
+            ),
+        }
+    })
+}
+
+fn at_google() -> (Run, Arc<Mutex<Vec<String>>>) {
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let app = google::App {
+        id: APP.into(),
+        secret: None,
+    };
+    let mut kept = Kept::default();
+    kept.tube.radio = false;
+    let fetch = google_site(asked.clone());
+    (Run::asking(kept, fetch, (NATIVE, WEB), Some(app)), asked)
+}
+
+/// The person's browser at an address of this computer.
+fn visit(url: &str) -> String {
+    use std::io::{Read, Write};
+    let (place, path) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let mut stream = std::net::TcpStream::connect(place).unwrap();
+    write!(stream, "GET /{path} HTTP/1.1\r\nHost: {place}\r\n\r\n").unwrap();
+    let mut page = String::new();
+    stream.read_to_string(&mut page).unwrap();
+    page
+}
+
+/// Where Google sends the browser from this page.
+fn back(page: &str, with: &str) -> String {
+    let part = |name: &str| {
+        let mut all = page.split_once('?').unwrap().1.split('&');
+        all.find_map(|p| p.strip_prefix(name)?.strip_prefix('='))
+            .unwrap()
+    };
+    let place = part("redirect_uri").replace("%3A", ":").replace("%2F", "/");
+    format!("{place}/?state={}&{with}", part("state"))
+}
+
+impl Run {
+    fn page(&mut self) -> String {
+        loop {
+            if let (_, Told::Page(page)) = self.voice.recv_timeout(SOON).unwrap() {
+                return page;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_person_signs_in_with_their_own_browser() {
+    let (mut run, asked) = at_google();
+    assert!(run.stands(|_| true).browser);
+    run.order(Order::SignIn(None));
+    let page = run.page();
+    assert!(page.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+    for part in [
+        "code_challenge_method=S256",
+        "youtube.readonly",
+        "client_id=a-program",
+    ] {
+        assert!(page.contains(part), "{page}");
+    }
+    run.stands(|s| s.signing);
+    // The page they closed is the same one again.
+    run.order(Order::SignIn(None));
+    assert_eq!(run.page(), page);
+    // Others on this computer, and what a browser asks by itself, change nothing.
+    let good = back(&page, "code=4%2Fgood");
+    assert!(visit(&good.replace("state=", "state=x")).contains("没有登录"));
+    assert!(visit(&good.replace("/?", "/favicon.ico?")).contains("404"));
+    assert!(visit(&good).contains("已登录"));
+    assert!(
+        run.stands(|s| s.signed && s.who.is_some())
+            .who
+            .unwrap()
+            .name
+            == "林夜"
+    );
+    assert!(lock(&asked)
+        .iter()
+        .any(|a| a.contains("code=4%2Fgood") && a.contains("code_verifier=")));
+    let account = read(&run.file).unwrap();
+    let bytes = std::fs::read(&run.file).unwrap();
+    assert!(!bytes.windows(8).any(|w| w == b"1//lasts"));
+    run.order(Order::SignOut);
+    run.stands(|s| !s.signed);
+    assert!(!run.file.exists());
+    let end = Instant::now() + SOON;
+    while !lock(&asked)
+        .iter()
+        .any(|a| a.contains("/revoke token=1%2F%2Flasts"))
+    {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    run.end();
+    // Their lists, with what is in them.
+    let client = Client::new(google_site(asked), Some(account));
+    let lists = client.library(&|| true).unwrap();
+    let list = |f: &api::Found| match f {
+        api::Found::List(l) => (l.id.clone(), l.title.clone()),
+        api::Found::Track(_) => panic!(),
+    };
+    let named: Vec<_> = lists.iter().map(list).collect();
+    assert_eq!(named[0], ("own:LL".into(), "赞过的视频".into()));
+    assert_eq!(named[1], (format!("own:{LIST}"), "夜里听".into()));
+    let (title, songs) = client.list(&named[1].0).unwrap();
+    let songs = api::tracks(songs);
+    assert_eq!((title.as_str(), songs.len()), ("夜里听", 2));
+    assert_eq!((songs[0].artist.as_str(), songs[0].film), ("林夜", false));
+    assert_eq!((songs[1].title.as_str(), songs[1].film), ("一段录像", true));
+}
+
+#[test]
+fn who_has_no_channel_has_no_lists_and_no_name() {
+    let site = google_site(Arc::default());
+    let bare: Fetch = Arc::new(move |ask| match ask.url.contains("/youtube/v3/") {
+        true => Some((200, json!({"kind": "nothing"}).to_string().into_bytes())),
+        false => site(ask),
+    });
+    let app = google::App {
+        id: APP.into(),
+        secret: None,
+    };
+    let refresh = "1//lasts".into();
+    let account = Account::Google(google::Grant { app, refresh });
+    let client = Client::new(bare, Some(account));
+    assert_eq!(client.library(&|| true), Ok(vec![]));
+    assert_eq!(client.who(), Err(Wrong::Silent));
+    assert_eq!(client.list("own:LL"), Ok(("赞过的视频".into(), vec![])));
+}
+
+#[test]
+fn a_sign_in_in_the_browser_can_be_left_and_can_fail() {
+    let (mut run, asked) = at_google();
+    run.order(Order::SignIn(None));
+    let first = run.page();
+    run.stands(|s| s.signing);
+    run.order(Order::LeaveSignIn);
+    assert!(!run.stands(|s| !s.signing).signed);
+    // Nobody is there any more to hear of it.
+    let place = back(&first, "code=late");
+    let place = place
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let end = Instant::now() + SOON;
+    while std::net::TcpStream::connect(place).is_ok() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for (with, says) in [
+        ("error=access_denied", google::Failed::No),
+        ("code=wrong", google::Failed::Refused),
+    ] {
+        run.order(Order::SignIn(None));
+        let page = run.page();
+        assert_ne!(page, first);
+        assert!(visit(&back(&page, with)).contains(says.says()));
+        let said = run.news(|n| match n {
+            News::Said { text, wrong: true } => Some(text),
+            _ => None,
+        });
+        assert_eq!(said, says.says());
+        assert!(!run.stands(|s| !s.signing).signed);
+    }
+    // One that comes when it is not wanted any more is given back.
+    let app = google::App {
+        id: APP.into(),
+        secret: None,
+    };
+    let refresh = "unwanted".into();
+    run.hears(Heard::Came(1, Ok(google::Grant { app, refresh })));
+    let end = Instant::now() + SOON;
+    while !lock(&asked)
+        .iter()
+        .any(|a| a.contains("/revoke token=unwanted"))
+    {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!run.file.exists());
+    run.end();
 }
 
 #[test]
@@ -755,7 +1036,12 @@ fn what_comes_late_is_not_taken_for_this_person_or_song() {
         name: name.into(),
         image: None,
     };
-    let account = || Heard::Account(Some(Account(vec![("SAPISID".into(), "own".into())])));
+    let account = || {
+        Heard::Account(Some(Account::Cookies(vec![(
+            "SAPISID".into(),
+            "own".into(),
+        )])))
+    };
     tube.hear(account());
     let first = tube.persons;
     tube.hear(account());

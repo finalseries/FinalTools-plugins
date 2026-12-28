@@ -12,15 +12,15 @@ use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Globalization::{
     GetUserDefaultUILanguage, LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Security::Cryptography::{
-    BCryptHash, CryptProtectData, CryptUnprotectData, BCRYPT_SHA1_ALG_HANDLE,
-    BCRYPT_SHA256_ALG_HANDLE, CRYPTPROTECT_UI_FORBIDDEN,
+    BCryptGenRandom, BCryptHash, CryptProtectData, CryptUnprotectData, BCRYPT_SHA1_ALG_HANDLE,
+    BCRYPT_SHA256_ALG_HANDLE, BCRYPT_USE_SYSTEM_PREFERRED_RNG, CRYPTPROTECT_UI_FORBIDDEN,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::JobObjects::{
@@ -32,13 +32,16 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, VkKeyScanW, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect,
     PeekMessageW, PostThreadMessageW, SendMessageW, SetWindowPos, WindowFromPoint, GA_ROOT,
     HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MB_ICONWARNING, MSG,
     PM_NOREMOVE, SIZE_RESTORED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_HOTKEY, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SETICON, WM_SIZE, WM_USER,
+    SWP_NOZORDER, SW_SHOWNORMAL, WM_HOTKEY, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SETICON, WM_SIZE,
+    WM_USER,
 };
 
 use crate::keys::{Combo, Press};
@@ -162,6 +165,50 @@ pub fn sha256(bytes: &[u8]) -> Option<String> {
     let done = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) };
     let hash = hash.iter().map(|b| format!("{b:02x}")).collect();
     done.is_ok().then_some(hash)
+}
+
+/// The same for a question that goes into an address, in the letters for that.
+pub fn sha256_url(bytes: &[u8]) -> Option<String> {
+    let mut hash = [0; 32];
+    // SAFETY: as above.
+    let done = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, bytes, &mut hash) };
+    let hash = crate::socket::base64(&hash)
+        .replace('+', "-")
+        .replace('/', "_");
+    done.is_ok().then(|| hash.trim_end_matches('=').into())
+}
+
+/// What nobody can guess, in letters that can be in an address.
+pub fn random() -> Option<String> {
+    let mut all = [0; 32];
+    // SAFETY: the slice lives through the call, which is told its length.
+    let done = unsafe { BCryptGenRandom(None, &mut all, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    let all = all.iter().map(|b| format!("{b:02x}")).collect();
+    done.is_ok().then_some(all)
+}
+
+/// Opens a page in Chrome, where most are signed in with Google, and without one in the browser the person chose. Only an
+/// address of the internet, and one that is a single word: it is handed over as what a program is started with.
+pub fn browse(page: &str) -> bool {
+    let word = page.bytes().all(|b| b.is_ascii_graphic() && b != b'"');
+    if !word || !page.starts_with("https://") {
+        return false;
+    }
+    let page = HSTRING::from(page);
+    // As its documentation has it: more than 32 is good.
+    let good = |of: HINSTANCE| of.0 as usize > 32;
+    // SAFETY: the strings live through the calls. The first finds Chrome where it told Windows that it is.
+    unsafe {
+        let (open, chrome) = (w!("open"), w!("chrome.exe"));
+        good(ShellExecuteW(
+            None,
+            open,
+            chrome,
+            &page,
+            None,
+            SW_SHOWNORMAL,
+        )) || good(ShellExecuteW(None, open, &page, None, None, SW_SHOWNORMAL))
+    }
 }
 
 /// Windows' sound for a warning.

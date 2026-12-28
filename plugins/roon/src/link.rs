@@ -163,6 +163,8 @@ pub enum Order {
     Unlink(u64),
     /// The person's own account at YouTube. The page for it is in this window, or in one of its own.
     SignIn(Option<Nest>),
+    /// The person does not want to after all, and their browser is not waited for any more.
+    LeaveSignIn,
     SignOut,
     /// Once more what did not play.
     Retry,

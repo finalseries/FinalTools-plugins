@@ -5,14 +5,22 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::deck::Track;
+use super::google::{self, Grant};
 use crate::link::Side;
 use crate::lock;
 use crate::zones::clean;
 
 const SITE: &str = "https://music.youtube.com";
+const GOOGLE: &str = "https://www.googleapis.com/youtube/v3";
+/// Before the id of a list that only its owner is told of.
+const OWN: &str = "own:";
+const LIKED: &str = "赞过的视频";
+/// What opens the lists is asked for anew so long before it ends.
+const EARLY: Duration = Duration::from_secs(60);
 /// Songs of one list. The window shows no more.
 const MOST: usize = 500;
 /// And parts it comes in. There are a hundred songs in each.
@@ -36,13 +44,33 @@ pub struct Ask {
 /// Asks for it: the answer's status and body, or nothing.
 pub type Fetch = Arc<dyn Fn(&Ask) -> Option<(u32, Vec<u8>)> + Send + Sync>;
 
-/// The site's cookies of the person who signed in. Whoever has them can use YouTube as that person.
-#[derive(Clone, PartialEq)]
-pub struct Account(pub Vec<(String, String)>);
+/// What the person who signed in is known by.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Account {
+    /// The site's cookies. Whoever has them can use YouTube as that person.
+    Cookies(Vec<(String, String)>),
+    /// What Google gave for it in the person's browser. The site itself does not know it, only what is made for programs.
+    Google(Grant),
+}
 
 impl Account {
+    fn cookies(&self) -> &[(String, String)] {
+        match self {
+            Account::Cookies(all) => all,
+            Account::Google(_) => &[],
+        }
+    }
+
+    fn grant(&self) -> Option<&Grant> {
+        match self {
+            Account::Cookies(_) => None,
+            Account::Google(grant) => Some(grant),
+        }
+    }
+
     fn cookie(&self, name: &str) -> Option<&str> {
-        let own = self.0.iter().find(|c| c.0 == name);
+        let own = self.cookies().iter().find(|c| c.0 == name);
         own.map(|c| c.1.as_str()).filter(|v| !v.is_empty())
     }
 
@@ -58,7 +86,7 @@ impl Account {
 
     /// Somebody is signed in with them.
     pub fn is_somebody(&self) -> bool {
-        self.proof(0).is_some()
+        self.grant().is_some() || self.proof(0).is_some()
     }
 }
 
@@ -176,6 +204,8 @@ struct Kept {
 #[derive(Default)]
 struct About {
     account: Option<Account>,
+    /// What opens the lists of who signed in with Google, and until when.
+    access: Option<(String, Instant)>,
     /// Counts the accounts. What was asked for one is not for the next.
     accounts: u64,
     /// It asks for nothing before this.
@@ -205,6 +235,7 @@ impl Client {
         let mut about = lock(&self.about);
         about.account = account;
         about.accounts += 1;
+        about.access = None;
         about.kept.clear();
     }
 
@@ -253,7 +284,7 @@ impl Client {
         let account = lock(&self.about).account.clone();
         if let Some((account, proof)) = account.as_ref().and_then(|a| Some((a, a.proof(now)?))) {
             let cookies: Vec<String> = account
-                .0
+                .cookies()
                 .iter()
                 .map(|c| format!("{}={}", c.0, c.1))
                 .collect();
@@ -269,7 +300,8 @@ impl Client {
             headers,
             body: Some(body.to_string().into_bytes()),
         };
-        self.answer(&ask, account.is_some())
+        let known = account.is_some_and(|a| a.grant().is_none());
+        self.answer(&ask, known)
     }
 
     fn may_ask(&self) -> Result<(), Wrong> {
@@ -313,6 +345,9 @@ impl Client {
     }
 
     fn read_list(&self, id: &str) -> Result<(Content, bool), Wrong> {
+        if let Some(own) = id.strip_prefix(OWN) {
+            return self.read_own(own);
+        }
         let answer = self.ask("browse", json!({"browseId": id}))?;
         let head = first(&answer, "musicResponsiveHeaderRenderer");
         let title = clean(&text(&head["title"]));
@@ -378,6 +413,9 @@ impl Client {
 
     /// The lists of the person who signed in.
     pub fn library(&self, wanted: &dyn Fn() -> bool) -> Result<Vec<Found>, Wrong> {
+        if self.is_google() {
+            return self.own_lists(wanted);
+        }
         let answer = self.ask("browse", json!({"browseId": "FEmusic_liked_playlists"}))?;
         if !knows(&answer) {
             return Err(Wrong::SignedOut);
@@ -386,6 +424,147 @@ impl Client {
         self.read_on(on(first(&answer, "gridRenderer")), &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Playlist));
         Ok(found)
+    }
+
+    /// What the person allowed in their browser, if it is that way that they signed in.
+    pub fn grant(&self) -> Option<Grant> {
+        let about = lock(&self.about);
+        about.account.as_ref().and_then(Account::grant).cloned()
+    }
+
+    fn is_google(&self) -> bool {
+        self.grant().is_some()
+    }
+
+    /// What is made for programs, with what the person allowed in their browser. It says what it is asked for each time, and
+    /// how much of that there may be in a day.
+    fn google(&self, what: &str, about: &[(&str, &str)]) -> Result<Value, Wrong> {
+        for again in [false, true] {
+            let ask = Ask {
+                url: format!("{GOOGLE}/{what}?{}", google::query(about)),
+                headers: vec![("Authorization", format!("Bearer {}", self.access()?))],
+                body: None,
+            };
+            return match (self.fetch)(&ask) {
+                Some((200, answer)) => serde_json::from_slice(&answer).map_err(|_| Wrong::Silent),
+                // It may have ended before its time.
+                Some((401, _)) if !again => {
+                    lock(&self.about).access = None;
+                    continue;
+                }
+                Some((401, _)) => Err(Wrong::SignedOut),
+                Some((403 | 429, _)) => Err(Wrong::Busy),
+                _ => Err(Wrong::Silent),
+            };
+        }
+        Err(Wrong::SignedOut)
+    }
+
+    fn access(&self) -> Result<String, Wrong> {
+        let (grant, accounts) = {
+            let about = lock(&self.about);
+            if let Some((access, _)) = about.access.as_ref().filter(|a| Instant::now() < a.1) {
+                return Ok(access.clone());
+            }
+            let grant = about.account.as_ref().and_then(Account::grant).cloned();
+            (grant.ok_or(Wrong::SignedOut)?, about.accounts)
+        };
+        let (access, long) = grant.access(&self.fetch)?;
+        let mut about = lock(&self.about);
+        if about.accounts == accounts {
+            let until = Instant::now() + long.saturating_sub(EARLY);
+            about.access = Some((access.clone(), until));
+        }
+        Ok(access)
+    }
+
+    /// The channel of who signed in. Not everybody has one.
+    fn channel(&self) -> Result<Value, Wrong> {
+        let about = [("part", "snippet,contentDetails"), ("mine", "true")];
+        let told = self.google("channels", &about)?;
+        Ok(told["items"][0].clone())
+    }
+
+    /// Their lists, before them what they liked.
+    fn own_lists(&self, wanted: &dyn Fn() -> bool) -> Result<Vec<Found>, Wrong> {
+        let list = |id: &str, title: &str, subtitle: String, image| {
+            Found::List(List {
+                kind: Kind::Playlist,
+                id: format!("{OWN}{id}"),
+                title: clean(title),
+                subtitle,
+                image,
+            })
+        };
+        let channel = self.channel()?;
+        let liked = &channel["contentDetails"]["relatedPlaylists"]["likes"];
+        let liked = liked.as_str().filter(|id| is_id(id));
+        let mut found: Vec<Found> = liked
+            .map(|id| list(id, LIKED, "YouTube".into(), None))
+            .into_iter()
+            .collect();
+        let about = [("part", "snippet,contentDetails"), ("mine", "true")];
+        self.pages("playlists", &about, wanted, &mut |item| {
+            let Some(id) = item["id"].as_str().filter(|id| is_id(id)) else {
+                return found.len();
+            };
+            let title = item["snippet"]["title"].as_str().unwrap_or_default();
+            let count = item["contentDetails"]["itemCount"].as_u64().unwrap_or(0);
+            let image = best(&item["snippet"]);
+            found.push(list(id, title, format!("{count} 首"), image));
+            found.len()
+        })?;
+        Ok(found)
+    }
+
+    /// Each thing of an answer that comes in parts, until there are enough of them. Tells whether that was all.
+    fn pages(
+        &self,
+        what: &str,
+        about: &[(&str, &str)],
+        wanted: &dyn Fn() -> bool,
+        on: &mut dyn FnMut(&Value) -> usize,
+    ) -> Result<bool, Wrong> {
+        let mut next = String::new();
+        for part in 0..PARTS {
+            if !wanted() {
+                return Err(Wrong::Silent);
+            }
+            let mut about = [about, &[("maxResults", "50")]].concat();
+            if part > 0 {
+                about.push(("pageToken", &next));
+            }
+            let answer = match self.google(what, &about) {
+                Ok(answer) => answer,
+                Err(Wrong::Silent) if part > 0 => return Ok(false),
+                Err(wrong) => return Err(wrong),
+            };
+            let items = answer["items"].as_array().into_iter().flatten();
+            let count = items.map(&mut *on).last().unwrap_or(0);
+            match answer["nextPageToken"].as_str() {
+                Some(token) if count < MOST && token != next => next = token.into(),
+                Some(_) => return Ok(false),
+                None => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+
+    /// What is in one of their lists, which nobody else may see.
+    fn read_own(&self, id: &str) -> Result<(Content, bool), Wrong> {
+        // What they liked may not be told of as a list. Whatever else is wrong is so for its songs too.
+        let named = self.google("playlists", &[("part", "snippet"), ("id", id)]);
+        let named = named.unwrap_or_default();
+        let title = named["items"][0]["snippet"]["title"].as_str();
+        let title = clean(title.unwrap_or(LIKED));
+        let mut found = Vec::new();
+        let about = [("part", "snippet"), ("playlistId", id)];
+        let whole = self.pages("playlistItems", &about, &|| true, &mut |item| {
+            found.extend(own_track(&item["snippet"]).map(Found::Track));
+            found.len()
+        })?;
+        found.truncate(MOST);
+        Ok(((title, found), whole))
     }
 
     /// The song with this id.
@@ -431,6 +610,13 @@ impl Client {
 
     /// Who signed in: the name, and the picture as a key for [`Self::picture`].
     pub fn who(&self) -> Result<Who, Wrong> {
+        if self.is_google() {
+            let channel = &self.channel()?["snippet"];
+            let name = channel["title"].as_str().map(clean);
+            let name = name.filter(|n| !n.is_empty()).ok_or(Wrong::Silent)?;
+            let image = best(channel);
+            return Ok(Who { name, image });
+        }
         let answer = self.ask("account/account_menu", json!({}))?;
         let own = first(&answer, "activeAccountHeaderRenderer");
         let name = clean(&text(&own["accountName"]));
@@ -857,7 +1043,34 @@ fn list(to: &Value, title: String, subtitle: &str, image: Option<String>) -> Opt
 
 /// The picture of something as one that can be had in any size: without the size it was offered in.
 fn image(of: &Value) -> Option<String> {
-    let url = first(of, "thumbnails")[0]["url"].as_str()?;
+    key(first(of, "thumbnails")[0]["url"].as_str()?)
+}
+
+/// The same of what is made for programs, which calls its sizes by names.
+fn best(of: &Value) -> Option<String> {
+    key(of["thumbnails"]["medium"]["url"].as_str()?)
+}
+
+/// One of a person's own lists. None for a song that is gone, or that its owner keeps to themselves.
+fn own_track(of: &Value) -> Option<Track> {
+    let id = of["resourceId"]["videoId"]
+        .as_str()
+        .filter(|i| is_song(i))?;
+    let by = clean(of["videoOwnerChannelTitle"].as_str()?);
+    // YouTube makes such a channel for a singer's songs, which have a cover and no film.
+    let song = by.strip_suffix(" - Topic");
+    Some(Track {
+        id: id.into(),
+        title: clean(of["title"].as_str()?),
+        artist: song.unwrap_or(&by).into(),
+        image: Some(format!("https://i.ytimg.com/vi/{id}")),
+        film: song.is_none(),
+        ..Track::default()
+    })
+}
+
+/// See [`picture`].
+fn key(url: &str) -> Option<String> {
     let key = match url.split_once("/vi/") {
         Some((_, rest)) => {
             let id = rest.split('/').next().filter(|i| is_song(i))?;
@@ -1227,7 +1440,10 @@ pub mod tests {
         for (status, wrong) in [(429, Wrong::Busy), (401, Wrong::SignedOut)] {
             let signed = |answers| {
                 let client = self::client(answers).0;
-                client.sign(Some(Account(vec![("SAPISID".into(), "own".into())])));
+                client.sign(Some(Account::Cookies(vec![(
+                    "SAPISID".into(),
+                    "own".into(),
+                )])));
                 client
             };
             let client = signed(vec![(200, whole.clone()), (status, json!({}))]);
@@ -1281,7 +1497,7 @@ pub mod tests {
             (401, json!({})),
             (200, json!({})),
         ]);
-        let account = Account(vec![
+        let account = Account::Cookies(vec![
             ("SID".into(), "s".into()),
             ("SAPISID".into(), "own".into()),
         ]);
@@ -1302,8 +1518,8 @@ pub mod tests {
             .starts_with("SAPISIDHASH "));
         // The pictures are elsewhere, and are for everybody.
         assert_eq!(asked[3].headers.len(), 0);
-        assert!(!Account(vec![("SID".into(), "s".into())]).is_somebody());
-        let proof = Account(vec![("SAPISID".into(), "abc".into())]).proof(1_700_000_000);
+        assert!(!Account::Cookies(vec![("SID".into(), "s".into())]).is_somebody());
+        let proof = Account::Cookies(vec![("SAPISID".into(), "abc".into())]).proof(1_700_000_000);
         // `printf '1700000000 abc https://music.youtube.com' | sha1sum`
         assert_eq!(
             proof.unwrap(),
@@ -1315,7 +1531,10 @@ pub mod tests {
     fn who_asks_too_much_rests_and_stays_signed_in() {
         for status in [403, 429] {
             let (client, asked) = client(vec![(status, json!({})), (200, json!({}))]);
-            client.sign(Some(Account(vec![("SAPISID".into(), "own".into())])));
+            client.sign(Some(Account::Cookies(vec![(
+                "SAPISID".into(),
+                "own".into(),
+            )])));
             assert_eq!(client.library(&|| true), Err(Wrong::Busy));
             assert!(client.is_signed_in());
             // Nobody is asked meanwhile, whatever it is about.

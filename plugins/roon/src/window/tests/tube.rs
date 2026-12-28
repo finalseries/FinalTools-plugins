@@ -252,6 +252,34 @@ fn what_plays_next_is_folded_under_the_lists(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_browser_to_sign_in_with_can_be_left(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    let standing = |signing| Standing {
+        browser: true,
+        signing,
+        ..Standing::default()
+    };
+    stands(standing(false), &t, &board, cx);
+    // From wherever they are, they see that it is waited for, and what to do.
+    click("sign-in", cx);
+    assert_eq!(t.ordered(), [Order::SignIn(None)]);
+    stands(standing(true), &t, &board, cx);
+    assert!(there("sign-leave", cx) && there("main", cx) && !there("page-back", cx));
+    click("sign-again", cx);
+    assert_eq!(t.ordered(), [Order::SignIn(None)]);
+    click("sign-leave", cx);
+    assert_eq!(t.ordered(), [Order::LeaveSignIn]);
+    stands(standing(false), &t, &board, cx);
+    assert!(there("lists-sign", cx) && !there("sign-leave", cx));
+    // The button at the top is for both.
+    click("sign-in", cx);
+    stands(standing(true), &t, &board, cx);
+    click("sign-in", cx);
+    assert_eq!(t.ordered(), [Order::SignIn(None), Order::LeaveSignIn]);
+}
+
+#[gpui::test]
 fn the_page_to_sign_in_with_is_in_the_panel(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
     zoned("playing", true, &mut t, &board, cx);

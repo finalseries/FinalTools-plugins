@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod deck;
+pub mod google;
 mod kit;
 #[allow(unsafe_code)]
 mod media;
@@ -19,6 +20,7 @@ mod web;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -179,6 +181,8 @@ pub enum Heard {
     Linked(u64, Result<Screen, Unlinked>),
     /// The person signed in, or closed the window for it.
     Account(Option<Account>),
+    /// How the sign-in with this number went in the person's browser.
+    Came(u64, Result<google::Grant, google::Failed>),
     /// Whose page it is that asks them.
     Asks(String),
     /// For the person with this number.
@@ -208,6 +212,8 @@ pub struct Standing {
     pub signed: bool,
     /// The window for it is open.
     pub signing: bool,
+    /// It is not a window of this program, but the person's own browser.
+    pub browser: bool,
     /// And has a page of this host.
     pub asks: String,
     /// Once it is known.
@@ -245,6 +251,10 @@ pub struct Tools {
     pub link: Link,
     /// Opens the window to sign in with, in another one or by itself.
     pub sign_in: Box<dyn Fn(Option<Nest>, Sender<Input>) + Send>,
+    /// As whom Google is asked in the person's own browser, and what opens a page there. Without the first they sign in with
+    /// the window.
+    pub google: Option<google::App>,
+    pub browse: Box<dyn Fn(&str) -> bool + Send>,
     /// The browser is to know nobody any more. False when it still may.
     pub forget: Box<dyn Fn() -> bool + Send>,
     /// How long nothing may be heard of a voice, [`NATIVE`] and [`WEB`].
@@ -269,6 +279,8 @@ impl Tools {
             tv: Box::new(move |screen, back| Box::new(tv::Tv::new(site.clone(), screen, back))),
             link: Arc::new(move |code| tv::link(&links, code)),
             sign_in: Box::new(move |nest, back| web::sign_in(signs.clone(), nest, back)),
+            google: google::App::own(),
+            browse: Box::new(win::browse),
             forget: Box::new(move || web::forget(&web)),
             patience: (NATIVE, WEB),
             file: folder.join("account.bin"),
@@ -280,12 +292,12 @@ impl Tools {
 /// Whoever reads it can use YouTube as the person, so it is for this Windows account only.
 fn read(file: &Path) -> Option<Account> {
     let open = win::unseal(&std::fs::read(file).ok()?)?;
-    let account = Account(serde_json::from_slice(&open).ok()?);
+    let account: Account = serde_json::from_slice(&open).ok()?;
     account.is_somebody().then_some(account)
 }
 
 fn write(file: &Path, account: &Account) -> bool {
-    let open = serde_json::to_vec(&account.0).unwrap_or_default();
+    let open = serde_json::to_vec(account).unwrap_or_default();
     let sealed = win::seal(&open);
     sealed.is_some_and(|sealed| std::fs::write(file, sealed).is_ok())
 }
@@ -303,6 +315,19 @@ fn write_tvs(file: &Path, all: &[Screen]) -> bool {
 }
 
 type Wanted = (String, Side, u64);
+
+/// The person is at Google's page in their browser.
+struct Asking {
+    number: u64,
+    page: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 pub struct Tube<W> {
     desk: Desk<W>,
@@ -336,6 +361,9 @@ pub struct Tube<W> {
     unasked: HashMap<String, Instant>,
     /// Counts who signs in and out: what comes late is of somebody else.
     persons: u64,
+    asking: Option<Asking>,
+    /// Counts those.
+    asked: u64,
     /// The song begins once it is known whether it has one.
     awaits: bool,
     /// It is played as in its film, and is a song by itself.
@@ -412,6 +440,7 @@ impl<W: Way> Tube<W> {
                 compat: desk.kept.tube.compat,
                 films: desk.kept.tube.film,
                 signed: client.is_signed_in(),
+                browser: tools.google.is_some(),
                 ..Standing::default()
             },
             shelf: Shelf::new(client.clone(), back.clone()),
@@ -438,6 +467,8 @@ impl<W: Way> Tube<W> {
             looked: HashSet::new(),
             unasked: HashMap::new(),
             persons: 0,
+            asking: None,
+            asked: 0,
             awaits: false,
             as_film: false,
             watched: false,
@@ -584,6 +615,12 @@ impl<W: Way> Tube<W> {
                 if let Some(voice) = &mut self.voice {
                     voice.skip();
                 }
+            }
+            Order::SignIn(_) if self.standing.browser => self.ask_google(),
+            Order::LeaveSignIn if self.standing.browser => {
+                self.asking = None;
+                self.standing.signing = false;
+                self.stand();
             }
             Order::SignIn(nest) if !self.standing.signing => {
                 self.standing.signing = true;
@@ -920,6 +957,80 @@ impl<W: Way> Tube<W> {
         self.stand();
     }
 
+    /// Google's page opens in the person's browser. Once more, when they closed it.
+    fn ask_google(&mut self) {
+        if self.asking.is_none() {
+            let app = self.tools.google.clone();
+            let Some(login) = app.and_then(google::Login::new) else {
+                self.standing.signing = false;
+                let text = "这台电脑没有空的端口可以接收登录结果".into();
+                self.desk.way.tell(News::Said { text, wrong: true });
+                return self.stand();
+            };
+            self.asked += 1;
+            let (number, stop) = (self.asked, Arc::new(AtomicBool::new(false)));
+            self.asking = Some(Asking {
+                number,
+                page: login.page.clone(),
+                stop: stop.clone(),
+            });
+            let (fetch, back) = (self.tools.fetch.clone(), self.back.clone());
+            std::thread::spawn(move || {
+                let came = login.finish(&fetch, google::PATIENCE, &stop);
+                let _ = back.send(Input::Tube(Heard::Came(number, came)));
+            });
+        }
+        self.standing.signing = true;
+        let page = self.asking.as_ref().map(|a| a.page.clone());
+        if !page.is_some_and(|page| (self.tools.browse)(&page)) {
+            self.asking = None;
+            self.standing.signing = false;
+            let text = "打不开浏览器，没有登录".into();
+            self.desk.way.tell(News::Said { text, wrong: true });
+        }
+        self.stand();
+    }
+
+    /// They did it, or not.
+    fn came(&mut self, number: u64, came: Result<google::Grant, google::Failed>) {
+        if self.asking.as_ref().is_none_or(|a| a.number != number) {
+            // They had left it by then, and this is not to stay behind.
+            if let Ok(grant) = came {
+                self.revoke(grant);
+            }
+            return;
+        }
+        self.asking = None;
+        self.standing.signing = false;
+        match came {
+            Ok(grant) => self.signed_in(Account::Google(grant)),
+            Err(failed) => {
+                let text = failed.says().into();
+                self.desk.way.tell(News::Said { text, wrong: true });
+            }
+        }
+        self.stand();
+    }
+
+    fn revoke(&self, grant: google::Grant) {
+        let fetch = self.tools.fetch.clone();
+        std::thread::spawn(move || grant.revoke(&fetch));
+    }
+
+    fn signed_in(&mut self, account: Account) {
+        let kept = write(&self.tools.file, &account);
+        self.client.sign(Some(account));
+        self.persons += 1;
+        (self.standing.signed, self.standing.who) = (true, None);
+        self.ask_who();
+        let text = match kept {
+            true => "已登录 YouTube",
+            false => "已登录 YouTube，但没能保存，下次要重新登录",
+        };
+        let (text, wrong) = (text.into(), !kept);
+        self.desk.way.tell(News::Said { text, wrong });
+    }
+
     /// Who signed in, for the person to see that it is them.
     fn ask_who(&self) {
         if !self.standing.signed {
@@ -1056,20 +1167,11 @@ impl<W: Way> Tube<W> {
                 self.standing.signing = false;
                 self.standing.asks.clear();
                 if let Some(account) = account {
-                    let kept = write(&self.tools.file, &account);
-                    self.client.sign(Some(account));
-                    self.persons += 1;
-                    (self.standing.signed, self.standing.who) = (true, None);
-                    self.ask_who();
-                    let text = match kept {
-                        true => "已登录 YouTube",
-                        false => "已登录 YouTube，但没能保存，下次要重新登录",
-                    };
-                    let (text, wrong) = (text.into(), !kept);
-                    self.desk.way.tell(News::Said { text, wrong });
+                    self.signed_in(account);
                 }
                 self.stand();
             }
+            Heard::Came(number, came) => self.came(number, came),
             Heard::NoWindow => {
                 let text = "打不开登录窗口：没有找到 WebView2".into();
                 self.desk.way.tell(News::Said { text, wrong: true });
@@ -1104,6 +1206,9 @@ impl<W: Way> Tube<W> {
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             };
         if gone {
+            if let Some(grant) = self.client.grant() {
+                self.revoke(grant);
+            }
             self.client.sign(None);
             self.persons += 1;
             (self.standing.signed, self.standing.who) = (false, None);

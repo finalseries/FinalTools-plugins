@@ -234,6 +234,12 @@ impl Player {
         }
     }
 
+    /// It is not waited for any more.
+    pub fn leave_sign_in(&mut self) {
+        self.tube.signing = false;
+        self.order(Order::LeaveSignIn);
+    }
+
     /// A TV's code is to be asked for, or what became of the last one is forgotten. That is so from here on.
     pub fn link(&mut self, code: Option<String>) {
         self.tube.linking = match code {

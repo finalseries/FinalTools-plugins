@@ -88,6 +88,10 @@ jobs:
         plugins: ${{ fromJSON(needs.released.outputs.groups) }}
     env:
       PLUGINS: ${{ matrix.plugins }}
+      # As whom the music plug-in asks Google when a person signs in with their browser. Every copy of it has them, so they
+      # are no secrets. Without them it signs in with a window of its own.
+      ROON_GOOGLE_CLIENT_ID: ${{ vars.ROON_GOOGLE_CLIENT_ID }}
+      ROON_GOOGLE_CLIENT_SECRET: ${{ vars.ROON_GOOGLE_CLIENT_SECRET }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

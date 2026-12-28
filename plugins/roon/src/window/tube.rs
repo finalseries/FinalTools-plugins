@@ -62,6 +62,11 @@ impl Board {
     /// The person's own lists, or the way to them, in the small window.
     pub(super) fn library_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let words = match self.tube()? {
+            Standing {
+                signing: true,
+                browser: true,
+                ..
+            } => "取消登录",
             Standing { signing: true, .. } => "正在登录…",
             _ => "我的歌单",
         };

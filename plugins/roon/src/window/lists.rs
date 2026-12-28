@@ -117,6 +117,9 @@ impl Board {
 
     /// Nobody signed in yet.
     fn way_in(&self, standing: &Standing, cx: &mut Context<Self>) -> AnyElement {
+        if standing.signing && standing.browser {
+            return self.in_browser(cx);
+        }
         let color = self.tint();
         let open = cx.listener(|board, _: &ClickEvent, window, cx| board.sign_in(window, cx));
         let words = match standing.signing {
@@ -140,6 +143,29 @@ impl Board {
             .child(words);
         let how = "登录后，你在 YouTube Music 的歌单就在这里";
         note("听自己的歌单", how).child(press).into_any_element()
+    }
+
+    /// The person is at Google's page in their browser, and may as well not come back from it.
+    fn in_browser(&self, cx: &mut Context<Self>) -> AnyElement {
+        let again = cx.listener(|board, _: &ClickEvent, _, _| {
+            board.player().order(Order::SignIn(None));
+        });
+        let leave = cx.listener(|board, _: &ClickEvent, _, cx| board.leave_browser(cx));
+        let how = "Google 的网页已经在浏览器里打开。选好账号并同意，再回到这里";
+        let ways = div().mt(px(10.)).flex().gap(px(8.));
+        let ways = ways
+            .child(pill("sign-again", "重新打开网页").on_click(again))
+            .child(pill("sign-leave", "取消").on_click(leave));
+        note("正在等你在浏览器里登录…", how)
+            .child(ways)
+            .into_any_element()
+    }
+
+    /// The browser is not waited for any more.
+    pub(super) fn leave_browser(&mut self, cx: &mut Context<Self>) {
+        self.over = None;
+        self.player().leave_sign_in();
+        cx.notify();
     }
 
     /// Each list as its cover, as wide as leaves room for the others beside it.
@@ -328,6 +354,7 @@ impl Board {
         let standing = self.tube()?;
         if !standing.signed {
             let words = match standing.signing {
+                true if standing.browser => "取消登录",
                 true => "正在登录…",
                 false => "登录",
             };
@@ -431,9 +458,21 @@ impl Board {
         isize::try_from(window).ok()
     }
 
-    /// The page for it is in the panel. The small window has no room for one, which then has a window of its own.
+    /// Where it is the person's own browser, that opens, and what this says of it is with their lists; while it is waited for,
+    /// this ends that. Else the page for it is in the panel. The small window has no room for one, which then has a window of its own.
     pub(super) fn sign_in(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.over = None;
+        let standing = self.tube().unwrap_or_default();
+        if standing.browser {
+            if standing.signing {
+                return self.leave_browser(cx);
+            }
+            self.player().sign_in(None);
+            if self.panel.is_some() {
+                self.turn_to(Tab::Lists, cx);
+            }
+            return cx.notify();
+        }
         let frame = Self::page_at(window);
         let nest = self.own_window().map(|window| Nest {
             window,
