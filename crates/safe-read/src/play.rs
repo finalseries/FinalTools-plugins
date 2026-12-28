@@ -87,6 +87,12 @@ pub struct Now {
     pub going: Going,
     /// In percent.
     pub speed: u32,
+    /// Some of it is missing: it ends before its end.
+    pub short: bool,
+    /// It has a sound, and since it began there is nothing left to be heard on.
+    pub unheard: bool,
+    /// Where it was told to go last it cannot go, only near it.
+    pub near: bool,
 }
 
 impl Default for Now {
@@ -95,7 +101,17 @@ impl Default for Now {
             at: 0,
             going: Going::Paused,
             speed: 100,
+            short: false,
+            unheard: false,
+            near: false,
         }
+    }
+}
+
+impl Now {
+    /// What is said of it beside where it is.
+    pub(crate) fn news(&self) -> (Going, bool, bool) {
+        (self.going, self.short, self.unheard)
     }
 }
 
@@ -284,14 +300,18 @@ mod tests {
         };
         let play = Play::by_hand(media, |_| {});
         let going = Going::Plays;
-        let (at, speed) = (0, 200);
-        assert!(play.heard(Now { at, going, speed }, 0));
+        let of = |at, speed| Now {
+            at,
+            going,
+            speed,
+            ..Now::default()
+        };
+        assert!(play.heard(of(0, 200), 0));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(play.now().at, 1_000);
         // Whoever says it may say anything.
         let play = Play::by_hand(Media::default(), |_| {});
-        let (at, speed) = (u64::MAX, u32::MAX);
-        assert!(play.heard(Now { at, going, speed }, 0));
+        assert!(play.heard(of(u64::MAX, u32::MAX), 0));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(play.now().at, u64::MAX);
     }

@@ -346,6 +346,27 @@ fn a_song_has_a_picture_and_only_one_plays() {
     wait("it does when it is told to", || {
         first.button("暂停").is_some()
     });
+    // Nobody is there any more, and later they are.
+    let locks = |message, whys: [u32; 2]| {
+        for (why, is) in whys.into_iter().zip(["it pauses", "and stays so"]) {
+            // SAFETY: to a window of this process, which only takes numbers with these.
+            unsafe {
+                let hub = FindWindowW(w!("FinalTools.Preview.Hub"), None).unwrap();
+                SendMessageW(hub, message, Some(WPARAM(why as usize)), None);
+            }
+            // It was told before Windows had its answer.
+            wait(is, || first.button("播放（").is_some());
+            nap(300);
+            assert!(first.button("播放（").is_some(), "{is}");
+        }
+        first.press("播放（");
+        wait("it goes on when it is told to", || {
+            first.button("暂停").is_some()
+        });
+    };
+    locks(WM_WTSSESSION_CHANGE, [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK]);
+    let sleeps = [PBT_APMSUSPEND, PBT_APMRESUMEAUTOMATIC];
+    locks(WM_POWERBROADCAST, sleeps);
     let liked: Vec<Said> = stage.said.try_iter().collect();
     assert!(
         liked.contains(&Said::Like("media.loop".into(), 1)),

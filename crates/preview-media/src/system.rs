@@ -4,6 +4,9 @@ use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 
 /// Text in the letters this computer had before there was one set of them for all.
@@ -31,4 +34,28 @@ pub fn is_mute() -> bool {
             .and_then(|all| all.GetDefaultAudioEndpoint(eRender, eMultimedia))
     };
     there.is_err_and(|error| error.code() == ERROR_NOT_FOUND.to_hresult())
+}
+
+/// Keeps the screen on though nobody does anything, as long as it is told to. Windows forgets of it with the thread that said
+/// it, however that ends: <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate>
+#[derive(Default)]
+pub struct Light(bool);
+
+impl Light {
+    /// On the same thread each time.
+    pub fn keep(&mut self, on: bool) {
+        if std::mem::replace(&mut self.0, on) == on {
+            return;
+        }
+        let both = ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+        let how = if on { both } else { Default::default() };
+        // SAFETY: only a wish of this thread.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | how) };
+    }
+}
+
+impl Drop for Light {
+    fn drop(&mut self) {
+        self.keep(false);
+    }
 }

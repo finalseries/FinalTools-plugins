@@ -163,6 +163,10 @@ pub struct Shared {
     fault: Mutex<Option<Fault>>,
     /// When some of it was read last.
     last: Mutex<Instant>,
+    /// Since when somebody waits for some of it.
+    waits: Mutex<Option<Instant>>,
+    /// What is done before some of it is read: the tests have it wait.
+    before: fn(),
 }
 
 struct Lender(*mut Input<'static>);
@@ -174,7 +178,7 @@ unsafe impl Send for Lender {}
 pub struct Lent<'a>(Arc<Shared>, std::marker::PhantomData<&'a ()>);
 
 impl<'a> Lent<'a> {
-    pub fn new<'b: 'a>(input: &'a mut Input<'b>) -> Lent<'a> {
+    pub fn new<'b: 'a>(input: &'a mut Input<'b>, before: fn()) -> Lent<'a> {
         let size = input.size();
         let input = Lender(std::ptr::from_mut(input).cast());
         let shared = Shared {
@@ -182,6 +186,8 @@ impl<'a> Lent<'a> {
             size,
             fault: Mutex::default(),
             last: Mutex::new(Instant::now()),
+            waits: Mutex::default(),
+            before,
         };
         Lent(Arc::new(shared), std::marker::PhantomData)
     }
@@ -201,6 +207,11 @@ impl<'a> Lent<'a> {
     pub fn rests(&self) -> Duration {
         lock(&self.0.last).elapsed()
     }
+
+    /// How long somebody has been waiting for some of it.
+    pub fn waits(&self) -> Duration {
+        lock(&self.0.waits).map_or(Duration::ZERO, |since| since.elapsed())
+    }
 }
 
 impl Drop for Lent<'_> {
@@ -215,7 +226,10 @@ impl Shared {
         let lender = input.as_mut().ok_or(E_ABORT)?;
         // SAFETY: it points to one that is there until it is taken back, for which the lock is needed.
         let input = unsafe { &mut *lender.0 };
+        *lock(&self.waits) = Some(Instant::now());
+        (self.before)();
         let got = input.read_at(at, into);
+        *lock(&self.waits) = None;
         *lock(&self.last) = Instant::now();
         got.map_err(|fault| {
             *lock(&self.fault) = Some(fault);
@@ -560,12 +574,22 @@ impl Engine {
             }
             engine.0.SetAutoPlay(false)?;
             engine.0.SetMuted(true)?;
-            let stream = Stream::over(&file.0, library, tell)?;
-            engine
-                .0
-                .SetSourceFromByteStream(&stream, &BSTR::from(name))?;
+            engine.load(player, file, name, tell)?;
             Ok(engine)
         }
+    }
+
+    /// Begins with the file, or begins it anew: it is paused at its beginning then, and seen on the same surface.
+    pub fn load<T: Send + 'static>(
+        &self,
+        player: &Player,
+        file: &Lent,
+        name: &str,
+        tell: Sender<Event<T>>,
+    ) -> Result<()> {
+        let stream = Stream::over(&file.0, player.library, tell)?;
+        // SAFETY: only calls to Windows, with what is made here.
+        unsafe { self.0.SetSourceFromByteStream(&stream, &BSTR::from(name)) }
     }
 
     pub fn has_picture(&self) -> bool {

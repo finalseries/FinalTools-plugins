@@ -570,7 +570,7 @@ impl Session {
                 },
                 _,
             ) => {
-                let before = play.now().going;
+                let before = play.now().news();
                 if !play.heard(state, more) {
                     return self.played_out(Some(Reason::Unreadable));
                 }
@@ -581,7 +581,7 @@ impl Session {
                         _ => done(play, Duration::ZERO),
                     };
                 }
-                if before != state.going {
+                if before != state.news() {
                     return vec![self.show()];
                 }
             }
@@ -1822,7 +1822,12 @@ mod tests {
 
         fn at(&mut self, seconds: u64, going: Going, done: u32) -> Vec<Effect> {
             let (at, speed) = (seconds * 1_000_000, 100);
-            let now = crate::play::Now { at, going, speed };
+            let now = crate::play::Now {
+                at,
+                going,
+                speed,
+                ..Default::default()
+            };
             self.say(Said::Now { now, done })
         }
 
@@ -1852,6 +1857,14 @@ mod tests {
         for n in 1..100 {
             assert!(test.session.is_busy() && test.pass(60.0).is_empty());
             assert!(test.at(n, Going::Plays, 0).is_empty(), "only news is shown");
+        }
+        // So is what is missing of it, and that it is not heard any more.
+        let mut now = play.now();
+        for is_short in [true, false] {
+            (now.short, now.unheard) = (now.short || is_short, !is_short);
+            let effects = test.say(Said::Now { now, done: 0 });
+            assert!(matches!(&effects[..], [Effect::Show(_)]));
+            assert!(test.say(Said::Now { now, done: 0 }).is_empty());
         }
         // Each of these has its own ten seconds.
         test.tell(&play, Command::Seek(1));
