@@ -1,7 +1,7 @@
 {
   "version": "0.8.0",
   "released": "2026-12-27",
-  "summary": "FinalTools 里的 Roon 播放器，也能放 YouTube",
+  "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
     "看正在播放的歌曲和封面，暂停、切歌、随机、循环",
     "歌词跟着唱到的地方走，按一句就跳到那里",

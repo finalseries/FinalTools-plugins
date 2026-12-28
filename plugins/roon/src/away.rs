@@ -216,7 +216,7 @@ impl Away {
         }
         if self.link.is_none() {
             let Some(kept) = self.store.read() else {
-                return self.say("请先打开 Roon 播放器，连接一次");
+                return self.say("请先打开「音乐」，连接一次");
             };
             if kept.source == Source::YouTube {
                 // What is to be played is only known while it plays.
@@ -324,7 +324,7 @@ impl Away {
                     let _ = link.orders.send(Input::Order(order));
                 }
                 Some((_, Err(why))) => wrong = Some(why),
-                None => wrong = Some("请先打开 Roon 播放器，选择播放区域"),
+                None => wrong = Some("请先打开「音乐」，选择播放区域"),
             }
         }
         link.until = Instant::now() + self.times.idle;
