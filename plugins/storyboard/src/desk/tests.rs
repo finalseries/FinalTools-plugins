@@ -744,6 +744,41 @@ fn marks_are_picked_and_strokes_are_not(cx: &mut TestAppContext) {
     desk.update(cx, |d, _| d.show.marks = false);
     click(from, cx);
     assert_eq!(desk.update(cx, |d, _| d.picked), None);
+    // Nor does it stay picked when it is hidden: nobody would see what goes.
+    desk.update(cx, |d, _| d.show.marks = true);
+    click(from, cx);
+    assert!(desk.update(cx, |d, _| d.picked.is_some()));
+    desk.update(cx, |d, _| d.show_part(|s| &mut s.marks, false));
+    cx.simulate_keystrokes("delete");
+    assert_eq!(marks(&desk, 0, cx), all);
+}
+
+#[gpui::test]
+fn after_a_note_the_keys_are_for_the_page_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("keys");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    let at = spot(&desk, 0, (0.3, 0.5), cx);
+    let beside = spot(&desk, 0, (0.3, 0.9), cx);
+    for ends in ["pagedown", "ctrl-y", "ctrl-z", "wheel"] {
+        cx.simulate_keystrokes("pageup t");
+        click(at, cx);
+        assert!(desk.update(cx, |d, _| d.note.is_some()), "{ends}");
+        match ends {
+            "wheel" => cx.simulate_event(gpui::ScrollEvent {
+                position: beside,
+                delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+                ..Default::default()
+            }),
+            keys => cx.simulate_keystrokes(keys),
+        }
+        cx.run_until_parked();
+        assert!(desk.update(cx, |d, _| d.note.is_none()), "{ends}");
+        cx.simulate_keystrokes("e");
+        let tool = desk.update(cx, |d, _| d.tool);
+        assert_eq!(tool, Tool::Eraser, "{ends}");
+        cx.simulate_keystrokes("0");
+    }
 }
 
 #[gpui::test]
