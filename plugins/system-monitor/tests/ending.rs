@@ -417,11 +417,15 @@ fn those_in_the_list_are_ended_and_no_others() {
             // The same name in another place; the same place, started by nobody of the tree.
             let mut others: Vec<_> = (0..5).map(|_| Made::of(elsewhere)).collect();
             let op = match round % 2 {
-                0 if ends.tree(ends.ids(&all[..1])[0]).is_none() => {
-                    all.into_iter().chain(others).for_each(Made::end);
-                    continue;
+                0 => {
+                    let top = ends.ids(&all[..1])[0];
+                    if !has_numbers() {
+                        assert!(ends.tree(top).is_none());
+                        all.into_iter().chain(others).for_each(Made::end);
+                        continue;
+                    }
+                    Op::Tree(top)
                 }
-                0 => Op::Tree(ends.ids(&all[..1])[0]),
                 _ => group(&line),
             };
             let expected: BTreeSet<_> = match op {
@@ -494,7 +498,9 @@ fn one_that_is_protected_protects_the_group_and_the_tree() {
             for op in [group(&line), Op::Tree(top), Op::One(ends.ids(&all)[6])] {
                 let why = match ends.plan(&op) {
                     Err(NoPlan::Refused(why)) => why,
-                    Err(NoPlan::NoSequence) if !has_numbers() => continue,
+                    Err(NoPlan::NoSequence) if matches!(op, Op::Tree(_)) && !has_numbers() => {
+                        continue
+                    }
                     other => panic!("{op:?}: {other:?}"),
                 };
                 assert_eq!(why.len(), 1);
@@ -713,8 +719,16 @@ fn chooses(person: &Person, pid: u32) {
     // What was there goes.
     person.key(ESCAPE);
     person.types(&pid.to_string());
-    until("its row", LONG, || person.row(&number(pid)));
-    person.presses_row(&number(pid));
+    chooses_row(person, &number(pid));
+}
+
+/// Until it is drawn as chosen, the buttons are still those for the one before.
+fn chooses_row(person: &Person, words: &str) {
+    until("its row", LONG, || person.row(words));
+    person.presses_row(words);
+    until("its row chosen", LONG, || {
+        (person.row(words)?.chosen == Some(true)).then_some(())
+    });
 }
 
 /// Chooses it and what is to be done, and waits for the question.
@@ -852,8 +866,7 @@ fn a_person_is_asked_each_of_twenty_times() {
     // The newest are on top.
     while let Some(made) = all.pop() {
         let own = number(made.id());
-        until("its row", LONG, || person.row(&own));
-        person.presses_row(&own);
+        chooses_row(&person, &own);
         person.presses(&t(words::END_PROCESS));
         person.waits_for(&words::END_WHAT.text(), LONG);
         assert!(made.runs());
@@ -1077,8 +1090,7 @@ fn a_person_ends_two_thousand_and_goes_on() {
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2000"])]);
     person.goes_to(&t(words::SEARCH));
     person.types("expand");
-    until("the group", LONG, || person.row(&members));
-    person.presses_row(&members);
+    chooses_row(&person, &members);
     let began = Instant::now();
     person.presses(&t(words::END_GROUP));
     person.waits_for(&words::END_WHAT.text(), LONG);

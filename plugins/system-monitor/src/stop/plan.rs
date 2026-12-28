@@ -21,7 +21,7 @@ use crate::source::{Lack, Shown};
 pub struct Listed {
     pub id: Identity,
     /// The number of the one that started it, whoever has that now.
-    parent: u32,
+    pub(super) parent: u32,
     name: Vec<u16>,
 }
 

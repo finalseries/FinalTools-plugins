@@ -23,7 +23,8 @@ pub struct Seen {
 struct Looker {
     plan: Arc<Plan>,
     ended: Vec<bool>,
-    new: Vec<Identity>,
+    /// By their numbers, each of which may be given more than once.
+    new: HashMap<u32, Vec<Identity>>,
     /// Those that came, and whether they are of the group, once that is known.
     asked: HashMap<Identity, bool>,
     letters: Letters,
@@ -33,11 +34,20 @@ impl Looker {
     fn new(plan: Arc<Plan>) -> Looker {
         Looker {
             ended: vec![false; plan.targets.len()],
-            new: Vec::new(),
+            new: HashMap::new(),
             asked: HashMap::new(),
             letters: Letters::default(),
             plan,
         }
+    }
+
+    /// Those counted that have or had this number.
+    fn came(&self, number: u32) -> impl Iterator<Item = &Identity> {
+        self.new.get(&number).into_iter().flatten()
+    }
+
+    fn count(&self) -> usize {
+        self.new.values().map(Vec::len).sum()
     }
 
     fn look(&mut self) {
@@ -51,7 +61,7 @@ impl Looker {
             // One of which less can be read than before is no other for that.
             let is_same = |id: &Identity| !id.is_other(&one.id);
             let was_there = self.plan.known.get(&one.id.pid).is_some_and(is_same);
-            let is_old = was_there || self.new.iter().any(is_same);
+            let is_old = was_there || self.came(one.id.pid).any(is_same);
             if is_old || !one.id.is_known() {
                 continue;
             }
@@ -69,22 +79,16 @@ impl Looker {
             // As many steps as there are processes: where it goes round in a circle that is an end.
             let above = std::iter::successors(Some(n), |n| list.parent(*n));
             let is_below = above.take(list.all.len()).any(|n| {
-                let is_one = |id: &Identity| {
-                    let target = targets.get(&id.pid);
-                    let mut all = target.into_iter().chain(&self.new);
-                    all.any(|of| !of.is_other(id))
-                };
+                let number = list.all[n].parent;
+                let mut all = targets.get(&number).into_iter().chain(self.came(number));
                 match list.parent(n) {
-                    Some(parent) => is_one(&list.all[parent].id),
+                    Some(parent) => all.any(|id| !id.is_other(&list.all[parent].id)),
                     // The one that started it is mostly gone by the last time, and it is asked for by that very look.
-                    None => {
-                        let mut all = targets.values().chain(&self.new);
-                        all.any(|id| list.is_started_by(n, id))
-                    }
+                    None => all.any(|id| list.is_started_by(n, id)),
                 }
             });
             if is_member || is_below {
-                self.new.push(one.id);
+                self.new.entry(one.id.pid).or_default().push(one.id);
             }
         }
     }
@@ -92,7 +96,7 @@ impl Looker {
     fn seen(&self) -> Seen {
         Seen {
             ended: self.ended.clone(),
-            new: self.new.len(),
+            new: self.count(),
         }
     }
 }
@@ -132,6 +136,6 @@ impl Watch {
     pub fn finish(self) -> usize {
         let mut looker = self.looker.lock().unwrap_or_else(PoisonError::into_inner);
         looker.look();
-        looker.new.len()
+        looker.count()
     }
 }
