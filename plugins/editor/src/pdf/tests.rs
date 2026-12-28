@@ -172,6 +172,27 @@ fn notes_are_put_moved_and_taken_away() {
 }
 
 #[test]
+fn widest_page_tracks_edits_within_a_step_and_after_rollback() {
+    let mut paper = Paper::open(sample(&[""], 0)).unwrap();
+    assert_eq!(paper.widest(), 400.);
+    let rotate = |p: &mut Paper| {
+        assert_eq!(p.widest(), 400.);
+        p.page(0, |d| d.set("Rotate", 90));
+        p.renew(0)?;
+        assert_eq!(p.widest(), 300.);
+        Ok(())
+    };
+    let failed = paper.change(0, |p| {
+        rotate(p)?;
+        Err::<(), _>("cancel".into())
+    });
+    assert!(failed.is_err());
+    assert_eq!(paper.widest(), 400.);
+    paper.change(0, rotate).unwrap();
+    assert_eq!(paper.widest(), 300.);
+}
+
+#[test]
 fn words_are_drawn_where_they_are_said_to_be() {
     let mut paper = Paper::open(sample(&[""], 90)).unwrap();
     let look = Look {
@@ -205,6 +226,47 @@ fn words_are_drawn_where_they_are_said_to_be() {
     let ink = ink.unwrap();
     assert!(area.contains_rect(ink), "{area:?} {ink:?}");
     assert!(ink.width() > 35. && ink.height() > 25., "upright: {ink:?}");
+}
+
+#[gpui::test]
+fn fit_follows_the_widest_page_of_the_current_paper(cx: &mut gpui::TestAppContext) {
+    use gpui::{point, px, size, AppContext, Bounds};
+
+    let paper = Paper::open(sample(&["", ""], 90)).unwrap();
+    let view = cx.new(|cx| super::PdfView::new(paper, cx));
+    view.update(cx, |v, cx| {
+        v.bounds = Bounds::new(point(px(12.), px(8.)), size(px(332.), px(240.)));
+        v.lay();
+        assert_eq!(v.scale(), 1.);
+        v.paper.turn(1, 1).unwrap();
+        assert_eq!(v.scale(), 0.75);
+        v.paper.remove(1).unwrap();
+        assert_eq!(v.scale(), 1.);
+        for (redo, scale) in [(false, 0.75), (false, 1.), (true, 0.75), (true, 1.)] {
+            v.back(redo, cx);
+            assert_eq!(v.scale(), scale);
+        }
+        v.back(false, cx);
+        v.back(false, cx);
+        assert_eq!(v.paper.revision(), 0);
+        assert_eq!(v.scale(), 1.);
+        v.paper = Paper::open(sample(&["", ""], 0)).unwrap();
+        assert_eq!(v.paper.revision(), 0);
+        v.lay();
+        assert_eq!(v.scale(), 0.75);
+
+        let mouse = point(px(120.), px(108.));
+        v.mouse = Some(mouse);
+        let (page, at) = v.spot(mouse).unwrap();
+        for (zoom, scale) in [(Some(1.5), 2.), (None, 0.75)] {
+            v.set_zoom(zoom, cx);
+            v.lay();
+            assert_eq!(v.scale(), scale);
+            let (now, p) = v.spot(mouse).unwrap();
+            assert_eq!(now, page);
+            assert!(p.distance(at) < 0.001);
+        }
+    });
 }
 
 #[test]

@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::collections::BTreeMap;
 use std::collections::{BTreeSet, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf};
 use hayro::kurbo::{Affine, Point, Rect};
@@ -61,6 +61,8 @@ pub struct Paper {
     /// Why it may only be looked at.
     pub locked: Option<&'static str>,
     leaves: Vec<Leaf>,
+    /// Cached between changes. Pages can change in a step or when swapping one back.
+    widest: OnceLock<f32>,
     done: Vec<Step>,
     undone: Vec<Step>,
     /// The change that is being made.
@@ -159,6 +161,7 @@ impl Paper {
             doc,
             locked,
             leaves,
+            widest: OnceLock::new(),
             done: Vec::new(),
             undone: Vec::new(),
             now: None,
@@ -176,6 +179,15 @@ impl Paper {
 
     pub fn leaves(&self) -> &[Leaf] {
         &self.leaves
+    }
+
+    pub(super) fn widest(&self) -> f32 {
+        let measure = || self.leaves.iter().map(|l| l.size.0).fold(1., f64::max) as f32;
+        if self.now.is_some() {
+            // A step can change the pages again after asking for their width.
+            return measure();
+        }
+        *self.widest.get_or_init(measure)
     }
 
     /// Which change was the last one. Taken back, it is the one before again.
@@ -197,6 +209,7 @@ impl Paper {
         if let Some(why) = self.locked {
             return Err(why.into());
         }
+        self.widest.take();
         let nth = self.number();
         self.now = Some(Step {
             nth,
@@ -221,6 +234,7 @@ impl Paper {
 
     /// Puts what a step has in the place of what is, which it has then.
     fn swap(&mut self, step: &mut Step) {
+        self.widest.take();
         for (id, object) in step.objects.iter_mut().rev() {
             let now = self.doc.objects.remove(id);
             if let Some(object) = std::mem::replace(object, now) {
