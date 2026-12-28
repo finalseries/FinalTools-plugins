@@ -440,6 +440,26 @@ fn a_key_that_is_pressed_as_the_rows_move_is_for_those_that_were_seen() {
 }
 
 #[test]
+fn a_key_after_one_that_is_new_was_pressed_is_for_that_one() {
+    let now = Instant::now();
+    let mut table = table(View::List, family());
+    table.press(&key(2));
+    let mut all = family();
+    all.push(entry(6, "new.exe", 0));
+    table.take(Some(snapshot(all)), false, now);
+    assert!(table.press(&key(6)));
+    assert_eq!(table.row_seen(now).unwrap().key, key(6));
+    table.go(Go::By(-1), now);
+    assert_eq!(chosen(&table), Some(5));
+
+    // Nothing is known of what was there a moment ago, and that is not that it ended.
+    table.take(None, false, now);
+    assert_eq!(table.row_seen(now).unwrap().key, key(5));
+    assert!(!table.press(&key(5)));
+    assert_eq!(table.why_not(&key(5)), Lost::Unsure);
+}
+
+#[test]
 fn one_that_is_not_to_be_told_from_another_is_let_go() {
     let now = Instant::now();
     for is_still in [true, false] {

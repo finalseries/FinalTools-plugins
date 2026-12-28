@@ -506,13 +506,18 @@ impl Table {
 
     /// Whether it is there to be gone to.
     fn put_keyboard(&mut self, key: &Key) -> bool {
-        if let Some(before) = &mut self.before {
-            let place = before.rows.iter().position(|r| r.key == *key);
-            before.at = place.unwrap_or(before.at);
+        let was = self.before.as_ref();
+        let was = was.and_then(|b| b.rows.iter().position(|r| r.key == *key));
+        if let (Some(before), Some(was)) = (&mut self.before, was) {
+            before.at = was;
         }
         let Some(place) = self.place_of(key) else {
             return false;
         };
+        if was.is_none() {
+            // Who came to it has seen the rows as they are now.
+            self.before = None;
+        }
         self.at = place;
         self.at_key = Some(key.clone());
         true
@@ -523,6 +528,8 @@ impl Table {
         let row = self.place_of(key).map(|n| &self.rows[n]);
         let is_gone = match (key, &self.snapshot) {
             (Key::Process(id), Some(snapshot)) => matches!(snapshot.find(id), Found::Gone),
+            // Nothing is known of any.
+            (_, None) => false,
             _ => row.is_none(),
         };
         if is_gone || row.is_some_and(|r| r.has_ended) {

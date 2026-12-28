@@ -548,6 +548,9 @@ impl Shell {
     }
 
     fn why_not_chosen(&self, key: &Key) -> SharedString {
+        if self.processes.table.snapshot().is_none() {
+            return self.processes.nothing();
+        }
         let why = match self.processes.table.why_not(key) {
             Lost::Ended => words::NOT_CHOSEN_ENDED,
             Lost::Unseen => words::NOT_CHOSEN_UNSEEN,
