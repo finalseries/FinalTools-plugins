@@ -1,0 +1,525 @@
+//! The page on the screen. Strokes are pixels that are made aside and go to the screen in pieces; all else is drawn anew each
+//! time. While a stroke grows, only the pieces it touches are made again.
+
+use gpui::{
+    canvas, fill, font, outline, size, BorderStyle, ContentMask, CursorStyle, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, RenderImage,
+    ScrollEvent, TextAlign, TextRun,
+};
+use image::imageops;
+
+use super::*;
+use crate::ink::{self, Growing, Layers, Pixels as Part};
+use crate::marks::Piece;
+use crate::sheet::Words;
+use crate::theme;
+
+/// No picture has more pixels from left to right: nearer than that its pixels become larger.
+const WIDEST: u32 = 2400;
+/// How long the size has to stay before strokes are made in it.
+const CALM: Duration = Duration::from_millis(80);
+/// Around the page.
+const ROOM: f32 = 24.;
+
+/// What a picture looks like now.
+#[derive(Default)]
+pub(super) struct Cell {
+    made: Option<Baked>,
+    /// It is being made.
+    job: Option<Task<()>>,
+}
+
+#[cfg(test)]
+impl Cell {
+    pub fn shown(&self) -> Option<(&Layers, &[Shown])> {
+        self.made.as_ref().map(|b| (&b.layers, &b.tiles[..]))
+    }
+}
+
+/// A part of a picture, and what is seen there unless that is nothing.
+type Shown = (Part, Option<Arc<RenderImage>>);
+
+/// A picture as pixels.
+struct Baked {
+    picture: Arc<Picture>,
+    show: Show,
+    layers: Layers,
+    tiles: Vec<Shown>,
+    /// The reference, and where in the picture it lies, in pixels.
+    under: Option<(Area, Arc<RenderImage>)>,
+}
+
+impl Baked {
+    fn new(picture: Arc<Picture>, size: (u32, u32), show: Show) -> Baked {
+        let layers = Layers::of(&picture, size);
+        let tiles = ink::tiles(size);
+        let tiles = tiles.map(|at| (at, layers.tile(at, show.draft, show.ink)));
+        let under = picture.reference.as_ref().filter(|_| show.reference);
+        Baked {
+            tiles: tiles.collect(),
+            under: under.and_then(|r| under_it(r, picture.opacity, size)),
+            layers,
+            picture,
+            show,
+        }
+    }
+
+    fn images(self) -> impl Iterator<Item = Arc<RenderImage>> {
+        let tiles = self.tiles.into_iter().filter_map(|t| t.1);
+        tiles.chain(self.under.map(|u| u.1))
+    }
+
+    /// The layers have changed in a part. Gives the images that nobody needs any more.
+    fn redo(&mut self, part: Part, old: &mut Vec<Arc<RenderImage>>) {
+        for (at, image) in self.tiles.iter_mut().filter(|t| t.0.meets(&part)) {
+            old.extend(image.take());
+            *image = self.layers.tile(*at, self.show.draft, self.show.ink);
+        }
+    }
+}
+
+fn under_it(
+    reference: &Reference,
+    opacity: u8,
+    size: (u32, u32),
+) -> Option<(Area, Arc<RenderImage>)> {
+    let image = file::decode(&reference.bytes).ok()?;
+    let at = export::placed(size, image.dimensions());
+    // Not larger than it is: the screen does that.
+    let (w, h) = (at.w.round() as u32, at.h.round() as u32);
+    let mut image = if w < image.width() {
+        imageops::thumbnail(&image, w.max(1), h.max(1))
+    } else {
+        image
+    };
+    for pixel in image.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        pixel.0 = [b, g, r, (u32::from(a) * u32::from(opacity) / 100) as u8];
+    }
+    let (w, h) = image.dimensions();
+    Some((at, ink::picture(w, h, image.into_raw())))
+}
+
+/// How far a stroke is on its layer.
+pub(super) struct Growth {
+    growing: Growing,
+    /// It is another line than before, not a longer one.
+    pub anew: bool,
+    /// How many dots are drawn.
+    drawn: usize,
+}
+
+impl Desk {
+    /// Forgets what the pictures look like.
+    pub(super) fn forget(&mut self) {
+        let cells = self.cells.drain().filter_map(|c| c.1.made);
+        self.old.extend(cells.flat_map(Baked::images));
+    }
+
+    /// How many pixels a picture has on the screen.
+    fn pixels(&self, area: Area, scale: f32) -> (u32, u32) {
+        let w = (area.w * self.view.k * scale).round();
+        ink::size((w as u32).clamp(1, WIDEST), self.board.ratio())
+    }
+
+    /// Before a stroke. The picture has to be there as it is now, for the stroke is drawn on it.
+    pub(super) fn growth(&mut self, slot: Slot) -> Growth {
+        let picture = self.board.picture(slot).clone();
+        let layer = self.layer;
+        let cell = self.cells.entry(slot).or_default();
+        // What is being made would be without the stroke.
+        cell.job = None;
+        let old = cell.made.take();
+        let now = |b: &Baked| Arc::ptr_eq(&b.picture, &picture) && b.show == self.show;
+        let baked = match old {
+            Some(baked) if now(&baked) => baked,
+            old => {
+                let size = old.as_ref().map_or((1000, 562), |o| o.layers.size());
+                let size = ink::size(size.0, self.board.ratio());
+                self.old.extend(old.into_iter().flat_map(Baked::images));
+                Baked::new(picture, size, self.show)
+            }
+        };
+        let growing = Growing::new(&baked.layers, layer);
+        cell.made = Some(baked);
+        Growth {
+            growing,
+            anew: false,
+            drawn: 0,
+        }
+    }
+
+    /// Shows what the hand has done since the last time.
+    pub(super) fn grow(&mut self, cx: &mut Context<Self>) {
+        if self.pan.is_some() {
+            cx.notify();
+        }
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        cx.notify();
+        let (Mark::Stroke(stroke), Some(growth)) = (&live.mark, &mut live.growth) else {
+            return;
+        };
+        if growth.drawn == stroke.dots.len() && !growth.anew {
+            return;
+        }
+        let made = self.cells.get_mut(&live.slot).and_then(|c| c.made.as_mut());
+        if let Some(baked) = made {
+            let anew = std::mem::take(&mut growth.anew);
+            growth.drawn = stroke.dots.len();
+            if let Some(part) = growth.growing.grow(&mut baked.layers, stroke, anew) {
+                baked.redo(part, &mut self.old);
+            }
+        }
+    }
+
+    /// The stroke is the last mark of its picture now.
+    pub(super) fn grown(&mut self, slot: Slot, mut growth: Growth) {
+        let picture = self.board.picture(slot).clone();
+        let made = self.cells.get_mut(&slot).and_then(|c| c.made.as_mut());
+        let (Some(baked), Some(mark)) = (made, picture.marks.last()) else {
+            return;
+        };
+        if let Mark::Stroke(stroke) = &**mark {
+            if let Some(part) = growth.growing.end(&mut baked.layers, stroke) {
+                baked.redo(part, &mut self.old);
+            }
+        }
+        baked.picture = picture;
+    }
+
+    pub(super) fn ungrown(&mut self, slot: Slot, layer: Layer, mut growth: Growth) {
+        if let Some(baked) = self.cells.get_mut(&slot).and_then(|c| c.made.as_mut()) {
+            if let Some(part) = growth.growing.back(&mut baked.layers, layer) {
+                baked.redo(part, &mut self.old);
+            }
+        }
+    }
+
+    /// The page as large as the window lets it be.
+    fn fit(&mut self, sheet: &Sheet) {
+        let (w, h) = (
+            f32::from(self.bounds.size.width),
+            f32::from(self.bounds.size.height),
+        );
+        let first = self.page * per(self.board.layout);
+        let cell = self.board.layout.cell(self.slot) - first;
+        let a = match sheet.cells.get(cell).filter(|_| self.alone) {
+            Some(cell) => *cell,
+            None => Area {
+                x: 0.,
+                y: 0.,
+                w: sheet.w,
+                h: sheet.h,
+            },
+        };
+        let k = ((w - ROOM * 2.) / a.w).min((h - ROOM * 2.) / a.h).max(0.05);
+        self.view = View {
+            x: (w - a.w * k) / 2. - a.x * k,
+            y: (h - a.h * k) / 2. - a.y * k,
+            k,
+        };
+    }
+
+    /// Where something on the page is in the window.
+    fn place(&self, a: Area) -> Bounds<Pixels> {
+        let v = self.view;
+        let o = self.bounds.origin;
+        Bounds {
+            origin: point(o.x + px(v.x + a.x * v.k), o.y + px(v.y + a.y * v.k)),
+            size: size(px(a.w * v.k), px(a.h * v.k)),
+        }
+    }
+
+    /// Before the page is drawn: everything has its place, and pictures that are not there in this size are begun.
+    fn lay(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Sheet {
+        let sheet = Sheet::new(&self.board, self.page);
+        self.bounds = bounds;
+        if self.fits && self.live.is_none() {
+            self.fit(&sheet);
+        }
+        for image in self.old.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        let scale = window.scale_factor();
+        let first = self.page * per(self.board.layout);
+        for (n, area) in sheet.cells.iter().enumerate() {
+            let slot = self.board.layout.slot(first + n);
+            let hidden = !self.place(*area).intersects(&bounds);
+            if hidden || self.live.as_ref().is_some_and(|l| l.slot == slot) {
+                continue;
+            }
+            let size = self.pixels(*area, scale);
+            let picture = self.board.picture(slot);
+            let cell = self.cells.entry(slot).or_default();
+            if cell.job.is_some() {
+                continue;
+            }
+            let made = cell.made.as_ref();
+            let same =
+                made.is_some_and(|b| Arc::ptr_eq(&b.picture, picture) && b.show == self.show);
+            if same && made.is_some_and(|b| b.layers.size() == size) {
+                continue;
+            }
+            // Another size comes with each turn of the wheel. What is there is drawn larger until it stays.
+            let wait = if same { CALM } else { Duration::ZERO };
+            cell.job = Some(cx.spawn(async move |this, cx| {
+                if wait > Duration::ZERO {
+                    cx.background_executor().timer(wait).await;
+                }
+                let what = this.update(cx, |desk, _| {
+                    let area = desk.area(slot)?;
+                    let size = desk.pixels(area, scale);
+                    Some((desk.board.picture(slot).clone(), size, desk.show))
+                });
+                let Ok(Some((picture, size, show))) = what else {
+                    return;
+                };
+                let made = cx.background_spawn(async move { Baked::new(picture, size, show) });
+                let made = made.await;
+                let _ = this.update(cx, |desk, cx| desk.baked(slot, made, cx));
+            }));
+        }
+        sheet
+    }
+
+    /// Where a picture is on the page, if it is on this one.
+    pub(super) fn area(&self, slot: Slot) -> Option<Area> {
+        let first = self.page * per(self.board.layout);
+        let n = self.board.layout.cell(slot).checked_sub(first)?;
+        Sheet::new(&self.board, self.page).cells.get(n).copied()
+    }
+
+    fn baked(&mut self, slot: Slot, made: Baked, cx: &mut Context<Self>) {
+        let Some(cell) = self.cells.get_mut(&slot) else {
+            return;
+        };
+        cell.job = None;
+        // If it is another picture by now, that one is made next.
+        if Arc::ptr_eq(&made.picture, self.board.picture(slot)) {
+            let old = cell.made.replace(made);
+            self.old.extend(old.into_iter().flat_map(Baked::images));
+        }
+        cx.notify();
+    }
+
+    fn paint(&self, sheet: &Sheet, window: &mut Window, cx: &mut App) {
+        let k = self.view.k;
+        let whole = Area {
+            x: 0.,
+            y: 0.,
+            w: sheet.w,
+            h: sheet.h,
+        };
+        let page = self.place(whole);
+        window.paint_quad(fill(page, plain(0xffffff)));
+        window.paint_quad(outline(page, theme::line(), BorderStyle::Solid));
+        let first = self.page * per(self.board.layout);
+        for (n, area) in sheet.cells.iter().enumerate() {
+            let slot = self.board.layout.slot(first + n);
+            let at = self.place(*area);
+            if at.intersects(&self.bounds) {
+                let mask = ContentMask { bounds: at };
+                window.with_content_mask(Some(mask), |window| {
+                    self.paint_picture(slot, at, window);
+                });
+            }
+        }
+        for rule in &sheet.rules {
+            // At least a pixel wide, and on whole ones: half of one would come and go with the size.
+            let scale = window.scale_factor();
+            let at = self.place(rule.area());
+            let thick = ((rule.width * k * scale).round().max(1.)) / scale;
+            let whole = |v: Pixels| px((f32::from(v) * scale).round() / scale);
+            let long = |v: Pixels| px(f32::from(v).max(thick));
+            let mut at = Bounds {
+                origin: at.origin.map(whole),
+                size: at.size.map(long),
+            };
+            if rule.from.0 == rule.to.0 {
+                at.size.width = px(thick);
+            } else {
+                at.size.height = px(thick);
+            }
+            window.paint_quad(fill(at, plain(rule.color)));
+        }
+        let mut end = 0.;
+        for words in &sheet.words {
+            let x = words.after.map_or(words.x, |gap| end + gap);
+            end = self.write(words, x, window, cx);
+        }
+        if let Some(area) = self.area(self.slot).filter(|_| !self.alone) {
+            let mut at = self.place(area).dilate(px(1.5 * k.max(1.)));
+            at.origin.x = at.origin.x.round();
+            at.origin.y = at.origin.y.round();
+            let mut line = outline(at, theme::accent(), BorderStyle::Solid);
+            line.border_widths = px(2.).into();
+            window.paint_quad(line);
+        }
+    }
+
+    fn paint_picture(&self, slot: Slot, at: Bounds<Pixels>, window: &mut Window) {
+        if let Some(baked) = self.cells.get(&slot).and_then(|c| c.made.as_ref()) {
+            let k = f32::from(at.size.width) / baked.layers.size().0 as f32;
+            let place = |x: f32, y: f32, w: f32, h: f32| Bounds {
+                origin: at.origin + point(px(x * k), px(y * k)),
+                size: size(px(w * k), px(h * k)),
+            };
+            let mut show = |at: Bounds<Pixels>, image: &Arc<RenderImage>| {
+                let _ = window.paint_image(at, at, Default::default(), image.clone(), 0, false);
+            };
+            if let Some((a, image)) = &baked.under {
+                show(place(a.x, a.y, a.w, a.h), image);
+            }
+            for (p, image) in &baked.tiles {
+                if let Some(image) = image {
+                    let (x, y) = (p.x as f32, p.y as f32);
+                    show(place(x, y, p.r as f32 - x, p.b as f32 - y), image);
+                }
+            }
+        }
+        if !self.show.marks {
+            return;
+        }
+        let k = f32::from(at.size.width) / WIDE;
+        let middle = at.origin + point(px(0.), at.size.height / 2.);
+        let live = self.live.iter().filter(|l| l.slot == slot).map(|l| &l.mark);
+        let marks = self.board.picture(slot).marks.iter().map(|m| &**m);
+        for piece in marks.chain(live).flat_map(marks::pieces) {
+            paint_piece(piece, middle, k, window);
+        }
+    }
+
+    /// Says where on the page the words end.
+    fn write(&self, words: &Words, x: f32, window: &mut Window, cx: &mut App) -> f32 {
+        let k = self.view.k;
+        let mut face = font("Microsoft YaHei UI");
+        if words.bold {
+            face.weight = FontWeight::BOLD;
+        }
+        let run = TextRun {
+            len: words.text.len(),
+            font: face,
+            color: plain(words.color),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text = SharedString::from(&words.text);
+        let line = window
+            .text_system()
+            .shape_line(text, px(words.size * k), &[run], None);
+        let origin = self.place(Area {
+            x,
+            y: words.base,
+            ..Default::default()
+        });
+        let top = origin.origin - point(px(0.), line.ascent);
+        let height = line.ascent + line.descent;
+        let _ = line.paint(top, height, TextAlign::Left, None, window, cx);
+        x + f32::from(line.width) / k
+    }
+
+    pub(super) fn drawing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity();
+        let page = canvas(
+            {
+                let me = me.clone();
+                move |bounds, window, cx| me.update(cx, |desk, cx| desk.lay(bounds, window, cx))
+            },
+            move |bounds, sheet, window, cx| {
+                let mask = ContentMask { bounds };
+                window.with_content_mask(Some(mask), |window| {
+                    me.update(cx, |desk, cx| desk.paint(&sheet, window, cx));
+                });
+                // Also outside of it, as long as the button is held.
+                let desk = me.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase.bubble() {
+                        desk.update(cx, |desk, cx| desk.mouse_moved(event, window, cx));
+                    }
+                });
+                let desk = me.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase.bubble() && event.button != MouseButton::Right {
+                        desk.update(cx, |desk, cx| desk.mouse_lifted(cx));
+                    }
+                });
+            },
+        );
+        let look = match () {
+            () if self.pan.is_some() => CursorStyle::ClosedHand,
+            () if self.space => CursorStyle::OpenHand,
+            () => CursorStyle::Crosshair,
+        };
+        div()
+            .id("drawing")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(theme::desk())
+            .cursor(look)
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+            .on_scroll(cx.listener(|desk, event: &ScrollEvent, _, cx| {
+                let far = f32::from(event.delta.pixel_delta(px(40.)).y);
+                desk.zoom(event.position, (far * 0.0025).exp(), cx);
+            }))
+            .on_drop(cx.listener(|desk, paths: &ExternalPaths, window, cx| {
+                desk.dropped(paths, window.mouse_position(), cx);
+            }))
+            .child(page.size_full())
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if event.button == MouseButton::Middle {
+            self.lift(cx);
+            self.pan = Some(event.position);
+        } else {
+            self.press(event.position, 0.5, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &Window, cx: &mut Context<Self>) {
+        if self.live.is_none() && self.pan.is_none() {
+            return;
+        }
+        // It was let go where nobody told of it.
+        if event.pressed_button.is_none() {
+            return self.lift(cx);
+        }
+        self.drag(event.position, 0.5, event.modifiers.alt);
+        self.grow(cx);
+    }
+}
+
+fn plain(color: u32) -> Hsla {
+    gpui::rgb(color).into()
+}
+
+fn paint_piece(piece: Piece, middle: Point<Pixels>, k: f32, window: &mut Window) {
+    let place = |(x, y): &(f32, f32)| middle + point(px(x * k), px(y * k));
+    let (points, mut path, closed, color) = match piece {
+        Piece::Fill(points, color, alpha) => {
+            let color = plain(color).opacity(alpha);
+            (points, PathBuilder::fill(), true, color)
+        }
+        Piece::Line(points, width, color, closed) => {
+            let width = px((width * k).max(1.));
+            (points, PathBuilder::stroke(width), closed, plain(color))
+        }
+    };
+    let points: Vec<_> = points.iter().map(place).collect();
+    path.add_polygon(&points, closed);
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}

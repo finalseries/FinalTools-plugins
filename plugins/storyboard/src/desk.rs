@@ -1,0 +1,949 @@
+//! The window: a board, the hand that draws on it, and what is around it.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    div, point, px, App, Bounds, ClipboardEntry, Context, ExternalPaths, FocusHandle, KeyDownEvent,
+    KeyUpEvent, PathPromptOptions, Pixels, Point, SharedString, Task, Window,
+};
+
+use crate::board::{
+    Board, Dot, History, Layer, Layout, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
+};
+use crate::export::{self, Made, Show};
+use crate::file::{self, Seen};
+use crate::marks;
+use crate::pen::{self, Pen};
+use crate::sheet::{per, Area, Sheet};
+use crate::store::Store;
+use bars::Menu;
+use canvas::{Cell, Growth};
+
+mod bars;
+mod canvas;
+#[cfg(test)]
+mod tests;
+
+/// How long after a change the board is saved. While somebody draws on, it is again and again.
+const SAVE: Duration = Duration::from_secs(2);
+/// How long after it could not be.
+const AGAIN: Duration = Duration::from_secs(15);
+
+const DRAFTS: [u32; 5] = [0x8db9ec, 0xf0a39b, 0x9ccc9c, 0xc9b3e6, 0xc4c4ca];
+const INKS: [u32; 5] = [0x1c1c1e, 0xd9372c, 0x1f6fd6, 0x2e7d4f, 0x8a8a90];
+const PENS: [f32; 3] = [3., 6., 14.];
+const ERASERS: [f32; 3] = [16., 40., 100.];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tool {
+    Pen,
+    Eraser,
+    Camera,
+    Subject,
+    Frame,
+}
+
+/// Where the page is in the window: how far its corner is from the drawing's, and how large a unit of it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct View {
+    x: f32,
+    y: f32,
+    k: f32,
+}
+
+/// A mark that is being drawn.
+struct Live {
+    slot: Slot,
+    area: Area,
+    mark: Mark,
+    /// How it is on the layer so far. Marks that are no strokes are not on one.
+    growth: Option<Growth>,
+}
+
+/// Where the board is saved. Only one thread at a time saves it.
+#[derive(Clone)]
+struct Place(Arc<Mutex<(PathBuf, Seen)>>);
+
+impl Place {
+    fn new(path: PathBuf, seen: Seen) -> Place {
+        Place(Arc::new(Mutex::new((path, seen))))
+    }
+
+    fn save(&self, board: &Board) -> Result<PathBuf, String> {
+        let mut place = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *place = file::save(board, &place.0, place.1)?;
+        Ok(place.0.clone())
+    }
+}
+
+pub struct Desk {
+    store: Store,
+    focus: FocusHandle,
+    board: Board,
+    history: History,
+    place: Place,
+    path: PathBuf,
+    /// Counts up with every change; what is saved is the board of `saved`.
+    changes: u64,
+    saved: u64,
+    saving: Option<Task<()>>,
+    /// The last time it could not be saved.
+    alarm: bool,
+    /// A window that is closed again although it could not be saved goes.
+    warned: bool,
+
+    tool: Tool,
+    layer: Layer,
+    /// Which of the widths a pen and an eraser have, and of the colours each layer.
+    widths: [usize; 2],
+    colors: [usize; 2],
+    show: Show,
+
+    /// The picture that is worked on.
+    slot: Slot,
+    page: usize,
+    /// It alone is seen.
+    alone: bool,
+    view: View,
+    /// All of the page or the picture is to be seen, whatever size the window has.
+    fits: bool,
+    /// Where the drawing is in the window.
+    bounds: Bounds<Pixels>,
+    cells: HashMap<Slot, Cell>,
+    /// Pieces of the screen that nobody will see again.
+    old: Vec<Arc<gpui::RenderImage>>,
+    live: Option<Live>,
+    /// Where the hand holds the page.
+    pan: Option<Point<Pixels>>,
+    space: bool,
+
+    menu: Option<Menu>,
+    /// Where the button of [`Menu::Ratios`] begins.
+    ratios: Rc<std::cell::Cell<Pixels>>,
+    said: SharedString,
+    hush: Option<Task<()>>,
+    /// A pen was here, so its pressure comes.
+    heard: bool,
+    /// It says that no pressure comes.
+    warns: bool,
+}
+
+impl Desk {
+    pub fn new(mut store: Store, window: &mut Window, cx: &mut Context<Self>) -> Desk {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        let me = cx.entity().downgrade();
+        // Those of the tests are no real windows.
+        if !cfg!(test) {
+            let me = me.clone();
+            pen::listen(window, cx, move |what, window, cx| {
+                let told = me.update(cx, |desk, cx| desk.pen(&what, window, cx));
+                told.unwrap_or(false)
+            });
+        }
+        window.on_window_should_close(cx, move |_, cx| {
+            me.update(cx, |desk, cx| desk.goes(cx)).unwrap_or(true)
+        });
+        // The space bar is let go in another window.
+        cx.observe_window_activation(window, |desk, _, _| desk.space = false)
+            .detach();
+        // The board that was open last. What cannot be read stays as it is, and is said.
+        let last = store.last.clone().filter(|p| p.exists());
+        let (path, seen, board, said) = match last.map(|p| (file::open(&p), file::seen(&p), p)) {
+            Some((Ok(board), seen, path)) => (path, seen, board, String::new()),
+            Some((Err(e), _, path)) => {
+                let said = format!("{}：{e}", name(&path));
+                (store.fresh(), None, Board::default(), said)
+            }
+            None => (store.fresh(), None, Board::default(), String::new()),
+        };
+        if store.last.as_ref() != Some(&path) {
+            store.last = None;
+        }
+        let mut desk = Desk {
+            store,
+            focus,
+            board,
+            history: History::default(),
+            place: Place::new(path.clone(), seen),
+            path,
+            changes: 0,
+            saved: 0,
+            saving: None,
+            alarm: false,
+            warned: false,
+            tool: Tool::Pen,
+            layer: Layer::Ink,
+            widths: [1, 1],
+            colors: [0, 0],
+            show: Show::default(),
+            slot: Slot::default(),
+            page: 0,
+            alone: false,
+            view: View {
+                x: 0.,
+                y: 0.,
+                k: 1.,
+            },
+            fits: true,
+            bounds: Bounds::default(),
+            cells: HashMap::new(),
+            old: Vec::new(),
+            live: None,
+            pan: None,
+            space: false,
+            menu: None,
+            ratios: Rc::default(),
+            said: SharedString::default(),
+            hush: None,
+            heard: false,
+            warns: false,
+        };
+        if !said.is_empty() {
+            desk.say(said, cx);
+        }
+        desk
+    }
+
+    /// Says something for a while.
+    fn say(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.said = what.into();
+        self.hush = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.said = SharedString::default();
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    // The file.
+
+    /// The board is another now, and will be saved soon.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.changes += 1;
+        self.warned = false;
+        self.save_soon(SAVE, cx);
+        cx.notify();
+    }
+
+    fn save_soon(&mut self, after: Duration, cx: &mut Context<Self>) {
+        if self.saving.is_some() {
+            return;
+        }
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let what = this.update(cx, |d, _| (d.board.clone(), d.place.clone(), d.changes));
+            let Ok((board, place, changes)) = what else {
+                return;
+            };
+            let done = cx.background_spawn({
+                let place = place.clone();
+                async move { place.save(&board) }
+            });
+            let done = done.await;
+            let _ = this.update(cx, |desk, cx| {
+                // Meanwhile another board may be here.
+                if !Arc::ptr_eq(&desk.place.0, &place.0) {
+                    return;
+                }
+                desk.saving = None;
+                let kept = desk.saved_at(done, changes, cx);
+                if desk.changes != desk.saved {
+                    desk.save_soon(if kept { SAVE } else { AGAIN }, cx);
+                }
+            });
+        }));
+    }
+
+    fn saved_at(
+        &mut self,
+        done: Result<PathBuf, String>,
+        changes: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.alarm = done.is_err();
+        match done {
+            Ok(path) => {
+                self.saved = changes;
+                if path != self.path {
+                    let said = format!("原来的文件被别的程序改过，现在存到「{}」", name(&path));
+                    self.say(said, cx);
+                }
+                if self.store.last.as_ref() != Some(&path) {
+                    self.store.last = Some(path.clone());
+                    self.store.keep();
+                }
+                self.path = path;
+            }
+            Err(e) => self.say(e, cx),
+        }
+        cx.notify();
+        !self.alarm
+    }
+
+    /// Saves what is not saved yet. False when it cannot be.
+    pub fn keep_now(&mut self, cx: &mut Context<Self>) -> bool {
+        self.lift(cx);
+        if self.changes == self.saved {
+            return true;
+        }
+        let changes = self.changes;
+        let done = self.place.save(&self.board);
+        self.saved_at(done, changes, cx)
+    }
+
+    /// Whether the window may be closed.
+    fn goes(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.keep_now(cx) || self.warned {
+            return true;
+        }
+        self.warned = true;
+        self.say("分镜没有存下来。再关一次就不存了，也可以先另存到别处", cx);
+        false
+    }
+
+    /// Another board comes to the desk. The one that is there is saved before.
+    fn turn_to(&mut self, board: Board, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        if !self.keep_now(cx) {
+            return false;
+        }
+        let seen = file::seen(&path);
+        self.saving = None;
+        self.place = Place::new(path.clone(), seen);
+        (self.path, self.board) = (path, board);
+        self.history = History::default();
+        (self.changes, self.saved, self.alarm) = (0, 0, false);
+        self.forget();
+        (self.slot, self.page, self.alone, self.fits) = (Slot::default(), 0, false, true);
+        cx.notify();
+        true
+    }
+
+    fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if path == self.path {
+            return;
+        }
+        match file::open(path) {
+            Ok(board) => {
+                if self.turn_to(board, path.into(), cx) {
+                    self.store.last = Some(path.into());
+                    self.store.keep();
+                }
+            }
+            Err(e) => self.say(format!("{}：{e}", name(path)), cx),
+        }
+    }
+
+    fn begin_new(&mut self, cx: &mut Context<Self>) {
+        // It is saved first, so that the new one gets another name.
+        if self.keep_now(cx) {
+            let board = Board {
+                layout: self.board.layout,
+                ratio: self.board.ratio,
+                ..Default::default()
+            };
+            let path = self.store.fresh();
+            self.turn_to(board, path, cx);
+        }
+    }
+
+    fn ask_open(&mut self, cx: &mut Context<Self>) {
+        let asked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = asked.await {
+                let _ = this.update(cx, |desk, cx| {
+                    if let Some(path) = paths.first() {
+                        desk.open(path, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn ask_save_as(&mut self, cx: &mut Context<Self>) {
+        let folder = self.path.parent().unwrap_or(&self.store.folder);
+        let asked = cx.prompt_for_new_path(&existing(folder), Some(&name(&self.path)));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(mut path))) = asked.await {
+                if path.extension().is_none_or(|e| e != file::END) {
+                    path.as_mut_os_string().push(format!(".{}", file::END));
+                    path = file::free(&path);
+                }
+                let _ = this.update(cx, |desk, cx| desk.save_as(path, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The person was asked whether a file that is there may go.
+    fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let place = Place::new(path.clone(), file::seen(&path));
+        match place.save(&self.board) {
+            Ok(path) => {
+                self.saving = None;
+                self.place = place;
+                self.path = path.clone();
+                self.saved_at(Ok(path.clone()), self.changes, cx);
+                self.say(format!("已另存为「{}」", name(&path)), cx);
+            }
+            Err(e) => self.say(e, cx),
+        }
+    }
+
+    // Copies.
+
+    fn copy(&mut self, one: bool, window: &Window, cx: &mut Context<Self>) {
+        self.lift(cx);
+        let (board, slot, page, show) = (self.board.clone(), self.slot, self.page, self.show);
+        let what = if one { self.title() } else { "整页".into() };
+        let made = cx.background_spawn(async move {
+            let made = if one {
+                export::cell(&board, slot, show)
+            } else {
+                export::page(&board, page, show)
+            };
+            made.png().map(|png| (png, made))
+        });
+        let window = window.window_handle();
+        self.say("正在复制…", cx);
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let _ = window.update(cx, |_, window, cx| {
+                let done = made.and_then(|(png, made)| put(&png, &made, window, cx));
+                let _ = this.update(cx, |desk, cx| match done {
+                    Ok(()) => desk.say(format!("已复制{what}"), cx),
+                    Err(e) => desk.say(e, cx),
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn ask_save_picture(&mut self, cx: &mut Context<Self>) {
+        self.lift(cx);
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let name_ = format!("{stem} 第 {} 页.png", self.page + 1);
+        let folder = self.path.parent().unwrap_or(&self.store.folder);
+        let asked = cx.prompt_for_new_path(&existing(folder), Some(&name_));
+        let (board, page, show) = (self.board.clone(), self.page, self.show);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = asked.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                // The dialog has not asked about this one.
+                path = file::free(&path.with_extension("png"));
+            }
+            let to = path.clone();
+            let done = cx.background_spawn(async move {
+                let png = export::page(&board, page, show).png()?;
+                file::write(&to, &png).map_err(|e| format!("图片没有存下来：{e}"))
+            });
+            let done = done.await;
+            let _ = this.update(cx, |desk, cx| match done {
+                Ok(()) => desk.say(format!("已存成「{}」", name(&path)), cx),
+                Err(e) => desk.say(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    // The references.
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        for entry in cx
+            .read_from_clipboard()
+            .iter()
+            .flat_map(|item| item.entries())
+        {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    let bytes = image.bytes.clone();
+                    return self.refer(move || Ok(bytes), self.slot, cx);
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    if let Some(path) = paths.paths().first().cloned() {
+                        return self.refer_to(path, self.slot, cx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.say("剪贴板里没有图片", cx);
+    }
+
+    fn refer_to(&mut self, path: PathBuf, slot: Slot, cx: &mut Context<Self>) {
+        self.refer(move || file::read(&path, file::LARGEST_PICTURE), slot, cx);
+    }
+
+    /// Puts a picture under the drawing.
+    fn refer(
+        &mut self,
+        read: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+        slot: Slot,
+        cx: &mut Context<Self>,
+    ) {
+        let made = cx.background_spawn(async move { file::reference(read()?) });
+        let place = self.place.clone();
+        cx.spawn(async move |this, cx| {
+            let made: Result<Reference, String> = made.await;
+            let _ = this.update(cx, |desk, cx| match made {
+                Ok(made) if Arc::ptr_eq(&place.0, &desk.place.0) => {
+                    desk.show.reference = true;
+                    desk.edit(slot, cx, |picture| picture.reference = Some(Arc::new(made)));
+                    desk.say("参考图已经垫在这一格下面", cx);
+                }
+                Ok(_) => {}
+                Err(e) => desk.say(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn dropped(&mut self, paths: &ExternalPaths, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(path) = paths.paths().first() else {
+            return;
+        };
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(file::END))
+        {
+            return self.open(&path.clone(), cx);
+        }
+        let slot = self.cell_at(at).map_or(self.slot, |(slot, _)| slot);
+        self.slot = slot;
+        self.refer_to(path.clone(), slot, cx);
+    }
+
+    // The shots.
+
+    /// One step that can be taken back, in a picture.
+    fn edit(&mut self, slot: Slot, cx: &mut Context<Self>, f: impl FnOnce(&mut Picture)) {
+        self.lift(cx);
+        self.history.keep(&self.board);
+        f(self.board.picture_mut(slot));
+        self.changed(cx);
+    }
+
+    fn edit_shot(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Shot)) {
+        self.lift(cx);
+        self.history.keep(&self.board);
+        f(self.board.shot_mut(self.slot.shot));
+        self.changed(cx);
+    }
+
+    fn step(&mut self, back: bool, cx: &mut Context<Self>) {
+        // A stroke that is not at its end yet is the last step.
+        if self.live.is_some() {
+            self.stop();
+            return cx.notify();
+        }
+        match self.history.step(&mut self.board, back) {
+            Some(slot) => {
+                let slot = self.seen(slot);
+                self.go(slot, cx);
+                self.changed(cx);
+            }
+            None if back => self.say("没有可以撤销的了", cx),
+            None => self.say("没有可以重做的了", cx),
+        }
+    }
+
+    /// The picture, or the first one of its shot where the last one is not seen.
+    fn seen(&self, slot: Slot) -> Slot {
+        Slot {
+            last: slot.last && self.board.layout == Layout::Pairs,
+            ..slot
+        }
+    }
+
+    /// How many cells there are to go to: a page more than what is used.
+    fn count(&self) -> usize {
+        let used = match self.board.layout {
+            Layout::Pairs => self.board.used() * 2,
+            _ => self.board.used(),
+        };
+        let per = per(self.board.layout);
+        (used.div_ceil(per) + 1).max(self.page + 1).min(SHOTS / per) * per
+    }
+
+    fn pages(&self) -> usize {
+        self.count() / per(self.board.layout)
+    }
+
+    fn go(&mut self, slot: Slot, cx: &mut Context<Self>) {
+        self.lift(cx);
+        let page = self.board.layout.cell(slot) / per(self.board.layout);
+        if page != self.page {
+            self.forget();
+            self.fits = true;
+        }
+        self.fits |= self.alone && slot != self.slot;
+        (self.slot, self.page) = (slot, page);
+        cx.notify();
+    }
+
+    fn go_by(&mut self, by: isize, cx: &mut Context<Self>) {
+        let layout = self.board.layout;
+        let cell = layout.cell(self.slot).saturating_add_signed(by);
+        self.go(layout.slot(cell.min(self.count() - 1)), cx);
+    }
+
+    fn go_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        if page >= self.pages() {
+            return self.say("这一页还空着，先画了再翻", cx);
+        }
+        let layout = self.board.layout;
+        self.go(layout.slot(page * per(layout)), cx);
+    }
+
+    fn look(&mut self, alone: bool, cx: &mut Context<Self>) {
+        self.lift(cx);
+        (self.alone, self.fits) = (alone, true);
+        cx.notify();
+    }
+
+    fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        if layout == self.board.layout {
+            return;
+        }
+        self.lift(cx);
+        self.board.layout = layout;
+        self.forget();
+        self.slot = self.seen(self.slot);
+        self.page = layout.cell(self.slot) / per(layout);
+        (self.alone, self.fits) = (false, true);
+        self.changed(cx);
+    }
+
+    fn set_ratio(&mut self, ratio: usize, cx: &mut Context<Self>) {
+        if ratio != self.board.ratio {
+            self.lift(cx);
+            self.board.ratio = ratio;
+            self.fits = true;
+            self.changed(cx);
+        }
+    }
+
+    /// 「镜头 3」, or 「镜头 3 尾帧」.
+    fn title(&self) -> SharedString {
+        let which = match (self.board.layout, self.slot.last) {
+            (Layout::Pairs, true) => " 尾帧",
+            (Layout::Pairs, false) => " 首帧",
+            _ => "",
+        };
+        format!("镜头 {}{which}", self.slot.shot + 1).into()
+    }
+
+    // The hand.
+
+    fn pen(&mut self, what: &[Pen], window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let scale = window.scale_factor();
+        let at = |t: &pen::Touch| point(px(t.x / scale), px(t.y / scale));
+        let mut draws = true;
+        let straight = window.modifiers().alt;
+        for what in what {
+            match what {
+                Pen::Down(touch) => {
+                    draws = self.press(at(touch), touch.p, touch.eraser, cx);
+                    if draws {
+                        (self.heard, self.warns) = (true, false);
+                        window.focus(&self.focus, cx);
+                        if !window.is_window_active() {
+                            window.activate_window();
+                        }
+                    }
+                }
+                Pen::Move(touch) => self.drag(at(touch), touch.p, straight),
+                Pen::Up => self.lift(cx),
+            }
+        }
+        self.grow(cx);
+        draws
+    }
+
+    /// The picture at a place in the window, and where on the page it is.
+    fn cell_at(&self, at: Point<Pixels>) -> Option<(Slot, Area)> {
+        if !self.bounds.contains(&at) {
+            return None;
+        }
+        let (x, y) = self.on_page(at);
+        let cells = Sheet::new(&self.board, self.page).cells;
+        let n = cells.iter().position(|c| c.has(x, y))?;
+        let first = self.page * per(self.board.layout);
+        Some((self.board.layout.slot(first + n), cells[n]))
+    }
+
+    fn on_page(&self, at: Point<Pixels>) -> (f32, f32) {
+        let (x, y) = (at.x - self.bounds.origin.x, at.y - self.bounds.origin.y);
+        let v = self.view;
+        ((f32::from(x) - v.x) / v.k, (f32::from(y) - v.y) / v.k)
+    }
+
+    fn dot(&self, at: Point<Pixels>, area: Area, p: f32) -> Dot {
+        let (x, y) = self.on_page(at);
+        let k = WIDE / area.w;
+        Dot {
+            x: (x - area.x) * k,
+            y: (y - area.y - area.h / 2.) * k,
+            p,
+        }
+    }
+
+    /// The pen or the mouse goes down. False when there is nothing to draw on.
+    fn press(&mut self, at: Point<Pixels>, p: f32, eraser: bool, cx: &mut Context<Self>) -> bool {
+        if self.menu.is_some() || !self.bounds.contains(&at) {
+            return false;
+        }
+        self.lift(cx);
+        if self.space {
+            self.pan = Some(at);
+            return true;
+        }
+        let Some((slot, area)) = self.cell_at(at) else {
+            return false;
+        };
+        self.slot = slot;
+        let dot = self.dot(at, area, p);
+        let tool = if eraser { Tool::Eraser } else { self.tool };
+        let mark = match tool {
+            Tool::Pen | Tool::Eraser => {
+                let erase = tool == Tool::Eraser;
+                let (draft, widths) = (self.layer == Layer::Draft, [PENS, ERASERS]);
+                let colors = if draft { DRAFTS } else { INKS };
+                // What is drawn is seen.
+                *(if draft {
+                    &mut self.show.draft
+                } else {
+                    &mut self.show.ink
+                }) = true;
+                Mark::Stroke(Stroke {
+                    layer: self.layer,
+                    erase,
+                    color: colors[self.colors[usize::from(!draft)]],
+                    width: widths[usize::from(erase)][self.widths[usize::from(erase)]],
+                    dots: vec![dot],
+                })
+            }
+            Tool::Camera => Mark::Camera(dot, dot),
+            Tool::Subject => Mark::Subject(vec![dot]),
+            Tool::Frame => Mark::Frame(dot, dot),
+        };
+        self.show.marks |= !matches!(mark, Mark::Stroke(_));
+        let growth = matches!(mark, Mark::Stroke(_)).then(|| self.growth(slot));
+        self.live = Some(Live {
+            slot,
+            area,
+            mark,
+            growth,
+        });
+        self.grow(cx);
+        cx.notify();
+        true
+    }
+
+    /// It is somewhere else now. [`Desk::grow`] shows it.
+    fn drag(&mut self, at: Point<Pixels>, p: f32, straight: bool) {
+        if let Some(from) = self.pan {
+            self.view.x += f32::from(at.x - from.x);
+            self.view.y += f32::from(at.y - from.y);
+            self.fits = false;
+            self.pan = Some(at);
+            return;
+        }
+        let Some(area) = self.live.as_ref().map(|l| l.area) else {
+            return;
+        };
+        let dot = self.dot(at, area, p);
+        // Half a pixel, in units.
+        let near = 0.5 / self.view.k * WIDE / area.w;
+        let Some(live) = &mut self.live else {
+            return;
+        };
+        match &mut live.mark {
+            Mark::Camera(_, to) | Mark::Frame(_, to) => *to = dot,
+            Mark::Stroke(Stroke { dots, .. }) | Mark::Subject(dots) => {
+                let first = dots[0];
+                if straight {
+                    // As wide as the hardest press, for a pen is lifted softly.
+                    let p = dots.iter().fold(p, |p, d| p.max(d.p));
+                    *dots = vec![Dot { p, ..first }, Dot { p, ..dot }];
+                    if let Some(growth) = &mut live.growth {
+                        growth.anew = true;
+                    }
+                } else if dots.last().is_none_or(|d| d.far(dot) >= near) {
+                    dots.push(dot);
+                }
+            }
+        }
+    }
+
+    /// The pen or the mouse is lifted: what was drawn stays.
+    fn lift(&mut self, cx: &mut Context<Self>) {
+        self.pan = None;
+        let Some(live) = self.live.take() else {
+            return;
+        };
+        if !marks::stays(&live.mark) {
+            cx.notify();
+            return;
+        }
+        self.history.keep(&self.board);
+        let slot = live.slot;
+        self.board.picture_mut(slot).marks.push(Arc::new(live.mark));
+        if let Some(growth) = live.growth {
+            self.grown(slot, growth);
+        }
+        self.changed(cx);
+    }
+
+    /// As if nothing had been begun.
+    fn stop(&mut self) {
+        self.pan = None;
+        if let Some(live) = self.live.take() {
+            if let (Mark::Stroke(stroke), Some(growth)) = (&live.mark, live.growth) {
+                self.ungrown(live.slot, stroke.layer, growth);
+            }
+        }
+    }
+
+    fn zoom(&mut self, at: Point<Pixels>, by: f32, cx: &mut Context<Self>) {
+        let (x, y) = self.on_page(at);
+        let k = (self.view.k * by).clamp(0.1, 12.);
+        self.view.x += x * (self.view.k - k);
+        self.view.y += y * (self.view.k - k);
+        self.view.k = k;
+        self.fits = false;
+        cx.notify();
+    }
+
+    fn mouse_lifted(&mut self, cx: &mut Context<Self>) {
+        let drew = matches!(
+            self.live,
+            Some(Live {
+                growth: Some(_),
+                ..
+            })
+        );
+        self.lift(cx);
+        // Once is enough, and only where a tablet's driver is there.
+        if drew && !self.heard && !self.warns && !self.store.knows && pen::driver() {
+            self.warns = true;
+            cx.notify();
+        }
+    }
+
+    // The keys.
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let (ctrl, shift) = (key.modifiers.control, key.modifiers.shift);
+        if key.modifiers.platform || key.modifiers.alt && !ctrl && self.live.is_none() {
+            return;
+        }
+        if self.menu.take().is_some() {
+            cx.notify();
+            if key.key == "escape" {
+                cx.stop_propagation();
+                return;
+            }
+        }
+        let held = event.is_held;
+        match (ctrl, key.key.as_str()) {
+            (true, "c") if !held => self.copy(shift, window, cx),
+            (true, "v") if !held => self.paste(cx),
+            (true, "s") if !held && shift => self.ask_save_as(cx),
+            (true, "s") if !held => self.ask_save_picture(cx),
+            (true, "o") if !held => self.ask_open(cx),
+            (true, "n") if !held => self.begin_new(cx),
+            (true, "z") => self.step(!shift, cx),
+            (true, "y") => self.step(false, cx),
+            (false, "b") => self.take(Tool::Pen, cx),
+            (false, "e") => self.take(Tool::Eraser, cx),
+            (false, "a") => self.take(Tool::Camera, cx),
+            (false, "s") => self.take(Tool::Subject, cx),
+            (false, "r") => self.take(Tool::Frame, cx),
+            (false, "1") => self.draw_on(Layer::Draft, cx),
+            (false, "2") => self.draw_on(Layer::Ink, cx),
+            (false, "f") if !held => self.look(!self.alone, cx),
+            (false, "0") => self.look(false, cx),
+            (false, "tab") => self.go_by(if shift { -1 } else { 1 }, cx),
+            (false, "pageup") => self.go_page(self.page.saturating_sub(1), cx),
+            (false, "pagedown") => self.go_page(self.page + 1, cx),
+            (false, "space") => {
+                self.space = true;
+                cx.notify();
+            }
+            (false, "escape") => {
+                if self.live.is_some() {
+                    self.stop();
+                    cx.notify();
+                } else if self.alone {
+                    self.look(false, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "space" {
+            self.space = false;
+            cx.notify();
+        }
+    }
+
+    fn take(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        self.tool = tool;
+        cx.notify();
+    }
+
+    fn draw_on(&mut self, layer: Layer, cx: &mut Context<Self>) {
+        self.layer = layer;
+        *(match layer {
+            Layer::Draft => &mut self.show.draft,
+            Layer::Ink => &mut self.show.ink,
+        }) = true;
+        if !matches!(self.tool, Tool::Pen | Tool::Eraser) {
+            self.tool = Tool::Pen;
+        }
+        cx.notify();
+    }
+}
+
+/// A file's name without how it ends.
+fn name(path: &Path) -> String {
+    let stem = path.file_stem().unwrap_or_default();
+    stem.to_string_lossy().into_owned()
+}
+
+/// The folder, or the nearest around it that is there: a dialog cannot begin in one that is not.
+fn existing(folder: &Path) -> PathBuf {
+    let there = folder.ancestors().find(|f| f.is_dir());
+    there.unwrap_or(folder).into()
+}
+
+fn put(png: &[u8], made: &Made, window: &Window, cx: &mut App) -> Result<(), String> {
+    // Tests have a clipboard of their own.
+    if cfg!(test) {
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+        return Ok(());
+    }
+    let window = pen::handle(window).ok_or("剪贴板用不了")?;
+    crate::clip::put(window, png, &made.dib())
+}
