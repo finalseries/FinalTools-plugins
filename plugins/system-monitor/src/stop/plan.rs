@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use super::each::{each, WHOLE};
-use super::guard::{Kept, Ours, Safety, Whose};
+use super::guard::{Kept, Ours, Safety, Whose, KERNEL};
 use super::Op;
 use crate::metrics::details::{program, Letters};
 use crate::metrics::identity::{hold, Identity, NotHeld, Sequence, Verdict};
@@ -275,6 +275,10 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
         let safety = match looked {
             None => Safety::Unsure(Lack::NoAnswer),
             Some(Err(NotHeld::Gone)) => continue,
+            // That one always has this number, and Windows shows it to nobody.
+            Some(Err(NotHeld::Unsure(_))) if list.all[n].id.pid == KERNEL => {
+                Safety::Kept(Kept::Kernel)
+            }
             Some(Err(NotHeld::Unsure(lack))) => Safety::Unsure(lack),
             Some(Ok((safety, held))) => match held.told(&numbers) {
                 Verdict::Gone => continue,

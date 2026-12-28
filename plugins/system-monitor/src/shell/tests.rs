@@ -567,3 +567,25 @@ fn a_page_that_breaks_down_leaves_the_others(cx: &mut TestAppContext) {
     press(&shell, cx, "page-retry");
     assert!(!is_broken(cx));
 }
+
+/// SM-REQ-114, 529: what became of a big group and that nothing is chosen any more come at the same time.
+#[gpui::test]
+fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    let say = |all: &[&str], cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            for word in all {
+                s.say(word.to_string().into(), cx);
+            }
+        });
+        let said = shell.update(cx, |s, _| s.said.to_string());
+        cx.run_until_parked();
+        said
+    };
+    assert_eq!(say(&["one", "two", "two"], cx), "one two");
+    // They were drawn, and are not read out again; the same once more is new.
+    assert_eq!(say(&["three"], cx), "three");
+    assert_eq!(say(&["three"], cx), "three ");
+}

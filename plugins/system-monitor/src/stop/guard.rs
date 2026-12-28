@@ -10,6 +10,9 @@ use crate::metrics::sys::process::{Account, Process, Rights};
 use crate::source::Lack;
 use crate::system;
 
+/// The number that the kernel always has.
+pub(super) const KERNEL: u32 = 4;
+
 /// Why one is never ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kept {
@@ -122,7 +125,7 @@ impl Ours {
             Some(Kept::Own)
         } else if of.is_host == Ok(true) {
             Some(Kept::Host)
-        } else if of.pid == 4 || of.has_program == Ok(false) {
+        } else if of.pid == KERNEL || of.has_program == Ok(false) {
             Some(Kept::Kernel)
         } else if of.critical == Ok(true) {
             Some(Kept::Critical)

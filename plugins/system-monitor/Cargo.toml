@@ -39,6 +39,11 @@ required-features = ["trial"]
 name = "ending"
 required-features = ["trial"]
 
+# Only for a virtual machine that can be set back.
+[[test]]
+name = "restorable"
+required-features = ["trial"]
+
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 line-field = { path = "../../crates/line-field", version = "0.1.0" }
@@ -103,6 +108,7 @@ gpui = { version = "=0.3.0", default-features = false, features = ["test-support
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.101"
 features = [
+    "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

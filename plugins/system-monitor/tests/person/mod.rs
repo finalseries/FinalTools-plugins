@@ -622,6 +622,14 @@ impl Person {
         }
     }
 
+    /// Any text, as it comes from the keyboard of another language.
+    pub fn writes(&self, text: &str) {
+        for unit in text.encode_utf16() {
+            self.post(WM_CHAR, unit.into(), 1);
+        }
+        pause(60);
+    }
+
     /// Once, and it is no matter if the window is gone by then.
     pub fn tries_to_press(&self, name: &str) {
         let all = self.elements().unwrap_or_default();

@@ -165,7 +165,8 @@ fn whoever_gets_the_number_next_gets_nothing_else_ten_times() {
     let place = Place::new("again");
     let person = open(&place, "tree", "created", false);
     let mut done = 0;
-    for _ in 0..15 {
+    // On a busy computer others get most of the numbers.
+    for _ in 0..40 {
         // Nobody has started it, so that it is among the first.
         let (first, below) = (Made::new(), Made::new());
         let of = first.id();

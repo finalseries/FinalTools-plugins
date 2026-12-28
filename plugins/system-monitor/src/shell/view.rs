@@ -419,16 +419,18 @@ impl Shell {
             _ => title.text(),
         };
         let title = ending.as_ref().map_or(title, |e| e.title.clone());
-        let mut whole = format!("{title} {what}");
-        if let Some(ending) = &ending {
-            whole.push_str(&ending.spoken);
-        }
+        let whole = format!("{title} {what}");
+        // Narrator says the name of a dialog as it comes up, and not what describes it: of what is to be ended, all.
+        let name = match &ending {
+            Some(ending) => format!("{title}{} {what}", ending.spoken).into(),
+            None => title.clone(),
+        };
         let lines = self.ends_lines(window, cx);
         let is_ending = lines.is_some();
         let frame = div()
             .id("question")
             .role(Role::AlertDialog)
-            .aria_label(title.clone())
+            .aria_label(name)
             .aria_description(whole)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .occlude()
@@ -489,6 +491,7 @@ impl Shell {
 
     /// Nothing to be seen: what a screen reader reads out when it changes, wherever the keyboard is (SM-REQ-114).
     fn said_view(&self) -> impl IntoElement {
+        self.is_said.set(true);
         div()
             .id("said")
             .role(Role::Status)

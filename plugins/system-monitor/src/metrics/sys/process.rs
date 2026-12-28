@@ -43,10 +43,17 @@ pub enum NotOpen {
 
 impl Process {
     pub fn open(pid: u32, rights: Rights) -> Result<Process, NotOpen> {
-        #[cfg(feature = "trial")]
-        crate::trial::rights(pid, rights.mask());
-        // SAFETY: a call by value; the handle is closed by `Owned`.
-        let opened = unsafe { OpenProcess(PROCESS_ACCESS_RIGHTS(rights.mask()), false, pid) };
+        let open = |mask| {
+            #[cfg(feature = "trial")]
+            crate::trial::rights(pid, mask);
+            // SAFETY: a call by value; the handle is closed by `Owned`.
+            unsafe { OpenProcess(PROCESS_ACCESS_RIGHTS(mask), false, pid) }
+        };
+        let mut opened = open(rights.mask());
+        // Windows lets an administrator look at its services, and not wait for them.
+        if rights == Rights::Look && opened.as_ref().is_err_and(|e| e.code() == E_ACCESSDENIED) {
+            opened = open(PROCESS_QUERY_LIMITED_INFORMATION.0);
+        }
         match opened {
             Ok(handle) => Ok(Process(Owned(handle))),
             Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => Err(NotOpen::Gone),
@@ -72,26 +79,44 @@ impl Process {
         match unsafe { WaitForSingleObject(self.handle(), 0) } {
             WAIT_OBJECT_0 => Ok(true),
             WAIT_TIMEOUT => Ok(false),
-            _ => Err(Lack::Unknown),
+            _ => self.has_exited(),
         }
+    }
+
+    /// The same of one that may not be waited for.
+    fn has_exited(&self) -> Result<bool, Lack> {
+        let mut code = 0;
+        // SAFETY: the handle lives, and the place outlives the call.
+        unsafe { GetExitCodeProcess(self.handle(), &mut code) }.map_err(|e| lack(e.code()))?;
+        // One may end with that very number, and only then does it have the time of its end.
+        Ok(code != STILL_ACTIVE.0 as u32 || self.times()?[1] != 0)
     }
 
     /// In 100 ns since 1601.
     pub fn created(&self) -> Result<u64, Lack> {
-        let mut times = [FILETIME::default(); 4];
-        let [created, exited, kernel, user] = &mut times;
-        // SAFETY: four places that outlive the call.
-        unsafe { GetProcessTimes(self.handle(), created, exited, kernel, user) }
-            .map_err(|e| lack(e.code()))?;
-        let created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
-        match created {
+        match self.times()?[0] {
             0 => Err(Lack::Unknown),
             created => Ok(created),
         }
     }
 
+    /// When it began and when it ended.
+    fn times(&self) -> Result<[u64; 2], Lack> {
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        // SAFETY: four places that outlive the call.
+        unsafe { GetProcessTimes(self.handle(), created, exited, kernel, user) }
+            .map_err(|e| lack(e.code()))?;
+        let whole = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Ok([whole(created), whole(exited)])
+    }
+
     /// Where its program is, by the name of the device: finding out the letter of the drive would ask that.
     pub fn path(&self) -> Result<Vec<u16>, Lack> {
+        self.image().map_err(|e| lack(e.code()))
+    }
+
+    fn image(&self) -> windows::core::Result<Vec<u16>> {
         let mut path = vec![0; 1024];
         loop {
             let mut length = path.len() as u32;
@@ -115,23 +140,16 @@ impl Process {
                 {
                     path = vec![0; path.len() * 8];
                 }
-                Err(e) => return Err(lack(e.code())),
+                Err(e) => return Err(e),
             }
         }
     }
 
-    /// Whether Windows says of any file that it is the program. It says of none for those that are the kernel's own.
+    /// Whether Windows says of any file that it is the program. Of those that are the kernel's own it says none, or has a
+    /// name where others have a place: `Registry`.
     pub fn has_program(&self) -> Result<bool, Lack> {
-        let mut path = [0; 2];
-        let mut length = path.len() as u32;
-        // SAFETY: the buffer is as long as said and outlives the call.
-        let asked = unsafe {
-            let to = PWSTR(path.as_mut_ptr());
-            QueryFullProcessImageNameW(self.handle(), PROCESS_NAME_NATIVE, to, &mut length)
-        };
-        match asked {
-            Ok(()) => Ok(length > 0),
-            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => Ok(true),
+        match self.image() {
+            Ok(path) => Ok(is_place(&path)),
             Err(e) if e.code() == ERROR_GEN_FAILURE.to_hresult() => Ok(false),
             Err(e) => Err(lack(e.code())),
         }
@@ -207,6 +225,10 @@ impl Process {
             .map_err(|e| lack(e.code()))?;
         Ok(Token(Owned(token)))
     }
+}
+
+fn is_place(path: &[u16]) -> bool {
+    path.first() == Some(&u16::from(b'\\'))
 }
 
 /// Who a process acts for.
@@ -416,6 +438,36 @@ pub mod tests {
         let account = token.account().unwrap();
         assert!(account.number().starts_with("S-1-"));
         assert!(!account.name().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_name_alone_is_no_program() {
+        let of = |path: &str| is_place(&path.encode_utf16().collect::<Vec<_>>());
+        assert!(of(r"\Device\HarddiskVolume3\Windows\explorer.exe"));
+        for name in ["Registry", "MemCompression", ""] {
+            assert!(!of(name), "{name}");
+        }
+        assert_eq!(own(Rights::Look).has_program(), Ok(true));
+    }
+
+    /// 259 is what Windows says of one that goes on, and one may end with it all the same.
+    #[test]
+    fn whether_one_has_ended_is_known_without_waiting_for_it() {
+        for code in [0, 259] {
+            let mut child = std::process::Command::new("cmd")
+                .args(["/c", &format!("pause & exit {code}")])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            // SAFETY: a call by value; the handle is closed by `Owned`.
+            let held = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child.id()) };
+            let held = Process(Owned(held.unwrap()));
+            assert_eq!(held.has_ended(), Ok(false));
+            drop(child.stdin.take());
+            assert_eq!(child.wait().unwrap().code(), Some(code));
+            assert_eq!(held.has_ended(), Ok(true), "{code}");
+        }
     }
 
     #[test]

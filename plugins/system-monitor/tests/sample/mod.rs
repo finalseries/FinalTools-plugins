@@ -331,7 +331,12 @@ fn windows(of: &str) {
 /// The path of a program of Windows' own: those are made many times faster than one that is looked at for viruses first.
 pub fn of_windows(name: &str) -> String {
     let root = std::env::var("SystemRoot").unwrap();
-    format!("{root}\\System32\\{name}")
+    // The way the disk has it, as that is how it is shown: the variable can be in other letters.
+    let path = std::fs::canonicalize(format!("{root}\\System32\\{name}")).unwrap();
+    path.to_str()
+        .unwrap()
+        .trim_start_matches(r"\\?\")
+        .to_owned()
 }
 
 /// A process that was made and has not run yet.
@@ -393,10 +398,18 @@ impl Made {
 
     /// From now on nobody else may do more than look at it.
     pub fn may_only_be_seen(&self) {
+        self.may_only_have(w!("D:(A;;0x101410;;;WD)"));
+    }
+
+    /// Not even wait for it, as Windows has it for its services.
+    pub fn may_only_be_asked(&self) {
+        self.may_only_have(w!("D:(A;;0x1000;;;WD)"));
+    }
+
+    fn may_only_have(&self, text: PCWSTR) {
         let mut of = PSECURITY_DESCRIPTOR::default();
         // SAFETY: the process is this one's own; what Windows made of the text is freed once.
         unsafe {
-            let text = w!("D:(A;;0x101410;;;WD)");
             let version = SDDL_REVISION_1;
             ConvertStringSecurityDescriptorToSecurityDescriptorW(text, version, &mut of, None)
                 .unwrap();

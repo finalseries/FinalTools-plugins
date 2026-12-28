@@ -11,19 +11,20 @@
 #![cfg(windows)]
 
 mod alone;
+mod asks;
 mod person;
 mod sample;
 
 use std::collections::{BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alone::{alone, Wishes};
+use asks::*;
 use person::{pause, until, Person, Place, LONG};
 use sample::{again, again_of, of_windows, Made, Sample};
-use serde_json::json;
 use system_monitor::metrics::details::program;
 use system_monitor::metrics::identity::Identity;
 use system_monitor::metrics::outside;
@@ -33,17 +34,12 @@ use system_monitor::stop::guard::{Kept, Ours};
 use system_monitor::stop::plan::{plan, Listing, NoPlan, Plan, Why};
 use system_monitor::stop::watch::Watch;
 use system_monitor::stop::Op;
-use system_monitor::words::{self, Word};
+use system_monitor::{system, words};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ENTER: u16 = 0x0d;
-const ESCAPE: u16 = 0x1b;
 const SPACE: u16 = 0x20;
 const END: u16 = 0x23;
-
-/// The right to end a process, and all that this program ever asks for.
-const TO_END: u32 = 1;
-const ALLOWED: u32 = 0x1000 | 0x400 | 0x10 | 0x10_0000 | TO_END;
 
 fn seconds(n: u64) -> Duration {
     Duration::from_secs(n)
@@ -62,24 +58,6 @@ fn sample() {
 struct Ends<'a> {
     ours: Arc<Ours>,
     wishes: &'a Wishes,
-}
-
-/// Each right that was asked for, and the process.
-fn rights(lines: Vec<String>) -> Vec<(u32, u32)> {
-    let read = |line: &String| {
-        let mut all = line.split(' ').skip(1);
-        let pid = all.next()?.parse().ok()?;
-        Some((pid, u32::from_str_radix(all.next()?, 16).ok()?))
-    };
-    lines.iter().map(|line| read(line).expect(line)).collect()
-}
-
-/// Those that the right to end was asked for.
-fn to_end(lines: Vec<String>) -> Vec<u32> {
-    let all = rights(lines);
-    assert!(all.iter().all(|(_, mask)| mask & !ALLOWED == 0));
-    let all = all.iter().filter(|(_, mask)| mask & TO_END != 0);
-    all.map(|(pid, _)| *pid).collect()
 }
 
 fn pids(plan: &Plan) -> BTreeSet<u32> {
@@ -518,6 +496,14 @@ fn one_that_is_protected_protects_the_group_and_the_tree() {
     });
 }
 
+/// What Windows' refusal comes to for whoever runs this.
+fn refused() -> Lack {
+    match system::is_elevated() {
+        true => Lack::Denied,
+        false => Lack::Administrator,
+    }
+}
+
 /// SM-REQ-520, 521: whatever speaks against one of five, none of them is ended.
 #[test]
 fn one_that_cannot_be_ended_leaves_all_of_them() {
@@ -559,7 +545,11 @@ fn one_that_cannot_be_ended_leaves_all_of_them() {
         });
         let locked = all.iter().find(|made| made.id() == bad).unwrap();
         locked.may_only_be_seen();
-        fails("", &|end| matches!(end, End::Refused(Lack::Administrator)));
+        fails("", &|end| end == End::Refused(refused()));
+        locked.may_only_be_asked();
+        fails("", &|end| end == End::Refused(refused()));
+        // It is known all the same who it is.
+        assert_eq!(ends.plan(&group(&line)).unwrap().targets.len(), 5);
         // The same plan as nothing speaks against it any more, but for that one.
         let rest: Vec<_> = all.iter().filter(|m| m.id() != bad).collect();
         assert!(rest.iter().all(|m| m.runs()));
@@ -652,6 +642,8 @@ fn two_thousand_are_ended_in_one_go() {
         let ends = Ends::new(wishes);
         let line = of_windows("print.exe");
         let all: Vec<_> = (0..2000).map(|_| Made::of(&line)).collect();
+        // A line in a file for each would be most of what is measured.
+        wishes.unwish("rights");
         let began = Instant::now();
         let of = ends.plan(&group(&line)).unwrap();
         println!("known in {:?}", began.elapsed());
@@ -667,77 +659,6 @@ fn two_thousand_are_ended_in_one_go() {
 
 // --- the person at the window ---
 
-fn exe() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_system-monitor-plugin"))
-}
-
-fn t(word: Word) -> String {
-    word.text().to_string()
-}
-
-/// How a row says its number.
-fn number(pid: u32) -> String {
-    format!("{} {pid}", t(words::OF_PID))
-}
-
-/// The page of processes, the newest first.
-fn open(place: &Place, view: &str) -> Person {
-    let items =
-        json!({"processes_view": view, "processes_sort": "created", "processes_order": "falling"});
-    let all = json!({"format": 1, "saved": 1, "items": items});
-    place.put("settings.json", all.to_string().as_bytes());
-    place.wish("rights");
-    if std::env::var_os("SM_NO_NUMBERS").is_some() {
-        place.wish("sequences-unsupported");
-    }
-    let person = place.open(exe());
-    person.stays_back();
-    person.presses(&t(words::PROCESSES));
-    until("the list", LONG, || {
-        (!person.rows().is_empty()).then_some(())
-    });
-    person
-}
-
-fn confirm(count: usize) -> String {
-    words::END_CONFIRM.with(&[&count.to_string()]).to_string()
-}
-
-/// What is said of a program of that name that has ended.
-fn ended(name: &str, pid: u32) -> String {
-    let of = format!("\u{2068}{name}\u{2069}（{pid}）");
-    words::END_IS.with(&[&of, &t(words::END_ENDED)]).to_string()
-}
-
-fn is_asked(person: &Person) -> bool {
-    person.finds(&words::END_WHAT.text())
-}
-
-/// Looks for its number, so that it is on the page whatever else there is, and chooses it.
-fn chooses(person: &Person, pid: u32) {
-    person.goes_to(&t(words::SEARCH));
-    // What was there goes.
-    person.key(ESCAPE);
-    person.types(&pid.to_string());
-    chooses_row(person, &number(pid));
-}
-
-/// Until it is drawn as chosen, the buttons are still those for the one before.
-fn chooses_row(person: &Person, words: &str) {
-    until("its row", LONG, || person.row(words));
-    person.presses_row(words);
-    until("its row chosen", LONG, || {
-        (person.row(words)?.chosen == Some(true)).then_some(())
-    });
-}
-
-/// Chooses it and what is to be done, and waits for the question.
-fn asks(person: &Person, pid: u32, what: Word) {
-    chooses(person, pid);
-    person.presses(&t(what));
-    person.waits_for(&words::END_WHAT.text(), LONG);
-}
-
 /// Whether that can be done to a tree here. If not, the window says why and its button does nothing.
 fn can_end_trees(person: &Person, pid: u32) -> bool {
     if has_numbers() {
@@ -749,15 +670,6 @@ fn can_end_trees(person: &Person, pid: u32) -> bool {
     pause(500);
     assert!(!is_asked(person));
     false
-}
-
-/// Yes, as soon as that counts: whenever another window comes before this one, the wait begins anew.
-fn says_yes(person: &Person, count: usize) {
-    until("answer that counts", LONG, || {
-        person.tries_to_press(&confirm(count));
-        pause(150);
-        (!is_asked(person)).then_some(())
-    });
 }
 
 /// SM-REQ-501, 504, 505, 512, 514 to 516, 519, 525.
@@ -929,7 +841,14 @@ fn what_did_not_end_is_told_and_nobody_else_is_asked() {
     asks(&person, locked.id(), words::END_PROCESS);
     says_yes(&person, 1);
     person.waits_for(&words::END_REFUSED.text(), LONG);
-    person.waits_for(&words::MAY_BE_REFUSED.text(), LONG);
+    let is_elevated = system::is_elevated();
+    person.waits_for(
+        &match is_elevated {
+            true => words::REFUSED_ALWAYS.text(),
+            false => words::MAY_BE_REFUSED.text(),
+        },
+        LONG,
+    );
     pause(1500);
     assert!(locked.runs());
     // Once, and nobody else was started for it.
@@ -937,9 +856,11 @@ fn what_did_not_end_is_told_and_nobody_else_is_asked() {
     let mine = |p: &(u32, u32)| p.1 == person.pid;
     let started: Vec<_> = parents().into_iter().filter(mine).collect();
     assert!(started.is_empty(), "{started:?}");
-    person.presses(&t(words::TO_ABOUT));
-    person.waits_for(&words::INFO_COPY.text(), LONG);
-    person.presses(&t(words::PROCESSES));
+    if !is_elevated {
+        person.presses(&t(words::TO_ABOUT));
+        person.waits_for(&words::INFO_COPY.text(), LONG);
+        person.presses(&t(words::PROCESSES));
+    }
 
     if !can_end_trees(&person, slow.id()) {
         return person.quits();
@@ -1087,6 +1008,7 @@ fn a_person_ends_two_thousand_and_goes_on() {
     let line = of_windows("expand.exe");
     let all: Vec<_> = (0..2000).map(|_| Made::of(&line)).collect();
     let person = open(&place, "groups");
+    place.unwish("rights");
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2000"])]);
     person.goes_to(&t(words::SEARCH));
     person.types("expand");

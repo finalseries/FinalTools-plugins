@@ -10,7 +10,7 @@ mod trial;
 mod values;
 mod view;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +41,8 @@ actions!(
 
 /// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
 const READY: Duration = Duration::from_millis(500);
+/// What waits to be read out does not grow without end while nothing is drawn.
+const SAID_AT_ONCE: usize = 600;
 
 pub enum Letter {
     Keeper(Answer),
@@ -217,6 +219,8 @@ pub struct Shell {
     told: HashSet<SharedString>,
     /// What a screen reader reads out by itself.
     said: SharedString,
+    /// Whether that was drawn, so that a screen reader has it.
+    is_said: Cell<bool>,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
     /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
@@ -332,6 +336,7 @@ impl Shell {
             dismissed: HashSet::new(),
             told: HashSet::new(),
             said: SharedString::default(),
+            is_said: Cell::new(true),
             heard: false,
             closing: false,
             controls: RefCell::default(),
@@ -584,15 +589,25 @@ impl Shell {
             .map(|t| t.as_str())
             .collect();
         if !new.is_empty() {
-            let mut said = new.join(" ");
-            // The same once more is something new to say, which another program only sees by another text.
-            if self.said == said {
-                said.push(' ');
-            }
-            self.said = said.into();
+            self.read_aloud(&new.join(" "));
             cx.notify();
         }
         self.told = now.into_iter().collect();
+    }
+
+    /// Has a screen reader read it out. What came just before and was not drawn yet is not lost for it.
+    fn read_aloud(&mut self, words: &str) {
+        let is_said = self.is_said.replace(false);
+        let mut said = match is_said || self.said.is_empty() || self.said.len() > SAID_AT_ONCE {
+            true => words.to_owned(),
+            false if self.said.trim_end().ends_with(words) => return,
+            false => format!("{} {words}", self.said),
+        };
+        // The same once more is something new to say, which another program only sees by another text.
+        if self.said == said {
+            said.push(' ');
+        }
+        self.said = said.into();
     }
 
     fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -863,7 +878,7 @@ impl Shell {
         self.broken.insert(page);
         let text = words::PAGE_FAILED.with(&[&page.name().text()]);
         let why = words::PAGE_FAILED_WHY.text();
-        self.said = words::SAID_WITH_MARK.with(&[&text, &why]);
+        self.read_aloud(&words::SAID_WITH_MARK.with(&[&text, &why]));
     }
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {

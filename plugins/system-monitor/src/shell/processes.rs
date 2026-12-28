@@ -384,15 +384,6 @@ impl Shell {
         cx.notify();
     }
 
-    fn read_aloud(&mut self, word: &str) {
-        let mut said = word.to_owned();
-        // The same once more is something new to say.
-        if self.said == said {
-            said.push(' ');
-        }
-        self.said = said.into();
-    }
-
     /// The settings may be others now, or can be changed again.
     pub(super) fn list_as_set(&mut self, cx: &mut Context<Self>) {
         let how = self.settings.how();
