@@ -296,12 +296,37 @@ fn caseless(path: &[u16]) -> Arc<[u16]> {
     out.into()
 }
 
+/// The letters of the volumes, and when they were read: many processes are asked about at once.
+#[derive(Default)]
+pub struct Letters(Option<(Instant, Vec<Volume>)>);
+
+impl Letters {
+    /// A program's path as people write it.
+    pub fn path(&mut self, native: &[u16]) -> Outside {
+        let is_new = |(at, _): &(Instant, _)| at.elapsed() < Duration::from_secs(1);
+        if !self.0.as_ref().is_some_and(is_new) {
+            self.0 = Some((Instant::now(), plug::volumes().unwrap_or_default()));
+        }
+        let letter = |device: &str| {
+            let of = self.0.iter().flat_map(|(_, all)| all);
+            of.into_iter()
+                .find(|v| v.device == device)
+                .map(|v| v.letter)
+        };
+        Outside::new(&file::readable(native, letter), LONG)
+    }
+}
+
+/// What processes of one path have in common (SM-REQ-402).
+pub fn program(path: &Outside) -> Arc<[u16]> {
+    caseless(path.kept())
+}
+
 /// Reads the details. The names of accounts are kept: there are few of them.
 #[derive(Default)]
 pub struct DetailReader {
     names: HashMap<Account, String>,
-    /// The letters of the volumes, and when they were read: many processes are asked about at once.
-    volumes: Option<(Instant, Vec<Volume>)>,
+    letters: Letters,
 }
 
 impl DetailReader {
@@ -320,24 +345,13 @@ impl DetailReader {
             return Err(Lack::Unknown);
         }
         let path = process.path();
-        let is_new = |(at, _): &(Instant, _)| at.elapsed() < Duration::from_secs(1);
-        if !self.volumes.as_ref().is_some_and(is_new) {
-            self.volumes = Some((Instant::now(), plug::volumes().unwrap_or_default()));
-        }
-        let letter = |device: &str| {
-            let of = self.volumes.iter().flat_map(|(_, all)| all);
-            of.into_iter()
-                .find(|v| v.device == device)
-                .map(|v| v.letter)
-        };
-        let shown = |path: &Vec<u16>| Outside::new(&file::readable(path, letter), LONG);
         let token = process.token();
         let account = token.as_ref().map_err(|l| *l).and_then(|t| t.account());
         let integrity = token.as_ref().map_err(|l| *l).and_then(|t| t.integrity());
         let command = process.command();
-        let path_shown = path.as_ref().map(shown);
+        let path_shown = path.as_ref().map(|p| self.letters.path(p));
         Ok(Details {
-            program: path_shown.as_ref().ok().map(|p| caseless(p.kept())),
+            program: path_shown.as_ref().ok().map(program),
             path: path_shown.map_err(|l| *l).into(),
             native: path.ok(),
             command: command.map(|c| Outside::new(&c, LONG)).into(),

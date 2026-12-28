@@ -87,6 +87,14 @@ fn join(before: &Sequences, list: Vec<Raw>, after: &Sequences) -> (Vec<(Raw, Seq
     (all, open)
 }
 
+pub fn identity(of: &Raw, sequence: Sequence) -> Identity {
+    Identity {
+        pid: of.pid,
+        created: (of.created != 0).then_some(of.created),
+        sequence,
+    }
+}
+
 /// All that run at one moment, each with its sequence number, and whether Windows has such numbers.
 type Whole = (Vec<(Raw, Sequence)>, Taken, bool);
 
@@ -111,6 +119,11 @@ fn all() -> Result<Whole, Lack> {
         );
     }
     Ok((all, taken, before != Sequences::Unsupported))
+}
+
+/// All that run now, for whoever does more with them than show them.
+pub fn now() -> Result<Vec<(Raw, Sequence)>, Lack> {
+    super::read("processes", "", all).map(|(all, ..)| all)
 }
 
 struct Seen {
@@ -151,11 +164,7 @@ impl Table {
         let mut before = std::mem::take(&mut self.seen);
         let mut all = Vec::with_capacity(list.len());
         for (raw, sequence) in list {
-            let id = Identity {
-                pid: raw.pid,
-                created: (raw.created != 0).then_some(raw.created),
-                sequence,
-            };
+            let id = identity(&raw, sequence);
             let old = before.remove(&raw.pid).filter(|old| old.id.is(&id));
             let (processor, moved) = match (&old, span, of_all) {
                 _ if !id.is_known() => {

@@ -7,13 +7,14 @@ use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandL
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authentication::Identity::*;
 use windows::Win32::Security::*;
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::*;
 
 use super::{lack, lack_of, Owned};
 use crate::source::Lack;
 
-/// All that is ever asked for of another process for these values. 05 asks for more once the person has confirmed, and
-/// then elsewhere.
+/// All that is ever asked for of another process for these values. To end one more is asked for, once the person has
+/// confirmed it, and only in [`super::end`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rights {
     /// Its facts, and whether it has ended.
@@ -42,6 +43,8 @@ pub enum NotOpen {
 
 impl Process {
     pub fn open(pid: u32, rights: Rights) -> Result<Process, NotOpen> {
+        #[cfg(feature = "trial")]
+        crate::trial::rights(pid, rights.mask());
         // SAFETY: a call by value; the handle is closed by `Owned`.
         let opened = unsafe { OpenProcess(PROCESS_ACCESS_RIGHTS(rights.mask()), false, pid) };
         match opened {
@@ -53,6 +56,15 @@ impl Process {
 
     pub fn handle(&self) -> HANDLE {
         self.0 .0
+    }
+
+    /// The number of the one that is held, whatever it was opened by.
+    pub fn id(&self) -> Result<u32, Lack> {
+        // SAFETY: the handle lives.
+        match unsafe { GetProcessId(self.handle()) } {
+            0 => Err(Lack::Unknown),
+            id => Ok(id),
+        }
     }
 
     pub fn has_ended(&self) -> Result<bool, Lack> {
@@ -108,6 +120,31 @@ impl Process {
         }
     }
 
+    /// Whether Windows says of any file that it is the program. It says of none for those that are the kernel's own.
+    pub fn has_program(&self) -> Result<bool, Lack> {
+        let mut path = [0; 2];
+        let mut length = path.len() as u32;
+        // SAFETY: the buffer is as long as said and outlives the call.
+        let asked = unsafe {
+            let to = PWSTR(path.as_mut_ptr());
+            QueryFullProcessImageNameW(self.handle(), PROCESS_NAME_NATIVE, to, &mut length)
+        };
+        match asked {
+            Ok(()) => Ok(length > 0),
+            Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => Ok(true),
+            Err(e) if e.code() == ERROR_GEN_FAILURE.to_hresult() => Ok(false),
+            Err(e) => Err(lack(e.code())),
+        }
+    }
+
+    /// The session it is in: 0 is that of the services, and nobody signs in there.
+    pub fn session(&self) -> Result<u32, Lack> {
+        let mut session = 0;
+        // SAFETY: a place that outlives the call. The number is of the one that is held as long as it is.
+        unsafe { ProcessIdToSessionId(self.id()?, &mut session) }.map_err(|e| lack(e.code()))?;
+        Ok(session)
+    }
+
     /// As it is at this moment: the process may change it (SM-EDGE-313).
     pub fn command(&self) -> Result<Vec<u16>, Lack> {
         let mut words = vec![0_u64; 512];
@@ -153,6 +190,10 @@ impl Process {
 
     /// Whether Windows stops when it ends (SM-REQ-307).
     pub fn is_critical(&self) -> Result<bool, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some(is) = self.id().ok().and_then(crate::trial::critical) {
+            return is;
+        }
         let mut critical = BOOL(0);
         // SAFETY: a place that outlives the call.
         unsafe { IsProcessCritical(self.handle(), &mut critical) }.map_err(|e| lack(e.code()))?;
@@ -245,6 +286,14 @@ impl Account {
         format!("S-1-{}{}", self.authority(), parts.collect::<String>())
     }
 
+    /// Whether it is somebody's: of this computer or a domain (`S-1-5-21-`), or of the cloud (`S-1-12-1-`).
+    pub fn is_of_a_person(&self) -> bool {
+        matches!(
+            (self.authority(), self.parts()),
+            (5, [21, _, ..]) | (12, [1, _, ..])
+        )
+    }
+
     /// Whether this computer knows its name by itself. That of another domain's would be asked for over the network, by
     /// Windows and because of this program (SM-SAFE-09).
     fn is_known_here(&self) -> bool {
@@ -326,8 +375,15 @@ fn own_domain() -> Option<Vec<u32>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// The number `S-1-` with these after it.
+    pub fn account(authority: u32, parts: &[u32]) -> Account {
+        let mut all = vec![1 | (parts.len() as u32) << 8, authority << 24];
+        all.extend(parts);
+        Account(all)
+    }
 
     fn own(rights: Rights) -> Process {
         match Process::open(std::process::id(), rights) {
@@ -365,11 +421,7 @@ mod tests {
     #[test]
     fn a_name_is_only_looked_up_where_no_other_computer_is_asked() {
         // S-1-5-18, and one of a domain and one of the cloud that are not this computer's.
-        let of = |authority: u32, parts: &[u32]| {
-            let mut all = vec![1 | (parts.len() as u32) << 8, authority << 24];
-            all.extend(parts);
-            Account(all)
-        };
+        let of = account;
         let system = of(5, &[18]);
         assert_eq!(system.number(), "S-1-5-18");
         assert!(system.is_known_here());
@@ -382,6 +434,31 @@ mod tests {
         ours.extend(own_domain().unwrap());
         ours.push(500);
         assert!(of(5, &ours).is_known_here());
+    }
+
+    #[test]
+    fn where_and_whose_this_process_is_is_read() {
+        let own = own(Rights::Look);
+        assert_eq!(own.id(), Ok(std::process::id()));
+        assert_eq!(own.has_program(), Ok(true));
+        assert!(own.session().is_ok());
+        let of = account;
+        for person in [of(5, &[21, 1, 2, 3, 1001]), of(12, &[1, 2, 3, 4, 5])] {
+            assert!(person.is_of_a_person(), "{}", person.number());
+        }
+        // The system, its services, the ones that draw the desktop, and what only begins like a person's.
+        for other in [
+            of(5, &[18]),
+            of(5, &[19]),
+            of(5, &[80, 1, 2, 3, 4, 5]),
+            of(5, &[90, 0, 1]),
+            of(5, &[96, 0, 1]),
+            of(5, &[21]),
+            of(12, &[2, 1]),
+            of(16, &[21, 1]),
+        ] {
+            assert!(!other.is_of_a_person(), "{}", other.number());
+        }
     }
 
     #[test]

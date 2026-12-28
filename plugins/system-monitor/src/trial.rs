@@ -42,6 +42,16 @@
 //!   asks-fail      what is asked of a disk only once fails
 //!   created-hidden, sequence-hidden   the process of that number does not say when it began, or which it is
 //!   checks-hang, checks-undated    whether it is the same process: no answer, or its beginning cannot be read
+//!                  with a number in the file it is only so for that process
+//!   sequences-unsupported   Windows has no such numbers
+//!   guard-critical, guard-unknown   the process of that number is one Windows stops with, or it is not known
+//!   last-critical  the same, only at the last moment before it is ended
+//!   end-waits      all was looked at, and nothing is ended yet
+//!   end-fails      Windows does not end the process of that number
+//!   end-late       it does and says that it does not
+//!   end-ignored    it says that it does, and the process goes on
+//!   end-slow       a tenth of a second passes before each
+//!   rights         each right to a process that is asked for is noted in rights.txt
 //!   reads          each reading and each question to a disk is noted in reads.txt
 //!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
@@ -57,6 +67,7 @@ use std::time::Duration;
 use crate::disk::{Folder, Step};
 use crate::metrics::identity::Identity;
 use crate::metrics::sys::device::Power;
+use crate::metrics::sys::end::Asked;
 use crate::metrics::sys::list::Raw;
 use crate::metrics::sys::refused;
 use crate::metrics::Counters;
@@ -150,6 +161,54 @@ pub fn look() -> Option<Look> {
 fn text(name: &str) -> Option<String> {
     let text = std::fs::read_to_string(place()?.join(name)).ok()?;
     Some(text.trim().to_owned())
+}
+
+/// Whether the file is there and is of the process, or of all.
+fn is_of(name: &str, pid: u32) -> bool {
+    text(name).is_some_and(|of| of.is_empty() || of.parse() == Ok(pid))
+}
+
+/// Before a process is opened.
+pub(crate) fn rights(pid: u32, mask: u32) {
+    if wants("rights") {
+        say("rights.txt", &format!("{} {pid} {mask:x}", now()));
+    }
+}
+
+/// What is known of whether Windows stops with it, if not what Windows says.
+pub(crate) fn critical(pid: u32) -> Option<Result<bool, Lack>> {
+    match (is_of("guard-critical", pid), is_of("guard-unknown", pid)) {
+        (true, _) => Some(Ok(true)),
+        (_, true) => Some(Err(refused())),
+        _ => None,
+    }
+}
+
+/// Before the first of them is ended.
+pub(crate) fn before_ending() {
+    waits_while("end-waits");
+}
+
+/// What comes of ending it, if that is not to be done.
+pub(crate) fn ends(pid: u32) -> Option<Asked> {
+    if wants("end-slow") {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if is_of("last-critical", pid) {
+        Some(Asked::Critical)
+    } else if is_of("end-fails", pid) {
+        Some(Asked::Refused(refused()))
+    } else {
+        is_of("end-ignored", pid).then_some(Asked::Taken)
+    }
+}
+
+/// What is said to have come of it.
+pub(crate) fn ended(pid: u32, asked: Asked) -> Asked {
+    match is_of("end-late", pid) {
+        true => Asked::Refused(refused()),
+        false => asked,
+    }
 }
 
 fn waits_while(name: &str) {
@@ -328,8 +387,10 @@ pub(crate) fn hide_sequence(all: &mut HashMap<u32, u64>) {
 
 /// Before it is looked whether it is the same.
 pub(crate) fn checks(of: Identity) -> Identity {
-    waits_while("checks-hang");
-    match wants("checks-undated") {
+    while is_of("checks-hang", of.pid) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    match is_of("checks-undated", of.pid) {
         true => Identity {
             created: None,
             ..of

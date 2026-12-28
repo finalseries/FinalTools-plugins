@@ -15,6 +15,7 @@ pub mod running;
 pub mod settings;
 pub mod shell;
 pub mod source;
+pub mod stop;
 #[allow(unsafe_code)]
 pub mod system;
 pub mod theme;

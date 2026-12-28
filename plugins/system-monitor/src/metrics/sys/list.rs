@@ -122,6 +122,10 @@ pub enum Sequences {
 }
 
 pub fn sequences() -> Result<Sequences, Lack> {
+    #[cfg(feature = "trial")]
+    if crate::trial::wants("sequences-unsupported") {
+        return Ok(Sequences::Unsupported);
+    }
     match query(BASIC) {
         Ok(words) => {
             let of = entries(&words, 48).map(|at| (words[at / 8 + 1] as u32, words[at / 8 + 3]));
