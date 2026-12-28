@@ -90,7 +90,8 @@ struct Body {
     held: Option<(usize, u32)>,
     /// When to look next.
     next: Instant,
-    /// It was not known yet what came of what it was told when it was looked at last.
+    /// When it was looked at last it still played, or it was not known yet what came of what it was told: what became of
+    /// that is to be seen too.
     waits: bool,
     scroll: Scroll,
     /// What is written of a song, and where it was seen last.
@@ -228,7 +229,10 @@ impl Body {
     }
 
     fn likes_loud(&self) -> Did {
-        let all = vec![(VOLUME.into(), self.volume.into()), (MUTE.into(), 0)];
+        let all = vec![
+            (VOLUME.into(), self.volume.into()),
+            (MUTE.into(), self.mutes.into()),
+        ];
         Did::Likes(all, format!("音量 {}%", self.volume))
     }
 
@@ -489,6 +493,7 @@ impl body::Body for Body {
             name: "播放进度（左右键）",
             at: at.min(most),
             most,
+            step: ms(TEN),
             says: match self.play.media().length {
                 Some(_) => format!("{}，总长 {}", clock(u64::from(at) * 1_000), self.total()),
                 None => format!("{}，{}", clock(self.at()), self.total()),
@@ -501,6 +506,7 @@ impl body::Body for Body {
                 name: "音量（上下键）",
                 at: self.volume,
                 most: 100,
+                step: STEP,
                 says: format!("{}%{mute}", self.volume),
                 can: !self.play.is_over(),
             });
@@ -594,13 +600,12 @@ impl body::Body for Body {
     }
 
     fn due(&self) -> Option<Instant> {
-        let moves = !self.play.is_over() && (self.waits || self.is_on());
-        moves.then_some(self.next)
+        (self.waits || self.is_on()).then_some(self.next)
     }
 
     fn tick(&mut self, now: Instant) -> Did {
         self.next = now + LOOK;
-        self.waits = self.play.is_waited_for();
+        self.waits = self.is_on() || (self.play.is_waited_for() && !self.play.is_over());
         Did::Around
     }
 }
@@ -754,7 +759,11 @@ mod tests {
         assert_eq!(new.slid(PLACE, Slide::Let), Did::Nothing);
         assert!(new.sliders().iter().all(|slider| !slider.can));
         assert_eq!(new.typed('P', false), Did::Say(STOPPED.into()));
-        assert_eq!((new.moved(Motion::Up), new.due()), (Did::Nothing, None));
+        assert_eq!(new.moved(Motion::Up), Did::Nothing);
+        // That is seen once, and then nothing changes any more.
+        assert!(new.due().is_some());
+        new.tick(Instant::now());
+        assert_eq!(new.due(), None);
     }
 
     #[test]
@@ -785,6 +794,16 @@ mod tests {
         assert_eq!(done(&new, &told, 0, Going::Plays), [Command::Volume(40)]);
         assert_eq!(new.line(), "音量 40%");
         assert_eq!(new.slid(LOUD, Slide::Let), likes(40));
+        // Made mute while it is held it stays so, and is kept so.
+        new.slid(LOUD, Slide::Hold(30));
+        new.typed('M', false);
+        new.slid(LOUD, Slide::Hold(30));
+        let all = vec![(VOLUME.into(), 30), (MUTE.into(), 1)];
+        assert_eq!(
+            new.slid(LOUD, Slide::Let),
+            Did::Likes(all, "音量 30%".into())
+        );
+        assert!(new.mutes);
     }
 
     #[test]
@@ -884,6 +903,14 @@ mod tests {
         done(&new, &told, 1, Going::Paused);
         // Once more: where it came to be.
         assert!(new.due().is_some());
+        new.tick(now);
+        assert_eq!(new.due(), None);
+        // The same when it ends by itself between two looks.
+        new.typed('P', false);
+        done(&new, &told, 1, Going::Plays);
+        new.tick(now);
+        done(&new, &told, 100, Going::Ended);
+        assert!(!new.plays() && new.due().is_some());
         new.tick(now);
         assert_eq!(new.due(), None);
     }

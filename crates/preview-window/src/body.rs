@@ -140,6 +140,8 @@ pub struct Slider {
     pub name: &'static str,
     pub at: u32,
     pub most: u32,
+    /// How far a key moves it.
+    pub step: u32,
     /// Where it is, in words.
     pub says: String,
     /// It can be moved now.

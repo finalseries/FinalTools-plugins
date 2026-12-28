@@ -235,6 +235,8 @@ pub(super) extern "system" fn slide_procedure(
                 DONE
             }
             WM_LBUTTONUP if GetCapture() == window => {
+                // The mouse may have moved since it was last heard of.
+                pane.hold_slide(n, window, point(l).x);
                 let _ = ReleaseCapture();
                 // As after a button: the keys are for the content.
                 pane.focus_content();
@@ -346,12 +348,13 @@ impl IRangeValueProvider_Impl for Knob_Impl {
         Ok(0.0)
     }
 
+    /// No key moves it further than the others do.
     fn LargeChange(&self) -> windows::core::Result<f64> {
-        self.ask(|_, slider| f64::from(slider.most) / 10.0)
+        Ok(f64::NAN)
     }
 
     fn SmallChange(&self) -> windows::core::Result<f64> {
-        self.ask(|_, slider| f64::from(slider.most) / 100.0)
+        self.ask(|_, slider| slider.step.into())
     }
 }
 
@@ -399,6 +402,7 @@ mod tests {
                 name,
                 at,
                 most: 200,
+                step: 7,
                 says: format!("{at} s"),
                 can,
             };
@@ -447,10 +451,17 @@ mod tests {
         mouse(WM_LBUTTONDOWN, at.w / 2);
         mouse(WM_MOUSEMOVE, at.w + 500);
         mouse(WM_MOUSEMOVE, -500);
-        mouse(WM_LBUTTONUP, 0);
+        // Where it is let go of counts, and not where it was seen last.
+        mouse(WM_LBUTTONUP, at.w + 500);
         let held = all();
         assert!(matches!(held[0], (0, Slide::Hold(99..=101))), "{held:?}");
-        let rest = [Slide::Hold(200), Slide::Hold(0), Slide::Let].map(|how| (0, how));
+        let rest = [
+            Slide::Hold(200),
+            Slide::Hold(0),
+            Slide::Hold(200),
+            Slide::Let,
+        ]
+        .map(|how| (0, how));
         assert_eq!(held[1..], rest);
         mouse(WM_MOUSEMOVE, 5);
         assert!(all().is_empty(), "it is not held");
@@ -466,6 +477,8 @@ mod tests {
                 (range.Value().unwrap(), range.Maximum().unwrap()),
                 (150.0, 200.0)
             );
+            assert_eq!(range.SmallChange().unwrap(), 7.0);
+            assert!(range.LargeChange().unwrap().is_nan());
             let value = knob.GetPatternProvider(UIA_ValuePatternId).unwrap();
             let value: IValueProvider = value.cast().unwrap();
             assert_eq!(value.Value().unwrap(), "150 s");
