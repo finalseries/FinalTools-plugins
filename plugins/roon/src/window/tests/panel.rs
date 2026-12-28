@@ -173,7 +173,11 @@ fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppCon
     until(&board, cx, opened);
     assert_eq!(stood(), []);
     press("escape", &board, cx);
-    assert_eq!(stood(), [], "what was found is something to go back from too");
+    assert_eq!(
+        stood(),
+        [],
+        "what was found is something to go back from too"
+    );
     typed("", &board, cx);
     assert_eq!(stood(), [(false, false)]);
     assert!(cx.debug_bounds("main").is_some() && cx.debug_bounds("kind-0").is_none());
@@ -211,6 +215,24 @@ fn what_plays_is_gone_back_to_with_the_words_still_there(cx: &mut TestAppContext
     assert_eq!(plays(cx), (true, false));
     click("to-found", cx);
     assert!(cx.debug_bounds("back").is_some());
+}
+
+/// With nothing that plays there is nothing found to be seen, and Esc closes the panel at once.
+#[gpui::test]
+fn there_is_no_way_back_from_what_is_not_there(cx: &mut TestAppContext) {
+    let window = Some(place(Host::default().remote(), Some(7)));
+    let (mut t, board, cx) = open_as(window, LARGE, cx);
+    typed("周杰伦", &board, cx);
+    assert!(stood().iter().all(|s| *s == (false, false)));
+    assert!(!board.update(cx, |b, _| b.is_searching()));
+    press("escape", &board, cx);
+    assert!(cx.debug_bounds("to-found").is_none());
+    // Once it plays, what was typed is searched for.
+    plays(&mut t, &board, cx);
+    finds("周杰伦", &board, cx);
+    assert!(cx.debug_bounds("kind-0").is_some());
+    click("to-playing", cx);
+    assert!(cx.debug_bounds("to-found").is_some());
 }
 
 /// What plays is under what was found, and does as it does by itself.

@@ -170,14 +170,26 @@ impl Board {
         let Some(panel) = self.panel.as_ref().filter(|p| !p.aside) else {
             return false;
         };
+        // A list that was opened stays while the server is looked for again, and all else is under what plays.
+        if self.player().shown().is_none() {
+            return self.finder.opened().is_some() && self.stays();
+        }
         let lone = matches!(self.player().view(), View::Found { .. });
         let typed = !panel.query.is_empty() && !lone;
         let found = self.waits.is_some() || self.finder.found().is_some();
         typed || found || self.finder.opened().is_some()
     }
 
+    /// There is something to go back to.
     pub(super) fn is_aside(&self) -> bool {
-        self.panel.as_ref().is_some_and(|p| p.aside)
+        let aside = self.panel.as_ref().is_some_and(|p| p.aside);
+        aside && self.player().shown().is_some()
+    }
+
+    /// What plays is about to be there: what is around it keeps its place meanwhile.
+    fn stays(&self) -> bool {
+        let looks = matches!(self.player().view(), View::Looking | View::Lost(_));
+        looks || self.tube().is_some()
     }
 
     /// To what plays, with the words still in FinalTools' box, or back to what was found.
@@ -311,8 +323,7 @@ impl Board {
         let lost = matches!(view, View::Lost(_)) && shown;
         let chosen = self.begin_rows();
         let searches = self.is_searching();
-        // It is about to be there: what is around it keeps its place meanwhile.
-        let stays = matches!(view, View::Looking | View::Lost(_)) || self.tube().is_some();
+        let stays = self.stays();
         let now = cx.background_executor().now();
         let panel = self.panel.as_mut();
         if panel.is_some_and(|p| p.turn.moves(now)) {
@@ -638,12 +649,7 @@ impl Board {
         })
     }
 
-    fn progress(
-        &self,
-        zone: Option<&Zone>,
-        live: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn progress(&self, zone: Option<&Zone>, live: bool, cx: &mut Context<Self>) -> gpui::Div {
         let playing = zone.and_then(|z| z.playing.as_ref());
         let length = playing.and_then(|p| p.length).filter(|l| *l >= 1.);
         let whole = div().w_full().h(px(32.)).mt(px(8.)).flex_none();
@@ -973,7 +979,13 @@ impl Board {
             .collect();
         let how = "按封面播放，再按一次暂停";
         let back = cx.listener(|board, _: &ClickEvent, _, cx| board.go_aside(true, cx));
-        let back = button("to-playing", icons::back, (32., 18.), "回到播放器", Some(back));
+        let back = button(
+            "to-playing",
+            icons::back,
+            (32., 18.),
+            "回到播放器",
+            Some(back),
+        );
         let body = self.found(live, cx);
         div()
             .size_full()
@@ -1117,11 +1129,7 @@ impl Board {
                         .min_w_0()
                         .child(self.progress(Some(&zone), live, cx).mt_0()),
                 )
-                .child(
-                    self.loudness(Some(&zone), live, cx)
-                        .w(px(190.))
-                        .flex_none(),
-                ),
+                .child(self.loudness(Some(&zone), live, cx).w(px(190.)).flex_none()),
         )
     }
 
