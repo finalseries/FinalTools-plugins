@@ -164,14 +164,14 @@ impl Default for DiskReader {
 impl DiskReader {
     pub fn read(&mut self, disk: &Plugged, numbers: &Numbers, gap: Duration) -> Result<Disk, Lack> {
         let device = Device::open(&disk.path).inspect_err(|_| self.before = None)?;
-        let read = self.look(&device, gap);
+        let read = self.look(&device, &disk.path, gap);
         if let Fixed::Known(number) = self.number {
             numbers.set(disk, number);
         }
         Ok(read)
     }
 
-    fn look(&mut self, disk: &impl Asked, gap: Duration) -> Disk {
+    fn look(&mut self, disk: &impl Asked, path: &str, gap: Duration) -> Disk {
         let power = disk.power();
         let rates = match power.is_on() {
             Ok(()) => {
@@ -186,7 +186,7 @@ impl DiskReader {
                     })
                 });
                 self.size.ask(woke, || disk.size());
-                self.rates(super::read("disks", || disk.performance()), gap)
+                self.rates(super::read("disks", path, || disk.performance()), gap)
             }
             Err(lack) => {
                 self.slept |= power == Power::Asleep;
@@ -310,7 +310,7 @@ impl VolumeReader {
     }
 
     pub fn read(&mut self) -> Result<Space, Lack> {
-        let free = super::read("volumes", || self.free());
+        let free = super::read("volumes", &self.volume.clone(), || self.free());
         if let Err(Lack::Asleep) = free {
             self.slept = true;
         }
@@ -405,7 +405,7 @@ mod tests {
         /// A second later. What it was asked but its performance.
         fn look(&self, reader: &mut DiskReader) -> (Disk, Vec<&'static str>) {
             self.at.set(self.at.get() + 1000);
-            let disk = reader.look(self, GAP);
+            let disk = reader.look(self, "", GAP);
             let mut asked = self.asked.take();
             let count = asked.len();
             asked.retain(|a| *a != "performance");

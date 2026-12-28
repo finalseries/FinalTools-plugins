@@ -86,6 +86,7 @@ words! {
     /// Said before a text that could be taken for one of this program's own.
     OUTSIDE_PLAIN = "原文：{}";
     OUTSIDE_MARKED = "含 {} 个记号：{}";
+    OUTSIDE_MARKED_AT = "含 {} 个记号，是第 {} 个字：{}";
     OUTSIDE_CUT = "{}，已截短";
 
     // What the values are.
@@ -349,7 +350,9 @@ mod tests {
                     && !path.ends_with("words.rs")
                     && !path.ends_with("tests.rs")
                 {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("\r\n", "\n");
                     // What tests say is not seen by anybody.
                     let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                     let wide = |l: &&str| l.chars().any(|c| ('\u{3000}'..='\u{ffef}').contains(&c));

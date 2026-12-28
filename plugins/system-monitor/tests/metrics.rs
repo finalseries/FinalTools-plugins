@@ -8,7 +8,7 @@
 
 mod sample;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -16,11 +16,12 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use sample::{again, Made, Sample, NO_WINDOW};
+use sample::{again, Grandchild, Made, Sample, NO_WINDOW};
 use system_monitor::metrics::details::About;
 use system_monitor::metrics::hub::Hub;
 use system_monitor::metrics::identity::{Checker, Sequence, Verdict};
 use system_monitor::metrics::processes::{parent, List, Process};
+use system_monitor::metrics::sys::plug;
 use system_monitor::source::{Lack, Shown};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::ProcessStatus::*;
@@ -191,7 +192,10 @@ fn a_number_given_again_is_of_another_process() {
             let after = find(&list, before.id.pid).expect("the second");
             assert!(!after.id.is(&before.id));
             assert_ne!(after.id.created, before.id.created);
-            assert_ne!(after.id.sequence, before.id.sequence);
+            // A Windows without them has none for either.
+            if before.id.sequence != Sequence::Unsupported {
+                assert_ne!(after.id.sequence, before.id.sequence);
+            }
             assert_eq!(after.name, before.name);
             assert_eq!(
                 (after.processor, after.moved),
@@ -248,6 +252,10 @@ fn what_cannot_be_read_is_never_the_same() {
         wishes.unwish("created-hidden");
         assert!(watch.find(pid).unwrap().id.is(&known.id));
 
+        if known.id.sequence == Sequence::Unsupported {
+            println!("this Windows has no sequence numbers");
+            return;
+        }
         // Without its number it stays the same to look at, and nothing may be done to it.
         wishes.wish_with("sequence-hidden", &pid.to_string());
         let first = watch.find(pid).unwrap();
@@ -276,8 +284,8 @@ fn a_parent_is_not_whoever_has_its_number() {
         let list = watch.list();
         let find = |list: &List, pid| list.all.iter().find(|p| p.id.pid == pid).cloned();
         // Each is let go of: a number is not given again while somebody holds its process.
-        let ends = |(sample, child): (Sample, u32)| {
-            let of = find(&list, child).unwrap();
+        let ends = |(sample, child): (Sample, Grandchild)| {
+            let of = find(&list, child.id()).unwrap();
             assert_eq!(parent(&of, &list.all).map(|p| p.id.pid), Some(sample.id()));
             (sample.id(), child)
         };
@@ -285,7 +293,7 @@ fn a_parent_is_not_whoever_has_its_number() {
         watch.updates(2);
         let list = watch.list();
         for (_, child) in &first {
-            assert!(parent(&find(&list, *child).unwrap(), &list.all).is_none());
+            assert!(parent(&find(&list, child.id()).unwrap(), &list.all).is_none());
         }
         let numbers: Vec<_> = first.iter().map(|(pid, _)| *pid).collect();
         let second = again(&numbers, 1, SECOND * 90);
@@ -293,16 +301,12 @@ fn a_parent_is_not_whoever_has_its_number() {
         watch.updates(2);
         let list = watch.list();
         for (pid, child) in &first {
-            let of = find(&list, *child).unwrap();
+            let of = find(&list, child.id()).unwrap();
             assert_eq!(of.parent, *pid);
             assert!(parent(&of, &list.all).is_none());
             if second.iter().any(|s| s.id() == *pid) {
                 assert!(find(&list, *pid).is_some());
             }
-            let end = Command::new("taskkill")
-                .args(["/f", "/pid", &child.to_string()])
-                .output();
-            assert!(end.unwrap().status.success());
         }
     });
 }
@@ -398,6 +402,21 @@ fn values(hub: &Hub, now: Instant) -> BTreeMap<String, Shown<f64>> {
     all
 }
 
+/// Why there is nothing of this source on this computer, if its list was read and that is all.
+fn is_without(source: &str, hub: &Hub, now: Instant) -> Option<&'static str> {
+    match source {
+        "network" => {
+            let networks = hub.network.shown(now).value()?;
+            networks.each.is_empty().then_some("no network interface")
+        }
+        "cards" => Some(match hub.cards(now).value()?.is_empty() {
+            true => "no card",
+            false => "no card that is awake and says something",
+        }),
+        _ => None,
+    }
+}
+
 /// The names of the values that hang on a source.
 fn hangs_on(source: &str) -> &'static [&'static str] {
     match source {
@@ -462,8 +481,13 @@ fn fails(source: &str, wishes: &Wishes) {
     };
     watch.updates(4);
     watch.updates(1);
+    let was = values(&watch.hub, Instant::now());
     let usual = there(&watch.hub, Instant::now());
-    assert!(usual.iter().any(|n| depends(n)), "{source}: {usual:?}");
+    if !usual.iter().any(|n| depends(n)) {
+        let why = is_without(source, &watch.hub, Instant::now());
+        println!("{source}: not checked, {}", why.expect("something of it"));
+        return;
+    }
     assert!(usual.iter().any(|n| !depends(n)));
     // Both change by themselves: a card falls asleep, a disk is waited for.
     // Titles have only half a second, which other work on this computer can take.
@@ -555,12 +579,25 @@ fn fails(source: &str, wishes: &Wishes) {
                     assert!(*share >= 0. && *share < 1e13, "{name}: {share}");
                 }
             }
-            // The cards may have fallen asleep meanwhile.
+            // The cards may have fallen asleep meanwhile. Nothing else may be the matter with one that was not before.
+            let cards = all
+                .iter()
+                .filter(|(n, _)| n.starts_with("card") && *n != "card of process");
+            let is_as_before = |n: &String, v| was.get(n) == Some(v);
+            let is_back =
+                |v: &Shown<f64>| matches!(v, Shown::Value(_) | Shown::Unavailable(Lack::Asleep));
+            let is_any = cards.clone().any(|(_, v)| matches!(v, Shown::Value(_)));
+            let used = all.get("card of process");
+            let has_cards = !hangs_on(source).iter().any(|s| s.contains("card"))
+                || cards.clone().all(|(n, v)| is_back(v) || is_as_before(n, v))
+                    && (!is_any || matches!(used, Some(Shown::Value(_))));
             let must = usual
                 .iter()
                 .filter(|n| depends(n) && !n.starts_with("card"));
-            must.into_iter()
-                .all(|n| matches!(all.get(n), Some(Shown::Value(_))))
+            has_cards
+                && must
+                    .into_iter()
+                    .all(|n| matches!(all.get(n), Some(Shown::Value(_))))
         });
         println!("{source} {how}: missing after {after:?}, back after {back:?}");
     }
@@ -576,9 +613,7 @@ fn never_two_at_once(source: &str, wishes: &Wishes) {
         let of = (parts[1].to_owned(), parts[3].to_owned());
         match parts[2] {
             "begins" => assert!(open.insert(of), "{source}: {line}"),
-            _ => {
-                open.remove(&of);
-            }
+            _ => assert!(open.remove(&of), "{source}: {line}"),
         }
         count += 1;
     }
@@ -711,19 +746,21 @@ fn details_fail(wish: &str, wishes: &Wishes) {
         SECOND * 4
     };
     let back = watch.until(limit, wish, |hub, now| {
-        state(hub, now).0 == Shown::Value(())
+        let (details, file) = state(hub, now);
+        let of = if source == "files" { file } else { details };
+        of == Shown::Value(())
     });
     println!("{wish}: missing after {after:?}, back after {back:?}");
 }
 
 // --- 3. what disks are asked ---
 
-/// One line of asks.txt: the code and what comes after it.
-fn asks(wishes: &Wishes) -> Vec<(u128, String, String)> {
+/// One line of asks.txt: the thread that asked, the code and what comes after it, and the device.
+fn asks(wishes: &Wishes) -> Vec<(String, String, String)> {
     let of = |line: String| {
-        let (at, rest) = line.split_once(' ').unwrap();
+        let (thread, rest) = line.split_once(' ').unwrap();
         let (what, path) = rest.rsplit_once(' ').unwrap();
-        (at.parse().unwrap(), what.to_owned(), path.to_owned())
+        (thread.to_owned(), what.to_owned(), path.to_owned())
     };
     wishes.said("asks.txt").into_iter().map(of).collect()
 }
@@ -737,6 +774,34 @@ const ONCE: [&str; 5] = [
 ];
 const OFTEN: [&str; 2] = ["00070020", "00000000"];
 
+/// Since its last question the thread has asked for the power of the disk, or of those the volume may be on.
+fn power_comes_first(asked: &[(String, String, String)]) {
+    let disks = plug::disks().unwrap();
+    let volumes = plug::volumes().unwrap();
+    let may_be_on = |path: &str| -> BTreeSet<String> {
+        let volume = volumes.iter().find(|v| path.ends_with(&v.device));
+        let volume = volume.unwrap_or_else(|| panic!("{path} is no volume"));
+        let on = plug::candidates(volume, &disks).into_iter();
+        on.map(|d| d.plugged.path.clone()).collect()
+    };
+    let mut on: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    for (thread, what, path) in asked {
+        let on = on.entry(thread).or_default();
+        let is_right = match what.as_str() {
+            "power" => {
+                on.insert(path.clone());
+                continue;
+            }
+            // Not known yet, so it is all of them.
+            "00560000" => may_be_on(path).is_subset(on),
+            "00000000" => !on.is_empty() && on.is_subset(&may_be_on(path)),
+            _ => on.contains(path),
+        };
+        assert!(is_right, "{what} {path}, after the power of {on:?}");
+        on.clear();
+    }
+}
+
 /// SM-REQ-329 and 330 as far as this program asks itself. What Windows sends for it is seen by DTrace alone.
 #[test]
 fn disks_are_asked_what_is_allowed_when_it_is() {
@@ -746,18 +811,13 @@ fn disks_are_asked_what_is_allowed_when_it_is() {
         watch.watch(SECOND * 6, |_, _| {});
         let first = asks(wishes);
         let mut count: HashMap<(String, String), u32> = HashMap::new();
-        let mut before = "";
         for (_, what, path) in &first {
             let is_known =
                 ONCE.contains(&what.as_str()) || OFTEN.contains(&what.as_str()) || what == "power";
             assert!(is_known, "{what} {path}");
-            assert!(
-                what == "power" || !before.is_empty(),
-                "asked before its power: {what} {path}"
-            );
-            before = what;
             *count.entry((what.clone(), path.clone())).or_default() += 1;
         }
+        power_comes_first(&first);
         let updates = watch.hub.updates();
         for ((what, path), count) in &count {
             if ONCE.contains(&what.as_str()) {
@@ -1263,7 +1323,8 @@ fn how_much_of_the_network_windows_counts() {
 #[ignore = "half of the processors for 80 seconds"]
 fn half_of_the_processors_is_half() {
     alone("half_of_the_processors_is_half", "", |wishes| {
-        let many = std::thread::available_parallelism().unwrap().get() / 2;
+        let all_of_them = std::thread::available_parallelism().unwrap().get();
+        let many = (all_of_them / 2).max(1);
         let sample = Sample::new(&format!("busy={many}"));
         for (every, long) in [(1, 30), (5, 45)] {
             let mut watch = Watch::new(SECOND * every);
@@ -1288,14 +1349,18 @@ fn half_of_the_processors_is_half() {
             });
             let mean = all.iter().sum::<f64>() / all.len() as f64;
             let real = (time(sample.id()) - before) / began.elapsed().as_secs_f64();
-            let real = real / (many * 2) as f64;
+            let real = real / all_of_them as f64;
             println!(
                 "every {every} s: {mean:.4} against {real:.4}, of {} readings, {all:.3?}",
                 all.len()
             );
             assert!((mean - real).abs() <= 0.02, "{mean} against {real}");
-            // Less may be so. More than half is what a late reading would look like.
-            assert!(all.iter().all(|a| *a < 0.55), "{all:?}");
+            // Otherwise it was not what is to be looked at.
+            let half = many as f64 / all_of_them as f64;
+            assert!(real > half * 0.7, "it had only {real} of {half}");
+            // Less may be so. More is what a late reading would look like.
+            let most = many as f64 / all_of_them as f64 + 0.05;
+            assert!(all.iter().all(|a| *a < most), "{all:?}");
         }
     });
 }

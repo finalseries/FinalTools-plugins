@@ -557,22 +557,35 @@ fn values_and_why_there_is_none_are_said_apart() {
         assert!(person.finds(&t(what)), "{}", t(what));
     }
     assert!(person.reacts_within(500));
+    let refused = match system_monitor::system::is_elevated() {
+        true => words::LACK_DENIED,
+        false => words::LACK_ADMINISTRATOR,
+    };
+    // How often the reason is there between two headings. Something else may have it by itself.
+    let count = |from: words::Word, to: words::Word, word| {
+        let things = person.things();
+        let at = |of: words::Word| things.iter().position(|t_| t_.name == t(of)).unwrap();
+        let part = &things[at(from)..at(to)];
+        part.iter().filter(|t| t.name.contains(&why(word))).count()
+    };
     for (wish, word) in [
-        ("processors-refused", words::LACK_ADMINISTRATOR),
+        ("processors-refused", refused),
         ("processors-fails", words::LACK_UNKNOWN),
         ("processors-odd", words::LACK_UNREASONABLE),
         ("processors-hangs", words::NO_ANSWER),
         ("power-asleep", words::LACK_ASLEEP),
         ("power-unknown", words::LACK_SLEEP_UNKNOWN),
     ] {
-        let was = person.finds(&why(word));
+        let count = || match wish.starts_with("processors") {
+            true => count(ALL_WHOLE, ALL_DISKS, word),
+            false => count(ALL_DISKS, ALL_NETWORK, word),
+        };
+        let was = count();
         place.wish(wish);
-        // A card may sleep, or not be known, by itself.
-        person.waits_for(&why(word), seconds(8));
+        until(wish, seconds(8), || (count() > was).then_some(()));
         place.unwish(wish);
-        if !was && wish.starts_with("processors") {
-            person.waits_without(&why(word), seconds(8));
-        }
+        let what = format!("the end of {wish}");
+        until(&what, seconds(8), || (count() == was).then_some(()));
     }
     place.wish("battery-unknown");
     person.waits_without(&t(words::NO_BATTERY), seconds(5));

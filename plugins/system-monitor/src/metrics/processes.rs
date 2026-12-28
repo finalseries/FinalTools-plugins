@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::identity::{Identity, Sequence};
 use super::outside::{Outside, LONG};
@@ -39,6 +39,24 @@ pub struct List {
 pub fn parent<'a>(of: &Process, all: &'a [Process]) -> Option<&'a Process> {
     let parent = all.iter().find(|p| p.id.pid == of.parent)?;
     of.id.has_parent(&parent.id).then_some(parent)
+}
+
+/// What a list says of a process that was in an earlier one.
+#[derive(Clone, Copy, Debug)]
+pub enum Found<'a> {
+    There(&'a Process),
+    /// It has ended, whoever has its number now.
+    Gone,
+    /// One has its number, and too little is known of it to say whether it is the same.
+    Unsure,
+}
+
+pub fn find<'a>(id: &Identity, all: &'a [Process]) -> Found<'a> {
+    match all.iter().find(|p| p.id.pid == id.pid) {
+        Some(process) if process.id.is(id) => Found::There(process),
+        Some(process) if !process.id.is_other(id) => Found::Unsure,
+        _ => Found::Gone,
+    }
 }
 
 /// Puts the numbers to the processes. They come from another list, so it was asked for before and after: one that is in
@@ -217,19 +235,56 @@ impl TitleReader {
     }
 
     fn read(&mut self) -> Titles {
+        // Both waits together are no longer than one.
+        let until = Instant::now() + Self::LIMIT;
+        let left = || until.saturating_duration_since(Instant::now());
         if self.is_asked {
             // Late as it is, it is of another list. The next may be asked for.
-            if self.answers.recv_timeout(Self::LIMIT).is_err() {
+            if self.answers.recv_timeout(left()).is_err() {
                 return Err(Lack::NoAnswer);
             }
         }
         self.is_asked = self.asks.send(()).is_ok();
-        match self.answers.recv_timeout(Self::LIMIT) {
+        match self.answers.recv_timeout(left()) {
             Ok(titles) => {
                 self.is_asked = false;
                 titles
             }
             Err(_) => Err(Lack::NoAnswer),
+        }
+    }
+}
+
+/// Who was there before the titles were read.
+enum Before {
+    Numbers(HashMap<u32, u64>),
+    /// When each began, where Windows does not say its numbers.
+    Times(HashMap<u32, u64>),
+}
+
+impl Before {
+    fn read() -> Result<Before, Lack> {
+        Ok(match list::sequences()? {
+            Sequences::Of(numbers) => Before::Numbers(numbers),
+            Sequences::Unsupported | Sequences::Refused => {
+                let all = list::processes()?.0.into_iter();
+                Before::Times(all.map(|p| (p.pid, p.created)).collect())
+            }
+        })
+    }
+
+    /// What is to be shown in the place of a title that may be of the one that had the number before. None when it is
+    /// its own.
+    fn instead(&self, id: &Identity) -> Option<Shown<Outside>> {
+        let (all, own) = match (self, id.sequence) {
+            (Before::Numbers(all), Sequence::Known(own)) => (all, Some(own)),
+            // This one alone does not say it, and nothing else was looked at.
+            (Before::Numbers(_), _) => return Some(Shown::Unavailable(Lack::Unknown)),
+            (Before::Times(all), _) => (all, id.created),
+        };
+        match own {
+            None => Some(Shown::Unavailable(Lack::Unknown)),
+            Some(own) => (all.get(&id.pid) != Some(&own)).then_some(Shown::Reading),
         }
     }
 }
@@ -244,7 +299,7 @@ impl Default for Reader {
     fn default() -> Reader {
         Reader {
             table: Table::default(),
-            titles: TitleReader::new(|| super::read("titles", title::titles)),
+            titles: TitleReader::new(|| super::read("titles", "", title::titles)),
             own_session: None,
         }
     }
@@ -253,9 +308,9 @@ impl Default for Reader {
 impl Reader {
     pub fn read(&mut self, gap: Duration) -> Result<List, Lack> {
         let mut titles = Err(Lack::Unknown);
-        let mut before = Sequences::Unsupported;
-        let read = super::read("processes", || {
-            before = list::sequences()?;
+        let mut before = Before::Times(HashMap::new());
+        let read = super::read("processes", "", || {
+            before = Before::read()?;
             titles = self.titles.read();
             all()
         });
@@ -271,14 +326,10 @@ impl Reader {
             .table
             .take(list, taken, gap, count, self.own_session, &titles);
         // One that was not there before the titles were read could have been given another's.
-        if let Sequences::Of(before) = before {
-            let is_new = |id: &Identity| match id.sequence {
-                Sequence::Known(n) => before.get(&id.pid) != Some(&n),
-                _ => false,
-            };
-            for process in all.iter_mut().filter(|p| is_new(&p.id)) {
-                if matches!(process.title, Shown::Value(_)) {
-                    process.title = Shown::Reading;
+        for process in &mut all {
+            if matches!(process.title, Shown::Value(_)) {
+                if let Some(instead) = before.instead(&process.id) {
+                    process.title = instead;
                 }
             }
         }
@@ -453,6 +504,48 @@ mod tests {
         }
         drop(go);
         assert!(reader.read().is_ok());
+    }
+
+    #[test]
+    fn an_old_answer_and_a_new_one_are_waited_for_no_longer_than_one() {
+        let (go, wait) = channel::<Duration>();
+        let wait = std::sync::Mutex::new(wait);
+        let mut reader = TitleReader::new(move || {
+            std::thread::sleep(wait.lock().unwrap().recv().unwrap());
+            Ok(HashMap::new())
+        });
+        go.send(Duration::from_millis(850)).unwrap();
+        go.send(Duration::from_secs(2)).unwrap();
+        assert_eq!(reader.read(), Err(Lack::NoAnswer));
+        let began = Instant::now();
+        assert_eq!(reader.read(), Err(Lack::NoAnswer));
+        assert!(began.elapsed() < Duration::from_millis(700));
+    }
+
+    #[test]
+    fn a_title_is_only_of_one_that_was_there_before() {
+        let id = |created, sequence| Identity {
+            pid: 7,
+            created,
+            sequence,
+        };
+        let new = Some(Shown::Reading);
+        let unsure = Some(Shown::Unavailable(Lack::Unknown));
+        let numbers = Before::Numbers(HashMap::from([(7, 5)]));
+        assert_eq!(numbers.instead(&id(Some(1), Known(5))), None);
+        assert_eq!(numbers.instead(&id(Some(1), Known(6))), new);
+        assert_eq!(numbers.instead(&id(Some(1), Unread)), unsure);
+        // Without numbers it goes by the time each began.
+        let times = Before::Times(HashMap::from([(7, 1)]));
+        for sequence in [Unsupported, Unread] {
+            assert_eq!(times.instead(&id(Some(1), sequence)), None);
+            assert_eq!(times.instead(&id(Some(2), sequence)), new);
+            assert_eq!(times.instead(&id(None, sequence)), unsure);
+        }
+        assert_eq!(
+            Before::Times(HashMap::new()).instead(&id(Some(1), Unread)),
+            new
+        );
     }
 
     #[test]

@@ -18,16 +18,17 @@ use crate::source::Lack;
 
 /// All readings go through here, by the name of their source: a build for tests can have each of them fail.
 #[cfg(not(feature = "trial"))]
-fn read<T>(_: &'static str, read: impl FnOnce() -> Result<T, Lack>) -> Result<T, Lack> {
+fn read<T>(_: &'static str, _: &str, read: impl FnOnce() -> Result<T, Lack>) -> Result<T, Lack> {
     read()
 }
 
 #[cfg(feature = "trial")]
 fn read<T: Counters>(
     name: &'static str,
+    of: &str,
     read: impl FnOnce() -> Result<T, Lack>,
 ) -> Result<T, Lack> {
-    crate::trial::meddle(name, read)
+    crate::trial::meddle(name, of, read)
 }
 
 /// The numbers in a reading that count up, for a test to set them wrong. One that has none is refused as a whole then.

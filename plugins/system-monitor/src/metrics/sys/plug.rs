@@ -201,7 +201,18 @@ pub fn volumes() -> Result<Vec<Volume>, Lack> {
 }
 
 pub fn is_on_a_disk(device: &str) -> bool {
-    device.starts_with(r"\Device\Harddisk")
+    let Some(name) = device.strip_prefix(r"\Device\") else {
+        return false;
+    };
+    let parts: Vec<&str> = name.split('\\').collect();
+    match parts[..] {
+        [volume] => volume
+            .strip_prefix("HarddiskVolume")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())),
+        // Of a dynamic disk: its group and its name.
+        ["HarddiskDmVolumes", group, volume] => !group.is_empty() && !volume.is_empty(),
+        _ => false,
+    }
 }
 
 /// Those of `disks` the volume seems to be on, by its name alone. Without a hint it may be any.
@@ -322,11 +333,18 @@ mod tests {
     #[test]
     fn only_a_disk_of_this_computer_is_one() {
         assert!(is_on_a_disk(r"\Device\HarddiskVolume3"));
+        assert!(is_on_a_disk(
+            r"\Device\HarddiskDmVolumes\PhysicalDmVolumes\Volume1"
+        ));
         for other in [
             r"\Device\LanmanRedirector\;Z:0\server\share",
             r"\Device\Mup\server\share",
             r"\??\C:\folder",
             r"\Device\CdRom0",
+            r"\Device\HarddiskVolume3\folder",
+            r"\Device\HarddiskVolume3\",
+            r"\Device\HarddiskDmVolumes\PhysicalDmVolumes\Volume1\folder",
+            r"\Device\HarddiskVolumeShadowCopy1",
         ] {
             assert!(!is_on_a_disk(other));
         }

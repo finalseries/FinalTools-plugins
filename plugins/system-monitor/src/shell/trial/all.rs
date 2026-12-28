@@ -14,7 +14,7 @@ use crate::metrics::details::{About, Details};
 use crate::metrics::hub::Hub;
 use crate::metrics::identity::{Identity, Sequence};
 use crate::metrics::outside::Outside;
-use crate::metrics::processes::{parent, Process};
+use crate::metrics::processes::{find, parent, Found, Process};
 use crate::metrics::rate::Sum;
 use crate::settings::{INTERVAL, SECONDS};
 use crate::source::{Lack, Shown};
@@ -34,11 +34,11 @@ fn interval(shell: &Shell) -> Duration {
     Duration::from_secs(SECONDS[shell.settings.value(INTERVAL)])
 }
 
-/// Every 50 ms, and when something has come. The hub is there as long as its page is.
+/// Every 50 ms, and when something has come. Nothing is asked while another page is shown; but the hub stays, since a
+/// source that hangs would do so for good and a new one beside it.
 pub fn look(shell: &mut Shell, now: Instant, cx: &mut Context<Shell>) {
     let interval = interval(shell);
     if shell.page != Page::All {
-        shell.trial.all = All::default();
         return;
     }
     let mail = shell.mail.clone();
@@ -64,7 +64,7 @@ pub fn look(shell: &mut Shell, now: Instant, cx: &mut Context<Shell>) {
             all.has_ended = false;
         }
         if let Some(chosen) = &all.chosen {
-            all.has_ended = !list.all.iter().any(|p| p.id.is(chosen));
+            all.has_ended |= matches!(find(chosen, &list.all), Found::Gone);
         }
     }
     cx.notify();
@@ -364,24 +364,23 @@ impl Shell {
         };
         let mut lines: Vec<Line> = vec![(own::ALL_ID.text(), self.identity("chosen", &id))];
         let list = hub.processes.shown(now);
-        let process = list.and_then(|l| {
-            let of = l.all.iter().find(|p| p.id.is(&id));
-            of.map_or(Shown::Unavailable(Lack::NotProvided), |p| {
-                Shown::Value((p, l))
-            })
-        });
-        let (process, list) = match process {
-            Shown::Value(of) => of,
-            _ if self.trial.all.has_ended => {
-                lines.push(("".into(), self.state("ended".into(), own::ALL_ENDED.text())));
+        let found = list.map(|l| (find(&id, &l.all), l));
+        let instead = match found {
+            _ if self.trial.all.has_ended => Err(own::ALL_ENDED),
+            Shown::Value((Found::There(process), list)) => Ok((process, list)),
+            Shown::Value((Found::Gone, _)) => Err(own::ALL_ENDED),
+            Shown::Value((Found::Unsure, _)) => Err(words::UNSURE),
+            other => {
+                let why = self.shown("ended", other, |_, _, _| unreachable!());
+                lines.push(("".into(), why));
                 let card = self.lines("all-chosen", own::ALL_CHOSEN, lines);
                 return card.into_any_element();
             }
-            other => {
-                lines.push((
-                    "".into(),
-                    self.shown("ended", other, |_, _, _| unreachable!()),
-                ));
+        };
+        let (process, list) = match instead {
+            Ok(of) => of,
+            Err(word) => {
+                lines.push(("".into(), self.state("ended".into(), word.text())));
                 let card = self.lines("all-chosen", own::ALL_CHOSEN, lines);
                 return card.into_any_element();
             }

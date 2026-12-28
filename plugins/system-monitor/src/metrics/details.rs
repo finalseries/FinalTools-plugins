@@ -1,10 +1,11 @@
 //! What there is to know of one process beyond the list, and what its program's file says. Each is asked once for a
 //! process, on a thread of its own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::identity::Identity;
@@ -18,14 +19,66 @@ use crate::source::{Lack, Shown, LIMIT};
 
 /// Answers questions one after the other, and keeps the answers.
 pub struct Worker<K, V> {
-    asks: Sender<K>,
-    answers: Receiver<(K, V)>,
+    queue: Arc<Queue<K>>,
+    answers: Receiver<(K, u64, V)>,
     all: HashMap<K, State<V>>,
+    /// How many questions there were. Each has its own number: an answer to an old one is none to the next.
+    count: u64,
 }
 
 struct State<V> {
-    asked: Option<Instant>,
+    asked: Option<(Instant, u64)>,
     is: Option<V>,
+    /// It was too late when it was last looked at.
+    was_late: bool,
+}
+
+impl<V> State<V> {
+    fn is_late(&self, now: Instant) -> bool {
+        self.asked
+            .is_some_and(|(asked, _)| now.saturating_duration_since(asked) >= LIMIT)
+    }
+}
+
+/// What is still to be asked. It is never longer than what is wanted, however long one answer takes.
+struct Queue<K> {
+    waiting: Mutex<Waiting<K>>,
+    more: Condvar,
+}
+
+struct Waiting<K> {
+    all: VecDeque<(K, u64)>,
+    is_closed: bool,
+}
+
+impl<K> Queue<K> {
+    fn with<T>(&self, to: impl FnOnce(&mut Waiting<K>) -> T) -> T {
+        to(&mut self.waiting.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The next one, once there is one. None when nobody asks any more.
+    fn next(&self) -> Option<(K, u64)> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if waiting.is_closed {
+                return None;
+            }
+            if let Some(next) = waiting.all.pop_front() {
+                return Some(next);
+            }
+            waiting = self
+                .more
+                .wait(waiting)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl<K, V> Drop for Worker<K, V> {
+    fn drop(&mut self) {
+        self.queue.with(|waiting| waiting.is_closed = true);
+        self.queue.more.notify_one();
+    }
 }
 
 impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worker<K, V> {
@@ -35,30 +88,36 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
         instead: impl Fn() -> V + Send + 'static,
         wake: impl Fn() + Send + 'static,
     ) -> Worker<K, V> {
-        let (asks, asked) = channel::<K>();
+        let queue = Arc::new(Queue {
+            waiting: Mutex::new(Waiting {
+                all: VecDeque::new(),
+                is_closed: false,
+            }),
+            more: Condvar::new(),
+        });
         let (tell, answers) = channel();
+        let asked = queue.clone();
         std::thread::spawn(move || {
-            let mut next = asked.recv().ok();
             let mut woke: Option<Instant> = None;
-            while let Some(of) = next {
+            while let Some((of, number)) = asked.next() {
                 let is = catch_unwind(AssertUnwindSafe(|| answer(&of)));
-                if tell.send((of, is.unwrap_or_else(|_| instead()))).is_err() {
+                let is = is.unwrap_or_else(|_| instead());
+                if tell.send((of, number, is)).is_err() {
                     return;
                 }
-                next = asked.try_recv().ok();
                 // Hundreds are asked about at once: whoever waits does not have to look at each by itself.
                 let is_long = |woke: Instant| woke.elapsed() > Duration::from_millis(100);
-                if next.is_none() || woke.is_none_or(is_long) {
+                if asked.with(|waiting| waiting.all.is_empty()) || woke.is_none_or(is_long) {
                     wake();
                     woke = Some(Instant::now());
                 }
-                next = next.or_else(|| asked.recv().ok());
             }
         });
         Worker {
-            asks,
+            queue,
             answers,
             all: HashMap::new(),
+            count: 0,
         }
     }
 
@@ -71,6 +130,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
         now: Instant,
     ) {
         let mut before = std::mem::take(&mut self.all);
+        let mut new = Vec::new();
         for of in all {
             if self.all.contains_key(&of) {
                 continue;
@@ -78,12 +138,22 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
             let mut state = before.remove(&of).unwrap_or(State {
                 asked: None,
                 is: None,
+                was_late: false,
             });
             if state.asked.is_none() && state.is.as_ref().is_none_or(&is_due) {
-                state.asked = self.asks.send(of.clone()).is_ok().then_some(now);
+                self.count += 1;
+                state.asked = Some((now, self.count));
+                new.push((of.clone(), self.count));
             }
             self.all.insert(of, state);
         }
+        self.queue.with(|waiting| {
+            if !before.is_empty() {
+                waiting.all.retain(|(of, _)| self.all.contains_key(of));
+            }
+            waiting.all.extend(new);
+        });
+        self.queue.more.notify_one();
     }
 
     /// Whether it was wanted the last time.
@@ -94,21 +164,34 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
     /// Asks once more about one whose answer may be another by now.
     pub fn again(&mut self, of: &K, now: Instant) {
         if let Some(state) = self.all.get_mut(of).filter(|s| s.asked.is_none()) {
-            state.asked = self.asks.send(of.clone()).is_ok().then_some(now);
+            self.count += 1;
+            state.asked = Some((now, self.count));
+            let next = (of.clone(), self.count);
+            self.queue.with(|waiting| waiting.all.push_back(next));
+            self.queue.more.notify_one();
         }
     }
 
-    /// Takes in what has come. Whether anything is another than it was: what was refused mostly is again.
-    pub fn look(&mut self) -> bool {
+    /// Takes in what has come, and what is late by now. Whether anything else is to be shown than before: what was refused
+    /// mostly is again.
+    pub fn look(&mut self, now: Instant) -> bool {
         let mut any = false;
-        while let Ok((of, is)) = self.answers.try_recv() {
-            if let Some(state) = self.all.get_mut(&of) {
-                any |= state.is.as_ref() != Some(&is);
+        while let Ok((of, number, is)) = self.answers.try_recv() {
+            let state = self.all.get_mut(&of);
+            let is_its = |s: &&mut State<V>| s.asked.is_some_and(|(_, own)| own == number);
+            if let Some(state) = state.filter(is_its) {
+                any |= state.was_late || state.is.as_ref() != Some(&is);
                 *state = State {
                     asked: None,
                     is: Some(is),
+                    was_late: false,
                 };
             }
+        }
+        for state in self.all.values_mut() {
+            let is_late = state.is_late(now);
+            any |= is_late != state.was_late;
+            state.was_late = is_late;
         }
         any
     }
@@ -116,11 +199,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
     pub fn shown(&self, of: &K, now: Instant) -> Shown<&V> {
         match self.all.get(of) {
             // What is known already stays while it is asked again, as long as that takes no longer than it may.
-            Some(State {
-                asked: Some(asked), ..
-            }) if now.saturating_duration_since(*asked) >= LIMIT => {
-                Shown::Unavailable(Lack::NoAnswer)
-            }
+            Some(state) if state.is_late(now) => Shown::Unavailable(Lack::NoAnswer),
             Some(State { is: Some(is), .. }) => Shown::Value(is),
             _ => Shown::Reading,
         }
@@ -128,7 +207,7 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
 
     /// When the first of those that were asked is late.
     pub fn changes_at(&self, now: Instant) -> Option<Instant> {
-        let late = self.all.values().filter_map(|s| Some(s.asked? + LIMIT));
+        let late = self.all.values().filter_map(|s| Some(s.asked?.0 + LIMIT));
         late.filter(|late| *late > now).min()
     }
 }
@@ -202,7 +281,7 @@ pub struct DetailReader {
 
 impl DetailReader {
     pub fn read(&mut self, id: &Identity) -> Details {
-        super::read("details", || self.ask(id)).unwrap_or_else(Details::lacking)
+        super::read("details", "", || self.ask(id)).unwrap_or_else(Details::lacking)
     }
 
     fn ask(&mut self, id: &Identity) -> Result<Details, Lack> {
@@ -282,7 +361,7 @@ pub fn about(path: &[u16], power: impl Fn(&str) -> device::Power) -> About {
         device::Power::Unknown => return About::Left(Unread::SleepUnknown),
         device::Power::On => {}
     }
-    match super::read("files", || Ok(file::open(path))) {
+    match super::read("files", "", || Ok(file::open(path))) {
         Ok(Ok(file)) => About::Said(program::claims(&file)),
         Ok(Err(NotRead::Left(why))) => About::Left(why),
         Ok(Err(NotRead::Lack(lack))) | Err(lack) => About::Unavailable(lack),
@@ -331,12 +410,12 @@ mod tests {
             of * 10 + count.get()
         };
         let mut worker = Worker::new(answer, || 0, move || woken.send(()).unwrap());
+        let start = Instant::now();
         let next = |worker: &mut Worker<u32, u32>| {
             go.send(()).unwrap();
             wake.recv().unwrap();
-            worker.look()
+            worker.look(start)
         };
-        let start = Instant::now();
         worker.want([1, 1], |_| false, start);
         worker.want([1, 2], |_| false, start);
         assert_eq!(worker.shown(&1, start), Shown::Reading);
@@ -362,9 +441,56 @@ mod tests {
         while wake.try_recv().is_ok() {}
         // One that is gone by the time of its answer.
         worker.again(&2, start);
+        while !worker.queue.with(|w| w.all.is_empty()) {
+            std::thread::yield_now();
+        }
         worker.want([1], |_| false, start);
         assert!(!next(&mut worker));
         assert_eq!(worker.shown(&2, start), Shown::Reading);
+    }
+
+    #[test]
+    fn one_that_hangs_piles_up_nothing_and_its_late_answer_is_not_the_next_ones() {
+        let (go, wait) = channel::<()>();
+        let (woken, wake) = channel();
+        let count = Cell::new(0);
+        let answer = move |_: &u32| {
+            let _ = wait.recv();
+            count.set(count.get() + 1);
+            count.get()
+        };
+        let mut worker = Worker::new(
+            answer,
+            || 0,
+            move || {
+                let _ = woken.send(());
+            },
+        );
+        let start = Instant::now();
+        worker.want([0], |_| false, start);
+        // It is being asked and does not answer, while others come and go.
+        while !worker.queue.with(|w| w.all.is_empty()) {
+            std::thread::yield_now();
+        }
+        for n in 1..1000 {
+            worker.want([n], |_| false, start);
+        }
+        assert_eq!(worker.queue.with(|w| w.all.len()), 1);
+        // The first is there again, and what comes now was asked of the one before.
+        worker.want([0], |_| false, start + LIMIT / 2);
+        go.send(()).unwrap();
+        wake.recv().unwrap();
+        assert!(!worker.look(start));
+        assert_eq!(worker.shown(&0, start), Shown::Reading);
+        let late = start + LIMIT / 2 + LIMIT;
+        assert_eq!(worker.changes_at(start), Some(late));
+        // Being late is something new, and so is an answer after that although it says the same.
+        assert!(worker.look(late));
+        assert!(!worker.look(late));
+        go.send(()).unwrap();
+        wake.recv().unwrap();
+        assert!(worker.look(late));
+        assert_eq!(worker.shown(&0, late), Shown::Value(&2));
     }
 
     #[test]

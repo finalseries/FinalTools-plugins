@@ -118,14 +118,19 @@ impl<T: Send + 'static> Source<T> {
         }
     }
 
-    /// From now on it is asked that often.
-    pub fn every(&mut self, interval: Duration) {
+    /// From now on it is asked that often. What was too old by then does not become good again.
+    pub fn every(&mut self, interval: Duration, now: Instant) {
+        if self.old_at().is_some_and(|old| now >= old) {
+            self.shown = Shown::Unavailable(Lack::NoAnswer);
+            // So that the next look tells of it.
+            self.was_late = true;
+        }
         self.longest = self.longest.max(interval);
     }
 
     /// Asks, unless it still has to answer. The next question comes `interval` later.
     pub fn ask(&mut self, now: Instant, interval: Duration) {
-        self.every(interval);
+        self.every(interval, now);
         if self.asked.is_none() && self.asks.send(self.longest + LIMIT).is_ok() {
             self.asked = Some(now);
             self.longest = interval;
@@ -136,11 +141,15 @@ impl<T: Send + 'static> Source<T> {
         self.asked.is_some()
     }
 
-    /// When what is shown becomes too old by itself, if it does.
+    /// When the value there is becomes too old.
+    fn old_at(&self) -> Option<Instant> {
+        matches!(self.shown, Shown::Value(_)).then(|| self.read + self.longest + LIMIT)
+    }
+
+    /// When something is to be shown as missing although nothing comes.
     fn late_at(&self) -> Option<Instant> {
         let asked = self.asked.map(|asked| asked + LIMIT);
-        let old = matches!(self.shown, Shown::Value(_)).then(|| self.read + self.longest + LIMIT);
-        asked.into_iter().chain(old).min()
+        asked.into_iter().chain(self.old_at()).min()
     }
 
     /// What there is to be shown at this moment: it is never older than it may be, however long nobody has looked
@@ -247,6 +256,27 @@ mod tests {
     }
 
     #[test]
+    fn what_was_too_old_is_not_made_good_by_a_longer_interval() {
+        let (woken, wake) = channel();
+        let mut source = Source::new(|_| Ok(0), move || woken.send(()).unwrap());
+        source.ask(Instant::now(), EVERY);
+        wake.recv().unwrap();
+        source.look(Instant::now());
+        let old = source.read_at() + EVERY + LIMIT;
+        source.every(EVERY * 5, old);
+        assert_eq!(source.shown(old), Shown::Unavailable(Lack::NoAnswer));
+        assert!(source.look(old));
+        assert!(!source.look(old));
+        // One that is still good is so for longer.
+        source.ask(old, EVERY);
+        wake.recv().unwrap();
+        source.look(Instant::now());
+        let read = source.read_at();
+        source.every(EVERY * 5, read);
+        assert_eq!(source.shown(read + EVERY + LIMIT), Shown::Value(&0));
+    }
+
+    #[test]
     fn one_that_breaks_down_is_unavailable_and_can_come_back() {
         let (woken, wake) = channel();
         let mut n = 0;
@@ -276,7 +306,7 @@ mod tests {
             *source.shown(Instant::now()).value().unwrap()
         };
         assert_eq!(ask(&mut source, EVERY), EVERY + LIMIT);
-        source.every(EVERY * 5);
+        source.every(EVERY * 5, Instant::now());
         assert_eq!(ask(&mut source, EVERY), EVERY * 5 + LIMIT);
         assert_eq!(ask(&mut source, EVERY), EVERY + LIMIT);
         assert_eq!(ask(&mut source, EVERY * 2), EVERY * 2 + LIMIT);

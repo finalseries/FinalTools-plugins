@@ -152,22 +152,23 @@ fn waits_while(name: &str) {
     }
 }
 
-/// One reading of the source `name`, as the test wants it.
+/// One reading of the source `name`, as the test wants it. `of` is which one of several sources of that name it is.
 pub(crate) fn meddle<T: Counters>(
     name: &'static str,
+    of: &str,
     read: impl FnOnce() -> Result<T, Lack>,
 ) -> Result<T, Lack> {
-    let id = std::thread::current().id();
+    let of = if of.is_empty() { "-" } else { of };
     let is_noted = wants("reads");
     if is_noted {
-        say("reads.txt", &format!("{} {name} begins {id:?}", now()));
+        say("reads.txt", &format!("{} {name} begins {of}", now()));
     }
     let read = meddled(name, read);
     if is_noted {
         let how = read
             .as_ref()
             .map_or_else(|l| format!("{l:?}"), |_| "read".to_owned());
-        say("reads.txt", &format!("{} {name} ends {id:?} {how}", now()));
+        say("reads.txt", &format!("{} {name} ends {of} {how}", now()));
     }
     read
 }
@@ -214,7 +215,8 @@ fn meddled<T: Counters>(
         };
     }
     last.times += 1;
-    if is_zero && !std::mem::replace(&mut last.is_zero, is_zero) {
+    let was_zero = std::mem::replace(&mut last.is_zero, is_zero);
+    if is_zero && !was_zero {
         last.from = counters.iter().map(|c| **c).collect();
     }
     for (n, counter) in counters.iter_mut().enumerate() {
@@ -233,13 +235,18 @@ fn meddled<T: Counters>(
     Ok(read)
 }
 
+/// Who asks: each disk and each volume is asked by one thread.
+fn thread_id() -> ThreadId {
+    std::thread::current().id()
+}
+
 /// Before a disk is asked. The free space of a volume has the code 0 here.
 pub(crate) fn asks(path: &str, code: u32, property: Option<u32>) -> Result<(), Lack> {
     if wants("reads") {
         let property = property.map_or(String::new(), |p| format!(" {p}"));
         say(
             "asks.txt",
-            &format!("{} {code:08x}{property} {path}", now()),
+            &format!("{:?} {code:08x}{property} {path}", thread_id()),
         );
     }
     let is_asked_often = matches!(code, 0 | 0x0007_0020);
@@ -251,7 +258,7 @@ pub(crate) fn asks(path: &str, code: u32, property: Option<u32>) -> Result<(), L
 
 pub(crate) fn power(path: &str) -> Option<Power> {
     if wants("reads") {
-        say("asks.txt", &format!("{} power {path}", now()));
+        say("asks.txt", &format!("{:?} power {path}", thread_id()));
     }
     match (wants("power-asleep"), wants("power-unknown")) {
         (true, _) => Some(Power::Asleep),

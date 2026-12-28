@@ -52,7 +52,7 @@ impl CardReader {
         if self.is_software == Some(true) {
             return Ok(Load::of_software());
         }
-        let read = super::read("cards", || {
+        let read = super::read("cards", &card.plugged.path, || {
             // Before anything else is asked, every time.
             plug::power(card).is_on()?;
             let is_software = match self.is_software {
@@ -257,7 +257,11 @@ mod tests {
             let first = match reader.read(&card, &ids, GAP) {
                 Ok(first) => first,
                 Err(lack) => {
-                    assert_eq!(plug::power(&card).is_on(), Err(lack));
+                    // It sleeps, or Windows itself says nothing of it, as of the one a virtual computer has.
+                    let asked = plug::power(&card).is_on();
+                    let asked = asked.and_then(|()| card::is_software(&card));
+                    let asked = asked.and_then(|_| card::whole(&card));
+                    assert_eq!(asked.err(), Some(lack));
                     continue;
                 }
             };

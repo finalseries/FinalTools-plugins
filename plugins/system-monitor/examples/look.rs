@@ -1005,17 +1005,23 @@ fn agree(seconds: u64) {
                 counter
             };
             let (one, many) = (paths.map(add), network.map(add));
-            PdhCollectQueryData(query);
-            let (mut sums, mut count) = ([0_f64; 4], 0.);
-            let mut each: BTreeMap<String, [f64; 2]> = BTreeMap::new();
+            // The first is only what the next is compared with.
+            let is_there = |of: &PDH_FMT_COUNTERVALUE| of.CStatus <= PDH_CSTATUS_NEW_DATA;
+            let mut had = PdhCollectQueryData(query);
+            let mut one_by_one = [(); 4].map(|()| Vec::new());
+            let mut each: BTreeMap<String, [Vec<f64>; 2]> = BTreeMap::new();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(1));
-                PdhCollectQueryData(query);
-                count += 1.;
-                for (sum, counter) in sums.iter_mut().zip(one) {
+                let has = PdhCollectQueryData(query);
+                if std::mem::replace(&mut had, has) != 0 || has != 0 {
+                    continue;
+                }
+                for (all, counter) in one_by_one.iter_mut().zip(one) {
                     let mut value = PDH_FMT_COUNTERVALUE::default();
-                    if PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) == 0 {
-                        *sum += value.Anonymous.doubleValue;
+                    let said =
+                        PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value);
+                    if said == 0 && is_there(&value) {
+                        all.push(value.Anonymous.doubleValue);
                     }
                 }
                 for (n, counter) in many.iter().enumerate() {
@@ -1033,21 +1039,23 @@ fn agree(seconds: u64) {
                     let items = std::slice::from_raw_parts(all.as_ptr().cast(), items as usize);
                     for item in items {
                         let item: &PDH_FMT_COUNTERVALUE_ITEM_W = item;
-                        let name = item.szName.to_string().unwrap();
-                        each.entry(name).or_default()[n] += item.FmtValue.Anonymous.doubleValue;
+                        if is_there(&item.FmtValue) {
+                            let name = item.szName.to_string().unwrap();
+                            let value = item.FmtValue.Anonymous.doubleValue;
+                            each.entry(name).or_default()[n].push(value);
+                        }
                     }
                 }
             }
             PdhCloseQuery(query);
-            let each = each
-                .into_iter()
-                .map(|(name, of)| (name, of.map(|v| v / count)));
-            (sums.map(|s| s / count), each.collect::<BTreeMap<_, _>>())
+            (one_by_one, each)
         }
     });
     let (mut processors, mut memory) = (Vec::new(), Vec::new());
     let mut moved: BTreeMap<String, [Vec<f64>; 2]> = BTreeMap::new();
-    let mut last = (None, None, None, None);
+    let mut last = (None, None, None);
+    // Of each disk, when what was counted of it last was read.
+    let mut counted: BTreeMap<String, Instant> = BTreeMap::new();
     let mut total = 0.;
     read(seconds, |hub, now| {
         if last.0.replace(hub.processors.read_at()) != Some(hub.processors.read_at()) {
@@ -1072,8 +1080,15 @@ fn agree(seconds: u64) {
             }
         }
         let disks = hub.disks(now).value().unwrap_or_default();
-        let at = disks.iter().map(|d| d.read_at).max();
-        if at.is_some() && last.3.replace(at) != Some(at) {
+        let at: BTreeMap<_, _> = disks
+            .iter()
+            .map(|d| (d.of.path.clone(), d.read_at))
+            .collect();
+        if !at.keys().eq(counted.keys()) {
+            // Other disks: what comes next of each is the first of a new sum.
+            counted = at;
+        } else if !at.is_empty() && at.iter().all(|(of, at)| counted[of] != *at) {
+            counted = at;
             let of = moved.entry("all disks".into()).or_default();
             let sum = |part: fn(&Disk) -> Shown<f64>| {
                 let each = disks.iter().map(|d| d.shown.and_then(part).value());
@@ -1085,42 +1100,57 @@ fn agree(seconds: u64) {
     });
     stop.store(true, Ordering::Relaxed);
     let (one, each) = theirs.join().unwrap();
-    let mean = |all: &[f64]| all.iter().sum::<f64>() / all.len().max(1) as f64;
-    let ours = mean(&processors) * 100.;
-    println!(
-        "processors: {ours:.2}% against {:.2}%: {:+.2} points",
-        one[0],
-        ours - one[0]
-    );
-    let (ours, theirs) = (mean(&memory), total - one[1]);
-    let apart = (ours - theirs) / total * 100.;
-    println!("memory in use: {ours:.0} against {theirs:.0}: {apart:+.2}% of all");
-    let tell = |name: &str, ours: f64, theirs: f64| {
-        let apart = (ours - theirs) / theirs * 100.;
-        // Below 100 KB/s it does not count.
-        let word = if theirs < 1e5 {
-            "too little to compare"
-        } else {
-            ""
+    // None if there was nothing to take it from.
+    let mean = |all: &[f64]| (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64);
+    let count =
+        |ours: &[f64], theirs: &[f64]| format!("{} and {} samples", ours.len(), theirs.len());
+    let of = count(&processors, &one[0]);
+    match (mean(&processors), mean(&one[0])) {
+        (Some(ours), Some(theirs)) => {
+            let (ours, apart) = (ours * 100., ours * 100. - theirs);
+            println!("processors: {ours:.2}% against {theirs:.2}%: {apart:+.2} points, {of}");
+        }
+        _ => println!("processors: cannot be compared, {of}"),
+    }
+    let of = count(&memory, &one[1]);
+    match (mean(&memory), mean(&one[1])) {
+        (Some(ours), Some(free)) => {
+            let theirs = total - free;
+            let apart = (ours - theirs) / total * 100.;
+            println!("memory in use: {ours:.0} against {theirs:.0}: {apart:+.2}% of all, {of}");
+        }
+        _ => println!("memory in use: cannot be compared, {of}"),
+    }
+    let tell = |name: &str, ours: &[f64], theirs: &[f64]| {
+        let of = count(ours, theirs);
+        let (Some(ours), Some(theirs)) = (mean(ours), mean(theirs)) else {
+            println!("{name}: cannot be compared, {of}");
+            return;
         };
-        println!("{name}: {ours:.0} B/s against {theirs:.0}: {apart:+.2}% {word}");
+        // Below 100 KB/s it does not count.
+        if theirs < 1e5 {
+            println!("{name}: {ours:.0} B/s against {theirs:.0}: too little to compare, {of}");
+            return;
+        }
+        let apart = (ours - theirs) / theirs * 100.;
+        println!("{name}: {ours:.0} B/s against {theirs:.0}: {apart:+.2}%, {of}");
     };
     // The performance monitor writes some signs of the names otherwise.
     let plain = |name: &str| name.replace(|c: char| !c.is_alphanumeric(), "");
     for (name, [first, second]) in &moved {
         let theirs = match name.as_str() {
-            "all disks" => Some([one[2], one[3]]),
+            "all disks" => Some([&one[2], &one[3]]),
             _ => each
                 .iter()
                 .find(|(n, _)| plain(n) == plain(name))
-                .map(|(_, v)| *v),
+                .map(|(_, [a, b])| [a, b]),
         };
         let Some(theirs) = theirs else {
             println!("{name}: not in the performance monitor");
             continue;
         };
-        tell(&format!("{name}, in"), mean(first), theirs[0]);
-        tell(&format!("{name}, out"), mean(second), theirs[1]);
+        tell(&format!("{name}, in"), first, theirs[0]);
+        tell(&format!("{name}, out"), second, theirs[1]);
     }
 }
 

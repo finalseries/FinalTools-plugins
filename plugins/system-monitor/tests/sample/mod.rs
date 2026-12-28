@@ -47,12 +47,15 @@ impl Sample {
         sample
     }
 
-    /// One that has made another, and the number of that.
-    pub fn new_parent() -> (Sample, u32) {
+    /// One that has made another, and that.
+    pub fn new_parent() -> (Sample, Grandchild) {
         let sample = Sample::new("parent");
         let child = sample.said.split("child ").nth(1).unwrap();
         let child = child.split(' ').next().unwrap().parse().unwrap();
-        (sample, child)
+        // While the one that made it still holds it, so that the number is its.
+        // SAFETY: a call by value; the handle is closed once, by `Grandchild`.
+        let held = unsafe { OpenProcess(PROCESS_TERMINATE, false, child) }.unwrap();
+        (sample, Grandchild(held, child))
     }
 
     /// Reads what it says up to that.
@@ -82,6 +85,25 @@ impl Sample {
     }
 }
 
+/// A process made by a sample. It is ended by its handle: its number may be another's by then.
+pub struct Grandchild(HANDLE, u32);
+
+impl Grandchild {
+    pub fn id(&self) -> u32 {
+        self.1
+    }
+}
+
+impl Drop for Grandchild {
+    fn drop(&mut self) {
+        // SAFETY: the process is the test's own, and the handle is closed once.
+        unsafe {
+            let _ = TerminateProcess(self.0, 0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 impl Drop for Sample {
     fn drop(&mut self) {
         self.end();
@@ -103,7 +125,8 @@ pub fn does() {
     let does = std::env::var("SAMPLE").unwrap_or_default();
     let (does, with) = does.split_once('=').unwrap_or((&does, ""));
     match does {
-        "" => {}
+        // Run as a test, by somebody who runs all of them.
+        "" => return,
         "waits" => {
             ready();
             waits();
@@ -125,14 +148,18 @@ pub fn does() {
         "changes" => {
             ready();
             waits();
-            windows::core::link!("kernel32.dll" "system" fn GetCommandLineW() -> *mut u16);
-            // SAFETY: it is this process's own to write to, and stays as long as it was.
+            windows::core::link!("ntdll.dll" "system" fn RtlGetCurrentPeb() -> *mut PEB);
+            let line = "CHANGED by itself".encode_utf16().chain([0]);
+            let line: &mut [u16] = Vec::leak(line.collect());
+            let bytes = size_of_val(line) as u16;
+            // SAFETY: this process's own, which nobody else in it reads now; the new text is there until it ends.
             unsafe {
-                let line = GetCommandLineW();
-                "CHANGED"
-                    .encode_utf16()
-                    .enumerate()
-                    .for_each(|(n, c)| line.add(n).write(c));
+                let line_of = &raw mut (*(*RtlGetCurrentPeb()).ProcessParameters).CommandLine;
+                line_of.write(UNICODE_STRING {
+                    Length: bytes - 2,
+                    MaximumLength: bytes,
+                    Buffer: PWSTR(line.as_mut_ptr()),
+                });
             }
             ready();
             waits();
@@ -164,6 +191,22 @@ pub fn does() {
         }
         "busy" => {
             let many: usize = with.parse().unwrap();
+            // Windows would keep one without a window to a few slow processors.
+            let fast = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                StateMask: 0,
+            };
+            // SAFETY: the structure is of the length said and outlives the call.
+            unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&raw const fast).cast(),
+                    size_of_val(&fast) as u32,
+                )
+                .unwrap();
+            }
             for _ in 0..many {
                 std::thread::spawn(|| loop {
                     std::hint::spin_loop();
@@ -183,11 +226,13 @@ fn sends(with: &str) {
     let (port, block) = with.split_once('|').unwrap();
     let port: u16 = port.parse().unwrap();
     let block = vec![7_u8; block.parse().unwrap()];
+    assert!(!block.is_empty());
     let mut to = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     let mut left = 128 << 20;
     while left > 0 {
-        to.write_all(&block).unwrap();
-        left -= block.len().min(left);
+        let long = block.len().min(left);
+        to.write_all(&block[..long]).unwrap();
+        left -= long;
     }
 }
 

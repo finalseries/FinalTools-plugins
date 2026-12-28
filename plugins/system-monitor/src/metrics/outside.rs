@@ -120,17 +120,28 @@ impl Outside {
             return words::BLANK.text().to_string();
         }
         let shown = self.shown();
-        let marks = self
-            .pieces()
-            .iter()
-            .filter(|p| matches!(p, Piece::Mark(_)))
-            .count();
-        let mut out = match marks {
+        let (mut marks, mut place, mut has_written) = (Vec::new(), 1, false);
+        for piece in self.pieces() {
+            match piece {
+                Piece::Mark(_) => {
+                    marks.push(place.to_string());
+                    place += 1;
+                }
+                Piece::Plain(text) => {
+                    has_written |= text.contains("[U+");
+                    place += text.chars().count();
+                }
+            }
+        }
+        let count = marks.len().to_string();
+        let mut out = match marks.len() {
             0 if is_misleading(&shown) => words::OUTSIDE_PLAIN.with(&[&shown]).to_string(),
             0 => shown,
-            _ => words::OUTSIDE_MARKED
-                .with(&[&marks.to_string(), &shown])
+            // Which of them are marks, and which were written so.
+            _ if has_written => words::OUTSIDE_MARKED_AT
+                .with(&[&count, &marks.join(", "), &shown])
                 .to_string(),
+            _ => words::OUTSIDE_MARKED.with(&[&count, &shown]).to_string(),
         };
         if self.is_cut {
             out = words::OUTSIDE_CUT.with(&[&out]).to_string();
@@ -275,6 +286,9 @@ mod tests {
             Outside::of(&written.spoken(), SHORT).spoken(),
             Outside::of("0", SHORT).spoken(),
             "0".to_owned(),
+            // One of each, either way round.
+            Outside::of("A\u{202e}B[U+202E]", SHORT).spoken(),
+            Outside::of("A[U+202E]B\u{202e}", SHORT).spoken(),
         ];
         for (n, one) in all.iter().enumerate() {
             assert!(!all[..n].contains(one), "{one} is said twice");

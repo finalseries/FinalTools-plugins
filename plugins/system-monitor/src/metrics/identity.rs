@@ -1,7 +1,7 @@
 //! Which process is meant. Its number alone says nothing: Windows gives it to another as soon as the process is gone. All
 //! that acts on a process goes through [`Checker::check`] and the [`Held`] it gives (SM-REQ-301 to 306, SM-SAFE-05).
 
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,16 @@ impl Identity {
     /// Whether two readings are of one process, for what is only shown or selected (SM-REQ-301).
     pub fn is(&self, other: &Identity) -> bool {
         self.created.is_some() && self == other
+    }
+
+    /// Whether they are certainly two, although not all is known of either.
+    pub fn is_other(&self, other: &Identity) -> bool {
+        let created = self.created.zip(other.created);
+        let is_other = match (self.sequence, other.sequence) {
+            (Sequence::Known(own), Sequence::Known(other)) => own != other,
+            _ => false,
+        };
+        self.pid != other.pid || is_other || created.is_some_and(|(own, other)| own != other)
     }
 
     /// Whether anything can be known to be the same later. If not it can be neither selected nor acted on (SM-REQ-305).
@@ -148,8 +158,11 @@ type Question = (Identity, Instant, Sender<Verdict>);
 
 /// Checks on a thread of its own, so that one that hangs holds nobody up.
 pub struct Checker {
-    asks: Mutex<Sender<Question>>,
+    asks: Mutex<SyncSender<Question>>,
 }
+
+/// So many may wait at once. With more than that one of them hangs, and the next would not be answered in time either.
+const MOST: usize = 16;
 
 /// How long anybody waits for it (SM-REQ-303).
 pub const LIMIT: Duration = Duration::from_secs(2);
@@ -162,7 +175,7 @@ impl Default for Checker {
 
 impl Checker {
     fn with(check: impl Fn(&Identity) -> Verdict + Send + 'static) -> Checker {
-        let (asks, asked) = channel::<Question>();
+        let (asks, asked) = sync_channel::<Question>(MOST);
         std::thread::spawn(move || {
             for (of, until, to) in asked {
                 // Nobody waits for it any more.
@@ -183,7 +196,7 @@ impl Checker {
         let until = Instant::now() + LIMIT;
         let (to, answer) = channel();
         let asks = self.asks.lock().map(|a| a.clone());
-        let Ok(Ok(())) = asks.map(|a| a.send((*of, until, to))) else {
+        let Ok(Ok(())) = asks.map(|a| a.try_send((*of, until, to))) else {
             return Verdict::Unsure;
         };
         // One that comes later is dropped, and with it what it holds.
@@ -220,6 +233,18 @@ mod tests {
         assert!(id(Some(5), Unsupported).is(&id(Some(5), Unsupported)));
         let nameless = id(None, Known(9));
         assert!(!nameless.is(&nameless));
+        // What cannot be read makes it neither the same nor another.
+        for unsure in [nameless, id(Some(5), Unread), id(None, Unread)] {
+            assert!(!own.is(&unsure) && !own.is_other(&unsure));
+        }
+        assert!(!own.is_other(&own));
+        for other in [
+            id(Some(6), Unread),
+            id(None, Known(10)),
+            id(Some(5), Known(10)),
+        ] {
+            assert!(own.is_other(&other));
+        }
     }
 
     #[test]
@@ -316,6 +341,30 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(held.read_back(), None);
         assert!(matches!(checker.check(&of), Verdict::Gone));
+    }
+
+    #[test]
+    fn more_checks_than_one_that_hangs_can_hold_are_unsure_at_once() {
+        let (go, wait) = channel::<()>();
+        let wait = Mutex::new(wait);
+        let checker = Checker::with(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            Verdict::Unsure
+        });
+        let of = id(Some(5), Known(9));
+        let took: Vec<Duration> = std::thread::scope(|scope| {
+            let ask = || {
+                let began = Instant::now();
+                assert!(matches!(checker.check(&of), Verdict::Unsure));
+                began.elapsed()
+            };
+            let all: Vec<_> = (0..MOST + 4).map(|_| scope.spawn(ask)).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        // One is being asked, and as many wait as may.
+        assert!(took.iter().filter(|t| **t < LIMIT / 2).count() >= 3);
+        assert!(took.iter().all(|t| *t < LIMIT + Duration::from_millis(500)));
+        drop(go);
     }
 
     #[test]

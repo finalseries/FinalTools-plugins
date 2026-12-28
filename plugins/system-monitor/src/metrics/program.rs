@@ -100,15 +100,18 @@ struct Damaged;
 
 struct Section {
     address: u32,
+    /// How long it is once it is loaded.
     long: u32,
+    /// Where it is in the file, and how much of it is there. Windows fills up the rest with zeros.
     at: u32,
+    there: u32,
 }
 
 struct Resources<'a, F> {
     file: &'a F,
     sections: Vec<Section>,
-    /// Where the tree of resources begins in the file.
-    root: u64,
+    /// Where the tree of resources begins once it is loaded.
+    root: u32,
 }
 
 impl<'a, F: Bytes> Resources<'a, F> {
@@ -140,8 +143,9 @@ impl<'a, F: Bytes> Resources<'a, F> {
         let table = file.read(header + 24 + u64::from(long), usize::from(count) * 40)?;
         let section = |s: &[u8; 40]| {
             Some(Section {
-                long: u32_at(s, 8)?.max(u32_at(s, 16)?),
+                long: u32_at(s, 8)?,
                 address: u32_at(s, 12)?,
+                there: u32_at(s, 16)?,
                 at: u32_at(s, 20)?,
             })
         };
@@ -151,32 +155,45 @@ impl<'a, F: Bytes> Resources<'a, F> {
             .iter()
             .map(section)
             .collect::<Option<_>>()?;
-        let mut all = Resources {
+        let all = Resources {
             file,
             sections,
-            root: 0,
+            root: address,
         };
-        all.root = all.place(address)?;
+        all.place(address, 16)?;
         Some(Some(all))
     }
 
-    /// Where in the file that is which is at `address` once it is loaded.
-    fn place(&self, address: u32) -> Option<u64> {
-        let of = |s: &&Section| address.checked_sub(s.address).is_some_and(|by| by < s.long);
+    /// Where in the file that is which is at `address` once it is loaded, if all of it is there.
+    fn place(&self, address: u32, long: usize) -> Option<u64> {
+        let of = |s: &&Section| {
+            let by = address.checked_sub(s.address);
+            by.is_some_and(|by| by < s.long.max(s.there))
+        };
         let section = self.sections.iter().find(of)?;
-        Some(u64::from(section.at) + u64::from(address - section.address))
+        let by = u64::from(address - section.address);
+        (by + long as u64 <= section.there.into()).then_some(u64::from(section.at) + by)
+    }
+
+    fn read(&self, address: u32, long: usize) -> Result<Vec<u8>, Damaged> {
+        let at = self.place(address, long).ok_or(Damaged)?;
+        self.file.read(at, long).ok_or(Damaged)
+    }
+
+    /// Of the tree, in which places are counted from its root.
+    fn read_tree(&self, at: u32, long: usize) -> Result<Vec<u8>, Damaged> {
+        self.read(self.root.checked_add(at).ok_or(Damaged)?, long)
     }
 
     /// The entries of the part of the tree there: a number, or none for a name, and where it leads.
     fn entries(&self, at: u32) -> Result<Vec<(Option<u32>, u32)>, Damaged> {
-        let at = self.root + u64::from(at);
-        let head = self.file.read(at, 16).ok_or(Damaged)?;
+        let head = self.read_tree(at, 16)?;
         let count = |at| u16_at(&head, at).map(usize::from).ok_or(Damaged);
         let count = count(12)? + count(14)?;
         if count > MOST_ENTRIES {
             return Err(Damaged);
         }
-        let all = self.file.read(at + 16, count * 8).ok_or(Damaged)?;
+        let all = self.read_tree(at.checked_add(16).ok_or(Damaged)?, count * 8)?;
         let entry = |e: &[u8; 8]| {
             let (name, to) = (u32_at(e, 0)?, u32_at(e, 4)?);
             Some(((name & BRANCH == 0).then_some(name), to))
@@ -212,18 +229,13 @@ impl<'a, F: Bytes> Resources<'a, F> {
         if leaf & BRANCH != 0 {
             return Err(Damaged);
         }
-        let leaf = self
-            .file
-            .read(self.root + u64::from(*leaf), 16)
-            .ok_or(Damaged)?;
+        let leaf = self.read_tree(*leaf, 16)?;
         let long = u32_at(&leaf, 4).ok_or(Damaged)? as usize;
-        let at = u32_at(&leaf, 0)
-            .and_then(|a| self.place(a))
-            .ok_or(Damaged)?;
+        let at = u32_at(&leaf, 0).ok_or(Damaged)?;
         if long > most {
             return Err(Damaged);
         }
-        self.file.read(at, long).ok_or(Damaged).map(Some)
+        self.read(at, long).map(Some)
     }
 
     fn icon(&self) -> Result<Option<Icon>, Damaged> {
@@ -481,7 +493,7 @@ mod tests {
         }
         // In the headers, in the tree and in what it leads to.
         let resources = Resources::of(&whole).unwrap().unwrap();
-        let root = resources.root as usize;
+        let root = resources.place(resources.root, 16).unwrap() as usize;
         let block = resources
             .first(VERSION, None, MOST_VERSION)
             .unwrap()
@@ -515,6 +527,28 @@ mod tests {
             claims(&long).icon.value().is_some(),
             "the icon is not damaged"
         );
+    }
+
+    #[test]
+    fn what_windows_fills_with_zeros_is_not_read_from_the_file() {
+        let file: Vec<u8> = (0..64).collect();
+        let section = |address, long, at, there| Section {
+            address,
+            long,
+            at,
+            there,
+        };
+        let all = Resources {
+            file: &file,
+            sections: vec![section(0x1000, 32, 0, 16), section(0x2000, 16, 16, 32)],
+            root: 0,
+        };
+        assert_eq!(all.read(0x1008, 8), Ok((8..16).collect()));
+        // Over the end of what is there, and wholly in what is not: after it in the file is another section.
+        assert_eq!(all.read(0x1008, 9), Err(Damaged));
+        assert_eq!(all.read(0x1010, 1), Err(Damaged));
+        assert_eq!(all.read(0x2000, 32), Ok((16..48).collect()));
+        assert_eq!(all.read(0x3000, 1), Err(Damaged));
     }
 
     fn bitmap(bits: u16, colours: &[[u8; 4]], points: &[u8], mask: &[u8]) -> Vec<u8> {

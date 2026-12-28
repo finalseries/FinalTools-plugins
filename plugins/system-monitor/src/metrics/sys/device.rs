@@ -238,8 +238,8 @@ pub struct Performance {
     pub idle: u64,
 }
 
-/// How large the volume is, and how much of it is free, in bytes. `volume` is the name of its device, and `on` the disks
-/// it is on.
+/// How large the volume is, and how much of it is free, in bytes: both for this account, where each has a share of its
+/// own. `volume` is the name of its device, and `on` the disks it is on.
 pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
     if on.is_empty() {
         return Err(Lack::SleepUnknown);
@@ -251,7 +251,7 @@ pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
     // Not by its letter, which may be a network drive's by now.
     let root = HSTRING::from(format!(r"\\?\GLOBALROOT{volume}\"));
     // SAFETY: all outlive the call.
-    unsafe { GetDiskFreeSpaceExW(&root, None, Some(&mut size), Some(&mut free)) }
+    unsafe { GetDiskFreeSpaceExW(&root, Some(&mut free), Some(&mut size), None) }
         .map_err(|e| lack(e.code()))?;
     if free > size {
         return Err(Lack::Unreasonable);
@@ -339,7 +339,7 @@ mod tests {
                 }
                 let is_here = path.ends_with("metrics/sys/device.rs");
                 let text = std::fs::read(&path).unwrap();
-                let text = String::from_utf8_lossy(&text);
+                let text = String::from_utf8_lossy(&text).replace("\r\n", "\n");
                 let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                 let not = NEVER.iter().chain(HERE.iter().filter(|_| !is_here));
                 for name in not.filter(|n| text.contains(**n)) {

@@ -27,7 +27,7 @@ struct Devices {
 }
 
 fn devices() -> Result<Devices, Lack> {
-    super::read("devices", || {
+    super::read("devices", "", || {
         Ok(Devices {
             disks: plug::disks(),
             volumes: plug::volumes(),
@@ -47,7 +47,7 @@ impl super::Counters for Devices {
 trait Any {
     fn look(&mut self, now: Instant) -> bool;
     fn ask(&mut self, now: Instant, interval: Duration);
-    fn every(&mut self, interval: Duration);
+    fn every(&mut self, interval: Duration, now: Instant);
     fn changes_at(&self) -> Option<Instant>;
     fn is_silent(&self, now: Instant) -> bool;
 }
@@ -59,8 +59,8 @@ impl<T: Send + 'static> Any for Source<T> {
     fn ask(&mut self, now: Instant, interval: Duration) {
         Source::ask(self, now, interval);
     }
-    fn every(&mut self, interval: Duration) {
-        Source::every(self, interval);
+    fn every(&mut self, interval: Duration, now: Instant) {
+        Source::every(self, interval, now);
     }
     fn changes_at(&self) -> Option<Instant> {
         Source::changes_at(self)
@@ -115,7 +115,8 @@ pub struct Hub {
     volumes: BTreeMap<OnDisks, Source<Space>>,
     cards: BTreeMap<Plugged, (Card, Source<Load>)>,
     details: Worker<Identity, Details>,
-    files: Worker<Vec<u16>, About>,
+    /// By the process too: another program may be at the path by the time another process is started from it.
+    files: Worker<(Identity, Vec<u16>), About>,
     numbers: Numbers,
     places: Places,
     latest: Latest,
@@ -155,7 +156,7 @@ impl Hub {
                 to(),
             ),
             files: Worker::new(
-                move |path: &Vec<u16>| about(path, |volume| of.power(volume)),
+                move |(_, path): &(Identity, Vec<u16>)| about(path, |volume| of.power(volume)),
                 || About::Unavailable(Lack::Unknown),
                 to(),
             ),
@@ -176,7 +177,7 @@ impl Hub {
         }
         self.interval = interval;
         self.next = self.next.map(|next| next.min(now + interval));
-        self.each(|_, source| source.every(interval));
+        self.each(|_, source| source.every(interval, now));
     }
 
     /// By a number of its own for the log.
@@ -203,9 +204,9 @@ impl Hub {
             }
             changed |= new;
         });
-        let has_details = self.details.look();
+        let has_details = self.details.look(now);
         changed |= has_details;
-        changed |= self.files.look();
+        changed |= self.files.look(now);
         if self.devices.read_at() != was.1 {
             self.plugged(now);
         }
@@ -259,8 +260,11 @@ impl Hub {
         let Shown::Value(list) = self.processes.shown(now) else {
             return;
         };
-        let native = |p: &Process| self.details.shown(&p.id, now).value()?.native.clone();
-        let files: Vec<Vec<u16>> = list.all.iter().filter_map(native).collect();
+        let native = |p: &Process| {
+            let path = self.details.shown(&p.id, now).value()?.native.clone();
+            Some((p.id, path?))
+        };
+        let files: Vec<_> = list.all.iter().filter_map(native).collect();
         self.files
             .want(files, |about| is_update && about.is_due(), now);
     }
@@ -343,7 +347,9 @@ impl Hub {
     }
 
     pub fn volumes(&self, now: Instant) -> Shown<Vec<Row<'_, Volume, Space>>> {
-        let all = self.devices(now, |d| &d.volumes);
+        // Which there are is known only together with the disks they are on.
+        let disks = self.devices(now, |d| &d.disks);
+        let all = disks.and_then(|()| self.devices(now, |d| &d.volumes));
         all.map(|()| {
             let all = self.volumes.iter();
             all.map(|((of, _), s)| row(of, s, now)).collect()
@@ -383,7 +389,7 @@ impl Hub {
     pub fn file(&self, id: &Identity, now: Instant) -> Shown<&About> {
         self.details(id, now)
             .and_then(|details| match &details.native {
-                Some(path) => self.files.shown(path, now),
+                Some(path) => self.files.shown(&(*id, path.clone()), now),
                 None => details
                     .path
                     .as_ref()
@@ -459,6 +465,32 @@ mod tests {
             .disks
             .values()
             .all(|d| d.shown(Instant::now()).value().is_some()));
+    }
+
+    #[test]
+    fn volumes_are_unknown_when_the_disks_they_are_on_are() {
+        let (woken, wake) = channel();
+        let mut hub = Hub::new(EVERY * 100, || {});
+        let read = |_| {
+            Ok(Devices {
+                disks: Err(Lack::Administrator),
+                volumes: Ok(Vec::new()),
+                cards: Ok(Vec::new()),
+            })
+        };
+        hub.devices = Source::new(read, move || woken.send(()).unwrap());
+        hub.tick(Instant::now());
+        wake.recv().unwrap();
+        hub.tick(Instant::now());
+        let now = Instant::now();
+        let lack = Some(Lack::Administrator);
+        let why = |shown: Shown<usize>| match shown {
+            Shown::Unavailable(lack) => Some(lack),
+            _ => None,
+        };
+        assert_eq!(why(hub.disks(now).map(|d| d.len())), lack);
+        assert_eq!(why(hub.volumes(now).map(|v| v.len())), lack);
+        assert_eq!(hub.cards(now).map(|c| c.len()), Shown::Value(0));
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub struct ProcessorReader {
 
 impl ProcessorReader {
     pub fn read(&mut self, gap: Duration) -> Result<Processors, Lack> {
-        let read = super::read("processors", || Ok(list::processors()));
+        let read = super::read("processors", "", || Ok(list::processors()));
         let (groups, taken) = read.inspect_err(|_| self.before = None)?;
         Ok(self.take(groups, taken, gap))
     }
@@ -91,7 +91,7 @@ fn busy(before: &Processor, now: &Processor) -> Shown<f64> {
 }
 
 pub fn memory() -> Result<Memory, Lack> {
-    let memory = super::read("memory", computer::memory)?;
+    let memory = super::read("memory", "", computer::memory)?;
     match memory {
         // Nor is there a computer with 256 TB.
         Memory { total, .. } if total == 0 || total >> 48 != 0 => Err(Lack::Unreasonable),
@@ -121,7 +121,7 @@ pub struct Battery {
 
 /// None on a computer without one (SM-EDGE-311).
 pub fn battery() -> Result<Option<Battery>, Lack> {
-    super::read("battery", computer::battery).map(of_battery)
+    super::read("battery", "", computer::battery).map(of_battery)
 }
 
 fn of_battery(said: Said) -> Option<Battery> {
@@ -173,7 +173,7 @@ pub struct NetworkReader {
 
 impl NetworkReader {
     pub fn read(&mut self, gap: Duration) -> Result<Networks, Lack> {
-        let read = super::read("network", network::interfaces);
+        let read = super::read("network", "", network::interfaces);
         let (all, taken) = read.inspect_err(|_| self.taken = None)?;
         Ok(self.take(all, taken, gap))
     }
