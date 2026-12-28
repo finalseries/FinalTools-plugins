@@ -62,9 +62,7 @@ impl Brake {
     /// Says from now on whether it may go on.
     fn go(self: &Arc<Self>) -> impl Fn() -> bool + Send + Sync + 'static {
         let (brake, count) = (self.clone(), self.count.load(Ordering::SeqCst));
-        move || {
-            !brake.is_held.load(Ordering::SeqCst) && brake.count.load(Ordering::SeqCst) == count
-        }
+        move || !brake.is_held.load(Ordering::SeqCst) && brake.count.load(Ordering::SeqCst) == count
     }
 }
 
@@ -103,12 +101,7 @@ impl Stopper {
     }
 
     /// The person has said so. `watch` has looked on since they were asked.
-    pub fn act(
-        &self,
-        plan: Arc<Plan>,
-        watch: Watch,
-        tell: impl Fn(News) + Send + Sync + 'static,
-    ) {
+    pub fn act(&self, plan: Arc<Plan>, watch: Watch, tell: impl Fn(News) + Send + Sync + 'static) {
         let (ours, go) = (self.ours.clone(), self.brake.go());
         std::thread::spawn(move || {
             let (ends, still) = act::act(&plan, &ours, go);
