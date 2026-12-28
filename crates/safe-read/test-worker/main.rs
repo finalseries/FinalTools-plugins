@@ -207,8 +207,9 @@ mod play {
         }
 
         fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
-            let head = String::from_utf8_lossy(input.head()).into_owned();
-            let how = head.split_whitespace().nth(1).unwrap_or_default();
+            let head = input.head().to_vec();
+            let text = String::from_utf8_lossy(&head);
+            let how = text.split_whitespace().nth(1).unwrap_or_default();
             if how == "not" {
                 return Err(Problem::Unplayable(Unplayable::Unknown));
             }
@@ -218,7 +219,7 @@ mod play {
                     out.part(input.head(), input.size(), None);
                 });
             });
-            assert!(!out.has_begun() && input.head() == head.as_bytes());
+            assert!(!out.has_begun() && input.head() == head);
             out.part(&caught.concat(), 1, Some(1));
             let (tell, told) = channel();
             let media = Media {
