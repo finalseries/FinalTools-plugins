@@ -580,7 +580,9 @@ impl Paper {
             }
         }
         out.new_document.max_id = self.doc.max_id;
-        let mut bytes = Vec::new();
+        // lopdf writes the original first. Leave room for a small edit without doubling the buffer.
+        let len = self.bytes.len();
+        let mut bytes = Vec::with_capacity(len + len.min(4096));
         out.save_to(&mut bytes)?;
         Ok(bytes)
     }
