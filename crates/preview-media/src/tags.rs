@@ -879,10 +879,13 @@ fn transport(file: &mut dyn Bytes, tags: &mut Tags) -> Result<(), Fault> {
 /// Whether one of these says so. There may be others before it, such as the language.
 fn is_sound(mut said: &[u8]) -> bool {
     while let [kind, length, after @ ..] = said {
+        let Some(after) = after.get(usize::from(*length)..) else {
+            return false;
+        };
         if matches!(kind, 0x6A | 0x7A | 0x7B) {
             return true;
         }
-        said = after.get(usize::from(*length)..).unwrap_or_default();
+        said = after;
     }
     false
 }

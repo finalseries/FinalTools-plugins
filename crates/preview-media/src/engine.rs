@@ -231,7 +231,7 @@ struct Place {
     /// Where what is asked for next begins: after all that was asked for and is not there yet.
     next: u64,
     asked: u64,
-    /// Up to this one they were asked for before it was moved.
+    /// Up to this one they say nothing of where it is any more: it was moved since, or a later one was there first.
     moved: u64,
     /// Up to this one nobody wants them any more.
     dropped: u64,
@@ -264,7 +264,7 @@ impl Place {
     fn read(&mut self, number: u64, from: u64, got: usize) -> Result<()> {
         self.wants(number)?;
         if number > self.moved {
-            self.at = from + got as u64;
+            (self.at, self.moved) = (from + got as u64, number);
             // There may have been less of it than was asked for.
             if number == self.asked {
                 self.next = self.at;
@@ -765,10 +765,17 @@ mod tests {
         let (number, from) = place.ask(10, 25).unwrap();
         place.read(number, from, 4).unwrap();
         assert_eq!(place.ask(10, 25).unwrap().1, 4);
+        // The second one is there before the first.
+        place.go(0, false).unwrap();
+        let (first, second) = (place.ask(10, 25).unwrap(), place.ask(10, 25).unwrap());
+        for (number, from) in [second, first] {
+            place.read(number, from, 10).unwrap();
+            assert_eq!((place.at, place.next), (20, 20));
+        }
         // Beyond the end it stays where it is.
         place.go(40, false).unwrap();
-        assert_eq!(place.ask(10, 25).unwrap(), (6, 40));
-        assert_eq!(place.ask(10, 25).unwrap(), (7, 40));
+        assert_eq!(place.ask(10, 25).unwrap(), (8, 40));
+        assert_eq!(place.ask(10, 25).unwrap(), (9, 40));
     }
 
     #[test]

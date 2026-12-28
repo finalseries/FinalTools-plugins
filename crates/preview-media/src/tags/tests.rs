@@ -405,7 +405,9 @@ fn ts_says_also_what_windows_does_not_know() {
     let named = b"\x0A\x04eng\0\x6A\x01\0";
     let other = b"\x0A\x04eng\0\x59\0";
     let short = b"\x0A\x90eng\0\x6A";
-    assert_eq!(of_kinds(&[(6, named), (6, other), (6, short)]), (false, 1));
+    let cut = b"\x0A\x04eng\0\x6A\x01";
+    let kinds: [(u8, &[u8]); 4] = [(6, named), (6, other), (6, short), (6, cut)];
+    assert_eq!(of_kinds(&kinds), (false, 1));
     assert_eq!(of_kinds(&[]), (false, 0));
 }
 

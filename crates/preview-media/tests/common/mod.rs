@@ -201,17 +201,28 @@ pub fn has_player() -> bool {
     is_here
 }
 
+struct Com;
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: there is one of these for each time it was got, on the same thread.
+        unsafe { windows::Win32::System::Com::CoUninitialize() };
+    }
+}
+
 /// Whether there is anything to be heard on here. Without it a film is only seen, and a song is not played.
 pub fn has_sound() -> bool {
     use std::io::Write;
     use windows::Win32::Media::Audio::*;
     use windows::Win32::System::Com::*;
-    // SAFETY: only calls to Windows.
+    // SAFETY: only calls to Windows. COM is let go as often as it was got, and after what is made with it.
     let is_here = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
+        let _com = Com;
         let all: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
-        all.GetDefaultAudioEndpoint(eRender, eMultimedia).is_ok()
+        let device = all.GetDefaultAudioEndpoint(eRender, eMultimedia);
+        device.is_ok()
     };
     if !is_here {
         let said = "NOT TESTED HERE: nothing is there to be heard on\n";
