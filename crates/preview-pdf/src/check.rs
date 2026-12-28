@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 
-use memchr::memmem;
 use safe_read::source::Fault;
 
 use crate::file::{Bytes, File, Thing};
@@ -203,35 +202,48 @@ impl Checking<'_> {
 }
 
 /// The names before a `Do`, which are what is drawn. What only looks like one, in a text or in the dots of a picture, is none.
+/// Where it cannot be told how far such a thing goes, all that comes after it counts: nothing that is drawn is missed.
 fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
     let mut reader = Reader::new(content, 0, true);
     let (mut all, mut name, mut length) = (HashSet::new(), None, None);
+    let mut is_sure = true;
     loop {
-        reader.skip();
-        let Some(next) = content.get(reader.at) else {
+        if is_sure {
+            reader.skip();
+        }
+        let start = reader.at;
+        let Some(next) = content.get(start) else {
             return all;
         };
+        if is_space(*next) {
+            reader.at += 1;
+            continue;
+        }
         let last = name.take();
         match next {
-            b'/' => match reader.object() {
-                Ok(Object::Name(is)) => name = Some(is),
-                _ => return all,
-            },
-            // One that does not end takes all the rest with it.
-            b'(' if reader.object().is_err() => return all,
-            b'(' => {}
+            b'/' => {
+                if let Ok(Object::Name(is)) = reader.object() {
+                    name = Some(is);
+                }
+            }
+            b'(' if is_sure => {
+                if reader.object().is_err() {
+                    (reader.at, is_sure) = (start + 1, false);
+                }
+            }
             b if !is_regular(*b) => reader.at += 1,
             _ => match (reader.word(), last) {
                 (Ok(b"Do"), Some(name)) => {
                     all.insert(name);
                 }
-                (Ok(b"BI"), _) => length = plain(&inline(&mut reader)),
-                (Ok(b"ID"), _) => match dots(&content[reader.at..], length.take()) {
-                    Some(length) => reader.at += length,
-                    None => return all,
-                },
-                (Ok(_), _) => {}
-                (Err(_), _) => return all,
+                (Ok(b"BI"), _) if is_sure => length = plain(&inline(&mut reader)),
+                (Ok(b"ID"), _) if is_sure => {
+                    match length.take().and_then(|n| after(content, reader.at, n)) {
+                        Some(end) => reader.at = end,
+                        None => is_sure = false,
+                    }
+                }
+                _ => {}
             },
         }
     }
@@ -245,7 +257,9 @@ fn inline(reader: &mut Reader) -> Dict {
         if reader.bytes.get(reader.at) != Some(&b'/') {
             return dict;
         }
+        let start = reader.at;
         let (Ok(Object::Name(name)), Ok(value)) = (reader.object(), reader.object()) else {
+            reader.at = start;
             return dict;
         };
         dict.set(&name, value);
@@ -279,32 +293,14 @@ fn plain(dict: &Dict) -> Option<usize> {
     row.checked_mul(int(b"Height", b"H")?)
 }
 
-/// How long the dots are that come after `ID`, with the `EI` behind them. Where `length` does not say so, only what is around
-/// it does.
-fn dots(rest: &[u8], length: Option<usize>) -> Option<usize> {
-    let is_free = |b: Option<&u8>| b.is_none_or(|b| !is_regular(*b));
-    // One byte is between `ID` and them.
-    let known = length.and_then(|length| {
-        let mut end = length.checked_add(1)?;
-        while rest.get(end).is_some_and(|b| is_space(*b)) {
-            end += 1;
-        }
-        let is_it = rest.get(end..)?.starts_with(b"EI") && is_free(rest.get(end + 2));
-        is_it.then_some(end + 2)
-    });
-    let is_one = |at: usize| {
-        if at == 0 || !is_space(rest[at - 1]) || !is_free(rest.get(at + 2)) {
-            return false;
-        }
-        let mut reader = Reader::new(rest, at + 2, true);
-        reader.skip();
-        // Anything may be in a remark or a text.
-        let after = rest[reader.at..].iter().take(10);
-        let mut after = after.take_while(|b| !b"%(".contains(b));
-        after.all(|b| is_space(*b) || (b' '..=b'~').contains(b))
-    };
-    let looks = || memmem::find_iter(rest, b"EI").find(|at| is_one(*at));
-    known.or_else(|| looks().map(|at| at + 2))
+/// Where the `EI` ends that comes after so many dots, if there is one. One byte is between `ID` and them.
+fn after(content: &[u8], at: usize, length: usize) -> Option<usize> {
+    let mut end = at.checked_add(1)?.checked_add(length)?;
+    while content.get(end).is_some_and(|b| is_space(*b)) {
+        end += 1;
+    }
+    let is_free = content.get(end + 2).is_none_or(|b| !is_regular(*b));
+    (is_free && content.get(end..)?.starts_with(b"EI")).then_some(end + 2)
 }
 
 /// Files that are attached to this one, and whether it is a form that needs a program of its own.
@@ -356,30 +352,35 @@ mod tests {
         assert_eq!(is(b"/I#6d1 Do"), "Im1", "written in another way");
         assert_eq!(is(b"% /Im1 Do\n(a \\( /Im2 Do) Tj [(/Im3 Do)] TJ"), "");
         assert_eq!(is(b"/Im1 gs /Im2 1 Do [/Im3] Do /Im4 Done"), "");
-        let picture = b"BI /W 9 ID \x00 /Im1 Do ( EI\x90 \xff EI Q /Im2 Do";
-        assert_eq!(is(picture), "Im2");
+        assert_eq!(is(b"/Im1 Do (never ends /Im2 Do"), "Im1 Im2");
+        let known = b"BI /W 10 /H 1 /BPC 8 /CS /G ID  /Im1 Do (\nEI Q /Im2 Do";
+        assert_eq!(is(known), "Im2");
         for (dots, name) in [
-            (
-                &b"/W 5 /H 1 /BPC 8 /CS /G ID xEI ( EI"[..],
-                "it is not alone",
-            ),
-            (b"/W 5 /H 1 /BPC 8 /CS /G ID  EI ( EI", "it is not the end"),
-            (b"/W 9 /H 9 /IM true ID  EI (5678901234567\nEI", "bits"),
-            (b"/W 1 /H 1 /BPC 8 /CS /Its ID  (EI \x90 EI", "not known"),
-            (b"/W 5 /H 1 /BPC 8 /CS /G /F /Fl ID \x90( EI", "packed"),
-            (b"/W 70 /H 1 /BPC 8 /CS /G ID ( EI", "it is not so long"),
+            (&b"/W 5 /H 1 /BPC 8 /CS /G ID xEI ("[..], "in a word"),
+            (b"/W 5 /H 1 /BPC 8 /CS /G ID  EI (", "it is not the end"),
+            (b"/W 9 /H 9 /IM true ID  EI (5678901234567", "bits"),
+            (b"/W 6 /H 1 /BPC 8 /CS /Its ID  EI (\x80", "not known"),
+            (b"/W 5 /H 1 /BPC 8 /CS /G /F /Fl ID \x90( % BI ID", "packed"),
+            (b"/W 70 /H 1 /BPC 8 /CS /G ID (", "it is not so long"),
+            (b"/W (5 ID (", "it is not said"),
         ] {
             for after in [
                 &b" /Im1 Do"[..],
                 b" %\x80\n/Im1 Do",
                 b" Q (\x80) Tj /Im1 Do",
+                b" /Im1 Do /\xc3\xa9 gs",
             ] {
-                let all = [b"BI ", dots, after].concat();
+                let all = [b"BI ", dots, b" EI", after].concat();
                 assert_eq!(is(&all), "Im1", "{name}");
             }
         }
-        assert_eq!(is(b"/Im1 Do (never ends /Im2 Do"), "Im1");
-        assert_eq!(is(b"/Im1 Do BI ID /Im2 Do"), "Im1");
+        // Once through it is enough, whatever is in there.
+        let began = std::time::Instant::now();
+        for part in [&b" EI %"[..], b"(", b"BI /W (", b"BI /W [", b"BI /W 1 ID "] {
+            let all = [&b"BI ID"[..], &part.repeat(1 << 20)].concat();
+            assert_eq!((is(&all), is(&all[5..])), (String::new(), String::new()));
+        }
+        assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
         assert_eq!(is(b"<< /A /B >> BDC <4f> > ) } /Im1 Do"), "Im1");
     }
 }
