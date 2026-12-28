@@ -10,7 +10,7 @@ use super::computer::{
     battery, memory, Battery, NetworkReader, Networks, ProcessorReader, Processors,
 };
 use super::details::{about, About, DetailReader, Details, Worker};
-use super::disks::{Disk, DiskReader, Numbers, Places, Space, VolumeReader};
+use super::disks::{Disk, DiskReader, Numbers, OnDisks, Places, Space, VolumeReader};
 use super::identity::Identity;
 use super::processes::{self, List, Process};
 use super::sys::computer::Memory;
@@ -69,9 +69,6 @@ impl<T: Send + 'static> Any for Source<T> {
         self.is_asked() && matches!(self.shown(now), Shown::Unavailable(Lack::NoAnswer))
     }
 }
-
-/// The disks a volume may be on are part of what it is: with another one there it is read anew.
-type OnDisks = (Volume, Vec<Plugged>);
 
 /// Read by the cards' sources, which have to know whom to ask about.
 #[derive(Clone, Default)]
@@ -284,7 +281,7 @@ impl Hub {
         if let Ok(disks) = &devices.disks {
             let is_there = |of: &Plugged| disks.iter().any(|d| d.plugged == *of);
             self.disks.retain(|of, _| is_there(of));
-            self.numbers.keep(is_there);
+            self.numbers.keep(disks.iter().map(|d| &d.plugged));
             for disk in disks {
                 self.disks.entry(disk.plugged.clone()).or_insert_with(|| {
                     let (of, numbers) = (disk.plugged.clone(), self.numbers.clone());
@@ -303,8 +300,7 @@ impl Hub {
             };
             let all: Vec<OnDisks> = volumes.iter().map(of).collect();
             self.volumes.retain(|of, _| all.contains(of));
-            self.places
-                .keep(|device| volumes.iter().any(|v| v.device == device));
+            self.places.keep(&all);
             for of in all {
                 self.volumes.entry(of).or_insert_with_key(|(volume, on)| {
                     let (numbers, places) = (self.numbers.clone(), self.places.clone());

@@ -298,7 +298,8 @@ fn picture(bytes: &[u8]) -> Option<Icon> {
     let colours = match (bits, u32_at(bytes, 32)?) {
         (1 | 4 | 8, 0) => 1 << bits,
         (1 | 4 | 8, count @ 1..=256) => count as usize,
-        (24 | 32, _) => 0,
+        // Of no use here, and still between the head and the points.
+        (24 | 32, count) => count as usize,
         _ => return None,
     };
     let side = wide as usize;
@@ -375,8 +376,13 @@ fn blocks(mut bytes: &[u8]) -> Option<Vec<Block<'_>>> {
         let from = (6 + (name.len() + 1) * 2)
             .next_multiple_of(4)
             .min(block.len());
+        let value = usize::from(value);
         // Of text it is the number of units, though some write that of bytes.
-        let value = usize::from(value) * if kind == 1 { 2 } else { 1 };
+        let value = match kind {
+            1 => value * 2,
+            _ if value > block.len() - from => return None,
+            _ => value,
+        };
         let end = (from + value).min(block.len());
         all.push(Block {
             name,
@@ -565,6 +571,25 @@ mod tests {
     }
 
     #[test]
+    fn a_version_whose_numbers_are_cut_off_is_damaged() {
+        let block = |value: u16, there: usize| {
+            let name = "VS_VERSION_INFO\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes);
+            let mut out = [[0, 0], value.to_le_bytes(), [0, 0]].concat();
+            out.extend(name);
+            out.resize(40 + there, 0);
+            let long = (out.len() as u16).to_le_bytes();
+            out[..2].copy_from_slice(&long);
+            out
+        };
+        assert!(Strings::of(&block(52, 0)).is_none());
+        assert!(Strings::of(&block(52, 51)).is_none());
+        assert!(Strings::of(&block(52, 52)).is_some());
+        assert!(Strings::of(&block(0, 0)).is_some());
+    }
+
+    #[test]
     fn icons_of_every_kind_are_read() {
         let points = |bytes: Vec<u8>| match picture(&bytes).map(|i| i.kind) {
             Some(Kind::Points(points)) => points,
@@ -584,6 +609,9 @@ mod tests {
         assert_eq!(points(bitmap(24, &[], &full, &mask)), expected);
         let whole = [red, blue, blue, red].concat();
         assert_eq!(points(bitmap(32, &[], &whole, &mask)), expected);
+        // Colours to draw it with where there are few: the points come after them.
+        assert_eq!(points(bitmap(24, &[red, blue], &full, &mask)), expected);
+        assert_eq!(points(bitmap(32, &[blue], &whole, &mask)), expected);
         // One that says how solid each point is needs no mask.
         let half = [[0, 0, 255, 9], blue, blue, red].concat();
         assert_eq!(points(bitmap(32, &[], &half, &[]))[8..12], [0, 0, 255, 9]);

@@ -116,39 +116,47 @@ impl Device {
 
     /// `on` are the disks it is on, when it is a volume. The answer is in words, so that it is aligned, and with its
     /// length in bytes.
-    fn ask(&self, query: Query, on: &[Device]) -> Result<([u64; 128], usize), Lack> {
-        if on.is_empty() {
-            self.power().is_on()?;
-        }
-        on.iter().try_for_each(|disk| disk.power().is_on())?;
+    fn ask(&self, query: Query, on: &[Device]) -> Result<(Vec<u64>, usize), Lack> {
         let (code, property) = query.code();
-        #[cfg(feature = "trial")]
-        crate::trial::asks(&self.path, code, property)?;
         // `STORAGE_PROPERTY_QUERY`: the property, that it is to be told and not only whether there is one, and nothing.
         let input = property.map(|p| [p, 0, 0]);
         let input = input
             .as_ref()
             .map(|i| (i.as_ptr().cast(), size_of_val(i) as u32));
-        let mut out = [0_u64; 128];
-        let mut long = 0;
-        // SAFETY: the buffers are as long as said and outlive the call, which waits for the answer.
-        let asked = unsafe {
-            DeviceIoControl(
-                self.own.0,
-                code,
-                input.map(|i| i.0),
-                input.map_or(0, |i| i.1),
-                Some(out.as_mut_ptr().cast()),
-                size_of_val(&out) as u32,
-                Some(&mut long),
-                None,
-            )
-        };
-        match asked {
-            Ok(()) => Ok((out, long as usize)),
-            // Nothing is in it, as in a reader of memory cards.
-            Err(e) if e.code() == ERROR_NOT_READY.to_hresult() => Err(Lack::NotProvided),
-            Err(e) => Err(lack(e.code())),
+        let mut out = vec![0_u64; 128];
+        loop {
+            if on.is_empty() {
+                self.power().is_on()?;
+            }
+            on.iter().try_for_each(|disk| disk.power().is_on())?;
+            #[cfg(feature = "trial")]
+            crate::trial::asks(&self.path, code, property)?;
+            let mut long = 0;
+            // SAFETY: the buffers are as long as said and outlive the call, which waits for the answer.
+            let asked = unsafe {
+                DeviceIoControl(
+                    self.own.0,
+                    code,
+                    input.map(|i| i.0),
+                    input.map_or(0, |i| i.1),
+                    Some(out.as_mut_ptr().cast()),
+                    size_of_val(&out[..]) as u32,
+                    Some(&mut long),
+                    None,
+                )
+            };
+            match asked {
+                Ok(()) => return Ok((out, long as usize)),
+                Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && query == Query::Extents => {
+                    let words = words_for(out[0] as u32).filter(|words| *words > out.len());
+                    out = vec![0; words.ok_or(Lack::Unreasonable)?];
+                }
+                // Nothing is in it, as in a reader of memory cards.
+                Err(e) if e.code() == ERROR_NOT_READY.to_hresult() => {
+                    return Err(Lack::NotProvided)
+                }
+                Err(e) => return Err(lack(e.code())),
+            }
         }
     }
 
@@ -161,19 +169,7 @@ impl Device {
     /// The maker's name and its own, as the device writes them.
     pub fn name(&self) -> Result<Vec<u16>, Lack> {
         let (out, long) = self.ask(Query::Name, &[])?;
-        let bytes = bytes(&out, long);
-        let part = |field: usize| {
-            let at = u32::from_le_bytes(bytes.get(field..field + 4)?.try_into().ok()?);
-            let text = bytes.get(at as usize..).filter(|_| at != 0)?;
-            let end = text.iter().position(|b| *b == 0)?;
-            Some(text[..end].trim_ascii())
-        };
-        let maker = part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset));
-        let name = part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset));
-        let parts = maker.into_iter().chain(name).filter(|p| !p.is_empty());
-        // ASCII by the standards; anything else is kept as the character of that number.
-        let units = parts.map(|p| p.iter().map(|b| u16::from(*b)).collect::<Vec<_>>());
-        Ok(units.collect::<Vec<_>>().join(&u16::from(b' ')))
+        name_in(bytes(&out, long)).ok_or(Lack::Unreasonable)
     }
 
     pub fn seeks(&self) -> Result<bool, Lack> {
@@ -218,8 +214,7 @@ impl Device {
                 .first_chunk()?;
             Some(u32::from_le_bytes(*number))
         };
-        // More than fit are an error of the call already.
-        let mut all = (0..count.min(64))
+        let mut all = (0..count)
             .map(of)
             .collect::<Option<Vec<_>>>()
             .filter(|all| !all.is_empty())
@@ -228,6 +223,34 @@ impl Device {
         all.dedup();
         Ok(all)
     }
+}
+
+/// How many words the places of a volume take that are in so many parts, if that is not beyond all reason.
+fn words_for(parts: u32) -> Option<usize> {
+    let long = offset_of!(VOLUME_DISK_EXTENTS, Extents) + parts as usize * size_of::<DISK_EXTENT>();
+    Some(long.div_ceil(8)).filter(|words| *words <= 1 << 16)
+}
+
+/// The names in a `STORAGE_DEVICE_DESCRIPTOR`. None if it is not whole.
+fn name_in(bytes: &[u8]) -> Option<Vec<u16>> {
+    let part = |field: usize| {
+        let at = u32::from_le_bytes(*bytes.get(field..)?.first_chunk()?);
+        // It has none.
+        if at == 0 {
+            return Some(&[][..]);
+        }
+        let text = bytes.get(at as usize..)?;
+        let end = text.iter().position(|b| *b == 0)?;
+        Some(text[..end].trim_ascii())
+    };
+    let parts = [
+        part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset))?,
+        part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset))?,
+    ];
+    let parts = parts.iter().filter(|p| !p.is_empty());
+    // ASCII by the standards; anything else is kept as the character of that number.
+    let units = parts.map(|p| p.iter().map(|b| u16::from(*b)).collect::<Vec<_>>());
+    Some(units.collect::<Vec<_>>().join(&u16::from(b' ')))
 }
 
 /// What a disk has done since it was first asked, by anybody. Times are in 100 ns.
@@ -264,14 +287,14 @@ pub fn volume_path(volume: &str) -> String {
     format!(r"\\?\GLOBALROOT{volume}")
 }
 
-fn bytes(out: &[u64; 128], long: usize) -> &[u8] {
+fn bytes(out: &[u64], long: usize) -> &[u8] {
     let long = long.min(size_of_val(out));
     // SAFETY: a part of the buffer, which has no gaps and may be looked at as bytes.
     unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), long) }
 }
 
 /// The structure Windows wrote, if it is there whole.
-fn whole<T: Copy>(out: &[u64; 128], long: usize) -> Result<T, Lack> {
+fn whole<T: Copy>(out: &[u64], long: usize) -> Result<T, Lack> {
     if long < size_of::<T>() || size_of::<T>() > size_of_val(out) || align_of::<T>() > 8 {
         return Err(Lack::Unreasonable);
     }
@@ -351,6 +374,33 @@ mod tests {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         look(&source, &mut found);
         assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn a_name_is_whole_or_none() {
+        let of = |maker: u32, name: u32, text: &[u8]| {
+            let mut out = vec![0; 40];
+            out[12..16].copy_from_slice(&maker.to_le_bytes());
+            out[16..20].copy_from_slice(&name.to_le_bytes());
+            out.extend(text);
+            let units = name_in(&out);
+            units.map(|u| String::from_utf16(&u).unwrap())
+        };
+        assert_eq!(of(40, 43, b"A \0Disk\0").as_deref(), Some("A Disk"));
+        assert_eq!(of(0, 40, b"Disk\0").as_deref(), Some("Disk"));
+        assert_eq!(of(0, 0, b"").as_deref(), Some(""));
+        // Without its end, and beyond what there is.
+        assert_eq!(of(0, 40, b"Disk"), None);
+        assert_eq!(of(40, 60, b"A\0"), None);
+        assert_eq!(name_in(&[0; 19]), None);
+    }
+
+    #[test]
+    fn a_volume_in_many_parts_has_room() {
+        // Forty-two fit in the first try.
+        assert_eq!(words_for(42), Some(127));
+        assert_eq!(words_for(43), Some(130));
+        assert_eq!(words_for(u32::MAX), None);
     }
 
     #[test]

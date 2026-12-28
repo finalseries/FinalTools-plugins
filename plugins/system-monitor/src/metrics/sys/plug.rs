@@ -90,7 +90,7 @@ fn paths(kind: &GUID) -> Result<Vec<String>, Lack> {
 }
 
 /// The device an interface belongs to, as Windows' device manager names it.
-fn node(path: &str) -> Option<String> {
+fn node(path: &str) -> Result<String, CONFIGRET> {
     let mut id = [0_u16; 512];
     let (mut kind, mut size) = (DEVPROPTYPE::default(), size_of_val(&id) as u32);
     // SAFETY: the buffer is as long as said, and all outlive the call.
@@ -104,18 +104,21 @@ fn node(path: &str) -> Option<String> {
             0,
         )
     };
-    (asked == CR_SUCCESS).then(|| text(&id))
+    match asked {
+        CR_SUCCESS => Ok(text(&id)),
+        why => Err(why),
+    }
 }
 
 /// A property of the device, in at most N words of eight bytes, and its length in bytes.
-fn property<const N: usize>(node: &str, key: &DEVPROPKEY) -> Option<([u64; N], usize)> {
+fn property<const N: usize>(node: &str, key: &DEVPROPKEY) -> Result<([u64; N], usize), CONFIGRET> {
     let mut out = [0_u64; N];
     let (mut kind, mut size, mut at) = (DEVPROPTYPE::default(), size_of_val(&out) as u32, 0);
     // SAFETY: the buffer is as long as said, and all outlive the calls.
     let asked = unsafe {
         let located = CM_Locate_DevNodeW(&mut at, &HSTRING::from(node), CM_LOCATE_DEVNODE_NORMAL);
         if located != CR_SUCCESS {
-            return None;
+            return Err(located);
         }
         CM_Get_DevNode_PropertyW(
             at,
@@ -126,7 +129,20 @@ fn property<const N: usize>(node: &str, key: &DEVPROPKEY) -> Option<([u64; N], u
             0,
         )
     };
-    (asked == CR_SUCCESS).then_some((out, size as usize))
+    match asked {
+        CR_SUCCESS => Ok((out, size as usize)),
+        why => Err(why),
+    }
+}
+
+/// None of one that was unplugged since it was listed. What else there is to say against it says nothing of whether it is
+/// there.
+fn if_there<T>(of: Result<T, CONFIGRET>) -> Result<Option<T>, Lack> {
+    match of {
+        Ok(of) => Ok(Some(of)),
+        Err(CR_NO_SUCH_DEVICE_INTERFACE | CR_NO_SUCH_DEVNODE) => Ok(None),
+        Err(_) => Err(Lack::Unknown),
+    }
 }
 
 fn since(node: &str) -> u64 {
@@ -135,7 +151,7 @@ fn since(node: &str) -> u64 {
 
 pub fn disks() -> Result<Vec<Disk>, Lack> {
     let of = |path: String| {
-        let node = node(&path);
+        let node = node(&path).ok();
         Disk {
             mark: node.as_deref().and_then(mark),
             plugged: Plugged {
@@ -234,26 +250,34 @@ pub fn candidates<'a>(volume: &Volume, disks: &'a [Disk]) -> Vec<&'a Disk> {
 
 pub fn cards() -> Result<Vec<Card>, Lack> {
     let of = |path: String| {
-        let node = node(&path)?;
-        let number = property::<1>(&node, &CARD_NUMBER)?.0[0];
+        let Some(node) = if_there(node(&path))? else {
+            return Ok(None);
+        };
+        let Some((number, _)) = if_there(property::<1>(&node, &CARD_NUMBER))? else {
+            return Ok(None);
+        };
         let name = property::<64>(&node, &DEVPKEY_Device_DeviceDesc);
-        let units = name.map(|(name, size)| {
-            let units = name
-                .iter()
-                .flat_map(|w| [0, 16, 32, 48].map(|by| (w >> by) as u16));
-            units.take((size / 2).saturating_sub(1)).collect::<Vec<_>>()
-        });
-        Some(Card {
-            number,
-            name: Outside::new(&units.unwrap_or_default(), SHORT),
+        let units = name.map_or_else(
+            |_| Vec::new(),
+            |(name, size)| {
+                let units = name
+                    .iter()
+                    .flat_map(|w| [0, 16, 32, 48].map(|by| (w >> by) as u16));
+                units.take((size / 2).saturating_sub(1)).collect::<Vec<_>>()
+            },
+        );
+        Ok(Some(Card {
+            number: number[0],
+            name: Outside::new(&units, SHORT),
             plugged: Plugged {
                 since: since(&node),
                 path,
             },
             node,
-        })
+        }))
     };
-    Ok(paths(&CARDS)?.into_iter().filter_map(of).collect())
+    let all = paths(&CARDS)?.into_iter().filter_map(|p| of(p).transpose());
+    all.collect()
 }
 
 /// What Windows last knew of the card's power, which it does not have to be asked for.
@@ -265,8 +289,8 @@ pub fn power(card: &Card) -> Power {
     // `CM_POWER_DATA`: its size, and then the state; 1 is at work, 2 to 4 are asleep, deeper and deeper.
     let data = property::<7>(&card.node, &DEVPKEY_Device_PowerData);
     match data.map(|(data, _)| data[0] >> 32) {
-        Some(1) => Power::On,
-        Some(2..=4) => Power::Asleep,
+        Ok(1) => Power::On,
+        Ok(2..=4) => Power::Asleep,
         _ => Power::Unknown,
     }
 }
@@ -274,6 +298,17 @@ pub fn power(card: &Card) -> Power {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_that_cannot_be_asked_is_not_gone() {
+        assert_eq!(if_there(Ok(1)), Ok(Some(1)));
+        for gone in [CR_NO_SUCH_DEVICE_INTERFACE, CR_NO_SUCH_DEVNODE] {
+            assert_eq!(if_there::<u8>(Err(gone)), Ok(None));
+        }
+        for why in [CR_FAILURE, CR_NO_SUCH_VALUE, CR_ACCESS_DENIED] {
+            assert_eq!(if_there::<u8>(Err(why)), Err(Lack::Unknown));
+        }
+    }
 
     fn disk(path: &str, mark: Option<&str>) -> Disk {
         Disk {

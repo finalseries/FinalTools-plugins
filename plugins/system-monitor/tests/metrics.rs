@@ -409,10 +409,12 @@ fn is_without(source: &str, hub: &Hub, now: Instant) -> Option<&'static str> {
             let networks = hub.network.shown(now).value()?;
             networks.each.is_empty().then_some("no network interface")
         }
-        "cards" => Some(match hub.cards(now).value()?.is_empty() {
-            true => "no card",
-            false => "no card that is awake and says something",
-        }),
+        "cards" => {
+            let cards = hub.cards(now).value()?;
+            let asleep = Shown::Unavailable(Lack::Asleep);
+            let is_asleep = cards.iter().all(|c| c.shown.map(|_| ()) == asleep);
+            is_asleep.then_some("no card that is awake")
+        }
         _ => None,
     }
 }
@@ -576,7 +578,18 @@ fn fails(source: &str, wishes: &Wishes) {
                     let is_share = ["processors", "process time", "active", "usage"];
                     let is_share = is_share.iter().any(|s| name.contains(s));
                     assert!(!is_share || (0. ..=1.).contains(share), "{name}: {share}");
-                    assert!(*share >= 0. && *share < 1e13, "{name}: {share}");
+                    let is_rate = ["read", "written", "received", "sent", "moved"];
+                    let is_rate = is_rate.iter().any(|s| name.ends_with(s));
+                    assert!(
+                        *share >= 0. && (!is_rate || *share < 1e13),
+                        "{name}: {share}"
+                    );
+                }
+            }
+            for volume in hub.volumes(now).value().iter().flatten() {
+                if let Some(space) = volume.shown.value() {
+                    let (free, size) = (space.free.value(), space.size.value());
+                    assert!(free <= size, "{}: {free:?} of {size:?}", volume.of.letter);
                 }
             }
             // The cards may have fallen asleep meanwhile. Nothing else may be the matter with one that was not before.
@@ -736,10 +749,6 @@ fn details_fail(wish: &str, wishes: &Wishes) {
         assert!(hub.processors.shown(now).value().is_some());
     });
     wishes.unwish(wish);
-    // What was refused of a file is not asked again: only that its disk slept passes.
-    if source == "files" && how != "hangs" {
-        return;
-    }
     let limit = if how == "hangs" {
         SECOND * 8
     } else {
@@ -1073,12 +1082,10 @@ fn all_processes_are_there_and_critical_ones_are_known() {
                 .filter(|p| !theirs.contains(p))
                 .collect();
             assert!(lost.is_empty(), "not in tasklist: {lost:?}");
-            // Others begin and end all the time: only one that is still there was missed.
+            // Others begin and end all the time: only one that was there before and after was missed.
             let still = tasklist();
-            let missed = theirs
-                .difference(&before)
-                .filter(|p| !ours.contains(p) && still.contains(p));
-            let missed: Vec<_> = missed.collect();
+            let there = theirs.intersection(&still);
+            let missed: Vec<_> = there.filter(|p| !ours.contains(p)).collect();
             assert!(missed.is_empty(), "only in tasklist: {missed:?}");
 
             let mut compared = (0, 0, 0);
@@ -1407,9 +1414,11 @@ fn two_thousand_processes_are_read_within_a_second() {
             assert_eq!(found, made.len());
             let mut began = HashMap::new();
             let mut longest = HashMap::new();
+            let mut last = 0;
             for line in wishes.said("reads.txt") {
                 let parts: Vec<&str> = line.split(' ').collect();
                 let at: u128 = parts[0].parse().unwrap();
+                last = at.max(last);
                 let of = (parts[1].to_owned(), parts[3].to_owned());
                 if parts[2] == "begins" {
                     began.insert(of, at);
@@ -1423,6 +1432,13 @@ fn two_thousand_processes_are_read_within_a_second() {
                 list.all.len()
             );
             assert!(longest.values().all(|l| *l < 1_000_000));
+            for source in SOURCES.iter().filter(|s| **s != "cards") {
+                assert!(longest.contains_key(*source), "{source} was not read");
+            }
+            // What was asked last may still be on its way, and no longer than that.
+            for (of, from) in &began {
+                assert!(last - from < 1_000_000, "{of:?} has not ended");
+            }
         },
     );
 }

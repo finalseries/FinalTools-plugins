@@ -209,7 +209,8 @@ mod tests {
         assert!(all.iter().all(|p| p.pid != 0));
         match sequences().unwrap() {
             Sequences::Of(of) => assert!(of.contains_key(&own.pid)),
-            other => assert_eq!(other, Sequences::Unsupported),
+            // It has none, or does not say them to everybody.
+            Sequences::Unsupported | Sequences::Refused => {}
         }
     }
 

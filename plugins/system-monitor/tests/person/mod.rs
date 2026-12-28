@@ -73,8 +73,12 @@ fn hurry(pid: u32) {
         let mut is_one = Thread32First(all, &mut thread).is_ok();
         while is_one {
             if thread.th32OwnerProcessID == pid && thread.tpBasePri < 4 {
-                if let Ok(own) = OpenThread(THREAD_SET_INFORMATION, false, thread.th32ThreadID) {
-                    let _ = SetThreadPriority(own, THREAD_PRIORITY_NORMAL);
+                let rights = THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION;
+                if let Ok(own) = OpenThread(rights, false, thread.th32ThreadID) {
+                    // Its number may be that of another program's by now.
+                    if GetProcessIdOfThread(own) == pid {
+                        let _ = SetThreadPriority(own, THREAD_PRIORITY_NORMAL);
+                    }
                     let _ = CloseHandle(own);
                 }
             }

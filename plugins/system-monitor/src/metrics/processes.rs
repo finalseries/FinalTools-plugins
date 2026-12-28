@@ -561,11 +561,14 @@ mod tests {
         assert_eq!(own.processor, Shown::Reading);
         // A test has no window of its own.
         assert_eq!(own.title, Shown::Value(Outside::default()));
-        assert!(parent(own, &first.all).is_some());
+        // Windows may have numbers and not say them, and then no parent is certain.
+        let is_unread = own.id.sequence == Unread;
+        assert_eq!(parent(own, &first.all).is_some(), !is_unread);
         std::thread::sleep(Duration::from_millis(50));
         let then = reader.read(GAP).unwrap();
         let now = then.all.iter().find(|p| p.id.is(&own.id)).unwrap();
         assert!(now.processor.value().is_some());
-        assert_eq!(then.has_sequences, own.id.may_decide());
+        assert_eq!(then.has_sequences, own.id.sequence != Unsupported);
+        assert_eq!(own.id.may_decide(), matches!(own.id.sequence, Known(_)));
     }
 }

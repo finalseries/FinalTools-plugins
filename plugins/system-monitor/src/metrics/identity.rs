@@ -201,7 +201,11 @@ impl Checker {
         };
         // One that comes later is dropped, and with it what it holds.
         let left = until.saturating_duration_since(Instant::now());
-        answer.recv_timeout(left).unwrap_or(Verdict::Unsure)
+        match answer.recv_timeout(left) {
+            // It may have come in time and this thread not have had its turn.
+            Ok(verdict) if Instant::now() < until => verdict,
+            _ => Verdict::Unsure,
+        }
     }
 }
 

@@ -342,9 +342,13 @@ pub enum About {
 }
 
 impl About {
-    /// Its disk may be awake by now, which is asked once an update like for all else.
+    /// Its disk may be awake by now, or what refused it gone (SM-REQ-327). It is asked once an update like for all else.
     pub fn is_due(&self) -> bool {
-        matches!(self, About::Left(Unread::Asleep | Unread::SleepUnknown))
+        match self {
+            About::Left(why) => matches!(why, Unread::Asleep | Unread::SleepUnknown),
+            About::Unavailable(lack) => *lack != Lack::NotProvided,
+            About::Said(_) => false,
+        }
     }
 }
 

@@ -116,7 +116,8 @@ impl Outside {
     /// For a screen reader, to which a drawn mark and a written one are the same letters: it is said before the text
     /// whether there are marks in it, or that it only looks like one or like words of this program (SM-REQ-338).
     pub fn spoken(&self) -> String {
-        if self.is_empty() {
+        // Of one that was cut to nothing there was something.
+        if self.is_empty() && !self.is_cut {
             return words::BLANK.text().to_string();
         }
         let shown = self.shown();
@@ -286,6 +287,8 @@ mod tests {
             Outside::of(&written.spoken(), SHORT).spoken(),
             Outside::of("0", SHORT).spoken(),
             "0".to_owned(),
+            // Half a sign is not kept, so that nothing is left.
+            Outside::of("\u{1f600}", 1).spoken(),
             // One of each, either way round.
             Outside::of("A\u{202e}B[U+202E]", SHORT).spoken(),
             Outside::of("A[U+202E]B\u{202e}", SHORT).spoken(),

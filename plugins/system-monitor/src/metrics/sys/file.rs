@@ -57,17 +57,13 @@ pub fn place(path: &[u16]) -> Place {
     if NETWORK.iter().any(|n| starts_with(&path, n)) {
         return Place::Network;
     }
-    let mut parts = path.splitn(4, '\\');
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
-        (Some(""), Some("Device"), Some(volume), Some(_)) => {
-            let device = format!(r"\Device\{volume}");
-            match is_on_a_disk(&device) {
-                true => Place::Volume(device),
-                false => Place::Other,
-            }
-        }
-        _ => Place::Other,
-    }
+    // Where the name of the device ends. Those of dynamic disks have two parts more.
+    let ends: Vec<usize> = path.match_indices('\\').map(|(at, _)| at).collect();
+    let names = [2, 4].iter().filter_map(|n| path.get(..*ends.get(*n)?));
+    let mut volumes = names.filter(|name| is_on_a_disk(name));
+    volumes
+        .next()
+        .map_or(Place::Other, |name| Place::Volume(name.to_owned()))
 }
 
 fn starts_with(path: &str, with: &str) -> bool {
@@ -94,8 +90,8 @@ pub fn readable(path: &[u16], letter: impl Fn(&str) -> Option<char>) -> Vec<u16>
     match letter(&device) {
         Some(letter) => {
             let mut out: Vec<u16> = format!("{letter}:").encode_utf16().collect();
-            // Its name is ASCII, so it is as long in units.
-            out.extend(&path[device.len()..]);
+            // As many units as it has in the path, whatever its name is.
+            out.extend(&path[device.encode_utf16().count()..]);
             out
         }
         None => path.to_vec(),
@@ -222,6 +218,10 @@ mod tests {
         let of = |path: &str| place(&units(path));
         let volume = Place::Volume(r"\Device\HarddiskVolume3".into());
         assert_eq!(of(r"\Device\HarddiskVolume3\a\b.exe"), volume);
+        let dynamic = Place::Volume(r"\Device\HarddiskDmVolumes\Group\Volume1".into());
+        let on = r"\Device\HarddiskDmVolumes\Group\Volume1";
+        assert_eq!(of(&format!(r"{on}\a\b.exe")), dynamic);
+        assert_eq!(of(on), Place::Other);
         assert_eq!(of(r"\Device\Mup\server\share\b.exe"), Place::Network);
         assert_eq!(of(r"\device\MUP\server\share\b.exe"), Place::Network);
         assert_eq!(of(r"\Device\CdRom0\b.exe"), Place::Other);
@@ -237,6 +237,10 @@ mod tests {
             String::from_utf16(&readable(&units(path), letter)).unwrap()
         };
         assert_eq!(of(r"\Device\HarddiskVolume3\a\b.exe"), r"C:\a\b.exe");
+        let dynamic = "\\Device\\HarddiskDmVolumes\\Gr\u{fc}n\\Volume1";
+        let path = units(&format!(r"{dynamic}\a.exe"));
+        let shown = readable(&path, |device| (device == dynamic).then_some('E'));
+        assert_eq!(String::from_utf16(&shown).unwrap(), r"E:\a.exe");
         let other = r"\Device\HarddiskVolume30\a\b.exe";
         assert_eq!(of(other), other);
         assert_eq!(

@@ -83,6 +83,8 @@ pub struct Source<T> {
     longest: Duration,
     /// It was too late when it was last looked at.
     was_late: bool,
+    /// Something else is to be shown since then, and nobody was told.
+    is_untold: bool,
 }
 
 impl<T: Send + 'static> Source<T> {
@@ -115,6 +117,7 @@ impl<T: Send + 'static> Source<T> {
             read: Instant::now(),
             longest: Duration::ZERO,
             was_late: false,
+            is_untold: false,
         }
     }
 
@@ -122,8 +125,7 @@ impl<T: Send + 'static> Source<T> {
     pub fn every(&mut self, interval: Duration, now: Instant) {
         if self.old_at().is_some_and(|old| now >= old) {
             self.shown = Shown::Unavailable(Lack::NoAnswer);
-            // So that the next look tells of it.
-            self.was_late = true;
+            self.is_untold = !self.was_late;
         }
         self.longest = self.longest.max(interval);
     }
@@ -168,7 +170,10 @@ impl<T: Send + 'static> Source<T> {
 
     /// When something else is to be shown although no answer comes.
     pub fn changes_at(&self) -> Option<Instant> {
-        self.late_at().filter(|_| !self.was_late)
+        match self.is_untold {
+            true => Some(self.read),
+            false => self.late_at().filter(|_| !self.was_late),
+        }
     }
 
     /// Takes in what has come, or that nothing has for too long. Whether something else is to be shown now.
@@ -188,7 +193,7 @@ impl<T: Send + 'static> Source<T> {
             Err(TryRecvError::Disconnected | TryRecvError::Empty) => false,
         };
         let is_late = self.late_at().is_some_and(|late| now >= late);
-        let changed = new || is_late != self.was_late;
+        let changed = std::mem::take(&mut self.is_untold) | new | (is_late != self.was_late);
         self.was_late = is_late;
         changed
     }
@@ -267,6 +272,16 @@ mod tests {
         assert_eq!(source.shown(old), Shown::Unavailable(Lack::NoAnswer));
         assert!(source.look(old));
         assert!(!source.look(old));
+        // Nor is it hidden by a question that is late too.
+        source.ask(Instant::now(), EVERY);
+        wake.recv().unwrap();
+        source.look(Instant::now());
+        source.ask(source.read_at(), EVERY);
+        let late = source.read_at() + EVERY + LIMIT;
+        source.every(EVERY * 5, late);
+        assert!(source.changes_at().is_some_and(|at| at <= late));
+        wake.recv().unwrap();
+        assert!(source.look(late));
         // One that is still good is so for longer.
         source.ask(old, EVERY);
         wake.recv().unwrap();

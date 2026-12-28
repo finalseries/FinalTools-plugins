@@ -41,10 +41,11 @@
 //!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Error, Write as _};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -187,7 +188,10 @@ fn meddled<T: Counters>(
     name: &'static str,
     read: impl FnOnce() -> Result<T, Lack>,
 ) -> Result<T, Lack> {
-    static LAST: Mutex<Option<HashMap<(&str, ThreadId), Last>>> = Mutex::new(None);
+    // Each source is read by a thread of its own, and what is known of it goes with that.
+    thread_local! {
+        static LAST: RefCell<HashMap<&'static str, Last>> = RefCell::default();
+    }
     let is = |how: &str| wants(&format!("{name}-{how}"));
     waits_while(&format!("{name}-hangs"));
     if is("late") {
@@ -205,32 +209,32 @@ fn meddled<T: Counters>(
     if is_odd && counters.is_empty() {
         return Err(Lack::Unreasonable);
     }
-    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    let last = last.get_or_insert_default();
-    let last = last.entry((name, std::thread::current().id())).or_default();
-    if last.was.len() != counters.len() {
-        *last = Last {
-            times: last.times,
+    let mut last = LAST.take();
+    let of = last.entry(name).or_default();
+    if of.was.len() != counters.len() {
+        *of = Last {
+            times: of.times,
             ..Default::default()
         };
     }
-    last.times += 1;
-    let was_zero = std::mem::replace(&mut last.is_zero, is_zero);
+    of.times += 1;
+    let was_zero = std::mem::replace(&mut of.is_zero, is_zero);
     if is_zero && !was_zero {
-        last.from = counters.iter().map(|c| **c).collect();
+        of.from = counters.iter().map(|c| **c).collect();
     }
     for (n, counter) in counters.iter_mut().enumerate() {
-        let old = last.was.get(n).copied();
+        let old = of.was.get(n).copied();
         **counter = match old {
             Some(old) if stops && !(name == "disks" && n == 2) => old,
             // Never the same twice, and always less than it was.
-            _ if is_odd => u64::MAX - last.times,
+            _ if is_odd => u64::MAX - of.times,
             // They are of other processes the next time.
             _ if is_zero && name == "processes" => 0,
-            _ => counter.saturating_sub(last.from.get(n).copied().unwrap_or(0)),
+            _ => counter.saturating_sub(of.from.get(n).copied().unwrap_or(0)),
         };
     }
-    last.was = counters.iter().map(|c| **c).collect();
+    of.was = counters.iter().map(|c| **c).collect();
+    LAST.set(last);
     drop(counters);
     Ok(read)
 }

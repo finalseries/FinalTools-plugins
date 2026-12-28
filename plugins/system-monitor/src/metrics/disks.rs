@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::outside::{Outside, SHORT};
 use super::rate::{per_second, share_busy, Taken};
 use super::sys::device::{self, Device, Performance, Power};
-use super::sys::plug::Plugged;
+use super::sys::plug::{Plugged, Volume};
 use crate::source::{Lack, Shown};
 
 /// What is asked once.
@@ -102,27 +102,35 @@ impl Asked for Device {
     }
 }
 
-/// The numbers of the disks, as far as they are known: they say on which a volume is.
+/// The numbers of the disks that are there, as far as they are known: they say on which a volume is.
 #[derive(Clone, Default)]
-pub struct Numbers(Arc<Mutex<HashMap<Plugged, u32>>>);
+pub struct Numbers(Arc<Mutex<HashMap<Plugged, Option<u32>>>>);
 
 impl Numbers {
-    fn with<T>(&self, of: impl FnOnce(&mut HashMap<Plugged, u32>) -> T) -> T {
+    fn with<T>(&self, of: impl FnOnce(&mut HashMap<Plugged, Option<u32>>) -> T) -> T {
         of(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub fn keep(&self, there: impl Fn(&Plugged) -> bool) {
-        self.with(|all| all.retain(|disk, _| there(disk)));
+    /// Which disks there are now. Before that nothing is kept of them.
+    pub fn keep<'a>(&self, there: impl IntoIterator<Item = &'a Plugged>) {
+        self.with(|all| {
+            let mut before = std::mem::take(all);
+            let of = |disk: &Plugged| (disk.clone(), before.remove(disk).flatten());
+            *all = there.into_iter().map(of).collect();
+        });
     }
 
+    /// One that was unplugged while it was asked is none any more: another may have its number.
     fn set(&self, disk: &Plugged, number: u32) {
         self.with(|all| {
-            all.insert(disk.clone(), number);
+            if let Some(of) = all.get_mut(disk) {
+                *of = Some(number);
+            }
         });
     }
 
     fn of(&self, number: u32) -> Option<Plugged> {
-        let is = |(disk, n): (&Plugged, &u32)| (*n == number).then(|| disk.clone());
+        let is = |(disk, n): (&Plugged, &Option<u32>)| (*n == Some(number)).then(|| disk.clone());
         self.with(|all| all.iter().find_map(is))
     }
 
@@ -231,36 +239,81 @@ pub struct Space {
     pub free: Shown<u64>,
 }
 
+/// A volume and the disks it may be on: other disks make it another one, whatever it is called.
+pub type OnDisks = (Volume, Vec<Plugged>);
+
 /// On which disks each volume is, once that is known, by the name of its device.
 #[derive(Clone, Default)]
-pub struct Places(Arc<Mutex<HashMap<String, Vec<Plugged>>>>);
+pub struct Places(Arc<Mutex<Known>>);
+
+#[derive(Default)]
+struct Known {
+    all: HashMap<String, Place>,
+    /// How many there were. Each has its own number: two may have one name, one after the other.
+    count: u64,
+}
+
+struct Place {
+    number: u64,
+    path: Option<String>,
+    may_be: Vec<Plugged>,
+    on: Option<Vec<Plugged>>,
+}
 
 impl Places {
-    fn with<T>(&self, of: impl FnOnce(&mut HashMap<String, Vec<Plugged>>) -> T) -> T {
+    fn with<T>(&self, of: impl FnOnce(&mut Known) -> T) -> T {
         of(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub fn keep(&self, there: impl Fn(&str) -> bool) {
-        self.with(|all| all.retain(|volume, _| there(volume)));
+    /// Which volumes there are now. Nothing is known any more of one that is another by now.
+    pub fn keep(&self, there: &[OnDisks]) {
+        self.with(|known| {
+            let mut before = std::mem::take(&mut known.all);
+            for (volume, may_be) in there {
+                let is_same = |p: &Place| p.path == volume.path && p.may_be == *may_be;
+                let place = before.remove(&volume.device).filter(is_same);
+                let place = place.unwrap_or_else(|| {
+                    known.count += 1;
+                    Place {
+                        number: known.count,
+                        path: volume.path.clone(),
+                        may_be: may_be.clone(),
+                        on: None,
+                    }
+                });
+                // One may have two letters.
+                known.all.entry(volume.device.clone()).or_insert(place);
+            }
+        });
+    }
+
+    fn number(&self, volume: &str) -> u64 {
+        self.with(|known| known.all.get(volume).map_or(0, |p| p.number))
+    }
+
+    fn set(&self, volume: &str, number: u64, on: Vec<Plugged>) {
+        self.with(|known| {
+            if let Some(place) = known.all.get_mut(volume).filter(|p| p.number == number) {
+                place.on = Some(on);
+            }
+        });
+    }
+
+    fn on(&self, volume: &str) -> Option<Vec<Plugged>> {
+        self.with(|known| known.all.get(volume)?.on.clone())
     }
 
     /// Whether a file on the volume may be read now.
     pub fn power(&self, volume: &str) -> Power {
-        let Some(disks) = self.with(|all| all.get(volume).cloned()) else {
-            return Power::Unknown;
-        };
-        power(&open(&disks).0)
+        self.on(volume)
+            .map_or(Power::Unknown, |disks| power(&open(&disks)))
     }
 }
 
-/// What can be opened of `disks`, and whether that is all.
-fn open(disks: &[Plugged]) -> (Vec<Device>, bool) {
-    let all: Vec<Device> = disks
-        .iter()
-        .filter_map(|d| Device::open(&d.path).ok())
-        .collect();
-    let is_all = all.len() == disks.len();
-    (if is_all { all } else { Vec::new() }, is_all)
+/// All of `disks`, or none if one cannot be opened.
+fn open(disks: &[Plugged]) -> Vec<Device> {
+    let all: Result<_, _> = disks.iter().map(|d| Device::open(&d.path)).collect();
+    all.unwrap_or_default()
 }
 
 /// Of all of them together: on only if each is.
@@ -283,6 +336,8 @@ fn power(disks: &[Device]) -> Power {
 /// The space of one volume. Its disks are not known at first, only those it may be on.
 pub struct VolumeReader {
     volume: String,
+    /// Its own in `places`.
+    number: u64,
     candidates: Vec<Plugged>,
     numbers: Numbers,
     places: Places,
@@ -299,6 +354,7 @@ impl VolumeReader {
         places: Places,
     ) -> VolumeReader {
         VolumeReader {
+            number: places.number(&volume),
             volume,
             candidates,
             numbers,
@@ -327,7 +383,7 @@ impl VolumeReader {
 
     fn free(&mut self) -> Result<u64, Lack> {
         if !matches!(self.extents, Fixed::Known(_)) {
-            let (may_be, _) = open(&self.candidates);
+            let may_be = open(&self.candidates);
             power(&may_be).is_on()?;
             let woke = std::mem::take(&mut self.slept);
             let volume = &self.volume;
@@ -342,8 +398,8 @@ impl VolumeReader {
         };
         let on: Option<Vec<Plugged>> = on.iter().map(|n| self.numbers.wait_for(*n)).collect();
         let on = on.ok_or(Lack::SleepUnknown)?;
-        let (disks, _) = open(&on);
-        self.places.with(|all| all.insert(self.volume.clone(), on));
+        let disks = open(&on);
+        self.places.set(&self.volume, self.number, on);
         let (size, free) = device::space(&self.volume, &disks)?;
         self.size = Some(size);
         Ok(free)
@@ -526,11 +582,62 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_late_from_one_that_is_gone_is_not_of_the_next() {
+        let disk = |path: &str| Plugged {
+            path: path.to_owned(),
+            since: 1,
+        };
+        let (old, new) = (disk("old"), disk("new"));
+        let numbers = Numbers::default();
+        numbers.keep([&old]);
+        numbers.set(&old, 1);
+        assert_eq!(numbers.of(1), Some(old.clone()));
+        numbers.keep([&new]);
+        numbers.set(&old, 1);
+        assert_eq!(numbers.of(1), None);
+        numbers.set(&new, 1);
+        numbers.keep([&new]);
+        assert_eq!(numbers.of(1), Some(new.clone()));
+
+        let volume = |letter| Volume {
+            letter,
+            device: "volume".into(),
+            path: None,
+        };
+        let places = Places::default();
+        places.keep(&[(volume('C'), vec![old.clone()])]);
+        let first = places.number("volume");
+        places.set("volume", first, vec![old.clone()]);
+        // A second letter makes it no other.
+        let of = |on: &Plugged| {
+            [
+                (volume('C'), vec![on.clone()]),
+                (volume('D'), vec![on.clone()]),
+            ]
+        };
+        places.keep(&of(&old));
+        places.keep(&of(&old));
+        assert_eq!(places.on("volume"), Some(vec![old.clone()]));
+        places.keep(&of(&new));
+        assert_eq!(places.on("volume"), None);
+        places.set("volume", first, vec![old.clone()]);
+        assert_eq!(places.on("volume"), None);
+        places.set("volume", places.number("volume"), vec![new.clone()]);
+        assert_eq!(places.on("volume"), Some(vec![new]));
+        // It comes back with the name and the disks it had.
+        places.keep(&[]);
+        places.keep(&of(&old));
+        places.set("volume", first, vec![old]);
+        assert_eq!(places.on("volume"), None);
+    }
+
+    #[test]
     fn this_computers_disk_is_read() {
         use super::super::sys::plug;
         let (numbers, places) = (Numbers::default(), Places::default());
         let disks = plug::disks().unwrap();
         let mut readers = Vec::new();
+        numbers.keep(disks.iter().map(|d| &d.plugged));
         for disk in &disks {
             let mut reader = DiskReader::default();
             let read = reader.read(&disk.plugged, &numbers, GAP).unwrap();
@@ -541,7 +648,8 @@ mod tests {
         let own = all.iter().find(|v| system.starts_with(v.letter)).unwrap();
         assert_eq!(places.power(&own.device), Power::Unknown, "not known yet");
         let candidates = plug::candidates(own, &disks);
-        let candidates = candidates.iter().map(|d| d.plugged.clone()).collect();
+        let candidates: Vec<_> = candidates.iter().map(|d| d.plugged.clone()).collect();
+        places.keep(&[(own.clone(), candidates.clone())]);
         let mut volume = VolumeReader::new(
             own.device.clone(),
             candidates,
@@ -552,7 +660,7 @@ mod tests {
         let (size, free) = (space.size.value().unwrap(), space.free.value().unwrap());
         assert!(free > 0 && free < size);
         assert_eq!(places.power(&own.device), Power::On);
-        let on = places.with(|all| all[&own.device].clone());
+        let on = places.on(&own.device).unwrap();
         let (disk, reader, first) = readers
             .iter_mut()
             .find(|(d, ..)| on.contains(&d.plugged))

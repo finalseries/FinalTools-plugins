@@ -980,6 +980,22 @@ fn libraries() -> std::collections::BTreeSet<String> {
     }
 }
 
+/// What was read of something, and when.
+type Samples = Vec<(Instant, f64)>;
+
+/// Each of ours with the one of theirs that was taken at the same time. Both are of the second before, so what only one
+/// of them has seen is left out.
+fn pairs(ours: &Samples, theirs: &Samples) -> Vec<(f64, f64)> {
+    let mut theirs = theirs.iter().peekable();
+    let near = Duration::from_millis(500);
+    let of = |(at, own): &(Instant, f64)| {
+        while theirs.next_if(|(then, _)| *then + near <= *at).is_some() {}
+        let (_, other) = theirs.next_if(|(then, _)| *then < *at + near)?;
+        Some((*own, *other))
+    };
+    ours.iter().filter_map(of).collect()
+}
+
 /// SM-REQ-321: the means over the same time.
 fn agree(seconds: u64) {
     let stop = Arc::new(AtomicBool::new(false));
@@ -1008,10 +1024,11 @@ fn agree(seconds: u64) {
             // The first is only what the next is compared with.
             let is_there = |of: &PDH_FMT_COUNTERVALUE| of.CStatus <= PDH_CSTATUS_NEW_DATA;
             let mut had = PdhCollectQueryData(query);
-            let mut one_by_one = [(); 4].map(|()| Vec::new());
-            let mut each: BTreeMap<String, [Vec<f64>; 2]> = BTreeMap::new();
+            let mut one_by_one = [(); 4].map(|()| Samples::new());
+            let mut each: BTreeMap<String, [Samples; 2]> = BTreeMap::new();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(1));
+                let at = Instant::now();
                 let has = PdhCollectQueryData(query);
                 if std::mem::replace(&mut had, has) != 0 || has != 0 {
                     continue;
@@ -1021,7 +1038,7 @@ fn agree(seconds: u64) {
                     let said =
                         PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value);
                     if said == 0 && is_there(&value) {
-                        all.push(value.Anonymous.doubleValue);
+                        all.push((at, value.Anonymous.doubleValue));
                     }
                 }
                 for (n, counter) in many.iter().enumerate() {
@@ -1042,7 +1059,7 @@ fn agree(seconds: u64) {
                         if is_there(&item.FmtValue) {
                             let name = item.szName.to_string().unwrap();
                             let value = item.FmtValue.Anonymous.doubleValue;
-                            each.entry(name).or_default()[n].push(value);
+                            each.entry(name).or_default()[n].push((at, value));
                         }
                     }
                 }
@@ -1051,20 +1068,23 @@ fn agree(seconds: u64) {
             (one_by_one, each)
         }
     });
-    let (mut processors, mut memory) = (Vec::new(), Vec::new());
-    let mut moved: BTreeMap<String, [Vec<f64>; 2]> = BTreeMap::new();
+    let (mut processors, mut memory) = (Samples::new(), Samples::new());
+    let mut disks_moved: [Samples; 2] = Default::default();
+    // By its own key: two of one kind have one name.
+    let mut moved: BTreeMap<(u64, u128), (String, [Samples; 2])> = BTreeMap::new();
     let mut last = (None, None, None);
     // Of each disk, when what was counted of it last was read.
     let mut counted: BTreeMap<String, Instant> = BTreeMap::new();
     let mut total = 0.;
     read(seconds, |hub, now| {
         if last.0.replace(hub.processors.read_at()) != Some(hub.processors.read_at()) {
-            processors.extend(hub.processors.shown(now).and_then(|p| p.all).value());
+            let all = hub.processors.shown(now).and_then(|p| p.all).value();
+            processors.extend(all.map(|all| (hub.processors.read_at(), all)));
         }
         if last.1.replace(hub.memory.read_at()) != Some(hub.memory.read_at()) {
             if let Some(m) = hub.memory.shown(now).value() {
                 total = m.total as f64;
-                memory.push(m.used() as f64);
+                memory.push((hub.memory.read_at(), m.used() as f64));
             }
         }
         if last.2.replace(hub.network.read_at()) != Some(hub.network.read_at()) {
@@ -1074,9 +1094,11 @@ fn agree(seconds: u64) {
                 .flat_map(|n| &n.each)
                 .filter(|n| n.is_hardware)
             {
-                let of = moved.entry(each.kind.shown()).or_default();
-                of[0].extend(each.received.value());
-                of[1].extend(each.sent.value());
+                let at = hub.network.read_at();
+                let new = || (each.kind.shown(), Default::default());
+                let (_, of) = moved.entry(each.key).or_insert_with(new);
+                of[0].extend(each.received.value().map(|v| (at, v)));
+                of[1].extend(each.sent.value().map(|v| (at, v)));
             }
         }
         let disks = hub.disks(now).value().unwrap_or_default();
@@ -1089,68 +1111,70 @@ fn agree(seconds: u64) {
             counted = at;
         } else if !at.is_empty() && at.iter().all(|(of, at)| counted[of] != *at) {
             counted = at;
-            let of = moved.entry("all disks".into()).or_default();
+            let at = disks.iter().map(|d| d.read_at).max().unwrap();
             let sum = |part: fn(&Disk) -> Shown<f64>| {
                 let each = disks.iter().map(|d| d.shown.and_then(part).value());
                 each.sum::<Option<f64>>()
             };
-            of[0].extend(sum(|d| d.read));
-            of[1].extend(sum(|d| d.written));
+            disks_moved[0].extend(sum(|d| d.read).map(|v| (at, v)));
+            disks_moved[1].extend(sum(|d| d.written).map(|v| (at, v)));
         }
     });
     stop.store(true, Ordering::Relaxed);
     let (one, each) = theirs.join().unwrap();
-    // None if there was nothing to take it from.
-    let mean = |all: &[f64]| (!all.is_empty()).then(|| all.iter().sum::<f64>() / all.len() as f64);
-    let count =
-        |ours: &[f64], theirs: &[f64]| format!("{} and {} samples", ours.len(), theirs.len());
-    let of = count(&processors, &one[0]);
-    match (mean(&processors), mean(&one[0])) {
-        (Some(ours), Some(theirs)) => {
+    // The mean of each, and of how many pairs. None if there are none.
+    let means = |ours: &Samples, theirs: &Samples| {
+        let all = pairs(ours, theirs);
+        let count = all.len() as f64;
+        let mean = |of: fn(&(f64, f64)) -> f64| all.iter().map(of).sum::<f64>() / count;
+        (!all.is_empty()).then(|| (mean(|p| p.0), mean(|p| p.1), all.len()))
+    };
+    match means(&processors, &one[0]) {
+        Some((ours, theirs, count)) => {
             let (ours, apart) = (ours * 100., ours * 100. - theirs);
-            println!("processors: {ours:.2}% against {theirs:.2}%: {apart:+.2} points, {of}");
+            println!(
+                "processors: {ours:.2}% against {theirs:.2}%: {apart:+.2} points, {count} pairs"
+            );
         }
-        _ => println!("processors: cannot be compared, {of}"),
+        None => println!("processors: cannot be compared"),
     }
-    let of = count(&memory, &one[1]);
-    match (mean(&memory), mean(&one[1])) {
-        (Some(ours), Some(free)) => {
+    match means(&memory, &one[1]) {
+        Some((ours, free, count)) => {
             let theirs = total - free;
             let apart = (ours - theirs) / total * 100.;
-            println!("memory in use: {ours:.0} against {theirs:.0}: {apart:+.2}% of all, {of}");
+            println!(
+                "memory in use: {ours:.0} against {theirs:.0}: {apart:+.2}% of all, {count} pairs"
+            );
         }
-        _ => println!("memory in use: cannot be compared, {of}"),
+        None => println!("memory in use: cannot be compared"),
     }
-    let tell = |name: &str, ours: &[f64], theirs: &[f64]| {
-        let of = count(ours, theirs);
-        let (Some(ours), Some(theirs)) = (mean(ours), mean(theirs)) else {
-            println!("{name}: cannot be compared, {of}");
-            return;
-        };
-        // Below 100 KB/s it does not count.
-        if theirs < 1e5 {
-            println!("{name}: {ours:.0} B/s against {theirs:.0}: too little to compare, {of}");
-            return;
+    let tell = |name: &str, ours: &[Samples; 2], theirs: [&Samples; 2]| {
+        for (way, (ours, theirs)) in ["in", "out"].iter().zip(ours.iter().zip(theirs)) {
+            let Some((ours, theirs, count)) = means(ours, theirs) else {
+                println!("{name}, {way}: cannot be compared");
+                continue;
+            };
+            let apart = (ours - theirs) / theirs * 100.;
+            // Below 100 KB/s it does not count.
+            let apart = match theirs < 1e5 {
+                true => "too little to compare".to_owned(),
+                false => format!("{apart:+.2}%"),
+            };
+            println!("{name}, {way}: {ours:.0} B/s against {theirs:.0}: {apart}, {count} pairs");
         }
-        let apart = (ours - theirs) / theirs * 100.;
-        println!("{name}: {ours:.0} B/s against {theirs:.0}: {apart:+.2}%, {of}");
     };
+    tell("all disks", &disks_moved, [&one[2], &one[3]]);
     // The performance monitor writes some signs of the names otherwise.
     let plain = |name: &str| name.replace(|c: char| !c.is_alphanumeric(), "");
-    for (name, [first, second]) in &moved {
-        let theirs = match name.as_str() {
-            "all disks" => Some([&one[2], &one[3]]),
-            _ => each
-                .iter()
-                .find(|(n, _)| plain(n) == plain(name))
-                .map(|(_, [a, b])| [a, b]),
-        };
-        let Some(theirs) = theirs else {
-            println!("{name}: not in the performance monitor");
-            continue;
-        };
-        tell(&format!("{name}, in"), first, theirs[0]);
-        tell(&format!("{name}, out"), second, theirs[1]);
+    for (name, ours) in moved.values() {
+        let is_it = |of: &str| plain(of) == plain(name);
+        let theirs: Vec<_> = each.iter().filter(|(of, _)| is_it(of)).collect();
+        let own = moved.values().filter(|(of, _)| is_it(of)).count();
+        match (own, &theirs[..]) {
+            (1, [(_, [received, sent])]) => tell(name, ours, [received, sent]),
+            (1, []) => println!("{name}: not in the performance monitor"),
+            _ => println!("{name}: there are several of that name, which cannot be told apart"),
+        }
     }
 }
 

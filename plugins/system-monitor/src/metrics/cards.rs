@@ -261,7 +261,10 @@ mod tests {
                     let asked = plug::power(&card).is_on();
                     let asked = asked.and_then(|()| card::is_software(&card));
                     let asked = asked.and_then(|_| card::whole(&card));
-                    assert_eq!(asked.err(), Some(lack));
+                    // Its power may be another from one moment to the next.
+                    if ![Lack::Asleep, Lack::SleepUnknown].contains(&lack) {
+                        assert!([Some(lack), Some(Lack::Asleep)].contains(&asked.err()));
+                    }
                     continue;
                 }
             };
