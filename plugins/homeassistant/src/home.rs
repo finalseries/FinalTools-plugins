@@ -890,6 +890,12 @@ impl Home {
 
     /// An event of `subscribe_entities`: what is new, what changed and what is gone, all by short names.
     pub fn tell(&mut self, event: &Value) {
+        self.apply_event(event);
+    }
+
+    /// Whether the event wrote anything we keep. Even a repeated state counts as a write.
+    pub(crate) fn apply_event(&mut self, event: &Value) -> bool {
+        let mut changed = false;
         for (id, new) in event["a"].as_object().into_iter().flatten() {
             let mut entity = Entity {
                 id: id.clone(),
@@ -899,6 +905,7 @@ impl Home {
             };
             self.describe(&mut entity);
             self.entities.insert(id.clone(), entity);
+            changed = true;
         }
         for (id, change) in event["c"].as_object().into_iter().flatten() {
             let Some(entity) = self.entities.get_mut(id) else {
@@ -907,15 +914,24 @@ impl Home {
             let new = &change["+"];
             if let Some(state) = new["s"].as_str() {
                 state.clone_into(&mut entity.state);
+                changed = true;
             }
-            entity.attributes.extend(wanted(&new["a"]));
+            for (name, value) in wanted(&new["a"]) {
+                entity.attributes.insert(name, value);
+                changed = true;
+            }
             for gone in change["-"]["a"].as_array().into_iter().flatten() {
-                entity.attributes.remove(gone.as_str().unwrap_or_default());
+                let key = gone.as_str().unwrap_or_default();
+                changed |= entity.attributes.remove(key).is_some();
             }
         }
         for id in event["r"].as_array().into_iter().flatten() {
-            self.entities.remove(id.as_str().unwrap_or_default());
+            changed |= self
+                .entities
+                .remove(id.as_str().unwrap_or_default())
+                .is_some();
         }
+        changed
     }
 
     pub fn area(&self, id: &str) -> Option<&Area> {
@@ -1134,6 +1150,20 @@ fn wanted(attributes: &Value) -> impl Iterator<Item = (String, Value)> + '_ {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[test]
+    fn entity_events_report_writes_to_the_home() {
+        let mut home = Home::default();
+        assert!(home.apply_event(&json!({"a":{"light.a":{"s":"on"}}})));
+        let update = |change| json!({"c":{"light.a":change}});
+        assert!(!home.apply_event(&update(json!({"+":{"lu":2,"a":{"signal_strength":-41}}}))));
+        assert!(home.apply_event(&update(json!({"+":{"a":{"brightness":42}}}))));
+        let remove = update(json!({"-":{"a":["brightness","signal_strength"]}}));
+        assert!(home.apply_event(&remove));
+        assert!(!home.apply_event(&remove));
+        assert!(home.apply_event(&json!({"r":["light.a","light.missing"]})));
+        assert_eq!(home.count(), 0);
+    }
 
     pub fn entity(id: &str, state: &str, attributes: Value) -> Entity {
         Entity {

@@ -163,9 +163,20 @@ impl Shared {
 
     /// Changes the view, and tells who looks.
     fn change(&self, how: impl FnOnce(&mut View)) {
+        self.change_if(|view| {
+            how(view);
+            true
+        });
+    }
+
+    fn change_if(&self, how: impl FnOnce(&mut View) -> bool) {
         let mut view = held(&self.view);
-        how(&mut view);
+        let changed = how(&mut view);
         let line = held(&self.line);
+        // An order may already be on the line but not yet in the view, or vice versa.
+        if !changed && line.since.is_none() && view.busy.is_empty() && !view.thinking {
+            return;
+        }
         view.busy.clear();
         view.thinking = false;
         for asked in line.open.values() {
@@ -487,17 +498,19 @@ fn listen(
                 }
                 let begins = std::mem::take(&mut first);
                 *ready = true;
-                shared.change(|view| {
+                shared.change_if(|view| {
                     if begins {
                         view.home.clear();
                     }
-                    view.home.tell(event);
+                    let changed = view.home.apply_event(event);
+                    let pending = view.set.len();
                     view.set.retain(|s| {
                         let of = |what: &str| !event[what][&s.0].is_null();
                         !of("a") && !of("c")
                     });
                     view.known = true;
                     view.status = Status::Ready;
+                    begins || changed || view.set.len() != pending
                 });
             }
             Some("result") => {
@@ -611,6 +624,40 @@ pub mod tests {
 
     fn light(view: &View) -> &str {
         view.home.get("light.main").map_or("", |e| &e.state)
+    }
+
+    #[test]
+    fn an_ignored_attribute_can_still_release_a_slider() {
+        let house = House::new();
+        // The reader cannot process the next event until we accept each wake.
+        let (wake, woken) = std::sync::mpsc::sync_channel(0);
+        let patience = Patience {
+            set: LONG * 2,
+            ..Patience::default()
+        };
+        let link = Link::new(house.account(), patience, move || {
+            let _ = wake.send(());
+        });
+        let next = || woken.recv_timeout(LONG).unwrap();
+        for _ in 0..4 {
+            next(); // Three lists and the first, empty snapshot.
+        }
+        assert!(link.view().known);
+        house.set("light.main", "off", json!({}));
+        next();
+
+        let signal = |n: i32| json!({"c":{"light.main":{"+":{"a":{"signal_strength":n}}}}});
+        house.tell(signal(-50));
+        house.tell(json!({"c":{"light.main":{"+":{"s":"on"}}}}));
+        until(&link, |v| light(v) == "on");
+        next();
+
+        link.view()
+            .set
+            .push(("light.main".into(), What::Brightness, 50, Instant::now()));
+        house.tell(signal(-51));
+        next();
+        assert!(link.view().set.is_empty());
     }
 
     #[test]
