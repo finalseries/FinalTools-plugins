@@ -182,6 +182,15 @@ pub fn word(editor: &Editor, format: Format, to: &Path, window: &Window) -> Take
 
 /// Blocks from a document in `folder`, to become another file at `to`.
 pub fn text(blocks: Vec<Block>, folder: Option<&Path>, format: Format, to: &Path) -> Taken {
+    if format == Format::Text {
+        // Plain text uses only the words of each picture.
+        return Taken::Said {
+            blocks: blocks::shown(blocks),
+            pictures: HashMap::new(),
+            format,
+            to: to.into(),
+        };
+    }
     let near = |address: &str| {
         let name = pictures::name(folder.unwrap_or(Path::new("")), address)?;
         Some(Pictures.load(&name).ok()??.into_owned())

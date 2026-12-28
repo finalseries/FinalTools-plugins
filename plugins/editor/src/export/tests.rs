@@ -184,6 +184,23 @@ fn plain_text_has_the_words_and_the_marks_of_lists() {
 }
 
 #[test]
+fn plain_text_keeps_picture_words_without_taking_the_file() {
+    let folder = std::env::temp_dir().join(format!("ft-editor-txt-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.png"), png(4, 2)).unwrap();
+    let source = "<!-- hidden -->\n\n![红](a.png) ![](a.png) ![缺](missing.png)";
+    let export = |format| text(blocks(source), Some(&folder), format, Path::new("out"));
+    let txt = export(Format::Text);
+    let html = export(Format::Html);
+    fs::remove_dir_all(folder).unwrap();
+
+    assert!(matches!(&txt, Taken::Said { pictures, .. } if pictures.is_empty()));
+    assert_eq!(made(txt.make()).bytes, "[红] [图片] [缺]\r\n".as_bytes());
+    let page = String::from_utf8(made(html.make()).bytes).unwrap();
+    assert!(page.contains("data:image/png;base64,"));
+}
+
+#[test]
 fn lines_of_a_source_are_put_together() {
     let say = |text: &str| plain::make(&blocks::shown(blocks(text)));
     assert_eq!(say("中文\n接着\n"), "中文接着\n");
