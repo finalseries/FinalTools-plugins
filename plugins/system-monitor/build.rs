@@ -1,0 +1,27 @@
+//! The program's own folder can be written to by any program of the person's (GAPS.md §4): the libraries it names are
+//! taken from System32 alone, never from beside it. `main` says the same for those loaded later.
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // LOAD_LIBRARY_SEARCH_SYSTEM32
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+        // That holds for the libraries this program names, not for those they name in turn (icuuc.dll: icu.dll, dcomp.dll:
+        // Microsoft.Internal.WarpPal.dll). So the ones Windows does not keep by name (KnownDLLs) wait until `main` has
+        // spoken, which holds for all.
+        for name in [
+            "d3d11",
+            "dcomp",
+            "dwmapi",
+            "dwrite",
+            "dxgi",
+            "icuuc",
+            "uiautomationcore",
+            "userenv",
+            "winmm",
+        ] {
+            println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{name}.dll");
+        }
+        println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
+}
