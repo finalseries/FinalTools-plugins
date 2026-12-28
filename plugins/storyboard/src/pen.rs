@@ -136,12 +136,22 @@ unsafe extern "system" fn messages(
                 }
             }
         }
+        // It was lifted where this window was not told of it.
+        WM_POINTERUPDATE if drawing && !touches(id) => {
+            own.drawing.set(None);
+            own.tell(vec![Pen::Up]);
+        }
         WM_POINTERUPDATE if drawing => {
             own.tell(between(hwnd, id));
             return LRESULT(0);
         }
-        // A window that comes to the front takes the pen from itself for a moment. It still draws.
-        WM_POINTERCAPTURECHANGED if drawing && touches(id) => return LRESULT(0),
+        // A window that comes to the front takes the pen from itself for a moment, and still draws. Another window that
+        // takes it has it for good.
+        WM_POINTERCAPTURECHANGED
+            if drawing && (l.0 == 0 || l.0 == hwnd.0 as isize) && touches(id) =>
+        {
+            return LRESULT(0);
+        }
         WM_POINTERUP | WM_POINTERCAPTURECHANGED if drawing => {
             own.drawing.set(None);
             own.tell(vec![Pen::Up]);
