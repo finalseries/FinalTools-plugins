@@ -11,6 +11,7 @@ use ft_plugin_run::Run;
 use windows::core::{implement, Interface, BOOL, BSTR, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
 use windows::Win32::System::Threading::*;
@@ -56,6 +57,34 @@ pub fn modules(pid: u32) -> Vec<PathBuf> {
         let paths = paths.collect();
         let _ = CloseHandle(process);
         paths
+    }
+}
+
+/// A process that is ended is gone when each of its threads has run once more. The driver of a graphics card has some of
+/// the lowest priority in every program that draws, and on a computer with work to do those wait for seconds.
+fn hurry(pid: u32) {
+    // SAFETY: a structure of the length said that outlives the calls; the handles are closed once.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0).unwrap();
+        let mut thread = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut is_one = Thread32First(all, &mut thread).is_ok();
+        while is_one {
+            if thread.th32OwnerProcessID == pid && thread.tpBasePri < 4 {
+                let rights = THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION;
+                if let Ok(own) = OpenThread(rights, false, thread.th32ThreadID) {
+                    // Its number may be that of another program's by now.
+                    if GetProcessIdOfThread(own) == pid {
+                        let _ = SetThreadPriority(own, THREAD_PRIORITY_NORMAL);
+                    }
+                    let _ = CloseHandle(own);
+                }
+            }
+            is_one = Thread32Next(all, &mut thread).is_ok();
+        }
+        let _ = CloseHandle(all);
     }
 }
 
@@ -495,16 +524,19 @@ impl Person {
 
     /// Ended from outside, from one moment to the next.
     pub fn killed(mut self) {
+        hurry(self.pid);
         // SAFETY: the handle lives and has the right for it.
         unsafe {
             TerminateProcess(self.process, 9).unwrap();
-            assert_eq!(WaitForSingleObject(self.process, 10_000), WAIT_OBJECT_0);
+            // Nothing is asked of how long that takes.
+            assert_eq!(WaitForSingleObject(self.process, 60_000), WAIT_OBJECT_0);
         }
         drop(self.run.take());
     }
 
     /// The person closes it: how long until the process is gone.
     pub fn closes(mut self) -> Duration {
+        hurry(self.pid);
         let began = Instant::now();
         self.post(WM_CLOSE, 0, 0);
         // SAFETY: the handle lives.
@@ -515,6 +547,7 @@ impl Person {
     }
 
     pub fn quits(mut self) {
+        hurry(self.pid);
         self.run.take().unwrap().quit();
     }
 }

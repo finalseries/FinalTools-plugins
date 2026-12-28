@@ -1,6 +1,8 @@
 //! The page for tests: a source that can be made not to answer, a page that can be made to break down, and data that is
 //! refused. It is where the pages of the modules to come will be.
 
+mod all;
+
 use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
@@ -23,18 +25,19 @@ pub struct Page {
     is_there: bool,
     flooded: bool,
     broke: bool,
+    all: all::All,
 }
 
 pub fn opened(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
     let mail = shell.mail.clone();
     let mut count = 0;
     shell.trial.source = Some(Source::new(
-        move || {
+        move |_| {
             while wants("source-hangs") {
                 std::thread::sleep(Duration::from_millis(50));
             }
             count += 1;
-            Some(count)
+            Ok(count)
         },
         move || mail.send(Letter::Trial),
     ));
@@ -61,6 +64,7 @@ pub fn opened(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
 /// Every 50 ms.
 pub fn look(shell: &mut Shell, cx: &mut Context<Shell>) {
     let at = Instant::now();
+    all::look(shell, at, cx);
     let interval = Duration::from_secs(SECONDS[shell.settings.value(INTERVAL)]);
     let trial = &mut shell.trial;
     let fails = wants("page-fails");
@@ -70,7 +74,7 @@ pub fn look(shell: &mut Shell, cx: &mut Context<Shell>) {
     }
     if let Some(source) = &mut trial.source {
         if source.look(at) {
-            let shown = match source.shown() {
+            let shown = match source.shown(at) {
                 Shown::Value(count) => count.to_string(),
                 other => format!("{other:?}"),
             };
@@ -83,7 +87,7 @@ pub fn look(shell: &mut Shell, cx: &mut Context<Shell>) {
                 Some(a) if at < a + 2 * interval => a + interval,
                 _ => at,
             });
-            source.ask(at);
+            source.ask(at, interval);
         }
     }
     if wants("flood") && !std::mem::replace(&mut trial.flooded, true) {
@@ -126,10 +130,10 @@ pub fn went(window: &Window, page: &'static str) {
 impl Shell {
     pub(super) fn trial_page(&self, _: &mut Context<Self>) -> impl IntoElement {
         assert!(!self.trial.fails, "the page for tests was made to fail");
-        let shown = match self.trial.source.as_ref().map(Source::shown) {
+        let shown = match self.trial.source.as_ref().map(|s| s.shown(Instant::now())) {
             None | Some(Shown::Reading) => words::LOADING.text(),
             Some(Shown::Value(count)) => own::TRIAL_COUNT.with(&[&count.to_string()]),
-            Some(Shown::Unavailable) => words::UNAVAILABLE_WHY.with(&[&words::NO_ANSWER.text()]),
+            Some(Shown::Unavailable(_)) => words::UNAVAILABLE_WHY.with(&[&words::NO_ANSWER.text()]),
         };
         let refused = match self.elevated {
             true => own::TRIAL_REFUSED_WHAT,

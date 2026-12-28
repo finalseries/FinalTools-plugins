@@ -10,12 +10,14 @@ fn main() {
         // Microsoft.Internal.WarpPal.dll). So the ones Windows does not keep by name (KnownDLLs) wait until `main` has
         // spoken, which holds for all.
         for name in [
+            "cfgmgr32",
             "d3d11",
             "dcomp",
             "dwmapi",
             "dwrite",
             "dxgi",
             "icuuc",
+            "iphlpapi",
             "uiautomationcore",
             "userenv",
             "winmm",

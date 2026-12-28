@@ -8,12 +8,13 @@
 //!                         between: what one does now and then, many do often
 //!   look gpuwatch <exe> <n>  the same in n turns of 30 s each
 //!   look disk             the control codes each way of asking about disks sends
+//!   look metrics <s>      what the reading of all values asks of devices and of other processes in that long, and the
+//!                         libraries it brings in
+//!   look agree <s>        those values against Windows' performance monitor, on average over that long
+//!   look cost <s>         the processor time all that reading takes, once a second for that long. In a release build
 //!   look sequence <n>     the sequence numbers of n processes made one after the other
 #![cfg(windows)]
 
-#[path = "look/nt.rs"]
-#[allow(dead_code)]
-mod nt;
 #[path = "look/trace.rs"]
 mod trace;
 
@@ -26,6 +27,10 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
+use system_monitor::metrics::disks::Disk;
+use system_monitor::metrics::hub::Hub;
+use system_monitor::metrics::sys::list;
+use system_monitor::source::Shown;
 use windows::core::{implement, w, Interface, BOOL, BSTR, HSTRING, PCWSTR, PWSTR};
 use windows::Wdk::Graphics::Direct3D::*;
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
@@ -61,6 +66,9 @@ fn main() {
         ),
         "gpuwatch" => gpuwatch(Path::new(&args[1]), args[2].parse().unwrap()),
         "disk" => disk(),
+        "metrics" => metrics(args[1].parse().unwrap()),
+        "cost" => cost(args[1].parse().unwrap()),
+        "agree" => agree(args[1].parse().unwrap()),
         "sequence" => sequence(args[1].parse().unwrap()),
         "nothing" => {}
         other => panic!("{other}?"),
@@ -883,13 +891,308 @@ fn disk() {
     );
 }
 
+// --- the values ---
+
+/// Has all values read for so long, and gives each new state to `each`.
+fn read(seconds: u64, each: impl FnMut(&Hub, Instant)) {
+    read_until(Instant::now() + Duration::from_secs(seconds), each);
+}
+
+fn read_until(end: Instant, mut each: impl FnMut(&Hub, Instant)) {
+    let mut hub = Hub::new(Duration::from_secs(1), || {});
+    while Instant::now() < end {
+        let now = Instant::now();
+        if hub.tick(now) {
+            each(&hub, now);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Looked at only when there is something to do, as the window does it.
+fn cost(seconds: u64) {
+    let time = || {
+        let mut times = [FILETIME::default(); 4];
+        let [made, ended, kernel, user] = &mut times;
+        // SAFETY: places that outlive the call; the handle is a constant.
+        unsafe { GetProcessTimes(GetCurrentProcess(), made, ended, kernel, user).unwrap() };
+        let ticks = |t: &FILETIME| {
+            f64::from(t.dwHighDateTime) * 429.4967296 + f64::from(t.dwLowDateTime) / 1e7
+        };
+        ticks(&times[2]) + ticks(&times[3])
+    };
+    let (wake, woken) = std::sync::mpsc::channel();
+    let mut hub = Hub::new(Duration::from_secs(1), move || {
+        let _ = wake.send(());
+    });
+    // The first readings are more than the later ones.
+    let mut before = None;
+    let began = Instant::now();
+    let (mut looks, mut changes) = (0, 0);
+    while began.elapsed() < Duration::from_secs(seconds + 5) {
+        let now = Instant::now();
+        changes += u32::from(hub.tick(now));
+        looks += 1;
+        if before.is_none() && began.elapsed() > Duration::from_secs(5) {
+            before = Some(time());
+            (looks, changes) = (0, 0);
+        }
+        let _ = woken.recv_timeout(hub.due(now).saturating_duration_since(now));
+    }
+    let used = (time() - before.unwrap()) / seconds as f64;
+    let processors = std::thread::available_parallelism().unwrap().get() as f64;
+    println!(
+        "{:.1} ms a second, {:.3}% of {processors} processors; looked {looks} times, {changes} with something new",
+        used * 1e3,
+        used / processors * 100.
+    );
+}
+
+fn metrics(seconds: u64) {
+    trace::start();
+    let before = libraries();
+    let mut updates = 0;
+    read(seconds, |hub, _| updates = hub.updates());
+    println!("{updates} updates\n{}", trace::told(&trace::take()));
+    for (rights, (times, refused)) in trace::rights() {
+        // The four of SM-REQ-333.
+        let more = rights & !(0x1000 | 0x0400 | 0x0010 | 0x0010_0000);
+        let word = if more == 0 { "允许" } else { "不允许 !!" };
+        println!("OpenProcess {rights:#x} ×{times}，被拒绝 {refused}，{word}");
+    }
+    for library in libraries().difference(&before) {
+        println!("{library}");
+    }
+}
+
+fn libraries() -> std::collections::BTreeSet<String> {
+    let mut all = vec![HMODULE::default(); 1024];
+    let mut need = 0;
+    // SAFETY: the buffers are as long as said and outlive the calls.
+    unsafe {
+        let own = GetCurrentProcess();
+        let long = size_of_val(&all[..]) as u32;
+        K32EnumProcessModules(own, all.as_mut_ptr(), long, &mut need).unwrap();
+        all.truncate(need as usize / size_of::<HMODULE>());
+        let name = |module: &HMODULE| {
+            let mut name = [0; 512];
+            let long = K32GetModuleFileNameExW(Some(own), Some(*module), &mut name);
+            String::from_utf16_lossy(&name[..long as usize])
+        };
+        all.iter().map(name).collect()
+    }
+}
+
+/// What was read of something, and when.
+type Samples = Vec<(Instant, f64)>;
+
+/// Each of ours with the one of theirs that was taken at the same time. Both are of the second before, so what only one
+/// of them has seen is left out.
+fn pairs(ours: &Samples, theirs: &Samples) -> Vec<(f64, f64)> {
+    let mut theirs = theirs.iter().peekable();
+    let near = Duration::from_millis(500);
+    let of = |(at, own): &(Instant, f64)| {
+        while theirs.next_if(|(then, _)| *then + near <= *at).is_some() {}
+        let (_, other) = theirs.next_if(|(then, _)| *then < *at + near)?;
+        Some((*own, *other))
+    };
+    ours.iter().filter_map(of).collect()
+}
+
+/// SM-REQ-321: the means over the same time.
+fn agree(seconds: u64) {
+    // Both begin and end at the same moment, and are read at the same moments: a second after the first, and so on.
+    let began = Instant::now() + Duration::from_millis(500);
+    let end = began + Duration::from_secs(seconds);
+    let wait_for = |at: Instant| std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    let theirs = std::thread::spawn({
+        // SAFETY: the handles are used while the query is open, and the buffers are as long as said.
+        move || unsafe {
+            let paths = [
+                w!("\\Processor Information(_Total)\\% Processor Time"),
+                w!("\\Memory\\Available Bytes"),
+                w!("\\PhysicalDisk(_Total)\\Disk Read Bytes/sec"),
+                w!("\\PhysicalDisk(_Total)\\Disk Write Bytes/sec"),
+            ];
+            let network = [
+                w!("\\Network Interface(*)\\Bytes Received/sec"),
+                w!("\\Network Interface(*)\\Bytes Sent/sec"),
+            ];
+            let mut query = PDH_HQUERY::default();
+            assert_eq!(PdhOpenQueryW(None, 0, &mut query), 0);
+            let add = |path| {
+                let mut counter = PDH_HCOUNTER::default();
+                assert_eq!(PdhAddEnglishCounterW(query, path, 0, &mut counter), 0);
+                counter
+            };
+            let (one, many) = (paths.map(add), network.map(add));
+            // The first is only what the next is compared with.
+            let is_there = |of: &PDH_FMT_COUNTERVALUE| of.CStatus <= PDH_CSTATUS_NEW_DATA;
+            wait_for(began);
+            let mut had = PdhCollectQueryData(query);
+            let mut one_by_one = [(); 4].map(|()| Samples::new());
+            let mut each: BTreeMap<String, [Samples; 2]> = BTreeMap::new();
+            for second in 1..seconds {
+                wait_for(began + Duration::from_secs(second));
+                let at = Instant::now();
+                let has = PdhCollectQueryData(query);
+                if std::mem::replace(&mut had, has) != 0 || has != 0 {
+                    continue;
+                }
+                for (all, counter) in one_by_one.iter_mut().zip(one) {
+                    let mut value = PDH_FMT_COUNTERVALUE::default();
+                    let said =
+                        PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value);
+                    if said == 0 && is_there(&value) {
+                        all.push((at, value.Anonymous.doubleValue));
+                    }
+                }
+                for (n, counter) in many.iter().enumerate() {
+                    let (mut size, mut items) = (0, 0);
+                    let format = PDH_FMT_DOUBLE;
+                    PdhGetFormattedCounterArrayW(*counter, format, &mut size, &mut items, None);
+                    let mut all = vec![0_u64; size as usize / 8 + 1];
+                    let to: *mut PDH_FMT_COUNTERVALUE_ITEM_W = all.as_mut_ptr().cast();
+                    let to = Some(to);
+                    if PdhGetFormattedCounterArrayW(*counter, format, &mut size, &mut items, to)
+                        != 0
+                    {
+                        continue;
+                    }
+                    let items = std::slice::from_raw_parts(all.as_ptr().cast(), items as usize);
+                    for item in items {
+                        let item: &PDH_FMT_COUNTERVALUE_ITEM_W = item;
+                        if is_there(&item.FmtValue) {
+                            let name = item.szName.to_string().unwrap();
+                            let value = item.FmtValue.Anonymous.doubleValue;
+                            each.entry(name).or_default()[n].push((at, value));
+                        }
+                    }
+                }
+            }
+            PdhCloseQuery(query);
+            (one_by_one, each)
+        }
+    });
+    let (mut processors, mut memory) = (Samples::new(), Samples::new());
+    let mut disks_moved: [Samples; 2] = Default::default();
+    // By its own key: two of one kind have one name.
+    let mut moved: BTreeMap<(u64, u128), (String, [Samples; 2])> = BTreeMap::new();
+    let mut last = (None, None, None);
+    // Of each disk, when what was counted of it last was read.
+    let mut counted: BTreeMap<String, Instant> = BTreeMap::new();
+    let mut total = 0.;
+    wait_for(began);
+    read_until(end, |hub, now| {
+        if last.0.replace(hub.processors.read_at()) != Some(hub.processors.read_at()) {
+            let all = hub.processors.shown(now).and_then(|p| p.all).value();
+            processors.extend(all.map(|all| (hub.processors.read_at(), all)));
+        }
+        if last.1.replace(hub.memory.read_at()) != Some(hub.memory.read_at()) {
+            if let Some(m) = hub.memory.shown(now).value() {
+                total = m.total as f64;
+                memory.push((hub.memory.read_at(), m.used() as f64));
+            }
+        }
+        if last.2.replace(hub.network.read_at()) != Some(hub.network.read_at()) {
+            let network = hub.network.shown(now).value();
+            for each in network
+                .iter()
+                .flat_map(|n| &n.each)
+                .filter(|n| n.is_hardware)
+            {
+                let at = hub.network.read_at();
+                let new = || (each.kind.shown(), Default::default());
+                let (_, of) = moved.entry(each.key).or_insert_with(new);
+                of[0].extend(each.received.value().map(|v| (at, v)));
+                of[1].extend(each.sent.value().map(|v| (at, v)));
+            }
+        }
+        let disks = hub.disks(now).value().unwrap_or_default();
+        let at: BTreeMap<_, _> = disks
+            .iter()
+            .map(|d| (d.of.path.clone(), d.read_at))
+            .collect();
+        if !at.keys().eq(counted.keys()) {
+            // Other disks: what comes next of each is the first of a new sum.
+            counted = at;
+        } else if !at.is_empty() && at.iter().all(|(of, at)| counted[of] != *at) {
+            counted = at;
+            let at = disks.iter().map(|d| d.read_at).max().unwrap();
+            let sum = |part: fn(&Disk) -> Shown<f64>| {
+                let each = disks.iter().map(|d| d.shown.and_then(part).value());
+                each.sum::<Option<f64>>()
+            };
+            disks_moved[0].extend(sum(|d| d.read).map(|v| (at, v)));
+            disks_moved[1].extend(sum(|d| d.written).map(|v| (at, v)));
+        }
+    });
+    let (one, each) = theirs.join().unwrap();
+    // The mean of each, and of how many pairs. None if there are none.
+    let means = |ours: &Samples, theirs: &Samples| {
+        let all = pairs(ours, theirs);
+        let count = all.len() as f64;
+        let mean = |of: fn(&(f64, f64)) -> f64| all.iter().map(of).sum::<f64>() / count;
+        (!all.is_empty()).then(|| (mean(|p| p.0), mean(|p| p.1), all.len()))
+    };
+    match means(&processors, &one[0]) {
+        Some((ours, theirs, count)) => {
+            let (ours, apart) = (ours * 100., ours * 100. - theirs);
+            println!(
+                "processors: {ours:.2}% against {theirs:.2}%: {apart:+.2} points, {count} pairs"
+            );
+        }
+        None => println!("processors: cannot be compared"),
+    }
+    match means(&memory, &one[1]) {
+        Some((ours, free, count)) => {
+            let theirs = total - free;
+            let apart = (ours - theirs) / total * 100.;
+            println!(
+                "memory in use: {ours:.0} against {theirs:.0}: {apart:+.2}% of all, {count} pairs"
+            );
+        }
+        None => println!("memory in use: cannot be compared"),
+    }
+    let tell = |name: &str, ours: &[Samples; 2], theirs: [&Samples; 2]| {
+        for (way, (ours, theirs)) in ["in", "out"].iter().zip(ours.iter().zip(theirs)) {
+            let Some((ours, theirs, count)) = means(ours, theirs) else {
+                println!("{name}, {way}: cannot be compared");
+                continue;
+            };
+            let apart = (ours - theirs) / theirs * 100.;
+            // Below 100 KB/s it does not count.
+            let apart = match theirs < 1e5 {
+                true => "too little to compare".to_owned(),
+                false => format!("{apart:+.2}%"),
+            };
+            println!("{name}, {way}: {ours:.0} B/s against {theirs:.0}: {apart}, {count} pairs");
+        }
+    };
+    tell("all disks", &disks_moved, [&one[2], &one[3]]);
+    // The performance monitor writes some signs of the names otherwise.
+    let plain = |name: &str| name.replace(|c: char| !c.is_alphanumeric(), "");
+    for (name, ours) in moved.values() {
+        let is_it = |of: &str| plain(of) == plain(name);
+        let theirs: Vec<_> = each.iter().filter(|(of, _)| is_it(of)).collect();
+        let own = moved.values().filter(|(of, _)| is_it(of)).count();
+        match (own, &theirs[..]) {
+            (1, [(_, [received, sent])]) => tell(name, ours, [received, sent]),
+            (1, []) => println!("{name}: not in the performance monitor"),
+            _ => println!("{name}: there are several of that name, which cannot be told apart"),
+        }
+    }
+}
+
 // --- the sequence numbers ---
 
 fn sequence(times: usize) {
-    let all = nt::sequence()
-        .map_err(|s| format!("{s:#x}"))
-        .expect("class 252");
-    let list = nt::processes().unwrap();
+    let numbers = || match list::sequences().unwrap() {
+        list::Sequences::Of(all) => all,
+        other => panic!("{other:?}"),
+    };
+    let all = numbers();
+    let list = list::processes().unwrap().0;
     let without: Vec<_> = list
         .iter()
         .filter(|p| !all.contains_key(&p.pid))
@@ -900,7 +1203,7 @@ fn sequence(times: usize) {
         list.len(),
         all.len()
     );
-    let of: HashMap<u32, &nt::Process> = list.iter().map(|p| (p.pid, p)).collect();
+    let of: HashMap<u32, &list::Raw> = list.iter().map(|p| (p.pid, p)).collect();
     let (mut pairs, mut older) = (0, 0);
     for p in &list {
         // A parent that Windows' own times say was there first.
@@ -927,7 +1230,7 @@ fn sequence(times: usize) {
     while made < times && began.elapsed() < Duration::from_secs(100) {
         let mut child = Command::new(&me).arg("nothing").spawn().unwrap();
         // The handle in `child` keeps the number from being given again until it is dropped.
-        match nt::sequence().unwrap().get(&child.id()) {
+        match numbers().get(&child.id()) {
             Some(&number) => {
                 falls += usize::from(number <= last);
                 last = number;

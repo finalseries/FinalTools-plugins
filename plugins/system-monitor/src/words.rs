@@ -62,7 +62,51 @@ words! {
     LOADING = "正在载入…";
     UNAVAILABLE = "无法取得";
     UNAVAILABLE_WHY = "无法取得：{}";
-    NO_ANSWER = "超过 5 秒没有回应";
+    READING = "读取中";
+    NOT_READ = "未读取";
+    NOT_READ_WHY = "未读取：{}";
+
+    // Why a value cannot be had, and no other reasons than these (SM-REQ-323).
+    NO_ANSWER = "没有回应";
+    LACK_ADMINISTRATOR = "需要管理员身份";
+    LACK_DENIED = "Windows 拒绝";
+    LACK_ASLEEP = "设备休眠中";
+    LACK_SLEEP_UNKNOWN = "无法确认设备是否休眠";
+    LACK_NOT_PROVIDED = "这台电脑不提供";
+    LACK_UNREASONABLE = "读到的数据不合理";
+    LACK_UNKNOWN = "原因不明";
+    LEFT_NETWORK = "文件在网络位置";
+    LEFT_NOT_HERE = "文件内容还没有下载到这台电脑";
+
+    // Text of others: names, paths, titles.
+    BLANK = "（空白）";
+    CUT = "已截短";
+    MARK = "记号";
+    PLAIN = "原文";
+    /// Said before a text that could be taken for one of this program's own.
+    OUTSIDE_PLAIN = "原文：{}";
+    OUTSIDE_MARKED = "含 {} 个记号：{}";
+    OUTSIDE_MARKED_AT = "含 {} 个记号，是第 {} 个字：{}";
+    OUTSIDE_CUT = "{}，已截短";
+
+    // What the values are.
+    PROCESSOR_WHAT = "整台电脑的所有逻辑处理器全部用满是 100%。";
+    PRIVATE = "专用工作集";
+    PRIVATE_WHAT = "只属于这个进程的实体内存。各进程相加不等于整机使用中的内存。";
+    MOVED = "读写";
+    MOVED_WHAT = "包含文件、网络和设备，不能和磁盘的速率比较或相加。Windows 不会把所有网络收发都计入，所以网络的部分可能偏低。";
+    CLAIMS_WHAT = "说明、公司和版本是文件自己写的，没有经过验证；内容来自目前位于这个路径的文件。";
+    COMMAND_WHAT = "这是读取时 Windows 回报的内容。进程可以修改自己的命令行，不能当成启动时的证据。";
+    NO_PARENT = "父进程已结束或无法确认";
+    YES = "是";
+    NO = "不是";
+    UNSURE = "无法确认";
+    MISSING = "有 {} 项没有计入";
+    CARDS_MISSING = "有 {} 张显卡没有计入";
+    NO_BATTERY = "没有检测到电池";
+    NO_CARD = "没有检测到显卡";
+    NO_NETWORK = "没有检测到已连接的网络接口";
+    NO_DISK = "没有检测到磁盘";
 
     // Pages.
     SETTINGS = "设置";
@@ -223,6 +267,45 @@ pub mod trial {
         TRIAL_ADMINISTRATOR_WHAT = "这项测试数据需要管理员身份才能读取。插件版不提供提高权限，说明在“关于”页。";
         TRIAL_REFUSED = "被 Windows 拒绝";
         TRIAL_REFUSED_WHAT = "已经是管理员身份，但 Windows 仍然拒绝读取这项测试数据。";
+
+        ALL_VALUES = "测试数据";
+        ALL_READ = "{} 毫秒前读取";
+        ALL_WHOLE = "整机";
+        ALL_PROCESSOR = "处理器";
+        ALL_PROCESSORS = "各逻辑处理器（%）";
+        ALL_TOTAL = "内存总量";
+        ALL_AVAILABLE = "可用内存";
+        ALL_USED = "使用中的内存";
+        ALL_COMMITTED = "已认可";
+        ALL_LIMIT = "认可上限";
+        ALL_BATTERY = "电池";
+        ALL_DISKS = "磁盘和磁盘区";
+        ALL_DISK = "磁盘";
+        ALL_NETWORK = "网络";
+        ALL_HARDWARE = "硬件接口";
+        ALL_VIRTUAL = "虚拟接口（不计入合计）";
+        ALL_SUM = "合计（接收、发送）";
+        ALL_CARDS = "显卡";
+        ALL_CARD = "显卡 {}";
+        ALL_CHOSEN = "选取的进程";
+        ALL_NONE = "没有选取进程";
+        ALL_ENDED = "已结束";
+        ALL_ID = "编号、建立时间、序号";
+        ALL_NAME = "名称";
+        ALL_TITLE = "窗口标题";
+        ALL_PARENT = "父进程";
+        ALL_PATH = "路径";
+        ALL_COMMAND = "命令行";
+        ALL_ACCOUNT = "账号";
+        ALL_INTEGRITY = "完整性";
+        ALL_CRITICAL = "系统关键进程";
+        ALL_THREADS = "线程数";
+        ALL_DESCRIPTION = "说明（未经验证）";
+        ALL_COMPANY = "公司（未经验证）";
+        ALL_VERSION = "版本（未经验证）";
+        ALL_RATES = "处理器、专用工作集、读写、显卡";
+        ALL_PROCESSES = "进程";
+        ALL_COUNT = "共 {} 个";
     }
 }
 
@@ -267,7 +350,9 @@ mod tests {
                     && !path.ends_with("words.rs")
                     && !path.ends_with("tests.rs")
                 {
-                    let text = std::fs::read_to_string(&path).unwrap();
+                    let text = std::fs::read_to_string(&path)
+                        .unwrap()
+                        .replace("\r\n", "\n");
                     // What tests say is not seen by anybody.
                     let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
                     let wide = |l: &&str| l.chars().any(|c| ('\u{3000}'..='\u{ffef}').contains(&c));
