@@ -11,6 +11,7 @@ pub mod sheet;
 pub mod translate;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -124,6 +125,16 @@ pub struct Sites {
 }
 
 impl Sites {
+    /// What is told to whom while they are asked.
+    pub fn told(self) -> &'static str {
+        match (self.amll, self.lrclib) {
+            (true, true) => "歌名、歌手、专辑和时长会发给 lrclib.net；从 AMLL 只下载这首歌的歌词",
+            (true, false) => "从 AMLL 只下载这首歌的歌词",
+            (false, true) => "歌名、歌手、专辑和时长会发给 lrclib.net",
+            (false, false) => "两个来源都关掉了，不会去查",
+        }
+    }
+
     pub fn names(self) -> &'static str {
         match (self.amll, self.lrclib) {
             (true, true) => "AMLL 和 lrclib.net",
@@ -264,7 +275,27 @@ pub fn follow(player: Arc<Mutex<Player>>, get: Get, folder: PathBuf, rings: Rece
                 let left = at.saturating_duration_since(now);
                 if tries < TRIES && left.is_zero() {
                     let soon = |words: &Words| tell(&song, sites, words.clone());
-                    match find(&song, sites, &mut amll, &get, soon) {
+                    // Nobody is asked any more for what is not wanted any more.
+                    let (own, get, of) = (player.clone(), get.clone(), song.clone());
+                    let over = Arc::new(AtomicBool::new(false));
+                    let ends = over.clone();
+                    let get: Get = Arc::new(move |url: &str| {
+                        let wanted = {
+                            let player = lock(&own);
+                            let same = player.sung().as_ref() == Some(&of);
+                            same && player.sites() == sites && !player.is_closed()
+                        };
+                        ends.fetch_or(!wanted, Ordering::Relaxed);
+                        wanted.then(|| get(url)).flatten()
+                    });
+                    let silent = amll.silent();
+                    let found = find(&song, sites, &mut amll, &get, soon);
+                    if over.load(Ordering::Relaxed) {
+                        // Nor is that the site's fault.
+                        amll.set_silent(silent);
+                        continue;
+                    }
+                    match found {
                         Some((words, all)) => {
                             tell(&song, sites, words.clone());
                             // Else the rest is asked for when it is played again.
@@ -482,6 +513,41 @@ mod tests {
             Some((Words::Timed(sheet), all)) => (sheet, all),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn nobody_is_asked_any_more_once_it_is_switched_off() {
+        let (orders, _orders) = channel();
+        let (ring, rings) = channel();
+        let bell = Arc::new(move || ring.send(()).unwrap_or_default());
+        let player = Arc::new(Mutex::new(Player::new(orders, bell)));
+        let mut all = Zones::default();
+        all.hear(
+            "Subscribed",
+            &json!({"zones": [zone(1, "playing", "Lights", 1)]}),
+        );
+        lock(&player).news(News::Zones(all));
+        lock(&player).choose(Some("o1".into()));
+        let (asks, asked) = channel();
+        let own = player.clone();
+        let get = move |url: &str| {
+            asks.send(url.to_string()).unwrap();
+            // It is switched off while lrclib.net answers.
+            let look = lock(&own).look();
+            lock(&own).set_look(Look {
+                lyrics: false,
+                ..look
+            });
+            Some((404, b"{}".to_vec()))
+        };
+        let folder = crate::tests::Folder::new();
+        follow(player.clone(), Arc::new(get), folder.0.clone(), rings);
+        assert!(asked
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .contains("/get?"));
+        assert!(asked.recv_timeout(Duration::from_millis(400)).is_err());
+        lock(&player).close();
     }
 
     #[test]

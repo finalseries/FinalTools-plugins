@@ -83,6 +83,8 @@ impl From<Vec<(u32, String)>> for Sheet {
 /// for the one to be the other a little later.
 const SAME: i64 = 700;
 const APART: i64 = 400;
+/// Where one has a line, the other has one no further from it, in milliseconds.
+const NEARBY: i64 = 8_000;
 
 impl Sheet {
     /// In the order of their times, and no more than the strip takes.
@@ -164,10 +166,22 @@ impl Sheet {
         Some((middle, off[off.len() * 3 / 4] <= APART))
     }
 
+    /// The other, which has the same words so much later, has something nearly wherever this has: it can stand in its place.
+    /// Not by how many lines there are, as one may have each line in two languages.
+    fn is_all_in(&self, other: &Sheet, later: i64) -> bool {
+        let lines = |s: &Sheet| -> Vec<i64> {
+            let lines = s.verses.iter().filter(|v| !v.text.is_empty());
+            lines.map(|v| v.at.into()).collect()
+        };
+        let (own, their) = (lines(self), lines(other));
+        let near = |at: &&i64| their.iter().any(|t| (t - later - **at).abs() <= NEARBY);
+        own.iter().filter(near).count() * 10 >= own.len() * 8
+    }
+
     /// The other has the same words at the same time.
     pub fn agrees(&self, other: &Sheet) -> bool {
         let later = self.later(other, &self.shared(other));
-        later.is_some_and(|(by, all)| all && by.abs() <= SAME)
+        later.is_some_and(|(by, all)| all && by.abs() <= SAME && self.is_all_in(other, by))
     }
 
     fn moved(mut self, by: i64) -> Sheet {
@@ -190,11 +204,13 @@ impl Sheet {
     /// Of these, whose times are right, and of what AMLL has, the better.
     pub fn with(self, amll: Sheet) -> Sheet {
         let shared = self.shared(&amll);
+        let as_exact = amll.is_by_word() || !self.is_by_word();
+        let better = |by| as_exact && self.is_all_in(&amll, by);
         match self.later(&amll, &shared) {
-            Some((by, true)) if by.abs() <= SAME => amll,
-            Some((by, true)) => amll.moved(by),
-            // Another recording, but the same words.
-            Some((_, false)) => self.meaning(&amll),
+            Some((by, true)) if better(by) && by.abs() <= SAME => amll,
+            Some((by, true)) if better(by) => amll.moved(by),
+            // Another recording or only some of it, but the same words.
+            Some(_) => self.meaning(&amll),
             None => self,
         }
     }
@@ -461,6 +477,36 @@ mod tests {
                 (9_000, "译four")
             ]
         );
+        // Only a part of it, and one that does not know when each word is sung.
+        let mut long = OWN.to_vec();
+        let more = [
+            "and more of it",
+            "that nobody wrote down there",
+            "until the song is over",
+        ];
+        long.extend(
+            more.into_iter()
+                .zip([30_000, 40_000, 50_000])
+                .map(|(l, at)| (at, l)),
+        );
+        let long = sheet(&long);
+        assert!(!long.agrees(&there));
+        let own = long.clone().with(there.clone());
+        assert_eq!(
+            (own.from, own.verses.len(), own.verses[0].under.as_str()),
+            (Site::Lrclib, 7, "译one two")
+        );
+        // One that has each line in two languages.
+        let two = OWN.iter().flat_map(|l| [*l, (l.0, "in another language")]);
+        let two: Vec<_> = two.collect();
+        assert_eq!(sheet(&two).with(there.clone()), there);
+        let mut known = sheet(&OWN);
+        known
+            .verses
+            .iter_mut()
+            .for_each(|v| v.sung = vec![(0, 0), (500, 2)]);
+        let own = known.with(there.clone());
+        assert!(own.is_by_word() && own.from == Site::Lrclib && own.meant == Some(Meant::Amll));
         // Another text.
         let other = meant(&[(1_000, "a"), (2_000, "b"), (3_000, "c")]);
         assert_eq!(sheet(&OWN).with(other), sheet(&OWN));

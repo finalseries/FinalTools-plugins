@@ -3,6 +3,10 @@
 
 use super::sheet::{with_rests, Pieces, Verse};
 
+/// How long a last word and a last line are sung, about, in milliseconds.
+const WORD: u32 = 1_000;
+const LINE: u32 = 4_000;
+
 #[derive(Default)]
 struct Piece {
     text: String,
@@ -70,7 +74,13 @@ pub fn read(text: &str) -> Option<Vec<Verse>> {
     let begins: Vec<u32> = lines.iter().filter_map(|l| l.0.from).collect();
     for (n, (line, words)) in lines.into_iter().enumerate() {
         let at = line.from?;
-        let end = line.to.or(begins.get(n + 1).copied()).unwrap_or(at);
+        let last = words.last().map(|w| (w.from, w.to));
+        // The last may not say when it is over.
+        let end = line.to.or(last.and_then(|l| l.1));
+        let end = end.or(begins.get(n + 1).copied()).unwrap_or(match last {
+            Some((Some(from), _)) => from + WORD,
+            _ => at + LINE,
+        });
         let mut pieces = Pieces::default();
         let starts: Vec<Option<u32>> = words.iter().map(|w| w.from).collect();
         for (k, word) in words.into_iter().enumerate() {
@@ -113,6 +123,14 @@ mod tests {
             [(0, 0), (300, 5), (400, 5), (1_000, 7), (2_000, 13)]
         );
         assert!(all[2].sung.is_empty());
+        let last = "lines:\n- text: we go\n  start_ms: 1000\n  words:\n  - text: 'we '\n    start_ms: 1000\n  - text: go\n    start_ms: 2000\n";
+        let all = read(last).unwrap();
+        assert_eq!(
+            (all[1].at, &all[0].sung[..]),
+            (3_000, &[(0, 0), (1_000, 3), (2_000, 5)][..])
+        );
+        let all = read(&format!("{last}    end_ms: 2500\n")).unwrap();
+        assert_eq!((all[1].at, all[0].sung.last()), (2_500, Some(&(1_500, 5))));
         for none in [
             "",
             "lines:\n- text: a\n  start_ms: 1\n",

@@ -96,6 +96,15 @@ impl Amll {
         }
     }
 
+    /// Since when it is let be.
+    pub fn silent(&self) -> Option<Instant> {
+        self.silent
+    }
+
+    pub fn set_silent(&mut self, since: Option<Instant>) {
+        self.silent = since;
+    }
+
     fn ask(&mut self, path: &str, get: &Get) -> Result<Option<String>, Silent> {
         if self.silent.is_some_and(|at| at.elapsed() < RESTS) {
             return Err(Silent);

@@ -38,9 +38,14 @@ pub enum Asked {
 #[derive(Clone)]
 pub struct Shelf(PathBuf);
 
+/// What a text is known by, which is not the text itself.
 fn name(text: &str) -> Option<String> {
-    // Not the words themselves.
-    Some(win::sha256(plain(text).as_bytes())?[..24].into())
+    Some(win::sha256(text.as_bytes())?[..24].into())
+}
+
+/// A line as it is told and known by: where its words end is part of it.
+fn told(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Shelf {
@@ -49,7 +54,7 @@ impl Shelf {
     }
 
     fn file(&self, song: &Song) -> Option<PathBuf> {
-        let of = name(&format!("{}\n{}", song.title, song.artist))?;
+        let of = name(&format!("{}\n{}", plain(&song.title), plain(&song.artist)))?;
         Some(self.0.join(of + ".json"))
     }
 
@@ -63,7 +68,7 @@ impl Shelf {
         let Some(kept) = kept else { return };
         let traditional = win::is_traditional();
         for verse in &mut sheet.verses {
-            if let Some(meant) = name(&verse.text).and_then(|n| kept.get(&n)) {
+            if let Some(meant) = name(&told(&verse.text)).and_then(|n| kept.get(&n)) {
                 verse.under = under(&chinese::in_script(meant, traditional), &verse.text);
                 if !verse.under.is_empty() {
                     sheet.meant = Some(Meant::Claude);
@@ -73,11 +78,11 @@ impl Shelf {
     }
 
     /// Whether it is kept now.
-    fn put(&self, song: &Song, lines: &[&str], meant: &[String]) -> bool {
-        let all = lines
-            .iter()
-            .zip(meant)
-            .filter(|(_, m)| !m.trim().is_empty());
+    fn put(&self, song: &Song, lines: &[String], meant: &[String]) -> bool {
+        // A line that came back as it was is not to be written down.
+        let own: Vec<String> = lines.iter().map(|l| plain(l)).collect();
+        let said = |m: &str| Some(plain(m)).filter(|m| !m.is_empty() && !own.contains(m));
+        let all = lines.iter().zip(meant).filter(|(_, m)| said(m).is_some());
         let all: BTreeMap<String, &String> = all.filter_map(|(l, m)| Some((name(l)?, m))).collect();
         let Some(file) = self.file(song).filter(|_| !all.is_empty()) else {
             return false;
@@ -106,10 +111,10 @@ fn program() -> Option<PathBuf> {
 pub fn ask(shelf: &Shelf, song: &Song, sheet: &Sheet) -> Result<(), Asked> {
     let program = program().ok_or(Asked::Nobody)?;
     // A chorus is told once.
-    let mut lines: Vec<&str> = Vec::new();
-    for verse in &sheet.verses {
-        if !plain(&verse.text).is_empty() && !lines.contains(&verse.text.as_str()) {
-            lines.push(&verse.text);
+    let mut lines: Vec<String> = Vec::new();
+    for line in sheet.verses.iter().map(|v| told(&v.text)) {
+        if !plain(&line).is_empty() && !lines.contains(&line) {
+            lines.push(line);
         }
     }
     let said = serde_json::to_string(&lines).ok();
@@ -196,6 +201,10 @@ mod tests {
         }
     }
 
+    fn lines(all: &[&str]) -> Vec<String> {
+        all.iter().map(|l| l.to_string()).collect()
+    }
+
     fn sheet() -> Sheet {
         // Made up.
         let lines = [(0, "We count the lights"), (1_000, "yeah"), (2_000, "")];
@@ -214,7 +223,7 @@ mod tests {
         assert_eq!(own, sheet());
         let said = "```json\n[\"我们数着灯\", \"\"]\n```";
         let meant = meanings(said, 2).unwrap();
-        assert!(shelf.put(&song(), &["We count the lights", "yeah"], &meant));
+        assert!(shelf.put(&song(), &lines(&["We count the lights", "yeah"]), &meant));
         shelf.fill(&song(), &mut own);
         assert_eq!(own.meant, Some(Meant::Claude));
         assert_eq!(plain(&own.verses[0].under), "我们数着灯");
@@ -223,7 +232,24 @@ mod tests {
             !kept.contains("lights") && !kept.contains("Lights"),
             "{kept}"
         );
-        assert!(!shelf.put(&song(), &["yeah"], &[String::new()]));
+        assert!(!shelf.put(&song(), &lines(&["yeah"]), &[String::new()]));
+        // What came back as it was is not written down, and lines that differ in their blanks are two.
+        let all = lines(&["now here", "nowhere", "oh light"]);
+        assert!(shelf.put(
+            &song(),
+            &all,
+            &lines(&["现在在这里", "哪里都不是", "Oh, light"])
+        ));
+        let of = |text: &str| Sheet::from(vec![(0, text.to_string())]);
+        let meant = ["now  here", "nowhere", "oh light"].map(|text| {
+            let mut own = of(text);
+            shelf.fill(&song(), &mut own);
+            plain(&own.verses[0].under)
+        });
+        assert_eq!(meant, ["现在在这里", "哪里都不是", ""]);
+        let kept = std::fs::read_to_string(shelf.file(&song()).unwrap()).unwrap();
+        assert!(!kept.to_lowercase().contains("light"), "{kept}");
+        assert!(!shelf.put(&song(), &all[2..], &lines(&["Oh light"])));
         for wrong in ["", "]a[", "[\"一\"]", "Sorry."] {
             assert_eq!(meanings(wrong, 2), None, "{wrong}");
         }

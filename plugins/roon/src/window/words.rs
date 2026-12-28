@@ -197,12 +197,15 @@ impl Board {
             );
         };
         if !look.lyrics {
-            let how = "歌词来自 AMLL 和 lrclib.net。打开后，会把歌名、歌手、专辑和时长发给 lrclib.net，从 GitHub 上的 AMLL 只下载这首歌的歌词，不发送其他资料。歌词只留在这台电脑，也会显示在输入框上方。";
+            let how = format!(
+                "{}。不发送其他资料，歌词只留在这台电脑，也会显示在输入框上方。",
+                sites.told()
+            );
             return self.no_words(
                 Instead {
                     of: icons::words,
                     title: "显示歌词",
-                    how: how.into(),
+                    how,
                     button: Some(("打开歌词", true)),
                 },
                 cx,
@@ -241,12 +244,11 @@ impl Board {
             None => {
                 let since = *sung.waits.get_or_insert_with(Instant::now);
                 let (title, how) = match since.elapsed() < COMES {
-                    true => ("正在找歌词…", ""),
-                    false => ("没能查到歌词", "没有回应，下一首会再试。"),
-                };
-                let how = match how.is_empty() {
-                    true => String::new(),
-                    false => format!("{} {how}", sites.names()),
+                    true => ("正在找歌词…", String::new()),
+                    false => {
+                        let how = format!("{} 没有回应，下一首会再试。", sites.names());
+                        ("没能查到歌词", how)
+                    }
                 };
                 self.no_words(
                     Instead {

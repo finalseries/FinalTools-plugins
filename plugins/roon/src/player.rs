@@ -307,6 +307,11 @@ impl Player {
         let song = self.sung()?;
         let asked = self.asked.as_mut().filter(|a| a.2 && a.0 == song)?;
         asked.2 = false;
+        // Somebody else has said it meanwhile, or it is not wanted any more.
+        if sheet.meant.is_some() || !self.look.meaning {
+            self.asked = None;
+            return None;
+        }
         Some((song, sheet))
     }
 

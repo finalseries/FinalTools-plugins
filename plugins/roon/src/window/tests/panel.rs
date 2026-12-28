@@ -241,6 +241,18 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
     let song = lock(&t.player).sung().unwrap();
     lock(&t.player).meant(&song, Some(Asked::Nobody));
     changed(&board, cx);
+    // AMLL's came after it was pressed: then nobody is asked.
+    click("translate", cx);
+    sings(&t, Words::Timed(own("灯火").into()), &board, cx);
+    assert!(lock(&t.player).wish().is_none() && lock(&t.player).meaning().is_none());
+    sings(&t, Words::Timed(own("").into()), &board, cx);
+    click("translate", cx);
+    let look = lock(&t.player).look();
+    let means = |meaning| lock(&t.player).set_look(Look { meaning, ..look });
+    means(false);
+    assert!(lock(&t.player).wish().is_none() && lock(&t.player).meaning().is_none());
+    means(true);
+    changed(&board, cx);
     assert_eq!(whose(cx), (true, true), "it may be tried again");
     sings(&t, Words::Timed(own("灯火").into()), &board, cx);
     assert!(cx.debug_bounds("under-1").is_some() && whose(cx) == (true, false));

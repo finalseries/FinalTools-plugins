@@ -436,9 +436,9 @@ impl Board {
     }
 
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let (look, strip) = {
+        let (look, asked, strip) = {
             let player = self.player();
-            (player.look(), player.has_strip())
+            (player.look(), player.sites(), player.has_strip())
         };
         let front = look.front;
         let front_ = cx.listener(|board, _: &ClickEvent, window, cx| board.front(window, cx));
@@ -474,10 +474,7 @@ impl Board {
         if strip || panel {
             // Said where it is switched off and on.
             let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
-            let told = told.text_color(theme::soft()).child(match look.lrclib {
-                true => "歌名、歌手、专辑和时长会发给 lrclib.net",
-                false => "从 AMLL 只下载这首歌的歌词",
-            });
+            let told = told.text_color(theme::soft()).child(asked.told());
             let sites = cx.listener(|board, _: &ClickEvent, _, cx| {
                 board.over = Some(Over::Sites);
                 cx.notify();
