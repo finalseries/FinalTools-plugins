@@ -39,13 +39,39 @@ impl Leaf {
     }
 }
 
+/// A single page keeps its position until the page list changes.
+enum PageHistory {
+    Unchanged,
+    One(usize, Box<Leaf>),
+    All(Vec<Leaf>),
+}
+
+impl PageHistory {
+    fn swap(&mut self, leaves: &mut Vec<Leaf>) {
+        match self {
+            Self::Unchanged => {}
+            Self::One(nth, leaf) => std::mem::swap(&mut leaves[*nth], leaf),
+            Self::All(all) => std::mem::swap(leaves, all),
+        }
+    }
+
+    fn save_all(&mut self, leaves: &[Leaf]) {
+        if !matches!(self, Self::All(_)) {
+            // Restore any earlier renewal in the copy so it represents the start of the step.
+            let mut before = leaves.to_vec();
+            self.swap(&mut before);
+            *self = Self::All(before);
+        }
+    }
+}
+
 /// A change: what was before it, or, once it is taken back, what was after it.
 struct Step {
     /// Another number for each, to know which is the last.
     nth: u64,
     objects: Vec<(ObjectId, Option<Object>)>,
     seen: HashSet<ObjectId>,
-    leaves: Vec<Leaf>,
+    leaves: PageHistory,
     /// Something that was in the file is gone. It must not stay there.
     erased: bool,
     /// The page to look at.
@@ -215,7 +241,7 @@ impl Paper {
             nth,
             objects: Vec::new(),
             seen: HashSet::new(),
-            leaves: self.leaves.clone(),
+            leaves: PageHistory::Unchanged,
             erased: false,
             page,
         });
@@ -243,7 +269,7 @@ impl Paper {
         }
         // The other way round the last must be the first again.
         step.objects.reverse();
-        std::mem::swap(&mut self.leaves, &mut step.leaves);
+        step.leaves.swap(&mut self.leaves);
     }
 
     fn history(&mut self, redo: bool) -> &mut Vec<Step> {
@@ -400,6 +426,9 @@ impl Paper {
     }
 
     pub(super) fn leaves_mut(&mut self) -> &mut Vec<Leaf> {
+        if let Some(step) = &mut self.now {
+            step.leaves.save_all(&self.leaves);
+        }
         &mut self.leaves
     }
 
@@ -424,7 +453,17 @@ impl Paper {
 
     /// A page was changed.
     pub(super) fn renew(&mut self, nth: usize) -> Result<(), String> {
-        self.leaves[nth] = self.leaf(self.leaves[nth].id)?;
+        let leaf = self.leaf(self.leaves[nth].id)?;
+        if let Some(step) = &mut self.now {
+            match &step.leaves {
+                PageHistory::Unchanged => {
+                    step.leaves = PageHistory::One(nth, Box::new(self.leaves[nth].clone()));
+                }
+                PageHistory::One(at, _) if *at != nth => step.leaves.save_all(&self.leaves),
+                _ => {}
+            }
+        }
+        self.leaves[nth] = leaf;
         Ok(())
     }
 
