@@ -60,7 +60,7 @@ pub struct Item<'a> {
     pub kind: Kind,
     /// As it is claimed. None if that is unknown, or no size at all.
     pub size: Option<u64>,
-    /// The size may be off by any number of times 4 GB.
+    /// The size may be another one: what a gzip says of it is less than all there is if that is much, or in several pieces.
     pub rough: bool,
     pub packed: Packed,
     pub time: Option<Time>,

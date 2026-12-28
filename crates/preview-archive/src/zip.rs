@@ -48,6 +48,7 @@ struct End {
     begins_in: u32,
     count: u64,
     size: u64,
+    /// Where it begins, counted from where the archive does.
     from: u64,
     /// The count is not cut to two bytes.
     large: bool,
@@ -79,12 +80,6 @@ pub(crate) fn list(file: &mut impl File, tell: &mut Tell) -> Result<(), Stop> {
             DAMAGED
         });
     };
-    let mut first = [0; 4];
-    file.read_at(0, &mut first)?;
-    // Another one may be in front of it, or be it: then this is the index of what is within the file, and not of the file.
-    if begin > end.from && first == *FILE {
-        return Err(DAMAGED);
-    }
     // Something before it is missing: the parts it was cut in were given no numbers.
     if begin < end.from || end.part > 0 {
         tell.mark(Mark::Scattered);
@@ -241,8 +236,20 @@ impl<'a> Extra<'a> {
     }
 }
 
+impl End {
+    /// Something is in front of the archive. An archive itself is no such thing: then this is the end of one within that, be
+    /// it in a file or in the note at its end.
+    fn is_behind(&self) -> bool {
+        let begin = self.at.checked_sub(self.size);
+        begin.is_some_and(|begin| begin > self.from)
+    }
+}
+
 /// None if there is no end, so that nobody knows where the index is.
 fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
+    let mut first = [0; 4];
+    file.read_at(0, &mut first)?;
+    let is_archive = first == *FILE;
     let long = size.min((LONG_END + usize::from(u16::MAX)) as u64);
     let from = size - long;
     let mut last = vec![0; long as usize];
@@ -256,14 +263,23 @@ fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
         }
         let note = usize::from(two(end, 20));
         let left = end.len() - LONG_END;
-        if note == left {
-            return read_end(file, end, from + at as u64).map(Some);
+        if note != left && other.is_some() {
+            continue;
         }
-        // Not the last thing in the file. It may be that of an archive within this one, whose own end is missing.
-        if other.is_none() {
-            let mut end = read_end(file, end, from + at as u64)?;
+        let mut end = read_end(file, end, from + at as u64)?;
+        if is_archive && end.is_behind() {
+            continue;
+        }
+        if note == left {
+            // One with nothing in it may be in the note of the one that is looked for.
+            if end.size > 0 || !end.is_behind() {
+                return Ok(Some(end));
+            }
+            other = other.or(Some(end));
+        } else if end.from.checked_add(end.size) == Some(end.at) {
+            // Not the last thing in the file. It may be that of an archive within this one, whose own end is missing.
             end.cut = note > left;
-            other = Some(end).filter(|end| end.from.checked_add(end.size) == Some(end.at));
+            other = Some(end);
         }
     }
     Ok(other)

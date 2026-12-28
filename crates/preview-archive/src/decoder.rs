@@ -1,10 +1,12 @@
 //! The part of this that is in the process that reads the file.
 
 use safe_read::kind::Format as Is;
+use safe_read::source::Fault;
 use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+use safe_read::Reason;
 
 use crate::feed::{Feed, File, Part};
-use crate::list::{Format, Head};
+use crate::list::{Format, Head, Mark};
 use crate::tell::{Limits, Say, Stop, Tell, INDEX, LIMITS};
 use crate::{gz, tar, zip};
 
@@ -64,7 +66,12 @@ pub(crate) fn list<'a>(
     let found = match found {
         Ok(()) => Ok(Extent::Whole),
         // Not one, though there may be some.
-        Err(Stop::Limit(_)) if tell.count == 0 => return Err(Problem::TooMuchMemory(INDEX)),
+        Err(Stop::Limit(Mark::Index)) if tell.count == 0 => {
+            return Err(Problem::TooMuchMemory(INDEX))
+        }
+        Err(Stop::Limit(_)) if tell.count == 0 => {
+            return Err(Problem::Reading(Fault::Failed(Reason::Unreadable)))
+        }
         Err(Stop::Limit(mark)) => {
             tell.mark(mark);
             Ok(Extent::Part)

@@ -87,6 +87,11 @@ impl<S: Supply> Feed<S> {
         }
     }
 
+    /// From now on only what is asked for is read, and nothing ahead of it.
+    pub fn no_more_than_asked(&mut self) {
+        self.piece = 0;
+    }
+
     /// The next `long`, or as many as there are. They stay the next ones.
     pub fn peek(&mut self, long: usize, tell: &mut Tell) -> Result<&[u8], Stop> {
         debug_assert!(long <= ROOM);
@@ -181,7 +186,13 @@ impl Long {
         let room = LONG - self.begin.len();
         let (first, rest) = piece.split_at(piece.len().min(room));
         self.begin.extend(first);
-        // What is over that needs all of its last bytes, of which some may be in the beginning.
+        if rest.is_empty() {
+            return;
+        }
+        // The last ones, of which some may be among the first.
+        if self.end.is_empty() {
+            self.end.extend(&self.begin[LONG - LAST..]);
+        }
         self.end.extend(&rest[rest.len().saturating_sub(LAST)..]);
         let over = self.end.len().saturating_sub(LAST);
         self.end.drain(..over);

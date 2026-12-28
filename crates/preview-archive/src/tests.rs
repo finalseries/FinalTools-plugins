@@ -2,11 +2,12 @@
 
 use std::time::{Duration, Instant};
 
+use safe_read::source::Fault;
 use safe_read::worker::{Extent, Problem};
-use safe_read::Closed;
+use safe_read::{Closed, Reason};
 
 use crate::decoder::list;
-use crate::list::{Format, Kind, Mark, Name, Packed, Record, Records, LONG};
+use crate::list::{Format, Kind, Mark, Name, Packed, Record, Records, LAST, LONG};
 use crate::tell::{Limits, LIMITS};
 use crate::time::{Clock, Time};
 
@@ -22,6 +23,7 @@ struct One {
     sure: bool,
     kind: Kind,
     size: Option<u64>,
+    rough: bool,
     packed: Packed,
     time: Option<Time>,
     locked: bool,
@@ -83,6 +85,7 @@ fn see_so(name: &str, bytes: &[u8], limits: Limits) -> Seen {
                     sure: item.name.sure,
                     kind: item.kind,
                     size: item.size,
+                    rough: item.rough,
                     packed: item.packed,
                     time: item.time,
                     locked: item.locked,
@@ -309,6 +312,17 @@ fn a_count_that_is_wrong_is_doubted() {
         assert_eq!(seen.came, Ok(Extent::Whole), "{count}");
         assert_eq!((seen.all.len(), &*seen.marks), (3, marks), "{count}");
     }
+    // The note may be the end of another one, with nothing in it or cut from somewhere.
+    for note in [end(0, 0, 0, (0, 0)), end(1, 60, 5, (0, 0))] {
+        for front in [&b""[..], b"MZ and so on"] {
+            if !front.is_empty() && note[12] != 0 {
+                continue;
+            }
+            let seen = see("a.zip", &[front, &with(3, &note, &note)].concat());
+            assert_eq!(seen.came, Ok(Extent::Whole));
+            assert_eq!((seen.all.len(), seen.marks.len()), (3, 0));
+        }
+    }
     // More than two bytes can count, as some write without ZIP64.
     let many = vec![zipped("a", ""); 65_536 + 5];
     let seen = see("a.zip", &zip(&many));
@@ -505,6 +519,45 @@ fn a_tar_says_more_before_a_header() {
 }
 
 #[test]
+fn what_is_said_of_all_is_no_name_and_no_size() {
+    let all = [
+        record("path", "same"),
+        record("linkpath", "there"),
+        record("size", "9999"),
+        record("GNU.sparse.name", "holes"),
+        record("GNU.sparse.realsize", "77"),
+        record("mtime", "0"),
+    ];
+    let bytes = tar(&[
+        tarred("all", b'g', all.concat()),
+        tarred("a", b'0', "x"),
+        tarred("b", b'0', ""),
+        header(b"link", b'2', &octal(0), b"to").to_vec(),
+    ]);
+    let seen = see("a.tar", &bytes);
+    assert_eq!(seen.came, Ok(Extent::Whole));
+    assert_eq!(seen.names(), ["a", "b", "link"]);
+    assert_eq!(seen.sizes(), [Some(1), Some(0), None]);
+    assert_eq!(seen.all[2].target.as_deref(), Some("to"));
+    let zero = Some(Time::World(11_644_473_600 * 10_000_000));
+    assert!(seen.all.iter().all(|one| one.time == zero));
+}
+
+#[test]
+fn a_link_may_have_a_content_if_it_says_so() {
+    // Its content looks like the end.
+    let content = [0; 1_500];
+    let bytes = tar(&[
+        tarred("more", b'x', record("size", "1500")),
+        tarred("link", b'1', content),
+        tarred("last", b'0', ""),
+    ]);
+    let seen = see("a.tar", &bytes);
+    assert_eq!((seen.came, seen.marks.len()), (Ok(Extent::Whole), 0));
+    assert_eq!(seen.names(), ["link", "last"]);
+}
+
+#[test]
 fn numbers_that_are_none_harm_no_other() {
     let of = |size: &[u8; 12]| header(b"a", b'0', size, b"").to_vec();
     let bytes = tar(&[
@@ -583,6 +636,30 @@ fn one_file_alone_is_known_by_its_first_bytes() {
     }
     let seen = see("a.gz", &gz(&content, None, 0));
     assert_eq!(seen.sizes(), [Some(content.len() as u64)]);
+    // Several, one behind the other, are one file. All of it is known, or that nobody knows.
+    let two = |one: &[u8], other: &[u8]| [gz(one, None, 0), gz(other, None, 0)].concat();
+    let begin = 64 << 10;
+    for (bytes, size, rough) in [
+        (two(b"abc", b"de"), Some(5), false),
+        (
+            gz(&content[..begin - 1], None, 0),
+            Some(begin as u64 - 1),
+            false,
+        ),
+        (gz(&content[..begin], None, 0), Some(begin as u64), true),
+        (two(&content, b"de"), None, true),
+        (gz(&content, None, 0), Some(content.len() as u64), true),
+    ] {
+        let seen = see("a.gz", &bytes);
+        assert_eq!(seen.came, Ok(Extent::Whole));
+        assert_eq!((seen.sizes()[0], seen.all[0].rough), (size, rough));
+    }
+    // There is nothing in it, and no end of a TAR either.
+    for name in ["a.tgz", "a.tar.gz"] {
+        failed(Problem::Damaged, &see(name, &gz(b"", None, 0)));
+        failed(Problem::Damaged, &see(name, &gz(&[0; 511], None, 0)));
+        assert_eq!(see(name, &gz(&[0; 512], None, 0)).came, Ok(Extent::Whole));
+    }
     // It says that there is a TAR in it.
     failed(Problem::Damaged, &see("a.tar.gz", &gz(&content, None, 0)));
     failed(Problem::Damaged, &see("a.gz", b"no gzip"));
@@ -727,7 +804,16 @@ fn a_long_name_is_cut_and_its_end_is_there() {
     assert_eq!(seen.len(), 3);
     for one in seen {
         assert_eq!(one.name, long[..LONG]);
-        assert!(one.end.unwrap().ends_with("a/real.exe"));
+        assert_eq!(one.end.unwrap(), long[long.len() - LAST..]);
+    }
+    // By one letter only, or by so many that they come in several pieces.
+    for more in [0, 1, LAST - 1, LAST, LAST + 1, 5_000, 9_000] {
+        let long: String = ('a'..='z').cycle().take(LONG + more).collect();
+        let bytes = tar(&[tarred("more", b'L', &long), tarred("a", b'0', "")]);
+        let one = &see("a.tar", &bytes).all[0];
+        assert_eq!(one.name, long[..LONG]);
+        let end = (more > 0).then(|| long[long.len() - LAST..].to_owned());
+        assert_eq!(one.end, end, "{more}");
     }
 }
 
@@ -760,9 +846,18 @@ fn there_is_an_end_to_what_is_unpacked() {
         };
         assert_eq!(seen.marks, marks);
     }
+    // It is not the memory there is that was too little.
+    let unreadable = Problem::Reading(Fault::Failed(Reason::Unreadable));
     let late = Duration::ZERO;
     let seen = see_so("a.tgz", &packed, Limits { late, ..LIMITS });
-    failed(Problem::TooMuchMemory(crate::INDEX), &seen);
+    failed(unreadable, &seen);
+    let label = header(b"label", b'V', &octal(1 << 20), b"").to_vec();
+    let packed = gz(&[label, vec![0; 1 << 20]].concat(), None, 0);
+    let limits = Limits {
+        unpacked: 50_000,
+        ..LIMITS
+    };
+    failed(unreadable, &see_so("a.tgz", &packed, limits));
 }
 
 /// The same numbers every time.

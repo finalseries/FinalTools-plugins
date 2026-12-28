@@ -14,6 +14,8 @@ use crate::time::Time;
 
 /// So much is read of the file at once.
 const PIECE: usize = 256 << 10;
+/// So much of one file alone is unpacked, to tell what it is, and how large if that is all of it.
+const BEGIN: usize = 64 << 10;
 /// What is in front of the packed bytes is no longer than this, or else no gzip: two fields of 64 KB at most.
 const FRONT: usize = 140 << 10;
 
@@ -32,14 +34,21 @@ pub(crate) fn list(
     let mut feed = Feed::new(Unpack::new(file, tell.limits));
     let first = feed.peek(512, tell).map(|b| b.first_chunk().copied());
     if is_tar || matches!(&first, Ok(Some(block)) if tar::is_header(block)) {
-        first?;
+        // Not even one block, of which an empty one has two.
+        first?.ok_or(DAMAGED)?;
         tell.is(Format::TarGz);
         return tar::list(&mut feed, tell);
     }
     // Something may be wrong with what is behind it, and it is there still.
-    let broken = match first {
-        Ok(_) => None,
-        Err(DAMAGED) => Some(DAMAGED),
+    feed.no_more_than_asked();
+    let begin = first.and_then(|_| feed.peek(BEGIN, tell).map(<[u8]>::len));
+    // What is written at the end is less by any number of times 4 GB, and only of the last piece if several were put one
+    // behind the other. Whoever wants to know better has to unpack all of it.
+    let whole = u32::from_le_bytes(whole);
+    let (size_of, rough, broken) = match begin {
+        Ok(all) if all < BEGIN => (Some(all as u64), false, None),
+        Ok(some) => (Some(whole.into()).filter(|n| *n >= some as u64), true, None),
+        Err(DAMAGED) => (Some(whole.into()), true, Some(DAMAGED)),
         Err(stop) => return Err(stop),
     };
     let name = if front.name.is_empty() {
@@ -50,8 +59,8 @@ pub(crate) fn list(
     tell.item(&Item {
         name,
         kind: Kind::File,
-        size: Some(u32::from_le_bytes(whole).into()),
-        rough: true,
+        size: size_of,
+        rough,
         packed: Packed::Is(size),
         time: front.time,
         locked: false,

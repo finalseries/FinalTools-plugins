@@ -44,7 +44,15 @@ pub(crate) fn list<S: Supply>(feed: &mut Feed<S>, tell: &mut Tell) -> Result<(),
             let size = size.and_then(|size| u64::try_from(size).ok());
             let size = size.ok_or(DAMAGED)?;
             match what {
-                b'g' => all.read(feed, tell, size)?,
+                b'g' => {
+                    all.read(feed, tell, size)?;
+                    // Of all of them there are times and an encoding. Nothing else can be the same for each.
+                    all = Notes {
+                        time: all.time,
+                        raw: all.raw,
+                        ..Notes::default()
+                    };
+                }
                 b'L' => one.name = Some((long(feed, tell, size)?, false)),
                 b'K' => one.target = Some((long(feed, tell, size)?, false)),
                 b'V' if !feed.skip(size, tell)? => return Err(DAMAGED),
@@ -68,8 +76,8 @@ pub(crate) fn list<S: Supply>(feed: &mut Feed<S>, tell: &mut Tell) -> Result<(),
                 more = block[504] != 0;
             }
         }
-        // Some say how large the file is that a link leads to, which is not there then.
-        if what == b'1' && there > 0 {
+        // Some say how large the file is that a link leads to, which is not there then. A record of its own says what is there.
+        if what == b'1' && there > 0 && notes.size.is_none() {
             let next = feed.peek(BLOCK, tell)?.first_chunk();
             if next.is_some_and(|block| is_empty(block) || is_header(block)) {
                 continue;
@@ -225,11 +233,11 @@ fn long<S: Supply>(feed: &mut Feed<S>, tell: &mut Tell, size: u64) -> Result<Lon
 impl Notes {
     fn or(self, all: &Notes) -> Notes {
         let mut notes = Notes {
-            name: self.own.or(self.name).or_else(|| all.name.clone()),
+            name: self.own.or(self.name),
             own: None,
-            target: self.target.or_else(|| all.target.clone()),
-            size: self.size.or(all.size),
-            whole: self.whole.or(all.whole),
+            target: self.target,
+            size: self.size,
+            whole: self.whole,
             time: self.time.or(all.time),
             raw: self.raw.or(all.raw),
         };
