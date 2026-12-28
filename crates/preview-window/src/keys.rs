@@ -33,6 +33,8 @@ pub enum Focus {
     Button,
     /// Text is written there.
     Field,
+    /// The list beside the content.
+    Side,
 }
 
 /// What is open on top of the content.
@@ -49,6 +51,8 @@ pub enum Does {
     Open,
     /// The button that has the focus.
     Press,
+    /// The entry of the list the keys are at.
+    Pick,
     CloseLayer,
     LeaveFull,
     TurnFull,
@@ -74,7 +78,7 @@ pub fn down(key: Key, focus: Focus, layers: Layers, again: bool, shift: bool) ->
         // The button itself knows when it was let go of.
         (Key::Space, Focus::Button) => Does::Theirs,
         _ if again || (shift && key != Key::F5) => Does::Nothing,
-        (Key::Space, Focus::Content) => Does::Close,
+        (Key::Space, Focus::Content | Focus::Side) => Does::Close,
         (Key::Enter, _) => Does::Nothing,
         (Key::Esc, _) if layers.own => Does::CloseLayer,
         (Key::Esc, _) if layers.full => Does::LeaveFull,
@@ -90,6 +94,7 @@ pub fn entered(focus: Focus) -> Does {
         Focus::Content => Does::Open,
         Focus::Button => Does::Press,
         Focus::Field => Does::Theirs,
+        Focus::Side => Does::Pick,
     }
 }
 
@@ -111,9 +116,11 @@ mod tests {
         assert_eq!(first(Key::Space, Focus::Content, NONE), Does::Close);
         assert_eq!(first(Key::Space, Focus::Button, NONE), Does::Theirs);
         assert_eq!(first(Key::Space, Focus::Field, NONE), Does::Theirs);
-        for focus in [Focus::Content, Focus::Button] {
+        assert_eq!(first(Key::Space, Focus::Side, NONE), Does::Close);
+        for focus in [Focus::Content, Focus::Button, Focus::Side] {
             assert_eq!(first(Key::Enter, focus, NONE), Does::Nothing);
         }
+        assert_eq!(entered(Focus::Side), Does::Pick);
         assert_eq!(entered(Focus::Content), Does::Open);
         assert_eq!(entered(Focus::Button), Does::Press);
         assert_eq!(entered(Focus::Field), Does::Theirs);
@@ -145,6 +152,8 @@ mod tests {
         assert_eq!(first(Key::Esc, Focus::Field, layers), Does::LeaveFull);
         layers.full = false;
         assert_eq!(first(Key::Esc, Focus::Field, layers), Does::Close);
+        // The list beside the content is no layer: it is there or not as the person likes it.
+        assert_eq!(first(Key::Esc, Focus::Side, layers), Does::Close);
     }
 
     #[test]

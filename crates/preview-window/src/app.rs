@@ -41,7 +41,7 @@ use crate::keys::{self, Does, Focus, Key, Layers};
 use crate::kinds::Kind;
 use crate::look::Look;
 use crate::open::{self, Came, How};
-use crate::pane::{self, Button, Event, Pane, Text, WAKE};
+use crate::pane::{self, Button, Event, Pane, Text, Turn, WAKE};
 use crate::place;
 use crate::system::{self, Screen};
 
@@ -401,6 +401,20 @@ fn key(message: &MSG) -> bool {
     done
 }
 
+fn motion(code: VIRTUAL_KEY) -> Option<Motion> {
+    Some(match code {
+        VK_UP => Motion::Up,
+        VK_DOWN => Motion::Down,
+        VK_LEFT => Motion::Left,
+        VK_RIGHT => Motion::Right,
+        VK_PRIOR => Motion::PageUp,
+        VK_NEXT => Motion::PageDown,
+        VK_HOME => Motion::Home,
+        VK_END => Motion::End,
+        _ => return None,
+    })
+}
+
 /// One window, and what of it is not in the window itself.
 struct Open {
     pane: Rc<Pane>,
@@ -717,6 +731,7 @@ impl App {
             };
             let body = body::of(&view, subject, &self.setup.make, &window.likings, None);
             let around = text(window, subject, &view, self.desk.is_full());
+            open.pane.like(&window.likings);
             open.pane.show(around, Some(body));
             let size = open.pane.wanted(screen);
             // First there: Windows gives it the scale of that screen.
@@ -782,6 +797,7 @@ impl App {
         open.made = Some((front.run, front.view.clone()));
         let is_card = matches!(front.view.state, State::Card(_));
         let around = text(window, &front.subject, &front.view, self.desk.is_full());
+        pane.like(&window.likings);
         pane.show(around, body);
         if !kept && pane.is_least() {
             pane.with_body(|body| body.least(true));
@@ -862,10 +878,20 @@ impl App {
             Event::Hand(id, hand) => {
                 self.body(id, |body| body.hand(hand));
             }
+            Event::Pick(id, n) => {
+                if let Some(open) = self.open.get(&id) {
+                    open.pane.focus_content();
+                }
+                self.body(id, |body| body.pick(n));
+            }
             Event::Written(id) => {
                 let Some(pane) = self.open.get(&id).map(|open| open.pane.clone()) else {
                     return;
                 };
+                if let Some(secret) = pane.secret() {
+                    self.body(id, |body| body.writes(&secret));
+                    return;
+                }
                 let text = pane.written();
                 self.body(id, |body| body.written(&text));
                 let taken = pane.with_body(|body| body.field()).flatten();
@@ -986,8 +1012,42 @@ impl App {
                 open.was = open.pane.says();
                 open.pane.announce(&says);
             }
+            Did::Wrong(says) => {
+                open.pane.write_again();
+                open.pane.name_content();
+                open.was = open.pane.says();
+                open.pane.announce(&says);
+            }
         }
         true
+    }
+
+    /// Closes the list beside the content, or opens it. False if there is no such thing.
+    fn turn_side(&mut self, id: Id, pane: &Pane) -> bool {
+        match pane.turn_side() {
+            None => return false,
+            Some(Turn::Not(why)) => self.say(id, &why),
+            Some(Turn::Can { liking, name, open }) => {
+                let how = i64::from(!open);
+                self.desk.like(id, liking, how);
+                (self.setup.said)(Said::Like(liking.into(), how));
+                if let Some(window) = self.desk.window(id) {
+                    pane.like(&window.likings);
+                }
+                pane.rearrange();
+                let is = if open { "已关闭" } else { "已打开" };
+                self.say(id, &format!("{is}{name}"));
+            }
+        }
+        true
+    }
+
+    /// Has what is written there open the file.
+    fn unlock(&mut self, id: Id, pane: &Pane) {
+        if let Some(secret) = pane.secret() {
+            pane.show_secret(false);
+            self.body(id, |body| body.unlock(&secret));
+        }
     }
 
     fn press(&mut self, id: Id, button: Button) {
@@ -1036,6 +1096,11 @@ impl App {
             Button::Beside(n) => {
                 self.body(id, |body| body.press(OWN + usize::from(n)));
             }
+            Button::Side => {
+                self.turn_side(id, &pane);
+            }
+            Button::Show => pane.turn_secret(),
+            Button::Unlock => self.unlock(id, &pane),
             Button::Least => pane.make_least(),
             Button::Most => pane.turn_most(),
             Button::Close => self.close(id),
@@ -1087,11 +1152,28 @@ impl App {
             VK_F5 => Key::F5,
             VK_F11 => Key::F11,
             VK_TAB => Key::Tab,
+            VK_T if [Focus::Content, Focus::Side].contains(&focus) && pane.has_side() => {
+                if !again {
+                    self.turn_side(id, &pane);
+                }
+                return true;
+            }
+            _ if focus == Focus::Side => {
+                let motion = motion(code);
+                motion.into_iter().for_each(|m| pane.side_moved(m));
+                return motion.is_some();
+            }
             _ => {
                 return focus == Focus::Content
                     && (self.moves(id, code, held(VK_SHIFT)) || self.typed(id, code, false, again))
             }
         };
+        if focus == Focus::Field && pane.is_locked() && matches!(key, Key::Enter | Key::F3) {
+            if key == Key::Enter && !again {
+                self.unlock(id, &pane);
+            }
+            return true;
+        }
         if key == Key::Enter && !again {
             self.enter = Some(place);
         }
@@ -1110,6 +1192,11 @@ impl App {
             Does::Press => {
                 if let Some(button) = pane.focused_button() {
                     self.press(id, button);
+                }
+            }
+            Does::Pick => {
+                if let Some(n) = pane.picked() {
+                    self.event(Event::Pick(id, n));
                 }
             }
             Does::CloseLayer => {
@@ -1151,16 +1238,8 @@ impl App {
     }
 
     fn moves(&mut self, id: Id, code: VIRTUAL_KEY, shift: bool) -> bool {
-        let motion = match code {
-            VK_UP => Motion::Up,
-            VK_DOWN => Motion::Down,
-            VK_LEFT => Motion::Left,
-            VK_RIGHT => Motion::Right,
-            VK_PRIOR => Motion::PageUp,
-            VK_NEXT => Motion::PageDown,
-            VK_HOME => Motion::Home,
-            VK_END => Motion::End,
-            _ => return false,
+        let Some(motion) = motion(code) else {
+            return false;
         };
         self.body(id, |body| {
             if shift {
