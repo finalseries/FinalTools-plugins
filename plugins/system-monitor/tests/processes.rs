@@ -880,7 +880,24 @@ fn in_clipboard() -> (Option<Vec<u16>>, Vec<Option<u32>>) {
     }
 }
 
-/// SM-REQ-431, 433 and SM-EDGE-408, 410, with a clipboard that nobody else has: every window station has its own.
+/// Leaves the clipboard of this process's window station empty, however the test ends.
+struct Emptied;
+
+impl Drop for Emptied {
+    fn drop(&mut self) {
+        // SAFETY: calls by value.
+        unsafe {
+            if OpenClipboard(None).is_ok() {
+                let _ = EmptyClipboard();
+                let _ = CloseClipboard();
+            }
+        }
+    }
+}
+
+/// SM-REQ-431, 433 and SM-EDGE-408, 410, with a clipboard that is not the person's: every window station has its own.
+/// Only an administrator may name a new one. Without a name it is the one that all programs without a window share in
+/// this sign-in, so what another of them left there is not written over.
 #[test]
 fn a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself() {
     const NAME: &str = "a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself";
@@ -902,10 +919,15 @@ fn a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself() {
         SetThreadDesktop(desktop.unwrap()).unwrap();
         assert_ne!(GetProcessWindowStation().unwrap(), was);
     }
-    assert_eq!(in_clipboard().0, None, "it is not the person's");
-
     let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
     let plain = units("known text");
+    let left = in_clipboard().0;
+    let is_ours = left.is_none_or(|left| left == plain);
+    assert!(
+        is_ours,
+        "another program without a window has something in the clipboard"
+    );
+    let emptied = Emptied;
     clipboard::copy(&plain).unwrap();
     assert_eq!(in_clipboard(), (Some(plain.clone()), vec![None; 3]));
 
@@ -942,4 +964,6 @@ fn a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself() {
     let_go.send(()).unwrap();
     other.join().unwrap();
     assert_eq!(in_clipboard(), (Some(plain), vec![None; 3]));
+    drop(emptied);
+    assert_eq!(in_clipboard().0, None);
 }
