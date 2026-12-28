@@ -108,6 +108,15 @@ struct Sent {
     taken: bool,
 }
 
+impl Aim {
+    /// It is there, and nothing that was sent before takes it away again. Until the server took the last one, it may tell a
+    /// volume from before that happens to be the same.
+    fn arrived(&self) -> bool {
+        let last = |s: &Sent| s.taken && near(s.to, self.to);
+        near(self.told, self.to) && self.sent.as_ref().is_some_and(last)
+    }
+}
+
 /// The volume the person holds.
 struct Held {
     /// The zone it is in, unless that is the one that is shown.
@@ -393,11 +402,11 @@ impl Player {
             News::Zones(mut zones) => {
                 self.first_choice(&zones);
                 self.aims.retain(|id, aim| {
-                    let Some(value) = zones.value_mut(id).filter(|v| !near(**v, aim.to)) else {
+                    let Some(value) = zones.value_mut(id) else {
                         return false;
                     };
                     aim.told = std::mem::replace(value, aim.to);
-                    true
+                    !aim.arrived()
                 });
                 self.view = View::Zones(zones);
                 self.follow();
@@ -412,6 +421,7 @@ impl Player {
                     if let Some(sent) = aim.and_then(|a| a.sent.as_mut()) {
                         sent.taken = true;
                     }
+                    self.aims.retain(|_, aim| !aim.arrived());
                     self.follow();
                     return;
                 }
@@ -1183,10 +1193,38 @@ mod tests {
             t.told("Subscribed", volume(30., 60));
             assert_eq!((sent(&t), shown(&t)), (vec![], to));
             t.player.let_go();
-            t.told("Subscribed", volume(to, 60));
+            // The answer comes before what it is by then, or after it.
+            if part == 1. {
+                answer(&mut t, true);
+                t.told("Subscribed", volume(to, 60));
+            } else {
+                t.told("Subscribed", volume(to, 60));
+                answer(&mut t, true);
+            }
             assert_eq!((sent(&t), shown(&t)), (vec![], to));
             assert!(!t.player.waits());
         }
+    }
+
+    #[test]
+    fn a_volume_that_is_taken_back_does_not_stay_where_it_was_sent() {
+        let mut t = test(None);
+        t.told("Subscribed", volume(30., 100));
+        t.player.hold("o1", 0.8);
+        t.player.hold("o1", 0.3);
+        // From before the first of them.
+        t.told("Subscribed", volume(30., 100));
+        t.player.let_go();
+        assert_eq!(sent(&t), [80., 30.]);
+        // Still from before, and then what the first one did.
+        for value in [30., 80.] {
+            t.told("Subscribed", volume(value, 100));
+            assert_eq!(shown(&t), 30.);
+        }
+        answer(&mut t, true);
+        t.told("Subscribed", volume(30., 100));
+        assert_eq!((sent(&t), shown(&t)), (vec![], 30.));
+        assert!(!t.player.waits());
     }
 
     #[test]

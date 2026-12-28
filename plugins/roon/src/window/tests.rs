@@ -500,8 +500,13 @@ fn what_was_typed_before_there_is_a_zone_is_searched_for_then(cx: &mut TestAppCo
 #[gpui::test]
 fn a_volume_goes_to_where_it_is_clicked_or_pulled(cx: &mut TestAppContext) {
     let (mut t, board, cx) = playing(cx);
+    // The server takes what it is asked.
     let sent = |t: &Test| match &t.ordered()[..] {
-        [Order::Volume { output, to, .. }] if output == "o1" => *to,
+        [Order::Volume { output, to, ask }] if output == "o1" => {
+            let (ask, done) = (*ask, true);
+            lock(&t.player).news(News::Volume { ask, done });
+            *to
+        }
         other => panic!("{other:?}"),
     };
     // It is where it was clicked, louder or not.
