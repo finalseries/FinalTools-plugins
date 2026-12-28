@@ -139,8 +139,7 @@ pub fn check<R>(
     same(tinyimg_core::probe(&body).map_err(broken)?)?;
     let _room = room();
     // A lenient decoder fills in what a cut-off file lacks; the file's own structure says whether it is whole.
-    let decoded = tinyimg_core::check_complete(&body).and_then(|_| tinyimg_core::decode(&body));
-    let decoded = decoded.map_err(broken)?;
+    let decoded = tinyimg_core::decode_complete(&body).map_err(broken)?;
     let back = same(Probe {
         format: decoded.format,
         width: decoded.image.width,
@@ -212,6 +211,20 @@ mod tests {
         original.width -= 1;
         let refused = check(photo, original, size, || panic!("no room is taken"));
         assert!(refused.unwrap_err().why.contains("尺寸与原图不符"));
+    }
+
+    #[test]
+    fn a_whole_png_with_no_pixel_data_is_a_failed_download() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
+        let png = std::fs::read(format!("{dir}icon.png")).unwrap();
+        let original = tinyimg_core::probe(&png).unwrap();
+        // Keep IHDR and IEND, with a single empty IDAT and its correct CRC in between.
+        let mut body = png[..33].to_vec();
+        body.extend_from_slice(b"\0\0\0\0IDAT\x35\xaf\x06\x1e");
+        body.extend_from_slice(&png[png.len() - 12..]);
+        assert_eq!(tinyimg_core::probe(&body), Ok(original));
+        let failure = check(body, original, png.len() as u64, || ()).unwrap_err();
+        assert_eq!(failure, Fail::again("Tinify 回传的文件不完整或无法解码"));
     }
 
     #[test]

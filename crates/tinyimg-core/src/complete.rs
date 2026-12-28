@@ -13,17 +13,22 @@
 mod jpeg_scans;
 
 use crate::decode::sniff;
-use crate::{Error, Format};
+use crate::{Decoded, Error, Format};
 
 /// `Ok` when `bytes` is a whole PNG, JPEG or WebP by the rules above and decodes; the reason otherwise.
 pub fn check_complete(bytes: &[u8]) -> Result<(), Error> {
+    decode_complete(bytes).map(|_| ())
+}
+
+/// Like [`decode`](fn@crate::decode), but first require a whole file by the structural checks above.
+pub fn decode_complete(bytes: &[u8]) -> Result<Decoded, Error> {
     match sniff(bytes).ok_or(Error::Unrecognised)? {
         Format::Png => png(bytes),
         Format::Jpeg => jpeg_scans::check(bytes),
         Format::WebP => webp(bytes),
     }
     .map_err(|why| Error::Decode(why.into()))?;
-    crate::decode(bytes).map(|_| ())
+    crate::decode(bytes)
 }
 
 fn u32_be(bytes: &[u8], at: usize) -> Option<u32> {
@@ -91,6 +96,15 @@ mod tests {
                 .join(name),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn complete_decode_keeps_the_pixels_and_metadata() {
+        for name in ["photo.jpg", "screenshot.png", "photo.webp"] {
+            let bytes = testdata(name);
+            let decoded = decode_complete(&bytes).unwrap();
+            assert_eq!(decoded, crate::decode(&bytes).unwrap(), "{name}");
+        }
     }
 
     #[test]
