@@ -1,6 +1,8 @@
 //! Where the window was, and the page it showed (SM-REQ-204). This is no setting: what cannot be read is as if it were
 //! not there, and nothing is said about it.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::disk::{Content, Folder};
@@ -22,6 +24,9 @@ pub struct Frame {
     pub area: Area,
     pub maximized: bool,
     pub page: String,
+    /// How wide the person has made the columns of the processes, in lengths of the text (SM-REQ-407).
+    #[serde(default)]
+    pub columns: BTreeMap<String, f32>,
 }
 
 /// A screen: where it is without the task bar, in its pixels, and its scale.
@@ -145,9 +150,14 @@ mod tests {
             area: area(1., 2., 3., 4.),
             maximized: true,
             page: "about".into(),
+            columns: [("name".to_owned(), 20.5)].into(),
         };
         frame.write(&folder).unwrap();
         assert_eq!(Frame::read(&folder), Some(frame));
+        // One of a version that had no columns.
+        let old = r#"{"area":{"x":1,"y":2,"width":3,"height":4},"maximized":true,"page":"about"}"#;
+        std::fs::write(temp.0.join(FILE), old).unwrap();
+        assert!(Frame::read(&folder).unwrap().columns.is_empty());
         for bad in ["", "{}", "\0\0"] {
             std::fs::write(temp.0.join(FILE), bad).unwrap();
             assert_eq!(Frame::read(&folder), None);

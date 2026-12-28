@@ -6,13 +6,14 @@ mod field_text;
 mod utf16;
 
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, fill, point, px, size, App, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ShapedLine,
-    SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Role,
+    ShapedLine, SharedString, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
 };
 use utf16::{bytes, units};
 
@@ -43,15 +44,31 @@ pub enum Said {
     Lines,
 }
 
+/// What only a field says that takes all of a text or nothing: see [`Field::whole`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    /// It would have been so long, in units of UTF-16. Nothing is changed.
+    TooLong(usize),
+    /// What was pasted ended with the end of a line, which is not in the field.
+    LineEnd,
+}
+
+/// What becomes of a text that is pasted, and whether the end of a line at its end was left out.
+type Clean = fn(&str) -> (String, bool);
+
 pub struct Field {
     focus: FocusHandle,
     text: String,
     /// Shown while there is no text.
     hint: SharedString,
     size: f32,
-    colors: fn() -> Colors,
+    colors: Rc<dyn Fn() -> Colors>,
     /// See [`Said::Space`].
     spaceless: bool,
+    /// See [`Field::whole`].
+    whole: Option<(usize, Clean)>,
+    /// What a screen reader calls it.
+    name: Option<SharedString>,
     /// Where the selection began and where the caret is, in bytes. The same when nothing is selected.
     anchor: usize,
     caret: usize,
@@ -66,13 +83,14 @@ pub struct Field {
 }
 
 impl EventEmitter<Said> for Field {}
+impl EventEmitter<Left> for Field {}
 
 impl Field {
     pub fn new(
         text: &str,
-        hint: &'static str,
+        hint: impl Into<SharedString>,
         size: f32,
-        colors: fn() -> Colors,
+        colors: impl Fn() -> Colors + 'static,
         cx: &mut Context<Self>,
     ) -> Field {
         Field {
@@ -80,8 +98,10 @@ impl Field {
             text: text.into(),
             hint: hint.into(),
             size,
-            colors,
+            colors: Rc::new(colors),
             spaceless: false,
+            whole: None,
+            name: None,
             anchor: 0,
             caret: text.len(),
             composing: String::new(),
@@ -97,6 +117,24 @@ impl Field {
     pub fn spaceless(mut self) -> Field {
         self.spaceless = true;
         self
+    }
+
+    /// At most `most` units of UTF-16. What would be more is not taken at all, and nothing is cut without a word. Of what
+    /// is pasted `clean` makes what is taken.
+    pub fn whole(mut self, most: usize, clean: Clean) -> Field {
+        self.whole = Some((most, clean));
+        self
+    }
+
+    pub fn named(mut self, name: impl Into<SharedString>) -> Field {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Another size of text.
+    pub fn resize(&mut self, size: f32, cx: &mut Context<Self>) {
+        self.size = size;
+        cx.notify();
     }
 
     pub fn text(&self) -> &str {
@@ -151,7 +189,10 @@ impl Field {
         let text = allowed(text, usize::MAX);
         let count = |text: &str| text.chars().count();
         let all = count(shown) - count(&shown[range.clone()]) + count(&text);
-        let mut over = all.saturating_sub(MOST);
+        let mut over = match self.whole {
+            Some(_) => 0,
+            None => all.saturating_sub(MOST),
+        };
         let mut fit = |part: &str| {
             let has = count(part);
             let stays = has.saturating_sub(over);
@@ -172,6 +213,9 @@ impl Field {
         .concat();
         let after = [&shown[range.end..last.start], &after, &shown[last.end..]].concat();
         let new = [&*before, &text, &after].concat();
+        if self.is_too_long(&new, cx) {
+            return;
+        }
         let changed = self.text != new;
         self.text = new;
         self.go(before.len() + text.len(), false, cx);
@@ -186,6 +230,16 @@ impl Field {
         MOST.saturating_sub(rest)
     }
 
+    /// Whether that is more than is taken, which is said then.
+    fn is_too_long(&self, text: &str, cx: &mut Context<Self>) -> bool {
+        let long = text.encode_utf16().count();
+        let is = self.whole.is_some_and(|(most, _)| long > most);
+        if is {
+            cx.emit(Left::TooLong(long));
+        }
+        is
+    }
+
     fn go(&mut self, to: usize, extend: bool, cx: &mut Context<Self>) {
         self.caret = to;
         if !extend {
@@ -194,15 +248,43 @@ impl Field {
         cx.notify();
     }
 
-    fn put(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Whether it was taken.
+    fn put(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         let range = self.selection();
-        let text = allowed(text, self.room(&range));
+        let room = match self.whole {
+            Some(_) => usize::MAX,
+            None => self.room(&range),
+        };
+        let text = allowed(text, room);
         if text.is_empty() && range.is_empty() {
-            return;
+            return true;
         }
-        self.text.replace_range(range.clone(), &text);
+        let mut new = self.text.clone();
+        new.replace_range(range.clone(), &text);
+        if self.is_too_long(&new, cx) {
+            return false;
+        }
+        self.text = new;
         self.go(range.start + text.len(), false, cx);
         cx.emit(Said::Changed);
+        true
+    }
+
+    fn paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some((_, clean)) = self.whole {
+            let (text, has_left) = clean(text);
+            if self.put(&text, cx) && has_left {
+                cx.emit(Left::LineEnd);
+            }
+            return;
+        }
+        // Lines put together would be another number.
+        match text.trim() {
+            text if text.contains(char::is_control) => cx.emit(Said::Lines),
+            text => {
+                self.put(text, cx);
+            }
+        }
     }
 
     fn copy(&self, cx: &mut Context<Self>) {
@@ -256,11 +338,7 @@ impl Field {
             }
             (true, "v") => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    // Lines put together would be another number.
-                    match text.trim() {
-                        text if text.contains(char::is_control) => cx.emit(Said::Lines),
-                        text => self.put(text, cx),
-                    }
+                    self.paste(&text, cx);
                 }
             }
             _ => return,
@@ -506,6 +584,12 @@ impl Render for Field {
             },
         );
         div()
+            .id("field")
+            .when_some(self.name.clone(), |d, name| {
+                d.role(Role::TextInput)
+                    .aria_label(name)
+                    .aria_value(self.text.clone())
+            })
             .size_full()
             .track_focus(&self.focus)
             .cursor(CursorStyle::IBeam)
@@ -576,5 +660,61 @@ mod tests {
             f.replace_text_in_range(Some(2..3), "们", w, cx);
             assert_eq!(f.text(), "a你们b");
         });
+    }
+
+    #[gpui::test]
+    fn all_of_a_text_is_taken_or_nothing(cx: &mut gpui::TestAppContext) {
+        let colors = || {
+            let [text, hint, selection, caret] = [gpui::black(); 4];
+            Colors {
+                text,
+                hint,
+                selection,
+                caret,
+            }
+        };
+        let clean = |text: &str| match text.strip_suffix('\n') {
+            Some(rest) => (rest.replace('\n', "|"), true),
+            None => (text.replace('\n', "|"), false),
+        };
+        let (field, cx) =
+            cx.add_window_view(|_, cx| Field::new("ab", "", 13., colors, cx).whole(6, clean));
+        let said = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let to = said.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&field, move |_, left: &Left, _| to.borrow_mut().push(*left))
+                .detach();
+        });
+        let paste = |cx: &mut gpui::VisualTestContext, text: &str| {
+            field.update(cx, |f, cx| {
+                f.select_all(cx);
+                f.paste(text, cx);
+            });
+            let text = field.read_with(cx, |f, _| f.text().to_owned());
+            (text, said.borrow_mut().drain(..).collect::<Vec<_>>())
+        };
+        assert_eq!(paste(cx, "123456"), ("123456".into(), vec![]));
+        assert_eq!(
+            paste(cx, "1234567"),
+            ("123456".into(), vec![Left::TooLong(7)])
+        );
+        // Counted as Windows counts: two for each of these.
+        assert_eq!(paste(cx, "𝄞𝄞𝄞"), ("𝄞𝄞𝄞".into(), vec![]));
+        assert_eq!(paste(cx, "𝄞𝄞𝄞\n"), ("𝄞𝄞𝄞".into(), vec![Left::LineEnd]));
+        // Fewer bytes than there were, and too much all the same.
+        assert_eq!(paste(cx, "1234567").1, [Left::TooLong(7)]);
+        assert_eq!(
+            paste(cx, "1\n2 "),
+            ("1|2 ".into(), vec![]),
+            "as it is, but for the lines"
+        );
+        field.update_in(cx, |f, w, cx| {
+            // By an input method.
+            f.replace_text_in_range(None, "你好吗", w, cx);
+            assert_eq!(f.text(), "1|2 ");
+            f.replace_text_in_range(None, "你好", w, cx);
+            assert_eq!(f.text(), "1|2 你好");
+        });
+        assert_eq!(*said.borrow(), [Left::TooLong(7)]);
     }
 }

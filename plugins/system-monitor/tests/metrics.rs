@@ -727,7 +727,7 @@ fn details_fail(wish: &str, wishes: &Wishes) {
     let mut watch = Watch::new(SECOND);
     let own = watch.find(std::process::id()).unwrap().id;
     let state = |hub: &Hub, now| -> (Shown<()>, Shown<()>) {
-        let file = hub.file(&own, now).and_then(|about| match about {
+        let file = hub.file(&own, now).and_then(|about| match &**about {
             About::Said(_) => Shown::Value(()),
             About::Unavailable(lack) => Shown::Unavailable(*lack),
             About::Left(why) => panic!("{why:?}"),
@@ -743,7 +743,10 @@ fn details_fail(wish: &str, wishes: &Wishes) {
         ("details", (details, file)) => details == Shown::Unavailable(lack) && file == details,
         (_, (details, file)) => details == Shown::Value(()) && file == Shown::Unavailable(lack),
     };
-    let after = watch.until(SECOND * 7, wish, is);
+    // How soon is only laid down for one that does not answer. The others wait for their turn, which comes late on a computer
+    // where other tests make processes all the time.
+    let limit = SECOND * if how == "hangs" { 7 } else { 20 };
+    let after = watch.until(limit, wish, is);
     watch.watch(SECOND * 2, |hub, now| {
         assert!(is(hub, now), "{wish}: {:?}", state(hub, now));
         assert!(hub.processors.shown(now).value().is_some());

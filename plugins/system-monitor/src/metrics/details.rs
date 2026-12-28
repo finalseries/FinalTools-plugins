@@ -156,6 +156,11 @@ impl<K: Clone + Eq + Hash + Send + 'static, V: PartialEq + Send + 'static> Worke
         self.queue.more.notify_one();
     }
 
+    /// Something was asked and is not answered yet.
+    pub fn is_waiting(&self) -> bool {
+        self.all.values().any(|state| state.asked.is_some())
+    }
+
     /// Whether it was wanted the last time.
     pub fn knows(&self, of: &K) -> bool {
         self.all.contains_key(of)
@@ -242,6 +247,8 @@ pub struct Details {
     pub path: Shown<Outside>,
     /// By the name of the volume's device: the key of what its file says.
     pub native: Option<Vec<u16>>,
+    /// Processes of one path have the same (SM-REQ-402).
+    pub program: Option<Arc<[u16]>>,
     pub command: Shown<Outside>,
     pub account: Shown<Outside>,
     pub integrity: Shown<Integrity>,
@@ -254,6 +261,7 @@ impl Details {
         Details {
             path: Shown::Unavailable(lack),
             native: None,
+            program: None,
             command: Shown::Unavailable(lack),
             account: Shown::Unavailable(lack),
             integrity: Shown::Unavailable(lack),
@@ -269,6 +277,23 @@ impl Details {
             || matches!(self.integrity, Shown::Unavailable(_))
             || matches!(self.critical, Shown::Unavailable(_))
     }
+}
+
+/// The path as Windows compares two: letter by letter, whatever the language of the computer.
+fn caseless(path: &[u16]) -> Arc<[u16]> {
+    let mut out = Vec::with_capacity(path.len());
+    for c in char::decode_utf16(path.iter().copied()) {
+        match c {
+            Ok(c) => {
+                // Not one letter for two, as `SS` for `ß`: these are two names.
+                let mut upper = c.to_uppercase();
+                let c = upper.next().filter(|_| upper.next().is_none()).unwrap_or(c);
+                out.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+            }
+            Err(e) => out.push(e.unpaired_surrogate()),
+        }
+    }
+    out.into()
 }
 
 /// Reads the details. The names of accounts are kept: there are few of them.
@@ -310,8 +335,10 @@ impl DetailReader {
         let account = token.as_ref().map_err(|l| *l).and_then(|t| t.account());
         let integrity = token.as_ref().map_err(|l| *l).and_then(|t| t.integrity());
         let command = process.command();
+        let path_shown = path.as_ref().map(shown);
         Ok(Details {
-            path: path.as_ref().map(shown).map_err(|l| *l).into(),
+            program: path_shown.as_ref().ok().map(|p| caseless(p.kept())),
+            path: path_shown.map_err(|l| *l).into(),
             native: path.ok(),
             command: command.map(|c| Outside::new(&c, LONG)).into(),
             account: account.and_then(|a| self.name(a)).into(),
@@ -495,6 +522,15 @@ mod tests {
         wake.recv().unwrap();
         assert!(worker.look(late));
         assert_eq!(worker.shown(&0, late), Shown::Value(&2));
+    }
+
+    #[test]
+    fn a_path_is_the_same_in_capitals_and_no_other_is() {
+        let of = |text: &str| caseless(&text.encode_utf16().collect::<Vec<_>>());
+        assert_eq!(of(r"C:\A\é中.exe"), of(r"c:\a\É中.EXE"));
+        assert_ne!(of("straße.exe"), of("STRASSE.exe"));
+        assert_ne!(of("a\u{200b}.exe"), of("a.exe"));
+        assert_eq!(caseless(&[0xd800, 0x61])[..], [0xd800, 0x41]);
     }
 
     #[test]

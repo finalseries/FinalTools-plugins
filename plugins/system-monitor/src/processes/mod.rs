@@ -1,0 +1,325 @@
+//! The page of processes without its window (04): what is in it at one moment, and in [`table`] which rows that makes.
+
+pub mod copy;
+pub mod field;
+pub mod names;
+pub mod search;
+pub mod table;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::metrics::cards::Used;
+use crate::metrics::details::{About, Details, Integrity};
+use crate::metrics::hub::{used_of, Hub};
+use crate::metrics::identity::Identity;
+use crate::metrics::outside::Outside;
+use crate::metrics::processes::Process;
+use crate::source::{Lack, Shown};
+
+/// One process, and all that is known of it.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub of: Process,
+    /// The one that started it, if it is certain that it is still there.
+    pub parent: Option<(Identity, Arc<Outside>)>,
+    pub private: Shown<u64>,
+    pub threads: Shown<u32>,
+    pub cards: Shown<Used>,
+    pub details: Shown<Arc<Details>>,
+    pub about: Shown<Arc<About>>,
+}
+
+impl Entry {
+    pub fn id(&self) -> &Identity {
+        &self.of.id
+    }
+
+    /// Processes of one program have the same, and only these: whose path is not known is alone (SM-REQ-402).
+    pub fn program(&self) -> Option<&Arc<[u16]>> {
+        let program = self.details.as_ref().value()?.program.as_ref()?;
+        (!program.is_empty()).then_some(program)
+    }
+
+    pub fn text(&self, of: fn(&Details) -> &Shown<Outside>) -> Shown<&Outside> {
+        self.details.as_ref().and_then(|d| of(d).as_ref())
+    }
+
+    pub fn integrity(&self) -> Shown<Integrity> {
+        self.details.as_ref().and_then(|d| d.integrity)
+    }
+
+    /// An administrator would see more of it.
+    fn is_refused(&self) -> bool {
+        let Shown::Value(details) = &self.details else {
+            return matches!(self.details, Shown::Unavailable(Lack::Administrator));
+        };
+        let is = |of: &Shown<Outside>| matches!(of, Shown::Unavailable(Lack::Administrator));
+        is(&details.path)
+            || is(&details.command)
+            || is(&details.account)
+            || matches!(details.integrity, Shown::Unavailable(Lack::Administrator))
+            || matches!(details.critical, Shown::Unavailable(Lack::Administrator))
+    }
+
+    /// The same with none of what changes from one moment to the next. That is still to come, or else `lack` is why there is
+    /// nothing.
+    pub fn without_now(&self, lack: Option<Lack>) -> Entry {
+        fn none<T>(lack: Option<Lack>) -> Shown<T> {
+            lack.map_or(Shown::Reading, Shown::Unavailable)
+        }
+        let mut entry = self.clone();
+        entry.private = none(lack);
+        entry.cards = none(lack);
+        entry.of.processor = none(lack);
+        entry.of.moved = none(lack);
+        entry.of.title = none(lack);
+        entry.threads = none(lack);
+        entry
+    }
+}
+
+/// What the page shows until the next one comes.
+#[derive(Debug)]
+pub struct Snapshot {
+    pub all: Vec<Arc<Entry>>,
+    by: HashMap<u32, usize>,
+    /// The names of the graphics cards, in the order of [`Used::most`].
+    pub cards: Vec<Outside>,
+    /// How many of them say nothing now.
+    pub cards_missing: usize,
+    /// Of how many processes an administrator would see more.
+    pub refused: usize,
+    pub at: Instant,
+    /// The same by the clock, in milliseconds since 1970: only to be shown.
+    pub clock: i64,
+}
+
+/// What became of a process.
+#[derive(Clone, Copy, Debug)]
+pub enum Found<'a> {
+    There(&'a Arc<Entry>),
+    Gone,
+    /// One has its number, and it cannot be told whether it is the same.
+    Unsure(&'a Arc<Entry>),
+}
+
+impl Snapshot {
+    pub fn read(hub: &Hub, now: Instant) -> Shown<Snapshot> {
+        hub.processes.shown(now).map(|list| {
+            let cards = hub.cards(now);
+            let hidden = private_hidden();
+            let entry = |of: &Process| {
+                let mut entry = Entry {
+                    of: of.clone(),
+                    parent: None,
+                    private: match hidden == Some(of.id.pid) {
+                        true => Shown::Unavailable(Lack::Unreasonable),
+                        false => Shown::Value(of.private),
+                    },
+                    threads: Shown::Value(of.threads),
+                    cards: cards.as_ref().map(|cards| used_of(cards, &of.id)),
+                    details: hub.details(&of.id, now).map(Arc::clone),
+                    about: hub.file(&of.id, now).map(Arc::clone),
+                };
+                if !of.id.is_known() {
+                    entry.cards = Shown::Unavailable(Lack::Unknown);
+                }
+                entry
+            };
+            let all = list.all.iter().map(entry).collect();
+            let at = hub.processes.read_at();
+            let ago = now.saturating_duration_since(at).as_millis() as i64;
+            let names = cards.as_ref().value().map_or(Vec::new(), |cards| {
+                cards.iter().map(|c| c.of.name.clone()).collect()
+            });
+            let missing = cards.value().map_or(0, |cards| {
+                let is_missing = |s: &Shown<_>| matches!(s, Shown::Unavailable(_));
+                cards.iter().filter(|c| is_missing(&c.shown)).count()
+            });
+            Snapshot::new(all, names, missing, at, crate::time::now() - ago)
+        })
+    }
+
+    pub fn new(
+        mut all: Vec<Entry>,
+        cards: Vec<Outside>,
+        cards_missing: usize,
+        at: Instant,
+        clock: i64,
+    ) -> Snapshot {
+        let by: HashMap<u32, usize> = all
+            .iter()
+            .enumerate()
+            .map(|(n, e)| (e.id().pid, n))
+            .collect();
+        let parents = parents(&all, &by);
+        for (n, parent) in parents.iter().enumerate() {
+            all[n].parent = parent.map(|p| (all[p].of.id, all[p].of.name.clone()));
+        }
+        Snapshot {
+            refused: all.iter().filter(|e| e.is_refused()).count(),
+            all: all.into_iter().map(Arc::new).collect(),
+            by,
+            cards,
+            cards_missing,
+            at,
+            clock,
+        }
+    }
+
+    pub fn find(&self, id: &Identity) -> Found<'_> {
+        match self.at(id.pid) {
+            Some(entry) if entry.id().is(id) => Found::There(entry),
+            Some(entry) if !entry.id().is_other(id) => Found::Unsure(entry),
+            _ => Found::Gone,
+        }
+    }
+
+    pub fn at(&self, pid: u32) -> Option<&Arc<Entry>> {
+        self.by.get(&pid).map(|n| &self.all[*n])
+    }
+
+    pub fn place_of(&self, id: &Identity) -> Option<usize> {
+        let place = *self.by.get(&id.pid)?;
+        (self.all[place].id() == id).then_some(place)
+    }
+}
+
+/// For tests: the process whose memory is not known.
+fn private_hidden() -> Option<u32> {
+    #[cfg(feature = "trial")]
+    return crate::trial::number("private-hidden");
+    #[cfg(not(feature = "trial"))]
+    None
+}
+
+/// Who started whom, as far as it is certain. Where that goes round in a circle none of those in it has a parent
+/// (SM-EDGE-406).
+fn parents(all: &[Entry], by: &HashMap<u32, usize>) -> Vec<Option<usize>> {
+    #[cfg(feature = "trial")]
+    let given = crate::trial::parents();
+    let parent = |e: &Entry| {
+        #[cfg(feature = "trial")]
+        if let Some(of) = given.get(&e.id().pid) {
+            return by.get(of).copied();
+        }
+        let parent = *by.get(&e.of.parent)?;
+        e.id().has_parent(all[parent].id()).then_some(parent)
+    };
+    let mut parents: Vec<Option<usize>> = all.iter().map(parent).collect();
+    break_circles(&mut parents);
+    parents
+}
+
+fn break_circles(parents: &mut [Option<usize>]) {
+    // By which walk each was passed first.
+    let mut passed = vec![usize::MAX; parents.len()];
+    for start in 0..parents.len() {
+        let mut at = Some(start);
+        while let Some(n) = at.filter(|n| passed[*n] == usize::MAX) {
+            passed[n] = start;
+            at = parents[n];
+        }
+        // Back where this same walk has been: that is a circle.
+        let mut round = at.filter(|n| passed[*n] == start);
+        while let Some(n) = round {
+            round = parents[n].take();
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::metrics::identity::Sequence;
+
+    pub fn id(pid: u32) -> Identity {
+        Identity {
+            pid,
+            created: Some(1000 + u64::from(pid)),
+            sequence: Sequence::Known(u64::from(pid)),
+        }
+    }
+
+    pub fn outside(text: &str) -> Outside {
+        Outside::of(text, 40_000)
+    }
+
+    /// A process of `name` in `C:\Apps`, started by `parent`.
+    pub fn entry(pid: u32, name: &str, parent: u32) -> Entry {
+        let path = format!(r"C:\Apps\{name}");
+        let program: Vec<u16> = path.to_uppercase().encode_utf16().collect();
+        Entry {
+            of: Process {
+                id: id(pid),
+                name: Arc::new(outside(name)),
+                parent,
+                threads: 3,
+                private: u64::from(pid) << 20,
+                processor: Shown::Value(0.),
+                moved: Shown::Value(0.),
+                title: Shown::Value(Outside::default()),
+            },
+            parent: None,
+            private: Shown::Value(u64::from(pid) << 20),
+            threads: Shown::Value(3),
+            cards: Shown::Value(Used {
+                most: Shown::Value((0., 0)),
+                missing: 0,
+            }),
+            details: Shown::Value(Arc::new(Details {
+                path: Shown::Value(outside(&path)),
+                native: None,
+                program: Some(program.into()),
+                command: Shown::Value(outside(&format!("{name} --run"))),
+                account: Shown::Value(outside(r"PC\somebody")),
+                integrity: Shown::Value(Integrity::Medium),
+                critical: Shown::Value(false),
+            })),
+            about: Shown::Unavailable(Lack::NotProvided),
+        }
+    }
+
+    pub fn snapshot(all: Vec<Entry>) -> Arc<Snapshot> {
+        Arc::new(Snapshot::new(
+            all,
+            vec![outside("Card")],
+            0,
+            Instant::now(),
+            0,
+        ))
+    }
+
+    pub fn details(entry: &mut Entry, change: impl FnOnce(&mut Details)) {
+        let mut details = entry.details.clone().value().unwrap().as_ref().clone();
+        change(&mut details);
+        entry.details = Shown::Value(Arc::new(details));
+    }
+
+    #[test]
+    fn a_circle_has_no_parents_and_what_hangs_on_it_has() {
+        let mut parents = [Some(1), Some(2), Some(0), Some(0), Some(3), None, Some(6)];
+        break_circles(&mut parents);
+        assert_eq!(parents, [None, None, None, Some(0), Some(3), None, None]);
+    }
+
+    #[test]
+    fn whoever_has_the_number_of_a_parent_is_not_it() {
+        let mut later = entry(5, "later.exe", 0);
+        later.of.id.created = Some(9000);
+        later.of.id.sequence = Sequence::Known(9000);
+        let all = snapshot(vec![later, entry(7, "child.exe", 5), entry(8, "b.exe", 7)]);
+        let parent = |pid| all.at(pid).unwrap().parent.as_ref().map(|p| p.0.pid);
+        assert_eq!([parent(5), parent(7), parent(8)], [None, None, Some(7)]);
+        assert!(matches!(all.find(&id(7)), Found::There(_)));
+        assert!(matches!(all.find(&id(5)), Found::Gone));
+        assert!(matches!(all.find(&id(6)), Found::Gone));
+        let undated = Identity {
+            created: None,
+            ..id(7)
+        };
+        assert!(matches!(all.find(&undated), Found::Unsure(_)));
+    }
+}

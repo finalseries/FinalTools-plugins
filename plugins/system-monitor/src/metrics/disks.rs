@@ -306,6 +306,11 @@ impl Places {
         self.with(|known| known.all.get(volume)?.on.clone())
     }
 
+    /// Nothing is left to be found out of the volumes there are.
+    pub fn are_known(&self) -> bool {
+        self.with(|known| known.all.values().all(|place| place.on.is_some()))
+    }
+
     /// Whether a file on the volume may be read now.
     pub fn power(&self, volume: &str) -> Power {
         self.on(volume)

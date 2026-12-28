@@ -252,12 +252,15 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("tab", shell::Next, None),
         KeyBinding::new("shift-tab", shell::Previous, None),
         KeyBinding::new("escape", shell::Dismiss, None),
-        KeyBinding::new("down", shell::Down, None),
-        KeyBinding::new("up", shell::Up, None),
+        KeyBinding::new("ctrl-f", shell::Find, None),
         KeyBinding::new("pagedown", shell::PageDown, None),
         KeyBinding::new("pageup", shell::PageUp, None),
-        KeyBinding::new("home", shell::Home, None),
-        KeyBinding::new("end", shell::End, None),
+        // A field has its own of these.
+        KeyBinding::new("down", shell::Down, Some("!Typing")),
+        KeyBinding::new("up", shell::Up, Some("!Typing")),
+        KeyBinding::new("home", shell::Home, Some("!Typing")),
+        KeyBinding::new("end", shell::End, Some("!Typing")),
+        KeyBinding::new("ctrl-c", shell::CopyThis, Some("!Typing")),
     ]);
 }
 

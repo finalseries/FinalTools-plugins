@@ -29,6 +29,19 @@ pub struct Palette {
 
 impl Global for Palette {}
 
+impl Palette {
+    /// For what is on `chosen`: in a contrast theme nothing but the text made for it can be read there.
+    pub fn of_chosen(self) -> Palette {
+        Palette {
+            text: self.on_chosen,
+            faint: self.on_chosen,
+            edge: self.on_chosen,
+            hover: self.chosen,
+            ..self
+        }
+    }
+}
+
 const LIGHT: Palette = Palette {
     paper: 0xf6f7f9,
     side: 0xedeff3,

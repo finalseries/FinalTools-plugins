@@ -4846,6 +4846,7 @@ dependencies = [
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "line-field",
  "own-window",
  "raw-window-handle",
  "serde",
