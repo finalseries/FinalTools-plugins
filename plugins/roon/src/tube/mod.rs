@@ -566,18 +566,27 @@ impl<W: Way> Tube<W> {
             Order::Picture { key, side, ask } => {
                 let _ = self.pictures.send((key, side, ask));
             }
-            Order::Compat(on) if self.standing.compat != on => {
-                self.standing.compat = on;
-                self.desk.kept.tube.compat = on;
-                self.desk.save_or_warn();
-                if self.standing.tv.is_some() {
-                    // It is for when it is heard here again.
-                    self.stand();
-                } else {
-                    self.voice = None;
-                    self.standing.fetches = None;
-                    self.go_on();
+            Order::Compat(on) => {
+                // It may be so for now only, and is to stay.
+                if self.desk.kept.tube.compat != on {
+                    self.desk.kept.tube.compat = on;
+                    self.desk.save_or_warn();
                 }
+                if self.standing.compat != on {
+                    self.play_by(on);
+                }
+            }
+            Order::CompatOnce if !self.standing.compat => self.play_by(true),
+            // The player was opened. What plays goes on as it is, and is asked about again the next time.
+            Order::Now
+                if self.standing.compat != self.desk.kept.tube.compat
+                    && !matches!(self.state, State::Playing | State::Loading) =>
+            {
+                // It was of the way that is left, and nobody pressed play. A TV's is still that one's.
+                if self.standing.tv.is_none() {
+                    self.standing.trouble = None;
+                }
+                self.play_by(self.desk.kept.tube.compat);
             }
             Order::Place(tv) => self.move_to(tv),
             Order::Link(code) => self.link(code),
@@ -953,6 +962,18 @@ impl<W: Way> Tube<W> {
                 tell(Some(plan));
             }
         });
+    }
+
+    /// By the browser or not, from here on.
+    fn play_by(&mut self, compat: bool) {
+        self.standing.compat = compat;
+        if self.standing.tv.is_some() {
+            // It is for when it is heard here again.
+            return self.stand();
+        }
+        self.voice = None;
+        self.standing.fetches = None;
+        self.go_on();
     }
 
     /// The voice is another, or did not do it: the same song from where it was, if it is to be heard.

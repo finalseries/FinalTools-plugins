@@ -468,7 +468,7 @@ fn there_is_a_way_out_when_nothing_is_to_be_heard(cx: &mut TestAppContext) {
     stands(trouble(Why::NoProgram, false), &t, &board, cx);
     click("other-way", cx);
     click("retry", cx);
-    assert_eq!(t.ordered(), [Order::Compat(true), Order::Retry]);
+    assert_eq!(t.ordered(), [Order::CompatOnce, Order::Retry]);
     stands(trouble(Why::Silent, true), &t, &board, cx);
     click("other-way", cx);
     assert_eq!(t.ordered(), [Order::Compat(false)]);

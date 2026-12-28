@@ -4211,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "claxon",
  "ft-plugin-guest",

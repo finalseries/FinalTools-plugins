@@ -150,6 +150,8 @@ pub enum Order {
     Source(Source),
     /// YouTube is played by a browser that is not seen, or not.
     Compat(bool),
+    /// It is, because the other way did not do it, until the player is opened the next time. That is not remembered.
+    CompatOnce,
     /// Songs of YouTube's are played as in their films, or not.
     Film(bool),
     /// Whether a film would be seen just now.

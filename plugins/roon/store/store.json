@@ -1,5 +1,5 @@
 {
-  "version": "0.11.0",
+  "version": "0.11.1",
   "released": "2026-12-29",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
@@ -13,10 +13,7 @@
     "可以设全局快捷键，不打开面板就暂停和切歌"
   ],
   "changes": [
-    "YouTube 会员登录后，来源「YouTube」下面写着 Premium、Premium Lite 或 Music Premium，打开面板时带着金粉出场",
-    "兼容模式放广告时，写着还有几秒、几秒后可以跳过",
-    "「跳过广告」按了会有反应；旁边多了「换回默认方式」，换到没有广告的那一种",
-    "音量调大和调小一样快，拉条马上跟着鼠标走"
+    "YouTube 的歌放不出来时，按「这次用兼容模式」只管这一次；下次打开播放器，没有歌在放就回到没有广告的默认方式"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
   "network": "局域网里的 Roon Server；选了 YouTube 时连接 YouTube、Google 和 GitHub；查歌词时连接 lrclib.net（收到歌名、歌手、专辑和时长）和 GitHub，可关",
