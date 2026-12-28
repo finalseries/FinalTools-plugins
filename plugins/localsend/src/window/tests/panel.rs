@@ -178,6 +178,32 @@ fn a_text_with_lines_is_pasted_with_a_button(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_rejected_paste_leaves_the_text_and_the_box_alone(cx: &mut TestAppContext) {
+    let (view, heard, cx) = hosted(board(vec![]), vec![], cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("一\r\n".into()));
+    press("alt-v", &view, cx);
+    typed("二", &view, cx);
+    assert_eq!(said(&heard), [words("一\n"), words("一\n二")]);
+
+    let full = "🦀".repeat(50_000);
+    cx.write_to_clipboard(ClipboardItem::new_string(format!("{full}x")));
+    press("alt-v", &view, cx);
+    assert_eq!(note(&view, cx), Some("这段文字太长了，请存成文件再发。"));
+    cx.write_to_clipboard(ClipboardItem::new_string("　\r\n".repeat(50_000)));
+    press("alt-v", &view, cx);
+    assert_eq!(note(&view, cx), Some("剪贴板里没有文件或文字。"));
+    assert_eq!(said(&heard), []);
+    typed("二三", &view, cx);
+    assert_eq!(said(&heard), [words("一\n二三")]);
+
+    click_on("empty", cx);
+    cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+    press("alt-v", &view, cx);
+    assert_eq!(said(&heard), [words(""), words(&full)]);
+    assert_eq!(note(&view, cx), None);
+}
+
+#[gpui::test]
 fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
     let wants = |id| PeerState::Pin { id, wrong: false };
     let idle = || board(vec![peer(1, PeerState::Idle)]);

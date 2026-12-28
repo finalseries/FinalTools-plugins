@@ -323,15 +323,21 @@ impl BoardView {
             return self.take(&files, window, cx);
         }
         let text = held.and_then(|held| held.text()).unwrap_or_default();
-        let text = text.replace("\r\n", "\n");
-        let all = self.words.read(cx).text().to_owned() + &text;
-        if text.trim().is_empty() {
+        if text.trim_start().is_empty() {
             self.own_note = Some("剪贴板里没有文件或文字。");
-        } else if self.write(&all, cx) {
-            if let Some(panel) = &mut self.panel {
-                (panel.before, panel.pasted) = (all, true);
-                // It is before the pasted one, and cannot be changed there any more.
-                panel.typed.turn(true);
+        } else if text.len() > 4 * LONGEST {
+            // Each character after replacing CRLF accounts for at most four input bytes.
+            cx.notify();
+            self.own_note = Some(TOO_LONG);
+        } else {
+            let text = text.replace("\r\n", "\n");
+            let all = self.words.read(cx).text().to_owned() + &text;
+            if self.write(&all, cx) {
+                if let Some(panel) = &mut self.panel {
+                    (panel.before, panel.pasted) = (all, true);
+                    // It is before the pasted one, and cannot be changed there any more.
+                    panel.typed.turn(true);
+                }
             }
         }
         cx.notify();
