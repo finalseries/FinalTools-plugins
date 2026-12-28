@@ -67,6 +67,7 @@ impl Board {
             Over::Devices if self.panel.is_some() => self.places(window, cx),
             Over::Devices => self.devices(window, cx),
             Over::More => self.more(window, cx),
+            Over::Sites => self.sites(window, cx),
             Over::Who => self.who_sheet(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
         };
@@ -420,7 +421,7 @@ impl Board {
         let is = self.player().look().classic;
         let to = |id, words, classic: bool, cx: &mut Context<Self>| {
             let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
-                board.classic(classic, cx);
+                board.chose(|look| look.classic = classic, cx);
             });
             item(id, words, is == classic).on_click(turn)
         };
@@ -435,9 +436,9 @@ impl Board {
     }
 
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let (look, strip) = {
+        let (look, asked, strip) = {
             let player = self.player();
-            (player.look(), player.has_strip())
+            (player.look(), player.sites(), player.has_strip())
         };
         let front = look.front;
         let front_ = cx.listener(|board, _: &ClickEvent, window, cx| board.front(window, cx));
@@ -473,13 +474,15 @@ impl Board {
         if strip || panel {
             // Said where it is switched off and on.
             let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
-            let told = told.text_color(theme::soft()).child(match panel {
-                true => "歌名、歌手、专辑和时长会发给 lrclib.net",
-                false => "歌名、歌手、专辑和时长会发给 lrclib.net，歌词显示在输入框上方",
+            let told = told.text_color(theme::soft()).child(asked.told());
+            let sites = cx.listener(|board, _: &ClickEvent, _, cx| {
+                board.over = Some(Over::Sites);
+                cx.notify();
             });
             lines.extend([
                 rule().id("rule-lyrics"),
                 item("lyrics", "显示歌词", look.lyrics).on_click(lyrics),
+                item("sites", "歌词来源和翻译…", false).on_click(sites),
                 told.id("told-lyrics")
                     .debug_selector(|| "told-lyrics".into()),
             ]);
@@ -522,9 +525,51 @@ impl Board {
                 ]);
             }
         }
-        let from_right = if panel { 24. } else { 12. };
+        menu(self.under_more(window), lines, window)
+    }
+
+    fn under_more(&self, window: &Window) -> Point<Pixels> {
+        let from_right = if self.panel.is_some() { 24. } else { 12. };
         let right = window.viewport_size().width - px(from_right + MENU);
-        menu(point(right, px(46.)), lines)
+        point(right, px(46.))
+    }
+
+    /// Who is asked for the words, and what is told of that.
+    fn sites(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let look = self.player().look();
+        let turn = |id, words, is: bool, what: fn(&mut Look) -> &mut bool| {
+            let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.chose(|look| *what(look) = !is, cx);
+                // Two may be switched one after another.
+                board.over = Some(Over::Sites);
+            });
+            item(id, words, is).on_click(turn)
+        };
+        let says = |id: &'static str, text: &'static str| {
+            let says = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
+            says.text_color(theme::soft()).child(text).id(id)
+        };
+        let lines = vec![
+            turn("meaning", "显示翻译", look.meaning, |l| &mut l.meaning),
+            says("told-meaning", "中文意思放在歌词下面"),
+            rule().id("rule-sites"),
+            turn("site-amll", "AMLL", look.amll, |l| &mut l.amll),
+            says(
+                "told-amll",
+                "逐字时间和翻译。在本机的清单里找，只下载这首歌的歌词",
+            ),
+            turn("site-lrclib", "lrclib", look.lrclib, |l| &mut l.lrclib),
+            says(
+                "told-lrclib",
+                "歌曲最多。歌名、歌手、专辑和时长会发给 lrclib.net",
+            ),
+            rule().id("rule-stays"),
+            says(
+                "told-stays",
+                "歌词只留在这台电脑。按了翻译，才会交给你的 Claude",
+            ),
+        ];
+        menu(self.under_more(window), lines, window)
     }
 
     fn entry_menu(
@@ -554,7 +599,7 @@ impl Board {
         let room = window.viewport_size();
         let left = (at.x - px(MENU)).min(room.width - px(MENU + 8.));
         let top = at.y.min(room.height - px(high + 8.));
-        menu(point(left.max(px(8.)), top.max(px(8.))), lines)
+        menu(point(left.max(px(8.)), top.max(px(8.))), lines, window)
     }
 
     pub(super) fn toast(&self, small: bool) -> Option<impl IntoElement> {
@@ -613,8 +658,13 @@ pub(super) fn item(
         .when(ticked, |d| d.child(icon(icons::tick, 15., theme::text())))
 }
 
-fn menu(at: Point<Pixels>, lines: Vec<gpui::Stateful<gpui::Div>>) -> AnyElement {
+/// Where the window is too low for all of it, it scrolls.
+fn menu(at: Point<Pixels>, lines: Vec<gpui::Stateful<gpui::Div>>, window: &Window) -> AnyElement {
     sheet()
+        .id("menu")
+        .debug_selector(|| "menu".into())
+        .max_h(window.viewport_size().height - at.y - px(8.))
+        .overflow_y_scroll()
         .left(at.x)
         .top(at.y)
         .w(px(MENU))

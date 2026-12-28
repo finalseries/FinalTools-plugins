@@ -112,6 +112,8 @@ enum Over {
     /// The code of a TV that is to be linked.
     Code,
     More,
+    /// Whom the words are asked of.
+    Sites,
     /// Who signed in.
     Who,
     /// What can be done with something that was found, at this place.
@@ -897,12 +899,13 @@ impl Board {
         cx.notify();
     }
 
-    /// Which of the two strips is over FinalTools' input box.
-    fn classic(&mut self, classic: bool, cx: &mut Context<Self>) {
+    /// Something else in how it looks, which the person chose.
+    fn chose(&mut self, what: impl FnOnce(&mut Look), cx: &mut Context<Self>) {
         {
             let mut player = self.player();
-            let look = player.look();
-            player.set_look(Look { classic, ..look });
+            let mut look = player.look();
+            what(&mut look);
+            player.set_look(look);
         }
         self.over = None;
         cx.notify();

@@ -8,6 +8,8 @@ pub const MAX_DEPTH: usize = 16;
 pub const MAX_IMAGES: usize = 16;
 pub const MAX_TEXT: usize = 200;
 pub const MAX_LINES: usize = 1000;
+/// The marks of all lines together ([`Line::sung`]).
+pub const MAX_SUNG: usize = 20_000;
 pub const MAX_LENGTH: u32 = 86_400_000;
 pub const STEPS: u16 = 1000;
 pub const MAX_PICTURE: usize = 1 << 20;
@@ -234,9 +236,8 @@ impl Layout {
         if len > MAX_PICTURE
             || self.images.len() > MAX_IMAGES
             || self.images.iter().copied().map(u64::from).sum::<u64>() != len as u64
-            || self.lines.len() > MAX_LINES
-            || !self.lines.is_sorted_by_key(|l| l.at)
-            || !self.lines.iter().all(|l| l.at <= MAX_LENGTH && says(&l.text))
+            || !lines_fit(&self.lines)
+            || self.lines.last().is_some_and(|l| l.at > MAX_LENGTH)
             || self.progress.is_some_and(|p| p.at > MAX_LENGTH || p.of > MAX_LENGTH)
         {
             return false;
@@ -282,12 +283,37 @@ impl Layout {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     /// In milliseconds of the progress.
     pub at: u32,
     /// Nothing for a while without words: the fallback `text` stands there.
     pub text: String,
+    /// How much of the text is sung by when, where that is known: milliseconds after `at`, and how many of its characters. It
+    /// goes evenly from one mark to the next, so a word has one where it begins and one where it ends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sung: Vec<(u32, u16)>,
+    /// The same in the person's language, or nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub under: String,
+}
+
+impl Line {
+    fn fits(&self) -> bool {
+        let long = self.text.chars().count();
+        says(&self.text)
+            && says(&self.under)
+            && self.sung.is_sorted_by(|a, b| a.0 <= b.0 && a.1 <= b.1)
+            && self.sung.last().is_none_or(|m| m.0 <= MAX_LENGTH && usize::from(m.1) <= long)
+    }
+}
+
+/// Whether the lines, each of which fits, are not too much together.
+pub(crate) fn lines_fit(lines: &[Line]) -> bool {
+    lines.len() <= MAX_LINES
+        && lines.is_sorted_by_key(|l| l.at)
+        && lines.iter().map(|l| l.sung.len()).sum::<usize>() <= MAX_SUNG
+        && lines.iter().all(Line::fits)
 }
 
 /// How far something is, in milliseconds.
@@ -348,6 +374,25 @@ mod tests {
             children.push(children[0].clone());
         }
         assert!(!tree.fits(0), "duplicate slider id");
+    }
+
+    #[test]
+    fn a_line_tells_when_its_words_are_sung_and_what_they_mean() {
+        let of = |sung: &[(u32, u16)]| Line { at: 5, text: "一二 三".into(), sung: sung.to_vec(), under: "one two".into() };
+        for good in [&[][..], &[(0, 0), (300, 2), (300, 3), (900, 4)]] {
+            assert!(lines_fit(&[of(good)]));
+        }
+        for bad in [&[(0, 5)][..], &[(300, 1), (200, 2)], &[(0, 2), (10, 1)], &[(MAX_LENGTH + 1, 1)]] {
+            assert!(!lines_fit(&[of(bad)]), "{bad:?}");
+        }
+        assert!(!lines_fit(&[Line { under: "x".repeat(MAX_TEXT + 1), ..of(&[]) }]));
+        assert!(!lines_fit(&vec![of(&[(0, 1); 201]); 100]), "20,100 marks");
+        let line = of(&[(0, 0), (300, 4)]);
+        let json = serde_json::to_string(&line).unwrap();
+        assert_eq!(json, r#"{"at":5,"text":"一二 三","sung":[[0,0],[300,4]],"under":"one two"}"#);
+        assert_eq!(serde_json::from_str::<Line>(&json).unwrap(), line);
+        let plain = r#"{"at":5,"text":"一"}"#;
+        assert_eq!(serde_json::to_string(&serde_json::from_str::<Line>(plain).unwrap()).unwrap(), plain);
     }
 
     #[test]

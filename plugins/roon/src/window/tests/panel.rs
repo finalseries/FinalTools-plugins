@@ -7,6 +7,9 @@ use gpui::Keystroke;
 use own_window::hosted::LARGE;
 
 use super::*;
+use crate::kept::Look;
+use crate::lyrics::sheet::{Sheet, Site, Verse};
+use crate::lyrics::translate::Asked;
 use crate::lyrics::Words;
 
 pub fn place(remote: ft_plugin_guest::Remote, window: Option<u64>) -> Place {
@@ -215,7 +218,61 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
     assert!(lock(&t.player).look().lyrics);
     assert!(cx.debug_bounds("instead").is_none(), "they are looked for");
     let lines: Vec<_> = (0..40).map(|n| (n * 5000, format!("{n}"))).collect();
-    sings(&t, Words::Timed(lines.into()), &board, cx);
+    sings(&t, Words::timed(lines.clone()), &board, cx);
+    // Who wrote them down is said, and what they mean is asked of Claude only when that is pressed.
+    let whose = |cx: &mut VisualTestContext| {
+        let mut at = |id| cx.debug_bounds(id).is_some();
+        (at("whose"), at("translate"))
+    };
+    assert_eq!(whose(cx), (true, false), "numbers mean nothing else");
+    let verse = |at, under: &str| Verse {
+        at,
+        text: "the lights".into(),
+        sung: vec![(0, 0), (400, 4), (2_000, 10)],
+        under: under.into(),
+    };
+    let own = |under| Sheet::new(vec![verse(0, under), verse(29_000, under)], Site::Amll);
+    sings(&t, Words::Timed(own("").into()), &board, cx);
+    assert_eq!(whose(cx), (true, true));
+    assert!(lock(&t.player).wish().is_none());
+    click("translate", cx);
+    assert_eq!(whose(cx), (true, false), "it waits");
+    assert!(lock(&t.player).wish().is_some() && lock(&t.player).wish().is_none());
+    let song = lock(&t.player).sung().unwrap();
+    lock(&t.player).meant(&song, Some(Asked::Nobody));
+    changed(&board, cx);
+    // AMLL's came after it was pressed: then nobody is asked.
+    click("translate", cx);
+    sings(&t, Words::Timed(own("灯火").into()), &board, cx);
+    assert!(lock(&t.player).wish().is_none() && lock(&t.player).meaning().is_none());
+    sings(&t, Words::Timed(own("").into()), &board, cx);
+    click("translate", cx);
+    let look = lock(&t.player).look();
+    let means = |meaning| lock(&t.player).set_look(Look { meaning, ..look });
+    means(false);
+    assert!(lock(&t.player).wish().is_none() && lock(&t.player).meaning().is_none());
+    means(true);
+    changed(&board, cx);
+    assert_eq!(whose(cx), (true, true), "it may be tried again");
+    sings(&t, Words::Timed(own("灯火").into()), &board, cx);
+    assert!(cx.debug_bounds("under-1").is_some() && whose(cx) == (true, false));
+    click("more", cx);
+    click("sites", cx);
+    click("meaning", cx);
+    assert!(cx.debug_bounds("under-1").is_none());
+    click("site-amll", cx);
+    click("site-lrclib", cx);
+    assert_eq!(lock(&t.player).sung(), None, "nobody is asked");
+    click("site-lrclib", cx);
+    let look = lock(&t.player).look();
+    assert!(look.lrclib && !look.amll && !look.meaning);
+    assert!(lock(&t.player).words().is_none(), "they were of the other");
+    lock(&t.player).set_look(Look::default());
+    board.update(cx, |b, cx| {
+        b.over = None;
+        cx.notify();
+    });
+    sings(&t, Words::timed(lines), &board, cx);
     let to = |t: &Test| match &t.ordered()[..] {
         [Order::Seek { to, .. }] => *to,
         other => panic!("{other:?}"),

@@ -99,7 +99,15 @@ pub fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     if len > MAX_FRAME {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut frame = Vec::new();
+    // A large payload plus its wire header can just cross a doubling boundary. Work back from
+    // the frame size with room for read_to_end's last read, so Vec's usual doubling lands nearby.
+    // The prefix alone can cost at most 4 KiB. Small frames keep the default growth.
+    const MAX_INITIAL: usize = 4 * 1024;
+    let mut initial = if len >= 64 * 1024 { len + MAX_INITIAL } else { 0 };
+    while initial > MAX_INITIAL {
+        initial = initial.div_ceil(2);
+    }
+    let mut frame = Vec::with_capacity(initial);
     from.by_ref().take(len as u64).read_to_end(&mut frame)?;
     if frame.len() != len {
         return Err(io::ErrorKind::UnexpectedEof.into());

@@ -1,6 +1,6 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
-//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `plain`, `youtube` (a wide picture),
+//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `foreign`, `foreign-alone`, `plain`, `youtube` (a wide picture),
 //! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
@@ -19,6 +19,7 @@ use roon::away::Times;
 use roon::here::Standing as Here;
 use roon::kept::{Kept, Source};
 use roon::link::News;
+use roon::lyrics::sheet::{Sheet, Site, Verse};
 use roon::lyrics::Words;
 use roon::moo::Message;
 use roon::tube::{Standing, Who, OUTPUT};
@@ -43,6 +44,29 @@ const WORDS: [&str; 14] = [
     "让这首歌走到天亮之前",
     "月光码头没有终点",
     "只有下一班渡轮的汽笛声，隔着雾慢慢靠近我们的岸边",
+];
+/// The same for who does not read them.
+const FOREIGN: [(&str, &str); 8] = [
+    ("Moonlight on the wooden pier", "月光落在木头的栈桥"),
+    (
+        "The lighthouse counts the ships that come home late",
+        "灯塔数着晚归的船",
+    ),
+    ("You left your coat across the rail", "你把外套搭在栏杆上"),
+    ("", ""),
+    (
+        "A wave wrote down a name and washed it off again",
+        "浪花写了一个名字，又把它擦掉",
+    ),
+    (
+        "Let this song walk until the morning",
+        "让这首歌走到天亮之前",
+    ),
+    ("Slower, a little slower", "慢一点，再慢一点"),
+    (
+        "And only the horn of the next ferry is coming slowly through the fog to where we stand",
+        "只有下一班渡轮的汽笛声，隔着雾慢慢靠近我们的岸边",
+    ),
 ];
 
 const SONGS: [Song; 10] = [
@@ -300,16 +324,26 @@ fn sing(player: &Mutex<roon::player::Player>, words: &Words) {
     }
 }
 
-fn timed() -> Words {
-    let line = |(n, text): (usize, &&str)| (n as u32 * 6000 + 60_000, text.to_string());
-    Words::Timed(
-        WORDS
-            .iter()
-            .enumerate()
-            .map(line)
-            .collect::<Vec<_>>()
-            .into(),
-    )
+/// The words of a state, each letter sung after the one before it.
+fn timed(state: &str) -> Words {
+    let lines: Vec<(&str, &str)> = match state.contains("foreign") {
+        true => FOREIGN.to_vec(),
+        false => WORDS.iter().map(|w| (*w, "")).collect(),
+    };
+    let verse = |(n, (text, under)): (usize, (&str, &str))| {
+        let all = text.chars().count() as u32;
+        let sung = |k: u32| (300 + k * 4_600 / all, k as u16);
+        // Nobody has said what it means.
+        let known = !state.contains("alone");
+        Verse {
+            at: n as u32 * 6000 + 60_000,
+            text: text.into(),
+            sung: (0..=all).filter(|_| all > 0).map(sung).collect(),
+            under: if known { under.into() } else { String::new() },
+        }
+    };
+    let lines = lines.into_iter().enumerate().map(verse).collect();
+    Words::Timed(Sheet::new(lines, Site::Amll).into())
 }
 
 fn serve(core: Core, state: String) {
@@ -348,12 +382,12 @@ impl Default for OnStrip {
             ..Kept::default()
         };
         kept.look.lyrics = true;
-        kept.look.classic = state == "classic";
+        kept.look.classic = state.starts_with("classic");
         roon::kept::Store::new(folder.clone()).write(&kept);
         let words = match state.as_str() {
             "plain" => Words::Plain(vec![WORDS[0].into()].into()),
             "wordless" => Words::None,
-            _ => timed(),
+            state => timed(state),
         };
         serve(core, state);
         let engine = Arc::new(Mutex::new(Engine::new(folder, Times::default())));
@@ -416,7 +450,8 @@ fn main() {
         kept.tube.muted = true;
     }
     let words = match state.as_str() {
-        "words" | "youtube" | "youtube-tv" | "youtube-song" | "youtube-nobody" => Some(timed()),
+        "words" | "youtube" | "youtube-tv" | "youtube-song" | "youtube-nobody" | "foreign"
+        | "foreign-alone" => Some(timed(&state)),
         "plain" => {
             let lines = WORDS.iter().map(|l| l.to_string());
             Some(Words::Plain(lines.collect::<Vec<_>>().into()))

@@ -13,7 +13,7 @@ const WAIT: i32 = 8_000;
 /// The same for the next bytes of an answer that is told bit by bit, in which something comes twice a minute.
 const FOLLOWS: i32 = 75_000;
 /// Many times as long as the longest answer.
-const MOST: usize = 4 << 20;
+const MOST: usize = 16 << 20;
 const AGENT: &str = concat!("FinalTools-roon/", env!("CARGO_PKG_VERSION"));
 
 /// Closed when it is dropped.

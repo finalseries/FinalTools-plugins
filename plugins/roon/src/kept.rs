@@ -73,6 +73,11 @@ pub struct Look {
     /// are on after the update for everybody, as was decided for this plug-in, and what is new in 0.8 says so.
     #[serde(rename = "words")]
     pub lyrics: bool,
+    /// Whom they are asked of: AMLL's collection, and lrclib.net.
+    pub amll: bool,
+    pub lrclib: bool,
+    /// What they mean, under them.
+    pub meaning: bool,
     /// The strip over the input box as it was up to 0.7: one line of the words, and all the places in a list under it.
     pub classic: bool,
 }
@@ -83,6 +88,9 @@ impl Default for Look {
             small: false,
             front: false,
             lyrics: true,
+            amll: true,
+            lrclib: true,
+            meaning: true,
             classic: false,
         }
     }
@@ -213,6 +221,9 @@ mod tests {
                 small: true,
                 front: false,
                 lyrics: true,
+                amll: false,
+                lrclib: true,
+                meaning: false,
                 classic: true,
             },
             source: Source::YouTube,
@@ -246,7 +257,7 @@ mod tests {
         assert!(Kept::default().look.lyrics);
         let old = Kept::read(b"{\"look\":{\"small\":true,\"front\":false,\"lyrics\":false}}");
         assert!(old.look.small && old.look.lyrics, "nobody chose that");
-        assert!(!old.look.classic);
+        assert!(!old.look.classic && old.look.amll && old.look.lrclib && old.look.meaning);
         let mut kept = old;
         kept.look.lyrics = false;
         assert!(!Kept::read(&kept.write()).look.lyrics);

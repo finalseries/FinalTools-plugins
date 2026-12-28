@@ -1,7 +1,7 @@
 //! The same words in the other Chinese script. A library has names in the one its files or the shop had, and Roon finds only
 //! what is written as it was typed, so all ways to write it are searched for.
 
-use crate::win::in_script;
+use crate::win;
 
 /// Each is a search of its own, also at the services Roon asks.
 const MOST: usize = 4;
@@ -84,13 +84,22 @@ pub fn ways(text: &str) -> Vec<String> {
     ways
 }
 
-fn simplified(text: &str) -> String {
+/// The text in one of the two scripts, whichever it is in.
+pub fn in_script(text: &str, is_traditional: bool) -> String {
+    let own = simplified(text);
+    match is_traditional {
+        true => traditional(&own).next().unwrap_or(own),
+        false => own,
+    }
+}
+
+pub fn simplified(text: &str) -> String {
     let one = |c: char| {
         // Also for the ones Windows leaves as they are.
         let known = SEVERAL.iter().find(|s| s.1.contains(c));
         known.map_or(c, |s| s.0)
     };
-    in_script(text, true).chars().map(one).collect()
+    win::in_script(text, true).chars().map(one).collect()
 }
 
 /// The likeliest first, and then those that are another in one character. Each is made when it is asked for: a long text may
@@ -112,7 +121,7 @@ fn traditional(text: &str) -> impl Iterator<Item = String> {
             first.extend(many.next());
             others.extend(many.map(|c| (at, c)));
         } else {
-            let one = in_script(&rest[0].to_string(), false);
+            let one = win::in_script(&rest[0].to_string(), false);
             first.push(one.chars().next().unwrap_or(rest[0]));
         }
     }

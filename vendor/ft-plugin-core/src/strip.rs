@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ui::is_id;
 
-use crate::blocks::{Click, Kind, Layout, Node, Stack, Style};
+use crate::blocks::{lines_fit, Click, Kind, Layout, Node, Stack, Style};
 pub use crate::blocks::{Icon, Line, Progress, MAX_LENGTH, MAX_LINES, MAX_PICTURE, MAX_TEXT, STEPS};
 /// Characters of a note, a label, a unit.
 pub const MAX_LABEL: usize = 32;
@@ -262,9 +262,7 @@ impl Strip {
             && says(&self.detail, MAX_TEXT)
             && says(&self.text, MAX_TEXT)
             && says(&self.note, MAX_LABEL)
-            && self.lines.len() <= MAX_LINES
-            && self.lines.iter().all(|l| says(&l.text, MAX_TEXT))
-            && self.lines.is_sorted_by_key(|l| l.at)
+            && lines_fit(&self.lines)
             && self.progress.is_none_or(|p| p.of <= MAX_LENGTH && p.at <= MAX_LENGTH)
             && self.buttons.len() <= MAX_BUTTONS
             && self.buttons.iter().all(|b| named(&b.label, MAX_LABEL))
@@ -327,7 +325,7 @@ mod tests {
             title: "琥珀色黄昏".into(),
             detail: "林予晴".into(),
             text: "专辑".into(),
-            lines: vec![Line { at: 1_000, text: "一".into() }, Line { at: 2_000, text: String::new() }, Line { at: 3_000, text: "三".into() }],
+            lines: vec![Line { at: 1_000, text: "一".into(), ..Line::default() }, Line { at: 2_000, text: String::new(), ..Line::default() }, Line { at: 3_000, text: "三".into(), ..Line::default() }],
             note: "暂停".into(),
             progress: Some(Progress { at: 0, of: 5_000, moves: true, seeks: true }),
             choice: Some(Choice {
@@ -358,7 +356,7 @@ mod tests {
             |s| s.text = "\u{7}".into(),
             |s| s.note = "x".repeat(MAX_LABEL + 1),
             |s| s.lines.swap(0, 2),
-            |s| s.lines = vec![Line { at: 0, text: String::new() }; MAX_LINES + 1],
+            |s| s.lines = vec![Line { at: 0, text: String::new(), ..Line::default() }; MAX_LINES + 1],
             |s| s.progress = Some(Progress { of: MAX_LENGTH + 1, ..Progress::default() }),
             |s| s.buttons[1].id = "back".into(),
             |s| s.buttons[1].id = "b ad".into(),

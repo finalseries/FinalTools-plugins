@@ -326,7 +326,8 @@ impl Engine {
         let player = Arc::new(Mutex::new(player));
         if let Some(remote) = self.strips.clone() {
             strip::show(player.clone(), remote, rings);
-            lyrics::follow(player.clone(), lyrics::internet(), rings_too);
+            let folder = self.store.folder().to_path_buf();
+            lyrics::follow(player.clone(), lyrics::internet(), folder, rings_too);
         }
         let latest = Arc::new(AtomicU32::new(0));
         let out = Out {

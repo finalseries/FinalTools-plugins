@@ -1,18 +1,30 @@
-//! The words of what plays, from lrclib.net, until the person switches them off: Roon tells an extension none. It is told a song's
-//! title, artist, album and length, and nothing about the person.
+//! The words of what plays, until the person switches them off: Roon tells an extension none. AMLL's collection knows when each
+//! word is sung and what many lines mean ([`amll`]); lrclib.net has more songs ([`lrclib`]). Each can be switched off by itself.
+//! lrclib.net is told a song's title, artist, album and length, GitHub only which file of AMLL's is taken, and nobody anything
+//! about the person. Only the words of what plays are asked for, they stay on this computer, and none are in this program.
+//! What a song means where nobody has written it down is asked of Claude Code when the person wants that ([`translate`]).
 
+mod amll;
+mod file;
+mod lrclib;
+pub mod sheet;
+pub mod translate;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use amll::Amll;
+use sheet::{Sheet, Site};
+use translate::Shelf;
 
 use crate::lock;
 use crate::net;
 use crate::player::Player;
 use crate::zones::Playing;
 
-const AT: &str = "https://lrclib.net/api/";
 /// Two of the same song differ by no more, in seconds.
 const NEAR: f64 = 3.0;
 /// Somebody who goes through songs is not after the words of each.
@@ -51,11 +63,17 @@ impl Song {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Words {
-    /// Each with the milliseconds from the song's start.
-    Timed(Arc<Vec<(u32, String)>>),
+    Timed(Arc<Sheet>),
     Plain(Arc<Vec<String>>),
     /// Nobody has written them down, or there are none.
     None,
+}
+
+impl Words {
+    /// Each with the milliseconds from the song's start.
+    pub fn timed(lines: Vec<(u32, String)>) -> Words {
+        Words::Timed(Arc::new(lines.into()))
+    }
 }
 
 /// Asks for an address: the answer's status and body, or nothing.
@@ -65,80 +83,12 @@ pub fn internet() -> Get {
     Arc::new(net::get)
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Record {
-    duration: Option<f64>,
-    synced_lyrics: Option<String>,
-    plain_lyrics: Option<String>,
-}
-
-impl Record {
-    fn words(&self) -> Words {
-        let timed = self.synced_lyrics.as_deref().map(timed).unwrap_or_default();
-        if !timed.is_empty() {
-            return Words::Timed(timed.into());
-        }
-        let plain = self.plain_lyrics.as_deref().unwrap_or_default();
-        let plain: Vec<String> = plain.trim().lines().take(LINES).map(line).collect();
-        match plain.iter().all(String::is_empty) {
-            true => Words::None,
-            false => Words::Plain(plain.into()),
-        }
-    }
-}
-
 fn line(text: &str) -> String {
     text.trim()
         .chars()
         .filter(|c| !c.is_control())
         .take(LONG)
         .collect()
-}
-
-/// `[01:02.34]`, or with three digits or none after the point, as milliseconds. What comes after it as well.
-fn stamp(text: &str) -> Option<(u32, &str)> {
-    let (inside, rest) = text.strip_prefix('[')?.split_once(']')?;
-    let (minutes, seconds) = inside.split_once(':')?;
-    let (seconds, part) = seconds.split_once(['.', ':']).unwrap_or((seconds, ""));
-    let digits = |t: &str, most: usize| {
-        let good = t.len() <= most && t.bytes().all(|b| b.is_ascii_digit());
-        good.then(|| t.parse::<u32>().unwrap_or(0))
-    };
-    let (minutes, seconds) = (digits(minutes, 3)?, digits(seconds, 2)?);
-    let part = digits(part, 3)? * [0, 100, 10, 1][part.len()];
-    Some(((minutes * 60 + seconds) * 1000 + part, rest))
-}
-
-/// The lines of an LRC file in the order of their times.
-fn timed(text: &str) -> Vec<(u32, String)> {
-    let mut lines = Vec::new();
-    // As much sooner as that says.
-    let mut sooner = 0i64;
-    for one in text.lines() {
-        let mut rest = one.trim();
-        if let Some(offset) = rest.strip_prefix("[offset:") {
-            let offset = offset.trim_end_matches(']').trim();
-            sooner = offset.parse().unwrap_or(0);
-            continue;
-        }
-        let mut at = Vec::new();
-        while let Some((stamp, after)) = stamp(rest) {
-            at.push(stamp);
-            rest = after.trim_start();
-        }
-        if !at.is_empty() {
-            let words = std::iter::repeat_n(line(rest), at.len());
-            lines.extend(at.into_iter().zip(words));
-        }
-    }
-    let end = i64::from(ft_plugin_guest::core::strip::MAX_LENGTH);
-    for (at, _) in &mut lines {
-        *at = i64::from(*at).saturating_sub(sooner).clamp(0, end) as u32;
-    }
-    lines.sort_by_key(|l| l.0);
-    lines.truncate(LINES);
-    lines
 }
 
 /// As it goes into an address.
@@ -155,62 +105,93 @@ pub fn written(text: &str) -> String {
     out
 }
 
-/// Without what a shop adds: `(2011 Remaster)`, ` - Remastered`.
-fn bare(title: &str) -> &str {
+/// A title without what is added to it, `(2011 Remaster)` or ` - Remastered`, when that has one of the words `known` and none
+/// of `other`.
+fn shorn<'a>(title: &'a str, known: &[&str], other: &[&str]) -> &'a str {
     let cut = [" (", "（", " [", " - "].iter().filter_map(|b| {
         let at = title.find(b).filter(|at| *at > 0)?;
         let added = title[at..].to_lowercase();
-        let known = [
-            "remaster", "version", "edition", "mono", "stereo", "feat", "bonus",
-        ];
-        known.iter().any(|k| added.contains(k)).then_some(at)
+        let has = |words: &[&str]| words.iter().any(|w| added.contains(w));
+        (has(known) && !has(other)).then_some(at)
     });
     title[..cut.min().unwrap_or(title.len())].trim()
 }
 
-/// Asks for a song's words. None when there was no telling: that may be another time.
-pub fn find(song: &Song, get: &Get) -> Option<Words> {
-    // Several artists are one in the other's list.
-    let artist = song
-        .artist
-        .split([',', '/'])
-        .next()
-        .unwrap_or_default()
-        .trim();
-    let exact = format!(
-        "{AT}get?track_name={}&artist_name={}&album_name={}&duration={}",
-        written(&song.title),
-        written(&song.artist),
-        written(&song.album),
-        song.seconds.round() as u32,
-    );
-    let mut plain = None;
-    if let (200, body) = get(&exact)? {
-        match serde_json::from_slice::<Record>(&body).ok()?.words() {
-            words @ Words::Timed(_) => return Some(words),
-            words => plain = Some(words),
+/// Who is asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sites {
+    pub amll: bool,
+    pub lrclib: bool,
+}
+
+impl Sites {
+    /// What is told to whom while they are asked.
+    pub fn told(self) -> &'static str {
+        match (self.amll, self.lrclib) {
+            (true, true) => "歌名、歌手、专辑和时长会发给 lrclib.net；从 AMLL 只下载这首歌的歌词",
+            (true, false) => "从 AMLL 只下载这首歌的歌词",
+            (false, true) => "歌名、歌手、专辑和时长会发给 lrclib.net",
+            (false, false) => "两个来源都关掉了，不会去查",
         }
     }
-    let near = format!(
-        "{AT}search?track_name={}&artist_name={}",
-        written(bare(&song.title)),
-        written(artist),
-    );
-    let found: Vec<Record> = match get(&near) {
-        Some((200, body)) => serde_json::from_slice(&body).ok()?,
-        // What came first is good enough.
-        _ => return plain,
-    };
-    let fits = |r: &&Record| r.duration.is_some_and(|d| (d - song.seconds).abs() <= NEAR);
-    let mut best = plain.unwrap_or(Words::None);
-    for words in found.iter().filter(fits).map(Record::words) {
-        match words {
-            Words::Timed(_) => return Some(words),
-            Words::Plain(_) if best == Words::None => best = words,
-            _ => {}
+
+    pub fn names(self) -> &'static str {
+        match (self.amll, self.lrclib) {
+            (true, true) => "AMLL 和 lrclib.net",
+            (true, false) => "AMLL",
+            _ => "lrclib.net",
         }
     }
-    Some(best)
+}
+
+/// Asks for a song's words. None when there was no telling: that may be another time. Also whether everybody asked had an
+/// answer. What is there before that goes to `soon`.
+fn find(
+    song: &Song,
+    sites: Sites,
+    amll: &mut Amll,
+    get: &Get,
+    soon: impl FnOnce(&Words),
+) -> Option<(Words, bool)> {
+    let mut own = lrclib::Found::default();
+    if sites.lrclib {
+        own = lrclib::find(song, get);
+        if let Some(words @ Words::Timed(_)) = own.words.as_ref().filter(|_| sites.amll) {
+            soon(words);
+        }
+    }
+    let mut all = own.words.is_some() || !sites.lrclib;
+    let mut words = own.words.take();
+    if sites.amll {
+        let lines = match &words {
+            Some(Words::Timed(own)) => Some(&**own),
+            _ => None,
+        };
+        match amll.find(song, lines, get) {
+            Ok(Some((sheet, fits))) => {
+                words = match words {
+                    Some(Words::Timed(own)) => {
+                        let own = Arc::unwrap_or_clone(own);
+                        Some(Words::Timed(own.with(sheet).into()))
+                    }
+                    _ if fits => Some(Words::Timed(sheet.into())),
+                    words => words,
+                };
+            }
+            Ok(None) => {}
+            Err(amll::Silent) => all = false,
+        }
+    }
+    if let Some(Words::Timed(sheet)) = &words {
+        if sites.lrclib && sheet.from == Site::Lrclib && !sheet.is_by_word() {
+            if let Some(better) = own.by_word(sheet, song, get) {
+                words = Some(Words::Timed(better.into()));
+            }
+        }
+    }
+    // Everybody answered, and nobody has them of this recording.
+    let words = words.or(all.then_some(Words::None))?;
+    Some((words, all))
 }
 
 /// The words of the songs before, the latest last.
@@ -231,24 +212,61 @@ impl Known {
     }
 }
 
-/// Finds the words of what `player` plays, each time it `rings`, until it is closed.
-pub fn follow(player: Arc<Mutex<Player>>, get: Get, rings: Receiver<()>) {
+/// Asks what a song means, on a thread of its own, and tells `player`.
+fn mean(player: Arc<Mutex<Player>>, shelf: Shelf, song: Song, sheet: Arc<Sheet>) {
+    std::thread::spawn(move || {
+        let said = translate::ask(&shelf, &song, &sheet);
+        let mut player = lock(&player);
+        // The words may be better ones by now, or another song's.
+        let now = match player.words() {
+            Some(Words::Timed(now)) if player.sung().as_ref() == Some(&song) => Some(now.clone()),
+            _ => None,
+        };
+        player.meant(&song, said.err());
+        if let Some(mut now) = now.filter(|_| said.is_ok()) {
+            shelf.fill(&song, Arc::make_mut(&mut now));
+            player.learn(song, Words::Timed(now));
+        }
+    });
+}
+
+/// Finds the words of what `player` plays, each time it `rings`, until it is closed. What is kept is in `folder`.
+pub fn follow(player: Arc<Mutex<Player>>, get: Get, folder: PathBuf, rings: Receiver<()>) {
     std::thread::spawn(move || {
         let mut known = Known::default();
+        let (mut amll, shelf) = (Amll::new(&folder), Shelf::new(&folder));
+        let tell = |song: &Song, sites: Sites, mut words: Words| {
+            if let Words::Timed(sheet) = &mut words {
+                shelf.fill(song, Arc::make_mut(sheet));
+            }
+            let mut player = lock(&player);
+            // The person may have switched one off meanwhile.
+            if player.sites() == sites {
+                player.learn(song.clone(), words);
+            }
+        };
+        let mut asked = lock(&player).sites();
         // The song that is next, from when on it is asked for, and how often it was.
         let mut next: Option<(Song, Instant, u32)> = None;
         loop {
-            let wanted = {
-                let player = lock(&player);
+            let (wanted, sites, wish) = {
+                let mut player = lock(&player);
                 if player.is_closed() {
                     break;
                 }
-                player.sung().filter(|_| player.words().is_none())
+                let wanted = player.sung().filter(|_| player.words().is_none());
+                (wanted, player.sites(), player.wish())
             };
+            if let Some((song, sheet)) = wish {
+                mean(player.clone(), shelf.clone(), song, sheet);
+            }
+            if asked != sites {
+                (asked, known, next) = (sites, Known::default(), None);
+            }
             let mut wait = None;
             if let Some(song) = wanted {
                 if let Some(words) = known.get(&song).cloned() {
-                    lock(&player).learn(song, words);
+                    tell(&song, sites, words);
                     continue;
                 }
                 let now = Instant::now();
@@ -256,8 +274,35 @@ pub fn follow(player: Arc<Mutex<Player>>, get: Get, rings: Receiver<()>) {
                 let (_, at, tries) = same.unwrap_or((song.clone(), now + SETTLES, 0));
                 let left = at.saturating_duration_since(now);
                 if tries < TRIES && left.is_zero() {
-                    match find(&song, &get) {
-                        Some(words) => known.learn(song, words),
+                    let soon = |words: &Words| tell(&song, sites, words.clone());
+                    // Nobody is asked any more for what is not wanted any more.
+                    let (own, get, of) = (player.clone(), get.clone(), song.clone());
+                    let over = Arc::new(AtomicBool::new(false));
+                    let ends = over.clone();
+                    let get: Get = Arc::new(move |url: &str| {
+                        let wanted = {
+                            let player = lock(&own);
+                            let same = player.sung().as_ref() == Some(&of);
+                            same && player.sites() == sites && !player.is_closed()
+                        };
+                        ends.fetch_or(!wanted, Ordering::Relaxed);
+                        wanted.then(|| get(url)).flatten()
+                    });
+                    let silent = amll.silent();
+                    let found = find(&song, sites, &mut amll, &get, soon);
+                    if over.load(Ordering::Relaxed) {
+                        // Nor is that the site's fault.
+                        amll.set_silent(silent);
+                        continue;
+                    }
+                    match found {
+                        Some((words, all)) => {
+                            tell(&song, sites, words.clone());
+                            // Else the rest is asked for when it is played again.
+                            if all {
+                                known.learn(song, words);
+                            }
+                        }
                         None => next = Some((song, Instant::now() + AGAIN, tries + 1)),
                     }
                     continue;
@@ -287,6 +332,7 @@ mod tests {
     use crate::link::News;
     use crate::zones::Zones;
     use serde_json::{json, Value};
+    use std::path::Path;
     use std::sync::mpsc::channel;
 
     fn song() -> Song {
@@ -298,119 +344,17 @@ mod tests {
         }
     }
 
-    /// Answers in this order, and what was asked.
-    fn answers(all: Vec<Option<(u32, Value)>>) -> (Get, Arc<Mutex<Vec<String>>>) {
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let (asks, all) = (asked.clone(), Mutex::new(all.into_iter()));
-        let get = move |url: &str| {
-            asks.lock().unwrap().push(url.to_string());
-            let (status, body) = all.lock().unwrap().next().expect("no more questions")?;
-            Some((status, body.to_string().into_bytes()))
-        };
-        (Arc::new(get), asked)
-    }
-
-    #[test]
-    fn a_file_is_read_with_its_times_in_order() {
-        let text = "[ar:A]\n[offset:+500]\n[00:12.50][01:02.5] 副歌 \n[00:01.234]一\n[00:20]\nno time\n[x:1]\n[00:0a]b";
-        let own: Vec<(u32, &str)> = vec![
-            (734, "一"),
-            (12_000, "副歌"),
-            (19_500, ""),
-            (62_000, "副歌"),
-        ];
-        let read = timed(text);
-        let read: Vec<_> = read.iter().map(|l| (l.0, l.1.as_str())).collect();
-        assert_eq!(read, own);
-        assert_eq!(timed("[00:00.10]a\n[offset:9999]")[0].0, 0);
-        assert_eq!(timed(&"[00:01.00]a\n".repeat(LINES + 5)).len(), LINES);
-        assert_eq!(line(&"长".repeat(LONG + 9)).chars().count(), LONG);
-    }
-
-    #[test]
-    fn repeated_times_keep_the_same_cleaned_characters() {
-        let prefix = "x".repeat(LONG - 2);
-        let text = format!("[00:02] [00:01][00:02] \u{0} {prefix}\t🟢y \n[00:02]z");
-        let cleaned = format!(" {prefix}🟢");
-        assert_eq!(
-            timed(&text),
-            [
-                (1000, cleaned.clone()),
-                (2000, cleaned.clone()),
-                (2000, cleaned),
-                (2000, "z".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn earlier_blank_lines_survive_the_limit_after_an_offset() {
-        let times = "[00:02]".repeat(LINES);
-        let read = timed(&format!("{times}x\n[00:01][00:01]\t\n[offset:1500]"));
-        assert_eq!(read.len(), LINES);
-        assert_eq!(&read[..2], &[(0, String::new()), (0, String::new())]);
-        assert!(read[2..].iter().all(|(at, text)| *at == 500 && text == "x"));
-    }
-
-    #[test]
-    fn it_asks_for_the_song_and_takes_what_is_timed() {
-        let (get, asked) = answers(vec![Some((200, json!({"syncedLyrics": "[00:01.00]一"})))]);
-        let words = find(&song(), &get);
-        assert_eq!(words, Some(Words::Timed(vec![(1000, "一".into())].into())));
-        let asked = asked.lock().unwrap().join("\n");
-        assert_eq!(asked, "https://lrclib.net/api/get?track_name=%E6%99%B4%E5%A4%A9%20%282011%20Remaster%29&artist_name=A%26B%2C%20C&album_name=%E4%B8%93%E8%BE%91&duration=200");
-    }
-
-    #[test]
-    fn otherwise_it_looks_for_one_as_long() {
-        let found = json!([
-            {"duration": 260.0, "syncedLyrics": "[00:01.00]别的"},
-            {"duration": 201.0, "plainLyrics": "一\n\n二"},
-            {"duration": 199.0, "syncedLyrics": "[00:02.00]对的"},
-        ]);
-        let (get, asked) = answers(vec![Some((404, json!({}))), Some((200, found))]);
-        assert_eq!(
-            find(&song(), &get),
-            Some(Words::Timed(vec![(2000, "对的".into())].into()))
-        );
-        assert!(asked.lock().unwrap()[1]
-            .ends_with("search?track_name=%E6%99%B4%E5%A4%A9&artist_name=A%26B"));
-        // Without times is better than nothing, and the right song's before another's.
-        let plain = Some((200, json!({"plainLyrics": "自己的"})));
-        let other = json!([{"duration": 200.0, "plainLyrics": "别人的"}]);
-        for second in [Some((200, other)), Some((500, json!({}))), None] {
-            let (get, _) = answers(vec![plain.clone(), second]);
-            assert_eq!(
-                find(&song(), &get),
-                Some(Words::Plain(vec!["自己的".into()].into()))
-            );
-        }
-        let near = json!([
-            {"duration": 201.0, "plainLyrics": "A"},
-            {"duration": 200.0, "plainLyrics": "B"},
-        ]);
-        let (get, _) = answers(vec![Some((200, json!({}))), Some((200, near))]);
-        assert_eq!(
-            find(&song(), &get),
-            Some(Words::Plain(vec!["A".into()].into()))
-        );
-        let (get, _) = answers(vec![Some((404, json!({}))), Some((200, json!([])))]);
-        assert_eq!(find(&song(), &get), Some(Words::None));
-        // No telling is not that there are none.
-        for all in [
-            vec![None],
-            vec![Some((404, json!({}))), None],
-            vec![Some((200, json!("?")))],
-        ] {
-            assert_eq!(find(&song(), &answers(all).0), None);
-        }
-    }
-
     #[test]
     fn only_what_a_shop_adds_is_left_out() {
+        let bare = |title| shorn(title, &["remaster", "version"], &["live"]);
         assert_eq!(bare("Hey Jude - Remastered 2015"), "Hey Jude");
-        assert_eq!(bare("歌（Live Version）"), "歌");
-        for whole in ["(I Can't Get No) Satisfaction", "Song (Part 2)", "A - B"] {
+        assert_eq!(bare("歌（Version 2）"), "歌");
+        for whole in [
+            "歌（Live Version）",
+            "(I Can't Get No) Satisfaction",
+            "Song (Part 2)",
+            "A - B",
+        ] {
             assert_eq!(bare(whole), whole);
         }
     }
@@ -450,16 +394,26 @@ mod tests {
         };
         lock(&player).choose(Some("o1".into()));
         let look = lock(&player).look();
-        let show = |lyrics| lock(&player).set_look(Look { lyrics, ..look });
+        let show = |lyrics| {
+            lock(&player).set_look(Look {
+                lyrics,
+                amll: false,
+                ..look
+            });
+        };
         show(false);
         plays("off");
         let (asks, asked) = channel();
         let get = move |url: &str| {
+            if url.contains("/search?") {
+                return Some((200, b"[]".to_vec()));
+            }
             asks.send(url.to_string()).unwrap();
             let words = json!({"syncedLyrics": "[00:01.00]一"});
             Some((200, words.to_string().into_bytes()))
         };
-        follow(player.clone(), Arc::new(get), rings);
+        let folder = crate::tests::Folder::new();
+        follow(player.clone(), Arc::new(get), folder.0.clone(), rings);
         let quiet = SETTLES + Duration::from_millis(300);
         assert!(asked.recv_timeout(quiet).is_err());
         show(true);
@@ -484,16 +438,256 @@ mod tests {
         lock(&player).close();
     }
 
-    #[test]
-    #[ignore = "asks lrclib.net, over the network"]
-    fn it_answers() {
-        let song = Song {
-            title: "Bohemian Rhapsody - Remastered 2011".into(),
-            artist: "Queen".into(),
-            album: "A Night At The Opera".into(),
-            seconds: 354.0,
+    /// What each address gives, and what was asked, by the last part of it.
+    fn sites(all: Vec<(&'static str, String)>) -> (Get, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let asks = asked.clone();
+        let get = move |url: &str| {
+            let (_, own) = url
+                .split_once("/api/")
+                .or(url.split_once("/main/"))
+                .unwrap();
+            let own = own.split('?').next().unwrap();
+            asks.lock().unwrap().push(own.to_string());
+            let known = all.iter().find(|a| a.0 == own);
+            known.map(|a| (200, a.1.clone().into_bytes()))
         };
-        let words = find(&song, &internet());
-        assert!(matches!(words, Some(Words::Timed(_))), "{words:?}");
+        (Arc::new(get), asked)
+    }
+
+    // Made up, as all words here are.
+    const LINES_: &str = "[00:01.00]we count\n[00:03.00]the lights\n[00:05.00]until dawn";
+    const INDEX: &str = "metadata/raw-lyrics-index.jsonl";
+
+    fn lights() -> Song {
+        Song {
+            title: "Lights".into(),
+            artist: "Nobody".into(),
+            album: String::new(),
+            seconds: 60.0,
+        }
+    }
+
+    fn index() -> String {
+        json!({"metadata": [["musicName", ["Lights"]], ["artists", ["Nobody"]]], "rawLyricFile": "1.ttml"}).to_string()
+    }
+
+    fn ttml(times: [u32; 3]) -> String {
+        let lines = [
+            ("we count", "我们数着"),
+            ("the lights", "灯火"),
+            ("until dawn", "直到天亮"),
+        ];
+        let line = |(at, (text, under)): (u32, (&str, &str))| {
+            let (one, two) = text.split_once(' ').unwrap();
+            format!("<p begin=\"{at}.0\" end=\"{0}.0\"><span begin=\"{at}.0\" end=\"{at}.5\">{one} </span><span begin=\"{at}.5\" end=\"{0}.0\">{two}</span><span ttm:role=\"x-translation\" xml:lang=\"zh-CN\">{under}</span></p>", at + 1)
+        };
+        let lines: String = times.into_iter().zip(lines).map(line).collect();
+        format!("<tt><body>{lines}</body></tt>")
+    }
+
+    fn by_word(times: [u32; 3]) -> Value {
+        let lines = [["we ", "count"], ["the ", "lights"], ["until ", "dawn"]];
+        let mut file = "lines:\n".to_string();
+        for (at, [one, two]) in times.into_iter().zip(lines) {
+            file += &format!("- text: {one}{two}\n  start_ms: {at}000\n  words:\n  - text: '{one}'\n    start_ms: {at}000\n  - text: {two}\n    start_ms: {at}400\n");
+        }
+        json!({"duration": 60.0, "syncedLyrics": LINES_, "hasWordSync": true, "lyricsfile": file})
+    }
+
+    const BOTH: Sites = Sites {
+        amll: true,
+        lrclib: true,
+    };
+
+    fn found(sites: Sites, get: &Get) -> (Option<(Words, bool)>, bool) {
+        let folder = crate::tests::Folder::new();
+        let mut soon = false;
+        let mut amll = Amll::new(&folder.0);
+        let words = find(&lights(), sites, &mut amll, get, |_| soon = true);
+        (words, soon)
+    }
+
+    fn sheet(words: Option<(Words, bool)>) -> (Arc<Sheet>, bool) {
+        match words {
+            Some((Words::Timed(sheet), all)) => (sheet, all),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn nobody_is_asked_any_more_once_it_is_switched_off() {
+        let (orders, _orders) = channel();
+        let (ring, rings) = channel();
+        let bell = Arc::new(move || ring.send(()).unwrap_or_default());
+        let player = Arc::new(Mutex::new(Player::new(orders, bell)));
+        let mut all = Zones::default();
+        all.hear(
+            "Subscribed",
+            &json!({"zones": [zone(1, "playing", "Lights", 1)]}),
+        );
+        lock(&player).news(News::Zones(all));
+        lock(&player).choose(Some("o1".into()));
+        let (asks, asked) = channel();
+        let own = player.clone();
+        let get = move |url: &str| {
+            asks.send(url.to_string()).unwrap();
+            // It is switched off while lrclib.net answers.
+            let look = lock(&own).look();
+            lock(&own).set_look(Look {
+                lyrics: false,
+                ..look
+            });
+            Some((404, b"{}".to_vec()))
+        };
+        let folder = crate::tests::Folder::new();
+        follow(player.clone(), Arc::new(get), folder.0.clone(), rings);
+        assert!(asked
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .contains("/get?"));
+        assert!(asked.recv_timeout(Duration::from_millis(400)).is_err());
+        lock(&player).close();
+    }
+
+    #[test]
+    fn what_both_sites_have_is_made_into_one() {
+        let own = json!({"syncedLyrics": LINES_}).to_string();
+        let all = |file| {
+            vec![
+                ("get", own.clone()),
+                (INDEX, index()),
+                ("raw-lyrics/1.ttml", file),
+            ]
+        };
+        let (get, asked) = sites(all(ttml([1, 3, 5])));
+        let (words, soon) = found(BOTH, &get);
+        let (words, whole) = sheet(words);
+        assert!(soon && whole && words.is_by_word());
+        assert_eq!(
+            (words.from, words.verses[1].under.as_str()),
+            (Site::Amll, "灯火")
+        );
+        assert_eq!(
+            asked.lock().unwrap()[..],
+            ["get", INDEX, "raw-lyrics/1.ttml"]
+        );
+        // It is slower in another recording: the times stay, and lrclib.net is asked who has them of each word.
+        let mut other = all(ttml([2, 9, 20]));
+        other.push((
+            "search",
+            json!([by_word([2, 9, 20]), by_word([1, 3, 5])]).to_string(),
+        ));
+        let (words, whole) = sheet(found(BOTH, &sites(other).0).0);
+        assert!(whole && words.is_by_word());
+        assert_eq!(
+            (
+                words.from,
+                words.verses[1].at,
+                words.verses[1].under.as_str()
+            ),
+            (Site::Lrclib, 3_000, "灯火")
+        );
+    }
+
+    #[test]
+    fn each_site_is_asked_only_when_it_is_on() {
+        let all = vec![
+            ("get", by_word([1, 3, 5]).to_string()),
+            (INDEX, index()),
+            ("raw-lyrics/1.ttml", ttml([1, 3, 5])),
+        ];
+        let one = |amll| Sites {
+            amll,
+            lrclib: !amll,
+        };
+        let (get, asked) = sites(all.clone());
+        let (words, _) = sheet(found(one(true), &get).0);
+        assert_eq!(words.from, Site::Amll);
+        assert_eq!(asked.lock().unwrap()[..], [INDEX, "raw-lyrics/1.ttml"]);
+        let (get, asked) = sites(all);
+        let (words, soon) = found(one(false), &get);
+        let (words, _) = sheet(words);
+        assert!(!soon && words.from == Site::Lrclib && words.is_by_word());
+        assert_eq!(asked.lock().unwrap()[..], ["get"]);
+    }
+
+    #[test]
+    fn one_that_does_not_answer_is_asked_again_with_the_next_time() {
+        let own = json!({"syncedLyrics": LINES_}).to_string();
+        let (words, whole) = sheet(found(BOTH, &sites(vec![("get", own)]).0).0);
+        assert!(!whole && words.verses.len() == 3);
+        let (words, whole) = sheet(
+            found(
+                BOTH,
+                &sites(vec![
+                    (INDEX, index()),
+                    ("raw-lyrics/1.ttml", ttml([1, 3, 5])),
+                ])
+                .0,
+            )
+            .0,
+        );
+        assert!(!whole && words.from == Site::Amll);
+        assert_eq!(found(BOTH, &sites(vec![]).0).0, None);
+        // None of them has it.
+        let nothing = [
+            ("get", "{}"),
+            ("search", "[]"),
+            (INDEX, &index().replace("Lights", "Other")),
+        ];
+        let nothing = nothing.map(|(at, body)| (at, body.to_string())).to_vec();
+        assert_eq!(found(BOTH, &sites(nothing).0).0, Some((Words::None, true)));
+    }
+
+    #[test]
+    #[ignore = "asks lrclib.net and GitHub, over the network"]
+    fn they_answer() {
+        let folder = crate::tests::Folder::new();
+        let mut amll = Amll::new(&folder.0);
+        for (title, artist, seconds) in [
+            ("Bohemian Rhapsody - Remastered 2011", "Queen", 354.0),
+            ("Blinding Lights", "The Weeknd", 200.0),
+            ("Lemon", "米津玄師", 255.0),
+            ("晴天", "周杰倫", 269.0),
+        ] {
+            let song = Song {
+                title: title.into(),
+                artist: artist.into(),
+                album: String::new(),
+                seconds,
+            };
+            for (amll_, lrclib) in [(true, false), (false, true), (true, true)] {
+                let begun = Instant::now();
+                let sites = Sites {
+                    amll: amll_,
+                    lrclib,
+                };
+                let words = find(&song, sites, &mut amll, &internet(), |_| ());
+                // Not the words themselves.
+                let told = match &words {
+                    Some((Words::Timed(sheet), _)) => {
+                        let meant = sheet.verses.iter().filter(|v| !v.under.is_empty());
+                        let (all, by_word) = (sheet.verses.len(), sheet.is_by_word());
+                        format!(
+                            "{all} lines, {} meant, by word {by_word}, {:?}",
+                            meant.count(),
+                            sheet.from
+                        )
+                    }
+                    Some((Words::Plain(_), _)) => "without times".into(),
+                    Some((Words::None, all)) => format!("nothing, {all}"),
+                    None => "no telling".into(),
+                };
+                println!("{title}: {sites:?} {told} {:?}", begun.elapsed());
+                assert!(words.is_some());
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "reads a folder of real files, which is not here"]
+    fn real_files_are_read() {
+        amll::read_all(Path::new(&std::env::var("AMLL_FILES").unwrap()));
     }
 }

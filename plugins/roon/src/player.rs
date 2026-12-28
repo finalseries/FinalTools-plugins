@@ -14,7 +14,9 @@ use crate::here;
 use crate::kept::{Look, Source};
 use crate::keys::{Keys, Press};
 use crate::link::{Input, News, Order, Side};
-use crate::lyrics::{Song as Sung, Words};
+use crate::lyrics::sheet::Sheet;
+use crate::lyrics::translate::Asked;
+use crate::lyrics::{Sites, Song as Sung, Words};
 use crate::queue::Queued;
 use crate::sood::Server;
 use crate::stage::Nest;
@@ -70,6 +72,8 @@ pub struct Player {
     cover: Option<Cover>,
     /// The words of this song, as [`crate::lyrics::follow`] found them.
     words: Option<(Sung, Words)>,
+    /// What the person wants to be told the meaning of, how that goes, and whether it is still to be asked for.
+    asked: Option<(Sung, Asked, bool)>,
     closed: bool,
 }
 
@@ -176,6 +180,7 @@ impl Player {
             watched: false,
             cover: None,
             words: None,
+            asked: None,
             closed: false,
         }
     }
@@ -266,7 +271,56 @@ impl Player {
     /// The song whose words are wanted. None while they are switched off, and for a stream.
     pub fn sung(&self) -> Option<Sung> {
         let playing = self.live()?.playing.as_ref()?;
-        Sung::of(playing).filter(|_| self.look.lyrics)
+        let sites = self.sites();
+        Sung::of(playing).filter(|_| self.look.lyrics && (sites.amll || sites.lrclib))
+    }
+
+    /// Whom the words are asked of.
+    pub fn sites(&self) -> Sites {
+        Sites {
+            amll: self.look.amll,
+            lrclib: self.look.lrclib,
+        }
+    }
+
+    /// The person wants to know what the words of what plays mean.
+    pub fn ask_meaning(&mut self) {
+        let waits = matches!(self.meaning(), Some(Asked::Waits));
+        if let Some(song) = self.sung().filter(|_| !waits) {
+            self.asked = Some((song, Asked::Waits, true));
+            (self.bell)();
+        }
+    }
+
+    /// How that goes for what plays.
+    pub fn meaning(&self) -> Option<Asked> {
+        let (of, how, _) = self.asked.as_ref()?;
+        (self.sung()? == *of).then_some(*how)
+    }
+
+    /// What is to be asked for, once.
+    pub fn wish(&mut self) -> Option<(Sung, Arc<Sheet>)> {
+        let sheet = match self.words() {
+            Some(Words::Timed(sheet)) => sheet.clone(),
+            _ => return None,
+        };
+        let song = self.sung()?;
+        let asked = self.asked.as_mut().filter(|a| a.2 && a.0 == song)?;
+        asked.2 = false;
+        // Somebody else has said it meanwhile, or it is not wanted any more.
+        if sheet.meant.is_some() || !self.look.meaning {
+            self.asked = None;
+            return None;
+        }
+        Some((song, sheet))
+    }
+
+    /// It was answered, or not for that reason.
+    pub fn meant(&mut self, song: &Sung, not: Option<Asked>) {
+        if self.asked.as_ref().is_some_and(|a| a.0 == *song) {
+            self.asked = not.map(|not| (song.clone(), not, false));
+            (self.bell)();
+        }
     }
 
     /// The words of what plays, once they are known.
@@ -504,7 +558,11 @@ impl Player {
     /// Another look, which is remembered.
     pub fn set_look(&mut self, look: Look) {
         if self.look != look {
+            let sites = self.sites();
             self.look = look;
+            if self.sites() != sites {
+                self.words = None;
+            }
             self.order(Order::Look(look));
             (self.bell)();
         }

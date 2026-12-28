@@ -316,7 +316,11 @@ fn sung(player: &Player) -> Vec<Line> {
     }
     if lines.first().is_some_and(|l| l.at > 0) && lines.len() < MAX_LINES {
         let text = "前奏".into();
-        lines.insert(0, Line { at: 0, text });
+        let line = Line {
+            text,
+            ..Line::default()
+        };
+        lines.insert(0, line);
     }
     lines
 }
@@ -638,7 +642,7 @@ mod tests {
         let song = p.sung().unwrap();
         let words = [(2_000, "一"), (4_000, " "), (6_000, "二"), (8_000, "")];
         let words: Vec<_> = words.map(|(at, text)| (at, text.to_string())).into();
-        p.learn(song.clone(), Words::Timed(words.into()));
+        p.learn(song.clone(), Words::timed(words));
         let lines = layout(&p).lines;
         let all: Vec<_> = lines.iter().map(|l| (l.at, l.text.as_str())).collect();
         assert_eq!(

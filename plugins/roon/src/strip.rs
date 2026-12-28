@@ -17,6 +17,7 @@ use ft_plugin_guest::Remote;
 
 use crate::link::Order;
 use crate::lock;
+use crate::lyrics::sheet::Verse;
 use crate::lyrics::Words;
 use crate::player::Player;
 use crate::rest::{Now, Rest};
@@ -142,11 +143,18 @@ pub(crate) fn sung(player: &Player) -> Vec<Line> {
     let zone = player.live();
     match player.words() {
         Some(Words::Timed(all)) if zone.and_then(progress).is_some() => {
-            let line = |(at, text): &(u32, String)| Line {
-                at: *at,
-                text: text.clone(),
+            let means = player.look().meaning;
+            let line = |v: &Verse| Line {
+                at: v.at,
+                text: v.text.clone(),
+                sung: v.sung.clone(),
+                under: if means {
+                    v.under.clone()
+                } else {
+                    String::new()
+                },
             };
-            all.iter().map(line).collect()
+            all.verses.iter().map(line).collect()
         }
         _ => vec![],
     }
@@ -588,10 +596,7 @@ mod tests {
         let (mut p, _orders) = player(json!([zone(1, "playing", "歌", 1)]));
         let song = p.sung().unwrap();
         assert_eq!(song.title, "歌");
-        p.learn(
-            song.clone(),
-            Words::Timed(vec![(1_000, "一".into())].into()),
-        );
+        p.learn(song.clone(), Words::timed(vec![(1_000, "一".into())]));
         let s = of(&p).unwrap();
         assert!(s.fits(0));
         assert_eq!((s.lines.len(), s.lines[0].at), (1, 1_000));

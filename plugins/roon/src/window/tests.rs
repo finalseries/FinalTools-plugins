@@ -633,9 +633,25 @@ fn the_strip_is_chosen_in_the_menu(cx: &mut TestAppContext) {
     for (id, classic) in [("strip-classic", true), ("strip-words", false)] {
         click("more", cx);
         click(id, cx);
-        assert_eq!(board.update(cx, |b, _| b.player().look().classic), classic);
+        assert_eq!(
+            board.update(cx, |b, _| b.player().look().classic),
+            classic,
+            "{id}"
+        );
         assert!(cx.debug_bounds(id).is_none());
     }
+    // All of it is to be reached, however low the window is.
+    cx.simulate_resize(gpui::size(px(super::WIDE), px(300.)));
+    click("more", cx);
+    let (menu, last) = (at("menu", cx), at("leave", cx));
+    assert!(menu.bottom() <= px(300.) && last.top() > menu.bottom());
+    cx.simulate_event(ScrollEvent {
+        position: menu.center(),
+        delta: ScrollDelta::Lines(point(0., -40.)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(at("leave", cx).bottom() <= menu.bottom());
 }
 
 #[gpui::test]
