@@ -1000,7 +1000,10 @@ mod tests {
         let all = [without, folder.0.join("gone"), with.clone()];
         let useful = useful(&all);
         assert_eq!(useful[0], with);
-        assert!(useful.len() == 2 && useful[1].ends_with("System32"), "{useful:?}");
+        assert!(
+            useful.len() == 2 && useful[1].ends_with("System32"),
+            "{useful:?}"
+        );
     }
 
     /// One that gets nothing, and has no folder to put it into: it would be in a file.

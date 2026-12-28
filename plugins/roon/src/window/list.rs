@@ -617,7 +617,10 @@ impl Board {
                 board.play(&entries[n], cx);
             })
         };
-        let play = live.then(|| self.play_over(n, self.main_of(entry), play).into_any_element());
+        let play = live.then(|| {
+            self.play_over(n, self.main_of(entry), play)
+                .into_any_element()
+        });
         // It is seen which one plays, without looking for it with the pointer.
         let on = self.is_on(entry);
         let (title, by) = (entry.title.clone(), entry.subtitle.clone());
