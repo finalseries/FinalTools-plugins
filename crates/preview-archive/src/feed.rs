@@ -2,8 +2,9 @@
 
 use safe_read::worker::{Input, Problem};
 
-use crate::list::{Name, LAST, LONG};
+use crate::list::{End, Name, LAST, LONG};
 use crate::tell::{Stop, Tell, DAMAGED};
+use crate::whole::Walk;
 
 /// The most that is held of them. One entry of a ZIP's index may be 196 KB.
 const ROOM: usize = 256 << 10;
@@ -179,6 +180,8 @@ impl<S: Supply> Feed<S> {
 pub(crate) struct Long {
     begin: Vec<u8>,
     end: Vec<u8>,
+    /// Through all of it, once it is longer.
+    walk: Option<Box<Walk>>,
 }
 
 impl Long {
@@ -189,6 +192,12 @@ impl Long {
         if rest.is_empty() {
             return;
         }
+        let walk = self.walk.get_or_insert_with(|| {
+            let mut walk = Walk::new();
+            walk.add(&self.begin);
+            Box::new(walk)
+        });
+        walk.add(rest);
         // The last ones, of which some may be among the first.
         if self.end.is_empty() {
             self.end.extend(&self.begin[LONG - LAST..]);
@@ -215,7 +224,10 @@ impl Long {
     pub fn name(&self, sure: bool) -> Name<'_> {
         Name {
             bytes: &self.begin,
-            end: (!self.end.is_empty()).then_some(&self.end),
+            end: self.walk.as_ref().map(|walk| End {
+                bytes: &self.end,
+                found: walk.found(),
+            }),
             sure,
         }
     }

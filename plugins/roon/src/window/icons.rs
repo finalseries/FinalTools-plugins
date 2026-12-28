@@ -39,6 +39,7 @@ icons! {
     more r##"<circle cx="6" cy="12" r="1.700"/><circle cx="12" cy="12" r="1.700"/><circle cx="18" cy="12" r="1.700"/>"##
     tick r##"<path d="m6 12.500 4 4 8-9" fill="none" stroke="#000" stroke-width="2.600" stroke-linecap="round" stroke-linejoin="round"/>"##
     beside r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500" fill="none" stroke="#000" stroke-width="1.600"/><path d="M12 5v14" stroke="#000" stroke-width="1.600"/>"##
+    open r##"<path d="M13.500 4.500h6v6M19.200 4.800 13.500 10.500M10.500 19.500h-6v-6M4.800 19.200l5.700-5.700" fill="none" stroke="#000" stroke-width="1.700" stroke-linecap="round" stroke-linejoin="round"/>"##
     close r##"<path d="m6.500 6.500 11 11m0-11-11 11" stroke="#000" stroke-width="1.700" stroke-linecap="round"/>"##
     up_next r##"<path d="M12.500 6H20M4 12h16M4 18h16M3.500 6h5.500M6.500 3.300 9.200 6 6.500 8.700" fill="none" stroke="#000" stroke-width="1.700" stroke-linecap="round" stroke-linejoin="round"/>"##
     forth r##"<path d="m9 6 6 6-6 6" fill="none" stroke="#000" stroke-width="1.800" stroke-linecap="round" stroke-linejoin="round"/>"##

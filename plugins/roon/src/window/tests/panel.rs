@@ -164,19 +164,208 @@ fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppCon
     press("down enter", &board, cx);
     until(&board, cx, |b| !b.finder.acting());
     assert_eq!(t.done().len(), 1);
-    // An album opens, and Esc is for the way back.
-    stood();
+    // Esc is for the way back, from what was found and from an album that opens.
+    assert_eq!(stood(), [(false, false), (true, false)]);
     finds("叶惠美", &board, cx);
     click("kind-0", cx);
     press("down enter", &board, cx);
     let opened = |b: &mut Board| b.finder.opened().is_some_and(|o| !o.busy);
     until(&board, cx, opened);
-    assert_eq!(stood(), [(true, false)]);
+    assert_eq!(stood(), []);
     press("escape", &board, cx);
-    assert_eq!(stood(), [(false, false)]);
+    assert_eq!(
+        stood(),
+        [],
+        "what was found is something to go back from too"
+    );
     typed("", &board, cx);
+    assert_eq!(stood(), [(false, false)]);
     assert!(cx.debug_bounds("main").is_some() && cx.debug_bounds("kind-0").is_none());
     assert_eq!(t.ordered(), []);
+}
+
+/// Nobody has to take the words out of the box to see what plays, and they lead back.
+#[gpui::test]
+fn what_plays_is_gone_back_to_with_the_words_still_there(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    let plays = |cx: &mut VisualTestContext| {
+        let mut at = |id| cx.debug_bounds(id).is_some();
+        (at("main"), at("kind-0"))
+    };
+    finds("周杰伦", &board, cx);
+    assert_eq!(plays(cx), (false, true));
+    stood();
+    click("to-playing", cx);
+    assert_eq!((plays(cx), stood()), ((true, false), vec![(false, false)]));
+    click("to-found", cx);
+    assert_eq!((plays(cx), stood()), ((false, true), vec![(true, false)]));
+    press("escape", &board, cx);
+    assert_eq!((plays(cx), stood()), ((true, false), vec![(false, false)]));
+    press("tab enter", &board, cx);
+    assert_eq!(plays(cx), (false, true));
+    click("foot-song", cx);
+    assert_eq!(plays(cx), (true, false));
+    // Other words are looked for at once.
+    finds("叶惠美", &board, cx);
+    assert_eq!(plays(cx), (false, true));
+    // From a list that was opened, and back into it.
+    press("down enter", &board, cx);
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    click("foot-song", cx);
+    assert_eq!(plays(cx), (true, false));
+    click("to-found", cx);
+    assert!(cx.debug_bounds("back").is_some());
+}
+
+/// With nothing that plays there is nothing found to be seen, and Esc closes the panel at once.
+#[gpui::test]
+fn there_is_no_way_back_from_what_is_not_there(cx: &mut TestAppContext) {
+    let window = Some(place(Host::default().remote(), Some(7)));
+    let (mut t, board, cx) = open_as(window, LARGE, cx);
+    typed("周杰伦", &board, cx);
+    assert!(stood().iter().all(|s| *s == (false, false)));
+    assert!(!board.update(cx, |b, _| b.is_searching()));
+    press("escape", &board, cx);
+    assert!(cx.debug_bounds("to-found").is_none());
+    // Once it plays, what was typed is searched for.
+    plays(&mut t, &board, cx);
+    finds("周杰伦", &board, cx);
+    assert!(cx.debug_bounds("kind-0").is_some());
+    click("to-playing", cx);
+    assert!(cx.debug_bounds("to-found").is_some());
+}
+
+/// What plays is under what was found, and does as it does by itself.
+#[gpui::test]
+fn it_is_paused_and_skipped_from_what_was_found(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    assert!(cx.debug_bounds("foot").is_none());
+    finds("周杰伦", &board, cx);
+    for high in [LARGE.1, LARGE.1 - 40., LARGE.1 - 64.] {
+        cx.simulate_resize(size(px(LARGE.0), px(high)));
+        cx.run_until_parked();
+        assert_eq!(at("foot", cx).bottom(), px(high - 10.));
+    }
+    let middle = at("foot", cx).center().x;
+    assert_eq!(at("foot-main", cx).center().x, middle);
+    assert_eq!(at("song", cx).center().x, middle);
+    let row = ["foot-song", "foot-main", "foot-next", "volume", "foot-open"].map(|id| at(id, cx));
+    for (one, other) in row.iter().zip(&row[1..]) {
+        assert!(one.right() <= other.left(), "{one:?} {other:?}");
+    }
+    click("foot-main", cx);
+    click("foot-previous", cx);
+    click("foot-next", cx);
+    let three = [control("pause"), control("previous"), control("next")];
+    assert_eq!(t.ordered(), three);
+    let middle = along("song", 0.5, cx);
+    cx.simulate_click(middle, Modifiers::none());
+    assert!(matches!(&t.ordered()[..], [Order::Seek { .. }]));
+}
+
+/// From the bar it is one press to all of what plays: on its song, and on the sign at its other end.
+#[gpui::test]
+fn both_ends_of_the_bar_lead_back_to_what_plays(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    for id in ["foot-song", "foot-open"] {
+        assert!(cx.debug_bounds("foot").is_some());
+        click(id, cx);
+        assert!(cx.debug_bounds("foot").is_none(), "{id}");
+        click("to-found", cx);
+    }
+}
+
+/// The bar floats over the list, and yet no row that the keys lead to is under it, down to the last one.
+#[gpui::test]
+fn no_row_that_is_chosen_is_under_the_bar(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    let walk = |board: &Entity<Board>, cx: &mut VisualTestContext| {
+        let count = board.update(cx, |b, _| match &b.rows {
+            Rows::Entries(entries) => entries.len(),
+            _ => panic!(),
+        });
+        for _ in 0..count {
+            press("down", board, cx);
+            let n = board.update(cx, |b, _| b.chosen).unwrap();
+            let id: &'static str = format!("row-{n}").leak();
+            let (row, foot) = (at(id, cx), at("foot", cx));
+            assert!(row.bottom() <= foot.top(), "{id} {row:?} {foot:?}");
+        }
+        count
+    };
+    assert!(walk(&board, cx) > 4);
+    click("kind-1", cx);
+    walk(&board, cx);
+}
+
+/// What is beside the bar is hardly seen, and is not pressed by mistake.
+#[gpui::test]
+fn nothing_beside_the_bar_is_pressed(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    let foot = at("foot", cx);
+    let rows = ["row-5", "row-6", "row-7"].map(|id| at(id, cx));
+    for y in [foot.top() + px(4.), foot.center().y, foot.bottom() + px(5.)] {
+        let on = point(px(46.), y);
+        assert!(on.x < foot.left());
+        assert!(rows.iter().any(|r| r.contains(&on)), "no row at {on:?}");
+        cx.simulate_mouse_move(on, None, Modifiers::none());
+        cx.simulate_click(on, Modifiers::none());
+        cx.run_until_parked();
+        assert!(!board.update(cx, |b, _| b.finder.acting()));
+    }
+    assert_eq!((t.done().len(), t.ordered().len()), (0, 0));
+    assert!(cx.debug_bounds("back").is_none());
+}
+
+/// The first press on a cover plays, and it is seen there that it does; the next one pauses, and the one after goes on.
+#[gpui::test]
+fn a_cover_plays_and_then_pauses(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    click("kind-1", cx);
+    let first = board.update(cx, |b, _| match &b.rows {
+        Rows::Entries(entries) => entries[0].clone(),
+        _ => panic!(),
+    });
+    click_in("row-0", "play-0", cx);
+    until(&board, cx, |b| !b.finder.acting());
+    assert_eq!(t.done().len(), 1);
+    let mut now = |state: &str, cx: &mut VisualTestContext| {
+        let mut zone = zone(1, state, &first.title, 30);
+        zone["now_playing"]["three_line"] = json!({"line1": first.title, "line2": first.subtitle});
+        t.zones(json!([zone]), &board, cx);
+    };
+    now("playing", cx);
+    click("pause-0", cx);
+    now("paused", cx);
+    assert!(cx.debug_bounds("pause-0").is_none());
+    click("play-0", cx);
+    assert_eq!(t.ordered(), [control("pause"), control("play")]);
+    // With the keys too, and nothing is begun anew.
+    press("down enter", &board, cx);
+    assert_eq!(t.ordered(), [control("play")]);
+    assert_eq!(t.done().len(), 0);
+}
+
+/// The tip that is up says what a press does now, not what it did when it came up.
+#[gpui::test]
+fn a_tip_that_is_up_goes_with_what_it_is_of(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    let mut now = |state: &str, cx: &mut VisualTestContext| {
+        t.zones(json!([zone(1, state, "Song", 30)]), &board, cx);
+    };
+    now("playing", cx);
+    let on = at("main", cx).center();
+    cx.simulate_mouse_move(on, None, Modifiers::default());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("tip-暂停").is_some());
+    now("paused", cx);
+    assert!(cx.debug_bounds("tip-暂停").is_none());
+    assert!(cx.debug_bounds("tip-播放").is_some());
 }
 
 #[gpui::test]
@@ -354,6 +543,30 @@ fn each_of_a_group_is_put_to_sleep_by_itself(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let asked = format!("{:?}", t.ordered());
         assert!(asked.contains(id) && asked.contains("Sleep"), "{asked}");
+    }
+}
+
+/// Of two of which one sleeps, each button says what it does itself.
+#[gpui::test]
+fn each_of_a_group_says_what_its_own_button_does(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    let mut group = zone(1, "playing", "歌", 30);
+    let other = zone(2, "playing", "歌", 40)["outputs"][0].clone();
+    group["outputs"].as_array_mut().unwrap().push(other);
+    for (n, status) in ["standby", "selected"].into_iter().enumerate() {
+        group["outputs"][n]["source_controls"] = json!([{
+            "control_key": "1", "display_name": "x", "status": status, "supports_standby": true,
+        }]);
+    }
+    t.zones(json!([group]), &board, cx);
+    click("devices", cx);
+    for (part, says) in [("part-0", "tip-唤醒"), ("part-1", "tip-待机")] {
+        let part = at(part, cx);
+        let power = point(part.left() - px(22.), part.center().y);
+        cx.simulate_mouse_move(power, None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(says).is_some(), "{says}");
     }
 }
 

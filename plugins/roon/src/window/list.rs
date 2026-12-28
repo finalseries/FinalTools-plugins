@@ -5,14 +5,16 @@ use std::ops::Range;
 use gpui::{uniform_list, AnyElement, ClickEvent, ScrollStrategy, WindowControlArea};
 
 use super::icons::{self, icon};
-use super::parts::{button, cover, time, tip};
+use super::parts::{button, cover, time, tip, tip_of};
 use super::*;
 use crate::finder::{Found, Kind, Opened};
 use crate::player::Items;
 use crate::sood::Server;
 use crate::zones::{Settings, Zones};
 
-const ROW: f32 = 52.;
+pub(super) const ROW: f32 = 52.;
+/// And a heading over them, with what is around it.
+const HEAD: f32 = 44.;
 /// Of each kind before all of them are asked for.
 const FEW: usize = 5;
 
@@ -175,24 +177,34 @@ impl Board {
     }
 
     pub(super) fn show_row(&self, n: usize) {
+        if self.has_foot() && self.finder.opened().is_some() {
+            let list = self.rows_at().0.borrow().base_handle.clone();
+            if foot::show(&list, n as f32 * ROW) {
+                return;
+            }
+        }
         self.rows_at().scroll_to_item(n, ScrollStrategy::Nearest);
         if self.in_lists() {
             return self.lists_grid.scroll_to_item(n);
         }
         // Of what was found there are the headings too, which are the children in between.
-        let mut child = n;
+        let (mut child, mut heads) = (n, 0);
         if let Some(found) = self.finder.found() {
             let mut before = 0;
             let (sections, few) = self.sections(&found);
             for section in sections.iter() {
                 child += 1;
+                heads += 1;
                 before += section.entries.len().min(few);
                 if n < before {
                     break;
                 }
             }
         }
-        self.sections.scroll_to_item(child);
+        let top = heads as f32 * HEAD + n as f32 * ROW;
+        if !self.has_foot() || !foot::show(&self.sections, top) {
+            self.sections.scroll_to_item(child);
+        }
     }
 
     /// What plays next.
@@ -265,6 +277,7 @@ impl Board {
                 };
                 let id = item.id;
                 let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                    board.played = None;
                     board.player().play_from(ask, id);
                 });
                 let by = item.lines.line2.clone().unwrap_or_default();
@@ -276,7 +289,7 @@ impl Board {
                 // Under the lists they are not what the keys are for.
                 let chosen = board.chosen == Some(n) && !board.in_lists();
                 board
-                    .row(n, chosen, (picture, None), title, by, right, acts)
+                    .row(n, chosen, (picture, None, false), title, by, right, acts)
                     .into_any_element()
             };
             range.map(one).collect::<Vec<_>>()
@@ -322,7 +335,7 @@ impl Board {
             .rounded(px(size / 4.))
             .when(on, |d| d.bg(tint.color.opacity(0.15)))
             .child(icon(of, size * 0.58, color))
-            .tooltip(tip(words))
+            .tooltip(tip_of(id, words))
             .when(live, |d| {
                 d.when(!on, |d| d.hover(|s| s.bg(theme::fill())))
                     .on_click(set)
@@ -418,11 +431,18 @@ impl Board {
     fn play_over(
         &self,
         n: usize,
+        // What a press does, when it is what plays or rests just now.
+        main: Option<&'static str>,
         press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
+        let (of, words) = match main {
+            Some(icons::pause) => (icons::pause, "暂停"),
+            Some(icons::stop) => (icons::stop, "停止"),
+            _ => (icons::play, "播放"),
+        };
         div()
             .id(("play", n))
-            .debug_selector(|| format!("play-{n}"))
+            .debug_selector(move || format!("{of}-{n}"))
             .size(px(40.))
             .flex()
             .items_center()
@@ -431,8 +451,8 @@ impl Board {
             .bg(gpui::black().opacity(0.5))
             .hover(|s| s.bg(gpui::black().opacity(0.62)))
             .active(|s| s.opacity(0.7))
-            .tooltip(tip("播放"))
-            .child(icon(icons::play, 18., gpui::white()))
+            .tooltip(tip_of(format!("play-{n}"), words))
+            .child(icon(of, 18., gpui::white()))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
                 press(e, window, cx);
@@ -485,8 +505,8 @@ impl Board {
         &self,
         n: usize,
         chosen: bool,
-        // With what is over it while the pointer is on the row.
-        (picture, over): (Option<Arc<gpui::RenderImage>>, Option<AnyElement>),
+        // With what is over it while the pointer is on the row, or always.
+        (picture, over, stays): (Option<Arc<gpui::RenderImage>>, Option<AnyElement>, bool),
         title: String,
         by: String,
         right: Option<String>,
@@ -515,7 +535,7 @@ impl Board {
                     .child(cover(picture, 40., 5.))
                     .children(over.map(|over| {
                         let over = div().absolute().top_0().left_0().child(over);
-                        over.when(!chosen, |d| {
+                        over.when(!chosen && !stays, |d| {
                             d.invisible().group_hover("row", |s| s.visible())
                         })
                     })),
@@ -603,10 +623,21 @@ impl Board {
         }
         let more = button("entry-more", icons::more, (30., 17.), "更多", Some(menu));
         acts.push(div().id(("entry-more", n)).child(more).into_any_element());
-        let play = live.then(|| self.play_over(n, act(Act::Now)).into_any_element());
+        let play = {
+            let entries = entries.clone();
+            cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.play(&entries[n], cx);
+            })
+        };
+        let play = live.then(|| {
+            self.play_over(n, self.main_of(entry), play)
+                .into_any_element()
+        });
+        // It is seen which one plays, without looking for it with the pointer.
+        let on = self.is_on(entry);
         let (title, by) = (entry.title.clone(), entry.subtitle.clone());
         let chosen = self.chosen == Some(n);
-        let picture = (picture, play);
+        let picture = (picture, play, on);
         let add = (live && !entry.opens).then(|| self.add_button(n, entries, cx));
         let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
         let row = row.children(add);
@@ -652,6 +683,7 @@ impl Board {
                 .collect(),
         );
         let mut n = 0;
+        let floats = self.has_foot();
         let mut lines: Vec<AnyElement> = Vec::new();
         for (at, section) in sections.iter().enumerate() {
             let more = section.more || section.entries.len() > few;
@@ -675,9 +707,24 @@ impl Board {
                             .child("全部"),
                     )
                 });
-            lines.push(head.mx(px(-12.)).into_any_element());
+            let top = at as f32 * HEAD + n as f32 * ROW;
+            let head = head.mx(px(-12.));
+            let head = head.when(floats, |d| d.opacity(foot::row_seen(&self.sections, top)));
+            lines.push(head.into_any_element());
             for _ in section.entries.iter().take(few) {
-                lines.push(self.entry(n, &entries, live, cx));
+                let entry = self.entry(n, &entries, live, cx);
+                let top = (at + 1) as f32 * HEAD + n as f32 * ROW;
+                lines.push(match floats {
+                    true => {
+                        let seen = foot::row_seen(&self.sections, top);
+                        div()
+                            .flex_none()
+                            .opacity(seen)
+                            .child(entry)
+                            .into_any_element()
+                    }
+                    false => entry,
+                });
                 n += 1;
             }
         }
@@ -687,12 +734,14 @@ impl Board {
             .flex_1()
             .min_h_0()
             .px(px(12.))
-            .pb(px(8.))
+            // What is over the first heading is left out of how far it scrolls.
+            .pb(px(10. + if floats { foot::ROOM } else { 8. }))
             .overflow_y_scroll()
             .track_scroll(&self.sections)
             .flex()
             .flex_col()
             .children(lines)
+            .children(self.settles(&self.sections, cx).filter(|_| floats))
             .into_any_element()
     }
 
@@ -775,17 +824,32 @@ impl Board {
             }
             (true, ..) => note("里面没有内容", "可以直接播放").into_any_element(),
             _ => {
-                let count = entries.len();
+                let floats = self.has_foot();
+                let list = self.rows_at().0.borrow().base_handle.clone();
+                let settles = self.settles(&list, cx).filter(|_| floats);
+                // The last ones are empty: they are what can be drawn up from under the bar.
+                let count = entries.len() + if floats { foot::ROWS } else { 0 };
                 let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
-                    let one = |n: usize| board.entry(n, &entries, live, cx);
+                    let one = |n: usize| {
+                        if n >= entries.len() {
+                            return div().h(px(ROW)).into_any_element();
+                        }
+                        let entry = board.entry(n, &entries, live, cx);
+                        if !floats {
+                            return entry;
+                        }
+                        let seen = foot::row_seen(&list, n as f32 * ROW);
+                        div().w_full().opacity(seen).child(entry).into_any_element()
+                    };
                     range.map(one).collect::<Vec<_>>()
                 });
-                uniform_list("opened", count, rows)
+                let rows = uniform_list("opened", count, rows)
                     .track_scroll(self.rows_at())
                     .flex_1()
                     .min_h_0()
-                    .px(px(12.))
-                    .into_any_element()
+                    .px(px(12.));
+                let place = div().relative().flex_1().min_h_0().flex().flex_col();
+                place.child(rows).children(settles).into_any_element()
             }
         };
         div()

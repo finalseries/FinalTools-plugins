@@ -7,7 +7,7 @@ use super::icons::{self, icon};
 use super::list::faint;
 use super::over::{rule, sheet, small};
 use super::panel::{card, head, loud};
-use super::parts::button;
+use super::parts::{button, Line};
 use super::*;
 use crate::here::Standing as Where;
 use crate::tube::tv::{Unlinked, DIGITS};
@@ -202,7 +202,7 @@ impl Board {
         let output = on.flatten().and_then(|z| z.outputs.first());
         // How loud a TV is comes from it, and is not known before.
         let volume = output.filter(|o| o.volume.is_some()).map(|output| {
-            let look = (tint.color, true);
+            let look = Line::of(tint.color);
             loud(
                 output,
                 self.volume("volume-0", None, output, look, true, cx),
